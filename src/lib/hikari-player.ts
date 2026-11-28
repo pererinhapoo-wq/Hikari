@@ -1,4 +1,4 @@
-export const HIKARI_PLAYER_ORIGIN = "https://hikari-player-2.vercel.app" as const;
+export const HIKARI_PLAYER_ORIGIN = "https://hikariplayer.cc.cd" as const;
 export const HIKARI_PLAYER_EPISODE_PATH_PREFIX = "/e/" as const;
 export const HIKARI_PLAYER_EPISODE_ID_MAX_LENGTH = 128;
 
@@ -11,7 +11,7 @@ export interface HikariPlayerEpisodeIdValidation {
 const VALID_ID_CHARS_REGEX = /^[A-Za-z0-9._-]+$/;
 const URL_SCHEME_OR_PREFIX_REGEX = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const LIKELY_DOMAIN_REGEX =
-  /(?:hikari-player|\.(?:vercel\.app|com|net|org|io|dev|app|tv|br|me|co|xyz)(?:$|[:/?#]))/i;
+  /(?:hikari-player|hikariplayer|\.(?:vercel\.app|cc\.cd|com|net|org|io|dev|app|tv|br|me|co|xyz)(?:$|[:/?#]))/i;
 
 /**
  * Normalizes an optional Hikari Player episode ID by trimming whitespace

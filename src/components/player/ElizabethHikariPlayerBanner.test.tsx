@@ -17,7 +17,7 @@ describe("ElizabethHikariPlayerBanner", () => {
     assert.match(html, /data-hikari-player-available="true"/);
     assert.match(
       html,
-      /<a[^>]*href="https:\/\/hikari-player-2\.vercel\.app\/e\/ep_gintama_12"/,
+      /<a[^>]*href="https:\/\/hikariplayer\.cc\.cd\/e\/ep_gintama_12"/,
     );
     assert.match(html, /target="_blank"/);
     assert.match(html, /rel="noopener noreferrer"/);
@@ -30,6 +30,22 @@ describe("ElizabethHikariPlayerBanner", () => {
     assert.doesNotMatch(
       html,
       /Este episódio ainda não está disponível no Hikari Player/,
+    );
+  });
+
+  it("1b. Converte e aceita URL legada do domínio antigo (hikari-player-2.vercel.app)", () => {
+    const html = renderToStaticMarkup(
+      <ElizabethHikariPlayerBanner
+        animeTitle="Gintama"
+        episodeNumber={12}
+        hikariPlayerEpisodeUrl="https://hikari-player-2.vercel.app/e/ep_gintama_12"
+      />,
+    );
+
+    assert.match(html, /data-hikari-player-available="true"/);
+    assert.match(
+      html,
+      /<a[^>]*href="https:\/\/hikariplayer\.cc\.cd\/e\/ep_gintama_12"/,
     );
   });
 
@@ -46,6 +62,7 @@ describe("ElizabethHikariPlayerBanner", () => {
     assert.match(html, /data-hikari-player-available="false"/);
     assert.doesNotMatch(html, /<a\b/);
     assert.doesNotMatch(html, /href=/);
+    assert.doesNotMatch(html, /https:\/\/hikariplayer\.cc\.cd/);
     assert.doesNotMatch(html, /https:\/\/hikari-player-2\.vercel\.app/);
     assert.match(
       html,

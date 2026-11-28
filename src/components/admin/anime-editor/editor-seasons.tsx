@@ -1972,7 +1972,7 @@ const EpisodeCard = memo(function EpisodeCard({
                 ID do episódio no Hikari Player (opcional)
               </Label>
               <span className="studio-mono text-[10px] text-[var(--color-subtle)]">
-                hikari-player-2.vercel.app/e/&#123;id&#125;
+                hikariplayer.cc.cd/e/&#123;id&#125;
               </span>
             </div>
 

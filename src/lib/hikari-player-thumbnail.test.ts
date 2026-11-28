@@ -31,7 +31,7 @@ import { handleGetHikariPlayerEpisode } from "@/routes/api/admin/hikari-player-e
 import { handlePostCatalogEpisode } from "@/routes/api/admin/catalog-episode";
 import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes";
 
-const TEST_BASE_URL = "https://hikari-player-2.vercel.app";
+const TEST_BASE_URL = "https://hikariplayer.cc.cd";
 const TEST_SECRET_TOKEN = "super-secret-player-token-do-not-leak-12345";
 
 describe("hikari-player-api.server — consulta privada servidor-servidor", () => {
@@ -870,6 +870,7 @@ describe("campo Imagem do episódio (URL) — detecção segura de ID vs URL e p
     const nonIds = [
       "https://cdn.example.com/poster.jpg",
       "http://localhost:3000/thumb.png",
+      "https://hikariplayer.cc.cd/e/9Z5APS7J8yJCrXLt064GB",
       "https://hikari-player-2.vercel.app/e/9Z5APS7J8yJCrXLt064GB",
       "/imagem.jpg",
       "/uploads/ep-1.webp",

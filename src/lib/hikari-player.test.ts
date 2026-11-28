@@ -65,9 +65,12 @@ describe("hikari-player — validação, normalização e construção de URL", 
 
   it("3. Rejeita URLs completas, domínios, caminhos, query strings, espaços e traversal", () => {
     const invalidInputs = [
+      "https://hikariplayer.cc.cd/e/abc123",
       "https://hikari-player-2.vercel.app/e/abc123",
-      "http://hikari-player-2.vercel.app/e/abc123",
-      "//hikari-player-2.vercel.app/e/abc123",
+      "http://hikariplayer.cc.cd/e/abc123",
+      "//hikariplayer.cc.cd/e/abc123",
+      "hikariplayer.cc.cd/e/abc123",
+      "hikariplayer.cc.cd",
       "hikari-player-2.vercel.app/e/abc123",
       "hikari-player-2.vercel.app",
       "/e/abc123",
@@ -101,7 +104,7 @@ describe("hikari-player — validação, normalização e construção de URL", 
     );
     assert.equal(
       buildHikariPlayerEpisodeUrl("ep_99-sub"),
-      "https://hikari-player-2.vercel.app/e/ep_99-sub",
+      "https://hikariplayer.cc.cd/e/ep_99-sub",
     );
   });
 });
@@ -306,7 +309,7 @@ describe("hikari-player — persistência, recuperação e remoção no PostgreS
 describe("hikari-player — publicação sem Player 1-5 e matriz completa de validação", () => {
   const animeId = "local-hikari-player-publish-only-test";
   const sampleId = "ZlSVZvtn0pMeZxoBp16qu";
-  const expectedWatchUrl = `https://hikari-player-2.vercel.app/e/${sampleId}`;
+  const expectedWatchUrl = `https://hikariplayer.cc.cd/e/${sampleId}`;
 
   before(async () => {
     const sql = await getSql();

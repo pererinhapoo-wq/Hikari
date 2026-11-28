@@ -37,7 +37,7 @@ export function ElizabethHikariPlayerBanner({
     : hikariPlayerEpisodeUrl
       ? (() => {
           const match = hikariPlayerEpisodeUrl.match(
-            /^https:\/\/hikari-player-2\.vercel\.app\/e\/([^/?#]+)$/,
+            /^https:\/\/(?:hikariplayer\.cc\.cd|hikari-player-2\.vercel\.app)\/e\/([^/?#]+)$/,
           );
           return match ? buildHikariPlayerEpisodeUrl(decodeURIComponent(match[1])) : null;
         })()
