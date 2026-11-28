@@ -15,7 +15,7 @@ Current configuration:
  ╭────────── [Build Info] ─────────────╮
  │                                     │
  │  - Build Directory: .vercel/output  │
- │  - Date: 11/25/2026, 7:05:50 AM     │
+ │  - Date: 11/28/2026, 7:04:04 PM     │
  │  - Nitro Version: 3.0.260610-beta   │
  │  - Nitro Preset: vercel             │
  │                                     │
@@ -31,4 +31,13 @@ Error: aborted
     at TCP.callbackTrampoline (node:internal/async_hooks:130:17) {
   code: 'ECONNRESET'
 }
-{"telemetry":true,"op":"redis","event":"background_write","operation":"setRedisHomeCatalog","waitUntil":false,"timestamp":"2026-11-25T07:07:37.666Z"}
+Error: aborted
+    at abortIncoming (node:_http_server:838:17)
+    at socketOnClose (node:_http_server:832:3)
+    at Socket.emit (node:events:531:35)
+    at Socket.emit (node:domain:489:12)
+    at TCP.<anonymous> (node:net:347:12)
+    at TCP.callbackTrampoline (node:internal/async_hooks:130:17) {
+  code: 'ECONNRESET'
+}
+{"telemetry":true,"op":"redis","event":"background_write","operation":"setRedisHomeCatalog","waitUntil":false,"timestamp":"2026-11-28T19:04:34.118Z"}

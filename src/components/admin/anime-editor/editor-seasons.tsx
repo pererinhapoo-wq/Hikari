@@ -1637,7 +1637,7 @@ const EpisodeCard = memo(function EpisodeCard({
     <li
       data-episode-id={ep.id}
       data-episode-number={ep.number}
-      className="studio-panel-alt rounded-xl p-4 transition-colors hover:border-white/15"
+      className="studio-panel-alt min-w-0 max-w-full box-border rounded-xl p-4 transition-colors hover:border-white/15"
     >
       {/* Barra de Status e Publicação do Episódio */}
       <div className="mb-4 flex flex-col gap-3 border-b border-white/[0.06] pb-3.5 sm:flex-row sm:items-center sm:justify-between">
@@ -1739,8 +1739,8 @@ const EpisodeCard = memo(function EpisodeCard({
         </div>
       )}
 
-      <div className="grid gap-3 sm:grid-cols-12">
-        <Field label="#" className="sm:col-span-2 lg:col-span-1">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 min-w-0">
+        <Field label="#" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-2 lg:col-span-1">
           <Input
             type="number"
             value={ep.number}
@@ -1749,11 +1749,11 @@ const EpisodeCard = memo(function EpisodeCard({
                 number: Number(e.target.value),
               })
             }
-            className="studio-tabular h-10 border-white/10 bg-[var(--studio-panel)] text-center font-semibold"
+            className="studio-tabular h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-center font-semibold"
           />
         </Field>
 
-        <Field label="Título do Episódio" className="sm:col-span-5 lg:col-span-5">
+        <Field label="Título do Episódio" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-5 lg:col-span-5">
           <Input
             value={ep.title}
             onChange={(e) =>
@@ -1762,11 +1762,11 @@ const EpisodeCard = memo(function EpisodeCard({
               })
             }
             placeholder="Ex: O Retorno do Herói"
-            className="h-10 border-white/10 bg-[var(--studio-panel)]"
+            className="h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)]"
           />
         </Field>
 
-        <Field label="Áudio" className="sm:col-span-2 lg:col-span-2">
+        <Field label="Áudio" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-2 lg:col-span-2">
           <select
             value={normalizeEpisodeAudio(ep.audio) ?? ""}
             onChange={(e) => {
@@ -1776,7 +1776,7 @@ const EpisodeCard = memo(function EpisodeCard({
               });
             }}
             aria-label="Áudio do episódio"
-            className="h-10 w-full rounded-md border border-white/10 bg-[var(--studio-panel)] px-2.5 text-sm text-[var(--color-fg)] outline-none focus:border-violet-500"
+            className="h-10 w-full min-w-0 max-w-full box-border rounded-md border border-white/10 bg-[var(--studio-panel)] px-2.5 text-sm text-[var(--color-fg)] outline-none focus:border-violet-500"
           >
             <option value="">Sem classificação</option>
             <option value="sub">Legendado</option>
@@ -1784,7 +1784,7 @@ const EpisodeCard = memo(function EpisodeCard({
           </select>
         </Field>
 
-        <Field label="Duração" className="sm:col-span-2 lg:col-span-3">
+        <Field label="Duração" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-2 lg:col-span-3">
           <Input
             value={ep.duration ?? ""}
             onChange={(e) =>
@@ -1793,11 +1793,11 @@ const EpisodeCard = memo(function EpisodeCard({
               })
             }
             placeholder="24 min"
-            className="h-10 border-white/10 bg-[var(--studio-panel)]"
+            className="h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)]"
           />
         </Field>
 
-        <div className="flex items-end justify-end sm:col-span-1">
+        <div className="col-span-1 min-w-0 w-full max-w-full box-border flex items-end justify-end sm:col-span-1">
           <Button
             type="button"
             variant="ghost"
@@ -1811,7 +1811,7 @@ const EpisodeCard = memo(function EpisodeCard({
         </div>
 
         {/* Início OP / Fim OP & Sugestões AniSkip */}
-        <Field label="Início OP (MM:SS ou seg)" className="sm:col-span-3 lg:col-span-3">
+        <Field label="Início OP (MM:SS ou seg)" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-3 lg:col-span-3">
           <Input
             value={formatSecs(ep.openingStartSeconds)}
             onChange={(e) => {
@@ -1819,11 +1819,11 @@ const EpisodeCard = memo(function EpisodeCard({
               onPatchEpisode(seasonId, ep.id, { openingStartSeconds: secs });
             }}
             placeholder="00:02"
-            className="studio-mono h-10 border-white/10 bg-[var(--studio-panel)] text-xs"
+            className="studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
           />
         </Field>
 
-        <Field label="Fim OP (MM:SS ou seg)" className="sm:col-span-3 lg:col-span-3">
+        <Field label="Fim OP (MM:SS ou seg)" className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-3 lg:col-span-3">
           <Input
             value={formatSecs(ep.openingEndSeconds)}
             onChange={(e) => {
@@ -1831,7 +1831,7 @@ const EpisodeCard = memo(function EpisodeCard({
               onPatchEpisode(seasonId, ep.id, { openingEndSeconds: secs });
             }}
             placeholder="03:00"
-            className="studio-mono h-10 border-white/10 bg-[var(--studio-panel)] text-xs"
+            className="studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
           />
         </Field>
 
@@ -1868,16 +1868,16 @@ const EpisodeCard = memo(function EpisodeCard({
                   )}
                 </span>
               }
-              className="sm:col-span-6 lg:col-span-4"
+              className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-4"
             >
-              <div className="flex gap-2">
+              <div className="flex min-w-0 w-full max-w-full gap-2">
                 <Input
                   value={rawVal}
                   onChange={(e) => handleVideoUrlChange(key, e.target.value)}
                   onBlur={(e) => handleSlotBlur(key, e.target.value)}
                   onPaste={(e) => handleSlotPaste(key, e)}
                   placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
-                  className="studio-mono h-10 border-white/10 bg-[var(--studio-panel)] text-xs"
+                  className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
                 />
 
                 <Button
@@ -1909,16 +1909,16 @@ const EpisodeCard = memo(function EpisodeCard({
               )}
             </span>
           }
-          className="sm:col-span-6 lg:col-span-6"
+          className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
         >
-          <div className="flex gap-2">
+          <div className="flex min-w-0 w-full max-w-full gap-2">
             <Input
               value={rawVal4}
               onChange={(e) => handleVideoUrlChange("videoUrl4", e.target.value)}
               onBlur={(e) => handleSlotBlur("videoUrl4", e.target.value)}
               onPaste={(e) => handleSlotPaste("videoUrl4", e)}
               placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
-              className="studio-mono h-10 border-white/10 bg-[var(--studio-panel)] text-xs"
+              className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
             />
             <Button
               type="button"
@@ -1946,7 +1946,7 @@ const EpisodeCard = memo(function EpisodeCard({
               )}
             </span>
           }
-          className="sm:col-span-6 lg:col-span-6"
+          className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
         >
           <Input
             value={rawVal5}
@@ -1954,7 +1954,7 @@ const EpisodeCard = memo(function EpisodeCard({
             onBlur={(e) => handleSlotBlur("videoUrl5", e.target.value)}
             onPaste={(e) => handleSlotPaste("videoUrl5", e)}
             placeholder="URL completa do playerricas.php ou URL direta (HLS / MP4)"
-            className="studio-mono h-10 border-white/10 bg-[var(--studio-panel)] text-xs"
+            className="studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
           />
           {slotError5 && (
             <p className="mt-1 text-[11px] text-rose-400">{slotError5}</p>
@@ -1962,7 +1962,7 @@ const EpisodeCard = memo(function EpisodeCard({
         </Field>
 
         {/* Associação opcional com o Hikari Player separado */}
-        <div className="sm:col-span-12">
+        <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
           <div className="rounded-xl border border-white/10 bg-[var(--studio-panel)]/55 p-3">
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <Label
@@ -1976,7 +1976,7 @@ const EpisodeCard = memo(function EpisodeCard({
               </span>
             </div>
 
-            <div className="relative">
+            <div className="relative min-w-0 w-full">
               <Input
                 id={`ep-hikari-player-${ep.id}`}
                 value={rawHikariPlayerId}
@@ -1994,7 +1994,7 @@ const EpisodeCard = memo(function EpisodeCard({
                 placeholder="Ex: abc123 (informe apenas o ID no Hikari Player, sem URL)"
                 aria-invalid={!hikariPlayerValidation.valid}
                 className={cn(
-                  "studio-mono h-10 border-white/10 bg-[var(--studio-panel)] pr-8 text-xs",
+                  "studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] pr-8 text-xs",
                   !hikariPlayerValidation.valid &&
                     "border-rose-500/60 focus-visible:border-rose-400",
                 )}
@@ -2072,7 +2072,7 @@ const EpisodeCard = memo(function EpisodeCard({
         </div>
 
         {/* Selos individuais do episódio (controle totalmente manual) */}
-        <div className="sm:col-span-12">
+        <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
           <div className="rounded-xl border border-white/10 bg-[var(--studio-panel)]/55 p-3">
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -2087,7 +2087,7 @@ const EpisodeCard = memo(function EpisodeCard({
               </div>
             </div>
 
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {(
                 [
                   {
@@ -2166,7 +2166,7 @@ const EpisodeCard = memo(function EpisodeCard({
         </div>
 
         {/* Gerenciador de Fontes Duráveis (playerricas.php) — carregamento sob demanda */}
-        <div className="sm:col-span-12">
+        <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
           <EpisodeSourcesManager
             animeId={animeId}
             episode={ep}
@@ -2179,7 +2179,7 @@ const EpisodeCard = memo(function EpisodeCard({
         </div>
 
         {/* Imagem do episódio (URL) */}
-        <div className="sm:col-span-12">
+        <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
           <Label
             htmlFor={`ep-thumb-${ep.id}`}
             className="mb-1.5 block text-xs font-semibold text-[var(--color-muted)]"
@@ -2198,7 +2198,7 @@ const EpisodeCard = memo(function EpisodeCard({
               />
 
               <div className="min-w-0 flex-1 space-y-2">
-                <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap min-w-0 w-full">
                   <div className="relative min-w-0 flex-1">
                     <Input
                       id={`ep-thumb-${ep.id}`}
@@ -2214,7 +2214,7 @@ const EpisodeCard = memo(function EpisodeCard({
                         }
                       }}
                       placeholder="Cole a URL da imagem ou ID do Hikari Player (opcional)"
-                      className="h-10 w-full border-white/10 bg-[var(--studio-panel)] pr-8 text-xs"
+                      className="h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] pr-8 text-xs"
                     />
                     {Boolean(displayThumbnail) && (
                       <button
@@ -2471,7 +2471,7 @@ const EpisodeOpeningSuggestionBox = memo(function EpisodeOpeningSuggestionBox({
               : "Não encontrada";
 
   return (
-    <div className="flex flex-col justify-end sm:col-span-6 lg:col-span-6">
+    <div className="col-span-1 min-w-0 w-full max-w-full box-border flex flex-col justify-end sm:col-span-6 lg:col-span-6">
       {suggestion.found ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-purple-500/30 bg-purple-500/10 px-3 py-2 text-xs">
           <div className="space-y-0.5 text-purple-100">
@@ -2660,8 +2660,8 @@ function Field({
   className?: string;
 }) {
   return (
-    <label className={className}>
-      <Label className="mb-1.5 block text-xs font-semibold text-[var(--color-muted)]">
+    <label className={cn("block min-w-0 w-full max-w-full box-border", className)}>
+      <Label className="mb-1.5 block max-w-full text-xs font-semibold text-[var(--color-muted)]">
         {label}
       </Label>
       {children}
@@ -3187,8 +3187,8 @@ const EpisodeSourcesManager = memo(function EpisodeSourcesManager({
             </ul>
           )}
 
-          <div className="grid gap-2 sm:grid-cols-12">
-            <div className="sm:col-span-6">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12 min-w-0">
+            <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-6">
               <Input
                 value={urlInput}
                 onChange={(e) => {
@@ -3196,11 +3196,11 @@ const EpisodeSourcesManager = memo(function EpisodeSourcesManager({
                   if (formError) setFormError(null);
                 }}
                 placeholder="Cole a URL completa do playerricas.php (com name, img, url)"
-                className="studio-mono h-9 border-white/10 bg-black/35 text-xs"
+                className="studio-mono h-9 w-full min-w-0 max-w-full box-border border-white/10 bg-black/35 text-xs"
               />
             </div>
 
-            <div className="sm:col-span-2">
+            <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-2">
               <select
                 value={langInput}
                 onChange={(e) => {
@@ -3208,7 +3208,7 @@ const EpisodeSourcesManager = memo(function EpisodeSourcesManager({
                   if (formError) setFormError(null);
                 }}
                 aria-label="Idioma obrigatório da fonte"
-                className="h-9 w-full rounded-md border border-white/10 bg-black/35 px-2 text-xs text-[var(--color-fg)] outline-none focus:border-violet-500"
+                className="h-9 w-full min-w-0 max-w-full box-border rounded-md border border-white/10 bg-black/35 px-2 text-xs text-[var(--color-fg)] outline-none focus:border-violet-500"
               >
                 <option value="">Idioma *</option>
                 <option value="sub">Legendado (sub)</option>
@@ -3216,23 +3216,23 @@ const EpisodeSourcesManager = memo(function EpisodeSourcesManager({
               </select>
             </div>
 
-            <div className="sm:col-span-2">
+            <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-2">
               <Input
                 value={qualityInput}
                 onChange={(e) => setQualityInput(e.target.value)}
                 placeholder="Qualidade (ex: 1080p)"
-                className="h-9 border-white/10 bg-black/35 text-xs"
+                className="h-9 w-full min-w-0 max-w-full box-border border-white/10 bg-black/35 text-xs"
               />
             </div>
 
-            <div className="flex gap-1.5 sm:col-span-2">
+            <div className="col-span-1 min-w-0 w-full max-w-full flex gap-1.5 sm:col-span-2">
               <Input
                 type="number"
                 min={0}
                 value={priorityInput}
                 onChange={(e) => setPriorityInput(e.target.value)}
                 title="Prioridade (menor = primeiro)"
-                className="studio-tabular h-9 w-14 border-white/10 bg-black/35 text-center text-xs"
+                className="studio-tabular h-9 w-14 shrink-0 border-white/10 bg-black/35 text-center text-xs"
               />
               <Button
                 type="button"
@@ -3240,7 +3240,7 @@ const EpisodeSourcesManager = memo(function EpisodeSourcesManager({
                 size="sm"
                 disabled={saving}
                 onClick={() => void handleAddSource()}
-                className="h-9 flex-1 border-violet-500/35 bg-violet-500/15 px-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 hover:text-white"
+                className="h-9 flex-1 min-w-0 border-violet-500/35 bg-violet-500/15 px-2.5 text-xs font-semibold text-violet-200 hover:bg-violet-500/25 hover:text-white"
               >
                 {saving ? "Validando…" : "Adicionar"}
               </Button>

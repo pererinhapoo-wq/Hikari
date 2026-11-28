@@ -1,3 +1,4 @@
+import { createServerFn } from "@tanstack/react-start";
 import {
   normalizeAnimeRecentBadges,
   type AnimeRecentBadges,
@@ -45,6 +46,7 @@ export type PublishedEpisode = {
   episodeNumber: number;
   episodeTitle: string;
   thumbnail?: string;
+  thumbnailSource?: "manual" | "hikari-player" | "cloudinary" | "youtube";
   duration?: string;
   videoUrl?: string;
   hikariPlayerEpisodeId?: string;
@@ -846,12 +848,16 @@ export function sanitizeEpisodeThumbnailUrl(url?: string | null): string | null 
 
 /**
  * Resolve a imagem do episódio seguindo a prioridade do Hikari:
- * 1. Imagem definida manualmente / salva no registro do episódio (`Episode.thumbnail`).
- * 2. Imagem obtida automaticamente a partir da fonte de vídeo (Cloudinary / YouTube).
- * 3. `undefined` quando nenhuma estiver disponível (permitindo o fallback padrão do Hikari).
+ * 1. Imagem manual já cadastrada (`Episode.thumbnail`).
+ * 2. Miniatura obtida pelo Hikari Player, quando existir `hikariPlayerEpisodeId`.
+ * 3. Extratores automáticos existentes a partir da fonte de vídeo (Cloudinary / YouTube).
+ * 4. `undefined` quando nenhuma estiver disponível (permitindo o fallback padrão do Hikari).
  */
 export function resolveEpisodeThumbnailUrl(ep?: {
   thumbnail?: string | null;
+  thumbnailSource?: "manual" | "hikari-player" | "cloudinary" | "youtube" | null;
+  hikariPlayerEpisodeId?: string | null;
+  hikariPlayerPosterUrl?: string | null;
   videoUrl?: string | null;
   videoUrl2?: string | null;
   videoUrl3?: string | null;
@@ -860,9 +866,24 @@ export function resolveEpisodeThumbnailUrl(ep?: {
 } | null): string | undefined {
   if (!ep) return undefined;
 
-  const manualOrExisting = sanitizeEpisodeThumbnailUrl(ep.thumbnail);
+  const isAutoExtractedThumbnail =
+    ep.thumbnailSource === "cloudinary" || ep.thumbnailSource === "youtube";
+
+  const manualOrExisting = isAutoExtractedThumbnail
+    ? null
+    : sanitizeEpisodeThumbnailUrl(ep.thumbnail);
   if (manualOrExisting) {
     return manualOrExisting;
+  }
+
+  const validHikariId = normalizeHikariPlayerEpisodeId(
+    ep.hikariPlayerEpisodeId,
+  );
+  if (validHikariId) {
+    const hikariPoster = sanitizeEpisodeThumbnailUrl(ep.hikariPlayerPosterUrl);
+    if (hikariPoster) {
+      return hikariPoster;
+    }
   }
 
   const videoCandidates = [
@@ -883,7 +904,177 @@ export function resolveEpisodeThumbnailUrl(ep?: {
     if (youtubeThumb) return youtubeThumb;
   }
 
+  const existingAutoFallback = isAutoExtractedThumbnail
+    ? sanitizeEpisodeThumbnailUrl(ep.thumbnail)
+    : null;
+  if (existingAutoFallback) {
+    return existingAutoFallback;
+  }
+
   return undefined;
+}
+
+export interface PublicHikariPlayerPosterResponse {
+  id: string | null;
+  posterUrl: string | null;
+  status: "ok" | "no_image" | "not_found" | "unavailable" | "error";
+}
+
+/**
+ * Server Function GET pública (sem expor tokens ou segredos do servidor)
+ * para recuperar `poster_url` de um episódio associado no Hikari Player
+ * com cache, singleflight e proteção contra enxurrada no servidor.
+ */
+export const getPublicHikariPlayerEpisodePoster = createServerFn({
+  method: "GET",
+})
+  .validator((data: { episodeId?: string }) => ({
+    episodeId: typeof data?.episodeId === "string" ? data.episodeId : "",
+  }))
+  .handler(async ({ data }): Promise<PublicHikariPlayerPosterResponse> => {
+    const { fetchHikariPlayerEpisodePosterCached } = await import(
+      "@/lib/hikari-player-api.server"
+    );
+    const result = await fetchHikariPlayerEpisodePosterCached(data.episodeId);
+    if (result.ok) {
+      return {
+        id: result.id,
+        posterUrl: result.posterUrl,
+        status: result.posterUrl ? "ok" : "no_image",
+      };
+    }
+    return {
+      id: result.id,
+      posterUrl: null,
+      status:
+        result.kind === "not_found"
+          ? "not_found"
+          : result.kind === "unavailable"
+            ? "unavailable"
+            : "error",
+    };
+  });
+
+const CLIENT_HIKARI_POSTER_CACHE_TTL_MS = 10 * 60 * 1000;
+const CLIENT_HIKARI_POSTER_EMPTY_TTL_MS = 2 * 60 * 1000;
+const CLIENT_HIKARI_POSTER_FAILURE_COOLDOWN_MS = 60 * 1000;
+const CLIENT_HIKARI_POSTER_CACHE_MAX_ENTRIES = 500;
+
+interface ClientHikariPosterCacheEntry {
+  posterUrl: string | null;
+  expiresAt: number;
+}
+
+const clientHikariPosterCache = new Map<string, ClientHikariPosterCacheEntry>();
+const clientHikariPosterInFlight = new Map<string, Promise<string | null>>();
+
+function setBoundedClientHikariPosterCache(
+  episodeId: string,
+  entry: ClientHikariPosterCacheEntry,
+): void {
+  if (clientHikariPosterCache.has(episodeId)) {
+    clientHikariPosterCache.delete(episodeId);
+  } else if (
+    clientHikariPosterCache.size >= CLIENT_HIKARI_POSTER_CACHE_MAX_ENTRIES
+  ) {
+    const oldestKey = clientHikariPosterCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      clientHikariPosterCache.delete(oldestKey);
+    }
+  }
+  clientHikariPosterCache.set(episodeId, entry);
+}
+
+export function resetClientHikariPlayerPosterCacheForTesting(): void {
+  clientHikariPosterCache.clear();
+  clientHikariPosterInFlight.clear();
+}
+
+export function peekCachedHikariPlayerPoster(
+  rawEpisodeId: string | null | undefined,
+  nowFn: () => number = Date.now,
+): string | null | undefined {
+  const episodeId = normalizeHikariPlayerEpisodeId(rawEpisodeId);
+  if (!episodeId) return undefined;
+  const cached = clientHikariPosterCache.get(episodeId);
+  if (!cached) return undefined;
+  if (nowFn() >= cached.expiresAt) {
+    clientHikariPosterCache.delete(episodeId);
+    return undefined;
+  }
+  return cached.posterUrl;
+}
+
+export async function resolveHikariPlayerPosterClient(
+  rawEpisodeId: string | null | undefined,
+  options?: {
+    fetcher?: (episodeId: string) => Promise<PublicHikariPlayerPosterResponse>;
+    now?: () => number;
+  },
+): Promise<string | null> {
+  const episodeId = normalizeHikariPlayerEpisodeId(rawEpisodeId);
+  if (!episodeId) return null;
+
+  const nowFn = options?.now ?? Date.now;
+  const now = nowFn();
+
+  const cached = clientHikariPosterCache.get(episodeId);
+  if (cached) {
+    if (now < cached.expiresAt) {
+      return cached.posterUrl;
+    }
+    clientHikariPosterCache.delete(episodeId);
+  }
+
+  const existingFlight = clientHikariPosterInFlight.get(episodeId);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const runLookup = options?.fetcher
+    ? options.fetcher
+    : (id: string) => getPublicHikariPlayerEpisodePoster({ data: { episodeId: id } });
+
+  let flightRef: Promise<string | null> | null = null;
+  const currentFlight = (async (): Promise<string | null> => {
+    try {
+      const response = await runLookup(episodeId);
+      const cleanPosterUrl = sanitizeEpisodeThumbnailUrl(response?.posterUrl);
+      const settledAt = nowFn();
+
+      if (cleanPosterUrl) {
+        setBoundedClientHikariPosterCache(episodeId, {
+          posterUrl: cleanPosterUrl,
+          expiresAt: settledAt + CLIENT_HIKARI_POSTER_CACHE_TTL_MS,
+        });
+        return cleanPosterUrl;
+      }
+
+      const ttl =
+        response?.status === "no_image" || response?.status === "not_found"
+          ? CLIENT_HIKARI_POSTER_EMPTY_TTL_MS
+          : CLIENT_HIKARI_POSTER_FAILURE_COOLDOWN_MS;
+      setBoundedClientHikariPosterCache(episodeId, {
+        posterUrl: null,
+        expiresAt: settledAt + ttl,
+      });
+      return null;
+    } catch {
+      setBoundedClientHikariPosterCache(episodeId, {
+        posterUrl: null,
+        expiresAt: nowFn() + CLIENT_HIKARI_POSTER_FAILURE_COOLDOWN_MS,
+      });
+      return null;
+    } finally {
+      if (clientHikariPosterInFlight.get(episodeId) === flightRef) {
+        clientHikariPosterInFlight.delete(episodeId);
+      }
+    }
+  })();
+
+  flightRef = currentFlight;
+  clientHikariPosterInFlight.set(episodeId, currentFlight);
+  return currentFlight;
 }
 
 /**
@@ -1019,6 +1210,7 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
       validVideo?: string;
       validHikariId?: string;
       resolvedThumb?: string;
+      resolvedThumbSource?: PublishedEpisode["thumbnailSource"];
     };
     const groupedBySeasonAndAudio = new Map<string, LocalPublishedItem[]>();
     const seenSlots = new Set<string>();
@@ -1059,7 +1251,15 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
         if (seenSlots.has(slotKey)) continue;
         seenSlots.add(slotKey);
 
+        const manualThumb = sanitizeEpisodeThumbnailUrl(ep.thumbnail);
         const resolvedThumb = resolveEpisodeThumbnailUrl(ep);
+        const resolvedThumbSource: PublishedEpisode["thumbnailSource"] = manualThumb
+          ? "manual"
+          : resolvedThumb
+            ? resolvedThumb.includes("cloudinary.com")
+              ? "cloudinary"
+              : "youtube"
+            : undefined;
         const groupKey = `${sNum}::${audioKey}`;
         const list = groupedBySeasonAndAudio.get(groupKey) ?? [];
         list.push({
@@ -1072,6 +1272,7 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
           validHikariId:
             hasValidHikariSource && validHikariId ? validHikariId : undefined,
           resolvedThumb,
+          resolvedThumbSource,
         });
         groupedBySeasonAndAudio.set(groupKey, list);
       }
@@ -1101,6 +1302,9 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
         episodeNumber: item.episodeNumber,
         episodeTitle: item.ep.title || `Episódio ${item.episodeNumber}`,
         thumbnail: item.resolvedThumb,
+        ...(item.resolvedThumbSource
+          ? { thumbnailSource: item.resolvedThumbSource }
+          : {}),
         duration: item.ep.duration?.trim() || undefined,
         videoUrl: item.validVideo,
         ...(item.validHikariId
@@ -1187,9 +1391,16 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
         const hasValidHikariSource =
           buildHikariPlayerEpisodeUrl(validHikariId) !== null;
 
-        // O peso de ordenação prioriza a atualização do anime + temporada + número
         const epTime = baseTime + season.number * 1000 + ep.number;
+        const manualThumb = sanitizeEpisodeThumbnailUrl(ep.thumbnail);
         const resolvedThumb = resolveEpisodeThumbnailUrl(ep);
+        const resolvedThumbSource: PublishedEpisode["thumbnailSource"] = manualThumb
+          ? "manual"
+          : resolvedThumb
+            ? resolvedThumb.includes("cloudinary.com")
+              ? "cloudinary"
+              : "youtube"
+            : undefined;
         const epWithPublishedAt = ep as Episode & {
           publishedAt?: string | number | null;
         };
@@ -1209,6 +1420,7 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
           episodeNumber: ep.number,
           episodeTitle: ep.title || `Episódio ${ep.number}`,
           thumbnail: resolvedThumb,
+          ...(resolvedThumbSource ? { thumbnailSource: resolvedThumbSource } : {}),
           duration: ep.duration ? ep.duration.trim() : undefined,
           videoUrl: validVideo || undefined,
           ...(hasValidHikariSource && validHikariId
@@ -1444,6 +1656,13 @@ export function resolvePublicEpisodes(
       cloudinaryThumb ||
       youtubeThumb ||
       undefined;
+    const resolvedThumbSource: PublishedEpisode["thumbnailSource"] = manualThumb
+      ? "manual"
+      : cloudinaryThumb
+        ? "cloudinary"
+        : youtubeThumb
+          ? "youtube"
+          : undefined;
 
     const duration =
       (pendingUpsert?.payload?.duration as string)?.trim() ||
@@ -1517,6 +1736,7 @@ export function resolvePublicEpisodes(
       episodeNumber: epNum,
       episodeTitle,
       thumbnail: resolvedThumb,
+      ...(resolvedThumbSource ? { thumbnailSource: resolvedThumbSource } : {}),
       duration,
       videoUrl: validVideo ?? undefined,
       ...(hasValidHikariSource && validHikariId
@@ -1622,7 +1842,15 @@ export function resolvePublicEpisodes(
 
         if (!validVideo && !hasValidHikariSource) continue;
 
+        const manualThumb = sanitizeEpisodeThumbnailUrl(ep.thumbnail);
         const resolvedThumb = resolveEpisodeThumbnailUrl(ep);
+        const resolvedThumbSource: PublishedEpisode["thumbnailSource"] = manualThumb
+          ? "manual"
+          : resolvedThumb
+            ? resolvedThumb.includes("cloudinary.com")
+              ? "cloudinary"
+              : "youtube"
+            : undefined;
 
         const epTime = baseTime + season.number * 1000 + ep.number;
         const epWithPublishedAt = ep as Episode & {
@@ -1644,6 +1872,7 @@ export function resolvePublicEpisodes(
           episodeNumber: ep.number,
           episodeTitle: ep.title || `Episódio ${ep.number}`,
           thumbnail: resolvedThumb,
+          ...(resolvedThumbSource ? { thumbnailSource: resolvedThumbSource } : {}),
           duration: ep.duration?.trim() || undefined,
           videoUrl: validVideo,
           ...(hasValidHikariSource && validHikariId

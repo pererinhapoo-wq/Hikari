@@ -2878,6 +2878,491 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
   });
 });
 
+describe("Recuperação automática de miniaturas do Hikari Player (prioridade, cache e proteção)", () => {
+  it("Respeita prioridade obrigatória: 1) manual, 2) Hikari Player, 3) Cloudinary/YouTube, 4) undefined", () => {
+    // 1. Manual vence Hikari Player e YouTube/Cloudinary
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: "https://cdn.example.com/manual.jpg",
+        thumbnailSource: "manual",
+        hikariPlayerEpisodeId: "hp_ep_1",
+        hikariPlayerPosterUrl: "https://cdn.hikariplayer.cc.cd/poster-1.jpg",
+        videoUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      }),
+      "https://cdn.example.com/manual.jpg",
+    );
+
+    // 2. Sem manual, Hikari Player poster vence YouTube e Cloudinary quando hikariPlayerEpisodeId existe
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: null,
+        hikariPlayerEpisodeId: "hp_ep_2",
+        hikariPlayerPosterUrl: "https://cdn.hikariplayer.cc.cd/poster-2.jpg",
+        videoUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        videoUrl2: "https://res.cloudinary.com/demo/video/upload/sample.mp4",
+      }),
+      "https://cdn.hikariplayer.cc.cd/poster-2.jpg",
+    );
+
+    // Mesmo quando PublishedEpisode veio pré-populado com thumbnail do YouTube/Cloudinary, Hikari Player tem prioridade 2
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: "https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        thumbnailSource: "youtube",
+        hikariPlayerEpisodeId: "hp_ep_2b",
+        hikariPlayerPosterUrl: "https://cdn.hikariplayer.cc.cd/poster-2b.jpg",
+        videoUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      }),
+      "https://cdn.hikariplayer.cc.cd/poster-2b.jpg",
+    );
+
+    // Sem hikariPlayerEpisodeId válido, hikariPlayerPosterUrl não é usado e cai para YouTube/Cloudinary
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: null,
+        hikariPlayerEpisodeId: "",
+        hikariPlayerPosterUrl: "https://cdn.hikariplayer.cc.cd/ignored.jpg",
+        videoUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      }),
+      "https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+    );
+
+    // 3. Sem Hikari Player poster, extrator automático (Cloudinary/YouTube) preservado
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: null,
+        hikariPlayerEpisodeId: "hp_ep_3",
+        hikariPlayerPosterUrl: null,
+        videoUrl: "https://res.cloudinary.com/demo/video/upload/v1/ep3.mp4",
+      }),
+      "https://res.cloudinary.com/demo/video/upload/so_15,w_640,c_scale/v1/ep3.jpg",
+    );
+
+    // 4. Sem nenhuma imagem ou extrator, retorna undefined para fallback visual
+    assert.equal(
+      resolveEpisodeThumbnailUrl({
+        thumbnail: null,
+        hikariPlayerEpisodeId: "hp_ep_4",
+        hikariPlayerPosterUrl: null,
+        videoUrl: "https://cdn.example.com/stream.mp4",
+      }),
+      undefined,
+    );
+  });
+
+  it("fetchHikariPlayerEpisodePosterCached aplica singleflight, cache TTL renovável, backoff de erro e circuit breaker sem vazar segredos", async () => {
+    const {
+      fetchHikariPlayerEpisodePosterCached,
+      resetHikariPlayerPosterCacheForTesting,
+    } = await import("./hikari-player-api.server");
+
+    resetHikariPlayerPosterCacheForTesting();
+    let nowMs = 1_000_000;
+    let fetchCalls = 0;
+    const secretToken = "secret-token-never-expose";
+
+    // 1. Singleflight: 10 chamadas simultâneas disparam apenas 1 requisição HTTP
+    const concurrent = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        fetchHikariPlayerEpisodePosterCached("hp_concurrent_1", {
+          baseUrl: "https://hikariplayer.cc.cd",
+          apiToken: secretToken,
+          now: () => nowMs,
+          positiveTtlMs: 5_000,
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            await new Promise((r) => setTimeout(r, 15));
+            return new Response(
+              JSON.stringify({
+                id: "hp_concurrent_1",
+                poster_url: "https://cdn.hikariplayer.cc.cd/p1.jpg",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          },
+        }),
+      ),
+    );
+    assert.equal(fetchCalls, 1);
+    for (const res of concurrent) {
+      assert.deepEqual(res, {
+        ok: true,
+        id: "hp_concurrent_1",
+        posterUrl: "https://cdn.hikariplayer.cc.cd/p1.jpg",
+      });
+      assert.equal(JSON.stringify(res).includes(secretToken), false);
+    }
+
+    // 2. Cache hit dentro do TTL não consulta novamente; após expirar TTL, atualiza sem deixar miniatura obsoleta permanente
+    await fetchHikariPlayerEpisodePosterCached("hp_concurrent_1", {
+      baseUrl: "https://hikariplayer.cc.cd",
+      apiToken: secretToken,
+      now: () => nowMs + 2_000,
+      positiveTtlMs: 5_000,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response("{}", { status: 500 });
+      },
+    });
+    assert.equal(fetchCalls, 1);
+
+    nowMs += 6_000;
+    const refreshed = await fetchHikariPlayerEpisodePosterCached("hp_concurrent_1", {
+      baseUrl: "https://hikariplayer.cc.cd",
+      apiToken: secretToken,
+      now: () => nowMs,
+      positiveTtlMs: 5_000,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response(
+          JSON.stringify({
+            id: "hp_concurrent_1",
+            poster_url: "https://cdn.hikariplayer.cc.cd/p1-updated.jpg",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    assert.equal(fetchCalls, 2);
+    assert.deepEqual(refreshed, {
+      ok: true,
+      id: "hp_concurrent_1",
+      posterUrl: "https://cdn.hikariplayer.cc.cd/p1-updated.jpg",
+    });
+
+    // 3. Falha não é cacheada permanentemente e abre circuit breaker após 3 falhas consecutivas
+    resetHikariPlayerPosterCacheForTesting();
+    nowMs = 2_000_000;
+    let errorFetches = 0;
+    const failingFetch = async () => {
+      errorFetches += 1;
+      return new Response("Upstream down", { status: 503 });
+    };
+
+    for (const epId of ["hp_err_1", "hp_err_2", "hp_err_3"]) {
+      const r = await fetchHikariPlayerEpisodePosterCached(epId, {
+        baseUrl: "https://hikariplayer.cc.cd",
+        apiToken: secretToken,
+        now: () => nowMs,
+        failureCooldownMs: 2_000,
+        circuitBreakerOpenMs: 10_000,
+        fetchImpl: failingFetch,
+      });
+      assert.equal(r.ok, false);
+    }
+    assert.equal(errorFetches, 3);
+
+    // Com circuito aberto, novas consultas retornam indisponível imediatamente sem chamar fetch
+    const blockedByCircuit = await fetchHikariPlayerEpisodePosterCached("hp_err_4", {
+      baseUrl: "https://hikariplayer.cc.cd",
+      apiToken: secretToken,
+      now: () => nowMs + 1_000,
+      failureCooldownMs: 2_000,
+      circuitBreakerOpenMs: 10_000,
+      fetchImpl: failingFetch,
+    });
+    assert.equal(blockedByCircuit.ok, false);
+    assert.equal(errorFetches, 3);
+
+    // Após expirar janela do circuit breaker e cooldown, volta a consultar e recupera pôster
+    nowMs += 15_000;
+    const recovered = await fetchHikariPlayerEpisodePosterCached("hp_err_1", {
+      baseUrl: "https://hikariplayer.cc.cd",
+      apiToken: secretToken,
+      now: () => nowMs,
+      fetchImpl: async () => {
+        errorFetches += 1;
+        return new Response(
+          JSON.stringify({
+            id: "hp_err_1",
+            poster_url: "https://cdn.hikariplayer.cc.cd/recovered.jpg",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+    assert.equal(errorFetches, 4);
+    assert.deepEqual(recovered, {
+      ok: true,
+      id: "hp_err_1",
+      posterUrl: "https://cdn.hikariplayer.cc.cd/recovered.jpg",
+    });
+
+    resetHikariPlayerPosterCacheForTesting();
+  });
+
+  it("resolveHikariPlayerPosterClient deduplica no cliente e trata erro silenciosamente sem cache permanente", async () => {
+    const {
+      resolveHikariPlayerPosterClient,
+      peekCachedHikariPlayerPoster,
+      resetClientHikariPlayerPosterCacheForTesting,
+    } = await import("./published-episodes");
+
+    resetClientHikariPlayerPosterCacheForTesting();
+    const nowMs = 3_000_000;
+    let calls = 0;
+
+    // Chamadas simultâneas compartilham 1 requisição
+    const [a, b, c] = await Promise.all([
+      resolveHikariPlayerPosterClient("hp_client_1", {
+        now: () => nowMs,
+        fetcher: async () => {
+          calls += 1;
+          return {
+            id: "hp_client_1",
+            posterUrl: "https://cdn.hikariplayer.cc.cd/client-p1.jpg",
+            status: "ok",
+          };
+        },
+      }),
+      resolveHikariPlayerPosterClient("hp_client_1", { now: () => nowMs }),
+      resolveHikariPlayerPosterClient("hp_client_1", { now: () => nowMs }),
+    ]);
+
+    assert.equal(calls, 1);
+    assert.equal(a, "https://cdn.hikariplayer.cc.cd/client-p1.jpg");
+    assert.equal(b, a);
+    assert.equal(c, a);
+    assert.equal(
+      peekCachedHikariPlayerPoster("hp_client_1", () => nowMs),
+      "https://cdn.hikariplayer.cc.cd/client-p1.jpg",
+    );
+
+    // Erro de rede retorna null silenciosamente e permite nova tentativa após cooldown
+    const failed = await resolveHikariPlayerPosterClient("hp_client_err", {
+      now: () => nowMs,
+      fetcher: async () => {
+        calls += 1;
+        throw new Error("Network down");
+      },
+    });
+    assert.equal(failed, null);
+    assert.equal(calls, 2);
+
+    // Dentro do cooldown (60s) não repete requisição
+    const cooledDown = await resolveHikariPlayerPosterClient("hp_client_err", {
+      now: () => nowMs + 10_000,
+      fetcher: async () => {
+        calls += 1;
+        return { id: "hp_client_err", posterUrl: "https://cdn.hikariplayer.cc.cd/never.jpg", status: "ok" };
+      },
+    });
+    assert.equal(cooledDown, null);
+    assert.equal(calls, 2);
+
+    // Após cooldown (61s), tenta novamente e recupera
+    const retried = await resolveHikariPlayerPosterClient("hp_client_err", {
+      now: () => nowMs + 61_000,
+      fetcher: async () => {
+        calls += 1;
+        return {
+          id: "hp_client_err",
+          posterUrl: "https://cdn.hikariplayer.cc.cd/recovered-client.jpg",
+          status: "ok",
+        };
+      },
+    });
+    assert.equal(calls, 3);
+    assert.equal(retried, "https://cdn.hikariplayer.cc.cd/recovered-client.jpg");
+
+    resetClientHikariPlayerPosterCacheForTesting();
+  });
+
+  it("resolvePublicEpisodes preserva thumbnailSource para distinguir manual de extrator automático sem quebrar episódios sem Player", () => {
+    const serverResult: PublicEpisodesResult = {
+      status: "success",
+      total: 3,
+      episodes: [
+        {
+          id: "ep-manual-hp",
+          animeId: "a1",
+          seasonNumber: 1,
+          number: 1,
+          title: "Ep 1",
+          thumbnail: "https://cdn.example.com/manual.jpg",
+          duration: null,
+          synopsis: null,
+          videoUrl: null,
+          videoUrl2: null,
+          videoUrl3: null,
+          videoUrl4: null,
+          videoUrl5: null,
+          hikariPlayerEpisodeId: "hp_1",
+          published: true,
+          publishedAt: "2026-01-01T00:00:00.000Z",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          animeTitle: "Anime A",
+          animeTitleRomaji: "Anime A",
+          animeTitleEnglish: "Anime A",
+          animeTitleNative: null,
+          animeCover: "",
+          animeBanner: "",
+          animeStatus: "RELEASING",
+          animeEpisodesCount: 12,
+          animeCreatedAt: null,
+          animeUpdatedAt: null,
+          seasonTitle: "Temporada 1",
+        },
+        {
+          id: "ep-no-thumb-hp",
+          animeId: "a1",
+          seasonNumber: 1,
+          number: 2,
+          title: "Ep 2",
+          thumbnail: null,
+          duration: null,
+          synopsis: null,
+          videoUrl: null,
+          videoUrl2: null,
+          videoUrl3: null,
+          videoUrl4: null,
+          videoUrl5: null,
+          hikariPlayerEpisodeId: "hp_2",
+          published: true,
+          publishedAt: "2026-01-02T00:00:00.000Z",
+          createdAt: "2026-01-02T00:00:00.000Z",
+          updatedAt: "2026-01-02T00:00:00.000Z",
+          animeTitle: "Anime A",
+          animeTitleRomaji: "Anime A",
+          animeTitleEnglish: "Anime A",
+          animeTitleNative: null,
+          animeCover: "",
+          animeBanner: "",
+          animeStatus: "RELEASING",
+          animeEpisodesCount: 12,
+          animeCreatedAt: null,
+          animeUpdatedAt: null,
+          seasonTitle: "Temporada 1",
+        },
+        {
+          id: "ep-cloudinary-no-hp",
+          animeId: "a1",
+          seasonNumber: 1,
+          number: 3,
+          title: "Ep 3",
+          thumbnail: null,
+          duration: null,
+          synopsis: null,
+          videoUrl: "https://res.cloudinary.com/demo/video/upload/v1/ep3.mp4",
+          videoUrl2: null,
+          videoUrl3: null,
+          videoUrl4: null,
+          videoUrl5: null,
+          hikariPlayerEpisodeId: null,
+          published: true,
+          publishedAt: "2026-01-03T00:00:00.000Z",
+          createdAt: "2026-01-03T00:00:00.000Z",
+          updatedAt: "2026-01-03T00:00:00.000Z",
+          animeTitle: "Anime A",
+          animeTitleRomaji: "Anime A",
+          animeTitleEnglish: "Anime A",
+          animeTitleNative: null,
+          animeCover: "",
+          animeBanner: "",
+          animeStatus: "RELEASING",
+          animeEpisodesCount: 12,
+          animeCreatedAt: null,
+          animeUpdatedAt: null,
+          seasonTitle: "Temporada 1",
+        },
+      ],
+    };
+
+    const resolved = resolvePublicEpisodes(serverResult, [], { outbox: [], tombstones: [] });
+    const ep1 = resolved.find((e) => e.episodeId === "ep-manual-hp");
+    const ep2 = resolved.find((e) => e.episodeId === "ep-no-thumb-hp");
+    const ep3 = resolved.find((e) => e.episodeId === "ep-cloudinary-no-hp");
+
+    assert.equal(ep1?.thumbnail, "https://cdn.example.com/manual.jpg");
+    assert.equal(ep1?.thumbnailSource, "manual");
+    assert.equal(ep2?.thumbnail, undefined);
+    assert.equal(ep2?.thumbnailSource, undefined);
+    assert.equal(ep2?.hikariPlayerEpisodeId, "hp_2");
+    assert.equal(
+      ep3?.thumbnail,
+      "https://res.cloudinary.com/demo/video/upload/so_15,w_640,c_scale/v1/ep3.jpg",
+    );
+    assert.equal(ep3?.thumbnailSource, "cloudinary");
+    assert.equal(ep3?.hikariPlayerEpisodeId, undefined);
+  });
+
+  it("EpisodeCard exibe miniatura manual sobre Hikari Player, renderiza placeholder sem bloquear e preserva lazy loading sem expor tokens", async () => {
+    const React = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const {
+      RouterProvider,
+      createMemoryHistory,
+      createRootRoute,
+      createRouter,
+    } = await import("@tanstack/react-router");
+    const { EpisodeCard } = await import("../components/episode-card");
+
+    const renderCard = async (props: React.ComponentProps<typeof EpisodeCard>) => {
+      const rootRoute = createRootRoute({
+        component: () => React.createElement(EpisodeCard, props),
+      });
+      const router = createRouter({
+        routeTree: rootRoute,
+        history: createMemoryHistory({ initialEntries: ["/"] }),
+      });
+      await router.load();
+      return renderToStaticMarkup(React.createElement(RouterProvider, { router }));
+    };
+
+    const baseEp = {
+      animeId: "ep-card-thumb-test",
+      animeTitle: "Anime Teste",
+      animeCover: "https://cdn.example.com/cover.jpg",
+      seasonId: "s-1",
+      seasonNumber: 1,
+      seasonTitle: "Temporada 1",
+      episodeId: "ep-1",
+      episodeNumber: 1,
+      episodeTitle: "Episódio 1",
+      publishedAt: 1700000000000,
+      published: true,
+    };
+
+    // 1. Miniatura manual prevalece mesmo com hikariPlayerEpisodeId definido e lazy loading preservado
+    const manualHtml = await renderCard({
+      episode: {
+        ...baseEp,
+        thumbnail: "https://cdn.example.com/manual-ep.jpg",
+        thumbnailSource: "manual",
+        hikariPlayerEpisodeId: "hp_should_not_override",
+      },
+    });
+    assert.match(manualHtml, /src="https:\/\/cdn\.example\.com\/manual-ep\.jpg"/);
+    assert.match(manualHtml, /loading="lazy"/);
+    assert.equal(manualHtml.includes("HIKARI_PLAYER_API_TOKEN"), false);
+
+    // 2. Sem imagem manual mas com hikariPlayerEpisodeId: renderiza placeholder imediatamente sem bloquear SSR
+    const fallbackHtml = await renderCard({
+      episode: {
+        ...baseEp,
+        thumbnail: undefined,
+        hikariPlayerEpisodeId: "hp_pending_poster",
+      },
+    });
+    assert.match(fallbackHtml, /lucide-film/);
+    assert.doesNotMatch(fallbackHtml, /<img\b/);
+    assert.equal(fallbackHtml.includes("HIKARI_PLAYER_API_TOKEN"), false);
+
+    // 3. priority/first preserva loading="eager"
+    const eagerHtml = await renderCard({
+      first: true,
+      episode: {
+        ...baseEp,
+        thumbnail: "https://cdn.example.com/manual-eager.jpg",
+        thumbnailSource: "manual",
+      },
+    });
+    assert.match(eagerHtml, /loading="eager"/);
+  });
+});
+
+
 
 
 

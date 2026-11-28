@@ -272,3 +272,193 @@ export async function fetchHikariPlayerEpisodePoster(
     }
   }
 }
+
+export const HIKARI_PLAYER_POSTER_CACHE_TTL_MS = 10 * 60 * 1000;
+export const HIKARI_PLAYER_POSTER_EMPTY_TTL_MS = 2 * 60 * 1000;
+export const HIKARI_PLAYER_POSTER_NOT_FOUND_TTL_MS = 60 * 1000;
+export const HIKARI_PLAYER_POSTER_FAILURE_COOLDOWN_MS = 30 * 1000;
+export const HIKARI_PLAYER_CIRCUIT_BREAKER_THRESHOLD = 3;
+export const HIKARI_PLAYER_CIRCUIT_BREAKER_OPEN_MS = 30 * 1000;
+export const HIKARI_PLAYER_POSTER_CACHE_MAX_ENTRIES = 1000;
+
+interface CachedPosterEntry {
+  result: HikariPlayerPosterLookupResult;
+  expiresAt: number;
+}
+
+const serverPosterCache = new Map<string, CachedPosterEntry>();
+const serverPosterInFlight = new Map<
+  string,
+  Promise<HikariPlayerPosterLookupResult>
+>();
+let consecutiveUpstreamFailures = 0;
+let circuitOpenUntil = 0;
+
+function setBoundedPosterCacheEntry(
+  episodeId: string,
+  entry: CachedPosterEntry,
+): void {
+  if (serverPosterCache.has(episodeId)) {
+    serverPosterCache.delete(episodeId);
+  } else if (serverPosterCache.size >= HIKARI_PLAYER_POSTER_CACHE_MAX_ENTRIES) {
+    const oldestKey = serverPosterCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      serverPosterCache.delete(oldestKey);
+    }
+  }
+  serverPosterCache.set(episodeId, entry);
+}
+
+export function resetHikariPlayerPosterCacheForTesting(): void {
+  serverPosterCache.clear();
+  serverPosterInFlight.clear();
+  consecutiveUpstreamFailures = 0;
+  circuitOpenUntil = 0;
+}
+
+/**
+ * Wrapper com cache TTL limitado em memória, deduplicação singleflight
+ * e proteção contra enxurrada de requisições (backoff + circuit breaker)
+ * reutilizando integralmente `fetchHikariPlayerEpisodePoster`.
+ */
+export async function fetchHikariPlayerEpisodePosterCached(
+  rawEpisodeId: string | null | undefined,
+  options?: {
+    fetchImpl?: typeof fetch;
+    timeoutMs?: number;
+    baseUrl?: string | null;
+    apiToken?: string | null;
+    now?: () => number;
+    positiveTtlMs?: number;
+    emptyTtlMs?: number;
+    notFoundTtlMs?: number;
+    failureCooldownMs?: number;
+    circuitBreakerOpenMs?: number;
+  },
+): Promise<HikariPlayerPosterLookupResult> {
+  const validation = validateHikariPlayerEpisodeId(rawEpisodeId);
+  if (!validation.valid || !validation.value) {
+    return {
+      ok: false,
+      kind: "invalid_id",
+      id: null,
+      error: validation.error || "ID do episódio no Hikari Player inválido.",
+    };
+  }
+
+  const episodeId = validation.value;
+  const nowFn = options?.now ?? Date.now;
+  const now = nowFn();
+
+  const cached = serverPosterCache.get(episodeId);
+  if (cached) {
+    if (now < cached.expiresAt) {
+      return cached.result;
+    }
+    serverPosterCache.delete(episodeId);
+  }
+
+  if (now < circuitOpenUntil) {
+    return {
+      ok: false,
+      kind: "unavailable",
+      id: episodeId,
+      error: "Consulta ao Hikari Player temporariamente pausada após falhas recentes.",
+    };
+  }
+
+  const existingFlight = serverPosterInFlight.get(episodeId);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const positiveTtlMs =
+    options?.positiveTtlMs ?? HIKARI_PLAYER_POSTER_CACHE_TTL_MS;
+  const emptyTtlMs = options?.emptyTtlMs ?? HIKARI_PLAYER_POSTER_EMPTY_TTL_MS;
+  const notFoundTtlMs =
+    options?.notFoundTtlMs ?? HIKARI_PLAYER_POSTER_NOT_FOUND_TTL_MS;
+  const failureCooldownMs =
+    options?.failureCooldownMs ?? HIKARI_PLAYER_POSTER_FAILURE_COOLDOWN_MS;
+  const circuitBreakerOpenMs =
+    options?.circuitBreakerOpenMs ?? HIKARI_PLAYER_CIRCUIT_BREAKER_OPEN_MS;
+
+  let flightRef: Promise<HikariPlayerPosterLookupResult> | null = null;
+  const currentFlight = (async (): Promise<HikariPlayerPosterLookupResult> => {
+    try {
+      const result = await fetchHikariPlayerEpisodePoster(episodeId, {
+        fetchImpl: options?.fetchImpl,
+        timeoutMs: options?.timeoutMs,
+        baseUrl: options?.baseUrl,
+        apiToken: options?.apiToken,
+      });
+
+      const settledAt = nowFn();
+
+      if (result.ok) {
+        consecutiveUpstreamFailures = 0;
+        circuitOpenUntil = 0;
+        const ttl = result.posterUrl ? positiveTtlMs : emptyTtlMs;
+        if (ttl > 0) {
+          setBoundedPosterCacheEntry(episodeId, {
+            result,
+            expiresAt: settledAt + ttl,
+          });
+        }
+        return result;
+      }
+
+      if (result.kind === "not_found") {
+        consecutiveUpstreamFailures = 0;
+        circuitOpenUntil = 0;
+        if (notFoundTtlMs > 0) {
+          setBoundedPosterCacheEntry(episodeId, {
+            result,
+            expiresAt: settledAt + notFoundTtlMs,
+          });
+        }
+        return result;
+      }
+
+      if (result.kind === "unavailable") {
+        if (failureCooldownMs > 0) {
+          setBoundedPosterCacheEntry(episodeId, {
+            result,
+            expiresAt: settledAt + failureCooldownMs,
+          });
+        }
+        return result;
+      }
+
+      if (
+        result.kind === "timeout" ||
+        result.kind === "network_error" ||
+        result.kind === "upstream_error" ||
+        result.kind === "upstream_auth_error"
+      ) {
+        consecutiveUpstreamFailures += 1;
+        if (
+          consecutiveUpstreamFailures >= HIKARI_PLAYER_CIRCUIT_BREAKER_THRESHOLD
+        ) {
+          circuitOpenUntil = settledAt + circuitBreakerOpenMs;
+        }
+        if (failureCooldownMs > 0) {
+          setBoundedPosterCacheEntry(episodeId, {
+            result,
+            expiresAt: settledAt + failureCooldownMs,
+          });
+        }
+      }
+
+      return result;
+    } finally {
+      if (serverPosterInFlight.get(episodeId) === flightRef) {
+        serverPosterInFlight.delete(episodeId);
+      }
+    }
+  })();
+
+  flightRef = currentFlight;
+  serverPosterInFlight.set(episodeId, currentFlight);
+  return currentFlight;
+}
+

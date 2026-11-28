@@ -1,11 +1,15 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Film } from "lucide-react";
 import { HikariImage } from "@/components/ui/hikari-image";
+import { normalizeHikariPlayerEpisodeId } from "@/lib/hikari-player";
 import { anilistImage } from "@/lib/image-utils";
 import {
   isPublishedEpisodeDubbed,
+  peekCachedHikariPlayerPoster,
   resolveEpisodeThumbnailUrl,
+  resolveHikariPlayerPosterClient,
+  sanitizeEpisodeThumbnailUrl,
   type PublishedEpisode,
 } from "@/lib/published-episodes";
 import { cn } from "@/lib/utils";
@@ -46,8 +50,80 @@ export const EpisodeCard = memo(function EpisodeCard({
         (!episode.recentBadges && episode.badge === "FINAL")),
   );
 
+  const hasManualThumbnail =
+    episode.thumbnailSource !== "cloudinary" &&
+    episode.thumbnailSource !== "youtube" &&
+    Boolean(sanitizeEpisodeThumbnailUrl(episode.thumbnail));
+  const validHikariPlayerId = normalizeHikariPlayerEpisodeId(
+    episode.hikariPlayerEpisodeId,
+  );
+  const shouldLookupHikariPoster =
+    !hasManualThumbnail && Boolean(validHikariPlayerId);
+
+  const [hikariPosterState, setHikariPosterState] = useState<{
+    episodeId: string;
+    posterUrl: string | null;
+  } | null>(() => {
+    if (
+      typeof window === "undefined" ||
+      !shouldLookupHikariPoster ||
+      !validHikariPlayerId
+    ) {
+      return null;
+    }
+    const cached = peekCachedHikariPlayerPoster(validHikariPlayerId);
+    return cached !== undefined
+      ? { episodeId: validHikariPlayerId, posterUrl: cached }
+      : null;
+  });
+  const [failedHikariPosterUrl, setFailedHikariPosterUrl] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!shouldLookupHikariPoster || !validHikariPlayerId) {
+      return;
+    }
+
+    const cached = peekCachedHikariPlayerPoster(validHikariPlayerId);
+    if (cached !== undefined) {
+      setHikariPosterState({
+        episodeId: validHikariPlayerId,
+        posterUrl: cached,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    void resolveHikariPlayerPosterClient(validHikariPlayerId).then(
+      (posterUrl) => {
+        if (cancelled) return;
+        setHikariPosterState({
+          episodeId: validHikariPlayerId,
+          posterUrl,
+        });
+      },
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLookupHikariPoster, validHikariPlayerId]);
+
+  const activeHikariPosterUrl =
+    shouldLookupHikariPoster &&
+    validHikariPlayerId &&
+    hikariPosterState?.episodeId === validHikariPlayerId &&
+    hikariPosterState.posterUrl &&
+    hikariPosterState.posterUrl !== failedHikariPosterUrl
+      ? hikariPosterState.posterUrl
+      : null;
+
   const rawThumb = resolveEpisodeThumbnailUrl({
     thumbnail: episode.thumbnail,
+    thumbnailSource: episode.thumbnailSource,
+    hikariPlayerEpisodeId: validHikariPlayerId,
+    hikariPlayerPosterUrl: activeHikariPosterUrl,
     videoUrl: episode.videoUrl,
   });
   const optimizedThumb = rawThumb ? anilistImage(rawThumb, 320) : "";
@@ -95,6 +171,11 @@ export const EpisodeCard = memo(function EpisodeCard({
               decoding="async"
               fetchPriority="low"
               defer={!first && !priority && (defer ?? true)}
+              onError={
+                activeHikariPosterUrl && rawThumb === activeHikariPosterUrl
+                  ? () => setFailedHikariPosterUrl(activeHikariPosterUrl)
+                  : undefined
+              }
               fallback={
                 <div className="flex size-full items-center justify-center bg-[#131022] text-purple-400/40">
                   <Film className="size-8" />
