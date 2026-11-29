@@ -7,7 +7,10 @@ import { withTransaction } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
-import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import {
+  invalidateServerCatalogCachesAsync,
+  mergeCacheInvalidationReports,
+} from "@/lib/api";
 import { syncCatalogEpisodeSlotsToSources } from "@/lib/sources";
 import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
 import { parseAnitube22PlayerUrl } from "@/lib/anitube22";
@@ -581,12 +584,18 @@ export const Route = createFileRoute("/api/admin/catalog-import")({
 
           // Invalida cache de episódios e catálogo dos animes afetados
           invalidatePublicVisibilityCache();
-          await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
-          await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
-          await invalidateHomeRecentlyAddedCacheAsync();
+          const epRes = await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
+          const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
+          const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
           const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-          await invalidateSitemapCacheAsync();
-          const cacheInvalidation = await invalidateServerCatalogCachesAsync();
+          const sitemapRes = await invalidateSitemapCacheAsync();
+          const baseInvalidation = await invalidateServerCatalogCachesAsync();
+          const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+            { domain: "catalog_episodes", result: epRes },
+            { domain: "home_episodes", result: homeEpRes },
+            { domain: "home_recently_added", result: recentRes },
+            { domain: "sitemap", result: sitemapRes },
+          ]);
 
           return Response.json({
             ok: true,

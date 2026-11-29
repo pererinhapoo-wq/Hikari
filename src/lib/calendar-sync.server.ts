@@ -1,6 +1,6 @@
 import { dbSource, getSql, type DbSource, type Sql } from "@/lib/db";
-import { getRedisClient, invalidateRedisCalendar } from "@/lib/redis";
-import { invalidateLocalTodayScheduleCache } from "@/lib/calendar-schedule.server";
+import { getRedisClient, invalidateRedisCalendar, type RedisEvalClient } from "@/lib/redis";
+import { invalidateLocalCalendarCaches } from "@/lib/calendar-schedule.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";
 
 export type CalendarSyncMode = "schedule" | "incremental" | "full" | "announcements";
@@ -235,10 +235,22 @@ export async function runAdminCalendarSync(options?: {
     });
 
     if (result.status !== "skipped_locked") {
-      invalidateLocalTodayScheduleCache();
+      invalidateLocalCalendarCaches();
+      const redisOverride =
+        options?.redis &&
+        typeof (options.redis as { eval?: unknown }).eval === "function"
+          ? (options.redis as unknown as RedisEvalClient)
+          : undefined;
       await Promise.allSettled([
-        invalidateServerCatalogCachesAsync(),
-        invalidateRedisCalendar(),
+        invalidateServerCatalogCachesAsync(undefined, undefined, redisOverride),
+        invalidateRedisCalendar(
+          options?.redis === null
+            ? null
+            : options?.redis &&
+                typeof (options.redis as { eval?: unknown }).eval === "function"
+              ? (options.redis as unknown as Parameters<typeof invalidateRedisCalendar>[0])
+              : undefined,
+        ),
       ]);
     }
 

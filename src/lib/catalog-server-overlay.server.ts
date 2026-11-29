@@ -1,11 +1,11 @@
 import { getSql } from "@/lib/db";
 import {
+  emitCacheDiagnostic,
   getRedisCatalogIndexWithFence,
   setRedisCatalogIndexWithFence,
   invalidateRedisCatalogIndex,
-  getRedisCatalogSearch,
-  setRedisCatalogSearchWithGen,
-  captureSearchGen,
+  getRedisCatalogSearchWithFence,
+  setRedisCatalogSearchWithFence,
   invalidateRedisCatalogSearch,
   normalizeCatalogSearchQuery,
   scheduleRedisBackgroundWrite,
@@ -37,16 +37,17 @@ import {
 } from "@/lib/anime-identity";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
+  EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
+  getSharedPublicVisibilityEpoch,
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
   normalizeCountryOfOrigin,
+  type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 import {
   filterServerPublicAnimes,
   getServerPublicVisibilityContext,
-  isServerPubliclyBlockedAnime,
-  isServerPubliclyBlockedId,
 } from "@/lib/public-visibility-server";
 
 export interface DbCatalogAnimeRow {
@@ -113,7 +114,7 @@ export interface CatalogIndex {
   byKitsuId: Map<number, DbCatalogAnimeRow>;
 }
 
-let cachedCatalogIndex: { data: CatalogIndex; timestamp: number } | null = null;
+let cachedCatalogIndex: { data: CatalogIndex; timestamp: number; visEpoch: number } | null = null;
 let catalogIndexInFlightPromise: Promise<CatalogIndex | null> | null = null;
 let catalogIndexCacheEpoch = 0;
 const CATALOG_INDEX_TTL_MS = 3 * 60 * 1000; // 3 minutos
@@ -172,8 +173,18 @@ export async function loadCatalogIndex(options?: {
   redisOverride?: RedisEvalClient | null;
 }): Promise<CatalogIndex | null> {
   const now = Date.now();
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
   const redisOverride = options?.redisOverride;
-  if (cachedCatalogIndex && now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS) {
+  if (
+    cachedCatalogIndex &&
+    cachedCatalogIndex.visEpoch === currentVisEpoch &&
+    now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS
+  ) {
+    emitCacheDiagnostic({
+      domain: "catalog_index",
+      event: "l1_hit",
+      count: cachedCatalogIndex.data.byId.size,
+    });
     return cachedCatalogIndex.data;
   }
 
@@ -182,9 +193,11 @@ export async function loadCatalogIndex(options?: {
   }
 
   const requestEpoch = catalogIndexCacheEpoch;
+  const visEpochBeforeRead = currentVisEpoch;
   let flightRef: Promise<CatalogIndex | null> | null = null;
 
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
+    const startMs = performance.now();
     try {
       const redisRead = await getRedisCatalogIndexWithFence({ redisOverride });
       if (
@@ -196,12 +209,32 @@ export async function loadCatalogIndex(options?: {
         )
       ) {
         const index = buildCatalogIndexFromRows(redisRead.data);
-        if (requestEpoch === catalogIndexCacheEpoch) {
-          cachedCatalogIndex = { data: index, timestamp: Date.now() };
+        if (
+          requestEpoch === catalogIndexCacheEpoch &&
+          visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+        ) {
+          cachedCatalogIndex = {
+            data: index,
+            timestamp: Date.now(),
+            visEpoch: visEpochBeforeRead,
+          };
         }
+        emitCacheDiagnostic({
+          domain: "catalog_index",
+          event: "l2_hit",
+          count: index.byId.size,
+          durationMs: performance.now() - startMs,
+        });
         return index;
       }
 
+      emitCacheDiagnostic({
+        domain: "catalog_index",
+        event: "miss",
+        status: redisRead.status,
+      });
+
+      const dbStart = performance.now();
       const sql = await getSql();
       const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
            a."id",
@@ -263,6 +296,13 @@ export async function loadCatalogIndex(options?: {
         }
       }
 
+      emitCacheDiagnostic({
+        domain: "catalog_index",
+        event: "neon_query",
+        count: Array.isArray(rows) ? rows.length : 0,
+        durationMs: performance.now() - dbStart,
+      });
+
       if (!rows || rows.length === 0) {
         return null;
       }
@@ -275,13 +315,23 @@ export async function loadCatalogIndex(options?: {
       }
 
       const index = buildCatalogIndexFromRows(rows);
-      if (requestEpoch === catalogIndexCacheEpoch) {
-        cachedCatalogIndex = { data: index, timestamp: Date.now() };
+      if (
+        requestEpoch === catalogIndexCacheEpoch &&
+        visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+      ) {
+        cachedCatalogIndex = {
+          data: index,
+          timestamp: Date.now(),
+          visEpoch: visEpochBeforeRead,
+        };
       }
       return index;
     } catch (err) {
       console.warn("[catalog-server-overlay] Falha ao consultar catalog_anime:", err);
-      return cachedCatalogIndex?.data ?? null;
+      return cachedCatalogIndex &&
+        cachedCatalogIndex.visEpoch === getSharedPublicVisibilityEpoch()
+        ? cachedCatalogIndex.data
+        : null;
     } finally {
       if (catalogIndexInFlightPromise === flightRef) {
         catalogIndexInFlightPromise = null;
@@ -351,6 +401,11 @@ function findMatchingRow(
 
 export async function resolveCatalogDetailAliasesForId(
   requestedId: string,
+  options?: {
+    visCtx?: VisibilityIndexContext;
+    catalogIndex?: CatalogIndex | null;
+    redisOverride?: RedisEvalClient | null;
+  },
 ): Promise<string[]> {
   const cleanId = requestedId?.trim();
   if (!cleanId) return [];
@@ -358,12 +413,60 @@ export async function resolveCatalogDetailAliasesForId(
   const aliases = new Set<string>([cleanId]);
 
   try {
+    const [visCtx, index] = await Promise.all([
+      options?.visCtx
+        ? Promise.resolve(options.visCtx)
+        : getServerPublicVisibilityContext(undefined, {
+            redisOverride: options?.redisOverride,
+          }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT),
+      options?.catalogIndex !== undefined
+        ? Promise.resolve(options.catalogIndex)
+        : loadCatalogIndex({ redisOverride: options?.redisOverride }).catch(() => null),
+    ]);
+
+    const mappedCanonical = visCtx.aliasToCanonicalId?.get(cleanId);
+    if (mappedCanonical) {
+      aliases.add(mappedCanonical);
+    }
+
+    const candidateCanonical = mappedCanonical || cleanId;
+    for (const visAlias of getAliasesForCanonicalFromVisibility(visCtx, candidateCanonical)) {
+      if (visAlias) aliases.add(visAlias);
+    }
+
+    if (index) {
+      const match =
+        findMatchingRow(index, { id: candidateCanonical }, candidateCanonical) ||
+        findMatchingRow(index, { id: cleanId }, cleanId);
+      if (match) {
+        if (match.id?.trim()) {
+          aliases.add(match.id.trim());
+          for (const visAlias of getAliasesForCanonicalFromVisibility(visCtx, match.id)) {
+            if (visAlias) aliases.add(visAlias);
+          }
+        }
+        if (typeof match.anilistId === "number" && match.anilistId > 0) {
+          aliases.add(String(match.anilistId));
+        }
+        if (typeof match.malId === "number" && match.malId > 0) {
+          aliases.add(`mal-${match.malId}`);
+        }
+        if (typeof match.kitsuId === "number" && match.kitsuId > 0) {
+          aliases.add(`kitsu-${match.kitsuId}`);
+        }
+        return Array.from(aliases);
+      }
+      // Se índice A1.1 e índice de catálogo estão aquecidos e completos, evita query redundante ao Neon
+      if (index.byId.size > 0) {
+        return Array.from(aliases);
+      }
+    }
+
     const sql = await getSql();
     const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
     for (const c of candidateInfo.candidateIds) {
       if (c) aliases.add(c);
     }
-    const index = await loadCatalogIndex();
     if (index) {
       const targetId = candidateInfo.canonicalId || cleanId;
       const match = findMatchingRow(index, { id: targetId }, cleanId);
@@ -449,17 +552,28 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
 
 export async function applyDbCatalogOverlayToSlimList(
   items: SlimAnime[],
-  options?: { includeBlocked?: boolean },
+  options?: {
+    includeBlocked?: boolean;
+    visCtx?: VisibilityIndexContext;
+    catalogIndex?: CatalogIndex | null;
+    redisOverride?: RedisEvalClient | null;
+  },
 ): Promise<SlimAnime[]> {
   if (!Array.isArray(items) || items.length === 0) {
     return items;
   }
   const includeBlocked = Boolean(options?.includeBlocked);
   const [index, visCtx] = await Promise.all([
-    loadCatalogIndex(),
+    options?.catalogIndex !== undefined
+      ? Promise.resolve(options.catalogIndex)
+      : loadCatalogIndex({ redisOverride: options?.redisOverride }),
     includeBlocked
       ? Promise.resolve(null)
-      : getServerPublicVisibilityContext(),
+      : options?.visCtx
+        ? Promise.resolve(options.visCtx)
+        : getServerPublicVisibilityContext(undefined, {
+            redisOverride: options?.redisOverride,
+          }),
   ]);
   if (!index) {
     const mapped = items.map((item) =>
@@ -486,10 +600,21 @@ export async function applyDbCatalogOverlayToSlimList(
 
 export async function applyDbCatalogOverlayToHome(
   catalog: HomeCatalog,
+  options?: {
+    visCtx?: VisibilityIndexContext;
+    catalogIndex?: CatalogIndex | null;
+    redisOverride?: RedisEvalClient | null;
+  },
 ): Promise<HomeCatalog> {
   const [index, visCtx] = await Promise.all([
-    loadCatalogIndex(),
-    getServerPublicVisibilityContext(),
+    options?.catalogIndex !== undefined
+      ? Promise.resolve(options.catalogIndex)
+      : loadCatalogIndex({ redisOverride: options?.redisOverride }),
+    options?.visCtx
+      ? Promise.resolve(options.visCtx)
+      : getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+        }),
   ]);
 
   const enrichList = (list: SlimAnime[]): SlimAnime[] =>
@@ -535,11 +660,22 @@ export async function applyDbCatalogOverlayToHome(
 
 export async function buildLocalAnimeFromDb(
   animeId: string,
-  options?: { includeBlocked?: boolean },
+  options?: {
+    includeBlocked?: boolean;
+    visCtx?: VisibilityIndexContext;
+    redisOverride?: RedisEvalClient | null;
+  },
 ): Promise<Anime | null> {
   try {
     const includeBlocked = Boolean(options?.includeBlocked);
-    if (!includeBlocked && (await isServerPubliclyBlockedId(animeId))) {
+    const visCtx = includeBlocked
+      ? null
+      : options?.visCtx ??
+        (await getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+        }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT));
+
+    if (visCtx && isPubliclyBlockedId(animeId, visCtx)) {
       return null;
     }
 
@@ -613,8 +749,8 @@ export async function buildLocalAnimeFromDb(
     if (!row) return null;
 
     if (
-      !includeBlocked &&
-      (await isServerPubliclyBlockedAnime(
+      visCtx &&
+      isPubliclyBlockedAnime(
         {
           id: row.id,
           resolvedFromAliasId: resolvedFromAliasId ?? animeId,
@@ -625,8 +761,8 @@ export async function buildLocalAnimeFromDb(
           countryOfOrigin: row.countryOfOrigin ?? row.country_of_origin,
           duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id,
         },
-        sql,
-      ))
+        visCtx,
+      )
     ) {
       return null;
     }
@@ -786,40 +922,63 @@ export async function buildLocalAnimeFromDb(
 export async function applyDbCatalogOverlayToDetail(
   detail: Anime | null,
   requestedId: string,
-  options?: { includeBlocked?: boolean },
+  options?: {
+    includeBlocked?: boolean;
+    visCtx?: VisibilityIndexContext;
+    catalogIndex?: CatalogIndex | null;
+    redisOverride?: RedisEvalClient | null;
+  },
 ): Promise<Anime | null> {
   const includeBlocked = Boolean(options?.includeBlocked);
   const visCtx = includeBlocked
     ? null
-    : await getServerPublicVisibilityContext();
+    : options?.visCtx ??
+      (await getServerPublicVisibilityContext(undefined, {
+        redisOverride: options?.redisOverride,
+      }));
   if (visCtx && isPubliclyBlockedId(requestedId, visCtx)) {
     return null;
   }
 
   if (!detail) {
-    return buildLocalAnimeFromDb(requestedId, options);
+    return buildLocalAnimeFromDb(requestedId, {
+      ...options,
+      ...(visCtx ? { visCtx } : {}),
+    });
   }
 
   if (visCtx && isPubliclyBlockedAnime(detail, visCtx)) {
     return null;
   }
 
-  const index = await loadCatalogIndex();
+  const index =
+    options?.catalogIndex !== undefined
+      ? options.catalogIndex
+      : await loadCatalogIndex({ redisOverride: options?.redisOverride });
   let match = index ? findMatchingRow(index, detail, requestedId) : undefined;
   let resolvedAliasIds: string[] = [];
 
   if (!match && requestedId) {
-    try {
-      const sql = await getSql();
-      const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
-      resolvedAliasIds = candidateInfo.candidateIds.filter(
-        (cid) => cid !== candidateInfo.canonicalId,
-      );
-      if (candidateInfo.canonicalId) {
-        match = index?.byId.get(candidateInfo.canonicalId);
+    const mappedCanonical = visCtx?.aliasToCanonicalId?.get(requestedId);
+    if (mappedCanonical) {
+      match = index?.byId.get(mappedCanonical);
+      resolvedAliasIds = visCtx
+        ? getAliasesForCanonicalFromVisibility(visCtx, mappedCanonical)
+        : [requestedId];
+    }
+    if (!match) {
+      try {
+        const sql = await getSql();
+        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
+        resolvedAliasIds = candidateInfo.candidateIds.filter(
+          (cid) => cid !== candidateInfo.canonicalId,
+        );
+        if (candidateInfo.canonicalId) {
+          match = index?.byId.get(candidateInfo.canonicalId);
+        }
+      } catch {
+        // fail-open
       }
-    } catch {
-      // fail-open
     }
   } else if (match) {
     if (visCtx) {
@@ -906,6 +1065,7 @@ export async function applyDbCatalogOverlayToDetail(
 interface LocalSearchCacheEntry {
   data: SlimAnime[];
   timestamp: number;
+  visEpoch: number;
 }
 const LOCAL_SEARCH_CACHE_TTL_MS = 60 * 1000; // 60 segundos
 const MAX_LOCAL_SEARCH_ENTRIES = 200;
@@ -942,7 +1102,11 @@ export function invalidateLocalCatalogSearchCache(query?: string): void {
 export async function searchLocalCatalogAnime(
   query: string,
   limit = 12,
-  options?: { includeBlocked?: boolean },
+  options?: {
+    includeBlocked?: boolean;
+    redisOverride?: RedisEvalClient | null;
+    visCtx?: VisibilityIndexContext;
+  },
 ): Promise<SlimAnime[]> {
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2) return [];
@@ -951,12 +1115,23 @@ export async function searchLocalCatalogAnime(
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 12), 50);
   const cacheKey = `${clean}:${safeLimit}`;
   const now = Date.now();
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   if (!includeBlocked) {
-    // 1. Consulta primeiro a memória local (cache hit)
+    // 1. Consulta primeiro a memória local (cache hit com epoch de visibilidade válido)
     const localEntry = localSearchCache.get(cacheKey);
-    if (localEntry && now - localEntry.timestamp < LOCAL_SEARCH_CACHE_TTL_MS) {
-      return filterServerPublicAnimes(localEntry.data);
+    if (
+      localEntry &&
+      localEntry.visEpoch === currentVisEpoch &&
+      now - localEntry.timestamp < LOCAL_SEARCH_CACHE_TTL_MS
+    ) {
+      emitCacheDiagnostic({
+        domain: "catalog_search",
+        event: "l1_hit",
+        count: localEntry.data.length,
+        meta: { limit: safeLimit },
+      });
+      return localEntry.data;
     }
 
     // 2. Proteção contra chamadas simultâneas duplicadas (singleflight)
@@ -967,30 +1142,62 @@ export async function searchLocalCatalogAnime(
   }
 
   const requestEpoch = localSearchCacheEpoch;
+  const visEpochBeforeRead = currentVisEpoch;
+  const redisOverride = options?.redisOverride;
   let flightPromiseRef: Promise<SlimAnime[]> | null = null;
 
   const flightPromise = (async (): Promise<SlimAnime[]> => {
+    const startMs = performance.now();
     try {
-      // 3. Consulta no Upstash Redis (cache compartilhado) apenas no modo público
+      const visCtx = includeBlocked
+        ? null
+        : options?.visCtx ??
+          (await getServerPublicVisibilityContext(undefined, { redisOverride }).catch(
+            () => EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+          ));
+
+      // 3. Consulta no Upstash Redis (com fencing multi-geração) apenas no modo público
+      let redisRead: Awaited<ReturnType<typeof getRedisCatalogSearchWithFence>> | null = null;
       if (!includeBlocked) {
-        const redisResult = await getRedisCatalogSearch(clean, safeLimit);
+        redisRead = await getRedisCatalogSearchWithFence(clean, safeLimit, { redisOverride });
         if (
-          Array.isArray(redisResult) &&
-          redisResult.every((r) => typeof r.hasEpisode === "boolean")
+          redisRead.status === "hit" &&
+          Array.isArray(redisRead.data) &&
+          redisRead.data.every((r) => typeof r.hasEpisode === "boolean")
         ) {
-          const filteredRedis = await filterServerPublicAnimes(redisResult);
-          if (requestEpoch === localSearchCacheEpoch) {
-            localSearchCache.set(cacheKey, { data: filteredRedis, timestamp: Date.now() });
+          const filteredRedis = visCtx
+            ? filterPublicAnimes(redisRead.data, visCtx)
+            : await filterServerPublicAnimes(redisRead.data);
+          if (
+            requestEpoch === localSearchCacheEpoch &&
+            visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+          ) {
+            localSearchCache.set(cacheKey, {
+              data: filteredRedis,
+              timestamp: Date.now(),
+              visEpoch: visEpochBeforeRead,
+            });
             pruneLocalSearchCache();
           }
+          emitCacheDiagnostic({
+            domain: "catalog_search",
+            event: "l2_hit",
+            count: filteredRedis.length,
+            durationMs: performance.now() - startMs,
+            meta: { limit: safeLimit },
+          });
           return filteredRedis;
         }
+        emitCacheDiagnostic({
+          domain: "catalog_search",
+          event: "miss",
+          status: redisRead.status,
+          meta: { limit: safeLimit },
+        });
       }
 
-      // Capturar geração compartilhada no Redis ANTES da consulta ao banco
-      const observedGen = includeBlocked ? "0" : await captureSearchGen();
-
       // 4. Consulta no PostgreSQL
+      const dbStart = performance.now();
       const sql = await getSql();
       const escaped = clean.replace(/[\\%_]/g, "\\$&");
       const pattern = `%${escaped}%`;
@@ -1026,6 +1233,14 @@ export async function searchLocalCatalogAnime(
          LIMIT $2;`,
         [pattern, safeLimit],
       );
+
+      emitCacheDiagnostic({
+        domain: "catalog_search",
+        event: "neon_query",
+        count: Array.isArray(rows) ? rows.length : 0,
+        durationMs: performance.now() - dbStart,
+        meta: { limit: safeLimit },
+      });
 
       const mappedResults: SlimAnime[] =
         !rows || rows.length === 0
@@ -1066,15 +1281,28 @@ export async function searchLocalCatalogAnime(
         return mappedResults;
       }
 
-      const results = await filterServerPublicAnimes(mappedResults);
+      const results = visCtx
+        ? filterPublicAnimes(mappedResults, visCtx)
+        : await filterServerPublicAnimes(mappedResults);
 
-      // 5. Salva no Redis (validado por geração) e na memória local (inclui [] como negative cache)
-      if (requestEpoch === localSearchCacheEpoch) {
-        scheduleRedisBackgroundWrite(
-          setRedisCatalogSearchWithGen(clean, safeLimit, results, observedGen),
-          "setRedisCatalogSearchWithGen",
-        );
-        localSearchCache.set(cacheKey, { data: results, timestamp: Date.now() });
+      // 5. Salva no Redis com fencing (inclui [] como negative cache) e na memória local
+      if (
+        requestEpoch === localSearchCacheEpoch &&
+        visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+      ) {
+        if (redisRead && redisRead.status === "miss" && redisRead.gens) {
+          scheduleRedisBackgroundWrite(
+            setRedisCatalogSearchWithFence(clean, safeLimit, results, redisRead.gens, {
+              redisOverride,
+            }),
+            "setRedisCatalogSearchWithFence",
+          );
+        }
+        localSearchCache.set(cacheKey, {
+          data: results,
+          timestamp: Date.now(),
+          visEpoch: visEpochBeforeRead,
+        });
         pruneLocalSearchCache();
       }
 
@@ -1082,8 +1310,11 @@ export async function searchLocalCatalogAnime(
     } catch (err) {
       console.warn("[catalog-server-overlay] Erro na busca local otimizada de catalog_anime:", err);
       if (includeBlocked) return [];
-      const fallback = localSearchCache.get(cacheKey)?.data ?? [];
-      return filterServerPublicAnimes(fallback);
+      const fallback = localSearchCache.get(cacheKey);
+      if (fallback && fallback.visEpoch === getSharedPublicVisibilityEpoch()) {
+        return fallback.data;
+      }
+      return [];
     } finally {
       if (!includeBlocked && localSearchInFlightPromises.get(cacheKey) === flightPromiseRef) {
         localSearchInFlightPromises.delete(cacheKey);

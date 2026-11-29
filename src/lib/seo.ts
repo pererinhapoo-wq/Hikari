@@ -2,6 +2,7 @@ import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { stripHtml } from "@/lib/utils";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  getSharedPublicVisibilityEpoch,
   isConfirmedDonghuaOrigin,
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
@@ -192,6 +193,33 @@ let sitemapCache: {
 let sitemapInFlightPromise: Promise<SitemapAnimeItem[]> | null = null;
 let sitemapCacheEpoch = 0;
 
+function readSitemapL1TtlMs(): number {
+  if (typeof process !== "undefined" && process.env?.HIKARI_SITEMAP_L1_TTL_MS) {
+    const parsed = Number(process.env.HIKARI_SITEMAP_L1_TTL_MS);
+    if (Number.isFinite(parsed) && parsed >= 5_000 && parsed <= 86_400_000) {
+      return Math.floor(parsed);
+    }
+  }
+  return 3_600_000;
+}
+
+function canonicalizeSitemapId(
+  rawId: string,
+  visCtx: VisibilityIndexContext,
+): string {
+  const forward = visCtx.aliasToCanonicalId;
+  if (!forward || forward.size === 0) return rawId;
+  let cur = rawId;
+  const visited = new Set<string>([cur]);
+  for (let i = 0; i < 10; i += 1) {
+    const next = forward.get(cur);
+    if (!next || visited.has(next)) break;
+    visited.add(next);
+    cur = next;
+  }
+  return cur;
+}
+
 export function invalidateSitemapCache(): void {
   sitemapCacheEpoch += 1;
   sitemapCache = null;
@@ -226,18 +254,17 @@ async function resolveSafeSitemapVisibilityContext(
   redisOverride?: import("@/lib/redis").RedisEvalClient | null,
 ): Promise<{ ctx: VisibilityIndexContext; epoch: number }> {
   if (typeof window !== "undefined") {
-    return { ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT, epoch: 0 };
+    return { ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT, epoch: getSharedPublicVisibilityEpoch() };
   }
   try {
     const modName = "@/lib/public-visibility-server";
-    const { getServerPublicVisibilityContext, getPublicVisibilityEpoch } = await import(
+    const { getServerPublicVisibilityContext } = await import(
       /* @vite-ignore */ modName
     );
     const ctx = await getServerPublicVisibilityContext(undefined, { redisOverride });
-    const epoch = typeof getPublicVisibilityEpoch === "function" ? getPublicVisibilityEpoch() : 0;
-    return { ctx, epoch };
+    return { ctx, epoch: getSharedPublicVisibilityEpoch() };
   } catch {
-    return { ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT, epoch: 0 };
+    return { ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT, epoch: getSharedPublicVisibilityEpoch() };
   }
 }
 
@@ -249,51 +276,80 @@ export async function getSitemapAnimeCatalog(
   options?: SitemapOptions,
 ): Promise<SitemapAnimeItem[]> {
   const now = Date.now();
-  const redisOverride = options?.redisOverride;
-  const { ctx: visCtx, epoch: visEpoch } = await resolveSafeSitemapVisibilityContext(redisOverride);
-  const l1TtlMs = 3_600_000; // 1 hora de L1 RAM
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
+  const l1TtlMs = readSitemapL1TtlMs();
 
-  // 1. Tenta RAM L1 primeiro (0 Neon queries em cache HIT!)
+  // 1. Tenta RAM L1 ANTES de qualquer consulta de visibilidade, Redis ou Neon
   if (
     sitemapCache &&
-    sitemapCache.epoch === visEpoch &&
+    sitemapCache.epoch === currentVisEpoch &&
     now - sitemapCache.timestamp < l1TtlMs
   ) {
-    const filtered = sitemapCache.animes.filter(
-      (item) => !isPubliclyBlockedId(item.id, visCtx),
-    );
-    if (typeof window === "undefined") {
-      const { emitCacheDiagnostic } = await import(/* @vite-ignore */ "@/lib/redis");
+    if (
+      typeof window === "undefined" &&
+      typeof process !== "undefined" &&
+      process.env?.HIKARI_CACHE_DIAGNOSTICS === "1"
+    ) {
+      const modName = "@/lib/redis";
+      const { emitCacheDiagnostic } = await import(/* @vite-ignore */ modName);
       emitCacheDiagnostic({ domain: "sitemap", event: "l1_hit" });
     }
-    return filtered;
+    return sitemapCache.animes;
   }
 
-  // 2. Singleflight local por instância
+  // 2. Singleflight local por instância (evita rebuilds duplicados concorrentes)
   if (sitemapInFlightPromise) {
-    const animes = await sitemapInFlightPromise;
-    return animes.filter((item) => !isPubliclyBlockedId(item.id, visCtx));
+    return sitemapInFlightPromise;
   }
 
+  const redisOverride = options?.redisOverride;
+  const staleCacheSnapshot =
+    sitemapCache && sitemapCache.epoch === currentVisEpoch && sitemapCache.animes.length > 0
+      ? sitemapCache.animes
+      : null;
   const requestEpoch = sitemapCacheEpoch;
   let flightRef: Promise<SitemapAnimeItem[]> | null = null;
+
   const flight = (async (): Promise<SitemapAnimeItem[]> => {
     const startMs = performance.now();
     try {
+      const { ctx: visCtx, epoch: visEpoch } = await resolveSafeSitemapVisibilityContext(
+        redisOverride,
+      );
+
       if (typeof window === "undefined") {
+        const modName = "@/lib/redis";
         const {
           getRedisSitemapCatalogWithFence,
           setRedisSitemapCatalogWithFence,
           acquireSitemapLock,
           releaseSitemapLock,
+          getSitemapL1TtlMs,
           emitCacheDiagnostic,
-        } = await import(/* @vite-ignore */ "@/lib/redis");
+        } = await import(/* @vite-ignore */ modName);
 
-        // 3. Tenta Redis L2 compartilhado
+        const resolvedL1TtlMs =
+          typeof getSitemapL1TtlMs === "function" ? getSitemapL1TtlMs() : l1TtlMs;
+
+        // Revalida L1 após resolver visibilidade caso outra requisição tenha preenchido
+        if (
+          sitemapCache &&
+          sitemapCache.epoch === visEpoch &&
+          Date.now() - sitemapCache.timestamp < resolvedL1TtlMs
+        ) {
+          return sitemapCache.animes;
+        }
+
+        // 3. Tenta Redis L2 compartilhado antes de consultar AniList/Neon
         const l2Read = await getRedisSitemapCatalogWithFence({ redisOverride });
         if (l2Read.status === "hit" && l2Read.data) {
-          const animes = l2Read.data;
-          if (requestEpoch === sitemapCacheEpoch) {
+          const animes = (l2Read.data as SitemapAnimeItem[]).filter(
+            (item: SitemapAnimeItem) => !isPubliclyBlockedId(item.id, visCtx),
+          );
+          if (
+            requestEpoch === sitemapCacheEpoch &&
+            visEpoch === getSharedPublicVisibilityEpoch()
+          ) {
             sitemapCache = { timestamp: Date.now(), animes, epoch: visEpoch };
           }
           emitCacheDiagnostic({
@@ -301,7 +357,7 @@ export async function getSitemapAnimeCatalog(
             event: "l2_hit",
             durationMs: performance.now() - startMs,
           });
-          return animes.filter((item) => !isPubliclyBlockedId(item.id, visCtx));
+          return animes;
         }
 
         emitCacheDiagnostic({
@@ -310,14 +366,19 @@ export async function getSitemapAnimeCatalog(
           status: l2Read.status,
         });
 
-        const rebuildCatalog = async (): Promise<SitemapAnimeItem[]> => {
+        const rebuildCatalog = async (): Promise<{
+          items: SitemapAnimeItem[];
+          complete: boolean;
+        }> => {
           const itemsMap = new Map<string, SitemapAnimeItem>();
           const todayIso = new Date().toISOString().split("T")[0];
 
           for (const fallback of FALLBACK_ANIMES) {
             if (isPubliclyBlockedAnime(fallback, visCtx)) continue;
-            itemsMap.set(fallback.id, {
-              id: fallback.id,
+            const canonicalId = canonicalizeSitemapId(fallback.id, visCtx);
+            if (isPubliclyBlockedId(canonicalId, visCtx)) continue;
+            itemsMap.set(canonicalId, {
+              id: canonicalId,
               episodesCount: Math.max(1, fallback.episodesCount || 12),
               lastmod: todayIso,
             });
@@ -365,18 +426,23 @@ export async function getSitemapAnimeCatalog(
             );
 
             for (const result of results) {
-              if (result.status === "fulfilled" && Array.isArray(result.value)) {
+              if (
+                result.status === "fulfilled" &&
+                Array.isArray(result.value) &&
+                result.value.length > 0
+              ) {
                 anilistSucceededCount += 1;
                 for (const m of result.value) {
                   if (!m?.id) continue;
                   if (isConfirmedDonghuaOrigin(m.countryOfOrigin)) continue;
                   if (isPubliclyBlockedId(m.id, visCtx)) continue;
-                  const idStr = String(m.id);
+                  const canonicalId = canonicalizeSitemapId(String(m.id), visCtx);
+                  if (isPubliclyBlockedId(canonicalId, visCtx)) continue;
                   const lastmod = m.updatedAt
                     ? new Date(m.updatedAt * 1000).toISOString().split("T")[0]
                     : todayIso;
-                  itemsMap.set(idStr, {
-                    id: idStr,
+                  itemsMap.set(canonicalId, {
+                    id: canonicalId,
                     episodesCount: Math.max(1, Math.min(m.episodes || 12, 150)),
                     lastmod,
                   });
@@ -392,13 +458,28 @@ export async function getSitemapAnimeCatalog(
             console.warn("[sitemap] Falha ao consultar AniList em lote:", err);
           }
 
-          if (anilistSucceededCount === 0 && sitemapCache && sitemapCache.animes.length > 0) {
-            return sitemapCache.animes;
+          if (anilistSucceededCount === 0) {
+            emitCacheDiagnostic({
+              domain: "sitemap",
+              event: "rebuild_failure",
+              status: "incomplete_anilist_zero_pages",
+            });
+            const emergencyFallback = Array.from(itemsMap.values()).filter(
+              (item) => !isPubliclyBlockedId(item.id, visCtx),
+            );
+            return {
+              items:
+                staleCacheSnapshot && staleCacheSnapshot.length > 0
+                  ? staleCacheSnapshot.filter((item) => !isPubliclyBlockedId(item.id, visCtx))
+                  : emergencyFallback,
+              complete: false,
+            };
           }
 
-          return Array.from(itemsMap.values()).filter(
+          const filtered = Array.from(itemsMap.values()).filter(
             (item) => !isPubliclyBlockedId(item.id, visCtx),
           );
+          return { items: filtered, complete: filtered.length > 0 };
         };
 
         const ownerToken = createSitemapLockOwnerToken();
@@ -408,28 +489,39 @@ export async function getSitemapAnimeCatalog(
           try {
             const doubleCheck = await getRedisSitemapCatalogWithFence({ redisOverride });
             if (doubleCheck.status === "hit" && doubleCheck.data) {
-              const animes = doubleCheck.data;
-              if (requestEpoch === sitemapCacheEpoch) {
+              const animes = (doubleCheck.data as SitemapAnimeItem[]).filter(
+                (item: SitemapAnimeItem) => !isPubliclyBlockedId(item.id, visCtx),
+              );
+              if (
+                requestEpoch === sitemapCacheEpoch &&
+                visEpoch === getSharedPublicVisibilityEpoch()
+              ) {
                 sitemapCache = { timestamp: Date.now(), animes, epoch: visEpoch };
               }
               emitCacheDiagnostic({ domain: "sitemap", event: "l2_hit", status: "double_check" });
-              return animes.filter((item) => !isPubliclyBlockedId(item.id, visCtx));
+              return animes;
             }
 
             const expectedGens = doubleCheck.status === "miss" ? doubleCheck.gens : lock.generations;
-            const animes = await rebuildCatalog();
+            const rebuilt = await rebuildCatalog();
 
-            if (requestEpoch === sitemapCacheEpoch) {
-              sitemapCache = { timestamp: Date.now(), animes, epoch: visEpoch };
-              await setRedisSitemapCatalogWithFence(animes, expectedGens, { redisOverride });
+            if (
+              rebuilt.complete &&
+              requestEpoch === sitemapCacheEpoch &&
+              visEpoch === getSharedPublicVisibilityEpoch()
+            ) {
+              sitemapCache = { timestamp: Date.now(), animes: rebuilt.items, epoch: visEpoch };
+              await setRedisSitemapCatalogWithFence(rebuilt.items, expectedGens, {
+                redisOverride,
+              });
               emitCacheDiagnostic({
                 domain: "sitemap",
                 event: "rebuild",
-                count: animes.length,
+                count: rebuilt.items.length,
                 durationMs: performance.now() - startMs,
               });
             }
-            return animes;
+            return rebuilt.items;
           } finally {
             await releaseSitemapLock(ownerToken, { redisOverride });
           }
@@ -439,23 +531,32 @@ export async function getSitemapAnimeCatalog(
           await waitSitemapJitter(50);
           const retryRead = await getRedisSitemapCatalogWithFence({ redisOverride });
           if (retryRead.status === "hit" && retryRead.data) {
-            const animes = retryRead.data;
-            if (requestEpoch === sitemapCacheEpoch) {
+            const animes = (retryRead.data as SitemapAnimeItem[]).filter(
+              (item: SitemapAnimeItem) => !isPubliclyBlockedId(item.id, visCtx),
+            );
+            if (
+              requestEpoch === sitemapCacheEpoch &&
+              visEpoch === getSharedPublicVisibilityEpoch()
+            ) {
               sitemapCache = { timestamp: Date.now(), animes, epoch: visEpoch };
             }
             emitCacheDiagnostic({ domain: "sitemap", event: "l2_hit", status: "after_lock_wait" });
-            return animes.filter((item) => !isPubliclyBlockedId(item.id, visCtx));
+            return animes;
           }
         }
 
-        const animes = await rebuildCatalog();
-        if (requestEpoch === sitemapCacheEpoch) {
-          sitemapCache = { timestamp: Date.now(), animes, epoch: visEpoch };
+        const rebuilt = await rebuildCatalog();
+        if (
+          rebuilt.complete &&
+          requestEpoch === sitemapCacheEpoch &&
+          visEpoch === getSharedPublicVisibilityEpoch()
+        ) {
+          sitemapCache = { timestamp: Date.now(), animes: rebuilt.items, epoch: visEpoch };
           if (l2Read.status === "miss" && l2Read.gens) {
-            await setRedisSitemapCatalogWithFence(animes, l2Read.gens, { redisOverride });
+            await setRedisSitemapCatalogWithFence(rebuilt.items, l2Read.gens, { redisOverride });
           }
         }
-        return animes;
+        return rebuilt.items;
       }
 
       return FALLBACK_ANIMES.filter((f) => !isPubliclyBlockedAnime(f, visCtx)).map((f) => ({
@@ -472,8 +573,7 @@ export async function getSitemapAnimeCatalog(
 
   flightRef = flight;
   sitemapInFlightPromise = flight;
-  const animes = await flight;
-  return animes.filter((item) => !isPubliclyBlockedId(item.id, visCtx));
+  return flight;
 }
 
 export function generateSitemapIndexXml(animesCount: number, episodesCount: number): string {

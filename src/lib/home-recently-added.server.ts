@@ -5,17 +5,20 @@ import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
+  getSharedPublicVisibilityEpoch,
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
 import {
+  emitCacheDiagnostic,
   getRedisHomeRecentlyAddedWithFence,
   invalidateRedisHomeRecentlyAdded,
   scheduleRedisBackgroundWrite,
   setRedisHomeRecentlyAdded,
   type HomeRecentlyAddedCachePayload,
   type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
 import type { SlimAnime } from "@/lib/types";
 
@@ -58,6 +61,7 @@ export interface HomeRecentlyAddedResult {
 
 let cachedHomeRecentlyAddedResult: {
   data: HomeRecentlyAddedResult;
+  visEpoch: number;
   timestamp: number;
 } | null = null;
 let homeRecentlyAddedInFlightPromise: Promise<HomeRecentlyAddedResult> | null = null;
@@ -69,12 +73,16 @@ export function resetHomeRecentlyAddedTestState(): void {
   homeRecentlyAddedInFlightPromise = null;
 }
 
-export function invalidateHomeRecentlyAddedCache(options?: {
-  redisOverride?: RedisEvalClient | null;
-}): void {
+export function invalidateHomeRecentlyAddedLocalCache(): void {
   homeRecentlyAddedCacheEpoch += 1;
   cachedHomeRecentlyAddedResult = null;
   homeRecentlyAddedInFlightPromise = null;
+}
+
+export function invalidateHomeRecentlyAddedCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+}): void {
+  invalidateHomeRecentlyAddedLocalCache();
   scheduleRedisBackgroundWrite(
     invalidateRedisHomeRecentlyAdded(options?.redisOverride),
     "invalidateRedisHomeRecentlyAdded",
@@ -83,11 +91,9 @@ export function invalidateHomeRecentlyAddedCache(options?: {
 
 export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
-}): Promise<void> {
-  homeRecentlyAddedCacheEpoch += 1;
-  cachedHomeRecentlyAddedResult = null;
-  homeRecentlyAddedInFlightPromise = null;
-  await invalidateRedisHomeRecentlyAdded(options?.redisOverride);
+}): Promise<RedisInvalidationResult> {
+  invalidateHomeRecentlyAddedLocalCache();
+  return invalidateRedisHomeRecentlyAdded(options?.redisOverride);
 }
 
 function toTimestampMs(val: unknown): number {
@@ -169,9 +175,10 @@ function applyPublicVisibilityFilter(
 
 async function resolveSafePublicVisibilityContext(
   sqlOverride?: Sql,
+  redisOverride?: RedisEvalClient | null,
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(sqlOverride);
+    return await getServerPublicVisibilityContext(sqlOverride, { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -179,10 +186,15 @@ async function resolveSafePublicVisibilityContext(
 
 export async function queryHomeRecentlyAddedFromDb(
   sqlOverride?: Sql,
+  visCtxOverride?: VisibilityIndexContext,
+  redisOverride?: RedisEvalClient | null,
 ): Promise<HomeRecentlyAddedResult> {
   try {
+    const dbStart = performance.now();
     const sql = sqlOverride ?? (await getSql());
-    const visCtx = await resolveSafePublicVisibilityContext(sqlOverride);
+    const visCtx =
+      visCtxOverride ??
+      (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
 
     const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 2;
     const dubbedCondition = buildEpisodeDubbedSqlCondition("e", "cs", "a");
@@ -294,6 +306,12 @@ export async function queryHomeRecentlyAddedFromDb(
       mapRecentlyAddedDbRowToSlim,
     );
     const items = applyPublicVisibilityFilter(mapped, visCtx);
+    emitCacheDiagnostic({
+      domain: "home_recently_added",
+      event: "neon_query",
+      count: items.length,
+      durationMs: performance.now() - dbStart,
+    });
 
     return {
       status: items.length > 0 ? "success" : "empty",
@@ -321,16 +339,32 @@ export async function executeGetHomeRecentlyAdded(options?: {
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
   if (options?.bypassCache) {
-    return queryHomeRecentlyAddedFromDb(options.sqlOverride);
+    return queryHomeRecentlyAddedFromDb(
+      options.sqlOverride,
+      undefined,
+      options.redisOverride,
+    );
   }
 
   const now = Date.now();
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
   if (
     cachedHomeRecentlyAddedResult &&
+    cachedHomeRecentlyAddedResult.visEpoch === currentVisEpoch &&
     now - cachedHomeRecentlyAddedResult.timestamp <
       HOME_RECENTLY_ADDED_CACHE_TTL_MS
   ) {
-    const visCtx = await resolveSafePublicVisibilityContext(options?.sqlOverride);
+    if (!options?.sqlOverride) {
+      emitCacheDiagnostic({
+        domain: "home_recently_added",
+        event: "l1_hit",
+      });
+      return cachedHomeRecentlyAddedResult.data;
+    }
+    const visCtx = await resolveSafePublicVisibilityContext(
+      options.sqlOverride,
+      options.redisOverride,
+    );
     const filtered = applyPublicVisibilityFilter(
       cachedHomeRecentlyAddedResult.data.items,
       visCtx,
@@ -360,6 +394,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
   let flightRef: Promise<HomeRecentlyAddedResult> | null = null;
 
   const currentFlight = (async (): Promise<HomeRecentlyAddedResult> => {
+    const startMs = performance.now();
     try {
       const redisRead = await getRedisHomeRecentlyAddedWithFence(
         options?.redisOverride,
@@ -367,7 +402,9 @@ export async function executeGetHomeRecentlyAdded(options?: {
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await resolveSafePublicVisibilityContext(
           options?.sqlOverride,
+          options?.redisOverride,
         );
+        const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
         const normalizedHit: HomeRecentlyAddedResult =
           filtered.length === redisRead.data.items.length
@@ -377,24 +414,50 @@ export async function executeGetHomeRecentlyAdded(options?: {
                 items: filtered,
                 total: filtered.length,
               };
-        if (requestEpoch === homeRecentlyAddedCacheEpoch) {
+        if (
+          requestEpoch === homeRecentlyAddedCacheEpoch &&
+          visEpochAfterRead === getSharedPublicVisibilityEpoch()
+        ) {
           cachedHomeRecentlyAddedResult = {
             data: normalizedHit,
+            visEpoch: visEpochAfterRead,
             timestamp: Date.now(),
           };
         }
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "l2_hit",
+          durationMs: performance.now() - startMs,
+        });
         return normalizedHit;
       }
 
+      emitCacheDiagnostic({
+        domain: "home_recently_added",
+        event: "miss",
+        status: redisRead.status,
+      });
+
+      const visCtx = await resolveSafePublicVisibilityContext(
+        options?.sqlOverride,
+        options?.redisOverride,
+      );
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryHomeRecentlyAddedFromDb(options?.sqlOverride);
+      const result = await queryHomeRecentlyAddedFromDb(
+        options?.sqlOverride,
+        visCtx,
+        options?.redisOverride,
+      );
 
       if (
         result.status !== "error" &&
-        requestEpoch === homeRecentlyAddedCacheEpoch
+        requestEpoch === homeRecentlyAddedCacheEpoch &&
+        visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
         cachedHomeRecentlyAddedResult = {
           data: result,
+          visEpoch: visEpochOnRebuild,
           timestamp: Date.now(),
         };
         if (redisRead.fence) {
@@ -413,6 +476,12 @@ export async function executeGetHomeRecentlyAdded(options?: {
             "setRedisHomeRecentlyAdded",
           );
         }
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "rebuild",
+          count: result.total,
+          durationMs: performance.now() - startMs,
+        });
       }
 
       return result;

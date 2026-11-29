@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { adminMiddleware, bearerForwardMiddleware } from "@/lib/auth/middleware";
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import {
   normalizeAnimeRecentBadges,
   normalizeEpisodeAudio,
@@ -9,6 +9,7 @@ import {
   type Season,
 } from "@/lib/types";
 import {
+  emitCacheDiagnostic,
   getRedisCatalogEpisodesWithFence,
   setRedisCatalogEpisodesWithFence,
   invalidateRedisCatalogEpisodes,
@@ -46,6 +47,7 @@ import {
 import { resolveAnimeCandidateIdsFromDb } from "@/lib/anime-identity";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  getSharedPublicVisibilityEpoch,
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
   normalizeCountryOfOrigin,
@@ -116,7 +118,7 @@ const SERVER_CATALOG_EPISODES_TTL_MS = 180 * 1000; // 180s por instância
 const SERVER_CATALOG_EPISODES_MAX_ENTRIES = 300;
 const serverCatalogEpisodesCache = new Map<
   string,
-  { timestamp: number; data: CatalogEpisodesResult; candidateIds: string[] }
+  { timestamp: number; visEpoch: number; data: CatalogEpisodesResult; candidateIds: string[] }
 >();
 const serverCatalogEpisodesInFlight = new Map<string, Promise<CatalogEpisodesResult>>();
 let serverCatalogEpisodesCacheEpoch = 0;
@@ -125,6 +127,7 @@ function setServerCatalogEpisodesRamCache(
   key: string,
   data: CatalogEpisodesResult,
   candidateIds: string[],
+  visEpoch: number,
 ): void {
   if (
     !serverCatalogEpisodesCache.has(key) &&
@@ -137,6 +140,7 @@ function setServerCatalogEpisodesRamCache(
   }
   serverCatalogEpisodesCache.set(key, {
     timestamp: Date.now(),
+    visEpoch,
     data,
     candidateIds,
   });
@@ -163,10 +167,7 @@ function invalidateServerCatalogEpisodesRam(ids: string[]): void {
   }
 }
 
-/**
- * Invalida o cache em memória de episódios para um anime específico (ou todo o cache).
- */
-export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)[]): void {
+export function invalidateCatalogEpisodesLocalCache(...animeIds: (string | undefined)[]): void {
   const ids = Array.from(
     new Set(
       animeIds
@@ -179,21 +180,19 @@ export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)
     for (const id of ids) {
       clientCatalogEpisodesCache.delete(id);
       clientInFlightPromises.delete(id);
-      void invalidateRedisCatalogEpisodes(id).catch(() => {});
     }
     notifyJikanEpisodesRamInvalidation(ids);
-    void invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }).catch(() => {});
   } else {
     clientCatalogEpisodesCache.clear();
     clientInFlightPromises.clear();
     notifyJikanEpisodesRamInvalidation([]);
-    void invalidateRedisAnimeJikanEpisodes().catch(() => {});
   }
 }
 
-export async function invalidateCatalogEpisodesCacheAsync(
-  ...animeIds: (string | undefined)[]
-): Promise<void> {
+/**
+ * Invalida o cache em memória de episódios para um anime específico (ou todo o cache).
+ */
+export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)[]): void {
   const ids = Array.from(
     new Set(
       animeIds
@@ -201,23 +200,51 @@ export async function invalidateCatalogEpisodesCacheAsync(
         .map((id) => id.trim()),
     ),
   );
-  invalidateServerCatalogEpisodesRam(ids);
+  invalidateCatalogEpisodesLocalCache(...ids);
   if (ids.length > 0) {
-    notifyJikanEpisodesRamInvalidation(ids);
-    await Promise.allSettled([
-      ...ids.map(async (id) => {
-        clientCatalogEpisodesCache.delete(id);
-        clientInFlightPromises.delete(id);
-        await invalidateRedisCatalogEpisodes(id);
-      }),
-      invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }),
-    ]);
+    for (const id of ids) {
+      void invalidateRedisCatalogEpisodes(id).catch(() => {});
+    }
+    void invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }).catch(() => {});
   } else {
-    clientCatalogEpisodesCache.clear();
-    clientInFlightPromises.clear();
-    notifyJikanEpisodesRamInvalidation([]);
-    await invalidateRedisAnimeJikanEpisodes();
+    void invalidateRedisCatalogEpisodes().catch(() => {});
+    void invalidateRedisAnimeJikanEpisodes().catch(() => {});
   }
+}
+
+export async function invalidateCatalogEpisodesCacheAsync(
+  ...animeIds: (string | undefined)[]
+): Promise<RedisInvalidationResult> {
+  const ids = Array.from(
+    new Set(
+      animeIds
+        .filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
+        .map((id) => id.trim()),
+    ),
+  );
+  invalidateCatalogEpisodesLocalCache(...ids);
+  const results = ids.length > 0
+    ? await Promise.allSettled([
+        ...ids.map(async (id) => invalidateRedisCatalogEpisodes(id)),
+        invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }),
+      ])
+    : await Promise.allSettled([
+        invalidateRedisCatalogEpisodes(),
+        invalidateRedisAnimeJikanEpisodes(),
+      ]);
+
+  const errors: string[] = [];
+  for (const res of results) {
+    if (res.status === "rejected") {
+      errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
+    } else if (res.value && typeof res.value === "object" && "ok" in res.value && !res.value.ok) {
+      errors.push(res.value.error || "Falha na invalidação Redis de episódios");
+    }
+  }
+  if (errors.length > 0) {
+    return { ok: false, error: errors.join("; ") };
+  }
+  return { ok: true };
 }
 
 /**
@@ -251,7 +278,11 @@ export function getCachedCatalogEpisodes(
  */
 export async function executeGetCatalogEpisodes(
   animeId: string,
-  options?: { includeUnpublished?: boolean },
+  options?: {
+    includeUnpublished?: boolean;
+    redisOverride?: RedisEvalClient | null;
+    sqlOverride?: Sql;
+  },
 ): Promise<CatalogEpisodesResult> {
   const cleanId = animeId?.trim();
   if (!cleanId) {
@@ -259,27 +290,22 @@ export async function executeGetCatalogEpisodes(
   }
 
   const wantUnpublished = Boolean(options?.includeUnpublished);
+  const redisOverride = options?.redisOverride;
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   if (!wantUnpublished) {
-    const { getServerPublicVisibilityContext } = await import(
-      "@/lib/public-visibility-server"
-    );
-    const visCtx = await getServerPublicVisibilityContext();
-    if (isPubliclyBlockedId(cleanId, visCtx)) {
-      return { animeId: cleanId, seasons: [], episodes: [] };
-    }
-
+    // 1. RAM L1 primeiro (0 consultas Neon/Redis em L1 HIT)
     const cachedRam = serverCatalogEpisodesCache.get(cleanId);
     if (
       cachedRam &&
+      cachedRam.visEpoch === currentVisEpoch &&
       Date.now() - cachedRam.timestamp < SERVER_CATALOG_EPISODES_TTL_MS
     ) {
-      if (
-        cachedRam.candidateIds.some((cid) => isPubliclyBlockedId(cid, visCtx)) ||
-        cachedRam.data.episodes.some((ep) => isPubliclyBlockedId(ep.animeId, visCtx))
-      ) {
-        return { animeId: cleanId, seasons: [], episodes: [] };
-      }
+      emitCacheDiagnostic({
+        domain: "catalog_episodes",
+        event: "l1_hit",
+        key: cleanId,
+      });
       return cachedRam.data;
     }
 
@@ -292,35 +318,82 @@ export async function executeGetCatalogEpisodes(
   const requestEpoch = serverCatalogEpisodesCacheEpoch;
 
   const runFetch = async (): Promise<CatalogEpisodesResult> => {
-    // 1. Tentar consultar no Upstash Redis (cache compartilhado) se for consulta pública
+    const startMs = performance.now();
+    let visCtx: VisibilityIndexContext = EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+    let resolvedVisEpoch = currentVisEpoch;
+    let knownAliasIds: string[] = [cleanId];
+    let redisRead: Awaited<ReturnType<typeof getRedisCatalogEpisodesWithFence>> | null = null;
+
     if (!wantUnpublished) {
       try {
-        const [{ getServerPublicVisibilityContext }, cached] = await Promise.all([
-          import("@/lib/public-visibility-server"),
-          getRedisCatalogEpisodes(cleanId),
-        ]);
-        const visCtx = await getServerPublicVisibilityContext();
+        const { getServerPublicVisibilityContext, getAliasesForCanonicalFromVisibility } =
+          await import("@/lib/public-visibility-server");
+        visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        resolvedVisEpoch = getSharedPublicVisibilityEpoch();
         if (isPubliclyBlockedId(cleanId, visCtx)) {
           return { animeId: cleanId, seasons: [], episodes: [] };
         }
-        if (cached && typeof cached === "object" && Array.isArray(cached.episodes)) {
-          if (cached.episodes.some((ep) => isPubliclyBlockedId(ep.animeId, visCtx))) {
+        const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(cleanId);
+        const visAliases = getAliasesForCanonicalFromVisibility(
+          visCtx,
+          canonicalFromAlias ?? cleanId,
+        );
+        knownAliasIds = Array.from(
+          new Set(
+            [cleanId, canonicalFromAlias, ...visAliases].filter((v): v is string =>
+              Boolean(v && v.trim()),
+            ),
+          ),
+        );
+        if (knownAliasIds.some((aid) => isPubliclyBlockedId(aid, visCtx))) {
+          return { animeId: cleanId, seasons: [], episodes: [] };
+        }
+
+        // 2. Tentar Redis L2 com fence antes de consultar Neon
+        redisRead = await getRedisCatalogEpisodesWithFence(cleanId, knownAliasIds, {
+          redisOverride,
+        });
+        if (redisRead.status === "hit" && redisRead.data) {
+          if (
+            redisRead.data.episodes.some((ep) => isPubliclyBlockedId(ep.animeId, visCtx))
+          ) {
             return { animeId: cleanId, seasons: [], episodes: [] };
           }
-          if (requestEpoch === serverCatalogEpisodesCacheEpoch) {
-            setServerCatalogEpisodesRamCache(cleanId, cached, [cleanId]);
+          if (
+            requestEpoch === serverCatalogEpisodesCacheEpoch &&
+            resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+          ) {
+            setServerCatalogEpisodesRamCache(
+              cleanId,
+              redisRead.data,
+              knownAliasIds,
+              resolvedVisEpoch,
+            );
           }
-          return cached;
+          emitCacheDiagnostic({
+            domain: "catalog_episodes",
+            event: "l2_hit",
+            key: cleanId,
+            durationMs: performance.now() - startMs,
+          });
+          return redisRead.data;
         }
+        emitCacheDiagnostic({
+          domain: "catalog_episodes",
+          event: "miss",
+          key: cleanId,
+          status: redisRead.status,
+        });
       } catch {
-        // ignore
+        // fail-open para consulta direta no DB
       }
     }
 
     try {
-      const sql = await getSql();
+      const dbStart = performance.now();
+      const sql = options?.sqlOverride ?? (await getSql());
 
-      const candidateIds = [cleanId];
+      const candidateIds = [...knownAliasIds];
       try {
         const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
         for (const c of candidateInfo.candidateIds) {
@@ -333,10 +406,6 @@ export async function executeGetCatalogEpisodes(
       }
 
       if (!wantUnpublished) {
-        const { getServerPublicVisibilityContext } = await import(
-          "@/lib/public-visibility-server"
-        );
-        const visCtx = await getServerPublicVisibilityContext();
         if (candidateIds.some((cid) => isPubliclyBlockedId(cid, visCtx))) {
           return { animeId: cleanId, seasons: [], episodes: [] };
         }
@@ -406,14 +475,39 @@ export async function executeGetCatalogEpisodes(
         episodes: episodeRows,
       };
 
-      if (!wantUnpublished) {
-        if (requestEpoch === serverCatalogEpisodesCacheEpoch) {
-          setServerCatalogEpisodesRamCache(cleanId, result, candidateIds);
+      emitCacheDiagnostic({
+        domain: "catalog_episodes",
+        event: "neon_query",
+        key: cleanId,
+        count: episodeRows.length,
+        durationMs: performance.now() - dbStart,
+      });
+
+      if (
+        !wantUnpublished &&
+        requestEpoch === serverCatalogEpisodesCacheEpoch &&
+        resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+      ) {
+        setServerCatalogEpisodesRamCache(cleanId, result, candidateIds, resolvedVisEpoch);
+        if (redisRead && redisRead.status === "miss" && redisRead.gens) {
+          scheduleRedisBackgroundWrite(
+            setRedisCatalogEpisodesWithFence(
+              cleanId,
+              result,
+              candidateIds,
+              redisRead.gens,
+              { redisOverride },
+            ),
+            "setRedisCatalogEpisodesWithFence",
+          );
         }
-        scheduleRedisBackgroundWrite(
-          setRedisCatalogEpisodes(cleanId, result),
-          "setRedisCatalogEpisodes",
-        );
+        emitCacheDiagnostic({
+          domain: "catalog_episodes",
+          event: "rebuild",
+          key: cleanId,
+          count: episodeRows.length,
+          durationMs: performance.now() - startMs,
+        });
       }
 
       return result;
@@ -543,7 +637,7 @@ const PUBLIC_CATALOG_EPISODES_MAX_RAM_ENTRIES = 20;
 
 const publicCatalogEpisodesCache = new Map<
   string,
-  { data: PublicEpisodesResult; timestamp: number }
+  { data: PublicEpisodesResult; visEpoch: number; timestamp: number }
 >();
 const publicCatalogEpisodesInFlight = new Map<
   string,
@@ -555,6 +649,9 @@ export function invalidatePublicCatalogEpisodesLocalCache(): void {
   publicCatalogEpisodesCacheEpoch += 1;
   publicCatalogEpisodesCache.clear();
   publicCatalogEpisodesInFlight.clear();
+  paginatedEpisodesCacheEpoch += 1;
+  clientPaginatedEpisodesCache.clear();
+  clientPaginatedEpisodesInFlight.clear();
   publicCatalogAnimeOptionsCacheEpoch += 1;
   cachedPublicCatalogAnimeOptions = null;
   publicCatalogAnimeOptionsInFlight = null;
@@ -566,7 +663,7 @@ export function invalidatePublicCatalogEpisodesCache(
   invalidatePublicCatalogEpisodesLocalCache();
   void invalidateRedisPublicCatalogEpisodes(redisOverride).catch(() => {});
   void invalidateRedisPublicPaginatedEpisodes(redisOverride).catch(() => {});
-  void invalidateRedisPublicCatalogAnimeOptions().catch(() => {});
+  void invalidateRedisPublicCatalogAnimeOptions(redisOverride).catch(() => {});
 }
 
 export async function invalidatePublicCatalogEpisodesCacheAsync(
@@ -576,7 +673,7 @@ export async function invalidatePublicCatalogEpisodesCacheAsync(
   const results = await Promise.allSettled([
     invalidateRedisPublicCatalogEpisodes(redisOverride),
     invalidateRedisPublicPaginatedEpisodes(redisOverride),
-    invalidateRedisPublicCatalogAnimeOptions(),
+    invalidateRedisPublicCatalogAnimeOptions(redisOverride),
   ]);
   const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok));
   if (failed.length > 0) {
@@ -588,6 +685,7 @@ export async function invalidatePublicCatalogEpisodesCacheAsync(
 function setPublicCatalogEpisodesRamCache(
   cacheKey: string,
   data: PublicEpisodesResult,
+  visEpoch: number,
 ): void {
   if (
     !publicCatalogEpisodesCache.has(cacheKey) &&
@@ -600,6 +698,7 @@ function setPublicCatalogEpisodesRamCache(
   }
   publicCatalogEpisodesCache.set(cacheKey, {
     data,
+    visEpoch,
     timestamp: Date.now(),
   });
 }
@@ -662,13 +761,24 @@ function buildPublicEpisodeVisibilitySqlConditions(
 async function queryPublicCatalogEpisodesFromDb(
   limit: number,
   offset: number,
+  options?: {
+    visCtx?: VisibilityIndexContext;
+    redisOverride?: RedisEvalClient | null;
+    sqlOverride?: Sql;
+  },
 ): Promise<PublicEpisodesResult> {
   try {
-    const sql = await getSql();
-    const { getServerPublicVisibilityContext } = await import(
-      "@/lib/public-visibility-server"
-    );
-    const visCtx = await getServerPublicVisibilityContext();
+    const dbStart = performance.now();
+    const sql = options?.sqlOverride ?? (await getSql());
+    let visCtx = options?.visCtx;
+    if (!visCtx) {
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+      visCtx = await getServerPublicVisibilityContext(undefined, {
+        redisOverride: options?.redisOverride,
+      });
+    }
 
     const runQuery = async (includeOriginCol: boolean) => {
       const params: unknown[] = [limit, offset];
@@ -767,6 +877,13 @@ async function queryPublicCatalogEpisodesFromDb(
     }));
 
     const episodes = filterPublicEpisodeRows(mapped, visCtx);
+    emitCacheDiagnostic({
+      domain: "public_catalog_episodes",
+      event: "neon_query",
+      count: episodes.length,
+      durationMs: performance.now() - dbStart,
+      meta: { limit, offset },
+    });
 
     return {
       status: episodes.length > 0 ? "success" : "empty",
@@ -787,6 +904,8 @@ async function queryPublicCatalogEpisodesFromDb(
 export async function executeGetPublicCatalogEpisodes(options?: {
   limit?: number;
   offset?: number;
+  redisOverride?: RedisEvalClient | null;
+  sqlOverride?: Sql;
 }): Promise<PublicEpisodesResult> {
   const rawLimit =
     typeof options?.limit === "number" &&
@@ -803,29 +922,23 @@ export async function executeGetPublicCatalogEpisodes(options?: {
       : 0;
 
   const cacheKey = limit === 10000 && offset === 0 ? "default" : `${limit}:${offset}`;
-
-  const { getServerPublicVisibilityContext } = await import(
-    "@/lib/public-visibility-server"
-  );
+  const redisOverride = options?.redisOverride;
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   // 1. Primeira camada: cache local em memória (180s)
   const now = Date.now();
   const cached = publicCatalogEpisodesCache.get(cacheKey);
   if (
     cached &&
+    cached.visEpoch === currentVisEpoch &&
     now - cached.timestamp < PUBLIC_CATALOG_EPISODES_CACHE_TTL_MS
   ) {
-    const visCtx = await getServerPublicVisibilityContext();
-    const filtered = filterPublicEpisodeRows(cached.data.episodes, visCtx);
-    if (filtered.length === cached.data.episodes.length) {
-      return cached.data;
-    }
-    return {
-      ...cached.data,
-      status: filtered.length > 0 ? "success" : cached.data.status === "error" ? "error" : "empty",
-      episodes: filtered,
-      total: filtered.length,
-    };
+    emitCacheDiagnostic({
+      domain: "public_catalog_episodes",
+      event: "l1_hit",
+      key: cacheKey,
+    });
+    return cached.data;
   }
 
   // Deduplicação singleflight por chave (limit/offset)
@@ -837,14 +950,21 @@ export async function executeGetPublicCatalogEpisodes(options?: {
   const requestEpoch = publicCatalogEpisodesCacheEpoch;
   let flightRef: Promise<PublicEpisodesResult> | null = null;
   const currentFlight = (async (): Promise<PublicEpisodesResult> => {
+    const startMs = performance.now();
     try {
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+
       // 2. Segunda camada: Redis compartilhado com verificação de geração (fence)
       const redisRead = await getRedisPublicCatalogEpisodesWithFence(
         limit,
         offset,
+        redisOverride,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext();
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterPublicEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: PublicEpisodesResult =
           filtered.length === redisRead.data.episodes.length
@@ -860,20 +980,43 @@ export async function executeGetPublicCatalogEpisodes(options?: {
                 episodes: filtered,
                 total: filtered.length,
               };
-        if (requestEpoch === publicCatalogEpisodesCacheEpoch) {
-          setPublicCatalogEpisodesRamCache(cacheKey, normalizedHit);
+        if (
+          requestEpoch === publicCatalogEpisodesCacheEpoch &&
+          visEpochAfterRead === getSharedPublicVisibilityEpoch()
+        ) {
+          setPublicCatalogEpisodesRamCache(cacheKey, normalizedHit, visEpochAfterRead);
         }
+        emitCacheDiagnostic({
+          domain: "public_catalog_episodes",
+          event: "l2_hit",
+          key: cacheKey,
+          durationMs: performance.now() - startMs,
+        });
         return normalizedHit;
       }
 
+      emitCacheDiagnostic({
+        domain: "public_catalog_episodes",
+        event: "miss",
+        key: cacheKey,
+        status: redisRead.status,
+      });
+
       // 3. Terceira camada: PostgreSQL em miss de RAM + Redis
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryPublicCatalogEpisodesFromDb(limit, offset);
+      const result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
+        visCtx,
+        redisOverride,
+        sqlOverride: options?.sqlOverride,
+      });
       if (
         result.status !== "error" &&
-        requestEpoch === publicCatalogEpisodesCacheEpoch
+        requestEpoch === publicCatalogEpisodesCacheEpoch &&
+        visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
-        setPublicCatalogEpisodesRamCache(cacheKey, result);
+        setPublicCatalogEpisodesRamCache(cacheKey, result, visEpochOnRebuild);
         if (redisRead.fence) {
           scheduleRedisBackgroundWrite(
             setRedisPublicCatalogEpisodes(
@@ -882,6 +1025,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
               offset,
               redisRead.fence,
               fetchStartedAt,
+              redisOverride,
             ),
             "setRedisPublicCatalogEpisodes",
           );
@@ -1178,16 +1322,20 @@ function hasAnyPlayableSlot(row: {
 const MAX_PAGINATED_EPISODES_L1_ENTRIES = 40;
 const clientPaginatedEpisodesCache = new Map<
   string,
-  { timestamp: number; data: PaginatedPublicEpisodesResult }
+  { timestamp: number; visEpoch: number; data: PaginatedPublicEpisodesResult }
 >();
 const clientPaginatedEpisodesInFlight = new Map<
   string,
   Promise<PaginatedPublicEpisodesResult>
 >();
 const PAGINATED_EPISODES_L1_TTL_MS = 60 * 1000;
+let paginatedEpisodesCacheEpoch = 0;
 
 export async function executeGetPaginatedPublicCatalogEpisodes(
-  options?: PaginatedPublicEpisodesInput & { redisOverride?: RedisEvalClient | null },
+  options?: PaginatedPublicEpisodesInput & {
+    redisOverride?: RedisEvalClient | null;
+    sqlOverride?: Sql;
+  },
 ): Promise<PaginatedPublicEpisodesResult> {
   const page =
     typeof options?.page === "number" &&
@@ -1209,27 +1357,21 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
   const redisOverride = options?.redisOverride;
 
   const cacheKey = `${page}:${pageSize}:${animeId ?? "all"}:${q?.trim().toLowerCase() ?? ""}`;
-
-  const { getServerPublicVisibilityContext } = await import(
-    "@/lib/public-visibility-server"
-  );
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   const now = Date.now();
   const cached = clientPaginatedEpisodesCache.get(cacheKey);
-  if (cached && now - cached.timestamp < PAGINATED_EPISODES_L1_TTL_MS) {
-    const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
-    const filtered = cached.data.episodes.filter(
-      (ep) => !isPubliclyBlockedId(ep.animeId, visCtx),
-    );
-    if (filtered.length === cached.data.episodes.length) {
-      return cached.data;
-    }
-    return {
-      ...cached.data,
-      status: filtered.length > 0 ? "success" : "empty",
-      episodes: filtered,
-      totalCount: filtered.length,
-    };
+  if (
+    cached &&
+    cached.visEpoch === currentVisEpoch &&
+    now - cached.timestamp < PAGINATED_EPISODES_L1_TTL_MS
+  ) {
+    emitCacheDiagnostic({
+      domain: "paginated_episodes",
+      event: "l1_hit",
+      key: cacheKey,
+    });
+    return cached.data;
   }
 
   const existingFlight = clientPaginatedEpisodesInFlight.get(cacheKey);
@@ -1237,17 +1379,22 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
     return existingFlight;
   }
 
+  const requestEpoch = paginatedEpisodesCacheEpoch;
   const flight = (async (): Promise<PaginatedPublicEpisodesResult> => {
+    const startMs = performance.now();
     try {
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+
       const redisRead = await getRedisPaginatedPublicEpisodesWithFence(
         { page, pageSize, animeId, q },
         { redisOverride },
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
-        const filtered = redisRead.data.episodes.filter(
-          (ep) => !isPubliclyBlockedId(ep.animeId, visCtx),
-        );
+        const visEpochAfterRead = getSharedPublicVisibilityEpoch();
+        const filtered = filterPublicEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: PaginatedPublicEpisodesResult =
           filtered.length === redisRead.data.episodes.length
             ? redisRead.data
@@ -1257,20 +1404,40 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
                 episodes: filtered,
                 totalCount: filtered.length,
               };
-        if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
-          const firstKey = clientPaginatedEpisodesCache.keys().next().value;
-          if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+        if (
+          requestEpoch === paginatedEpisodesCacheEpoch &&
+          visEpochAfterRead === getSharedPublicVisibilityEpoch()
+        ) {
+          if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+            const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+            if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+          }
+          clientPaginatedEpisodesCache.set(cacheKey, {
+            timestamp: Date.now(),
+            visEpoch: visEpochAfterRead,
+            data: normalizedHit,
+          });
         }
-        clientPaginatedEpisodesCache.set(cacheKey, {
-          timestamp: Date.now(),
-          data: normalizedHit,
+        emitCacheDiagnostic({
+          domain: "paginated_episodes",
+          event: "l2_hit",
+          key: cacheKey,
+          durationMs: performance.now() - startMs,
         });
         return normalizedHit;
       }
 
-      const fetchStartedAt = Date.now();
-      const sql = await getSql();
+      emitCacheDiagnostic({
+        domain: "paginated_episodes",
+        event: "miss",
+        key: cacheKey,
+        status: redisRead.status,
+      });
+
+      const dbStart = performance.now();
+      const sql = options?.sqlOverride ?? (await getSql());
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
 
       const runPaginatedQuery = async (includeOriginCol: boolean) => {
         const { whereClause, params } = buildPaginatedPublicEpisodesWhereClause({
@@ -1338,9 +1505,9 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
             ${
               includeOriginCol
                 ? `a."country_of_origin" AS "animeCountryOfOrigin",
-            a."duplicate_of_id" AS "duplicateOfId",`
+            a."duplicate_of_id" AS "animeDuplicateOfId",`
                 : `NULL::text AS "animeCountryOfOrigin",
-            NULL::text AS "duplicateOfId",`
+            NULL::text AS "animeDuplicateOfId",`
             }
             s."title" AS "seasonTitle"
           FROM "catalog_episode" e
@@ -1384,7 +1551,9 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
             animeMalId: row.animeMalId,
             animeKitsuId: row.animeKitsuId,
             animeCountryOfOrigin: row.animeCountryOfOrigin,
-            duplicateOfId: row.animeDuplicateOfId,
+            duplicateOfId:
+              row.animeDuplicateOfId ??
+              (row as { duplicateOfId?: string | null }).duplicateOfId,
           },
           visCtx,
         );
@@ -1426,12 +1595,23 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
         ...row,
         audio: row.audio ?? null,
         animeCountryOfOrigin: normalizeCountryOfOrigin(row.animeCountryOfOrigin),
-        animeDuplicateOfId: row.animeDuplicateOfId ?? null,
+        animeDuplicateOfId:
+          row.animeDuplicateOfId ??
+          (row as { duplicateOfId?: string | null }).duplicateOfId ??
+          null,
         hasValidDubSource: Boolean(row.hasValidDubSource),
         badgeLancamento: Boolean(row.badgeLancamento),
         badgeNovo: Boolean(row.badgeNovo),
         badgeFinal: Boolean(row.badgeFinal),
       }));
+
+      emitCacheDiagnostic({
+        domain: "paginated_episodes",
+        event: "neon_query",
+        key: cacheKey,
+        count: episodes.length,
+        durationMs: performance.now() - dbStart,
+      });
 
       const result: PaginatedPublicEpisodesResult = {
         status: episodes.length > 0 ? "success" : "empty",
@@ -1442,25 +1622,38 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
         totalPages,
       };
 
-      if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
-        const firstKey = clientPaginatedEpisodesCache.keys().next().value;
-        if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
-      }
-      clientPaginatedEpisodesCache.set(cacheKey, {
-        timestamp: Date.now(),
-        data: result,
-      });
+      if (
+        requestEpoch === paginatedEpisodesCacheEpoch &&
+        visEpochOnRebuild === getSharedPublicVisibilityEpoch()
+      ) {
+        if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+          const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+          if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+        }
+        clientPaginatedEpisodesCache.set(cacheKey, {
+          timestamp: Date.now(),
+          visEpoch: visEpochOnRebuild,
+          data: result,
+        });
 
-      if (redisRead.fence) {
-        scheduleRedisBackgroundWrite(
-          setRedisPaginatedPublicEpisodesWithFence(
-            { page, pageSize, animeId, q },
-            result,
-            redisRead.gens,
-            { redisOverride },
-          ),
-          "setRedisPaginatedPublicEpisodesWithFence",
-        );
+        if (redisRead.status === "miss" && redisRead.gens) {
+          scheduleRedisBackgroundWrite(
+            setRedisPaginatedPublicEpisodesWithFence(
+              { page, pageSize, animeId, q },
+              result,
+              redisRead.gens,
+              { redisOverride },
+            ),
+            "setRedisPaginatedPublicEpisodesWithFence",
+          );
+        }
+        emitCacheDiagnostic({
+          domain: "paginated_episodes",
+          event: "rebuild",
+          key: cacheKey,
+          count: episodes.length,
+          durationMs: performance.now() - startMs,
+        });
       }
 
       return result;
@@ -1491,6 +1684,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
 const PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS = 180 * 1000; // 180s
 let cachedPublicCatalogAnimeOptions: {
   data: PublicCatalogAnimeOption[];
+  visEpoch: number;
   timestamp: number;
 } | null = null;
 let publicCatalogAnimeOptionsInFlight: Promise<PublicCatalogAnimeOption[]> | null = null;
@@ -1501,23 +1695,25 @@ let publicCatalogAnimeOptionsCacheEpoch = 0;
  * um episódio publicado e reproduzível no catálogo público.
  * Evita carregar milhares de episódios apenas para popular o seletor de filtro.
  */
-export async function executeGetPublicCatalogAnimeOptions(): Promise<
-  PublicCatalogAnimeOption[]
-> {
-  const { getServerPublicVisibilityContext } = await import(
-    "@/lib/public-visibility-server"
-  );
+export async function executeGetPublicCatalogAnimeOptions(options?: {
+  redisOverride?: RedisEvalClient | null;
+  sqlOverride?: Sql;
+}): Promise<PublicCatalogAnimeOption[]> {
+  const redisOverride = options?.redisOverride;
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   const now = Date.now();
   if (
     cachedPublicCatalogAnimeOptions &&
+    cachedPublicCatalogAnimeOptions.visEpoch === currentVisEpoch &&
     now - cachedPublicCatalogAnimeOptions.timestamp <
       PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS
   ) {
-    const visCtx = await getServerPublicVisibilityContext();
-    return cachedPublicCatalogAnimeOptions.data.filter(
-      (opt) => !isPubliclyBlockedId(opt.id, visCtx),
-    );
+    emitCacheDiagnostic({
+      domain: "public_catalog_anime_options",
+      event: "l1_hit",
+    });
+    return cachedPublicCatalogAnimeOptions.data;
   }
 
   if (publicCatalogAnimeOptionsInFlight) {
@@ -1528,25 +1724,47 @@ export async function executeGetPublicCatalogAnimeOptions(): Promise<
   let flightRef: Promise<PublicCatalogAnimeOption[]> | null = null;
 
   const currentFlight = (async (): Promise<PublicCatalogAnimeOption[]> => {
+    const startMs = performance.now();
     try {
-      const redisRead = await getRedisPublicCatalogAnimeOptionsWithFence();
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+
+      const redisRead = await getRedisPublicCatalogAnimeOptionsWithFence(redisOverride);
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext();
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filteredRedis = redisRead.data.filter(
           (opt) => !isPubliclyBlockedId(opt.id, visCtx),
         );
-        if (requestEpoch === publicCatalogAnimeOptionsCacheEpoch) {
+        if (
+          requestEpoch === publicCatalogAnimeOptionsCacheEpoch &&
+          visEpochAfterRead === getSharedPublicVisibilityEpoch()
+        ) {
           cachedPublicCatalogAnimeOptions = {
             data: filteredRedis,
+            visEpoch: visEpochAfterRead,
             timestamp: Date.now(),
           };
         }
+        emitCacheDiagnostic({
+          domain: "public_catalog_anime_options",
+          event: "l2_hit",
+          durationMs: performance.now() - startMs,
+        });
         return filteredRedis;
       }
 
+      emitCacheDiagnostic({
+        domain: "public_catalog_anime_options",
+        event: "miss",
+        status: redisRead.status,
+      });
+
       const fetchStartedAt = Date.now();
-      const sql = await getSql();
-      const visCtx = await getServerPublicVisibilityContext();
+      const sql = options?.sqlOverride ?? (await getSql());
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
 
       const runOptionsQuery = async (includeOriginCol: boolean) => {
         const params: unknown[] = [];
@@ -1622,9 +1840,13 @@ export async function executeGetPublicCatalogAnimeOptions(): Promise<
       const validRows = (Array.isArray(rows) ? rows : []).filter(
         (opt) => !isPubliclyBlockedId(opt.id, visCtx),
       );
-      if (requestEpoch === publicCatalogAnimeOptionsCacheEpoch) {
+      if (
+        requestEpoch === publicCatalogAnimeOptionsCacheEpoch &&
+        visEpochOnRebuild === getSharedPublicVisibilityEpoch()
+      ) {
         cachedPublicCatalogAnimeOptions = {
           data: validRows,
+          visEpoch: visEpochOnRebuild,
           timestamp: Date.now(),
         };
         if (redisRead.fence) {
@@ -1633,6 +1855,7 @@ export async function executeGetPublicCatalogAnimeOptions(): Promise<
               validRows,
               redisRead.fence,
               fetchStartedAt,
+              redisOverride,
             ),
             "setRedisPublicCatalogAnimeOptions",
           );

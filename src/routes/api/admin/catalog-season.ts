@@ -84,17 +84,26 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
           );
 
           const invalidationAliases = await resolveSeasonInvalidationAliases(sql, targetAnimeId);
-          await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
-          await invalidateHomePublicEpisodesCacheAsync();
-          await invalidateHomeRecentlyAddedCacheAsync();
+          const epRes = await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
+          const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+          const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
           const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-          const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
-          await invalidateSitemapCacheAsync();
-          const cacheInvalidation = await invalidateSelectiveCatalogCachesAsync(
+          const {
+            invalidateSelectiveCatalogCachesAsync,
+            mergeCacheInvalidationReports,
+          } = await import("@/lib/api");
+          const sitemapRes = await invalidateSitemapCacheAsync();
+          const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
             "episodes",
             targetAnimeId,
             { extraIds: invalidationAliases },
           );
+          const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+            { domain: "catalog_episodes", result: epRes },
+            { domain: "home_episodes", result: homeEpRes },
+            { domain: "home_recently_added", result: recentRes },
+            { domain: "sitemap", result: sitemapRes },
+          ]);
 
           return Response.json({
             ok: true,
@@ -212,19 +221,32 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
           }
 
           const invalidationAliases = await resolveSeasonInvalidationAliases(sql, targetAnimeId);
-          await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
-          if (seasonResult.length > 0 || episodeResult.length > 0) {
-            await invalidateHomePublicEpisodesCacheAsync();
-            await invalidateHomeRecentlyAddedCacheAsync();
-          }
+          const epRes = await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
+          const homeEpRes =
+            seasonResult.length > 0 || episodeResult.length > 0
+              ? await invalidateHomePublicEpisodesCacheAsync()
+              : undefined;
+          const recentRes =
+            seasonResult.length > 0 || episodeResult.length > 0
+              ? await invalidateHomeRecentlyAddedCacheAsync()
+              : undefined;
           const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-          const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
-          await invalidateSitemapCacheAsync();
-          const cacheInvalidation = await invalidateSelectiveCatalogCachesAsync(
+          const {
+            invalidateSelectiveCatalogCachesAsync,
+            mergeCacheInvalidationReports,
+          } = await import("@/lib/api");
+          const sitemapRes = await invalidateSitemapCacheAsync();
+          const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
             "episodes",
             targetAnimeId,
             { extraIds: invalidationAliases },
           );
+          const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+            { domain: "catalog_episodes", result: epRes },
+            { domain: "home_episodes", result: homeEpRes },
+            { domain: "home_recently_added", result: recentRes },
+            { domain: "sitemap", result: sitemapRes },
+          ]);
 
           return Response.json({
             ok: true,

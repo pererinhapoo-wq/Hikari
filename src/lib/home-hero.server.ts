@@ -11,6 +11,7 @@ import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { hasEpisodePlayableSource } from "@/lib/published-episodes";
 import {
   HERO_BANNER_PAYLOAD_VERSION,
+  emitCacheDiagnostic,
   getRedisHeroBannerPoolWithFence,
   invalidateRedisHeroBannerPool,
   resolveHeroEnvironmentName,
@@ -21,10 +22,12 @@ import {
   type HeroBannerPoolPayload,
   type RedisEvalClient,
   type RedisHeroBannerPoolReadResult,
+  type RedisInvalidationResult,
   type RedisScopedWriteStatus,
 } from "@/lib/redis";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  getSharedPublicVisibilityEpoch,
   isPubliclyBlockedAnime,
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
@@ -1385,7 +1388,7 @@ export function selectHeroSlidesForWindow(
 }
 
 // Estado do cache local em memória (processo Node / Serverless)
-let ramHeroPool: { payload: HeroBannerPoolPayload; timestamp: number } | null = null;
+let ramHeroPool: { payload: HeroBannerPoolPayload; timestamp: number; visEpoch: number } | null = null;
 let staleHeroPool: HeroBannerPoolPayload | null = null;
 let heroPoolInFlight: Promise<HeroBannerPoolPayload | null> | null = null;
 let heroPoolEpoch = 0;
@@ -1408,9 +1411,9 @@ export function invalidateHomeHeroCache(): void {
 
 export async function invalidateHomeHeroCacheAsync(
   redisOverride?: RedisEvalClient | null,
-): Promise<void> {
+): Promise<RedisInvalidationResult> {
   invalidateHomeHeroLocalCache();
-  await invalidateRedisHeroBannerPool(redisOverride).catch(() => {});
+  return invalidateRedisHeroBannerPool(redisOverride);
 }
 
 export function resetHomeHeroTestState(): void {
@@ -1626,6 +1629,7 @@ export async function queryCatalogCandidatesFromNeon(
 export interface GetHomeHeroOptions {
   trendingItems?: SlimAnime[];
   calendarItems?: SlimAnime[];
+  redisOverride?: RedisEvalClient | null;
 }
 
 export interface HomeHeroDeps {
@@ -1668,9 +1672,11 @@ function isCurrentHeroPoolPayload(
   );
 }
 
-async function resolveSafeHeroVisibilityContext(): Promise<VisibilityIndexContext> {
+async function resolveSafeHeroVisibilityContext(
+  redisOverride?: RedisEvalClient | null,
+): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext();
+    return await getServerPublicVisibilityContext(undefined, { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -1698,18 +1704,22 @@ export async function getHomeHeroPoolWithDeps(
 ): Promise<HeroBannerPoolPayload | null> {
   const currentEnv = resolveHeroEnvironmentName();
   const currentDayKey = getDayKeySaoPaulo(new Date(nowMs));
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
-  // 1. Cache quente em memória RAM (somente se versão, ambiente e dia em America/Sao_Paulo coincidirem)
+  // 1. Cache quente em memória RAM (valida versão, ambiente, dia e época de visibilidade A1.1)
   if (ramHeroPool) {
-    if (!isCurrentHeroPoolPayload(ramHeroPool.payload, currentEnv, currentDayKey)) {
+    if (
+      ramHeroPool.visEpoch !== currentVisEpoch ||
+      !isCurrentHeroPoolPayload(ramHeroPool.payload, currentEnv, currentDayKey)
+    ) {
       ramHeroPool = null;
     } else if (nowMs - ramHeroPool.timestamp < HERO_RAM_CACHE_TTL_MS) {
-      const visCtx = await resolveSafeHeroVisibilityContext();
-      const filteredRam = filterHeroPoolPayload(ramHeroPool.payload, visCtx);
-      if (filteredRam) {
-        return filteredRam;
-      }
-      ramHeroPool = null;
+      emitCacheDiagnostic({
+        domain: "hero_banner",
+        event: "l1_hit",
+        count: ramHeroPool.payload.items.length,
+      });
+      return ramHeroPool.payload;
     }
   }
 
@@ -1719,11 +1729,13 @@ export async function getHomeHeroPoolWithDeps(
   }
 
   const requestEpoch = heroPoolEpoch;
+  const visEpochBeforeRead = currentVisEpoch;
   let flightRef: Promise<HeroBannerPoolPayload | null> | null = null;
 
   const currentFlight = (async (): Promise<HeroBannerPoolPayload | null> => {
+    const startMs = performance.now();
     try {
-      const visCtx = await resolveSafeHeroVisibilityContext();
+      const visCtx = await resolveSafeHeroVisibilityContext(options?.redisOverride);
 
       // 3. Consulta Upstash Redis antes de ir ao Neon (valida versão, ambiente e dia atual)
       const redisRead = await deps.getRedisPool();
@@ -1733,13 +1745,32 @@ export async function getHomeHeroPoolWithDeps(
       ) {
         const filteredRedis = filterHeroPoolPayload(redisRead.payload, visCtx);
         if (filteredRedis) {
-          if (requestEpoch === heroPoolEpoch) {
+          if (
+            requestEpoch === heroPoolEpoch &&
+            visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+          ) {
             staleHeroPool = filteredRedis;
-            ramHeroPool = { payload: filteredRedis, timestamp: Date.now() };
+            ramHeroPool = {
+              payload: filteredRedis,
+              timestamp: Date.now(),
+              visEpoch: visEpochBeforeRead,
+            };
           }
+          emitCacheDiagnostic({
+            domain: "hero_banner",
+            event: "l2_hit",
+            count: filteredRedis.items.length,
+            durationMs: performance.now() - startMs,
+          });
           return filteredRedis;
         }
       }
+
+      emitCacheDiagnostic({
+        domain: "hero_banner",
+        event: "miss",
+        status: redisRead.status,
+      });
 
       const activeFence =
         redisRead.status === "miss"
@@ -1758,7 +1789,14 @@ export async function getHomeHeroPoolWithDeps(
         ? options.calendarItems
         : [];
 
+      const dbStart = performance.now();
       const catalogRows = await deps.queryCatalog(trendingItems, nowMs);
+      emitCacheDiagnostic({
+        domain: "hero_banner",
+        event: "neon_query",
+        count: catalogRows.length,
+        durationMs: performance.now() - dbStart,
+      });
 
       const scored = scoreAndDeduplicateHeroCandidates(
         catalogRows,
@@ -1785,10 +1823,23 @@ export async function getHomeHeroPoolWithDeps(
         return filterHeroPoolPayload(staleHeroPool, visCtx);
       }
 
-      if (requestEpoch === heroPoolEpoch) {
+      if (
+        requestEpoch === heroPoolEpoch &&
+        visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+      ) {
         staleHeroPool = pool;
-        ramHeroPool = { payload: pool, timestamp: Date.now() };
+        ramHeroPool = {
+          payload: pool,
+          timestamp: Date.now(),
+          visEpoch: visEpochBeforeRead,
+        };
         deps.scheduleWrite(deps.setRedisPool(pool, activeFence), "setRedisHeroBannerPool");
+        emitCacheDiagnostic({
+          domain: "hero_banner",
+          event: "rebuild",
+          count: pool.items.length,
+          durationMs: performance.now() - startMs,
+        });
       }
 
       return pool;
@@ -1801,7 +1852,7 @@ export async function getHomeHeroPoolWithDeps(
         staleHeroPool = null;
         return null;
       }
-      const visCtx = await resolveSafeHeroVisibilityContext();
+      const visCtx = await resolveSafeHeroVisibilityContext(options?.redisOverride);
       return filterHeroPoolPayload(staleHeroPool, visCtx);
     } finally {
       if (heroPoolInFlight === flightRef) {
@@ -1820,7 +1871,16 @@ export async function getHomeHeroItemsWithDeps(
   nowMs = Date.now(),
   options?: GetHomeHeroOptions,
 ): Promise<SlimAnime[]> {
-  const pool = await getHomeHeroPoolWithDeps(deps, nowMs, options);
+  const effectiveDeps: HomeHeroDeps =
+    deps === defaultHomeHeroDeps && options?.redisOverride !== undefined
+      ? {
+          ...defaultHomeHeroDeps,
+          getRedisPool: () => getRedisHeroBannerPoolWithFence(options.redisOverride),
+          setRedisPool: (payload, fence) =>
+            setRedisHeroBannerPool(payload, fence, options.redisOverride),
+        }
+      : deps;
+  const pool = await getHomeHeroPoolWithDeps(effectiveDeps, nowMs, options);
   return selectHeroSlidesForWindow(pool, nowMs, MAX_HERO_SLIDES);
 }
 

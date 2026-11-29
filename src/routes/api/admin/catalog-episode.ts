@@ -10,7 +10,10 @@ import { getSql } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
-import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import {
+  invalidateServerCatalogCachesAsync,
+  mergeCacheInvalidationReports,
+} from "@/lib/api";
 import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
 import { fetchHikariPlayerEpisodePoster } from "@/lib/hikari-player-api.server";
 import {
@@ -639,17 +642,23 @@ export async function handlePostCatalogEpisode(
           }
 
           // Invalida cache em memória e Redis do anime (todos os aliases), catálogo e Home
-          await invalidateCatalogEpisodesCacheAsync(...cacheAliasIds);
-          await invalidateHomePublicEpisodesCacheAsync();
-          await invalidateHomeRecentlyAddedCacheAsync();
+          const epRes = await invalidateCatalogEpisodesCacheAsync(...cacheAliasIds);
+          const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+          const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
           const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-          await invalidateSitemapCacheAsync();
-          const cacheInvalidation = await invalidateServerCatalogCachesAsync(canonicalAnimeId, {
+          const sitemapRes = await invalidateSitemapCacheAsync();
+          const baseInvalidation = await invalidateServerCatalogCachesAsync(canonicalAnimeId, {
             anilistId: matchedAnime?.anilistId,
             malId: matchedAnime?.malId,
             kitsuId: matchedAnime?.kitsuId,
             extraIds: candidateAnimeIds,
           });
+          const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+            { domain: "catalog_episodes", result: epRes },
+            { domain: "home_episodes", result: homeEpRes },
+            { domain: "home_recently_added", result: recentRes },
+            { domain: "sitemap", result: sitemapRes },
+          ]);
 
           return Response.json({
             ok: true,
@@ -769,6 +778,7 @@ export const Route = createFileRoute("/api/admin/catalog-episode")({
           let matchedDelAnime: Awaited<ReturnType<typeof findCanonicalCatalogAnime>>["row"] = null;
           let delCanonicalId: string | undefined;
           let delAliases: string[] = [];
+          let delEpRes: Awaited<ReturnType<typeof invalidateCatalogEpisodesCacheAsync>> | undefined;
           if (targetAnimeId) {
             const lookup = await findCanonicalCatalogAnime(sql, { id: targetAnimeId });
             matchedDelAnime = lookup.row;
@@ -776,7 +786,7 @@ export const Route = createFileRoute("/api/admin/catalog-episode")({
             delAliases = lookup.canonicalId
               ? await getAllAliasIdsForCanonical(sql, lookup.canonicalId)
               : [];
-            await invalidateCatalogEpisodesCacheAsync(
+            delEpRes = await invalidateCatalogEpisodesCacheAsync(
               targetAnimeId,
               deleted?.animeId,
               matchedDelAnime?.id,
@@ -788,16 +798,22 @@ export const Route = createFileRoute("/api/admin/catalog-episode")({
           }
           let cacheInvalidation;
           if (deleted) {
-            await invalidateHomePublicEpisodesCacheAsync();
-            await invalidateHomeRecentlyAddedCacheAsync();
+            const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+            const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
             const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-            await invalidateSitemapCacheAsync();
-            cacheInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
+            const sitemapRes = await invalidateSitemapCacheAsync();
+            const baseInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
               anilistId: matchedDelAnime?.anilistId,
               malId: matchedDelAnime?.malId,
               kitsuId: matchedDelAnime?.kitsuId,
               extraIds: [targetAnimeId, deleted.animeId, ...delAliases].filter(Boolean) as string[],
             });
+            cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+              { domain: "catalog_episodes", result: delEpRes },
+              { domain: "home_episodes", result: homeEpRes },
+              { domain: "home_recently_added", result: recentRes },
+              { domain: "sitemap", result: sitemapRes },
+            ]);
           }
 
           return Response.json({

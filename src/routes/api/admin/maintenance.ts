@@ -5,12 +5,17 @@ import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import {
   loadAllSettingsFromDb,
-  saveSettingsToDb,
-  invalidatePublicSettingsCache,
+  saveSettingsWithInvalidation,
+  invalidatePublicSettingsCacheAsync,
 } from "@/lib/settings/settings.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
+import {
+  invalidateServerCatalogCachesAsync,
+  mergeCacheInvalidationReports,
+  type CacheInvalidationReport,
+} from "@/lib/api";
 
 const updateMaintenanceSchema = z.object({
   action: z.literal("update_maintenance"),
@@ -295,15 +300,16 @@ export const Route = createFileRoute("/api/admin/maintenance")({
           const payload = parsed.data;
 
           if (payload.action === "update_maintenance") {
-            const updated = await saveSettingsToDb({
-              maintenance_mode: payload.maintenance_mode,
-              ...(payload.maintenance_message !== undefined
-                ? { maintenance_message: payload.maintenance_message }
-                : {}),
-              ...(payload.maintenance_allow_admin_bypass !== undefined
-                ? { maintenance_allow_admin_bypass: payload.maintenance_allow_admin_bypass }
-                : {}),
-            });
+            const { settings: updated, cacheInvalidation } =
+              await saveSettingsWithInvalidation({
+                maintenance_mode: payload.maintenance_mode,
+                ...(payload.maintenance_message !== undefined
+                  ? { maintenance_message: payload.maintenance_message }
+                  : {}),
+                ...(payload.maintenance_allow_admin_bypass !== undefined
+                  ? { maintenance_allow_admin_bypass: payload.maintenance_allow_admin_bypass }
+                  : {}),
+              });
 
             return Response.json({
               ok: true,
@@ -312,6 +318,13 @@ export const Route = createFileRoute("/api/admin/maintenance")({
                 ? "Modo de manutenção ativado com sucesso!"
                 : "Modo de manutenção desativado. Plataforma liberada ao público.",
               settings: updated,
+              cacheInvalidation: {
+                ok: cacheInvalidation.ok,
+                clearedLocal: true,
+                ...(!cacheInvalidation.ok && cacheInvalidation.error
+                  ? { failedDomains: ["public_settings"], warnings: [cacheInvalidation.error] }
+                  : {}),
+              },
               maintenance: {
                 mode: updated.maintenance_mode,
                 message: updated.maintenance_message,
@@ -322,35 +335,54 @@ export const Route = createFileRoute("/api/admin/maintenance")({
 
           if (payload.action === "clear_cache") {
             const cleared: string[] = [];
+            const extraResults: Array<{
+              domain: string;
+              result?: { ok: boolean; error?: string } | CacheInvalidationReport | null;
+            }> = [];
 
-            let cacheInvalidation;
+            let baseInvalidation: CacheInvalidationReport | undefined;
             if (payload.target === "episodes" || payload.target === "all") {
-              await invalidateCatalogEpisodesCacheAsync();
-              await invalidateHomePublicEpisodesCacheAsync({
+              const epRes = await invalidateCatalogEpisodesCacheAsync();
+              const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
                 skipHeroAndTrending: payload.target === "all",
               });
+              const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+              extraResults.push(
+                { domain: "catalog_episodes", result: epRes },
+                { domain: "home_episodes", result: homeEpRes },
+                { domain: "home_recently_added", result: recentRes },
+              );
               cleared.push("Cache de Episódios em Memória");
             }
 
             if (payload.target === "catalog" || payload.target === "all") {
               const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-              await invalidateSitemapCacheAsync();
-              cacheInvalidation = await invalidateServerCatalogCachesAsync();
+              const sitemapRes = await invalidateSitemapCacheAsync();
+              baseInvalidation = await invalidateServerCatalogCachesAsync();
+              extraResults.push({ domain: "sitemap", result: sitemapRes });
               cleared.push("Cache de Catálogo de Animes e Sitemap");
             }
 
             if (payload.target === "settings" || payload.target === "all") {
-              invalidatePublicSettingsCache();
+              const settingsRes = await invalidatePublicSettingsCacheAsync();
+              extraResults.push({ domain: "public_settings", result: settingsRes });
               cleared.push("Cache de Configurações Públicas");
             }
 
+            const cacheInvalidation = mergeCacheInvalidationReports(
+              baseInvalidation,
+              extraResults,
+            );
+
             return Response.json({
-              ok: true,
+              ok: cacheInvalidation.ok,
               adminId,
               target: payload.target,
               cleared,
               cacheInvalidation,
-              message: `Caches limpos com sucesso: ${cleared.join(", ")}.`,
+              message: cacheInvalidation.ok
+                ? `Caches limpos com sucesso: ${cleared.join(", ")}.`
+                : `Limpeza concluída com falha parcial no Redis: ${cacheInvalidation.failedDomains?.join(", ") || "desconhecido"}.`,
             });
           }
 

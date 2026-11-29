@@ -1,9 +1,12 @@
 import { getSql } from "@/lib/db";
 import {
+  emitCacheDiagnostic,
   getRedisPublicSettingsWithFence,
   invalidateRedisPublicSettings,
   scheduleRedisBackgroundWrite,
   setRedisPublicSettings,
+  type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
 import {
   type HikariAdminSettings,
@@ -20,14 +23,40 @@ let publicSettingsInFlightPromise: Promise<HikariPublicSettings> | null = null;
 let publicSettingsCacheEpoch = 0;
 const PUBLIC_CACHE_TTL_MS = 60 * 1000; // 60s cache
 
-export function invalidatePublicSettingsCache(options?: { skipRedis?: boolean }): void {
+export function invalidatePublicSettingsCache(options?: {
+  skipRedis?: boolean;
+  redisOverride?: RedisEvalClient | null;
+}): void {
   publicSettingsCacheEpoch += 1;
   cachedPublicSettings = null;
   lastPublicCacheTime = 0;
   publicSettingsInFlightPromise = null;
   if (!options?.skipRedis) {
-    void invalidateRedisPublicSettings().catch(() => {});
+    void invalidateRedisPublicSettings(options?.redisOverride).catch(() => {});
   }
+}
+
+export async function invalidatePublicSettingsCacheAsync(options?: {
+  skipRedis?: boolean;
+  redisOverride?: RedisEvalClient | null;
+}): Promise<RedisInvalidationResult> {
+  invalidatePublicSettingsCache({ skipRedis: true });
+  if (options?.skipRedis) {
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "invalidation",
+      status: "local_only",
+    });
+    return { ok: true, skipped: true };
+  }
+  const res = await invalidateRedisPublicSettings(options?.redisOverride);
+  emitCacheDiagnostic({
+    domain: "public_settings",
+    event: res.ok ? "invalidation" : "redis_failure",
+    status: res.ok ? "ok" : "invalidation_failed",
+    ...(res.error ? { error: res.error } : {}),
+  });
+  return res;
 }
 
 async function fetchAllSettingsFromDbStrict(): Promise<HikariAdminSettings> {
@@ -76,9 +105,13 @@ export async function loadAllSettingsFromDb(): Promise<HikariAdminSettings> {
   }
 }
 
-export async function saveSettingsToDb(
+export async function saveSettingsWithInvalidation(
   updates: Partial<HikariAdminSettings>,
-): Promise<HikariAdminSettings> {
+  options?: { redisOverride?: RedisEvalClient | null },
+): Promise<{
+  settings: HikariAdminSettings;
+  cacheInvalidation: RedisInvalidationResult;
+}> {
   const sql = await getSql();
 
   const entries = Object.entries(updates).filter(
@@ -86,7 +119,8 @@ export async function saveSettingsToDb(
   );
 
   if (entries.length === 0) {
-    return loadAllSettingsFromDb();
+    const settings = await loadAllSettingsFromDb();
+    return { settings, cacheInvalidation: { ok: true, skipped: true } };
   }
 
   if (entries.length === 1) {
@@ -111,14 +145,30 @@ export async function saveSettingsToDb(
     );
   }
 
-  invalidatePublicSettingsCache({ skipRedis: true });
-  await invalidateRedisPublicSettings().catch(() => {});
-  return loadAllSettingsFromDb();
+  const cacheInvalidation = await invalidatePublicSettingsCacheAsync({
+    redisOverride: options?.redisOverride,
+  });
+  const settings = await loadAllSettingsFromDb();
+  return { settings, cacheInvalidation };
 }
 
-export async function loadPublicSettingsFromDb(): Promise<HikariPublicSettings> {
+export async function saveSettingsToDb(
+  updates: Partial<HikariAdminSettings>,
+): Promise<HikariAdminSettings> {
+  const { settings } = await saveSettingsWithInvalidation(updates);
+  return settings;
+}
+
+export async function loadPublicSettingsFromDb(options?: {
+  redisOverride?: RedisEvalClient | null;
+}): Promise<HikariPublicSettings> {
   const now = Date.now();
   if (cachedPublicSettings && now - lastPublicCacheTime < PUBLIC_CACHE_TTL_MS) {
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "l1_hit",
+      status: "l1_hit",
+    });
     return cachedPublicSettings;
   }
 
@@ -130,13 +180,20 @@ export async function loadPublicSettingsFromDb(): Promise<HikariPublicSettings> 
   let flightRef: Promise<HikariPublicSettings> | null = null;
 
   const currentFlight = (async (): Promise<HikariPublicSettings> => {
+    const startedAt = performance.now();
     try {
-      const redisRead = await getRedisPublicSettingsWithFence();
+      const redisRead = await getRedisPublicSettingsWithFence(options?.redisOverride);
       if (redisRead.status === "hit" && redisRead.data) {
         if (requestEpoch === publicSettingsCacheEpoch) {
           cachedPublicSettings = redisRead.data;
           lastPublicCacheTime = Date.now();
         }
+        emitCacheDiagnostic({
+          domain: "public_settings",
+          event: "l2_hit",
+          status: "redis_hit",
+          durationMs: performance.now() - startedAt,
+        });
         return redisRead.data;
       }
 
@@ -149,14 +206,31 @@ export async function loadPublicSettingsFromDb(): Promise<HikariPublicSettings> 
         lastPublicCacheTime = Date.now();
         if (redisRead.fence) {
           scheduleRedisBackgroundWrite(
-            setRedisPublicSettings(publicSettings, redisRead.fence, fetchStartedAt),
+            setRedisPublicSettings(
+              publicSettings,
+              redisRead.fence,
+              fetchStartedAt,
+              options?.redisOverride,
+            ),
             "setRedisPublicSettings",
           );
         }
       }
+      emitCacheDiagnostic({
+        domain: "public_settings",
+        event: "rebuild",
+        status: "ok",
+        durationMs: performance.now() - startedAt,
+      });
       return publicSettings;
     } catch (err) {
       console.warn("[settings.server] Falha ao montar configurações públicas:", err);
+      emitCacheDiagnostic({
+        domain: "public_settings",
+        event: "rebuild_failure",
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: performance.now() - startedAt,
+      });
       return DEFAULT_PUBLIC_SETTINGS;
     } finally {
       if (publicSettingsInFlightPromise === flightRef) {

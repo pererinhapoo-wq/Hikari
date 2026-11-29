@@ -3,7 +3,7 @@ import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolati
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import {
   loadAllSettingsFromDb,
-  saveSettingsToDb,
+  saveSettingsWithInvalidation,
 } from "@/lib/settings/settings.server";
 import { updateAdminSettingsSchema } from "@/lib/settings/settings-types";
 
@@ -62,13 +62,23 @@ export const Route = createFileRoute("/api/admin/settings")({
             );
           }
 
-          const updated = await saveSettingsToDb(parsed.data);
+          const { settings: updated, cacheInvalidation } =
+            await saveSettingsWithInvalidation(parsed.data);
 
           return Response.json({
             ok: true,
             settings: updated,
+            cacheInvalidation: {
+              ok: cacheInvalidation.ok,
+              clearedLocal: true,
+              ...(!cacheInvalidation.ok && cacheInvalidation.error
+                ? { failedDomains: ["public_settings"], warnings: [cacheInvalidation.error] }
+                : {}),
+            },
             adminId,
-            message: "Configurações salvas com sucesso no Neon PostgreSQL.",
+            message: cacheInvalidation.ok
+              ? "Configurações salvas com sucesso no Neon PostgreSQL."
+              : "Configurações salvas no Neon PostgreSQL, mas houve falha parcial na invalidação de cache Redis.",
           });
         } catch (err) {
           if (err instanceof CrossSiteRequestError) {

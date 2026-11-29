@@ -90,6 +90,17 @@ export const EMPTY_PUBLIC_VISIBILITY_CONTEXT: VisibilityIndexContext = {
   blockedKitsuIds: new Set<number>(),
 };
 
+let sharedPublicVisibilityEpoch = 0;
+
+export function getSharedPublicVisibilityEpoch(): number {
+  return sharedPublicVisibilityEpoch;
+}
+
+export function bumpSharedPublicVisibilityEpoch(): number {
+  sharedPublicVisibilityEpoch += 1;
+  return sharedPublicVisibilityEpoch;
+}
+
 /**
  * Normaliza o código de país de origem do AniList.
  * Nunca atribui "JP" como fallback; valores ausentes ou inválidos retornam null.

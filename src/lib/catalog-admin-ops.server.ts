@@ -3,7 +3,11 @@ import { withTransaction } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
-import { invalidateServerCatalogCachesAsync, type CacheInvalidationReport } from "@/lib/api";
+import {
+  invalidateServerCatalogCachesAsync,
+  mergeCacheInvalidationReports,
+  type CacheInvalidationReport,
+} from "@/lib/api";
 import { invalidateSitemapCacheAsync } from "@/lib/seo";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveCatalogAnimeMediaWrite } from "@/lib/types";
@@ -645,25 +649,25 @@ export async function executeAdminUpsertCatalogAnime(
     data.kitsuId ? `kitsu-${data.kitsuId}` : null,
   ];
 
-  await invalidateCatalogEpisodesCacheAsync(
+  const epRes = await invalidateCatalogEpisodesCacheAsync(
     canonicalSavedId,
     data.id !== canonicalSavedId ? data.id : undefined,
     ...invalidationExtraIds
       .map((v) => (typeof v === "number" ? String(v) : v ?? undefined))
       .filter((v): v is string => Boolean(v)),
   );
-  await invalidateHomePublicEpisodesCacheAsync({
+  const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
     skipHeroAndTrending: true,
     redisOverride: options?.redisOverride,
   });
-  await invalidateHomeRecentlyAddedCacheAsync({
+  const recentRes = await invalidateHomeRecentlyAddedCacheAsync({
     redisOverride: options?.redisOverride,
   });
 
   invalidatePublicVisibilityCache();
-  await invalidateSitemapCacheAsync(options?.redisOverride);
+  const sitemapRes = await invalidateSitemapCacheAsync(options?.redisOverride);
 
-  const cacheInvalidation = await invalidateServerCatalogCachesAsync(
+  const baseInvalidation = await invalidateServerCatalogCachesAsync(
     canonicalSavedId,
     {
       anilistId: savedRow?.anilistId ?? data.anilistId,
@@ -673,6 +677,12 @@ export async function executeAdminUpsertCatalogAnime(
     },
     options?.redisOverride,
   );
+  const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+    { domain: "catalog_episodes", result: epRes },
+    { domain: "home_episodes", result: homeEpRes },
+    { domain: "home_recently_added", result: recentRes },
+    { domain: "sitemap", result: sitemapRes },
+  ]);
 
   const rawUpdatedAt = savedRow?.updatedAt;
   const parsedUpdatedAt =
@@ -889,20 +899,22 @@ export async function executeAdminArchiveCatalogAnime(
       ? `kitsu-${archiveResult.previousExternalIds.kitsuId}`
       : undefined,
   ];
-  await invalidateCatalogEpisodesCacheAsync(...epInvalidationIds);
-  if (archiveResult.found) {
-    await invalidateHomePublicEpisodesCacheAsync({
-      skipHeroAndTrending: true,
-      redisOverride: options?.redisOverride,
-    });
-    await invalidateHomeRecentlyAddedCacheAsync({
-      redisOverride: options?.redisOverride,
-    });
-  }
+  const epRes = await invalidateCatalogEpisodesCacheAsync(...epInvalidationIds);
+  const homeEpRes = archiveResult.found
+    ? await invalidateHomePublicEpisodesCacheAsync({
+        skipHeroAndTrending: true,
+        redisOverride: options?.redisOverride,
+      })
+    : undefined;
+  const recentRes = archiveResult.found
+    ? await invalidateHomeRecentlyAddedCacheAsync({
+        redisOverride: options?.redisOverride,
+      })
+    : undefined;
   invalidatePublicVisibilityCache();
-  await invalidateSitemapCacheAsync(options?.redisOverride);
+  const sitemapRes = await invalidateSitemapCacheAsync(options?.redisOverride);
 
-  const cacheInvalidation = await invalidateServerCatalogCachesAsync(
+  const baseInvalidation = await invalidateServerCatalogCachesAsync(
     archiveResult.targetId,
     {
       anilistId: archiveResult.previousExternalIds?.anilistId,
@@ -912,6 +924,12 @@ export async function executeAdminArchiveCatalogAnime(
     },
     options?.redisOverride,
   );
+  const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+    { domain: "catalog_episodes", result: epRes },
+    { domain: "home_episodes", result: homeEpRes },
+    { domain: "home_recently_added", result: recentRes },
+    { domain: "sitemap", result: sitemapRes },
+  ]);
 
   return {
     found: archiveResult.found,

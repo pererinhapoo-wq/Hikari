@@ -13,6 +13,7 @@ import {
   hasEpisodePlayableSource,
 } from "@/lib/published-episodes";
 import {
+  emitCacheDiagnostic,
   getRedisHomeTrendingWithFence,
   HOME_TRENDING_PAYLOAD_VERSION,
   invalidateRedisHomeTrending,
@@ -22,11 +23,13 @@ import {
   type HomeTrendingPayload,
   type RedisEvalClient,
   type RedisHomeTrendingReadResult,
+  type RedisInvalidationResult,
   type RedisScopedWriteStatus,
 } from "@/lib/redis";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
+  getSharedPublicVisibilityEpoch,
   isPubliclyBlockedAnime,
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
@@ -1003,9 +1006,9 @@ export async function invalidateHomeTrendingCacheAsync(
   options?: {
     skipHero?: boolean;
   },
-): Promise<void> {
+): Promise<RedisInvalidationResult> {
   invalidateHomeTrendingLocalCache();
-  await Promise.allSettled([
+  const [trendingRes, heroRes] = await Promise.allSettled([
     invalidateRedisHomeTrending(redisOverride),
     ...(options?.skipHero
       ? []
@@ -1015,6 +1018,27 @@ export async function invalidateHomeTrendingCacheAsync(
           ),
         ]),
   ]);
+
+  const errors: string[] = [];
+  if (trendingRes.status === "rejected") {
+    errors.push(
+      trendingRes.reason instanceof Error
+        ? trendingRes.reason.message
+        : String(trendingRes.reason),
+    );
+  } else if (!trendingRes.value.ok) {
+    errors.push(trendingRes.value.error || "Falha ao invalidar home_trending");
+  }
+
+  if (heroRes && heroRes.status === "rejected") {
+    errors.push(
+      heroRes.reason instanceof Error ? heroRes.reason.message : String(heroRes.reason),
+    );
+  } else if (heroRes && heroRes.status === "fulfilled" && !heroRes.value.ok) {
+    errors.push(heroRes.value.error || "Falha ao invalidar hero_banner");
+  }
+
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
 }
 
 export function resetHomeTrendingTestState(): void {
@@ -1318,9 +1342,11 @@ export interface HomeTrendingResult {
   items: SlimAnime[];
 }
 
-async function resolveSafeTrendingVisibilityContext(): Promise<VisibilityIndexContext> {
+async function resolveSafeTrendingVisibilityContext(
+  redisOverride?: RedisEvalClient | null,
+): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext();
+    return await getServerPublicVisibilityContext(undefined, { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -1329,23 +1355,27 @@ async function resolveSafeTrendingVisibilityContext(): Promise<VisibilityIndexCo
 export async function getHomeTrendingPayloadWithDeps(
   deps: HomeTrendingDeps = defaultHomeTrendingDeps,
   nowMs = Date.now(),
+  options?: { redisOverride?: RedisEvalClient | null },
 ): Promise<HomeTrendingPayload | null> {
   const currentDayKey = getTodayRangeSaoPaulo(new Date(nowMs)).todayKey;
   const currentEnv = resolveTrendingEnvironmentName();
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   if (
     ramTrendingPayload &&
+    (ramTrendingPayload as { visEpoch?: number }).visEpoch === currentVisEpoch &&
     nowMs - ramTrendingPayload.timestamp < TRENDING_RAM_CACHE_TTL_MS &&
     ramTrendingPayload.payload.v === HOME_TRENDING_PAYLOAD_VERSION &&
     ramTrendingPayload.payload.env === currentEnv &&
     getTodayRangeSaoPaulo(new Date(ramTrendingPayload.payload.generatedAt)).todayKey ===
       currentDayKey
   ) {
-    const visCtx = await resolveSafeTrendingVisibilityContext();
-    return {
-      ...ramTrendingPayload.payload,
-      items: filterPublicAnimes(ramTrendingPayload.payload.items, visCtx),
-    };
+    emitCacheDiagnostic({
+      domain: "home_trending",
+      event: "l1_hit",
+      count: ramTrendingPayload.payload.items.length,
+    });
+    return ramTrendingPayload.payload;
   }
 
   if (trendingInFlight) {
@@ -1353,11 +1383,13 @@ export async function getHomeTrendingPayloadWithDeps(
   }
 
   const requestEpoch = trendingEpoch;
+  const visEpochBeforeRead = currentVisEpoch;
   let flightRef: Promise<HomeTrendingPayload | null> | null = null;
 
   const currentFlight = (async (): Promise<HomeTrendingPayload | null> => {
+    const startMs = performance.now();
     try {
-      const visCtx = await resolveSafeTrendingVisibilityContext();
+      const visCtx = await resolveSafeTrendingVisibilityContext(options?.redisOverride);
       const redisRead = await deps.getRedisTrending();
       if (
         redisRead.status === "hit" &&
@@ -1372,15 +1404,30 @@ export async function getHomeTrendingPayloadWithDeps(
           ...redisRead.payload,
           items: filterPublicAnimes(redisRead.payload.items, visCtx),
         };
-        if (requestEpoch === trendingEpoch) {
+        if (
+          requestEpoch === trendingEpoch &&
+          visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+        ) {
           staleTrendingPayload = filteredRedisPayload;
-          ramTrendingPayload = {
-            payload: filteredRedisPayload,
-            timestamp: Date.now(),
-          };
+          ramTrendingPayload = Object.assign(
+            { payload: filteredRedisPayload, timestamp: Date.now() },
+            { visEpoch: visEpochBeforeRead },
+          );
         }
+        emitCacheDiagnostic({
+          domain: "home_trending",
+          event: "l2_hit",
+          count: filteredRedisPayload.items.length,
+          durationMs: performance.now() - startMs,
+        });
         return filteredRedisPayload;
       }
+
+      emitCacheDiagnostic({
+        domain: "home_trending",
+        event: "miss",
+        status: redisRead.status,
+      });
 
       const activeFence =
         redisRead.status === "miss"
@@ -1389,6 +1436,7 @@ export async function getHomeTrendingPayloadWithDeps(
             ? null
             : redisRead.fence ?? undefined;
 
+      const dbStart = performance.now();
       const [catalogRows, badgesLookup, audienceSignals] = await Promise.all([
         deps.queryCatalog(),
         deps.queryBadges().catch(() => ({
@@ -1401,6 +1449,13 @@ export async function getHomeTrendingPayloadWithDeps(
           .queryAudienceSignals()
           .catch(() => [] as TrendingUserAnimeSignalRow[]),
       ]);
+
+      emitCacheDiagnostic({
+        domain: "home_trending",
+        event: "neon_query",
+        count: catalogRows.length,
+        durationMs: performance.now() - dbStart,
+      });
 
       const scored = scoreAndRankHomeTrending(
         catalogRows,
@@ -1417,11 +1472,14 @@ export async function getHomeTrendingPayloadWithDeps(
           generatedAt: nowMs,
           items: [],
         };
-        if (requestEpoch === trendingEpoch) {
-          ramTrendingPayload = {
-            payload: emptyPayload,
-            timestamp: Date.now(),
-          };
+        if (
+          requestEpoch === trendingEpoch &&
+          visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+        ) {
+          ramTrendingPayload = Object.assign(
+            { payload: emptyPayload, timestamp: Date.now() },
+            { visEpoch: visEpochBeforeRead },
+          );
         }
         return emptyPayload;
       }
@@ -1432,18 +1490,27 @@ export async function getHomeTrendingPayloadWithDeps(
         MAX_HOME_TRENDING_CACHE_ITEMS,
       );
 
-      if (requestEpoch === trendingEpoch) {
+      if (
+        requestEpoch === trendingEpoch &&
+        visEpochBeforeRead === getSharedPublicVisibilityEpoch()
+      ) {
         staleTrendingPayload = payload;
-        ramTrendingPayload = {
-          payload,
-          timestamp: Date.now(),
-        };
+        ramTrendingPayload = Object.assign(
+          { payload, timestamp: Date.now() },
+          { visEpoch: visEpochBeforeRead },
+        );
         if (payload.items.length > 0) {
           deps.scheduleWrite(
             deps.setRedisTrending(payload, activeFence),
             "setRedisHomeTrending",
           );
         }
+        emitCacheDiagnostic({
+          domain: "home_trending",
+          event: "rebuild",
+          count: payload.items.length,
+          durationMs: performance.now() - startMs,
+        });
       }
 
       return payload;
@@ -1453,7 +1520,7 @@ export async function getHomeTrendingPayloadWithDeps(
         err instanceof Error ? err.message : err,
       );
       if (!staleTrendingPayload) return null;
-      const visCtx = await resolveSafeTrendingVisibilityContext();
+      const visCtx = await resolveSafeTrendingVisibilityContext(options?.redisOverride);
       return {
         ...staleTrendingPayload,
         items: filterPublicAnimes(staleTrendingPayload.items, visCtx),
@@ -1474,8 +1541,18 @@ export async function getHomeTrendingItemsWithDeps(
   deps: HomeTrendingDeps = defaultHomeTrendingDeps,
   nowMs = Date.now(),
   maxItems = MAX_HOME_TRENDING_ITEMS,
+  options?: { redisOverride?: RedisEvalClient | null },
 ): Promise<SlimAnime[]> {
-  const payload = await getHomeTrendingPayloadWithDeps(deps, nowMs);
+  const effectiveDeps: HomeTrendingDeps =
+    deps === defaultHomeTrendingDeps && options?.redisOverride !== undefined
+      ? {
+          ...defaultHomeTrendingDeps,
+          getRedisTrending: () => getRedisHomeTrendingWithFence(options.redisOverride),
+          setRedisTrending: (payload, fence) =>
+            setRedisHomeTrending(payload, fence, options.redisOverride),
+        }
+      : deps;
+  const payload = await getHomeTrendingPayloadWithDeps(effectiveDeps, nowMs, options);
   if (!payload || !Array.isArray(payload.items) || payload.items.length === 0) {
     return [];
   }
@@ -1486,8 +1563,18 @@ export async function getHomeTrendingItemsWithDeps(
 export async function getHomeTrendingResult(
   nowMs = Date.now(),
   maxItems = MAX_HOME_TRENDING_ITEMS,
+  options?: { redisOverride?: RedisEvalClient | null },
 ): Promise<HomeTrendingResult> {
-  const payload = await getHomeTrendingPayloadWithDeps(defaultHomeTrendingDeps, nowMs);
+  const effectiveDeps: HomeTrendingDeps =
+    options?.redisOverride !== undefined
+      ? {
+          ...defaultHomeTrendingDeps,
+          getRedisTrending: () => getRedisHomeTrendingWithFence(options.redisOverride),
+          setRedisTrending: (payload, fence) =>
+            setRedisHomeTrending(payload, fence, options.redisOverride),
+        }
+      : defaultHomeTrendingDeps;
+  const payload = await getHomeTrendingPayloadWithDeps(effectiveDeps, nowMs, options);
   if (!payload || !Array.isArray(payload.items)) {
     return { ok: false, items: [] };
   }
@@ -1500,10 +1587,12 @@ export async function getHomeTrendingResult(
 
 export async function getHomeTrendingItems(
   nowMs = Date.now(),
+  options?: { redisOverride?: RedisEvalClient | null },
 ): Promise<SlimAnime[]> {
   return getHomeTrendingItemsWithDeps(
     defaultHomeTrendingDeps,
     nowMs,
     MAX_HOME_TRENDING_ITEMS,
+    options,
   );
 }

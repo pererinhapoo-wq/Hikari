@@ -1,6 +1,7 @@
 import { getSql, type Sql } from "@/lib/db";
 import {
   BLOCKED_ANILIST_IDS,
+  bumpSharedPublicVisibilityEpoch,
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
   isConfirmedDonghuaOrigin,
@@ -52,8 +53,14 @@ const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string
 
 export function invalidatePublicVisibilityCache(): void {
   visibilityCacheEpoch += 1;
+  bumpSharedPublicVisibilityEpoch();
   cachedVisibilityContext = null;
   inFlightVisibilityPromise = null;
+  emitCacheDiagnostic({
+    domain: "visibility",
+    event: "invalidation",
+    status: "local_cleared",
+  });
 }
 
 export async function invalidatePublicVisibilityCacheAsync(

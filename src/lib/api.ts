@@ -79,7 +79,9 @@ import {
   invalidateRedisPublicVisibility,
   invalidateRedisPublicPaginatedEpisodes,
   invalidateRedisHomePublicEpisodes,
+  invalidateRedisHomeRecentlyAdded,
   invalidateRedisPublicCatalogEpisodes,
+  invalidateRedisPublicCatalogAnimeOptions,
   invalidateRedisCatalogIndex,
   invalidateRedisCatalogSearch,
   invalidateRedisBrowse,
@@ -128,12 +130,14 @@ const ANILIST = "https://graphql.anilist.co";
 const JIKAN = "https://api.jikan.moe/v4";
 const KITSU = "https://kitsu.io/api/edge";
 
-async function getSafePublicVisibilityCtx(): Promise<VisibilityIndexContext> {
+async function getSafePublicVisibilityCtx(
+  redisOverride?: RedisEvalClient | null,
+): Promise<VisibilityIndexContext> {
   try {
     const { getServerPublicVisibilityContext } = await import(
       "@/lib/public-visibility-server"
     );
-    return await getServerPublicVisibilityContext();
+    return await getServerPublicVisibilityContext(undefined, { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -740,6 +744,7 @@ function applyLocalServerCatalogInvalidation(
   domainCaches.get("browse")?.clear();
   domainCaches.get("search")?.clear();
   domainCaches.get("adult")?.clear();
+  domainCaches.get("episodes")?.clear();
   adultL1Meta.clear();
   adultCatalogInFlight.clear();
   adultTagsInFlight.clear();
@@ -749,7 +754,7 @@ function applyLocalServerCatalogInvalidation(
   }).catch(() => {});
 
   import("@/lib/calendar-schedule.server").then((m) => {
-    m.invalidateLocalTodayScheduleCache();
+    m.invalidateLocalCalendarCaches();
   }).catch(() => {});
 
   import("@/lib/home-hero.server").then((m) => {
@@ -760,7 +765,20 @@ function applyLocalServerCatalogInvalidation(
     m.invalidateHomeTrendingLocalCache();
   }).catch(() => {});
 
+  import("@/lib/home-recently-added.server").then((m) => {
+    m.invalidateHomeRecentlyAddedLocalCache();
+  }).catch(() => {});
+
   const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+
+  import("@/lib/catalog-episodes").then((m) => {
+    m.invalidatePublicCatalogEpisodesLocalCache();
+    m.invalidateCatalogEpisodesLocalCache(...targetIds);
+  }).catch(() => {});
+
+  import("@/lib/home-episodes").then((m) => {
+    m.invalidateHomePublicEpisodesLocalCache();
+  }).catch(() => {});
 
   import("@/lib/news-api").then((m) => {
     m.invalidateConventionalNewsLocalCache();
@@ -774,6 +792,15 @@ function applyLocalServerCatalogInvalidation(
   import("@/lib/news-detail-data").then((m) => {
     m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined);
   }).catch(() => {});
+
+  import("@/lib/seo").then((m) => {
+    m.invalidateSitemapCache();
+  }).catch(() => {});
+
+  import("@/lib/public-visibility-server").then((m) => {
+    m.invalidatePublicVisibilityCache();
+  }).catch(() => {});
+
   const candidateDetailKeys = new Set<string>(
     targetIds.map((tid) => `detail:v7:${tid}`),
   );
@@ -798,6 +825,8 @@ function applyLocalServerCatalogInvalidation(
       flightKey.startsWith("search:") ||
       flightKey.startsWith("adult-catalog:") ||
       flightKey.startsWith("adult-tags:") ||
+      flightKey.startsWith("episodes:") ||
+      flightKey.startsWith("jikan-episodes:") ||
       (candidateDetailKeys.size === 0
         ? flightKey.startsWith("detail:")
         : candidateDetailKeys.has(flightKey))
@@ -807,7 +836,92 @@ function applyLocalServerCatalogInvalidation(
   }
 
   evictTrackedDomainKeys("credits", animeCreditsRamKeys, targetIds);
+  evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
   evictLocalJikanEpisodesCacheByIds(targetIds);
+
+  return targetIds;
+}
+
+async function applyLocalServerCatalogInvalidationAsync(
+  animeId?: string | null,
+  externalIds?: {
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    extraIds?: Array<string | number | null | undefined>;
+  },
+): Promise<string[]> {
+  domainCaches.get("home")?.clear();
+  domainCaches.get("calendar")?.clear();
+  domainCaches.get("browse")?.clear();
+  domainCaches.get("search")?.clear();
+  domainCaches.get("adult")?.clear();
+  domainCaches.get("episodes")?.clear();
+  adultL1Meta.clear();
+  adultCatalogInFlight.clear();
+  adultTagsInFlight.clear();
+
+  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+  const candidateDetailKeys = new Set<string>(
+    targetIds.map((tid) => `detail:v7:${tid}`),
+  );
+
+  const detailCache = domainCaches.get("detail");
+  if (detailCache) {
+    if (candidateDetailKeys.size > 0) {
+      for (const k of candidateDetailKeys) {
+        detailCache.delete(k);
+      }
+    } else {
+      detailCache.clear();
+    }
+  }
+
+  for (const flightKey of Array.from(inFlight.keys())) {
+    if (
+      flightKey.startsWith("home:") ||
+      flightKey.startsWith("calendar:") ||
+      flightKey.startsWith("today-raw:") ||
+      flightKey.startsWith("browse:") ||
+      flightKey.startsWith("search:") ||
+      flightKey.startsWith("adult-catalog:") ||
+      flightKey.startsWith("adult-tags:") ||
+      flightKey.startsWith("episodes:") ||
+      flightKey.startsWith("jikan-episodes:") ||
+      (candidateDetailKeys.size === 0
+        ? flightKey.startsWith("detail:")
+        : candidateDetailKeys.has(flightKey))
+    ) {
+      inFlight.delete(flightKey);
+    }
+  }
+
+  evictTrackedDomainKeys("credits", animeCreditsRamKeys, targetIds);
+  evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
+  evictLocalJikanEpisodesCacheByIds(targetIds);
+
+  await Promise.allSettled([
+    import("@/lib/catalog-server-overlay.server").then((m) => m.invalidateCatalogIndex()),
+    import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalCalendarCaches()),
+    import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
+    import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
+    import("@/lib/home-recently-added.server").then((m) => m.invalidateHomeRecentlyAddedLocalCache()),
+    import("@/lib/catalog-episodes").then((m) => {
+      m.invalidatePublicCatalogEpisodesLocalCache();
+      m.invalidateCatalogEpisodesLocalCache(...targetIds);
+    }),
+    import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+    import("@/lib/news-api").then((m) => m.invalidateConventionalNewsLocalCache()),
+    import("@/lib/news-calendar-rec").then((m) => {
+      m.invalidateNewsCalendarLocalCache();
+      m.invalidateRecommendationsLocalCache();
+    }),
+    import("@/lib/news-detail-data").then((m) =>
+      m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined),
+    ),
+    import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+    import("@/lib/public-visibility-server").then((m) => m.invalidatePublicVisibilityCache()),
+  ]);
 
   return targetIds;
 }
@@ -830,6 +944,10 @@ export function invalidateServerCatalogCaches(
   scheduleRedisBackgroundWrite(
     invalidateRedisHomeTrending(),
     "invalidateRedisHomeTrending",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisHomeRecentlyAdded(),
+    "invalidateRedisHomeRecentlyAdded",
   );
   scheduleRedisBackgroundWrite(
     invalidateRedisAdultCatalogAndTags(),
@@ -861,6 +979,50 @@ export interface CacheInvalidationReport {
   warnings?: string[];
 }
 
+export function mergeCacheInvalidationReports(
+  base: CacheInvalidationReport | undefined,
+  extras: Array<{
+    domain: string;
+    result?: { ok: boolean; error?: string } | CacheInvalidationReport | null;
+  }>,
+): CacheInvalidationReport {
+  const failedSet = new Set<string>(base?.failedDomains ?? []);
+  const retriedSet = new Set<string>(base?.retriedDomains ?? []);
+  const warningList = [...(base?.warnings ?? [])];
+
+  for (const extra of extras) {
+    const res = extra.result;
+    if (!res) continue;
+    if ("failedDomains" in res) {
+      for (const d of res.failedDomains ?? []) failedSet.add(d);
+      for (const d of res.retriedDomains ?? []) retriedSet.add(d);
+      for (const w of res.warnings ?? []) {
+        if (!warningList.includes(w)) warningList.push(w);
+      }
+      if (!res.ok && (!res.failedDomains || res.failedDomains.length === 0)) {
+        failedSet.add(extra.domain);
+      }
+    } else if (!res.ok) {
+      failedSet.add(extra.domain);
+      const extraError = (res as { error?: string }).error;
+      const msg = extraError
+        ? `Falha ao invalidar ${extra.domain}: ${extraError}`
+        : `Falha ao invalidar ${extra.domain}`;
+      if (!warningList.includes(msg)) warningList.push(msg);
+    }
+  }
+
+  const failedDomains = Array.from(failedSet);
+  const retriedDomains = Array.from(retriedSet);
+  return {
+    ok: failedDomains.length === 0,
+    clearedLocal: base?.clearedLocal ?? true,
+    ...(failedDomains.length > 0 ? { failedDomains } : {}),
+    ...(retriedDomains.length > 0 ? { retriedDomains } : {}),
+    ...(warningList.length > 0 ? { warnings: warningList } : {}),
+  };
+}
+
 export type CatalogInvalidationScope = "calendar" | "episodes" | "catalog" | "all";
 
 export async function invalidateSelectiveCatalogCachesAsync(
@@ -880,7 +1042,7 @@ export async function invalidateSelectiveCatalogCachesAsync(
 
   const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
 
-  // 1. Invalida caches RAM locais de acordo com o escopo
+  // 1. Invalida caches RAM locais de forma síncrona/aguardada antes de prosseguir
   if (scope === "calendar") {
     domainCaches.get("calendar")?.clear();
     for (const fk of Array.from(inFlight.keys())) {
@@ -888,28 +1050,46 @@ export async function invalidateSelectiveCatalogCachesAsync(
         inFlight.delete(fk);
       }
     }
-    import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalTodayScheduleCache()).catch(() => {});
-    import("@/lib/news-calendar-rec").then((m) => m.invalidateNewsCalendarLocalCache()).catch(() => {});
-    import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()).catch(() => {});
-    import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()).catch(() => {});
-    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
+    await Promise.allSettled([
+      import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalCalendarCaches()),
+      import("@/lib/news-calendar-rec").then((m) => m.invalidateNewsCalendarLocalCache()),
+      import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
+      import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
+      import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+    ]);
   } else if (scope === "episodes") {
     domainCaches.get("episodes")?.clear();
+    domainCaches.get("browse")?.clear();
+    domainCaches.get("search")?.clear();
     for (const fk of Array.from(inFlight.keys())) {
-      if (fk.startsWith("episodes:") || fk.startsWith("jikan-episodes:")) {
+      if (
+        fk.startsWith("episodes:") ||
+        fk.startsWith("jikan-episodes:") ||
+        fk.startsWith("browse:") ||
+        fk.startsWith("search:")
+      ) {
         inFlight.delete(fk);
       }
     }
     evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
     evictLocalJikanEpisodesCacheByIds(targetIds);
-    import("@/lib/catalog-episodes").then((m) => m.invalidatePublicCatalogEpisodesCache()).catch(() => {});
-    import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesCache()).catch(() => {});
-    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
+    await Promise.allSettled([
+      import("@/lib/catalog-episodes").then((m) => {
+        m.invalidatePublicCatalogEpisodesLocalCache();
+        m.invalidateCatalogEpisodesLocalCache(...targetIds);
+      }),
+      import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+      import("@/lib/home-recently-added.server").then((m) =>
+        m.invalidateHomeRecentlyAddedLocalCache(),
+      ),
+      import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
+      import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
+      import("@/lib/catalog-server-overlay.server").then((m) => m.invalidateCatalogIndex()),
+      import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+    ]);
   } else {
     // "catalog" ou "all"
-    applyLocalServerCatalogInvalidation(animeId, externalIds);
-    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
-    import("@/lib/public-visibility-server").then((m) => m.invalidatePublicVisibilityCache()).catch(() => {});
+    await applyLocalServerCatalogInvalidationAsync(animeId, externalIds);
   }
 
   // 2. Prepara tarefas de invalidação Redis correspondentes
@@ -931,9 +1111,14 @@ export async function invalidateSelectiveCatalogCachesAsync(
   } else if (scope === "episodes") {
     tasks.push(
       { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
-      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(undefined, undefined, redisOverride) },
+      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
+      { domain: "home_recently_added", execute: () => invalidateRedisHomeRecentlyAdded(redisOverride) },
       { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
+      { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
+      { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
+      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
+      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
     );
   } else {
@@ -943,14 +1128,16 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
       { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
       { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
-      { domain: "catalog_search", execute: () => invalidateRedisCatalogSearch(redisOverride) },
+      { domain: "catalog_search", execute: () => invalidateRedisCatalogSearch(undefined, redisOverride) },
       { domain: "browse", execute: () => invalidateRedisBrowse(redisOverride) },
       { domain: "public_search", execute: () => invalidateRedisPublicSearch(redisOverride) },
       { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
       { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
       { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
-      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(undefined, undefined, redisOverride) },
+      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
+      { domain: "home_recently_added", execute: () => invalidateRedisHomeRecentlyAdded(redisOverride) },
       { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
+      { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
       { domain: "public_visibility", execute: () => invalidateRedisPublicVisibility(redisOverride) },
       { domain: "adult_catalog", execute: () => invalidateRedisAdultCatalogAndTags(redisOverride) },
@@ -995,6 +1182,18 @@ export async function invalidateSelectiveCatalogCachesAsync(
       }
     }),
   );
+
+  emitCacheDiagnostic({
+    domain: "invalidation",
+    event: failedDomains.length === 0 ? "invalidation" : "redis_failure",
+    status: failedDomains.length === 0 ? "ok" : "partial_failure",
+    count: tasks.length,
+    meta: {
+      scope,
+      failedCount: failedDomains.length,
+      retriedCount: retriedDomains.length,
+    },
+  });
 
   return {
     ok: failedDomains.length === 0,
@@ -5623,6 +5822,9 @@ export const fetchHomeCatalog =
     async () => {
       const { todayKey } = getTodayRangeSaoPaulo();
       const key = `home:${todayKey}`;
+      const startedAt = performance.now();
+      let homeSourceStatus = "l1_hit";
+      const visCtxPromise = getSafePublicVisibilityCtx();
 
       const emAltaPromise = import("@/lib/home-trending.server")
         .then((m) => m.getHomeTrendingItems())
@@ -5646,15 +5848,17 @@ export const fetchHomeCatalog =
           }),
       );
 
-      const [rawCatalog, dbTodaySchedule, heroItems, emAltaItems] = await Promise.all([
+      const [rawCatalog, dbTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
-            const visCtx = await getSafePublicVisibilityCtx();
+            homeSourceStatus = "miss";
+            const visCtx = await visCtxPromise;
 
             // 2. Tenta Redis compartilhado (somente dados base válidos do AniList)
             const redisCatalog = await getRedisHomeCatalog(todayKey);
             if (redisCatalog) {
+              homeSourceStatus = "redis_hit";
               return {
                 ...redisCatalog,
                 todaySchedule: filterPublicAnimes(redisCatalog.todaySchedule, visCtx),
@@ -5682,6 +5886,7 @@ export const fetchHomeCatalog =
                 );
               }
               if (aniData?.trending?.length > 0) {
+                homeSourceStatus = "rebuild";
                 return aniData;
               }
             } catch (aniErr) {
@@ -5695,6 +5900,7 @@ export const fetchHomeCatalog =
             try {
               const jikanData = await fetchHomeFromJikan();
               if (jikanData?.trending?.length > 0) {
+                homeSourceStatus = "rebuild_jikan";
                 return jikanData;
               }
             } catch (jikanErr) {
@@ -5708,6 +5914,7 @@ export const fetchHomeCatalog =
             try {
               const kitsuData = await fetchHomeFromKitsu();
               if (kitsuData?.trending?.length > 0) {
+                homeSourceStatus = "rebuild_kitsu";
                 return kitsuData;
               }
             } catch (kitsuErr) {
@@ -5724,6 +5931,7 @@ export const fetchHomeCatalog =
               (catalog?.trending?.length ?? 0) > 0 &&
               catalog.source === "anilist",
             fallback: () => {
+              homeSourceStatus = "fallback";
               const fallback = getEmergencyFallbackCatalog();
               return {
                 ...fallback,
@@ -5749,6 +5957,7 @@ export const fetchHomeCatalog =
           }),
         heroPromise,
         emAltaPromise,
+        visCtxPromise,
       ]);
 
       // A programação de hoje vem exclusivamente de PostgreSQL (catalog_airing_schedule) + Redis.
@@ -5766,7 +5975,21 @@ export const fetchHomeCatalog =
         const { applyDbCatalogOverlayToHome } = await import(
           "@/lib/catalog-server-overlay.server"
         );
-        const overlaid = await applyDbCatalogOverlayToHome(catalog);
+        const overlaid = await applyDbCatalogOverlayToHome(catalog, {
+          visCtx: sharedVisCtx,
+        });
+        emitCacheDiagnostic({
+          domain: "home",
+          event:
+            homeSourceStatus === "l1_hit"
+              ? "l1_hit"
+              : homeSourceStatus === "redis_hit"
+                ? "l2_hit"
+                : "rebuild",
+          status: homeSourceStatus,
+          durationMs: performance.now() - startedAt,
+          count: overlaid.trending.length,
+        });
         return {
           ...overlaid,
           ...(heroItems.length > 0 ? { heroItems } : {}),
@@ -5774,19 +5997,25 @@ export const fetchHomeCatalog =
         };
       } catch (err) {
         console.warn("[Hikari] Falha ao mesclar catálogo do banco na Home:", err);
-        const visCtx = await getSafePublicVisibilityCtx();
+        emitCacheDiagnostic({
+          domain: "home",
+          event: "rebuild_failure",
+          status: homeSourceStatus,
+          durationMs: performance.now() - startedAt,
+          error: err instanceof Error ? err.message : String(err),
+        });
         return {
           ...catalog,
-          todaySchedule: filterPublicAnimes(catalog.todaySchedule, visCtx),
-          trending: filterPublicAnimes(catalog.trending, visCtx),
-          popular: filterPublicAnimes(catalog.popular, visCtx),
-          top: filterPublicAnimes(catalog.top, visCtx),
-          season: filterPublicAnimes(catalog.season, visCtx),
-          releases: filterPublicAnimes(catalog.releases, visCtx),
+          todaySchedule: filterPublicAnimes(catalog.todaySchedule, sharedVisCtx),
+          trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
+          popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
+          top: filterPublicAnimes(catalog.top, sharedVisCtx),
+          season: filterPublicAnimes(catalog.season, sharedVisCtx),
+          releases: filterPublicAnimes(catalog.releases, sharedVisCtx),
           ...(heroItems.length > 0
-            ? { heroItems: filterPublicAnimes(heroItems, visCtx) }
+            ? { heroItems: filterPublicAnimes(heroItems, sharedVisCtx) }
             : {}),
-          emAltaItems: filterPublicAnimes(emAltaItems, visCtx),
+          emAltaItems: filterPublicAnimes(emAltaItems, sharedVisCtx),
         };
       }
     },
@@ -6627,9 +6856,14 @@ async function runSearchCatalogQuery(
 
 export async function executeSearchCatalog(
   data: z.infer<typeof searchSchema>,
-  options?: { allowBlocked?: boolean },
+  options?: {
+    allowBlocked?: boolean;
+    redisOverride?: RedisEvalClient | null;
+    queryFn?: (normalized: SearchRequestParams) => Promise<SearchResult>;
+  },
 ): Promise<SearchResult> {
   const allowBlocked = Boolean(options?.allowBlocked);
+  const startedAt = performance.now();
   const normalizedData: SearchRequestParams = {
     q: data.q?.trim() || undefined,
     genre: data.genre?.trim() || undefined,
@@ -6642,15 +6876,18 @@ export async function executeSearchCatalog(
   };
 
   if (allowBlocked) {
-    const rawResult = await runSearchCatalogQuery(normalizedData, {
-      allowBlocked: true,
-    });
+    const rawResult = options?.queryFn
+      ? await options.queryFn(normalizedData)
+      : await runSearchCatalogQuery(normalizedData, {
+          allowBlocked: true,
+        });
     try {
       const { applyDbCatalogOverlayToSlimList } = await import(
         "@/lib/catalog-server-overlay.server"
       );
       const overlaid = await applyDbCatalogOverlayToSlimList(rawResult.items, {
         includeBlocked: true,
+        redisOverride: options?.redisOverride,
       });
       return {
         ...rawResult,
@@ -6676,29 +6913,42 @@ export async function executeSearchCatalog(
     page: normalizedData.page,
   };
 
+  let sourceStatus = "l1_hit";
   const result = await withCache<SearchResult>(
     key,
     async () => {
+      sourceStatus = "miss";
       try {
-        const l2Read = await getRedisPublicSearchWithFence(searchParams);
+        const l2Read = await getRedisPublicSearchWithFence(searchParams, {
+          redisOverride: options?.redisOverride,
+        });
         if (l2Read.status === "hit" && l2Read.data) {
+          sourceStatus = "redis_hit";
           return l2Read.data;
         }
-        const fresh = await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        const fresh = options?.queryFn
+          ? await options.queryFn(normalizedData)
+          : await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        sourceStatus = "rebuild";
         if (l2Read.status === "miss" && l2Read.gens && fresh.items.length > 0) {
           scheduleRedisBackgroundWrite(
-            setRedisPublicSearchWithFence(searchParams, fresh, l2Read.gens),
+            setRedisPublicSearchWithFence(searchParams, fresh, l2Read.gens, {
+              redisOverride: options?.redisOverride,
+            }),
             "setRedisPublicSearchWithFence",
           );
         }
         return fresh;
       } catch {
-        return runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        sourceStatus = "rebuild_fallback";
+        return options?.queryFn
+          ? options.queryFn(normalizedData)
+          : runSearchCatalogQuery(normalizedData, { allowBlocked: false });
       }
     },
     {
-      shouldCache: (result, stale) =>
-        result.items.length > 0 || !stale || stale.items.length === 0,
+      shouldCache: (res, stale) =>
+        res.items.length > 0 || !stale || stale.items.length === 0,
       fallback: () => ({
         items: [],
         page: normalizedData.page ?? 1,
@@ -6708,17 +6958,34 @@ export async function executeSearchCatalog(
     },
   );
 
-  const visCtx = await getSafePublicVisibilityCtx();
+  const visCtx = await getSafePublicVisibilityCtx(options?.redisOverride);
   const visibleCachedItems = filterPublicAnimes(result.items, visCtx);
 
   try {
     const { applyDbCatalogOverlayToSlimList } = await import(
       "@/lib/catalog-server-overlay.server"
     );
-    const overlaid = await applyDbCatalogOverlayToSlimList(visibleCachedItems);
+    const overlaid = await applyDbCatalogOverlayToSlimList(visibleCachedItems, {
+      visCtx,
+      redisOverride: options?.redisOverride,
+    });
+    const finalItems = sortByHasEpisodeFirst(overlaid);
+    emitCacheDiagnostic({
+      domain: "public_search",
+      event:
+        sourceStatus === "l1_hit"
+          ? "l1_hit"
+          : sourceStatus === "redis_hit"
+            ? "l2_hit"
+            : "rebuild",
+      status: sourceStatus,
+      count: finalItems.length,
+      durationMs: performance.now() - startedAt,
+      meta: { page: normalizedData.page ?? 1 },
+    });
     return {
       ...result,
-      items: sortByHasEpisodeFirst(overlaid),
+      items: finalItems,
     };
   } catch {
     return {
@@ -7787,9 +8054,11 @@ function isValidAnimeDetail(detail: Anime | null | undefined): detail is Anime {
 
 export async function executeFetchAnimeDetail(
   rawId: string,
-  options?: { allowBlocked?: boolean },
+  options?: { allowBlocked?: boolean; redisOverride?: RedisEvalClient | null },
 ): Promise<(Anime & { seasonNavigation?: SeasonNavigation }) | null> {
   const allowBlocked = Boolean(options?.allowBlocked);
+  const redisOverride = options?.redisOverride;
+  const startedAt = performance.now();
   let id = rawId?.trim() || "";
   if (!id) {
     return null;
@@ -7799,8 +8068,11 @@ export async function executeFetchAnimeDetail(
     id = id.replace("anilist-", "").trim();
   }
 
+  const initialVisCtx = allowBlocked
+    ? EMPTY_PUBLIC_VISIBILITY_CONTEXT
+    : await getSafePublicVisibilityCtx(redisOverride);
+
   if (!allowBlocked) {
-    const initialVisCtx = await getSafePublicVisibilityCtx();
     if (
       isPubliclyBlockedId(rawId, initialVisCtx) ||
       isPubliclyBlockedId(id, initialVisCtx)
@@ -7818,10 +8090,13 @@ export async function executeFetchAnimeDetail(
     if (!allowBlocked) {
       const localHit = inspectCache<Anime | null>(key);
       if (localHit.status === "fresh" && localHit.data) {
-        return filterPublicAnimeDetail(
-          localHit.data,
-          await getSafePublicVisibilityCtx(),
-        );
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "l1_hit",
+          status: "l1_hit",
+          durationMs: performance.now() - startedAt,
+        });
+        return filterPublicAnimeDetail(localHit.data, initialVisCtx);
       }
 
       let preAliases: string[] = [id];
@@ -7829,19 +8104,34 @@ export async function executeFetchAnimeDetail(
         const { resolveCatalogDetailAliasesForId } = await import(
           "@/lib/catalog-server-overlay.server"
         );
-        preAliases = await resolveCatalogDetailAliasesForId(id);
+        preAliases = await resolveCatalogDetailAliasesForId(id, {
+          visCtx: initialVisCtx,
+          redisOverride,
+        });
       } catch {
         preAliases = [id];
       }
 
-      const redisRead = await getRedisAnimeDetailWithFence(id, preAliases);
+      const redisRead = await getRedisAnimeDetailWithFence(
+        id,
+        preAliases,
+        redisOverride,
+      );
       if (redisRead.status === "hit" && redisRead.detail) {
-        const visCtx = await getSafePublicVisibilityCtx();
-        const filteredRedis = filterPublicAnimeDetail(redisRead.detail, visCtx);
+        const filteredRedis = filterPublicAnimeDetail(
+          redisRead.detail,
+          initialVisCtx,
+        );
         if (!filteredRedis) {
           return null;
         }
         toCache(key, filteredRedis);
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "l2_hit",
+          status: "redis_hit",
+          durationMs: performance.now() - startedAt,
+        });
         return filteredRedis;
       }
 
@@ -7858,14 +8148,13 @@ export async function executeFetchAnimeDetail(
         );
         const localDetail = await buildLocalAnimeFromDb(id, {
           includeBlocked: false,
+          visCtx: initialVisCtx,
+          redisOverride,
         });
         if (!localDetail) {
           return null;
         }
-        const filteredLocal = filterPublicAnimeDetail(
-          localDetail,
-          await getSafePublicVisibilityCtx(),
-        );
+        const filteredLocal = filterPublicAnimeDetail(localDetail, initialVisCtx);
         if (!filteredLocal) {
           return null;
         }
@@ -7873,12 +8162,19 @@ export async function executeFetchAnimeDetail(
           id,
           filteredLocal,
           localFence,
+          redisOverride,
         );
         if (writeStatus === "fenced") {
           evictLocalDetailCacheAliases(id, filteredLocal);
         } else {
           toCache(key, filteredLocal);
         }
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "rebuild",
+          status: "local_db",
+          durationMs: performance.now() - startedAt,
+        });
         return filteredLocal;
       } catch {
         return null;
@@ -7889,7 +8185,10 @@ export async function executeFetchAnimeDetail(
       const { buildLocalAnimeFromDb } = await import(
         "@/lib/catalog-server-overlay.server"
       );
-      return await buildLocalAnimeFromDb(id, { includeBlocked: true });
+      return await buildLocalAnimeFromDb(id, {
+        includeBlocked: true,
+        redisOverride,
+      });
     } catch {
       return null;
     }
@@ -7899,10 +8198,13 @@ export async function executeFetchAnimeDetail(
   if (!allowBlocked) {
     const localHit = inspectCache<Anime | null>(key);
     if (localHit.status === "fresh" && localHit.data) {
-      return filterPublicAnimeDetail(
-        localHit.data,
-        await getSafePublicVisibilityCtx(),
-      );
+      emitCacheDiagnostic({
+        domain: "anime_detail",
+        event: "l1_hit",
+        status: "l1_hit",
+        durationMs: performance.now() - startedAt,
+      });
+      return filterPublicAnimeDetail(localHit.data, initialVisCtx);
     }
   }
 
@@ -7920,6 +8222,8 @@ export async function executeFetchAnimeDetail(
       );
       return await applyDbCatalogOverlayToDetail(null, id, {
         includeBlocked: allowBlocked,
+        ...(allowBlocked ? {} : { visCtx: initialVisCtx }),
+        redisOverride,
       });
     } catch {
       return null;
@@ -7983,7 +8287,11 @@ export async function executeFetchAnimeDetail(
           const overlaid = await applyDbCatalogOverlayToDetail(
             kitsuFallback,
             id,
-            { includeBlocked: allowBlocked },
+            {
+              includeBlocked: allowBlocked,
+              ...(allowBlocked ? {} : { visCtx: initialVisCtx }),
+              redisOverride,
+            },
           );
           if (!overlaid) {
             return null;
@@ -7999,10 +8307,7 @@ export async function executeFetchAnimeDetail(
         } catch {
           return allowBlocked
             ? kitsuFallback
-            : filterPublicAnimeDetail(
-                kitsuFallback,
-                await getSafePublicVisibilityCtx(),
-              );
+            : filterPublicAnimeDetail(kitsuFallback, initialVisCtx);
         }
       }
       return await resolveDbFallbackOnce();
@@ -8693,19 +8998,34 @@ export async function executeFetchAnimeDetail(
         const { resolveCatalogDetailAliasesForId } = await import(
           "@/lib/catalog-server-overlay.server"
         );
-        preAliases = await resolveCatalogDetailAliasesForId(id);
+        preAliases = await resolveCatalogDetailAliasesForId(id, {
+          visCtx: initialVisCtx,
+          redisOverride,
+        });
       } catch {
         preAliases = [id];
       }
 
-      const redisRead = await getRedisAnimeDetailWithFence(id, preAliases);
+      const redisRead = await getRedisAnimeDetailWithFence(
+        id,
+        preAliases,
+        redisOverride,
+      );
       if (redisRead.status === "hit" && redisRead.detail) {
-        const visCtx = await getSafePublicVisibilityCtx();
-        const filteredHit = filterPublicAnimeDetail(redisRead.detail, visCtx);
+        const filteredHit = filterPublicAnimeDetail(
+          redisRead.detail,
+          initialVisCtx,
+        );
         if (ctx && !ctx.isCurrentFlight()) {
           flightState.fenced = true;
           evictLocalDetailCacheAliases(id, redisRead.detail);
         }
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "l2_hit",
+          status: "redis_hit",
+          durationMs: performance.now() - startedAt,
+        });
         return filteredHit;
       }
 
@@ -8729,22 +9049,18 @@ export async function executeFetchAnimeDetail(
         );
         finalDetail = await applyDbCatalogOverlayToDetail(fresh, id, {
           includeBlocked: false,
+          visCtx: initialVisCtx,
+          redisOverride,
         });
       } catch {
-        finalDetail = filterPublicAnimeDetail(
-          fresh,
-          await getSafePublicVisibilityCtx(),
-        );
+        finalDetail = filterPublicAnimeDetail(fresh, initialVisCtx);
       }
 
       if (!finalDetail) {
         return null;
       }
 
-      finalDetail = filterPublicAnimeDetail(
-        finalDetail,
-        await getSafePublicVisibilityCtx(),
-      );
+      finalDetail = filterPublicAnimeDetail(finalDetail, initialVisCtx);
       if (!finalDetail) {
         return null;
       }
@@ -8759,6 +9075,7 @@ export async function executeFetchAnimeDetail(
         id,
         finalDetail,
         activeFence,
+        redisOverride,
       );
       if (primaryWrite === "fenced" || (ctx && !ctx.isCurrentFlight())) {
         flightState.fenced = true;
@@ -8788,6 +9105,7 @@ export async function executeFetchAnimeDetail(
             aliasId,
             finalDetail,
             activeFence,
+            redisOverride,
           );
           if (aliasWrite === "fenced" || (ctx && !ctx.isCurrentFlight())) {
             flightState.fenced = true;
@@ -8797,6 +9115,12 @@ export async function executeFetchAnimeDetail(
         }
       }
 
+      emitCacheDiagnostic({
+        domain: "anime_detail",
+        event: "rebuild",
+        status: "ok",
+        durationMs: performance.now() - startedAt,
+      });
       return finalDetail;
     },
     {
@@ -8819,10 +9143,7 @@ export async function executeFetchAnimeDetail(
     },
   );
 
-  return filterPublicAnimeDetail(
-    cachedResult,
-    await getSafePublicVisibilityCtx(),
-  );
+  return filterPublicAnimeDetail(cachedResult, initialVisCtx);
 }
 
 export const fetchAnimeDetail = createServerFn({
@@ -9029,286 +9350,279 @@ const browseSchema =
       z.string().optional(),
   });
 
-export const fetchBrowse =
-  createServerFn({
-    method: "GET",
-  })
-    .validator(
-      browseSchema,
-    )
-    .handler(
-      async ({
-        data,
-      }) => {
-        const page =
-          data.page ?? 1;
+export async function executeBrowseCatalog(
+  data: z.infer<typeof browseSchema>,
+  options?: {
+    allowBlocked?: boolean;
+    redisOverride?: RedisEvalClient | null;
+    fetchFreshFn?: (params: {
+      section: "popular" | "season" | "top" | "trending";
+      season: "WINTER" | "SPRING" | "SUMMER" | "FALL";
+      year: number;
+      genre?: string;
+      page: number;
+      visCtx: VisibilityIndexContext;
+    }) => Promise<SearchResult>;
+  },
+): Promise<SearchResult> {
+  const startedAt = performance.now();
+  const page = data.page ?? 1;
+  const current = currentAnimeSeason();
+  const season = data.season ?? current.season;
+  const year = data.year ?? current.year;
+  const genre = data.genre?.trim() || undefined;
+  const allowBlocked = Boolean(options?.allowBlocked);
 
-        const current =
-          currentAnimeSeason();
+  const browseParams = {
+    section: data.section,
+    season,
+    year,
+    genre,
+    page,
+  };
 
-        const season =
-          data.season ??
-          current.season;
+  const visCtx = allowBlocked
+    ? EMPTY_PUBLIC_VISIBILITY_CONTEXT
+    : await getSafePublicVisibilityCtx(options?.redisOverride);
 
-        const year =
-          data.year ??
-          current.year;
+  const runBrowseSource = async (): Promise<SearchResult> => {
+    if (options?.fetchFreshFn) {
+      return options.fetchFreshFn({
+        ...browseParams,
+        visCtx,
+      });
+    }
 
-        const genre =
-          data.genre?.trim() || undefined;
+    const sortMap = {
+      popular: "POPULARITY_DESC",
+      top: "SCORE_DESC",
+      trending: "TRENDING_DESC",
+      season: "POPULARITY_DESC",
+    } as const;
 
-        const browseParams = {
-          section: data.section,
+    try {
+      const isSeason = data.section === "season";
+      const res = await anilistGraphQL<{
+        Page: {
+          pageInfo: { hasNextPage: boolean };
+          media: AniMedia[];
+        };
+      }>(
+        isSeason
+          ? `
+        query BrowseSeason(
+          $page: Int,
+          $sort: [MediaSort],
+          $season: MediaSeason,
+          $year: Int
+        ) {
+          Page(
+            page: $page,
+            perPage: 24
+          ) {
+            pageInfo {
+              hasNextPage
+            }
+
+            media(
+              type: ANIME,
+              sort: $sort,
+              season: $season,
+              seasonYear: $year
+            ) {
+              ${CARD_FIELDS}
+            }
+          }
+        }
+        `
+          : `
+        query Browse(
+          $page: Int,
+          $sort: [MediaSort],
+          $genre: String
+        ) {
+          Page(
+            page: $page,
+            perPage: 24
+          ) {
+            pageInfo {
+              hasNextPage
+            }
+
+            media(
+              type: ANIME,
+              sort: $sort,
+              genre: $genre
+            ) {
+              ${CARD_FIELDS}
+            }
+          }
+        }
+        `,
+        isSeason
+          ? {
+              page,
+              sort: [sortMap.season],
+              season,
+              year,
+            }
+          : {
+              page,
+              sort: [sortMap[data.section]],
+              genre,
+            },
+      );
+
+      const mapped = (res.Page.media ?? [])
+        .filter((anime) => !isAdultAnime(anime))
+        .map(mapAniSlim);
+
+      return {
+        items: allowBlocked ? mapped : filterPublicAnimes(mapped, visCtx),
+        page,
+        hasNext: Boolean(res.Page.pageInfo?.hasNextPage),
+        source: "anilist" as const,
+      };
+    } catch {
+      try {
+        const path =
+          data.section === "top"
+            ? `/top/anime?page=${page}&limit=24`
+            : data.section === "popular"
+              ? `/top/anime?filter=bypopularity&page=${page}&limit=24`
+              : data.section === "season"
+                ? `/seasons/${year}/${season.toLowerCase()}?page=${page}&limit=24`
+                : `/seasons/now?page=${page}&limit=24`;
+
+        const json = await jikanFetch<{
+          pagination?: { has_next_page?: boolean };
+          data?: JikanAnime[];
+        }>(path);
+
+        const mappedJikan = (json.data ?? []).map(mapJikanSlim);
+        const scopedJikan =
+          data.section === "season"
+            ? mappedJikan.filter(
+                (item) =>
+                  (!item.season || item.season.toUpperCase() === season) &&
+                  (!item.year || item.year === year),
+              )
+            : mappedJikan;
+
+        return {
+          items: allowBlocked ? scopedJikan : filterPublicAnimes(scopedJikan, visCtx),
+          page,
+          hasNext: Boolean(json.pagination?.has_next_page),
+          source: "jikan" as const,
+        };
+      } catch {
+        return await fetchBrowseFromKitsu(
+          data.section,
+          page,
+          genre,
           season,
           year,
-          genre,
-          page,
-        };
-
-        const result = await withCache<SearchResult>(
-          key,
-          async () => {
-            let l2Read: Awaited<ReturnType<typeof getRedisBrowseWithFence>> | null = null;
-            try {
-              l2Read = await getRedisBrowseWithFence(browseParams);
-              if (l2Read.status === "hit" && l2Read.data) {
-                return l2Read.data;
-              }
-            } catch {
-              l2Read = null;
-            }
-
-            const fetchFresh = async (): Promise<SearchResult> => {
-            const visCtxInner = await getSafePublicVisibilityCtx();
-            const sortMap = {
-              popular:
-                "POPULARITY_DESC",
-
-              top:
-                "SCORE_DESC",
-
-              trending:
-                "TRENDING_DESC",
-
-              season:
-                "POPULARITY_DESC",
-            } as const;
-
-            try {
-              const isSeason =
-                data.section ===
-                "season";
-
-              const result =
-                await anilistGraphQL<{
-                  Page: {
-                    pageInfo: {
-                      hasNextPage: boolean;
-                    };
-
-                    media: AniMedia[];
-                  };
-                }>(
-                  isSeason
-                    ? `
-                query BrowseSeason(
-                  $page: Int,
-                  $sort: [MediaSort],
-                  $season: MediaSeason,
-                  $year: Int
-                ) {
-                  Page(
-                    page: $page,
-                    perPage: 24
-                  ) {
-                    pageInfo {
-                      hasNextPage
-                    }
-
-                    media(
-                      type: ANIME,
-                      sort: $sort,
-                      season: $season,
-                      seasonYear: $year
-                    ) {
-                      ${CARD_FIELDS}
-                    }
-                  }
-                }
-                `
-                    : `
-                query Browse(
-                  $page: Int,
-                  $sort: [MediaSort],
-                  $genre: String
-                ) {
-                  Page(
-                    page: $page,
-                    perPage: 24
-                  ) {
-                    pageInfo {
-                      hasNextPage
-                    }
-
-                    media(
-                      type: ANIME,
-                      sort: $sort,
-                      genre: $genre
-                    ) {
-                      ${CARD_FIELDS}
-                    }
-                  }
-                }
-                `,
-                  isSeason
-                    ? {
-                        page,
-
-                        sort: [
-                          sortMap.season,
-                        ],
-
-                        season,
-
-                        year,
-                      }
-                    : {
-                        page,
-
-                        sort: [
-                          sortMap[
-                            data.section
-                          ],
-                        ],
-
-                        genre,
-                      },
-                );
-
-              return {
-                items: filterPublicAnimes(
-                  (
-                    result.Page
-                      .media ?? []
-                  )
-                    .filter(
-                      (anime) =>
-                        !isAdultAnime(
-                          anime,
-                        ),
-                    )
-                    .map(
-                      mapAniSlim,
-                    ),
-                  visCtxInner,
-                ),
-
-                page,
-
-                hasNext:
-                  Boolean(
-                    result.Page
-                      .pageInfo
-                      ?.hasNextPage,
-                  ),
-
-                source:
-                  "anilist" as const,
-              };
-            } catch {
-              try {
-                const path =
-                  data.section ===
-                  "top"
-                    ? `/top/anime?page=${page}&limit=24`
-                    : data.section ===
-                        "popular"
-                      ? `/top/anime?filter=bypopularity&page=${page}&limit=24`
-                      : data.section === "season"
-                        ? `/seasons/${year}/${season.toLowerCase()}?page=${page}&limit=24`
-                        : `/seasons/now?page=${page}&limit=24`;
-
-                const json =
-                  await jikanFetch<{
-                    pagination?: {
-                      has_next_page?: boolean;
-                    };
-
-                    data?: JikanAnime[];
-                  }>(path);
-
-                const mappedJikan = (json.data ?? []).map(mapJikanSlim);
-                const items = filterPublicAnimes(
-                  data.section === "season"
-                    ? mappedJikan.filter(
-                        (item) =>
-                          (!item.season ||
-                            item.season.toUpperCase() === season) &&
-                          (!item.year || item.year === year),
-                      )
-                    : mappedJikan,
-                  visCtxInner,
-                );
-
-                return {
-                  items,
-
-                  page,
-
-                  hasNext:
-                    Boolean(
-                      json.pagination
-                        ?.has_next_page,
-                    ),
-
-                  source:
-                    "jikan" as const,
-                };
-              } catch {
-                return await fetchBrowseFromKitsu(
-                  data.section,
-                  page,
-                  genre,
-                  season,
-                  year,
-                );
-              }
-            };
-
-            const freshResult = await fetchFresh();
-            if (l2Read && l2Read.status === "miss" && l2Read.gens && freshResult.items.length > 0) {
-              scheduleRedisBackgroundWrite(
-                setRedisBrowseWithFence(browseParams, freshResult, l2Read.gens),
-                "setRedisBrowseWithFence",
-              );
-            }
-            return freshResult;
-          },
-          {
-            shouldCache: (result, stale) =>
-              result.items.length > 0 ||
-              !stale ||
-              stale.items.length === 0,
-          },
+          { allowBlocked },
         );
+      }
+    }
+  };
 
-        const visCtx = await getSafePublicVisibilityCtx();
-        const visibleItems = filterPublicAnimes(result.items, visCtx);
+  if (allowBlocked) {
+    const rawResult = await runBrowseSource();
+    try {
+      const { applyDbCatalogOverlayToSlimList } = await import(
+        "@/lib/catalog-server-overlay.server"
+      );
+      const overlaid = await applyDbCatalogOverlayToSlimList(rawResult.items, {
+        includeBlocked: true,
+        redisOverride: options?.redisOverride,
+      });
+      return {
+        ...rawResult,
+        items: sortByHasEpisodeFirst(overlaid),
+      };
+    } catch {
+      return rawResult;
+    }
+  }
 
-        try {
-          const { applyDbCatalogOverlayToSlimList } = await import(
-            "@/lib/catalog-server-overlay.server"
-          );
-          const overlaid = await applyDbCatalogOverlayToSlimList(visibleItems);
-          return {
-            ...result,
-            items: sortByHasEpisodeFirst(overlaid),
-          };
-        } catch {
-          return {
-            ...result,
-            items: visibleItems,
-          };
+  const key = `browse:v2:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
+  let sourceStatus = "l1_hit";
+
+  const result = await withCache<SearchResult>(
+    key,
+    async () => {
+      sourceStatus = "miss";
+      let l2Read: Awaited<ReturnType<typeof getRedisBrowseWithFence>> | null = null;
+      try {
+        l2Read = await getRedisBrowseWithFence(browseParams, {
+          redisOverride: options?.redisOverride,
+        });
+        if (l2Read.status === "hit" && l2Read.data) {
+          sourceStatus = "redis_hit";
+          return l2Read.data;
         }
-      },
+      } catch {
+        l2Read = null;
+      }
+
+      const freshResult = await runBrowseSource();
+      sourceStatus = "rebuild";
+      if (l2Read && l2Read.status === "miss" && l2Read.gens && freshResult.items.length > 0) {
+        scheduleRedisBackgroundWrite(
+          setRedisBrowseWithFence(browseParams, freshResult, l2Read.gens, {
+            redisOverride: options?.redisOverride,
+          }),
+          "setRedisBrowseWithFence",
+        );
+      }
+      return freshResult;
+    },
+    {
+      shouldCache: (res, stale) =>
+        res.items.length > 0 || !stale || stale.items.length === 0,
+    },
+  );
+
+  const visibleItems = filterPublicAnimes(result.items, visCtx);
+
+  try {
+    const { applyDbCatalogOverlayToSlimList } = await import(
+      "@/lib/catalog-server-overlay.server"
     );
+    const overlaid = await applyDbCatalogOverlayToSlimList(visibleItems, {
+      visCtx,
+      redisOverride: options?.redisOverride,
+    });
+    const finalItems = sortByHasEpisodeFirst(overlaid);
+    emitCacheDiagnostic({
+      domain: "browse",
+      event:
+        sourceStatus === "l1_hit"
+          ? "l1_hit"
+          : sourceStatus === "redis_hit"
+            ? "l2_hit"
+            : "rebuild",
+      status: sourceStatus,
+      count: finalItems.length,
+      durationMs: performance.now() - startedAt,
+      meta: { section: data.section, page },
+    });
+    return {
+      ...result,
+      items: finalItems,
+    };
+  } catch {
+    return {
+      ...result,
+      items: visibleItems,
+    };
+  }
+}
+
+export const fetchBrowse = createServerFn({
+  method: "GET",
+})
+  .validator(browseSchema)
+  .handler(async ({ data }) => executeBrowseCatalog(data));

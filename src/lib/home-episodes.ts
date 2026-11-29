@@ -1,4 +1,4 @@
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import {
   FIRST_PLAYABLE_VIDEO_URL_SQL,
   PLAYABLE_EPISODE_SQL_CONDITION,
@@ -7,13 +7,16 @@ import {
 } from "@/lib/catalog-episodes";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
+  emitCacheDiagnostic,
   getRedisHomePublicEpisodesWithFence,
   setRedisHomePublicEpisodes,
   invalidateRedisHomePublicEpisodes,
   scheduleRedisBackgroundWrite,
   type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
 import {
+  getSharedPublicVisibilityEpoch,
   isPubliclyBlockedAnime,
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
@@ -73,6 +76,7 @@ const MAX_HOME_EPISODES_L1_ENTRIES = 50;
 
 interface HomeEpisodesCacheEntry {
   timestamp: number;
+  visEpoch: number;
   data: HomeEpisodesResult;
 }
 
@@ -80,10 +84,14 @@ const clientHomeEpisodesCache = new Map<string, HomeEpisodesCacheEntry>();
 const clientHomeEpisodesInFlight = new Map<string, Promise<HomeEpisodesResult>>();
 let homePublicEpisodesCacheEpoch = 0;
 
-export function invalidateHomePublicEpisodesCache(): void {
+export function invalidateHomePublicEpisodesLocalCache(): void {
   homePublicEpisodesCacheEpoch += 1;
   clientHomeEpisodesCache.clear();
   clientHomeEpisodesInFlight.clear();
+}
+
+export function invalidateHomePublicEpisodesCache(): void {
+  invalidateHomePublicEpisodesLocalCache();
   void invalidateRedisHomePublicEpisodes().catch(() => {});
   invalidatePublicCatalogEpisodesCache();
   import("@/lib/home-hero.server")
@@ -97,14 +105,12 @@ export function invalidateHomePublicEpisodesCache(): void {
 export async function invalidateHomePublicEpisodesCacheAsync(options?: {
   skipHeroAndTrending?: boolean;
   redisOverride?: RedisEvalClient | null;
-}): Promise<void> {
-  homePublicEpisodesCacheEpoch += 1;
-  clientHomeEpisodesCache.clear();
-  clientHomeEpisodesInFlight.clear();
+}): Promise<RedisInvalidationResult> {
+  invalidateHomePublicEpisodesLocalCache();
 
-  await Promise.allSettled([
+  const [homeRes] = await Promise.all([
     invalidateRedisHomePublicEpisodes(options?.redisOverride),
-    invalidatePublicCatalogEpisodesCacheAsync(),
+    invalidatePublicCatalogEpisodesCacheAsync(options?.redisOverride),
     ...(options?.skipHeroAndTrending
       ? []
       : [
@@ -118,6 +124,8 @@ export async function invalidateHomePublicEpisodesCacheAsync(options?: {
           ),
         ]),
   ]);
+
+  return homeRes;
 }
 
 function filterHomeEpisodeRows(
@@ -144,13 +152,24 @@ function filterHomeEpisodeRows(
 async function queryHomePublicEpisodesFromDb(
   limit: number,
   offset: number,
+  options?: {
+    visCtx?: VisibilityIndexContext;
+    redisOverride?: RedisEvalClient | null;
+    sqlOverride?: Sql;
+  },
 ): Promise<HomeEpisodesResult> {
   try {
-    const sql = await getSql();
-    const { getServerPublicVisibilityContext } = await import(
-      "@/lib/public-visibility-server"
-    );
-    const visCtx = await getServerPublicVisibilityContext(sql);
+    const dbStart = performance.now();
+    const sql = options?.sqlOverride ?? (await getSql());
+    let visCtx = options?.visCtx;
+    if (!visCtx) {
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+      visCtx = await getServerPublicVisibilityContext(undefined, {
+        redisOverride: options?.redisOverride,
+      });
+    }
 
     const canonicalAnimeGroupExpr = `COALESCE(
       CASE WHEN a."anilistId" IS NOT NULL THEN 'anilist:' || a."anilistId"::text END,
@@ -333,6 +352,13 @@ async function queryHomePublicEpisodesFromDb(
     }));
 
     const episodes = filterHomeEpisodeRows(mapped, visCtx);
+    emitCacheDiagnostic({
+      domain: "home_episodes",
+      event: "neon_query",
+      count: episodes.length,
+      durationMs: performance.now() - dbStart,
+      meta: { limit, offset },
+    });
 
     return {
       status: episodes.length > 0 ? "success" : "empty",
@@ -354,6 +380,7 @@ export async function executeGetHomePublicEpisodes(options?: {
   limit?: number;
   offset?: number;
   redisOverride?: RedisEvalClient | null;
+  sqlOverride?: Sql;
 }): Promise<HomeEpisodesResult> {
   const limit =
     typeof options?.limit === "number" && options.limit > 0
@@ -366,28 +393,21 @@ export async function executeGetHomePublicEpisodes(options?: {
 
   const cacheKey = `${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
-
-  const { getServerPublicVisibilityContext } = await import(
-    "@/lib/public-visibility-server"
-  );
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   const now = Date.now();
   const cached = clientHomeEpisodesCache.get(cacheKey);
   if (
     cached &&
+    cached.visEpoch === currentVisEpoch &&
     now - cached.timestamp < HOME_PUBLIC_EPISODES_CACHE_TTL_MS
   ) {
-    const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
-    const filtered = filterHomeEpisodeRows(cached.data.episodes, visCtx);
-    if (filtered.length === cached.data.episodes.length) {
-      return cached.data;
-    }
-    return {
-      ...cached.data,
-      status: filtered.length > 0 ? "success" : cached.data.status === "error" ? "error" : "empty",
-      episodes: filtered,
-      total: filtered.length,
-    };
+    emitCacheDiagnostic({
+      domain: "home_episodes",
+      event: "l1_hit",
+      key: cacheKey,
+    });
+    return cached.data;
   }
 
   const existingFlight = clientHomeEpisodesInFlight.get(cacheKey);
@@ -398,7 +418,12 @@ export async function executeGetHomePublicEpisodes(options?: {
   const requestEpoch = homePublicEpisodesCacheEpoch;
   let flightRef: Promise<HomeEpisodesResult> | null = null;
   const currentFlight = (async (): Promise<HomeEpisodesResult> => {
+    const startMs = performance.now();
     try {
+      const { getServerPublicVisibilityContext } = await import(
+        "@/lib/public-visibility-server"
+      );
+
       const redisRead = await getRedisHomePublicEpisodesWithFence(
         limit,
         offset,
@@ -406,6 +431,7 @@ export async function executeGetHomePublicEpisodes(options?: {
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
           filtered.length === redisRead.data.episodes.length
@@ -421,28 +447,56 @@ export async function executeGetHomePublicEpisodes(options?: {
                 episodes: filtered,
                 total: filtered.length,
               };
-        if (requestEpoch === homePublicEpisodesCacheEpoch) {
+        if (
+          requestEpoch === homePublicEpisodesCacheEpoch &&
+          visEpochAfterRead === getSharedPublicVisibilityEpoch()
+        ) {
           if (clientHomeEpisodesCache.size >= MAX_HOME_EPISODES_L1_ENTRIES) {
             const firstKey = clientHomeEpisodesCache.keys().next().value;
             if (firstKey !== undefined) clientHomeEpisodesCache.delete(firstKey);
           }
           clientHomeEpisodesCache.set(cacheKey, {
             data: normalizedHit,
+            visEpoch: visEpochAfterRead,
             timestamp: Date.now(),
           });
         }
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "l2_hit",
+          key: cacheKey,
+          durationMs: performance.now() - startMs,
+        });
         return normalizedHit;
       }
 
+      emitCacheDiagnostic({
+        domain: "home_episodes",
+        event: "miss",
+        key: cacheKey,
+        status: redisRead.status,
+      });
+
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryHomePublicEpisodesFromDb(limit, offset);
-      if (result.status !== "error" && requestEpoch === homePublicEpisodesCacheEpoch) {
+      const result = await queryHomePublicEpisodesFromDb(limit, offset, {
+        visCtx,
+        redisOverride,
+        sqlOverride: options?.sqlOverride,
+      });
+      if (
+        result.status !== "error" &&
+        requestEpoch === homePublicEpisodesCacheEpoch &&
+        visEpochOnRebuild === getSharedPublicVisibilityEpoch()
+      ) {
         if (clientHomeEpisodesCache.size >= MAX_HOME_EPISODES_L1_ENTRIES) {
           const firstKey = clientHomeEpisodesCache.keys().next().value;
           if (firstKey !== undefined) clientHomeEpisodesCache.delete(firstKey);
         }
         clientHomeEpisodesCache.set(cacheKey, {
           data: result,
+          visEpoch: visEpochOnRebuild,
           timestamp: Date.now(),
         });
         if (redisRead.fence) {
@@ -458,6 +512,13 @@ export async function executeGetHomePublicEpisodes(options?: {
             "setRedisHomePublicEpisodes",
           );
         }
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "rebuild",
+          key: cacheKey,
+          count: result.total,
+          durationMs: performance.now() - startMs,
+        });
       }
       return result;
     } finally {

@@ -5,12 +5,16 @@ import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql, withTransaction } from "@/lib/db";
 import {
   loadAllSettingsFromDb,
-  saveSettingsToDb,
-  invalidatePublicSettingsCache,
+  saveSettingsWithInvalidation,
+  invalidatePublicSettingsCacheAsync,
 } from "@/lib/settings/settings.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
+import {
+  invalidateServerCatalogCachesAsync,
+  mergeCacheInvalidationReports,
+} from "@/lib/api";
 import { sanitizePlayableVideoUrl } from "@/lib/published-episodes";
 import { syncCatalogEpisodeSlotsToSources } from "@/lib/sources";
 import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
@@ -781,20 +785,30 @@ export const Route = createFileRoute("/api/admin/backup")({
             }
 
             // Importação de Configurações se houver
+            let settingsInvalidation: { ok: boolean; error?: string } | undefined;
             if (settingsMap && typeof settingsMap === "object") {
-              await saveSettingsToDb(settingsMap as any);
+              const savedSettings = await saveSettingsWithInvalidation(settingsMap as any);
+              settingsInvalidation = savedSettings.cacheInvalidation;
               importedSettings = Object.keys(settingsMap).length;
             }
 
             // Invalidação geral de caches
-            await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
-            await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
+            const epRes = await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
+            const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
+            const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
             const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-            await invalidateSitemapCacheAsync();
-            const cacheInvalidation = await invalidateServerCatalogCachesAsync(undefined, {
+            const sitemapRes = await invalidateSitemapCacheAsync();
+            const baseInvalidation = await invalidateServerCatalogCachesAsync(undefined, {
               extraIds: Array.from(affectedAnimeIds),
             });
-            invalidatePublicSettingsCache();
+            const finalSettingsRes = await invalidatePublicSettingsCacheAsync();
+            const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+              { domain: "catalog_episodes", result: epRes },
+              { domain: "home_episodes", result: homeEpRes },
+              { domain: "home_recently_added", result: recentRes },
+              { domain: "sitemap", result: sitemapRes },
+              { domain: "public_settings", result: settingsInvalidation ?? finalSettingsRes },
+            ]);
 
             return Response.json({
               ok: true,
