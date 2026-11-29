@@ -3,8 +3,8 @@ import { getBearerToken } from "@/lib/auth/client";
 import type { Comment } from "@/components/comments/EpisodeCommentsSection";
 import type { TypingViewPayload } from "@/components/comments/useCommentTyping";
 
-const POLL_UPDATES_INTERVAL_MS = 3000;
-const MAX_POLL_BACKOFF_MS = 15000;
+const POLL_UPDATES_INTERVAL_MS = 20000;
+const MAX_POLL_BACKOFF_MS = 60000;
 
 export interface PendingCommentSummary {
   id: string;

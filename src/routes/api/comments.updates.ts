@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
+import { getRedisRoomLatestTs } from "@/lib/redis";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -45,6 +46,32 @@ export const Route = createFileRoute("/api/comments/updates")({
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
           const currentUserId = apiUser?.id ?? null;
+
+          // Etapa 3: Verificar no Redis se houve novos comentários desde 'since'
+          let shortCircuitEmpty = false;
+          try {
+            const latestTs = await getRedisRoomLatestTs(animeId, episodeId);
+            if (latestTs !== null && latestTs <= sinceDate.getTime()) {
+              shortCircuitEmpty = true;
+            }
+          } catch {
+            // Fallback para Neon em caso de erro no Redis
+          }
+
+          if (shortCircuitEmpty) {
+            const typing = includeTyping
+              ? await getTypingViewForViewer(sql, { animeId, episodeId, viewerUserId: currentUserId })
+              : null;
+            const serverTime = new Date().toISOString();
+            return Response.json(
+              {
+                items: [],
+                serverTime,
+                ...(typing ? { typing } : {}),
+              },
+              { headers: NO_STORE_HEADERS },
+            );
+          }
 
           const [rawPollRows, typing] = await Promise.all([
             sql.query(

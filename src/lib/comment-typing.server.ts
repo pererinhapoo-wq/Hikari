@@ -1,4 +1,8 @@
 import { type Sql } from "@/lib/db";
+import {
+  getRedisTypingStatus,
+  setRedisTypingStatus as setRedisTyping,
+} from "@/lib/redis";
 
 export const TYPING_TTL_MS = 4500;
 
@@ -132,7 +136,19 @@ export async function getTypingViewForViewer(
     viewerUserId: string | null;
   },
 ): Promise<TypingViewPayload> {
-  const typers = await queryRoomTypers(sql, params.animeId, params.episodeId);
+  const room = normalizeTypingRoom(params.animeId, params.episodeId);
+  if (!room) {
+    return { isTyping: false, typingCount: 0, expiresInMs: 0 };
+  }
+
+  // Tenta Redis primeiro (fail-open)
+  const redisView = await getRedisTypingStatus(room.animeId, room.episodeId, params.viewerUserId);
+  if (redisView !== null) {
+    return redisView;
+  }
+
+  // Fallback para Neon PostgreSQL
+  const typers = await queryRoomTypers(sql, room.animeId, room.episodeId);
   return computeTypingView(typers, params.viewerUserId);
 }
 
@@ -146,7 +162,13 @@ export async function setTypingStatus(
   },
 ): Promise<void> {
   const { animeId, episodeId, userId, active } = params;
+  const room = normalizeTypingRoom(animeId, episodeId);
+  if (!room) return;
 
+  // Atualiza Redis em background/fail-open
+  void setRedisTyping(room.animeId, room.episodeId, userId, active).catch(() => {});
+
+  // Atualiza Neon (fallback / fonte definitiva)
   if (active) {
     await sql.query(
       `
@@ -169,8 +191,8 @@ export async function setTypingStatus(
           "expiresAt" = CURRENT_TIMESTAMP + interval '4500 milliseconds',
           "updatedAt" = CURRENT_TIMESTAMP
       `,
-      [animeId, episodeId, userId],
-    );
+      [room.animeId, room.episodeId, userId],
+    ).catch(() => {});
   } else {
     await sql.query(
       `
@@ -179,7 +201,8 @@ export async function setTypingStatus(
           and "episodeId" = $2
           and "userId" = $3
       `,
-      [animeId, episodeId, userId],
-    );
+      [room.animeId, room.episodeId, userId],
+    ).catch(() => {});
   }
 }
+

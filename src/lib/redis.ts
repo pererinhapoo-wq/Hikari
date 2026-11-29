@@ -4306,6 +4306,153 @@ export interface RedisHealthPingResult {
   error?: string;
 }
 
+export interface TypingViewPayload {
+  isTyping: boolean;
+  typingCount: number;
+  expiresInMs: number;
+}
+
+const TYPING_REDIS_KEY_PREFIX = "hikari:comments:typing:v1:";
+const ROOM_VER_REDIS_KEY_PREFIX = "hikari:comments:roomver:v1:";
+const ROOM_TS_REDIS_KEY_PREFIX = "hikari:comments:roomts:v1:";
+
+export async function getRedisTypingStatus(
+  animeId: string,
+  episodeId: string,
+  viewerUserId: string | null,
+): Promise<TypingViewPayload | null> {
+  if (!redisClient || typeof window !== "undefined") return null;
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  if (!cleanAnime) return null;
+  const key = `${TYPING_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+  const now = Date.now();
+
+  try {
+    const pipe = redisClient.pipeline();
+    pipe.zremrangebyscore(key, 0, now);
+    pipe.zrange<Array<string | number>>(key, 0, -1, { withScores: true });
+    const results = await withRedisTimeout(
+      pipe.exec<[number, Array<string | number>]>(),
+      "getRedisTypingStatus",
+    );
+
+    const rawList = results?.[1];
+    if (!Array.isArray(rawList)) return null;
+
+    const activeTypers: Array<{ userId: string; remainingMs: number }> = [];
+    for (let i = 0; i < rawList.length; i += 2) {
+      const userId = String(rawList[i] ?? "");
+      const score = Number(rawList[i + 1]) || 0;
+      const remainingMs = Math.max(0, score - now);
+      if (userId && remainingMs > 0) {
+        activeTypers.push({ userId, remainingMs });
+      }
+    }
+
+    const others = viewerUserId
+      ? activeTypers.filter((t) => t.userId !== viewerUserId)
+      : activeTypers;
+
+    if (others.length === 0) {
+      return {
+        isTyping: false,
+        typingCount: 0,
+        expiresInMs: 0,
+      };
+    }
+
+    const maxRemaining = Math.max(...others.map((t) => t.remainingMs));
+    return {
+      isTyping: true,
+      typingCount: others.length,
+      expiresInMs: Math.max(400, Math.min(4500, Math.ceil(maxRemaining))),
+    };
+  } catch (err) {
+    console.warn("[redis] Aviso ao buscar status de digitação no Redis (fallback para DB):", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+export async function setRedisTypingStatus(
+  animeId: string,
+  episodeId: string,
+  userId: string,
+  active: boolean,
+): Promise<boolean> {
+  if (!redisClient || typeof window !== "undefined") return false;
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  const cleanUser = userId?.trim();
+  if (!cleanAnime || !cleanUser) return false;
+  const key = `${TYPING_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+
+  try {
+    if (active) {
+      const expiresAt = Date.now() + 4500;
+      const pipe = redisClient.pipeline();
+      pipe.zadd(key, { score: expiresAt, member: cleanUser });
+      pipe.expire(key, 60);
+      await withRedisTimeout(pipe.exec(), "setRedisTypingStatus.add");
+    } else {
+      await withRedisTimeout(
+        redisClient.zrem(key, cleanUser),
+        "setRedisTypingStatus.rem",
+      );
+    }
+    return true;
+  } catch (err) {
+    console.warn("[redis] Aviso ao atualizar status de digitação no Redis:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+export async function bumpRedisRoomVersion(
+  animeId: string,
+  episodeId: string,
+): Promise<void> {
+  if (!redisClient || typeof window !== "undefined") return;
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  if (!cleanAnime) return;
+  const tsKey = `${ROOM_TS_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+  const verKey = `${ROOM_VER_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+  const now = Date.now();
+
+  try {
+    const pipe = redisClient.pipeline();
+    pipe.set(tsKey, String(now), { ex: 3600 });
+    pipe.incr(verKey);
+    pipe.expire(verKey, 3600);
+    scheduleRedisBackgroundWrite(pipe.exec(), "bumpRedisRoomVersion");
+  } catch (err) {
+    console.warn("[redis] Aviso ao atualizar versão da sala no Redis:", err instanceof Error ? err.message : err);
+  }
+}
+
+export async function getRedisRoomLatestTs(
+  animeId: string,
+  episodeId: string,
+): Promise<number | null> {
+  if (!redisClient || typeof window !== "undefined") return null;
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  if (!cleanAnime) return null;
+  const tsKey = `${ROOM_TS_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+
+  try {
+    const val = await withRedisTimeout(
+      redisClient.get<string | number>(tsKey),
+      "getRedisRoomLatestTs",
+    );
+    const num = Number(val);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  } catch (err) {
+    console.warn("[redis] Aviso ao buscar timestamp da sala no Redis:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
   if (typeof window !== "undefined" || !redisClient) {
     return {
@@ -4354,4 +4501,6 @@ export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
     };
   }
 }
+
+
 

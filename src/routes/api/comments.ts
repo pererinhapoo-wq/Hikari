@@ -12,6 +12,7 @@ import {
   resolveAnimeCandidateIdsFromDb,
   resolveEquivalentEpisodeIdsFromDb,
 } from "@/lib/anime-identity";
+import { bumpRedisRoomVersion } from "@/lib/redis";
 
 export const Route = createFileRoute("/api/comments")({
   server: {
@@ -810,6 +811,8 @@ export const Route = createFileRoute("/api/comments")({
             userId: apiUser.id,
             active: false,
           }).catch(() => {});
+
+          void bumpRedisRoomVersion(targetAnimeId, targetEpisodeId);
 
           // Busca perfil para obter o nick
           const profileCheck = await sql.query(
