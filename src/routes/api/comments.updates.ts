@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
-import { getRedisRoomLatestTs } from "@/lib/redis";
+import { getRedisRoomSyncState, setRedisCacheSyncedAt } from "@/lib/redis";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -47,11 +47,19 @@ export const Route = createFileRoute("/api/comments/updates")({
           const apiUser = await resolveApiUser(request, sql);
           const currentUserId = apiUser?.id ?? null;
 
-          // Etapa 3: Verificar no Redis se houve novos comentários desde 'since'
+          // Etapa 3: Verificar no Redis se cacheSyncedAt é recente e roomts <= since
           let shortCircuitEmpty = false;
           try {
-            const latestTs = await getRedisRoomLatestTs(animeId, episodeId);
-            if (latestTs !== null && latestTs <= sinceDate.getTime()) {
+            const syncState = await getRedisRoomSyncState(animeId, episodeId);
+            const now = Date.now();
+            const MAX_CACHE_AGE_MS = 45000; // 45 segundos de janela de frescor avaliando cacheSyncedAt
+
+            if (
+              syncState.roomts !== null &&
+              syncState.cacheSyncedAt !== null &&
+              (now - syncState.cacheSyncedAt) <= MAX_CACHE_AGE_MS &&
+              syncState.roomts <= sinceDate.getTime()
+            ) {
               shortCircuitEmpty = true;
             }
           } catch {
@@ -72,6 +80,9 @@ export const Route = createFileRoute("/api/comments/updates")({
               { headers: NO_STORE_HEADERS },
             );
           }
+
+          // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
+          void setRedisCacheSyncedAt(animeId, episodeId, Date.now()).catch(() => {});
 
           const [rawPollRows, typing] = await Promise.all([
             sql.query(

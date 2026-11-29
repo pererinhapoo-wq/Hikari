@@ -4407,6 +4407,13 @@ export async function setRedisTypingStatus(
   }
 }
 
+const CACHE_SYNC_REDIS_KEY_PREFIX = "hikari:comments:sync:v1:";
+
+export interface RoomSyncState {
+  roomts: number | null;
+  cacheSyncedAt: number | null;
+}
+
 export async function bumpRedisRoomVersion(
   animeId: string,
   episodeId: string,
@@ -4417,6 +4424,7 @@ export async function bumpRedisRoomVersion(
   if (!cleanAnime) return;
   const tsKey = `${ROOM_TS_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
   const verKey = `${ROOM_VER_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+  const syncKey = `${CACHE_SYNC_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
   const now = Date.now();
 
   try {
@@ -4424,9 +4432,68 @@ export async function bumpRedisRoomVersion(
     pipe.set(tsKey, String(now), { ex: 3600 });
     pipe.incr(verKey);
     pipe.expire(verKey, 3600);
+    // Invalida o cacheSyncedAt para forçar re-verificação/reconciliação após mutação
+    pipe.del(syncKey);
     scheduleRedisBackgroundWrite(pipe.exec(), "bumpRedisRoomVersion");
   } catch (err) {
     console.warn("[redis] Aviso ao atualizar versão da sala no Redis:", err instanceof Error ? err.message : err);
+  }
+}
+
+export async function getRedisRoomSyncState(
+  animeId: string,
+  episodeId: string,
+): Promise<RoomSyncState> {
+  if (!redisClient || typeof window !== "undefined") {
+    return { roomts: null, cacheSyncedAt: null };
+  }
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  if (!cleanAnime) {
+    return { roomts: null, cacheSyncedAt: null };
+  }
+  const tsKey = `${ROOM_TS_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+  const syncKey = `${CACHE_SYNC_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+
+  try {
+    const pipe = redisClient.pipeline();
+    pipe.get<string | number>(tsKey);
+    pipe.get<string | number>(syncKey);
+    const results = await withRedisTimeout(
+      pipe.exec<[string | number | null, string | number | null]>(),
+      "getRedisRoomSyncState",
+    );
+
+    const roomtsVal = Number(results?.[0]);
+    const syncVal = Number(results?.[1]);
+
+    return {
+      roomts: Number.isFinite(roomtsVal) && roomtsVal > 0 ? roomtsVal : null,
+      cacheSyncedAt: Number.isFinite(syncVal) && syncVal > 0 ? syncVal : null,
+    };
+  } catch (err) {
+    console.warn("[redis] Aviso ao buscar estado de sincronização da sala no Redis:", err instanceof Error ? err.message : err);
+    return { roomts: null, cacheSyncedAt: null };
+  }
+}
+
+export async function setRedisCacheSyncedAt(
+  animeId: string,
+  episodeId: string,
+  syncedAt: number,
+): Promise<void> {
+  if (!redisClient || typeof window !== "undefined") return;
+  const cleanAnime = animeId?.trim();
+  const cleanEp = (episodeId?.trim() || "anime");
+  if (!cleanAnime) return;
+  const syncKey = `${CACHE_SYNC_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+
+  try {
+    const pipe = redisClient.pipeline();
+    pipe.set(syncKey, String(syncedAt), { ex: 3600 });
+    scheduleRedisBackgroundWrite(pipe.exec(), "setRedisCacheSyncedAt");
+  } catch (err) {
+    console.warn("[redis] Aviso ao atualizar cacheSyncedAt no Redis:", err instanceof Error ? err.message : err);
   }
 }
 
@@ -4434,23 +4501,8 @@ export async function getRedisRoomLatestTs(
   animeId: string,
   episodeId: string,
 ): Promise<number | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
-  const cleanAnime = animeId?.trim();
-  const cleanEp = (episodeId?.trim() || "anime");
-  if (!cleanAnime) return null;
-  const tsKey = `${ROOM_TS_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
-
-  try {
-    const val = await withRedisTimeout(
-      redisClient.get<string | number>(tsKey),
-      "getRedisRoomLatestTs",
-    );
-    const num = Number(val);
-    return Number.isFinite(num) && num > 0 ? num : null;
-  } catch (err) {
-    console.warn("[redis] Aviso ao buscar timestamp da sala no Redis:", err instanceof Error ? err.message : err);
-    return null;
-  }
+  const state = await getRedisRoomSyncState(animeId, episodeId);
+  return state.roomts;
 }
 
 export async function pingRedisHealth(): Promise<RedisHealthPingResult> {

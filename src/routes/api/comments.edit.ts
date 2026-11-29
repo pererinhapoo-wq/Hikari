@@ -6,6 +6,7 @@ import {
   buildBannedCommentResponse,
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
+import { bumpRedisRoomVersion } from "@/lib/redis";
 
 export const Route = createFileRoute("/api/comments/edit")({
   server: {
@@ -54,7 +55,7 @@ export const Route = createFileRoute("/api/comments/edit")({
           // Busca o comentário no banco
           const commentCheck = await sql.query(
             `
-              select "id", "userId", "content", "isSpoiler", "parentId"
+              select "id", "userId", "content", "isSpoiler", "parentId", "animeId", "episodeId"
               from "comment"
               where "id" = $1
               limit 1
@@ -137,6 +138,8 @@ export const Route = createFileRoute("/api/comments/edit")({
               updatedAt: new Date().toISOString(),
             };
 
+            void bumpRedisRoomVersion(targetComment.animeId, targetComment.episodeId);
+
             return Response.json({
               comment: {
                 id: String(updated.id),
@@ -160,6 +163,8 @@ export const Route = createFileRoute("/api/comments/edit")({
               `,
               [commentId],
             );
+
+            void bumpRedisRoomVersion(targetComment.animeId, targetComment.episodeId);
 
             return Response.json({
               success: true,

@@ -6,6 +6,7 @@ import {
   buildBannedCommentResponse,
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
+import { bumpRedisRoomVersion } from "@/lib/redis";
 
 const ALLOWED_REPORT_REASONS = new Set([
   "spam",
@@ -74,7 +75,7 @@ export const Route = createFileRoute("/api/comments/moderation")({
           // Verifica se o comentário existe
           const commentCheck = await sql.query(
             `
-              select "id", "userId", "isSpoiler"
+              select "id", "userId", "isSpoiler", "animeId", "episodeId"
               from "comment"
               where "id" = $1
               limit 1
@@ -92,6 +93,8 @@ export const Route = createFileRoute("/api/comments/moderation")({
               { status: 404 },
             );
           }
+
+          const targetComment = commentRows[0];
 
           if (action === "spoiler") {
             if (!isAdmin) {
@@ -118,6 +121,8 @@ export const Route = createFileRoute("/api/comments/moderation")({
               `,
               [targetSpoilerState, commentId],
             );
+
+            void bumpRedisRoomVersion(targetComment.animeId, targetComment.episodeId);
 
             return Response.json({
               success: true,
