@@ -182,7 +182,7 @@ export async function queryHomeRecentlyAddedFromDb(
 ): Promise<HomeRecentlyAddedResult> {
   try {
     const sql = sqlOverride ?? (await getSql());
-    const visCtx = await resolveSafePublicVisibilityContext(sql);
+    const visCtx = await resolveSafePublicVisibilityContext(sqlOverride);
 
     const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 2;
     const dubbedCondition = buildEpisodeDubbedSqlCondition("e", "cs", "a");

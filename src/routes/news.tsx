@@ -4,7 +4,6 @@ import {
   stripSearchParams,
   useNavigate,
 } from "@tanstack/react-router";
-import { createServerFn } from "@tanstack/react-start";
 
 import {
   ArrowLeft,
@@ -24,10 +23,17 @@ import {
 } from "react";
 
 import { NewsSyncImage } from "@/components/NewsSyncImage";
+import { CALENDAR_TIMEZONE } from "@/lib/calendar-timezone";
 import {
   fetchAutomaticNews,
   type AutomaticNewsItem,
 } from "@/lib/news-api";
+import {
+  fetchAnimeCalendarServer,
+  fetchAnimeRecommendationsServer,
+  type AnimeCalendarItem,
+  type AnimeRecommendationItem,
+} from "@/lib/news-calendar-rec";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 
 export const Route = createFileRoute(
@@ -56,348 +62,27 @@ export const Route = createFileRoute(
 
 const NEWS_PER_PAGE = 8;
 
-type AnimeCalendarItem = {
-  id: number;
-  episode: number;
-  airingAt: number;
-  title: string;
-  image: string;
-  coverImage: string;
-};
-
-type AnimeRecommendationItem = {
-  id: number;
-  title: string;
-  image: string;
-};
-
-type CrunchyrollRelease = {
-  slug: string;
-  airingAt: number;
-  episode?: number;
-};
-
-const fetchCrunchyrollCalendar = createServerFn({
-  method: "GET",
-}).handler(async () => {
-  try {
-    const response = await fetch(
-      "https://www.crunchyroll.com/simulcastcalendar?filter=premium",
-      {
-        cache: "no-store",
-        headers: {
-          Accept: "text/html,application/xhtml+xml",
-          "User-Agent": "Hikari/1.0 (anime calendar)",
-        },
-        signal: AbortSignal.timeout(12000),
-      },
-    );
-
-    if (!response.ok) return [];
-
-    const html = await response.text();
-    const slugMatches = Array.from(
-      html.matchAll(/data-slug=["']([^"']+)["']/gi),
-    );
-
-    const releases: CrunchyrollRelease[] = [];
-
-    for (let index = 0; index < slugMatches.length; index += 1) {
-      const match = slugMatches[index];
-      const slug = match[1]?.trim();
-      const start = match.index ?? -1;
-
-      if (!slug || start < 0 || slug === "showSlug") continue;
-
-      const nextStart =
-        slugMatches[index + 1]?.index ?? html.length;
-      const block = html.slice(start, nextStart);
-
-      const datetime = block.match(
-        /<time[^>]+datetime=["']([^"']+)["'][^>]*>/i,
-      )?.[1];
-
-      if (!datetime) continue;
-
-      const timestamp = Date.parse(datetime);
-      if (Number.isNaN(timestamp)) continue;
-
-      const episodeMatch = block.match(
-        /\b(?:Episode|Episódio)\s+(\d+(?:\.\d+)?)\b/i,
-      );
-
-      releases.push({
-        slug,
-        airingAt: Math.floor(timestamp / 1000),
-        episode: episodeMatch?.[1]
-          ? Number(episodeMatch[1])
-          : undefined,
-      });
-    }
-
-    const unique = new Map<string, CrunchyrollRelease>();
-
-    for (const release of releases) {
-      const key = `${release.slug}:${release.episode ?? ""}:${release.airingAt}`;
-      if (!unique.has(key)) unique.set(key, release);
-    }
-
-    return Array.from(unique.values());
-  } catch {
-    return [];
-  }
-});
-
-function normalizeCalendarTitle(value: string) {
-  return value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/season\s*\d+/g, "")
-    .replace(/\bpart\s*\d+\b/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function slugToCalendarTitle(slug: string) {
-  return normalizeCalendarTitle(
-    slug.replace(/-/g, " "),
-  );
-}
-
-function findCrunchyrollRelease(
-  title: string,
-  episode: number,
-  releases: CrunchyrollRelease[],
-) {
-  const target = normalizeCalendarTitle(title);
-  if (!target) return undefined;
-
-  const candidates = releases.filter((release) => {
-    if (release.episode && release.episode !== episode) return false;
-
-    const slug = slugToCalendarTitle(release.slug);
-    return (
-      slug === target ||
-      slug.includes(target) ||
-      target.includes(slug)
-    );
-  });
-
-  return candidates[0];
-}
-
 async function fetchAnimeCalendar(): Promise<AnimeCalendarItem[]> {
-  const now = Math.floor(Date.now() / 1000);
-  const sevenDays = now + 7 * 24 * 60 * 60;
-
-  const query = `
-    query ($airingAtGreater: Int, $airingAtLesser: Int) {
-      Page(perPage: 20) {
-        airingSchedules(
-          airingAt_greater: $airingAtGreater
-          airingAt_lesser: $airingAtLesser
-          sort: TIME
-        ) {
-          airingAt
-          episode
-          media {
-            id
-            title {
-              english
-              romaji
-            }
-            bannerImage
-            coverImage {
-              extraLarge
-              large
-            }
-          }
-        }
-      }
-    }
-  `;
-
-  try {
-    const response = await fetch("https://graphql.anilist.co", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        query,
-        variables: {
-          airingAtGreater: now,
-          airingAtLesser: sevenDays,
-        },
-      }),
-    });
-
-    if (!response.ok) return [];
-
-    const data = await response.json();
-    const schedules = data?.data?.Page?.airingSchedules;
-
-    if (!Array.isArray(schedules)) return [];
-
-    const crunchyrollReleases =
-      await fetchCrunchyrollCalendar();
-
-    return schedules
-      .filter(
-        (item: any) =>
-          item?.media &&
-          (item.media.title?.english || item.media.title?.romaji) &&
-          item?.airingAt &&
-          item?.episode,
-      )
-      .map((item: any) => {
-        const title =
-          item.media.title?.english?.trim() ||
-          item.media.title?.romaji?.trim() ||
-          "Anime";
-        const episode = Number(item.episode);
-        const crunchyrollRelease = findCrunchyrollRelease(
-          title,
-          episode,
-          crunchyrollReleases,
-        );
-
-        return {
-        id: Number(item.media.id),
-        episode,
-        airingAt:
-          crunchyrollRelease?.airingAt ??
-          Number(item.airingAt),
-        title:
-          item.media.title?.english?.trim() ||
-          item.media.title?.romaji?.trim() ||
-          "Anime",
-        image:
-          item.media.bannerImage ||
-          item.media.coverImage?.extraLarge ||
-          item.media.coverImage?.large ||
-          "",
-        coverImage:
-          item.media.coverImage?.extraLarge ||
-          item.media.coverImage?.large ||
-          item.media.bannerImage ||
-          "",
-        };
-      })
-      .filter((item: AnimeCalendarItem) => item.image)
-      .slice(0, 12);
-  } catch {
-    return [];
-  }
+  return fetchAnimeCalendarServer({
+    data: {
+      timezone: CALENDAR_TIMEZONE,
+    },
+  });
 }
 
 async function fetchAnimeRecommendations(
   animeIds: number[],
 ): Promise<AnimeRecommendationItem[]> {
-  const ids = Array.from(new Set(animeIds))
-    .filter((id) => Number.isFinite(id) && id > 0)
-    .slice(0, 6);
-
-  if (!ids.length) return [];
-
-  const fields = `
-    id
-    title {
-      english
-      romaji
-    }
-    coverImage {
-      extraLarge
-      large
-    }
-    isAdult
-  `;
-
-  const mediaQueries = ids
-    .map((id, index) => `
-      media${index}: Media(id: ${id}) {
-        recommendations(perPage: 6) {
-          nodes {
-            rating
-            mediaRecommendation {
-              ${fields}
-            }
-          }
-        }
-      }
-    `)
-    .join("\n");
-
-  const query = `
-    query {
-      ${mediaQueries}
-    }
-  `;
-
-  try {
-    const response = await fetch("https://graphql.anilist.co", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ query }),
-    });
-
-    if (!response.ok) return [];
-
-    const data = await response.json();
-    const result: AnimeRecommendationItem[] = [];
-    const seen = new Set<number>();
-
-    for (let index = 0; index < ids.length; index += 1) {
-      const nodes = data?.data?.[`media${index}`]?.recommendations?.nodes;
-
-      if (!Array.isArray(nodes)) continue;
-
-      for (const node of nodes) {
-        const media = node?.mediaRecommendation;
-        const id = Number(media?.id);
-        const title =
-          media?.title?.english?.trim() ||
-          media?.title?.romaji?.trim() ||
-          "Anime";
-        const image =
-          media?.coverImage?.extraLarge ||
-          media?.coverImage?.large ||
-          "";
-
-        if (
-          !id ||
-          seen.has(id) ||
-          media?.isAdult ||
-          !image ||
-          !title
-        ) {
-          continue;
-        }
-
-        seen.add(id);
-        result.push({
-          id,
-          title,
-          image,
-        });
-
-        if (result.length >= 8) break;
-      }
-
-      if (result.length >= 8) break;
-    }
-
-    return result;
-  } catch {
-    return [];
-  }
+  return fetchAnimeRecommendationsServer({
+    data: {
+      animeIds,
+    },
+  });
 }
 
 function formatCalendarDate(timestamp: number) {
   return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: CALENDAR_TIMEZONE,
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
@@ -406,6 +91,7 @@ function formatCalendarDate(timestamp: number) {
 
 function formatCalendarDayName(timestamp: number) {
   const value = new Intl.DateTimeFormat("pt-BR", {
+    timeZone: CALENDAR_TIMEZONE,
     weekday: "long",
   }).format(new Date(timestamp * 1000));
 
@@ -414,6 +100,7 @@ function formatCalendarDayName(timestamp: number) {
 
 function formatCalendarTime(timestamp: number) {
   return new Intl.DateTimeFormat("pt-BR", {
+    timeZone: CALENDAR_TIMEZONE,
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,

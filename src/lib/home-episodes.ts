@@ -69,18 +69,21 @@ export interface HomeEpisodesResult {
 }
 
 const HOME_PUBLIC_EPISODES_CACHE_TTL_MS = 180 * 1000; // 180 segundos
+const MAX_HOME_EPISODES_L1_ENTRIES = 50;
 
-let cachedHomePublicEpisodesResult: {
-  data: HomeEpisodesResult;
+interface HomeEpisodesCacheEntry {
   timestamp: number;
-} | null = null;
-let homePublicEpisodesInFlightPromise: Promise<HomeEpisodesResult> | null = null;
+  data: HomeEpisodesResult;
+}
+
+const clientHomeEpisodesCache = new Map<string, HomeEpisodesCacheEntry>();
+const clientHomeEpisodesInFlight = new Map<string, Promise<HomeEpisodesResult>>();
 let homePublicEpisodesCacheEpoch = 0;
 
 export function invalidateHomePublicEpisodesCache(): void {
   homePublicEpisodesCacheEpoch += 1;
-  cachedHomePublicEpisodesResult = null;
-  homePublicEpisodesInFlightPromise = null;
+  clientHomeEpisodesCache.clear();
+  clientHomeEpisodesInFlight.clear();
   void invalidateRedisHomePublicEpisodes().catch(() => {});
   invalidatePublicCatalogEpisodesCache();
   import("@/lib/home-hero.server")
@@ -96,11 +99,11 @@ export async function invalidateHomePublicEpisodesCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
 }): Promise<void> {
   homePublicEpisodesCacheEpoch += 1;
-  cachedHomePublicEpisodesResult = null;
-  homePublicEpisodesInFlightPromise = null;
+  clientHomeEpisodesCache.clear();
+  clientHomeEpisodesInFlight.clear();
 
   await Promise.allSettled([
-    invalidateRedisHomePublicEpisodes(),
+    invalidateRedisHomePublicEpisodes(options?.redisOverride),
     invalidatePublicCatalogEpisodesCacheAsync(),
     ...(options?.skipHeroAndTrending
       ? []
@@ -350,57 +353,59 @@ async function queryHomePublicEpisodesFromDb(
 export async function executeGetHomePublicEpisodes(options?: {
   limit?: number;
   offset?: number;
+  redisOverride?: RedisEvalClient | null;
 }): Promise<HomeEpisodesResult> {
   const limit =
     typeof options?.limit === "number" && options.limit > 0
-      ? options.limit
+      ? Math.floor(options.limit)
       : 10000;
   const offset =
     typeof options?.offset === "number" && options.offset >= 0
-      ? options.offset
+      ? Math.floor(options.offset)
       : 0;
 
-  if (limit !== 10000 || offset !== 0) {
-    return queryHomePublicEpisodesFromDb(limit, offset);
-  }
+  const cacheKey = `${limit}:${offset}`;
+  const redisOverride = options?.redisOverride;
 
   const { getServerPublicVisibilityContext } = await import(
     "@/lib/public-visibility-server"
   );
 
   const now = Date.now();
+  const cached = clientHomeEpisodesCache.get(cacheKey);
   if (
-    cachedHomePublicEpisodesResult &&
-    now - cachedHomePublicEpisodesResult.timestamp < HOME_PUBLIC_EPISODES_CACHE_TTL_MS
+    cached &&
+    now - cached.timestamp < HOME_PUBLIC_EPISODES_CACHE_TTL_MS
   ) {
-    const visCtx = await getServerPublicVisibilityContext();
-    const filtered = filterHomeEpisodeRows(
-      cachedHomePublicEpisodesResult.data.episodes,
-      visCtx,
-    );
-    if (filtered.length === cachedHomePublicEpisodesResult.data.episodes.length) {
-      return cachedHomePublicEpisodesResult.data;
+    const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+    const filtered = filterHomeEpisodeRows(cached.data.episodes, visCtx);
+    if (filtered.length === cached.data.episodes.length) {
+      return cached.data;
     }
     return {
-      ...cachedHomePublicEpisodesResult.data,
-      status: filtered.length > 0 ? "success" : cachedHomePublicEpisodesResult.data.status === "error" ? "error" : "empty",
+      ...cached.data,
+      status: filtered.length > 0 ? "success" : cached.data.status === "error" ? "error" : "empty",
       episodes: filtered,
       total: filtered.length,
     };
   }
 
-  if (homePublicEpisodesInFlightPromise) {
-    return homePublicEpisodesInFlightPromise;
+  const existingFlight = clientHomeEpisodesInFlight.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
   }
 
   const requestEpoch = homePublicEpisodesCacheEpoch;
   let flightRef: Promise<HomeEpisodesResult> | null = null;
   const currentFlight = (async (): Promise<HomeEpisodesResult> => {
     try {
-      // 2. Segunda camada: Redis compartilhado com verificação de geração (fence)
-      const redisRead = await getRedisHomePublicEpisodesWithFence();
+      const redisRead = await getRedisHomePublicEpisodesWithFence(
+        limit,
+        offset,
+        redisOverride,
+      );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext();
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
           filtered.length === redisRead.data.episodes.length
@@ -417,28 +422,38 @@ export async function executeGetHomePublicEpisodes(options?: {
                 total: filtered.length,
               };
         if (requestEpoch === homePublicEpisodesCacheEpoch) {
-          cachedHomePublicEpisodesResult = {
+          if (clientHomeEpisodesCache.size >= MAX_HOME_EPISODES_L1_ENTRIES) {
+            const firstKey = clientHomeEpisodesCache.keys().next().value;
+            if (firstKey !== undefined) clientHomeEpisodesCache.delete(firstKey);
+          }
+          clientHomeEpisodesCache.set(cacheKey, {
             data: normalizedHit,
             timestamp: Date.now(),
-          };
+          });
         }
         return normalizedHit;
       }
 
-      // 3. Terceira camada: PostgreSQL em miss de RAM + Redis
       const fetchStartedAt = Date.now();
       const result = await queryHomePublicEpisodesFromDb(limit, offset);
       if (result.status !== "error" && requestEpoch === homePublicEpisodesCacheEpoch) {
-        cachedHomePublicEpisodesResult = {
+        if (clientHomeEpisodesCache.size >= MAX_HOME_EPISODES_L1_ENTRIES) {
+          const firstKey = clientHomeEpisodesCache.keys().next().value;
+          if (firstKey !== undefined) clientHomeEpisodesCache.delete(firstKey);
+        }
+        clientHomeEpisodesCache.set(cacheKey, {
           data: result,
           timestamp: Date.now(),
-        };
+        });
         if (redisRead.fence) {
           scheduleRedisBackgroundWrite(
             setRedisHomePublicEpisodes(
               result,
               redisRead.fence,
               fetchStartedAt,
+              limit,
+              offset,
+              redisOverride,
             ),
             "setRedisHomePublicEpisodes",
           );
@@ -446,13 +461,13 @@ export async function executeGetHomePublicEpisodes(options?: {
       }
       return result;
     } finally {
-      if (homePublicEpisodesInFlightPromise === flightRef) {
-        homePublicEpisodesInFlightPromise = null;
+      if (clientHomeEpisodesInFlight.get(cacheKey) === flightRef) {
+        clientHomeEpisodesInFlight.delete(cacheKey);
       }
     }
   })();
 
   flightRef = currentFlight;
-  homePublicEpisodesInFlightPromise = currentFlight;
+  clientHomeEpisodesInFlight.set(cacheKey, currentFlight);
   return currentFlight;
 }

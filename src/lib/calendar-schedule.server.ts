@@ -192,12 +192,19 @@ export class CalendarRecurrenceError extends Error {
 }
 
 const LOCAL_TODAY_CACHE_TTL_MS = 60 * 1000;
+const LOCAL_WEEKLY_CACHE_TTL_MS = 60 * 1000;
 const localTodayCache = new Map<string, { at: number; data: SlimAnime[] }>();
+const localWeeklyCache = new Map<string, { at: number; data: WeeklyScheduleItem[] }>();
+const localTodayInFlight = new Map<string, Promise<SlimAnime[]>>();
+const localWeeklyInFlight = new Map<string, Promise<WeeklyScheduleItem[]>>();
 let localTodayCacheEpoch = 0;
 
 export function invalidateLocalTodayScheduleCache(): void {
   localTodayCacheEpoch += 1;
   localTodayCache.clear();
+  localWeeklyCache.clear();
+  localTodayInFlight.clear();
+  localWeeklyInFlight.clear();
 }
 
 function toEpochSeconds(val: unknown): number {
@@ -581,27 +588,32 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
   if (useLocalCache) {
     const cached = localTodayCache.get(todayKey);
     if (cached && Date.now() - cached.at <= LOCAL_TODAY_CACHE_TTL_MS) {
-      const visCtx = await resolveSafeScheduleVisibilityContext();
+      const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
       return filterPublicAnimes(cached.data, visCtx);
+    }
+    const flight = localTodayInFlight.get(todayKey);
+    if (flight) {
+      return flight;
     }
   }
 
   const readRedis = deps?.redisGet ?? ((key: string) => getRedisCalendarToday<SlimAnime[]>(key));
   const writeRedis = deps?.redisSet ?? ((key: string, data: SlimAnime[]) => setRedisCalendarToday<SlimAnime[]>(key, data));
 
-  const redisHit = await readRedis(todayKey).catch(() => null);
-  if (Array.isArray(redisHit)) {
-    const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
-    const sortedHit = filterPublicAnimes(sortByHasEpisodeFirst(redisHit), visCtx);
-    if (useLocalCache) {
-      localTodayCache.set(todayKey, { at: Date.now(), data: sortedHit });
+  const runTodayQuery = async (): Promise<SlimAnime[]> => {
+    const redisHit = await readRedis(todayKey).catch(() => null);
+    if (Array.isArray(redisHit)) {
+      const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
+      const sortedHit = filterPublicAnimes(sortByHasEpisodeFirst(redisHit), visCtx);
+      if (useLocalCache) {
+        localTodayCache.set(todayKey, { at: Date.now(), data: sortedHit });
+      }
+      return sortedHit;
     }
-    return sortedHit;
-  }
 
-  const epochBeforeDb = localTodayCacheEpoch;
-  const sql = deps?.sql ?? (await getSql());
-  const visCtx = await resolveSafeScheduleVisibilityContext(sql);
+    const epochBeforeDb = localTodayCacheEpoch;
+    const sql = deps?.sql ?? (await getSql());
+    const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
 
   type CombinedTodayRow = DbTodayScheduleRow & {
     entryType: "specific" | "recurring";
@@ -807,6 +819,17 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
   }
 
   return items;
+  };
+
+  if (useLocalCache) {
+    const flightPromise = runTodayQuery().finally(() => {
+      localTodayInFlight.delete(todayKey);
+    });
+    localTodayInFlight.set(todayKey, flightPromise);
+    return flightPromise;
+  }
+
+  return runTodayQuery();
 }
 
 export async function getWeeklyScheduleFromDbAndRedis(
@@ -827,6 +850,20 @@ export async function getWeeklyScheduleFromDbAndRedis(
     ? `${weekKey}:${startTimestamp}:${endTimestamp}`
     : `${startTimestamp}:${endTimestamp}`;
 
+  const useLocalCache = !deps?.sql && !deps?.redisGet;
+
+  if (useLocalCache) {
+    const cached = localWeeklyCache.get(effectiveWeekKey);
+    if (cached && Date.now() - cached.at <= LOCAL_WEEKLY_CACHE_TTL_MS) {
+      const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
+      return filterWeeklyScheduleItems(cached.data, visCtx);
+    }
+    const flight = localWeeklyInFlight.get(effectiveWeekKey);
+    if (flight) {
+      return flight;
+    }
+  }
+
   const readRedis =
     deps?.redisGet ??
     ((key: string) => getRedisCalendarSchedule<WeeklyScheduleItem[]>(key));
@@ -835,15 +872,20 @@ export async function getWeeklyScheduleFromDbAndRedis(
     ((key: string, data: WeeklyScheduleItem[]) =>
       setRedisCalendarSchedule<WeeklyScheduleItem[]>(key, data));
 
-  const cachedRedis = await readRedis(effectiveWeekKey).catch(() => null);
-  if (Array.isArray(cachedRedis)) {
-    const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
-    return filterWeeklyScheduleItems(cachedRedis, visCtx);
-  }
+  const runWeeklyQuery = async (): Promise<WeeklyScheduleItem[]> => {
+    const cachedRedis = await readRedis(effectiveWeekKey).catch(() => null);
+    if (Array.isArray(cachedRedis)) {
+      const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
+      const sortedHit = filterWeeklyScheduleItems(cachedRedis, visCtx);
+      if (useLocalCache) {
+        localWeeklyCache.set(effectiveWeekKey, { at: Date.now(), data: sortedHit });
+      }
+      return sortedHit;
+    }
 
-  const epochBeforeDb = localTodayCacheEpoch;
-  const sql = deps?.sql ?? (await getSql());
-  const visCtx = await resolveSafeScheduleVisibilityContext(sql);
+    const epochBeforeDb = localTodayCacheEpoch;
+    const sql = deps?.sql ?? (await getSql());
+    const visCtx = await resolveSafeScheduleVisibilityContext(deps?.sql);
 
   type CombinedWeeklyRow = {
     entryType: "specific" | "recurring";
@@ -1073,10 +1115,24 @@ export async function getWeeklyScheduleFromDbAndRedis(
   );
 
   if (epochBeforeDb === localTodayCacheEpoch) {
+    if (useLocalCache) {
+      localWeeklyCache.set(effectiveWeekKey, { at: Date.now(), data: combined });
+    }
     await writeRedis(effectiveWeekKey, combined).catch(() => {});
   }
 
   return combined;
+  };
+
+  if (useLocalCache) {
+    const flightPromise = runWeeklyQuery().finally(() => {
+      localWeeklyInFlight.delete(effectiveWeekKey);
+    });
+    localWeeklyInFlight.set(effectiveWeekKey, flightPromise);
+    return flightPromise;
+  }
+
+  return runWeeklyQuery();
 }
 
 async function invalidateCalendarAndTodayCaches(
@@ -1085,14 +1141,14 @@ async function invalidateCalendarAndTodayCaches(
   invalidateLocalTodayScheduleCache();
   await invalidateRedisCalendar(redisOverride).catch(() => {});
   try {
-    const { invalidateServerCatalogCachesAsync } = await import("@/lib/api");
+    const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
     const evalRedisOverride =
       redisOverride === undefined
         ? undefined
         : redisOverride && typeof (redisOverride as { eval?: unknown }).eval === "function"
           ? (redisOverride as unknown as RedisEvalClient)
           : null;
-    await invalidateServerCatalogCachesAsync(undefined, undefined, evalRedisOverride);
+    await invalidateSelectiveCatalogCachesAsync("calendar", undefined, undefined, evalRedisOverride);
   } catch {
     // Fail-open caso a camada de api não esteja inicializada no contexto de teste isolado
   }

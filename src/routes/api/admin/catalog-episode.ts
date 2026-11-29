@@ -642,7 +642,9 @@ export async function handlePostCatalogEpisode(
           await invalidateCatalogEpisodesCacheAsync(...cacheAliasIds);
           await invalidateHomePublicEpisodesCacheAsync();
           await invalidateHomeRecentlyAddedCacheAsync();
-          await invalidateServerCatalogCachesAsync(canonicalAnimeId, {
+          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+          await invalidateSitemapCacheAsync();
+          const cacheInvalidation = await invalidateServerCatalogCachesAsync(canonicalAnimeId, {
             anilistId: matchedAnime?.anilistId,
             malId: matchedAnime?.malId,
             kitsuId: matchedAnime?.kitsuId,
@@ -663,6 +665,7 @@ export async function handlePostCatalogEpisode(
             canonicalId: effectiveId,
             reconciled: effectiveId !== data.id,
             previousId: data.id,
+            cacheInvalidation,
             adminId,
             notifiedFollowers: isFirstTimePublished,
           });
@@ -783,10 +786,13 @@ export const Route = createFileRoute("/api/admin/catalog-episode")({
               matchedDelAnime?.kitsuId ? `kitsu-${matchedDelAnime.kitsuId}` : undefined,
             );
           }
+          let cacheInvalidation;
           if (deleted) {
             await invalidateHomePublicEpisodesCacheAsync();
             await invalidateHomeRecentlyAddedCacheAsync();
-            await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
+            const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+            await invalidateSitemapCacheAsync();
+            cacheInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
               anilistId: matchedDelAnime?.anilistId,
               malId: matchedDelAnime?.malId,
               kitsuId: matchedDelAnime?.kitsuId,
@@ -798,6 +804,7 @@ export const Route = createFileRoute("/api/admin/catalog-episode")({
             ok: true,
             deletedId: episodeId,
             found: Boolean(deleted),
+            cacheInvalidation,
             adminId,
           });
         } catch (err) {

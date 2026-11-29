@@ -15,13 +15,10 @@ import {
 
 import { NewsSyncImage } from "@/components/NewsSyncImage";
 import {
-  fetchAutomaticNews,
-  type AutomaticNewsItem,
-} from "@/lib/news-api";
-
-import {
-  fetchAdultNews,
-} from "@/lib/news-api-adulto-separado";
+  filterRelatedNewsByIsolation,
+  resolveNewsDetailLoader,
+  type DetailAutomaticNewsItem,
+} from "@/lib/news-detail-loader";
 
 import {
   NEWS,
@@ -40,117 +37,13 @@ export const Route = createFileRoute(
     ),
   }),
 
-  loader: async ({
-    params,
-  }) => {
-    const {
-      NEWS: staticNewsList,
-      fetchAnimeInfo,
-    } = await import("@/lib/news-detail-data");
+  loader: async ({ params }) => resolveNewsDetailLoader({ id: params.id }),
 
-    /*
-     * Notícias fixas não precisam consultar o AniList.
-     * Isso evita uma chamada externa desnecessária ao abrir
-     * qualquer notícia estática.
-     */
-    const staticItem =
-      staticNewsList.find(
-        (item) =>
-          item.id ===
-          params.id,
-      );
-
-    if (staticItem) {
-      return {
-        automaticNews: [],
-        automaticAnime: null,
-        isAdultNews: false,
-      };
-    }
-
-    /*
-     * As notícias automáticas +18 usam os mesmos prefixos
-     * de ID das notícias normais (auto-season, auto-trailer,
-     * auto-episode etc.). Por isso não podemos descobrir a
-     * origem apenas pelo ID.
-     *
-     * Procuramos a notícia nas duas fontes e usamos a fonte
-     * em que ela realmente existir.
-     */
-    const [
-      adultNews,
-      normalNews,
-    ] = await Promise.all([
-      fetchAdultNews(),
-      fetchAutomaticNews(),
-    ]);
-
-    const adultItem =
-      adultNews.find(
-        (item) =>
-          item.id ===
-          params.id,
-      );
-
-    const normalItem =
-      normalNews.find(
-        (item) =>
-          item.id ===
-          params.id,
-      );
-
-    const isAdultNews =
-      Boolean(adultItem);
-
-    const automaticNews =
-      isAdultNews
-        ? adultNews
-        : normalNews;
-
-    const automaticItem =
-      isAdultNews
-        ? adultItem
-        : normalItem;
-
-    let automaticAnime:
-      | AnimeInfo
-      | null =
-      null;
-
-    if (
-      automaticItem?.animeId
-    ) {
-      const animeId =
-        Number(
-          automaticItem.animeId,
-        );
-
-      if (
-        Number.isInteger(
-          animeId,
-        ) &&
-        animeId > 0
-      ) {
-        automaticAnime =
-          await fetchAnimeInfo(
-            animeId,
-          );
-      }
-    }
-
-    return {
-      automaticNews,
-      automaticAnime,
-      isAdultNews,
-    };
-  },
-
-  component:
-    NewsDetailsPage,
+  component: NewsDetailsPage,
 });
 
 function automaticToNewsItem(
-  item: AutomaticNewsItem,
+  item: DetailAutomaticNewsItem,
   anime:
     | AnimeInfo
     | null
@@ -209,7 +102,9 @@ function automaticToNewsItem(
       item.animeId,
 
     trailerUrl:
-      item.trailerUrl,
+      "trailerUrl" in item && typeof item.trailerUrl === "string"
+        ? item.trailerUrl
+        : undefined,
 
     isAdult:
       item.isAdult === true,
@@ -342,11 +237,7 @@ function NewsDetailsPage() {
   ];
 
   const filteredNews =
-    allNews.filter((item) =>
-      isAdultNews
-        ? item.isAdult === true
-        : item.isAdult !== true,
-    );
+    filterRelatedNewsByIsolation(allNews, "", isAdultNews);
 
   const currentNewsIndex =
     filteredNews.findIndex(

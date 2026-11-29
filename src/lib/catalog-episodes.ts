@@ -9,18 +9,23 @@ import {
   type Season,
 } from "@/lib/types";
 import {
-  getRedisCatalogEpisodes,
-  setRedisCatalogEpisodes,
+  getRedisCatalogEpisodesWithFence,
+  setRedisCatalogEpisodesWithFence,
   invalidateRedisCatalogEpisodes,
   invalidateRedisAnimeJikanEpisodes,
   notifyJikanEpisodesRamInvalidation,
   getRedisPublicCatalogEpisodesWithFence,
   setRedisPublicCatalogEpisodes,
   invalidateRedisPublicCatalogEpisodes,
+  getRedisPaginatedPublicEpisodesWithFence,
+  setRedisPaginatedPublicEpisodesWithFence,
+  invalidateRedisPublicPaginatedEpisodes,
   getRedisPublicCatalogAnimeOptionsWithFence,
   setRedisPublicCatalogAnimeOptions,
   invalidateRedisPublicCatalogAnimeOptions,
   scheduleRedisBackgroundWrite,
+  type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
 import {
   readTombstones,
@@ -331,7 +336,7 @@ export async function executeGetCatalogEpisodes(
         const { getServerPublicVisibilityContext } = await import(
           "@/lib/public-visibility-server"
         );
-        const visCtx = await getServerPublicVisibilityContext(sql);
+        const visCtx = await getServerPublicVisibilityContext();
         if (candidateIds.some((cid) => isPubliclyBlockedId(cid, visCtx))) {
           return { animeId: cleanId, seasons: [], episodes: [] };
         }
@@ -555,18 +560,29 @@ export function invalidatePublicCatalogEpisodesLocalCache(): void {
   publicCatalogAnimeOptionsInFlight = null;
 }
 
-export function invalidatePublicCatalogEpisodesCache(): void {
+export function invalidatePublicCatalogEpisodesCache(
+  redisOverride?: RedisEvalClient | null,
+): void {
   invalidatePublicCatalogEpisodesLocalCache();
-  void invalidateRedisPublicCatalogEpisodes().catch(() => {});
+  void invalidateRedisPublicCatalogEpisodes(redisOverride).catch(() => {});
+  void invalidateRedisPublicPaginatedEpisodes(redisOverride).catch(() => {});
   void invalidateRedisPublicCatalogAnimeOptions().catch(() => {});
 }
 
-export async function invalidatePublicCatalogEpisodesCacheAsync(): Promise<void> {
+export async function invalidatePublicCatalogEpisodesCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
   invalidatePublicCatalogEpisodesLocalCache();
-  await Promise.allSettled([
-    invalidateRedisPublicCatalogEpisodes(),
+  const results = await Promise.allSettled([
+    invalidateRedisPublicCatalogEpisodes(redisOverride),
+    invalidateRedisPublicPaginatedEpisodes(redisOverride),
     invalidateRedisPublicCatalogAnimeOptions(),
   ]);
+  const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok));
+  if (failed.length > 0) {
+    return { ok: false, error: `${failed.length} invalidation domain(s) failed` };
+  }
+  return { ok: true };
 }
 
 function setPublicCatalogEpisodesRamCache(
@@ -652,7 +668,7 @@ async function queryPublicCatalogEpisodesFromDb(
     const { getServerPublicVisibilityContext } = await import(
       "@/lib/public-visibility-server"
     );
-    const visCtx = await getServerPublicVisibilityContext(sql);
+    const visCtx = await getServerPublicVisibilityContext();
 
     const runQuery = async (includeOriginCol: boolean) => {
       const params: unknown[] = [limit, offset];
@@ -1159,8 +1175,19 @@ function hasAnyPlayableSlot(row: {
  * - Suporta `page`, `pageSize` (máximo 100), `animeId` e `q` (busca segura parametrizada).
  * - Preserva a ordenação determinística e a semântica de `isHikariPlayableUrl`.
  */
+const MAX_PAGINATED_EPISODES_L1_ENTRIES = 40;
+const clientPaginatedEpisodesCache = new Map<
+  string,
+  { timestamp: number; data: PaginatedPublicEpisodesResult }
+>();
+const clientPaginatedEpisodesInFlight = new Map<
+  string,
+  Promise<PaginatedPublicEpisodesResult>
+>();
+const PAGINATED_EPISODES_L1_TTL_MS = 60 * 1000;
+
 export async function executeGetPaginatedPublicCatalogEpisodes(
-  options?: PaginatedPublicEpisodesInput,
+  options?: PaginatedPublicEpisodesInput & { redisOverride?: RedisEvalClient | null },
 ): Promise<PaginatedPublicEpisodesResult> {
   const page =
     typeof options?.page === "number" &&
@@ -1177,203 +1204,288 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
       : DEFAULT_PUBLIC_EPISODES_PAGE_SIZE;
   const pageSize = Math.min(rawPageSize, MAX_PUBLIC_EPISODES_PAGE_SIZE);
   const offset = (page - 1) * pageSize;
+  const animeId = options?.animeId ?? null;
+  const q = options?.q ?? null;
+  const redisOverride = options?.redisOverride;
 
-  try {
-    const sql = await getSql();
-    const { getServerPublicVisibilityContext } = await import(
-      "@/lib/public-visibility-server"
+  const cacheKey = `${page}:${pageSize}:${animeId ?? "all"}:${q?.trim().toLowerCase() ?? ""}`;
+
+  const { getServerPublicVisibilityContext } = await import(
+    "@/lib/public-visibility-server"
+  );
+
+  const now = Date.now();
+  const cached = clientPaginatedEpisodesCache.get(cacheKey);
+  if (cached && now - cached.timestamp < PAGINATED_EPISODES_L1_TTL_MS) {
+    const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+    const filtered = cached.data.episodes.filter(
+      (ep) => !isPubliclyBlockedId(ep.animeId, visCtx),
     );
-    const visCtx = await getServerPublicVisibilityContext(sql);
-
-    const runPaginatedQuery = async (includeOriginCol: boolean) => {
-      const { whereClause, params } = buildPaginatedPublicEpisodesWhereClause({
-        animeId: options?.animeId,
-        q: options?.q,
-        visibilityCtx: visCtx,
-        includeOriginCol,
-      });
-
-      const countSql = `
-        SELECT COUNT(*)::integer AS "totalCount"
-        FROM "catalog_episode" e
-        LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
-        WHERE ${whereClause};
-      `;
-
-      const limitParamIdx = params.length + 1;
-      const offsetParamIdx = params.length + 2;
-      const listSql = `
-        SELECT
-          e."id",
-          e."animeId",
-          e."seasonNumber",
-          e."number",
-          e."title",
-          e."thumbnail",
-          e."duration",
-          e."synopsis",
-          e."videoUrl",
-          e."videoUrl2",
-          e."videoUrl3",
-          e."videoUrl4",
-          e."videoUrl5",
-          e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-          e."audio",
-          EXISTS (
-            SELECT 1
-            FROM "episode_sources" es
-            WHERE es."episode_id" = e."id"
-              AND es."lang" = 'dub'
-              AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
-          ) AS "hasValidDubSource",
-          e."opening_start_seconds" AS "openingStartSeconds",
-          e."opening_end_seconds" AS "openingEndSeconds",
-          e."published",
-          e."publishedAt",
-          e."createdAt",
-          e."updatedAt",
-          COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
-          COALESCE(e."badge_novo", false) AS "badgeNovo",
-          COALESCE(e."badge_final", false) AS "badgeFinal",
-          COALESCE(NULLIF(a."title", ''), a."titleRomaji", a."titleEnglish", 'Anime') AS "animeTitle",
-          a."titleRomaji" AS "animeTitleRomaji",
-          a."titleEnglish" AS "animeTitleEnglish",
-          a."titleNative" AS "animeTitleNative",
-          a."cover" AS "animeCover",
-          a."banner" AS "animeBanner",
-          a."status" AS "animeStatus",
-          a."episodesCount" AS "animeEpisodesCount",
-          a."createdAt" AS "animeCreatedAt",
-          a."updatedAt" AS "animeUpdatedAt",
-          a."anilistId" AS "animeAnilistId",
-          a."malId" AS "animeMalId",
-          a."kitsuId" AS "animeKitsuId",
-          ${
-            includeOriginCol
-              ? `a."country_of_origin" AS "animeCountryOfOrigin",
-          a."duplicate_of_id" AS "animeDuplicateOfId",`
-              : `NULL::text AS "animeCountryOfOrigin",
-          NULL::text AS "animeDuplicateOfId",`
-          }
-          s."title" AS "seasonTitle"
-        FROM "catalog_episode" e
-        LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
-        LEFT JOIN "catalog_season" s ON s."animeId" = e."animeId" AND s."number" = e."seasonNumber"
-        WHERE ${whereClause}
-        ORDER BY e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."seasonNumber" DESC, e."number" DESC, e."id" DESC
-        LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx};
-      `;
-
-      const [countRows, rawRows] = await Promise.all([
-        sql.query<{ totalCount: number }>(countSql, params),
-        sql.query<PublicEpisodeRow>(listSql, [...params, pageSize, offset]),
-      ]);
-
-      return { countRows, rawRows, listSql, params };
+    if (filtered.length === cached.data.episodes.length) {
+      return cached.data;
+    }
+    return {
+      ...cached.data,
+      status: filtered.length > 0 ? "success" : "empty",
+      episodes: filtered,
+      totalCount: filtered.length,
     };
+  }
 
-    let queryResult: Awaited<ReturnType<typeof runPaginatedQuery>>;
+  const existingFlight = clientPaginatedEpisodesInFlight.get(cacheKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const flight = (async (): Promise<PaginatedPublicEpisodesResult> => {
     try {
-      queryResult = await runPaginatedQuery(true);
-    } catch (err: unknown) {
-      if ((err as { code?: string } | null)?.code === "42703") {
-        queryResult = await runPaginatedQuery(false);
-      } else {
-        throw err;
-      }
-    }
-
-    const { countRows, rawRows, listSql, params } = queryResult;
-    const totalCount = Math.max(0, Number(countRows?.[0]?.totalCount ?? 0));
-    const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0;
-
-    const isAllowedRow = (row: PublicEpisodeRow): boolean =>
-      hasAnyPlayableSlot(row) &&
-      !isPubliclyBlockedAnime(
-        {
-          id: row.animeId,
-          animeId: row.animeId,
-          animeAnilistId: row.animeAnilistId,
-          animeMalId: row.animeMalId,
-          animeKitsuId: row.animeKitsuId,
-          animeCountryOfOrigin: row.animeCountryOfOrigin,
-          duplicateOfId: row.animeDuplicateOfId,
-        },
-        visCtx,
+      const redisRead = await getRedisPaginatedPublicEpisodesWithFence(
+        { page, pageSize, animeId, q },
+        { redisOverride },
       );
-
-    // Verificação dupla em JS para garantir aderência absoluta a `isHikariPlayableUrl`
-    // e à regra centralizada de visibilidade pública.
-    const verifiedRows: PublicEpisodeRow[] = [];
-    for (const row of Array.isArray(rawRows) ? rawRows : []) {
-      if (isAllowedRow(row)) {
-        verifiedRows.push(row);
+      if (redisRead.status === "hit" && redisRead.data) {
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const filtered = redisRead.data.episodes.filter(
+          (ep) => !isPubliclyBlockedId(ep.animeId, visCtx),
+        );
+        const normalizedHit: PaginatedPublicEpisodesResult =
+          filtered.length === redisRead.data.episodes.length
+            ? redisRead.data
+            : {
+                ...redisRead.data,
+                status: filtered.length > 0 ? "success" : "empty",
+                episodes: filtered,
+                totalCount: filtered.length,
+              };
+        if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+          const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+          if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+        }
+        clientPaginatedEpisodesCache.set(cacheKey, {
+          timestamp: Date.now(),
+          data: normalizedHit,
+        });
+        return normalizedHit;
       }
-    }
 
-    // Se alguma linha da página foi rejeitada pelo parser WHATWG `new URL()` em JS,
-    // completa os slots restantes da página a partir dos registros seguintes (máx. 2 rodadas).
-    let nextLookaheadOffset = offset + (Array.isArray(rawRows) ? rawRows.length : 0);
-    let lastBatchLength = Array.isArray(rawRows) ? rawRows.length : 0;
-    let lookaheadAttempts = 0;
-    while (
-      verifiedRows.length < pageSize &&
-      lastBatchLength === pageSize &&
-      lookaheadAttempts < 2
-    ) {
-      lookaheadAttempts += 1;
-      const missingCount = pageSize - verifiedRows.length;
-      const extraRows = await sql.query<PublicEpisodeRow>(listSql, [
-        ...params,
-        missingCount,
-        nextLookaheadOffset,
-      ]);
-      lastBatchLength = Array.isArray(extraRows) ? extraRows.length : 0;
-      nextLookaheadOffset += lastBatchLength;
-      if (lastBatchLength === 0) break;
-      for (const row of extraRows) {
+      const fetchStartedAt = Date.now();
+      const sql = await getSql();
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+
+      const runPaginatedQuery = async (includeOriginCol: boolean) => {
+        const { whereClause, params } = buildPaginatedPublicEpisodesWhereClause({
+          animeId,
+          q,
+          visibilityCtx: visCtx,
+          includeOriginCol,
+        });
+
+        const countSql = `
+          SELECT COUNT(*)::integer AS "totalCount"
+          FROM "catalog_episode" e
+          LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+          WHERE ${whereClause};
+        `;
+
+        const limitParamIdx = params.length + 1;
+        const offsetParamIdx = params.length + 2;
+        const listSql = `
+          SELECT
+            e."id",
+            e."animeId",
+            e."seasonNumber",
+            e."number",
+            e."title",
+            e."thumbnail",
+            e."duration",
+            e."synopsis",
+            e."videoUrl",
+            e."videoUrl2",
+            e."videoUrl3",
+            e."videoUrl4",
+            e."videoUrl5",
+            e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+            e."audio",
+            EXISTS (
+              SELECT 1
+              FROM "episode_sources" es
+              WHERE es."episode_id" = e."id"
+                AND es."lang" = 'dub'
+                AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+            ) AS "hasValidDubSource",
+            e."opening_start_seconds" AS "openingStartSeconds",
+            e."opening_end_seconds" AS "openingEndSeconds",
+            e."published",
+            e."publishedAt",
+            e."createdAt",
+            e."updatedAt",
+            COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+            COALESCE(e."badge_novo", false) AS "badgeNovo",
+            COALESCE(e."badge_final", false) AS "badgeFinal",
+            COALESCE(NULLIF(a."title", ''), a."titleRomaji", a."titleEnglish", 'Anime') AS "animeTitle",
+            a."titleRomaji" AS "animeTitleRomaji",
+            a."titleEnglish" AS "animeTitleEnglish",
+            a."titleNative" AS "animeTitleNative",
+            a."cover" AS "animeCover",
+            a."banner" AS "animeBanner",
+            a."status" AS "animeStatus",
+            a."episodesCount" AS "animeEpisodesCount",
+            a."createdAt" AS "animeCreatedAt",
+            a."updatedAt" AS "animeUpdatedAt",
+            a."anilistId" AS "animeAnilistId",
+            a."malId" AS "animeMalId",
+            a."kitsuId" AS "animeKitsuId",
+            ${
+              includeOriginCol
+                ? `a."country_of_origin" AS "animeCountryOfOrigin",
+            a."duplicate_of_id" AS "duplicateOfId",`
+                : `NULL::text AS "animeCountryOfOrigin",
+            NULL::text AS "duplicateOfId",`
+            }
+            s."title" AS "seasonTitle"
+          FROM "catalog_episode" e
+          LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+          LEFT JOIN "catalog_season" s ON s."animeId" = e."animeId" AND s."number" = e."seasonNumber"
+          WHERE ${whereClause}
+          ORDER BY e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."seasonNumber" DESC, e."number" DESC, e."id" DESC
+          LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx};
+        `;
+
+        const [countRows, rawRows] = await Promise.all([
+          sql.query<{ totalCount: number }>(countSql, params),
+          sql.query<PublicEpisodeRow>(listSql, [...params, pageSize, offset]),
+        ]);
+
+        return { countRows, rawRows, listSql, params };
+      };
+
+      let queryResult: Awaited<ReturnType<typeof runPaginatedQuery>>;
+      try {
+        queryResult = await runPaginatedQuery(true);
+      } catch (err: unknown) {
+        if ((err as { code?: string } | null)?.code === "42703") {
+          queryResult = await runPaginatedQuery(false);
+        } else {
+          throw err;
+        }
+      }
+
+      const { countRows, rawRows, listSql, params } = queryResult;
+      const totalCount = Math.max(0, Number(countRows?.[0]?.totalCount ?? 0));
+      const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0;
+
+      const isAllowedRow = (row: PublicEpisodeRow): boolean =>
+        hasAnyPlayableSlot(row) &&
+        !isPubliclyBlockedAnime(
+          {
+            id: row.animeId,
+            animeId: row.animeId,
+            animeAnilistId: row.animeAnilistId,
+            animeMalId: row.animeMalId,
+            animeKitsuId: row.animeKitsuId,
+            animeCountryOfOrigin: row.animeCountryOfOrigin,
+            duplicateOfId: row.animeDuplicateOfId,
+          },
+          visCtx,
+        );
+
+      const verifiedRows: PublicEpisodeRow[] = [];
+      for (const row of Array.isArray(rawRows) ? rawRows : []) {
         if (isAllowedRow(row)) {
           verifiedRows.push(row);
         }
       }
-      if (lastBatchLength < missingCount) break;
+
+      let nextLookaheadOffset = offset + (Array.isArray(rawRows) ? rawRows.length : 0);
+      let lastBatchLength = Array.isArray(rawRows) ? rawRows.length : 0;
+      let lookaheadAttempts = 0;
+      while (
+        verifiedRows.length < pageSize &&
+        lastBatchLength === pageSize &&
+        lookaheadAttempts < 2
+      ) {
+        lookaheadAttempts += 1;
+        const missingCount = pageSize - verifiedRows.length;
+        const extraRows = await sql.query<PublicEpisodeRow>(listSql, [
+          ...params,
+          missingCount,
+          nextLookaheadOffset,
+        ]);
+        lastBatchLength = Array.isArray(extraRows) ? extraRows.length : 0;
+        nextLookaheadOffset += lastBatchLength;
+        if (lastBatchLength === 0) break;
+        for (const row of extraRows) {
+          if (isAllowedRow(row)) {
+            verifiedRows.push(row);
+          }
+        }
+        if (lastBatchLength < missingCount) break;
+      }
+
+      const episodes = verifiedRows.map((row) => ({
+        ...row,
+        audio: row.audio ?? null,
+        animeCountryOfOrigin: normalizeCountryOfOrigin(row.animeCountryOfOrigin),
+        animeDuplicateOfId: row.animeDuplicateOfId ?? null,
+        hasValidDubSource: Boolean(row.hasValidDubSource),
+        badgeLancamento: Boolean(row.badgeLancamento),
+        badgeNovo: Boolean(row.badgeNovo),
+        badgeFinal: Boolean(row.badgeFinal),
+      }));
+
+      const result: PaginatedPublicEpisodesResult = {
+        status: episodes.length > 0 ? "success" : "empty",
+        episodes,
+        totalCount,
+        page,
+        pageSize,
+        totalPages,
+      };
+
+      if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+        const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+        if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+      }
+      clientPaginatedEpisodesCache.set(cacheKey, {
+        timestamp: Date.now(),
+        data: result,
+      });
+
+      if (redisRead.fence) {
+        scheduleRedisBackgroundWrite(
+          setRedisPaginatedPublicEpisodesWithFence(
+            { page, pageSize, animeId, q },
+            result,
+            redisRead.gens,
+            { redisOverride },
+          ),
+          "setRedisPaginatedPublicEpisodesWithFence",
+        );
+      }
+
+      return result;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(
+        "[Hikari] Falha segura ao consultar episódios públicos paginados no PostgreSQL:",
+        err,
+      );
+      return {
+        status: "error",
+        episodes: [],
+        totalCount: 0,
+        page,
+        pageSize,
+        totalPages: 0,
+        error: message,
+      };
+    } finally {
+      clientPaginatedEpisodesInFlight.delete(cacheKey);
     }
+  })();
 
-    const episodes = verifiedRows.map((row) => ({
-      ...row,
-      audio: row.audio ?? null,
-      animeCountryOfOrigin: normalizeCountryOfOrigin(row.animeCountryOfOrigin),
-      animeDuplicateOfId: row.animeDuplicateOfId ?? null,
-      hasValidDubSource: Boolean(row.hasValidDubSource),
-      badgeLancamento: Boolean(row.badgeLancamento),
-      badgeNovo: Boolean(row.badgeNovo),
-      badgeFinal: Boolean(row.badgeFinal),
-    }));
-
-    return {
-      status: episodes.length > 0 ? "success" : "empty",
-      episodes,
-      totalCount,
-      page,
-      pageSize,
-      totalPages,
-    };
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.warn(
-      "[Hikari] Falha segura ao consultar episódios públicos paginados no PostgreSQL:",
-      err,
-    );
-    return {
-      status: "error",
-      episodes: [],
-      totalCount: 0,
-      page,
-      pageSize,
-      totalPages: 0,
-      error: message,
-    };
-  }
+  clientPaginatedEpisodesInFlight.set(cacheKey, flight);
+  return flight;
 }
 
 const PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS = 180 * 1000; // 180s
@@ -1434,7 +1546,7 @@ export async function executeGetPublicCatalogAnimeOptions(): Promise<
 
       const fetchStartedAt = Date.now();
       const sql = await getSql();
-      const visCtx = await getServerPublicVisibilityContext(sql);
+      const visCtx = await getServerPublicVisibilityContext();
 
       const runOptionsQuery = async (includeOriginCol: boolean) => {
         const params: unknown[] = [];

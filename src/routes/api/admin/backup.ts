@@ -789,7 +789,9 @@ export const Route = createFileRoute("/api/admin/backup")({
             // Invalidação geral de caches
             await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
             await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
-            await invalidateServerCatalogCachesAsync(undefined, {
+            const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+            await invalidateSitemapCacheAsync();
+            const cacheInvalidation = await invalidateServerCatalogCachesAsync(undefined, {
               extraIds: Array.from(affectedAnimeIds),
             });
             invalidatePublicSettingsCache();
@@ -804,6 +806,7 @@ export const Route = createFileRoute("/api/admin/backup")({
                 episodes: importedEpisodes,
                 settings: importedSettings,
               },
+              cacheInvalidation,
             });
           }
 

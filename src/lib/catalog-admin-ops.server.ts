@@ -3,7 +3,8 @@ import { withTransaction } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
-import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import { invalidateServerCatalogCachesAsync, type CacheInvalidationReport } from "@/lib/api";
+import { invalidateSitemapCacheAsync } from "@/lib/seo";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveCatalogAnimeMediaWrite } from "@/lib/types";
 import { deleteAnimeRecentBadgesFromDb } from "@/lib/catalog-badges";
@@ -98,6 +99,7 @@ export async function executeAdminUpsertCatalogAnime(
   cover: string | null;
   banner: string | null;
   updatedAt: number;
+  cacheInvalidation?: CacheInvalidationReport;
 }> {
   const cleanCover = sanitizeAdminCatalogImageUrl(data.cover);
   const cleanBanner = sanitizeAdminCatalogImageUrl(data.banner);
@@ -659,8 +661,9 @@ export async function executeAdminUpsertCatalogAnime(
   });
 
   invalidatePublicVisibilityCache();
+  await invalidateSitemapCacheAsync(options?.redisOverride);
 
-  await invalidateServerCatalogCachesAsync(
+  const cacheInvalidation = await invalidateServerCatalogCachesAsync(
     canonicalSavedId,
     {
       anilistId: savedRow?.anilistId ?? data.anilistId,
@@ -691,6 +694,7 @@ export async function executeAdminUpsertCatalogAnime(
     cover: savedRow?.cover ?? cleanCover,
     banner: savedRow?.banner ?? cleanBanner,
     updatedAt: updatedAtMs,
+    cacheInvalidation,
   };
 }
 
@@ -701,6 +705,7 @@ export async function executeAdminArchiveCatalogAnime(
   found: boolean;
   targetId: string;
   allAliases: string[];
+  cacheInvalidation?: CacheInvalidationReport;
 }> {
   const archiveResult = await withTransaction(async (tx) => {
     const lookup = await findCanonicalCatalogAnime(tx, { id: animeId });
@@ -895,8 +900,9 @@ export async function executeAdminArchiveCatalogAnime(
     });
   }
   invalidatePublicVisibilityCache();
+  await invalidateSitemapCacheAsync(options?.redisOverride);
 
-  await invalidateServerCatalogCachesAsync(
+  const cacheInvalidation = await invalidateServerCatalogCachesAsync(
     archiveResult.targetId,
     {
       anilistId: archiveResult.previousExternalIds?.anilistId,
@@ -911,5 +917,6 @@ export async function executeAdminArchiveCatalogAnime(
     found: archiveResult.found,
     targetId: archiveResult.targetId,
     allAliases: archiveResult.allAliases,
+    cacheInvalidation,
   };
 }

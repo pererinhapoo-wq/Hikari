@@ -1,7 +1,7 @@
 import { getSql } from "@/lib/db";
 import {
-  getRedisCatalogIndex,
-  setRedisCatalogIndex,
+  getRedisCatalogIndexWithFence,
+  setRedisCatalogIndexWithFence,
   invalidateRedisCatalogIndex,
   getRedisCatalogSearch,
   setRedisCatalogSearchWithGen,
@@ -9,7 +9,10 @@ import {
   invalidateRedisCatalogSearch,
   normalizeCatalogSearchQuery,
   scheduleRedisBackgroundWrite,
+  type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
+import { getAliasesForCanonicalFromVisibility } from "@/lib/public-visibility-server";
 import {
   isCustomImageUrl,
   normalizeAnimeRecentBadges,
@@ -155,8 +158,21 @@ export function invalidateCatalogIndex(): void {
   invalidateLocalCatalogSearchCache();
 }
 
-export async function loadCatalogIndex(): Promise<CatalogIndex | null> {
+export async function invalidateCatalogIndexAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  catalogIndexCacheEpoch += 1;
+  cachedCatalogIndex = null;
+  catalogIndexInFlightPromise = null;
+  invalidateLocalCatalogSearchCache();
+  return invalidateRedisCatalogIndex(redisOverride);
+}
+
+export async function loadCatalogIndex(options?: {
+  redisOverride?: RedisEvalClient | null;
+}): Promise<CatalogIndex | null> {
   const now = Date.now();
+  const redisOverride = options?.redisOverride;
   if (cachedCatalogIndex && now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS) {
     return cachedCatalogIndex.data;
   }
@@ -170,23 +186,22 @@ export async function loadCatalogIndex(): Promise<CatalogIndex | null> {
 
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
     try {
-      // 1. Tentar consultar no Upstash Redis (cache compartilhado)
-      const redisRows = await getRedisCatalogIndex();
+      const redisRead = await getRedisCatalogIndexWithFence({ redisOverride });
       if (
-        Array.isArray(redisRows) &&
-        redisRows.length > 0 &&
-        redisRows.every(
+        redisRead.status === "hit" &&
+        Array.isArray(redisRead.data) &&
+        redisRead.data.length > 0 &&
+        redisRead.data.every(
           (r) => typeof r.hasEpisode === "boolean" && "countryOfOrigin" in r,
         )
       ) {
-        const index = buildCatalogIndexFromRows(redisRows);
+        const index = buildCatalogIndexFromRows(redisRead.data);
         if (requestEpoch === catalogIndexCacheEpoch) {
           cachedCatalogIndex = { data: index, timestamp: Date.now() };
         }
         return index;
       }
 
-      // 2. Se miss no Redis, consultar o PostgreSQL
       const sql = await getSql();
       const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
            a."id",
@@ -252,11 +267,12 @@ export async function loadCatalogIndex(): Promise<CatalogIndex | null> {
         return null;
       }
 
-      // Salvar de forma assíncrona no Redis (sem bloquear a resposta)
-      scheduleRedisBackgroundWrite(
-        setRedisCatalogIndex(rows),
-        "setRedisCatalogIndex",
-      );
+      if (redisRead.status === "miss" && redisRead.gens) {
+        scheduleRedisBackgroundWrite(
+          setRedisCatalogIndexWithFence(rows, redisRead.gens, { redisOverride }),
+          "setRedisCatalogIndexWithFence",
+        );
+      }
 
       const index = buildCatalogIndexFromRows(rows);
       if (requestEpoch === catalogIndexCacheEpoch) {
@@ -806,11 +822,15 @@ export async function applyDbCatalogOverlayToDetail(
       // fail-open
     }
   } else if (match) {
-    try {
-      const sql = await getSql();
-      resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
-    } catch {
-      // fail-open
+    if (visCtx) {
+      resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
+    } else {
+      try {
+        const sql = await getSql();
+        resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
+      } catch {
+        // fail-open
+      }
     }
   }
 

@@ -3,12 +3,13 @@ import type { AnimeCreditsResult } from "@/lib/api";
 import type { DbCatalogAnimeRow } from "@/lib/catalog-server-overlay.server";
 import type {
   CatalogEpisodesResult,
+  PaginatedPublicEpisodesResult,
   PublicCatalogAnimeOption,
   PublicEpisodesResult,
 } from "@/lib/catalog-episodes";
 import type { HomeEpisodesResult } from "@/lib/home-episodes";
 import type { HikariPublicSettings } from "@/lib/settings/settings-types";
-import type { Anime, Episode, HomeCatalog, Season, SlimAnime } from "@/lib/types";
+import type { Anime, Episode, HomeCatalog, SearchResult, Season, SlimAnime } from "@/lib/types";
 
 const restUrl = typeof process !== "undefined" ? process.env.UPSTASH_REDIS_REST_URL?.trim() : undefined;
 const restToken = typeof process !== "undefined" ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim() : undefined;
@@ -222,48 +223,96 @@ export function scheduleRedisBackgroundWrite(
   }
 }
 
+export interface RedisInvalidationResult {
+  ok: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
 const CATALOG_REDIS_KEY = "hikari:catalog:index:v2";
+export const CATALOG_INDEX_GEN_KEY = "hikari:catalog:index:gen:v1";
 const CATALOG_REDIS_TTL_SEC = 900; // 15 minutos
 
+function isValidCatalogIndexRows(value: unknown): value is DbCatalogAnimeRow[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (r) =>
+        Boolean(r) &&
+        typeof r === "object" &&
+        typeof (r as DbCatalogAnimeRow).id === "string" &&
+        typeof (r as DbCatalogAnimeRow).hasEpisode === "boolean" &&
+        "countryOfOrigin" in (r as Record<string, unknown>),
+    )
+  );
+}
+
+export async function getRedisCatalogIndexWithFence(
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<DbCatalogAnimeRow[]>> {
+  return getRedisConventionalEnvelopeWithFence<DbCatalogAnimeRow[]>(
+    CATALOG_REDIS_KEY,
+    [CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    isValidCatalogIndexRows,
+    {
+      cooldownState: catalogIndexRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function setRedisCatalogIndexWithFence(
+  rows: DbCatalogAnimeRow[],
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  return setRedisConventionalEnvelopeWithFence<DbCatalogAnimeRow[]>(
+    CATALOG_REDIS_KEY,
+    [CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    rows,
+    CATALOG_REDIS_TTL_SEC,
+    expectedGens,
+    isValidCatalogIndexRows,
+    {
+      cooldownState: catalogIndexRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
 export async function getRedisCatalogIndex(): Promise<DbCatalogAnimeRow[] | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
-  try {
-    const data = await withRedisTimeout(
-      redisClient.get<DbCatalogAnimeRow[]>(CATALOG_REDIS_KEY),
-      "getRedisCatalogIndex",
-    );
-    if (Array.isArray(data)) {
-      return data;
-    }
-    return null;
-  } catch (err) {
-    // Fail-open: falha no Redis não afeta a aplicação
-    console.warn("[redis] Aviso ao buscar índice do catálogo no Redis (fallback para DB):", err instanceof Error ? err.message : err);
-    return null;
-  }
+  const res = await getRedisCatalogIndexWithFence();
+  return res.status === "hit" ? res.data : null;
 }
 
 export async function setRedisCatalogIndex(rows: DbCatalogAnimeRow[]): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !Array.isArray(rows)) return;
-  try {
-    await withRedisTimeout(
-      redisClient.set(CATALOG_REDIS_KEY, rows, { ex: CATALOG_REDIS_TTL_SEC }),
-      "setRedisCatalogIndex",
-    );
-  } catch (err) {
-    console.warn("[redis] Aviso ao salvar índice do catálogo no Redis:", err instanceof Error ? err.message : err);
+  if (!isValidCatalogIndexRows(rows)) return;
+  const read = await getRedisCatalogIndexWithFence();
+  if (read.status === "miss" || read.status === "hit") {
+    await setRedisCatalogIndexWithFence(rows, read.gens);
   }
 }
 
-export async function invalidateRedisCatalogIndex(): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+export async function invalidateRedisCatalogIndex(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
   try {
     await withRedisTimeout(
-      redisClient.del(CATALOG_REDIS_KEY),
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [CATALOG_INDEX_GEN_KEY, CATALOG_REDIS_KEY],
+        ["1"],
+      ),
       "invalidateRedisCatalogIndex",
     );
+    return { ok: true };
   } catch (err) {
-    console.warn("[redis] Aviso ao invalidar índice do catálogo no Redis:", err instanceof Error ? err.message : err);
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Aviso ao invalidar índice do catálogo no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -312,52 +361,129 @@ export async function invalidateRedisCatalogBadges(): Promise<void> {
 }
 
 const EPISODES_REDIS_KEY_PREFIX = "hikari:catalog:episodes:";
+export const CATALOG_EPISODES_GLOBAL_GEN_KEY = "hikari:catalog:episodes:gen:global:v1";
+export const CATALOG_EPISODES_ID_GEN_PREFIX = "hikari:catalog:episodes:gen:id:v1:";
 const EPISODES_REDIS_TTL_SEC = 180; // 180 segundos (3 minutos)
 
-export async function getRedisCatalogEpisodes(animeId: string): Promise<CatalogEpisodesResult | null> {
-  if (!redisClient || typeof window !== "undefined" || !animeId) return null;
-  const key = `${EPISODES_REDIS_KEY_PREFIX}${animeId.trim()}:v3`;
-  try {
-    const data = await withRedisTimeout(
-      redisClient.get<CatalogEpisodesResult>(key),
-      "getRedisCatalogEpisodes",
-    );
-    if (data && typeof data === "object") {
-      return data;
-    }
-    return null;
-  } catch (err) {
-    console.warn("[redis] Aviso ao buscar episódios no Redis (fallback para DB):", err instanceof Error ? err.message : err);
-    return null;
+function isValidCatalogEpisodesData(value: unknown): value is CatalogEpisodesResult {
+  if (!value || typeof value !== "object") return false;
+  const res = value as Partial<CatalogEpisodesResult>;
+  return (
+    typeof res.animeId === "string" &&
+    Array.isArray(res.seasons) &&
+    Array.isArray(res.episodes)
+  );
+}
+
+function buildCatalogEpisodesGenKeys(animeId: string, aliasIds?: string[]): string[] {
+  const cleanIds = Array.from(
+    new Set(
+      [animeId, ...(aliasIds ?? [])]
+        .map((id) => id?.trim())
+        .filter((id): id is string => Boolean(id)),
+    ),
+  );
+  return [
+    CATALOG_EPISODES_GLOBAL_GEN_KEY,
+    PUBLIC_VISIBILITY_GEN_KEY,
+    ...cleanIds.map((cid) => `${CATALOG_EPISODES_ID_GEN_PREFIX}${cid}`),
+  ];
+}
+
+export async function getRedisCatalogEpisodesWithFence(
+  animeId: string,
+  aliasIds?: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<CatalogEpisodesResult>> {
+  const cleanId = animeId?.trim();
+  if (!cleanId) {
+    return { status: "unavailable", data: null, gens: null };
   }
+  const key = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
+  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds);
+  return getRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>(
+    key,
+    genKeys,
+    isValidCatalogEpisodesData,
+    {
+      cooldownState: catalogEpisodesRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function setRedisCatalogEpisodesWithFence(
+  animeId: string,
+  data: CatalogEpisodesResult,
+  aliasIds: string[],
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  const cleanId = animeId?.trim();
+  if (!cleanId) return "skipped";
+  const key = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
+  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds);
+  return setRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>(
+    key,
+    genKeys,
+    data,
+    EPISODES_REDIS_TTL_SEC,
+    expectedGens,
+    isValidCatalogEpisodesData,
+    {
+      cooldownState: catalogEpisodesRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function getRedisCatalogEpisodes(animeId: string): Promise<CatalogEpisodesResult | null> {
+  const read = await getRedisCatalogEpisodesWithFence(animeId);
+  return read.status === "hit" ? read.data : null;
 }
 
 export async function setRedisCatalogEpisodes(animeId: string, data: CatalogEpisodesResult): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !animeId || !data) return;
-  const key = `${EPISODES_REDIS_KEY_PREFIX}${animeId.trim()}:v3`;
-  try {
-    await withRedisTimeout(
-      redisClient.set(key, data, { ex: EPISODES_REDIS_TTL_SEC }),
-      "setRedisCatalogEpisodes",
-    );
-  } catch (err) {
-    console.warn("[redis] Aviso ao salvar episódios no Redis:", err instanceof Error ? err.message : err);
+  if (!animeId || !isValidCatalogEpisodesData(data)) return;
+  const read = await getRedisCatalogEpisodesWithFence(animeId);
+  if (read.status === "miss" || read.status === "hit") {
+    await setRedisCatalogEpisodesWithFence(animeId, data, [animeId], read.gens);
   }
 }
 
-export async function invalidateRedisCatalogEpisodes(animeId?: string): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+export async function invalidateRedisCatalogEpisodes(
+  animeId?: string,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
   try {
     const cleanId = animeId?.trim();
     if (cleanId) {
-      const key = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
+      const valueKey = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
+      const idGenKey = `${CATALOG_EPISODES_ID_GEN_PREFIX}${cleanId}`;
       await withRedisTimeout(
-        redisClient.del(key),
+        client.eval<[string], number>(
+          INVALIDATE_IDS_SCRIPT,
+          [idGenKey, valueKey],
+          ["1"],
+        ),
         "invalidateRedisCatalogEpisodes",
       );
+    } else {
+      await withRedisTimeout(
+        client.eval<[string], number>(
+          INVALIDATE_IDS_SCRIPT,
+          [CATALOG_EPISODES_GLOBAL_GEN_KEY],
+          ["1"],
+        ),
+        "invalidateRedisCatalogEpisodes.global",
+      );
     }
+    return { ok: true };
   } catch (err) {
-    console.warn("[redis] Aviso ao invalidar episódios no Redis:", err instanceof Error ? err.message : err);
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Aviso ao invalidar episódios no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -514,15 +640,22 @@ export async function setRedisCatalogSearchWithGen(
   }
 }
 
-export async function invalidateRedisCatalogSearch(_query?: string): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+export async function invalidateRedisCatalogSearch(
+  _query?: string,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
   try {
     await withRedisTimeout(
-      redisClient.eval<never[], unknown>(INCR_GLOBAL_GEN_SCRIPT, [SEARCH_REDIS_GEN_KEY], []),
+      client.eval<never[], unknown>(INCR_GLOBAL_GEN_SCRIPT, [SEARCH_REDIS_GEN_KEY], []),
       "invalidateRedisCatalogSearch.incrGen",
     );
+    return { ok: true };
   } catch (err) {
-    console.warn("[redis] Aviso ao invalidar pesquisa no Redis:", err instanceof Error ? err.message : err);
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Aviso ao invalidar pesquisa no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -1712,14 +1845,16 @@ async function readPublicEpisodesWithFence<T extends HomeEpisodesResult | Public
   genKey: string,
   logLabel: string,
   operation: string,
+  redisOverride?: RedisEvalClient | null,
 ): Promise<RedisPublicEpisodesReadResult<T>> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) {
     return { status: "unavailable", data: null, fence: null };
   }
 
   try {
     const res = await withRedisTimeout(
-      redisClient.eval<never[], unknown[]>(
+      client.eval<never[], unknown[]>(
         GET_PUBLIC_EPISODES_OR_FENCE_SCRIPT,
         [valueKey, genKey],
         [],
@@ -1739,7 +1874,7 @@ async function readPublicEpisodesWithFence<T extends HomeEpisodesResult | Public
       }
       // Payload inválido ou corrompido: captura fence atual e trata como miss
       const genRes = await withRedisTimeout(
-        redisClient.eval<never[], unknown[]>(
+        client.eval<never[], unknown[]>(
           CAPTURE_FENCE_SCRIPT,
           [genKey],
           [],
@@ -1780,8 +1915,10 @@ async function writePublicEpisodesWithFence(
   fetchedAt: number,
   logLabel: string,
   operation: string,
+  redisOverride?: RedisEvalClient | null,
 ): Promise<RedisPublicEpisodesWriteStatus> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) {
     return "unavailable";
   }
   if (!fence) {
@@ -1805,7 +1942,7 @@ async function writePublicEpisodesWithFence(
     }
 
     const res = await withRedisTimeout(
-      redisClient.eval<string[], unknown[]>(
+      client.eval<string[], unknown[]>(
         SET_PUBLIC_EPISODES_WITH_FENCE_SCRIPT,
         [valueKey, genKey],
         [payload, fence, String(safeTs), String(ttlSec)],
@@ -1828,14 +1965,25 @@ async function writePublicEpisodesWithFence(
   }
 }
 
-export async function getRedisHomePublicEpisodesWithFence(): Promise<
-  RedisPublicEpisodesReadResult<HomeEpisodesResult>
-> {
+function buildHomeEpisodesRedisKey(limit = 10000, offset = 0): string {
+  if (limit === 10000 && offset === 0) {
+    return HOME_EPISODES_REDIS_KEY;
+  }
+  return `${HOME_EPISODES_REDIS_KEY}:${limit}:${offset}`;
+}
+
+export async function getRedisHomePublicEpisodesWithFence(
+  limit = 10000,
+  offset = 0,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisPublicEpisodesReadResult<HomeEpisodesResult>> {
+  const valueKey = buildHomeEpisodesRedisKey(limit, offset);
   return readPublicEpisodesWithFence<HomeEpisodesResult>(
-    HOME_EPISODES_REDIS_KEY,
+    valueKey,
     HOME_EPISODES_GEN_KEY,
     "episódios públicos da Home",
     "getRedisHomePublicEpisodesWithFence",
+    redisOverride,
   );
 }
 
@@ -1843,9 +1991,13 @@ export async function setRedisHomePublicEpisodes(
   result: HomeEpisodesResult,
   fence: string | null,
   fetchedAt: number,
+  limit = 10000,
+  offset = 0,
+  redisOverride?: RedisEvalClient | null,
 ): Promise<RedisPublicEpisodesWriteStatus> {
+  const valueKey = buildHomeEpisodesRedisKey(limit, offset);
   return writePublicEpisodesWithFence(
-    HOME_EPISODES_REDIS_KEY,
+    valueKey,
     HOME_EPISODES_GEN_KEY,
     HOME_EPISODES_REDIS_TTL_SEC,
     result,
@@ -1853,25 +2005,32 @@ export async function setRedisHomePublicEpisodes(
     fetchedAt,
     "episódios públicos da Home",
     "setRedisHomePublicEpisodes",
+    redisOverride,
   );
 }
 
-export async function invalidateRedisHomePublicEpisodes(): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+export async function invalidateRedisHomePublicEpisodes(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
   try {
     await withRedisTimeout(
-      redisClient.eval<never[], unknown>(
+      client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
         [HOME_EPISODES_GEN_KEY, HOME_EPISODES_REDIS_KEY],
         [],
       ),
       "invalidateRedisHomePublicEpisodes",
     );
+    return { ok: true };
   } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
     console.warn(
       "[redis] Aviso ao invalidar episódios públicos da Home no Redis:",
-      err instanceof Error ? err.message : err,
+      errorMessage,
     );
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -2094,22 +2253,28 @@ export async function setRedisPublicCatalogEpisodes(
   );
 }
 
-export async function invalidateRedisPublicCatalogEpisodes(): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+export async function invalidateRedisPublicCatalogEpisodes(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
   try {
     await withRedisTimeout(
-      redisClient.eval<never[], unknown>(
+      client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
         [PUBLIC_CATALOG_EPISODES_GEN_KEY, PUBLIC_CATALOG_EPISODES_REDIS_KEY],
         [],
       ),
       "invalidateRedisPublicCatalogEpisodes",
     );
+    return { ok: true };
   } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
     console.warn(
       "[redis] Aviso ao invalidar listagem pública /episodes no Redis:",
-      err instanceof Error ? err.message : err,
+      errorMessage,
     );
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -3205,28 +3370,49 @@ export async function setRedisCalendarToday<T = unknown>(dayKey: string, data: T
 }
 
 export type CalendarRedisInvalidationClient = {
-  incr: (key: string) => Promise<unknown>;
+  incr?: (key: string) => Promise<unknown>;
   del?: (...keys: string[]) => Promise<unknown>;
+  eval?: <TArgs extends unknown[], TResult>(
+    script: string,
+    keys: string[],
+    args: TArgs,
+  ) => Promise<TResult>;
 };
 
 export async function invalidateRedisCalendar(
   redisOverride?: CalendarRedisInvalidationClient | null,
-): Promise<void> {
-  if (typeof window !== "undefined") return;
+): Promise<RedisInvalidationResult> {
+  if (typeof window !== "undefined") return { ok: true, skipped: true };
   const client: CalendarRedisInvalidationClient | null =
     redisOverride !== undefined ? redisOverride : redisClient;
-  if (!client) return;
+  if (!client) return { ok: true, skipped: true };
 
   try {
-    await withRedisTimeout(
-      client.incr(CALENDAR_GEN_KEY),
-      "invalidateRedisCalendar",
-    );
+    if (typeof client.incr === "function") {
+      await withRedisTimeout(
+        client.incr(CALENDAR_GEN_KEY),
+        "invalidateRedisCalendar",
+      );
+    } else if (typeof client.eval === "function") {
+      await withRedisTimeout(
+        client.eval<never[], unknown>(
+          INCR_GLOBAL_GEN_SCRIPT,
+          [CALENDAR_GEN_KEY],
+          [],
+        ),
+        "invalidateRedisCalendar.eval",
+      );
+    } else {
+      return { ok: true, skipped: true };
+    }
+    return { ok: true };
   } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
     console.warn(
       "[redis] Falha ao invalidar cache do calendário:",
-      err instanceof Error ? err.message : err,
+      errorMessage,
     );
+    return { ok: false, error: errorMessage };
   }
 }
 
@@ -4553,6 +4739,1874 @@ export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
     };
   }
 }
+
+// =============================================================================
+// Etapa A1.2 — Cache Redis L2 Hentai (Catálogo, Tags) e Notícias Adultas
+// =============================================================================
+
+function parseAdultIntEnv(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw =
+    typeof process !== "undefined" ? process.env[name]?.trim() : undefined;
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+export const ADULT_CATALOG_REDIS_KEY_PREFIX = "hikari:adult:catalog:v1:";
+export const ADULT_CATALOG_GEN_KEY = "hikari:adult:catalog:gen:v1";
+
+export const ADULT_TAGS_REDIS_KEY = "hikari:adult:tags:v1";
+export const ADULT_TAGS_GEN_KEY = "hikari:adult:tags:gen:v1";
+
+export const ADULT_NEWS_REDIS_KEY_PREFIX = "hikari:adult:news:v1:";
+export const ADULT_NEWS_GEN_KEY = "hikari:adult:news:gen:v1";
+
+export const ADULT_LOCK_KEY_PREFIX = "hikari:adult:lock:v1:";
+
+export const ADULT_CATALOG_REDIS_TTL_SEC = parseAdultIntEnv(
+  "HIKARI_ADULT_CATALOG_REDIS_TTL_SEC",
+  900,
+  30,
+  86_400,
+);
+export const ADULT_CATALOG_L1_TTL_MS = parseAdultIntEnv(
+  "HIKARI_ADULT_CATALOG_L1_TTL_MS",
+  300_000,
+  5_000,
+  3_600_000,
+);
+
+export const ADULT_TAGS_REDIS_TTL_SEC = parseAdultIntEnv(
+  "HIKARI_ADULT_TAGS_REDIS_TTL_SEC",
+  3_600,
+  60,
+  86_400,
+);
+export const ADULT_TAGS_L1_TTL_MS = parseAdultIntEnv(
+  "HIKARI_ADULT_TAGS_L1_TTL_MS",
+  900_000,
+  5_000,
+  3_600_000,
+);
+
+export const ADULT_NEWS_REDIS_TTL_SEC = parseAdultIntEnv(
+  "HIKARI_ADULT_NEWS_REDIS_TTL_SEC",
+  900,
+  30,
+  86_400,
+);
+export const ADULT_NEWS_L1_TTL_MS = parseAdultIntEnv(
+  "HIKARI_ADULT_NEWS_L1_TTL_MS",
+  600_000,
+  5_000,
+  3_600_000,
+);
+
+export const ADULT_LOCK_TTL_SEC = parseAdultIntEnv(
+  "HIKARI_ADULT_LOCK_TTL_SEC",
+  20,
+  5,
+  120,
+);
+export const ADULT_TAGS_LOCK_TTL_SEC = parseAdultIntEnv(
+  "HIKARI_ADULT_TAGS_LOCK_TTL_SEC",
+  45,
+  10,
+  180,
+);
+export const ADULT_REDIS_COOLDOWN_MS = parseAdultIntEnv(
+  "HIKARI_ADULT_REDIS_COOLDOWN_MS",
+  30_000,
+  1_000,
+  300_000,
+);
+
+export interface AdultRedisCooldownState {
+  cooldownUntil: number;
+}
+
+const defaultAdultRedisCooldownState: AdultRedisCooldownState = {
+  cooldownUntil: 0,
+};
+
+export function isAdultRedisInCooldown(
+  now = Date.now(),
+  state: AdultRedisCooldownState = defaultAdultRedisCooldownState,
+): boolean {
+  return now < state.cooldownUntil;
+}
+
+export function tripAdultRedisCooldown(
+  cooldownMs = ADULT_REDIS_COOLDOWN_MS,
+  now = Date.now(),
+  state: AdultRedisCooldownState = defaultAdultRedisCooldownState,
+): void {
+  const safeMs = Math.max(0, Math.floor(cooldownMs));
+  state.cooldownUntil = Math.max(state.cooldownUntil, now + safeMs);
+}
+
+export function resetAdultRedisCooldown(
+  state: AdultRedisCooldownState = defaultAdultRedisCooldownState,
+): void {
+  state.cooldownUntil = 0;
+}
+
+export function buildAdultCatalogRedisKey(scopeKey: string): string {
+  const clean = scopeKey.trim() || "default";
+  return `${ADULT_CATALOG_REDIS_KEY_PREFIX}${clean}`;
+}
+
+export function buildAdultNewsRedisKey(season: string, year: number): string {
+  const cleanSeason = String(season || "WINTER").trim().toUpperCase();
+  const safeYear = Number.isFinite(year) && year > 0 ? Math.floor(year) : 2026;
+  return `${ADULT_NEWS_REDIS_KEY_PREFIX}${cleanSeason}:${safeYear}`;
+}
+
+export function buildAdultLockRedisKey(lockScope: string): string {
+  const clean = lockScope.trim() || "default";
+  return `${ADULT_LOCK_KEY_PREFIX}${clean}`;
+}
+
+export function hashAdultScope(input: string): string {
+  return fnv1aHex(input);
+}
+
+const ACQUIRE_ADULT_LOCK_SCRIPT = `
+local locked = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", tonumber(ARGV[2]))
+local gen = tostring(redis.call("GET", KEYS[2]) or "0")
+if locked then
+  return {"acquired", ":" .. gen}
+end
+return {"busy", ":" .. gen}
+`;
+
+const RELEASE_ADULT_LOCK_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if current == ARGV[1] then
+  redis.call("DEL", KEYS[1])
+  return {"released"}
+end
+return {"not_owner"}
+`;
+
+export interface AdultRedisEnvelope<T> {
+  v: 1;
+  gen: string;
+  cachedAt: number;
+  data: T;
+}
+
+export type AdultRedisReadResult<T> =
+  | { status: "hit"; data: T; gen: string; cachedAt: number }
+  | { status: "miss"; data: null; gen: string }
+  | { status: "unavailable" | "cooldown" | "failed"; data: null; gen: null };
+
+export type AdultRedisWriteStatus =
+  | "inserted"
+  | "fenced"
+  | "skipped"
+  | "unavailable"
+  | "cooldown"
+  | "failed";
+
+export interface AdultRedisCallOptions {
+  redisOverride?: RedisEvalClient | null;
+  cooldownState?: AdultRedisCooldownState;
+  cooldownMs?: number;
+  now?: () => number;
+}
+
+export async function getRedisAdultEnvelopeWithFence<T>(
+  valueKey: string,
+  genKey: string,
+  validator: (data: unknown) => data is T,
+  options?: AdultRedisCallOptions,
+): Promise<AdultRedisReadResult<T>> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return { status: "unavailable", data: null, gen: null };
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState = options?.cooldownState ?? defaultAdultRedisCooldownState;
+  if (isAdultRedisInCooldown(now, cooldownState)) {
+    return { status: "cooldown", data: null, gen: null };
+  }
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<never[], unknown[]>(
+        GET_ENVELOPE_OR_FENCE_SCRIPT,
+        [valueKey, genKey],
+        [],
+      ),
+      "getRedisAdultEnvelopeWithFence",
+    );
+    if (!Array.isArray(res) || res.length < 2) {
+      tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return { status: "failed", data: null, gen: null };
+    }
+
+    const currentGen = extractGenToken(res[1]) ?? "0";
+    const raw = extractPrefixedRaw(res[0]);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as AdultRedisEnvelope<unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.v === 1 &&
+          typeof parsed.gen === "string" &&
+          parsed.gen === currentGen &&
+          validator(parsed.data)
+        ) {
+          return {
+            status: "hit",
+            data: parsed.data,
+            gen: currentGen,
+            cachedAt:
+              typeof parsed.cachedAt === "number" &&
+              Number.isFinite(parsed.cachedAt)
+                ? parsed.cachedAt
+                : now,
+          };
+        }
+      } catch {
+        // Payload inválido no Redis: trata como miss para reconstruir com segurança
+      }
+    }
+
+    return { status: "miss", data: null, gen: currentGen };
+  } catch (err) {
+    tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao ler cache adulto no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return { status: "failed", data: null, gen: null };
+  }
+}
+
+export async function setRedisAdultEnvelopeWithFence<T>(
+  valueKey: string,
+  genKey: string,
+  data: T,
+  ttlSec: number,
+  expectedGen: string,
+  validator: (value: unknown) => value is T,
+  options?: AdultRedisCallOptions,
+): Promise<AdultRedisWriteStatus> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return "unavailable";
+  }
+
+  if (!validator(data)) {
+    return "skipped";
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState = options?.cooldownState ?? defaultAdultRedisCooldownState;
+  if (isAdultRedisInCooldown(now, cooldownState)) {
+    return "cooldown";
+  }
+
+  const safeTtl = Math.max(10, Math.floor(ttlSec));
+  const envelope: AdultRedisEnvelope<T> = {
+    v: 1,
+    gen: expectedGen || "0",
+    cachedAt: now,
+    data,
+  };
+
+  try {
+    const raw = JSON.stringify(envelope);
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        SET_ENVELOPE_WITH_FENCE_SCRIPT,
+        [valueKey, genKey],
+        [raw, String(safeTtl), expectedGen || "0"],
+      ),
+      "setRedisAdultEnvelopeWithFence",
+    );
+    if (!Array.isArray(res)) {
+      tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return "failed";
+    }
+    if (res[0] === "fenced") return "fenced";
+    if (res[0] === "inserted") return "inserted";
+    return "failed";
+  } catch (err) {
+    tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao gravar cache adulto no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+export interface AdultLockAcquireResult {
+  status: "acquired" | "busy" | "unavailable" | "cooldown" | "failed";
+  acquired: boolean;
+  generation: string;
+}
+
+export async function acquireAdultCacheLock(
+  lockKey: string,
+  genKey: string,
+  ownerToken: string,
+  ttlSec = ADULT_LOCK_TTL_SEC,
+  options?: AdultRedisCallOptions,
+): Promise<AdultLockAcquireResult> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return { status: "unavailable", acquired: false, generation: "0" };
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState = options?.cooldownState ?? defaultAdultRedisCooldownState;
+  if (isAdultRedisInCooldown(now, cooldownState)) {
+    return { status: "cooldown", acquired: false, generation: "0" };
+  }
+
+  const safeTtl = Math.max(2, Math.floor(ttlSec));
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        ACQUIRE_ADULT_LOCK_SCRIPT,
+        [lockKey, genKey],
+        [ownerToken, String(safeTtl)],
+      ),
+      "acquireAdultCacheLock",
+    );
+    if (!Array.isArray(res) || res.length < 2) {
+      tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return { status: "failed", acquired: false, generation: "0" };
+    }
+    const status = res[0] === "acquired" ? "acquired" : "busy";
+    const gen = extractGenToken(res[1]) ?? "0";
+    return {
+      status,
+      acquired: status === "acquired",
+      generation: gen,
+    };
+  } catch (err) {
+    tripAdultRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao adquirir lock adulto no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return { status: "failed", acquired: false, generation: "0" };
+  }
+}
+
+export async function releaseAdultCacheLock(
+  lockKey: string,
+  ownerToken: string,
+  options?: AdultRedisCallOptions,
+): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return "unavailable";
+  }
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        RELEASE_ADULT_LOCK_SCRIPT,
+        [lockKey],
+        [ownerToken],
+      ),
+      "releaseAdultCacheLock",
+    );
+    if (Array.isArray(res) && res[0] === "released") {
+      return "released";
+    }
+    if (Array.isArray(res) && res[0] === "not_owner") {
+      return "not_owner";
+    }
+    return "failed";
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao liberar lock adulto no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+export async function invalidateRedisAdultCatalogAndTags(
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [ADULT_CATALOG_GEN_KEY, ADULT_TAGS_GEN_KEY, ADULT_TAGS_REDIS_KEY],
+        ["2"],
+      ),
+      "invalidateRedisAdultCatalogAndTags",
+    );
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar cache adulto no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+export async function invalidateRedisAdultNews(
+  season?: string,
+  year?: number,
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  const keys = [ADULT_NEWS_GEN_KEY];
+  if (season && year) {
+    keys.push(buildAdultNewsRedisKey(season, year));
+  }
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        keys,
+        ["1"],
+      ),
+      "invalidateRedisAdultNews",
+    );
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar notícias adultas no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+// =============================================================================
+// Etapa A1.3 — Cache Redis L2 Notícias Convencionais, Calendário, Recomendações e Anime Info
+// =============================================================================
+
+function parseConventionalIntEnv(
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const raw =
+    typeof process !== "undefined" ? process.env[name]?.trim() : undefined;
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+export const CONVENTIONAL_NEWS_REDIS_KEY_PREFIX = "hikari:news:automatic:v1:";
+export const CONVENTIONAL_NEWS_GEN_KEY = "hikari:news:automatic:gen:v1";
+
+export const NEWS_CALENDAR_REDIS_KEY_PREFIX = "hikari:calendar:news:v1:";
+export const NEWS_CALENDAR_GEN_KEY = "hikari:calendar:news:gen:v1";
+
+export const RECOMMENDATIONS_REDIS_KEY_PREFIX = "hikari:recommendations:v1:";
+export const RECOMMENDATIONS_GEN_KEY = "hikari:recommendations:gen:v1";
+
+export const ANIME_INFO_REDIS_KEY_PREFIX = "hikari:anime-info:v1:";
+export const ANIME_INFO_GLOBAL_GEN_KEY = "hikari:anime-info:gen:global:v1";
+export const ANIME_INFO_ID_GEN_PREFIX = "hikari:anime-info:gen:id:v1:";
+
+export const CONVENTIONAL_LOCK_KEY_PREFIX = "hikari:cache:lock:v1:";
+
+export function getConventionalNewsRedisTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_NEWS_REDIS_TTL_SEC", 900, 30, 86_400);
+}
+export function getConventionalNewsL1TtlMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_NEWS_L1_TTL_MS",
+    600_000,
+    5_000,
+    3_600_000,
+  );
+}
+
+export function getNewsCalendarRedisTtlSec(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_CALENDAR_REDIS_TTL_SEC",
+    900,
+    30,
+    86_400,
+  );
+}
+export function getNewsCalendarL1TtlMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_CALENDAR_L1_TTL_MS",
+    300_000,
+    5_000,
+    3_600_000,
+  );
+}
+
+export function getRecommendationsRedisTtlSec(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_RECOMMENDATIONS_REDIS_TTL_SEC",
+    1_800,
+    30,
+    86_400,
+  );
+}
+export function getRecommendationsL1TtlMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_RECOMMENDATIONS_L1_TTL_MS",
+    600_000,
+    5_000,
+    3_600_000,
+  );
+}
+
+export function getAnimeInfoRedisTtlSec(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_ANIME_INFO_REDIS_TTL_SEC",
+    3_600,
+    60,
+    86_400,
+  );
+}
+export function getAnimeInfoL1TtlMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_ANIME_INFO_L1_TTL_MS",
+    900_000,
+    5_000,
+    3_600_000,
+  );
+}
+
+export function getConventionalLockTtlSec(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_CONVENTIONAL_LOCK_TTL_SEC",
+    25,
+    5,
+    120,
+  );
+}
+export function getConventionalNewsLockTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_NEWS_LOCK_TTL_SEC", 45, 5, 180);
+}
+export function getConventionalRedisCooldownMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_CONVENTIONAL_REDIS_COOLDOWN_MS",
+    30_000,
+    1_000,
+    300_000,
+  );
+}
+
+export const CONVENTIONAL_NEWS_REDIS_TTL_SEC = getConventionalNewsRedisTtlSec();
+export const CONVENTIONAL_NEWS_L1_TTL_MS = getConventionalNewsL1TtlMs();
+export const NEWS_CALENDAR_REDIS_TTL_SEC = getNewsCalendarRedisTtlSec();
+export const NEWS_CALENDAR_L1_TTL_MS = getNewsCalendarL1TtlMs();
+export const RECOMMENDATIONS_REDIS_TTL_SEC = getRecommendationsRedisTtlSec();
+export const RECOMMENDATIONS_L1_TTL_MS = getRecommendationsL1TtlMs();
+export const ANIME_INFO_REDIS_TTL_SEC = getAnimeInfoRedisTtlSec();
+export const ANIME_INFO_L1_TTL_MS = getAnimeInfoL1TtlMs();
+export const CONVENTIONAL_LOCK_TTL_SEC = getConventionalLockTtlSec();
+export const CONVENTIONAL_NEWS_LOCK_TTL_SEC = getConventionalNewsLockTtlSec();
+export const CONVENTIONAL_REDIS_COOLDOWN_MS = getConventionalRedisCooldownMs();
+
+export interface ConventionalRedisCooldownState {
+  cooldownUntil: number;
+}
+
+const defaultConventionalRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+
+export function isConventionalRedisInCooldown(
+  now = Date.now(),
+  state: ConventionalRedisCooldownState = defaultConventionalRedisCooldownState,
+): boolean {
+  return now < state.cooldownUntil;
+}
+
+export function tripConventionalRedisCooldown(
+  cooldownMs = getConventionalRedisCooldownMs(),
+  now = Date.now(),
+  state: ConventionalRedisCooldownState = defaultConventionalRedisCooldownState,
+): void {
+  const safeMs = Math.max(0, Math.floor(cooldownMs));
+  state.cooldownUntil = Math.max(state.cooldownUntil, now + safeMs);
+}
+
+export function resetConventionalRedisCooldown(
+  state: ConventionalRedisCooldownState = defaultConventionalRedisCooldownState,
+): void {
+  state.cooldownUntil = 0;
+}
+
+export function buildConventionalNewsRedisKey(
+  season: string,
+  year: number,
+): string {
+  const cleanSeason = String(season || "WINTER").trim().toUpperCase();
+  const safeYear = Number.isFinite(year) && year > 0 ? Math.floor(year) : 2026;
+  return `${CONVENTIONAL_NEWS_REDIS_KEY_PREFIX}${cleanSeason}:${safeYear}`;
+}
+
+export function buildNewsCalendarRedisKey(scopeKey: string): string {
+  const clean = scopeKey.trim() || "default";
+  return `${NEWS_CALENDAR_REDIS_KEY_PREFIX}${clean}`;
+}
+
+export function buildRecommendationsRedisKey(scopeKey: string): string {
+  const clean = scopeKey.trim() || "default";
+  return `${RECOMMENDATIONS_REDIS_KEY_PREFIX}${clean}`;
+}
+
+export function buildAnimeInfoRedisKey(animeId: number | string): string {
+  const clean = String(animeId).trim();
+  return `${ANIME_INFO_REDIS_KEY_PREFIX}${clean}`;
+}
+
+export function buildConventionalLockRedisKey(lockScope: string): string {
+  const clean = lockScope.trim() || "default";
+  return `${CONVENTIONAL_LOCK_KEY_PREFIX}${clean}`;
+}
+
+export function hashConventionalScope(input: string): string {
+  return fnv1aHex(input);
+}
+
+const ACQUIRE_CONVENTIONAL_LOCK_SCRIPT = `
+local locked = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", tonumber(ARGV[2]))
+local out = { locked and "acquired" or "busy" }
+for i = 2, #KEYS do
+  out[#out + 1] = ":" .. tostring(redis.call("GET", KEYS[i]) or "0")
+end
+return out
+`;
+
+const RELEASE_CONVENTIONAL_LOCK_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if current == ARGV[1] then
+  redis.call("DEL", KEYS[1])
+  return {"released"}
+end
+return {"not_owner"}
+`;
+
+export interface ConventionalRedisEnvelope<T> {
+  v: 1;
+  gens: string[];
+  cachedAt: number;
+  data: T;
+}
+
+export type ConventionalRedisReadResult<T> =
+  | { status: "hit"; data: T; gens: string[]; cachedAt: number }
+  | { status: "miss"; data: null; gens: string[] }
+  | { status: "unavailable" | "cooldown" | "failed"; data: null; gens: null };
+
+export type ConventionalRedisWriteStatus =
+  | "inserted"
+  | "fenced"
+  | "skipped"
+  | "unavailable"
+  | "cooldown"
+  | "failed";
+
+export interface ConventionalRedisCallOptions {
+  redisOverride?: RedisEvalClient | null;
+  cooldownState?: ConventionalRedisCooldownState;
+  cooldownMs?: number;
+  now?: () => number;
+}
+
+function normalizeGenKeys(genKeys: string | string[]): string[] {
+  const list = Array.isArray(genKeys) ? genKeys : [genKeys];
+  return list.map((k) => k.trim()).filter(Boolean);
+}
+
+export async function getRedisConventionalEnvelopeWithFence<T>(
+  valueKey: string,
+  genKeys: string | string[],
+  validator: (data: unknown) => data is T,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<T>> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return { status: "unavailable", data: null, gens: null };
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState =
+    options?.cooldownState ?? defaultConventionalRedisCooldownState;
+  if (isConventionalRedisInCooldown(now, cooldownState)) {
+    return { status: "cooldown", data: null, gens: null };
+  }
+
+  const normalizedGenKeys = normalizeGenKeys(genKeys);
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<never[], unknown[]>(
+        GET_ENVELOPE_OR_FENCE_SCRIPT,
+        [valueKey, ...normalizedGenKeys],
+        [],
+      ),
+      "getRedisConventionalEnvelopeWithFence",
+    );
+    if (!Array.isArray(res) || res.length < 1 + normalizedGenKeys.length) {
+      tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return { status: "failed", data: null, gens: null };
+    }
+
+    const currentGens = normalizedGenKeys.map(
+      (_, idx) => extractGenToken(res[idx + 1]) ?? "0",
+    );
+    const raw = extractPrefixedRaw(res[0]);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as ConventionalRedisEnvelope<unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.v === 1 &&
+          Array.isArray(parsed.gens) &&
+          parsed.gens.length === currentGens.length &&
+          parsed.gens.every((g, i) => String(g) === currentGens[i]) &&
+          validator(parsed.data)
+        ) {
+          return {
+            status: "hit",
+            data: parsed.data,
+            gens: currentGens,
+            cachedAt:
+              typeof parsed.cachedAt === "number" &&
+              Number.isFinite(parsed.cachedAt)
+                ? parsed.cachedAt
+                : now,
+          };
+        }
+      } catch {
+        // Payload inválido no Redis: trata como miss para reconstruir com segurança
+      }
+    }
+
+    return { status: "miss", data: null, gens: currentGens };
+  } catch (err) {
+    tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao ler cache convencional no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return { status: "failed", data: null, gens: null };
+  }
+}
+
+export async function setRedisConventionalEnvelopeWithFence<T>(
+  valueKey: string,
+  genKeys: string | string[],
+  data: T,
+  ttlSec: number,
+  expectedGens: string[],
+  validator: (value: unknown) => value is T,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return "unavailable";
+  }
+
+  if (!validator(data)) {
+    return "skipped";
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState =
+    options?.cooldownState ?? defaultConventionalRedisCooldownState;
+  if (isConventionalRedisInCooldown(now, cooldownState)) {
+    return "cooldown";
+  }
+
+  const normalizedGenKeys = normalizeGenKeys(genKeys);
+  const alignedGens = normalizedGenKeys.map(
+    (_, idx) => expectedGens[idx] ?? "0",
+  );
+  const safeTtl = Math.max(10, Math.floor(ttlSec));
+  const envelope: ConventionalRedisEnvelope<T> = {
+    v: 1,
+    gens: alignedGens,
+    cachedAt: now,
+    data,
+  };
+
+  try {
+    const raw = JSON.stringify(envelope);
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        SET_ENVELOPE_WITH_FENCE_SCRIPT,
+        [valueKey, ...normalizedGenKeys],
+        [raw, String(safeTtl), ...alignedGens],
+      ),
+      "setRedisConventionalEnvelopeWithFence",
+    );
+    if (!Array.isArray(res)) {
+      tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return "failed";
+    }
+    if (res[0] === "fenced") return "fenced";
+    if (res[0] === "inserted") return "inserted";
+    return "failed";
+  } catch (err) {
+    tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao gravar cache convencional no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+export interface ConventionalLockAcquireResult {
+  status: "acquired" | "busy" | "unavailable" | "cooldown" | "failed";
+  acquired: boolean;
+  generations: string[];
+}
+
+export async function acquireConventionalCacheLock(
+  lockKey: string,
+  genKeys: string | string[],
+  ownerToken: string,
+  ttlSec = getConventionalLockTtlSec(),
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalLockAcquireResult> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return { status: "unavailable", acquired: false, generations: [] };
+  }
+
+  const now = options?.now ? options.now() : Date.now();
+  const cooldownState =
+    options?.cooldownState ?? defaultConventionalRedisCooldownState;
+  if (isConventionalRedisInCooldown(now, cooldownState)) {
+    return { status: "cooldown", acquired: false, generations: [] };
+  }
+
+  const normalizedGenKeys = normalizeGenKeys(genKeys);
+  const safeTtl = Math.max(2, Math.floor(ttlSec));
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        ACQUIRE_CONVENTIONAL_LOCK_SCRIPT,
+        [lockKey, ...normalizedGenKeys],
+        [ownerToken, String(safeTtl)],
+      ),
+      "acquireConventionalCacheLock",
+    );
+    if (!Array.isArray(res) || res.length < 1 + normalizedGenKeys.length) {
+      tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+      return { status: "failed", acquired: false, generations: [] };
+    }
+    const status = res[0] === "acquired" ? "acquired" : "busy";
+    const generations = normalizedGenKeys.map(
+      (_, idx) => extractGenToken(res[idx + 1]) ?? "0",
+    );
+    return {
+      status,
+      acquired: status === "acquired",
+      generations,
+    };
+  } catch (err) {
+    tripConventionalRedisCooldown(options?.cooldownMs, now, cooldownState);
+    console.warn(
+      "[redis] Aviso ao adquirir lock convencional no Redis (cooldown ativado):",
+      err instanceof Error ? err.message : err,
+    );
+    return { status: "failed", acquired: false, generations: [] };
+  }
+}
+
+export async function releaseConventionalCacheLock(
+  lockKey: string,
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) {
+    return "unavailable";
+  }
+
+  try {
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        RELEASE_CONVENTIONAL_LOCK_SCRIPT,
+        [lockKey],
+        [ownerToken],
+      ),
+      "releaseConventionalCacheLock",
+    );
+    if (Array.isArray(res) && res[0] === "released") {
+      return "released";
+    }
+    if (Array.isArray(res) && res[0] === "not_owner") {
+      return "not_owner";
+    }
+    return "failed";
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao liberar lock convencional no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+export async function invalidateRedisAutomaticNews(
+  season?: string,
+  year?: number,
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  const keys = [CONVENTIONAL_NEWS_GEN_KEY];
+  if (season && year) {
+    keys.push(buildConventionalNewsRedisKey(season, year));
+  }
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(INVALIDATE_IDS_SCRIPT, keys, ["1"]),
+      "invalidateRedisAutomaticNews",
+    );
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar notícias automáticas no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+export async function invalidateRedisNewsCalendar(
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [NEWS_CALENDAR_GEN_KEY],
+        ["1"],
+      ),
+      "invalidateRedisNewsCalendar",
+    );
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar calendário de notícias no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+export async function invalidateRedisRecommendations(
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [RECOMMENDATIONS_GEN_KEY],
+        ["1"],
+      ),
+      "invalidateRedisRecommendations",
+    );
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar recomendações no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+export async function invalidateRedisAnimeInfo(
+  animeId?: string | number | null,
+  externalIds?: {
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    extraIds?: Array<string | number | null | undefined>;
+  },
+  redisOverride?: RedisEvalClient | null,
+): Promise<void> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return;
+
+  try {
+    const normalizedAnimeId =
+      typeof animeId === "number"
+        ? Number.isFinite(animeId) && animeId > 0
+          ? String(Math.floor(animeId))
+          : null
+        : animeId;
+    const idList = collectCatalogInvalidationTargetIds(
+      normalizedAnimeId,
+      externalIds,
+    );
+    if (idList.length > 0) {
+      const genKeys = idList.map((tid) => `${ANIME_INFO_ID_GEN_PREFIX}${tid}`);
+      const directValueKeys = new Set<string>();
+      for (const tid of idList) {
+        if (/^\d+$/.test(tid)) {
+          directValueKeys.add(buildAnimeInfoRedisKey(tid));
+        }
+      }
+      await withRedisTimeout(
+        client.eval<[string], number>(
+          INVALIDATE_IDS_SCRIPT,
+          [...genKeys, ...Array.from(directValueKeys)],
+          [String(genKeys.length)],
+        ),
+        "invalidateRedisAnimeInfo.ids",
+      );
+    } else {
+      await withRedisTimeout(
+        client.eval<[string], number>(
+          INVALIDATE_IDS_SCRIPT,
+          [ANIME_INFO_GLOBAL_GEN_KEY],
+          ["1"],
+        ),
+        "invalidateRedisAnimeInfo.global",
+      );
+    }
+  } catch (err) {
+    console.warn(
+      "[redis] Aviso ao invalidar info de anime no Redis:",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+// =============================================================================
+// Etapa A1.4 — Visibilidade Pública L2, Sitemap L2, Episódios Paginados L2,
+// Browse/Busca L2, Cooldown States e Diagnóstico Agregado
+// =============================================================================
+
+export type CacheDiagnosticEventType =
+  | "l1_hit"
+  | "l2_hit"
+  | "miss"
+  | "rebuild"
+  | "neon_query"
+  | "invalidation"
+  | "redis_failure"
+  | "rebuild_failure"
+  | "visibility_blocked";
+
+export interface CacheDiagnosticEvent {
+  domain: string;
+  event: CacheDiagnosticEventType;
+  key?: string;
+  status?: string;
+  durationMs?: number;
+  count?: number;
+  error?: string;
+  meta?: Record<string, string | number | boolean | null | undefined>;
+}
+
+const SENSITIVE_KEY_VALUE_RE =
+  /\b(token|auth|password|passwd|secret|apikey|api_key|cookie|session|authorization)\s*[:=]\s*[^\s,;]+/gi;
+
+function sanitizeDiagnosticText(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw;
+  if (restUrl) cleaned = cleaned.split(restUrl).join("[REDACTED_URL]");
+  if (restToken) cleaned = cleaned.split(restToken).join("[REDACTED]");
+  return cleaned
+    .replace(/https?:\/\/[^\s"']+/gi, "[REDACTED_URL]")
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
+    .replace(SENSITIVE_KEY_VALUE_RE, "$1=[REDACTED]")
+    .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "[REDACTED_EMAIL]")
+    .slice(0, 180);
+}
+
+export function emitCacheDiagnostic(input: CacheDiagnosticEvent): void {
+  try {
+    const payload: Record<string, unknown> = {
+      telemetry: true,
+      layer: "hikari_cache_a1_4",
+      domain: input.domain,
+      event: input.event,
+      timestamp: new Date().toISOString(),
+    };
+    if (input.key) {
+      payload.key = sanitizeDiagnosticText(input.key);
+    }
+    if (input.status) {
+      payload.status = input.status;
+    }
+    if (typeof input.durationMs === "number" && Number.isFinite(input.durationMs)) {
+      payload.durationMs = Math.max(0, Math.round(input.durationMs));
+    }
+    if (typeof input.count === "number" && Number.isFinite(input.count)) {
+      payload.count = Math.max(0, Math.floor(input.count));
+    }
+    if (input.error) {
+      payload.error = sanitizeDiagnosticText(input.error);
+    }
+    if (input.meta) {
+      const safeMeta: Record<string, string | number | boolean | null> = {};
+      for (const [k, v] of Object.entries(input.meta)) {
+        if (v === undefined) continue;
+        if (/token|secret|password|auth|email|cookie|session|key/i.test(k)) {
+          continue;
+        }
+        safeMeta[k] = typeof v === "string" ? sanitizeDiagnosticText(v) ?? "" : v;
+      }
+      if (Object.keys(safeMeta).length > 0) {
+        payload.meta = safeMeta;
+      }
+    }
+
+    const line = JSON.stringify(payload);
+    if (input.event === "redis_failure" || input.event === "rebuild_failure") {
+      console.warn(line);
+    } else if (
+      typeof process !== "undefined" &&
+      process.env.HIKARI_CACHE_DIAGNOSTICS === "1"
+    ) {
+      console.info(line);
+    }
+  } catch {
+    // Fail-open: nunca quebra fluxo por falha de logging
+  }
+}
+
+export const catalogIndexRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const catalogEpisodesRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const visibilityRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const sitemapRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const paginatedEpisodesRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const browseRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+export const publicSearchRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+
+// --- Visibilidade Pública L2 (A1.1 + A1.4) ---
+export const PUBLIC_VISIBILITY_REDIS_KEY = "hikari:public:visibility:v1";
+export const PUBLIC_VISIBILITY_GEN_KEY = "hikari:public:visibility:gen:v1";
+export const PUBLIC_VISIBILITY_LOCK_KEY = "hikari:cache:lock:v1:public-visibility";
+
+export function getPublicVisibilityRedisTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_VISIBILITY_REDIS_TTL_SEC", 300, 15, 86_400);
+}
+export function getPublicVisibilityL1TtlMs(): number {
+  return parseConventionalIntEnv("HIKARI_VISIBILITY_L1_TTL_MS", 30_000, 1_000, 600_000);
+}
+export function getPublicVisibilityLockTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_VISIBILITY_LOCK_TTL_SEC", 15, 2, 120);
+}
+export function getPublicVisibilityRedisCooldownMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_VISIBILITY_REDIS_COOLDOWN_MS",
+    30_000,
+    1_000,
+    300_000,
+  );
+}
+
+export interface SerializedPublicVisibilityContext {
+  blockedCatalogIds: string[];
+  blockedAnilistIds: number[];
+  blockedMalIds: number[];
+  blockedKitsuIds: number[];
+  countryByCatalogId: Array<[string, string]>;
+  countryByAnilistId: Array<[number, string]>;
+  aliasToCanonicalId: Array<[string, string]>;
+}
+
+export function isValidSerializedVisibilityContext(
+  value: unknown,
+): value is SerializedPublicVisibilityContext {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<SerializedPublicVisibilityContext>;
+  return (
+    Array.isArray(v.blockedCatalogIds) &&
+    v.blockedCatalogIds.every((id) => typeof id === "string") &&
+    Array.isArray(v.blockedAnilistIds) &&
+    v.blockedAnilistIds.every((id) => typeof id === "number" && Number.isFinite(id)) &&
+    Array.isArray(v.blockedMalIds) &&
+    v.blockedMalIds.every((id) => typeof id === "number" && Number.isFinite(id)) &&
+    Array.isArray(v.blockedKitsuIds) &&
+    v.blockedKitsuIds.every((id) => typeof id === "number" && Number.isFinite(id)) &&
+    Array.isArray(v.countryByCatalogId) &&
+    v.countryByCatalogId.every(
+      (pair) =>
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        typeof pair[0] === "string" &&
+        typeof pair[1] === "string",
+    ) &&
+    Array.isArray(v.countryByAnilistId) &&
+    v.countryByAnilistId.every(
+      (pair) =>
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        typeof pair[0] === "number" &&
+        typeof pair[1] === "string",
+    ) &&
+    Array.isArray(v.aliasToCanonicalId) &&
+    v.aliasToCanonicalId.every(
+      (pair) =>
+        Array.isArray(pair) &&
+        pair.length === 2 &&
+        typeof pair[0] === "string" &&
+        typeof pair[1] === "string",
+    )
+  );
+}
+
+export async function getRedisPublicVisibilityWithFence(
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<SerializedPublicVisibilityContext>> {
+  return getRedisConventionalEnvelopeWithFence<SerializedPublicVisibilityContext>(
+    PUBLIC_VISIBILITY_REDIS_KEY,
+    [PUBLIC_VISIBILITY_GEN_KEY],
+    isValidSerializedVisibilityContext,
+    {
+      cooldownState: visibilityRedisCooldownState,
+      cooldownMs: getPublicVisibilityRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function setRedisPublicVisibilityWithFence(
+  data: SerializedPublicVisibilityContext,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  return setRedisConventionalEnvelopeWithFence<SerializedPublicVisibilityContext>(
+    PUBLIC_VISIBILITY_REDIS_KEY,
+    [PUBLIC_VISIBILITY_GEN_KEY],
+    data,
+    getPublicVisibilityRedisTtlSec(),
+    expectedGens,
+    isValidSerializedVisibilityContext,
+    {
+      cooldownState: visibilityRedisCooldownState,
+      cooldownMs: getPublicVisibilityRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function acquirePublicVisibilityLock(
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalLockAcquireResult> {
+  return acquireConventionalCacheLock(
+    PUBLIC_VISIBILITY_LOCK_KEY,
+    [PUBLIC_VISIBILITY_GEN_KEY],
+    ownerToken,
+    getPublicVisibilityLockTtlSec(),
+    {
+      cooldownState: visibilityRedisCooldownState,
+      cooldownMs: getPublicVisibilityRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function releasePublicVisibilityLock(
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
+  return releaseConventionalCacheLock(
+    PUBLIC_VISIBILITY_LOCK_KEY,
+    ownerToken,
+    options,
+  );
+}
+
+export async function invalidateRedisPublicVisibility(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [PUBLIC_VISIBILITY_GEN_KEY, PUBLIC_VISIBILITY_REDIS_KEY],
+        ["1"],
+      ),
+      "invalidateRedisPublicVisibility",
+    );
+    emitCacheDiagnostic({
+      domain: "visibility",
+      event: "invalidation",
+      key: PUBLIC_VISIBILITY_REDIS_KEY,
+      status: "ok",
+    });
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain: "visibility",
+      event: "redis_failure",
+      key: PUBLIC_VISIBILITY_REDIS_KEY,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    console.warn("[redis] Aviso ao invalidar visibilidade pública no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
+  }
+}
+
+// --- Sitemap L2 (A1.4) ---
+export const SITEMAP_REDIS_KEY = "hikari:sitemap:animes:v1";
+export const SITEMAP_GEN_KEY = "hikari:sitemap:gen:v1";
+export const SITEMAP_LOCK_KEY = "hikari:cache:lock:v1:sitemap";
+
+export function getSitemapRedisTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_SITEMAP_REDIS_TTL_SEC", 86_400, 60, 604_800);
+}
+export function getSitemapL1TtlMs(): number {
+  return parseConventionalIntEnv("HIKARI_SITEMAP_L1_TTL_MS", 3_600_000, 5_000, 86_400_000);
+}
+export function getSitemapLockTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_SITEMAP_LOCK_TTL_SEC", 20, 2, 180);
+}
+export function getSitemapRedisCooldownMs(): number {
+  return parseConventionalIntEnv("HIKARI_SITEMAP_REDIS_COOLDOWN_MS", 30_000, 1_000, 300_000);
+}
+
+export interface SitemapCacheItem {
+  id: string;
+  episodesCount: number;
+  lastmod: string;
+}
+
+export function isValidSitemapCachePayload(
+  value: unknown,
+): value is SitemapCacheItem[] {
+  if (!Array.isArray(value)) return false;
+  return value.every(
+    (item) =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as SitemapCacheItem).id === "string" &&
+      (item as SitemapCacheItem).id.trim().length > 0 &&
+      typeof (item as SitemapCacheItem).episodesCount === "number" &&
+      Number.isFinite((item as SitemapCacheItem).episodesCount) &&
+      (item as SitemapCacheItem).episodesCount >= 1 &&
+      typeof (item as SitemapCacheItem).lastmod === "string" &&
+      (item as SitemapCacheItem).lastmod.trim().length > 0,
+  );
+}
+
+export async function getRedisSitemapCatalogWithFence(
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<SitemapCacheItem[]>> {
+  return getRedisConventionalEnvelopeWithFence<SitemapCacheItem[]>(
+    SITEMAP_REDIS_KEY,
+    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    isValidSitemapCachePayload,
+    {
+      cooldownState: sitemapRedisCooldownState,
+      cooldownMs: getSitemapRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function setRedisSitemapCatalogWithFence(
+  items: SitemapCacheItem[],
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  return setRedisConventionalEnvelopeWithFence<SitemapCacheItem[]>(
+    SITEMAP_REDIS_KEY,
+    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    items,
+    getSitemapRedisTtlSec(),
+    expectedGens,
+    isValidSitemapCachePayload,
+    {
+      cooldownState: sitemapRedisCooldownState,
+      cooldownMs: getSitemapRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function acquireSitemapLock(
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalLockAcquireResult> {
+  return acquireConventionalCacheLock(
+    SITEMAP_LOCK_KEY,
+    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    ownerToken,
+    getSitemapLockTtlSec(),
+    {
+      cooldownState: sitemapRedisCooldownState,
+      cooldownMs: getSitemapRedisCooldownMs(),
+      ...options,
+    },
+  );
+}
+
+export async function releaseSitemapLock(
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
+  return releaseConventionalCacheLock(SITEMAP_LOCK_KEY, ownerToken, options);
+}
+
+export async function invalidateRedisSitemap(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [SITEMAP_GEN_KEY, SITEMAP_REDIS_KEY],
+        ["1"],
+      ),
+      "invalidateRedisSitemap",
+    );
+    emitCacheDiagnostic({
+      domain: "sitemap",
+      event: "invalidation",
+      key: SITEMAP_REDIS_KEY,
+      status: "ok",
+    });
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain: "sitemap",
+      event: "redis_failure",
+      key: SITEMAP_REDIS_KEY,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    console.warn("[redis] Aviso ao invalidar sitemap no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
+  }
+}
+
+// --- Episódios Paginados `/episodes` L2 (A1.4) ---
+export const PUBLIC_PAGINATED_EPISODES_REDIS_KEY_PREFIX =
+  "hikari:episodes:public:paginated:v1:";
+export const PUBLIC_PAGINATED_EPISODES_GEN_KEY =
+  "hikari:episodes:public:paginated:gen:v1";
+export const PUBLIC_PAGINATED_EPISODES_LOCK_KEY_PREFIX =
+  "hikari:cache:lock:v1:paginated-episodes:";
+
+export function getPaginatedPublicEpisodesRedisTtlSec(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_PUBLIC_EPISODES_REDIS_TTL_SEC",
+    120,
+    15,
+    86_400,
+  );
+}
+export function getPaginatedPublicEpisodesL1TtlMs(): number {
+  return parseConventionalIntEnv(
+    "HIKARI_PUBLIC_EPISODES_L1_TTL_MS",
+    60_000,
+    1_000,
+    600_000,
+  );
+}
+
+export function buildPaginatedPublicEpisodesRedisKey(params: {
+  page: number;
+  pageSize: number;
+  animeId?: string | null;
+  q?: string | null;
+}): string {
+  const cleanAnimeId = params.animeId?.trim() || "all";
+  const cleanQ = params.q?.trim().toLowerCase().replace(/\s+/g, " ") || "";
+  const scope = `${params.page}:${params.pageSize}:${cleanAnimeId}:${cleanQ}`;
+  return `${PUBLIC_PAGINATED_EPISODES_REDIS_KEY_PREFIX}${fnv1aHex(scope)}`;
+}
+
+export function isValidPaginatedPublicEpisodesPayload(
+  value: unknown,
+): value is PaginatedPublicEpisodesResult {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<PaginatedPublicEpisodesResult>;
+  if (v.status !== "success" && v.status !== "empty") return false;
+  if (!Array.isArray(v.episodes)) return false;
+  if (
+    typeof v.totalCount !== "number" ||
+    !Number.isFinite(v.totalCount) ||
+    v.totalCount < 0 ||
+    typeof v.page !== "number" ||
+    !Number.isFinite(v.page) ||
+    v.page < 1 ||
+    typeof v.pageSize !== "number" ||
+    !Number.isFinite(v.pageSize) ||
+    v.pageSize < 1 ||
+    typeof v.totalPages !== "number" ||
+    !Number.isFinite(v.totalPages) ||
+    v.totalPages < 1
+  ) {
+    return false;
+  }
+  return v.episodes.every(isValidPublicEpisodeShape);
+}
+
+export async function getRedisPaginatedPublicEpisodesWithFence(
+  params: {
+    page: number;
+    pageSize: number;
+    animeId?: string | null;
+    q?: string | null;
+  },
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<PaginatedPublicEpisodesResult>> {
+  const valueKey = buildPaginatedPublicEpisodesRedisKey(params);
+  return getRedisConventionalEnvelopeWithFence<PaginatedPublicEpisodesResult>(
+    valueKey,
+    [PUBLIC_PAGINATED_EPISODES_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    isValidPaginatedPublicEpisodesPayload,
+    {
+      cooldownState: paginatedEpisodesRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function setRedisPaginatedPublicEpisodesWithFence(
+  params: {
+    page: number;
+    pageSize: number;
+    animeId?: string | null;
+    q?: string | null;
+  },
+  data: PaginatedPublicEpisodesResult,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  const valueKey = buildPaginatedPublicEpisodesRedisKey(params);
+  return setRedisConventionalEnvelopeWithFence<PaginatedPublicEpisodesResult>(
+    valueKey,
+    [PUBLIC_PAGINATED_EPISODES_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    data,
+    getPaginatedPublicEpisodesRedisTtlSec(),
+    expectedGens,
+    isValidPaginatedPublicEpisodesPayload,
+    {
+      cooldownState: paginatedEpisodesRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function invalidateRedisPublicPaginatedEpisodes(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [PUBLIC_PAGINATED_EPISODES_GEN_KEY],
+        ["1"],
+      ),
+      "invalidateRedisPublicPaginatedEpisodes",
+    );
+    emitCacheDiagnostic({
+      domain: "paginated_episodes",
+      event: "invalidation",
+      key: PUBLIC_PAGINATED_EPISODES_GEN_KEY,
+      status: "ok",
+    });
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain: "paginated_episodes",
+      event: "redis_failure",
+      key: PUBLIC_PAGINATED_EPISODES_GEN_KEY,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    console.warn(
+      "[redis] Aviso ao invalidar episódios paginados no Redis:",
+      errorMessage,
+    );
+    return { ok: false, error: errorMessage };
+  }
+}
+
+// --- Browse & Busca Pública L2 (A1.4) ---
+export const BROWSE_REDIS_KEY_PREFIX = "hikari:browse:v1:";
+export const BROWSE_GEN_KEY = "hikari:browse:gen:v1";
+
+export const SEARCH_PUBLIC_REDIS_KEY_PREFIX = "hikari:search:public:v1:";
+export const SEARCH_PUBLIC_GEN_KEY = "hikari:search:public:gen:v1";
+
+export function getBrowseRedisTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_BROWSE_REDIS_TTL_SEC", 600, 30, 86_400);
+}
+export function getPublicSearchRedisTtlSec(): number {
+  return parseConventionalIntEnv("HIKARI_PUBLIC_SEARCH_REDIS_TTL_SEC", 300, 30, 86_400);
+}
+
+export function isValidSearchResultPayload(
+  value: unknown,
+): value is SearchResult {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Partial<SearchResult>;
+  if (!Array.isArray(v.items)) return false;
+  if (typeof v.page !== "number" || !Number.isFinite(v.page)) return false;
+  if (typeof v.hasNext !== "boolean") return false;
+  if (v.source !== "anilist" && v.source !== "jikan" && v.source !== "kitsu") {
+    return false;
+  }
+  return v.items.every(
+    (item) =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as SlimAnime).id === "string" &&
+      (item as SlimAnime).id.length > 0 &&
+      Boolean((item as SlimAnime).titles) &&
+      typeof (item as SlimAnime).titles === "object",
+  );
+}
+
+export function buildBrowseRedisKey(params: {
+  section: string;
+  season?: string;
+  year?: number;
+  genre?: string;
+  page: number;
+}): string {
+  const scope = [
+    params.section,
+    params.season || "",
+    params.year ?? "",
+    params.genre || "all",
+    params.page,
+  ].join(":");
+  return `${BROWSE_REDIS_KEY_PREFIX}${fnv1aHex(scope)}`;
+}
+
+export async function getRedisBrowseWithFence(
+  params: {
+    section: string;
+    season?: string;
+    year?: number;
+    genre?: string;
+    page: number;
+  },
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<SearchResult>> {
+  return getRedisConventionalEnvelopeWithFence<SearchResult>(
+    buildBrowseRedisKey(params),
+    [BROWSE_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    isValidSearchResultPayload,
+    {
+      cooldownState: browseRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function setRedisBrowseWithFence(
+  params: {
+    section: string;
+    season?: string;
+    year?: number;
+    genre?: string;
+    page: number;
+  },
+  data: SearchResult,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  return setRedisConventionalEnvelopeWithFence<SearchResult>(
+    buildBrowseRedisKey(params),
+    [BROWSE_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    data,
+    getBrowseRedisTtlSec(),
+    expectedGens,
+    isValidSearchResultPayload,
+    {
+      cooldownState: browseRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function invalidateRedisBrowse(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [BROWSE_GEN_KEY],
+        ["1"],
+      ),
+      "invalidateRedisBrowse",
+    );
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain: "browse",
+      event: "redis_failure",
+      key: BROWSE_GEN_KEY,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    console.warn("[redis] Aviso ao invalidar browse no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
+  }
+}
+
+export function buildPublicSearchRedisKey(params: {
+  q?: string;
+  genre?: string;
+  year?: string;
+  format?: string;
+  status?: string;
+  sort?: string;
+  page?: number;
+}): string {
+  const scope = [
+    (params.q || "").trim().toLowerCase().replace(/\s+/g, " "),
+    params.genre || "",
+    params.year || "",
+    params.format || "",
+    params.status || "",
+    params.sort || "",
+    params.page ?? 1,
+  ].join("|");
+  return `${SEARCH_PUBLIC_REDIS_KEY_PREFIX}${fnv1aHex(scope)}`;
+}
+
+export async function getRedisPublicSearchWithFence(
+  params: {
+    q?: string;
+    genre?: string;
+    year?: string;
+    format?: string;
+    status?: string;
+    sort?: string;
+    page?: number;
+  },
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<SearchResult>> {
+  return getRedisConventionalEnvelopeWithFence<SearchResult>(
+    buildPublicSearchRedisKey(params),
+    [SEARCH_PUBLIC_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    isValidSearchResultPayload,
+    {
+      cooldownState: publicSearchRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function setRedisPublicSearchWithFence(
+  params: {
+    q?: string;
+    genre?: string;
+    year?: string;
+    format?: string;
+    status?: string;
+    sort?: string;
+    page?: number;
+  },
+  data: SearchResult,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  return setRedisConventionalEnvelopeWithFence<SearchResult>(
+    buildPublicSearchRedisKey(params),
+    [SEARCH_PUBLIC_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    data,
+    getPublicSearchRedisTtlSec(),
+    expectedGens,
+    isValidSearchResultPayload,
+    {
+      cooldownState: publicSearchRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function invalidateRedisPublicSearch(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        INVALIDATE_IDS_SCRIPT,
+        [SEARCH_PUBLIC_GEN_KEY],
+        ["1"],
+      ),
+      "invalidateRedisPublicSearch",
+    );
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain: "public_search",
+      event: "redis_failure",
+      key: SEARCH_PUBLIC_GEN_KEY,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    console.warn("[redis] Aviso ao invalidar busca pública no Redis:", errorMessage);
+    return { ok: false, error: errorMessage };
+  }
+}
+
+
 
 
 

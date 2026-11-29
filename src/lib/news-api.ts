@@ -3,6 +3,28 @@ import { createServerFn } from "@tanstack/react-start";
 import { reviewHikariAINews } from "../routes/api-hikari-ai-review";
 
 import {
+  buildConventionalLockRedisKey,
+  buildConventionalNewsRedisKey,
+  CONVENTIONAL_NEWS_GEN_KEY,
+  getConventionalNewsL1TtlMs,
+  getConventionalNewsLockTtlSec,
+  getConventionalNewsRedisTtlSec,
+  type ConventionalRedisCooldownState,
+  type RedisEvalClient,
+} from "@/lib/redis";
+import {
+  runCoordinatedConventionalCache,
+  type ConventionalL1CacheRecord,
+  type ConventionalL1Store,
+  type CoordinatedConventionalCacheResult,
+} from "@/lib/conventional-cache";
+import {
+  EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  isPubliclyBlockedAnime,
+  isPubliclyBlockedId,
+  type VisibilityIndexContext,
+} from "@/lib/public-visibility";
+import {
   currentAnimeSeason,
   stripHtml,
 } from "@/lib/utils";
@@ -2425,57 +2447,305 @@ async function buildNews(
   return validNews;
 }
 
-export const fetchAutomaticNews =
-  createServerFn({
-    method: "GET",
-  }).handler(async () => {
-    const current = currentAnimeSeason();
-    const season = String(current.season).toUpperCase();
-    const year = Number(current.year);
-    const key = `automatic-news:v3:${season}:${year}`;
+const CONVENTIONAL_NEWS_L1_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-    const cached = fromCache(key);
-    if (cached) {
-      return cached.filter((item) => item.isAdult !== true);
+const conventionalNewsL1Map = new Map<
+  string,
+  ConventionalL1CacheRecord<AutomaticNewsItem[]>
+>();
+
+const conventionalNewsInFlight = new Map<
+  string,
+  Promise<CoordinatedConventionalCacheResult<AutomaticNewsItem[]>>
+>();
+
+let localConventionalNewsVisibilityEpoch = 0;
+let getServerNewsVisibilityEpochFn: (() => number) | null = null;
+
+function getLiveConventionalNewsVisibilityEpoch(): number {
+  return (
+    localConventionalNewsVisibilityEpoch +
+    (getServerNewsVisibilityEpochFn ? getServerNewsVisibilityEpochFn() : 0)
+  );
+}
+
+function createConventionalNewsL1Store(): ConventionalL1Store<
+  AutomaticNewsItem[]
+> {
+  return {
+    get: (key) => conventionalNewsL1Map.get(key),
+    set: (key, entry) => {
+      conventionalNewsL1Map.set(key, entry);
+    },
+    delete: (key) => {
+      conventionalNewsL1Map.delete(key);
+    },
+  };
+}
+
+export function invalidateConventionalNewsLocalCache(): void {
+  localConventionalNewsVisibilityEpoch += 1;
+  conventionalNewsL1Map.clear();
+  conventionalNewsInFlight.clear();
+}
+
+export function resetConventionalNewsCacheForTests(): void {
+  invalidateConventionalNewsLocalCache();
+  cache.clear();
+}
+
+export function isValidConventionalNewsList(
+  value: unknown,
+): value is AutomaticNewsItem[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (item) =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as AutomaticNewsItem).id === "string" &&
+        (item as AutomaticNewsItem).id.length > 0 &&
+        !(item as AutomaticNewsItem).id.startsWith("auto-adult-") &&
+        (item as AutomaticNewsItem).isAdult !== true &&
+        typeof (item as AutomaticNewsItem).title === "string" &&
+        (item as AutomaticNewsItem).title.length > 0 &&
+        typeof (item as AutomaticNewsItem).date === "string" &&
+        typeof (item as AutomaticNewsItem).image === "string" &&
+        (item as AutomaticNewsItem).image.length > 0,
+    )
+  );
+}
+
+export function filterConventionalNewsByVisibility(
+  items: AutomaticNewsItem[],
+  ctx: VisibilityIndexContext = EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+): AutomaticNewsItem[] {
+  const deduped = new Map<string, AutomaticNewsItem>();
+
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    if (item.isAdult === true) continue;
+    if (!item.id || item.id.startsWith("auto-adult-")) continue;
+    if (!item.image) continue;
+
+    const cleanAnimeId =
+      typeof item.animeId === "string" ? item.animeId.trim() : "";
+    if (cleanAnimeId) {
+      const numericId = Number(cleanAnimeId);
+      const blocked =
+        isPubliclyBlockedId(cleanAnimeId, ctx) ||
+        isPubliclyBlockedAnime(
+          {
+            id: cleanAnimeId,
+            animeId: cleanAnimeId,
+            anilistId:
+              Number.isInteger(numericId) && numericId > 0
+                ? numericId
+                : undefined,
+          },
+          ctx,
+        );
+      if (blocked) continue;
     }
 
-    try {
-      const [media, latestEpisodes, externalNews] =
-        await Promise.all([
-          fetchSeason(season, year),
-          fetchLatestAiredEpisodes(),
-          fetchExternalNews(),
-        ]);
-
-      const nonAdultMedia = media.filter(
-        (anime) => anime.isAdult !== true,
-      );
-
-      const catalogNews = await buildNews(
-        nonAdultMedia,
-        latestEpisodes,
-      );
-
-      const combined = [
-        ...externalNews,
-        ...catalogNews,
-      ]
-        .filter((item) => item.isAdult !== true && Boolean(item.image))
-        .sort((a, b) => {
-          const aTime = a.publishedAt
-            ? Date.parse(a.publishedAt)
-            : parseNewsDateServer(a.date);
-          const bTime = b.publishedAt
-            ? Date.parse(b.publishedAt)
-            : parseNewsDateServer(b.date);
-          return bTime - aTime;
-        });
-
-      return toCache(key, combined);
-    } catch {
-      return [];
+    if (!deduped.has(item.id)) {
+      deduped.set(item.id, item);
     }
+  }
+
+  return Array.from(deduped.values()).sort((a, b) => {
+    const aTime = a.publishedAt
+      ? Date.parse(a.publishedAt)
+      : parseNewsDateServer(a.date);
+    const bTime = b.publishedAt
+      ? Date.parse(b.publishedAt)
+      : parseNewsDateServer(b.date);
+    return bTime - aTime;
   });
+}
+
+export type ConventionalNewsDeps = {
+  redis?: RedisEvalClient | null;
+  cooldownState?: ConventionalRedisCooldownState;
+  l1Store?: ConventionalL1Store<AutomaticNewsItem[]>;
+  inFlightMap?: Map<
+    string,
+    Promise<CoordinatedConventionalCacheResult<AutomaticNewsItem[]>>
+  >;
+  season?: { season: string; year: number };
+  fetchSeasonFn?: (season: string, year: number) => Promise<AniMedia[]>;
+  fetchLatestEpisodesFn?: () => Promise<
+    Map<number, { episode: number; airingAt: number }>
+  >;
+  fetchExternalNewsFn?: () => Promise<AutomaticNewsItem[]>;
+  buildNewsFn?: (
+    media: AniMedia[],
+    latestEpisodes: Map<number, { episode: number; airingAt: number }>,
+  ) => Promise<AutomaticNewsItem[]>;
+  visibilityContext?: VisibilityIndexContext;
+  getVisibilityContext?: () => Promise<VisibilityIndexContext>;
+  getVisibilityEpoch?: () => number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  lockPollAttempts?: number;
+  lockPollIntervalMs?: number;
+  rethrowOnError?: boolean;
+};
+
+async function resolveNewsVisibility(
+  deps?: ConventionalNewsDeps,
+): Promise<{ ctx: VisibilityIndexContext; epoch: number }> {
+  if (deps?.visibilityContext) {
+    return {
+      ctx: deps.visibilityContext,
+      epoch: deps.getVisibilityEpoch
+        ? deps.getVisibilityEpoch()
+        : getLiveConventionalNewsVisibilityEpoch(),
+    };
+  }
+  if (deps?.getVisibilityContext) {
+    const ctx = await deps.getVisibilityContext();
+    return {
+      ctx,
+      epoch: deps.getVisibilityEpoch
+        ? deps.getVisibilityEpoch()
+        : getLiveConventionalNewsVisibilityEpoch(),
+    };
+  }
+  if (typeof window === "undefined") {
+    try {
+      const mod = await import("@/lib/public-visibility-server");
+      getServerNewsVisibilityEpochFn = mod.getPublicVisibilityEpoch;
+      const ctx = await mod.getServerPublicVisibilityContext();
+      return {
+        ctx,
+        epoch: getLiveConventionalNewsVisibilityEpoch(),
+      };
+    } catch {
+      return {
+        ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+        epoch: getLiveConventionalNewsVisibilityEpoch(),
+      };
+    }
+  }
+  return {
+    ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    epoch: getLiveConventionalNewsVisibilityEpoch(),
+  };
+}
+
+export async function executeFetchAutomaticNews(
+  deps?: ConventionalNewsDeps,
+): Promise<AutomaticNewsItem[]> {
+  const current = deps?.season ?? currentAnimeSeason();
+  const season = String(current.season).toUpperCase();
+  const year = Number(current.year);
+
+  const l1Key = `automatic-news:v4:${season}:${year}`;
+  const redisKey = buildConventionalNewsRedisKey(season, year);
+  const lockKey = buildConventionalLockRedisKey(`news:${season}:${year}`);
+
+  const fetchSeasonFn = deps?.fetchSeasonFn ?? fetchSeason;
+  const fetchLatestEpisodesFn =
+    deps?.fetchLatestEpisodesFn ?? fetchLatestAiredEpisodes;
+  const fetchExternalNewsFn = deps?.fetchExternalNewsFn ?? fetchExternalNews;
+  const buildNewsFn = deps?.buildNewsFn ?? buildNews;
+
+  let cachedVisCtx: VisibilityIndexContext | null = null;
+
+  const ensureVisibility = async (): Promise<VisibilityIndexContext> => {
+    if (!cachedVisCtx) {
+      const resolved = await resolveNewsVisibility(deps);
+      cachedVisCtx = resolved.ctx;
+    }
+    return cachedVisCtx;
+  };
+
+  try {
+    await ensureVisibility();
+
+    const coordinated =
+      await runCoordinatedConventionalCache<AutomaticNewsItem[]>({
+        l1Key,
+        redisKey,
+        genKeys: CONVENTIONAL_NEWS_GEN_KEY,
+        lockKey,
+        l1Store: deps?.l1Store ?? createConventionalNewsL1Store(),
+        inFlightMap: deps?.inFlightMap ?? conventionalNewsInFlight,
+        l1FreshTtlMs: getConventionalNewsL1TtlMs(),
+        l1StaleMaxAgeMs: CONVENTIONAL_NEWS_L1_STALE_MAX_AGE_MS,
+        redisTtlSec: getConventionalNewsRedisTtlSec(),
+        lockTtlSec: getConventionalNewsLockTtlSec(),
+        validate: isValidConventionalNewsList,
+        getVisibilityEpoch: () =>
+          deps?.getVisibilityEpoch
+            ? deps.getVisibilityEpoch()
+            : getLiveConventionalNewsVisibilityEpoch(),
+        redisOverride: deps?.redis,
+        cooldownState: deps?.cooldownState,
+        now: deps?.now,
+        sleep: deps?.sleep,
+        lockPollAttempts: deps?.lockPollAttempts,
+        lockPollIntervalMs: deps?.lockPollIntervalMs,
+        build: async () => {
+          const visCtx = await ensureVisibility();
+          const [media, latestEpisodes, externalNews] = await Promise.all([
+            fetchSeasonFn(season, year),
+            fetchLatestEpisodesFn(),
+            fetchExternalNewsFn(),
+          ]);
+
+          const nonAdultPublicMedia = media.filter(
+            (anime) =>
+              anime.isAdult !== true &&
+              !isPubliclyBlockedAnime(
+                {
+                  id: String(anime.id),
+                  animeId: String(anime.id),
+                  anilistId: anime.id,
+                },
+                visCtx,
+              ),
+          );
+
+          const catalogNews = await buildNewsFn(
+            nonAdultPublicMedia,
+            latestEpisodes,
+          );
+
+          const combined = filterConventionalNewsByVisibility(
+            [...externalNews, ...catalogNews],
+            visCtx,
+          );
+
+          if (!isValidConventionalNewsList(combined)) {
+            throw new Error(
+              "Nenhuma notícia convencional válida retornada pelas fontes externas.",
+            );
+          }
+
+          return combined;
+        },
+      });
+
+    const latestVis = await resolveNewsVisibility(deps);
+    return filterConventionalNewsByVisibility(coordinated.data, latestVis.ctx);
+  } catch (err) {
+    if (deps?.rethrowOnError) {
+      throw err;
+    }
+    console.warn(
+      "[Hikari] Notícias automáticas temporariamente indisponíveis:",
+      err instanceof Error ? err.message : err,
+    );
+    return [];
+  }
+}
+
+export const fetchAutomaticNews = createServerFn({
+  method: "GET",
+}).handler(async () => executeFetchAutomaticNews());
 
 function parseNewsDateServer(value: string): number {
   const match = value.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);

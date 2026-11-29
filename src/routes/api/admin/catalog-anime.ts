@@ -64,6 +64,7 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
             cover: result.cover,
             banner: result.banner,
             updatedAt: result.updatedAt,
+            cacheInvalidation: result.cacheInvalidation,
             adminId,
           });
         } catch (err) {
@@ -199,6 +200,19 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
               await invalidateHomePublicEpisodesCacheAsync();
               await invalidateHomeRecentlyAddedCacheAsync();
             }
+            const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+            const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
+            await invalidateSitemapCacheAsync();
+            const cacheInvalidation = await invalidateSelectiveCatalogCachesAsync(
+              "episodes",
+              resolvedAnimeId,
+              {
+                anilistId: lookup.row?.anilistId,
+                malId: lookup.row?.malId,
+                kitsuId: lookup.row?.kitsuId,
+                extraIds: Array.from(seasonAliases),
+              },
+            );
 
             return Response.json({
               ok: true,
@@ -206,6 +220,7 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
               seasonNumber,
               found: seasonResult.sRes.length > 0,
               deletedEpisodesCount: seasonResult.epRes.length,
+              cacheInvalidation,
               adminId,
             });
           }
@@ -219,6 +234,7 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
             requestedId: animeId,
             found: archiveResult.found,
             archived: archiveResult.found,
+            cacheInvalidation: archiveResult.cacheInvalidation,
             adminId,
           });
         } catch (err) {

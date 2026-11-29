@@ -1,3 +1,28 @@
+import { createServerFn } from "@tanstack/react-start";
+
+import {
+  runCoordinatedConventionalCache,
+  type ConventionalL1CacheRecord,
+  type ConventionalL1Store,
+  type CoordinatedConventionalCacheResult,
+} from "@/lib/conventional-cache";
+import {
+  EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  isPubliclyBlockedAnime,
+  isPubliclyBlockedId,
+  type VisibilityIndexContext,
+} from "@/lib/public-visibility";
+import {
+  ANIME_INFO_GLOBAL_GEN_KEY,
+  ANIME_INFO_ID_GEN_PREFIX,
+  buildAnimeInfoRedisKey,
+  buildConventionalLockRedisKey,
+  getAnimeInfoL1TtlMs,
+  getAnimeInfoRedisTtlSec,
+  getConventionalLockTtlSec,
+  type ConventionalRedisCooldownState,
+  type RedisEvalClient,
+} from "@/lib/redis";
 import { stripHtml } from "@/lib/utils";
 
 export type AnimeInfo = {
@@ -33,6 +58,7 @@ export type NewsItem = {
 
 type AniListMediaDetails = {
   id: number;
+  countryOfOrigin?: string | null;
   title?: {
     romaji?: string | null;
     english?: string | null;
@@ -280,80 +306,320 @@ async function translateSynopsis(text: string): Promise<string> {
   }
 }
 
+const ANIME_INFO_L1_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+const animeInfoL1Map = new Map<
+  string,
+  ConventionalL1CacheRecord<AnimeInfo>
+>();
+
+const animeInfoInFlight = new Map<
+  string,
+  Promise<CoordinatedConventionalCacheResult<AnimeInfo>>
+>();
+
+let localAnimeInfoVisibilityEpoch = 0;
+let getServerAnimeInfoVisibilityEpochFn: (() => number) | null = null;
+
+function getLiveAnimeInfoVisibilityEpoch(): number {
+  return (
+    localAnimeInfoVisibilityEpoch +
+    (getServerAnimeInfoVisibilityEpochFn
+      ? getServerAnimeInfoVisibilityEpochFn()
+      : 0)
+  );
+}
+
+function createAnimeInfoL1Store(): ConventionalL1Store<AnimeInfo> {
+  return {
+    get: (key) => animeInfoL1Map.get(key),
+    set: (key, entry) => {
+      animeInfoL1Map.set(key, entry);
+    },
+    delete: (key) => {
+      animeInfoL1Map.delete(key);
+    },
+  };
+}
+
+export function invalidateAnimeInfoLocalCache(targetIds?: string[]): void {
+  localAnimeInfoVisibilityEpoch += 1;
+  if (Array.isArray(targetIds) && targetIds.length > 0) {
+    for (const tid of targetIds) {
+      const clean = tid.trim();
+      if (!clean) continue;
+      const key = `anime-info:v1:${clean}`;
+      animeInfoL1Map.delete(key);
+      animeInfoInFlight.delete(key);
+    }
+    return;
+  }
+  animeInfoL1Map.clear();
+  animeInfoInFlight.clear();
+}
+
+export function resetAnimeInfoCacheForTests(): void {
+  invalidateAnimeInfoLocalCache();
+}
+
+export function isValidAnimeInfo(value: unknown): value is AnimeInfo {
+  if (!value || typeof value !== "object") return false;
+  const info = value as AnimeInfo;
+  return (
+    typeof info.id === "string" &&
+    info.id.trim().length > 0 &&
+    typeof info.name === "string" &&
+    info.name.trim().length > 0 &&
+    typeof info.image === "string" &&
+    typeof info.synopsis === "string" &&
+    info.synopsis.trim().length > 0 &&
+    typeof info.season === "string" &&
+    info.season.trim().length > 0 &&
+    typeof info.releaseDate === "string" &&
+    info.releaseDate.trim().length > 0 &&
+    (info.episodes === null || typeof info.episodes === "number")
+  );
+}
+
+async function fetchAniListMediaDetails(
+  animeId: number,
+): Promise<AniListMediaDetails | null> {
+  const response = await fetch(ANILIST, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
+      query: `
+        query AnimeDetails($id: Int) {
+          Media(id: $id, type: ANIME) {
+            id
+            countryOfOrigin
+            title {
+              romaji
+              english
+              native
+            }
+            coverImage {
+              extraLarge
+              large
+            }
+            description(asHtml: false)
+            episodes
+            season
+            seasonYear
+            startDate {
+              year
+              month
+              day
+            }
+          }
+        }
+      `,
+      variables: {
+        id: animeId,
+      },
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`AniList AnimeDetails indisponível (${response.status})`);
+  }
+
+  const json = (await response.json()) as {
+    data?: {
+      Media?: AniListMediaDetails | null;
+    };
+    errors?: {
+      message?: string;
+    }[];
+  };
+
+  return json.data?.Media ?? null;
+}
+
+export type AnimeInfoDeps = {
+  redis?: RedisEvalClient | null;
+  cooldownState?: ConventionalRedisCooldownState;
+  l1Store?: ConventionalL1Store<AnimeInfo>;
+  inFlightMap?: Map<string, Promise<CoordinatedConventionalCacheResult<AnimeInfo>>>;
+  fetchMediaFn?: (animeId: number) => Promise<AniListMediaDetails | null>;
+  translateFn?: (text: string) => Promise<string>;
+  visibilityContext?: VisibilityIndexContext;
+  getVisibilityContext?: () => Promise<VisibilityIndexContext>;
+  getVisibilityEpoch?: () => number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  lockPollAttempts?: number;
+  lockPollIntervalMs?: number;
+  rethrowOnError?: boolean;
+};
+
+async function resolveAnimeInfoVisibility(
+  deps?: AnimeInfoDeps,
+): Promise<VisibilityIndexContext> {
+  if (deps?.visibilityContext) {
+    return deps.visibilityContext;
+  }
+  if (deps?.getVisibilityContext) {
+    return deps.getVisibilityContext();
+  }
+  if (typeof window === "undefined") {
+    try {
+      const mod = await import("@/lib/public-visibility-server");
+      getServerAnimeInfoVisibilityEpochFn = mod.getPublicVisibilityEpoch;
+      return await mod.getServerPublicVisibilityContext();
+    } catch {
+      return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+    }
+  }
+  return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+}
+
+export async function executeFetchAnimeInfo(
+  animeId: number,
+  deps?: AnimeInfoDeps,
+): Promise<AnimeInfo | null> {
+  if (!Number.isInteger(animeId) || animeId <= 0) {
+    return null;
+  }
+
+  const fetchMediaFn = deps?.fetchMediaFn ?? fetchAniListMediaDetails;
+  const translateFn = deps?.translateFn ?? translateSynopsis;
+
+  let cachedVisCtx: VisibilityIndexContext | null = null;
+  const ensureVisibility = async (): Promise<VisibilityIndexContext> => {
+    if (!cachedVisCtx) {
+      cachedVisCtx = await resolveAnimeInfoVisibility(deps);
+    }
+    return cachedVisCtx;
+  };
+
+  try {
+    const initialVis = await ensureVisibility();
+    if (
+      isPubliclyBlockedId(animeId, initialVis) ||
+      isPubliclyBlockedAnime(
+        {
+          id: String(animeId),
+          animeId: String(animeId),
+          anilistId: animeId,
+        },
+        initialVis,
+      )
+    ) {
+      return null;
+    }
+
+    const l1Key = `anime-info:v1:${animeId}`;
+    const redisKey = buildAnimeInfoRedisKey(animeId);
+    const genKeys = [
+      ANIME_INFO_GLOBAL_GEN_KEY,
+      `${ANIME_INFO_ID_GEN_PREFIX}${animeId}`,
+    ];
+    const lockKey = buildConventionalLockRedisKey(`anime-info:${animeId}`);
+
+    const coordinated = await runCoordinatedConventionalCache<AnimeInfo>({
+      l1Key,
+      redisKey,
+      genKeys,
+      lockKey,
+      l1Store: deps?.l1Store ?? createAnimeInfoL1Store(),
+      inFlightMap: deps?.inFlightMap ?? animeInfoInFlight,
+      l1FreshTtlMs: getAnimeInfoL1TtlMs(),
+      l1StaleMaxAgeMs: ANIME_INFO_L1_STALE_MAX_AGE_MS,
+      redisTtlSec: getAnimeInfoRedisTtlSec(),
+      lockTtlSec: getConventionalLockTtlSec(),
+      validate: isValidAnimeInfo,
+      getVisibilityEpoch: () =>
+        deps?.getVisibilityEpoch
+          ? deps.getVisibilityEpoch()
+          : getLiveAnimeInfoVisibilityEpoch(),
+      redisOverride: deps?.redis,
+      cooldownState: deps?.cooldownState,
+      now: deps?.now,
+      sleep: deps?.sleep,
+      lockPollAttempts: deps?.lockPollAttempts,
+      lockPollIntervalMs: deps?.lockPollIntervalMs,
+      build: async () => {
+        const visCtx = await ensureVisibility();
+        const media = await fetchMediaFn(animeId);
+        if (!media) {
+          throw new Error(`AniList não retornou dados para anime ${animeId}.`);
+        }
+
+        if (
+          isPubliclyBlockedAnime(
+            {
+              id: String(media.id ?? animeId),
+              animeId: String(media.id ?? animeId),
+              anilistId: media.id ?? animeId,
+              countryOfOrigin: media.countryOfOrigin ?? undefined,
+            },
+            visCtx,
+          )
+        ) {
+          throw new Error(`Anime ${animeId} bloqueado pela visibilidade pública.`);
+        }
+
+        const synopsis = await translateFn(media.description ?? "");
+        const info: AnimeInfo = {
+          id: String(media.id),
+          name: titleOf(media),
+          image: media.coverImage?.extraLarge || media.coverImage?.large || "",
+          synopsis,
+          season: formatAnimeSeason(media.season, media.seasonYear),
+          releaseDate: formatAnimeDate(media.startDate),
+          episodes: media.episodes ?? null,
+        };
+
+        if (!isValidAnimeInfo(info)) {
+          throw new Error(`Informações incompletas para anime ${animeId}.`);
+        }
+
+        return info;
+      },
+    });
+
+    const latestVis = await resolveAnimeInfoVisibility(deps);
+    if (
+      isPubliclyBlockedId(animeId, latestVis) ||
+      isPubliclyBlockedAnime(
+        {
+          id: coordinated.data.id,
+          animeId: coordinated.data.id,
+          anilistId: animeId,
+        },
+        latestVis,
+      )
+    ) {
+      return null;
+    }
+
+    return coordinated.data;
+  } catch (err) {
+    if (deps?.rethrowOnError) {
+      throw err;
+    }
+    return null;
+  }
+}
+
+export const fetchAnimeInfoServer = createServerFn({
+  method: "GET",
+})
+  .validator((data?: { animeId?: number }) => ({
+    animeId: Number(data?.animeId),
+  }))
+  .handler(async ({ data }) => executeFetchAnimeInfo(data.animeId));
+
 export async function fetchAnimeInfo(
   animeId: number,
 ): Promise<AnimeInfo | null> {
-  try {
-    const response = await fetch(ANILIST, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        query: `
-          query AnimeDetails($id: Int) {
-            Media(id: $id, type: ANIME) {
-              id
-              title {
-                romaji
-                english
-                native
-              }
-              coverImage {
-                extraLarge
-                large
-              }
-              description(asHtml: false)
-              episodes
-              season
-              seasonYear
-              startDate {
-                year
-                month
-                day
-              }
-            }
-          }
-        `,
-        variables: {
-          id: animeId,
-        },
-      }),
-      signal: AbortSignal.timeout(10000),
-    });
-
-    if (!response.ok) {
-      return null;
-    }
-
-    const json = (await response.json()) as {
-      data?: {
-        Media?: AniListMediaDetails | null;
-      };
-      errors?: {
-        message?: string;
-      }[];
-    };
-
-    const media = json.data?.Media;
-
-    if (!media) {
-      return null;
-    }
-
-    const synopsis = await translateSynopsis(media.description ?? "");
-
-    return {
-      id: String(media.id),
-      name: titleOf(media),
-      image: media.coverImage?.extraLarge || media.coverImage?.large || "",
-      synopsis,
-      season: formatAnimeSeason(media.season, media.seasonYear),
-      releaseDate: formatAnimeDate(media.startDate),
-      episodes: media.episodes ?? null,
-    };
-  } catch {
-    return null;
+  if (typeof window !== "undefined") {
+    return fetchAnimeInfoServer({ data: { animeId } });
   }
+  return executeFetchAnimeInfo(animeId);
 }

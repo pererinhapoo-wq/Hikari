@@ -323,6 +323,7 @@ export const Route = createFileRoute("/api/admin/maintenance")({
           if (payload.action === "clear_cache") {
             const cleared: string[] = [];
 
+            let cacheInvalidation;
             if (payload.target === "episodes" || payload.target === "all") {
               await invalidateCatalogEpisodesCacheAsync();
               await invalidateHomePublicEpisodesCacheAsync({
@@ -332,8 +333,10 @@ export const Route = createFileRoute("/api/admin/maintenance")({
             }
 
             if (payload.target === "catalog" || payload.target === "all") {
-              await invalidateServerCatalogCachesAsync();
-              cleared.push("Cache de Catálogo de Animes");
+              const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+              await invalidateSitemapCacheAsync();
+              cacheInvalidation = await invalidateServerCatalogCachesAsync();
+              cleared.push("Cache de Catálogo de Animes e Sitemap");
             }
 
             if (payload.target === "settings" || payload.target === "all") {
@@ -346,6 +349,7 @@ export const Route = createFileRoute("/api/admin/maintenance")({
               adminId,
               target: payload.target,
               cleared,
+              cacheInvalidation,
               message: `Caches limpos com sucesso: ${cleared.join(", ")}.`,
             });
           }

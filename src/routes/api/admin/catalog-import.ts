@@ -584,7 +584,9 @@ export const Route = createFileRoute("/api/admin/catalog-import")({
           await invalidateCatalogEpisodesCacheAsync(...Array.from(affectedAnimeIds));
           await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
           await invalidateHomeRecentlyAddedCacheAsync();
-          await invalidateServerCatalogCachesAsync();
+          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+          await invalidateSitemapCacheAsync();
+          const cacheInvalidation = await invalidateServerCatalogCachesAsync();
 
           return Response.json({
             ok: true,
@@ -592,6 +594,7 @@ export const Route = createFileRoute("/api/admin/catalog-import")({
             seasonCount: seasonProcessedCount,
             episodeCount: episodeProcessedCount,
             errors,
+            cacheInvalidation,
             adminId,
           });
         } catch (err) {

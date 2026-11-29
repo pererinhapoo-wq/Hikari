@@ -87,11 +87,20 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
           await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
           await invalidateHomePublicEpisodesCacheAsync();
           await invalidateHomeRecentlyAddedCacheAsync();
+          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+          const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
+          await invalidateSitemapCacheAsync();
+          const cacheInvalidation = await invalidateSelectiveCatalogCachesAsync(
+            "episodes",
+            targetAnimeId,
+            { extraIds: invalidationAliases },
+          );
 
           return Response.json({
             ok: true,
             animeId: targetAnimeId,
             seasonNumber,
+            cacheInvalidation,
             adminId,
           });
         } catch (err) {
@@ -208,6 +217,14 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
             await invalidateHomePublicEpisodesCacheAsync();
             await invalidateHomeRecentlyAddedCacheAsync();
           }
+          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+          const { invalidateSelectiveCatalogCachesAsync } = await import("@/lib/api");
+          await invalidateSitemapCacheAsync();
+          const cacheInvalidation = await invalidateSelectiveCatalogCachesAsync(
+            "episodes",
+            targetAnimeId,
+            { extraIds: invalidationAliases },
+          );
 
           return Response.json({
             ok: true,
@@ -215,6 +232,7 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
             seasonNumber,
             found: seasonResult.length > 0,
             deletedEpisodesCount: episodeResult.length,
+            cacheInvalidation,
             adminId,
           });
         } catch (err) {

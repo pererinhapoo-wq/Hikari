@@ -70,11 +70,49 @@ import {
   invalidateRedisCalendar,
   invalidateRedisHeroBannerPool,
   invalidateRedisHomeTrending,
+  invalidateRedisAdultCatalogAndTags,
+  invalidateRedisAutomaticNews,
+  invalidateRedisNewsCalendar,
+  invalidateRedisRecommendations,
+  invalidateRedisAnimeInfo,
+  invalidateRedisSitemap,
+  invalidateRedisPublicVisibility,
+  invalidateRedisPublicPaginatedEpisodes,
+  invalidateRedisHomePublicEpisodes,
+  invalidateRedisPublicCatalogEpisodes,
+  invalidateRedisCatalogIndex,
+  invalidateRedisCatalogSearch,
+  invalidateRedisBrowse,
+  invalidateRedisPublicSearch,
+  getRedisBrowseWithFence,
+  setRedisBrowseWithFence,
+  getRedisPublicSearchWithFence,
+  setRedisPublicSearchWithFence,
+  emitCacheDiagnostic,
+  ADULT_CATALOG_GEN_KEY,
+  ADULT_CATALOG_L1_TTL_MS,
+  ADULT_CATALOG_REDIS_TTL_SEC,
+  ADULT_LOCK_TTL_SEC,
+  ADULT_TAGS_GEN_KEY,
+  ADULT_TAGS_L1_TTL_MS,
+  ADULT_TAGS_LOCK_TTL_SEC,
+  ADULT_TAGS_REDIS_KEY,
+  ADULT_TAGS_REDIS_TTL_SEC,
+  buildAdultCatalogRedisKey,
+  buildAdultLockRedisKey,
+  hashAdultScope,
   scheduleRedisBackgroundWrite,
+  type AdultRedisCooldownState,
   type RedisAnimeDetailFence,
   type RedisEvalClient,
   type RedisScopedFence,
 } from "@/lib/redis";
+
+import {
+  runCoordinatedAdultCache,
+  type AdultL1Store,
+  type CoordinatedAdultCacheResult,
+} from "@/lib/adult-cache";
 
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -98,6 +136,30 @@ async function getSafePublicVisibilityCtx(): Promise<VisibilityIndexContext> {
     return await getServerPublicVisibilityContext();
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+  }
+}
+
+async function getSafePublicVisibilityState(): Promise<{
+  ctx: VisibilityIndexContext;
+  healthy: boolean;
+  epoch: number;
+  getEpoch: () => number;
+}> {
+  try {
+    const {
+      getPublicVisibilityEpoch,
+      getServerPublicVisibilityContext,
+    } = await import("@/lib/public-visibility-server");
+    const epoch = getPublicVisibilityEpoch();
+    const ctx = await getServerPublicVisibilityContext();
+    return { ctx, healthy: true, epoch, getEpoch: getPublicVisibilityEpoch };
+  } catch {
+    return {
+      ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      healthy: false,
+      epoch: -1,
+      getEpoch: () => -1,
+    };
   }
 }
 
@@ -677,6 +739,10 @@ function applyLocalServerCatalogInvalidation(
   domainCaches.get("calendar")?.clear();
   domainCaches.get("browse")?.clear();
   domainCaches.get("search")?.clear();
+  domainCaches.get("adult")?.clear();
+  adultL1Meta.clear();
+  adultCatalogInFlight.clear();
+  adultTagsInFlight.clear();
 
   import("@/lib/catalog-server-overlay.server").then((m) => {
     m.invalidateCatalogIndex();
@@ -695,6 +761,19 @@ function applyLocalServerCatalogInvalidation(
   }).catch(() => {});
 
   const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+
+  import("@/lib/news-api").then((m) => {
+    m.invalidateConventionalNewsLocalCache();
+  }).catch(() => {});
+
+  import("@/lib/news-calendar-rec").then((m) => {
+    m.invalidateNewsCalendarLocalCache();
+    m.invalidateRecommendationsLocalCache();
+  }).catch(() => {});
+
+  import("@/lib/news-detail-data").then((m) => {
+    m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined);
+  }).catch(() => {});
   const candidateDetailKeys = new Set<string>(
     targetIds.map((tid) => `detail:v7:${tid}`),
   );
@@ -717,6 +796,8 @@ function applyLocalServerCatalogInvalidation(
       flightKey.startsWith("today-raw:") ||
       flightKey.startsWith("browse:") ||
       flightKey.startsWith("search:") ||
+      flightKey.startsWith("adult-catalog:") ||
+      flightKey.startsWith("adult-tags:") ||
       (candidateDetailKeys.size === 0
         ? flightKey.startsWith("detail:")
         : candidateDetailKeys.has(flightKey))
@@ -750,6 +831,178 @@ export function invalidateServerCatalogCaches(
     invalidateRedisHomeTrending(),
     "invalidateRedisHomeTrending",
   );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisAdultCatalogAndTags(),
+    "invalidateRedisAdultCatalogAndTags",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisAutomaticNews(),
+    "invalidateRedisAutomaticNews",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisNewsCalendar(),
+    "invalidateRedisNewsCalendar",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisRecommendations(),
+    "invalidateRedisRecommendations",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisAnimeInfo(animeId, externalIds),
+    "invalidateRedisAnimeInfo",
+  );
+}
+
+export interface CacheInvalidationReport {
+  ok: boolean;
+  clearedLocal: boolean;
+  failedDomains?: string[];
+  retriedDomains?: string[];
+  warnings?: string[];
+}
+
+export type CatalogInvalidationScope = "calendar" | "episodes" | "catalog" | "all";
+
+export async function invalidateSelectiveCatalogCachesAsync(
+  scope: CatalogInvalidationScope,
+  animeId?: string | null,
+  externalIds?: {
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    extraIds?: Array<string | number | null | undefined>;
+  },
+  redisOverride?: RedisEvalClient | null,
+): Promise<CacheInvalidationReport> {
+  const failedDomains: string[] = [];
+  const retriedDomains: string[] = [];
+  const warnings: string[] = [];
+
+  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+
+  // 1. Invalida caches RAM locais de acordo com o escopo
+  if (scope === "calendar") {
+    domainCaches.get("calendar")?.clear();
+    for (const fk of Array.from(inFlight.keys())) {
+      if (fk.startsWith("calendar:") || fk.startsWith("today-raw:")) {
+        inFlight.delete(fk);
+      }
+    }
+    import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalTodayScheduleCache()).catch(() => {});
+    import("@/lib/news-calendar-rec").then((m) => m.invalidateNewsCalendarLocalCache()).catch(() => {});
+    import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()).catch(() => {});
+    import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()).catch(() => {});
+    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
+  } else if (scope === "episodes") {
+    domainCaches.get("episodes")?.clear();
+    for (const fk of Array.from(inFlight.keys())) {
+      if (fk.startsWith("episodes:") || fk.startsWith("jikan-episodes:")) {
+        inFlight.delete(fk);
+      }
+    }
+    evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
+    evictLocalJikanEpisodesCacheByIds(targetIds);
+    import("@/lib/catalog-episodes").then((m) => m.invalidatePublicCatalogEpisodesCache()).catch(() => {});
+    import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesCache()).catch(() => {});
+    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
+  } else {
+    // "catalog" ou "all"
+    applyLocalServerCatalogInvalidation(animeId, externalIds);
+    import("@/lib/seo").then((m) => m.invalidateSitemapCache()).catch(() => {});
+    import("@/lib/public-visibility-server").then((m) => m.invalidatePublicVisibilityCache()).catch(() => {});
+  }
+
+  // 2. Prepara tarefas de invalidação Redis correspondentes
+  type InvalidationTask = {
+    domain: string;
+    execute: () => Promise<unknown>;
+  };
+
+  const tasks: InvalidationTask[] = [];
+
+  if (scope === "calendar") {
+    tasks.push(
+      { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
+      { domain: "news_calendar", execute: () => invalidateRedisNewsCalendar(redisOverride) },
+      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
+      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
+      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
+    );
+  } else if (scope === "episodes") {
+    tasks.push(
+      { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
+      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(undefined, undefined, redisOverride) },
+      { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
+      { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
+      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
+    );
+  } else {
+    tasks.push(
+      { domain: "anime_detail", execute: () => invalidateRedisAnimeDetail(animeId, externalIds, redisOverride) },
+      { domain: "anime_credits", execute: () => invalidateRedisAnimeCredits(animeId, externalIds, redisOverride) },
+      { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
+      { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
+      { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
+      { domain: "catalog_search", execute: () => invalidateRedisCatalogSearch(redisOverride) },
+      { domain: "browse", execute: () => invalidateRedisBrowse(redisOverride) },
+      { domain: "public_search", execute: () => invalidateRedisPublicSearch(redisOverride) },
+      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
+      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
+      { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
+      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(undefined, undefined, redisOverride) },
+      { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
+      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
+      { domain: "public_visibility", execute: () => invalidateRedisPublicVisibility(redisOverride) },
+      { domain: "adult_catalog", execute: () => invalidateRedisAdultCatalogAndTags(redisOverride) },
+      { domain: "automatic_news", execute: () => invalidateRedisAutomaticNews(undefined, undefined, redisOverride) },
+      { domain: "news_calendar", execute: () => invalidateRedisNewsCalendar(redisOverride) },
+      { domain: "recommendations", execute: () => invalidateRedisRecommendations(redisOverride) },
+      { domain: "anime_info", execute: () => invalidateRedisAnimeInfo(animeId, externalIds, redisOverride) },
+    );
+  }
+
+  // 3. Execução concorrente com retentativa única por domínio com falha
+  await Promise.allSettled(
+    tasks.map(async (task) => {
+      try {
+        const res = await task.execute();
+        if (res && typeof res === "object" && "ok" in res && (res as { ok: boolean }).ok === false) {
+          throw new Error((res as { error?: string }).error || "Falha na invalidação Redis");
+        }
+        return { domain: task.domain, ok: true };
+      } catch {
+        // Tentativa de recuperação única
+        try {
+          const retryRes = await task.execute();
+          if (retryRes && typeof retryRes === "object" && "ok" in retryRes && (retryRes as { ok: boolean }).ok === false) {
+            throw new Error((retryRes as { error?: string }).error || "Falha na invalidação Redis no retry");
+          }
+          retriedDomains.push(task.domain);
+          return { domain: task.domain, ok: true, retried: true };
+        } catch (retryErr) {
+          failedDomains.push(task.domain);
+          const errMessage = retryErr instanceof Error ? retryErr.message : String(retryErr);
+          emitCacheDiagnostic({
+            domain: task.domain,
+            event: "redis_failure",
+            key: `invalidate:${task.domain}`,
+            status: "invalidation_failed",
+            error: errMessage,
+          });
+          warnings.push(`Falha ao invalidar ${task.domain}: ${errMessage}`);
+          return { domain: task.domain, ok: false, error: errMessage };
+        }
+      }
+    }),
+  );
+
+  return {
+    ok: failedDomains.length === 0,
+    clearedLocal: true,
+    ...(failedDomains.length > 0 ? { failedDomains } : {}),
+    ...(retriedDomains.length > 0 ? { retriedDomains } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 export async function invalidateServerCatalogCachesAsync(
@@ -761,22 +1014,8 @@ export async function invalidateServerCatalogCachesAsync(
     extraIds?: Array<string | number | null | undefined>;
   },
   redisOverride?: RedisEvalClient | null,
-): Promise<void> {
-  applyLocalServerCatalogInvalidation(animeId, externalIds);
-  const canIncrCalendarRedis =
-    !redisOverride || typeof (redisOverride as { incr?: unknown }).incr === "function";
-  const redisMod = !redisOverride ? await import("@/lib/redis").catch(() => null) : null;
-  await Promise.allSettled([
-    invalidateRedisAnimeDetail(animeId, externalIds, redisOverride),
-    invalidateRedisAnimeCredits(animeId, externalIds, redisOverride),
-    invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride),
-    ...(canIncrCalendarRedis ? [invalidateRedisCalendar()] : []),
-    ...(redisMod
-      ? [redisMod.invalidateRedisCatalogIndex(), redisMod.invalidateRedisCatalogSearch()]
-      : []),
-    invalidateRedisHeroBannerPool(redisOverride),
-    invalidateRedisHomeTrending(redisOverride),
-  ]);
+): Promise<CacheInvalidationReport> {
+  return invalidateSelectiveCatalogCachesAsync("all", animeId, externalIds, redisOverride);
 }
 
 export function getDomainTtlConfig(
@@ -4524,9 +4763,9 @@ function mapAniFull(
   };
 }
 
-async function fetchRecentAdultReleasesFromAni(): Promise<
-  SlimAnime[]
-> {
+async function fetchRecentAdultReleasesFromAni(
+  visCtxOverride?: VisibilityIndexContext,
+): Promise<SlimAnime[]> {
   const now =
     Math.floor(
       Date.now() / 1000,
@@ -4542,7 +4781,7 @@ async function fetchRecentAdultReleasesFromAni(): Promise<
   const releases: SlimAnime[] =
     [];
 
-  const visCtx = await getSafePublicVisibilityCtx();
+  const visCtx = visCtxOverride ?? (await getSafePublicVisibilityCtx());
 
   for (
     let page = 1;
@@ -6427,9 +6666,36 @@ export async function executeSearchCatalog(
     q: normalizedData.q?.toLowerCase(),
   })}`;
 
+  const searchParams = {
+    q: normalizedData.q,
+    genre: normalizedData.genre,
+    year: normalizedData.year,
+    format: normalizedData.format,
+    status: normalizedData.status,
+    sort: normalizedData.sort,
+    page: normalizedData.page,
+  };
+
   const result = await withCache<SearchResult>(
     key,
-    () => runSearchCatalogQuery(normalizedData, { allowBlocked: false }),
+    async () => {
+      try {
+        const l2Read = await getRedisPublicSearchWithFence(searchParams);
+        if (l2Read.status === "hit" && l2Read.data) {
+          return l2Read.data;
+        }
+        const fresh = await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        if (l2Read.status === "miss" && l2Read.gens && fresh.items.length > 0) {
+          scheduleRedisBackgroundWrite(
+            setRedisPublicSearchWithFence(searchParams, fresh, l2Read.gens),
+            "setRedisPublicSearchWithFence",
+          );
+        }
+        return fresh;
+      } catch {
+        return runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+      }
+    },
     {
       shouldCache: (result, stale) =>
         result.items.length > 0 || !stale || stale.items.length === 0,
@@ -6475,119 +6741,408 @@ export const searchCatalog = createServerFn({
  * do conteúdo normal da Home,
  * busca e categorias.
  */
-export const fetchAdultCatalog =
-  createServerFn({
-    method: "GET",
-  }).handler(
-    async () => {
-      const key =
-        "adult-catalog:v2";
+export type AdultCatalogResult = SearchResult & {
+  recentItems?: SlimAnime[];
+};
 
-      const cached = await withCache<SearchResult & { recentItems?: SlimAnime[] }>(
-        key,
-        async () => {
-          const data =
-            await anilistGraphQL<{
-              Page: {
-                pageInfo: {
-                  hasNextPage: boolean;
-                };
+export type AdultTagCatalog = {
+  items: SlimAnime[];
+  tags: {
+    name: string;
+    count: number;
+    animeIds: string[];
+  }[];
+};
 
-                media: AniMedia[];
-              };
-            }>(
-              `
-              query AdultCatalog {
-                Page(
-                  page: 1,
-                  perPage: 30
-                ) {
-                  pageInfo {
-                    hasNextPage
-                  }
+const ADULT_CATALOG_ALLOWED_SORTS = [
+  "TRENDING_DESC",
+  "POPULARITY_DESC",
+  "SCORE_DESC",
+  "START_DATE_DESC",
+  "UPDATED_AT_DESC",
+] as const;
 
-                  media(
-                    type: ANIME,
-                    isAdult: true,
-                    genre: "Hentai",
-                    sort: TRENDING_DESC
-                  ) {
-                    ${CARD_FIELDS}
-                  }
-                }
-              }
-              `,
-            );
+type AdultCatalogAllowedSort = (typeof ADULT_CATALOG_ALLOWED_SORTS)[number];
 
-          const visCtxInner = await getSafePublicVisibilityCtx();
-          const items = filterPublicAnimes(
-            (
-              data.Page.media ??
-              []
-            )
-              .filter(
-                (anime) =>
-                  isHentaiAnime(
-                    anime,
-                  ),
-              )
-              .map(
-                mapAniSlim,
-              ),
-            visCtxInner,
-          );
+export type AdultCatalogParams = {
+  page?: number;
+  perPage?: number;
+  sort?: AdultCatalogAllowedSort;
+  tag?: string;
+  year?: number;
+  format?: string;
+  status?: string;
+  includeRecent?: boolean;
+};
 
-          const recentItems = filterPublicAnimes(
-            await fetchRecentAdultReleasesFromAni().catch(() => []),
-            visCtxInner,
-          );
+type NormalizedAdultCatalogParams = {
+  page: number;
+  perPage: number;
+  sort: AdultCatalogAllowedSort;
+  tag?: string;
+  year?: number;
+  format?: string;
+  status?: string;
+  includeRecent: boolean;
+};
 
-          return {
-            items,
-            recentItems,
+const adultCatalogInputSchema = z
+  .object({
+    page: z.number().int().min(1).max(50).optional(),
+    perPage: z.number().int().min(1).max(50).optional(),
+    sort: z.enum(ADULT_CATALOG_ALLOWED_SORTS).optional(),
+    tag: z.string().trim().max(80).optional(),
+    year: z.number().int().min(1950).max(2100).optional(),
+    format: z.string().trim().max(32).optional(),
+    status: z.string().trim().max(32).optional(),
+    includeRecent: z.boolean().optional(),
+  })
+  .optional();
 
-            page: 1,
+const adultL1Meta = new Map<
+  string,
+  { visibilityEpoch?: number; gen?: string }
+>();
 
-            hasNext:
-              Boolean(
-                data.Page
-                  .pageInfo
-                  ?.hasNextPage,
-              ),
+const adultCatalogInFlight = new Map<
+  string,
+  Promise<CoordinatedAdultCacheResult<AdultCatalogResult>>
+>();
 
-            source:
-              "anilist" as const,
+const adultTagsInFlight = new Map<
+  string,
+  Promise<CoordinatedAdultCacheResult<AdultTagCatalog>>
+>();
+
+const ADULT_L1_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function createAdultDomainL1Store<T>(): AdultL1Store<T> {
+  return {
+    get: (key) => {
+      const domainMap = getDomainCache("adult");
+      const entry = domainMap.get(key);
+      if (!entry) return undefined;
+      const meta = adultL1Meta.get(key);
+      return {
+        at: entry.at,
+        data: entry.data as T,
+        visibilityEpoch: meta?.visibilityEpoch,
+        gen: meta?.gen,
+      };
+    },
+    set: (key, entry) => {
+      const domainMap = getDomainCache("adult");
+      if (domainMap.has(key)) {
+        domainMap.delete(key);
+      } else {
+        while (domainMap.size >= MAX_DOMAIN_ENTRIES) {
+          const oldestKey = domainMap.keys().next().value;
+          if (oldestKey === undefined) break;
+          domainMap.delete(oldestKey);
+          adultL1Meta.delete(oldestKey);
+        }
+      }
+      domainMap.set(key, {
+        at: entry.at,
+        data: entry.data,
+      });
+      adultL1Meta.set(key, {
+        visibilityEpoch: entry.visibilityEpoch,
+        gen: entry.gen,
+      });
+    },
+    delete: (key) => {
+      domainCaches.get("adult")?.delete(key);
+      adultL1Meta.delete(key);
+    },
+  };
+}
+
+function normalizeAdultCatalogParams(
+  input?: AdultCatalogParams,
+): NormalizedAdultCatalogParams {
+  const page =
+    typeof input?.page === "number" && Number.isFinite(input.page)
+      ? Math.min(50, Math.max(1, Math.floor(input.page)))
+      : 1;
+  const perPage =
+    typeof input?.perPage === "number" && Number.isFinite(input.perPage)
+      ? Math.min(50, Math.max(1, Math.floor(input.perPage)))
+      : 30;
+  const sort: AdultCatalogAllowedSort =
+    input?.sort && ADULT_CATALOG_ALLOWED_SORTS.includes(input.sort)
+      ? input.sort
+      : "TRENDING_DESC";
+  const tag = input?.tag?.trim() || undefined;
+  const year =
+    typeof input?.year === "number" && Number.isFinite(input.year)
+      ? Math.floor(input.year)
+      : undefined;
+  const format = input?.format?.trim() || undefined;
+  const status = input?.status?.trim() || undefined;
+  const includeRecent =
+    typeof input?.includeRecent === "boolean"
+      ? input.includeRecent
+      : page === 1 &&
+        !tag &&
+        year === undefined &&
+        !format &&
+        !status &&
+        sort === "TRENDING_DESC";
+
+  return {
+    page,
+    perPage,
+    sort,
+    tag,
+    year,
+    format,
+    status,
+    includeRecent,
+  };
+}
+
+function buildAdultCatalogScopeHash(
+  params: NormalizedAdultCatalogParams,
+): string {
+  return hashAdultScope(
+    JSON.stringify({
+      page: params.page,
+      perPage: params.perPage,
+      sort: params.sort,
+      tag: params.tag ?? null,
+      year: params.year ?? null,
+      format: params.format ?? null,
+      status: params.status ?? null,
+      includeRecent: params.includeRecent,
+    }),
+  );
+}
+
+function isValidSlimAnimeList(list: unknown): list is SlimAnime[] {
+  return (
+    Array.isArray(list) &&
+    list.every(
+      (item) =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as SlimAnime).id === "string" &&
+        (item as SlimAnime).id.length > 0 &&
+        Boolean((item as SlimAnime).titles) &&
+        typeof (item as SlimAnime).titles === "object",
+    )
+  );
+}
+
+function isValidAdultCatalogResult(
+  value: unknown,
+): value is AdultCatalogResult {
+  if (!value || typeof value !== "object") return false;
+  const obj = value as Partial<AdultCatalogResult>;
+  if (!isValidSlimAnimeList(obj.items)) return false;
+  if (typeof obj.page !== "number" || !Number.isFinite(obj.page)) return false;
+  if (typeof obj.hasNext !== "boolean") return false;
+  if (obj.recentItems !== undefined && !isValidSlimAnimeList(obj.recentItems)) {
+    return false;
+  }
+  return (
+    obj.items.length > 0 ||
+    (Array.isArray(obj.recentItems) && obj.recentItems.length > 0)
+  );
+}
+
+export type AdultCatalogDeps = {
+  redis?: RedisEvalClient | null;
+  cooldownState?: AdultRedisCooldownState;
+  l1Store?: AdultL1Store<AdultCatalogResult>;
+  inFlightMap?: Map<
+    string,
+    Promise<CoordinatedAdultCacheResult<AdultCatalogResult>>
+  >;
+  getVisibilityState?: () => Promise<{
+    ctx: VisibilityIndexContext;
+    healthy: boolean;
+    epoch: number;
+    getEpoch?: () => number;
+  }>;
+  fetchPage?: (params: NormalizedAdultCatalogParams) => Promise<{
+    media: AniMedia[];
+    hasNextPage: boolean;
+  }>;
+  fetchRecent?: (visCtx: VisibilityIndexContext) => Promise<SlimAnime[]>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  lockPollAttempts?: number;
+  lockPollIntervalMs?: number;
+  rethrowOnError?: boolean;
+};
+
+export async function executeFetchAdultCatalog(
+  input?: AdultCatalogParams,
+  deps?: AdultCatalogDeps,
+): Promise<AdultCatalogResult> {
+  const normalized = normalizeAdultCatalogParams(input);
+  const scopeHash = buildAdultCatalogScopeHash(normalized);
+  const l1Key = `adult-catalog:v3:${scopeHash}`;
+  const redisKey = buildAdultCatalogRedisKey(scopeHash);
+  const lockKey = buildAdultLockRedisKey(`catalog:${scopeHash}`);
+
+  const visState = await (
+    deps?.getVisibilityState ?? getSafePublicVisibilityState
+  )();
+
+  const fetchPageFn =
+    deps?.fetchPage ??
+    (async (params: NormalizedAdultCatalogParams) => {
+      const data = await anilistGraphQL<{
+        Page: {
+          pageInfo: {
+            hasNextPage: boolean;
           };
-        },
+          media: AniMedia[];
+        };
+      }>(
+        `
+        query AdultCatalog(
+          $page: Int!,
+          $perPage: Int!,
+          $sort: [MediaSort],
+          $tag: String,
+          $seasonYear: Int,
+          $format: MediaFormat,
+          $status: MediaStatus
+        ) {
+          Page(
+            page: $page,
+            perPage: $perPage
+          ) {
+            pageInfo {
+              hasNextPage
+            }
+
+            media(
+              type: ANIME,
+              isAdult: true,
+              genre: "Hentai",
+              sort: $sort,
+              tag: $tag,
+              seasonYear: $seasonYear,
+              format: $format,
+              status: $status
+            ) {
+              ${CARD_FIELDS}
+            }
+          }
+        }
+        `,
         {
-          shouldCache: (result, stale) =>
-            result.items.length > 0 ||
-            !stale ||
-            stale.items.length === 0,
-          fallback: (err) => {
-            console.warn("[Hikari] Catálogo adulto temporariamente indisponível:", err);
-            return {
-              items: [],
-              recentItems: [],
-              page: 1,
-              hasNext: false,
-              source: "anilist" as const,
-            };
-          },
-          cacheFallback: true,
+          page: params.page,
+          perPage: params.perPage,
+          sort: [params.sort],
+          ...(params.tag ? { tag: params.tag } : {}),
+          ...(params.year ? { seasonYear: params.year } : {}),
+          ...(params.format ? { format: params.format } : {}),
+          ...(params.status ? { status: params.status } : {}),
         },
       );
 
-      const visCtx = await getSafePublicVisibilityCtx();
-      const filteredResult: SearchResult & { recentItems?: SlimAnime[] } = {
-        ...cached,
-        items: filterPublicAnimes(cached.items, visCtx),
-        recentItems: filterPublicAnimes(cached.recentItems ?? [], visCtx),
+      return {
+        media: data.Page.media ?? [],
+        hasNextPage: Boolean(data.Page.pageInfo?.hasNextPage),
       };
-      return filteredResult;
-    },
-  );
+    });
 
+  const fetchRecentFn =
+    deps?.fetchRecent ??
+    ((visCtx: VisibilityIndexContext) =>
+      fetchRecentAdultReleasesFromAni(visCtx).catch(() => []));
+
+  try {
+    const coordinated = await runCoordinatedAdultCache<AdultCatalogResult>({
+      l1Key,
+      redisKey,
+      genKey: ADULT_CATALOG_GEN_KEY,
+      lockKey,
+      l1Store: deps?.l1Store ?? createAdultDomainL1Store<AdultCatalogResult>(),
+      inFlightMap: deps?.inFlightMap ?? adultCatalogInFlight,
+      l1FreshTtlMs: ADULT_CATALOG_L1_TTL_MS,
+      l1StaleMaxAgeMs: ADULT_L1_STALE_MAX_AGE_MS,
+      redisTtlSec: ADULT_CATALOG_REDIS_TTL_SEC,
+      lockTtlSec: ADULT_LOCK_TTL_SEC,
+      validate: isValidAdultCatalogResult,
+      getVisibilityEpoch: () =>
+        visState.getEpoch ? visState.getEpoch() : visState.epoch,
+      visibilityHealthy: visState.healthy,
+      redisOverride: deps?.redis,
+      cooldownState: deps?.cooldownState,
+      now: deps?.now,
+      sleep: deps?.sleep,
+      lockPollAttempts: deps?.lockPollAttempts,
+      lockPollIntervalMs: deps?.lockPollIntervalMs,
+      build: async () => {
+        const latestVisState = await (
+          deps?.getVisibilityState ?? getSafePublicVisibilityState
+        )();
+        const pageResult = await fetchPageFn(normalized);
+        const items = filterPublicAnimes(
+          (pageResult.media ?? [])
+            .filter(
+              (anime) =>
+                isHentaiAnime(anime) &&
+                !isConfirmedDonghuaOrigin(anime.countryOfOrigin),
+            )
+            .map(mapAniSlim),
+          latestVisState.ctx,
+        );
+
+        const recentItems = normalized.includeRecent
+          ? filterPublicAnimes(
+              await fetchRecentFn(latestVisState.ctx),
+              latestVisState.ctx,
+            )
+          : [];
+
+        return {
+          items,
+          recentItems,
+          page: normalized.page,
+          hasNext: Boolean(pageResult.hasNextPage),
+          source: "anilist" as const,
+        };
+      },
+    });
+
+    const latestVis = await (
+      deps?.getVisibilityState ?? getSafePublicVisibilityState
+    )();
+    return {
+      ...coordinated.data,
+      items: filterPublicAnimes(coordinated.data.items, latestVis.ctx),
+      recentItems: filterPublicAnimes(
+        coordinated.data.recentItems ?? [],
+        latestVis.ctx,
+      ),
+    };
+  } catch (err) {
+    if (deps?.rethrowOnError) {
+      throw err;
+    }
+    console.warn("[Hikari] Catálogo adulto temporariamente indisponível:", err);
+    return {
+      items: [],
+      recentItems: [],
+      page: normalized.page,
+      hasNext: false,
+      source: "anilist" as const,
+    };
+  }
+}
+
+export const fetchAdultCatalog = createServerFn({
+  method: "GET",
+})
+  .validator(adultCatalogInputSchema)
+  .handler(async ({ data }) => executeFetchAdultCatalog(data));
 
 const MAIN_ADULT_TAGS = [
   { name: "Anal", type: "tag", aliases: ["Anal Sex"] },
@@ -6636,8 +7191,6 @@ const ADULT_FEATURED_TAGS = [
   "Anal", "Boquete", "Harém", "Incesto", "Lactante", "Milf", "Futanari", "Ecchi", "Yuri", "Yaoi", "Romance", "Masturbação", "Orgia", "Peitões", "Brinquedos", "BDSM", "Cunnilingus", "Tentáculos", "NTR", "Netorare", "Cosplay", "Voyeur", "Exibicionismo", "Vida Escolar", "Professora", "Boobjob", "Empregada", "Handjob", "Human Pet", "Sumata", "Office / Escritório", "Comédia", "Magia", "Elfos", "Demônios", "Vampiros", "Terror", "Virgem", "Esporte", "Ahegao",
 ] as const;
 
-
-
 const ADULT_REMOVED_TAGS = new Set([
   "travesti",
   "trans",
@@ -6648,107 +7201,126 @@ const ADULT_REMOVED_TAGS = new Set([
   "gay",
 ]);
 
-type AdultTagCatalog = {
-  items: SlimAnime[];
-  tags: {
-    name: string;
-    count: number;
-    animeIds: string[];
-  }[];
-};
-
 function normalizeAdultTagName(name: string): string {
   return name.trim().toLowerCase();
 }
 
-export const fetchAdultTags =
-  createServerFn({
-    method: "GET",
-  }).handler(
-    async () => {
-      const key =
-        "adult-tags:v10";
+function isValidAdultTagCatalog(value: unknown): value is AdultTagCatalog {
+  if (!value || typeof value !== "object") return false;
+  const obj = value as Partial<AdultTagCatalog>;
+  if (!isValidSlimAnimeList(obj.items) || obj.items.length === 0) return false;
+  if (!Array.isArray(obj.tags) || obj.tags.length === 0) return false;
+  return obj.tags.every(
+    (tag) =>
+      Boolean(tag) &&
+      typeof tag === "object" &&
+      typeof tag.name === "string" &&
+      typeof tag.count === "number" &&
+      Array.isArray(tag.animeIds),
+  );
+}
 
-      const cached = await withCache<AdultTagCatalog>(
-        key,
-        async () => {
-          const visCtxInner = await getSafePublicVisibilityCtx();
-          const allMedia =
-            new Map<number, AniMedia>();
+export type AdultTagsDeps = {
+  redis?: RedisEvalClient | null;
+  cooldownState?: AdultRedisCooldownState;
+  l1Store?: AdultL1Store<AdultTagCatalog>;
+  inFlightMap?: Map<
+    string,
+    Promise<CoordinatedAdultCacheResult<AdultTagCatalog>>
+  >;
+  getVisibilityState?: () => Promise<{
+    ctx: VisibilityIndexContext;
+    healthy: boolean;
+    epoch: number;
+    getEpoch?: () => number;
+  }>;
+  fetchFirstPage?: () => Promise<{
+    hasNextPage: boolean;
+    media: AniMedia[];
+  }>;
+  fetchBatchPages?: (
+    pages: number[],
+  ) => Promise<
+    Record<
+      string,
+      {
+        pageInfo: { hasNextPage: boolean };
+        media: AniMedia[];
+      }
+    >
+  >;
+  fetchTagPage?: (alias: string) => Promise<AniMedia[]>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  lockPollAttempts?: number;
+  lockPollIntervalMs?: number;
+  rethrowOnError?: boolean;
+};
 
-          const isAllowedAdultMedia = (anime: AniMedia): boolean =>
-            !isConfirmedDonghuaOrigin(anime.countryOfOrigin) &&
-            !isPubliclyBlockedAnime(
-              {
-                id: String(anime.id),
-                anilistId: anime.id,
-                malId: anime.idMal ?? null,
-                countryOfOrigin: anime.countryOfOrigin ?? null,
-              },
-              visCtxInner,
-            );
+export async function executeFetchAdultTags(
+  deps?: AdultTagsDeps,
+): Promise<AdultTagCatalog> {
+  const l1Key = "adult-tags:v11";
+  const redisKey = ADULT_TAGS_REDIS_KEY;
+  const lockKey = buildAdultLockRedisKey("tags:v1");
 
-      const addMedia = (
-        media:
-          | AniMedia[]
-          | null
-          | undefined,
-      ) => {
-        for (const anime of media ?? []) {
-          if (isHentaiAnime(anime) && isAllowedAdultMedia(anime)) {
-            allMedia.set(
-              anime.id,
-              anime,
-            );
-          }
-        }
-      };
+  const visState = await (
+    deps?.getVisibilityState ?? getSafePublicVisibilityState
+  )();
 
-      // Busca complementar: alguns títulos com gênero Hentai
-      // podem vir do AniList sem isAdult=true. Eles ainda precisam
-      // entrar no catálogo de tags para que a tag seja contabilizada.
-      const addFallbackMedia = (
-        media:
-          | AniMedia[]
-          | null
-          | undefined,
-      ) => {
-        for (const anime of media ?? []) {
-          const isHentaiByGenre =
-            (anime.genres ?? []).some(
-              (genre) =>
-                normalizeAdultTagName(genre) ===
-                "hentai",
-            );
+  const sleepFn =
+    deps?.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
-          if (isHentaiByGenre && isAllowedAdultMedia(anime)) {
-            allMedia.set(
-              anime.id,
-              anime,
-            );
-          }
-        }
-      };
-
-      /*
-       * Primeira página.
-       * Fazemos uma requisição separada
-       * para descobrir se existem mais páginas.
-       */
-      const firstPage =
-        await anilistGraphQL<{
-          Page: {
-            pageInfo: {
-              hasNextPage: boolean;
-            };
-
-            media: AniMedia[];
+  const fetchFirstPageFn =
+    deps?.fetchFirstPage ??
+    (async () => {
+      const firstPage = await anilistGraphQL<{
+        Page: {
+          pageInfo: {
+            hasNextPage: boolean;
           };
-        }>(
-          `
-          query AdultTagsFirst {
-            Page(
-              page: 1,
+          media: AniMedia[];
+        };
+      }>(
+        `
+        query AdultTagsFirst {
+          Page(
+            page: 1,
+            perPage: 50
+          ) {
+            pageInfo {
+              hasNextPage
+            }
+
+            media(
+              type: ANIME,
+              isAdult: true,
+              genre: "Hentai",
+              sort: TRENDING_DESC
+            ) {
+              ${CARD_FIELDS}
+            }
+          }
+        }
+        `,
+      );
+
+      return {
+        hasNextPage: Boolean(firstPage.Page.pageInfo?.hasNextPage),
+        media: firstPage.Page.media ?? [],
+      };
+    });
+
+  const fetchBatchPagesFn =
+    deps?.fetchBatchPages ??
+    (async (pages: number[]) => {
+      const pageFields = pages
+        .map(
+          (page) => `
+            page${page}: Page(
+              page: ${page},
               perPage: 50
             ) {
               pageInfo {
@@ -6764,255 +7336,263 @@ export const fetchAdultTags =
                 ${CARD_FIELDS}
               }
             }
-          }
           `,
-        );
+        )
+        .join("\n");
 
-      addMedia(
-        firstPage.Page.media,
-      );
-
-      let nextPage = 2;
-
-      let hasNextPage =
-        Boolean(
-          firstPage.Page.pageInfo
-            ?.hasNextPage,
-        );
-
-      /*
-       * Em vez de fazer uma requisição
-       * para cada página, agrupamos
-       * 5 páginas em uma única query.
-       */
-      const batchSize = 5;
-
-      while (hasNextPage) {
-        const pages =
-          Array.from(
-            {
-              length: batchSize,
-            },
-            (_, index) =>
-              nextPage + index,
-          );
-
-        const pageFields =
-          pages
-            .map(
-              (page) => `
-                page${page}: Page(
-                  page: ${page},
-                  perPage: 50
-                ) {
-                  pageInfo {
-                    hasNextPage
-                  }
-
-                  media(
-                    type: ANIME,
-                    isAdult: true,
-                    genre: "Hentai",
-                    sort: TRENDING_DESC
-                  ) {
-                    ${CARD_FIELDS}
-                  }
-                }
-              `,
-            )
-            .join("\n");
-
-        let data: Record<
+      return anilistGraphQL<
+        Record<
           string,
           {
             pageInfo: {
               hasNextPage: boolean;
             };
-
             media: AniMedia[];
           }
-        > | null = null;
-
-        try {
-          data = await anilistGraphQL<
-            Record<
-              string,
-              {
-                pageInfo: {
-                  hasNextPage: boolean;
-                };
-
-                media: AniMedia[];
-              }
-            >
-          >(
-            `
-            query AdultTagsBatch {
-              ${pageFields}
-            }
-            `,
-          );
-        } catch {
-          hasNextPage = false;
-          break;
+        >
+      >(
+        `
+        query AdultTagsBatch {
+          ${pageFields}
         }
+        `,
+      );
+    });
 
-        if (!data) {
-          hasNextPage = false;
-          break;
-        }
-
-        hasNextPage = false;
-
-        for (const page of pages) {
-          const result =
-            data[
-              `page${page}`
-            ];
-
-          if (!result) {
-            continue;
-          }
-
-          addMedia(
-            result.media,
-          );
-
-          if (
-            result.pageInfo
-              ?.hasNextPage
+  const fetchTagPageFn =
+    deps?.fetchTagPage ??
+    (async (alias: string) => {
+      const result = await anilistGraphQL<{
+        Page: {
+          media: AniMedia[];
+        };
+      }>(
+        `
+        query AdultTagFallback(
+          $tag: String
+        ) {
+          Page(
+            page: 1,
+            perPage: 50
           ) {
-            hasNextPage = true;
+            media(
+              type: ANIME,
+              genre: "Hentai",
+              tag: $tag,
+              sort: TRENDING_DESC
+            ) {
+              ${CARD_FIELDS}
+            }
           }
         }
+        `,
+        { tag: alias },
+      );
 
-        nextPage += batchSize;
+      return result.Page.media ?? [];
+    });
+
+  try {
+    const coordinated = await runCoordinatedAdultCache<AdultTagCatalog>({
+      l1Key,
+      redisKey,
+      genKey: ADULT_TAGS_GEN_KEY,
+      lockKey,
+      l1Store: deps?.l1Store ?? createAdultDomainL1Store<AdultTagCatalog>(),
+      inFlightMap: deps?.inFlightMap ?? adultTagsInFlight,
+      l1FreshTtlMs: ADULT_TAGS_L1_TTL_MS,
+      l1StaleMaxAgeMs: ADULT_L1_STALE_MAX_AGE_MS,
+      redisTtlSec: ADULT_TAGS_REDIS_TTL_SEC,
+      lockTtlSec: ADULT_TAGS_LOCK_TTL_SEC,
+      validate: isValidAdultTagCatalog,
+      getVisibilityEpoch: () =>
+        visState.getEpoch ? visState.getEpoch() : visState.epoch,
+      visibilityHealthy: visState.healthy,
+      redisOverride: deps?.redis,
+      cooldownState: deps?.cooldownState,
+      now: deps?.now,
+      sleep: sleepFn,
+      lockPollAttempts: deps?.lockPollAttempts,
+      lockPollIntervalMs: deps?.lockPollIntervalMs,
+      build: async () => {
+        const visCtxInner = (
+          await (deps?.getVisibilityState ?? getSafePublicVisibilityState)()
+        ).ctx;
+
+        const allMedia = new Map<number, AniMedia>();
+
+        const isAllowedAdultMedia = (anime: AniMedia): boolean =>
+          !isConfirmedDonghuaOrigin(anime.countryOfOrigin) &&
+          !isPubliclyBlockedAnime(
+            {
+              id: String(anime.id),
+              anilistId: anime.id,
+              malId: anime.idMal ?? null,
+              countryOfOrigin: anime.countryOfOrigin ?? null,
+            },
+            visCtxInner,
+          );
+
+        const addMedia = (media: AniMedia[] | null | undefined) => {
+          for (const anime of media ?? []) {
+            if (isHentaiAnime(anime) && isAllowedAdultMedia(anime)) {
+              allMedia.set(anime.id, anime);
+            }
+          }
+        };
+
+        // Busca complementar: alguns títulos com gênero Hentai
+        // podem vir do AniList sem isAdult=true. Eles ainda precisam
+        // entrar no catálogo de tags para que a tag seja contabilizada.
+        const addFallbackMedia = (media: AniMedia[] | null | undefined) => {
+          for (const anime of media ?? []) {
+            const isHentaiByGenre = (anime.genres ?? []).some(
+              (genre) => normalizeAdultTagName(genre) === "hentai",
+            );
+
+            if (isHentaiByGenre && isAllowedAdultMedia(anime)) {
+              allMedia.set(anime.id, anime);
+            }
+          }
+        };
 
         /*
-         * Pequena pausa entre os lotes
-         * para evitar muitas requisições
-         * em sequência.
+         * Primeira página.
+         * Fazemos uma requisição separada
+         * para descobrir se existem mais páginas.
          */
-        if (hasNextPage) {
-          await new Promise(
-            (resolve) =>
-              setTimeout(
-                resolve,
-                750,
-              ),
-          );
-        }
-      }
+        const firstPage = await fetchFirstPageFn();
+        addMedia(firstPage.media);
 
-      /*
-       * Algumas tags específicas podem não aparecer no primeiro
-       * conjunto do catálogo adulto. Consultamos diretamente
-       * as tags oficiais do AniList, sem criar aliases inventados.
-       */
-      const fallbackTags =
-        MAIN_ADULT_TAGS.filter(
+        let nextPage = 2;
+        let hasNextPage = Boolean(firstPage.hasNextPage);
+
+        /*
+         * Em vez de fazer uma requisição
+         * para cada página, agrupamos
+         * 5 páginas em uma única query.
+         */
+        const batchSize = 5;
+
+        while (hasNextPage) {
+          const pages = Array.from(
+            { length: batchSize },
+            (_, index) => nextPage + index,
+          );
+
+          let data: Record<
+            string,
+            {
+              pageInfo: {
+                hasNextPage: boolean;
+              };
+              media: AniMedia[];
+            }
+          > | null = null;
+
+          try {
+            data = await fetchBatchPagesFn(pages);
+          } catch {
+            hasNextPage = false;
+            break;
+          }
+
+          if (!data) {
+            hasNextPage = false;
+            break;
+          }
+
+          hasNextPage = false;
+
+          for (const page of pages) {
+            const result = data[`page${page}`];
+
+            if (!result) {
+              continue;
+            }
+
+            addMedia(result.media);
+
+            if (result.pageInfo?.hasNextPage) {
+              hasNextPage = true;
+            }
+          }
+
+          nextPage += batchSize;
+
+          /*
+           * Pequena pausa entre os lotes
+           * para evitar muitas requisições
+           * em sequência.
+           */
+          if (hasNextPage) {
+            await sleepFn(750);
+          }
+        }
+
+        /*
+         * Algumas tags específicas podem não aparecer no primeiro
+         * conjunto do catálogo adulto. Consultamos diretamente
+         * as tags oficiais do AniList, sem criar aliases inventados.
+         */
+        const fallbackTags = MAIN_ADULT_TAGS.filter(
           (tag) => tag.type === "tag",
         );
 
-      // Não consulte todas as tags em paralelo: isso dispara o rate limit
-      // do AniList e provoca 429 (Too Many Requests).
-      // Uma página por tag já basta para descobrir se existem resultados.
-      for (const mainTag of fallbackTags) {
-        const alias = mainTag.aliases[0];
+        // Não consulte todas as tags em paralelo: isso dispara o rate limit
+        // do AniList e provoca 429 (Too Many Requests).
+        // Uma página por tag já basta para descobrir se existem resultados.
+        for (const mainTag of fallbackTags) {
+          const alias = mainTag.aliases[0];
 
-        if (!alias) {
-          continue;
+          if (!alias) {
+            continue;
+          }
+
+          try {
+            const mediaList = await fetchTagPageFn(alias);
+            addFallbackMedia(mediaList);
+            await sleepFn(350);
+          } catch {
+            // Um erro em uma tag não interrompe as demais.
+          }
         }
 
-        try {
-          const result =
-            await anilistGraphQL<{
-              Page: {
-                media: AniMedia[];
-              };
-            }>(
-              `
-              query AdultTagFallback(
-                $tag: String
-              ) {
-                Page(
-                  page: 1,
-                  perPage: 50
-                ) {
-                  media(
-                    type: ANIME,
-                    genre: "Hentai",
-                    tag: $tag,
-                    sort: TRENDING_DESC
-                  ) {
-                    ${CARD_FIELDS}
-                  }
-                }
-              }
-              `,
-              { tag: alias },
-            );
-
-          addFallbackMedia(
-            result.Page.media ?? [],
-          );
-
-          await new Promise(
-            (resolve) => setTimeout(resolve, 350),
-          );
-        } catch {
-          // Um erro em uma tag não interrompe as demais.
-        }
-      }
-
-      const media =
-        Array.from(
-          allMedia.values(),
+        const media = Array.from(allMedia.values());
+        const items = filterPublicAnimes(media.map(mapAniSlim), visCtxInner);
+        const visibleBuildIds = new Set<string>(
+          items.map((item) => String(item.id)),
         );
 
-      const items = filterPublicAnimes(
-        media.map(
-          mapAniSlim,
-        ),
-        visCtxInner,
-      );
-
-      const tags =
-        MAIN_ADULT_TAGS.map((mainTag) => {
+        const tags = MAIN_ADULT_TAGS.map((mainTag) => {
           const aliases = new Set(
-            [
-              mainTag.name,
-              ...mainTag.aliases,
-            ].map(normalizeAdultTagName),
+            [mainTag.name, ...mainTag.aliases].map(normalizeAdultTagName),
           );
 
           const animeIds = new Set<string>();
 
           for (const anime of media) {
+            const idStr = String(anime.id);
+            if (!visibleBuildIds.has(idStr)) continue;
+
             if (mainTag.type === "genre") {
-              const matchesGenre =
-                (anime.genres ?? []).some((genre) =>
-                  aliases.has(
-                    normalizeAdultTagName(genre),
-                  ),
-                );
+              const matchesGenre = (anime.genres ?? []).some((genre) =>
+                aliases.has(normalizeAdultTagName(genre)),
+              );
 
               if (matchesGenre) {
-                animeIds.add(String(anime.id));
+                animeIds.add(idStr);
               }
 
               continue;
             }
 
-            const matchesTag =
-              (anime.tags ?? []).some((tag) =>
-                aliases.has(
-                  normalizeAdultTagName(tag.name),
-                ),
-              );
+            const matchesTag = (anime.tags ?? []).some((tag) =>
+              aliases.has(normalizeAdultTagName(tag.name)),
+            );
 
             if (matchesTag) {
-              animeIds.add(String(anime.id));
+              animeIds.add(idStr);
             }
           }
 
@@ -7023,55 +7603,56 @@ export const fetchAdultTags =
           };
         });
 
-      return {
-        items,
-        tags,
-      };
-    },
-    {
-      shouldCache: (result, stale) =>
-        result.items.length > 0 ||
-        !stale ||
-        stale.items.length === 0,
-      fallback: (err) => {
-        console.warn("[Hikari] Tags adultas indisponíveis:", err);
         return {
-          items: [],
-          tags: MAIN_ADULT_TAGS.map((t) => ({
-            name: t.name,
-            count: 0,
-            animeIds: [],
-          })),
+          items,
+          tags,
         };
       },
-      cacheFallback: true,
-    },
-  );
+    });
 
-      const visCtx = await getSafePublicVisibilityCtx();
-      const visibleItems = filterPublicAnimes(cached.items, visCtx);
-      const visibleIds = new Set<string>();
-      for (const item of visibleItems) {
-        if (item.anilistId) visibleIds.add(String(item.anilistId));
-        if (item.id) visibleIds.add(String(item.id));
-      }
+    const visCtx = (
+      await (deps?.getVisibilityState ?? getSafePublicVisibilityState)()
+    ).ctx;
+    const visibleItems = filterPublicAnimes(coordinated.data.items, visCtx);
+    const visibleIds = new Set<string>();
+    for (const item of visibleItems) {
+      if (item.anilistId) visibleIds.add(String(item.anilistId));
+      if (item.id) visibleIds.add(String(item.id));
+    }
 
-      return {
-        items: visibleItems,
-        tags: cached.tags.map((tag) => {
-          const filteredIds = tag.animeIds.filter(
-            (animeId) =>
-              visibleIds.has(animeId) && !isPubliclyBlockedId(animeId, visCtx),
-          );
-          return {
-            name: tag.name,
-            count: filteredIds.length,
-            animeIds: filteredIds,
-          };
-        }),
-      };
-    },
-  );
+    return {
+      items: visibleItems,
+      tags: coordinated.data.tags.map((tag) => {
+        const filteredIds = tag.animeIds.filter(
+          (animeId) =>
+            visibleIds.has(animeId) && !isPubliclyBlockedId(animeId, visCtx),
+        );
+        return {
+          name: tag.name,
+          count: filteredIds.length,
+          animeIds: filteredIds,
+        };
+      }),
+    };
+  } catch (err) {
+    if (deps?.rethrowOnError) {
+      throw err;
+    }
+    console.warn("[Hikari] Tags adultas indisponíveis:", err);
+    return {
+      items: [],
+      tags: MAIN_ADULT_TAGS.map((t) => ({
+        name: t.name,
+        count: 0,
+        animeIds: [],
+      })),
+    };
+  }
+}
+
+export const fetchAdultTags = createServerFn({
+  method: "GET",
+}).handler(async () => executeFetchAdultTags());
 
 const idSchema =
   z.object({
@@ -8476,12 +9057,28 @@ export const fetchBrowse =
         const genre =
           data.genre?.trim() || undefined;
 
-        const key =
-          `browse:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
+        const browseParams = {
+          section: data.section,
+          season,
+          year,
+          genre,
+          page,
+        };
 
         const result = await withCache<SearchResult>(
           key,
           async () => {
+            let l2Read: Awaited<ReturnType<typeof getRedisBrowseWithFence>> | null = null;
+            try {
+              l2Read = await getRedisBrowseWithFence(browseParams);
+              if (l2Read.status === "hit" && l2Read.data) {
+                return l2Read.data;
+              }
+            } catch {
+              l2Read = null;
+            }
+
+            const fetchFresh = async (): Promise<SearchResult> => {
             const visCtxInner = await getSafePublicVisibilityCtx();
             const sortMap = {
               popular:
@@ -8676,7 +9273,16 @@ export const fetchBrowse =
                   year,
                 );
               }
+            };
+
+            const freshResult = await fetchFresh();
+            if (l2Read && l2Read.status === "miss" && l2Read.gens && freshResult.items.length > 0) {
+              scheduleRedisBackgroundWrite(
+                setRedisBrowseWithFence(browseParams, freshResult, l2Read.gens),
+                "setRedisBrowseWithFence",
+              );
             }
+            return freshResult;
           },
           {
             shouldCache: (result, stale) =>

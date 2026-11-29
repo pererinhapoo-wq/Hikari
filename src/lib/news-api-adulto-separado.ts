@@ -1,6 +1,22 @@
 import { createServerFn } from "@tanstack/react-start";
 
 import { currentAnimeSeason, stripHtml } from "@/lib/utils";
+import {
+  ADULT_LOCK_TTL_SEC,
+  ADULT_NEWS_GEN_KEY,
+  ADULT_NEWS_L1_TTL_MS,
+  ADULT_NEWS_REDIS_TTL_SEC,
+  buildAdultLockRedisKey,
+  buildAdultNewsRedisKey,
+  type AdultRedisCooldownState,
+  type RedisEvalClient,
+} from "@/lib/redis";
+import {
+  runCoordinatedAdultCache,
+  type AdultL1CacheRecord,
+  type AdultL1Store,
+  type CoordinatedAdultCacheResult,
+} from "@/lib/adult-cache";
 
 export type AutomaticNewsItem = {
   id: string;
@@ -2014,90 +2030,182 @@ export const fetchAutomaticNews =
     }
   });
 
-export const fetchAdultNews =
-  createServerFn({
-    method: "GET",
-  }).handler(async () => {
-    const current =
-      currentAnimeSeason();
+const ADULT_NEWS_L1_STALE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-    const key =
-      `automatic-adult-news:hentai-real-publication-date:v4-news-images:${current.season}:${current.year}`;
+const adultNewsL1Map = new Map<
+  string,
+  AdultL1CacheRecord<AutomaticNewsItem[]>
+>();
 
-    const cached =
-      fromCache(key);
+const adultNewsInFlight = new Map<
+  string,
+  Promise<CoordinatedAdultCacheResult<AutomaticNewsItem[]>>
+>();
 
-    if (cached) {
-      return cached;
+function createAdultNewsL1Store(): AdultL1Store<AutomaticNewsItem[]> {
+  return {
+    get: (key) => adultNewsL1Map.get(key),
+    set: (key, entry) => {
+      adultNewsL1Map.set(key, entry);
+    },
+    delete: (key) => {
+      adultNewsL1Map.delete(key);
+    },
+  };
+}
+
+export function resetAdultNewsCacheForTests(): void {
+  adultNewsL1Map.clear();
+  adultNewsInFlight.clear();
+}
+
+export function isValidAdultNewsList(
+  value: unknown,
+): value is AutomaticNewsItem[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (item) =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as AutomaticNewsItem).id === "string" &&
+        (item as AutomaticNewsItem).id.startsWith("auto-adult-") &&
+        (item as AutomaticNewsItem).isAdult === true &&
+        typeof (item as AutomaticNewsItem).title === "string" &&
+        (item as AutomaticNewsItem).title.length > 0 &&
+        typeof (item as AutomaticNewsItem).date === "string",
+    )
+  );
+}
+
+function parseAdultNewsTimestamp(item: AutomaticNewsItem): number {
+  if (item.publishedAt) {
+    const parsed = Date.parse(item.publishedAt);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const brMatch = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(item.date.trim());
+  if (brMatch) {
+    const iso = `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
+    const parsed = Date.parse(iso);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  const fallback = Date.parse(item.date);
+  return Number.isNaN(fallback) ? 0 : fallback;
+}
+
+export function deduplicateAndSortAdultNews(
+  items: AutomaticNewsItem[],
+): AutomaticNewsItem[] {
+  const uniqueMap = new Map<string, AutomaticNewsItem>();
+  for (const item of items) {
+    if (!item || item.isAdult !== true) continue;
+    const dedupKey = item.url || `${item.title}-${item.date}`;
+    if (!uniqueMap.has(dedupKey)) {
+      uniqueMap.set(dedupKey, item);
     }
+  }
+  const unique = Array.from(uniqueMap.values());
+  unique.sort((a, b) => parseAdultNewsTimestamp(b) - parseAdultNewsTimestamp(a));
+  return unique;
+}
 
-    try {
-      const [
-        media,
-        ...rssResults
-      ] = await Promise.all([
-        fetchSeason(
-          current.season,
-          current.year,
-        ).catch(() => []),
-        ...ADULT_NEWS_RSS_FEEDS.map(
-          (feedUrl) =>
-            fetchAdultNewsFeed(
-              feedUrl,
-            ).catch(() => []),
-        ),
-      ]);
+export type AdultNewsDeps = {
+  redis?: RedisEvalClient | null;
+  cooldownState?: AdultRedisCooldownState;
+  l1Store?: AdultL1Store<AutomaticNewsItem[]>;
+  inFlightMap?: Map<
+    string,
+    Promise<CoordinatedAdultCacheResult<AutomaticNewsItem[]>>
+  >;
+  season?: { season: string; year: number };
+  feedUrls?: string[];
+  fetchFeed?: (feedUrl: string) => Promise<AutomaticNewsItem[]>;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  lockPollAttempts?: number;
+  lockPollIntervalMs?: number;
+  rethrowOnError?: boolean;
+};
 
-      const externalNews =
-        rssResults.flat();
+export async function executeFetchAdultNews(
+  deps?: AdultNewsDeps,
+): Promise<AutomaticNewsItem[]> {
+  const current = deps?.season ?? currentAnimeSeason();
+  const seasonUpper = String(current.season || "WINTER").trim().toUpperCase();
+  const yearNum = Number(current.year) || 2026;
 
-      const combined = [
-        ...externalNews,
-      ];
+  const l1Key = `automatic-adult-news:hentai-real-publication-date:v5:${seasonUpper}:${yearNum}`;
+  const redisKey = buildAdultNewsRedisKey(seasonUpper, yearNum);
+  const lockKey = buildAdultLockRedisKey(`news:${seasonUpper}:${yearNum}`);
 
-      const unique =
-        Array.from(
-          new Map(
-            combined.map((item) => [
-              item.url ||
-                `${item.title}-${item.date}`,
-              item,
-            ]),
-          ).values(),
+  const feedUrls = deps?.feedUrls ?? ADULT_NEWS_RSS_FEEDS;
+  const fetchFeedFn = deps?.fetchFeed ?? fetchAdultNewsFeed;
+
+  try {
+    const coordinated = await runCoordinatedAdultCache<AutomaticNewsItem[]>({
+      l1Key,
+      redisKey,
+      genKey: ADULT_NEWS_GEN_KEY,
+      lockKey,
+      l1Store: deps?.l1Store ?? createAdultNewsL1Store(),
+      inFlightMap: deps?.inFlightMap ?? adultNewsInFlight,
+      l1FreshTtlMs: ADULT_NEWS_L1_TTL_MS,
+      l1StaleMaxAgeMs: ADULT_NEWS_L1_STALE_MAX_AGE_MS,
+      redisTtlSec: ADULT_NEWS_REDIS_TTL_SEC,
+      lockTtlSec: ADULT_LOCK_TTL_SEC,
+      validate: isValidAdultNewsList,
+      redisOverride: deps?.redis,
+      cooldownState: deps?.cooldownState,
+      now: deps?.now,
+      sleep: deps?.sleep,
+      lockPollAttempts: deps?.lockPollAttempts,
+      lockPollIntervalMs: deps?.lockPollIntervalMs,
+      build: async () => {
+        const settled = await Promise.allSettled(
+          feedUrls.map((feedUrl) => fetchFeedFn(feedUrl)),
         );
 
-      unique.sort((a, b) => {
-        const timeA =
-          a.publishedAt
-            ? Date.parse(a.publishedAt)
-            : Date.parse(
-                a.date
-                  .split("/")
-                  .reverse()
-                  .join("-"),
-              );
+        const fulfilledItems: AutomaticNewsItem[] = [];
+        let anySucceeded = false;
 
-        const timeB =
-          b.publishedAt
-            ? Date.parse(b.publishedAt)
-            : Date.parse(
-                b.date
-                  .split("/")
-                  .reverse()
-                  .join("-"),
-              );
+        for (const result of settled) {
+          if (result.status === "fulfilled") {
+            anySucceeded = true;
+            fulfilledItems.push(...result.value);
+          }
+        }
 
-        return (
-          (Number.isNaN(timeB) ? 0 : timeB) -
-          (Number.isNaN(timeA) ? 0 : timeA)
-        );
-      });
+        if (!anySucceeded) {
+          throw new Error(
+            "Todas as fontes externas de notícias adultas falharam.",
+          );
+        }
 
-      return toCache(
-        key,
-        unique,
-      );
-    } catch {
-      return [];
+        const unique = deduplicateAndSortAdultNews(fulfilledItems);
+        if (!isValidAdultNewsList(unique)) {
+          throw new Error(
+            "Nenhuma notícia adulta válida retornada pelas fontes RSS.",
+          );
+        }
+
+        return unique;
+      },
+    });
+
+    return coordinated.data;
+  } catch (err) {
+    if (deps?.rethrowOnError) {
+      throw err;
     }
-  });
+    console.warn(
+      "[Hikari] Notícias adultas temporariamente indisponíveis:",
+      err instanceof Error ? err.message : err,
+    );
+    return [];
+  }
+}
+
+export const fetchAdultNews = createServerFn({
+  method: "GET",
+}).handler(async () => executeFetchAdultNews());

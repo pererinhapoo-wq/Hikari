@@ -12,6 +12,19 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 
+import {
+  acquirePublicVisibilityLock,
+  emitCacheDiagnostic,
+  getPublicVisibilityL1TtlMs,
+  getRedisPublicVisibilityWithFence,
+  invalidateRedisPublicVisibility,
+  releasePublicVisibilityLock,
+  setRedisPublicVisibilityWithFence,
+  type RedisEvalClient,
+  type RedisInvalidationResult,
+  type SerializedPublicVisibilityContext,
+} from "@/lib/redis";
+
 export interface VisibilityDbCatalogRow {
   id: string;
   anilistId: number | null;
@@ -29,19 +42,120 @@ export interface VisibilityDbAliasRow {
   kitsuId: number | null;
 }
 
-const VISIBILITY_CACHE_TTL_MS = 30 * 1000;
-
 let cachedVisibilityContext: {
   ctx: VisibilityIndexContext;
   timestamp: number;
 } | null = null;
 let inFlightVisibilityPromise: Promise<VisibilityIndexContext> | null = null;
 let visibilityCacheEpoch = 0;
+const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string[]>>();
 
 export function invalidatePublicVisibilityCache(): void {
   visibilityCacheEpoch += 1;
   cachedVisibilityContext = null;
   inFlightVisibilityPromise = null;
+}
+
+export async function invalidatePublicVisibilityCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  invalidatePublicVisibilityCache();
+  return invalidateRedisPublicVisibility(redisOverride);
+}
+
+export function getPublicVisibilityEpoch(): number {
+  return visibilityCacheEpoch;
+}
+
+export function serializeVisibilityContext(
+  ctx: VisibilityIndexContext,
+): SerializedPublicVisibilityContext {
+  return {
+    blockedCatalogIds: Array.from(ctx.blockedCatalogIds),
+    blockedAnilistIds: Array.from(ctx.blockedAnilistIds),
+    blockedMalIds: Array.from(ctx.blockedMalIds),
+    blockedKitsuIds: Array.from(ctx.blockedKitsuIds),
+    countryByCatalogId: ctx.countryByCatalogId
+      ? Array.from(ctx.countryByCatalogId.entries())
+      : [],
+    countryByAnilistId: ctx.countryByAnilistId
+      ? Array.from(ctx.countryByAnilistId.entries())
+      : [],
+    aliasToCanonicalId: ctx.aliasToCanonicalId
+      ? Array.from(ctx.aliasToCanonicalId.entries())
+      : [],
+  };
+}
+
+export function deserializeVisibilityContext(
+  raw: SerializedPublicVisibilityContext,
+): VisibilityIndexContext {
+  return {
+    blockedCatalogIds: new Set(raw.blockedCatalogIds),
+    blockedAnilistIds: new Set(raw.blockedAnilistIds),
+    blockedMalIds: new Set(raw.blockedMalIds),
+    blockedKitsuIds: new Set(raw.blockedKitsuIds),
+    countryByCatalogId: new Map(raw.countryByCatalogId),
+    countryByAnilistId: new Map(raw.countryByAnilistId),
+    aliasToCanonicalId: new Map(raw.aliasToCanonicalId),
+  };
+}
+
+function getOrBuildReverseAliasMap(
+  ctx: VisibilityIndexContext,
+): Map<string, string[]> {
+  const existing = reverseAliasCache.get(ctx);
+  if (existing) return existing;
+
+  const reverse = new Map<string, string[]>();
+  const forward = ctx.aliasToCanonicalId;
+  if (forward && forward.size > 0) {
+    const resolveRoot = (id: string): string => {
+      let cur = id;
+      const visited = new Set<string>([cur]);
+      for (let i = 0; i < 12; i += 1) {
+        const next = forward.get(cur);
+        if (!next || visited.has(next)) break;
+        visited.add(next);
+        cur = next;
+      }
+      return cur;
+    };
+
+    for (const [oldId, targetId] of forward.entries()) {
+      const root = resolveRoot(targetId);
+      const targets = new Set<string>([targetId, root]);
+      for (const target of targets) {
+        const list = reverse.get(target) ?? [];
+        if (!list.includes(oldId)) {
+          list.push(oldId);
+          reverse.set(target, list);
+        }
+      }
+    }
+  }
+
+  reverseAliasCache.set(ctx, reverse);
+  return reverse;
+}
+
+export function getAliasesForCanonicalFromVisibility(
+  ctx: VisibilityIndexContext,
+  canonicalId: string,
+): string[] {
+  const clean = canonicalId.trim();
+  if (!clean) return [];
+  const reverse = getOrBuildReverseAliasMap(ctx);
+  const aliases = reverse.get(clean) ?? [];
+  const set = new Set<string>([clean, ...aliases]);
+  const forwardTarget = ctx.aliasToCanonicalId?.get(clean);
+  if (forwardTarget) {
+    set.add(forwardTarget);
+    for (const sibling of reverse.get(forwardTarget) ?? []) {
+      set.add(sibling);
+    }
+  }
+  return Array.from(set);
 }
 
 function addCatalogRowToBlocked(
@@ -414,8 +528,25 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
   };
 }
 
+export interface PublicVisibilityServerOptions {
+  redisOverride?: RedisEvalClient | null;
+  queryRows?: () => Promise<{
+    catalogRows: VisibilityDbCatalogRow[];
+    aliasRows: VisibilityDbAliasRow[];
+  }>;
+}
+
+function createLockOwnerToken(): string {
+  return `vis-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function waitShortJitter(ms = 40): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function getServerPublicVisibilityContext(
   sqlOverride?: Sql,
+  options?: PublicVisibilityServerOptions,
 ): Promise<VisibilityIndexContext> {
   if (sqlOverride) {
     try {
@@ -429,10 +560,15 @@ export async function getServerPublicVisibilityContext(
   }
 
   const now = Date.now();
+  const l1TtlMs = getPublicVisibilityL1TtlMs();
   if (
     cachedVisibilityContext &&
-    now - cachedVisibilityContext.timestamp < VISIBILITY_CACHE_TTL_MS
+    now - cachedVisibilityContext.timestamp < l1TtlMs
   ) {
+    emitCacheDiagnostic({
+      domain: "visibility",
+      event: "l1_hit",
+    });
     return cachedVisibilityContext.ctx;
   }
 
@@ -441,17 +577,127 @@ export async function getServerPublicVisibilityContext(
   }
 
   const requestEpoch = visibilityCacheEpoch;
+  const redisOverride = options?.redisOverride;
   let flightRef: Promise<VisibilityIndexContext> | null = null;
   const flight = (async (): Promise<VisibilityIndexContext> => {
+    const startMs = performance.now();
     try {
-      const sql = await getSql();
-      const { catalogRows, aliasRows } = await queryVisibilityRowsFromSql(sql);
-      const ctx = buildServerVisibilityContextFromRows(catalogRows, aliasRows);
+      // 1. Tenta Redis L2 compartilhado antes de consultar o Neon
+      const l2Read = await getRedisPublicVisibilityWithFence({ redisOverride });
+      if (l2Read.status === "hit" && l2Read.data) {
+        const ctx = deserializeVisibilityContext(l2Read.data);
+        if (requestEpoch === visibilityCacheEpoch) {
+          cachedVisibilityContext = { ctx, timestamp: Date.now() };
+        }
+        emitCacheDiagnostic({
+          domain: "visibility",
+          event: "l2_hit",
+          durationMs: performance.now() - startMs,
+        });
+        return ctx;
+      }
+
+      emitCacheDiagnostic({
+        domain: "visibility",
+        event: "miss",
+        status: l2Read.status,
+      });
+
+      const loadFromDb = async (): Promise<VisibilityIndexContext> => {
+        const dbStart = performance.now();
+        const { catalogRows, aliasRows } = options?.queryRows
+          ? await options.queryRows()
+          : await queryVisibilityRowsFromSql(await getSql());
+        emitCacheDiagnostic({
+          domain: "visibility",
+          event: "neon_query",
+          count: catalogRows.length + aliasRows.length,
+          durationMs: performance.now() - dbStart,
+        });
+        return buildServerVisibilityContextFromRows(catalogRows, aliasRows);
+      };
+
+      // 2. Proteção distribuída contra stampede em miss de Redis
+      const ownerToken = createLockOwnerToken();
+      const lock = await acquirePublicVisibilityLock(ownerToken, { redisOverride });
+
+      if (lock.acquired) {
+        try {
+          const doubleCheck = await getRedisPublicVisibilityWithFence({
+            redisOverride,
+          });
+          if (doubleCheck.status === "hit" && doubleCheck.data) {
+            const ctx = deserializeVisibilityContext(doubleCheck.data);
+            if (requestEpoch === visibilityCacheEpoch) {
+              cachedVisibilityContext = { ctx, timestamp: Date.now() };
+            }
+            emitCacheDiagnostic({
+              domain: "visibility",
+              event: "l2_hit",
+              status: "double_check",
+            });
+            return ctx;
+          }
+
+          const expectedGens =
+            doubleCheck.status === "miss" ? doubleCheck.gens : lock.generations;
+          const ctx = await loadFromDb();
+          if (requestEpoch === visibilityCacheEpoch) {
+            cachedVisibilityContext = { ctx, timestamp: Date.now() };
+            await setRedisPublicVisibilityWithFence(
+              serializeVisibilityContext(ctx),
+              expectedGens,
+              { redisOverride },
+            );
+            emitCacheDiagnostic({
+              domain: "visibility",
+              event: "rebuild",
+              durationMs: performance.now() - startMs,
+            });
+          }
+          return ctx;
+        } finally {
+          await releasePublicVisibilityLock(ownerToken, { redisOverride });
+        }
+      }
+
+      if (lock.status === "busy") {
+        await waitShortJitter(40);
+        const retryRead = await getRedisPublicVisibilityWithFence({
+          redisOverride,
+        });
+        if (retryRead.status === "hit" && retryRead.data) {
+          const ctx = deserializeVisibilityContext(retryRead.data);
+          if (requestEpoch === visibilityCacheEpoch) {
+            cachedVisibilityContext = { ctx, timestamp: Date.now() };
+          }
+          emitCacheDiagnostic({
+            domain: "visibility",
+            event: "l2_hit",
+            status: "after_lock_wait",
+          });
+          return ctx;
+        }
+      }
+
+      const ctx = await loadFromDb();
       if (requestEpoch === visibilityCacheEpoch) {
         cachedVisibilityContext = { ctx, timestamp: Date.now() };
+        if (l2Read.status === "miss" && l2Read.gens) {
+          await setRedisPublicVisibilityWithFence(
+            serializeVisibilityContext(ctx),
+            l2Read.gens,
+            { redisOverride },
+          );
+        }
       }
       return ctx;
     } catch (err) {
+      emitCacheDiagnostic({
+        domain: "visibility",
+        event: "rebuild_failure",
+        error: err instanceof Error ? err.message : String(err),
+      });
       console.warn(
         "[public-visibility] Falha ao carregar índice de visibilidade (mantendo bloqueio mínimo de IDs e CN):",
         err instanceof Error ? err.message : err,
