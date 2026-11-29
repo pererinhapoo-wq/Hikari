@@ -49,6 +49,7 @@ import { Route as AdminMaintenanceRouteImport } from './routes/admin.maintenance
 import { Route as AdminModerationRouteImport } from './routes/admin.moderation'
 import { Route as AdminQuickUpdateRouteImport } from './routes/admin.quick-update'
 import { Route as AdminSettingsRouteImport } from './routes/admin.settings'
+import { Route as AdminTursoCheckRouteImport } from './routes/admin.turso-check'
 import { Route as AdminUsersRouteImport } from './routes/admin.users'
 import { Route as AdultIndexRouteImport } from './routes/adult.index'
 import { Route as AdultHentaiRouteImport } from './routes/adult.hentai'
@@ -86,6 +87,7 @@ import { Route as ApiAdminMaintenanceRouteImport } from './routes/api/admin/main
 import { Route as ApiAdminOpeningSuggestionsRouteImport } from './routes/api/admin/opening-suggestions'
 import { Route as ApiAdminProfileReportsRouteImport } from './routes/api/admin/profile-reports'
 import { Route as ApiAdminSettingsRouteImport } from './routes/api/admin/settings'
+import { Route as ApiAdminTursoCheckRouteImport } from './routes/api/admin/turso-check'
 import { Route as ApiAdminUploadThumbnailRouteImport } from './routes/api/admin/upload-thumbnail'
 import { Route as ApiAdminUsersRouteImport } from './routes/api/admin/users'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
@@ -302,6 +304,11 @@ const AdminSettingsRoute = AdminSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => AdminRoute,
 } as any)
+const AdminTursoCheckRoute = AdminTursoCheckRouteImport.update({
+  id: '/turso-check',
+  path: '/turso-check',
+  getParentRoute: () => AdminRoute,
+} as any)
 const AdminUsersRoute = AdminUsersRouteImport.update({
   id: '/users',
   path: '/users',
@@ -490,6 +497,11 @@ const ApiAdminSettingsRoute = ApiAdminSettingsRouteImport.update({
   path: '/api/admin/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAdminTursoCheckRoute = ApiAdminTursoCheckRouteImport.update({
+  id: '/api/admin/turso-check',
+  path: '/api/admin/turso-check',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAdminUploadThumbnailRoute = ApiAdminUploadThumbnailRouteImport.update({
   id: '/api/admin/upload-thumbnail',
   path: '/api/admin/upload-thumbnail',
@@ -607,6 +619,7 @@ export interface FileRoutesByFullPath {
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
   '/admin/settings': typeof AdminSettingsRoute
+  '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
   '/adult/hentai': typeof AdultHentaiRoute
   '/adult/recent': typeof AdultRecentRoute
@@ -645,6 +658,7 @@ export interface FileRoutesByFullPath {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -699,6 +713,7 @@ export interface FileRoutesByTo {
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
   '/admin/settings': typeof AdminSettingsRoute
+  '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
   '/adult/hentai': typeof AdultHentaiRoute
   '/adult/recent': typeof AdultRecentRoute
@@ -737,6 +752,7 @@ export interface FileRoutesByTo {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -794,6 +810,7 @@ export interface FileRoutesById {
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
   '/admin/settings': typeof AdminSettingsRoute
+  '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
   '/adult/hentai': typeof AdultHentaiRoute
   '/adult/recent': typeof AdultRecentRoute
@@ -832,6 +849,7 @@ export interface FileRoutesById {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
@@ -890,6 +908,7 @@ export interface FileRouteTypes {
     | '/admin/moderation'
     | '/admin/quick-update'
     | '/admin/settings'
+    | '/admin/turso-check'
     | '/admin/users'
     | '/adult/hentai'
     | '/adult/recent'
@@ -928,6 +947,7 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
     | '/api/auth/$'
@@ -982,6 +1002,7 @@ export interface FileRouteTypes {
     | '/admin/moderation'
     | '/admin/quick-update'
     | '/admin/settings'
+    | '/admin/turso-check'
     | '/admin/users'
     | '/adult/hentai'
     | '/adult/recent'
@@ -1020,6 +1041,7 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
     | '/api/auth/$'
@@ -1076,6 +1098,7 @@ export interface FileRouteTypes {
     | '/admin/moderation'
     | '/admin/quick-update'
     | '/admin/settings'
+    | '/admin/turso-check'
     | '/admin/users'
     | '/adult/hentai'
     | '/adult/recent'
@@ -1114,6 +1137,7 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
     | '/api/auth/$'
@@ -1191,6 +1215,7 @@ export interface RootRouteChildren {
   ApiAdminOpeningSuggestionsRoute: typeof ApiAdminOpeningSuggestionsRoute
   ApiAdminProfileReportsRoute: typeof ApiAdminProfileReportsRoute
   ApiAdminSettingsRoute: typeof ApiAdminSettingsRoute
+  ApiAdminTursoCheckRoute: typeof ApiAdminTursoCheckRoute
   ApiAdminUploadThumbnailRoute: typeof ApiAdminUploadThumbnailRoute
   ApiAdminUsersRoute: typeof ApiAdminUsersRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
@@ -1485,6 +1510,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminSettingsRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/admin/turso-check': {
+      id: '/admin/turso-check'
+      path: '/turso-check'
+      fullPath: '/admin/turso-check'
+      preLoaderRoute: typeof AdminTursoCheckRouteImport
+      parentRoute: typeof AdminRoute
+    }
     '/admin/users': {
       id: '/admin/users'
       path: '/users'
@@ -1744,6 +1776,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAdminSettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/admin/turso-check': {
+      id: '/api/admin/turso-check'
+      path: '/api/admin/turso-check'
+      fullPath: '/api/admin/turso-check'
+      preLoaderRoute: typeof ApiAdminTursoCheckRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/admin/upload-thumbnail': {
       id: '/api/admin/upload-thumbnail'
       path: '/api/admin/upload-thumbnail'
@@ -1865,6 +1904,7 @@ interface AdminRouteChildren {
   AdminModerationRoute: typeof AdminModerationRoute
   AdminQuickUpdateRoute: typeof AdminQuickUpdateRoute
   AdminSettingsRoute: typeof AdminSettingsRoute
+  AdminTursoCheckRoute: typeof AdminTursoCheckRoute
   AdminUsersRoute: typeof AdminUsersRoute
   AdminIndexRoute: typeof AdminIndexRoute
 }
@@ -1882,6 +1922,7 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminModerationRoute: AdminModerationRoute,
   AdminQuickUpdateRoute: AdminQuickUpdateRoute,
   AdminSettingsRoute: AdminSettingsRoute,
+  AdminTursoCheckRoute: AdminTursoCheckRoute,
   AdminUsersRoute: AdminUsersRoute,
   AdminIndexRoute: AdminIndexRoute,
 }
@@ -1984,6 +2025,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAdminOpeningSuggestionsRoute: ApiAdminOpeningSuggestionsRoute,
   ApiAdminProfileReportsRoute: ApiAdminProfileReportsRoute,
   ApiAdminSettingsRoute: ApiAdminSettingsRoute,
+  ApiAdminTursoCheckRoute: ApiAdminTursoCheckRoute,
   ApiAdminUploadThumbnailRoute: ApiAdminUploadThumbnailRoute,
   ApiAdminUsersRoute: ApiAdminUsersRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
