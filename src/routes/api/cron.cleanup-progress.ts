@@ -3,8 +3,12 @@ import { getSql } from "@/lib/db";
 
 function verifyCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
+  const isProduction = process.env.NODE_ENV === "production";
   if (!cronSecret) {
-    return true;
+    if (isProduction) {
+      return false; // Falha fechada em produção se CRON_SECRET não estiver configurado
+    }
+    return true; // Permitir em desenvolvimento local quando não configurado
   }
   const authHeader = request.headers.get("authorization");
   if (authHeader === `Bearer ${cronSecret}`) return true;

@@ -3317,8 +3317,10 @@ export type ProgressRecordPayload = {
 };
 
 const PROGRESS_TTL_SEC = 604800; // 7 dias
-const PROGRESS_QUEUE_KEY = "prog:queue";
-const PROGRESS_QUEUE_MAX_INDEX = 4999; // LTRIM 0 4999 (máximo 5000 itens)
+const PROGRESS_DIRTY_SET_KEY = "prog:dirty";
+const PROGRESS_PROC_KEY_PREFIX = "prog:proc:";
+const PROGRESS_LEASES_KEY = "prog:proc:leases";
+const LEGACY_PROGRESS_QUEUE_KEY = "prog:queue";
 
 const RECORD_PROGRESS_SCRIPT = `
 local rl = redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]), "NX")
@@ -3327,25 +3329,32 @@ if not rl then
 end
 redis.call("HSET", KEYS[2], "position", ARGV[2], "duration", ARGV[3], "event", ARGV[4], "updated_at", ARGV[5])
 redis.call("EXPIRE", KEYS[2], tonumber(ARGV[6]))
-redis.call("LPUSH", KEYS[3], ARGV[7])
-redis.call("LTRIM", KEYS[3], 0, tonumber(ARGV[8]))
+redis.call("SADD", KEYS[3], ARGV[7])
 return 1
 `;
 
-const DRAIN_PROGRESS_QUEUE_SCRIPT = `
-local out = {}
-local count = tonumber(ARGV[1]) or 500
-for i = 1, count do
-  local item = redis.call("RPOP", KEYS[1])
-  if not item then
-    break
-  end
-  out[#out + 1] = item
+const DRAIN_TO_PROCESSING_SCRIPT = `
+local dirtyKey = KEYS[1]
+local procKey = KEYS[2]
+local limit = tonumber(ARGV[1]) or 500
+
+local members = redis.call("SRANDMEMBER", dirtyKey, limit)
+if not members or #members == 0 then
+  return {}
 end
+
+local out = {}
+for i = 1, #members do
+  local m = members[i]
+  redis.call("SREM", dirtyKey, m)
+  redis.call("RPUSH", procKey, m)
+  out[#out + 1] = m
+end
+redis.call("EXPIRE", procKey, 300)
 return out
 `;
 
-const CLEANUP_DRAINED_HASH_SCRIPT = `
+const _CLEANUP_DRAINED_HASH_SCRIPT = `
 local cur = redis.call("HGET", KEYS[1], "updated_at")
 if not cur or cur == ARGV[1] then
   return redis.call("HDEL", KEYS[1], "position", "duration", "event", "updated_at")
@@ -3357,7 +3366,8 @@ const inMemoryProgressStore = new Map<
   string,
   { position: string; duration: string; event: string; updated_at: string }
 >();
-const inMemoryProgressQueue: string[] = [];
+const inMemoryDirtySet = new Set<string>();
+const inMemoryProcessingMap = new Map<string, { items: string[]; expiresAt: number }>();
 const inMemoryRateLimit = new Map<string, number>();
 
 export function splitProgressQueueEntry(
@@ -3385,7 +3395,7 @@ export async function recordProgressInRedis(
       const res = await withRedisTimeout(
         redisClient.eval<string[], number>(
           RECORD_PROGRESS_SCRIPT,
-          [rlKey, hashKey, PROGRESS_QUEUE_KEY],
+          [rlKey, hashKey, PROGRESS_DIRTY_SET_KEY],
           [
             "5",
             String(position),
@@ -3394,7 +3404,6 @@ export async function recordProgressInRedis(
             nowIso,
             String(PROGRESS_TTL_SEC),
             queueVal,
-            String(PROGRESS_QUEUE_MAX_INDEX),
           ],
         ),
         "recordProgressInRedis",
@@ -3417,10 +3426,7 @@ export async function recordProgressInRedis(
     event,
     updated_at: nowIso,
   });
-  inMemoryProgressQueue.unshift(queueVal);
-  if (inMemoryProgressQueue.length > 5000) {
-    inMemoryProgressQueue.length = 5000;
-  }
+  inMemoryDirtySet.add(queueVal);
   return { accepted: true };
 }
 
@@ -3459,51 +3465,116 @@ export async function getProgressFromRedis(
 
 export async function drainProgressFromQueue(
   limit = 500,
-): Promise<
-  Array<{
+): Promise<{
+  batchId: string;
+  items: Array<{
     userKey: string;
     episodeId: string;
     position: number;
     duration: number;
     updated_at: string;
-  }>
-> {
+  }>;
+}> {
   if (typeof window !== "undefined") {
-    return [];
+    return { batchId: "client", items: [] };
   }
 
   const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
+  const batchId = `b-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const procKey = `${PROGRESS_PROC_KEY_PREFIX}${batchId}`;
+  const now = Date.now();
   const rawItems: string[] = [];
 
   if (redisClient) {
     try {
-      const popped = await withRedisTimeout(
-        redisClient.eval<string[], string[]>(
-          DRAIN_PROGRESS_QUEUE_SCRIPT,
-          [PROGRESS_QUEUE_KEY],
-          [String(safeLimit)],
-        ),
-        "drainProgressFromQueue.pop",
-      );
-      if (Array.isArray(popped)) {
-        for (const item of popped) {
-          if (typeof item === "string" && item) {
-            rawItems.push(item);
+      // 1. Recuperar lotes abandonados cujos leases expiraram
+      const expiredLeases = await withRedisTimeout(
+        redisClient.zrange<string[]>(PROGRESS_LEASES_KEY, 0, now, { byScore: true }),
+        "drainProgressFromQueue.getExpiredLeases",
+      ).catch(() => [] as string[]);
+
+      if (Array.isArray(expiredLeases) && expiredLeases.length > 0) {
+        const pipeRec = redisClient.pipeline();
+        for (const oldBatchId of expiredLeases) {
+          const oldProcKey = `${PROGRESS_PROC_KEY_PREFIX}${oldBatchId}`;
+          pipeRec.lrange(oldProcKey, 0, -1);
+          pipeRec.del(oldProcKey);
+          pipeRec.zrem(PROGRESS_LEASES_KEY, oldBatchId);
+        }
+        const recResults = await withRedisTimeout(
+          pipeRec.exec<Array<string[] | number | null>>(),
+          "drainProgressFromQueue.recoverExpired",
+        ).catch(() => [] as any[]);
+
+        const recoveredItems: string[] = [];
+        for (const res of recResults) {
+          if (Array.isArray(res)) {
+            for (const item of res) {
+              if (typeof item === "string" && item) recoveredItems.push(item);
+            }
           }
         }
+        if (recoveredItems.length > 0) {
+          const pipeReadd = redisClient.pipeline();
+          for (const item of recoveredItems) {
+            pipeReadd.sadd(PROGRESS_DIRTY_SET_KEY, item);
+          }
+          await withRedisTimeout(pipeReadd.exec(), "drainProgressFromQueue.readdRecovered").catch(() => {});
+        }
+      }
+
+      // 1.5 Drenar eventual fila legada prog:queue se existir
+      const legacyPopped = await withRedisTimeout(
+        redisClient.lrange<string[]>(LEGACY_PROGRESS_QUEUE_KEY, 0, safeLimit - 1),
+        "drainProgressFromQueue.legacyRead",
+      ).catch(() => [] as string[]);
+      if (Array.isArray(legacyPopped) && legacyPopped.length > 0) {
+        const pipeLegacy = redisClient.pipeline();
+        pipeLegacy.ltrim(LEGACY_PROGRESS_QUEUE_KEY, legacyPopped.length, -1);
+        for (const item of legacyPopped) {
+          if (typeof item === "string" && item) rawItems.push(item);
+        }
+        await withRedisTimeout(pipeLegacy.exec(), "drainProgressFromQueue.legacyDrain").catch(() => {});
+      }
+
+      // 2. Mover lote de prog:dirty para procKey via Lua atomica
+      const moved = await withRedisTimeout(
+        redisClient.eval<string[], string[]>(
+          DRAIN_TO_PROCESSING_SCRIPT,
+          [PROGRESS_DIRTY_SET_KEY, procKey],
+          [String(safeLimit)],
+        ),
+        "drainProgressFromQueue.evalDrain",
+      ).catch(() => [] as string[]);
+
+      if (Array.isArray(moved)) {
+        for (const item of moved) {
+          if (typeof item === "string" && item) rawItems.push(item);
+        }
+      }
+
+      if (rawItems.length > 0) {
+        await withRedisTimeout(
+          redisClient.zadd(PROGRESS_LEASES_KEY, { score: now + 300000, member: batchId }),
+          "drainProgressFromQueue.setLease",
+        ).catch(() => {});
       }
     } catch (err) {
-      console.warn("[redis] Falha ao drenar fila de progresso:", err);
+      console.warn("[redis] Falha ao drenar fila de progresso com duas fases:", err);
     }
   } else {
-    for (let i = 0; i < safeLimit; i++) {
-      const item = inMemoryProgressQueue.pop();
-      if (!item) break;
+    // Fallback em memória
+    for (const item of inMemoryDirtySet) {
+      if (rawItems.length >= safeLimit) break;
       rawItems.push(item);
+      inMemoryDirtySet.delete(item);
     }
+    inMemoryProcessingMap.set(batchId, { items: rawItems, expiresAt: now + 300000 });
   }
 
-  if (rawItems.length === 0) return [];
+  if (rawItems.length === 0) {
+    return { batchId, items: [] };
+  }
 
   // Deduplica mantendo a ocorrência mais recente do lote
   const orderedUniqueKeys: string[] = [];
@@ -3535,7 +3606,9 @@ export async function drainProgressFromQueue(
     });
   }
 
-  if (parsedEntries.length === 0) return [];
+  if (parsedEntries.length === 0) {
+    return { batchId, items: [] };
+  }
 
   const dedupedMap = new Map<
     string,
@@ -3601,35 +3674,56 @@ export async function drainProgressFromQueue(
     }
   }
 
-  return Array.from(dedupedMap.values());
+  return { batchId, items: Array.from(dedupedMap.values()) };
+}
+
+export async function ackDrainedProgress(batchId: string): Promise<void> {
+  if (!batchId || batchId === "client") return;
+  if (redisClient && typeof window === "undefined") {
+    try {
+      const procKey = `${PROGRESS_PROC_KEY_PREFIX}${batchId}`;
+      const pipe = redisClient.pipeline();
+      pipe.del(procKey);
+      pipe.zrem(PROGRESS_LEASES_KEY, batchId);
+      await withRedisTimeout(pipe.exec(), "ackDrainedProgress");
+    } catch (err) {
+      console.warn("[redis] Falha ao confirmar lote de progresso (ack):", err);
+    }
+  } else {
+    inMemoryProcessingMap.delete(batchId);
+  }
+}
+
+export async function requeueProgressItems(
+  items: Array<{ userKey: string; episodeId: string }>,
+  batchId?: string,
+): Promise<void> {
+  if (batchId && batchId !== "client") {
+    await ackDrainedProgress(batchId).catch(() => {});
+  }
+  if (items.length === 0) return;
+  if (redisClient && typeof window === "undefined") {
+    try {
+      const pipe = redisClient.pipeline();
+      for (const item of items) {
+        pipe.sadd(PROGRESS_DIRTY_SET_KEY, `${item.userKey}|${item.episodeId}`);
+      }
+      await withRedisTimeout(pipe.exec(), "requeueProgressItems");
+    } catch (err) {
+      console.warn("[redis] Falha ao re-enfileirar itens de progresso:", err);
+    }
+  } else {
+    for (const item of items) {
+      inMemoryDirtySet.add(`${item.userKey}|${item.episodeId}`);
+    }
+  }
 }
 
 export async function cleanupDrainedProgressHashes(
-  drained: Array<{ userKey: string; episodeId: string; updated_at: string }>,
+  _drained: Array<{ userKey: string; episodeId: string; updated_at: string }>,
 ): Promise<void> {
-  if (drained.length === 0) return;
-
-  if (redisClient) {
-    try {
-      const pipe = redisClient.pipeline();
-      for (const item of drained) {
-        const hashKey = `prog:${item.userKey}:${item.episodeId}`;
-        pipe.eval(CLEANUP_DRAINED_HASH_SCRIPT, [hashKey], [item.updated_at]);
-      }
-      await withRedisTimeout(pipe.exec(), "cleanupDrainedProgressHashes");
-    } catch (err) {
-      console.warn("[redis] Falha ao limpar hashes drenados (HDEL):", err);
-    }
-    return;
-  }
-
-  for (const item of drained) {
-    const hashKey = `prog:${item.userKey}:${item.episodeId}`;
-    const mem = inMemoryProgressStore.get(hashKey);
-    if (!mem || mem.updated_at === item.updated_at) {
-      inMemoryProgressStore.delete(hashKey);
-    }
-  }
+  // Otimização Etapa 2.1: Preserva os hashes no Redis até o TTL natural de 7 dias expirar,
+  // mantendo o cache de leitura para retomada imediata sem consultar o Neon.
 }
 
 /* ============================================================================

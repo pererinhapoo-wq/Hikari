@@ -111,21 +111,30 @@ export const Route = createFileRoute("/api/progress")({
               );
             }
 
-            // Fallback por alias de episódio (caso o episódio tenha sido recriado com novo ID)
-            const animeHit = await sql.query<{ animeId: string }>(
-              `
-                SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1
-                UNION
-                SELECT "id" AS "animeId" FROM "catalog_anime"
-                WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
-                UNION
-                SELECT COALESCE("current_id", "old_id") AS "animeId" FROM "catalog_anime_id_alias"
-                WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
-                LIMIT 5
-              `,
+            // Otimização Etapa 2.1: Verificar primeiro o caminho direto em catalog_episode (índice primário),
+            // evitando varreduras JSONB caras em catalog_anime e catalog_anime_id_alias para episódios normais.
+            const directEpHit = await sql.query<{ animeId: string }>(
+              `SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1 LIMIT 1`,
               [episodeId],
             );
-            const matchedAnimeId = animeHit?.[0]?.animeId?.trim();
+            let matchedAnimeId = directEpHit?.[0]?.animeId?.trim();
+
+            if (!matchedAnimeId) {
+              const animeHit = await sql.query<{ animeId: string }>(
+                `
+                  SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1
+                  UNION
+                  SELECT "id" AS "animeId" FROM "catalog_anime"
+                  WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
+                  UNION
+                  SELECT COALESCE("current_id", "old_id") AS "animeId" FROM "catalog_anime_id_alias"
+                  WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
+                  LIMIT 5
+                `,
+                [episodeId],
+              );
+              matchedAnimeId = animeHit?.[0]?.animeId?.trim();
+            }
             if (matchedAnimeId) {
               const resolvedAnime = await resolveAnimeCandidateIdsFromDb(
                 sql,

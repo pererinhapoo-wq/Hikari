@@ -2,14 +2,18 @@ import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import {
   drainProgressFromQueue,
-  cleanupDrainedProgressHashes,
+  ackDrainedProgress,
+  requeueProgressItems,
 } from "@/lib/redis";
 
 function verifyCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
+  const isProduction = process.env.NODE_ENV === "production";
   if (!cronSecret) {
-    // Se não houver CRON_SECRET configurado (ex: dev local), permitir
-    return true;
+    if (isProduction) {
+      return false; // Falha fechada em produção se CRON_SECRET não estiver configurado
+    }
+    return true; // Permitir em desenvolvimento local quando não configurado
   }
   const authHeader = request.headers.get("authorization");
   if (authHeader === `Bearer ${cronSecret}`) return true;
@@ -32,12 +36,24 @@ async function handleDrain(request: Request): Promise<Response> {
     return new Response("Unauthorized", { status: 401 });
   }
 
+  let batch: {
+    batchId: string;
+    items: Array<{
+      userKey: string;
+      episodeId: string;
+      position: number;
+      duration: number;
+      updated_at: string;
+    }>;
+  } | null = null;
+
   try {
-    const items = await drainProgressFromQueue(500);
-    if (items.length === 0) {
+    batch = await drainProgressFromQueue(500);
+    if (!batch || batch.items.length === 0) {
       return Response.json({ drained: 0, inserted: 0 });
     }
 
+    const items = batch.items;
     const sql = await getSql();
 
     // Montar query de inserção em lote (batch upsert)
@@ -72,8 +88,8 @@ async function handleDrain(request: Request): Promise<Response> {
 
     await sql.query(query, params);
 
-    // Limpar chaves drenadas do Redis cuja versão não foi sobrescrita
-    await cleanupDrainedProgressHashes(items);
+    // Confirma dreno bem-sucedido (remove lote da estrutura de processamento temporário e lease)
+    await ackDrainedProgress(batch.batchId);
 
     return Response.json({
       drained: items.length,
@@ -81,6 +97,9 @@ async function handleDrain(request: Request): Promise<Response> {
     });
   } catch (err) {
     console.error("[cron/drain-progress] Erro ao drenar progresso:", err);
+    if (batch && batch.batchId && batch.items.length > 0) {
+      await requeueProgressItems(batch.items, batch.batchId).catch(() => {});
+    }
     return Response.json(
       { error: "Falha ao drenar progresso para Postgres" },
       { status: 500 },
