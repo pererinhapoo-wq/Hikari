@@ -6,20 +6,32 @@ import {
 } from "@/lib/calendar-timezone";
 import { getSql, type Sql } from "@/lib/db";
 import { buildHikariPlayerEpisodeUrl } from "@/lib/hikari-player";
-import { getHomeTrendingItems } from "@/lib/home-trending.server";
+import {
+  getHomeTrendingItems,
+  mergeMatchedCalendarSignalsForRow,
+  resolveHomeCalendarSignalsWithCache,
+  type GetHomeTrendingOptions,
+  type ResolvedHomeCalendarSignals,
+} from "@/lib/home-trending.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { hasEpisodePlayableSource } from "@/lib/published-episodes";
 import {
   HERO_BANNER_PAYLOAD_VERSION,
   emitCacheDiagnostic,
   getRedisHeroBannerPoolWithFence,
+  getRedisHomeHeroCatalogCandidatesWithFence,
   invalidateRedisHeroBannerPool,
+  invalidateRedisHomeHeroCatalogCandidates,
   resolveHeroEnvironmentName,
   scheduleRedisBackgroundWrite,
   setRedisHeroBannerPool,
+  setRedisHomeHeroCatalogCandidates,
   type HeroBannerBucket,
   type HeroBannerPoolItem,
   type HeroBannerPoolPayload,
+  type HomeCalendarSignalEntry,
+  type HomeHeroCatalogCandidatesPayload,
+  type PublicHeroCatalogCandidateCacheRow,
   type RedisEvalClient,
   type RedisHeroBannerPoolReadResult,
   type RedisInvalidationResult,
@@ -33,6 +45,14 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
+import {
+  getConfiguredCatalogReadSource,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
+import {
+  getTursoHomeHeroCatalogCandidates,
+  type TursoCatalogReadOptions,
+} from "@/lib/turso-catalog-read.server";
 import type { SlimAnime } from "@/lib/types";
 
 export const MAX_HERO_SLIDES = 8;
@@ -1049,6 +1069,7 @@ function isPoolItemCalendarToday(item: HeroBannerPoolItem): boolean {
 export function buildHeroBannerPool(
   candidates: ScoredHeroCandidate[],
   nowMs: number,
+  sourceScope?: CatalogReadSource,
 ): HeroBannerPoolPayload {
   const poolItems: HeroBannerPoolItem[] = [];
   const usedIds = new Set<string>();
@@ -1149,6 +1170,7 @@ export function buildHeroBannerPool(
   return {
     v: HERO_BANNER_PAYLOAD_VERSION,
     env: resolveHeroEnvironmentName(),
+    ...(sourceScope ? { source: sourceScope } : {}),
     generatedAt: nowMs,
     items: poolItems,
   };
@@ -1387,40 +1409,107 @@ export function selectHeroSlidesForWindow(
   return selected.map((item) => item.anime);
 }
 
-// Estado do cache local em memória (processo Node / Serverless)
-let ramHeroPool: { payload: HeroBannerPoolPayload; timestamp: number; visEpoch: number } | null = null;
-let staleHeroPool: HeroBannerPoolPayload | null = null;
-let heroPoolInFlight: Promise<HeroBannerPoolPayload | null> | null = null;
+// Estado do cache local em memória isolado por origem (processo Node / Serverless)
+const ramHeroPoolBySource = new Map<
+  CatalogReadSource,
+  { payload: HeroBannerPoolPayload; timestamp: number; visEpoch: number }
+>();
+const staleHeroPoolBySource = new Map<CatalogReadSource, HeroBannerPoolPayload>();
+const heroPoolInFlightBySource = new Map<
+  CatalogReadSource,
+  Promise<HeroBannerPoolPayload | null>
+>();
 let heroPoolEpoch = 0;
+
+function resolveHeroActiveSource(
+  sourceOverride?: CatalogReadSource,
+): CatalogReadSource {
+  return sourceOverride ?? getConfiguredCatalogReadSource();
+}
 
 export function invalidateHomeHeroLocalCache(options?: {
   preserveStale?: boolean;
+  sourceScope?: CatalogReadSource;
 }): void {
   heroPoolEpoch += 1;
-  ramHeroPool = null;
-  if (!options?.preserveStale) {
-    staleHeroPool = null;
+  if (options?.sourceScope) {
+    ramHeroPoolBySource.delete(options.sourceScope);
+    if (!options.preserveStale) {
+      staleHeroPoolBySource.delete(options.sourceScope);
+    }
+    heroPoolInFlightBySource.delete(options.sourceScope);
+  } else {
+    ramHeroPoolBySource.clear();
+    if (!options?.preserveStale) {
+      staleHeroPoolBySource.clear();
+    }
+    heroPoolInFlightBySource.clear();
   }
-  heroPoolInFlight = null;
 }
 
-export function invalidateHomeHeroCache(): void {
-  invalidateHomeHeroLocalCache();
-  void invalidateRedisHeroBannerPool().catch(() => {});
+export function invalidateHomeHeroCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+  sourceScope?: CatalogReadSource;
+  skipCandidates?: boolean;
+}): void {
+  invalidateHomeHeroLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
+  const sources: CatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : ["neon", "turso"];
+  for (const src of sources) {
+    void invalidateRedisHeroBannerPool(options?.redisOverride, src).catch(() => {});
+    if (!options?.skipCandidates) {
+      void invalidateRedisHomeHeroCatalogCandidates(options?.redisOverride, src).catch(
+        () => {},
+      );
+    }
+  }
 }
 
 export async function invalidateHomeHeroCacheAsync(
   redisOverride?: RedisEvalClient | null,
+  options?: {
+    sourceScope?: CatalogReadSource;
+    skipCandidates?: boolean;
+  },
 ): Promise<RedisInvalidationResult> {
-  invalidateHomeHeroLocalCache();
-  return invalidateRedisHeroBannerPool(redisOverride);
+  invalidateHomeHeroLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
+  const targetSources: CatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : getConfiguredCatalogReadSource() === "turso"
+      ? ["turso", "neon"]
+      : ["neon", "turso"];
+
+  const ops: Promise<RedisInvalidationResult>[] = targetSources.map((src) =>
+    invalidateRedisHeroBannerPool(redisOverride, src),
+  );
+  if (!options?.skipCandidates) {
+    for (const src of targetSources) {
+      ops.push(invalidateRedisHomeHeroCatalogCandidates(redisOverride, src));
+    }
+  }
+
+  const settled = await Promise.allSettled(ops);
+  const errors: string[] = [];
+  for (const r of settled) {
+    if (r.status === "rejected") {
+      errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+    } else if (!r.value.ok) {
+      errors.push(r.value.error || "Falha ao invalidar hero_banner");
+    }
+  }
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
 }
 
 export function resetHomeHeroTestState(): void {
   heroPoolEpoch = 0;
-  ramHeroPool = null;
-  staleHeroPool = null;
-  heroPoolInFlight = null;
+  ramHeroPoolBySource.clear();
+  staleHeroPoolBySource.clear();
+  heroPoolInFlightBySource.clear();
 }
 
 export async function queryCatalogCandidatesFromNeon(
@@ -1630,6 +1719,11 @@ export interface GetHomeHeroOptions {
   trendingItems?: SlimAnime[];
   calendarItems?: SlimAnime[];
   redisOverride?: RedisEvalClient | null;
+  sourceOverride?: CatalogReadSource;
+  tursoOptions?: TursoCatalogReadOptions;
+  neonSqlOverride?: Sql;
+  queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
+  queryAudienceSignalsOverride?: GetHomeTrendingOptions["queryAudienceSignalsOverride"];
 }
 
 export interface HomeHeroDeps {
@@ -1654,16 +1748,206 @@ const defaultHomeHeroDeps: HomeHeroDeps = {
   getTrendingItems: () => getHomeTrendingItems(),
 };
 
+function buildHeroCandidateMatchTokens(row: {
+  id: string;
+  anilistId?: number | null;
+  malId?: number | null;
+  kitsuId?: number | null;
+}): string[] {
+  const keys: string[] = [];
+  if (row.id?.trim()) keys.push(row.id.trim());
+  if (typeof row.anilistId === "number" && row.anilistId > 0) {
+    keys.push(String(Math.floor(row.anilistId)));
+  }
+  if (typeof row.malId === "number" && row.malId > 0) {
+    keys.push(`mal-${Math.floor(row.malId)}`);
+  }
+  if (typeof row.kitsuId === "number" && row.kitsuId > 0) {
+    keys.push(`kitsu-${Math.floor(row.kitsuId)}`);
+  }
+  return keys;
+}
+
+function collectHeroTargetIdsFromInputs(
+  calendarRes: ResolvedHomeCalendarSignals,
+  trendingItems: readonly SlimAnime[],
+): string[] {
+  const targetIds = new Set<string>();
+
+  for (const entry of calendarRes.entries) {
+    if (entry.hasTodayAiringSchedule || entry.hasTodayWeeklyRecurrence) {
+      const clean = entry.animeId?.trim();
+      if (clean) targetIds.add(clean);
+    }
+  }
+
+  for (const item of trendingItems) {
+    if (!item) continue;
+    const rawServerId =
+      typeof item.serverCatalogId === "string" ? item.serverCatalogId.trim() : "";
+    const rawId = typeof item.id === "string" ? item.id.trim() : "";
+    if (rawServerId) targetIds.add(rawServerId);
+    if (rawId) targetIds.add(rawId);
+    if (
+      typeof item.anilistId === "number" &&
+      Number.isFinite(item.anilistId) &&
+      item.anilistId > 0
+    ) {
+      targetIds.add(String(Math.floor(item.anilistId)));
+    }
+    if (
+      typeof item.malId === "number" &&
+      Number.isFinite(item.malId) &&
+      item.malId > 0
+    ) {
+      targetIds.add(`mal-${Math.floor(item.malId)}`);
+    }
+    if (
+      typeof item.kitsuId === "number" &&
+      Number.isFinite(item.kitsuId) &&
+      item.kitsuId > 0
+    ) {
+      targetIds.add(`kitsu-${Math.floor(item.kitsuId)}`);
+    }
+  }
+
+  return Array.from(targetIds);
+}
+
+async function queryHeroCatalogCandidatesForTurso(params: {
+  trendingItems: readonly SlimAnime[];
+  nowMs: number;
+  redisOverride?: RedisEvalClient | null;
+  tursoOptions?: TursoCatalogReadOptions;
+  neonSqlOverride?: Sql;
+  queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
+}): Promise<{ rows: HeroCatalogAnimeCandidateRow[]; calendarOk: boolean }> {
+  const {
+    trendingItems,
+    nowMs,
+    redisOverride,
+    tursoOptions,
+    neonSqlOverride,
+    queryCalendarSignalsOverride,
+  } = params;
+  const dayKey = getDayKeySaoPaulo(new Date(nowMs));
+  const calendarRes = await resolveHomeCalendarSignalsWithCache(nowMs, {
+    redisOverride,
+    neonSqlOverride,
+    queryCalendarSignalsOverride,
+  });
+
+  const targetIds = collectHeroTargetIdsFromInputs(calendarRes, trendingItems);
+  if (targetIds.length === 0) {
+    return { rows: [], calendarOk: calendarRes.ok };
+  }
+
+  const candRead = await getRedisHomeHeroCatalogCandidatesWithFence(
+    dayKey,
+    redisOverride,
+    "turso",
+  );
+
+  let mergedRows: PublicHeroCatalogCandidateCacheRow[];
+  if (candRead.status === "hit" && candRead.payload) {
+    const cachedById = new Map<string, PublicHeroCatalogCandidateCacheRow>();
+    const coveredTokens = new Set<string>();
+    for (const row of candRead.payload.rows) {
+      cachedById.set(row.id, row);
+      for (const t of buildHeroCandidateMatchTokens(row)) {
+        coveredTokens.add(t);
+      }
+    }
+    const missingIds = targetIds.filter((id) => !coveredTokens.has(id));
+    if (missingIds.length > 0) {
+      const extraRows = await getTursoHomeHeroCatalogCandidates(
+        { targetIds: missingIds },
+        tursoOptions,
+      );
+      for (const row of extraRows) {
+        if (!cachedById.has(row.id)) {
+          cachedById.set(row.id, row);
+        }
+      }
+      mergedRows = Array.from(cachedById.values());
+      if (extraRows.length > 0 && candRead.fence) {
+        const updatedPayload: HomeHeroCatalogCandidatesPayload = {
+          v: 1,
+          env: resolveHeroEnvironmentName(),
+          source: "turso",
+          dayKey,
+          generatedAt: nowMs,
+          rows: mergedRows,
+        };
+        scheduleRedisBackgroundWrite(
+          setRedisHomeHeroCatalogCandidates(
+            updatedPayload,
+            candRead.fence,
+            redisOverride,
+            "turso",
+          ),
+          "setRedisHomeHeroCatalogCandidates:turso",
+        );
+      }
+    } else {
+      mergedRows = candRead.payload.rows;
+    }
+  } else {
+    mergedRows = await getTursoHomeHeroCatalogCandidates({ targetIds }, tursoOptions);
+    const candFence =
+      candRead.status === "miss"
+        ? candRead.fence
+        : candRead.status === "failed"
+          ? null
+          : candRead.fence ?? undefined;
+    if (candFence !== null && candFence !== undefined && mergedRows.length > 0) {
+      const cachePayload: HomeHeroCatalogCandidatesPayload = {
+        v: 1,
+        env: resolveHeroEnvironmentName(),
+        source: "turso",
+        dayKey,
+        generatedAt: nowMs,
+        rows: mergedRows,
+      };
+      scheduleRedisBackgroundWrite(
+        setRedisHomeHeroCatalogCandidates(
+          cachePayload,
+          candFence,
+          redisOverride,
+          "turso",
+        ),
+        "setRedisHomeHeroCatalogCandidates:turso",
+      );
+    }
+  }
+
+  const heroRows: HeroCatalogAnimeCandidateRow[] = mergedRows.map((row) => {
+    const cal = mergeMatchedCalendarSignalsForRow(row, calendarRes.byAnimeId);
+    return {
+      ...row,
+      hasTodayAiringSchedule: cal?.hasTodayAiringSchedule ?? false,
+      hasTodayWeeklyRecurrence: cal?.hasTodayWeeklyRecurrence ?? false,
+      todayAiringAtEpoch: cal?.todayAiringAtEpoch ?? null,
+    };
+  });
+
+  return { rows: heroRows, calendarOk: calendarRes.ok };
+}
+
 function isCurrentHeroPoolPayload(
   pool: HeroBannerPoolPayload | null | undefined,
   currentEnv: string,
   currentDayKey: string,
+  expectedSource?: CatalogReadSource,
 ): pool is HeroBannerPoolPayload {
   return Boolean(
     pool &&
       pool.v === HERO_BANNER_PAYLOAD_VERSION &&
       typeof pool.env === "string" &&
       pool.env === currentEnv &&
+      (!expectedSource ||
+        pool.source === undefined ||
+        pool.source === expectedSource) &&
       typeof pool.generatedAt === "number" &&
       Number.isFinite(pool.generatedAt) &&
       getDayKeySaoPaulo(new Date(pool.generatedAt)) === currentDayKey &&
@@ -1674,10 +1958,18 @@ function isCurrentHeroPoolPayload(
 
 async function resolveSafeHeroVisibilityContext(
   redisOverride?: RedisEvalClient | null,
+  activeSource: CatalogReadSource = "neon",
+  tursoOptions?: TursoCatalogReadOptions,
 ): Promise<VisibilityIndexContext> {
   try {
+    if (activeSource === "turso" && tursoOptions?.visCtx) {
+      return tursoOptions.visCtx;
+    }
     return await getServerPublicVisibilityContext(undefined, { redisOverride });
-  } catch {
+  } catch (err) {
+    if (activeSource === "turso") {
+      throw err;
+    }
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
 }
@@ -1705,43 +1997,73 @@ export async function getHomeHeroPoolWithDeps(
   const currentEnv = resolveHeroEnvironmentName();
   const currentDayKey = getDayKeySaoPaulo(new Date(nowMs));
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
+  const activeSource = resolveHeroActiveSource(options?.sourceOverride);
+  const isDefaultRuntimeDeps =
+    deps === defaultHomeHeroDeps ||
+    deps.queryCatalog === defaultHomeHeroDeps.queryCatalog;
 
-  // 1. Cache quente em memória RAM (valida versão, ambiente, dia e época de visibilidade A1.1)
-  if (ramHeroPool) {
+  // 1. Cache quente em memória RAM (valida versão, ambiente, origem, dia e época de visibilidade A1.1)
+  const ramPool = ramHeroPoolBySource.get(activeSource);
+  if (ramPool) {
     if (
-      ramHeroPool.visEpoch !== currentVisEpoch ||
-      !isCurrentHeroPoolPayload(ramHeroPool.payload, currentEnv, currentDayKey)
+      ramPool.visEpoch !== currentVisEpoch ||
+      !isCurrentHeroPoolPayload(
+        ramPool.payload,
+        currentEnv,
+        currentDayKey,
+        activeSource,
+      )
     ) {
-      ramHeroPool = null;
-    } else if (nowMs - ramHeroPool.timestamp < HERO_RAM_CACHE_TTL_MS) {
+      ramHeroPoolBySource.delete(activeSource);
+    } else if (nowMs - ramPool.timestamp < HERO_RAM_CACHE_TTL_MS) {
       emitCacheDiagnostic({
         domain: "hero_banner",
         event: "l1_hit",
-        count: ramHeroPool.payload.items.length,
+        count: ramPool.payload.items.length,
       });
-      return ramHeroPool.payload;
+      return ramPool.payload;
     }
   }
 
-  // 2. Coalescing de requisições concorrentes (singleflight)
-  if (heroPoolInFlight) {
-    return heroPoolInFlight;
+  // 2. Coalescing de requisições concorrentes (singleflight isolado por origem)
+  const existingInFlight = heroPoolInFlightBySource.get(activeSource);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const requestEpoch = heroPoolEpoch;
   const visEpochBeforeRead = currentVisEpoch;
   let flightRef: Promise<HeroBannerPoolPayload | null> | null = null;
 
+  const readRedisPoolFn =
+    deps === defaultHomeHeroDeps
+      ? () => getRedisHeroBannerPoolWithFence(options?.redisOverride, activeSource)
+      : deps.getRedisPool;
+  const setRedisPoolFn =
+    deps === defaultHomeHeroDeps
+      ? (payload: HeroBannerPoolPayload, fence?: string | null) =>
+          setRedisHeroBannerPool(payload, fence, options?.redisOverride, activeSource)
+      : deps.setRedisPool;
+
   const currentFlight = (async (): Promise<HeroBannerPoolPayload | null> => {
     const startMs = performance.now();
     try {
-      const visCtx = await resolveSafeHeroVisibilityContext(options?.redisOverride);
+      const visCtx = await resolveSafeHeroVisibilityContext(
+        options?.redisOverride,
+        activeSource,
+        options?.tursoOptions,
+      );
 
-      // 3. Consulta Upstash Redis antes de ir ao Neon (valida versão, ambiente e dia atual)
-      const redisRead = await deps.getRedisPool();
+      // 3. Consulta Upstash Redis antes de ir ao Turso/Neon (valida versão, ambiente, origem e dia atual)
+      const redisRead = await readRedisPoolFn();
       if (
         redisRead.status === "hit" &&
-        isCurrentHeroPoolPayload(redisRead.payload, currentEnv, currentDayKey)
+        isCurrentHeroPoolPayload(
+          redisRead.payload,
+          currentEnv,
+          currentDayKey,
+          activeSource,
+        )
       ) {
         const filteredRedis = filterHeroPoolPayload(redisRead.payload, visCtx);
         if (filteredRedis) {
@@ -1749,12 +2071,12 @@ export async function getHomeHeroPoolWithDeps(
             requestEpoch === heroPoolEpoch &&
             visEpochBeforeRead === getSharedPublicVisibilityEpoch()
           ) {
-            staleHeroPool = filteredRedis;
-            ramHeroPool = {
+            staleHeroPoolBySource.set(activeSource, filteredRedis);
+            ramHeroPoolBySource.set(activeSource, {
               payload: filteredRedis,
               timestamp: Date.now(),
               visEpoch: visEpochBeforeRead,
-            };
+            });
           }
           emitCacheDiagnostic({
             domain: "hero_banner",
@@ -1779,21 +2101,56 @@ export async function getHomeHeroPoolWithDeps(
             ? null
             : undefined;
 
-      // 4. Miss no Redis/RAM: obtém Fonte B (Em Alta) e consulta Fonte A (Calendário) + enriquecimento no Neon
+      // 4. Miss no Redis/RAM: obtém Fonte B (Em Alta) e consulta Fonte A (Calendário Neon) + catálogo (Turso ou Neon)
+      let trendingFailed = false;
       const trendingItems = Array.isArray(options?.trendingItems)
         ? options.trendingItems
-        : deps.getTrendingItems
-          ? await deps.getTrendingItems().catch(() => [] as SlimAnime[])
-          : [];
+        : deps.getTrendingItems && deps.getTrendingItems !== defaultHomeHeroDeps.getTrendingItems
+          ? await deps.getTrendingItems().catch(() => {
+              trendingFailed = true;
+              return [] as SlimAnime[];
+            })
+          : await getHomeTrendingItems(nowMs, {
+              redisOverride: options?.redisOverride,
+              sourceOverride: activeSource,
+              tursoOptions: options?.tursoOptions,
+              neonSqlOverride: options?.neonSqlOverride,
+              queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+              queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+            }).catch(() => {
+              trendingFailed = true;
+              return [] as SlimAnime[];
+            });
+
       const calendarItems = Array.isArray(options?.calendarItems)
         ? options.calendarItems
         : [];
 
       const dbStart = performance.now();
-      const catalogRows = await deps.queryCatalog(trendingItems, nowMs);
+      let catalogRows: HeroCatalogAnimeCandidateRow[];
+      let hasDegradedNeonSignals = trendingFailed;
+
+      if (isDefaultRuntimeDeps && activeSource === "turso") {
+        // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
+        const tursoRes = await queryHeroCatalogCandidatesForTurso({
+          trendingItems,
+          nowMs,
+          redisOverride: options?.redisOverride,
+          tursoOptions: options?.tursoOptions,
+          neonSqlOverride: options?.neonSqlOverride,
+          queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+        });
+        catalogRows = tursoRes.rows;
+        if (!tursoRes.calendarOk) {
+          hasDegradedNeonSignals = true;
+        }
+      } else {
+        catalogRows = await deps.queryCatalog(trendingItems, nowMs);
+      }
+
       emitCacheDiagnostic({
         domain: "hero_banner",
-        event: "neon_query",
+        event: activeSource === "turso" ? "turso_query" : "neon_query",
         count: catalogRows.length,
         durationMs: performance.now() - dbStart,
       });
@@ -1807,33 +2164,53 @@ export async function getHomeHeroPoolWithDeps(
       );
 
       if (scored.length === 0) {
-        if (!isCurrentHeroPoolPayload(staleHeroPool, currentEnv, currentDayKey)) {
-          staleHeroPool = null;
+        const stale = staleHeroPoolBySource.get(activeSource);
+        if (
+          !isCurrentHeroPoolPayload(
+            stale,
+            currentEnv,
+            currentDayKey,
+            activeSource,
+          )
+        ) {
+          staleHeroPoolBySource.delete(activeSource);
           return null;
         }
-        return filterHeroPoolPayload(staleHeroPool, visCtx);
+        return filterHeroPoolPayload(stale, visCtx);
       }
 
-      const pool = buildHeroBannerPool(scored, nowMs);
+      const pool = buildHeroBannerPool(scored, nowMs, activeSource);
       if (pool.items.length === 0) {
-        if (!isCurrentHeroPoolPayload(staleHeroPool, currentEnv, currentDayKey)) {
-          staleHeroPool = null;
+        const stale = staleHeroPoolBySource.get(activeSource);
+        if (
+          !isCurrentHeroPoolPayload(
+            stale,
+            currentEnv,
+            currentDayKey,
+            activeSource,
+          )
+        ) {
+          staleHeroPoolBySource.delete(activeSource);
           return null;
         }
-        return filterHeroPoolPayload(staleHeroPool, visCtx);
+        return filterHeroPoolPayload(stale, visCtx);
       }
 
       if (
+        !hasDegradedNeonSignals &&
         requestEpoch === heroPoolEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {
-        staleHeroPool = pool;
-        ramHeroPool = {
+        staleHeroPoolBySource.set(activeSource, pool);
+        ramHeroPoolBySource.set(activeSource, {
           payload: pool,
           timestamp: Date.now(),
           visEpoch: visEpochBeforeRead,
-        };
-        deps.scheduleWrite(deps.setRedisPool(pool, activeFence), "setRedisHeroBannerPool");
+        });
+        deps.scheduleWrite(
+          setRedisPoolFn(pool, activeFence),
+          "setRedisHeroBannerPool",
+        );
         emitCacheDiagnostic({
           domain: "hero_banner",
           event: "rebuild",
@@ -1845,24 +2222,40 @@ export async function getHomeHeroPoolWithDeps(
       return pool;
     } catch (err) {
       console.warn(
-        "[home-hero] Falha segura ao montar pool dinâmico do Hero (usando reserva stale se disponível):",
+        `[home-hero] Falha segura ao montar pool dinâmico do Hero (${activeSource}):`,
         err instanceof Error ? err.message : err,
       );
-      if (!isCurrentHeroPoolPayload(staleHeroPool, currentEnv, currentDayKey)) {
-        staleHeroPool = null;
+      const stale = staleHeroPoolBySource.get(activeSource);
+      if (
+        !isCurrentHeroPoolPayload(
+          stale,
+          currentEnv,
+          currentDayKey,
+          activeSource,
+        )
+      ) {
+        staleHeroPoolBySource.delete(activeSource);
         return null;
       }
-      const visCtx = await resolveSafeHeroVisibilityContext(options?.redisOverride);
-      return filterHeroPoolPayload(staleHeroPool, visCtx);
+      try {
+        const visCtx = await resolveSafeHeroVisibilityContext(
+          options?.redisOverride,
+          activeSource,
+          options?.tursoOptions,
+        );
+        return filterHeroPoolPayload(stale, visCtx);
+      } catch {
+        return null;
+      }
     } finally {
-      if (heroPoolInFlight === flightRef) {
-        heroPoolInFlight = null;
+      if (heroPoolInFlightBySource.get(activeSource) === flightRef) {
+        heroPoolInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  heroPoolInFlight = currentFlight;
+  heroPoolInFlightBySource.set(activeSource, currentFlight);
   return currentFlight;
 }
 
@@ -1871,13 +2264,16 @@ export async function getHomeHeroItemsWithDeps(
   nowMs = Date.now(),
   options?: GetHomeHeroOptions,
 ): Promise<SlimAnime[]> {
+  const activeSource = resolveHeroActiveSource(options?.sourceOverride);
   const effectiveDeps: HomeHeroDeps =
-    deps === defaultHomeHeroDeps && options?.redisOverride !== undefined
+    deps === defaultHomeHeroDeps &&
+    (options?.redisOverride !== undefined || options?.sourceOverride !== undefined)
       ? {
           ...defaultHomeHeroDeps,
-          getRedisPool: () => getRedisHeroBannerPoolWithFence(options.redisOverride),
+          getRedisPool: () =>
+            getRedisHeroBannerPoolWithFence(options?.redisOverride, activeSource),
           setRedisPool: (payload, fence) =>
-            setRedisHeroBannerPool(payload, fence, options.redisOverride),
+            setRedisHeroBannerPool(payload, fence, options?.redisOverride, activeSource),
         }
       : deps;
   const pool = await getHomeHeroPoolWithDeps(effectiveDeps, nowMs, options);

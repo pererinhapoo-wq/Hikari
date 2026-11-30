@@ -69,7 +69,10 @@ import {
   setRedisHomeSeason,
   invalidateRedisCalendar,
   invalidateRedisHeroBannerPool,
+  invalidateRedisHomeCalendarSignals,
+  invalidateRedisHomeHeroCatalogCandidates,
   invalidateRedisHomeTrending,
+  invalidateRedisHomeTrendingCatalogCandidates,
   invalidateRedisAdultCatalogAndTags,
   invalidateRedisAutomaticNews,
   invalidateRedisNewsCalendar,
@@ -940,10 +943,26 @@ export function invalidateServerCatalogCaches(
   void invalidateRedisAnimeCredits(animeId, externalIds).catch(() => {});
   void invalidateRedisAnimeJikanEpisodes(animeId, externalIds).catch(() => {});
   void invalidateRedisCalendar().catch(() => {});
-  void invalidateRedisHeroBannerPool().catch(() => {});
+  void invalidateRedisHomeCalendarSignals().catch(() => {});
+  void invalidateRedisHeroBannerPool(undefined, "neon").catch(() => {});
+  void invalidateRedisHeroBannerPool(undefined, "turso").catch(() => {});
+  void invalidateRedisHomeHeroCatalogCandidates(undefined, "neon").catch(() => {});
+  void invalidateRedisHomeHeroCatalogCandidates(undefined, "turso").catch(() => {});
   scheduleRedisBackgroundWrite(
-    invalidateRedisHomeTrending(),
-    "invalidateRedisHomeTrending",
+    invalidateRedisHomeTrending(undefined, "neon"),
+    "invalidateRedisHomeTrending:neon",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisHomeTrending(undefined, "turso"),
+    "invalidateRedisHomeTrending:turso",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisHomeTrendingCatalogCandidates(undefined, "neon"),
+    "invalidateRedisHomeTrendingCatalogCandidates:neon",
+  );
+  scheduleRedisBackgroundWrite(
+    invalidateRedisHomeTrendingCatalogCandidates(undefined, "turso"),
+    "invalidateRedisHomeTrendingCatalogCandidates:turso",
   );
   scheduleRedisBackgroundWrite(
     invalidateRedisHomeRecentlyAdded(),
@@ -1103,9 +1122,28 @@ export async function invalidateSelectiveCatalogCachesAsync(
   if (scope === "calendar") {
     tasks.push(
       { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
+      { domain: "home_calendar_signals", execute: () => invalidateRedisHomeCalendarSignals(redisOverride) },
       { domain: "news_calendar", execute: () => invalidateRedisNewsCalendar(redisOverride) },
-      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
-      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
+      {
+        domain: "hero_banner",
+        execute: async () => {
+          const [rNeon, rTurso] = await Promise.all([
+            invalidateRedisHeroBannerPool(redisOverride, "neon"),
+            invalidateRedisHeroBannerPool(redisOverride, "turso"),
+          ]);
+          return !rNeon.ok ? rNeon : rTurso;
+        },
+      },
+      {
+        domain: "home_trending",
+        execute: async () => {
+          const [rNeon, rTurso] = await Promise.all([
+            invalidateRedisHomeTrending(redisOverride, "neon"),
+            invalidateRedisHomeTrending(redisOverride, "turso"),
+          ]);
+          return !rNeon.ok ? rNeon : rTurso;
+        },
+      },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
     );
   } else if (scope === "episodes") {
@@ -1117,8 +1155,30 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
       { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
-      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
-      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
+      {
+        domain: "hero_banner",
+        execute: async () => {
+          const results = await Promise.all([
+            invalidateRedisHeroBannerPool(redisOverride, "neon"),
+            invalidateRedisHeroBannerPool(redisOverride, "turso"),
+            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "neon"),
+            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "turso"),
+          ]);
+          return results.find((r) => !r.ok) ?? results[0];
+        },
+      },
+      {
+        domain: "home_trending",
+        execute: async () => {
+          const results = await Promise.all([
+            invalidateRedisHomeTrending(redisOverride, "neon"),
+            invalidateRedisHomeTrending(redisOverride, "turso"),
+            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "neon"),
+            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "turso"),
+          ]);
+          return results.find((r) => !r.ok) ?? results[0];
+        },
+      },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
     );
   } else {
@@ -1127,12 +1187,35 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "anime_credits", execute: () => invalidateRedisAnimeCredits(animeId, externalIds, redisOverride) },
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
       { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
+      { domain: "home_calendar_signals", execute: () => invalidateRedisHomeCalendarSignals(redisOverride) },
       { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
       { domain: "catalog_search", execute: () => invalidateRedisCatalogSearch(undefined, redisOverride) },
       { domain: "browse", execute: () => invalidateRedisBrowse(redisOverride) },
       { domain: "public_search", execute: () => invalidateRedisPublicSearch(redisOverride) },
-      { domain: "hero_banner", execute: () => invalidateRedisHeroBannerPool(redisOverride) },
-      { domain: "home_trending", execute: () => invalidateRedisHomeTrending(redisOverride) },
+      {
+        domain: "hero_banner",
+        execute: async () => {
+          const results = await Promise.all([
+            invalidateRedisHeroBannerPool(redisOverride, "neon"),
+            invalidateRedisHeroBannerPool(redisOverride, "turso"),
+            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "neon"),
+            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "turso"),
+          ]);
+          return results.find((r) => !r.ok) ?? results[0];
+        },
+      },
+      {
+        domain: "home_trending",
+        execute: async () => {
+          const results = await Promise.all([
+            invalidateRedisHomeTrending(redisOverride, "neon"),
+            invalidateRedisHomeTrending(redisOverride, "turso"),
+            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "neon"),
+            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "turso"),
+          ]);
+          return results.find((r) => !r.ok) ?? results[0];
+        },
+      },
       { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
       { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
       { domain: "home_recently_added", execute: () => invalidateRedisHomeRecentlyAdded(redisOverride) },

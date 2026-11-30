@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Client, InStatement, InValue } from "@libsql/client/web";
 import { getSql, type Sql } from "@/lib/db";
-import { getRedisClient } from "@/lib/redis";
+import { getRedisClient, type RedisEvalClient } from "@/lib/redis";
 import {
   assertSameSiteRequest,
   CrossSiteRequestError,
@@ -188,6 +188,7 @@ export interface TursoSyncOptions {
   clientOverride?: Client | null;
   neonSql?: Sql;
   redisClient?: TursoSyncRedisLike | null;
+  cacheInvalidationRedisOverride?: RedisEvalClient | null;
   now?: () => number;
   /**
    * Exclusivo para testes automatizados com mocks em memória (nunca exposto via HTTP).
@@ -3492,6 +3493,30 @@ export async function syncCatalogNeonToTurso(
 
     const hasMorePending =
       budgetExhausted || hasMoreReconcilePending || failed > 0;
+
+    if (inserted + updated + deleted > 0 && failed === 0) {
+      await Promise.allSettled([
+        import("@/lib/home-trending.server").then(async (m) => {
+          m.invalidateHomeTrendingLocalCache({ sourceScope: "turso" });
+          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
+            await m.invalidateHomeTrendingCacheAsync(
+              options?.cacheInvalidationRedisOverride,
+              { sourceScope: "turso" },
+            );
+          }
+        }),
+        import("@/lib/home-hero.server").then(async (heroMod) => {
+          heroMod.invalidateHomeHeroLocalCache({ sourceScope: "turso" });
+          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
+            await heroMod.invalidateHomeHeroCacheAsync(
+              options?.cacheInvalidationRedisOverride,
+              { sourceScope: "turso" },
+            );
+          }
+        }),
+      ]);
+    }
+
     return {
       ok: errors.length === 0 && failed === 0 && !lockSession.lost,
       blocked: false,

@@ -5,7 +5,7 @@ import {
   Calendar as CalendarIcon,
   RotateCcw,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
 import {
   getDayKeySaoPaulo,
@@ -231,14 +231,14 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
       to="/anime/$id"
       params={{ id: targetAnimeParam }}
       onClick={triggerMonetagSmartLinkOnNavigationClick}
-      className="group relative flex flex-col md:flex-row min-w-0 w-full overflow-hidden rounded-xl md:rounded-2xl border border-purple-500/15 bg-[#100e1b] p-1.5 sm:p-2 md:p-3 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#151224] hover:shadow-[0_8px_24px_rgba(168,85,247,0.18)] active:scale-[0.98] active:brightness-110 motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
+      className="group relative flex flex-col w-full overflow-hidden rounded-xl md:rounded-2xl border border-purple-500/15 bg-[#100e1b] p-1.5 sm:p-2 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#151224] hover:shadow-[0_8px_24px_rgba(168,85,247,0.18)] active:scale-[0.98] active:brightness-110 motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
     >
       {/* Imagem de Capa */}
-      <div className="relative aspect-[2/3] w-full md:w-20 lg:w-24 shrink-0 overflow-hidden rounded-lg md:rounded-xl bg-[#0d0c16]">
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg md:rounded-xl bg-[#0d0c16]">
         <HikariImage
           src={cover ? coverAttrs.src : null}
           srcSet={cover ? coverAttrs.srcSet : undefined}
-          sizes="(min-width: 1024px) 96px, (min-width: 768px) 80px, (min-width: 640px) 126px, 106px"
+          sizes="(min-width: 1024px) 195px, (min-width: 768px) 175px, 150px"
           fallbackSrc={coverAttrs.fallbackSrc}
           alt={title}
           width={160}
@@ -263,32 +263,132 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
       </div>
 
       {/* Informações do Anime */}
-      <div className="flex min-w-0 flex-1 flex-col justify-between pt-1.5 md:pt-0 pl-0 md:pl-3">
+      <div className="flex min-w-0 flex-1 flex-col justify-between pt-2">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5 text-xs min-w-0">
+          <div className="flex flex-wrap items-center gap-1 text-xs min-w-0">
             {typeof item.episode === "number" && item.episode > 0 && (
-              <span className="inline-flex items-center rounded-md border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 text-[9px] sm:text-[10.5px] md:text-xs font-semibold text-purple-300 shrink-0">
-                <span className="sm:hidden">Ep. {item.episode}</span>
-                <span className="hidden sm:inline">Episódio {item.episode}</span>
+              <span className="inline-flex items-center rounded-md border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 text-[9px] sm:text-[10px] font-semibold text-purple-300 shrink-0">
+                Ep. {item.episode}
               </span>
             )}
           </div>
 
           <h3
-            className="mt-1 md:mt-2 line-clamp-2 font-display text-[10.5px] sm:text-xs md:text-sm lg:text-base font-bold text-fg leading-tight transition-colors group-hover:text-purple-300 break-words"
+            className="mt-1 line-clamp-2 font-display text-xs sm:text-sm font-bold text-fg leading-tight transition-colors group-hover:text-purple-300 break-words"
             title={title}
           >
             {title}
           </h3>
         </div>
 
-        <div className="mt-1.5 md:mt-2.5 border-t border-white/5 pt-1 md:pt-2 text-[8.5px] sm:text-[10px] md:text-xs text-subtle truncate">
+        <div className="mt-1.5 border-t border-white/5 pt-1 text-[9px] sm:text-[10px] text-subtle truncate">
           {item.media.genres && item.media.genres.length > 0
             ? item.media.genres.slice(0, 2).join(" • ")
             : item.media.format || "Anime"}
         </div>
       </div>
     </Link>
+  );
+}
+
+/* =========================================================
+   COMPONENTE DO CARROSSEL INDEPENDENTE POR DIA
+========================================================= */
+
+function DayCarouselSection({
+  day,
+  items,
+}: {
+  day: { dateKey: string; cleanName: string; fullDateStr: string; isToday: boolean };
+  items: AiringScheduleItem[];
+}) {
+  const railRef = useRef<HTMLDivElement>(null);
+  const isDownRef = useRef(false);
+  const startXRef = useRef(0);
+  const startScrollLeftRef = useRef(0);
+  const hasDraggedRef = useRef(false);
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!railRef.current) return;
+    isDownRef.current = true;
+    hasDraggedRef.current = false;
+    startXRef.current = e.pageX - railRef.current.offsetLeft;
+    startScrollLeftRef.current = railRef.current.scrollLeft;
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!isDownRef.current || !railRef.current) return;
+    const x = e.pageX - railRef.current.offsetLeft;
+    const walk = x - startXRef.current;
+    if (Math.abs(walk) > 5) {
+      if (!hasDraggedRef.current) {
+        hasDraggedRef.current = true;
+        railRef.current.classList.add("cursor-grabbing");
+        railRef.current.classList.remove("cursor-grab");
+      }
+      railRef.current.scrollLeft = startScrollLeftRef.current - walk;
+    }
+  };
+
+  const handleMouseUp = () => {
+    isDownRef.current = false;
+    if (railRef.current) {
+      railRef.current.classList.remove("cursor-grabbing");
+      railRef.current.classList.add("cursor-grab");
+    }
+    setTimeout(() => {
+      hasDraggedRef.current = false;
+    }, 60);
+  };
+
+  const handleClickCapture = (e: React.MouseEvent) => {
+    if (hasDraggedRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between border-b border-purple-500/25 pb-2 px-0.5">
+        <div className="flex items-center gap-2.5">
+          <h2 className="font-display text-base sm:text-lg font-bold text-fg capitalize">
+            {day.fullDateStr}
+          </h2>
+          {day.isToday && (
+            <span className="rounded-full bg-purple-500 px-2.5 py-0.5 text-[9px] font-bold text-white uppercase tracking-wider leading-none shadow-sm">
+              Hoje
+            </span>
+          )}
+        </div>
+        <span className="text-xs text-subtle font-medium tabular-nums">
+          {items.length} {items.length === 1 ? "lançamento" : "lançamentos"}
+        </span>
+      </div>
+
+      {items.length === 0 ? (
+        <div className="rounded-2xl border border-purple-500/15 bg-[#100e1b]/70 px-4 py-5 text-xs sm:text-sm text-muted">
+          Nenhum lançamento previsto para este dia.
+        </div>
+      ) : (
+        <div
+          ref={railRef}
+          onMouseDown={handleMouseDown}
+          onMouseMove={handleMouseMove}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+          onClickCapture={handleClickCapture}
+          className="rail -mx-4 px-4 sm:-mx-6 sm:px-6 gap-2.5 sm:gap-3.5 md:gap-4 py-2 overscroll-x-contain select-none cursor-grab touch-pan-y"
+        >
+          {items.map((item) => (
+            <div key={item.id} className="w-[150px] sm:w-[175px] md:w-[195px] shrink-0">
+              <CalendarAnimeCard item={item} />
+            </div>
+          ))}
+          <div className="w-1 shrink-0 -ml-1 sm:w-2 sm:-ml-2 pointer-events-none" aria-hidden="true" />
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -309,7 +409,6 @@ function CalendarPage() {
   const weekOffset = loaderData?.weekOffset ?? 0;
   const targetDateKey = loaderData?.targetDateKey ?? getDayKeySaoPaulo(new Date());
 
-  // Garante que a URL sempre tenha o search param `date` inicializado
   useEffect(() => {
     if (!search.date) {
       navigate({
@@ -320,11 +419,6 @@ function CalendarPage() {
   }, [search.date, targetDateKey, navigate]);
 
   const weekInfo = useMemo(() => getWeekInfoSaoPaulo(weekOffset), [weekOffset]);
-
-  const selectedDayKey =
-    search.date && /^\d{4}-\d{2}-\d{2}$/.test(search.date) && weekInfo.days.some((d) => d.dateKey === search.date)
-      ? search.date
-      : (weekInfo.days.find((d) => d.dateKey === targetDateKey)?.dateKey ?? weekInfo.days[0].dateKey);
 
   const [schedules, setSchedules] = useState<AiringScheduleItem[]>(initialSchedules);
   const [loading, setLoading] = useState(false);
@@ -341,13 +435,6 @@ function CalendarPage() {
         : null,
     );
   }, [initialSchedules, initialLoaderError, weekOffset]);
-
-  const handleSelectDay = (dateKey: string) => {
-    navigate({
-      search: (prev) => ({ ...prev, date: dateKey }),
-      replace: true,
-    });
-  };
 
   const handleWeekChange = (deltaWeeks: number) => {
     const currentSelected = search.date || targetDateKey;
@@ -418,12 +505,8 @@ function CalendarPage() {
     return count;
   }, [episodesByDay]);
 
-  const activeDay =
-    weekInfo.days.find((d) => d.dateKey === selectedDayKey) ?? weekInfo.days[0];
-  const activeDayEpisodes = episodesByDay.get(activeDay?.dateKey ?? "") || [];
-
   return (
-    <div className="space-y-6 pb-16">
+    <div className="space-y-8 pb-16">
       {/* Cabeçalho */}
       <header className="relative overflow-hidden rounded-3xl border border-purple-500/20 bg-gradient-to-r from-[#120f24] via-[#0d0b17] to-[#0a0814] p-6 sm:p-8 shadow-[0_20px_50px_rgba(0,0,0,0.7)]">
         <div className="absolute -right-12 -top-12 size-64 rounded-full bg-purple-500/10 blur-3xl pointer-events-none" />
@@ -466,87 +549,29 @@ function CalendarPage() {
         </div>
       </header>
 
-      {/* Dias da Semana */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between px-1 text-xs text-muted">
-          <span className="font-medium">
-            Período: <strong className="text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
-          </span>
-          <span className="tabular-nums text-purple-300 font-medium">
-            {loading ? "Carregando..." : `${totalWeekEpisodes} lançamentos programados`}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-7 gap-1.5 sm:gap-2.5 w-full">
-          {weekInfo.days.map((day) => {
-            const count = episodesByDay.get(day.dateKey)?.length ?? 0;
-            const isSelected = selectedDayKey === day.dateKey;
-
-            return (
-              <button
-                key={day.dateKey}
-                type="button"
-                onClick={() => handleSelectDay(day.dateKey)}
-                className={`flex flex-col items-center justify-center rounded-2xl py-3 px-1 sm:py-4 sm:px-2 text-center transition-all min-w-0 border ${
-                  isSelected
-                    ? "border-purple-500 bg-gradient-to-b from-purple-500/25 to-purple-600/15 text-white shadow-lg shadow-purple-500/20 ring-1 ring-purple-500"
-                    : "border-white/10 bg-[#120f24]/70 text-muted hover:border-purple-500/40 hover:bg-[#181530] hover:text-fg"
-                }`}
-              >
-                <span className="text-[10px] sm:text-xs font-semibold uppercase tracking-wider truncate w-full text-center">
-                  <span className="sm:hidden">{day.shortName}</span>
-                  <span className="hidden sm:inline">{day.cleanName}</span>
-                </span>
-
-                <span className="mt-1 text-xs sm:text-base font-bold text-fg leading-none">
-                  {day.dateStr}
-                </span>
-
-                <div className="mt-2 flex items-center justify-center">
-                  {day.isToday ? (
-                    <span className="rounded-full bg-purple-500 px-2 py-0.5 text-[9px] font-bold text-white uppercase tracking-wider leading-none shadow-sm">
-                      Hoje
-                    </span>
-                  ) : (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-medium leading-none ${
-                        isSelected
-                          ? "bg-purple-500/40 text-purple-200"
-                          : "bg-white/10 text-muted"
-                      }`}
-                    >
-                      {count}
-                    </span>
-                  )}
-                </div>
-              </button>
-            );
-          })}
-        </div>
+      {/* Período e Resumo */}
+      <div className="flex items-center justify-between px-1 text-xs text-muted">
+        <span className="font-medium">
+          Período: <strong className="text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
+        </span>
+        <span className="tabular-nums text-purple-300 font-medium">
+          {loading ? "Carregando..." : `${totalWeekEpisodes} lançamentos programados`}
+        </span>
       </div>
 
       {/* Estados */}
       {loading && (
-        <div className="space-y-4">
-          <div className="h-6 w-48 animate-pulse rounded bg-white/10" />
-          <div className="grid grid-cols-3 gap-2 sm:gap-3 md:gap-4 w-full">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <div
-                key={i}
-                className="flex flex-col md:flex-row animate-pulse gap-2 md:gap-3 rounded-xl md:rounded-2xl border border-border/40 bg-[#100e1b] p-1.5 sm:p-2 md:p-3 min-w-0 w-full"
-              >
-                <div className="aspect-[2/3] w-full md:w-20 lg:w-24 shrink-0 rounded-lg md:rounded-xl bg-white/10" />
-                <div className="flex flex-1 flex-col justify-between py-1 min-w-0 space-y-1.5">
-                  <div className="space-y-1.5">
-                    <div className="h-3 md:h-4 w-12 md:w-20 rounded bg-white/10" />
-                    <div className="h-3 md:h-4 w-full rounded bg-white/10" />
-                    <div className="h-2.5 md:h-3 w-3/4 rounded bg-white/10" />
-                  </div>
-                  <div className="h-2.5 md:h-3 w-10 md:w-16 rounded bg-white/10" />
-                </div>
+        <div className="space-y-6">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <div key={i} className="space-y-3">
+              <div className="h-6 w-48 animate-pulse rounded bg-white/10" />
+              <div className="flex gap-3 overflow-hidden">
+                {Array.from({ length: 4 }).map((_, j) => (
+                  <div key={j} className="w-[175px] shrink-0 h-64 animate-pulse rounded-xl bg-white/10" />
+                ))}
               </div>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -556,13 +581,10 @@ function CalendarPage() {
           <p className="mt-3 text-base font-semibold text-red-200">
             {error}
           </p>
-          <p className="mt-1 text-xs text-red-300/70 max-w-sm">
-            Houve uma falha na conexão com a programação de lançamentos.
-          </p>
           <button
             type="button"
             onClick={() => {
-              navigate({ search: { date: selectedDayKey } });
+              navigate({ search: { date: targetDateKey } });
             }}
             className="mt-4 flex items-center gap-2 rounded-xl bg-red-500/20 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/30 transition-colors"
           >
@@ -572,39 +594,18 @@ function CalendarPage() {
         </div>
       )}
 
-      {!loading && !error && activeDay && (
-        <div>
-          <div className="mb-4 flex w-full items-center justify-between border-b border-purple-500/25 pb-3">
-            <div>
-              <h2 className="text-lg font-bold text-fg capitalize">
-                {activeDay.fullDateStr}
-              </h2>
-              <p className="text-xs text-subtle">
-                {activeDayEpisodes.length}{" "}
-                {activeDayEpisodes.length === 1
-                  ? "lançamento programado"
-                  : "lançamentos programados"}
-              </p>
-            </div>
-          </div>
-
-          {activeDayEpisodes.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-border/50 bg-[#100e1b] py-16 text-center">
-              <CalendarIcon className="size-10 text-subtle" />
-              <p className="mt-3 text-base font-semibold text-fg">
-                Nenhum lançamento previsto para este dia
-              </p>
-              <p className="mt-1 text-xs text-muted max-w-sm">
-                Não há episódios programados para {activeDay.name}. Selecione outro dia da semana acima.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-3 gap-2 sm:gap-3 md:gap-4 w-full">
-              {activeDayEpisodes.map((item) => (
-                <CalendarAnimeCard key={item.id} item={item} />
-              ))}
-            </div>
-          )}
+      {!loading && !error && (
+        <div className="space-y-8">
+          {weekInfo.days.map((day) => {
+            const dayEpisodes = episodesByDay.get(day.dateKey) || [];
+            return (
+              <DayCarouselSection
+                key={day.dateKey}
+                day={day}
+                items={dayEpisodes}
+              />
+            );
+          })}
         </div>
       )}
     </div>

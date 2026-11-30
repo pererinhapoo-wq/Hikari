@@ -1,4 +1,5 @@
-import { getSql } from "@/lib/db";
+import { createHash } from "node:crypto";
+import { getSql, type Sql } from "@/lib/db";
 import {
   CALENDAR_TIMEZONE,
   getTodayRangeSaoPaulo,
@@ -14,17 +15,32 @@ import {
 } from "@/lib/published-episodes";
 import {
   emitCacheDiagnostic,
+  getRedisHomeCalendarSignalsWithFence,
+  getRedisHomeTrendingAudienceSignalsWithFence,
+  getRedisHomeTrendingCatalogCandidatesWithFence,
   getRedisHomeTrendingWithFence,
   HOME_TRENDING_PAYLOAD_VERSION,
+  invalidateRedisHomeCalendarSignals,
   invalidateRedisHomeTrending,
+  invalidateRedisHomeTrendingAudienceSignals,
+  invalidateRedisHomeTrendingCatalogCandidates,
   resolveTrendingEnvironmentName,
   scheduleRedisBackgroundWrite,
+  setRedisHomeCalendarSignals,
   setRedisHomeTrending,
+  setRedisHomeTrendingAudienceSignals,
+  setRedisHomeTrendingCatalogCandidates,
+  type HomeCalendarSignalEntry,
+  type HomeCalendarSignalsPayload,
+  type HomeTrendingAudienceSignalsPayload,
+  type HomeTrendingCatalogCandidatesPayload,
   type HomeTrendingPayload,
+  type PublicTrendingCatalogCandidateCacheRow,
   type RedisEvalClient,
   type RedisHomeTrendingReadResult,
   type RedisInvalidationResult,
   type RedisScopedWriteStatus,
+  type SanitizedTrendingAudienceSignal,
 } from "@/lib/redis";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -35,6 +51,15 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
+import {
+  getConfiguredCatalogReadSource,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
+import {
+  getTursoHomeTrendingCatalogCandidates,
+  getTursoHomeTrendingCatalogCandidatesByIds,
+  type TursoCatalogReadOptions,
+} from "@/lib/turso-catalog-read.server";
 import type { SlimAnime } from "@/lib/types";
 
 export const MAX_HOME_TRENDING_ITEMS = 18;
@@ -948,6 +973,7 @@ export function buildHomeTrendingPayload(
   scored: ScoredTrendingItem[],
   nowMs = Date.now(),
   maxCacheItems = MAX_HOME_TRENDING_CACHE_ITEMS,
+  sourceScope?: CatalogReadSource,
 ): HomeTrendingPayload {
   const seenIds = new Set<string>();
   const items: SlimAnime[] = [];
@@ -962,41 +988,216 @@ export function buildHomeTrendingPayload(
   return {
     v: HOME_TRENDING_PAYLOAD_VERSION,
     env: resolveTrendingEnvironmentName(),
+    ...(sourceScope ? { source: sourceScope } : {}),
     generatedAt: nowMs,
     items,
   };
 }
 
-let ramTrendingPayload: {
-  payload: HomeTrendingPayload;
+const AUDIENCE_SIGNALS_RAM_TTL_MS = 90 * 1000; // 90 segundos
+const AUDIENCE_INVALIDATE_DEBOUNCE_MS = 20 * 1000; // evita tempestade em heartbeats contínuos
+const CALENDAR_SIGNALS_RAM_TTL_MS = 2 * 60 * 1000; // 2 minutos
+
+export interface ResolvedHomeCalendarSignals {
+  ok: boolean;
+  dayKey: string;
+  entries: HomeCalendarSignalEntry[];
+  byAnimeId: Map<string, HomeCalendarSignalEntry>;
+}
+
+const ramTrendingPayloadBySource = new Map<
+  CatalogReadSource,
+  {
+    payload: HomeTrendingPayload;
+    timestamp: number;
+    visEpoch?: number;
+  }
+>();
+const staleTrendingPayloadBySource = new Map<
+  CatalogReadSource,
+  HomeTrendingPayload
+>();
+const trendingInFlightBySource = new Map<
+  CatalogReadSource,
+  Promise<HomeTrendingPayload | null>
+>();
+let trendingEpoch = 0;
+
+let ramAudienceSignals: {
+  signals: TrendingUserAnimeSignalRow[];
   timestamp: number;
 } | null = null;
-let staleTrendingPayload: HomeTrendingPayload | null = null;
-let trendingInFlight: Promise<HomeTrendingPayload | null> | null = null;
-let trendingEpoch = 0;
+let audienceSignalsInFlight: Promise<{
+  ok: boolean;
+  signals: TrendingUserAnimeSignalRow[];
+}> | null = null;
+let audienceSignalsEpoch = 0;
+let lastAudienceInvalidationAt = 0;
+
+let ramCalendarSignals: {
+  dayKey: string;
+  entries: HomeCalendarSignalEntry[];
+  byAnimeId: Map<string, HomeCalendarSignalEntry>;
+  timestamp: number;
+} | null = null;
+let calendarSignalsInFlight: Promise<ResolvedHomeCalendarSignals> | null = null;
+let calendarSignalsEpoch = 0;
+
+function resolveTrendingActiveSource(
+  sourceOverride?: CatalogReadSource,
+): CatalogReadSource {
+  return sourceOverride ?? getConfiguredCatalogReadSource();
+}
 
 export function invalidateHomeTrendingLocalCache(options?: {
   preserveStale?: boolean;
+  sourceScope?: CatalogReadSource;
 }): void {
   trendingEpoch += 1;
-  ramTrendingPayload = null;
-  if (!options?.preserveStale) {
-    staleTrendingPayload = null;
+  if (options?.sourceScope) {
+    ramTrendingPayloadBySource.delete(options.sourceScope);
+    if (!options.preserveStale) {
+      staleTrendingPayloadBySource.delete(options.sourceScope);
+    }
+    trendingInFlightBySource.delete(options.sourceScope);
+  } else {
+    ramTrendingPayloadBySource.clear();
+    if (!options?.preserveStale) {
+      staleTrendingPayloadBySource.clear();
+    }
+    trendingInFlightBySource.clear();
+    calendarSignalsEpoch += 1;
+    ramCalendarSignals = null;
+    calendarSignalsInFlight = null;
   }
-  trendingInFlight = null;
+}
+
+export function invalidateHomeTrendingAudienceLocalCache(): void {
+  audienceSignalsEpoch += 1;
+  ramAudienceSignals = null;
+  audienceSignalsInFlight = null;
+}
+
+export function invalidateHomeTrendingAudienceSignalsCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+  skipDebounce?: boolean;
+  skipHero?: boolean;
+}): void {
+  const now = Date.now();
+  if (
+    !options?.skipDebounce &&
+    now - lastAudienceInvalidationAt < AUDIENCE_INVALIDATE_DEBOUNCE_MS
+  ) {
+    return;
+  }
+  lastAudienceInvalidationAt = now;
+  invalidateHomeTrendingAudienceLocalCache();
+  ramTrendingPayloadBySource.clear();
+  trendingInFlightBySource.clear();
+  trendingEpoch += 1;
+
+  scheduleRedisBackgroundWrite(
+    invalidateRedisHomeTrendingAudienceSignals(options?.redisOverride),
+    "invalidateRedisHomeTrendingAudienceSignals",
+  );
+  const sources: CatalogReadSource[] = ["neon", "turso"];
+  for (const src of sources) {
+    scheduleRedisBackgroundWrite(
+      invalidateRedisHomeTrending(options?.redisOverride, src),
+      `invalidateRedisHomeTrending:${src}`,
+    );
+  }
+  if (!options?.skipHero) {
+    import("@/lib/home-hero.server")
+      .then((m) =>
+        m.invalidateHomeHeroCache({
+          redisOverride: options?.redisOverride,
+          skipCandidates: true,
+        }),
+      )
+      .catch(() => {});
+  }
+}
+
+export async function invalidateHomeTrendingAudienceSignalsCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+  options?: {
+    skipHero?: boolean;
+  },
+): Promise<RedisInvalidationResult> {
+  lastAudienceInvalidationAt = Date.now();
+  invalidateHomeTrendingAudienceLocalCache();
+  ramTrendingPayloadBySource.clear();
+  trendingInFlightBySource.clear();
+  trendingEpoch += 1;
+
+  const ops: Promise<RedisInvalidationResult>[] = [
+    invalidateRedisHomeTrendingAudienceSignals(redisOverride),
+    invalidateRedisHomeTrending(redisOverride, "neon"),
+    invalidateRedisHomeTrending(redisOverride, "turso"),
+  ];
+  if (!options?.skipHero) {
+    ops.push(
+      import("@/lib/home-hero.server").then((m) =>
+        m.invalidateHomeHeroCacheAsync(redisOverride, { skipCandidates: true }),
+      ),
+    );
+  }
+
+  const settled = await Promise.allSettled(ops);
+  const errors: string[] = [];
+  for (const r of settled) {
+    if (r.status === "rejected") {
+      errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+    } else if (!r.value.ok) {
+      errors.push(r.value.error || "Falha ao invalidar sinais de audiência");
+    }
+  }
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
+}
+
+export async function invalidateHomeCalendarSignalsCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  calendarSignalsEpoch += 1;
+  ramCalendarSignals = null;
+  calendarSignalsInFlight = null;
+  return invalidateRedisHomeCalendarSignals(redisOverride);
 }
 
 export function invalidateHomeTrendingCache(options?: {
   skipHero?: boolean;
+  redisOverride?: RedisEvalClient | null;
+  sourceScope?: CatalogReadSource;
+  skipCandidates?: boolean;
 }): void {
-  invalidateHomeTrendingLocalCache();
-  scheduleRedisBackgroundWrite(
-    invalidateRedisHomeTrending(),
-    "invalidateRedisHomeTrending",
+  invalidateHomeTrendingLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
   );
+  const sources: CatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : ["neon", "turso"];
+  for (const src of sources) {
+    scheduleRedisBackgroundWrite(
+      invalidateRedisHomeTrending(options?.redisOverride, src),
+      `invalidateRedisHomeTrending:${src}`,
+    );
+    if (!options?.skipCandidates) {
+      scheduleRedisBackgroundWrite(
+        invalidateRedisHomeTrendingCatalogCandidates(options?.redisOverride, src),
+        `invalidateRedisHomeTrendingCatalogCandidates:${src}`,
+      );
+    }
+  }
   if (!options?.skipHero) {
     import("@/lib/home-hero.server")
-      .then((m) => m.invalidateHomeHeroCache())
+      .then((m) =>
+        m.invalidateHomeHeroCache({
+          redisOverride: options?.redisOverride,
+          sourceScope: options?.sourceScope,
+          skipCandidates: options?.skipCandidates,
+        }),
+      )
       .catch(() => {});
   }
 }
@@ -1005,29 +1206,62 @@ export async function invalidateHomeTrendingCacheAsync(
   redisOverride?: RedisEvalClient | null,
   options?: {
     skipHero?: boolean;
+    sourceScope?: CatalogReadSource;
+    skipCandidates?: boolean;
   },
 ): Promise<RedisInvalidationResult> {
-  invalidateHomeTrendingLocalCache();
-  const [trendingRes, heroRes] = await Promise.allSettled([
-    invalidateRedisHomeTrending(redisOverride),
-    ...(options?.skipHero
-      ? []
-      : [
-          import("@/lib/home-hero.server").then((m) =>
-            m.invalidateHomeHeroCacheAsync(redisOverride),
+  invalidateHomeTrendingLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
+  const targetSources: CatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : getConfiguredCatalogReadSource() === "turso"
+      ? ["turso", "neon"]
+      : ["neon", "turso"];
+
+  const trendingOps: Promise<RedisInvalidationResult>[] = targetSources.map((src) =>
+    invalidateRedisHomeTrending(redisOverride, src),
+  );
+  if (!options?.skipCandidates) {
+    for (const src of targetSources) {
+      trendingOps.push(
+        invalidateRedisHomeTrendingCatalogCandidates(redisOverride, src),
+      );
+    }
+  }
+
+  const [trendingSettled, heroRes] = await Promise.all([
+    Promise.allSettled(trendingOps),
+    options?.skipHero
+      ? Promise.resolve<PromiseSettledResult<RedisInvalidationResult> | null>(null)
+      : import("@/lib/home-hero.server")
+          .then((m) =>
+            m.invalidateHomeHeroCacheAsync(redisOverride, {
+              sourceScope: options?.sourceScope,
+              skipCandidates: options?.skipCandidates,
+            }),
+          )
+          .then(
+            (val): PromiseSettledResult<RedisInvalidationResult> => ({
+              status: "fulfilled",
+              value: val,
+            }),
+            (reason): PromiseSettledResult<RedisInvalidationResult> => ({
+              status: "rejected",
+              reason,
+            }),
           ),
-        ]),
   ]);
 
   const errors: string[] = [];
-  if (trendingRes.status === "rejected") {
-    errors.push(
-      trendingRes.reason instanceof Error
-        ? trendingRes.reason.message
-        : String(trendingRes.reason),
-    );
-  } else if (!trendingRes.value.ok) {
-    errors.push(trendingRes.value.error || "Falha ao invalidar home_trending");
+  for (const res of trendingSettled) {
+    if (res.status === "rejected") {
+      errors.push(
+        res.reason instanceof Error ? res.reason.message : String(res.reason),
+      );
+    } else if (!res.value.ok) {
+      errors.push(res.value.error || "Falha ao invalidar home_trending");
+    }
   }
 
   if (heroRes && heroRes.status === "rejected") {
@@ -1043,9 +1277,16 @@ export async function invalidateHomeTrendingCacheAsync(
 
 export function resetHomeTrendingTestState(): void {
   trendingEpoch = 0;
-  ramTrendingPayload = null;
-  staleTrendingPayload = null;
-  trendingInFlight = null;
+  ramTrendingPayloadBySource.clear();
+  staleTrendingPayloadBySource.clear();
+  trendingInFlightBySource.clear();
+  audienceSignalsEpoch = 0;
+  ramAudienceSignals = null;
+  audienceSignalsInFlight = null;
+  lastAudienceInvalidationAt = 0;
+  calendarSignalsEpoch = 0;
+  ramCalendarSignals = null;
+  calendarSignalsInFlight = null;
 }
 
 async function queryTrendingCatalogCandidatesFromNeon(): Promise<
@@ -1248,11 +1489,64 @@ async function queryTrendingCatalogCandidatesFromNeon(): Promise<
   return Array.isArray(rows) ? rows : [];
 }
 
-async function queryTrendingAudienceSignalsFromNeon(): Promise<
-  TrendingUserAnimeSignalRow[]
-> {
+export function hashAudienceUserDiscriminator(userId: string): string {
+  return createHash("sha256")
+    .update(`hikari:trending:aud:v1:${userId}`)
+    .digest("hex")
+    .slice(0, 24);
+}
+
+function sanitizeAudienceSignalsForRedis(
+  rows: readonly TrendingUserAnimeSignalRow[],
+): SanitizedTrendingAudienceSignal[] {
+  const dedup = new Map<string, SanitizedTrendingAudienceSignal>();
+  for (const row of rows) {
+    const rawUser = typeof row?.userId === "string" ? row.userId.trim() : "";
+    const cleanAnime = typeof row?.animeId === "string" ? row.animeId.trim() : "";
+    if (!rawUser || !cleanAnime) continue;
+
+    const p = toTrendingTimestampMs(row.playbackAt);
+    const g = toTrendingTimestampMs(row.progressAt);
+    const c = toTrendingTimestampMs(row.commentAt);
+    if (p <= 0 && g <= 0 && c <= 0) continue;
+
+    const u = hashAudienceUserDiscriminator(rawUser);
+    const key = `${u}\u0000${cleanAnime}`;
+    const prev = dedup.get(key);
+    if (prev) {
+      if (p > (prev.p ?? 0)) prev.p = p;
+      if (g > (prev.g ?? 0)) prev.g = g;
+      if (c > (prev.c ?? 0)) prev.c = c;
+    } else {
+      dedup.set(key, {
+        u,
+        a: cleanAnime,
+        ...(p > 0 ? { p } : {}),
+        ...(g > 0 ? { g } : {}),
+        ...(c > 0 ? { c } : {}),
+      });
+    }
+  }
+  return Array.from(dedup.values());
+}
+
+function hydrateAudienceSignalsFromRedis(
+  payload: HomeTrendingAudienceSignalsPayload,
+): TrendingUserAnimeSignalRow[] {
+  return payload.signals.map((sig) => ({
+    userId: sig.u,
+    animeId: sig.a,
+    playbackAt: typeof sig.p === "number" && sig.p > 0 ? sig.p : null,
+    progressAt: typeof sig.g === "number" && sig.g > 0 ? sig.g : null,
+    commentAt: typeof sig.c === "number" && sig.c > 0 ? sig.c : null,
+  }));
+}
+
+async function queryTrendingAudienceSignalsFromNeonWithStatus(
+  sqlOverride?: Sql,
+): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
   try {
-    const sql = await getSql();
+    const sql = sqlOverride ?? (await getSql());
     const rows = await sql.query<TrendingUserAnimeSignalRow>(
       `WITH raw_signals AS (
          SELECT
@@ -1301,14 +1595,521 @@ async function queryTrendingAudienceSignalsFromNeon(): Promise<
        GROUP BY "userId", "animeId";`,
     );
 
-    return Array.isArray(rows) ? rows : [];
+    return { ok: true, signals: Array.isArray(rows) ? rows : [] };
   } catch (err) {
     console.warn(
-      "[home-trending] Falha segura ao consultar sinais de audiência no Neon (continuando com catálogo):",
+      "[home-trending] Falha segura ao consultar sinais de audiência no Neon:",
       err instanceof Error ? err.message : err,
     );
-    return [];
+    return { ok: false, signals: [] };
   }
+}
+
+async function queryTrendingAudienceSignalsFromNeon(): Promise<
+  TrendingUserAnimeSignalRow[]
+> {
+  const res = await queryTrendingAudienceSignalsFromNeonWithStatus();
+  return res.signals;
+}
+
+export async function getTrendingAudienceSignalsWithCache(
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+    neonSqlOverride?: Sql;
+    queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
+    nowMs?: number;
+  },
+): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
+  const nowRealMs = Date.now();
+  const hasCustomOverride = Boolean(options?.queryAudienceSignalsOverride || options?.neonSqlOverride);
+
+  if (
+    !hasCustomOverride &&
+    ramAudienceSignals &&
+    nowRealMs - ramAudienceSignals.timestamp < AUDIENCE_SIGNALS_RAM_TTL_MS
+  ) {
+    return { ok: true, signals: ramAudienceSignals.signals };
+  }
+
+  if (!hasCustomOverride && audienceSignalsInFlight) {
+    return audienceSignalsInFlight;
+  }
+
+  const requestAudEpoch = audienceSignalsEpoch;
+
+  const runner = (async (): Promise<{
+    ok: boolean;
+    signals: TrendingUserAnimeSignalRow[];
+  }> => {
+    const redisRead = await getRedisHomeTrendingAudienceSignalsWithFence(
+      options?.redisOverride,
+    );
+    if (redisRead.status === "hit" && redisRead.payload) {
+      const hydrated = hydrateAudienceSignalsFromRedis(redisRead.payload);
+      if (!hasCustomOverride && requestAudEpoch === audienceSignalsEpoch) {
+        ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
+      }
+      return { ok: true, signals: hydrated };
+    }
+
+    let rawResult: { ok: boolean; signals: TrendingUserAnimeSignalRow[] };
+    if (options?.queryAudienceSignalsOverride) {
+      try {
+        const overridden = await options.queryAudienceSignalsOverride();
+        rawResult = { ok: true, signals: Array.isArray(overridden) ? overridden : [] };
+      } catch (err) {
+        console.warn(
+          "[home-trending] Falha segura no provedor de sinais de audiência:",
+          err instanceof Error ? err.message : err,
+        );
+        rawResult = { ok: false, signals: [] };
+      }
+    } else {
+      rawResult = await queryTrendingAudienceSignalsFromNeonWithStatus(
+        options?.neonSqlOverride,
+      );
+    }
+
+    if (!rawResult.ok) {
+      // Nunca grava erro ou resultado degradado em cache RAM/Redis
+      return { ok: false, signals: [] };
+    }
+
+    const sanitized = sanitizeAudienceSignalsForRedis(rawResult.signals);
+    const hydrated: TrendingUserAnimeSignalRow[] = sanitized.map((sig) => ({
+      userId: sig.u,
+      animeId: sig.a,
+      playbackAt: sig.p ?? null,
+      progressAt: sig.g ?? null,
+      commentAt: sig.c ?? null,
+    }));
+
+    if (requestAudEpoch === audienceSignalsEpoch) {
+      if (!hasCustomOverride) {
+        ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
+      }
+      const activeFence =
+        redisRead.status === "miss"
+          ? redisRead.fence
+          : redisRead.status === "failed"
+            ? null
+            : redisRead.fence ?? undefined;
+      if (activeFence !== null && activeFence !== undefined) {
+        const payload: HomeTrendingAudienceSignalsPayload = {
+          v: 1,
+          env: resolveTrendingEnvironmentName(),
+          generatedAt: options?.nowMs ?? Date.now(),
+          windowDays: TRENDING_AUDIENCE_WINDOW_DAYS,
+          signals: sanitized,
+        };
+        scheduleRedisBackgroundWrite(
+          setRedisHomeTrendingAudienceSignals(
+            payload,
+            activeFence,
+            options?.redisOverride,
+          ),
+          "setRedisHomeTrendingAudienceSignals",
+        );
+      }
+    }
+
+    return { ok: true, signals: hydrated };
+  })();
+
+  if (hasCustomOverride) {
+    return runner;
+  }
+
+  audienceSignalsInFlight = runner;
+  try {
+    return await runner;
+  } finally {
+    if (audienceSignalsInFlight === runner) {
+      audienceSignalsInFlight = null;
+    }
+  }
+}
+
+function buildCalendarByAnimeIdMap(
+  entries: readonly HomeCalendarSignalEntry[],
+): Map<string, HomeCalendarSignalEntry> {
+  const byAnimeId = new Map<string, HomeCalendarSignalEntry>();
+  for (const entry of entries) {
+    const id = typeof entry?.animeId === "string" ? entry.animeId.trim() : "";
+    if (!id) continue;
+    const prev = byAnimeId.get(id);
+    if (prev) {
+      prev.hasTodayAiringSchedule =
+        prev.hasTodayAiringSchedule || Boolean(entry.hasTodayAiringSchedule);
+      prev.hasWeekAiringSchedule =
+        prev.hasWeekAiringSchedule || Boolean(entry.hasWeekAiringSchedule);
+      prev.hasTodayWeeklyRecurrence =
+        prev.hasTodayWeeklyRecurrence || Boolean(entry.hasTodayWeeklyRecurrence);
+      prev.hasActiveWeeklyRecurrence =
+        prev.hasActiveWeeklyRecurrence || Boolean(entry.hasActiveWeeklyRecurrence);
+      if (
+        typeof entry.todayAiringAtEpoch === "number" &&
+        Number.isFinite(entry.todayAiringAtEpoch)
+      ) {
+        prev.todayAiringAtEpoch =
+          prev.todayAiringAtEpoch !== null
+            ? Math.min(prev.todayAiringAtEpoch, entry.todayAiringAtEpoch)
+            : entry.todayAiringAtEpoch;
+      }
+    } else {
+      byAnimeId.set(id, {
+        animeId: id,
+        hasTodayAiringSchedule: Boolean(entry.hasTodayAiringSchedule),
+        hasWeekAiringSchedule: Boolean(entry.hasWeekAiringSchedule),
+        hasTodayWeeklyRecurrence: Boolean(entry.hasTodayWeeklyRecurrence),
+        hasActiveWeeklyRecurrence: Boolean(entry.hasActiveWeeklyRecurrence),
+        todayAiringAtEpoch:
+          typeof entry.todayAiringAtEpoch === "number" &&
+          Number.isFinite(entry.todayAiringAtEpoch)
+            ? entry.todayAiringAtEpoch
+            : null,
+      });
+    }
+  }
+  return byAnimeId;
+}
+
+export function mergeMatchedCalendarSignalsForRow(
+  row: {
+    id: string;
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+  },
+  byAnimeId: Map<string, HomeCalendarSignalEntry>,
+): HomeCalendarSignalEntry | null {
+  if (byAnimeId.size === 0) return null;
+  const aliases = buildRowAliasKeys(row);
+  let merged: HomeCalendarSignalEntry | null = null;
+  for (const key of aliases) {
+    const entry = byAnimeId.get(key);
+    if (!entry) continue;
+    if (!merged) {
+      merged = { ...entry };
+    } else {
+      merged.hasTodayAiringSchedule =
+        merged.hasTodayAiringSchedule || entry.hasTodayAiringSchedule;
+      merged.hasWeekAiringSchedule =
+        merged.hasWeekAiringSchedule || entry.hasWeekAiringSchedule;
+      merged.hasTodayWeeklyRecurrence =
+        merged.hasTodayWeeklyRecurrence || entry.hasTodayWeeklyRecurrence;
+      merged.hasActiveWeeklyRecurrence =
+        merged.hasActiveWeeklyRecurrence || entry.hasActiveWeeklyRecurrence;
+      if (entry.todayAiringAtEpoch !== null) {
+        merged.todayAiringAtEpoch =
+          merged.todayAiringAtEpoch !== null
+            ? Math.min(merged.todayAiringAtEpoch, entry.todayAiringAtEpoch)
+            : entry.todayAiringAtEpoch;
+      }
+    }
+  }
+  return merged;
+}
+
+async function queryCalendarSignalsFromNeonWithStatus(
+  nowMs: number,
+  sqlOverride?: Sql,
+): Promise<{ ok: boolean; entries: HomeCalendarSignalEntry[] }> {
+  try {
+    const sql = sqlOverride ?? (await getSql());
+    const todayRange = getTodayRangeSaoPaulo(new Date(nowMs));
+    const todayWeekday = getWeekdaySaoPaulo(todayRange.todayKey);
+    const weekStartSec = todayRange.startTimestamp - 86400;
+    const weekEndSec = todayRange.endTimestamp + 6 * 86400;
+
+    const rows = await sql.query<HomeCalendarSignalEntry>(
+      `WITH airing_stats AS (
+         SELECT
+           s."animeId",
+           BOOL_OR(s."airingAt" >= to_timestamp($1) AND s."airingAt" <= to_timestamp($2)) AS "hasTodayAiringSchedule",
+           true AS "hasWeekAiringSchedule",
+           MIN(
+             CASE
+               WHEN s."airingAt" >= to_timestamp($1) AND s."airingAt" <= to_timestamp($2)
+                 THEN EXTRACT(EPOCH FROM s."airingAt")
+               ELSE NULL
+             END
+           )::double precision AS "todayAiringAtEpoch"
+         FROM "catalog_airing_schedule" s
+         WHERE s."airingAt" >= to_timestamp($3)
+           AND s."airingAt" <= to_timestamp($4)
+         GROUP BY s."animeId"
+       ),
+       recurrence_stats AS (
+         SELECT
+           r."animeId",
+           BOOL_OR(r."dayOfWeek" = $5) AS "hasTodayWeeklyRecurrence",
+           true AS "hasActiveWeeklyRecurrence"
+         FROM "catalog_weekly_recurrence" r
+         WHERE r."active" = true
+           AND r."timezone" = $6
+         GROUP BY r."animeId"
+       )
+       SELECT
+         COALESCE(airing_stats."animeId", recurrence_stats."animeId") AS "animeId",
+         COALESCE(airing_stats."hasTodayAiringSchedule", false) AS "hasTodayAiringSchedule",
+         COALESCE(airing_stats."hasWeekAiringSchedule", false) AS "hasWeekAiringSchedule",
+         COALESCE(recurrence_stats."hasTodayWeeklyRecurrence", false) AS "hasTodayWeeklyRecurrence",
+         COALESCE(recurrence_stats."hasActiveWeeklyRecurrence", false) AS "hasActiveWeeklyRecurrence",
+         airing_stats."todayAiringAtEpoch"
+       FROM airing_stats
+       FULL OUTER JOIN recurrence_stats
+         ON recurrence_stats."animeId" = airing_stats."animeId";`,
+      [
+        todayRange.startTimestamp,
+        todayRange.endTimestamp,
+        weekStartSec,
+        weekEndSec,
+        todayWeekday,
+        CALENDAR_TIMEZONE,
+      ],
+    );
+
+    return { ok: true, entries: Array.isArray(rows) ? rows : [] };
+  } catch (err) {
+    console.warn(
+      "[home-trending] Falha segura ao consultar sinais de calendário no Neon:",
+      err instanceof Error ? err.message : err,
+    );
+    return { ok: false, entries: [] };
+  }
+}
+
+export async function resolveHomeCalendarSignalsWithCache(
+  nowMs = Date.now(),
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+    neonSqlOverride?: Sql;
+    queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
+  },
+): Promise<ResolvedHomeCalendarSignals> {
+  const dayKey = getTodayRangeSaoPaulo(new Date(nowMs)).todayKey;
+  const nowRealMs = Date.now();
+  const hasCustomOverride = Boolean(options?.queryCalendarSignalsOverride || options?.neonSqlOverride);
+
+  if (
+    !hasCustomOverride &&
+    ramCalendarSignals &&
+    ramCalendarSignals.dayKey === dayKey &&
+    nowRealMs - ramCalendarSignals.timestamp < CALENDAR_SIGNALS_RAM_TTL_MS
+  ) {
+    return {
+      ok: true,
+      dayKey,
+      entries: ramCalendarSignals.entries,
+      byAnimeId: ramCalendarSignals.byAnimeId,
+    };
+  }
+
+  if (!hasCustomOverride && calendarSignalsInFlight) {
+    const inflightRes = await calendarSignalsInFlight;
+    if (inflightRes.dayKey === dayKey) {
+      return inflightRes;
+    }
+  }
+
+  const requestCalEpoch = calendarSignalsEpoch;
+
+  const runner = (async (): Promise<ResolvedHomeCalendarSignals> => {
+    const redisRead = await getRedisHomeCalendarSignalsWithFence(
+      dayKey,
+      options?.redisOverride,
+    );
+    if (redisRead.status === "hit" && redisRead.payload) {
+      const byAnimeId = buildCalendarByAnimeIdMap(redisRead.payload.entries);
+      const entries = Array.from(byAnimeId.values());
+      if (!hasCustomOverride && requestCalEpoch === calendarSignalsEpoch) {
+        ramCalendarSignals = {
+          dayKey,
+          entries,
+          byAnimeId,
+          timestamp: Date.now(),
+        };
+      }
+      return { ok: true, dayKey, entries, byAnimeId };
+    }
+
+    let rawResult: { ok: boolean; entries: HomeCalendarSignalEntry[] };
+    if (options?.queryCalendarSignalsOverride) {
+      try {
+        const overridden = await options.queryCalendarSignalsOverride();
+        rawResult = { ok: true, entries: Array.isArray(overridden) ? overridden : [] };
+      } catch (err) {
+        console.warn(
+          "[home-trending] Falha segura no provedor de sinais de calendário:",
+          err instanceof Error ? err.message : err,
+        );
+        rawResult = { ok: false, entries: [] };
+      }
+    } else {
+      rawResult = await queryCalendarSignalsFromNeonWithStatus(
+        nowMs,
+        options?.neonSqlOverride,
+      );
+    }
+
+    if (!rawResult.ok) {
+      // Nunca grava falha de calendário em cache RAM/Redis
+      return {
+        ok: false,
+        dayKey,
+        entries: [],
+        byAnimeId: new Map(),
+      };
+    }
+
+    const byAnimeId = buildCalendarByAnimeIdMap(rawResult.entries);
+    const entries = Array.from(byAnimeId.values());
+
+    if (requestCalEpoch === calendarSignalsEpoch) {
+      if (!hasCustomOverride) {
+        ramCalendarSignals = {
+          dayKey,
+          entries,
+          byAnimeId,
+          timestamp: Date.now(),
+        };
+      }
+      const activeFence =
+        redisRead.status === "miss"
+          ? redisRead.fence
+          : redisRead.status === "failed"
+            ? null
+            : redisRead.fence ?? undefined;
+      if (activeFence !== null && activeFence !== undefined) {
+        const payload: HomeCalendarSignalsPayload = {
+          v: 1,
+          env: resolveTrendingEnvironmentName(),
+          dayKey,
+          generatedAt: nowMs,
+          entries,
+        };
+        scheduleRedisBackgroundWrite(
+          setRedisHomeCalendarSignals(payload, activeFence, options?.redisOverride),
+          "setRedisHomeCalendarSignals",
+        );
+      }
+    }
+
+    return { ok: true, dayKey, entries, byAnimeId };
+  })();
+
+  if (hasCustomOverride) {
+    return runner;
+  }
+
+  calendarSignalsInFlight = runner;
+  try {
+    return await runner;
+  } finally {
+    if (calendarSignalsInFlight === runner) {
+      calendarSignalsInFlight = null;
+    }
+  }
+}
+
+async function queryTrendingCatalogCandidatesForTurso(params: {
+  nowMs: number;
+  calendarRes: ResolvedHomeCalendarSignals;
+  audienceSignals: readonly TrendingUserAnimeSignalRow[];
+  redisOverride?: RedisEvalClient | null;
+  tursoOptions?: TursoCatalogReadOptions;
+}): Promise<TrendingCatalogAnimeCandidateRow[]> {
+  const { nowMs, calendarRes, audienceSignals, redisOverride, tursoOptions } = params;
+  const dayKey = getTodayRangeSaoPaulo(new Date(nowMs)).todayKey;
+  const currentSeason = currentAnimeSeason(new Date(nowMs));
+
+  const targetIdSet = new Set<string>();
+  for (const entry of calendarRes.entries) {
+    if (entry.animeId) targetIdSet.add(entry.animeId);
+  }
+  for (const sig of audienceSignals) {
+    const aid = typeof sig.animeId === "string" ? sig.animeId.trim() : "";
+    if (aid) targetIdSet.add(aid);
+  }
+
+  let baseRows: PublicTrendingCatalogCandidateCacheRow[] | null = null;
+  const candRead = await getRedisHomeTrendingCatalogCandidatesWithFence(
+    dayKey,
+    redisOverride,
+    "turso",
+  );
+  if (candRead.status === "hit" && candRead.payload) {
+    baseRows = candRead.payload.rows;
+  } else {
+    baseRows = await getTursoHomeTrendingCatalogCandidates(
+      {
+        currentSeason: currentSeason.season,
+        currentYear: currentSeason.year,
+        nowMs,
+        onlyBasePool: true,
+      },
+      tursoOptions,
+    );
+    const candFence =
+      candRead.status === "miss"
+        ? candRead.fence
+        : candRead.status === "failed"
+          ? null
+          : candRead.fence ?? undefined;
+    if (candFence !== null && candFence !== undefined) {
+      const cachePayload: HomeTrendingCatalogCandidatesPayload = {
+        v: 1,
+        env: resolveTrendingEnvironmentName(),
+        source: "turso",
+        dayKey,
+        generatedAt: nowMs,
+        rows: baseRows,
+      };
+      scheduleRedisBackgroundWrite(
+        setRedisHomeTrendingCatalogCandidates(
+          cachePayload,
+          candFence,
+          redisOverride,
+          "turso",
+        ),
+        "setRedisHomeTrendingCatalogCandidates:turso",
+      );
+    }
+  }
+
+  const coveredKeys = new Set<string>();
+  const mergedById = new Map<string, PublicTrendingCatalogCandidateCacheRow>();
+  for (const row of baseRows) {
+    mergedById.set(row.id, row);
+    for (const k of buildRowAliasKeys(row)) {
+      coveredKeys.add(k);
+    }
+  }
+
+  const missingIds = Array.from(targetIdSet).filter((id) => !coveredKeys.has(id));
+  if (missingIds.length > 0) {
+    const extraRows = await getTursoHomeTrendingCatalogCandidatesByIds(
+      missingIds,
+      tursoOptions,
+    );
+    for (const row of extraRows) {
+      if (!mergedById.has(row.id)) {
+        mergedById.set(row.id, row);
+      }
+    }
+  }
+
+  return Array.from(mergedById.values()).map((row) => {
+    const cal = mergeMatchedCalendarSignalsForRow(row, calendarRes.byAnimeId);
+    return {
+      ...row,
+      hasTodayAiringSchedule: cal?.hasTodayAiringSchedule ?? false,
+      hasWeekAiringSchedule: cal?.hasWeekAiringSchedule ?? false,
+      hasTodayWeeklyRecurrence: cal?.hasTodayWeeklyRecurrence ?? false,
+      hasActiveWeeklyRecurrence: cal?.hasActiveWeeklyRecurrence ?? false,
+    };
+  });
 }
 
 export interface HomeTrendingDeps {
@@ -1337,6 +2138,15 @@ const defaultHomeTrendingDeps: HomeTrendingDeps = {
   queryAudienceSignals: queryTrendingAudienceSignalsFromNeon,
 };
 
+export interface GetHomeTrendingOptions {
+  redisOverride?: RedisEvalClient | null;
+  sourceOverride?: CatalogReadSource;
+  tursoOptions?: TursoCatalogReadOptions;
+  neonSqlOverride?: Sql;
+  queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
+  queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
+}
+
 export interface HomeTrendingResult {
   ok: boolean;
   items: SlimAnime[];
@@ -1344,10 +2154,18 @@ export interface HomeTrendingResult {
 
 async function resolveSafeTrendingVisibilityContext(
   redisOverride?: RedisEvalClient | null,
+  activeSource: CatalogReadSource = "neon",
+  tursoOptions?: TursoCatalogReadOptions,
 ): Promise<VisibilityIndexContext> {
   try {
+    if (activeSource === "turso" && tursoOptions?.visCtx) {
+      return tursoOptions.visCtx;
+    }
     return await getServerPublicVisibilityContext(undefined, { redisOverride });
-  } catch {
+  } catch (err) {
+    if (activeSource === "turso") {
+      throw err;
+    }
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
 }
@@ -1355,47 +2173,71 @@ async function resolveSafeTrendingVisibilityContext(
 export async function getHomeTrendingPayloadWithDeps(
   deps: HomeTrendingDeps = defaultHomeTrendingDeps,
   nowMs = Date.now(),
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: GetHomeTrendingOptions,
 ): Promise<HomeTrendingPayload | null> {
   const currentDayKey = getTodayRangeSaoPaulo(new Date(nowMs)).todayKey;
   const currentEnv = resolveTrendingEnvironmentName();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
+  const activeSource = resolveTrendingActiveSource(options?.sourceOverride);
+  const isDefaultRuntimeDeps =
+    deps === defaultHomeTrendingDeps ||
+    (deps.queryCatalog === defaultHomeTrendingDeps.queryCatalog &&
+      deps.queryAudienceSignals === defaultHomeTrendingDeps.queryAudienceSignals);
 
+  const ramEntry = ramTrendingPayloadBySource.get(activeSource);
   if (
-    ramTrendingPayload &&
-    (ramTrendingPayload as { visEpoch?: number }).visEpoch === currentVisEpoch &&
-    nowMs - ramTrendingPayload.timestamp < TRENDING_RAM_CACHE_TTL_MS &&
-    ramTrendingPayload.payload.v === HOME_TRENDING_PAYLOAD_VERSION &&
-    ramTrendingPayload.payload.env === currentEnv &&
-    getTodayRangeSaoPaulo(new Date(ramTrendingPayload.payload.generatedAt)).todayKey ===
+    ramEntry &&
+    ramEntry.visEpoch === currentVisEpoch &&
+    nowMs - ramEntry.timestamp < TRENDING_RAM_CACHE_TTL_MS &&
+    ramEntry.payload.v === HOME_TRENDING_PAYLOAD_VERSION &&
+    ramEntry.payload.env === currentEnv &&
+    (ramEntry.payload.source === undefined || ramEntry.payload.source === activeSource) &&
+    getTodayRangeSaoPaulo(new Date(ramEntry.payload.generatedAt)).todayKey ===
       currentDayKey
   ) {
     emitCacheDiagnostic({
       domain: "home_trending",
       event: "l1_hit",
-      count: ramTrendingPayload.payload.items.length,
+      count: ramEntry.payload.items.length,
     });
-    return ramTrendingPayload.payload;
+    return ramEntry.payload;
   }
 
-  if (trendingInFlight) {
-    return trendingInFlight;
+  const existingInFlight = trendingInFlightBySource.get(activeSource);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const requestEpoch = trendingEpoch;
   const visEpochBeforeRead = currentVisEpoch;
   let flightRef: Promise<HomeTrendingPayload | null> | null = null;
 
+  const readRedisTrendingFn =
+    deps === defaultHomeTrendingDeps
+      ? () => getRedisHomeTrendingWithFence(options?.redisOverride, activeSource)
+      : deps.getRedisTrending;
+  const setRedisTrendingFn =
+    deps === defaultHomeTrendingDeps
+      ? (payload: HomeTrendingPayload, fence?: string | null) =>
+          setRedisHomeTrending(payload, fence, options?.redisOverride, activeSource)
+      : deps.setRedisTrending;
+
   const currentFlight = (async (): Promise<HomeTrendingPayload | null> => {
     const startMs = performance.now();
     try {
-      const visCtx = await resolveSafeTrendingVisibilityContext(options?.redisOverride);
-      const redisRead = await deps.getRedisTrending();
+      const visCtx = await resolveSafeTrendingVisibilityContext(
+        options?.redisOverride,
+        activeSource,
+        options?.tursoOptions,
+      );
+      const redisRead = await readRedisTrendingFn();
       if (
         redisRead.status === "hit" &&
         redisRead.payload &&
         redisRead.payload.v === HOME_TRENDING_PAYLOAD_VERSION &&
         redisRead.payload.env === currentEnv &&
+        (redisRead.payload.source === undefined ||
+          redisRead.payload.source === activeSource) &&
         redisRead.payload.items.length > 0 &&
         getTodayRangeSaoPaulo(new Date(redisRead.payload.generatedAt)).todayKey ===
           currentDayKey
@@ -1408,11 +2250,12 @@ export async function getHomeTrendingPayloadWithDeps(
           requestEpoch === trendingEpoch &&
           visEpochBeforeRead === getSharedPublicVisibilityEpoch()
         ) {
-          staleTrendingPayload = filteredRedisPayload;
-          ramTrendingPayload = Object.assign(
-            { payload: filteredRedisPayload, timestamp: Date.now() },
-            { visEpoch: visEpochBeforeRead },
-          );
+          staleTrendingPayloadBySource.set(activeSource, filteredRedisPayload);
+          ramTrendingPayloadBySource.set(activeSource, {
+            payload: filteredRedisPayload,
+            timestamp: Date.now(),
+            visEpoch: visEpochBeforeRead,
+          });
         }
         emitCacheDiagnostic({
           domain: "home_trending",
@@ -1437,22 +2280,90 @@ export async function getHomeTrendingPayloadWithDeps(
             : redisRead.fence ?? undefined;
 
       const dbStart = performance.now();
-      const [catalogRows, badgesLookup, audienceSignals] = await Promise.all([
-        deps.queryCatalog(),
-        deps.queryBadges().catch(() => ({
-          byId: new Map(),
-          byAnilistId: new Map(),
-          byMalId: new Map(),
-          byKitsuId: new Map(),
-        })),
-        deps
-          .queryAudienceSignals()
-          .catch(() => [] as TrendingUserAnimeSignalRow[]),
-      ]);
+      let catalogRows: TrendingCatalogAnimeCandidateRow[];
+      let badgesLookup: AnimeRecentBadgesLookup;
+      let audienceSignals: TrendingUserAnimeSignalRow[];
+      let hasDegradedNeonSignals = false;
+
+      if (isDefaultRuntimeDeps && activeSource === "turso") {
+        const [calendarRes, audienceRes, badgesRes] = await Promise.all([
+          resolveHomeCalendarSignalsWithCache(nowMs, {
+            redisOverride: options?.redisOverride,
+            neonSqlOverride: options?.neonSqlOverride,
+            queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+          }),
+          getTrendingAudienceSignalsWithCache({
+            redisOverride: options?.redisOverride,
+            neonSqlOverride: options?.neonSqlOverride,
+            queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+            nowMs,
+          }),
+          deps.queryBadges().catch(() => ({
+            byId: new Map(),
+            byAnilistId: new Map(),
+            byMalId: new Map(),
+            byKitsuId: new Map(),
+          })),
+        ]);
+
+        if (!calendarRes.ok || !audienceRes.ok) {
+          hasDegradedNeonSignals = true;
+        }
+
+        audienceSignals = audienceRes.signals;
+        badgesLookup = badgesRes;
+
+        // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
+        catalogRows = await queryTrendingCatalogCandidatesForTurso({
+          nowMs,
+          calendarRes,
+          audienceSignals,
+          redisOverride: options?.redisOverride,
+          tursoOptions: options?.tursoOptions,
+        });
+      } else if (isDefaultRuntimeDeps) {
+        const [catRows, badgesRes, audienceRes] = await Promise.all([
+          deps.queryCatalog(),
+          deps.queryBadges().catch(() => ({
+            byId: new Map(),
+            byAnilistId: new Map(),
+            byMalId: new Map(),
+            byKitsuId: new Map(),
+          })),
+          getTrendingAudienceSignalsWithCache({
+            redisOverride: options?.redisOverride,
+            neonSqlOverride: options?.neonSqlOverride,
+            queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+            nowMs,
+          }),
+        ]);
+        if (!audienceRes.ok) {
+          hasDegradedNeonSignals = true;
+        }
+        catalogRows = catRows;
+        badgesLookup = badgesRes;
+        audienceSignals = audienceRes.signals;
+      } else {
+        const [catRows, badgesRes, audRows] = await Promise.all([
+          deps.queryCatalog(),
+          deps.queryBadges().catch(() => ({
+            byId: new Map(),
+            byAnilistId: new Map(),
+            byMalId: new Map(),
+            byKitsuId: new Map(),
+          })),
+          deps
+            .queryAudienceSignals()
+            .catch(() => [] as TrendingUserAnimeSignalRow[]),
+        ]);
+        catalogRows = catRows;
+        badgesLookup = badgesRes;
+        audienceSignals = audRows;
+      }
 
       emitCacheDiagnostic({
         domain: "home_trending",
-        event: "neon_query",
+        event: activeSource === "turso" ? "turso_query" : "neon_query",
         count: catalogRows.length,
         durationMs: performance.now() - dbStart,
       });
@@ -1469,17 +2380,20 @@ export async function getHomeTrendingPayloadWithDeps(
         const emptyPayload: HomeTrendingPayload = {
           v: HOME_TRENDING_PAYLOAD_VERSION,
           env: currentEnv,
+          source: activeSource,
           generatedAt: nowMs,
           items: [],
         };
         if (
+          !hasDegradedNeonSignals &&
           requestEpoch === trendingEpoch &&
           visEpochBeforeRead === getSharedPublicVisibilityEpoch()
         ) {
-          ramTrendingPayload = Object.assign(
-            { payload: emptyPayload, timestamp: Date.now() },
-            { visEpoch: visEpochBeforeRead },
-          );
+          ramTrendingPayloadBySource.set(activeSource, {
+            payload: emptyPayload,
+            timestamp: Date.now(),
+            visEpoch: visEpochBeforeRead,
+          });
         }
         return emptyPayload;
       }
@@ -1488,20 +2402,23 @@ export async function getHomeTrendingPayloadWithDeps(
         scored,
         nowMs,
         MAX_HOME_TRENDING_CACHE_ITEMS,
+        activeSource,
       );
 
       if (
+        !hasDegradedNeonSignals &&
         requestEpoch === trendingEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {
-        staleTrendingPayload = payload;
-        ramTrendingPayload = Object.assign(
-          { payload, timestamp: Date.now() },
-          { visEpoch: visEpochBeforeRead },
-        );
+        staleTrendingPayloadBySource.set(activeSource, payload);
+        ramTrendingPayloadBySource.set(activeSource, {
+          payload,
+          timestamp: Date.now(),
+          visEpoch: visEpochBeforeRead,
+        });
         if (payload.items.length > 0) {
           deps.scheduleWrite(
-            deps.setRedisTrending(payload, activeFence),
+            setRedisTrendingFn(payload, activeFence),
             "setRedisHomeTrending",
           );
         }
@@ -1516,24 +2433,38 @@ export async function getHomeTrendingPayloadWithDeps(
       return payload;
     } catch (err) {
       console.warn(
-        "[home-trending] Falha segura ao montar ranking Em Alta (usando reserva stale se disponível):",
+        `[home-trending] Falha segura ao montar ranking Em Alta (${activeSource}):`,
         err instanceof Error ? err.message : err,
       );
-      if (!staleTrendingPayload) return null;
-      const visCtx = await resolveSafeTrendingVisibilityContext(options?.redisOverride);
-      return {
-        ...staleTrendingPayload,
-        items: filterPublicAnimes(staleTrendingPayload.items, visCtx),
-      };
+      const stale = staleTrendingPayloadBySource.get(activeSource);
+      if (
+        !stale ||
+        getTodayRangeSaoPaulo(new Date(stale.generatedAt)).todayKey !== currentDayKey
+      ) {
+        return null;
+      }
+      try {
+        const visCtx = await resolveSafeTrendingVisibilityContext(
+          options?.redisOverride,
+          activeSource,
+          options?.tursoOptions,
+        );
+        return {
+          ...stale,
+          items: filterPublicAnimes(stale.items, visCtx),
+        };
+      } catch {
+        return null;
+      }
     } finally {
-      if (trendingInFlight === flightRef) {
-        trendingInFlight = null;
+      if (trendingInFlightBySource.get(activeSource) === flightRef) {
+        trendingInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  trendingInFlight = currentFlight;
+  trendingInFlightBySource.set(activeSource, currentFlight);
   return currentFlight;
 }
 
@@ -1541,15 +2472,18 @@ export async function getHomeTrendingItemsWithDeps(
   deps: HomeTrendingDeps = defaultHomeTrendingDeps,
   nowMs = Date.now(),
   maxItems = MAX_HOME_TRENDING_ITEMS,
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: GetHomeTrendingOptions,
 ): Promise<SlimAnime[]> {
+  const activeSource = resolveTrendingActiveSource(options?.sourceOverride);
   const effectiveDeps: HomeTrendingDeps =
-    deps === defaultHomeTrendingDeps && options?.redisOverride !== undefined
+    deps === defaultHomeTrendingDeps &&
+    (options?.redisOverride !== undefined || options?.sourceOverride !== undefined)
       ? {
           ...defaultHomeTrendingDeps,
-          getRedisTrending: () => getRedisHomeTrendingWithFence(options.redisOverride),
+          getRedisTrending: () =>
+            getRedisHomeTrendingWithFence(options?.redisOverride, activeSource),
           setRedisTrending: (payload, fence) =>
-            setRedisHomeTrending(payload, fence, options.redisOverride),
+            setRedisHomeTrending(payload, fence, options?.redisOverride, activeSource),
         }
       : deps;
   const payload = await getHomeTrendingPayloadWithDeps(effectiveDeps, nowMs, options);
@@ -1563,15 +2497,17 @@ export async function getHomeTrendingItemsWithDeps(
 export async function getHomeTrendingResult(
   nowMs = Date.now(),
   maxItems = MAX_HOME_TRENDING_ITEMS,
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: GetHomeTrendingOptions,
 ): Promise<HomeTrendingResult> {
+  const activeSource = resolveTrendingActiveSource(options?.sourceOverride);
   const effectiveDeps: HomeTrendingDeps =
-    options?.redisOverride !== undefined
+    options?.redisOverride !== undefined || options?.sourceOverride !== undefined
       ? {
           ...defaultHomeTrendingDeps,
-          getRedisTrending: () => getRedisHomeTrendingWithFence(options.redisOverride),
+          getRedisTrending: () =>
+            getRedisHomeTrendingWithFence(options?.redisOverride, activeSource),
           setRedisTrending: (payload, fence) =>
-            setRedisHomeTrending(payload, fence, options.redisOverride),
+            setRedisHomeTrending(payload, fence, options?.redisOverride, activeSource),
         }
       : defaultHomeTrendingDeps;
   const payload = await getHomeTrendingPayloadWithDeps(effectiveDeps, nowMs, options);
@@ -1587,7 +2523,7 @@ export async function getHomeTrendingResult(
 
 export async function getHomeTrendingItems(
   nowMs = Date.now(),
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: GetHomeTrendingOptions,
 ): Promise<SlimAnime[]> {
   return getHomeTrendingItemsWithDeps(
     defaultHomeTrendingDeps,

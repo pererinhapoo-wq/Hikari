@@ -975,6 +975,12 @@ export const Route = createFileRoute("/api/comments")({
             userReaction: null,
           };
 
+          void import("@/lib/home-trending.server")
+            .then((m) =>
+              m.invalidateHomeTrendingAudienceSignalsCache({ skipDebounce: true }),
+            )
+            .catch(() => {});
+
           return Response.json(
             { comment: createdComment },
             { status: 201 },

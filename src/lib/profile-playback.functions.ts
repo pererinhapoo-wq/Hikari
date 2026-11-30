@@ -588,12 +588,23 @@ export async function executeHeartbeatEpisodeProgress(
     throw new Error("Sessão de reprodução inválida ou expirada.");
   }
 
+  const accTime = Number(result.accumulatedTime) || 0;
+  if (result.completed || (accTime >= 60 && accTime < 90)) {
+    void import("@/lib/home-trending.server")
+      .then((m) =>
+        m.invalidateHomeTrendingAudienceSignalsCache(
+          result.completed ? { skipDebounce: true } : undefined,
+        ),
+      )
+      .catch(() => {});
+  }
+
   return {
     success: true,
     animeId: targetAnimeId,
     currentTime: Number(result.currentTime) || 0,
     duration: result.duration !== null ? Number(result.duration) : null,
-    accumulatedTime: Number(result.accumulatedTime) || 0,
+    accumulatedTime: accTime,
     completed: Boolean(result.completed),
     episodesWatched: result.episodesWatched !== null ? Number(result.episodesWatched) : undefined,
   };

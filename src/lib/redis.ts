@@ -4478,14 +4478,20 @@ export function resolveHeroEnvironmentName(): string {
   return "development";
 }
 
-export function getHeroRedisKey(envName?: string): string {
+export function getHeroRedisKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
   const env = envName || resolveHeroEnvironmentName();
-  return `hikari:${env}:home:hero-banner:v4`;
+  return resolveCatalogScopedRedisKey(`hikari:${env}:home:hero-banner:v4`, sourceScope);
 }
 
-export function getHeroGenKey(envName?: string): string {
+export function getHeroGenKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
   const env = envName || resolveHeroEnvironmentName();
-  return `hikari:${env}:home:hero-banner:gen:v4`;
+  return resolveCatalogScopedRedisKey(`hikari:${env}:home:hero-banner:gen:v4`, sourceScope);
 }
 
 export type HeroBannerBucket =
@@ -4511,6 +4517,7 @@ export interface HeroBannerPoolItem {
 export interface HeroBannerPoolPayload {
   v: typeof HERO_BANNER_PAYLOAD_VERSION;
   env?: string;
+  source?: RedisCatalogReadSource;
   generatedAt: number;
   items: HeroBannerPoolItem[];
 }
@@ -4521,7 +4528,11 @@ export interface RedisHeroBannerPoolReadResult {
   fence: string | null;
 }
 
-function isValidHeroBannerPoolPayload(raw: unknown, currentEnv?: string): raw is HeroBannerPoolPayload {
+function isValidHeroBannerPoolPayload(
+  raw: unknown,
+  currentEnv?: string,
+  expectedSource?: RedisCatalogReadSource,
+): raw is HeroBannerPoolPayload {
   if (!raw || typeof raw !== "object") return false;
   const candidate = raw as Partial<HeroBannerPoolPayload>;
   if (candidate.v !== HERO_BANNER_PAYLOAD_VERSION) {
@@ -4531,6 +4542,20 @@ function isValidHeroBannerPoolPayload(raw: unknown, currentEnv?: string): raw is
     return false;
   }
   if (currentEnv && candidate.env !== currentEnv) {
+    return false;
+  }
+  if (
+    expectedSource &&
+    typeof candidate.source === "string" &&
+    candidate.source !== expectedSource
+  ) {
+    return false;
+  }
+  if (
+    expectedSource === "turso" &&
+    candidate.source !== undefined &&
+    candidate.source !== "turso"
+  ) {
     return false;
   }
   return (
@@ -4550,6 +4575,7 @@ function isValidHeroBannerPoolPayload(raw: unknown, currentEnv?: string): raw is
 
 export async function getRedisHeroBannerPoolWithFence(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisHeroBannerPoolReadResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -4557,8 +4583,9 @@ export async function getRedisHeroBannerPoolWithFence(
   }
 
   const currentEnv = resolveHeroEnvironmentName();
-  const redisKey = getHeroRedisKey(currentEnv);
-  const genKey = getHeroGenKey(currentEnv);
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHeroRedisKey(currentEnv, activeSource);
+  const genKey = getHeroGenKey(currentEnv, activeSource);
 
   try {
     const res = await withRedisTimeout(
@@ -4587,19 +4614,19 @@ export async function getRedisHeroBannerPoolWithFence(
           parsed &&
           parsed.v === 1 &&
           parsed.globalGen === globalGen &&
-          isValidHeroBannerPoolPayload(parsed.data, currentEnv)
+          isValidHeroBannerPoolPayload(parsed.data, currentEnv, activeSource)
         ) {
           return { status: "hit", payload: parsed.data, fence: globalGen };
         }
       } catch {
-        // Payload inválido, legado ou de outro ambiente no Redis: trata como miss para recalcular com segurança
+        // Payload inválido, legado ou de outro ambiente/origem no Redis: trata como miss para recalcular com segurança
       }
     }
 
     return { status: "miss", payload: null, fence: globalGen };
   } catch (err) {
     console.warn(
-      "[redis] Aviso ao buscar pool do banner Hero no Redis (fallback para Neon):",
+      `[redis] Aviso ao buscar pool do banner Hero no Redis (${activeSource}):`,
       err instanceof Error ? err.message : err,
     );
     return { status: "failed", payload: null, fence: null };
@@ -4610,20 +4637,26 @@ export async function setRedisHeroBannerPool(
   payload: HeroBannerPoolPayload,
   fence?: string | null,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisScopedWriteStatus> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
     return "unavailable";
   }
   const currentEnv = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
   if (payload.env && payload.env !== currentEnv) {
+    return "skipped";
+  }
+  if (payload.source && payload.source !== activeSource) {
     return "skipped";
   }
   const stampedPayload: HeroBannerPoolPayload = {
     ...payload,
     env: currentEnv,
+    source: activeSource,
   };
-  if (!isValidHeroBannerPoolPayload(stampedPayload, currentEnv)) {
+  if (!isValidHeroBannerPoolPayload(stampedPayload, currentEnv, activeSource)) {
     return "skipped";
   }
   if (fence === null) {
@@ -4638,8 +4671,8 @@ export async function setRedisHeroBannerPool(
     data: stampedPayload,
   };
 
-  const redisKey = getHeroRedisKey(currentEnv);
-  const genKey = getHeroGenKey(currentEnv);
+  const redisKey = getHeroRedisKey(currentEnv, activeSource);
+  const genKey = getHeroGenKey(currentEnv, activeSource);
 
   try {
     const raw = JSON.stringify(envelope);
@@ -4666,13 +4699,15 @@ export async function setRedisHeroBannerPool(
 
 export async function invalidateRedisHeroBannerPool(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
 
   const currentEnv = resolveHeroEnvironmentName();
-  const redisKey = getHeroRedisKey(currentEnv);
-  const genKey = getHeroGenKey(currentEnv);
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHeroRedisKey(currentEnv, activeSource);
+  const genKey = getHeroGenKey(currentEnv, activeSource);
 
   try {
     await withRedisTimeout(
@@ -4713,19 +4748,26 @@ export function resolveTrendingEnvironmentName(): string {
   return resolveHeroEnvironmentName();
 }
 
-export function getHomeTrendingRedisKey(envName?: string): string {
+export function getHomeTrendingRedisKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
   const env = envName || resolveTrendingEnvironmentName();
-  return `hikari:${env}:home:trending:v3`;
+  return resolveCatalogScopedRedisKey(`hikari:${env}:home:trending:v3`, sourceScope);
 }
 
-export function getHomeTrendingGenKey(envName?: string): string {
+export function getHomeTrendingGenKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
   const env = envName || resolveTrendingEnvironmentName();
-  return `hikari:${env}:home:trending:gen:v3`;
+  return resolveCatalogScopedRedisKey(`hikari:${env}:home:trending:gen:v3`, sourceScope);
 }
 
 export interface HomeTrendingPayload {
   v: typeof HOME_TRENDING_PAYLOAD_VERSION;
   env?: string;
+  source?: RedisCatalogReadSource;
   generatedAt: number;
   items: SlimAnime[];
 }
@@ -4739,6 +4781,7 @@ export interface RedisHomeTrendingReadResult {
 function isValidHomeTrendingPayload(
   raw: unknown,
   currentEnv?: string,
+  expectedSource?: RedisCatalogReadSource,
 ): raw is HomeTrendingPayload {
   if (!raw || typeof raw !== "object") return false;
   const candidate = raw as Partial<HomeTrendingPayload>;
@@ -4749,6 +4792,13 @@ function isValidHomeTrendingPayload(
     return false;
   }
   if (currentEnv && candidate.env !== currentEnv) {
+    return false;
+  }
+  if (
+    expectedSource &&
+    typeof candidate.source === "string" &&
+    candidate.source !== expectedSource
+  ) {
     return false;
   }
   return (
@@ -4768,6 +4818,7 @@ function isValidHomeTrendingPayload(
 
 export async function getRedisHomeTrendingWithFence(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisHomeTrendingReadResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -4775,8 +4826,9 @@ export async function getRedisHomeTrendingWithFence(
   }
 
   const currentEnv = resolveTrendingEnvironmentName();
-  const redisKey = getHomeTrendingRedisKey(currentEnv);
-  const genKey = getHomeTrendingGenKey(currentEnv);
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHomeTrendingRedisKey(currentEnv, activeSource);
+  const genKey = getHomeTrendingGenKey(currentEnv, activeSource);
 
   try {
     const res = await withRedisTimeout(
@@ -4805,19 +4857,19 @@ export async function getRedisHomeTrendingWithFence(
           parsed &&
           parsed.v === 1 &&
           parsed.globalGen === globalGen &&
-          isValidHomeTrendingPayload(parsed.data, currentEnv)
+          isValidHomeTrendingPayload(parsed.data, currentEnv, activeSource)
         ) {
           return { status: "hit", payload: parsed.data, fence: globalGen };
         }
       } catch {
-        // Payload inválido, legado ou de outro ambiente no Redis: trata como miss para recalcular com segurança
+        // Payload inválido, legado ou de outro ambiente/origem no Redis: trata como miss para recalcular com segurança
       }
     }
 
     return { status: "miss", payload: null, fence: globalGen };
   } catch (err) {
     console.warn(
-      "[redis] Aviso ao buscar ranking Em Alta no Redis (fallback para Neon):",
+      `[redis] Aviso ao buscar ranking Em Alta no Redis (${activeSource}):`,
       err instanceof Error ? err.message : err,
     );
     return { status: "failed", payload: null, fence: null };
@@ -4828,20 +4880,26 @@ export async function setRedisHomeTrending(
   payload: HomeTrendingPayload,
   fence?: string | null,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisScopedWriteStatus> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
     return "unavailable";
   }
   const currentEnv = resolveTrendingEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
   if (payload.env && payload.env !== currentEnv) {
+    return "skipped";
+  }
+  if (payload.source && payload.source !== activeSource) {
     return "skipped";
   }
   const stampedPayload: HomeTrendingPayload = {
     ...payload,
     env: currentEnv,
+    source: activeSource,
   };
-  if (!isValidHomeTrendingPayload(stampedPayload, currentEnv)) {
+  if (!isValidHomeTrendingPayload(stampedPayload, currentEnv, activeSource)) {
     return "skipped";
   }
   if (fence === null) {
@@ -4856,8 +4914,8 @@ export async function setRedisHomeTrending(
     data: stampedPayload,
   };
 
-  const redisKey = getHomeTrendingRedisKey(currentEnv);
-  const genKey = getHomeTrendingGenKey(currentEnv);
+  const redisKey = getHomeTrendingRedisKey(currentEnv, activeSource);
+  const genKey = getHomeTrendingGenKey(currentEnv, activeSource);
 
   try {
     const raw = JSON.stringify(envelope);
@@ -4884,13 +4942,15 @@ export async function setRedisHomeTrending(
 
 export async function invalidateRedisHomeTrending(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
 
   const currentEnv = resolveTrendingEnvironmentName();
-  const redisKey = getHomeTrendingRedisKey(currentEnv);
-  const genKey = getHomeTrendingGenKey(currentEnv);
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHomeTrendingRedisKey(currentEnv, activeSource);
+  const genKey = getHomeTrendingGenKey(currentEnv, activeSource);
 
   try {
     await withRedisTimeout(
@@ -4921,6 +4981,669 @@ export async function invalidateRedisHomeTrending(
     return { ok: false, error: errorMessage };
   }
 }
+
+// =============================================================================
+// Caches Separados da Home (T4.2):
+// 1. Candidatos públicos do catálogo (isolados por origem neon/turso)
+// 2. Sinais agregados de audiência (exclusivo Neon, sem PII)
+// 3. Sinais de calendário/recorrência do dia e semana (exclusivo Neon)
+// =============================================================================
+
+export const HOME_CATALOG_CANDIDATES_REDIS_TTL_SEC = 900; // 15 minutos
+export const HOME_TRENDING_AUDIENCE_SIGNALS_REDIS_TTL_SEC = 180; // 3 minutos
+export const HOME_CALENDAR_SIGNALS_REDIS_TTL_SEC = 300; // 5 minutos
+
+export interface PublicHeroEpisodeSourceCacheRow {
+  number?: number | null;
+  seasonNumber?: number | null;
+  videoUrl?: string | null;
+  videoUrl2?: string | null;
+  videoUrl3?: string | null;
+  videoUrl4?: string | null;
+  videoUrl5?: string | null;
+  hikariPlayerEpisodeId?: string | null;
+}
+
+export interface PublicHeroCatalogCandidateCacheRow {
+  id: string;
+  title: string;
+  anilistId: number | null;
+  malId: number | null;
+  kitsuId: number | null;
+  titleRomaji: string | null;
+  titleEnglish: string | null;
+  titleNative: string | null;
+  cover: string | null;
+  banner: string | null;
+  synopsis: string | null;
+  format: string | null;
+  status: string | null;
+  episodesCount: number | null;
+  year: number | null;
+  season: string | null;
+  genres: string[] | null;
+  countryOfOrigin?: string | null;
+  duplicateOfId?: string | null;
+  trailerId: string | null;
+  hidden: boolean | null;
+  archivedAt?: string | null;
+  score: number | null;
+  popularity: number | null;
+  trending: number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  publishedEpisodeCount: number;
+  firstEpisodePublishedAt: string | null;
+  latestEpisodePublishedAt: string | null;
+  ep1Sources?: PublicHeroEpisodeSourceCacheRow[] | null;
+  epSources?: PublicHeroEpisodeSourceCacheRow[] | null;
+}
+
+export interface HomeHeroCatalogCandidatesPayload {
+  v: 1;
+  env: string;
+  source: RedisCatalogReadSource;
+  dayKey: string;
+  generatedAt: number;
+  rows: PublicHeroCatalogCandidateCacheRow[];
+}
+
+export interface PublicTrendingEpisodeSourceCacheRow {
+  videoUrl?: string | null;
+  videoUrl2?: string | null;
+  videoUrl3?: string | null;
+  videoUrl4?: string | null;
+  videoUrl5?: string | null;
+  hikariPlayerEpisodeId?: string | null;
+}
+
+export interface PublicTrendingCatalogCandidateCacheRow {
+  id: string;
+  title: string;
+  anilistId: number | null;
+  malId: number | null;
+  kitsuId: number | null;
+  titleRomaji: string | null;
+  titleEnglish: string | null;
+  titleNative: string | null;
+  cover: string | null;
+  format: string | null;
+  status: string | null;
+  episodesCount: number | null;
+  year: number | null;
+  season: string | null;
+  genres: string[] | null;
+  countryOfOrigin?: string | null;
+  duplicateOfId?: string | null;
+  hidden: boolean | null;
+  score: number | null;
+  popularity: number | null;
+  trending?: number | null;
+  updatedAt: string | null;
+  publishedEpisodeCount: number;
+  hasDubbedEpisode?: boolean | null;
+  latestEpisodePublishedAt: string | null;
+  epSources: PublicTrendingEpisodeSourceCacheRow[] | null;
+}
+
+export interface HomeTrendingCatalogCandidatesPayload {
+  v: 1;
+  env: string;
+  source: RedisCatalogReadSource;
+  dayKey: string;
+  generatedAt: number;
+  rows: PublicTrendingCatalogCandidateCacheRow[];
+}
+
+export interface SanitizedTrendingAudienceSignal {
+  /** Discriminador opaco não reversível (hash SHA-256 truncado) para contagem de usuários únicos */
+  u: string;
+  a: string;
+  p?: number;
+  g?: number;
+  c?: number;
+}
+
+export interface HomeTrendingAudienceSignalsPayload {
+  v: 1;
+  env: string;
+  generatedAt: number;
+  windowDays: number;
+  signals: SanitizedTrendingAudienceSignal[];
+}
+
+export interface HomeCalendarSignalEntry {
+  animeId: string;
+  hasTodayAiringSchedule: boolean;
+  hasWeekAiringSchedule: boolean;
+  hasTodayWeeklyRecurrence: boolean;
+  hasActiveWeeklyRecurrence: boolean;
+  todayAiringAtEpoch: number | null;
+}
+
+export interface HomeCalendarSignalsPayload {
+  v: 1;
+  env: string;
+  dayKey: string;
+  generatedAt: number;
+  entries: HomeCalendarSignalEntry[];
+}
+
+export function getHomeHeroCatalogCandidatesRedisKey(
+  envName?: string,
+  dayKey?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = envName || resolveHeroEnvironmentName();
+  const safeDay = dayKey?.trim() || "today";
+  return resolveCatalogScopedRedisKey(
+    `hikari:${env}:home:hero-candidates:v1:${safeDay}`,
+    sourceScope,
+  );
+}
+
+export function getHomeHeroCatalogCandidatesGenKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = envName || resolveHeroEnvironmentName();
+  return resolveCatalogScopedRedisKey(
+    `hikari:${env}:home:hero-candidates:gen:v1`,
+    sourceScope,
+  );
+}
+
+export function getHomeTrendingCatalogCandidatesRedisKey(
+  envName?: string,
+  dayKey?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  const safeDay = dayKey?.trim() || "today";
+  return resolveCatalogScopedRedisKey(
+    `hikari:${env}:home:trending-candidates:v1:${safeDay}`,
+    sourceScope,
+  );
+}
+
+export function getHomeTrendingCatalogCandidatesGenKey(
+  envName?: string,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return resolveCatalogScopedRedisKey(
+    `hikari:${env}:home:trending-candidates:gen:v1`,
+    sourceScope,
+  );
+}
+
+export function getHomeTrendingAudienceSignalsRedisKey(envName?: string): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return `hikari:${env}:home:trending:audience-signals:v1`;
+}
+
+export function getHomeTrendingAudienceSignalsGenKey(envName?: string): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return `hikari:${env}:home:trending:audience-signals:gen:v1`;
+}
+
+export function getHomeCalendarSignalsRedisKey(
+  envName?: string,
+  dayKey?: string,
+): string {
+  const env = envName || resolveHeroEnvironmentName();
+  const safeDay = dayKey?.trim() || "today";
+  return `hikari:${env}:home:calendar-signals:v1:${safeDay}`;
+}
+
+export function getHomeCalendarSignalsGenKey(envName?: string): string {
+  const env = envName || resolveHeroEnvironmentName();
+  return `hikari:${env}:home:calendar-signals:gen:v1`;
+}
+
+function isValidHomeHeroCatalogCandidatesPayload(
+  raw: unknown,
+  currentEnv: string,
+  expectedSource: RedisCatalogReadSource,
+  expectedDayKey: string,
+): raw is HomeHeroCatalogCandidatesPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Partial<HomeHeroCatalogCandidatesPayload>;
+  return (
+    c.v === 1 &&
+    c.env === currentEnv &&
+    c.source === expectedSource &&
+    c.dayKey === expectedDayKey &&
+    typeof c.generatedAt === "number" &&
+    Number.isFinite(c.generatedAt) &&
+    Array.isArray(c.rows) &&
+    c.rows.every((r) => Boolean(r) && typeof r === "object" && typeof r.id === "string" && r.id.length > 0)
+  );
+}
+
+function isValidHomeTrendingCatalogCandidatesPayload(
+  raw: unknown,
+  currentEnv: string,
+  expectedSource: RedisCatalogReadSource,
+  expectedDayKey: string,
+): raw is HomeTrendingCatalogCandidatesPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Partial<HomeTrendingCatalogCandidatesPayload>;
+  return (
+    c.v === 1 &&
+    c.env === currentEnv &&
+    c.source === expectedSource &&
+    c.dayKey === expectedDayKey &&
+    typeof c.generatedAt === "number" &&
+    Number.isFinite(c.generatedAt) &&
+    Array.isArray(c.rows) &&
+    c.rows.every((r) => Boolean(r) && typeof r === "object" && typeof r.id === "string" && r.id.length > 0)
+  );
+}
+
+function isValidHomeTrendingAudienceSignalsPayload(
+  raw: unknown,
+  currentEnv: string,
+): raw is HomeTrendingAudienceSignalsPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Partial<HomeTrendingAudienceSignalsPayload>;
+  return (
+    c.v === 1 &&
+    c.env === currentEnv &&
+    typeof c.generatedAt === "number" &&
+    Number.isFinite(c.generatedAt) &&
+    typeof c.windowDays === "number" &&
+    c.windowDays > 0 &&
+    Array.isArray(c.signals) &&
+    c.signals.every(
+      (s) =>
+        Boolean(s) &&
+        typeof s === "object" &&
+        typeof s.u === "string" &&
+        s.u.length > 0 &&
+        typeof s.a === "string" &&
+        s.a.length > 0,
+    )
+  );
+}
+
+function isValidHomeCalendarSignalsPayload(
+  raw: unknown,
+  currentEnv: string,
+  expectedDayKey: string,
+): raw is HomeCalendarSignalsPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Partial<HomeCalendarSignalsPayload>;
+  return (
+    c.v === 1 &&
+    c.env === currentEnv &&
+    c.dayKey === expectedDayKey &&
+    typeof c.generatedAt === "number" &&
+    Number.isFinite(c.generatedAt) &&
+    Array.isArray(c.entries) &&
+    c.entries.every(
+      (e) =>
+        Boolean(e) &&
+        typeof e === "object" &&
+        typeof e.animeId === "string" &&
+        e.animeId.length > 0,
+    )
+  );
+}
+
+async function readFencedRedisPayload<T>(
+  redisKey: string,
+  genKey: string,
+  operation: string,
+  validator: (raw: unknown) => raw is T,
+  redisOverride?: RedisEvalClient | null,
+): Promise<{ status: "hit" | "miss" | "unavailable" | "failed"; payload: T | null; fence: string | null }> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) {
+    return { status: "unavailable", payload: null, fence: null };
+  }
+  try {
+    const res = await withRedisTimeout(
+      client.eval<never[], unknown[]>(GET_ENVELOPE_OR_FENCE_SCRIPT, [redisKey, genKey], []),
+      operation,
+    );
+    if (!Array.isArray(res) || res.length < 2) {
+      return { status: "failed", payload: null, fence: null };
+    }
+    const globalGen = extractGenToken(res[1]);
+    if (!globalGen) {
+      return { status: "failed", payload: null, fence: null };
+    }
+    const raw = extractPrefixedRaw(res[0]);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as RedisScopedEnvelope<T>;
+        if (
+          parsed &&
+          parsed.v === 1 &&
+          parsed.globalGen === globalGen &&
+          validator(parsed.data)
+        ) {
+          return { status: "hit", payload: parsed.data, fence: globalGen };
+        }
+      } catch {
+        // Ignora payload malformado/incompatível
+      }
+    }
+    return { status: "miss", payload: null, fence: globalGen };
+  } catch (err) {
+    console.warn(
+      `[redis] Aviso em ${operation}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return { status: "failed", payload: null, fence: null };
+  }
+}
+
+async function writeFencedRedisPayload<T>(
+  redisKey: string,
+  genKey: string,
+  payload: T,
+  ttlSec: number,
+  operation: string,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisScopedWriteStatus> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return "unavailable";
+  if (fence === null) return "failed";
+  const activeGen = fence ?? "0";
+  const envelope: RedisScopedEnvelope<T> = {
+    v: 1,
+    globalGen: activeGen,
+    idGens: {},
+    data: payload,
+  };
+  try {
+    const raw = JSON.stringify(envelope);
+    const res = await withRedisTimeout(
+      client.eval<string[], unknown[]>(
+        SET_ENVELOPE_WITH_FENCE_SCRIPT,
+        [redisKey, genKey],
+        [raw, String(ttlSec), activeGen],
+      ),
+      operation,
+    );
+    if (!Array.isArray(res)) return "failed";
+    if (res[0] === "fenced") return "fenced";
+    if (res[0] === "inserted") return "inserted";
+    return "failed";
+  } catch (err) {
+    console.warn(
+      `[redis] Aviso em ${operation}:`,
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+async function invalidateFencedRedisGen(
+  genKey: string,
+  domain: string,
+  operation: string,
+  redisOverride?: RedisEvalClient | null,
+  delKeys: string[] = [],
+): Promise<RedisInvalidationResult> {
+  const client = resolveScopedRedisClient(redisOverride);
+  if (!client) return { ok: true, skipped: true };
+  try {
+    await withRedisTimeout(
+      client.eval<string[], number>(INVALIDATE_IDS_SCRIPT, [genKey, ...delKeys], ["1"]),
+      operation,
+    );
+    emitCacheDiagnostic({
+      domain,
+      event: "invalidation",
+      key: genKey,
+      status: "ok",
+    });
+    return { ok: true };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    emitCacheDiagnostic({
+      domain,
+      event: "redis_failure",
+      key: genKey,
+      status: "invalidation_failed",
+      error: errorMessage,
+    });
+    return { ok: false, error: errorMessage };
+  }
+}
+
+export async function getRedisHomeHeroCatalogCandidatesWithFence(
+  dayKey: string,
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+) {
+  const currentEnv = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHomeHeroCatalogCandidatesRedisKey(currentEnv, dayKey, activeSource);
+  const genKey = getHomeHeroCatalogCandidatesGenKey(currentEnv, activeSource);
+  return readFencedRedisPayload<HomeHeroCatalogCandidatesPayload>(
+    redisKey,
+    genKey,
+    "getRedisHomeHeroCatalogCandidatesWithFence",
+    (raw): raw is HomeHeroCatalogCandidatesPayload =>
+      isValidHomeHeroCatalogCandidatesPayload(raw, currentEnv, activeSource, dayKey),
+    redisOverride,
+  );
+}
+
+export async function setRedisHomeHeroCatalogCandidates(
+  payload: HomeHeroCatalogCandidatesPayload,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+): Promise<RedisScopedWriteStatus> {
+  const currentEnv = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  if (payload.env !== currentEnv || payload.source !== activeSource) {
+    return "skipped";
+  }
+  const redisKey = getHomeHeroCatalogCandidatesRedisKey(currentEnv, payload.dayKey, activeSource);
+  const genKey = getHomeHeroCatalogCandidatesGenKey(currentEnv, activeSource);
+  return writeFencedRedisPayload(
+    redisKey,
+    genKey,
+    payload,
+    HOME_CATALOG_CANDIDATES_REDIS_TTL_SEC,
+    "setRedisHomeHeroCatalogCandidates",
+    fence,
+    redisOverride,
+  );
+}
+
+export async function invalidateRedisHomeHeroCatalogCandidates(
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+): Promise<RedisInvalidationResult> {
+  const currentEnv = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const genKey = getHomeHeroCatalogCandidatesGenKey(currentEnv, activeSource);
+  return invalidateFencedRedisGen(
+    genKey,
+    "home_hero_catalog_candidates",
+    "invalidateRedisHomeHeroCatalogCandidates",
+    redisOverride,
+  );
+}
+
+export async function getRedisHomeTrendingCatalogCandidatesWithFence(
+  dayKey: string,
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+) {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const redisKey = getHomeTrendingCatalogCandidatesRedisKey(currentEnv, dayKey, activeSource);
+  const genKey = getHomeTrendingCatalogCandidatesGenKey(currentEnv, activeSource);
+  return readFencedRedisPayload<HomeTrendingCatalogCandidatesPayload>(
+    redisKey,
+    genKey,
+    "getRedisHomeTrendingCatalogCandidatesWithFence",
+    (raw): raw is HomeTrendingCatalogCandidatesPayload =>
+      isValidHomeTrendingCatalogCandidatesPayload(raw, currentEnv, activeSource, dayKey),
+    redisOverride,
+  );
+}
+
+export async function setRedisHomeTrendingCatalogCandidates(
+  payload: HomeTrendingCatalogCandidatesPayload,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+): Promise<RedisScopedWriteStatus> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  if (payload.env !== currentEnv || payload.source !== activeSource) {
+    return "skipped";
+  }
+  const redisKey = getHomeTrendingCatalogCandidatesRedisKey(
+    currentEnv,
+    payload.dayKey,
+    activeSource,
+  );
+  const genKey = getHomeTrendingCatalogCandidatesGenKey(currentEnv, activeSource);
+  return writeFencedRedisPayload(
+    redisKey,
+    genKey,
+    payload,
+    HOME_CATALOG_CANDIDATES_REDIS_TTL_SEC,
+    "setRedisHomeTrendingCatalogCandidates",
+    fence,
+    redisOverride,
+  );
+}
+
+export async function invalidateRedisHomeTrendingCatalogCandidates(
+  redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
+): Promise<RedisInvalidationResult> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const genKey = getHomeTrendingCatalogCandidatesGenKey(currentEnv, activeSource);
+  return invalidateFencedRedisGen(
+    genKey,
+    "home_trending_catalog_candidates",
+    "invalidateRedisHomeTrendingCatalogCandidates",
+    redisOverride,
+  );
+}
+
+export async function getRedisHomeTrendingAudienceSignalsWithFence(
+  redisOverride?: RedisEvalClient | null,
+) {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const redisKey = getHomeTrendingAudienceSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingAudienceSignalsGenKey(currentEnv);
+  return readFencedRedisPayload<HomeTrendingAudienceSignalsPayload>(
+    redisKey,
+    genKey,
+    "getRedisHomeTrendingAudienceSignalsWithFence",
+    (raw): raw is HomeTrendingAudienceSignalsPayload =>
+      isValidHomeTrendingAudienceSignalsPayload(raw, currentEnv),
+    redisOverride,
+  );
+}
+
+export async function setRedisHomeTrendingAudienceSignals(
+  payload: HomeTrendingAudienceSignalsPayload,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisScopedWriteStatus> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  if (
+    payload.env !== currentEnv ||
+    !isValidHomeTrendingAudienceSignalsPayload(payload, currentEnv)
+  ) {
+    return "skipped";
+  }
+  const redisKey = getHomeTrendingAudienceSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingAudienceSignalsGenKey(currentEnv);
+  return writeFencedRedisPayload(
+    redisKey,
+    genKey,
+    payload,
+    HOME_TRENDING_AUDIENCE_SIGNALS_REDIS_TTL_SEC,
+    "setRedisHomeTrendingAudienceSignals",
+    fence,
+    redisOverride,
+  );
+}
+
+export async function invalidateRedisHomeTrendingAudienceSignals(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const redisKey = getHomeTrendingAudienceSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingAudienceSignalsGenKey(currentEnv);
+  return invalidateFencedRedisGen(
+    genKey,
+    "home_trending_audience_signals",
+    "invalidateRedisHomeTrendingAudienceSignals",
+    redisOverride,
+    [redisKey],
+  );
+}
+
+export async function getRedisHomeCalendarSignalsWithFence(
+  dayKey: string,
+  redisOverride?: RedisEvalClient | null,
+) {
+  const currentEnv = resolveHeroEnvironmentName();
+  const redisKey = getHomeCalendarSignalsRedisKey(currentEnv, dayKey);
+  const genKey = getHomeCalendarSignalsGenKey(currentEnv);
+  return readFencedRedisPayload<HomeCalendarSignalsPayload>(
+    redisKey,
+    genKey,
+    "getRedisHomeCalendarSignalsWithFence",
+    (raw): raw is HomeCalendarSignalsPayload =>
+      isValidHomeCalendarSignalsPayload(raw, currentEnv, dayKey),
+    redisOverride,
+  );
+}
+
+export async function setRedisHomeCalendarSignals(
+  payload: HomeCalendarSignalsPayload,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisScopedWriteStatus> {
+  const currentEnv = resolveHeroEnvironmentName();
+  if (payload.env !== currentEnv) {
+    return "skipped";
+  }
+  const redisKey = getHomeCalendarSignalsRedisKey(currentEnv, payload.dayKey);
+  const genKey = getHomeCalendarSignalsGenKey(currentEnv);
+  return writeFencedRedisPayload(
+    redisKey,
+    genKey,
+    payload,
+    HOME_CALENDAR_SIGNALS_REDIS_TTL_SEC,
+    "setRedisHomeCalendarSignals",
+    fence,
+    redisOverride,
+  );
+}
+
+export async function invalidateRedisHomeCalendarSignals(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const currentEnv = resolveHeroEnvironmentName();
+  const genKey = getHomeCalendarSignalsGenKey(currentEnv);
+  return invalidateFencedRedisGen(
+    genKey,
+    "home_calendar_signals",
+    "invalidateRedisHomeCalendarSignals",
+    redisOverride,
+  );
+}
+
 
 export interface RedisHealthPingResult {
   configured: boolean;
@@ -6295,6 +7018,7 @@ export type CacheDiagnosticEventType =
   | "miss"
   | "rebuild"
   | "neon_query"
+  | "turso_query"
   | "invalidation"
   | "redis_failure"
   | "rebuild_failure"

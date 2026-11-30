@@ -677,6 +677,11 @@ export const Route = createFileRoute("/api/admin/comments")({
 
           if (action === "delete") {
             await sql.query(`DELETE FROM "comment" WHERE "id" = $1;`, [commentId]);
+            void import("@/lib/home-trending.server")
+              .then((m) =>
+                m.invalidateHomeTrendingAudienceSignalsCache({ skipDebounce: true }),
+              )
+              .catch(() => {});
             return Response.json({ ok: true, action: "delete", commentId });
           }
 
