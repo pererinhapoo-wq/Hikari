@@ -1,3 +1,4 @@
+import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql } from "@/lib/db";
 import {
   ANITUBE22_INVALID_URL_ERROR,
@@ -14,12 +15,17 @@ import {
   type SourceStatus,
 } from "@/lib/anitube22";
 import {
+  getActiveRedisCatalogSource,
   getRedisEpisodeSource,
   acquireEpisodeResolutionLock,
   releaseEpisodeResolutionLock,
   setRedisEpisodeSourceWithFence,
   invalidateRedisEpisodeSource,
 } from "@/lib/redis";
+
+const loadTursoCatalogRead = createServerOnlyFn(() =>
+  import("@/lib/turso-catalog-read.server"),
+);
 
 export class SourceValidationError extends Error {
   statusCode: number;
@@ -156,6 +162,14 @@ export async function listEpisodeSources(
 ): Promise<EpisodeSourceItem[]> {
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return [];
+
+  if (typeof window === "undefined" && getActiveRedisCatalogSource() === "turso") {
+    const { listTursoEpisodeSources } = await loadTursoCatalogRead();
+    return listTursoEpisodeSources(cleanEpId, {
+      includeBroken: options?.includeBroken,
+      lang: options?.lang,
+    });
+  }
 
   const sql = await getSql();
   const conditions: string[] = [`"episode_id" = $1`];
@@ -830,6 +844,19 @@ export async function resolveEpisode(
     return { directUrl: null, iframeUrl, unavailable: true };
   }
 
+  const activeSource = getActiveRedisCatalogSource();
+  if (typeof window === "undefined" && activeSource === "turso") {
+    const { resolveTursoEpisodeSource } = await loadTursoCatalogRead();
+    const resolved = await resolveTursoEpisodeSource(cleanEpId, iframeUrl);
+    if (resolved.directUrl && resolved.directUrl.startsWith("http")) {
+      return {
+        ...resolved,
+        directUrl: `/api/hls?u=${encodeURIComponent(resolved.directUrl)}`,
+      };
+    }
+    return resolved;
+  }
+
   const now = Date.now();
   const tenMinutes = 10 * 60 * 1000;
   const safetyMarginMs = 30000;
@@ -873,7 +900,7 @@ export async function resolveEpisode(
       }
     }
 
-    const cached = await getRedisEpisodeSource(cleanEpId);
+    const cached = await getRedisEpisodeSource(cleanEpId, activeSource);
     if (cached && cached.directUrl && cached.provider !== ANITUBE22_PROVIDER) {
       const cachedResolvedAtTime = cached.resolvedAt
         ? new Date(cached.resolvedAt).getTime()
@@ -904,6 +931,7 @@ export async function resolveEpisode(
     const { acquired, generation } = await acquireEpisodeResolutionLock(
       cleanEpId,
       lockToken,
+      activeSource,
     );
 
     let directUrl = sourceRecord.direct_url;
@@ -927,7 +955,7 @@ export async function resolveEpisode(
               [directUrl, sourceRecord.id],
             );
             resolvedAtStr = new Date().toISOString();
-            await invalidateRedisEpisodeSource(cleanEpId);
+            await invalidateRedisEpisodeSource(cleanEpId, activeSource);
           }
         }
       } catch {
@@ -936,7 +964,7 @@ export async function resolveEpisode(
     }
 
     if (acquired) {
-      await releaseEpisodeResolutionLock(cleanEpId, lockToken);
+      await releaseEpisodeResolutionLock(cleanEpId, lockToken, activeSource);
     }
 
     if (!directUrl) {
@@ -961,6 +989,7 @@ export async function resolveEpisode(
         },
         ttlSec,
         generation,
+        activeSource,
       );
     }
 

@@ -1,4 +1,4 @@
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { adminMiddleware, bearerForwardMiddleware } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
@@ -10,6 +10,7 @@ import {
 } from "@/lib/types";
 import {
   emitCacheDiagnostic,
+  getActiveRedisCatalogSource,
   getRedisCatalogEpisodesWithFence,
   setRedisCatalogEpisodesWithFence,
   invalidateRedisCatalogEpisodes,
@@ -25,6 +26,7 @@ import {
   setRedisPublicCatalogAnimeOptions,
   invalidateRedisPublicCatalogAnimeOptions,
   scheduleRedisBackgroundWrite,
+  type RedisCatalogReadSource,
   type RedisEvalClient,
   type RedisInvalidationResult,
 } from "@/lib/redis";
@@ -53,6 +55,10 @@ import {
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
+
+const loadTursoCatalogRead = createServerOnlyFn(() =>
+  import("@/lib/turso-catalog-read.server"),
+);
 
 export const getCatalogEpisodesSchema = z.object({
   animeId: z.string().min(1, "animeId é obrigatório"),
@@ -118,13 +124,22 @@ const SERVER_CATALOG_EPISODES_TTL_MS = 180 * 1000; // 180s por instância
 const SERVER_CATALOG_EPISODES_MAX_ENTRIES = 300;
 const serverCatalogEpisodesCache = new Map<
   string,
-  { timestamp: number; visEpoch: number; data: CatalogEpisodesResult; candidateIds: string[] }
+  {
+    timestamp: number;
+    visEpoch: number;
+    source: RedisCatalogReadSource;
+    animeId: string;
+    data: CatalogEpisodesResult;
+    candidateIds: string[];
+  }
 >();
 const serverCatalogEpisodesInFlight = new Map<string, Promise<CatalogEpisodesResult>>();
 let serverCatalogEpisodesCacheEpoch = 0;
 
 function setServerCatalogEpisodesRamCache(
   key: string,
+  animeId: string,
+  source: RedisCatalogReadSource,
   data: CatalogEpisodesResult,
   candidateIds: string[],
   visEpoch: number,
@@ -141,6 +156,8 @@ function setServerCatalogEpisodesRamCache(
   serverCatalogEpisodesCache.set(key, {
     timestamp: Date.now(),
     visEpoch,
+    source,
+    animeId,
     data,
     candidateIds,
   });
@@ -157,13 +174,17 @@ function invalidateServerCatalogEpisodesRam(ids: string[]): void {
   for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
     if (
       targetSet.has(entryKey) ||
+      targetSet.has(entry.animeId) ||
       entry.candidateIds.some((cid) => targetSet.has(cid))
     ) {
       serverCatalogEpisodesCache.delete(entryKey);
     }
   }
-  for (const id of ids) {
-    serverCatalogEpisodesInFlight.delete(id);
+  for (const flightKey of serverCatalogEpisodesInFlight.keys()) {
+    const rawId = flightKey.replace(/^(?:neon|turso):/, "");
+    if (targetSet.has(flightKey) || targetSet.has(rawId)) {
+      serverCatalogEpisodesInFlight.delete(flightKey);
+    }
   }
 }
 
@@ -200,14 +221,15 @@ export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)
         .map((id) => id.trim()),
     ),
   );
+  const activeSource = getActiveRedisCatalogSource();
   invalidateCatalogEpisodesLocalCache(...ids);
   if (ids.length > 0) {
     for (const id of ids) {
-      void invalidateRedisCatalogEpisodes(id).catch(() => {});
+      void invalidateRedisCatalogEpisodes(id, undefined, activeSource).catch(() => {});
     }
     void invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }).catch(() => {});
   } else {
-    void invalidateRedisCatalogEpisodes().catch(() => {});
+    void invalidateRedisCatalogEpisodes(undefined, undefined, activeSource).catch(() => {});
     void invalidateRedisAnimeJikanEpisodes().catch(() => {});
   }
 }
@@ -222,14 +244,15 @@ export async function invalidateCatalogEpisodesCacheAsync(
         .map((id) => id.trim()),
     ),
   );
+  const activeSource = getActiveRedisCatalogSource();
   invalidateCatalogEpisodesLocalCache(...ids);
   const results = ids.length > 0
     ? await Promise.allSettled([
-        ...ids.map(async (id) => invalidateRedisCatalogEpisodes(id)),
+        ...ids.map(async (id) => invalidateRedisCatalogEpisodes(id, undefined, activeSource)),
         invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }),
       ])
     : await Promise.allSettled([
-        invalidateRedisCatalogEpisodes(),
+        invalidateRedisCatalogEpisodes(undefined, undefined, activeSource),
         invalidateRedisAnimeJikanEpisodes(),
       ]);
 
@@ -291,25 +314,30 @@ export async function executeGetCatalogEpisodes(
 
   const wantUnpublished = Boolean(options?.includeUnpublished);
   const redisOverride = options?.redisOverride;
+  const activeSource: RedisCatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getActiveRedisCatalogSource();
+  const ramKey = `${activeSource}:${cleanId}`;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   if (!wantUnpublished) {
-    // 1. RAM L1 primeiro (0 consultas Neon/Redis em L1 HIT)
-    const cachedRam = serverCatalogEpisodesCache.get(cleanId);
+    // 1. RAM L1 primeiro (0 consultas Neon/Turso/Redis em L1 HIT)
+    const cachedRam = serverCatalogEpisodesCache.get(ramKey);
     if (
       cachedRam &&
+      cachedRam.source === activeSource &&
       cachedRam.visEpoch === currentVisEpoch &&
       Date.now() - cachedRam.timestamp < SERVER_CATALOG_EPISODES_TTL_MS
     ) {
       emitCacheDiagnostic({
         domain: "catalog_episodes",
         event: "l1_hit",
-        key: cleanId,
+        key: ramKey,
       });
       return cachedRam.data;
     }
 
-    const existingFlight = serverCatalogEpisodesInFlight.get(cleanId);
+    const existingFlight = serverCatalogEpisodesInFlight.get(ramKey);
     if (existingFlight) {
       return existingFlight;
     }
@@ -349,9 +377,10 @@ export async function executeGetCatalogEpisodes(
           return { animeId: cleanId, seasons: [], episodes: [] };
         }
 
-        // 2. Tentar Redis L2 com fence antes de consultar Neon
+        // 2. Tentar Redis L2 com fence antes de consultar banco
         redisRead = await getRedisCatalogEpisodesWithFence(cleanId, knownAliasIds, {
           redisOverride,
+          sourceScope: activeSource,
         });
         if (redisRead.status === "hit" && redisRead.data) {
           if (
@@ -364,7 +393,9 @@ export async function executeGetCatalogEpisodes(
             resolvedVisEpoch === getSharedPublicVisibilityEpoch()
           ) {
             setServerCatalogEpisodesRamCache(
+              ramKey,
               cleanId,
+              activeSource,
               redisRead.data,
               knownAliasIds,
               resolvedVisEpoch,
@@ -373,7 +404,7 @@ export async function executeGetCatalogEpisodes(
           emitCacheDiagnostic({
             domain: "catalog_episodes",
             event: "l2_hit",
-            key: cleanId,
+            key: ramKey,
             durationMs: performance.now() - startMs,
           });
           return redisRead.data;
@@ -381,15 +412,70 @@ export async function executeGetCatalogEpisodes(
         emitCacheDiagnostic({
           domain: "catalog_episodes",
           event: "miss",
-          key: cleanId,
+          key: ramKey,
           status: redisRead.status,
         });
       } catch {
-        // fail-open para consulta direta no DB
+        // fail-open para consulta direta no DB ativo
       }
     }
 
     try {
+      if (!wantUnpublished && !options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        const dbStart = performance.now();
+        const { getTursoPublishedEpisodes } = await loadTursoCatalogRead();
+        const result = await getTursoPublishedEpisodes(cleanId, {
+          visCtx: visCtx !== EMPTY_PUBLIC_VISIBILITY_CONTEXT ? visCtx : undefined,
+        });
+        const candidateIds = Array.from(
+          new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
+        );
+
+        emitCacheDiagnostic({
+          domain: "catalog_episodes",
+          event: "neon_query",
+          key: ramKey,
+          count: result.episodes.length,
+          durationMs: performance.now() - dbStart,
+          meta: { source: "turso" },
+        });
+
+        if (
+          requestEpoch === serverCatalogEpisodesCacheEpoch &&
+          resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+        ) {
+          setServerCatalogEpisodesRamCache(
+            ramKey,
+            cleanId,
+            activeSource,
+            result,
+            candidateIds,
+            resolvedVisEpoch,
+          );
+          if (redisRead && redisRead.status === "miss" && redisRead.gens) {
+            scheduleRedisBackgroundWrite(
+              setRedisCatalogEpisodesWithFence(
+                cleanId,
+                result,
+                candidateIds,
+                redisRead.gens,
+                { redisOverride, sourceScope: activeSource },
+              ),
+              "setRedisCatalogEpisodesWithFence",
+            );
+          }
+          emitCacheDiagnostic({
+            domain: "catalog_episodes",
+            event: "rebuild",
+            key: ramKey,
+            count: result.episodes.length,
+            durationMs: performance.now() - startMs,
+          });
+        }
+
+        return result;
+      }
+
       const dbStart = performance.now();
       const sql = options?.sqlOverride ?? (await getSql());
 
@@ -478,7 +564,7 @@ export async function executeGetCatalogEpisodes(
       emitCacheDiagnostic({
         domain: "catalog_episodes",
         event: "neon_query",
-        key: cleanId,
+        key: ramKey,
         count: episodeRows.length,
         durationMs: performance.now() - dbStart,
       });
@@ -488,7 +574,14 @@ export async function executeGetCatalogEpisodes(
         requestEpoch === serverCatalogEpisodesCacheEpoch &&
         resolvedVisEpoch === getSharedPublicVisibilityEpoch()
       ) {
-        setServerCatalogEpisodesRamCache(cleanId, result, candidateIds, resolvedVisEpoch);
+        setServerCatalogEpisodesRamCache(
+          ramKey,
+          cleanId,
+          activeSource,
+          result,
+          candidateIds,
+          resolvedVisEpoch,
+        );
         if (redisRead && redisRead.status === "miss" && redisRead.gens) {
           scheduleRedisBackgroundWrite(
             setRedisCatalogEpisodesWithFence(
@@ -496,7 +589,7 @@ export async function executeGetCatalogEpisodes(
               result,
               candidateIds,
               redisRead.gens,
-              { redisOverride },
+              { redisOverride, sourceScope: activeSource },
             ),
             "setRedisCatalogEpisodesWithFence",
           );
@@ -504,7 +597,7 @@ export async function executeGetCatalogEpisodes(
         emitCacheDiagnostic({
           domain: "catalog_episodes",
           event: "rebuild",
-          key: cleanId,
+          key: ramKey,
           count: episodeRows.length,
           durationMs: performance.now() - startMs,
         });
@@ -512,6 +605,9 @@ export async function executeGetCatalogEpisodes(
 
       return result;
     } catch (err) {
+      if (!wantUnpublished && activeSource === "turso") {
+        throw err;
+      }
       console.warn("[Hikari] Falha segura ao consultar catalog_episode:", err);
       return {
         animeId: cleanId,
@@ -527,12 +623,12 @@ export async function executeGetCatalogEpisodes(
 
   let flightRef: Promise<CatalogEpisodesResult> | null = null;
   const currentFlight = runFetch().finally(() => {
-    if (serverCatalogEpisodesInFlight.get(cleanId) === flightRef) {
-      serverCatalogEpisodesInFlight.delete(cleanId);
+    if (serverCatalogEpisodesInFlight.get(ramKey) === flightRef) {
+      serverCatalogEpisodesInFlight.delete(ramKey);
     }
   });
   flightRef = currentFlight;
-  serverCatalogEpisodesInFlight.set(cleanId, currentFlight);
+  serverCatalogEpisodesInFlight.set(ramKey, currentFlight);
   return currentFlight;
 }
 
@@ -653,27 +749,31 @@ export function invalidatePublicCatalogEpisodesLocalCache(): void {
   clientPaginatedEpisodesCache.clear();
   clientPaginatedEpisodesInFlight.clear();
   publicCatalogAnimeOptionsCacheEpoch += 1;
-  cachedPublicCatalogAnimeOptions = null;
-  publicCatalogAnimeOptionsInFlight = null;
+  cachedPublicCatalogAnimeOptionsBySource.clear();
+  publicCatalogAnimeOptionsInFlightBySource.clear();
 }
 
 export function invalidatePublicCatalogEpisodesCache(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): void {
+  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
   invalidatePublicCatalogEpisodesLocalCache();
-  void invalidateRedisPublicCatalogEpisodes(redisOverride).catch(() => {});
-  void invalidateRedisPublicPaginatedEpisodes(redisOverride).catch(() => {});
-  void invalidateRedisPublicCatalogAnimeOptions(redisOverride).catch(() => {});
+  void invalidateRedisPublicCatalogEpisodes(redisOverride, activeSource).catch(() => {});
+  void invalidateRedisPublicPaginatedEpisodes(redisOverride, activeSource).catch(() => {});
+  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, activeSource).catch(() => {});
 }
 
 export async function invalidatePublicCatalogEpisodesCacheAsync(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
+  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
   invalidatePublicCatalogEpisodesLocalCache();
   const results = await Promise.allSettled([
-    invalidateRedisPublicCatalogEpisodes(redisOverride),
-    invalidateRedisPublicPaginatedEpisodes(redisOverride),
-    invalidateRedisPublicCatalogAnimeOptions(redisOverride),
+    invalidateRedisPublicCatalogEpisodes(redisOverride, activeSource),
+    invalidateRedisPublicPaginatedEpisodes(redisOverride, activeSource),
+    invalidateRedisPublicCatalogAnimeOptions(redisOverride, activeSource),
   ]);
   const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok));
   if (failed.length > 0) {
@@ -921,7 +1021,10 @@ export async function executeGetPublicCatalogEpisodes(options?: {
       ? Math.floor(options.offset)
       : 0;
 
-  const cacheKey = limit === 10000 && offset === 0 ? "default" : `${limit}:${offset}`;
+  const activeSource: RedisCatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getActiveRedisCatalogSource();
+  const cacheKey = `${activeSource}:${limit === 10000 && offset === 0 ? "default" : `${limit}:${offset}`}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
@@ -941,7 +1044,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
     return cached.data;
   }
 
-  // Deduplicação singleflight por chave (limit/offset)
+  // Deduplicação singleflight por chave (source/limit/offset)
   const existingFlight = publicCatalogEpisodesInFlight.get(cacheKey);
   if (existingFlight) {
     return existingFlight;
@@ -961,6 +1064,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
         limit,
         offset,
         redisOverride,
+        activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
@@ -981,6 +1085,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
                 total: filtered.length,
               };
         if (
+          normalizedHit.status !== "error" &&
           requestEpoch === publicCatalogEpisodesCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -1002,15 +1107,32 @@ export async function executeGetPublicCatalogEpisodes(options?: {
         status: redisRead.status,
       });
 
-      // 3. Terceira camada: PostgreSQL em miss de RAM + Redis
+      // 3. Terceira camada: DB ativo em miss de RAM + Redis (Turso ou Neon, sem fallback)
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
-        visCtx,
-        redisOverride,
-        sqlOverride: options?.sqlOverride,
-      });
+      let result: PublicEpisodesResult;
+      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        try {
+          const { getTursoPublicCatalogEpisodes } = await loadTursoCatalogRead();
+          result = await getTursoPublicCatalogEpisodes({ limit, offset }, { visCtx });
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : String(err);
+          result = {
+            status: "error",
+            episodes: [],
+            total: 0,
+            error: message,
+          };
+        }
+      } else {
+        result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
+          visCtx,
+          redisOverride,
+          sqlOverride: options?.sqlOverride,
+        });
+      }
+
       if (
         result.status !== "error" &&
         requestEpoch === publicCatalogEpisodesCacheEpoch &&
@@ -1026,12 +1148,21 @@ export async function executeGetPublicCatalogEpisodes(options?: {
               redisRead.fence,
               fetchStartedAt,
               redisOverride,
+              activeSource,
             ),
             "setRedisPublicCatalogEpisodes",
           );
         }
       }
       return result;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        status: "error",
+        episodes: [],
+        total: 0,
+        error: message,
+      };
     } finally {
       if (publicCatalogEpisodesInFlight.get(cacheKey) === flightRef) {
         publicCatalogEpisodesInFlight.delete(cacheKey);
@@ -1356,7 +1487,10 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
   const q = options?.q ?? null;
   const redisOverride = options?.redisOverride;
 
-  const cacheKey = `${page}:${pageSize}:${animeId ?? "all"}:${q?.trim().toLowerCase() ?? ""}`;
+  const activeSource: RedisCatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getActiveRedisCatalogSource();
+  const cacheKey = `${activeSource}:${page}:${pageSize}:${animeId ?? "all"}:${q?.trim().toLowerCase() ?? ""}`;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   const now = Date.now();
@@ -1389,7 +1523,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
 
       const redisRead = await getRedisPaginatedPublicEpisodesWithFence(
         { page, pageSize, animeId, q },
-        { redisOverride },
+        { redisOverride, sourceScope: activeSource },
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
@@ -1405,6 +1539,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
                 totalCount: filtered.length,
               };
         if (
+          normalizedHit.status !== "error" &&
           requestEpoch === paginatedEpisodesCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -1435,9 +1570,64 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
       });
 
       const dbStart = performance.now();
-      const sql = options?.sqlOverride ?? (await getSql());
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
+
+      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        const { getTursoPaginatedPublicEpisodes } = await loadTursoCatalogRead();
+        const result = await getTursoPaginatedPublicEpisodes(
+          { page, pageSize, animeId, q },
+          { visCtx },
+        );
+
+        emitCacheDiagnostic({
+          domain: "paginated_episodes",
+          event: "neon_query",
+          key: cacheKey,
+          count: result.episodes.length,
+          durationMs: performance.now() - dbStart,
+          meta: { source: "turso" },
+        });
+
+        if (
+          result.status !== "error" &&
+          requestEpoch === paginatedEpisodesCacheEpoch &&
+          visEpochOnRebuild === getSharedPublicVisibilityEpoch()
+        ) {
+          if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+            const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+            if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+          }
+          clientPaginatedEpisodesCache.set(cacheKey, {
+            timestamp: Date.now(),
+            visEpoch: visEpochOnRebuild,
+            data: result,
+          });
+
+          if (redisRead.status === "miss" && redisRead.gens) {
+            scheduleRedisBackgroundWrite(
+              setRedisPaginatedPublicEpisodesWithFence(
+                { page, pageSize, animeId, q },
+                result,
+                redisRead.gens,
+                { redisOverride, sourceScope: activeSource },
+              ),
+              "setRedisPaginatedPublicEpisodesWithFence",
+            );
+          }
+          emitCacheDiagnostic({
+            domain: "paginated_episodes",
+            event: "rebuild",
+            key: cacheKey,
+            count: result.episodes.length,
+            durationMs: performance.now() - startMs,
+          });
+        }
+
+        return result;
+      }
+
+      const sql = options?.sqlOverride ?? (await getSql());
 
       const runPaginatedQuery = async (includeOriginCol: boolean) => {
         const { whereClause, params } = buildPaginatedPublicEpisodesWhereClause({
@@ -1642,7 +1832,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
               { page, pageSize, animeId, q },
               result,
               redisRead.gens,
-              { redisOverride },
+              { redisOverride, sourceScope: activeSource },
             ),
             "setRedisPaginatedPublicEpisodesWithFence",
           );
@@ -1660,7 +1850,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn(
-        "[Hikari] Falha segura ao consultar episódios públicos paginados no PostgreSQL:",
+        "[Hikari] Falha segura ao consultar episódios públicos paginados:",
         err,
       );
       return {
@@ -1682,12 +1872,18 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
 }
 
 const PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS = 180 * 1000; // 180s
-let cachedPublicCatalogAnimeOptions: {
-  data: PublicCatalogAnimeOption[];
-  visEpoch: number;
-  timestamp: number;
-} | null = null;
-let publicCatalogAnimeOptionsInFlight: Promise<PublicCatalogAnimeOption[]> | null = null;
+const cachedPublicCatalogAnimeOptionsBySource = new Map<
+  RedisCatalogReadSource,
+  {
+    data: PublicCatalogAnimeOption[];
+    visEpoch: number;
+    timestamp: number;
+  }
+>();
+const publicCatalogAnimeOptionsInFlightBySource = new Map<
+  RedisCatalogReadSource,
+  Promise<PublicCatalogAnimeOption[]>
+>();
 let publicCatalogAnimeOptionsCacheEpoch = 0;
 
 /**
@@ -1700,24 +1896,28 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
   sqlOverride?: Sql;
 }): Promise<PublicCatalogAnimeOption[]> {
   const redisOverride = options?.redisOverride;
+  const activeSource: RedisCatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getActiveRedisCatalogSource();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   const now = Date.now();
+  const cachedOptions = cachedPublicCatalogAnimeOptionsBySource.get(activeSource);
   if (
-    cachedPublicCatalogAnimeOptions &&
-    cachedPublicCatalogAnimeOptions.visEpoch === currentVisEpoch &&
-    now - cachedPublicCatalogAnimeOptions.timestamp <
-      PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS
+    cachedOptions &&
+    cachedOptions.visEpoch === currentVisEpoch &&
+    now - cachedOptions.timestamp < PUBLIC_CATALOG_ANIME_OPTIONS_CACHE_TTL_MS
   ) {
     emitCacheDiagnostic({
       domain: "public_catalog_anime_options",
       event: "l1_hit",
     });
-    return cachedPublicCatalogAnimeOptions.data;
+    return cachedOptions.data;
   }
 
-  if (publicCatalogAnimeOptionsInFlight) {
-    return publicCatalogAnimeOptionsInFlight;
+  const existingOptionsFlight = publicCatalogAnimeOptionsInFlightBySource.get(activeSource);
+  if (existingOptionsFlight) {
+    return existingOptionsFlight;
   }
 
   const requestEpoch = publicCatalogAnimeOptionsCacheEpoch;
@@ -1730,7 +1930,10 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
         "@/lib/public-visibility-server"
       );
 
-      const redisRead = await getRedisPublicCatalogAnimeOptionsWithFence(redisOverride);
+      const redisRead = await getRedisPublicCatalogAnimeOptionsWithFence(
+        redisOverride,
+        activeSource,
+      );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
@@ -1741,11 +1944,11 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
           requestEpoch === publicCatalogAnimeOptionsCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
-          cachedPublicCatalogAnimeOptions = {
+          cachedPublicCatalogAnimeOptionsBySource.set(activeSource, {
             data: filteredRedis,
             visEpoch: visEpochAfterRead,
             timestamp: Date.now(),
-          };
+          });
         }
         emitCacheDiagnostic({
           domain: "public_catalog_anime_options",
@@ -1762,93 +1965,101 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
       });
 
       const fetchStartedAt = Date.now();
-      const sql = options?.sqlOverride ?? (await getSql());
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
 
-      const runOptionsQuery = async (includeOriginCol: boolean) => {
-        const params: unknown[] = [];
-        const conds: string[] = [`a."archived_at" IS NULL`];
-        if (includeOriginCol) {
-          conds.push(`COALESCE(UPPER(BTRIM(a."country_of_origin")), '') <> 'CN'`);
-        }
-        if (visCtx.blockedCatalogIds.size > 0) {
-          params.push(Array.from(visCtx.blockedCatalogIds));
-          conds.push(`NOT (a."id" = ANY($${params.length}::text[]))`);
-        }
-        if (visCtx.blockedAnilistIds.size > 0) {
-          params.push(Array.from(visCtx.blockedAnilistIds));
-          conds.push(
-            `(a."anilistId" IS NULL OR NOT (a."anilistId" = ANY($${params.length}::integer[])))`,
-          );
-        }
-        if (visCtx.blockedMalIds.size > 0) {
-          params.push(Array.from(visCtx.blockedMalIds));
-          conds.push(
-            `(a."malId" IS NULL OR NOT (a."malId" = ANY($${params.length}::integer[])))`,
-          );
-        }
-        if (visCtx.blockedKitsuIds.size > 0) {
-          params.push(Array.from(visCtx.blockedKitsuIds));
-          conds.push(
-            `(a."kitsuId" IS NULL OR NOT (a."kitsuId" = ANY($${params.length}::integer[])))`,
-          );
-        }
-        return sql.query<PublicCatalogAnimeOption>(
-          `SELECT
-             a."id",
-             COALESCE(
-               NULLIF(BTRIM(a."title"), ''),
-               NULLIF(BTRIM(a."titleRomaji"), ''),
-               NULLIF(BTRIM(a."titleEnglish"), ''),
-               NULLIF(BTRIM(a."titleNative"), ''),
-               'Anime'
-             ) AS "title"
-           FROM "catalog_anime" a
-           WHERE ${conds.join(" AND ")}
-             AND EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             WHERE e."animeId" = a."id"
-               AND e."published" = true
-               AND ${PLAYABLE_EPISODE_SQL_CONDITION}
-           )
-           ORDER BY LOWER(
-             COALESCE(
-               NULLIF(BTRIM(a."title"), ''),
-               NULLIF(BTRIM(a."titleRomaji"), ''),
-               NULLIF(BTRIM(a."titleEnglish"), ''),
-               NULLIF(BTRIM(a."titleNative"), ''),
-               'Anime'
-             )
-           ) ASC, a."id" ASC;`,
-          params,
-        );
-      };
+      let validRows: PublicCatalogAnimeOption[];
+      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        const { getTursoPublicCatalogAnimeOptions } = await loadTursoCatalogRead();
+        validRows = await getTursoPublicCatalogAnimeOptions({ visCtx });
+      } else {
+        const sql = options?.sqlOverride ?? (await getSql());
 
-      let rows: PublicCatalogAnimeOption[];
-      try {
-        rows = await runOptionsQuery(true);
-      } catch (err: unknown) {
-        if ((err as { code?: string } | null)?.code === "42703") {
-          rows = await runOptionsQuery(false);
-        } else {
-          throw err;
+        const runOptionsQuery = async (includeOriginCol: boolean) => {
+          const params: unknown[] = [];
+          const conds: string[] = [`a."archived_at" IS NULL`];
+          if (includeOriginCol) {
+            conds.push(`COALESCE(UPPER(BTRIM(a."country_of_origin")), '') <> 'CN'`);
+          }
+          if (visCtx.blockedCatalogIds.size > 0) {
+            params.push(Array.from(visCtx.blockedCatalogIds));
+            conds.push(`NOT (a."id" = ANY($${params.length}::text[]))`);
+          }
+          if (visCtx.blockedAnilistIds.size > 0) {
+            params.push(Array.from(visCtx.blockedAnilistIds));
+            conds.push(
+              `(a."anilistId" IS NULL OR NOT (a."anilistId" = ANY($${params.length}::integer[])))`,
+            );
+          }
+          if (visCtx.blockedMalIds.size > 0) {
+            params.push(Array.from(visCtx.blockedMalIds));
+            conds.push(
+              `(a."malId" IS NULL OR NOT (a."malId" = ANY($${params.length}::integer[])))`,
+            );
+          }
+          if (visCtx.blockedKitsuIds.size > 0) {
+            params.push(Array.from(visCtx.blockedKitsuIds));
+            conds.push(
+              `(a."kitsuId" IS NULL OR NOT (a."kitsuId" = ANY($${params.length}::integer[])))`,
+            );
+          }
+          return sql.query<PublicCatalogAnimeOption>(
+            `SELECT
+               a."id",
+               COALESCE(
+                 NULLIF(BTRIM(a."title"), ''),
+                 NULLIF(BTRIM(a."titleRomaji"), ''),
+                 NULLIF(BTRIM(a."titleEnglish"), ''),
+                 NULLIF(BTRIM(a."titleNative"), ''),
+                 'Anime'
+               ) AS "title"
+             FROM "catalog_anime" a
+             WHERE ${conds.join(" AND ")}
+               AND EXISTS (
+               SELECT 1
+               FROM "catalog_episode" e
+               WHERE e."animeId" = a."id"
+                 AND e."published" = true
+                 AND ${PLAYABLE_EPISODE_SQL_CONDITION}
+             )
+             ORDER BY LOWER(
+               COALESCE(
+                 NULLIF(BTRIM(a."title"), ''),
+                 NULLIF(BTRIM(a."titleRomaji"), ''),
+                 NULLIF(BTRIM(a."titleEnglish"), ''),
+                 NULLIF(BTRIM(a."titleNative"), ''),
+                 'Anime'
+               )
+             ) ASC, a."id" ASC;`,
+            params,
+          );
+        };
+
+        let rows: PublicCatalogAnimeOption[];
+        try {
+          rows = await runOptionsQuery(true);
+        } catch (err: unknown) {
+          if ((err as { code?: string } | null)?.code === "42703") {
+            rows = await runOptionsQuery(false);
+          } else {
+            throw err;
+          }
         }
+
+        validRows = (Array.isArray(rows) ? rows : []).filter(
+          (opt) => !isPubliclyBlockedId(opt.id, visCtx),
+        );
       }
 
-      const validRows = (Array.isArray(rows) ? rows : []).filter(
-        (opt) => !isPubliclyBlockedId(opt.id, visCtx),
-      );
       if (
         requestEpoch === publicCatalogAnimeOptionsCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
-        cachedPublicCatalogAnimeOptions = {
+        cachedPublicCatalogAnimeOptionsBySource.set(activeSource, {
           data: validRows,
           visEpoch: visEpochOnRebuild,
           timestamp: Date.now(),
-        };
+        });
         if (redisRead.fence) {
           scheduleRedisBackgroundWrite(
             setRedisPublicCatalogAnimeOptions(
@@ -1856,6 +2067,7 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
               redisRead.fence,
               fetchStartedAt,
               redisOverride,
+              activeSource,
             ),
             "setRedisPublicCatalogAnimeOptions",
           );
@@ -1863,20 +2075,23 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
       }
       return validRows;
     } catch (err) {
+      if (activeSource === "turso") {
+        throw err;
+      }
       console.warn(
         "[Hikari] Falha segura ao consultar opções de animes públicos:",
         err,
       );
       return [];
     } finally {
-      if (publicCatalogAnimeOptionsInFlight === flightRef) {
-        publicCatalogAnimeOptionsInFlight = null;
+      if (publicCatalogAnimeOptionsInFlightBySource.get(activeSource) === flightRef) {
+        publicCatalogAnimeOptionsInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  publicCatalogAnimeOptionsInFlight = currentFlight;
+  publicCatalogAnimeOptionsInFlightBySource.set(activeSource, currentFlight);
   return currentFlight;
 }
 

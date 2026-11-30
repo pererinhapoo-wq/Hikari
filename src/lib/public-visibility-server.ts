@@ -1,3 +1,4 @@
+import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import {
   BLOCKED_ANILIST_IDS,
@@ -25,6 +26,14 @@ import {
   type RedisInvalidationResult,
   type SerializedPublicVisibilityContext,
 } from "@/lib/redis";
+import {
+  getConfiguredCatalogReadSource,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
+
+const loadTursoCatalogRead = createServerOnlyFn(() =>
+  import("@/lib/turso-catalog-read.server"),
+);
 
 export interface VisibilityDbCatalogRow {
   id: string;
@@ -46,8 +55,12 @@ export interface VisibilityDbAliasRow {
 let cachedVisibilityContext: {
   ctx: VisibilityIndexContext;
   timestamp: number;
+  source: CatalogReadSource;
 } | null = null;
-let inFlightVisibilityPromise: Promise<VisibilityIndexContext> | null = null;
+const inFlightVisibilityBySource = new Map<
+  CatalogReadSource,
+  Promise<VisibilityIndexContext>
+>();
 let visibilityCacheEpoch = 0;
 const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string[]>>();
 
@@ -55,7 +68,7 @@ export function invalidatePublicVisibilityCache(): void {
   visibilityCacheEpoch += 1;
   bumpSharedPublicVisibilityEpoch();
   cachedVisibilityContext = null;
-  inFlightVisibilityPromise = null;
+  inFlightVisibilityBySource.clear();
   emitCacheDiagnostic({
     domain: "visibility",
     event: "invalidation",
@@ -65,9 +78,11 @@ export function invalidatePublicVisibilityCache(): void {
 
 export async function invalidatePublicVisibilityCacheAsync(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: CatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   invalidatePublicVisibilityCache();
-  return invalidateRedisPublicVisibility(redisOverride);
+  const activeSource = sourceScope ?? getConfiguredCatalogReadSource();
+  return invalidateRedisPublicVisibility(redisOverride, activeSource);
 }
 
 export function getPublicVisibilityEpoch(): number {
@@ -537,6 +552,7 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
 
 export interface PublicVisibilityServerOptions {
   redisOverride?: RedisEvalClient | null;
+  sourceOverride?: CatalogReadSource;
   queryRows?: () => Promise<{
     catalogRows: VisibilityDbCatalogRow[];
     aliasRows: VisibilityDbAliasRow[];
@@ -566,10 +582,12 @@ export async function getServerPublicVisibilityContext(
     }
   }
 
+  const activeSource = options?.sourceOverride ?? getConfiguredCatalogReadSource();
   const now = Date.now();
   const l1TtlMs = getPublicVisibilityL1TtlMs();
   if (
     cachedVisibilityContext &&
+    cachedVisibilityContext.source === activeSource &&
     now - cachedVisibilityContext.timestamp < l1TtlMs
   ) {
     emitCacheDiagnostic({
@@ -579,8 +597,9 @@ export async function getServerPublicVisibilityContext(
     return cachedVisibilityContext.ctx;
   }
 
-  if (inFlightVisibilityPromise) {
-    return inFlightVisibilityPromise;
+  const existingInFlight = inFlightVisibilityBySource.get(activeSource);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const requestEpoch = visibilityCacheEpoch;
@@ -589,12 +608,19 @@ export async function getServerPublicVisibilityContext(
   const flight = (async (): Promise<VisibilityIndexContext> => {
     const startMs = performance.now();
     try {
-      // 1. Tenta Redis L2 compartilhado antes de consultar o Neon
-      const l2Read = await getRedisPublicVisibilityWithFence({ redisOverride });
+      // 1. Tenta Redis L2 compartilhado (isolado por origem) antes de consultar o banco
+      const l2Read = await getRedisPublicVisibilityWithFence({
+        redisOverride,
+        sourceScope: activeSource,
+      });
       if (l2Read.status === "hit" && l2Read.data) {
         const ctx = deserializeVisibilityContext(l2Read.data);
         if (requestEpoch === visibilityCacheEpoch) {
-          cachedVisibilityContext = { ctx, timestamp: Date.now() };
+          cachedVisibilityContext = {
+            ctx,
+            timestamp: Date.now(),
+            source: activeSource,
+          };
         }
         emitCacheDiagnostic({
           domain: "visibility",
@@ -612,12 +638,25 @@ export async function getServerPublicVisibilityContext(
 
       const loadFromDb = async (): Promise<VisibilityIndexContext> => {
         const dbStart = performance.now();
-        const { catalogRows, aliasRows } = options?.queryRows
-          ? await options.queryRows()
-          : await queryVisibilityRowsFromSql(await getSql());
+        let catalogRows: VisibilityDbCatalogRow[];
+        let aliasRows: VisibilityDbAliasRow[];
+        if (options?.queryRows) {
+          const customRows = await options.queryRows();
+          catalogRows = customRows.catalogRows;
+          aliasRows = customRows.aliasRows;
+        } else if (activeSource === "turso") {
+          const { queryTursoPublicVisibilityRows } = await loadTursoCatalogRead();
+          const tursoRows = await queryTursoPublicVisibilityRows();
+          catalogRows = tursoRows.catalogRows;
+          aliasRows = tursoRows.aliasRows;
+        } else {
+          const neonRows = await queryVisibilityRowsFromSql(await getSql());
+          catalogRows = neonRows.catalogRows;
+          aliasRows = neonRows.aliasRows;
+        }
         emitCacheDiagnostic({
           domain: "visibility",
-          event: "neon_query",
+          event: activeSource === "turso" ? "rebuild" : "neon_query",
           count: catalogRows.length + aliasRows.length,
           durationMs: performance.now() - dbStart,
         });
@@ -626,17 +665,25 @@ export async function getServerPublicVisibilityContext(
 
       // 2. Proteção distribuída contra stampede em miss de Redis
       const ownerToken = createLockOwnerToken();
-      const lock = await acquirePublicVisibilityLock(ownerToken, { redisOverride });
+      const lock = await acquirePublicVisibilityLock(ownerToken, {
+        redisOverride,
+        sourceScope: activeSource,
+      });
 
       if (lock.acquired) {
         try {
           const doubleCheck = await getRedisPublicVisibilityWithFence({
             redisOverride,
+            sourceScope: activeSource,
           });
           if (doubleCheck.status === "hit" && doubleCheck.data) {
             const ctx = deserializeVisibilityContext(doubleCheck.data);
             if (requestEpoch === visibilityCacheEpoch) {
-              cachedVisibilityContext = { ctx, timestamp: Date.now() };
+              cachedVisibilityContext = {
+                ctx,
+                timestamp: Date.now(),
+                source: activeSource,
+              };
             }
             emitCacheDiagnostic({
               domain: "visibility",
@@ -650,11 +697,15 @@ export async function getServerPublicVisibilityContext(
             doubleCheck.status === "miss" ? doubleCheck.gens : lock.generations;
           const ctx = await loadFromDb();
           if (requestEpoch === visibilityCacheEpoch) {
-            cachedVisibilityContext = { ctx, timestamp: Date.now() };
+            cachedVisibilityContext = {
+              ctx,
+              timestamp: Date.now(),
+              source: activeSource,
+            };
             await setRedisPublicVisibilityWithFence(
               serializeVisibilityContext(ctx),
               expectedGens,
-              { redisOverride },
+              { redisOverride, sourceScope: activeSource },
             );
             emitCacheDiagnostic({
               domain: "visibility",
@@ -664,7 +715,10 @@ export async function getServerPublicVisibilityContext(
           }
           return ctx;
         } finally {
-          await releasePublicVisibilityLock(ownerToken, { redisOverride });
+          await releasePublicVisibilityLock(ownerToken, {
+            redisOverride,
+            sourceScope: activeSource,
+          });
         }
       }
 
@@ -672,11 +726,16 @@ export async function getServerPublicVisibilityContext(
         await waitShortJitter(40);
         const retryRead = await getRedisPublicVisibilityWithFence({
           redisOverride,
+          sourceScope: activeSource,
         });
         if (retryRead.status === "hit" && retryRead.data) {
           const ctx = deserializeVisibilityContext(retryRead.data);
           if (requestEpoch === visibilityCacheEpoch) {
-            cachedVisibilityContext = { ctx, timestamp: Date.now() };
+            cachedVisibilityContext = {
+              ctx,
+              timestamp: Date.now(),
+              source: activeSource,
+            };
           }
           emitCacheDiagnostic({
             domain: "visibility",
@@ -689,12 +748,16 @@ export async function getServerPublicVisibilityContext(
 
       const ctx = await loadFromDb();
       if (requestEpoch === visibilityCacheEpoch) {
-        cachedVisibilityContext = { ctx, timestamp: Date.now() };
+        cachedVisibilityContext = {
+          ctx,
+          timestamp: Date.now(),
+          source: activeSource,
+        };
         if (l2Read.status === "miss" && l2Read.gens) {
           await setRedisPublicVisibilityWithFence(
             serializeVisibilityContext(ctx),
             l2Read.gens,
-            { redisOverride },
+            { redisOverride, sourceScope: activeSource },
           );
         }
       }
@@ -705,20 +768,23 @@ export async function getServerPublicVisibilityContext(
         event: "rebuild_failure",
         error: err instanceof Error ? err.message : String(err),
       });
+      if (activeSource === "turso") {
+        throw err;
+      }
       console.warn(
         "[public-visibility] Falha ao carregar índice de visibilidade (mantendo bloqueio mínimo de IDs e CN):",
         err instanceof Error ? err.message : err,
       );
       return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
     } finally {
-      if (inFlightVisibilityPromise === flightRef) {
-        inFlightVisibilityPromise = null;
+      if (inFlightVisibilityBySource.get(activeSource) === flightRef) {
+        inFlightVisibilityBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = flight;
-  inFlightVisibilityPromise = flight;
+  inFlightVisibilityBySource.set(activeSource, flight);
   return flight;
 }
 

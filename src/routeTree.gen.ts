@@ -87,6 +87,8 @@ import { Route as ApiAdminMaintenanceRouteImport } from './routes/api/admin/main
 import { Route as ApiAdminOpeningSuggestionsRouteImport } from './routes/api/admin/opening-suggestions'
 import { Route as ApiAdminProfileReportsRouteImport } from './routes/api/admin/profile-reports'
 import { Route as ApiAdminSettingsRouteImport } from './routes/api/admin/settings'
+import { Route as ApiAdminSupabaseCalendarRouteImport } from './routes/api/admin/supabase-calendar'
+import { Route as ApiAdminTursoCatalogRouteImport } from './routes/api/admin/turso-catalog'
 import { Route as ApiAdminTursoCheckRouteImport } from './routes/api/admin/turso-check'
 import { Route as ApiAdminUploadThumbnailRouteImport } from './routes/api/admin/upload-thumbnail'
 import { Route as ApiAdminUsersRouteImport } from './routes/api/admin/users'
@@ -497,6 +499,17 @@ const ApiAdminSettingsRoute = ApiAdminSettingsRouteImport.update({
   path: '/api/admin/settings',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAdminSupabaseCalendarRoute =
+  ApiAdminSupabaseCalendarRouteImport.update({
+    id: '/api/admin/supabase-calendar',
+    path: '/api/admin/supabase-calendar',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiAdminTursoCatalogRoute = ApiAdminTursoCatalogRouteImport.update({
+  id: '/api/admin/turso-catalog',
+  path: '/api/admin/turso-catalog',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiAdminTursoCheckRoute = ApiAdminTursoCheckRouteImport.update({
   id: '/api/admin/turso-check',
   path: '/api/admin/turso-check',
@@ -658,6 +671,8 @@ export interface FileRoutesByFullPath {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/supabase-calendar': typeof ApiAdminSupabaseCalendarRoute
+  '/api/admin/turso-catalog': typeof ApiAdminTursoCatalogRoute
   '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
@@ -752,6 +767,8 @@ export interface FileRoutesByTo {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/supabase-calendar': typeof ApiAdminSupabaseCalendarRoute
+  '/api/admin/turso-catalog': typeof ApiAdminTursoCatalogRoute
   '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
@@ -849,6 +866,8 @@ export interface FileRoutesById {
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
   '/api/admin/profile-reports': typeof ApiAdminProfileReportsRoute
   '/api/admin/settings': typeof ApiAdminSettingsRoute
+  '/api/admin/supabase-calendar': typeof ApiAdminSupabaseCalendarRoute
+  '/api/admin/turso-catalog': typeof ApiAdminTursoCatalogRoute
   '/api/admin/turso-check': typeof ApiAdminTursoCheckRoute
   '/api/admin/upload-thumbnail': typeof ApiAdminUploadThumbnailRoute
   '/api/admin/users': typeof ApiAdminUsersRoute
@@ -947,6 +966,8 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/supabase-calendar'
+    | '/api/admin/turso-catalog'
     | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
@@ -1041,6 +1062,8 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/supabase-calendar'
+    | '/api/admin/turso-catalog'
     | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
@@ -1137,6 +1160,8 @@ export interface FileRouteTypes {
     | '/api/admin/opening-suggestions'
     | '/api/admin/profile-reports'
     | '/api/admin/settings'
+    | '/api/admin/supabase-calendar'
+    | '/api/admin/turso-catalog'
     | '/api/admin/turso-check'
     | '/api/admin/upload-thumbnail'
     | '/api/admin/users'
@@ -1215,6 +1240,8 @@ export interface RootRouteChildren {
   ApiAdminOpeningSuggestionsRoute: typeof ApiAdminOpeningSuggestionsRoute
   ApiAdminProfileReportsRoute: typeof ApiAdminProfileReportsRoute
   ApiAdminSettingsRoute: typeof ApiAdminSettingsRoute
+  ApiAdminSupabaseCalendarRoute: typeof ApiAdminSupabaseCalendarRoute
+  ApiAdminTursoCatalogRoute: typeof ApiAdminTursoCatalogRoute
   ApiAdminTursoCheckRoute: typeof ApiAdminTursoCheckRoute
   ApiAdminUploadThumbnailRoute: typeof ApiAdminUploadThumbnailRoute
   ApiAdminUsersRoute: typeof ApiAdminUsersRoute
@@ -1776,6 +1803,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAdminSettingsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/admin/supabase-calendar': {
+      id: '/api/admin/supabase-calendar'
+      path: '/api/admin/supabase-calendar'
+      fullPath: '/api/admin/supabase-calendar'
+      preLoaderRoute: typeof ApiAdminSupabaseCalendarRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/admin/turso-catalog': {
+      id: '/api/admin/turso-catalog'
+      path: '/api/admin/turso-catalog'
+      fullPath: '/api/admin/turso-catalog'
+      preLoaderRoute: typeof ApiAdminTursoCatalogRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/admin/turso-check': {
       id: '/api/admin/turso-check'
       path: '/api/admin/turso-check'
@@ -2025,6 +2066,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAdminOpeningSuggestionsRoute: ApiAdminOpeningSuggestionsRoute,
   ApiAdminProfileReportsRoute: ApiAdminProfileReportsRoute,
   ApiAdminSettingsRoute: ApiAdminSettingsRoute,
+  ApiAdminSupabaseCalendarRoute: ApiAdminSupabaseCalendarRoute,
+  ApiAdminTursoCatalogRoute: ApiAdminTursoCatalogRoute,
   ApiAdminTursoCheckRoute: ApiAdminTursoCheckRoute,
   ApiAdminUploadThumbnailRoute: ApiAdminUploadThumbnailRoute,
   ApiAdminUsersRoute: ApiAdminUsersRoute,

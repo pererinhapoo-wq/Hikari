@@ -9,6 +9,8 @@ import {
 
 export const TURSO_DEFAULT_TIMEOUT_MS = 2500;
 export const TURSO_MAX_TIMEOUT_MS = 2500;
+export const TURSO_BATCH_DEFAULT_TIMEOUT_MS = 8000;
+export const TURSO_BATCH_MAX_TIMEOUT_MS = 15000;
 
 const ALLOWED_TURSO_PROTOCOLS = new Set([
   "libsql:",
@@ -281,6 +283,13 @@ export function resolveTursoTimeoutMs(timeoutMs?: number): number {
   return Math.min(Math.floor(timeoutMs), TURSO_MAX_TIMEOUT_MS);
 }
 
+export function resolveTursoBatchTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return TURSO_BATCH_DEFAULT_TIMEOUT_MS;
+  }
+  return Math.min(Math.floor(timeoutMs), TURSO_BATCH_MAX_TIMEOUT_MS);
+}
+
 /**
  * Returns a memoized server-only Turso libSQL client (HTTPS/libSQL over @libsql/client/web),
  * or `null` when credentials are not configured. Never falls back to Neon.
@@ -289,6 +298,7 @@ export function getTursoClient(options?: {
   envOverride?: TursoEnvInput;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  allowBatchTimeout?: boolean;
 }): Client | null {
   assertServerOnly("getTursoClient");
 
@@ -297,7 +307,9 @@ export function getTursoClient(options?: {
     return null;
   }
 
-  const timeoutMs = resolveTursoTimeoutMs(options?.timeoutMs);
+  const timeoutMs = options?.allowBatchTimeout
+    ? resolveTursoBatchTimeoutMs(options?.timeoutMs)
+    : resolveTursoTimeoutMs(options?.timeoutMs);
 
   const fingerprint = hashValue(
     `${cfg.url}::${cfg.authToken}::${timeoutMs}::${options?.fetchImpl ? "customFetch" : "defaultFetch"}`,
@@ -306,6 +318,7 @@ export function getTursoClient(options?: {
   if (
     !options?.envOverride &&
     !options?.fetchImpl &&
+    !options?.allowBatchTimeout &&
     globalTursoRef.__hikariTursoClientEntry__?.fingerprint === fingerprint
   ) {
     return globalTursoRef.__hikariTursoClientEntry__.client;
@@ -317,7 +330,7 @@ export function getTursoClient(options?: {
     fetch: options?.fetchImpl ?? createTimeoutAwareFetch(timeoutMs),
   });
 
-  if (!options?.envOverride && !options?.fetchImpl) {
+  if (!options?.envOverride && !options?.fetchImpl && !options?.allowBatchTimeout) {
     globalTursoRef.__hikariTursoClientEntry__ = { fingerprint, client };
   }
 
@@ -332,6 +345,7 @@ export function requireTursoClient(options?: {
   envOverride?: TursoEnvInput;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  allowBatchTimeout?: boolean;
 }): Client {
   assertServerOnly("requireTursoClient");
   const cfg = readTursoConfig(options?.envOverride);
@@ -503,6 +517,55 @@ export async function executeTursoQuery(
     });
     console.warn(
       `[turso] Falha ao executar consulta (${classified.status}):`,
+      classified.errorMessage,
+    );
+    throw new TursoError(classified.errorMessage, classified.status);
+  }
+}
+
+/**
+ * Executes an atomic write batch of SQL statements against Turso with strict server-only guard,
+ * bounded batch timeout, and sanitized error reporting. Never falls back to Neon.
+ */
+export async function executeTursoBatch(
+  statements: InStatement[],
+  options?: TursoQueryOptions,
+): Promise<ResultSet[]> {
+  assertServerOnly("executeTursoBatch");
+
+  if (!Array.isArray(statements) || statements.length === 0) {
+    return [];
+  }
+
+  const timeoutMs = resolveTursoBatchTimeoutMs(options?.timeoutMs);
+
+  const cfg = options?.clientOverride
+    ? undefined
+    : readTursoConfig(options?.envOverride);
+
+  const client =
+    options?.clientOverride ??
+    requireTursoClient({
+      envOverride: options?.envOverride,
+      timeoutMs,
+      allowBatchTimeout: true,
+    });
+
+  let timedOut = false;
+  try {
+    return await withTursoTimeout(async () => {
+      return client.batch(statements, "write");
+    }, timeoutMs);
+  } catch (err) {
+    if (err instanceof TursoError && err.code === "timeout") {
+      timedOut = true;
+    }
+    const classified = classifyTursoFailure(err, timedOut, {
+      url: cfg?.url,
+      authToken: cfg?.authToken,
+    });
+    console.warn(
+      `[turso] Falha ao executar lote (${classified.status}):`,
       classified.errorMessage,
     );
     throw new TursoError(classified.errorMessage, classified.status);

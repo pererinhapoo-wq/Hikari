@@ -1,3 +1,4 @@
+import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import {
   FIRST_PLAYABLE_VIDEO_URL_SQL,
@@ -8,10 +9,12 @@ import {
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
   emitCacheDiagnostic,
+  getActiveRedisCatalogSource,
   getRedisHomePublicEpisodesWithFence,
   setRedisHomePublicEpisodes,
   invalidateRedisHomePublicEpisodes,
   scheduleRedisBackgroundWrite,
+  type RedisCatalogReadSource,
   type RedisEvalClient,
   type RedisInvalidationResult,
 } from "@/lib/redis";
@@ -21,6 +24,10 @@ import {
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
+
+const loadTursoCatalogRead = createServerOnlyFn(() =>
+  import("@/lib/turso-catalog-read.server"),
+);
 
 export interface HomeEpisodeRow {
   id: string;
@@ -90,10 +97,13 @@ export function invalidateHomePublicEpisodesLocalCache(): void {
   clientHomeEpisodesInFlight.clear();
 }
 
-export function invalidateHomePublicEpisodesCache(): void {
+export function invalidateHomePublicEpisodesCache(
+  sourceScope?: RedisCatalogReadSource,
+): void {
+  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
   invalidateHomePublicEpisodesLocalCache();
-  void invalidateRedisHomePublicEpisodes().catch(() => {});
-  invalidatePublicCatalogEpisodesCache();
+  void invalidateRedisHomePublicEpisodes(undefined, activeSource).catch(() => {});
+  invalidatePublicCatalogEpisodesCache(undefined, activeSource);
   import("@/lib/home-hero.server")
     .then((m) => m.invalidateHomeHeroCache())
     .catch(() => {});
@@ -105,12 +115,14 @@ export function invalidateHomePublicEpisodesCache(): void {
 export async function invalidateHomePublicEpisodesCacheAsync(options?: {
   skipHeroAndTrending?: boolean;
   redisOverride?: RedisEvalClient | null;
+  sourceScope?: RedisCatalogReadSource;
 }): Promise<RedisInvalidationResult> {
+  const activeSource = options?.sourceScope ?? getActiveRedisCatalogSource();
   invalidateHomePublicEpisodesLocalCache();
 
   const [homeRes] = await Promise.all([
-    invalidateRedisHomePublicEpisodes(options?.redisOverride),
-    invalidatePublicCatalogEpisodesCacheAsync(options?.redisOverride),
+    invalidateRedisHomePublicEpisodes(options?.redisOverride, activeSource),
+    invalidatePublicCatalogEpisodesCacheAsync(options?.redisOverride, activeSource),
     ...(options?.skipHeroAndTrending
       ? []
       : [
@@ -391,7 +403,10 @@ export async function executeGetHomePublicEpisodes(options?: {
       ? Math.floor(options.offset)
       : 0;
 
-  const cacheKey = `${limit}:${offset}`;
+  const activeSource: RedisCatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getActiveRedisCatalogSource();
+  const cacheKey = `${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
@@ -428,6 +443,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         limit,
         offset,
         redisOverride,
+        activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
@@ -448,6 +464,7 @@ export async function executeGetHomePublicEpisodes(options?: {
                 total: filtered.length,
               };
         if (
+          normalizedHit.status !== "error" &&
           requestEpoch === homePublicEpisodesCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -480,11 +497,18 @@ export async function executeGetHomePublicEpisodes(options?: {
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryHomePublicEpisodesFromDb(limit, offset, {
-        visCtx,
-        redisOverride,
-        sqlOverride: options?.sqlOverride,
-      });
+      let result: HomeEpisodesResult;
+      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        const { getTursoHomePublicEpisodes } = await loadTursoCatalogRead();
+        result = await getTursoHomePublicEpisodes({ limit, offset }, { visCtx });
+      } else {
+        result = await queryHomePublicEpisodesFromDb(limit, offset, {
+          visCtx,
+          redisOverride,
+          sqlOverride: options?.sqlOverride,
+        });
+      }
+
       if (
         result.status !== "error" &&
         requestEpoch === homePublicEpisodesCacheEpoch &&
@@ -508,6 +532,7 @@ export async function executeGetHomePublicEpisodes(options?: {
               limit,
               offset,
               redisOverride,
+              activeSource,
             ),
             "setRedisHomePublicEpisodes",
           );
@@ -521,6 +546,13 @@ export async function executeGetHomePublicEpisodes(options?: {
         });
       }
       return result;
+    } catch (err: unknown) {
+      return {
+        status: "error",
+        episodes: [],
+        total: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
     } finally {
       if (clientHomeEpisodesInFlight.get(cacheKey) === flightRef) {
         clientHomeEpisodesInFlight.delete(cacheKey);

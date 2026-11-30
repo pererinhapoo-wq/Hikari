@@ -32,6 +32,30 @@ export function getRedisClient(): Redis | null {
   return redisClient;
 }
 
+export type RedisCatalogReadSource = "neon" | "turso";
+
+export function getActiveRedisCatalogSource(
+  sourceOverride?: RedisCatalogReadSource,
+): RedisCatalogReadSource {
+  if (sourceOverride === "turso" || sourceOverride === "neon") {
+    return sourceOverride;
+  }
+  const raw =
+    typeof process !== "undefined"
+      ? process.env.HIKARI_CATALOG_READ_SOURCE
+      : undefined;
+  return raw?.trim().toLowerCase() === "turso" ? "turso" : "neon";
+}
+
+export function resolveCatalogScopedRedisKey(
+  baseKey: string,
+  sourceOverride?: RedisCatalogReadSource,
+): string {
+  return getActiveRedisCatalogSource(sourceOverride) === "turso"
+    ? `${baseKey}:src:turso`
+    : baseKey;
+}
+
 const REDIS_TIMEOUT_MS = 2500;
 const REDIS_SUCCESS_SAMPLE_RATE = 0.1;
 
@@ -251,9 +275,13 @@ function isValidCatalogIndexRows(value: unknown): value is DbCatalogAnimeRow[] {
 export async function getRedisCatalogIndexWithFence(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<DbCatalogAnimeRow[]>> {
+  const scope = options?.sourceScope;
   return getRedisConventionalEnvelopeWithFence<DbCatalogAnimeRow[]>(
-    CATALOG_REDIS_KEY,
-    [CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(CATALOG_REDIS_KEY, scope),
+    [
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidCatalogIndexRows,
     {
       cooldownState: catalogIndexRedisCooldownState,
@@ -267,9 +295,13 @@ export async function setRedisCatalogIndexWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
+  const scope = options?.sourceScope;
   return setRedisConventionalEnvelopeWithFence<DbCatalogAnimeRow[]>(
-    CATALOG_REDIS_KEY,
-    [CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(CATALOG_REDIS_KEY, scope),
+    [
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     rows,
     CATALOG_REDIS_TTL_SEC,
     expectedGens,
@@ -296,6 +328,7 @@ export async function setRedisCatalogIndex(rows: DbCatalogAnimeRow[]): Promise<v
 
 export async function invalidateRedisCatalogIndex(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
@@ -303,7 +336,10 @@ export async function invalidateRedisCatalogIndex(
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [CATALOG_INDEX_GEN_KEY, CATALOG_REDIS_KEY],
+        [
+          resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, sourceScope),
+          resolveCatalogScopedRedisKey(CATALOG_REDIS_KEY, sourceScope),
+        ],
         ["1"],
       ),
       "invalidateRedisCatalogIndex",
@@ -388,7 +424,11 @@ function isValidCatalogEpisodesData(value: unknown): value is CatalogEpisodesRes
   );
 }
 
-function buildCatalogEpisodesGenKeys(animeId: string, aliasIds?: string[]): string[] {
+function buildCatalogEpisodesGenKeys(
+  animeId: string,
+  aliasIds?: string[],
+  sourceScope?: RedisCatalogReadSource,
+): string[] {
   const cleanIds = Array.from(
     new Set(
       [animeId, ...(aliasIds ?? [])]
@@ -397,9 +437,11 @@ function buildCatalogEpisodesGenKeys(animeId: string, aliasIds?: string[]): stri
     ),
   );
   return [
-    CATALOG_EPISODES_GLOBAL_GEN_KEY,
-    PUBLIC_VISIBILITY_GEN_KEY,
-    ...cleanIds.map((cid) => `${CATALOG_EPISODES_ID_GEN_PREFIX}${cid}`),
+    resolveCatalogScopedRedisKey(CATALOG_EPISODES_GLOBAL_GEN_KEY, sourceScope),
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, sourceScope),
+    ...cleanIds.map((cid) =>
+      resolveCatalogScopedRedisKey(`${CATALOG_EPISODES_ID_GEN_PREFIX}${cid}`, sourceScope),
+    ),
   ];
 }
 
@@ -412,8 +454,9 @@ export async function getRedisCatalogEpisodesWithFence(
   if (!cleanId) {
     return { status: "unavailable", data: null, gens: null };
   }
-  const key = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
-  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds);
+  const scope = options?.sourceScope;
+  const key = resolveCatalogScopedRedisKey(`${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`, scope);
+  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds, scope);
   return getRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>(
     key,
     genKeys,
@@ -434,8 +477,9 @@ export async function setRedisCatalogEpisodesWithFence(
 ): Promise<ConventionalRedisWriteStatus> {
   const cleanId = animeId?.trim();
   if (!cleanId) return "skipped";
-  const key = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
-  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds);
+  const scope = options?.sourceScope;
+  const key = resolveCatalogScopedRedisKey(`${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`, scope);
+  const genKeys = buildCatalogEpisodesGenKeys(cleanId, aliasIds, scope);
   return setRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>(
     key,
     genKeys,
@@ -466,14 +510,21 @@ export async function setRedisCatalogEpisodes(animeId: string, data: CatalogEpis
 export async function invalidateRedisCatalogEpisodes(
   animeId?: string,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
   try {
     const cleanId = animeId?.trim();
     if (cleanId) {
-      const valueKey = `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`;
-      const idGenKey = `${CATALOG_EPISODES_ID_GEN_PREFIX}${cleanId}`;
+      const valueKey = resolveCatalogScopedRedisKey(
+        `${EPISODES_REDIS_KEY_PREFIX}${cleanId}:v3`,
+        sourceScope,
+      );
+      const idGenKey = resolveCatalogScopedRedisKey(
+        `${CATALOG_EPISODES_ID_GEN_PREFIX}${cleanId}`,
+        sourceScope,
+      );
       await withRedisTimeout(
         client.eval<[string], number>(
           INVALIDATE_IDS_SCRIPT,
@@ -486,7 +537,7 @@ export async function invalidateRedisCatalogEpisodes(
       await withRedisTimeout(
         client.eval<[string], number>(
           INVALIDATE_IDS_SCRIPT,
-          [CATALOG_EPISODES_GLOBAL_GEN_KEY],
+          [resolveCatalogScopedRedisKey(CATALOG_EPISODES_GLOBAL_GEN_KEY, sourceScope)],
           ["1"],
         ),
         "invalidateRedisCatalogEpisodes.global",
@@ -551,10 +602,15 @@ export async function getRedisCatalogSearchWithFence(
   if (!clean || clean.length < 2 || clean.length > 100) {
     return { status: "unavailable", data: null, gens: null };
   }
-  const valueKey = `${buildSearchRedisKey(clean, limit)}:v2`;
+  const scope = options?.sourceScope;
+  const valueKey = resolveCatalogScopedRedisKey(`${buildSearchRedisKey(clean, limit)}:v2`, scope);
   return getRedisConventionalEnvelopeWithFence<SlimAnime[]>(
     valueKey,
-    [SEARCH_REDIS_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    [
+      resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidLocalCatalogSearchPayload,
     {
       cooldownState: catalogSearchRedisCooldownState,
@@ -574,10 +630,15 @@ export async function setRedisCatalogSearchWithFence(
   if (!clean || clean.length < 2 || clean.length > 100 || !Array.isArray(items)) {
     return "skipped";
   }
-  const valueKey = `${buildSearchRedisKey(clean, limit)}:v2`;
+  const scope = options?.sourceScope;
+  const valueKey = resolveCatalogScopedRedisKey(`${buildSearchRedisKey(clean, limit)}:v2`, scope);
   return setRedisConventionalEnvelopeWithFence<SlimAnime[]>(
     valueKey,
-    [SEARCH_REDIS_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    [
+      resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     items,
     SEARCH_REDIS_TTL_SEC,
     expectedGens,
@@ -591,12 +652,17 @@ export async function setRedisCatalogSearchWithFence(
 
 export async function captureSearchGen(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<string> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return "0";
   try {
     const res = await withRedisTimeout(
-      client.eval<never[], unknown>(CAPTURE_SEARCH_GEN_SCRIPT, [SEARCH_REDIS_GEN_KEY], []),
+      client.eval<never[], unknown>(
+        CAPTURE_SEARCH_GEN_SCRIPT,
+        [resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, sourceScope)],
+        [],
+      ),
       "captureSearchGen",
     );
     const token = extractGenToken(res);
@@ -644,17 +710,22 @@ export async function getRedisCatalogSearch(
   query: string,
   limit: number,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<SlimAnime[] | null> {
-  const fenced = await getRedisCatalogSearchWithFence(query, limit, { redisOverride });
+  const fenced = await getRedisCatalogSearchWithFence(query, limit, {
+    redisOverride,
+    sourceScope,
+  });
   if (fenced.status === "hit") return fenced.data;
   if (!redisClient || typeof window !== "undefined") return null;
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2 || clean.length > 100) return null;
 
-  const key = buildSearchRedisKey(clean, limit);
+  const key = resolveCatalogScopedRedisKey(buildSearchRedisKey(clean, limit), sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, sourceScope);
   try {
     const pipe = redisClient.pipeline();
-    pipe.get<string | number>(SEARCH_REDIS_GEN_KEY);
+    pipe.get<string | number>(genKey);
     pipe.get<unknown>(key);
     const results = await withRedisTimeout(
       pipe.exec<[string | number | null, unknown]>(),
@@ -675,14 +746,15 @@ export async function setRedisCatalogSearch(
   query: string,
   limit: number,
   items: SlimAnime[],
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
   if (!redisClient || typeof window !== "undefined" || !Array.isArray(items)) return;
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2 || clean.length > 100) return;
 
-  const key = buildSearchRedisKey(clean, limit);
+  const key = resolveCatalogScopedRedisKey(buildSearchRedisKey(clean, limit), sourceScope);
   try {
-    const curGen = await captureSearchGen();
+    const curGen = await captureSearchGen(undefined, sourceScope);
     const payload = JSON.stringify({ v: 2, gen: curGen, items });
     await withRedisTimeout(
       redisClient.set(key, payload, { ex: SEARCH_REDIS_TTL_SEC }),
@@ -699,19 +771,21 @@ export async function setRedisCatalogSearchWithGen(
   items: SlimAnime[],
   observedGen: string,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<boolean> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client || !Array.isArray(items)) return false;
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2 || clean.length > 100) return false;
 
-  const key = buildSearchRedisKey(clean, limit);
+  const key = resolveCatalogScopedRedisKey(buildSearchRedisKey(clean, limit), sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, sourceScope);
   const serialized = JSON.stringify({ v: 2, gen: observedGen, items });
   try {
     const res = await withRedisTimeout(
       client.eval<string[], unknown[]>(
         SET_SEARCH_WITH_GEN_SCRIPT,
-        [key, SEARCH_REDIS_GEN_KEY],
+        [key, genKey],
         [serialized, observedGen, String(SEARCH_REDIS_TTL_SEC)],
       ),
       "setRedisCatalogSearchWithGen",
@@ -726,18 +800,20 @@ export async function setRedisCatalogSearchWithGen(
 export async function invalidateRedisCatalogSearch(
   _query?: string,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const genKey = resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
-      client.eval<never[], unknown>(INCR_GLOBAL_GEN_SCRIPT, [SEARCH_REDIS_GEN_KEY], []),
+      client.eval<never[], unknown>(INCR_GLOBAL_GEN_SCRIPT, [genKey], []),
       "invalidateRedisCatalogSearch.incrGen",
     );
     emitCacheDiagnostic({
       domain: "catalog_search",
       event: "invalidation",
-      key: SEARCH_REDIS_GEN_KEY,
+      key: genKey,
       status: "ok",
     });
     return { ok: true };
@@ -746,7 +822,7 @@ export async function invalidateRedisCatalogSearch(
     emitCacheDiagnostic({
       domain: "catalog_search",
       event: "redis_failure",
-      key: SEARCH_REDIS_GEN_KEY,
+      key: genKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -910,16 +986,17 @@ function extractGenToken(value: unknown): string | null {
 
 function buildFenceKeysAndArgs(
   fence?: RedisAnimeDetailFence,
+  sourceScope?: RedisCatalogReadSource,
 ): { keys: string[]; args: string[] } {
   if (!fence) {
     return { keys: [], args: [] };
   }
-  const keys: string[] = [DETAIL_GLOBAL_GEN_KEY];
+  const keys: string[] = [resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope)];
   const args: string[] = [fence.globalGen];
   for (const [fenceId, gen] of Object.entries(fence.idGens)) {
     const cleanFenceId = fenceId.trim();
     if (!cleanFenceId) continue;
-    keys.push(`${DETAIL_ID_GEN_PREFIX}${cleanFenceId}`);
+    keys.push(resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${cleanFenceId}`, sourceScope));
     args.push(gen);
   }
   return { keys, args };
@@ -1064,6 +1141,7 @@ function mergeDetailPreservingEnrichments(incoming: Anime, existing: Anime): Ani
 export async function captureRedisAnimeDetailFence(
   ids: string[],
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailFence | null> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return null;
@@ -1071,8 +1149,10 @@ export async function captureRedisAnimeDetailFence(
     new Set(ids.map((v) => v.trim()).filter(Boolean)),
   );
   const keys = [
-    DETAIL_GLOBAL_GEN_KEY,
-    ...cleanIds.map((cleanId) => `${DETAIL_ID_GEN_PREFIX}${cleanId}`),
+    resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope),
+    ...cleanIds.map((cleanId) =>
+      resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${cleanId}`, sourceScope),
+    ),
   ];
 
   try {
@@ -1103,6 +1183,7 @@ export async function getRedisAnimeDetailWithFence(
   id: string,
   aliasIds?: string[],
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailReadResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -1116,11 +1197,13 @@ export async function getRedisAnimeDetailWithFence(
   const fenceIds = Array.from(
     new Set([cleanId, ...(aliasIds ?? []).map((v) => v.trim()).filter(Boolean)]),
   );
-  const key = `${DETAIL_REDIS_KEY_PREFIX}${cleanId}`;
+  const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   const keys = [
     key,
-    DETAIL_GLOBAL_GEN_KEY,
-    ...fenceIds.map((fid) => `${DETAIL_ID_GEN_PREFIX}${fid}`),
+    resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope),
+    ...fenceIds.map((fid) =>
+      resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${fid}`, sourceScope),
+    ),
   ];
 
   try {
@@ -1144,7 +1227,7 @@ export async function getRedisAnimeDetailWithFence(
       if (parsedEnv && parsedEnv.globalGen === currentGlobalGen) {
         return { status: "hit", detail: parsedEnv.anime, fence: null };
       }
-      const fallbackFence = await captureRedisAnimeDetailFence(fenceIds, redisOverride);
+      const fallbackFence = await captureRedisAnimeDetailFence(fenceIds, redisOverride, sourceScope);
       if (!fallbackFence) {
         return { status: "failed", detail: null, fence: null };
       }
@@ -1184,14 +1267,18 @@ export async function getRedisAnimeDetailWithFence(
   }
 }
 
-export async function getRedisAnimeDetail(id: string): Promise<Anime | null> {
+export async function getRedisAnimeDetail(
+  id: string,
+  sourceScope?: RedisCatalogReadSource,
+): Promise<Anime | null> {
   if (!redisClient || typeof window !== "undefined" || !id) return null;
   const cleanId = id.trim();
   if (!cleanId) return null;
-  const key = `${DETAIL_REDIS_KEY_PREFIX}${cleanId}`;
+  const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
+  const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
   try {
     const pipe = redisClient.pipeline();
-    pipe.get<string | number>(DETAIL_GLOBAL_GEN_KEY);
+    pipe.get<string | number>(globalGenKey);
     pipe.get<unknown>(key);
     const results = await withRedisTimeout(
       pipe.exec<[string | number | null, unknown]>(),
@@ -1220,6 +1307,7 @@ export async function setRedisAnimeDetail(
   data: Anime,
   fence?: RedisAnimeDetailFence | null,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailWriteStatus> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -1241,8 +1329,8 @@ export async function setRedisAnimeDetail(
     return "skipped";
   }
 
-  const key = `${DETAIL_REDIS_KEY_PREFIX}${cleanId}`;
-  const { keys: fenceKeys, args: fenceArgs } = buildFenceKeysAndArgs(fence);
+  const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
+  const { keys: fenceKeys, args: fenceArgs } = buildFenceKeysAndArgs(fence, sourceScope);
   const envelopeGlobalGen = fence?.globalGen ?? "0";
 
   try {
@@ -1317,6 +1405,7 @@ export async function setRedisAnimeDetail(
 export async function updateRedisAnimeDetailAtomic(
   id: string,
   mergeDetail: (current: Anime) => Anime | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailUpdateResult> {
   if (!redisClient || typeof window !== "undefined") {
     return { status: "unavailable" };
@@ -1326,14 +1415,15 @@ export async function updateRedisAnimeDetailAtomic(
     return { status: "unavailable" };
   }
 
-  const key = `${DETAIL_REDIS_KEY_PREFIX}${cleanId}`;
-  const idGenKey = `${DETAIL_ID_GEN_PREFIX}${cleanId}`;
+  const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
+  const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
+  const idGenKey = resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${cleanId}`, sourceScope);
 
   try {
     const readRes = await withRedisTimeout(
       redisClient.eval<never[], unknown[]>(
         READ_RAW_AND_FENCE_SCRIPT,
-        [key, DETAIL_GLOBAL_GEN_KEY, idGenKey],
+        [key, globalGenKey, idGenKey],
         [],
       ),
       "updateRedisAnimeDetailAtomic.readRawAndFence",
@@ -1376,7 +1466,7 @@ export async function updateRedisAnimeDetailAtomic(
       const casRes = await withRedisTimeout(
         redisClient.eval<string[], unknown[]>(
           CAS_UPDATE_WITH_FENCE_SCRIPT,
-          [key, DETAIL_GLOBAL_GEN_KEY, idGenKey],
+          [key, globalGenKey, idGenKey],
           [expectedRaw, nextRaw, globalGen, idGen],
         ),
         "updateRedisAnimeDetailAtomic.casUpdate",
@@ -1426,14 +1516,20 @@ export async function invalidateRedisAnimeDetail(
     extraIds?: Array<string | number | null | undefined>;
   },
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
   try {
     const idList = collectCatalogInvalidationTargetIds(animeId, externalIds);
     if (idList.length > 0) {
-      const genKeys = idList.map((tid) => `${DETAIL_ID_GEN_PREFIX}${tid}`);
-      const detailKeys = idList.map((tid) => `${DETAIL_REDIS_KEY_PREFIX}${tid}`);
+      const genKeys = idList.map((tid) =>
+        resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${tid}`, sourceScope),
+      );
+      const detailKeys = idList.map((tid) =>
+        resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${tid}`, sourceScope),
+      );
       await withRedisTimeout(
         client.eval<[string], number>(
           INVALIDATE_IDS_SCRIPT,
@@ -1448,7 +1544,7 @@ export async function invalidateRedisAnimeDetail(
       await withRedisTimeout(
         client.eval<never[], string>(
           INCR_GLOBAL_GEN_SCRIPT,
-          [DETAIL_GLOBAL_GEN_KEY],
+          [globalGenKey],
           [],
         ),
         "invalidateRedisAnimeDetail.incrGlobalGen",
@@ -1460,7 +1556,7 @@ export async function invalidateRedisAnimeDetail(
     emitCacheDiagnostic({
       domain: "anime_detail",
       event: "redis_failure",
-      key: DETAIL_GLOBAL_GEN_KEY,
+      key: globalGenKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -2082,11 +2178,15 @@ export async function getRedisHomePublicEpisodesWithFence(
   limit = 10000,
   offset = 0,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesReadResult<HomeEpisodesResult>> {
-  const valueKey = buildHomeEpisodesRedisKey(limit, offset);
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildHomeEpisodesRedisKey(limit, offset),
+    sourceScope,
+  );
   return readPublicEpisodesWithFence<HomeEpisodesResult>(
     valueKey,
-    HOME_EPISODES_GEN_KEY,
+    resolveCatalogScopedRedisKey(HOME_EPISODES_GEN_KEY, sourceScope),
     "episódios públicos da Home",
     "getRedisHomePublicEpisodesWithFence",
     redisOverride,
@@ -2100,11 +2200,15 @@ export async function setRedisHomePublicEpisodes(
   limit = 10000,
   offset = 0,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesWriteStatus> {
-  const valueKey = buildHomeEpisodesRedisKey(limit, offset);
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildHomeEpisodesRedisKey(limit, offset),
+    sourceScope,
+  );
   return writePublicEpisodesWithFence(
     valueKey,
-    HOME_EPISODES_GEN_KEY,
+    resolveCatalogScopedRedisKey(HOME_EPISODES_GEN_KEY, sourceScope),
     HOME_EPISODES_REDIS_TTL_SEC,
     result,
     fence,
@@ -2117,6 +2221,7 @@ export async function setRedisHomePublicEpisodes(
 
 export async function invalidateRedisHomePublicEpisodes(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
@@ -2124,7 +2229,10 @@ export async function invalidateRedisHomePublicEpisodes(
     await withRedisTimeout(
       client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
-        [HOME_EPISODES_GEN_KEY, HOME_EPISODES_REDIS_KEY],
+        [
+          resolveCatalogScopedRedisKey(HOME_EPISODES_GEN_KEY, sourceScope),
+          resolveCatalogScopedRedisKey(HOME_EPISODES_REDIS_KEY, sourceScope),
+        ],
         [],
       ),
       "invalidateRedisHomePublicEpisodes",
@@ -2179,17 +2287,20 @@ export function isValidHomeRecentlyAddedPayload(
 
 export async function getRedisHomeRecentlyAddedWithFence(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesReadResult<HomeRecentlyAddedCachePayload>> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
     return { status: "unavailable", data: null, fence: null };
   }
+  const valueKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_GEN_KEY, sourceScope);
 
   try {
     const res = await withRedisTimeout(
       client.eval<never[], unknown[]>(
         GET_PUBLIC_EPISODES_OR_FENCE_SCRIPT,
-        [HOME_RECENTLY_ADDED_REDIS_KEY, HOME_RECENTLY_ADDED_GEN_KEY],
+        [valueKey, genKey],
         [],
       ),
       "getRedisHomeRecentlyAddedWithFence",
@@ -2210,7 +2321,7 @@ export async function getRedisHomeRecentlyAddedWithFence(
       const genRes = await withRedisTimeout(
         client.eval<never[], unknown[]>(
           CAPTURE_FENCE_SCRIPT,
-          [HOME_RECENTLY_ADDED_GEN_KEY],
+          [genKey],
           [],
         ),
         "getRedisHomeRecentlyAddedWithFence.captureFence",
@@ -2245,6 +2356,7 @@ export async function setRedisHomeRecentlyAdded(
   fence: string | null,
   fetchedAt: number,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesWriteStatus> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -2256,6 +2368,9 @@ export async function setRedisHomeRecentlyAdded(
   if (!isValidHomeRecentlyAddedPayload(result)) {
     return "skipped";
   }
+
+  const valueKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_GEN_KEY, sourceScope);
 
   try {
     const safeTs =
@@ -2273,7 +2388,7 @@ export async function setRedisHomeRecentlyAdded(
     const res = await withRedisTimeout(
       client.eval<string[], unknown[]>(
         SET_PUBLIC_EPISODES_WITH_FENCE_SCRIPT,
-        [HOME_RECENTLY_ADDED_REDIS_KEY, HOME_RECENTLY_ADDED_GEN_KEY],
+        [valueKey, genKey],
         [payload, fence, String(safeTs), String(HOME_RECENTLY_ADDED_REDIS_TTL_SEC)],
       ),
       "setRedisHomeRecentlyAdded",
@@ -2296,14 +2411,17 @@ export async function setRedisHomeRecentlyAdded(
 
 export async function invalidateRedisHomeRecentlyAdded(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const valueKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
-        [HOME_RECENTLY_ADDED_GEN_KEY, HOME_RECENTLY_ADDED_REDIS_KEY],
+        [genKey, valueKey],
         [],
       ),
       "invalidateRedisHomeRecentlyAdded",
@@ -2311,7 +2429,7 @@ export async function invalidateRedisHomeRecentlyAdded(
     emitCacheDiagnostic({
       domain: "home_recently_added",
       event: "invalidation",
-      key: HOME_RECENTLY_ADDED_REDIS_KEY,
+      key: valueKey,
       status: "ok",
     });
     return { ok: true };
@@ -2320,7 +2438,7 @@ export async function invalidateRedisHomeRecentlyAdded(
     emitCacheDiagnostic({
       domain: "home_recently_added",
       event: "redis_failure",
-      key: HOME_RECENTLY_ADDED_REDIS_KEY,
+      key: valueKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -2346,11 +2464,15 @@ export async function getRedisPublicCatalogEpisodesWithFence(
   limit: number,
   offset: number,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesReadResult<PublicEpisodesResult>> {
-  const valueKey = buildPublicCatalogEpisodesRedisKey(limit, offset);
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildPublicCatalogEpisodesRedisKey(limit, offset),
+    sourceScope,
+  );
   return readPublicEpisodesWithFence<PublicEpisodesResult>(
     valueKey,
-    PUBLIC_CATALOG_EPISODES_GEN_KEY,
+    resolveCatalogScopedRedisKey(PUBLIC_CATALOG_EPISODES_GEN_KEY, sourceScope),
     "listagem pública /episodes",
     "getRedisPublicCatalogEpisodesWithFence",
     redisOverride,
@@ -2364,11 +2486,15 @@ export async function setRedisPublicCatalogEpisodes(
   fence: string | null,
   fetchedAt: number,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesWriteStatus> {
-  const valueKey = buildPublicCatalogEpisodesRedisKey(limit, offset);
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildPublicCatalogEpisodesRedisKey(limit, offset),
+    sourceScope,
+  );
   return writePublicEpisodesWithFence(
     valueKey,
-    PUBLIC_CATALOG_EPISODES_GEN_KEY,
+    resolveCatalogScopedRedisKey(PUBLIC_CATALOG_EPISODES_GEN_KEY, sourceScope),
     PUBLIC_CATALOG_EPISODES_REDIS_TTL_SEC,
     result,
     fence,
@@ -2381,6 +2507,7 @@ export async function setRedisPublicCatalogEpisodes(
 
 export async function invalidateRedisPublicCatalogEpisodes(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
@@ -2388,7 +2515,10 @@ export async function invalidateRedisPublicCatalogEpisodes(
     await withRedisTimeout(
       client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
-        [PUBLIC_CATALOG_EPISODES_GEN_KEY, PUBLIC_CATALOG_EPISODES_REDIS_KEY],
+        [
+          resolveCatalogScopedRedisKey(PUBLIC_CATALOG_EPISODES_GEN_KEY, sourceScope),
+          resolveCatalogScopedRedisKey(PUBLIC_CATALOG_EPISODES_REDIS_KEY, sourceScope),
+        ],
         [],
       ),
       "invalidateRedisPublicCatalogEpisodes",
@@ -2424,17 +2554,20 @@ function isValidPublicCatalogAnimeOptionsPayload(
 
 export async function getRedisPublicCatalogAnimeOptionsWithFence(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesReadResult<PublicCatalogAnimeOption[]>> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
     return { status: "unavailable", data: null, fence: null };
   }
+  const valueKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY, sourceScope);
 
   try {
     const res = await withRedisTimeout(
       client.eval<never[], unknown[]>(
         GET_PUBLIC_EPISODES_OR_FENCE_SCRIPT,
-        [PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY],
+        [valueKey, genKey],
         [],
       ),
       "getRedisPublicCatalogAnimeOptionsWithFence",
@@ -2453,7 +2586,7 @@ export async function getRedisPublicCatalogAnimeOptionsWithFence(
       const genRes = await withRedisTimeout(
         client.eval<never[], unknown[]>(
           CAPTURE_FENCE_SCRIPT,
-          [PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY],
+          [genKey],
           [],
         ),
         "getRedisPublicCatalogAnimeOptionsWithFence.captureFence",
@@ -2488,6 +2621,7 @@ export async function setRedisPublicCatalogAnimeOptions(
   fence: string | null,
   fetchedAt: number,
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesWriteStatus> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
@@ -2499,6 +2633,9 @@ export async function setRedisPublicCatalogAnimeOptions(
   if (!isValidPublicCatalogAnimeOptionsPayload(options)) {
     return "skipped";
   }
+
+  const valueKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY, sourceScope);
 
   try {
     const safeTs =
@@ -2513,7 +2650,7 @@ export async function setRedisPublicCatalogAnimeOptions(
     const res = await withRedisTimeout(
       client.eval<string[], unknown[]>(
         SET_PUBLIC_EPISODES_WITH_FENCE_SCRIPT,
-        [PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY],
+        [valueKey, genKey],
         [payload, fence, String(safeTs), String(PUBLIC_CATALOG_ANIME_OPTIONS_TTL_SEC)],
       ),
       "setRedisPublicCatalogAnimeOptions",
@@ -2536,14 +2673,17 @@ export async function setRedisPublicCatalogAnimeOptions(
 
 export async function invalidateRedisPublicCatalogAnimeOptions(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const valueKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<never[], unknown>(
         INVALIDATE_PUBLIC_EPISODES_SCRIPT,
-        [PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY, PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY],
+        [genKey, valueKey],
         [],
       ),
       "invalidateRedisPublicCatalogAnimeOptions",
@@ -2551,7 +2691,7 @@ export async function invalidateRedisPublicCatalogAnimeOptions(
     emitCacheDiagnostic({
       domain: "public_catalog_anime_options",
       event: "invalidation",
-      key: PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY,
+      key: valueKey,
       status: "ok",
     });
     return { ok: true };
@@ -2560,7 +2700,7 @@ export async function invalidateRedisPublicCatalogAnimeOptions(
     emitCacheDiagnostic({
       domain: "public_catalog_anime_options",
       event: "redis_failure",
-      key: PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY,
+      key: valueKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -2744,11 +2884,12 @@ const EPISODE_SOURCE_MAX_TTL_SEC = 600; // 10 minutes
 
 export async function getRedisEpisodeSource(
   episodeId: string,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<CachedEpisodeSourcePayload | null> {
   if (!redisClient || typeof window !== "undefined") return null;
   const cleanId = episodeId?.trim();
   if (!cleanId) return null;
-  const key = `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`;
+  const key = resolveCatalogScopedRedisKey(`${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   try {
     const data = await withRedisTimeout(
       redisClient.get<CachedEpisodeSourcePayload>(key),
@@ -2771,11 +2912,12 @@ export async function setRedisEpisodeSource(
   episodeId: string,
   payload: CachedEpisodeSourcePayload,
   ttlSec: number,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
   if (!redisClient || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId || !payload) return;
-  const key = `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`;
+  const key = resolveCatalogScopedRedisKey(`${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   const safeTtl = Math.min(
     Math.max(10, Math.floor(ttlSec)),
     EPISODE_SOURCE_MAX_TTL_SEC,
@@ -2795,13 +2937,17 @@ export async function setRedisEpisodeSource(
 
 export async function invalidateRedisEpisodeSource(
   episodeId: string,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
   if (!redisClient || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId) return;
 
-  const sourceKey = `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`;
-  const genKey = `${EPISODE_GEN_KEY_PREFIX}${cleanId}`;
+  const sourceKey = resolveCatalogScopedRedisKey(
+    `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`,
+    sourceScope,
+  );
+  const genKey = resolveCatalogScopedRedisKey(`${EPISODE_GEN_KEY_PREFIX}${cleanId}`, sourceScope);
 
   try {
     await withRedisTimeout(
@@ -2989,6 +3135,7 @@ return tostring(newGen)
 export async function acquireEpisodeResolutionLock(
   episodeId: string,
   token: string,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<{ acquired: boolean; generation: string }> {
   if (!redisClient || typeof window !== "undefined") {
     return { acquired: true, generation: "1" };
@@ -2996,8 +3143,8 @@ export async function acquireEpisodeResolutionLock(
   const cleanId = episodeId?.trim();
   if (!cleanId) return { acquired: true, generation: "1" };
 
-  const lockKey = `${EPISODE_LOCK_KEY_PREFIX}${cleanId}`;
-  const genKey = `${EPISODE_GEN_KEY_PREFIX}${cleanId}`;
+  const lockKey = resolveCatalogScopedRedisKey(`${EPISODE_LOCK_KEY_PREFIX}${cleanId}`, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(`${EPISODE_GEN_KEY_PREFIX}${cleanId}`, sourceScope);
 
   try {
     const res = await withRedisTimeout(
@@ -3026,12 +3173,13 @@ export async function acquireEpisodeResolutionLock(
 export async function releaseEpisodeResolutionLock(
   episodeId: string,
   token: string,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
   if (!redisClient || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId) return;
 
-  const lockKey = `${EPISODE_LOCK_KEY_PREFIX}${cleanId}`;
+  const lockKey = resolveCatalogScopedRedisKey(`${EPISODE_LOCK_KEY_PREFIX}${cleanId}`, sourceScope);
   try {
     await withRedisTimeout(
       redisClient.eval<string[], unknown[]>(
@@ -3054,13 +3202,17 @@ export async function setRedisEpisodeSourceWithFence(
   payload: CachedEpisodeSourcePayload,
   ttlSec: number,
   generation: string,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<"updated" | "fenced" | "failed" | "unavailable"> {
   if (!redisClient || typeof window !== "undefined") return "unavailable";
   const cleanId = episodeId?.trim();
   if (!cleanId || !payload) return "failed";
 
-  const sourceKey = `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`;
-  const genKey = `${EPISODE_GEN_KEY_PREFIX}${cleanId}`;
+  const sourceKey = resolveCatalogScopedRedisKey(
+    `${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`,
+    sourceScope,
+  );
+  const genKey = resolveCatalogScopedRedisKey(`${EPISODE_GEN_KEY_PREFIX}${cleanId}`, sourceScope);
   const safeTtl = Math.min(
     Math.max(10, Math.floor(ttlSec)),
     EPISODE_SOURCE_MAX_TTL_SEC,
@@ -5730,6 +5882,7 @@ export interface ConventionalRedisCallOptions {
   cooldownState?: ConventionalRedisCooldownState;
   cooldownMs?: number;
   now?: () => number;
+  sourceScope?: RedisCatalogReadSource;
 }
 
 function normalizeGenKeys(genKeys: string | string[]): string[] {
@@ -6331,9 +6484,10 @@ export function isValidSerializedVisibilityContext(
 export async function getRedisPublicVisibilityWithFence(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<SerializedPublicVisibilityContext>> {
+  const scope = options?.sourceScope;
   return getRedisConventionalEnvelopeWithFence<SerializedPublicVisibilityContext>(
-    PUBLIC_VISIBILITY_REDIS_KEY,
-    [PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_REDIS_KEY, scope),
+    [resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope)],
     isValidSerializedVisibilityContext,
     {
       cooldownState: visibilityRedisCooldownState,
@@ -6348,9 +6502,10 @@ export async function setRedisPublicVisibilityWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
+  const scope = options?.sourceScope;
   return setRedisConventionalEnvelopeWithFence<SerializedPublicVisibilityContext>(
-    PUBLIC_VISIBILITY_REDIS_KEY,
-    [PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_REDIS_KEY, scope),
+    [resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope)],
     data,
     getPublicVisibilityRedisTtlSec(),
     expectedGens,
@@ -6367,9 +6522,10 @@ export async function acquirePublicVisibilityLock(
   ownerToken: string,
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalLockAcquireResult> {
+  const scope = options?.sourceScope;
   return acquireConventionalCacheLock(
-    PUBLIC_VISIBILITY_LOCK_KEY,
-    [PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_LOCK_KEY, scope),
+    [resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope)],
     ownerToken,
     getPublicVisibilityLockTtlSec(),
     {
@@ -6385,7 +6541,7 @@ export async function releasePublicVisibilityLock(
   options?: ConventionalRedisCallOptions,
 ): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
   return releaseConventionalCacheLock(
-    PUBLIC_VISIBILITY_LOCK_KEY,
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_LOCK_KEY, options?.sourceScope),
     ownerToken,
     options,
   );
@@ -6393,14 +6549,17 @@ export async function releasePublicVisibilityLock(
 
 export async function invalidateRedisPublicVisibility(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const valueKey = resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [PUBLIC_VISIBILITY_GEN_KEY, PUBLIC_VISIBILITY_REDIS_KEY],
+        [genKey, valueKey],
         ["1"],
       ),
       "invalidateRedisPublicVisibility",
@@ -6408,7 +6567,7 @@ export async function invalidateRedisPublicVisibility(
     emitCacheDiagnostic({
       domain: "visibility",
       event: "invalidation",
-      key: PUBLIC_VISIBILITY_REDIS_KEY,
+      key: valueKey,
       status: "ok",
     });
     return { ok: true };
@@ -6417,7 +6576,7 @@ export async function invalidateRedisPublicVisibility(
     emitCacheDiagnostic({
       domain: "visibility",
       event: "redis_failure",
-      key: PUBLIC_VISIBILITY_REDIS_KEY,
+      key: valueKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -6471,9 +6630,13 @@ export function isValidSitemapCachePayload(
 export async function getRedisSitemapCatalogWithFence(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<SitemapCacheItem[]>> {
+  const scope = options?.sourceScope;
   return getRedisConventionalEnvelopeWithFence<SitemapCacheItem[]>(
-    SITEMAP_REDIS_KEY,
-    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(SITEMAP_REDIS_KEY, scope),
+    [
+      resolveCatalogScopedRedisKey(SITEMAP_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidSitemapCachePayload,
     {
       cooldownState: sitemapRedisCooldownState,
@@ -6488,9 +6651,13 @@ export async function setRedisSitemapCatalogWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
+  const scope = options?.sourceScope;
   return setRedisConventionalEnvelopeWithFence<SitemapCacheItem[]>(
-    SITEMAP_REDIS_KEY,
-    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(SITEMAP_REDIS_KEY, scope),
+    [
+      resolveCatalogScopedRedisKey(SITEMAP_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     items,
     getSitemapRedisTtlSec(),
     expectedGens,
@@ -6507,9 +6674,13 @@ export async function acquireSitemapLock(
   ownerToken: string,
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalLockAcquireResult> {
+  const scope = options?.sourceScope;
   return acquireConventionalCacheLock(
-    SITEMAP_LOCK_KEY,
-    [SITEMAP_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(SITEMAP_LOCK_KEY, scope),
+    [
+      resolveCatalogScopedRedisKey(SITEMAP_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     ownerToken,
     getSitemapLockTtlSec(),
     {
@@ -6524,19 +6695,26 @@ export async function releaseSitemapLock(
   ownerToken: string,
   options?: ConventionalRedisCallOptions,
 ): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
-  return releaseConventionalCacheLock(SITEMAP_LOCK_KEY, ownerToken, options);
+  return releaseConventionalCacheLock(
+    resolveCatalogScopedRedisKey(SITEMAP_LOCK_KEY, options?.sourceScope),
+    ownerToken,
+    options,
+  );
 }
 
 export async function invalidateRedisSitemap(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const valueKey = resolveCatalogScopedRedisKey(SITEMAP_REDIS_KEY, sourceScope);
+  const genKey = resolveCatalogScopedRedisKey(SITEMAP_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [SITEMAP_GEN_KEY, SITEMAP_REDIS_KEY],
+        [genKey, valueKey],
         ["1"],
       ),
       "invalidateRedisSitemap",
@@ -6544,7 +6722,7 @@ export async function invalidateRedisSitemap(
     emitCacheDiagnostic({
       domain: "sitemap",
       event: "invalidation",
-      key: SITEMAP_REDIS_KEY,
+      key: valueKey,
       status: "ok",
     });
     return { ok: true };
@@ -6553,7 +6731,7 @@ export async function invalidateRedisSitemap(
     emitCacheDiagnostic({
       domain: "sitemap",
       event: "redis_failure",
-      key: SITEMAP_REDIS_KEY,
+      key: valueKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -6634,10 +6812,17 @@ export async function getRedisPaginatedPublicEpisodesWithFence(
   },
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<PaginatedPublicEpisodesResult>> {
-  const valueKey = buildPaginatedPublicEpisodesRedisKey(params);
+  const scope = options?.sourceScope;
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildPaginatedPublicEpisodesRedisKey(params),
+    scope,
+  );
   return getRedisConventionalEnvelopeWithFence<PaginatedPublicEpisodesResult>(
     valueKey,
-    [PUBLIC_PAGINATED_EPISODES_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    [
+      resolveCatalogScopedRedisKey(PUBLIC_PAGINATED_EPISODES_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidPaginatedPublicEpisodesPayload,
     {
       cooldownState: paginatedEpisodesRedisCooldownState,
@@ -6657,10 +6842,17 @@ export async function setRedisPaginatedPublicEpisodesWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
-  const valueKey = buildPaginatedPublicEpisodesRedisKey(params);
+  const scope = options?.sourceScope;
+  const valueKey = resolveCatalogScopedRedisKey(
+    buildPaginatedPublicEpisodesRedisKey(params),
+    scope,
+  );
   return setRedisConventionalEnvelopeWithFence<PaginatedPublicEpisodesResult>(
     valueKey,
-    [PUBLIC_PAGINATED_EPISODES_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    [
+      resolveCatalogScopedRedisKey(PUBLIC_PAGINATED_EPISODES_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     data,
     getPaginatedPublicEpisodesRedisTtlSec(),
     expectedGens,
@@ -6674,14 +6866,19 @@ export async function setRedisPaginatedPublicEpisodesWithFence(
 
 export async function invalidateRedisPublicPaginatedEpisodes(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const genKey = resolveCatalogScopedRedisKey(
+    PUBLIC_PAGINATED_EPISODES_GEN_KEY,
+    sourceScope,
+  );
   try {
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [PUBLIC_PAGINATED_EPISODES_GEN_KEY],
+        [genKey],
         ["1"],
       ),
       "invalidateRedisPublicPaginatedEpisodes",
@@ -6689,7 +6886,7 @@ export async function invalidateRedisPublicPaginatedEpisodes(
     emitCacheDiagnostic({
       domain: "paginated_episodes",
       event: "invalidation",
-      key: PUBLIC_PAGINATED_EPISODES_GEN_KEY,
+      key: genKey,
       status: "ok",
     });
     return { ok: true };
@@ -6698,7 +6895,7 @@ export async function invalidateRedisPublicPaginatedEpisodes(
     emitCacheDiagnostic({
       domain: "paginated_episodes",
       event: "redis_failure",
-      key: PUBLIC_PAGINATED_EPISODES_GEN_KEY,
+      key: genKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -6773,9 +6970,14 @@ export async function getRedisBrowseWithFence(
   },
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<SearchResult>> {
+  const scope = options?.sourceScope;
   return getRedisConventionalEnvelopeWithFence<SearchResult>(
-    buildBrowseRedisKey(params),
-    [BROWSE_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(buildBrowseRedisKey(params), scope),
+    [
+      resolveCatalogScopedRedisKey(BROWSE_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidSearchResultPayload,
     {
       cooldownState: browseRedisCooldownState,
@@ -6796,9 +6998,14 @@ export async function setRedisBrowseWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
+  const scope = options?.sourceScope;
   return setRedisConventionalEnvelopeWithFence<SearchResult>(
-    buildBrowseRedisKey(params),
-    [BROWSE_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(buildBrowseRedisKey(params), scope),
+    [
+      resolveCatalogScopedRedisKey(BROWSE_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     data,
     getBrowseRedisTtlSec(),
     expectedGens,
@@ -6812,14 +7019,16 @@ export async function setRedisBrowseWithFence(
 
 export async function invalidateRedisBrowse(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const genKey = resolveCatalogScopedRedisKey(BROWSE_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [BROWSE_GEN_KEY],
+        [genKey],
         ["1"],
       ),
       "invalidateRedisBrowse",
@@ -6830,7 +7039,7 @@ export async function invalidateRedisBrowse(
     emitCacheDiagnostic({
       domain: "browse",
       event: "redis_failure",
-      key: BROWSE_GEN_KEY,
+      key: genKey,
       status: "invalidation_failed",
       error: errorMessage,
     });
@@ -6872,9 +7081,14 @@ export async function getRedisPublicSearchWithFence(
   },
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<SearchResult>> {
+  const scope = options?.sourceScope;
   return getRedisConventionalEnvelopeWithFence<SearchResult>(
-    buildPublicSearchRedisKey(params),
-    [SEARCH_PUBLIC_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(buildPublicSearchRedisKey(params), scope),
+    [
+      resolveCatalogScopedRedisKey(SEARCH_PUBLIC_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     isValidSearchResultPayload,
     {
       cooldownState: publicSearchRedisCooldownState,
@@ -6897,9 +7111,14 @@ export async function setRedisPublicSearchWithFence(
   expectedGens: string[],
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
+  const scope = options?.sourceScope;
   return setRedisConventionalEnvelopeWithFence<SearchResult>(
-    buildPublicSearchRedisKey(params),
-    [SEARCH_PUBLIC_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
+    resolveCatalogScopedRedisKey(buildPublicSearchRedisKey(params), scope),
+    [
+      resolveCatalogScopedRedisKey(SEARCH_PUBLIC_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(CATALOG_INDEX_GEN_KEY, scope),
+      resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, scope),
+    ],
     data,
     getPublicSearchRedisTtlSec(),
     expectedGens,
@@ -6913,14 +7132,16 @@ export async function setRedisPublicSearchWithFence(
 
 export async function invalidateRedisPublicSearch(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) return { ok: true, skipped: true };
+  const genKey = resolveCatalogScopedRedisKey(SEARCH_PUBLIC_GEN_KEY, sourceScope);
   try {
     await withRedisTimeout(
       client.eval<[string], number>(
         INVALIDATE_IDS_SCRIPT,
-        [SEARCH_PUBLIC_GEN_KEY],
+        [genKey],
         ["1"],
       ),
       "invalidateRedisPublicSearch",
@@ -6931,7 +7152,7 @@ export async function invalidateRedisPublicSearch(
     emitCacheDiagnostic({
       domain: "public_search",
       event: "redis_failure",
-      key: SEARCH_PUBLIC_GEN_KEY,
+      key: genKey,
       status: "invalidation_failed",
       error: errorMessage,
     });

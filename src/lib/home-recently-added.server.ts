@@ -20,6 +20,10 @@ import {
   type RedisEvalClient,
   type RedisInvalidationResult,
 } from "@/lib/redis";
+import {
+  getConfiguredCatalogReadSource,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
 import type { SlimAnime } from "@/lib/types";
 
 export const MAX_HOME_RECENTLY_ADDED_ITEMS = 18;
@@ -59,41 +63,51 @@ export interface HomeRecentlyAddedResult {
   error?: string;
 }
 
-let cachedHomeRecentlyAddedResult: {
-  data: HomeRecentlyAddedResult;
-  visEpoch: number;
-  timestamp: number;
-} | null = null;
-let homeRecentlyAddedInFlightPromise: Promise<HomeRecentlyAddedResult> | null = null;
+const cachedHomeRecentlyAddedResultBySource = new Map<
+  CatalogReadSource,
+  {
+    data: HomeRecentlyAddedResult;
+    visEpoch: number;
+    timestamp: number;
+  }
+>();
+const homeRecentlyAddedInFlightBySource = new Map<
+  CatalogReadSource,
+  Promise<HomeRecentlyAddedResult>
+>();
 let homeRecentlyAddedCacheEpoch = 0;
 
 export function resetHomeRecentlyAddedTestState(): void {
   homeRecentlyAddedCacheEpoch += 1;
-  cachedHomeRecentlyAddedResult = null;
-  homeRecentlyAddedInFlightPromise = null;
+  cachedHomeRecentlyAddedResultBySource.clear();
+  homeRecentlyAddedInFlightBySource.clear();
 }
 
 export function invalidateHomeRecentlyAddedLocalCache(): void {
   homeRecentlyAddedCacheEpoch += 1;
-  cachedHomeRecentlyAddedResult = null;
-  homeRecentlyAddedInFlightPromise = null;
+  cachedHomeRecentlyAddedResultBySource.clear();
+  homeRecentlyAddedInFlightBySource.clear();
 }
 
 export function invalidateHomeRecentlyAddedCache(options?: {
   redisOverride?: RedisEvalClient | null;
+  sourceScope?: CatalogReadSource;
 }): void {
+  const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
   invalidateHomeRecentlyAddedLocalCache();
   scheduleRedisBackgroundWrite(
-    invalidateRedisHomeRecentlyAdded(options?.redisOverride),
+    invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource),
     "invalidateRedisHomeRecentlyAdded",
   );
 }
 
 export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
+  sourceScope?: CatalogReadSource;
 }): Promise<RedisInvalidationResult> {
+  const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
   invalidateHomeRecentlyAddedLocalCache();
-  return invalidateRedisHomeRecentlyAdded(options?.redisOverride);
+  return invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource);
 }
 
 function toTimestampMs(val: unknown): number {
@@ -176,10 +190,14 @@ function applyPublicVisibilityFilter(
 async function resolveSafePublicVisibilityContext(
   sqlOverride?: Sql,
   redisOverride?: RedisEvalClient | null,
+  activeSource: CatalogReadSource = "neon",
 ): Promise<VisibilityIndexContext> {
   try {
     return await getServerPublicVisibilityContext(sqlOverride, { redisOverride });
-  } catch {
+  } catch (err) {
+    if (activeSource === "turso") {
+      throw err;
+    }
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
 }
@@ -338,7 +356,17 @@ export async function executeGetHomeRecentlyAdded(options?: {
   bypassCache?: boolean;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
+  const activeSource: CatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getConfiguredCatalogReadSource();
+
   if (options?.bypassCache) {
+    if (activeSource === "turso") {
+      const { getTursoHomeRecentlyAdded } = await import(
+        "@/lib/turso-catalog-read.server"
+      );
+      return getTursoHomeRecentlyAdded({ bypassCache: true });
+    }
     return queryHomeRecentlyAddedFromDb(
       options.sqlOverride,
       undefined,
@@ -348,36 +376,37 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
+  const cachedEntry = cachedHomeRecentlyAddedResultBySource.get(activeSource);
   if (
-    cachedHomeRecentlyAddedResult &&
-    cachedHomeRecentlyAddedResult.visEpoch === currentVisEpoch &&
-    now - cachedHomeRecentlyAddedResult.timestamp <
-      HOME_RECENTLY_ADDED_CACHE_TTL_MS
+    cachedEntry &&
+    cachedEntry.visEpoch === currentVisEpoch &&
+    now - cachedEntry.timestamp < HOME_RECENTLY_ADDED_CACHE_TTL_MS
   ) {
     if (!options?.sqlOverride) {
       emitCacheDiagnostic({
         domain: "home_recently_added",
         event: "l1_hit",
       });
-      return cachedHomeRecentlyAddedResult.data;
+      return cachedEntry.data;
     }
     const visCtx = await resolveSafePublicVisibilityContext(
       options.sqlOverride,
       options.redisOverride,
+      activeSource,
     );
     const filtered = applyPublicVisibilityFilter(
-      cachedHomeRecentlyAddedResult.data.items,
+      cachedEntry.data.items,
       visCtx,
     );
-    if (filtered.length === cachedHomeRecentlyAddedResult.data.items.length) {
-      return cachedHomeRecentlyAddedResult.data;
+    if (filtered.length === cachedEntry.data.items.length) {
+      return cachedEntry.data;
     }
     return {
-      ...cachedHomeRecentlyAddedResult.data,
+      ...cachedEntry.data,
       status:
         filtered.length > 0
           ? "success"
-          : cachedHomeRecentlyAddedResult.data.status === "error"
+          : cachedEntry.data.status === "error"
             ? "error"
             : "empty",
       items: filtered,
@@ -385,8 +414,9 @@ export async function executeGetHomeRecentlyAdded(options?: {
     };
   }
 
-  if (homeRecentlyAddedInFlightPromise) {
-    return homeRecentlyAddedInFlightPromise;
+  const existingFlight = homeRecentlyAddedInFlightBySource.get(activeSource);
+  if (existingFlight) {
+    return existingFlight;
   }
 
   const requestEpoch = homeRecentlyAddedCacheEpoch;
@@ -398,11 +428,13 @@ export async function executeGetHomeRecentlyAdded(options?: {
     try {
       const redisRead = await getRedisHomeRecentlyAddedWithFence(
         options?.redisOverride,
+        activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
         const visCtx = await resolveSafePublicVisibilityContext(
           options?.sqlOverride,
           options?.redisOverride,
+          activeSource,
         );
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
@@ -415,14 +447,15 @@ export async function executeGetHomeRecentlyAdded(options?: {
                 total: filtered.length,
               };
         if (
+          normalizedHit.status !== "error" &&
           requestEpoch === homeRecentlyAddedCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
-          cachedHomeRecentlyAddedResult = {
+          cachedHomeRecentlyAddedResultBySource.set(activeSource, {
             data: normalizedHit,
             visEpoch: visEpochAfterRead,
             timestamp: Date.now(),
-          };
+          });
         }
         emitCacheDiagnostic({
           domain: "home_recently_added",
@@ -441,25 +474,34 @@ export async function executeGetHomeRecentlyAdded(options?: {
       const visCtx = await resolveSafePublicVisibilityContext(
         options?.sqlOverride,
         options?.redisOverride,
+        activeSource,
       );
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
-      const result = await queryHomeRecentlyAddedFromDb(
-        options?.sqlOverride,
-        visCtx,
-        options?.redisOverride,
-      );
+      let result: HomeRecentlyAddedResult;
+      if (activeSource === "turso") {
+        const { getTursoHomeRecentlyAdded } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        result = await getTursoHomeRecentlyAdded({ visCtx });
+      } else {
+        result = await queryHomeRecentlyAddedFromDb(
+          options?.sqlOverride,
+          visCtx,
+          options?.redisOverride,
+        );
+      }
 
       if (
         result.status !== "error" &&
         requestEpoch === homeRecentlyAddedCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
-        cachedHomeRecentlyAddedResult = {
+        cachedHomeRecentlyAddedResultBySource.set(activeSource, {
           data: result,
           visEpoch: visEpochOnRebuild,
           timestamp: Date.now(),
-        };
+        });
         if (redisRead.fence) {
           const cachePayload: HomeRecentlyAddedCachePayload = {
             status: result.status === "success" ? "success" : "empty",
@@ -472,6 +514,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
               redisRead.fence,
               fetchStartedAt,
               options?.redisOverride,
+              activeSource,
             ),
             "setRedisHomeRecentlyAdded",
           );
@@ -485,14 +528,21 @@ export async function executeGetHomeRecentlyAdded(options?: {
       }
 
       return result;
+    } catch (err: unknown) {
+      return {
+        status: "error",
+        items: [],
+        total: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
     } finally {
-      if (homeRecentlyAddedInFlightPromise === flightRef) {
-        homeRecentlyAddedInFlightPromise = null;
+      if (homeRecentlyAddedInFlightBySource.get(activeSource) === flightRef) {
+        homeRecentlyAddedInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  homeRecentlyAddedInFlightPromise = currentFlight;
+  homeRecentlyAddedInFlightBySource.set(activeSource, currentFlight);
   return currentFlight;
 }

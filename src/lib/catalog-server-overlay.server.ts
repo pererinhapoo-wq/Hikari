@@ -49,6 +49,10 @@ import {
   filterServerPublicAnimes,
   getServerPublicVisibilityContext,
 } from "@/lib/public-visibility-server";
+import {
+  getConfiguredCatalogReadSource,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
 
 export interface DbCatalogAnimeRow {
   id: string;
@@ -114,8 +118,16 @@ export interface CatalogIndex {
   byKitsuId: Map<number, DbCatalogAnimeRow>;
 }
 
-let cachedCatalogIndex: { data: CatalogIndex; timestamp: number; visEpoch: number } | null = null;
-let catalogIndexInFlightPromise: Promise<CatalogIndex | null> | null = null;
+let cachedCatalogIndex: {
+  data: CatalogIndex;
+  timestamp: number;
+  visEpoch: number;
+  source: CatalogReadSource;
+} | null = null;
+const catalogIndexInFlightBySource = new Map<
+  CatalogReadSource,
+  Promise<CatalogIndex | null>
+>();
 let catalogIndexCacheEpoch = 0;
 const CATALOG_INDEX_TTL_MS = 3 * 60 * 1000; // 3 minutos
 
@@ -152,31 +164,37 @@ function buildCatalogIndexFromRows(rows: DbCatalogAnimeRow[]): CatalogIndex {
 }
 
 export function invalidateCatalogIndex(): void {
+  const activeSource = getConfiguredCatalogReadSource();
   catalogIndexCacheEpoch += 1;
   cachedCatalogIndex = null;
-  catalogIndexInFlightPromise = null;
-  void invalidateRedisCatalogIndex().catch(() => {});
+  catalogIndexInFlightBySource.clear();
+  void invalidateRedisCatalogIndex(undefined, activeSource).catch(() => {});
   invalidateLocalCatalogSearchCache();
 }
 
 export async function invalidateCatalogIndexAsync(
   redisOverride?: RedisEvalClient | null,
+  sourceScope?: CatalogReadSource,
 ): Promise<RedisInvalidationResult> {
+  const activeSource = sourceScope ?? getConfiguredCatalogReadSource();
   catalogIndexCacheEpoch += 1;
   cachedCatalogIndex = null;
-  catalogIndexInFlightPromise = null;
+  catalogIndexInFlightBySource.clear();
   invalidateLocalCatalogSearchCache();
-  return invalidateRedisCatalogIndex(redisOverride);
+  return invalidateRedisCatalogIndex(redisOverride, activeSource);
 }
 
 export async function loadCatalogIndex(options?: {
   redisOverride?: RedisEvalClient | null;
+  sourceOverride?: CatalogReadSource;
 }): Promise<CatalogIndex | null> {
+  const activeSource = options?.sourceOverride ?? getConfiguredCatalogReadSource();
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
   const redisOverride = options?.redisOverride;
   if (
     cachedCatalogIndex &&
+    cachedCatalogIndex.source === activeSource &&
     cachedCatalogIndex.visEpoch === currentVisEpoch &&
     now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS
   ) {
@@ -188,8 +206,9 @@ export async function loadCatalogIndex(options?: {
     return cachedCatalogIndex.data;
   }
 
-  if (catalogIndexInFlightPromise) {
-    return catalogIndexInFlightPromise;
+  const existingFlight = catalogIndexInFlightBySource.get(activeSource);
+  if (existingFlight) {
+    return existingFlight;
   }
 
   const requestEpoch = catalogIndexCacheEpoch;
@@ -199,7 +218,10 @@ export async function loadCatalogIndex(options?: {
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
     const startMs = performance.now();
     try {
-      const redisRead = await getRedisCatalogIndexWithFence({ redisOverride });
+      const redisRead = await getRedisCatalogIndexWithFence({
+        redisOverride,
+        sourceScope: activeSource,
+      });
       if (
         redisRead.status === "hit" &&
         Array.isArray(redisRead.data) &&
@@ -217,6 +239,7 @@ export async function loadCatalogIndex(options?: {
             data: index,
             timestamp: Date.now(),
             visEpoch: visEpochBeforeRead,
+            source: activeSource,
           };
         }
         emitCacheDiagnostic({
@@ -235,70 +258,78 @@ export async function loadCatalogIndex(options?: {
       });
 
       const dbStart = performance.now();
-      const sql = await getSql();
-      const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
-           a."id",
-           a."title",
-           a."anilistId",
-           a."malId",
-           a."kitsuId",
-           a."titleRomaji",
-           a."titleEnglish",
-           a."titleNative",
-           a."cover",
-           a."banner",
-           a."synopsis",
-           a."format",
-           a."status",
-           a."episodesCount",
-           a."year",
-           a."season",
-           a."genres",
-           a."trailerId",
-           a."hidden",
-           a."score",
-           a."updatedAt",
-           ${
-             includeOriginCols
-               ? `a."country_of_origin" AS "countryOfOrigin",
-           a."duplicate_of_id" AS "duplicateOfId",`
-               : `NULL::text AS "countryOfOrigin",
-           NULL::text AS "duplicateOfId",`
-           }
-            EXISTS (
-              SELECT 1
-              FROM "catalog_episode" e
-              WHERE e."animeId" = a."id"
-                AND e."published" = true
-            ) AS "hasEpisode",
-            EXISTS (
-              SELECT 1
-              FROM "catalog_episode" e
-              LEFT JOIN "catalog_season" cs
-                ON cs."animeId" = e."animeId"
-               AND cs."number" = e."seasonNumber"
-              WHERE e."animeId" = a."id"
-                AND e."published" = true
-                AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
-            ) AS "hasDubbedEpisode"
-          FROM "catalog_anime" a
-          WHERE a."archived_at" IS NULL
-          ORDER BY a."updatedAt" DESC;`;
-
       let rows: DbCatalogAnimeRow[];
-      try {
-        rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
-      } catch (err: unknown) {
-        if ((err as { code?: string } | null)?.code === "42703") {
-          rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
-        } else {
-          throw err;
+
+      if (activeSource === "turso") {
+        const { loadTursoCatalogIndexRows } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        rows = await loadTursoCatalogIndexRows();
+      } else {
+        const sql = await getSql();
+        const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
+             a."id",
+             a."title",
+             a."anilistId",
+             a."malId",
+             a."kitsuId",
+             a."titleRomaji",
+             a."titleEnglish",
+             a."titleNative",
+             a."cover",
+             a."banner",
+             a."synopsis",
+             a."format",
+             a."status",
+             a."episodesCount",
+             a."year",
+             a."season",
+             a."genres",
+             a."trailerId",
+             a."hidden",
+             a."score",
+             a."updatedAt",
+             ${
+               includeOriginCols
+                 ? `a."country_of_origin" AS "countryOfOrigin",
+             a."duplicate_of_id" AS "duplicateOfId",`
+                 : `NULL::text AS "countryOfOrigin",
+             NULL::text AS "duplicateOfId",`
+             }
+              EXISTS (
+                SELECT 1
+                FROM "catalog_episode" e
+                WHERE e."animeId" = a."id"
+                  AND e."published" = true
+              ) AS "hasEpisode",
+              EXISTS (
+                SELECT 1
+                FROM "catalog_episode" e
+                LEFT JOIN "catalog_season" cs
+                  ON cs."animeId" = e."animeId"
+                 AND cs."number" = e."seasonNumber"
+                WHERE e."animeId" = a."id"
+                  AND e."published" = true
+                  AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
+              ) AS "hasDubbedEpisode"
+            FROM "catalog_anime" a
+            WHERE a."archived_at" IS NULL
+            ORDER BY a."updatedAt" DESC;`;
+
+        try {
+          rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
+        } catch (err: unknown) {
+          if ((err as { code?: string } | null)?.code === "42703") {
+            rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
+          } else {
+            throw err;
+          }
         }
       }
 
       emitCacheDiagnostic({
         domain: "catalog_index",
-        event: "neon_query",
+        event: activeSource === "turso" ? "rebuild" : "neon_query",
         count: Array.isArray(rows) ? rows.length : 0,
         durationMs: performance.now() - dbStart,
       });
@@ -309,7 +340,10 @@ export async function loadCatalogIndex(options?: {
 
       if (redisRead.status === "miss" && redisRead.gens) {
         scheduleRedisBackgroundWrite(
-          setRedisCatalogIndexWithFence(rows, redisRead.gens, { redisOverride }),
+          setRedisCatalogIndexWithFence(rows, redisRead.gens, {
+            redisOverride,
+            sourceScope: activeSource,
+          }),
           "setRedisCatalogIndexWithFence",
         );
       }
@@ -323,24 +357,29 @@ export async function loadCatalogIndex(options?: {
           data: index,
           timestamp: Date.now(),
           visEpoch: visEpochBeforeRead,
+          source: activeSource,
         };
       }
       return index;
     } catch (err) {
+      if (activeSource === "turso") {
+        throw err;
+      }
       console.warn("[catalog-server-overlay] Falha ao consultar catalog_anime:", err);
       return cachedCatalogIndex &&
+        cachedCatalogIndex.source === activeSource &&
         cachedCatalogIndex.visEpoch === getSharedPublicVisibilityEpoch()
         ? cachedCatalogIndex.data
         : null;
     } finally {
-      if (catalogIndexInFlightPromise === flightRef) {
-        catalogIndexInFlightPromise = null;
+      if (catalogIndexInFlightBySource.get(activeSource) === flightRef) {
+        catalogIndexInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  catalogIndexInFlightPromise = currentFlight;
+  catalogIndexInFlightBySource.set(activeSource, currentFlight);
   return currentFlight;
 }
 
@@ -410,18 +449,31 @@ export async function resolveCatalogDetailAliasesForId(
   const cleanId = requestedId?.trim();
   if (!cleanId) return [];
 
+  const activeSource = getConfiguredCatalogReadSource();
   const aliases = new Set<string>([cleanId]);
 
   try {
     const [visCtx, index] = await Promise.all([
       options?.visCtx
         ? Promise.resolve(options.visCtx)
-        : getServerPublicVisibilityContext(undefined, {
-            redisOverride: options?.redisOverride,
-          }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT),
+        : activeSource === "turso"
+          ? getServerPublicVisibilityContext(undefined, {
+              redisOverride: options?.redisOverride,
+              sourceOverride: activeSource,
+            })
+          : getServerPublicVisibilityContext(undefined, {
+              redisOverride: options?.redisOverride,
+            }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT),
       options?.catalogIndex !== undefined
         ? Promise.resolve(options.catalogIndex)
-        : loadCatalogIndex({ redisOverride: options?.redisOverride }).catch(() => null),
+        : activeSource === "turso"
+          ? loadCatalogIndex({
+              redisOverride: options?.redisOverride,
+              sourceOverride: activeSource,
+            })
+          : loadCatalogIndex({ redisOverride: options?.redisOverride }).catch(
+              () => null,
+            ),
     ]);
 
     const mappedCanonical = visCtx.aliasToCanonicalId?.get(cleanId);
@@ -456,14 +508,22 @@ export async function resolveCatalogDetailAliasesForId(
         }
         return Array.from(aliases);
       }
-      // Se índice A1.1 e índice de catálogo estão aquecidos e completos, evita query redundante ao Neon
+      // Se índice A1.1 e índice de catálogo estão aquecidos e completos, evita query redundante ao banco
       if (index.byId.size > 0) {
         return Array.from(aliases);
       }
     }
 
-    const sql = await getSql();
-    const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+    let candidateInfo: { canonicalId: string; candidateIds: string[] };
+    if (activeSource === "turso") {
+      const { resolveTursoAnimeCandidateIds } = await import(
+        "@/lib/turso-catalog-read.server"
+      );
+      candidateInfo = await resolveTursoAnimeCandidateIds(cleanId);
+    } else {
+      const sql = await getSql();
+      candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+    }
     for (const c of candidateInfo.candidateIds) {
       if (c) aliases.add(c);
     }
@@ -477,8 +537,11 @@ export async function resolveCatalogDetailAliasesForId(
         if (typeof match.kitsuId === "number" && match.kitsuId > 0) aliases.add(`kitsu-${match.kitsuId}`);
       }
     }
-  } catch {
-    // Fail-open: retorna ao menos o próprio ID solicitado
+  } catch (err) {
+    if (activeSource === "turso") {
+      throw err;
+    }
+    // Fail-open apenas em Neon: retorna ao menos o próprio ID solicitado
   }
 
   return Array.from(aliases);
@@ -666,6 +729,24 @@ export async function buildLocalAnimeFromDb(
     redisOverride?: RedisEvalClient | null;
   },
 ): Promise<Anime | null> {
+  const activeSource = getConfiguredCatalogReadSource();
+  if (activeSource === "turso") {
+    const visCtx = options?.includeBlocked
+      ? undefined
+      : options?.visCtx ??
+        (await getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+          sourceOverride: activeSource,
+        }));
+    const { buildTursoLocalAnimeById } = await import(
+      "@/lib/turso-catalog-read.server"
+    );
+    return buildTursoLocalAnimeById(animeId, {
+      includeBlocked: options?.includeBlocked,
+      ...(visCtx ? { visCtx } : {}),
+    });
+  }
+
   try {
     const includeBlocked = Boolean(options?.includeBlocked);
     const visCtx = includeBlocked
@@ -967,23 +1048,39 @@ export async function applyDbCatalogOverlayToDetail(
         : [requestedId];
     }
     if (!match) {
-      try {
-        const sql = await getSql();
-        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
+      const activeSource = getConfiguredCatalogReadSource();
+      if (activeSource === "turso") {
+        const { resolveTursoAnimeCandidateIds } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        const candidateInfo = await resolveTursoAnimeCandidateIds(requestedId, {
+          ...(visCtx ? { visCtx } : {}),
+        });
         resolvedAliasIds = candidateInfo.candidateIds.filter(
           (cid) => cid !== candidateInfo.canonicalId,
         );
         if (candidateInfo.canonicalId) {
           match = index?.byId.get(candidateInfo.canonicalId);
         }
-      } catch {
-        // fail-open
+      } else {
+        try {
+          const sql = await getSql();
+          const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
+          resolvedAliasIds = candidateInfo.candidateIds.filter(
+            (cid) => cid !== candidateInfo.canonicalId,
+          );
+          if (candidateInfo.canonicalId) {
+            match = index?.byId.get(candidateInfo.canonicalId);
+          }
+        } catch {
+          // fail-open
+        }
       }
     }
   } else if (match) {
     if (visCtx) {
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
-    } else {
+    } else if (getConfiguredCatalogReadSource() !== "turso") {
       try {
         const sql = await getSql();
         resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
@@ -1084,11 +1181,12 @@ function pruneLocalSearchCache(): void {
 }
 
 export function invalidateLocalCatalogSearchCache(query?: string): void {
+  const activeSource = getConfiguredCatalogReadSource();
   localSearchCacheEpoch += 1;
   if (query) {
     const clean = normalizeCatalogSearchQuery(query);
     for (const key of localSearchCache.keys()) {
-      if (key.startsWith(`${clean}:`)) {
+      if (key.includes(`:${clean}:`) || key.startsWith(`${clean}:`)) {
         localSearchCache.delete(key);
       }
     }
@@ -1096,7 +1194,7 @@ export function invalidateLocalCatalogSearchCache(query?: string): void {
     localSearchCache.clear();
   }
   localSearchInFlightPromises.clear();
-  void invalidateRedisCatalogSearch(query).catch(() => {});
+  void invalidateRedisCatalogSearch(query, undefined, activeSource).catch(() => {});
 }
 
 export async function searchLocalCatalogAnime(
@@ -1111,14 +1209,15 @@ export async function searchLocalCatalogAnime(
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2) return [];
 
+  const activeSource = getConfiguredCatalogReadSource();
   const includeBlocked = Boolean(options?.includeBlocked);
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 12), 50);
-  const cacheKey = `${clean}:${safeLimit}`;
+  const cacheKey = `${activeSource}:${clean}:${safeLimit}`;
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
   if (!includeBlocked) {
-    // 1. Consulta primeiro a memória local (cache hit com epoch de visibilidade válido)
+    // 1. Consulta primeiro a memória local (cache hit com epoch de visibilidade e origem válidos)
     const localEntry = localSearchCache.get(cacheKey);
     if (
       localEntry &&
@@ -1152,14 +1251,22 @@ export async function searchLocalCatalogAnime(
       const visCtx = includeBlocked
         ? null
         : options?.visCtx ??
-          (await getServerPublicVisibilityContext(undefined, { redisOverride }).catch(
-            () => EMPTY_PUBLIC_VISIBILITY_CONTEXT,
-          ));
+          (activeSource === "turso"
+            ? await getServerPublicVisibilityContext(undefined, {
+                redisOverride,
+                sourceOverride: activeSource,
+              })
+            : await getServerPublicVisibilityContext(undefined, { redisOverride }).catch(
+                () => EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+              ));
 
-      // 3. Consulta no Upstash Redis (com fencing multi-geração) apenas no modo público
+      // 3. Consulta no Upstash Redis (com fencing multi-geração isolado por origem) apenas no modo público
       let redisRead: Awaited<ReturnType<typeof getRedisCatalogSearchWithFence>> | null = null;
       if (!includeBlocked) {
-        redisRead = await getRedisCatalogSearchWithFence(clean, safeLimit, { redisOverride });
+        redisRead = await getRedisCatalogSearchWithFence(clean, safeLimit, {
+          redisOverride,
+          sourceScope: activeSource,
+        });
         if (
           redisRead.status === "hit" &&
           Array.isArray(redisRead.data) &&
@@ -1196,94 +1303,116 @@ export async function searchLocalCatalogAnime(
         });
       }
 
-      // 4. Consulta no PostgreSQL
+      // 4. Consulta no banco configurado (Turso quando ativo, Neon por padrão)
       const dbStart = performance.now();
-      const sql = await getSql();
-      const escaped = clean.replace(/[\\%_]/g, "\\$&");
-      const pattern = `%${escaped}%`;
+      let results: SlimAnime[];
 
-      const rows = await sql.query<DbCatalogAnimeRow>(
-        `SELECT DISTINCT
-           c.*,
-           EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             WHERE e."animeId" = c."id"
-               AND e."published" = true
-           ) AS "hasEpisode",
-           EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             LEFT JOIN "catalog_season" cs
-               ON cs."animeId" = e."animeId"
-              AND cs."number" = e."seasonNumber"
-             WHERE e."animeId" = c."id"
-               AND e."published" = true
-               AND ${buildEpisodeDubbedSqlCondition("e", "cs", "c")}
-           ) AS "hasDubbedEpisode"
-         FROM "catalog_anime" c
-         LEFT JOIN "anime_alias" a ON a."anime_id" = c."id"
-         WHERE ${includeBlocked ? "" : 'c."hidden" = false AND '}c."archived_at" IS NULL
-           AND (
-             c."search_blob" ILIKE $1 ESCAPE '\\'
-             OR c."title_norm" ILIKE $1 ESCAPE '\\'
-             OR a."alias_norm" ILIKE $1 ESCAPE '\\'
-           )
-         ORDER BY "hasEpisode" DESC, c."updatedAt" DESC
-         LIMIT $2;`,
-        [pattern, safeLimit],
-      );
+      if (activeSource === "turso") {
+        const { searchTursoCatalogAnimes } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        results = await searchTursoCatalogAnimes(clean, safeLimit, {
+          includeBlocked,
+          ...(visCtx ? { visCtx } : {}),
+        });
+        emitCacheDiagnostic({
+          domain: "catalog_search",
+          event: "rebuild",
+          count: results.length,
+          durationMs: performance.now() - dbStart,
+          meta: { limit: safeLimit },
+        });
+        if (includeBlocked) {
+          return results;
+        }
+      } else {
+        const sql = await getSql();
+        const escaped = clean.replace(/[\\%_]/g, "\\$&");
+        const pattern = `%${escaped}%`;
 
-      emitCacheDiagnostic({
-        domain: "catalog_search",
-        event: "neon_query",
-        count: Array.isArray(rows) ? rows.length : 0,
-        durationMs: performance.now() - dbStart,
-        meta: { limit: safeLimit },
-      });
+        const rows = await sql.query<DbCatalogAnimeRow>(
+          `SELECT DISTINCT
+             c.*,
+             EXISTS (
+               SELECT 1
+               FROM "catalog_episode" e
+               WHERE e."animeId" = c."id"
+                 AND e."published" = true
+             ) AS "hasEpisode",
+             EXISTS (
+               SELECT 1
+               FROM "catalog_episode" e
+               LEFT JOIN "catalog_season" cs
+                 ON cs."animeId" = e."animeId"
+                AND cs."number" = e."seasonNumber"
+               WHERE e."animeId" = c."id"
+                 AND e."published" = true
+                 AND ${buildEpisodeDubbedSqlCondition("e", "cs", "c")}
+             ) AS "hasDubbedEpisode"
+           FROM "catalog_anime" c
+           LEFT JOIN "anime_alias" a ON a."anime_id" = c."id"
+           WHERE ${includeBlocked ? "" : 'c."hidden" = false AND '}c."archived_at" IS NULL
+             AND (
+               c."search_blob" ILIKE $1 ESCAPE '\\'
+               OR c."title_norm" ILIKE $1 ESCAPE '\\'
+               OR a."alias_norm" ILIKE $1 ESCAPE '\\'
+             )
+           ORDER BY "hasEpisode" DESC, c."updatedAt" DESC
+           LIMIT $2;`,
+          [pattern, safeLimit],
+        );
 
-      const mappedResults: SlimAnime[] =
-        !rows || rows.length === 0
-          ? []
-          : rows.map((row) => ({
-              id: row.id,
-              anilistId: row.anilistId ?? undefined,
-              malId: row.malId ?? undefined,
-              kitsuId: row.kitsuId ?? undefined,
-              titles: {
-                romaji: row.titleRomaji?.trim() || row.title?.trim() || "",
-                english: row.titleEnglish?.trim() || "",
-                native: row.titleNative?.trim() || "",
-              },
-              cover: stripCatalogImageVersion(row.cover),
-              banner: stripCatalogImageVersion(row.banner),
-              synopsis: row.synopsis?.trim() || "",
-              format: row.format?.trim() || "TV",
-              status: row.status?.trim() || "FINISHED",
-              episodesCount: row.episodesCount ?? null,
-              season: row.season?.trim() || null,
-              year: row.year ?? null,
-              genres: Array.isArray(row.genres) ? row.genres : [],
-              score: row.score ?? null,
-              trailerId: row.trailerId?.trim() || null,
-              countryOfOrigin: normalizeCountryOfOrigin(
-                row.countryOfOrigin ?? row.country_of_origin,
-              ),
-              duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
-              catalogUpdatedAt: toTimestampMs(row.updatedAt),
-              serverCatalogId: row.id,
-              hasEpisode: Boolean(row.hasEpisode),
-              isDubbed: resolveCatalogRowIsDubbed(row),
-              source: "local" as const,
-            }));
+        emitCacheDiagnostic({
+          domain: "catalog_search",
+          event: "neon_query",
+          count: Array.isArray(rows) ? rows.length : 0,
+          durationMs: performance.now() - dbStart,
+          meta: { limit: safeLimit },
+        });
 
-      if (includeBlocked) {
-        return mappedResults;
+        const mappedResults: SlimAnime[] =
+          !rows || rows.length === 0
+            ? []
+            : rows.map((row) => ({
+                id: row.id,
+                anilistId: row.anilistId ?? undefined,
+                malId: row.malId ?? undefined,
+                kitsuId: row.kitsuId ?? undefined,
+                titles: {
+                  romaji: row.titleRomaji?.trim() || row.title?.trim() || "",
+                  english: row.titleEnglish?.trim() || "",
+                  native: row.titleNative?.trim() || "",
+                },
+                cover: stripCatalogImageVersion(row.cover),
+                banner: stripCatalogImageVersion(row.banner),
+                synopsis: row.synopsis?.trim() || "",
+                format: row.format?.trim() || "TV",
+                status: row.status?.trim() || "FINISHED",
+                episodesCount: row.episodesCount ?? null,
+                season: row.season?.trim() || null,
+                year: row.year ?? null,
+                genres: Array.isArray(row.genres) ? row.genres : [],
+                score: row.score ?? null,
+                trailerId: row.trailerId?.trim() || null,
+                countryOfOrigin: normalizeCountryOfOrigin(
+                  row.countryOfOrigin ?? row.country_of_origin,
+                ),
+                duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
+                catalogUpdatedAt: toTimestampMs(row.updatedAt),
+                serverCatalogId: row.id,
+                hasEpisode: Boolean(row.hasEpisode),
+                isDubbed: resolveCatalogRowIsDubbed(row),
+                source: "local" as const,
+              }));
+
+        if (includeBlocked) {
+          return mappedResults;
+        }
+
+        results = visCtx
+          ? filterPublicAnimes(mappedResults, visCtx)
+          : await filterServerPublicAnimes(mappedResults);
       }
-
-      const results = visCtx
-        ? filterPublicAnimes(mappedResults, visCtx)
-        : await filterServerPublicAnimes(mappedResults);
 
       // 5. Salva no Redis com fencing (inclui [] como negative cache) e na memória local
       if (
@@ -1294,6 +1423,7 @@ export async function searchLocalCatalogAnime(
           scheduleRedisBackgroundWrite(
             setRedisCatalogSearchWithFence(clean, safeLimit, results, redisRead.gens, {
               redisOverride,
+              sourceScope: activeSource,
             }),
             "setRedisCatalogSearchWithFence",
           );
@@ -1308,6 +1438,9 @@ export async function searchLocalCatalogAnime(
 
       return results;
     } catch (err) {
+      if (activeSource === "turso") {
+        throw err;
+      }
       console.warn("[catalog-server-overlay] Erro na busca local otimizada de catalog_anime:", err);
       if (includeBlocked) return [];
       const fallback = localSearchCache.get(cacheKey);
