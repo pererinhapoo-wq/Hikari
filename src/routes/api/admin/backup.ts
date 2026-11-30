@@ -106,13 +106,10 @@ const backupPackageSchema = z.object({
   settings: z.record(z.string(), z.unknown()).optional(),
 });
 
-export const Route = createFileRoute("/api/admin/backup")({
-  server: {
-    handlers: {
-      GET: async ({ request }) => {
-        try {
-          assertSameSiteRequest();
-          const adminId = await requireAdminUser(request);
+export async function handleGetBackup({ request }: { request: Request }): Promise<Response> {
+  try {
+    assertSameSiteRequest();
+    const adminId = await requireAdminUser(request);
 
           const url = new URL(request.url);
           const type = (url.searchParams.get("type") || "full").trim().toLowerCase();
@@ -339,12 +336,15 @@ export const Route = createFileRoute("/api/admin/backup")({
           console.error("[api/admin/backup] Erro na exportação:", err);
           return Response.json({ error: "Erro interno durante a exportação." }, { status: 500 });
         }
-      },
+}
 
-      POST: async ({ request }) => {
-        try {
-          assertSameSiteRequest();
-          const adminId = await requireAdminUser(request);
+export async function handlePostBackup(
+  { request }: { request: Request },
+  deps?: { assertSameSite?: () => void },
+): Promise<Response> {
+  try {
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+    const adminId = await requireAdminUser(request);
 
           let rawBody: unknown;
           try {
@@ -832,13 +832,19 @@ export const Route = createFileRoute("/api/admin/backup")({
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
-          console.error("[api/admin/backup] Erro de importação:", err);
-          return Response.json(
-            { error: err instanceof Error ? err.message : "Erro interno durante a importação." },
-            { status: 500 },
-          );
-        }
-      },
+    console.error("[api/admin/backup] Erro de importação:", err);
+    return Response.json(
+      { error: err instanceof Error ? err.message : "Erro interno durante a importação." },
+      { status: 500 },
+    );
+  }
+}
+
+export const Route = createFileRoute("/api/admin/backup")({
+  server: {
+    handlers: {
+      GET: ({ request }) => handleGetBackup({ request }),
+      POST: ({ request }) => handlePostBackup({ request }),
     },
   },
 });

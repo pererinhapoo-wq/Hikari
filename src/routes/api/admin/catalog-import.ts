@@ -108,14 +108,14 @@ const batchImportPayloadSchema = z.object({
     .max(100, "Limite máximo de 100 animes por requisição excedido."),
 });
 
-export const Route = createFileRoute("/api/admin/catalog-import")({
-  server: {
-    handlers: {
-      POST: async ({ request }) => {
-        try {
-          // 1. Validação Same-Site e verificação de privilégio de administrador
-          assertSameSiteRequest();
-          const adminId = await requireAdminUser(request);
+export async function handlePostCatalogImport(
+  { request }: { request: Request },
+  deps?: { assertSameSite?: () => void },
+): Promise<Response> {
+  try {
+    // 1. Validação Same-Site e verificação de privilégio de administrador
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+    const adminId = await requireAdminUser(request);
 
           // 2. Parse e validação do payload com Zod
           let rawBody: unknown;
@@ -626,7 +626,12 @@ export const Route = createFileRoute("/api/admin/catalog-import")({
             { status: 500 },
           );
         }
-      },
+}
+
+export const Route = createFileRoute("/api/admin/catalog-import")({
+  server: {
+    handlers: {
+      POST: ({ request }) => handlePostCatalogImport({ request }),
     },
   },
 });

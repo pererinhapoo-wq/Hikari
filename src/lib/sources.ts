@@ -350,10 +350,41 @@ export async function syncCatalogEpisodeSlotsToSources(
     fetchImpl?: typeof fetch;
     skipProbe?: boolean;
     episodeAudio?: SourceLang | string | null;
+    clearedAnitubeUrlPaths?: string[];
   },
 ): Promise<EpisodeSourceItem[]> {
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return [];
+
+  const parsedSlots: Array<{
+    url: string;
+    priority: number;
+    lang?: SourceLang | string | null;
+    quality?: string | null;
+    parsed: NonNullable<ReturnType<typeof parseAnitube22PlayerUrl>>;
+  }> = [];
+
+  for (const slot of slots) {
+    if (!slot.url) continue;
+    const parsed = parseAnitube22PlayerUrl(slot.url);
+    if (!parsed) continue;
+    parsedSlots.push({
+      url: slot.url,
+      priority: slot.priority,
+      lang: slot.lang,
+      quality: slot.quality,
+      parsed,
+    });
+  }
+
+  const hasValidAnitubeSlot = parsedSlots.length > 0;
+  const replaceAnitube22 = Boolean(options?.replaceAnitube22);
+
+  // Sem fontes válidas do provedor legado e sem substituição/limpeza solicitada:
+  // evita qualquer consulta desnecessária ao Neon em episode_sources.
+  if (!hasValidAnitubeSlot && !replaceAnitube22) {
+    return [];
+  }
 
   const sql = await getSql();
   const existingRows = await sql.query<{
@@ -366,6 +397,10 @@ export async function syncCatalogEpisodeSlotsToSources(
      WHERE "episode_id" = $1 AND "provider" = $2;`,
     [cleanEpId, ANITUBE22_PROVIDER],
   );
+
+  if (!hasValidAnitubeSlot && existingRows.length === 0) {
+    return [];
+  }
 
   const existingLangsByUrl = new Map<string, SourceLang[]>();
   let hasExistingDubSource = false;
@@ -390,10 +425,8 @@ export async function syncCatalogEpisodeSlotsToSources(
   const saved: EpisodeSourceItem[] = [];
   let cachedHint: SourceLang | null | undefined = undefined;
 
-  for (const slot of slots) {
-    if (!slot.url) continue;
-    const parsed = parseAnitube22PlayerUrl(slot.url);
-    if (!parsed) continue;
+  for (const slot of parsedSlots) {
+    const { parsed } = slot;
 
     if (cachedHint === undefined) {
       cachedHint = await getEpisodeLanguageHintFromDb(cleanEpId);
@@ -447,7 +480,26 @@ export async function syncCatalogEpisodeSlotsToSources(
     }
   }
 
-  if (options?.replaceAnitube22 && desiredKeys.size > 0) {
+  if (replaceAnitube22 && existingRows.length > 0) {
+    if (explicitEpisodeLang) {
+      replacedLangs.add(explicitEpisodeLang);
+    }
+
+    const clearedUrlPathSet = new Set(
+      (options?.clearedAnitubeUrlPaths ?? [])
+        .map((value) => value.trim())
+        .filter(Boolean),
+    );
+
+    if (
+      desiredKeys.size === 0 &&
+      cachedHint === undefined &&
+      !explicitEpisodeLang &&
+      existingRows.some((row) => !clearedUrlPathSet.has((row.url_path || "").trim()))
+    ) {
+      cachedHint = await getEpisodeLanguageHintFromDb(cleanEpId);
+    }
+
     const canPruneUnclassifiedSubOnly =
       replacedLangs.size === 0 &&
       !hasExistingDubSource &&
@@ -456,11 +508,18 @@ export async function syncCatalogEpisodeSlotsToSources(
     const staleIds: string[] = [];
     for (const row of existingRows) {
       const rowLang = normalizeSourceLang(row.lang);
-      const key = `${rowLang}:${row.url_path || ""}`;
+      const urlPath = (row.url_path || "").trim();
+      const key = `${rowLang}:${urlPath}`;
       if (desiredKeys.has(key)) continue;
+
+      if (clearedUrlPathSet.has(urlPath)) {
+        staleIds.push(row.id);
+        continue;
+      }
 
       if (rowLang === "dub") {
         // Nunca apagar fonte 'dub' existente a menos que uma substituição explícita de 'dub' tenha sido solicitada
+        // ou a URL tenha sido explicitamente removida dos slots do episódio.
         if (replacedLangs.has("dub")) {
           staleIds.push(row.id);
         }
@@ -623,12 +682,26 @@ export async function probeAnitube22SourceIndex(
     return { ok: false, httpStatus: 400, networkError: false };
   }
 
+  let parsedRuntimeUrl: URL;
+  try {
+    parsedRuntimeUrl = new URL(runtimeUrl);
+  } catch {
+    return { ok: false, httpStatus: 400, networkError: false };
+  }
+  const runtimeHost = parsedRuntimeUrl.hostname.toLowerCase();
+  if (
+    parsedRuntimeUrl.protocol !== "https:" ||
+    (runtimeHost !== "www.anitube22.vip" && runtimeHost !== "anitube22.vip")
+  ) {
+    return { ok: false, httpStatus: 400, networkError: false };
+  }
+
   const fetchFn = options?.fetchImpl ?? fetch;
 
   try {
-    const res = await fetchFn(runtimeUrl, {
+    const res = await fetchFn(parsedRuntimeUrl.toString(), {
       method: "GET",
-      redirect: "follow",
+      redirect: "manual",
       signal: AbortSignal.timeout(options?.timeoutMs ?? 6000),
     });
 

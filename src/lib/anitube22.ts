@@ -80,9 +80,31 @@ export function isLegacyAnitube22Ref(input?: string | null): boolean {
   return /^anitube22:/i.test(input.trim());
 }
 
+const ALLOWED_ANITUBE22_HOSTS = new Set(["anitube22.vip", "www.anitube22.vip"]);
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnsafeQueryParamChars(value: string): boolean {
+  return (
+    hasControlChars(value) ||
+    /\s/.test(value) ||
+    value.includes("&") ||
+    value.includes("#")
+  );
+}
+
 /**
  * Faz o parse estrito da URL completa do playerricas.php:
- * - Exige protocolo http/https + pathname contendo playerricas.php
+ * - Exige protocolo http/https, host oficial anitube22.vip e pathname contendo playerricas.php
+ * - Rejeita credenciais embutidas, portas não-padrão e caracteres de controle/injeção nos parâmetros
  * - Exige parâmetros não vazios `name` e `url`, além de ID numérico antes de `.mp4`
  * - Faz parse literal de `name`, `img` e `url` sem normalizar nem remover bucket/prefixo
  * - Descarta `time`
@@ -90,11 +112,20 @@ export function isLegacyAnitube22Ref(input?: string | null): boolean {
 export function parseAnitube22PlayerUrl(rawUrl: string): Anitube22ParsedParts | null {
   if (!rawUrl || typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
+  if (!trimmed || trimmed.length > 2048 || hasControlChars(trimmed)) {
+    return null;
+  }
 
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.port) {
+      return null;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (!ALLOWED_ANITUBE22_HOSTS.has(hostname)) {
       return null;
     }
     if (!parsed.pathname.toLowerCase().includes("playerricas.php")) {
@@ -106,6 +137,13 @@ export function parseAnitube22PlayerUrl(rawUrl: string): Anitube22ParsedParts | 
     const img = parsed.searchParams.get("img")?.trim() || "";
 
     if (!name || !url) {
+      return null;
+    }
+    if (
+      hasUnsafeQueryParamChars(name) ||
+      hasUnsafeQueryParamChars(url) ||
+      (img && hasUnsafeQueryParamChars(img))
+    ) {
       return null;
     }
 

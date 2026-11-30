@@ -581,21 +581,66 @@ export async function handlePostCatalogEpisode(
 
           // Sincroniza fontes duráveis em episode_sources sem nunca gravar `time=`
           // e sem executar probes HTTP externos bloqueantes durante o salvamento normal.
-          await syncCatalogEpisodeSlotsToSources(
-            effectiveId,
-            [
-              { url: v1, priority: 0 },
-              { url: v2, priority: 1 },
-              { url: v3, priority: 2 },
-              { url: v4, priority: 3 },
-              { url: v5, priority: 4 },
-            ],
-            {
-              replaceAnitube22: Boolean(data.replaceSources),
-              skipProbe: true,
-              episodeAudio: finalAudio,
-            },
+          // Evita consultas desnecessárias ao Neon quando o episódio não utiliza slots legados
+          // nem possui fontes antigas para substituir/limpar.
+          const resolvedSlots = [
+            { url: v1, priority: 0 },
+            { url: v2, priority: 1 },
+            { url: v3, priority: 2 },
+            { url: v4, priority: 3 },
+            { url: v5, priority: 4 },
+          ];
+          const hasAnitubeInIncomingSlots = [
+            data.videoUrl,
+            data.videoUrl2,
+            data.videoUrl3,
+            data.videoUrl4,
+            data.videoUrl5,
+          ].some((url) => Boolean(url && parseAnitube22PlayerUrl(url)));
+          const hasAnitubeInResolvedSlots = resolvedSlots.some((slot) =>
+            Boolean(slot.url && parseAnitube22PlayerUrl(slot.url)),
           );
+          const existingSlotUrls = existingRow
+            ? [
+                existingRow.videoUrl,
+                existingRow.videoUrl2,
+                existingRow.videoUrl3,
+                existingRow.videoUrl4,
+                existingRow.videoUrl5,
+              ]
+            : [];
+          const clearedAnitubeUrlPaths: string[] = [];
+          let hadExistingLegacyAnitube = false;
+          for (const oldUrl of existingSlotUrls) {
+            if (!oldUrl) continue;
+            const parsedOld = parseAnitube22PlayerUrl(oldUrl);
+            if (parsedOld) {
+              clearedAnitubeUrlPaths.push(parsedOld.urlPath);
+            } else if (isLegacyAnitube22Ref(oldUrl)) {
+              hadExistingLegacyAnitube = true;
+            }
+          }
+          const hadExistingAnitubeSlot =
+            clearedAnitubeUrlPaths.length > 0 || hadExistingLegacyAnitube;
+          const shouldSyncSlotsToSources = data.replaceSources
+            ? hasAnitubeInResolvedSlots || hadExistingAnitubeSlot
+            : hasAnitubeInIncomingSlots;
+
+          if (shouldSyncSlotsToSources) {
+            await syncCatalogEpisodeSlotsToSources(
+              effectiveId,
+              resolvedSlots,
+              {
+                replaceAnitube22: Boolean(data.replaceSources),
+                skipProbe: true,
+                episodeAudio: finalAudio,
+                clearedAnitubeUrlPaths:
+                  !hasAnitubeInResolvedSlots && Boolean(data.replaceSources)
+                    ? clearedAnitubeUrlPaths
+                    : undefined,
+              },
+            );
+          }
           if (Array.isArray(data.sources) && data.sources.length > 0) {
             for (const src of data.sources) {
               await upsertEpisodeSource(
