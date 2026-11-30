@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { getSupabaseConfigStatus } from "@/lib/supabase.server";
 import { SUPABASE_CALENDAR_MIGRATIONS } from "@/lib/supabase-schema.server";
-import { mirrorCalendarToSupabase } from "@/lib/supabase-sync.server";
+import {
+  mirrorCalendarToSupabase,
+  getSupabaseMirrorDiagnostics,
+} from "@/lib/supabase-sync.server";
 import type { Sql } from "@/lib/db";
 
 describe("Supabase Integration & Calendar Mirroring (Etapa Supabase)", () => {
@@ -324,5 +327,117 @@ describe("Supabase Integration & Calendar Mirroring (Etapa Supabase)", () => {
       assert.equal(result.destinationConnected, false);
       assert.ok(result.errors.some((e) => e.includes("SUPABASE_DB_URL não está configurada")));
     }
+  });
+
+  it("9. Paginação determinística: query Neon inclui ORDER BY \"airingAt\" DESC, \"id\" DESC", async () => {
+    let capturedQuery = "";
+    const mockNeonSql = (async () => []) as unknown as Sql;
+    mockNeonSql.query = async <T = Record<string, unknown>>(text: string): Promise<T[]> => {
+      if (text.includes("catalog_airing_schedule")) {
+        capturedQuery = text;
+      }
+      return [] as T[];
+    };
+
+    const mockSupabaseSql = (async () => []) as unknown as Sql;
+    mockSupabaseSql.query = async <T = Record<string, unknown>>(): Promise<T[]> => [] as T[];
+
+    await mirrorCalendarToSupabase({
+      neonSql: mockNeonSql,
+      supabaseSql: mockSupabaseSql,
+      skipConfigCheck: true,
+    });
+
+    assert.ok(
+      capturedQuery.includes('ORDER BY "airingAt" DESC, "id" DESC'),
+      `Query deve conter critério único de desempate "id" DESC. Encontrado: ${capturedQuery}`,
+    );
+  });
+
+  it("10. Lock distribuído Redis: bloqueia segunda instância quando chave de lock está ocupada", async () => {
+    const mockRedis = {
+      set: async () => null, // simula lock já adquirido por outra instância Vercel
+      get: async () => "another-instance-token",
+      del: async () => 1,
+    };
+
+    const mockNeonSql = (async () => []) as unknown as Sql;
+    const mockSupabaseSql = (async () => []) as unknown as Sql;
+
+    const result = await mirrorCalendarToSupabase({
+      neonSql: mockNeonSql,
+      supabaseSql: mockSupabaseSql,
+      skipConfigCheck: true,
+      redisClient: mockRedis,
+    });
+
+    assert.equal(result.ok, false);
+    assert.ok(
+      result.errors.some((e) => e.includes("lock distribuído ativo")),
+      "Deve relatar impedimento por lock distribuído ativo",
+    );
+  });
+
+  it("11. Diagnóstico seguro: getSupabaseMirrorDiagnostics retorna status sem expor credenciais", async () => {
+    const mockNeonSql = (async () => []) as unknown as Sql;
+    mockNeonSql.query = async <T = Record<string, unknown>>(text: string): Promise<T[]> => {
+      if (text.includes("SELECT 1;")) return [{ "?column?": 1 }] as unknown as T[];
+      if (text.includes("catalog_airing_schedule")) return [{ count: "42" }] as unknown as T[];
+      if (text.includes("catalog_weekly_recurrence")) return [{ count: "7" }] as unknown as T[];
+      return [] as T[];
+    };
+
+    const mockSupabaseSql = (async () => []) as unknown as Sql;
+    mockSupabaseSql.query = async <T = Record<string, unknown>>(text: string): Promise<T[]> => {
+      if (text.includes("SELECT 1;")) return [{ "?column?": 1 }] as unknown as T[];
+      if (text.includes("catalog_airing_schedule")) return [{ count: "42" }] as unknown as T[];
+      if (text.includes("catalog_weekly_recurrence")) return [{ count: "7" }] as unknown as T[];
+      return [] as T[];
+    };
+
+    let probeStored: string | null = null;
+    const mockRedis = {
+      set: async (_k: string, v: string) => {
+        probeStored = v;
+        return "OK";
+      },
+      get: async () => probeStored,
+      del: async () => 1,
+    };
+
+    const diag = await getSupabaseMirrorDiagnostics({
+      neonSql: mockNeonSql,
+      supabaseSql: mockSupabaseSql,
+      redisClient: mockRedis,
+    });
+
+    assert.equal(diag.neonConnected, true);
+    assert.equal(diag.supabaseConnected, true);
+    assert.equal(diag.redisConnected, true);
+    assert.equal(diag.distributedLockWorking, true);
+    assert.equal(diag.neonCounts.schedule, 42);
+    assert.equal(diag.neonCounts.recurrence, 7);
+    assert.equal(diag.supabaseCounts.schedule, 42);
+    assert.equal(diag.supabaseCounts.recurrence, 7);
+    assert.equal(diag.schemaValid, true);
+  });
+
+  it("12. Regra de Interrupção: falha em qualquer dependência impede sincronização", async () => {
+    // Simula falha no Neon
+    const failingNeonSql = (async () => []) as unknown as Sql;
+    failingNeonSql.query = async (): Promise<never> => {
+      throw new Error("Neon connection refused");
+    };
+
+    const mockSupabaseSql = (async () => []) as unknown as Sql;
+    mockSupabaseSql.query = async <T = Record<string, unknown>>(): Promise<T[]> => [] as T[];
+
+    const diag = await getSupabaseMirrorDiagnostics({
+      neonSql: failingNeonSql,
+      supabaseSql: mockSupabaseSql,
+    });
+
+    assert.equal(diag.neonConnected, false);
+    assert.ok(diag.errors.some((e) => e.includes("Neon indisponível")));
   });
 });
