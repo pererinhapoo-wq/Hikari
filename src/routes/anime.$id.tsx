@@ -973,6 +973,7 @@ function AnimePageContent({
   const hydrated = useHikariStore((s) => s.hydrated);
 
   const { user, isPending: userPending } = useCurrentUserState();
+  const isAuthenticated = Boolean(user?.id);
   const canEdit = isHikariAdmin(user?.primaryEmail);
 
   const locals = useHikariStore((s) => s.animes);
@@ -3662,174 +3663,179 @@ function AnimePageContent({
                   </Link>
                 )}
 
-                {/* 1. BOTÃO MINHA COLEÇÃO (IDENTIDADE PRÓPRIA & REUTILIZA MODAL DO PERFIL) */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isCollectionBusy) return;
-                    if (!user) {
-                      setShowAuthModal(true);
-                      return;
-                    }
-                    setIsCollectionModalOpen(true);
-                  }}
-                  disabled={isCollectionBusy}
-                  aria-label={
-                    trackingStatus
-                      ? `Gerenciar Coleção: ${COLLECTION_STATUS_CONFIG[trackingStatus].label}`
-                      : "Adicionar à Minha Coleção"
-                  }
-                  className={cn(
-                    "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-2xl px-4 sm:px-5 text-sm sm:text-base font-semibold select-none cursor-pointer overflow-hidden bg-black/75 md:bg-black/60 md:backdrop-blur-md transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400",
-                    "before:pointer-events-none before:absolute before:inset-x-3 before:top-0 before:h-px before:transition-opacity before:duration-300",
-                    "motion-safe:hover:scale-[1.02] motion-safe:active:scale-[0.97]",
-                    trackingStatus
-                      ? cn(
-                          "border bg-gradient-to-r",
-                          COLLECTION_STATUS_CONFIG[trackingStatus].border,
-                          COLLECTION_STATUS_CONFIG[trackingStatus].bg,
-                          COLLECTION_STATUS_CONFIG[trackingStatus].shadow,
-                          "before:bg-gradient-to-r before:from-transparent before:via-white/30 before:to-transparent hover:brightness-110",
-                        )
-                      : cn(
-                          "border border-violet-500/35 bg-gradient-to-b from-[#1b1432]/95 via-[#120d24]/90 to-[#0a0714]/95 text-zinc-100",
-                          "shadow-[0_4px_20px_rgba(0,0,0,0.5),0_0_18px_rgba(139,92,246,0.18)]",
-                          "hover:border-violet-400/75 hover:text-white hover:shadow-[0_6px_26px_rgba(0,0,0,0.6),0_0_28px_rgba(139,92,246,0.36)] hover:brightness-110",
-                          "before:bg-gradient-to-r before:from-transparent before:via-violet-400/40 before:to-transparent",
-                        ),
-                  )}
-                >
-                  {/* Iluminação ambiente sutil */}
-                  <span
-                    className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,rgba(168,85,247,0.18),transparent_70%)] opacity-80 transition-opacity duration-300 group-hover:opacity-100"
-                    aria-hidden="true"
-                  />
-
-                  {trackingStatus ? (
-                    <div className="relative z-10 flex items-center gap-2">
-                      <span className="flex size-6 shrink-0 items-center justify-center rounded-lg border border-white/20 bg-white/10 shadow-[0_0_8px_rgba(255,255,255,0.1)]">
-                        <span
-                          className={cn(
-                            "size-2 rounded-full transition-transform duration-300 group-hover:scale-125",
-                            COLLECTION_STATUS_CONFIG[trackingStatus].glowDot,
-                          )}
-                        />
-                      </span>
+                {/* 1. BOTÃO MINHA COLEÇÃO & 2. BOTÃO DE FAVORITOS (VISÍVEIS EXCLUSIVAMENTE PARA USUÁRIOS AUTENTICADOS) */}
+                {isAuthenticated && (
+                  <>
+                    {/* 1. BOTÃO MINHA COLEÇÃO (IDENTIDADE PRÓPRIA & REUTILIZA MODAL DO PERFIL) */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCollectionBusy) return;
+                        if (!user) {
+                          setShowAuthModal(true);
+                          return;
+                        }
+                        setIsCollectionModalOpen(true);
+                      }}
+                      disabled={isCollectionBusy}
+                      aria-label={
+                        trackingStatus
+                          ? `Gerenciar Coleção: ${COLLECTION_STATUS_CONFIG[trackingStatus].label}`
+                          : "Adicionar à Minha Coleção"
+                      }
+                      className={cn(
+                        "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-2xl px-4 sm:px-5 text-sm sm:text-base font-semibold select-none cursor-pointer overflow-hidden bg-black/75 md:bg-black/60 md:backdrop-blur-md transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-400",
+                        "before:pointer-events-none before:absolute before:inset-x-3 before:top-0 before:h-px before:transition-opacity before:duration-300",
+                        "motion-safe:hover:scale-[1.02] motion-safe:active:scale-[0.97]",
+                        trackingStatus
+                          ? cn(
+                              "border bg-gradient-to-r",
+                              COLLECTION_STATUS_CONFIG[trackingStatus].border,
+                              COLLECTION_STATUS_CONFIG[trackingStatus].bg,
+                              COLLECTION_STATUS_CONFIG[trackingStatus].shadow,
+                              "before:bg-gradient-to-r before:from-transparent before:via-white/30 before:to-transparent hover:brightness-110",
+                            )
+                          : cn(
+                              "border border-violet-500/35 bg-gradient-to-b from-[#1b1432]/95 via-[#120d24]/90 to-[#0a0714]/95 text-zinc-100",
+                              "shadow-[0_4px_20px_rgba(0,0,0,0.5),0_0_18px_rgba(139,92,246,0.18)]",
+                              "hover:border-violet-400/75 hover:text-white hover:shadow-[0_6px_26px_rgba(0,0,0,0.6),0_0_28px_rgba(139,92,246,0.36)] hover:brightness-110",
+                              "before:bg-gradient-to-r before:from-transparent before:via-violet-400/40 before:to-transparent",
+                            ),
+                      )}
+                    >
+                      {/* Iluminação ambiente sutil */}
                       <span
-                        id="hikari-collection-btn-text"
-                        suppressHydrationWarning
+                        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_top,rgba(168,85,247,0.18),transparent_70%)] opacity-80 transition-opacity duration-300 group-hover:opacity-100"
+                        aria-hidden="true"
+                      />
+
+                      {trackingStatus ? (
+                        <div className="relative z-10 flex items-center gap-2">
+                          <span className="flex size-6 shrink-0 items-center justify-center rounded-lg border border-white/20 bg-white/10 shadow-[0_0_8px_rgba(255,255,255,0.1)]">
+                            <span
+                              className={cn(
+                                "size-2 rounded-full transition-transform duration-300 group-hover:scale-125",
+                                COLLECTION_STATUS_CONFIG[trackingStatus].glowDot,
+                              )}
+                            />
+                          </span>
+                          <span
+                            id="hikari-collection-btn-text"
+                            suppressHydrationWarning
+                            className={cn(
+                              "font-bold tracking-tight text-white",
+                              COLLECTION_STATUS_CONFIG[trackingStatus].textColor,
+                            )}
+                          >
+                            {COLLECTION_STATUS_CONFIG[trackingStatus].label}
+                          </span>
+                          {trackingEpisodesWatched > 0 && (
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-mono font-bold tracking-tight",
+                                COLLECTION_STATUS_CONFIG[trackingStatus].pillBg,
+                                COLLECTION_STATUS_CONFIG[trackingStatus].pillText,
+                              )}
+                            >
+                              {trackingEpisodesWatched}/{episodeCount} eps
+                            </span>
+                          )}
+                          <ChevronDown className="size-3.5 opacity-60 transition-transform duration-200 group-hover:translate-y-0.5 ml-0.5" />
+                        </div>
+                      ) : (
+                        <div className="relative z-10 flex items-center gap-2">
+                          <span className="flex size-6 shrink-0 items-center justify-center rounded-lg border border-violet-400/30 bg-violet-500/20 shadow-[0_0_10px_rgba(139,92,246,0.25)] transition-all duration-300 group-hover:scale-110 group-hover:border-violet-400/60 group-hover:bg-violet-500/30">
+                            <Bookmark className="size-3.5 text-violet-300 transition-colors group-hover:text-violet-100" />
+                          </span>
+                          <span
+                            id="hikari-collection-btn-text"
+                            suppressHydrationWarning
+                            className="font-semibold tracking-tight text-zinc-100 group-hover:text-white transition-colors"
+                          >
+                            Minha Coleção
+                          </span>
+                        </div>
+                      )}
+                    </button>
+
+                    {/* 2. BOTÃO DE FAVORITOS (IDENTIDADE PRÓPRIA, MODERNA & DIFERENCIADA) */}
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleFavorite()}
+                      disabled={isFavoriteBusy}
+                      aria-label={
+                        isFavorite
+                          ? "Remover dos favoritos"
+                          : "Adicionar aos favoritos"
+                      }
+                      className={cn(
+                        "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-2xl px-4 sm:px-5 text-sm sm:text-base font-semibold select-none cursor-pointer overflow-hidden bg-black/75 md:bg-black/60 md:backdrop-blur-md transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400",
+                        "before:pointer-events-none before:absolute before:inset-x-3 before:top-0 before:h-px before:transition-opacity before:duration-300",
+                        "motion-safe:hover:scale-[1.02] motion-safe:active:scale-[0.97]",
+                        isFavorite
+                          ? cn(
+                              "border border-rose-400/80 bg-gradient-to-r from-[#5a0828] via-[#40071c] to-[#250410] text-white",
+                              "shadow-[0_4px_22px_rgba(0,0,0,0.6),0_0_28px_rgba(244,63,94,0.45),inset_0_1px_2px_rgba(255,255,255,0.25)]",
+                              "hover:border-rose-300 hover:shadow-[0_6px_28px_rgba(0,0,0,0.7),0_0_36px_rgba(244,63,94,0.65)] hover:brightness-110",
+                              "before:bg-gradient-to-r before:from-transparent before:via-white/45 before:to-transparent",
+                            )
+                          : cn(
+                              "border border-rose-500/35 bg-gradient-to-b from-[#240d1a]/95 via-[#160810]/90 to-[#0b0408]/95 text-rose-100/90",
+                              "shadow-[0_4px_20px_rgba(0,0,0,0.5),0_0_18px_rgba(244,63,94,0.16)]",
+                              "hover:border-rose-400/75 hover:text-white hover:shadow-[0_6px_26px_rgba(0,0,0,0.6),0_0_28px_rgba(244,63,94,0.36)] hover:brightness-110",
+                              "before:bg-gradient-to-r before:from-transparent before:via-rose-400/40 before:to-transparent",
+                            ),
+                      )}
+                    >
+                      {/* Iluminação ambiente rubi */}
+                      <span
                         className={cn(
-                          "font-bold tracking-tight text-white",
-                          COLLECTION_STATUS_CONFIG[trackingStatus].textColor,
+                          "pointer-events-none absolute inset-0 transition-opacity duration-300",
+                          isFavorite
+                            ? "bg-[radial-gradient(ellipse_at_top,rgba(255,255,255,0.2),transparent_70%)] opacity-100"
+                            : "bg-[radial-gradient(ellipse_at_top,rgba(244,63,94,0.18),transparent_70%)] opacity-80 group-hover:opacity-100",
                         )}
-                      >
-                        {COLLECTION_STATUS_CONFIG[trackingStatus].label}
-                      </span>
-                      {trackingEpisodesWatched > 0 && (
+                        aria-hidden="true"
+                      />
+
+                      <div className="relative z-10 flex items-center gap-2">
                         <span
                           className={cn(
-                            "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[11px] font-mono font-bold tracking-tight",
-                            COLLECTION_STATUS_CONFIG[trackingStatus].pillBg,
-                            COLLECTION_STATUS_CONFIG[trackingStatus].pillText,
+                            "flex size-6 shrink-0 items-center justify-center rounded-lg transition-all duration-300",
+                            isFavorite
+                              ? "border border-rose-300/70 bg-rose-500/35 shadow-[0_0_14px_rgba(244,63,94,0.7)]"
+                              : "border border-rose-400/30 bg-rose-500/15 shadow-[0_0_10px_rgba(244,63,94,0.25)] group-hover:scale-110 group-hover:border-rose-400/60 group-hover:bg-rose-500/25",
                           )}
                         >
-                          {trackingEpisodesWatched}/{episodeCount} eps
+                          <Heart
+                            className={cn(
+                              "size-3.5 transition-all duration-300 ease-out",
+                              isFavorite
+                                ? "fill-rose-500 text-rose-200 scale-110 drop-shadow-[0_0_8px_rgba(244,63,94,0.9)] motion-safe:animate-[bookmarkPop_350ms_cubic-bezier(0.34,1.56,0.64,1)]"
+                                : "text-rose-300 group-hover:text-rose-100",
+                            )}
+                          />
                         </span>
-                      )}
-                      <ChevronDown className="size-3.5 opacity-60 transition-transform duration-200 group-hover:translate-y-0.5 ml-0.5" />
-                    </div>
-                  ) : (
-                    <div className="relative z-10 flex items-center gap-2">
-                      <span className="flex size-6 shrink-0 items-center justify-center rounded-lg border border-violet-400/30 bg-violet-500/20 shadow-[0_0_10px_rgba(139,92,246,0.25)] transition-all duration-300 group-hover:scale-110 group-hover:border-violet-400/60 group-hover:bg-violet-500/30">
-                        <Bookmark className="size-3.5 text-violet-300 transition-colors group-hover:text-violet-100" />
-                      </span>
-                      <span
-                        id="hikari-collection-btn-text"
-                        suppressHydrationWarning
-                        className="font-semibold tracking-tight text-zinc-100 group-hover:text-white transition-colors"
-                      >
-                        Minha Coleção
-                      </span>
-                    </div>
-                  )}
-                </button>
-
-                {/* 2. BOTÃO DE FAVORITOS (IDENTIDADE PRÓPRIA, MODERNA & DIFERENCIADA) */}
-                <button
-                  type="button"
-                  onClick={() => void handleToggleFavorite()}
-                  disabled={isFavoriteBusy}
-                  aria-label={
-                    isFavorite
-                      ? "Remover dos favoritos"
-                      : "Adicionar aos favoritos"
-                  }
-                  className={cn(
-                    "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-2xl px-4 sm:px-5 text-sm sm:text-base font-semibold select-none cursor-pointer overflow-hidden bg-black/75 md:bg-black/60 md:backdrop-blur-md transition-all duration-300 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400",
-                    "before:pointer-events-none before:absolute before:inset-x-3 before:top-0 before:h-px before:transition-opacity before:duration-300",
-                    "motion-safe:hover:scale-[1.02] motion-safe:active:scale-[0.97]",
-                    isFavorite
-                      ? cn(
-                          "border border-rose-400/80 bg-gradient-to-r from-[#5a0828] via-[#40071c] to-[#250410] text-white",
-                          "shadow-[0_4px_22px_rgba(0,0,0,0.6),0_0_28px_rgba(244,63,94,0.45),inset_0_1px_2px_rgba(255,255,255,0.25)]",
-                          "hover:border-rose-300 hover:shadow-[0_6px_28px_rgba(0,0,0,0.7),0_0_36px_rgba(244,63,94,0.65)] hover:brightness-110",
-                          "before:bg-gradient-to-r before:from-transparent before:via-white/45 before:to-transparent",
-                        )
-                      : cn(
-                          "border border-rose-500/35 bg-gradient-to-b from-[#240d1a]/95 via-[#160810]/90 to-[#0b0408]/95 text-rose-100/90",
-                          "shadow-[0_4px_20px_rgba(0,0,0,0.5),0_0_18px_rgba(244,63,94,0.16)]",
-                          "hover:border-rose-400/75 hover:text-white hover:shadow-[0_6px_26px_rgba(0,0,0,0.6),0_0_28px_rgba(244,63,94,0.36)] hover:brightness-110",
-                          "before:bg-gradient-to-r before:from-transparent before:via-rose-400/40 before:to-transparent",
-                        ),
-                  )}
-                >
-                  {/* Iluminação ambiente rubi */}
-                  <span
-                    className={cn(
-                      "pointer-events-none absolute inset-0 transition-opacity duration-300",
-                      isFavorite
-                        ? "bg-[radial-gradient(ellipse_at_top,rgba(255,255,255,0.2),transparent_70%)] opacity-100"
-                        : "bg-[radial-gradient(ellipse_at_top,rgba(244,63,94,0.18),transparent_70%)] opacity-80 group-hover:opacity-100",
-                    )}
-                    aria-hidden="true"
-                  />
-
-                  <div className="relative z-10 flex items-center gap-2">
-                    <span
-                      className={cn(
-                        "flex size-6 shrink-0 items-center justify-center rounded-lg transition-all duration-300",
-                        isFavorite
-                          ? "border border-rose-300/70 bg-rose-500/35 shadow-[0_0_14px_rgba(244,63,94,0.7)]"
-                          : "border border-rose-400/30 bg-rose-500/15 shadow-[0_0_10px_rgba(244,63,94,0.25)] group-hover:scale-110 group-hover:border-rose-400/60 group-hover:bg-rose-500/25",
-                      )}
-                    >
-                      <Heart
-                        className={cn(
-                          "size-3.5 transition-all duration-300 ease-out",
-                          isFavorite
-                            ? "fill-rose-500 text-rose-200 scale-110 drop-shadow-[0_0_8px_rgba(244,63,94,0.9)] motion-safe:animate-[bookmarkPop_350ms_cubic-bezier(0.34,1.56,0.64,1)]"
-                            : "text-rose-300 group-hover:text-rose-100",
-                        )}
-                      />
-                    </span>
-                    <span
-                      id="hikari-favorite-btn-text"
-                      suppressHydrationWarning
-                      className={cn(
-                        "tracking-tight transition-colors",
-                        isFavorite
-                          ? "font-bold text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.6)]"
-                          : "font-semibold text-rose-100/90 group-hover:text-white",
-                      )}
-                    >
-                      {isFavorite ? "Favoritado" : "Favoritar"}
-                    </span>
-                  </div>
-                </button>
+                        <span
+                          id="hikari-favorite-btn-text"
+                          suppressHydrationWarning
+                          className={cn(
+                            "tracking-tight transition-colors",
+                            isFavorite
+                              ? "font-bold text-white [text-shadow:0_1px_3px_rgba(0,0,0,0.6)]"
+                              : "font-semibold text-rose-100/90 group-hover:text-white",
+                          )}
+                        >
+                          {isFavorite ? "Favoritado" : "Favoritar"}
+                        </span>
+                      </div>
+                    </button>
+                  </>
+                )}
 
                 <script
                   dangerouslySetInnerHTML={{
-                    __html: `(function(){try{var rc=localStorage.getItem("hikari_anime_user_cache_v1");var rs=localStorage.getItem("hikari-user-state-v1");var c=rc?JSON.parse(rc):null;var s=rs?JSON.parse(rs):null;var signedOut=false;try{signedOut=sessionStorage.getItem("hikari_signed_out")==="true";}catch(err){}var ssrUid=${JSON.stringify(typeof user?.id === "string" ? user.id : null)};var hasSsrUser=${JSON.stringify(Boolean(matchesInitialUser))};var uid=signedOut?null:(ssrUid||(s&&s.state&&typeof s.state.currentUserId==="string"?s.state.currentUserId:null));var entries=uid&&c&&typeof c==="object"&&typeof c.ownerUserId==="string"&&c.ownerUserId===uid&&c.entries&&typeof c.entries==="object"?c.entries:{};var ids=${JSON.stringify(Array.isArray(candidateAnimeIds) ? candidateAnimeIds : [])};if(!Array.isArray(ids)){ids=[];}var k=null;for(var i=0;i<ids.length;i++){if(entries[ids[i]]){k=entries[ids[i]];break;}}var num=k&&k.continueEpisode?k.continueEpisode.number:null;var cw=uid&&s&&s.state&&s.state.userContinueWatching&&Array.isArray(s.state.userContinueWatching[uid])?s.state.userContinueWatching[uid]:(!uid&&s&&s.state&&Array.isArray(s.state.anonymousContinueWatching)?s.state.anonymousContinueWatching:[]);if(Array.isArray(cw)&&cw.length){for(var j=0;j<cw.length;j++){var e=cw[j];if(e&&e.animeId&&(ids.indexOf(e.animeId)!==-1||e.animeId===${JSON.stringify(typeof id === "string" ? id : "")})){num=e.episodeNumber||1;break;}}}if(num){var w=document.getElementById("hikari-watch-btn-text");if(w)w.textContent="Continuar no ep. "+num;}if(!hasSsrUser){var st=k&&k.trackingStatus?k.trackingStatus:null;if(st){var m={watching:"Assistindo",completed:"Concluído",on_hold:"Em espera",dropped:"Abandonado",planning:"Planejado"};var cl=document.getElementById("hikari-collection-btn-text");if(cl&&m[st])cl.textContent=m[st];}var fav=k&&k.isFavorite===true;if(fav){var f=document.getElementById("hikari-favorite-btn-text");if(f)f.textContent="Favoritado";}}}catch(e){}})();`,
+                    __html: `(function(){try{var rc=localStorage.getItem("hikari_anime_user_cache_v1");var rs=localStorage.getItem("hikari-user-state-v1");var c=rc?JSON.parse(rc):null;var s=rs?JSON.parse(rs):null;var signedOut=false;try{signedOut=sessionStorage.getItem("hikari_signed_out")==="true";}catch(err){}var ssrUid=${JSON.stringify(typeof user?.id === "string" ? user.id : null)};var hasSsrUser=${JSON.stringify(Boolean(matchesInitialUser))};var uid=signedOut?null:ssrUid;var entries=uid&&c&&typeof c==="object"&&typeof c.ownerUserId==="string"&&c.ownerUserId===uid&&c.entries&&typeof c.entries==="object"?c.entries:{};var ids=${JSON.stringify(Array.isArray(candidateAnimeIds) ? candidateAnimeIds : [])};if(!Array.isArray(ids)){ids=[];}var k=null;for(var i=0;i<ids.length;i++){if(entries[ids[i]]){k=entries[ids[i]];break;}}var num=k&&k.continueEpisode?k.continueEpisode.number:null;var cw=uid&&s&&s.state&&s.state.userContinueWatching&&Array.isArray(s.state.userContinueWatching[uid])?s.state.userContinueWatching[uid]:(!uid&&s&&s.state&&Array.isArray(s.state.anonymousContinueWatching)?s.state.anonymousContinueWatching:[]);if(Array.isArray(cw)&&cw.length){for(var j=0;j<cw.length;j++){var e=cw[j];if(e&&e.animeId&&(ids.indexOf(e.animeId)!==-1||e.animeId===${JSON.stringify(typeof id === "string" ? id : "")})){num=e.episodeNumber||1;break;}}}if(num){var w=document.getElementById("hikari-watch-btn-text");if(w)w.textContent="Continuar no ep. "+num;}if(ssrUid&&!hasSsrUser){var st=k&&k.trackingStatus?k.trackingStatus:null;if(st){var m={watching:"Assistindo",completed:"Concluído",on_hold:"Em espera",dropped:"Abandonado",planning:"Planejado"};var cl=document.getElementById("hikari-collection-btn-text");if(cl&&m[st])cl.textContent=m[st];}var fav=k&&k.isFavorite===true;if(fav){var f=document.getElementById("hikari-favorite-btn-text");if(f)f.textContent="Favoritado";}}}catch(e){}})();`,
                   }}
                 />
 
