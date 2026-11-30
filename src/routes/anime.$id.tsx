@@ -98,7 +98,7 @@ import {
   fromCache,
   toCache,
 } from "@/lib/api";
-import { isHikariAdmin } from "@/lib/auth/admin";
+import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import {
   formatDateLabel,
@@ -192,6 +192,10 @@ import {
   getMyProfileFavorites,
   removeProfileFavorite,
 } from "@/lib/profile-favorites.functions";
+import {
+  markSsrAnimeAnonymousOnServer,
+  markSsrPrivateOnServer,
+} from "@/lib/ssr-cache-bridge";
 import type { SelectedEntityTarget } from "@/components/anime/EntityWorksExpansion";
 
 const ProfileAnimeEditModal = lazy(() =>
@@ -361,6 +365,9 @@ export const Route = createFileRoute("/anime/$id")({
   gcTime: 1000 * 60 * 15,
   loader: async ({ params }) => {
     if (isPubliclyBlockedId(params.id)) {
+      if (typeof window === "undefined") {
+        await markSsrPrivateOnServer();
+      }
       return {
         remote: null,
         catalogEpisodes: null,
@@ -450,13 +457,17 @@ export const Route = createFileRoute("/anime/$id")({
 
     let initialUserStatus: AnimeUserInitialState | null = null;
     let initialStateRequestId: string | undefined;
+    let initialStateFailed = false;
     const fetchUserPromise = fetchAnimeUserInitialState({
       data: {
         animeId: remote?.id || params.id,
         candidateIds,
         titles,
       },
-    }).catch(() => null);
+    }).catch(() => {
+      initialStateFailed = true;
+      return null;
+    });
 
     if (typeof window !== "undefined") {
       const requestEpoch = getTrackingCacheEpoch();
@@ -513,6 +524,11 @@ export const Route = createFileRoute("/anime/$id")({
     } else {
       // No SSR aguarda completamente para garantir consistência no HTML
       initialUserStatus = await fetchUserPromise;
+      if (initialStateFailed || initialUserStatus !== null) {
+        await markSsrPrivateOnServer();
+      } else {
+        await markSsrAnimeAnonymousOnServer();
+      }
     }
 
     return { remote, catalogEpisodes, initialUserStatus, initialStateRequestId };
@@ -973,8 +989,15 @@ function AnimePageContent({
   const hydrated = useHikariStore((s) => s.hydrated);
 
   const { user, isPending: userPending } = useCurrentUserState();
+  const { isAdmin: serverVerifiedAdmin } = useAdminAccess();
   const isAuthenticated = Boolean(user?.id);
-  const canEdit = isHikariAdmin(user?.primaryEmail);
+  const canEdit = Boolean(
+    !user?.isDevFallback &&
+      user?.id !== "dev-user" &&
+      (typeof user?.isAdmin === "boolean"
+        ? user.isAdmin
+        : serverVerifiedAdmin),
+  );
 
   const locals = useHikariStore((s) => s.animes);
 

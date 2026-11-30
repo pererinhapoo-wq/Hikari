@@ -16,89 +16,19 @@ import { PreviewHostBridge } from "@/components/preview-host-bridge";
 
 import { Shell } from "@/components/shell";
 
+import {
+  markSsrPrivateOnServer,
+  markSsrRootAnonymousOnServer,
+} from "@/lib/ssr-cache-bridge";
+
 import appCss from "../styles.css?url";
 
 const fetchRootSessionUser = createServerFn({ method: "GET" }).handler(
   async (): Promise<AppUser | null> => {
-    try {
-      const { getRequest } = await import("@tanstack/react-start/server");
-      const { auth, authConfigured } = await import("@/lib/auth/server");
-      const { gateIdentityEnabled } = await import(
-        "@/lib/auth/gate-identity.server"
-      );
-      const { getSql } = await import("@/lib/db");
-
-      const realAuthActive = authConfigured || gateIdentityEnabled();
-      let resolvedUser: AppUser | null = null;
-
-      if (realAuthActive) {
-        const request = getRequest();
-        if (!request) return null;
-        const session = await auth.api.getSession({ headers: request.headers });
-        if (!session?.user) return null;
-        resolvedUser = {
-          id: session.user.id,
-          displayName: session.user.name ?? null,
-          primaryEmail: session.user.email ?? null,
-          profileImageUrl: session.user.image ?? null,
-          profileNick: null,
-          isDevFallback: false,
-        };
-      } else {
-        return null;
-      }
-
-      if (!resolvedUser) return null;
-
-      let resolvedProfileRole: string | null | undefined = undefined;
-
-      try {
-        const sql = await getSql();
-        const profileRows = await sql<{
-          displayName: string | null;
-          nick: string | null;
-          avatarUrl: string | null;
-          role: string | null;
-        }>`
-          select "displayName", "nick", "avatarUrl", "role"
-          from "profile"
-          where "userId" = ${resolvedUser.id}
-          limit 1
-        `;
-
-        const prof = profileRows[0];
-        resolvedProfileRole = prof?.role ?? null;
-
-        if (prof?.displayName) {
-          resolvedUser.displayName = prof.displayName;
-        }
-        if (prof?.avatarUrl) {
-          resolvedUser.profileImageUrl = prof.avatarUrl;
-        }
-        if (prof?.nick) {
-          resolvedUser.profileNick = prof.nick;
-        }
-      } catch {
-        // Fallback para os metadados básicos da sessão caso o perfil ainda não exista
-      }
-
-      try {
-        const { isAuthorizedAdminAccount } = await import(
-          "@/lib/auth/admin-guard"
-        );
-        resolvedUser.isAdmin = await isAuthorizedAdminAccount({
-          userId: resolvedUser.id,
-          email: resolvedUser.primaryEmail,
-          profileRole: resolvedProfileRole,
-        });
-      } catch {
-        resolvedUser.isAdmin = false;
-      }
-
-      return resolvedUser;
-    } catch {
-      return null;
-    }
+    const { resolveCurrentRootSessionUser } = await import(
+      "@/lib/ssr-root-session.server"
+    );
+    return resolveCurrentRootSessionUser();
   },
 );
 
@@ -128,10 +58,21 @@ export const Route = createRootRoute({
   staleTime: Infinity,
   shouldReload: false,
   loader: async () => {
+    let rootSessionFailed = false;
     const [sessionUser, publicSettings] = await Promise.all([
-      fetchRootSessionUser(),
+      fetchRootSessionUser().catch(() => {
+        rootSessionFailed = true;
+        return null;
+      }),
       getPublicSettings(),
     ]);
+    if (typeof window === "undefined") {
+      if (rootSessionFailed || sessionUser !== null) {
+        await markSsrPrivateOnServer();
+      } else {
+        await markSsrRootAnonymousOnServer();
+      }
+    }
     return {
       sessionUser,
       publicSettings,

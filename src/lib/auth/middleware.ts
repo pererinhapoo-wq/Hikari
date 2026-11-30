@@ -56,27 +56,11 @@ export const optionalAuthMiddleware = createMiddleware({ type: "function" })
     return next({ sendContext: { bearerToken: getBearerToken() ?? undefined } });
   })
   .server(async ({ next, context }) => {
-    const { assertSameSiteRequest } = await import("./isolation.server");
-    assertSameSiteRequest();
-    let userId: string | null = null;
-    try {
-      const { getSessionUser, authConfigured, DEV_USER_ID } = await import(
-        "./verify.server"
-      );
-      const user = await getSessionUser(context.bearerToken);
-      if (user) {
-        userId = user.id;
-      } else if (
-        !authConfigured &&
-        process.env.VITE_AUTH_ENABLED === "false" &&
-        !process.env.DATABASE_URL?.trim()
-      ) {
-        userId = DEV_USER_ID;
-      }
-    } catch {
-      userId = null;
-    }
-    return next({ context: { userId } });
+    const { resolveOptionalAuthFromRequest } = await import(
+      "./optional-auth.server"
+    );
+    const resolved = await resolveOptionalAuthFromRequest(context.bearerToken);
+    return next({ context: resolved });
   });
 
 /**
