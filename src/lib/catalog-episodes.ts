@@ -25,6 +25,7 @@ import {
   getRedisPublicCatalogAnimeOptionsWithFence,
   setRedisPublicCatalogAnimeOptions,
   invalidateRedisPublicCatalogAnimeOptions,
+  resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   type RedisCatalogReadSource,
   type RedisEvalClient,
@@ -413,7 +414,7 @@ export async function executeGetCatalogEpisodes(
           domain: "catalog_episodes",
           event: "miss",
           key: ramKey,
-          status: redisRead.status,
+          status: resolveRedisReadDiagnosticStatus(redisRead),
         });
       } catch {
         // fail-open para consulta direta no DB ativo
@@ -433,7 +434,7 @@ export async function executeGetCatalogEpisodes(
 
         emitCacheDiagnostic({
           domain: "catalog_episodes",
-          event: "neon_query",
+          event: "turso_query",
           key: ramKey,
           count: result.episodes.length,
           durationMs: performance.now() - dbStart,
@@ -605,6 +606,13 @@ export async function executeGetCatalogEpisodes(
 
       return result;
     } catch (err) {
+      const isTursoPath = !wantUnpublished && !options?.sqlOverride && activeSource === "turso";
+      emitCacheDiagnostic({
+        domain: "catalog_episodes",
+        event: isTursoPath ? "turso_query_error" : "neon_query_error",
+        key: ramKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
       if (!wantUnpublished && activeSource === "turso") {
         throw err;
       }
@@ -991,6 +999,11 @@ async function queryPublicCatalogEpisodesFromDb(
       total: episodes.length,
     };
   } catch (err: any) {
+    emitCacheDiagnostic({
+      domain: "public_catalog_episodes",
+      event: "neon_query_error",
+      error: err?.message || String(err),
+    });
     console.warn("[Hikari] Falha segura ao consultar episódios públicos do PostgreSQL:", err);
     return {
       status: "error",
@@ -1104,7 +1117,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
         domain: "public_catalog_episodes",
         event: "miss",
         key: cacheKey,
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       // 3. Terceira camada: DB ativo em miss de RAM + Redis (Turso ou Neon, sem fallback)
@@ -1113,11 +1126,28 @@ export async function executeGetPublicCatalogEpisodes(options?: {
       const fetchStartedAt = Date.now();
       let result: PublicEpisodesResult;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+        const dbStart = performance.now();
         try {
           const { getTursoPublicCatalogEpisodes } = await loadTursoCatalogRead();
           result = await getTursoPublicCatalogEpisodes({ limit, offset }, { visCtx });
+          emitCacheDiagnostic({
+            domain: "public_catalog_episodes",
+            event: result.status === "error" ? "turso_query_error" : "turso_query",
+            key: cacheKey,
+            count: result.total,
+            durationMs: performance.now() - dbStart,
+            meta: { limit, offset },
+            ...(result.error ? { error: result.error } : {}),
+          });
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : String(err);
+          emitCacheDiagnostic({
+            domain: "public_catalog_episodes",
+            event: "turso_query_error",
+            key: cacheKey,
+            durationMs: performance.now() - dbStart,
+            error: message,
+          });
           result = {
             status: "error",
             episodes: [],
@@ -1153,6 +1183,13 @@ export async function executeGetPublicCatalogEpisodes(options?: {
             "setRedisPublicCatalogEpisodes",
           );
         }
+        emitCacheDiagnostic({
+          domain: "public_catalog_episodes",
+          event: "rebuild",
+          key: cacheKey,
+          count: result.total,
+          durationMs: performance.now() - startMs,
+        });
       }
       return result;
     } catch (err: unknown) {
@@ -1566,7 +1603,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
         domain: "paginated_episodes",
         event: "miss",
         key: cacheKey,
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const dbStart = performance.now();
@@ -1582,11 +1619,12 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
 
         emitCacheDiagnostic({
           domain: "paginated_episodes",
-          event: "neon_query",
+          event: result.status === "error" ? "turso_query_error" : "turso_query",
           key: cacheKey,
           count: result.episodes.length,
           durationMs: performance.now() - dbStart,
           meta: { source: "turso" },
+          ...(result.error ? { error: result.error } : {}),
         });
 
         if (
@@ -1849,6 +1887,13 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
       return result;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
+      const isTursoPath = !options?.sqlOverride && activeSource === "turso";
+      emitCacheDiagnostic({
+        domain: "paginated_episodes",
+        event: isTursoPath ? "turso_query_error" : "neon_query_error",
+        key: cacheKey,
+        error: message,
+      });
       console.warn(
         "[Hikari] Falha segura ao consultar episódios públicos paginados:",
         err,
@@ -1961,17 +2006,24 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
       emitCacheDiagnostic({
         domain: "public_catalog_anime_options",
         event: "miss",
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const fetchStartedAt = Date.now();
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
+      const dbStart = performance.now();
 
       let validRows: PublicCatalogAnimeOption[];
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const { getTursoPublicCatalogAnimeOptions } = await loadTursoCatalogRead();
         validRows = await getTursoPublicCatalogAnimeOptions({ visCtx });
+        emitCacheDiagnostic({
+          domain: "public_catalog_anime_options",
+          event: "turso_query",
+          count: validRows.length,
+          durationMs: performance.now() - dbStart,
+        });
       } else {
         const sql = options?.sqlOverride ?? (await getSql());
 
@@ -2049,6 +2101,12 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
         validRows = (Array.isArray(rows) ? rows : []).filter(
           (opt) => !isPubliclyBlockedId(opt.id, visCtx),
         );
+        emitCacheDiagnostic({
+          domain: "public_catalog_anime_options",
+          event: "neon_query",
+          count: validRows.length,
+          durationMs: performance.now() - dbStart,
+        });
       }
 
       if (
@@ -2072,9 +2130,21 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
             "setRedisPublicCatalogAnimeOptions",
           );
         }
+        emitCacheDiagnostic({
+          domain: "public_catalog_anime_options",
+          event: "rebuild",
+          count: validRows.length,
+          durationMs: performance.now() - startMs,
+        });
       }
       return validRows;
     } catch (err) {
+      const isTursoPath = !options?.sqlOverride && activeSource === "turso";
+      emitCacheDiagnostic({
+        domain: "public_catalog_anime_options",
+        event: isTursoPath ? "turso_query_error" : "neon_query_error",
+        error: err instanceof Error ? err.message : String(err),
+      });
       if (activeSource === "turso") {
         throw err;
       }

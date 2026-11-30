@@ -3,6 +3,7 @@ import {
   emitCacheDiagnostic,
   getRedisPublicSettingsWithFence,
   invalidateRedisPublicSettings,
+  resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   setRedisPublicSettings,
   type RedisEvalClient,
@@ -60,13 +61,31 @@ export async function invalidatePublicSettingsCacheAsync(options?: {
 }
 
 async function fetchAllSettingsFromDbStrict(): Promise<HikariAdminSettings> {
+  const dbStart = performance.now();
   const sql = await getSql();
 
   const allowedKeys = Object.keys(DEFAULT_ADMIN_SETTINGS);
-  const rows = await sql.query<{ key: string; value: string }>(
-    `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-    [allowedKeys],
-  );
+  let rows: Array<{ key: string; value: string }>;
+  try {
+    rows = await sql.query<{ key: string; value: string }>(
+      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+      [allowedKeys],
+    );
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "neon_query",
+      count: Array.isArray(rows) ? rows.length : 0,
+      durationMs: performance.now() - dbStart,
+    });
+  } catch (err) {
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "neon_query_error",
+      durationMs: performance.now() - dbStart,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    throw err;
+  }
 
   const dbMap = new Map<string, unknown>();
   for (const r of rows) {
@@ -196,6 +215,12 @@ export async function loadPublicSettingsFromDb(options?: {
         });
         return redisRead.data;
       }
+
+      emitCacheDiagnostic({
+        domain: "public_settings",
+        event: "miss",
+        status: resolveRedisReadDiagnosticStatus(redisRead),
+      });
 
       const fetchStartedAt = Date.now();
       const all = await fetchAllSettingsFromDbStrict();

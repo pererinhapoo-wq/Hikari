@@ -13,6 +13,7 @@ import {
   getRedisHomePublicEpisodesWithFence,
   setRedisHomePublicEpisodes,
   invalidateRedisHomePublicEpisodes,
+  resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   type RedisCatalogReadSource,
   type RedisEvalClient,
@@ -378,6 +379,11 @@ async function queryHomePublicEpisodesFromDb(
       total: episodes.length,
     };
   } catch (err: any) {
+    emitCacheDiagnostic({
+      domain: "home_episodes",
+      event: "neon_query_error",
+      error: err?.message || String(err),
+    });
     console.warn("[Hikari] Falha segura ao consultar episódios da Home no PostgreSQL:", err);
     return {
       status: "error",
@@ -491,7 +497,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         domain: "home_episodes",
         event: "miss",
         key: cacheKey,
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
@@ -499,8 +505,38 @@ export async function executeGetHomePublicEpisodes(options?: {
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
-        const { getTursoHomePublicEpisodes } = await loadTursoCatalogRead();
-        result = await getTursoHomePublicEpisodes({ limit, offset }, { visCtx });
+        const dbStart = performance.now();
+        try {
+          const { getTursoHomePublicEpisodes } = await loadTursoCatalogRead();
+          result = await getTursoHomePublicEpisodes({ limit, offset }, { visCtx });
+          if (result.status === "error") {
+            emitCacheDiagnostic({
+              domain: "home_episodes",
+              event: "turso_query_error",
+              key: cacheKey,
+              durationMs: performance.now() - dbStart,
+              error: result.error,
+            });
+          } else {
+            emitCacheDiagnostic({
+              domain: "home_episodes",
+              event: "turso_query",
+              key: cacheKey,
+              count: result.total,
+              durationMs: performance.now() - dbStart,
+              meta: { limit, offset },
+            });
+          }
+        } catch (tursoErr: unknown) {
+          emitCacheDiagnostic({
+            domain: "home_episodes",
+            event: "turso_query_error",
+            key: cacheKey,
+            durationMs: performance.now() - dbStart,
+            error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+          });
+          throw tursoErr;
+        }
       } else {
         result = await queryHomePublicEpisodesFromDb(limit, offset, {
           visCtx,

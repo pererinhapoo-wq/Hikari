@@ -23,6 +23,7 @@ import {
   invalidateRedisHeroBannerPool,
   invalidateRedisHomeHeroCatalogCandidates,
   resolveHeroEnvironmentName,
+  resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   setRedisHeroBannerPool,
   setRedisHomeHeroCatalogCandidates,
@@ -2091,7 +2092,7 @@ export async function getHomeHeroPoolWithDeps(
       emitCacheDiagnostic({
         domain: "hero_banner",
         event: "miss",
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const activeFence =
@@ -2130,30 +2131,40 @@ export async function getHomeHeroPoolWithDeps(
       let catalogRows: HeroCatalogAnimeCandidateRow[];
       let hasDegradedNeonSignals = trendingFailed;
 
-      if (isDefaultRuntimeDeps && activeSource === "turso") {
-        // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
-        const tursoRes = await queryHeroCatalogCandidatesForTurso({
-          trendingItems,
-          nowMs,
-          redisOverride: options?.redisOverride,
-          tursoOptions: options?.tursoOptions,
-          neonSqlOverride: options?.neonSqlOverride,
-          queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
-        });
-        catalogRows = tursoRes.rows;
-        if (!tursoRes.calendarOk) {
-          hasDegradedNeonSignals = true;
+      try {
+        if (isDefaultRuntimeDeps && activeSource === "turso") {
+          // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
+          const tursoRes = await queryHeroCatalogCandidatesForTurso({
+            trendingItems,
+            nowMs,
+            redisOverride: options?.redisOverride,
+            tursoOptions: options?.tursoOptions,
+            neonSqlOverride: options?.neonSqlOverride,
+            queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+          });
+          catalogRows = tursoRes.rows;
+          if (!tursoRes.calendarOk) {
+            hasDegradedNeonSignals = true;
+          }
+        } else {
+          catalogRows = await deps.queryCatalog(trendingItems, nowMs);
         }
-      } else {
-        catalogRows = await deps.queryCatalog(trendingItems, nowMs);
-      }
 
-      emitCacheDiagnostic({
-        domain: "hero_banner",
-        event: activeSource === "turso" ? "turso_query" : "neon_query",
-        count: catalogRows.length,
-        durationMs: performance.now() - dbStart,
-      });
+        emitCacheDiagnostic({
+          domain: "hero_banner",
+          event: activeSource === "turso" ? "turso_query" : "neon_query",
+          count: catalogRows.length,
+          durationMs: performance.now() - dbStart,
+        });
+      } catch (dbErr) {
+        emitCacheDiagnostic({
+          domain: "hero_banner",
+          event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+        });
+        throw dbErr;
+      }
 
       const scored = scoreAndDeduplicateHeroCandidates(
         catalogRows,

@@ -133,6 +133,16 @@ function emitRedisTelemetry(
   }
 }
 
+export function isRedisTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const msg = err.message || "";
+  return (
+    msg === "Redis timeout" ||
+    /\b(timeout|timed\s*out|etimedout)\b/i.test(msg)
+  );
+}
+
 async function withRedisTimeout<T>(
   promise: Promise<T>,
   operation: string,
@@ -158,10 +168,7 @@ async function withRedisTimeout<T>(
     return result;
   } catch (err) {
     const durationMs = Math.round(performance.now() - start);
-    const isTimeout =
-      timedOut ||
-      (err instanceof Error &&
-        (err.message === "Redis timeout" || err.name === "TimeoutError"));
+    const isTimeout = timedOut || isRedisTimeoutError(err);
     emitRedisTelemetry(
       operation,
       durationMs,
@@ -398,12 +405,14 @@ export async function invalidateRedisCatalogBadges(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "catalog_badges",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: BADGES_REDIS_KEY,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar badges no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -847,6 +856,7 @@ export type RedisAnimeDetailReadResult = {
   detail: Anime | null;
   fence: RedisAnimeDetailFence | null;
   status: "hit" | "miss" | "unavailable" | "failed";
+  timedOut?: boolean;
 };
 
 export type RedisAnimeDetailWriteStatus =
@@ -1264,7 +1274,12 @@ export async function getRedisAnimeDetailWithFence(
     return { status: "failed", detail: null, fence: null };
   } catch (err) {
     console.warn("[redis] Aviso ao buscar detalhe do anime no Redis (fallback para DB/API):", err instanceof Error ? err.message : err);
-    return { status: "failed", detail: null, fence: null };
+    return {
+      status: "failed",
+      detail: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -1554,12 +1569,14 @@ export async function invalidateRedisAnimeDetail(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "anime_detail",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: globalGenKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar detalhe do anime no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -1727,12 +1744,20 @@ function isValidAniListSlimList(items: unknown): items is SlimAnime[] {
   );
 }
 
-export async function getRedisHomeCatalog(
+export async function getRedisHomeCatalogWithStatus(
   todayKey: string,
-): Promise<HomeCatalog | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+): Promise<{
+  status: "hit" | "miss" | "unavailable" | "failed";
+  data: HomeCatalog | null;
+  timedOut?: boolean;
+}> {
+  if (!redisClient || typeof window !== "undefined") {
+    return { status: "unavailable", data: null };
+  }
   const cleanDay = todayKey?.trim();
-  if (!cleanDay) return null;
+  if (!cleanDay) {
+    return { status: "unavailable", data: null };
+  }
 
   const key = `${HOME_CATALOG_REDIS_KEY_PREFIX}${cleanDay}`;
   try {
@@ -1740,14 +1765,28 @@ export async function getRedisHomeCatalog(
       key,
       "getRedisHomeCatalog",
     );
-    return isValidAniListHomeCatalog(parsed) ? parsed : null;
+    if (isValidAniListHomeCatalog(parsed)) {
+      return { status: "hit", data: parsed };
+    }
+    return { status: "miss", data: null };
   } catch (err) {
     console.warn(
       "[redis] Aviso ao buscar catálogo da Home no Redis (fallback para AniList):",
       err instanceof Error ? err.message : err,
     );
-    return null;
+    return {
+      status: "failed",
+      data: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
+}
+
+export async function getRedisHomeCatalog(
+  todayKey: string,
+): Promise<HomeCatalog | null> {
+  const res = await getRedisHomeCatalogWithStatus(todayKey);
+  return res.status === "hit" ? res.data : null;
 }
 
 export async function setRedisHomeCatalog(
@@ -1911,6 +1950,7 @@ export type RedisPublicEpisodesReadResult<T> = {
   status: "hit" | "miss" | "unavailable" | "failed";
   data: T | null;
   fence: string | null;
+  timedOut?: boolean;
 };
 
 export type RedisPublicEpisodesWriteStatus =
@@ -2105,7 +2145,12 @@ async function readPublicEpisodesWithFence<T extends HomeEpisodesResult | Public
       `[redis] Aviso ao buscar ${logLabel} no Redis (fallback para DB):`,
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, fence: null };
+    return {
+      status: "failed",
+      data: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -2348,7 +2393,12 @@ export async function getRedisHomeRecentlyAddedWithFence(
       "[redis] Aviso ao buscar Animes Recém-Adicionados no Redis (fallback para DB):",
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, fence: null };
+    return {
+      status: "failed",
+      data: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -2613,7 +2663,12 @@ export async function getRedisPublicCatalogAnimeOptionsWithFence(
       "[redis] Aviso ao buscar opções de animes públicos no Redis (fallback para DB):",
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, fence: null };
+    return {
+      status: "failed",
+      data: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -2698,12 +2753,14 @@ export async function invalidateRedisPublicCatalogAnimeOptions(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "public_catalog_anime_options",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: valueKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn(
       "[redis] Aviso ao invalidar opções de animes públicos no Redis:",
@@ -2785,7 +2842,12 @@ export async function getRedisPublicSettingsWithFence(
       "[redis] Aviso ao buscar configurações públicas no Redis (fallback para DB):",
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, fence: null };
+    return {
+      status: "failed",
+      data: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -2857,12 +2919,14 @@ export async function invalidateRedisPublicSettings(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "public_settings",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: PUBLIC_SETTINGS_REDIS_KEY,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn(
       "[redis] Aviso ao invalidar configurações públicas no Redis:",
@@ -4527,6 +4591,7 @@ export interface RedisHeroBannerPoolReadResult {
   status: "hit" | "miss" | "unavailable" | "failed";
   payload: HeroBannerPoolPayload | null;
   fence: string | null;
+  timedOut?: boolean;
 }
 
 function isValidHeroBannerPoolPayload(
@@ -4630,7 +4695,12 @@ export async function getRedisHeroBannerPoolWithFence(
       `[redis] Aviso ao buscar pool do banner Hero no Redis (${activeSource}):`,
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", payload: null, fence: null };
+    return {
+      status: "failed",
+      payload: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -4728,12 +4798,14 @@ export async function invalidateRedisHeroBannerPool(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "hero_banner",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: redisKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar pool do banner Hero no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -4777,6 +4849,7 @@ export interface RedisHomeTrendingReadResult {
   status: "hit" | "miss" | "unavailable" | "failed";
   payload: HomeTrendingPayload | null;
   fence: string | null;
+  timedOut?: boolean;
 }
 
 function isValidHomeTrendingPayload(
@@ -4873,7 +4946,12 @@ export async function getRedisHomeTrendingWithFence(
       `[redis] Aviso ao buscar ranking Em Alta no Redis (${activeSource}):`,
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", payload: null, fence: null };
+    return {
+      status: "failed",
+      payload: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -4971,12 +5049,14 @@ export async function invalidateRedisHomeTrending(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "home_trending",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: redisKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar ranking Em Alta no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -5298,7 +5378,7 @@ async function readFencedRedisPayload<T>(
   operation: string,
   validator: (raw: unknown) => raw is T,
   redisOverride?: RedisEvalClient | null,
-): Promise<{ status: "hit" | "miss" | "unavailable" | "failed"; payload: T | null; fence: string | null }> {
+): Promise<{ status: "hit" | "miss" | "unavailable" | "failed"; payload: T | null; fence: string | null; timedOut?: boolean }> {
   const client = resolveScopedRedisClient(redisOverride);
   if (!client) {
     return { status: "unavailable", payload: null, fence: null };
@@ -5337,7 +5417,12 @@ async function readFencedRedisPayload<T>(
       `[redis] Aviso em ${operation}:`,
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", payload: null, fence: null };
+    return {
+      status: "failed",
+      payload: null,
+      fence: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -5406,12 +5491,14 @@ async function invalidateFencedRedisGen(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain,
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: genKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     return { ok: false, error: errorMessage };
   }
@@ -6067,7 +6154,7 @@ export interface AdultRedisEnvelope<T> {
 export type AdultRedisReadResult<T> =
   | { status: "hit"; data: T; gen: string; cachedAt: number }
   | { status: "miss"; data: null; gen: string }
-  | { status: "unavailable" | "cooldown" | "failed"; data: null; gen: null };
+  | { status: "unavailable" | "cooldown" | "failed"; data: null; gen: null; timedOut?: boolean };
 
 export type AdultRedisWriteStatus =
   | "inserted"
@@ -6151,7 +6238,12 @@ export async function getRedisAdultEnvelopeWithFence<T>(
       "[redis] Aviso ao ler cache adulto no Redis (cooldown ativado):",
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, gen: null };
+    return {
+      status: "failed",
+      data: null,
+      gen: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -6591,7 +6683,7 @@ export interface ConventionalRedisEnvelope<T> {
 export type ConventionalRedisReadResult<T> =
   | { status: "hit"; data: T; gens: string[]; cachedAt: number }
   | { status: "miss"; data: null; gens: string[] }
-  | { status: "unavailable" | "cooldown" | "failed"; data: null; gens: null };
+  | { status: "unavailable" | "cooldown" | "failed"; data: null; gens: null; timedOut?: boolean };
 
 export type ConventionalRedisWriteStatus =
   | "inserted"
@@ -6687,7 +6779,12 @@ export async function getRedisConventionalEnvelopeWithFence<T>(
       "[redis] Aviso ao ler cache convencional no Redis (cooldown ativado):",
       err instanceof Error ? err.message : err,
     );
-    return { status: "failed", data: null, gens: null };
+    return {
+      status: "failed",
+      data: null,
+      gens: null,
+      ...(isRedisTimeoutError(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -6996,12 +7093,14 @@ export async function invalidateRedisAnimeInfo(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "anime_info",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: ANIME_INFO_GLOBAL_GEN_KEY,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar info de anime no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -7015,15 +7114,29 @@ export async function invalidateRedisAnimeInfo(
 
 export type CacheDiagnosticEventType =
   | "l1_hit"
+  | "l1_miss"
   | "l2_hit"
+  | "l2_timeout"
   | "miss"
   | "rebuild"
+  | "fallback"
   | "neon_query"
   | "turso_query"
+  | "db_query_error"
+  | "neon_query_error"
+  | "turso_query_error"
   | "invalidation"
   | "redis_failure"
   | "rebuild_failure"
   | "visibility_blocked";
+
+export function resolveRedisReadDiagnosticStatus(
+  read: { status: string; timedOut?: boolean } | null | undefined,
+): string {
+  if (!read) return "unavailable";
+  if (read.status === "failed" && read.timedOut) return "timeout";
+  return read.status;
+}
 
 export interface CacheDiagnosticEvent {
   domain: string;
@@ -7092,7 +7205,14 @@ export function emitCacheDiagnostic(input: CacheDiagnosticEvent): void {
     }
 
     const line = JSON.stringify(payload);
-    if (input.event === "redis_failure" || input.event === "rebuild_failure") {
+    if (
+      input.event === "redis_failure" ||
+      input.event === "rebuild_failure" ||
+      input.event === "l2_timeout" ||
+      input.event === "db_query_error" ||
+      input.event === "neon_query_error" ||
+      input.event === "turso_query_error"
+    ) {
       console.warn(line);
     } else if (
       typeof process !== "undefined" &&
@@ -7299,12 +7419,14 @@ export async function invalidateRedisPublicVisibility(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "visibility",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: valueKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar visibilidade pública no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -7454,12 +7576,14 @@ export async function invalidateRedisSitemap(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "sitemap",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: valueKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar sitemap no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -7618,12 +7742,14 @@ export async function invalidateRedisPublicPaginatedEpisodes(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "paginated_episodes",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: genKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn(
       "[redis] Aviso ao invalidar episódios paginados no Redis:",
@@ -7762,12 +7888,14 @@ export async function invalidateRedisBrowse(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "browse",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: genKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar browse no Redis:", errorMessage);
     return { ok: false, error: errorMessage };
@@ -7875,12 +8003,14 @@ export async function invalidateRedisPublicSearch(
     return { ok: true };
   } catch (err) {
     const { errorMessage } = sanitizeRedisErrorMessage(err);
+    const timedOut = isRedisTimeoutError(err);
     emitCacheDiagnostic({
       domain: "public_search",
-      event: "redis_failure",
+      event: timedOut ? "l2_timeout" : "redis_failure",
       key: genKey,
-      status: "invalidation_failed",
+      status: timedOut ? "invalidation_timeout" : "invalidation_failed",
       error: errorMessage,
+      meta: { countsAsFallback: false },
     });
     console.warn("[redis] Aviso ao invalidar busca pública no Redis:", errorMessage);
     return { ok: false, error: errorMessage };

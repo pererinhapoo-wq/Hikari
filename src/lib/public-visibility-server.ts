@@ -21,6 +21,7 @@ import {
   getRedisPublicVisibilityWithFence,
   invalidateRedisPublicVisibility,
   releasePublicVisibilityLock,
+  resolveRedisReadDiagnosticStatus,
   setRedisPublicVisibilityWithFence,
   type RedisEvalClient,
   type RedisInvalidationResult,
@@ -633,34 +634,44 @@ export async function getServerPublicVisibilityContext(
       emitCacheDiagnostic({
         domain: "visibility",
         event: "miss",
-        status: l2Read.status,
+        status: resolveRedisReadDiagnosticStatus(l2Read),
       });
 
       const loadFromDb = async (): Promise<VisibilityIndexContext> => {
         const dbStart = performance.now();
         let catalogRows: VisibilityDbCatalogRow[];
         let aliasRows: VisibilityDbAliasRow[];
-        if (options?.queryRows) {
-          const customRows = await options.queryRows();
-          catalogRows = customRows.catalogRows;
-          aliasRows = customRows.aliasRows;
-        } else if (activeSource === "turso") {
-          const { queryTursoPublicVisibilityRows } = await loadTursoCatalogRead();
-          const tursoRows = await queryTursoPublicVisibilityRows();
-          catalogRows = tursoRows.catalogRows;
-          aliasRows = tursoRows.aliasRows;
-        } else {
-          const neonRows = await queryVisibilityRowsFromSql(await getSql());
-          catalogRows = neonRows.catalogRows;
-          aliasRows = neonRows.aliasRows;
+        try {
+          if (options?.queryRows) {
+            const customRows = await options.queryRows();
+            catalogRows = customRows.catalogRows;
+            aliasRows = customRows.aliasRows;
+          } else if (activeSource === "turso") {
+            const { queryTursoPublicVisibilityRows } = await loadTursoCatalogRead();
+            const tursoRows = await queryTursoPublicVisibilityRows();
+            catalogRows = tursoRows.catalogRows;
+            aliasRows = tursoRows.aliasRows;
+          } else {
+            const neonRows = await queryVisibilityRowsFromSql(await getSql());
+            catalogRows = neonRows.catalogRows;
+            aliasRows = neonRows.aliasRows;
+          }
+          emitCacheDiagnostic({
+            domain: "visibility",
+            event: activeSource === "turso" ? "turso_query" : "neon_query",
+            count: catalogRows.length + aliasRows.length,
+            durationMs: performance.now() - dbStart,
+          });
+          return buildServerVisibilityContextFromRows(catalogRows, aliasRows);
+        } catch (dbErr) {
+          emitCacheDiagnostic({
+            domain: "visibility",
+            event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+            durationMs: performance.now() - dbStart,
+            error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+          });
+          throw dbErr;
         }
-        emitCacheDiagnostic({
-          domain: "visibility",
-          event: activeSource === "turso" ? "rebuild" : "neon_query",
-          count: catalogRows.length + aliasRows.length,
-          durationMs: performance.now() - dbStart,
-        });
-        return buildServerVisibilityContextFromRows(catalogRows, aliasRows);
       };
 
       // 2. Proteção distribuída contra stampede em miss de Redis
@@ -767,6 +778,7 @@ export async function getServerPublicVisibilityContext(
         domain: "visibility",
         event: "rebuild_failure",
         error: err instanceof Error ? err.message : String(err),
+        ...(activeSource !== "turso" ? { meta: { usedFallback: true } } : {}),
       });
       if (activeSource === "turso") {
         throw err;

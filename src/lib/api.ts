@@ -63,7 +63,7 @@ import {
   setRedisAnimeJikanEpisodes,
   invalidateRedisAnimeJikanEpisodes,
   registerJikanEpisodesRamInvalidator,
-  getRedisHomeCatalog,
+  getRedisHomeCatalogWithStatus,
   setRedisHomeCatalog,
   getRedisHomeSeason,
   setRedisHomeSeason,
@@ -94,6 +94,8 @@ import {
   getRedisPublicSearchWithFence,
   setRedisPublicSearchWithFence,
   emitCacheDiagnostic,
+  isRedisTimeoutError,
+  resolveRedisReadDiagnosticStatus,
   ADULT_CATALOG_GEN_KEY,
   ADULT_CATALOG_L1_TTL_MS,
   ADULT_CATALOG_REDIS_TTL_SEC,
@@ -5939,19 +5941,24 @@ export const fetchHomeCatalog =
             const visCtx = await visCtxPromise;
 
             // 2. Tenta Redis compartilhado (somente dados base válidos do AniList)
-            const redisCatalog = await getRedisHomeCatalog(todayKey);
-            if (redisCatalog) {
+            const redisRes = await getRedisHomeCatalogWithStatus(todayKey);
+            if (redisRes.status === "hit" && redisRes.data) {
               homeSourceStatus = "redis_hit";
               return {
-                ...redisCatalog,
-                todaySchedule: filterPublicAnimes(redisCatalog.todaySchedule, visCtx),
-                trending: filterPublicAnimes(redisCatalog.trending, visCtx),
-                popular: filterPublicAnimes(redisCatalog.popular, visCtx),
-                top: filterPublicAnimes(redisCatalog.top, visCtx),
-                season: filterPublicAnimes(redisCatalog.season, visCtx),
-                releases: filterPublicAnimes(redisCatalog.releases, visCtx),
+                ...redisRes.data,
+                todaySchedule: filterPublicAnimes(redisRes.data.todaySchedule, visCtx),
+                trending: filterPublicAnimes(redisRes.data.trending, visCtx),
+                popular: filterPublicAnimes(redisRes.data.popular, visCtx),
+                top: filterPublicAnimes(redisRes.data.top, visCtx),
+                season: filterPublicAnimes(redisRes.data.season, visCtx),
+                releases: filterPublicAnimes(redisRes.data.releases, visCtx),
               };
             }
+            emitCacheDiagnostic({
+              domain: "home",
+              event: "miss",
+              status: resolveRedisReadDiagnosticStatus(redisRes),
+            });
 
             // 3. Tenta AniList (fonte primária das prateleiras em alta/populares/temporada)
             try {
@@ -6068,7 +6075,9 @@ export const fetchHomeCatalog =
               ? "l1_hit"
               : homeSourceStatus === "redis_hit"
                 ? "l2_hit"
-                : "rebuild",
+                : homeSourceStatus === "rebuild"
+                  ? "rebuild"
+                  : "fallback",
           status: homeSourceStatus,
           durationMs: performance.now() - startedAt,
           count: overlaid.trending.length,
@@ -6086,6 +6095,7 @@ export const fetchHomeCatalog =
           status: homeSourceStatus,
           durationMs: performance.now() - startedAt,
           error: err instanceof Error ? err.message : String(err),
+          meta: { usedFallback: true },
         });
         return {
           ...catalog,
@@ -7009,6 +7019,12 @@ export async function executeSearchCatalog(
           sourceStatus = "redis_hit";
           return l2Read.data;
         }
+        emitCacheDiagnostic({
+          domain: "public_search",
+          event: "miss",
+          status: resolveRedisReadDiagnosticStatus(l2Read),
+          meta: { page: normalizedData.page ?? 1 },
+        });
         const fresh = options?.queryFn
           ? await options.queryFn(normalizedData)
           : await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
@@ -7022,7 +7038,13 @@ export async function executeSearchCatalog(
           );
         }
         return fresh;
-      } catch {
+      } catch (err) {
+        emitCacheDiagnostic({
+          domain: "public_search",
+          event: "miss",
+          status: isRedisTimeoutError(err) ? "timeout" : "failed",
+          meta: { page: normalizedData.page ?? 1 },
+        });
         sourceStatus = "rebuild_fallback";
         return options?.queryFn
           ? options.queryFn(normalizedData)
@@ -7060,7 +7082,9 @@ export async function executeSearchCatalog(
           ? "l1_hit"
           : sourceStatus === "redis_hit"
             ? "l2_hit"
-            : "rebuild",
+            : sourceStatus === "rebuild_fallback"
+              ? "fallback"
+              : "rebuild",
       status: sourceStatus,
       count: finalItems.length,
       durationMs: performance.now() - startedAt,
@@ -8218,6 +8242,12 @@ export async function executeFetchAnimeDetail(
         return filteredRedis;
       }
 
+      emitCacheDiagnostic({
+        domain: "anime_detail",
+        event: "miss",
+        status: resolveRedisReadDiagnosticStatus(redisRead),
+      });
+
       const localFence: RedisAnimeDetailFence | null | undefined =
         redisRead.status === "miss"
           ? redisRead.fence
@@ -9112,6 +9142,12 @@ export async function executeFetchAnimeDetail(
         return filteredHit;
       }
 
+      emitCacheDiagnostic({
+        domain: "anime_detail",
+        event: "miss",
+        status: resolveRedisReadDiagnosticStatus(redisRead),
+      });
+
       const activeFence: RedisAnimeDetailFence | null | undefined =
         redisRead.status === "miss"
           ? redisRead.fence
@@ -9122,6 +9158,12 @@ export async function executeFetchAnimeDetail(
       const fresh = await fetchFreshExternalDetail();
 
       if (!fresh) {
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "fallback",
+          status: "external_fallback",
+          durationMs: performance.now() - startedAt,
+        });
         return await resolveExternalFallback(ctx);
       }
 
@@ -9638,6 +9680,7 @@ export async function executeBrowseCatalog(
     async () => {
       sourceStatus = "miss";
       let l2Read: Awaited<ReturnType<typeof getRedisBrowseWithFence>> | null = null;
+      let l2CatchStatus: string | undefined;
       try {
         l2Read = await getRedisBrowseWithFence(browseParams, {
           redisOverride: options?.redisOverride,
@@ -9646,9 +9689,17 @@ export async function executeBrowseCatalog(
           sourceStatus = "redis_hit";
           return l2Read.data;
         }
-      } catch {
+      } catch (err) {
         l2Read = null;
+        l2CatchStatus = isRedisTimeoutError(err) ? "timeout" : "failed";
       }
+
+      emitCacheDiagnostic({
+        domain: "browse",
+        event: "miss",
+        status: l2Read ? resolveRedisReadDiagnosticStatus(l2Read) : l2CatchStatus ?? "failed",
+        meta: { section: data.section, page },
+      });
 
       const freshResult = await runBrowseSource();
       sourceStatus = "rebuild";

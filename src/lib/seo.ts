@@ -285,14 +285,12 @@ export async function getSitemapAnimeCatalog(
     sitemapCache.epoch === currentVisEpoch &&
     now - sitemapCache.timestamp < l1TtlMs
   ) {
-    if (
-      typeof window === "undefined" &&
-      typeof process !== "undefined" &&
-      process.env?.HIKARI_CACHE_DIAGNOSTICS === "1"
-    ) {
+    if (typeof window === "undefined") {
       const modName = "@/lib/redis";
       const { emitCacheDiagnostic } = await import(/* @vite-ignore */ modName);
-      emitCacheDiagnostic({ domain: "sitemap", event: "l1_hit" });
+      if (typeof emitCacheDiagnostic === "function") {
+        emitCacheDiagnostic({ domain: "sitemap", event: "l1_hit" });
+      }
     }
     return sitemapCache.animes;
   }
@@ -326,6 +324,7 @@ export async function getSitemapAnimeCatalog(
           releaseSitemapLock,
           getSitemapL1TtlMs,
           emitCacheDiagnostic,
+          resolveRedisReadDiagnosticStatus,
         } = await import(/* @vite-ignore */ modName);
 
         const resolvedL1TtlMs =
@@ -337,6 +336,9 @@ export async function getSitemapAnimeCatalog(
           sitemapCache.epoch === visEpoch &&
           Date.now() - sitemapCache.timestamp < resolvedL1TtlMs
         ) {
+          if (typeof emitCacheDiagnostic === "function") {
+            emitCacheDiagnostic({ domain: "sitemap", event: "l1_hit", status: "revalidated" });
+          }
           return sitemapCache.animes;
         }
 
@@ -363,7 +365,10 @@ export async function getSitemapAnimeCatalog(
         emitCacheDiagnostic({
           domain: "sitemap",
           event: "miss",
-          status: l2Read.status,
+          status:
+            typeof resolveRedisReadDiagnosticStatus === "function"
+              ? resolveRedisReadDiagnosticStatus(l2Read)
+              : l2Read.status,
         });
 
         const rebuildCatalog = async (): Promise<{
@@ -555,6 +560,19 @@ export async function getSitemapAnimeCatalog(
           if (l2Read.status === "miss" && l2Read.gens) {
             await setRedisSitemapCatalogWithFence(rebuilt.items, l2Read.gens, { redisOverride });
           }
+          emitCacheDiagnostic({
+            domain: "sitemap",
+            event: "rebuild",
+            count: rebuilt.items.length,
+            durationMs: performance.now() - startMs,
+          });
+        } else if (!rebuilt.complete) {
+          emitCacheDiagnostic({
+            domain: "sitemap",
+            event: "fallback",
+            status: staleCacheSnapshot ? "stale" : "emergency_fallback",
+            count: rebuilt.items.length,
+          });
         }
         return rebuilt.items;
       }

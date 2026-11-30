@@ -17,6 +17,7 @@ import {
   getRedisCalendarScheduleWithFence,
   getRedisCalendarTodayWithFence,
   invalidateRedisCalendar,
+  resolveRedisReadDiagnosticStatus,
   setRedisCalendarScheduleWithFence,
   setRedisCalendarTodayWithFence,
 } from "@/lib/redis";
@@ -669,7 +670,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
       emitCacheDiagnostic({
         domain: "calendar",
         event: "miss",
-        status: fencedRead?.status ?? "unavailable",
+        status: resolveRedisReadDiagnosticStatus(fencedRead),
         meta: { kind: "today" },
       });
     }
@@ -816,13 +817,31 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
     ]);
   } catch (err: unknown) {
     if ((err as { code?: string } | null)?.code === "42703") {
-      combinedRows = await sql.query<CombinedTodayRow>(buildTodayQuery(false), [
-        startTimestamp,
-        endTimestamp,
-        todayWeekday,
-        CALENDAR_TIMEZONE,
-      ]);
+      try {
+        combinedRows = await sql.query<CombinedTodayRow>(buildTodayQuery(false), [
+          startTimestamp,
+          endTimestamp,
+          todayWeekday,
+          CALENDAR_TIMEZONE,
+        ]);
+      } catch (fallbackErr: unknown) {
+        emitCacheDiagnostic({
+          domain: "calendar",
+          event: "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          meta: { kind: "today" },
+        });
+        throw fallbackErr;
+      }
     } else {
+      emitCacheDiagnostic({
+        domain: "calendar",
+        event: "neon_query_error",
+        durationMs: performance.now() - dbStart,
+        error: err instanceof Error ? err.message : String(err),
+        meta: { kind: "today" },
+      });
       throw err;
     }
   }
@@ -1022,7 +1041,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
       emitCacheDiagnostic({
         domain: "calendar",
         event: "miss",
-        status: fencedRead?.status ?? "unavailable",
+        status: resolveRedisReadDiagnosticStatus(fencedRead),
         meta: { kind: "weekly" },
       });
     }
@@ -1172,12 +1191,30 @@ export async function getWeeklyScheduleFromDbAndRedis(
     ]);
   } catch (err: unknown) {
     if ((err as { code?: string } | null)?.code === "42703") {
-      combinedRows = await sql.query<CombinedWeeklyRow>(buildWeeklyQuery(false), [
-        startTimestamp,
-        endTimestamp,
-        CALENDAR_TIMEZONE,
-      ]);
+      try {
+        combinedRows = await sql.query<CombinedWeeklyRow>(buildWeeklyQuery(false), [
+          startTimestamp,
+          endTimestamp,
+          CALENDAR_TIMEZONE,
+        ]);
+      } catch (fallbackErr: unknown) {
+        emitCacheDiagnostic({
+          domain: "calendar",
+          event: "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          meta: { kind: "weekly" },
+        });
+        throw fallbackErr;
+      }
     } else {
+      emitCacheDiagnostic({
+        domain: "calendar",
+        event: "neon_query_error",
+        durationMs: performance.now() - dbStart,
+        error: err instanceof Error ? err.message : String(err),
+        meta: { kind: "weekly" },
+      });
       throw err;
     }
   }

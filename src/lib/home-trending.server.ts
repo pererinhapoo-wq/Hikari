@@ -24,6 +24,7 @@ import {
   invalidateRedisHomeTrending,
   invalidateRedisHomeTrendingAudienceSignals,
   invalidateRedisHomeTrendingCatalogCandidates,
+  resolveRedisReadDiagnosticStatus,
   resolveTrendingEnvironmentName,
   scheduleRedisBackgroundWrite,
   setRedisHomeCalendarSignals,
@@ -2269,7 +2270,7 @@ export async function getHomeTrendingPayloadWithDeps(
       emitCacheDiagnostic({
         domain: "home_trending",
         event: "miss",
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const activeFence =
@@ -2285,88 +2286,98 @@ export async function getHomeTrendingPayloadWithDeps(
       let audienceSignals: TrendingUserAnimeSignalRow[];
       let hasDegradedNeonSignals = false;
 
-      if (isDefaultRuntimeDeps && activeSource === "turso") {
-        const [calendarRes, audienceRes, badgesRes] = await Promise.all([
-          resolveHomeCalendarSignalsWithCache(nowMs, {
-            redisOverride: options?.redisOverride,
-            neonSqlOverride: options?.neonSqlOverride,
-            queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
-          }),
-          getTrendingAudienceSignalsWithCache({
-            redisOverride: options?.redisOverride,
-            neonSqlOverride: options?.neonSqlOverride,
-            queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
-            nowMs,
-          }),
-          deps.queryBadges().catch(() => ({
-            byId: new Map(),
-            byAnilistId: new Map(),
-            byMalId: new Map(),
-            byKitsuId: new Map(),
-          })),
-        ]);
+      try {
+        if (isDefaultRuntimeDeps && activeSource === "turso") {
+          const [calendarRes, audienceRes, badgesRes] = await Promise.all([
+            resolveHomeCalendarSignalsWithCache(nowMs, {
+              redisOverride: options?.redisOverride,
+              neonSqlOverride: options?.neonSqlOverride,
+              queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+            }),
+            getTrendingAudienceSignalsWithCache({
+              redisOverride: options?.redisOverride,
+              neonSqlOverride: options?.neonSqlOverride,
+              queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+              nowMs,
+            }),
+            deps.queryBadges().catch(() => ({
+              byId: new Map(),
+              byAnilistId: new Map(),
+              byMalId: new Map(),
+              byKitsuId: new Map(),
+            })),
+          ]);
 
-        if (!calendarRes.ok || !audienceRes.ok) {
-          hasDegradedNeonSignals = true;
+          if (!calendarRes.ok || !audienceRes.ok) {
+            hasDegradedNeonSignals = true;
+          }
+
+          audienceSignals = audienceRes.signals;
+          badgesLookup = badgesRes;
+
+          // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
+          catalogRows = await queryTrendingCatalogCandidatesForTurso({
+            nowMs,
+            calendarRes,
+            audienceSignals,
+            redisOverride: options?.redisOverride,
+            tursoOptions: options?.tursoOptions,
+          });
+        } else if (isDefaultRuntimeDeps) {
+          const [catRows, badgesRes, audienceRes] = await Promise.all([
+            deps.queryCatalog(),
+            deps.queryBadges().catch(() => ({
+              byId: new Map(),
+              byAnilistId: new Map(),
+              byMalId: new Map(),
+              byKitsuId: new Map(),
+            })),
+            getTrendingAudienceSignalsWithCache({
+              redisOverride: options?.redisOverride,
+              neonSqlOverride: options?.neonSqlOverride,
+              queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+              nowMs,
+            }),
+          ]);
+          if (!audienceRes.ok) {
+            hasDegradedNeonSignals = true;
+          }
+          catalogRows = catRows;
+          badgesLookup = badgesRes;
+          audienceSignals = audienceRes.signals;
+        } else {
+          const [catRows, badgesRes, audRows] = await Promise.all([
+            deps.queryCatalog(),
+            deps.queryBadges().catch(() => ({
+              byId: new Map(),
+              byAnilistId: new Map(),
+              byMalId: new Map(),
+              byKitsuId: new Map(),
+            })),
+            deps
+              .queryAudienceSignals()
+              .catch(() => [] as TrendingUserAnimeSignalRow[]),
+          ]);
+          catalogRows = catRows;
+          badgesLookup = badgesRes;
+          audienceSignals = audRows;
         }
 
-        audienceSignals = audienceRes.signals;
-        badgesLookup = badgesRes;
-
-        // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
-        catalogRows = await queryTrendingCatalogCandidatesForTurso({
-          nowMs,
-          calendarRes,
-          audienceSignals,
-          redisOverride: options?.redisOverride,
-          tursoOptions: options?.tursoOptions,
+        emitCacheDiagnostic({
+          domain: "home_trending",
+          event: activeSource === "turso" ? "turso_query" : "neon_query",
+          count: catalogRows.length,
+          durationMs: performance.now() - dbStart,
         });
-      } else if (isDefaultRuntimeDeps) {
-        const [catRows, badgesRes, audienceRes] = await Promise.all([
-          deps.queryCatalog(),
-          deps.queryBadges().catch(() => ({
-            byId: new Map(),
-            byAnilistId: new Map(),
-            byMalId: new Map(),
-            byKitsuId: new Map(),
-          })),
-          getTrendingAudienceSignalsWithCache({
-            redisOverride: options?.redisOverride,
-            neonSqlOverride: options?.neonSqlOverride,
-            queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
-            nowMs,
-          }),
-        ]);
-        if (!audienceRes.ok) {
-          hasDegradedNeonSignals = true;
-        }
-        catalogRows = catRows;
-        badgesLookup = badgesRes;
-        audienceSignals = audienceRes.signals;
-      } else {
-        const [catRows, badgesRes, audRows] = await Promise.all([
-          deps.queryCatalog(),
-          deps.queryBadges().catch(() => ({
-            byId: new Map(),
-            byAnilistId: new Map(),
-            byMalId: new Map(),
-            byKitsuId: new Map(),
-          })),
-          deps
-            .queryAudienceSignals()
-            .catch(() => [] as TrendingUserAnimeSignalRow[]),
-        ]);
-        catalogRows = catRows;
-        badgesLookup = badgesRes;
-        audienceSignals = audRows;
+      } catch (dbErr) {
+        emitCacheDiagnostic({
+          domain: "home_trending",
+          event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+        });
+        throw dbErr;
       }
-
-      emitCacheDiagnostic({
-        domain: "home_trending",
-        event: activeSource === "turso" ? "turso_query" : "neon_query",
-        count: catalogRows.length,
-        durationMs: performance.now() - dbStart,
-      });
 
       const scored = scoreAndRankHomeTrending(
         catalogRows,

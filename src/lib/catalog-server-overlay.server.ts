@@ -2,6 +2,7 @@ import { getSql } from "@/lib/db";
 import {
   emitCacheDiagnostic,
   getRedisCatalogIndexWithFence,
+  resolveRedisReadDiagnosticStatus,
   setRedisCatalogIndexWithFence,
   invalidateRedisCatalogIndex,
   getRedisCatalogSearchWithFence,
@@ -254,7 +255,7 @@ export async function loadCatalogIndex(options?: {
       emitCacheDiagnostic({
         domain: "catalog_index",
         event: "miss",
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const dbStart = performance.now();
@@ -329,7 +330,7 @@ export async function loadCatalogIndex(options?: {
 
       emitCacheDiagnostic({
         domain: "catalog_index",
-        event: activeSource === "turso" ? "rebuild" : "neon_query",
+        event: activeSource === "turso" ? "turso_query" : "neon_query",
         count: Array.isArray(rows) ? rows.length : 0,
         durationMs: performance.now() - dbStart,
       });
@@ -360,8 +361,19 @@ export async function loadCatalogIndex(options?: {
           source: activeSource,
         };
       }
+      emitCacheDiagnostic({
+        domain: "catalog_index",
+        event: "rebuild",
+        count: index.byId.size,
+        durationMs: performance.now() - startMs,
+      });
       return index;
     } catch (err) {
+      emitCacheDiagnostic({
+        domain: "catalog_index",
+        event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+        error: err instanceof Error ? err.message : String(err),
+      });
       if (activeSource === "turso") {
         throw err;
       }
@@ -995,6 +1007,11 @@ export async function buildLocalAnimeFromDb(
       hasEpisode: episodeRows.length > 0,
     };
   } catch (err) {
+    emitCacheDiagnostic({
+      domain: "anime_detail",
+      event: "neon_query_error",
+      error: err instanceof Error ? err.message : String(err),
+    });
     console.warn("[catalog-server-overlay] Falha ao montar anime local do banco:", err);
     return null;
   }
@@ -1298,7 +1315,7 @@ export async function searchLocalCatalogAnime(
         emitCacheDiagnostic({
           domain: "catalog_search",
           event: "miss",
-          status: redisRead.status,
+          status: resolveRedisReadDiagnosticStatus(redisRead),
           meta: { limit: safeLimit },
         });
       }
@@ -1317,7 +1334,7 @@ export async function searchLocalCatalogAnime(
         });
         emitCacheDiagnostic({
           domain: "catalog_search",
-          event: "rebuild",
+          event: "turso_query",
           count: results.length,
           durationMs: performance.now() - dbStart,
           meta: { limit: safeLimit },
@@ -1438,6 +1455,11 @@ export async function searchLocalCatalogAnime(
 
       return results;
     } catch (err) {
+      emitCacheDiagnostic({
+        domain: "catalog_search",
+        event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+        error: err instanceof Error ? err.message : String(err),
+      });
       if (activeSource === "turso") {
         throw err;
       }

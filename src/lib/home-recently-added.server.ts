@@ -14,6 +14,7 @@ import {
   emitCacheDiagnostic,
   getRedisHomeRecentlyAddedWithFence,
   invalidateRedisHomeRecentlyAdded,
+  resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   setRedisHomeRecentlyAdded,
   type HomeRecentlyAddedCachePayload,
@@ -337,6 +338,11 @@ export async function queryHomeRecentlyAddedFromDb(
       total: items.length,
     };
   } catch (err: unknown) {
+    emitCacheDiagnostic({
+      domain: "home_recently_added",
+      event: "neon_query_error",
+      error: err instanceof Error ? err.message : String(err),
+    });
     console.warn(
       "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no PostgreSQL:",
       err instanceof Error ? err.message : err,
@@ -362,10 +368,29 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
   if (options?.bypassCache) {
     if (activeSource === "turso") {
-      const { getTursoHomeRecentlyAdded } = await import(
-        "@/lib/turso-catalog-read.server"
-      );
-      return getTursoHomeRecentlyAdded({ bypassCache: true });
+      const dbStart = performance.now();
+      try {
+        const { getTursoHomeRecentlyAdded } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        const res = await getTursoHomeRecentlyAdded({ bypassCache: true });
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: res.status === "error" ? "turso_query_error" : "turso_query",
+          count: res.total,
+          durationMs: performance.now() - dbStart,
+          ...(res.error ? { error: res.error } : {}),
+        });
+        return res;
+      } catch (tursoErr: unknown) {
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "turso_query_error",
+          durationMs: performance.now() - dbStart,
+          error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+        });
+        throw tursoErr;
+      }
     }
     return queryHomeRecentlyAddedFromDb(
       options.sqlOverride,
@@ -468,7 +493,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       emitCacheDiagnostic({
         domain: "home_recently_added",
         event: "miss",
-        status: redisRead.status,
+        status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const visCtx = await resolveSafePublicVisibilityContext(
@@ -480,10 +505,28 @@ export async function executeGetHomeRecentlyAdded(options?: {
       const fetchStartedAt = Date.now();
       let result: HomeRecentlyAddedResult;
       if (activeSource === "turso") {
-        const { getTursoHomeRecentlyAdded } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        result = await getTursoHomeRecentlyAdded({ visCtx });
+        const dbStart = performance.now();
+        try {
+          const { getTursoHomeRecentlyAdded } = await import(
+            "@/lib/turso-catalog-read.server"
+          );
+          result = await getTursoHomeRecentlyAdded({ visCtx });
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: result.status === "error" ? "turso_query_error" : "turso_query",
+            count: result.total,
+            durationMs: performance.now() - dbStart,
+            ...(result.error ? { error: result.error } : {}),
+          });
+        } catch (tursoErr: unknown) {
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: "turso_query_error",
+            durationMs: performance.now() - dbStart,
+            error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+          });
+          throw tursoErr;
+        }
       } else {
         result = await queryHomeRecentlyAddedFromDb(
           options?.sqlOverride,
