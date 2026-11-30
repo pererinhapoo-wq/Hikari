@@ -23,11 +23,13 @@ import {
   type TursoPingResult,
 } from "@/lib/turso";
 import {
+  TURSO_EXPECTED_CATALOG_INDEXES,
   getConfiguredCatalogReadSource,
   isTursoCatalogReadEnabled,
   isTursoCatalogSyncEnabled,
   type CatalogFeatureFlagEnv,
   type CatalogReadSource,
+  type TursoPendingMigrationInfo,
 } from "@/lib/turso-catalog-config";
 import {
   ensureTursoCatalogSchema,
@@ -39,6 +41,22 @@ export const TURSO_SYNC_LOCK_KEY = "hikari:lock:turso-catalog-sync:v1";
 export const TURSO_SYNC_LOCK_TTL_SECONDS = 60;
 export const TURSO_SYNC_DEFAULT_BATCH_SIZE = 100;
 export const TURSO_SYNC_MAX_BATCH_SIZE = 500;
+
+export const TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG = {
+  preset: "conservative_initial" as const,
+  batchSize: 50,
+  maxBatches: 20,
+  maxDurationMs: 25_000,
+  recommendedPauseBetweenRunsMs: 1_500,
+  lockTtlSeconds: 60,
+  lockRenewThresholdMs: 20_000,
+  maxTransientRetries: 2,
+  retryBackoffMs: 400,
+  requiresSyncEnabledFlag: true,
+  requiresManualAdminTrigger: true,
+  resumable: true,
+  autoExecuteCron: false,
+} as const;
 
 export const TURSO_SYNC_ENTITY_ORDER = [
   "catalog_anime",
@@ -86,16 +104,36 @@ export interface TursoSyncRedisLike {
   ) => Promise<TResult>;
 }
 
+export const TURSO_RECONCILE_DELETE_ORDER = [
+  "episode_sources",
+  "catalog_episode",
+  "catalog_season",
+  "anime_alias",
+  "catalog_anime_id_alias",
+  "catalog_anime",
+] as const satisfies readonly TursoSyncEntity[];
+
+export const TURSO_RECONCILE_SWEEP_ENTITIES = new Set<TursoSyncEntity>([
+  "catalog_season",
+  "episode_sources",
+  "catalog_anime_id_alias",
+  "anime_alias",
+]);
+
 export interface TursoSyncEntityReport {
   entity: TursoSyncEntity;
   status: "completed" | "partial" | "failed" | "aborted_lock_lost" | "skipped";
   batchesProcessed: number;
   inserted: number;
   updated: number;
+  deleted: number;
   skipped: number;
   failed: number;
+  reconcileBatchesProcessed?: number;
   cursorTs: string | null;
   cursorId: string | null;
+  reconcileCursor?: string | null;
+  deleteCursor?: string | null;
   lastError?: string;
 }
 
@@ -116,8 +154,15 @@ export interface TursoSyncRunResult {
   batchesProcessed: number;
   inserted: number;
   updated: number;
+  deleted: number;
   skipped: number;
   failed: number;
+  reconcileBatchesProcessed?: number;
+  transientRetries?: number;
+  hasMorePending?: boolean;
+  pauseRecommendedMs?: number;
+  nextResumeEntity?: TursoSyncEntity | null;
+  conservativePresetApplied?: boolean;
   entities: Record<TursoSyncEntity, TursoSyncEntityReport>;
   errors: string[];
   startedAt: string;
@@ -130,8 +175,15 @@ export interface TursoSyncOptions {
   maxDurationMs?: number;
   entities?: TursoSyncEntity[];
   resetCursor?: boolean;
+  reconcileUpdates?: boolean;
+  reconcileDeletes?: boolean;
+  reconcileBatchSize?: number;
+  reconcileMaxBatchesPerEntity?: number;
   lockTtlSeconds?: number;
   lockRenewThresholdMs?: number;
+  maxTransientRetries?: number;
+  retryBackoffMs?: number;
+  preset?: "conservative_initial";
   envOverride?: CatalogFeatureFlagEnv;
   clientOverride?: Client | null;
   neonSql?: Sql;
@@ -158,6 +210,27 @@ export interface TursoSyncStateRow {
   updatedAt: string;
 }
 
+export interface UpstashCoordinationValidationResult {
+  ok: boolean;
+  configured: boolean;
+  urlPresent: boolean;
+  tokenPresent: boolean;
+  connected: boolean;
+  nxSupported: boolean;
+  exSupported: boolean;
+  evalLuaSupported: boolean;
+  lockAcquireVerified: boolean;
+  lockMutualExclusionVerified: boolean;
+  lockRenewWrongTokenRejected: boolean;
+  lockRenewOwnerVerified: boolean;
+  lockReleaseWrongTokenRejected: boolean;
+  lockReleaseOwnerVerified: boolean;
+  probeCleanedUp: boolean;
+  localMemoryFallbackAllowed: false;
+  limitations: string[];
+  error?: string;
+}
+
 export interface TursoCatalogDiagnostics {
   ok: boolean;
   stage: "etapa_t1";
@@ -173,11 +246,17 @@ export interface TursoCatalogDiagnostics {
   schemaValid: boolean;
   schemaVersion: number;
   expectedSchemaVersion: number;
+  pendingMigrations?: TursoPendingMigrationInfo[];
   missingTables: string[];
+  existingIndexesCount?: number;
+  expectedIndexesCount?: number;
+  missingIndexes?: string[];
   tursoCounts: TursoSchemaInspectionResult["counts"];
   syncStates: TursoSyncStateRow[];
   redisConfigured: boolean;
   redisLockAvailable: boolean;
+  upstashCoordination?: UpstashCoordinationValidationResult;
+  conservativeInitialSyncConfig?: typeof TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG;
   errors: string[];
   checkedAt: string;
 }
@@ -191,10 +270,14 @@ function createEmptyEntityReport(
     batchesProcessed: 0,
     inserted: 0,
     updated: 0,
+    deleted: 0,
     skipped: 0,
     failed: 0,
+    reconcileBatchesProcessed: 0,
     cursorTs: null,
     cursorId: null,
+    reconcileCursor: null,
+    deleteCursor: null,
   };
 }
 
@@ -412,29 +495,42 @@ async function ensureLockAliveOrRenew(
   redis: TursoSyncRedisLike,
   session: DistributedLockSession,
   nowMs: number,
+  options?: { verifyOwnership?: boolean },
 ): Promise<boolean> {
   if (session.lost) return false;
-  if (nowMs - session.lastRenewedAt < session.renewThresholdMs) {
-    return true;
-  }
-  try {
-    const res = await redis.eval<[string, string], unknown>(
-      RENEW_LOCK_LUA,
-      [session.key],
-      [session.token, String(session.ttlSeconds)],
-    );
-    const ok = Number(res) === 1;
-    if (!ok) {
+  if (nowMs - session.lastRenewedAt >= session.renewThresholdMs) {
+    try {
+      const res = await redis.eval<[string, string], unknown>(
+        RENEW_LOCK_LUA,
+        [session.key],
+        [session.token, String(session.ttlSeconds)],
+      );
+      const ok = Number(res) === 1;
+      if (!ok) {
+        session.lost = true;
+        return false;
+      }
+      session.lastRenewedAt = nowMs;
+      session.renewals += 1;
+      return true;
+    } catch {
       session.lost = true;
       return false;
     }
-    session.lastRenewedAt = nowMs;
-    session.renewals += 1;
-    return true;
-  } catch {
-    session.lost = true;
-    return false;
   }
+  if (options?.verifyOwnership) {
+    try {
+      const current = await redis.get(session.key);
+      if (current !== session.token) {
+        session.lost = true;
+        return false;
+      }
+    } catch {
+      session.lost = true;
+      return false;
+    }
+  }
+  return true;
 }
 
 async function releaseTursoSyncLock(
@@ -452,8 +548,16 @@ async function releaseTursoSyncLock(
   }
 }
 
+function getReconcileSweepStateKey(entity: TursoSyncEntity): string {
+  return `reconcile:${entity}`;
+}
+
+function getReconcileDeleteStateKey(entity: TursoSyncEntity): string {
+  return `reconcile_delete:${entity}`;
+}
+
 async function readEntitySyncState(
-  entity: TursoSyncEntity,
+  entity: string,
   tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput },
 ): Promise<TursoSyncStateRow | null> {
   const rs = await executeTursoQuery(
@@ -483,7 +587,7 @@ async function readEntitySyncState(
 }
 
 function buildSyncStateUpsertStatement(params: {
-  entity: TursoSyncEntity;
+  entity: string;
   cursorTs: string | null;
   cursorId: string | null;
   status: string;
@@ -1155,23 +1259,48 @@ async function prepareEntityBatch(
         ? await neonSql.query<Record<string, unknown>>(
             `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                     es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
-                    es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+                    es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                    GREATEST(
+                      es."created_at",
+                      COALESCE(es."last_checked_at", es."created_at"),
+                      COALESCE(es."resolved_at", es."created_at"),
+                      COALESCE(ce."updatedAt", es."created_at")
+                    ) AS "sync_cursor_ts"
              FROM "episode_sources" es
              INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
              WHERE ce."published" = true
-               AND ((es."created_at" > $1::timestamptz) OR (es."created_at" = $1::timestamptz AND es."id"::text > $2))
-             ORDER BY es."created_at" ASC, es."id" ASC
+               AND (
+                 (GREATEST(
+                    es."created_at",
+                    COALESCE(es."last_checked_at", es."created_at"),
+                    COALESCE(es."resolved_at", es."created_at"),
+                    COALESCE(ce."updatedAt", es."created_at")
+                  ) > $1::timestamptz)
+                 OR (GREATEST(
+                    es."created_at",
+                    COALESCE(es."last_checked_at", es."created_at"),
+                    COALESCE(es."resolved_at", es."created_at"),
+                    COALESCE(ce."updatedAt", es."created_at")
+                  ) = $1::timestamptz AND es."id"::text > $2)
+               )
+             ORDER BY "sync_cursor_ts" ASC, es."id" ASC
              LIMIT $3`,
             [cursorTs, cursorId, batchSize],
           )
         : await neonSql.query<Record<string, unknown>>(
             `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                     es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
-                    es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+                    es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                    GREATEST(
+                      es."created_at",
+                      COALESCE(es."last_checked_at", es."created_at"),
+                      COALESCE(es."resolved_at", es."created_at"),
+                      COALESCE(ce."updatedAt", es."created_at")
+                    ) AS "sync_cursor_ts"
              FROM "episode_sources" es
              INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
              WHERE ce."published" = true
-             ORDER BY es."created_at" ASC, es."id" ASC
+             ORDER BY "sync_cursor_ts" ASC, es."id" ASC
              LIMIT $1`,
             [batchSize],
           );
@@ -1233,10 +1362,22 @@ async function prepareEntityBatch(
       });
     }
 
+    const lastRaw = rows[rows.length - 1]!;
     const last = normalized[normalized.length - 1]!;
+    const effectiveTsCandidates = [
+      normalizeIsoTimestamp(lastRaw.sync_cursor_ts),
+      normalizeIsoTimestamp(last.created_at),
+      normalizeIsoTimestamp(last.last_checked_at),
+      normalizeIsoTimestamp(last.resolved_at),
+    ].filter((v): v is string => Boolean(v));
+    effectiveTsCandidates.sort();
+    const nextCursorTs =
+      effectiveTsCandidates[effectiveTsCandidates.length - 1] ??
+      String(last.created_at);
+
     return {
       fetchedCount: rows.length,
-      nextCursorTs: String(last.created_at),
+      nextCursorTs,
       nextCursorId: String(last.id),
       statements,
       inserted,
@@ -1422,14 +1563,1066 @@ async function prepareEntityBatch(
   };
 }
 
+interface PreparedReconcileSweepBatch {
+  fetchedCount: number;
+  nextSweepCursor: string | null;
+  statements: InStatement[];
+  inserted: number;
+  updated: number;
+}
+
+function buildCatalogAnimeUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "catalog_anime" (${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
+          VALUES (${makePlaceholders(CATALOG_ANIME_COMPARE_FIELDS.length)})
+          ON CONFLICT ("id") DO UPDATE SET
+          ${CATALOG_ANIME_COMPARE_FIELDS.filter((c) => c !== "id" && c !== "createdAt")
+            .map((c) => `"${c}" = excluded."${c}"`)
+            .join(", ")}`,
+    args: CATALOG_ANIME_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+function buildCatalogSeasonUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT ("animeId", "number") DO UPDATE SET
+            "title" = excluded."title",
+            "position" = excluded."position"`,
+    args: CATALOG_SEASON_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+function buildCatalogEpisodeUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "catalog_episode" (${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
+          VALUES (${makePlaceholders(CATALOG_EPISODE_COMPARE_FIELDS.length)})
+          ON CONFLICT ("id") DO UPDATE SET
+          ${CATALOG_EPISODE_COMPARE_FIELDS.filter((c) => c !== "id" && c !== "createdAt")
+            .map((c) => `"${c}" = excluded."${c}"`)
+            .join(", ")}`,
+    args: CATALOG_EPISODE_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+function buildEpisodeSourceUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "episode_sources" (${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
+          VALUES (${makePlaceholders(EPISODE_SOURCES_COMPARE_FIELDS.length)})
+          ON CONFLICT ("id") DO UPDATE SET
+          ${EPISODE_SOURCES_COMPARE_FIELDS.filter((c) => c !== "id" && c !== "created_at")
+            .map((c) => `"${c}" = excluded."${c}"`)
+            .join(", ")}`,
+    args: EPISODE_SOURCES_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+function buildAnimeIdAliasUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "catalog_anime_id_alias" (${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
+          VALUES (${makePlaceholders(ANIME_ID_ALIAS_COMPARE_FIELDS.length)})
+          ON CONFLICT ("old_id") DO UPDATE SET
+          ${ANIME_ID_ALIAS_COMPARE_FIELDS.filter((c) => c !== "old_id" && c !== "created_at")
+            .map((c) => `"${c}" = excluded."${c}"`)
+            .join(", ")}`,
+    args: ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+function buildAnimeAliasUpsertStatement(item: Record<string, InValue>): InStatement {
+  return {
+    sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
+          VALUES (?, ?, ?)
+          ON CONFLICT ("anime_id", "alias_norm") DO UPDATE SET
+            "alias" = excluded."alias"`,
+    args: ANIME_ALIAS_COMPARE_FIELDS.map((c) => item[c] ?? null),
+  };
+}
+
+async function prepareReconcileSweepBatch(params: {
+  entity: TursoSyncEntity;
+  neonSql: Sql;
+  batchSize: number;
+  sweepCursor: string | null;
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput };
+  fallbackIso: string;
+}): Promise<PreparedReconcileSweepBatch> {
+  const { entity, neonSql, batchSize, sweepCursor, tursoOpts, fallbackIso } = params;
+
+  if (entity === "catalog_season") {
+    const cursor = decodeSeasonCursorId(sweepCursor);
+    const rows = cursor
+      ? await neonSql.query<Record<string, unknown>>(
+          `SELECT "animeId", "number", "title", "position", "createdAt"
+           FROM "catalog_season"
+           WHERE ("animeId" > $1) OR ("animeId" = $1 AND "number" > $2)
+           ORDER BY "animeId" ASC, "number" ASC
+           LIMIT $3`,
+          [cursor.animeId, cursor.number, batchSize],
+        )
+      : await neonSql.query<Record<string, unknown>>(
+          `SELECT "animeId", "number", "title", "position", "createdAt"
+           FROM "catalog_season"
+           ORDER BY "animeId" ASC, "number" ASC
+           LIMIT $1`,
+          [batchSize],
+        );
+
+    if (!rows.length) {
+      return {
+        fetchedCount: 0,
+        nextSweepCursor: null,
+        statements: [],
+        inserted: 0,
+        updated: 0,
+      };
+    }
+
+    const normalized = rows.map((r) => normalizeCatalogSeasonRow(r, fallbackIso));
+    const animeIds = Array.from(new Set(normalized.map((r) => String(r.animeId))));
+    const existingRes = await executeTursoQuery(
+      `SELECT "animeId", "number", "title", "position", "createdAt"
+       FROM "catalog_season"
+       WHERE "animeId" IN (${makePlaceholders(animeIds.length)})`,
+      animeIds,
+      tursoOpts,
+    );
+    const existingMap = new Map<string, Record<string, InValue>>();
+    for (const row of existingRes.rows) {
+      const norm = normalizeCatalogSeasonRow(
+        row as Record<string, unknown>,
+        fallbackIso,
+      );
+      existingMap.set(`${norm.animeId}\u0000${norm.number}`, norm);
+    }
+
+    const statements: InStatement[] = [];
+    let inserted = 0;
+    let updated = 0;
+
+    for (const item of normalized) {
+      const key = `${item.animeId}\u0000${item.number}`;
+      const prev = existingMap.get(key);
+      if (prev && recordsEqual(item, prev, CATALOG_SEASON_COMPARE_FIELDS)) {
+        continue;
+      }
+      if (prev) {
+        updated += 1;
+      } else {
+        inserted += 1;
+      }
+      statements.push(buildCatalogSeasonUpsertStatement(item));
+    }
+
+    const last = normalized[normalized.length - 1]!;
+    return {
+      fetchedCount: rows.length,
+      nextSweepCursor:
+        rows.length < batchSize
+          ? null
+          : JSON.stringify({
+              animeId: String(last.animeId),
+              number: Number(last.number),
+            }),
+      statements,
+      inserted,
+      updated,
+    };
+  }
+
+  if (entity === "episode_sources") {
+    const rows = sweepCursor
+      ? await neonSql.query<Record<string, unknown>>(
+          `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
+                  es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
+                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+           FROM "episode_sources" es
+           INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
+           WHERE ce."published" = true
+             AND es."id"::text > $1
+           ORDER BY es."id" ASC
+           LIMIT $2`,
+          [sweepCursor, batchSize],
+        )
+      : await neonSql.query<Record<string, unknown>>(
+          `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
+                  es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
+                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+           FROM "episode_sources" es
+           INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
+           WHERE ce."published" = true
+           ORDER BY es."id" ASC
+           LIMIT $1`,
+          [batchSize],
+        );
+
+    if (!rows.length) {
+      return {
+        fetchedCount: 0,
+        nextSweepCursor: null,
+        statements: [],
+        inserted: 0,
+        updated: 0,
+      };
+    }
+
+    const normalized = rows.map((r) => normalizeEpisodeSourceRow(r, fallbackIso));
+    const ids = normalized.map((r) => String(r.id));
+    const existingRes = await executeTursoQuery(
+      `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+       FROM "episode_sources"
+       WHERE "id" IN (${makePlaceholders(ids.length)})`,
+      ids,
+      tursoOpts,
+    );
+    const existingMap = new Map<string, Record<string, InValue>>();
+    for (const row of existingRes.rows) {
+      const norm = normalizeEpisodeSourceRow(
+        row as Record<string, unknown>,
+        fallbackIso,
+      );
+      existingMap.set(String(norm.id), norm);
+    }
+
+    const statements: InStatement[] = [];
+    let inserted = 0;
+    let updated = 0;
+
+    for (const item of normalized) {
+      const prev = existingMap.get(String(item.id));
+      if (prev && recordsEqual(item, prev, EPISODE_SOURCES_COMPARE_FIELDS)) {
+        continue;
+      }
+      if (prev) {
+        updated += 1;
+      } else {
+        inserted += 1;
+      }
+      statements.push(buildEpisodeSourceUpsertStatement(item));
+    }
+
+    const last = normalized[normalized.length - 1]!;
+    return {
+      fetchedCount: rows.length,
+      nextSweepCursor: rows.length < batchSize ? null : String(last.id),
+      statements,
+      inserted,
+      updated,
+    };
+  }
+
+  if (entity === "catalog_anime_id_alias") {
+    const rows = sweepCursor
+      ? await neonSql.query<Record<string, unknown>>(
+          `SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id", "title_norm",
+                  "format", "year", "is_dubbed", "episode_history", "archived_at", "created_at", "updated_at"
+           FROM "catalog_anime_id_alias"
+           WHERE "old_id" > $1
+           ORDER BY "old_id" ASC
+           LIMIT $2`,
+          [sweepCursor, batchSize],
+        )
+      : await neonSql.query<Record<string, unknown>>(
+          `SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id", "title_norm",
+                  "format", "year", "is_dubbed", "episode_history", "archived_at", "created_at", "updated_at"
+           FROM "catalog_anime_id_alias"
+           ORDER BY "old_id" ASC
+           LIMIT $1`,
+          [batchSize],
+        );
+
+    if (!rows.length) {
+      return {
+        fetchedCount: 0,
+        nextSweepCursor: null,
+        statements: [],
+        inserted: 0,
+        updated: 0,
+      };
+    }
+
+    const normalized = rows.map((r) => normalizeAnimeIdAliasRow(r, fallbackIso));
+    const oldIds = normalized.map((r) => String(r.old_id));
+    const existingRes = await executeTursoQuery(
+      `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+       FROM "catalog_anime_id_alias"
+       WHERE "old_id" IN (${makePlaceholders(oldIds.length)})`,
+      oldIds,
+      tursoOpts,
+    );
+    const existingMap = new Map<string, Record<string, InValue>>();
+    for (const row of existingRes.rows) {
+      const norm = normalizeAnimeIdAliasRow(
+        row as Record<string, unknown>,
+        fallbackIso,
+      );
+      existingMap.set(String(norm.old_id), norm);
+    }
+
+    const statements: InStatement[] = [];
+    let inserted = 0;
+    let updated = 0;
+
+    for (const item of normalized) {
+      const prev = existingMap.get(String(item.old_id));
+      if (prev && recordsEqual(item, prev, ANIME_ID_ALIAS_COMPARE_FIELDS)) {
+        continue;
+      }
+      if (prev) {
+        updated += 1;
+      } else {
+        inserted += 1;
+      }
+      statements.push(buildAnimeIdAliasUpsertStatement(item));
+    }
+
+    const last = normalized[normalized.length - 1]!;
+    return {
+      fetchedCount: rows.length,
+      nextSweepCursor: rows.length < batchSize ? null : String(last.old_id),
+      statements,
+      inserted,
+      updated,
+    };
+  }
+
+  // anime_alias
+  const aliasCursor = decodeAnimeAliasCursorId(sweepCursor);
+  const rows = aliasCursor
+    ? await neonSql.query<Record<string, unknown>>(
+        `SELECT "anime_id", "alias", "alias_norm"
+         FROM "anime_alias"
+         WHERE ("anime_id" > $1) OR ("anime_id" = $1 AND "alias_norm" > $2)
+         ORDER BY "anime_id" ASC, "alias_norm" ASC
+         LIMIT $3`,
+        [aliasCursor.animeId, aliasCursor.aliasNorm, batchSize],
+      )
+    : await neonSql.query<Record<string, unknown>>(
+        `SELECT "anime_id", "alias", "alias_norm"
+         FROM "anime_alias"
+         ORDER BY "anime_id" ASC, "alias_norm" ASC
+         LIMIT $1`,
+        [batchSize],
+      );
+
+  if (!rows.length) {
+    return {
+      fetchedCount: 0,
+      nextSweepCursor: null,
+      statements: [],
+      inserted: 0,
+      updated: 0,
+    };
+  }
+
+  const normalized = rows.map((r) => normalizeAnimeAliasRow(r));
+  const animeIds = Array.from(new Set(normalized.map((r) => String(r.anime_id))));
+  const existingRes = await executeTursoQuery(
+    `SELECT "anime_id", "alias", "alias_norm"
+     FROM "anime_alias"
+     WHERE "anime_id" IN (${makePlaceholders(animeIds.length)})`,
+    animeIds,
+    tursoOpts,
+  );
+  const existingMap = new Map<string, Record<string, InValue>>();
+  for (const row of existingRes.rows) {
+    const norm = normalizeAnimeAliasRow(row as Record<string, unknown>);
+    existingMap.set(`${norm.anime_id}\u0000${norm.alias_norm}`, norm);
+  }
+
+  const statements: InStatement[] = [];
+  let inserted = 0;
+  let updated = 0;
+
+  for (const item of normalized) {
+    const key = `${item.anime_id}\u0000${item.alias_norm}`;
+    const prev = existingMap.get(key);
+    if (prev && recordsEqual(item, prev, ANIME_ALIAS_COMPARE_FIELDS)) {
+      continue;
+    }
+    if (prev) {
+      updated += 1;
+    } else {
+      inserted += 1;
+    }
+    statements.push(buildAnimeAliasUpsertStatement(item));
+  }
+
+  const last = normalized[normalized.length - 1]!;
+  return {
+    fetchedCount: rows.length,
+    nextSweepCursor:
+      rows.length < batchSize
+        ? null
+        : JSON.stringify({
+            animeId: String(last.anime_id),
+            aliasNorm: String(last.alias_norm),
+          }),
+    statements,
+    inserted,
+    updated,
+  };
+}
+
+interface PreparedReconcileDeleteBatch {
+  tursoScannedCount: number;
+  nextDeleteCursor: string | null;
+  statements: InStatement[];
+  updated: number;
+  deleted: number;
+}
+
+function assertValidNeonVerificationRows(
+  rows: unknown,
+  entity: TursoSyncEntity,
+  requiredKey: string,
+): Record<string, unknown>[] {
+  if (!Array.isArray(rows)) {
+    throw new Error(
+      `Resposta inválida do Neon ao verificar ${entity} para reconciliação; exclusões abortadas por segurança.`,
+    );
+  }
+  for (const row of rows) {
+    if (
+      typeof row !== "object" ||
+      row === null ||
+      row[requiredKey as keyof typeof row] === undefined ||
+      row[requiredKey as keyof typeof row] === null
+    ) {
+      throw new Error(
+        `Linha malformada do Neon ao verificar ${entity} (chave '${requiredKey}' ausente); exclusões abortadas por segurança.`,
+      );
+    }
+  }
+  return rows as Record<string, unknown>[];
+}
+
+async function prepareReconcileDeleteBatch(params: {
+  entity: TursoSyncEntity;
+  neonSql: Sql;
+  batchSize: number;
+  deleteCursor: string | null;
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput };
+  fallbackIso: string;
+}): Promise<PreparedReconcileDeleteBatch> {
+  const { entity, neonSql, batchSize, deleteCursor, tursoOpts, fallbackIso } = params;
+
+  if (entity === "episode_sources") {
+    const tursoRes = deleteCursor
+      ? await executeTursoQuery(
+          `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "episode_sources"
+           WHERE "id" > ?
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [deleteCursor, batchSize],
+          tursoOpts,
+        )
+      : await executeTursoQuery(
+          `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "episode_sources"
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [batchSize],
+          tursoOpts,
+        );
+
+    const tursoRows = tursoRes.rows.map((r) =>
+      normalizeEpisodeSourceRow(r as Record<string, unknown>, fallbackIso),
+    );
+    if (tursoRows.length === 0) {
+      return {
+        tursoScannedCount: 0,
+        nextDeleteCursor: null,
+        statements: [],
+        updated: 0,
+        deleted: 0,
+      };
+    }
+
+    const ids = tursoRows.map((r) => String(r.id));
+    const rawNeon = await neonSql.query<Record<string, unknown>>(
+      `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
+              es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
+              es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+       FROM "episode_sources" es
+       INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
+       WHERE es."id"::text = ANY($1::text[])`,
+      [ids],
+    );
+    const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
+    const neonMap = new Map<string, Record<string, InValue>>();
+    for (const r of neonRows) {
+      const norm = normalizeEpisodeSourceRow(r, fallbackIso);
+      neonMap.set(String(norm.id), norm);
+    }
+
+    const missingIds: string[] = [];
+    const statements: InStatement[] = [];
+    let updated = 0;
+
+    for (const tursoItem of tursoRows) {
+      const id = String(tursoItem.id);
+      const neonItem = neonMap.get(id);
+      if (!neonItem) {
+        missingIds.push(id);
+        continue;
+      }
+      if (!recordsEqual(neonItem, tursoItem, EPISODE_SOURCES_COMPARE_FIELDS)) {
+        updated += 1;
+        statements.push(buildEpisodeSourceUpsertStatement(neonItem));
+      }
+    }
+
+    if (missingIds.length > 0) {
+      statements.push({
+        sql: `DELETE FROM "episode_sources" WHERE "id" IN (${makePlaceholders(missingIds.length)})`,
+        args: missingIds,
+      });
+    }
+
+    const last = tursoRows[tursoRows.length - 1]!;
+    return {
+      tursoScannedCount: tursoRows.length,
+      nextDeleteCursor: tursoRows.length < batchSize ? null : String(last.id),
+      statements,
+      updated,
+      deleted: missingIds.length,
+    };
+  }
+
+  if (entity === "catalog_episode") {
+    const tursoRes = deleteCursor
+      ? await executeTursoQuery(
+          `SELECT ${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "catalog_episode"
+           WHERE "id" > ?
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [deleteCursor, batchSize],
+          tursoOpts,
+        )
+      : await executeTursoQuery(
+          `SELECT ${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "catalog_episode"
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [batchSize],
+          tursoOpts,
+        );
+
+    const tursoRows = tursoRes.rows.map((r) =>
+      normalizeCatalogEpisodeRow(r as Record<string, unknown>, fallbackIso),
+    );
+    if (tursoRows.length === 0) {
+      return {
+        tursoScannedCount: 0,
+        nextDeleteCursor: null,
+        statements: [],
+        updated: 0,
+        deleted: 0,
+      };
+    }
+
+    const ids = tursoRows.map((r) => String(r.id));
+    const rawNeon = await neonSql.query<Record<string, unknown>>(
+      `SELECT "id", "animeId", "seasonNumber", "number", "title", "thumbnail", "duration", "synopsis",
+              "videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5",
+              "hikari_player_episode_id", "audio", "opening_start_seconds", "opening_end_seconds",
+              "badge_lancamento", "badge_novo", "badge_final",
+              "published", "publishedAt", "createdAt", "updatedAt"
+       FROM "catalog_episode"
+       WHERE "id" = ANY($1::text[])`,
+      [ids],
+    );
+    const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
+    const neonMap = new Map<string, Record<string, InValue>>();
+    for (const r of neonRows) {
+      const norm = normalizeCatalogEpisodeRow(r, fallbackIso);
+      neonMap.set(String(norm.id), norm);
+    }
+
+    const missingIds: string[] = [];
+    const statements: InStatement[] = [];
+    let updated = 0;
+
+    for (const tursoItem of tursoRows) {
+      const id = String(tursoItem.id);
+      const neonItem = neonMap.get(id);
+      if (!neonItem) {
+        missingIds.push(id);
+        continue;
+      }
+      if (!recordsEqual(neonItem, tursoItem, CATALOG_EPISODE_COMPARE_FIELDS)) {
+        updated += 1;
+        statements.push(buildCatalogEpisodeUpsertStatement(neonItem));
+      }
+    }
+
+    if (missingIds.length > 0) {
+      statements.push(
+        {
+          sql: `DELETE FROM "episode_sources" WHERE "episode_id" IN (${makePlaceholders(missingIds.length)})`,
+          args: missingIds,
+        },
+        {
+          sql: `DELETE FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(missingIds.length)})`,
+          args: missingIds,
+        },
+      );
+    }
+
+    const last = tursoRows[tursoRows.length - 1]!;
+    return {
+      tursoScannedCount: tursoRows.length,
+      nextDeleteCursor: tursoRows.length < batchSize ? null : String(last.id),
+      statements,
+      updated,
+      deleted: missingIds.length,
+    };
+  }
+
+  if (entity === "catalog_season") {
+    const cursor = decodeSeasonCursorId(deleteCursor);
+    const tursoRes = cursor
+      ? await executeTursoQuery(
+          `SELECT "animeId", "number", "title", "position", "createdAt"
+           FROM "catalog_season"
+           WHERE ("animeId" > ?) OR ("animeId" = ? AND "number" > ?)
+           ORDER BY "animeId" ASC, "number" ASC
+           LIMIT ?`,
+          [cursor.animeId, cursor.animeId, cursor.number, batchSize],
+          tursoOpts,
+        )
+      : await executeTursoQuery(
+          `SELECT "animeId", "number", "title", "position", "createdAt"
+           FROM "catalog_season"
+           ORDER BY "animeId" ASC, "number" ASC
+           LIMIT ?`,
+          [batchSize],
+          tursoOpts,
+        );
+
+    const tursoRows = tursoRes.rows.map((r) =>
+      normalizeCatalogSeasonRow(r as Record<string, unknown>, fallbackIso),
+    );
+    if (tursoRows.length === 0) {
+      return {
+        tursoScannedCount: 0,
+        nextDeleteCursor: null,
+        statements: [],
+        updated: 0,
+        deleted: 0,
+      };
+    }
+
+    const animeIds = Array.from(new Set(tursoRows.map((r) => String(r.animeId))));
+    const rawNeon = await neonSql.query<Record<string, unknown>>(
+      `SELECT "animeId", "number", "title", "position", "createdAt"
+       FROM "catalog_season"
+       WHERE "animeId" = ANY($1::text[])`,
+      [animeIds],
+    );
+    const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "animeId");
+    const neonMap = new Map<string, Record<string, InValue>>();
+    for (const r of neonRows) {
+      const norm = normalizeCatalogSeasonRow(r, fallbackIso);
+      neonMap.set(`${norm.animeId}\u0000${norm.number}`, norm);
+    }
+
+    const statements: InStatement[] = [];
+    let updated = 0;
+    let deleted = 0;
+
+    for (const tursoItem of tursoRows) {
+      const key = `${tursoItem.animeId}\u0000${tursoItem.number}`;
+      const neonItem = neonMap.get(key);
+      if (!neonItem) {
+        deleted += 1;
+        statements.push({
+          sql: `DELETE FROM "catalog_season" WHERE "animeId" = ? AND "number" = ?`,
+          args: [tursoItem.animeId, tursoItem.number],
+        });
+        continue;
+      }
+      if (!recordsEqual(neonItem, tursoItem, CATALOG_SEASON_COMPARE_FIELDS)) {
+        updated += 1;
+        statements.push(buildCatalogSeasonUpsertStatement(neonItem));
+      }
+    }
+
+    const last = tursoRows[tursoRows.length - 1]!;
+    return {
+      tursoScannedCount: tursoRows.length,
+      nextDeleteCursor:
+        tursoRows.length < batchSize
+          ? null
+          : JSON.stringify({
+              animeId: String(last.animeId),
+              number: Number(last.number),
+            }),
+      statements,
+      updated,
+      deleted,
+    };
+  }
+
+  if (entity === "anime_alias") {
+    const cursor = decodeAnimeAliasCursorId(deleteCursor);
+    const tursoRes = cursor
+      ? await executeTursoQuery(
+          `SELECT "anime_id", "alias", "alias_norm"
+           FROM "anime_alias"
+           WHERE ("anime_id" > ?) OR ("anime_id" = ? AND "alias_norm" > ?)
+           ORDER BY "anime_id" ASC, "alias_norm" ASC
+           LIMIT ?`,
+          [cursor.animeId, cursor.animeId, cursor.aliasNorm, batchSize],
+          tursoOpts,
+        )
+      : await executeTursoQuery(
+          `SELECT "anime_id", "alias", "alias_norm"
+           FROM "anime_alias"
+           ORDER BY "anime_id" ASC, "alias_norm" ASC
+           LIMIT ?`,
+          [batchSize],
+          tursoOpts,
+        );
+
+    const tursoRows = tursoRes.rows.map((r) =>
+      normalizeAnimeAliasRow(r as Record<string, unknown>),
+    );
+    if (tursoRows.length === 0) {
+      return {
+        tursoScannedCount: 0,
+        nextDeleteCursor: null,
+        statements: [],
+        updated: 0,
+        deleted: 0,
+      };
+    }
+
+    const animeIds = Array.from(new Set(tursoRows.map((r) => String(r.anime_id))));
+    const rawNeon = await neonSql.query<Record<string, unknown>>(
+      `SELECT "anime_id", "alias", "alias_norm"
+       FROM "anime_alias"
+       WHERE "anime_id" = ANY($1::text[])`,
+      [animeIds],
+    );
+    const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "anime_id");
+    const neonMap = new Map<string, Record<string, InValue>>();
+    for (const r of neonRows) {
+      const norm = normalizeAnimeAliasRow(r);
+      neonMap.set(`${norm.anime_id}\u0000${norm.alias_norm}`, norm);
+    }
+
+    const statements: InStatement[] = [];
+    let updated = 0;
+    let deleted = 0;
+
+    for (const tursoItem of tursoRows) {
+      const key = `${tursoItem.anime_id}\u0000${tursoItem.alias_norm}`;
+      const neonItem = neonMap.get(key);
+      if (!neonItem) {
+        deleted += 1;
+        statements.push({
+          sql: `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
+          args: [tursoItem.anime_id, tursoItem.alias_norm],
+        });
+        continue;
+      }
+      if (!recordsEqual(neonItem, tursoItem, ANIME_ALIAS_COMPARE_FIELDS)) {
+        updated += 1;
+        statements.push(buildAnimeAliasUpsertStatement(neonItem));
+      }
+    }
+
+    const last = tursoRows[tursoRows.length - 1]!;
+    return {
+      tursoScannedCount: tursoRows.length,
+      nextDeleteCursor:
+        tursoRows.length < batchSize
+          ? null
+          : JSON.stringify({
+              animeId: String(last.anime_id),
+              aliasNorm: String(last.alias_norm),
+            }),
+      statements,
+      updated,
+      deleted,
+    };
+  }
+
+  if (entity === "catalog_anime_id_alias") {
+    const tursoRes = deleteCursor
+      ? await executeTursoQuery(
+          `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "catalog_anime_id_alias"
+           WHERE "old_id" > ?
+           ORDER BY "old_id" ASC
+           LIMIT ?`,
+          [deleteCursor, batchSize],
+          tursoOpts,
+        )
+      : await executeTursoQuery(
+          `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+           FROM "catalog_anime_id_alias"
+           ORDER BY "old_id" ASC
+           LIMIT ?`,
+          [batchSize],
+          tursoOpts,
+        );
+
+    const tursoRows = tursoRes.rows.map((r) =>
+      normalizeAnimeIdAliasRow(r as Record<string, unknown>, fallbackIso),
+    );
+    if (tursoRows.length === 0) {
+      return {
+        tursoScannedCount: 0,
+        nextDeleteCursor: null,
+        statements: [],
+        updated: 0,
+        deleted: 0,
+      };
+    }
+
+    const oldIds = tursoRows.map((r) => String(r.old_id));
+    const rawNeon = await neonSql.query<Record<string, unknown>>(
+      `SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id", "title_norm",
+              "format", "year", "is_dubbed", "episode_history", "archived_at", "created_at", "updated_at"
+       FROM "catalog_anime_id_alias"
+       WHERE "old_id" = ANY($1::text[])`,
+      [oldIds],
+    );
+    const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "old_id");
+    const neonMap = new Map<string, Record<string, InValue>>();
+    for (const r of neonRows) {
+      const norm = normalizeAnimeIdAliasRow(r, fallbackIso);
+      neonMap.set(String(norm.old_id), norm);
+    }
+
+    const missingOldIds: string[] = [];
+    const statements: InStatement[] = [];
+    let updated = 0;
+
+    for (const tursoItem of tursoRows) {
+      const oldId = String(tursoItem.old_id);
+      const neonItem = neonMap.get(oldId);
+      if (!neonItem) {
+        missingOldIds.push(oldId);
+        continue;
+      }
+      if (!recordsEqual(neonItem, tursoItem, ANIME_ID_ALIAS_COMPARE_FIELDS)) {
+        updated += 1;
+        statements.push(buildAnimeIdAliasUpsertStatement(neonItem));
+      }
+    }
+
+    if (missingOldIds.length > 0) {
+      statements.push({
+        sql: `DELETE FROM "catalog_anime_id_alias" WHERE "old_id" IN (${makePlaceholders(missingOldIds.length)})`,
+        args: missingOldIds,
+      });
+    }
+
+    const last = tursoRows[tursoRows.length - 1]!;
+    return {
+      tursoScannedCount: tursoRows.length,
+      nextDeleteCursor: tursoRows.length < batchSize ? null : String(last.old_id),
+      statements,
+      updated,
+      deleted: missingOldIds.length,
+    };
+  }
+
+  // catalog_anime (pai — remove dependentes residuais no Turso antes do DELETE para integridade referencial)
+  const tursoRes = deleteCursor
+    ? await executeTursoQuery(
+        `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+         FROM "catalog_anime"
+         WHERE "id" > ?
+         ORDER BY "id" ASC
+         LIMIT ?`,
+        [deleteCursor, batchSize],
+        tursoOpts,
+      )
+    : await executeTursoQuery(
+        `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+         FROM "catalog_anime"
+         ORDER BY "id" ASC
+         LIMIT ?`,
+        [batchSize],
+        tursoOpts,
+      );
+
+  const tursoRows = tursoRes.rows.map((r) =>
+    normalizeCatalogAnimeRow(r as Record<string, unknown>, fallbackIso),
+  );
+  if (tursoRows.length === 0) {
+    return {
+      tursoScannedCount: 0,
+      nextDeleteCursor: null,
+      statements: [],
+      updated: 0,
+      deleted: 0,
+    };
+  }
+
+  const ids = tursoRows.map((r) => String(r.id));
+  const rawNeon = await neonSql.query<Record<string, unknown>>(
+    `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
+            "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
+            "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
+            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "createdAt", "updatedAt"
+     FROM "catalog_anime"
+     WHERE "id" = ANY($1::text[])`,
+    [ids],
+  );
+  const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
+  const neonMap = new Map<string, Record<string, InValue>>();
+  for (const r of neonRows) {
+    const norm = normalizeCatalogAnimeRow(r, fallbackIso);
+    neonMap.set(String(norm.id), norm);
+  }
+
+  const missingIds: string[] = [];
+  const statements: InStatement[] = [];
+  let updated = 0;
+
+  for (const tursoItem of tursoRows) {
+    const id = String(tursoItem.id);
+    const neonItem = neonMap.get(id);
+    if (!neonItem) {
+      missingIds.push(id);
+      continue;
+    }
+    if (!recordsEqual(neonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
+      updated += 1;
+      statements.push(buildCatalogAnimeUpsertStatement(neonItem));
+    }
+  }
+
+  if (missingIds.length > 0) {
+    const ph = makePlaceholders(missingIds.length);
+    statements.push(
+      {
+        sql: `DELETE FROM "episode_sources" WHERE "episode_id" IN (SELECT "id" FROM "catalog_episode" WHERE "animeId" IN (${ph}))`,
+        args: missingIds,
+      },
+      {
+        sql: `DELETE FROM "catalog_episode" WHERE "animeId" IN (${ph})`,
+        args: missingIds,
+      },
+      {
+        sql: `DELETE FROM "catalog_season" WHERE "animeId" IN (${ph})`,
+        args: missingIds,
+      },
+      {
+        sql: `DELETE FROM "anime_alias" WHERE "anime_id" IN (${ph})`,
+        args: missingIds,
+      },
+      {
+        sql: `DELETE FROM "catalog_anime" WHERE "id" IN (${ph})`,
+        args: missingIds,
+      },
+    );
+  }
+
+  const last = tursoRows[tursoRows.length - 1]!;
+  return {
+    tursoScannedCount: tursoRows.length,
+    nextDeleteCursor: tursoRows.length < batchSize ? null : String(last.id),
+    statements,
+    updated,
+    deleted: missingIds.length,
+  };
+}
+
+class SyncLockLostAbortError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SyncLockLostAbortError";
+  }
+}
+
+export function getTursoConservativeInitialSyncOptions(
+  overrides?: Partial<TursoSyncOptions>,
+): TursoSyncOptions {
+  return {
+    preset: "conservative_initial",
+    batchSize: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.batchSize,
+    maxBatches: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.maxBatches,
+    maxDurationMs: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.maxDurationMs,
+    reconcileMaxBatchesPerEntity: 5,
+    lockTtlSeconds: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.lockTtlSeconds,
+    lockRenewThresholdMs:
+      TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.lockRenewThresholdMs,
+    maxTransientRetries:
+      TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.maxTransientRetries,
+    retryBackoffMs: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG.retryBackoffMs,
+    ...overrides,
+  };
+}
+
+export function isTransientSyncError(err: unknown): boolean {
+  if (err instanceof SyncLockLostAbortError) {
+    return false;
+  }
+  const raw =
+    err instanceof Error
+      ? `${err.name} ${err.message}`
+      : typeof err === "string"
+        ? err
+        : "";
+  const lower = raw.toLowerCase();
+  if (!lower) return false;
+  if (
+    lower.includes("config_error") ||
+    lower.includes("server_only") ||
+    lower.includes("unauthorized") ||
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("constraint") ||
+    lower.includes("unique") ||
+    lower.includes("syntax error") ||
+    lower.includes("no such table") ||
+    lower.includes("permission denied")
+  ) {
+    return false;
+  }
+  return (
+    lower.includes("timeout") ||
+    lower.includes("etimedout") ||
+    lower.includes("econnreset") ||
+    lower.includes("econnrefused") ||
+    lower.includes("eai_again") ||
+    lower.includes("socket hang up") ||
+    lower.includes("fetch failed") ||
+    lower.includes("network") ||
+    lower.includes("429") ||
+    lower.includes("502") ||
+    lower.includes("503") ||
+    lower.includes("504") ||
+    lower.includes("sqlite_busy") ||
+    lower.includes("database is locked") ||
+    lower.includes("temporarily unavailable") ||
+    lower.includes("hrana")
+  );
+}
+
 /**
- * Sincronizador incremental, idempotente e retomável (Neon -> Turso).
- * Na Etapa T1 permanece DESABILITADO por padrão (TURSO_CATALOG_SYNC_ENABLED !== "true"):
+ * Sincronizador incremental, idempotente, reconciliável e retomável (Neon -> Turso).
+ * Permanece DESABILITADO por padrão (TURSO_CATALOG_SYNC_ENABLED !== "true"):
  * retorna imediatamente com `blocked: true` e zero consultas ao Neon.
  */
 export async function syncCatalogNeonToTurso(
-  options?: TursoSyncOptions,
+  rawOptions?: TursoSyncOptions,
 ): Promise<TursoSyncRunResult> {
+  const conservativePresetApplied = rawOptions?.preset === "conservative_initial";
+  const options: TursoSyncOptions | undefined = conservativePresetApplied
+    ? getTursoConservativeInitialSyncOptions(rawOptions)
+    : rawOptions;
+
   const now = options?.now ?? (() => Date.now());
   const startedAt = new Date(now()).toISOString();
   const entitiesMap = createEmptyEntitiesMap();
@@ -1448,8 +2641,14 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed: 0,
       inserted: 0,
       updated: 0,
+      deleted: 0,
       skipped: 0,
       failed: 0,
+      reconcileBatchesProcessed: 0,
+      transientRetries: 0,
+      hasMorePending: false,
+      nextResumeEntity: null,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors: [
         "Sincronização Neon -> Turso desabilitada nesta etapa (TURSO_CATALOG_SYNC_ENABLED !== 'true').",
@@ -1472,8 +2671,14 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed: 0,
       inserted: 0,
       updated: 0,
+      deleted: 0,
       skipped: 0,
       failed: 0,
+      reconcileBatchesProcessed: 0,
+      transientRetries: 0,
+      hasMorePending: false,
+      nextResumeEntity: null,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors: ["Credenciais do Turso não configuradas."],
       startedAt,
@@ -1493,8 +2698,14 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed: 0,
       inserted: 0,
       updated: 0,
+      deleted: 0,
       skipped: 0,
       failed: 0,
+      reconcileBatchesProcessed: 0,
+      transientRetries: 0,
+      hasMorePending: false,
+      nextResumeEntity: null,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors: [
         "Coordenação distribuída no Upstash Redis indisponível; sincronização abortada antes de consultar o Neon.",
@@ -1531,8 +2742,14 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed: 0,
       inserted: 0,
       updated: 0,
+      deleted: 0,
       skipped: 0,
       failed: 0,
+      reconcileBatchesProcessed: 0,
+      transientRetries: 0,
+      hasMorePending: false,
+      nextResumeEntity: null,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors: [
         reason === "lock_already_held"
@@ -1551,10 +2768,41 @@ export async function syncCatalogNeonToTurso(
   };
   const errors: string[] = [];
   let batchesProcessed = 0;
+  let reconcileBatchesProcessed = 0;
   let inserted = 0;
   let updated = 0;
+  let deleted = 0;
   let skipped = 0;
   let failed = 0;
+  let transientRetries = 0;
+  let nextResumeEntity: TursoSyncEntity | null = null;
+  let budgetExhausted = false;
+
+  const buildLockLostResult = (
+    resumeEntity: TursoSyncEntity,
+  ): TursoSyncRunResult => ({
+    ok: false,
+    blocked: false,
+    reason: "lock_lost",
+    lockAcquired: true,
+    lockRenewals: lockSession.renewals,
+    lockLost: true,
+    batchesProcessed,
+    inserted,
+    updated,
+    deleted,
+    skipped,
+    failed,
+    reconcileBatchesProcessed,
+    transientRetries,
+    hasMorePending: true,
+    nextResumeEntity: resumeEntity,
+    conservativePresetApplied,
+    entities: entitiesMap,
+    errors,
+    startedAt,
+    finishedAt: new Date(now()).toISOString(),
+  });
 
   try {
     await ensureTursoCatalogSchema(tursoOpts);
@@ -1567,17 +2815,77 @@ export async function syncCatalogNeonToTurso(
         TURSO_SYNC_MAX_BATCH_SIZE,
       ),
     );
+    const reconcileBatchSize = Math.max(
+      1,
+      Math.min(
+        options?.reconcileBatchSize ?? batchSize,
+        TURSO_SYNC_MAX_BATCH_SIZE,
+      ),
+    );
     const maxBatches = Math.max(1, options?.maxBatches ?? 500);
+    const reconcileMaxBatchesPerEntity = Math.max(
+      1,
+      Math.min(options?.reconcileMaxBatchesPerEntity ?? 20, 500),
+    );
+    const enableReconcileUpdates = options?.reconcileUpdates !== false;
+    const enableReconcileDeletes = options?.reconcileDeletes !== false;
     const startEpochMs = now();
     const maxDurationMs = Math.max(100, options?.maxDurationMs ?? 45_000);
+    const maxTransientRetries = Math.max(
+      0,
+      Math.min(options?.maxTransientRetries ?? 2, 5),
+    );
+    const retryBackoffMs = Math.max(
+      0,
+      Math.min(options?.retryBackoffMs ?? 250, 5_000),
+    );
     const targetEntities =
       options?.entities && options.entities.length > 0
         ? options.entities
         : [...TURSO_SYNC_ENTITY_ORDER];
 
     let totalBatchesThisRun = 0;
-    let budgetExhausted = false;
+    const fullScannedInPhase1 = new Set<TursoSyncEntity>();
 
+    const executeBatchWithLockAndRetry = async <T>(
+      entity: TursoSyncEntity,
+      runner: () => Promise<T>,
+    ): Promise<T> => {
+      let attempt = 0;
+      while (true) {
+        try {
+          return await runner();
+        } catch (batchErr) {
+          if (batchErr instanceof SyncLockLostAbortError) {
+            throw batchErr;
+          }
+          if (attempt < maxTransientRetries && isTransientSyncError(batchErr)) {
+            attempt += 1;
+            transientRetries += 1;
+            if (retryBackoffMs > 0) {
+              await new Promise((r) => setTimeout(r, retryBackoffMs * attempt));
+            }
+            const stillLocked = await ensureLockAliveOrRenew(
+              redis,
+              lockSession,
+              now(),
+              { verifyOwnership: true },
+            );
+            if (!stillLocked) {
+              throw new SyncLockLostAbortError(
+                `Lock distribuído expirado ou perdido durante retentativa transitória em ${entity}.`,
+              );
+            }
+            continue;
+          }
+          throw batchErr;
+        }
+      }
+    };
+
+    // =========================================================================
+    // FASE 1: Sincronização Incremental por Cursor
+    // =========================================================================
     for (const entity of targetEntities) {
       const entityReport = entitiesMap[entity];
       const existingState = options?.resetCursor
@@ -1586,19 +2894,25 @@ export async function syncCatalogNeonToTurso(
 
       let cursorTs = existingState?.cursorTs ?? null;
       let cursorId = existingState?.cursorId ?? null;
+      const startedFromScratch = cursorTs === null && cursorId === null;
       entityReport.cursorTs = cursorTs;
       entityReport.cursorId = cursorId;
 
       if (budgetExhausted) {
         entityReport.status = "partial";
+        if (!nextResumeEntity) nextResumeEntity = entity;
         continue;
       }
 
       try {
         while (true) {
-          if (totalBatchesThisRun >= maxBatches || now() - startEpochMs >= maxDurationMs) {
+          if (
+            totalBatchesThisRun >= maxBatches ||
+            now() - startEpochMs >= maxDurationMs
+          ) {
             budgetExhausted = true;
             entityReport.status = "partial";
+            if (!nextResumeEntity) nextResumeEntity = entity;
             break;
           }
 
@@ -1612,86 +2926,89 @@ export async function syncCatalogNeonToTurso(
             entityReport.lastError =
               "Lock distribuído expirado ou perdido durante a execução.";
             errors.push(entityReport.lastError);
-            return {
-              ok: false,
-              blocked: false,
-              reason: "lock_lost",
-              lockAcquired: true,
-              lockRenewals: lockSession.renewals,
-              lockLost: true,
-              batchesProcessed,
-              inserted,
-              updated,
-              skipped,
-              failed,
-              entities: entitiesMap,
-              errors,
-              startedAt,
-              finishedAt: new Date(now()).toISOString(),
-            };
+            return buildLockLostResult(entity);
           }
 
-          const prepared = await prepareEntityBatch({
-            entity,
-            neonSql,
-            batchSize,
-            cursorTs,
-            cursorId,
-            tursoOpts,
-            fallbackIso: startedAt,
+          const prepared = await executeBatchWithLockAndRetry(entity, async () => {
+            const candidateBatch = await prepareEntityBatch({
+              entity,
+              neonSql,
+              batchSize,
+              cursorTs,
+              cursorId,
+              tursoOpts,
+              fallbackIso: startedAt,
+            });
+
+            const lockBeforeWrite = await ensureLockAliveOrRenew(
+              redis,
+              lockSession,
+              now(),
+              { verifyOwnership: true },
+            );
+            if (!lockBeforeWrite) {
+              throw new SyncLockLostAbortError(
+                "Lock distribuído expirado ou perdido antes da gravação no Turso.",
+              );
+            }
+
+            if (candidateBatch.fetchedCount === 0) {
+              const finishIso = new Date(now()).toISOString();
+              await executeTursoBatch(
+                [
+                  buildSyncStateUpsertStatement({
+                    entity,
+                    cursorTs,
+                    cursorId,
+                    status: "completed",
+                    startedAt,
+                    finishedAt: finishIso,
+                    insertedDelta: 0,
+                    updatedDelta: 0,
+                    skippedDelta: 0,
+                    failedDelta: 0,
+                    lastError: null,
+                    nowIso: finishIso,
+                  }),
+                ],
+                tursoOpts,
+              );
+              return candidateBatch;
+            }
+
+            const reachedEnd = candidateBatch.fetchedCount < batchSize;
+            const batchFinishIso = new Date(now()).toISOString();
+            const stateStmt = buildSyncStateUpsertStatement({
+              entity,
+              cursorTs: candidateBatch.nextCursorTs,
+              cursorId: candidateBatch.nextCursorId,
+              status: reachedEnd ? "completed" : "running",
+              startedAt,
+              finishedAt: reachedEnd ? batchFinishIso : null,
+              insertedDelta: candidateBatch.inserted,
+              updatedDelta: candidateBatch.updated,
+              skippedDelta: candidateBatch.skipped,
+              failedDelta: 0,
+              lastError: null,
+              nowIso: batchFinishIso,
+            });
+
+            await executeTursoBatch(
+              [...candidateBatch.statements, stateStmt],
+              tursoOpts,
+            );
+            return candidateBatch;
           });
 
           if (prepared.fetchedCount === 0) {
-            if (entityReport.batchesProcessed === 0) {
-              entityReport.status = "completed";
-            } else {
-              entityReport.status = "completed";
+            entityReport.status = "completed";
+            if (startedFromScratch) {
+              fullScannedInPhase1.add(entity);
             }
-            const finishIso = new Date(now()).toISOString();
-            await executeTursoBatch(
-              [
-                buildSyncStateUpsertStatement({
-                  entity,
-                  cursorTs,
-                  cursorId,
-                  status: "completed",
-                  startedAt,
-                  finishedAt: finishIso,
-                  insertedDelta: 0,
-                  updatedDelta: 0,
-                  skippedDelta: 0,
-                  failedDelta: 0,
-                  lastError: null,
-                  nowIso: finishIso,
-                }),
-              ],
-              tursoOpts,
-            );
             break;
           }
 
           const reachedEnd = prepared.fetchedCount < batchSize;
-          const batchFinishIso = new Date(now()).toISOString();
-          const stateStmt = buildSyncStateUpsertStatement({
-            entity,
-            cursorTs: prepared.nextCursorTs,
-            cursorId: prepared.nextCursorId,
-            status: reachedEnd ? "completed" : "running",
-            startedAt,
-            finishedAt: reachedEnd ? batchFinishIso : null,
-            insertedDelta: prepared.inserted,
-            updatedDelta: prepared.updated,
-            skippedDelta: prepared.skipped,
-            failedDelta: 0,
-            lastError: null,
-            nowIso: batchFinishIso,
-          });
-
-          await executeTursoBatch(
-            [...prepared.statements, stateStmt],
-            tursoOpts,
-          );
-
           cursorTs = prepared.nextCursorTs;
           cursorId = prepared.nextCursorId;
           entityReport.cursorTs = cursorTs;
@@ -1709,45 +3026,472 @@ export async function syncCatalogNeonToTurso(
 
           if (reachedEnd) {
             entityReport.status = "completed";
+            if (startedFromScratch) {
+              fullScannedInPhase1.add(entity);
+            }
             break;
           }
         }
       } catch (err) {
+        if (err instanceof SyncLockLostAbortError) {
+          entityReport.status = "aborted_lock_lost";
+          entityReport.lastError = err.message;
+          errors.push(err.message);
+          return buildLockLostResult(entity);
+        }
         const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
         entityReport.status = "failed";
         entityReport.failed += 1;
         entityReport.lastError = sanitizedErr;
         failed += 1;
         errors.push(`[${entity}] ${sanitizedErr}`);
+        if (!nextResumeEntity) nextResumeEntity = entity;
 
-        const errIso = new Date(now()).toISOString();
-        try {
-          await executeTursoBatch(
-            [
-              buildSyncStateUpsertStatement({
-                entity,
-                cursorTs,
-                cursorId,
-                status: "failed",
-                startedAt,
-                finishedAt: errIso,
-                insertedDelta: 0,
-                updatedDelta: 0,
-                skippedDelta: 0,
-                failedDelta: 1,
-                lastError: sanitizedErr,
-                nowIso: errIso,
-              }),
-            ],
-            tursoOpts,
-          );
-        } catch {
-          // Não mascara o erro principal se gravação de estado falhar
+        if (!lockSession.lost) {
+          const errIso = new Date(now()).toISOString();
+          try {
+            await executeTursoBatch(
+              [
+                buildSyncStateUpsertStatement({
+                  entity,
+                  cursorTs,
+                  cursorId,
+                  status: "failed",
+                  startedAt,
+                  finishedAt: errIso,
+                  insertedDelta: 0,
+                  updatedDelta: 0,
+                  skippedDelta: 0,
+                  failedDelta: 1,
+                  lastError: sanitizedErr,
+                  nowIso: errIso,
+                }),
+              ],
+              tursoOpts,
+            );
+          } catch {
+            // Não mascara o erro principal se gravação de estado falhar
+          }
         }
         break;
       }
     }
 
+    // =========================================================================
+    // FASE 2: Reconciliação em Lotes para Atualizações Antigas & Aliases/Fontes
+    // =========================================================================
+    let hasMoreReconcilePending = false;
+    if (enableReconcileUpdates && failed === 0 && !budgetExhausted) {
+      for (const entity of targetEntities) {
+        if (!TURSO_RECONCILE_SWEEP_ENTITIES.has(entity)) continue;
+
+        const entityReport = entitiesMap[entity];
+        const sweepStateKey = getReconcileSweepStateKey(entity);
+
+        if (fullScannedInPhase1.has(entity) && !options?.resetCursor) {
+          // Fase 1 acabou de varrer a tabela inteira do início ao fim nesta execução.
+          continue;
+        }
+
+        if (options?.resetCursor && fullScannedInPhase1.has(entity)) {
+          const lockAlive = await ensureLockAliveOrRenew(
+            redis,
+            lockSession,
+            now(),
+            { verifyOwnership: true },
+          );
+          if (!lockAlive) {
+            entityReport.status = "aborted_lock_lost";
+            entityReport.lastError =
+              "Lock distribuído perdido antes de redefinir estado de varredura.";
+            errors.push(entityReport.lastError);
+            return buildLockLostResult(entity);
+          }
+          const finishIso = new Date(now()).toISOString();
+          await executeTursoBatch(
+            [
+              buildSyncStateUpsertStatement({
+                entity: sweepStateKey,
+                cursorTs: finishIso,
+                cursorId: null,
+                status: "completed",
+                startedAt,
+                finishedAt: finishIso,
+                insertedDelta: 0,
+                updatedDelta: 0,
+                skippedDelta: 0,
+                failedDelta: 0,
+                lastError: null,
+                nowIso: finishIso,
+              }),
+            ],
+            tursoOpts,
+          );
+          entityReport.reconcileCursor = null;
+          continue;
+        }
+
+        const existingSweepState = options?.resetCursor
+          ? null
+          : await readEntitySyncState(sweepStateKey, tursoOpts);
+        let sweepCursor = existingSweepState?.cursorId ?? null;
+        entityReport.reconcileCursor = sweepCursor;
+        let entitySweepBatches = 0;
+
+        if (budgetExhausted) {
+          hasMoreReconcilePending = true;
+          entityReport.status = "partial";
+          if (!nextResumeEntity) nextResumeEntity = entity;
+          continue;
+        }
+
+        try {
+          while (true) {
+            if (
+              totalBatchesThisRun >= maxBatches ||
+              now() - startEpochMs >= maxDurationMs
+            ) {
+              budgetExhausted = true;
+              hasMoreReconcilePending = true;
+              entityReport.status = "partial";
+              if (!nextResumeEntity) nextResumeEntity = entity;
+              break;
+            }
+            if (entitySweepBatches >= reconcileMaxBatchesPerEntity) {
+              hasMoreReconcilePending = true;
+              entityReport.status = "partial";
+              if (!nextResumeEntity) nextResumeEntity = entity;
+              break;
+            }
+
+            const lockAlive = await ensureLockAliveOrRenew(
+              redis,
+              lockSession,
+              now(),
+            );
+            if (!lockAlive) {
+              entityReport.status = "aborted_lock_lost";
+              entityReport.lastError =
+                "Lock distribuído expirado ou perdido durante reconciliação de atualizações.";
+              errors.push(entityReport.lastError);
+              return buildLockLostResult(entity);
+            }
+
+            const preparedSweep = await executeBatchWithLockAndRetry(
+              entity,
+              async () => {
+                const candidate = await prepareReconcileSweepBatch({
+                  entity,
+                  neonSql,
+                  batchSize: reconcileBatchSize,
+                  sweepCursor,
+                  tursoOpts,
+                  fallbackIso: startedAt,
+                });
+
+                const lockBeforeWrite = await ensureLockAliveOrRenew(
+                  redis,
+                  lockSession,
+                  now(),
+                  { verifyOwnership: true },
+                );
+                if (!lockBeforeWrite) {
+                  throw new SyncLockLostAbortError(
+                    "Lock distribuído perdido antes de gravar reconciliação de atualizações no Turso.",
+                  );
+                }
+
+                const reachedEnd =
+                  candidate.fetchedCount === 0 ||
+                  candidate.fetchedCount < reconcileBatchSize;
+                const finishIso = new Date(now()).toISOString();
+                const shouldPersistState =
+                  candidate.statements.length > 0 ||
+                  !reachedEnd ||
+                  sweepCursor !== null ||
+                  Boolean(options?.resetCursor);
+
+                if (shouldPersistState) {
+                  const stateStmt = buildSyncStateUpsertStatement({
+                    entity: sweepStateKey,
+                    cursorTs: reachedEnd ? finishIso : existingSweepState?.cursorTs ?? null,
+                    cursorId: candidate.nextSweepCursor,
+                    status: reachedEnd ? "completed" : "partial",
+                    startedAt,
+                    finishedAt: reachedEnd ? finishIso : null,
+                    insertedDelta: candidate.inserted,
+                    updatedDelta: candidate.updated,
+                    skippedDelta: 0,
+                    failedDelta: 0,
+                    lastError: null,
+                    nowIso: finishIso,
+                  });
+                  await executeTursoBatch(
+                    [...candidate.statements, stateStmt],
+                    tursoOpts,
+                  );
+                }
+                return candidate;
+              },
+            );
+
+            sweepCursor = preparedSweep.nextSweepCursor;
+            entityReport.reconcileCursor = sweepCursor;
+            entitySweepBatches += 1;
+            entityReport.reconcileBatchesProcessed =
+              (entityReport.reconcileBatchesProcessed ?? 0) + 1;
+            entityReport.inserted += preparedSweep.inserted;
+            entityReport.updated += preparedSweep.updated;
+
+            reconcileBatchesProcessed += 1;
+            batchesProcessed += 1;
+            totalBatchesThisRun += 1;
+            inserted += preparedSweep.inserted;
+            updated += preparedSweep.updated;
+
+            if (
+              preparedSweep.fetchedCount === 0 ||
+              preparedSweep.fetchedCount < reconcileBatchSize ||
+              sweepCursor === null
+            ) {
+              break;
+            }
+          }
+        } catch (err) {
+          if (err instanceof SyncLockLostAbortError) {
+            entityReport.status = "aborted_lock_lost";
+            entityReport.lastError = err.message;
+            errors.push(err.message);
+            return buildLockLostResult(entity);
+          }
+          const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
+          entityReport.status = "failed";
+          entityReport.failed += 1;
+          entityReport.lastError = sanitizedErr;
+          failed += 1;
+          errors.push(`[${entity}:reconcile] ${sanitizedErr}`);
+          if (!nextResumeEntity) nextResumeEntity = entity;
+
+          if (!lockSession.lost) {
+            const errIso = new Date(now()).toISOString();
+            try {
+              await executeTursoBatch(
+                [
+                  buildSyncStateUpsertStatement({
+                    entity: sweepStateKey,
+                    cursorTs: existingSweepState?.cursorTs ?? null,
+                    cursorId: sweepCursor,
+                    status: "failed",
+                    startedAt,
+                    finishedAt: errIso,
+                    insertedDelta: 0,
+                    updatedDelta: 0,
+                    skippedDelta: 0,
+                    failedDelta: 1,
+                    lastError: sanitizedErr,
+                    nowIso: errIso,
+                  }),
+                ],
+                tursoOpts,
+              );
+            } catch {
+              // ignore state write failure
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    // =========================================================================
+    // FASE 3: Propagação Segura de Exclusões + Paridade de Campos (Ordem Inversa FK)
+    // =========================================================================
+    if (enableReconcileDeletes && failed === 0 && !budgetExhausted) {
+      const targetSet = new Set(targetEntities);
+      const deleteOrder = TURSO_RECONCILE_DELETE_ORDER.filter((e) =>
+        targetSet.has(e),
+      );
+
+      for (const entity of deleteOrder) {
+        const entityReport = entitiesMap[entity];
+        const deleteStateKey = getReconcileDeleteStateKey(entity);
+        const existingDeleteState = options?.resetCursor
+          ? null
+          : await readEntitySyncState(deleteStateKey, tursoOpts);
+        let deleteCursor = existingDeleteState?.cursorId ?? null;
+        entityReport.deleteCursor = deleteCursor;
+        let entityDeleteBatches = 0;
+
+        if (budgetExhausted) {
+          hasMoreReconcilePending = true;
+          entityReport.status = "partial";
+          if (!nextResumeEntity) nextResumeEntity = entity;
+          continue;
+        }
+
+        try {
+          while (true) {
+            if (
+              totalBatchesThisRun >= maxBatches ||
+              now() - startEpochMs >= maxDurationMs
+            ) {
+              budgetExhausted = true;
+              hasMoreReconcilePending = true;
+              entityReport.status = "partial";
+              if (!nextResumeEntity) nextResumeEntity = entity;
+              break;
+            }
+            if (entityDeleteBatches >= reconcileMaxBatchesPerEntity) {
+              hasMoreReconcilePending = true;
+              entityReport.status = "partial";
+              if (!nextResumeEntity) nextResumeEntity = entity;
+              break;
+            }
+
+            const lockAlive = await ensureLockAliveOrRenew(
+              redis,
+              lockSession,
+              now(),
+            );
+            if (!lockAlive) {
+              entityReport.status = "aborted_lock_lost";
+              entityReport.lastError =
+                "Lock distribuído expirado ou perdido durante reconciliação de exclusões.";
+              errors.push(entityReport.lastError);
+              return buildLockLostResult(entity);
+            }
+
+            const preparedDelete = await executeBatchWithLockAndRetry(
+              entity,
+              async () => {
+                const candidate = await prepareReconcileDeleteBatch({
+                  entity,
+                  neonSql,
+                  batchSize: reconcileBatchSize,
+                  deleteCursor,
+                  tursoOpts,
+                  fallbackIso: startedAt,
+                });
+
+                const lockBeforeWrite = await ensureLockAliveOrRenew(
+                  redis,
+                  lockSession,
+                  now(),
+                  { verifyOwnership: true },
+                );
+                if (!lockBeforeWrite) {
+                  throw new SyncLockLostAbortError(
+                    "Lock distribuído perdido antes de gravar exclusões no Turso.",
+                  );
+                }
+
+                const reachedEnd =
+                  candidate.tursoScannedCount === 0 ||
+                  candidate.tursoScannedCount < reconcileBatchSize;
+                const finishIso = new Date(now()).toISOString();
+                const shouldPersistState =
+                  candidate.statements.length > 0 ||
+                  !reachedEnd ||
+                  deleteCursor !== null ||
+                  Boolean(options?.resetCursor);
+
+                if (shouldPersistState) {
+                  const stateStmt = buildSyncStateUpsertStatement({
+                    entity: deleteStateKey,
+                    cursorTs: reachedEnd
+                      ? finishIso
+                      : existingDeleteState?.cursorTs ?? null,
+                    cursorId: candidate.nextDeleteCursor,
+                    status: reachedEnd ? "completed" : "partial",
+                    startedAt,
+                    finishedAt: reachedEnd ? finishIso : null,
+                    insertedDelta: 0,
+                    updatedDelta: candidate.updated,
+                    skippedDelta: 0,
+                    failedDelta: 0,
+                    lastError: null,
+                    nowIso: finishIso,
+                  });
+                  await executeTursoBatch(
+                    [...candidate.statements, stateStmt],
+                    tursoOpts,
+                  );
+                }
+                return candidate;
+              },
+            );
+
+            deleteCursor = preparedDelete.nextDeleteCursor;
+            entityReport.deleteCursor = deleteCursor;
+            if (preparedDelete.tursoScannedCount > 0 || preparedDelete.deleted > 0) {
+              entityDeleteBatches += 1;
+              entityReport.reconcileBatchesProcessed =
+                (entityReport.reconcileBatchesProcessed ?? 0) + 1;
+              reconcileBatchesProcessed += 1;
+              batchesProcessed += 1;
+              totalBatchesThisRun += 1;
+            }
+            entityReport.updated += preparedDelete.updated;
+            entityReport.deleted += preparedDelete.deleted;
+            updated += preparedDelete.updated;
+            deleted += preparedDelete.deleted;
+
+            if (
+              preparedDelete.tursoScannedCount === 0 ||
+              preparedDelete.tursoScannedCount < reconcileBatchSize ||
+              deleteCursor === null
+            ) {
+              break;
+            }
+          }
+        } catch (err) {
+          if (err instanceof SyncLockLostAbortError) {
+            entityReport.status = "aborted_lock_lost";
+            entityReport.lastError = err.message;
+            errors.push(err.message);
+            return buildLockLostResult(entity);
+          }
+          const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
+          entityReport.status = "failed";
+          entityReport.failed += 1;
+          entityReport.lastError = sanitizedErr;
+          failed += 1;
+          errors.push(`[${entity}:delete_reconcile] ${sanitizedErr}`);
+          if (!nextResumeEntity) nextResumeEntity = entity;
+
+          if (!lockSession.lost) {
+            const errIso = new Date(now()).toISOString();
+            try {
+              await executeTursoBatch(
+                [
+                  buildSyncStateUpsertStatement({
+                    entity: deleteStateKey,
+                    cursorTs: existingDeleteState?.cursorTs ?? null,
+                    cursorId: deleteCursor,
+                    status: "failed",
+                    startedAt,
+                    finishedAt: errIso,
+                    insertedDelta: 0,
+                    updatedDelta: 0,
+                    skippedDelta: 0,
+                    failedDelta: 1,
+                    lastError: sanitizedErr,
+                    nowIso: errIso,
+                  }),
+                ],
+                tursoOpts,
+              );
+            } catch {
+              // ignore state write failure
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    const hasMorePending =
+      budgetExhausted || hasMoreReconcilePending || failed > 0;
     return {
       ok: errors.length === 0 && failed === 0 && !lockSession.lost,
       blocked: false,
@@ -1757,8 +3501,21 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed,
       inserted,
       updated,
+      deleted,
       skipped,
       failed,
+      reconcileBatchesProcessed,
+      transientRetries,
+      hasMorePending,
+      ...(budgetExhausted || hasMoreReconcilePending
+        ? {
+            pauseRecommendedMs:
+              TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG
+                .recommendedPauseBetweenRunsMs,
+          }
+        : {}),
+      nextResumeEntity,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors,
       startedAt,
@@ -1776,8 +3533,14 @@ export async function syncCatalogNeonToTurso(
       batchesProcessed,
       inserted,
       updated,
+      deleted,
       skipped,
       failed: Math.max(failed, 1),
+      reconcileBatchesProcessed,
+      transientRetries,
+      hasMorePending: true,
+      nextResumeEntity,
+      conservativePresetApplied,
       entities: entitiesMap,
       errors,
       startedAt,
@@ -1789,7 +3552,179 @@ export async function syncCatalogNeonToTurso(
 }
 
 /**
- * Diagnóstico seguro da integração Turso na Etapa T1.
+ * Valida conectividade e primitivas distribuídas (NX, EX, Lua EVAL para renovação e
+ * liberação segura por token) do Upstash Redis usando chave temporária isolada e TTL curto.
+ * Nunca modifica chaves de cache reais ou locks ativos de produção.
+ */
+export async function validateUpstashCoordination(options?: {
+  redisClient?: TursoSyncRedisLike | null;
+  ttlSeconds?: number;
+  envOverride?: CatalogFeatureFlagEnv;
+}): Promise<UpstashCoordinationValidationResult> {
+  const urlPresent = Boolean(
+    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_URL?.trim(),
+  );
+  const tokenPresent = Boolean(
+    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
+  );
+  const redis = resolveSyncRedisClient(options?.redisClient);
+  const configured = Boolean(options?.redisClient) || (urlPresent && tokenPresent);
+  const limitations: string[] = [];
+
+  if (!redis) {
+    return {
+      ok: false,
+      configured,
+      urlPresent,
+      tokenPresent,
+      connected: false,
+      nxSupported: false,
+      exSupported: false,
+      evalLuaSupported: false,
+      lockAcquireVerified: false,
+      lockMutualExclusionVerified: false,
+      lockRenewWrongTokenRejected: false,
+      lockRenewOwnerVerified: false,
+      lockReleaseWrongTokenRejected: false,
+      lockReleaseOwnerVerified: false,
+      probeCleanedUp: false,
+      localMemoryFallbackAllowed: false,
+      limitations: [
+        configured
+          ? "Cliente Redis não inicializado ou incompatível."
+          : "Variáveis UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN ausentes no ambiente.",
+      ],
+    };
+  }
+
+  const probeKey = `hikari:validation:turso-lock-probe:${randomUUID()}`;
+  const ownerToken = `probe-owner-${randomUUID()}`;
+  const intruderToken = `probe-intruder-${randomUUID()}`;
+  const ttlSeconds = Math.max(5, Math.min(options?.ttlSeconds ?? 10, 30));
+
+  let connected = false;
+  let nxSupported = false;
+  let exSupported = false;
+  let evalLuaSupported = false;
+  let lockAcquireVerified = false;
+  let lockMutualExclusionVerified = false;
+  let lockRenewWrongTokenRejected = false;
+  let lockRenewOwnerVerified = false;
+  let lockReleaseWrongTokenRejected = false;
+  let lockReleaseOwnerVerified = false;
+  let probeCleanedUp = false;
+  let errorMsg: string | undefined;
+
+  try {
+    const acquired = await redis.set(probeKey, ownerToken, {
+      nx: true,
+      ex: ttlSeconds,
+    });
+    connected = true;
+    lockAcquireVerified = Boolean(acquired);
+    nxSupported = lockAcquireVerified;
+    exSupported = lockAcquireVerified;
+
+    if (!lockAcquireVerified) {
+      limitations.push("SET NX EX não retornou confirmação de aquisição na chave isolada.");
+    } else {
+      const competing = await redis.set(probeKey, intruderToken, {
+        nx: true,
+        ex: ttlSeconds,
+      });
+      lockMutualExclusionVerified = !competing;
+      if (!lockMutualExclusionVerified) {
+        nxSupported = false;
+        limitations.push("SET NX permitiu sobrescrever lock já detido.");
+      }
+
+      try {
+        const wrongRenew = await redis.eval<[string, string], unknown>(
+          RENEW_LOCK_LUA,
+          [probeKey],
+          [intruderToken, String(ttlSeconds)],
+        );
+        lockRenewWrongTokenRejected = Number(wrongRenew) === 0;
+
+        const ownerRenew = await redis.eval<[string, string], unknown>(
+          RENEW_LOCK_LUA,
+          [probeKey],
+          [ownerToken, String(ttlSeconds)],
+        );
+        lockRenewOwnerVerified = Number(ownerRenew) === 1;
+
+        const wrongRelease = await redis.eval<[string], unknown>(
+          RELEASE_LOCK_LUA,
+          [probeKey],
+          [intruderToken],
+        );
+        lockReleaseWrongTokenRejected = Number(wrongRelease) === 0;
+
+        const ownerRelease = await redis.eval<[string], unknown>(
+          RELEASE_LOCK_LUA,
+          [probeKey],
+          [ownerToken],
+        );
+        lockReleaseOwnerVerified = Number(ownerRelease) === 1;
+        evalLuaSupported =
+          lockRenewWrongTokenRejected &&
+          lockRenewOwnerVerified &&
+          lockReleaseWrongTokenRejected &&
+          lockReleaseOwnerVerified;
+
+        if (!evalLuaSupported) {
+          limitations.push("Script Lua EVAL de renovação/liberação não teve o comportamento esperado.");
+        }
+      } catch (luaErr) {
+        const msg = sanitizeSyncError(luaErr, options?.envOverride);
+        limitations.push(`EVAL/Lua indisponível ou bloqueado no Upstash: ${msg}`);
+      } finally {
+        const leftover = await redis.get(probeKey).catch(() => null);
+        if (leftover === ownerToken) {
+          await redis.del(probeKey).catch(() => undefined);
+          const afterDel = await redis.get(probeKey).catch(() => ownerToken);
+          probeCleanedUp = afterDel === null || afterDel === undefined;
+        } else {
+          probeCleanedUp = leftover === null || leftover === undefined;
+        }
+      }
+    }
+  } catch (err) {
+    errorMsg = sanitizeSyncError(err, options?.envOverride);
+    limitations.push(`Falha de conectividade ao validar Upstash: ${errorMsg}`);
+  }
+
+  const ok =
+    connected &&
+    lockAcquireVerified &&
+    lockMutualExclusionVerified &&
+    evalLuaSupported &&
+    probeCleanedUp;
+
+  return {
+    ok,
+    configured,
+    urlPresent,
+    tokenPresent,
+    connected,
+    nxSupported,
+    exSupported,
+    evalLuaSupported,
+    lockAcquireVerified,
+    lockMutualExclusionVerified,
+    lockRenewWrongTokenRejected,
+    lockRenewOwnerVerified,
+    lockReleaseWrongTokenRejected,
+    lockReleaseOwnerVerified,
+    probeCleanedUp,
+    localMemoryFallbackAllowed: false,
+    limitations,
+    ...(errorMsg ? { error: errorMsg } : {}),
+  };
+}
+
+/**
+ * Diagnóstico seguro da integração Turso.
  * NUNCA consulta o Neon e nunca expõe credenciais, URLs ou tokens.
  */
 export async function getTursoCatalogDiagnostics(options?: {
@@ -1808,38 +3743,18 @@ export async function getTursoCatalogDiagnostics(options?: {
     ? { configured: true, reason: "ok" as const }
     : getTursoConfigStatus(env);
 
-  const redisConfigured = Boolean(
-    typeof process !== "undefined" &&
-      process.env.UPSTASH_REDIS_REST_URL?.trim() &&
-      process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
-  );
-
-  const redis = resolveSyncRedisClient(options?.redisClient);
-  let redisLockAvailable = false;
+  const upstashCoordination = await validateUpstashCoordination({
+    redisClient: options?.redisClient,
+    envOverride: env,
+  });
+  const redisConfigured = upstashCoordination.urlPresent && upstashCoordination.tokenPresent;
+  const redisLockAvailable = upstashCoordination.ok;
   const errors: string[] = [];
 
-  if (redis) {
-    try {
-      const probeKey = "hikari:lock:turso-diag-probe:v1";
-      const probeToken = `diag-${randomUUID()}`;
-      const acquired = await redis.set(probeKey, probeToken, {
-        nx: true,
-        ex: 10,
-      });
-      if (acquired) {
-        redisLockAvailable = true;
-        await redis.eval<[string], unknown>(
-          RELEASE_LOCK_LUA,
-          [probeKey],
-          [probeToken],
-        );
-      } else {
-        // Outra sonda em andamento ainda indica Redis funcional
-        redisLockAvailable = true;
-      }
-    } catch (err) {
-      errors.push(`Redis indisponível para lock: ${sanitizeSyncError(err, env)}`);
-    }
+  if (upstashCoordination.configured && !upstashCoordination.ok) {
+    errors.push(
+      `Redis indisponível ou incompleto para lock distribuído: ${upstashCoordination.limitations.join("; ") || upstashCoordination.error || "falha desconhecida"}`,
+    );
   }
 
   let tursoConnected = false;
@@ -1853,8 +3768,11 @@ export async function getTursoCatalogDiagnostics(options?: {
     currentVersion: 0,
     expectedVersion: 2,
     appliedMigrations: [],
+    pendingMigrations: [],
     existingTables: [],
     missingTables: [],
+    existingIndexes: [],
+    missingIndexes: [],
     counts: {
       catalog_anime: 0,
       catalog_season: 0,
@@ -1932,11 +3850,17 @@ export async function getTursoCatalogDiagnostics(options?: {
     schemaValid: schemaInspection.schemaValid,
     schemaVersion: schemaInspection.currentVersion,
     expectedSchemaVersion: schemaInspection.expectedVersion,
+    pendingMigrations: schemaInspection.pendingMigrations,
     missingTables: schemaInspection.missingTables,
+    existingIndexesCount: schemaInspection.existingIndexes.length,
+    expectedIndexesCount: TURSO_EXPECTED_CATALOG_INDEXES.length,
+    missingIndexes: schemaInspection.missingIndexes,
     tursoCounts: schemaInspection.counts,
     syncStates,
     redisConfigured,
     redisLockAvailable,
+    upstashCoordination,
+    conservativeInitialSyncConfig: TURSO_INITIAL_SYNC_CONSERVATIVE_CONFIG,
     errors,
     checkedAt,
   };
@@ -2026,6 +3950,10 @@ const ALLOWED_SYNC_BODY_KEYS = new Set([
   "maxBatches",
   "entities",
   "resetCursor",
+  "preset",
+  "reconcileUpdates",
+  "reconcileDeletes",
+  "reconcileMaxBatchesPerEntity",
 ]);
 
 function parseSafeSyncPostBody(rawText: string): {
@@ -2036,6 +3964,10 @@ function parseSafeSyncPostBody(rawText: string): {
     maxBatches?: number;
     entities?: TursoSyncEntity[];
     resetCursor?: boolean;
+    preset?: "conservative_initial";
+    reconcileUpdates?: boolean;
+    reconcileDeletes?: boolean;
+    reconcileMaxBatchesPerEntity?: number;
   };
 } {
   const trimmed = rawText.trim();
@@ -2069,7 +4001,21 @@ function parseSafeSyncPostBody(rawText: string): {
     maxBatches?: number;
     entities?: TursoSyncEntity[];
     resetCursor?: boolean;
+    preset?: "conservative_initial";
+    reconcileUpdates?: boolean;
+    reconcileDeletes?: boolean;
+    reconcileMaxBatchesPerEntity?: number;
   } = {};
+
+  if (record.preset !== undefined) {
+    if (record.preset !== "conservative_initial") {
+      return {
+        ok: false,
+        error: "preset deve ser 'conservative_initial'.",
+      };
+    }
+    opts.preset = record.preset;
+  }
 
   if (record.batchSize !== undefined) {
     if (
@@ -2106,6 +4052,35 @@ function parseSafeSyncPostBody(rawText: string): {
       return { ok: false, error: "resetCursor deve ser booleano." };
     }
     opts.resetCursor = record.resetCursor;
+  }
+
+  if (record.reconcileUpdates !== undefined) {
+    if (typeof record.reconcileUpdates !== "boolean") {
+      return { ok: false, error: "reconcileUpdates deve ser booleano." };
+    }
+    opts.reconcileUpdates = record.reconcileUpdates;
+  }
+
+  if (record.reconcileDeletes !== undefined) {
+    if (typeof record.reconcileDeletes !== "boolean") {
+      return { ok: false, error: "reconcileDeletes deve ser booleano." };
+    }
+    opts.reconcileDeletes = record.reconcileDeletes;
+  }
+
+  if (record.reconcileMaxBatchesPerEntity !== undefined) {
+    if (
+      typeof record.reconcileMaxBatchesPerEntity !== "number" ||
+      !Number.isInteger(record.reconcileMaxBatchesPerEntity) ||
+      record.reconcileMaxBatchesPerEntity < 1 ||
+      record.reconcileMaxBatchesPerEntity > 500
+    ) {
+      return {
+        ok: false,
+        error: "reconcileMaxBatchesPerEntity deve ser um inteiro entre 1 e 500.",
+      };
+    }
+    opts.reconcileMaxBatchesPerEntity = record.reconcileMaxBatchesPerEntity;
   }
 
   if (record.entities !== undefined) {

@@ -2764,37 +2764,89 @@ async function queryTursoEpisodeSourcesInternal(
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return [];
 
-  const conds: string[] = [`"episode_id" = ?`];
+  const includeBlocked = Boolean(options?.includeBlocked);
+  const visCtx = includeBlocked ? null : await resolveTursoVisibilityContext(options);
+
+  const conds: string[] = [
+    `es."episode_id" = ?`,
+    `e."published" = 1`,
+    `a."archived_at" IS NULL`,
+  ];
   const args: InValue[] = [cleanEpId];
 
+  if (!includeBlocked) {
+    conds.push(`COALESCE(a."hidden", 0) = 0`);
+    conds.push(`UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`);
+  }
+
   if (!filters?.includeBroken) {
-    conds.push(`COALESCE("status", 'active') NOT IN ('broken', 'incomplete')`);
+    conds.push(`COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')`);
     conds.push(
-      `("provider" <> ? OR (COALESCE("name_path", '') <> '' AND COALESCE("url_path", '') <> ''))`,
+      `(es."provider" <> ? OR (COALESCE(es."name_path", '') <> '' AND COALESCE(es."url_path", '') <> ''))`,
     );
     args.push(ANITUBE22_PROVIDER);
   }
 
   if (filters?.lang) {
-    conds.push(`COALESCE("lang", 'sub') = ?`);
+    conds.push(`COALESCE(es."lang", 'sub') = ?`);
     args.push(normalizeSourceLang(filters.lang));
   }
 
   const res = await executeTursoQuery(
     `SELECT
-       "id", "episode_id", "provider", "external_id", "lang", "quality",
-       "priority", "status", "fail_count", "last_checked_at",
-       "name_path", "url_path", "img_url", "page_url", "direct_url", "resolved_at"
-     FROM "episode_sources"
+       es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
+       es."priority", es."status", es."fail_count", es."last_checked_at",
+       es."name_path", es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at",
+       a."id" AS "animeId",
+       a."anilistId" AS "animeAnilistId",
+       a."malId" AS "animeMalId",
+       a."kitsuId" AS "animeKitsuId",
+       a."country_of_origin" AS "animeCountryOfOrigin",
+       a."duplicate_of_id" AS "animeDuplicateOfId"
+     FROM "episode_sources" es
+     INNER JOIN "catalog_episode" e ON e."id" = es."episode_id"
+     INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
      WHERE ${conds.join(" AND ")}
-     ORDER BY "priority" ASC, "created_at" ASC`,
+     ORDER BY es."priority" ASC, es."created_at" ASC`,
     args,
     toQueryOpts(options),
   );
 
-  return (res.rows as unknown as RawTursoEpisodeSourceRow[]).map(
-    mapTursoSourceRowInternal,
-  );
+  const out: MappedTursoSourceInternal[] = [];
+  for (const raw of res.rows) {
+    const row = raw as unknown as RawTursoEpisodeSourceRow & {
+      animeId?: unknown;
+      animeAnilistId?: unknown;
+      animeMalId?: unknown;
+      animeKitsuId?: unknown;
+      animeCountryOfOrigin?: unknown;
+      animeDuplicateOfId?: unknown;
+    };
+    if (visCtx) {
+      const animeId = toStringOrEmpty(row.animeId);
+      if (
+        isPubliclyBlockedAnime(
+          {
+            id: animeId,
+            animeId,
+            animeAnilistId: toNullableInt(row.animeAnilistId),
+            animeMalId: toNullableInt(row.animeMalId),
+            animeKitsuId: toNullableInt(row.animeKitsuId),
+            countryOfOrigin: normalizeCountryOfOrigin(
+              toNullableString(row.animeCountryOfOrigin),
+            ),
+            duplicateOfId: toNullableString(row.animeDuplicateOfId),
+          },
+          visCtx,
+        )
+      ) {
+        continue;
+      }
+    }
+    out.push(mapTursoSourceRowInternal(row));
+  }
+
+  return out;
 }
 
 /**

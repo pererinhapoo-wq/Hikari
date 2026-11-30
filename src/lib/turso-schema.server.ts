@@ -7,12 +7,15 @@ import {
 import {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CONTROL_TABLES,
+  TURSO_EXPECTED_CATALOG_INDEXES,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+  type TursoPendingMigrationInfo,
 } from "@/lib/turso-catalog-config";
 
 export {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CONTROL_TABLES,
+  TURSO_EXPECTED_CATALOG_INDEXES,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
 };
 
@@ -203,8 +206,11 @@ export interface TursoSchemaInspectionResult {
   currentVersion: number;
   expectedVersion: number;
   appliedMigrations: Array<{ version: number; name: string; appliedAt: string }>;
+  pendingMigrations: TursoPendingMigrationInfo[];
   existingTables: string[];
   missingTables: string[];
+  existingIndexes: string[];
+  missingIndexes: string[];
   counts: Record<TursoPublicCatalogTable, number>;
 }
 
@@ -293,21 +299,32 @@ export async function inspectTursoCatalogSchema(
     timeoutMs: options?.timeoutMs,
   };
 
-  const tableRows = await executeTursoQuery(
-    `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
+  const masterRows = await executeTursoQuery(
+    `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
     [],
     queryOpts,
   );
-  const existingTables = tableRows.rows
-    .map((r) => String((r as Record<string, unknown>).name ?? ""))
-    .filter(Boolean);
+  const existingTables: string[] = [];
+  const existingIndexes: string[] = [];
+  for (const r of masterRows.rows) {
+    const rec = r as Record<string, unknown>;
+    const kind = String(rec.type ?? "");
+    const name = String(rec.name ?? "");
+    if (!name) continue;
+    if (kind === "table") existingTables.push(name);
+    if (kind === "index") existingIndexes.push(name);
+  }
   const tableSet = new Set(existingTables);
+  const indexSet = new Set(existingIndexes);
 
   const expectedAll = [
     ...TURSO_PUBLIC_CATALOG_TABLES,
     ...TURSO_CONTROL_TABLES,
   ];
   const missingTables = expectedAll.filter((name) => !tableSet.has(name));
+  const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
+    (name) => !indexSet.has(name),
+  );
 
   let appliedMigrations: Array<{
     version: number;
@@ -329,6 +346,13 @@ export async function inspectTursoCatalogSchema(
       };
     });
   }
+
+  const appliedVersionSet = new Set(
+    appliedMigrations.map((m) => m.version).filter((v) => Number.isInteger(v) && v > 0),
+  );
+  const pendingMigrations: TursoPendingMigrationInfo[] = TURSO_CATALOG_MIGRATIONS
+    .filter((m) => !appliedVersionSet.has(m.version))
+    .map((m) => ({ version: m.version, name: m.name }));
 
   const currentVersion =
     appliedMigrations.length > 0
@@ -358,6 +382,8 @@ export async function inspectTursoCatalogSchema(
 
   const schemaValid =
     missingTables.length === 0 &&
+    missingIndexes.length === 0 &&
+    pendingMigrations.length === 0 &&
     currentVersion >= LATEST_TURSO_CATALOG_SCHEMA_VERSION;
 
   return {
@@ -365,8 +391,11 @@ export async function inspectTursoCatalogSchema(
     currentVersion,
     expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
     appliedMigrations,
+    pendingMigrations,
     existingTables,
     missingTables,
+    existingIndexes,
+    missingIndexes,
     counts,
   };
 }

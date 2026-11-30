@@ -22,6 +22,40 @@ export const TURSO_CONTROL_TABLES = [
   "turso_sync_state",
 ] as const;
 
+export const TURSO_EXPECTED_CATALOG_INDEXES = [
+  "catalog_anime_anilist_idx",
+  "catalog_anime_mal_idx",
+  "catalog_anime_kitsu_idx",
+  "catalog_anime_title_norm_idx",
+  "idx_catalog_anime_hidden",
+  "catalog_anime_active_idx",
+  "idx_catalog_anime_popularity",
+  "idx_catalog_anime_trending",
+  "idx_catalog_anime_score",
+  "idx_catalog_anime_season_year",
+  "catalog_anime_country_of_origin_idx",
+  "catalog_anime_duplicate_of_id_idx",
+  "catalog_anime_updated_id_idx",
+  "catalog_season_anime_position_idx",
+  "catalog_episode_animeId_idx",
+  "catalog_episode_published_recent_idx",
+  "catalog_episode_updated_id_idx",
+  "episode_sources_ep",
+  "episode_sources_ep_lang_prio_idx",
+  "episode_sources_ep_prov_lang_url_uidx",
+  "idx_catalog_anime_id_alias_current_id",
+  "idx_catalog_anime_id_alias_anilist_dub",
+  "idx_catalog_anime_id_alias_mal_dub",
+  "idx_catalog_anime_id_alias_kitsu_dub",
+  "idx_catalog_anime_id_alias_identity_attr",
+  "anime_alias_norm_idx",
+] as const;
+
+export const TURSO_CATALOG_MIGRATION_MANIFEST = [
+  { version: 1, name: "0001_turso_public_catalog_core" },
+  { version: 2, name: "0002_turso_public_catalog_indexes" },
+] as const;
+
 export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 2;
 
 export type CatalogReadSource = "neon" | "turso";
@@ -29,6 +63,11 @@ export type CatalogReadSource = "neon" | "turso";
 export interface CatalogFeatureFlagEnv extends TursoEnvInput {
   HIKARI_CATALOG_READ_SOURCE?: string;
   TURSO_CATALOG_SYNC_ENABLED?: string;
+}
+
+export interface TursoPendingMigrationInfo {
+  version: number;
+  name: string;
 }
 
 export interface TursoCatalogReadinessResult {
@@ -40,6 +79,8 @@ export interface TursoCatalogReadinessResult {
   currentVersion: number;
   expectedVersion: number;
   missingTables: string[];
+  missingIndexes?: string[];
+  pendingMigrations?: TursoPendingMigrationInfo[];
   errorCode?: string;
   errorMessage?: string;
 }
@@ -202,8 +243,8 @@ export async function verifyTursoCatalogReadiness(
   }
 
   try {
-    const tableRes = await executeTursoQuery(
-      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'table' AND "name" NOT LIKE 'sqlite_%'`,
+    const masterRes = await executeTursoQuery(
+      `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%'`,
       [],
       {
         clientOverride: options?.clientOverride,
@@ -211,17 +252,27 @@ export async function verifyTursoCatalogReadiness(
         timeoutMs: options?.timeoutMs,
       },
     );
-    const existingSet = new Set(
-      tableRes.rows
-        .map((r) => String((r as Record<string, unknown>).name ?? ""))
-        .filter(Boolean),
+    const existingTablesSet = new Set<string>();
+    const existingIndexesSet = new Set<string>();
+    for (const row of masterRes.rows) {
+      const r = row as Record<string, unknown>;
+      const kind = String(r.type ?? "");
+      const name = String(r.name ?? "");
+      if (!name) continue;
+      if (kind === "table") existingTablesSet.add(name);
+      if (kind === "index") existingIndexesSet.add(name);
+    }
+
+    const missingTables = requiredTables.filter((t) => !existingTablesSet.has(t));
+    const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
+      (idx) => !existingIndexesSet.has(idx),
     );
-    const missingTables = requiredTables.filter((t) => !existingSet.has(t));
 
     let currentVersion = 0;
-    if (existingSet.has("_turso_migrations")) {
+    const appliedVersions = new Set<number>();
+    if (existingTablesSet.has("_turso_migrations")) {
       const migRes = await executeTursoQuery(
-        `SELECT MAX("version") AS "maxVersion" FROM "_turso_migrations"`,
+        `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
         [],
         {
           clientOverride: options?.clientOverride,
@@ -229,21 +280,34 @@ export async function verifyTursoCatalogReadiness(
           timeoutMs: options?.timeoutMs,
         },
       );
-      const rawMax = (migRes.rows[0] as Record<string, unknown> | undefined)
-        ?.maxVersion;
-      const parsed = Number(rawMax ?? 0);
-      currentVersion = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+      for (const row of migRes.rows) {
+        const ver = Number((row as Record<string, unknown>).version ?? 0);
+        if (Number.isInteger(ver) && ver > 0) {
+          appliedVersions.add(ver);
+          if (ver > currentVersion) currentVersion = ver;
+        }
+      }
     }
 
+    const pendingMigrations = TURSO_CATALOG_MIGRATION_MANIFEST.filter(
+      (m) => !appliedVersions.has(m.version),
+    ).map((m) => ({ version: m.version, name: m.name }));
+
     const schemaValid =
-      missingTables.length === 0 && currentVersion >= expectedVersion;
+      missingTables.length === 0 &&
+      missingIndexes.length === 0 &&
+      currentVersion >= expectedVersion &&
+      pendingMigrations.length === 0;
 
     if (!schemaValid) {
       const reasonParts: string[] = [];
       if (missingTables.length > 0) {
         reasonParts.push(`tabelas ausentes: ${missingTables.join(", ")}`);
       }
-      if (currentVersion < expectedVersion) {
+      if (missingIndexes.length > 0) {
+        reasonParts.push(`índices ausentes: ${missingIndexes.join(", ")}`);
+      }
+      if (currentVersion < expectedVersion || pendingMigrations.length > 0) {
         reasonParts.push(
           `versão de schema incompatível (atual=${currentVersion}, esperada>=${expectedVersion})`,
         );
@@ -257,6 +321,8 @@ export async function verifyTursoCatalogReadiness(
         currentVersion,
         expectedVersion,
         missingTables,
+        missingIndexes,
+        pendingMigrations,
         errorCode: "SCHEMA_NOT_READY",
         errorMessage: `Schema do Turso incompatível ou incompleto (${reasonParts.join("; ")}).`,
       };
@@ -271,6 +337,8 @@ export async function verifyTursoCatalogReadiness(
       currentVersion,
       expectedVersion,
       missingTables: [],
+      missingIndexes: [],
+      pendingMigrations: [],
     };
 
     if (canUseCache) {
@@ -296,6 +364,11 @@ export async function verifyTursoCatalogReadiness(
       currentVersion: 0,
       expectedVersion,
       missingTables: [...requiredTables],
+      missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      pendingMigrations: TURSO_CATALOG_MIGRATION_MANIFEST.map((m) => ({
+        version: m.version,
+        name: m.name,
+      })),
       errorCode:
         err instanceof TursoError
           ? err.code

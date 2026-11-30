@@ -360,6 +360,10 @@ function createMockNeonSql(
     const normalized = text.replace(/\s+/g, " ").trim();
 
     if (normalized.includes('FROM "catalog_anime"')) {
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.catalog_anime.filter((r) => idSet.has(String(r.id))) as T[];
+      }
       let rows = [...dataset.catalog_anime].sort((a, b) => {
         const cmpTs = String(a.updatedAt).localeCompare(String(b.updatedAt));
         return cmpTs !== 0 ? cmpTs : String(a.id).localeCompare(String(b.id));
@@ -378,6 +382,29 @@ function createMockNeonSql(
     }
 
     if (normalized.includes('FROM "catalog_season"')) {
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.catalog_season.filter((r) =>
+          idSet.has(String(r.animeId)),
+        ) as T[];
+      }
+      if (normalized.includes('ORDER BY "animeId" ASC, "number" ASC')) {
+        let rows = [...dataset.catalog_season].sort((a, b) => {
+          const cmpAnime = String(a.animeId).localeCompare(String(b.animeId));
+          return cmpAnime !== 0 ? cmpAnime : Number(a.number) - Number(b.number);
+        });
+        if (params.length === 3) {
+          const [animeId, num, limit] = params as [string, number, number];
+          rows = rows.filter(
+            (r) =>
+              String(r.animeId) > animeId ||
+              (String(r.animeId) === animeId && Number(r.number) > num),
+          );
+          return rows.slice(0, limit) as T[];
+        }
+        const [limit] = params as [number];
+        return rows.slice(0, limit) as T[];
+      }
       let rows = [...dataset.catalog_season].sort((a, b) => {
         const cmpTs = String(a.createdAt).localeCompare(String(b.createdAt));
         if (cmpTs !== 0) return cmpTs;
@@ -410,6 +437,12 @@ function createMockNeonSql(
       normalized.includes('FROM "catalog_episode"') &&
       !normalized.includes('FROM "episode_sources"')
     ) {
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.catalog_episode.filter((r) =>
+          idSet.has(String(r.id)),
+        ) as T[];
+      }
       let rows = [...dataset.catalog_episode].sort((a, b) => {
         const cmpTs = String(a.updatedAt).localeCompare(String(b.updatedAt));
         return cmpTs !== 0 ? cmpTs : String(a.id).localeCompare(String(b.id));
@@ -428,16 +461,50 @@ function createMockNeonSql(
     }
 
     if (normalized.includes('FROM "episode_sources"')) {
+      const epMap = new Map(
+        dataset.catalog_episode.map((ep) => [String(ep.id), ep]),
+      );
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.episode_sources.filter(
+          (s) => epMap.has(String(s.episode_id)) && idSet.has(String(s.id)),
+        ) as T[];
+      }
       const publishedEpIds = new Set(
         dataset.catalog_episode
           .filter((ep) => ep.published === true)
           .map((ep) => String(ep.id)),
       );
+      if (normalized.includes('ORDER BY es."id" ASC')) {
+        let rows = dataset.episode_sources
+          .filter((s) => publishedEpIds.has(String(s.episode_id)))
+          .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        if (params.length === 2) {
+          const [cursorId, limit] = params as [string, number];
+          rows = rows.filter((r) => String(r.id) > cursorId);
+          return rows.slice(0, limit) as T[];
+        }
+        const [limit] = params as [number];
+        return rows.slice(0, limit) as T[];
+      }
+      const computeSyncTs = (s: Record<string, unknown>) => {
+        const ep = epMap.get(String(s.episode_id));
+        const candidates = [
+          s.created_at,
+          s.last_checked_at,
+          s.resolved_at,
+          ep?.updatedAt,
+        ]
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+          .sort();
+        return candidates[candidates.length - 1] ?? String(s.created_at);
+      };
       let rows = dataset.episode_sources
         .filter((s) => publishedEpIds.has(String(s.episode_id)))
+        .map((s): Record<string, unknown> => ({ ...s, sync_cursor_ts: computeSyncTs(s) }))
         .sort((a, b) => {
-          const cmpTs = String(a.created_at).localeCompare(
-            String(b.created_at),
+          const cmpTs = String(a.sync_cursor_ts).localeCompare(
+            String(b.sync_cursor_ts),
           );
           return cmpTs !== 0 ? cmpTs : String(a.id).localeCompare(String(b.id));
         });
@@ -445,8 +512,8 @@ function createMockNeonSql(
         const [cursorTs, cursorId, limit] = params as [string, string, number];
         rows = rows.filter(
           (r) =>
-            String(r.created_at) > cursorTs ||
-            (String(r.created_at) === cursorTs && String(r.id) > cursorId),
+            String(r.sync_cursor_ts) > cursorTs ||
+            (String(r.sync_cursor_ts) === cursorTs && String(r.id) > cursorId),
         );
         return rows.slice(0, limit) as T[];
       }
@@ -455,6 +522,24 @@ function createMockNeonSql(
     }
 
     if (normalized.includes('FROM "catalog_anime_id_alias"')) {
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.catalog_anime_id_alias.filter((r) =>
+          idSet.has(String(r.old_id)),
+        ) as T[];
+      }
+      if (normalized.includes('ORDER BY "old_id" ASC')) {
+        let rows = [...dataset.catalog_anime_id_alias].sort((a, b) =>
+          String(a.old_id).localeCompare(String(b.old_id)),
+        );
+        if (params.length === 2) {
+          const [cursorId, limit] = params as [string, number];
+          rows = rows.filter((r) => String(r.old_id) > cursorId);
+          return rows.slice(0, limit) as T[];
+        }
+        const [limit] = params as [number];
+        return rows.slice(0, limit) as T[];
+      }
       let rows = [...dataset.catalog_anime_id_alias].sort((a, b) => {
         const cmpTs = String(a.updated_at).localeCompare(
           String(b.updated_at),
@@ -477,6 +562,12 @@ function createMockNeonSql(
     }
 
     if (normalized.includes('FROM "anime_alias"')) {
+      if (normalized.includes("ANY($1") && Array.isArray(params[0])) {
+        const idSet = new Set((params[0] as unknown[]).map(String));
+        return dataset.anime_alias.filter((r) =>
+          idSet.has(String(r.anime_id)),
+        ) as T[];
+      }
       let rows = [...dataset.anime_alias].sort((a, b) => {
         const cmpAnime = String(a.anime_id).localeCompare(String(b.anime_id));
         return cmpAnime !== 0
