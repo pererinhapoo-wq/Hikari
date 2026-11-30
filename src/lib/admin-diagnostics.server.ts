@@ -1,5 +1,6 @@
 import { dbSource, getSql } from "@/lib/db";
 import { pingRedisHealth } from "@/lib/redis";
+import { getCacheMetricsSnapshot } from "@/lib/cache-metrics";
 import type {
   CommandCenterDiagnosticsReport,
   DatabaseDiagnosticProbe,
@@ -334,5 +335,6 @@ export async function collectCommandCenterDiagnostics(): Promise<CommandCenterDi
     database,
     redis,
     runtime,
+    cacheMetrics: getCacheMetricsSnapshot(),
   };
 }

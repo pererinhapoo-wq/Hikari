@@ -123,6 +123,84 @@ export function CachePanel({
         </div>
       </div>
 
+      {/* Telemetria de Cache L1/L2 & Consultas aos Bancos */}
+      <section className="rounded-xl border border-[#262B36] bg-[#111318] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Layers className="size-4 text-[#8B5CF6]" />
+            <h3 className="text-xs font-mono font-semibold uppercase tracking-wider text-[#E5E7EB]">
+              Telemetria de Cache &amp; Consumo de Bancos (Servidor • Instância Atual)
+            </h3>
+          </div>
+          <span className="px-2 py-0.5 rounded text-[9px] font-mono font-semibold bg-[#181B22] text-[#10B981] border border-[#10B981]/30">
+            INSTRUMENTAÇÃO ATIVA
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">L1 Hits / Misses</span>
+            <div className="text-sm font-mono font-bold text-[#10B981]">
+              {diagnostics?.cacheMetrics ? `${diagnostics.cacheMetrics.l1Hits} / ${diagnostics.cacheMetrics.l1Misses}` : "0 / 0"}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">L2 Hits / Misses</span>
+            <div className="text-sm font-mono font-bold text-[#8B5CF6]">
+              {diagnostics?.cacheMetrics ? `${diagnostics.cacheMetrics.l2Hits} / ${diagnostics.cacheMetrics.l2Misses}` : "0 / 0"}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">Consultas Neon</span>
+            <div className="text-sm font-mono font-bold text-[#06B6D4]">
+              {diagnostics?.cacheMetrics?.dbQueriesByOrigin?.neon ?? 0}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">Consultas Turso</span>
+            <div className="text-sm font-mono font-bold text-[#3B82F6]">
+              {diagnostics?.cacheMetrics?.dbQueriesByOrigin?.turso ?? 0}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">Upstash Timeout</span>
+            <div className="text-sm font-mono font-bold text-[#F59E0B]">
+              {diagnostics?.cacheMetrics ? diagnostics.cacheMetrics.l2Timeouts : 0}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">Fallbacks DB</span>
+            <div className="text-sm font-mono font-bold text-[#EC4899]">
+              {diagnostics?.cacheMetrics ? diagnostics.cacheMetrics.fallbacks : 0}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#262B36] bg-[#181B22] p-3 space-y-1">
+            <span className="text-[10px] font-mono text-[#6B7280] uppercase block">Consultas Repetidas</span>
+            <div className="text-sm font-mono font-bold text-[#A855F7]">
+              {diagnostics?.cacheMetrics ? diagnostics.cacheMetrics.repeatedQueriesCount : 0}
+            </div>
+          </div>
+        </div>
+
+        {diagnostics?.cacheMetrics?.dbQueriesByDomain && (
+          <div className="space-y-2 pt-2 border-t border-[#262B36]">
+            <span className="text-[10px] font-mono uppercase tracking-wider text-[#9CA3AF]">
+              Consultas por Domínio (Acumulado na Instância)
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+              {Object.entries(diagnostics.cacheMetrics.dbQueriesByDomain).map(([domain, data]) => (
+                <div key={domain} className="rounded-lg border border-[#262B36] bg-[#181B22] p-2.5 space-y-0.5">
+                  <span className="text-[10px] font-mono text-[#9CA3AF] capitalize block">{domain.replace("_", " ")}</span>
+                  <div className="text-xs font-mono font-bold text-white">
+                    {data.count} <span className="text-[10px] text-[#6B7280] font-normal">({data.totalDurationMs}ms)</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* A. Cache Local do Navegador */}
       <section className="rounded-xl border border-[#262B36] bg-[#111318] p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">

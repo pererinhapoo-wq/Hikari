@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { adminMiddleware } from "@/lib/auth/middleware";
+import type { CacheMetricsCounters } from "@/lib/cache-metrics";
 
 export type DiagnosticStatus =
   | "SAUDÁVEL"
@@ -49,6 +50,7 @@ export interface CommandCenterDiagnosticsReport {
   database: DatabaseDiagnosticProbe;
   redis: RedisDiagnosticProbe;
   runtime: RuntimeDiagnosticSnapshot;
+  cacheMetrics: CacheMetricsCounters;
 }
 
 let inFlightDiagnostics: Promise<CommandCenterDiagnosticsReport> | null = null;
@@ -89,6 +91,30 @@ function buildUnexpectedFailureReport(): CommandCenterDiagnosticsReport {
       heapUsedMb: 0,
       heapTotalMb: 0,
       environment: "unknown",
+    },
+    cacheMetrics: {
+      l1Hits: 0,
+      l1Misses: 0,
+      l1Expirations: 0,
+      l1Errors: 0,
+      l2Hits: 0,
+      l2Misses: 0,
+      l2Expirations: 0,
+      l2Errors: 0,
+      l2Timeouts: 0,
+      fallbacks: 0,
+      dbQueriesByDomain: {
+        home: { count: 0, totalDurationMs: 0 },
+        hero: { count: 0, totalDurationMs: 0 },
+        trending: { count: 0, totalDurationMs: 0 },
+        catalog: { count: 0, totalDurationMs: 0 },
+        search: { count: 0, totalDurationMs: 0 },
+        recent: { count: 0, totalDurationMs: 0 },
+        calendar_daily: { count: 0, totalDurationMs: 0 },
+        calendar_weekly: { count: 0, totalDurationMs: 0 },
+        visibility: { count: 0, totalDurationMs: 0 },
+      },
+      dbQueriesByOrigin: { neon: 0, turso: 0, pglite: 0 },
     },
   };
 }

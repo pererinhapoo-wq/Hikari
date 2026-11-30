@@ -1,4 +1,5 @@
 import { Redis } from "@upstash/redis";
+import { ingestCacheDiagnosticEvent } from "@/lib/cache-metrics";
 import type { AnimeCreditsResult } from "@/lib/api";
 import type { DbCatalogAnimeRow } from "@/lib/catalog-server-overlay.server";
 import type {
@@ -7053,6 +7054,7 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
 
 export function emitCacheDiagnostic(input: CacheDiagnosticEvent): void {
   try {
+    ingestCacheDiagnosticEvent(input);
     const payload: Record<string, unknown> = {
       telemetry: true,
       layer: "hikari_cache_a1_4",
