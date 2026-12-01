@@ -75,11 +75,24 @@ function sanitizeRedisErrorMessage(err: unknown): {
         ? err
         : "Unknown Redis error";
 
-  if (restUrl) {
-    message = message.split(restUrl).join("[REDACTED_URL]");
+  const liveUrl =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL?.trim()
+      : undefined;
+  const liveToken =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+      : undefined;
+
+  for (const urlSecret of [restUrl, liveUrl]) {
+    if (urlSecret) {
+      message = message.split(urlSecret).join("[REDACTED_URL]");
+    }
   }
-  if (restToken) {
-    message = message.split(restToken).join("[REDACTED]");
+  for (const tokenSecret of [restToken, liveToken]) {
+    if (tokenSecret) {
+      message = message.split(tokenSecret).join("[REDACTED]");
+    }
   }
 
   const sanitized = message
@@ -133,23 +146,36 @@ function emitRedisTelemetry(
   }
 }
 
+export { sanitizeRedisErrorMessage };
+
 export function isRedisTimeoutError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   if (err.name === "TimeoutError" || err.name === "AbortError") return true;
   const msg = err.message || "";
   return (
     msg === "Redis timeout" ||
-    /\b(timeout|timed\s*out|etimedout)\b/i.test(msg)
+    /\b(timeout|timed\s*out|etimedout|aborted)\b/i.test(msg)
   );
 }
 
 async function withRedisTimeout<T>(
-  promise: Promise<T>,
+  promiseOrFactory: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   operation: string,
+  timeoutMs = REDIS_TIMEOUT_MS,
 ): Promise<T> {
+  const effectiveTimeoutMs =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : REDIS_TIMEOUT_MS;
   const start = performance.now();
   let timerId: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  const controller = new AbortController();
+
+  const promise =
+    typeof promiseOrFactory === "function"
+      ? promiseOrFactory(controller.signal)
+      : promiseOrFactory;
 
   void promise.catch(() => {});
 
@@ -159,8 +185,10 @@ async function withRedisTimeout<T>(
       new Promise<never>((_, reject) => {
         timerId = setTimeout(() => {
           timedOut = true;
-          reject(new Error("Redis timeout"));
-        }, REDIS_TIMEOUT_MS);
+          const timeoutError = new Error("Redis timeout");
+          controller.abort(timeoutError);
+          reject(timeoutError);
+        }, effectiveTimeoutMs);
       }),
     ]);
     const durationMs = Math.round(performance.now() - start);
@@ -175,6 +203,9 @@ async function withRedisTimeout<T>(
       isTimeout ? "timeout" : "error",
       err,
     );
+    if (timedOut && !isRedisTimeoutError(err)) {
+      throw new Error("Redis timeout", { cause: err });
+    }
     throw err;
   } finally {
     if (timerId !== undefined) {
@@ -3316,13 +3347,78 @@ export type ProgressRecordPayload = {
   updated_at?: string;
 };
 
-const PROGRESS_TTL_SEC = 604800; // 7 dias
-const PROGRESS_DIRTY_SET_KEY = "prog:dirty";
-const PROGRESS_PROC_KEY_PREFIX = "prog:proc:";
-const PROGRESS_LEASES_KEY = "prog:proc:leases";
-const LEGACY_PROGRESS_QUEUE_KEY = "prog:queue";
+export type ProgressQueueRedisClient = Pick<
+  Redis,
+  "eval" | "hgetall" | "pipeline"
+>;
 
-const RECORD_PROGRESS_SCRIPT = `
+export type ProgressQueueRedisOptions = {
+  redisOverride?: ProgressQueueRedisClient | null;
+  nowMs?: number;
+  leaseTtlMs?: number;
+  batchId?: string;
+  timeoutMs?: number;
+  requireRedis?: boolean;
+};
+
+export type ProgressLeaseRecoveryBatchReport = {
+  batchId: string;
+  status: "recovered" | "missing_list" | "empty_list";
+  recoveredCount: number;
+};
+
+export type ProgressLeaseRecoveryResult = {
+  ok: boolean;
+  recoveredBatches: number;
+  recoveredItems: number;
+  inconsistencies: ProgressLeaseRecoveryBatchReport[];
+  batches: ProgressLeaseRecoveryBatchReport[];
+  error?: string;
+};
+
+export type DrainedProgressItem = {
+  userKey: string;
+  episodeId: string;
+  position: number;
+  duration: number;
+  updated_at: string;
+};
+
+export type DrainProgressResult = {
+  batchId: string;
+  items: DrainedProgressItem[];
+  hasProcessingBatch?: boolean;
+  missingHashes?: string[];
+  malformedEntries?: string[];
+  recovery?: ProgressLeaseRecoveryResult;
+};
+
+export type AckDrainedProgressResult = {
+  acked: boolean;
+  reason:
+    | "ok"
+    | "invalid_batch"
+    | "missing_lease"
+    | "expired_lease"
+    | "redis_error";
+  deletedList?: number;
+  removedLease?: number;
+};
+
+export type RequeueProgressResult = {
+  requeued: boolean;
+  count: number;
+  reason: "ok" | "missing_lease" | "empty" | "redis_error";
+};
+
+const PROGRESS_TTL_SEC = 604800; // 7 dias
+export const PROGRESS_LEASE_TTL_MS = 300_000; // 5 minutos
+export const PROGRESS_DIRTY_SET_KEY = "prog:dirty";
+export const PROGRESS_PROC_KEY_PREFIX = "prog:proc:";
+export const PROGRESS_LEASES_KEY = "prog:proc:leases";
+export const LEGACY_PROGRESS_QUEUE_KEY = "prog:queue";
+
+export const RECORD_PROGRESS_SCRIPT = `
 local rl = redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]), "NX")
 if not rl then
   return 0
@@ -3333,10 +3429,39 @@ redis.call("SADD", KEYS[3], ARGV[7])
 return 1
 `;
 
-const DRAIN_TO_PROCESSING_SCRIPT = `
+export const MIGRATE_LEGACY_PROGRESS_QUEUE_SCRIPT = `
+local legacyKey = KEYS[1]
+local dirtyKey = KEYS[2]
+local limit = tonumber(ARGV[1]) or 500
+
+local items = redis.call("LRANGE", legacyKey, 0, limit - 1)
+if not items or #items == 0 then
+  return 0
+end
+
+for i = 1, #items do
+  local m = items[i]
+  if type(m) == "string" and m ~= "" then
+    redis.call("SADD", dirtyKey, m)
+  end
+end
+redis.call("LTRIM", legacyKey, #items, -1)
+return #items
+`;
+
+// Move identificadores de prog:dirty para prog:proc:<batchId> e registra o lease
+// atomicamente na mesma execução Lua, SEM TTL destrutivo na lista de processamento.
+export const DRAIN_TO_PROCESSING_SCRIPT = `
 local dirtyKey = KEYS[1]
 local procKey = KEYS[2]
+local leasesKey = KEYS[3]
 local limit = tonumber(ARGV[1]) or 500
+local batchId = ARGV[2]
+local leaseExpiresAt = tonumber(ARGV[3])
+
+if not batchId or batchId == "" or not leaseExpiresAt then
+  return redis.error_reply("INVALID_DRAIN_ARGS")
+end
 
 local members = redis.call("SRANDMEMBER", dirtyKey, limit)
 if not members or #members == 0 then
@@ -3347,11 +3472,170 @@ local out = {}
 for i = 1, #members do
   local m = members[i]
   redis.call("SREM", dirtyKey, m)
-  redis.call("RPUSH", procKey, m)
-  out[#out + 1] = m
+  if type(m) == "string" and m ~= "" then
+    redis.call("RPUSH", procKey, m)
+    out[#out + 1] = m
+  end
 end
-redis.call("EXPIRE", procKey, 300)
+
+if #out > 0 then
+  redis.call("ZADD", leasesKey, leaseExpiresAt, batchId)
+end
+
 return out
+`;
+
+// Recuperação atômica de leases expirados:
+// 1. Identifica leases vencidos em prog:proc:leases
+// 2. Localiza prog:proc:<batchId>
+// 3. Lê todos os identificadores existentes
+// 4. Reintroduz os identificadores em prog:dirty via SADD
+// 5. Exclui a lista antiga somente após a reinserção
+// 6. Remove o lease correspondente e reporta inconsistências (lista vazia/inexistente)
+export const RECOVER_EXPIRED_LEASES_SCRIPT = `
+local leasesKey = KEYS[1]
+local dirtyKey = KEYS[2]
+local now = tonumber(ARGV[1])
+local procPrefix = ARGV[2]
+
+if not now or not procPrefix or procPrefix == "" then
+  return redis.error_reply("INVALID_RECOVERY_ARGS")
+end
+
+local expired = redis.call("ZRANGEBYSCORE", leasesKey, "-inf", now)
+if not expired or #expired == 0 then
+  return {}
+end
+
+local results = {}
+for i = 1, #expired do
+  local batchId = expired[i]
+  local procKey = procPrefix .. batchId
+  local existed = redis.call("EXISTS", procKey)
+  local items = {}
+  if existed == 1 then
+    items = redis.call("LRANGE", procKey, 0, -1)
+  end
+
+  local validItems = {}
+  if items and #items > 0 then
+    for j = 1, #items do
+      local m = items[j]
+      if type(m) == "string" and m ~= "" then
+        validItems[#validItems + 1] = m
+      end
+    end
+  end
+
+  local recoveredCount = 0
+  if #validItems > 0 then
+    local chunkSize = 200
+    for idx = 1, #validItems, chunkSize do
+      local endIdx = math.min(idx + chunkSize - 1, #validItems)
+      redis.call("SADD", dirtyKey, unpack(validItems, idx, endIdx))
+    end
+    recoveredCount = #validItems
+  end
+
+  local status = "recovered"
+  if existed == 0 then
+    status = "missing_list"
+  elseif recoveredCount == 0 then
+    status = "empty_list"
+  end
+
+  if existed == 1 then
+    redis.call("DEL", procKey)
+  end
+
+  redis.call("ZREM", leasesKey, batchId)
+
+  results[#results + 1] = batchId
+  results[#results + 1] = status
+  results[#results + 1] = tostring(recoveredCount)
+end
+
+return results
+`;
+
+// ACK atômico protegido por validação de lease:
+// Só remove prog:proc:<batchId> e o lease se o batchId ainda possuir lease válido (> now).
+export const ACK_DRAINED_PROGRESS_SCRIPT = `
+local leasesKey = KEYS[1]
+local procKey = KEYS[2]
+local batchId = ARGV[1]
+local now = tonumber(ARGV[2])
+
+if not batchId or batchId == "" or not now then
+  return redis.error_reply("INVALID_ACK_ARGS")
+end
+
+local leaseScore = redis.call("ZSCORE", leasesKey, batchId)
+if not leaseScore then
+  return {"rejected", "missing_lease"}
+end
+
+local expiresAt = tonumber(leaseScore)
+if not expiresAt or expiresAt <= now then
+  return {"rejected", "expired_lease"}
+end
+
+local deletedList = redis.call("DEL", procKey)
+local removedLease = redis.call("ZREM", leasesKey, batchId)
+return {"acked", tostring(deletedList), tostring(removedLease)}
+`;
+
+// Re-enfileiramento atômico em caso de falha na persistência:
+// Só re-enfileira e remove procKey/lease se o lote ainda estiver sob responsabilidade deste batchId.
+// Executa SADD em prog:dirty ANTES de excluir prog:proc:<batchId> e o lease.
+export const REQUEUE_PROGRESS_BATCH_SCRIPT = `
+local leasesKey = KEYS[1]
+local procKey = KEYS[2]
+local dirtyKey = KEYS[3]
+local batchId = ARGV[1]
+
+if not batchId or batchId == "" then
+  return {"rejected", "invalid_batch"}
+end
+
+local leaseScore = redis.call("ZSCORE", leasesKey, batchId)
+if not leaseScore then
+  return {"rejected", "missing_lease"}
+end
+
+local procItems = redis.call("LRANGE", procKey, 0, -1)
+local seen = {}
+local toRequeue = {}
+
+if procItems and #procItems > 0 then
+  for i = 1, #procItems do
+    local m = procItems[i]
+    if type(m) == "string" and m ~= "" and not seen[m] then
+      seen[m] = true
+      toRequeue[#toRequeue + 1] = m
+    end
+  end
+end
+
+for i = 2, #ARGV do
+  local m = ARGV[i]
+  if type(m) == "string" and m ~= "" and not seen[m] then
+    seen[m] = true
+    toRequeue[#toRequeue + 1] = m
+  end
+end
+
+if #toRequeue > 0 then
+  local chunkSize = 200
+  for idx = 1, #toRequeue, chunkSize do
+    local endIdx = math.min(idx + chunkSize - 1, #toRequeue)
+    redis.call("SADD", dirtyKey, unpack(toRequeue, idx, endIdx))
+  end
+end
+
+redis.call("DEL", procKey)
+redis.call("ZREM", leasesKey, batchId)
+return {"requeued", tostring(#toRequeue)}
 `;
 
 const _CLEANUP_DRAINED_HASH_SCRIPT = `
@@ -3367,8 +3651,158 @@ const inMemoryProgressStore = new Map<
   { position: string; duration: string; event: string; updated_at: string }
 >();
 const inMemoryDirtySet = new Set<string>();
-const inMemoryProcessingMap = new Map<string, { items: string[]; expiresAt: number }>();
+const inMemoryProcessingMap = new Map<
+  string,
+  { items: string[]; expiresAt: number }
+>();
 const inMemoryRateLimit = new Map<string, number>();
+
+export function resetInMemoryProgressQueueForTests(): void {
+  inMemoryProgressStore.clear();
+  inMemoryDirtySet.clear();
+  inMemoryProcessingMap.clear();
+  inMemoryRateLimit.clear();
+}
+
+export const PROGRESS_QUEUE_MUTATION_RETRY_CONFIG = false as const;
+export const PROGRESS_QUEUE_READ_RETRY_CONFIG = {
+  retries: 1,
+  backoff: () => 100,
+} as const;
+
+export class ProgressRedisUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ProgressRedisUnavailableError";
+  }
+}
+
+export function isProgressRedisRequired(requireRedisOverride?: boolean): boolean {
+  if (requireRedisOverride !== undefined) {
+    return requireRedisOverride;
+  }
+  const explicit =
+    typeof process !== "undefined"
+      ? process.env.HIKARI_PROGRESS_REQUIRE_REDIS?.trim().toLowerCase()
+      : undefined;
+  if (explicit === "true") return true;
+  if (explicit === "false") return false;
+  return typeof process !== "undefined" && process.env.NODE_ENV === "production";
+}
+
+type ProgressRedisAccess =
+  | { kind: "override"; client: ProgressQueueRedisClient }
+  | {
+      kind: "upstash";
+      createClient: (
+        mode: "mutation" | "read",
+        signal: AbortSignal,
+      ) => ProgressQueueRedisClient;
+    }
+  | { kind: "unconfigured" };
+
+function resolveProgressRedisCredentials(): {
+  url?: string;
+  token?: string;
+  partial: boolean;
+} {
+  const envUrl =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL?.trim()
+      : undefined;
+  const envToken =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+      : undefined;
+  const url = envUrl || restUrl;
+  const token = envToken || restToken;
+  const partial = Boolean(url) !== Boolean(token);
+  return { url, token, partial };
+}
+
+function createProgressUpstashClient(
+  url: string,
+  token: string,
+  mode: "mutation" | "read",
+  signal: AbortSignal,
+): ProgressQueueRedisClient {
+  try {
+    return new Redis({
+      url,
+      token,
+      enableAutoPipelining: false,
+      retry:
+        mode === "mutation"
+          ? PROGRESS_QUEUE_MUTATION_RETRY_CONFIG
+          : { ...PROGRESS_QUEUE_READ_RETRY_CONFIG },
+      // Função de signal é obrigatória no @upstash/redis@1.41.1 para relançar
+      // o AbortError em vez de sintetizar `{ result: null }`.
+      signal: () => signal,
+    });
+  } catch (err) {
+    throw new ProgressRedisUnavailableError(
+      "Falha ao inicializar cliente Upstash Redis para a fila de progresso.",
+      { cause: err },
+    );
+  }
+}
+
+function resolveProgressRedisAccess(
+  override?: ProgressQueueRedisClient | null,
+): ProgressRedisAccess {
+  if (override !== undefined) {
+    return override === null
+      ? { kind: "unconfigured" }
+      : { kind: "override", client: override };
+  }
+  if (typeof window !== "undefined") {
+    return { kind: "unconfigured" };
+  }
+
+  const { url, token, partial } = resolveProgressRedisCredentials();
+  if (partial) {
+    throw new ProgressRedisUnavailableError(
+      "Configuração parcial de Upstash Redis para fila de progresso.",
+    );
+  }
+  if (!url || !token) {
+    return { kind: "unconfigured" };
+  }
+
+  return {
+    kind: "upstash",
+    createClient: (mode, signal) =>
+      createProgressUpstashClient(url, token, mode, signal),
+  };
+}
+
+async function runProgressRedisCall<T>(
+  access: Exclude<ProgressRedisAccess, { kind: "unconfigured" }>,
+  mode: "mutation" | "read",
+  operation: string,
+  fn: (client: ProgressQueueRedisClient) => Promise<T>,
+  timeoutMs?: number,
+): Promise<T> {
+  return withRedisTimeout(
+    (signal) => {
+      const client =
+        access.kind === "override"
+          ? access.client
+          : access.createClient(mode, signal);
+      return fn(client);
+    },
+    operation,
+    timeoutMs,
+  );
+}
+
+function generateProgressBatchId(nowMs: number): string {
+  const randomPart =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+      : `${Math.random().toString(36).slice(2, 10)}${Math.random().toString(36).slice(2, 6)}`;
+  return `b-${nowMs}-${randomPart}`;
+}
 
 export function splitProgressQueueEntry(
   entry: string,
@@ -3383,41 +3817,61 @@ export function splitProgressQueueEntry(
 
 export async function recordProgressInRedis(
   payload: ProgressRecordPayload,
-): Promise<{ accepted: boolean }> {
+  options?: Pick<
+    ProgressQueueRedisOptions,
+    "redisOverride" | "nowMs" | "timeoutMs" | "requireRedis"
+  >,
+): Promise<{ accepted: boolean; storage?: "redis" | "memory" }> {
   const { userKey, episodeId, position, duration, event } = payload;
-  const nowIso = payload.updated_at || new Date().toISOString();
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = payload.updated_at || new Date(nowMs).toISOString();
   const rlKey = `prog:rl:${userKey}`;
   const hashKey = `prog:${userKey}:${episodeId}`;
   const queueVal = `${userKey}|${episodeId}`;
+  const access = resolveProgressRedisAccess(options?.redisOverride);
 
-  if (redisClient && typeof window === "undefined") {
+  if (access.kind !== "unconfigured") {
     try {
-      const res = await withRedisTimeout(
-        redisClient.eval<string[], number>(
-          RECORD_PROGRESS_SCRIPT,
-          [rlKey, hashKey, PROGRESS_DIRTY_SET_KEY],
-          [
-            "5",
-            String(position),
-            String(duration),
-            event,
-            nowIso,
-            String(PROGRESS_TTL_SEC),
-            queueVal,
-          ],
-        ),
+      const res = await runProgressRedisCall(
+        access,
+        "mutation",
         "recordProgressInRedis",
+        (client) =>
+          client.eval<string[], number>(
+            RECORD_PROGRESS_SCRIPT,
+            [rlKey, hashKey, PROGRESS_DIRTY_SET_KEY],
+            [
+              "5",
+              String(position),
+              String(duration),
+              event,
+              nowIso,
+              String(PROGRESS_TTL_SEC),
+              queueVal,
+            ],
+          ),
+        options?.timeoutMs,
       );
-      return { accepted: Number(res) === 1 };
+      return { accepted: Number(res) === 1, storage: "redis" };
     } catch (err) {
-      console.warn("[redis] Falha ao gravar progresso no Redis:", err);
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.error(
+        "[redis] Falha ao gravar progresso no Redis configurado:",
+        errorMessage,
+      );
+      throw err;
     }
   }
 
-  const nowMs = Date.now();
+  if (isProgressRedisRequired(options?.requireRedis)) {
+    throw new ProgressRedisUnavailableError(
+      "Redis obrigatório para persistência da fila de progresso não está configurado.",
+    );
+  }
+
   const lastTime = inMemoryRateLimit.get(userKey) || 0;
   if (nowMs - lastTime < 5000) {
-    return { accepted: false };
+    return { accepted: false, storage: "memory" };
   }
   inMemoryRateLimit.set(userKey, nowMs);
   inMemoryProgressStore.set(hashKey, {
@@ -3427,20 +3881,32 @@ export async function recordProgressInRedis(
     updated_at: nowIso,
   });
   inMemoryDirtySet.add(queueVal);
-  return { accepted: true };
+  return { accepted: true, storage: "memory" };
 }
 
 export async function getProgressFromRedis(
   userKey: string,
   episodeId: string,
+  options?: Pick<ProgressQueueRedisOptions, "redisOverride" | "timeoutMs">,
 ): Promise<{ position: number; duration: number } | null> {
   const hashKey = `prog:${userKey}:${episodeId}`;
+  let access: ProgressRedisAccess = { kind: "unconfigured" };
+  try {
+    access = resolveProgressRedisAccess(options?.redisOverride);
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Falha de configuração ao ler progresso do Redis:", errorMessage);
+    return null;
+  }
 
-  if (redisClient && typeof window === "undefined") {
+  if (access.kind !== "unconfigured") {
     try {
-      const data = await withRedisTimeout(
-        redisClient.hgetall<Record<string, string>>(hashKey),
+      const data = await runProgressRedisCall(
+        access,
+        "read",
         "getProgressFromRedis",
+        (client) => client.hgetall<Record<string, string>>(hashKey),
+        options?.timeoutMs,
       );
       if (data && data.position !== undefined) {
         return {
@@ -3448,8 +3914,11 @@ export async function getProgressFromRedis(
           duration: Math.max(0, parseInt(String(data.duration), 10) || 0),
         };
       }
+      return null;
     } catch (err) {
-      console.warn("[redis] Falha ao ler progresso do Redis:", err);
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.warn("[redis] Falha ao ler progresso do Redis:", errorMessage);
+      return null;
     }
   }
 
@@ -3463,117 +3932,251 @@ export async function getProgressFromRedis(
   return null;
 }
 
+export async function recoverExpiredProgressLeases(
+  options?: Pick<
+    ProgressQueueRedisOptions,
+    "redisOverride" | "nowMs" | "timeoutMs"
+  >,
+): Promise<ProgressLeaseRecoveryResult> {
+  if (typeof window !== "undefined") {
+    return {
+      ok: true,
+      recoveredBatches: 0,
+      recoveredItems: 0,
+      inconsistencies: [],
+      batches: [],
+    };
+  }
+
+  const now = options?.nowMs ?? Date.now();
+  const access = resolveProgressRedisAccess(options?.redisOverride);
+
+  if (access.kind !== "unconfigured") {
+    try {
+      const raw = await runProgressRedisCall(
+        access,
+        "mutation",
+        "recoverExpiredProgressLeases",
+        (client) =>
+          client.eval<string[], unknown[]>(
+            RECOVER_EXPIRED_LEASES_SCRIPT,
+            [PROGRESS_LEASES_KEY, PROGRESS_DIRTY_SET_KEY],
+            [String(now), PROGRESS_PROC_KEY_PREFIX],
+          ),
+        options?.timeoutMs,
+      );
+
+      if (!Array.isArray(raw)) {
+        const message =
+          "Resposta inesperada do script Lua de recuperação de leases de progresso.";
+        console.error("[redis]", message);
+        return {
+          ok: false,
+          recoveredBatches: 0,
+          recoveredItems: 0,
+          inconsistencies: [],
+          batches: [],
+          error: message,
+        };
+      }
+
+      const batches: ProgressLeaseRecoveryBatchReport[] = [];
+      const inconsistencies: ProgressLeaseRecoveryBatchReport[] = [];
+      let recoveredItems = 0;
+
+      for (let i = 0; i + 2 < raw.length; i += 3) {
+        const batchId = String(raw[i] ?? "");
+        const statusRaw = String(raw[i + 1] ?? "recovered");
+        const status: ProgressLeaseRecoveryBatchReport["status"] =
+          statusRaw === "missing_list" || statusRaw === "empty_list"
+            ? statusRaw
+            : "recovered";
+        const recoveredCount = Math.max(0, Number(raw[i + 2]) || 0);
+
+        const report: ProgressLeaseRecoveryBatchReport = {
+          batchId,
+          status,
+          recoveredCount,
+        };
+        batches.push(report);
+        recoveredItems += recoveredCount;
+
+        if (status !== "recovered") {
+          inconsistencies.push(report);
+          console.warn(
+            `[redis] Inconsistência detectada ao recuperar lote expirado (${status}):`,
+            { batchId, procKey: `${PROGRESS_PROC_KEY_PREFIX}${batchId}`, status },
+          );
+        }
+      }
+
+      return {
+        ok: true,
+        recoveredBatches: batches.length,
+        recoveredItems,
+        inconsistencies,
+        batches,
+      };
+    } catch (err) {
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.error(
+        "[redis] Falha ao recuperar leases expirados da fila de progresso (leases preservados):",
+        errorMessage,
+      );
+      return {
+        ok: false,
+        recoveredBatches: 0,
+        recoveredItems: 0,
+        inconsistencies: [],
+        batches: [],
+        error: errorMessage,
+      };
+    }
+  }
+
+  const batches: ProgressLeaseRecoveryBatchReport[] = [];
+  const inconsistencies: ProgressLeaseRecoveryBatchReport[] = [];
+  let recoveredItems = 0;
+
+  for (const [batchId, entry] of Array.from(inMemoryProcessingMap.entries())) {
+    if (entry.expiresAt > now) continue;
+    const validItems = entry.items.filter((m) => typeof m === "string" && m.length > 0);
+    for (const item of validItems) {
+      inMemoryDirtySet.add(item);
+    }
+    inMemoryProcessingMap.delete(batchId);
+    const status: ProgressLeaseRecoveryBatchReport["status"] =
+      validItems.length === 0 ? "empty_list" : "recovered";
+    const report: ProgressLeaseRecoveryBatchReport = {
+      batchId,
+      status,
+      recoveredCount: validItems.length,
+    };
+    batches.push(report);
+    recoveredItems += validItems.length;
+    if (status !== "recovered") {
+      inconsistencies.push(report);
+      console.warn(
+        `[redis] Inconsistência detectada ao recuperar lote em memória (${status}):`,
+        { batchId },
+      );
+    }
+  }
+
+  return {
+    ok: true,
+    recoveredBatches: batches.length,
+    recoveredItems,
+    inconsistencies,
+    batches,
+  };
+}
+
 export async function drainProgressFromQueue(
   limit = 500,
-): Promise<{
-  batchId: string;
-  items: Array<{
-    userKey: string;
-    episodeId: string;
-    position: number;
-    duration: number;
-    updated_at: string;
-  }>;
-}> {
+  options?: ProgressQueueRedisOptions,
+): Promise<DrainProgressResult> {
   if (typeof window !== "undefined") {
-    return { batchId: "client", items: [] };
+    return { batchId: "client", items: [], hasProcessingBatch: false };
   }
 
   const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
-  const batchId = `b-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const now = options?.nowMs ?? Date.now();
+  const leaseTtlMs = Math.max(
+    1_000,
+    Math.floor(options?.leaseTtlMs ?? PROGRESS_LEASE_TTL_MS),
+  );
+  const batchId = options?.batchId?.trim() || generateProgressBatchId(now);
   const procKey = `${PROGRESS_PROC_KEY_PREFIX}${batchId}`;
-  const now = Date.now();
   const rawItems: string[] = [];
+  const access = resolveProgressRedisAccess(options?.redisOverride);
+  let recovery: ProgressLeaseRecoveryResult | undefined;
+  let hasProcessingBatch = false;
 
-  if (redisClient) {
-    try {
-      // 1. Recuperar lotes abandonados cujos leases expiraram
-      const expiredLeases = await withRedisTimeout(
-        redisClient.zrange<string[]>(PROGRESS_LEASES_KEY, 0, now, { byScore: true }),
-        "drainProgressFromQueue.getExpiredLeases",
-      ).catch(() => [] as string[]);
-
-      if (Array.isArray(expiredLeases) && expiredLeases.length > 0) {
-        const pipeRec = redisClient.pipeline();
-        for (const oldBatchId of expiredLeases) {
-          const oldProcKey = `${PROGRESS_PROC_KEY_PREFIX}${oldBatchId}`;
-          pipeRec.lrange(oldProcKey, 0, -1);
-          pipeRec.del(oldProcKey);
-          pipeRec.zrem(PROGRESS_LEASES_KEY, oldBatchId);
-        }
-        const recResults = await withRedisTimeout(
-          pipeRec.exec<Array<string[] | number | null>>(),
-          "drainProgressFromQueue.recoverExpired",
-        ).catch(() => [] as any[]);
-
-        const recoveredItems: string[] = [];
-        for (const res of recResults) {
-          if (Array.isArray(res)) {
-            for (const item of res) {
-              if (typeof item === "string" && item) recoveredItems.push(item);
-            }
-          }
-        }
-        if (recoveredItems.length > 0) {
-          const pipeReadd = redisClient.pipeline();
-          for (const item of recoveredItems) {
-            pipeReadd.sadd(PROGRESS_DIRTY_SET_KEY, item);
-          }
-          await withRedisTimeout(pipeReadd.exec(), "drainProgressFromQueue.readdRecovered").catch(() => {});
-        }
-      }
-
-      // 1.5 Drenar eventual fila legada prog:queue se existir
-      const legacyPopped = await withRedisTimeout(
-        redisClient.lrange<string[]>(LEGACY_PROGRESS_QUEUE_KEY, 0, safeLimit - 1),
-        "drainProgressFromQueue.legacyRead",
-      ).catch(() => [] as string[]);
-      if (Array.isArray(legacyPopped) && legacyPopped.length > 0) {
-        const pipeLegacy = redisClient.pipeline();
-        pipeLegacy.ltrim(LEGACY_PROGRESS_QUEUE_KEY, legacyPopped.length, -1);
-        for (const item of legacyPopped) {
-          if (typeof item === "string" && item) rawItems.push(item);
-        }
-        await withRedisTimeout(pipeLegacy.exec(), "drainProgressFromQueue.legacyDrain").catch(() => {});
-      }
-
-      // 2. Mover lote de prog:dirty para procKey via Lua atomica
-      const moved = await withRedisTimeout(
-        redisClient.eval<string[], string[]>(
-          DRAIN_TO_PROCESSING_SCRIPT,
-          [PROGRESS_DIRTY_SET_KEY, procKey],
-          [String(safeLimit)],
-        ),
-        "drainProgressFromQueue.evalDrain",
-      ).catch(() => [] as string[]);
-
-      if (Array.isArray(moved)) {
-        for (const item of moved) {
-          if (typeof item === "string" && item) rawItems.push(item);
-        }
-      }
-
-      if (rawItems.length > 0) {
-        await withRedisTimeout(
-          redisClient.zadd(PROGRESS_LEASES_KEY, { score: now + 300000, member: batchId }),
-          "drainProgressFromQueue.setLease",
-        ).catch(() => {});
-      }
-    } catch (err) {
-      console.warn("[redis] Falha ao drenar fila de progresso com duas fases:", err);
+  if (access.kind !== "unconfigured") {
+    // 1. Recuperar atomicamente lotes abandonados cujos leases expiraram
+    recovery = await recoverExpiredProgressLeases({
+      redisOverride: options?.redisOverride,
+      nowMs: now,
+      timeoutMs: options?.timeoutMs,
+    });
+    if (!recovery.ok) {
+      throw new Error(
+        recovery.error || "Redis indisponível durante recuperação da fila de progresso",
+      );
     }
+
+    // 1.5 Migrar eventual fila legada prog:queue atomicamente para prog:dirty antes do dreno
+    try {
+      await runProgressRedisCall(
+        access,
+        "mutation",
+        "drainProgressFromQueue.migrateLegacy",
+        (client) =>
+          client.eval<string[], number>(
+            MIGRATE_LEGACY_PROGRESS_QUEUE_SCRIPT,
+            [LEGACY_PROGRESS_QUEUE_KEY, PROGRESS_DIRTY_SET_KEY],
+            [String(safeLimit)],
+          ),
+        options?.timeoutMs,
+      );
+    } catch (err) {
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.warn(
+        "[redis] Aviso ao verificar/migrar fila legada prog:queue:",
+        errorMessage,
+      );
+    }
+
+    // 2. Mover lote de prog:dirty para procKey + registrar lease atomicamente via Lua (sem retry automático)
+    const leaseExpiresAt = now + leaseTtlMs;
+    const moved = await runProgressRedisCall(
+      access,
+      "mutation",
+      "drainProgressFromQueue.evalDrain",
+      (client) =>
+        client.eval<string[], string[]>(
+          DRAIN_TO_PROCESSING_SCRIPT,
+          [PROGRESS_DIRTY_SET_KEY, procKey, PROGRESS_LEASES_KEY],
+          [String(safeLimit), batchId, String(leaseExpiresAt)],
+        ),
+      options?.timeoutMs,
+    );
+
+    if (Array.isArray(moved)) {
+      for (const item of moved) {
+        if (typeof item === "string" && item) rawItems.push(item);
+      }
+    }
+
+    hasProcessingBatch = rawItems.length > 0;
   } else {
-    // Fallback em memória
+    // Fallback em memória (somente quando Redis não está configurado)
+    recovery = await recoverExpiredProgressLeases({
+      redisOverride: null,
+      nowMs: now,
+    });
     for (const item of inMemoryDirtySet) {
       if (rawItems.length >= safeLimit) break;
       rawItems.push(item);
       inMemoryDirtySet.delete(item);
     }
-    inMemoryProcessingMap.set(batchId, { items: rawItems, expiresAt: now + 300000 });
+    if (rawItems.length > 0) {
+      inMemoryProcessingMap.set(batchId, {
+        items: [...rawItems],
+        expiresAt: now + leaseTtlMs,
+      });
+      hasProcessingBatch = true;
+    }
   }
 
   if (rawItems.length === 0) {
-    return { batchId, items: [] };
+    return {
+      batchId,
+      items: [],
+      hasProcessingBatch: false,
+      ...(recovery ? { recovery } : {}),
+    };
   }
 
   // Deduplica mantendo a ocorrência mais recente do lote
@@ -3594,10 +4197,18 @@ export async function drainProgressFromQueue(
     episodeId: string;
     hashKey: string;
   }> = [];
+  const malformedEntries: string[] = [];
 
   for (const item of orderedUniqueKeys) {
     const split = splitProgressQueueEntry(item);
-    if (!split) continue;
+    if (!split) {
+      malformedEntries.push(item);
+      console.warn(
+        "[redis] Entrada malformada encontrada na fila de progresso durante o dreno:",
+        { batchId, entry: item },
+      );
+      continue;
+    }
     parsedEntries.push({
       raw: item,
       userKey: split.userKey,
@@ -3607,41 +4218,51 @@ export async function drainProgressFromQueue(
   }
 
   if (parsedEntries.length === 0) {
-    return { batchId, items: [] };
+    return {
+      batchId,
+      items: [],
+      hasProcessingBatch,
+      ...(malformedEntries.length > 0 ? { malformedEntries } : {}),
+      ...(recovery ? { recovery } : {}),
+    };
   }
 
-  const dedupedMap = new Map<
-    string,
-    {
-      userKey: string;
-      episodeId: string;
-      position: number;
-      duration: number;
-      updated_at: string;
-    }
-  >();
+  const dedupedMap = new Map<string, DrainedProgressItem>();
+  const missingHashes: string[] = [];
 
-  if (redisClient) {
+  if (access.kind !== "unconfigured") {
     try {
-      const pipe = redisClient.pipeline();
-      for (const entry of parsedEntries) {
-        pipe.hgetall<Record<string, string>>(entry.hashKey);
-      }
-      const results = await withRedisTimeout(
-        pipe.exec<Array<Record<string, string> | null>>(),
+      const results = await runProgressRedisCall(
+        access,
+        "read",
         "drainProgressFromQueue.hgetallBatch",
+        (client) => {
+          const pipe = client.pipeline();
+          for (const entry of parsedEntries) {
+            pipe.hgetall<Record<string, string>>(entry.hashKey);
+          }
+          return pipe.exec<Array<Record<string, string> | null>>();
+        },
+        options?.timeoutMs,
       );
 
       for (let i = 0; i < parsedEntries.length; i++) {
         const entry = parsedEntries[i];
         const data = results[i];
-        if (!data || data.position === undefined) continue;
+        if (!data || data.position === undefined) {
+          missingHashes.push(entry.raw);
+          console.warn(
+            "[redis] Hash de progresso inexistente ou expirado durante o dreno:",
+            { batchId, entry: entry.raw, hashKey: entry.hashKey },
+          );
+          continue;
+        }
         const position = Math.max(0, parseInt(String(data.position), 10) || 0);
         const duration = Math.max(0, parseInt(String(data.duration), 10) || 0);
         const updated_at =
           typeof data.updated_at === "string" && data.updated_at
             ? data.updated_at
-            : new Date().toISOString();
+            : new Date(now).toISOString();
 
         const existing = dedupedMap.get(entry.raw);
         if (!existing || existing.updated_at < updated_at) {
@@ -3655,15 +4276,31 @@ export async function drainProgressFromQueue(
         }
       }
     } catch (err) {
-      console.warn("[redis] Falha ao ler hashes de progresso no dreno:", err);
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.error("[redis] Falha ao ler hashes de progresso no dreno:", errorMessage);
+      // Tenta devolver imediatamente para prog:dirty; se o Redis estiver fora,
+      // procKey e o lease continuam intactos para recuperação posterior.
+      await requeueProgressItems([], batchId, {
+        redisOverride: options?.redisOverride,
+        nowMs: now,
+        timeoutMs: options?.timeoutMs,
+      }).catch(() => {});
+      throw err;
     }
   } else {
     for (const entry of parsedEntries) {
       const data = inMemoryProgressStore.get(entry.hashKey) ?? null;
-      if (!data || data.position === undefined) continue;
+      if (!data || data.position === undefined) {
+        missingHashes.push(entry.raw);
+        console.warn(
+          "[redis] Hash de progresso em memória inexistente durante o dreno:",
+          { batchId, entry: entry.raw, hashKey: entry.hashKey },
+        );
+        continue;
+      }
       const position = Math.max(0, parseInt(data.position, 10) || 0);
       const duration = Math.max(0, parseInt(data.duration, 10) || 0);
-      const updated_at = data.updated_at || new Date().toISOString();
+      const updated_at = data.updated_at || new Date(now).toISOString();
       dedupedMap.set(entry.raw, {
         userKey: entry.userKey,
         episodeId: entry.episodeId,
@@ -3674,49 +4311,200 @@ export async function drainProgressFromQueue(
     }
   }
 
-  return { batchId, items: Array.from(dedupedMap.values()) };
+  return {
+    batchId,
+    items: Array.from(dedupedMap.values()),
+    hasProcessingBatch,
+    ...(missingHashes.length > 0 ? { missingHashes } : {}),
+    ...(malformedEntries.length > 0 ? { malformedEntries } : {}),
+    ...(recovery ? { recovery } : {}),
+  };
 }
 
-export async function ackDrainedProgress(batchId: string): Promise<void> {
-  if (!batchId || batchId === "client") return;
-  if (redisClient && typeof window === "undefined") {
+export async function ackDrainedProgress(
+  batchId: string,
+  options?: Pick<
+    ProgressQueueRedisOptions,
+    "redisOverride" | "nowMs" | "timeoutMs"
+  >,
+): Promise<AckDrainedProgressResult> {
+  if (!batchId || batchId === "client") {
+    return { acked: false, reason: "invalid_batch" };
+  }
+
+  const now = options?.nowMs ?? Date.now();
+  const access = resolveProgressRedisAccess(options?.redisOverride);
+
+  if (access.kind !== "unconfigured") {
     try {
       const procKey = `${PROGRESS_PROC_KEY_PREFIX}${batchId}`;
-      const pipe = redisClient.pipeline();
-      pipe.del(procKey);
-      pipe.zrem(PROGRESS_LEASES_KEY, batchId);
-      await withRedisTimeout(pipe.exec(), "ackDrainedProgress");
+      const res = await runProgressRedisCall(
+        access,
+        "mutation",
+        "ackDrainedProgress",
+        (client) =>
+          client.eval<string[], unknown[]>(
+            ACK_DRAINED_PROGRESS_SCRIPT,
+            [PROGRESS_LEASES_KEY, procKey],
+            [batchId, String(now)],
+          ),
+        options?.timeoutMs,
+      );
+
+      if (Array.isArray(res) && res[0] === "acked") {
+        const deletedList = Number(res[1]) || 0;
+        const removedLease = Number(res[2]) || 0;
+        if (deletedList === 0) {
+          console.warn(
+            "[redis] ACK concluído, porém a lista de processamento já estava ausente:",
+            { batchId, procKey },
+          );
+        }
+        return {
+          acked: true,
+          reason: "ok",
+          deletedList,
+          removedLease,
+        };
+      }
+
+      const rejectReason =
+        Array.isArray(res) && res[1] === "expired_lease"
+          ? "expired_lease"
+          : "missing_lease";
+      console.warn("[redis] ACK de lote de progresso rejeitado:", {
+        batchId,
+        reason: rejectReason,
+      });
+      return {
+        acked: false,
+        reason: rejectReason,
+      };
     } catch (err) {
-      console.warn("[redis] Falha ao confirmar lote de progresso (ack):", err);
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.warn(
+        "[redis] Falha ao confirmar lote de progresso (ack):",
+        errorMessage,
+      );
+      return { acked: false, reason: "redis_error" };
     }
-  } else {
-    inMemoryProcessingMap.delete(batchId);
   }
+
+  const memBatch = inMemoryProcessingMap.get(batchId);
+  if (!memBatch) {
+    console.warn("[redis] ACK em memória rejeitado (lease ausente):", {
+      batchId,
+    });
+    return { acked: false, reason: "missing_lease" };
+  }
+  if (memBatch.expiresAt <= now) {
+    console.warn("[redis] ACK em memória rejeitado (lease expirado):", {
+      batchId,
+    });
+    return { acked: false, reason: "expired_lease" };
+  }
+  inMemoryProcessingMap.delete(batchId);
+  return { acked: true, reason: "ok", deletedList: 1, removedLease: 1 };
 }
 
 export async function requeueProgressItems(
   items: Array<{ userKey: string; episodeId: string }>,
   batchId?: string,
-): Promise<void> {
-  if (batchId && batchId !== "client") {
-    await ackDrainedProgress(batchId).catch(() => {});
-  }
-  if (items.length === 0) return;
-  if (redisClient && typeof window === "undefined") {
+  options?: Pick<
+    ProgressQueueRedisOptions,
+    "redisOverride" | "nowMs" | "timeoutMs"
+  >,
+): Promise<RequeueProgressResult> {
+  const serializedItems = Array.from(
+    new Set(
+      items
+        .map((item) =>
+          item.userKey && item.episodeId
+            ? `${item.userKey}|${item.episodeId}`
+            : "",
+        )
+        .filter(Boolean),
+    ),
+  );
+  const access = resolveProgressRedisAccess(options?.redisOverride);
+
+  if (access.kind !== "unconfigured") {
     try {
-      const pipe = redisClient.pipeline();
-      for (const item of items) {
-        pipe.sadd(PROGRESS_DIRTY_SET_KEY, `${item.userKey}|${item.episodeId}`);
+      if (batchId && batchId !== "client") {
+        const procKey = `${PROGRESS_PROC_KEY_PREFIX}${batchId}`;
+        const res = await runProgressRedisCall(
+          access,
+          "mutation",
+          "requeueProgressItems.atomicBatch",
+          (client) =>
+            client.eval<string[], unknown[]>(
+              REQUEUE_PROGRESS_BATCH_SCRIPT,
+              [PROGRESS_LEASES_KEY, procKey, PROGRESS_DIRTY_SET_KEY],
+              [batchId, ...serializedItems],
+            ),
+          options?.timeoutMs,
+        );
+        if (Array.isArray(res) && res[0] === "requeued") {
+          return {
+            requeued: true,
+            count: Number(res[1]) || 0,
+            reason: "ok",
+          };
+        }
+        console.warn("[redis] Re-enfileiramento de lote rejeitado:", {
+          batchId,
+          reason: Array.isArray(res) ? res[1] : "unknown",
+        });
+        return { requeued: false, count: 0, reason: "missing_lease" };
       }
-      await withRedisTimeout(pipe.exec(), "requeueProgressItems");
+
+      if (serializedItems.length === 0) {
+        return { requeued: false, count: 0, reason: "empty" };
+      }
+      await runProgressRedisCall(
+        access,
+        "mutation",
+        "requeueProgressItems",
+        (client) => {
+          const pipe = client.pipeline();
+          for (const entry of serializedItems) {
+            pipe.sadd(PROGRESS_DIRTY_SET_KEY, entry);
+          }
+          return pipe.exec();
+        },
+        options?.timeoutMs,
+      );
+      return { requeued: true, count: serializedItems.length, reason: "ok" };
     } catch (err) {
-      console.warn("[redis] Falha ao re-enfileirar itens de progresso:", err);
-    }
-  } else {
-    for (const item of items) {
-      inMemoryDirtySet.add(`${item.userKey}|${item.episodeId}`);
+      const { errorMessage } = sanitizeRedisErrorMessage(err);
+      console.warn(
+        "[redis] Falha ao re-enfileirar itens de progresso:",
+        errorMessage,
+      );
+      return { requeued: false, count: 0, reason: "redis_error" };
     }
   }
+
+  if (batchId && batchId !== "client") {
+    const memBatch = inMemoryProcessingMap.get(batchId);
+    if (!memBatch) {
+      return { requeued: false, count: 0, reason: "missing_lease" };
+    }
+    const merged = new Set([...memBatch.items, ...serializedItems]);
+    for (const entry of merged) {
+      inMemoryDirtySet.add(entry);
+    }
+    inMemoryProcessingMap.delete(batchId);
+    return { requeued: true, count: merged.size, reason: "ok" };
+  }
+
+  if (serializedItems.length === 0) {
+    return { requeued: false, count: 0, reason: "empty" };
+  }
+  for (const entry of serializedItems) {
+    inMemoryDirtySet.add(entry);
+  }
+  return { requeued: true, count: serializedItems.length, reason: "ok" };
 }
 
 export async function cleanupDrainedProgressHashes(

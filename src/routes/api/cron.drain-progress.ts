@@ -4,9 +4,18 @@ import {
   drainProgressFromQueue,
   ackDrainedProgress,
   requeueProgressItems,
+  type DrainProgressResult,
 } from "@/lib/redis";
 
-function verifyCronSecret(request: Request): boolean {
+export interface DrainProgressCronDeps {
+  drainProgressFromQueue?: typeof drainProgressFromQueue;
+  ackDrainedProgress?: typeof ackDrainedProgress;
+  requeueProgressItems?: typeof requeueProgressItems;
+  getSql?: typeof getSql;
+  verifyCronSecret?: (request: Request) => boolean;
+}
+
+export function verifyCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
   const isProduction = process.env.NODE_ENV === "production";
   if (!cronSecret) {
@@ -25,36 +34,48 @@ function verifyCronSecret(request: Request): boolean {
 export const Route = createFileRoute("/api/cron/drain-progress")({
   server: {
     handlers: {
-      GET: async ({ request }) => handleDrain(request),
-      POST: async ({ request }) => handleDrain(request),
+      GET: async ({ request }) => handleDrainProgressRequest(request),
+      POST: async ({ request }) => handleDrainProgressRequest(request),
     },
   },
 });
 
-async function handleDrain(request: Request): Promise<Response> {
-  if (!verifyCronSecret(request)) {
+export async function handleDrainProgressRequest(
+  request: Request,
+  deps?: DrainProgressCronDeps,
+): Promise<Response> {
+  const isAuthorized = (deps?.verifyCronSecret ?? verifyCronSecret)(request);
+  if (!isAuthorized) {
     return new Response("Unauthorized", { status: 401 });
   }
 
-  let batch: {
-    batchId: string;
-    items: Array<{
-      userKey: string;
-      episodeId: string;
-      position: number;
-      duration: number;
-      updated_at: string;
-    }>;
-  } | null = null;
+  const drainFn = deps?.drainProgressFromQueue ?? drainProgressFromQueue;
+  const ackFn = deps?.ackDrainedProgress ?? ackDrainedProgress;
+  const requeueFn = deps?.requeueProgressItems ?? requeueProgressItems;
+  const getSqlFn = deps?.getSql ?? getSql;
+
+  let batch: DrainProgressResult | null = null;
 
   try {
-    batch = await drainProgressFromQueue(500);
+    batch = await drainFn(500);
     if (!batch || batch.items.length === 0) {
+      if (batch?.hasProcessingBatch && batch.batchId) {
+        // Todos os itens drenados estavam com hash ausente/expirado ou malformado:
+        // a inconsistência já foi registrada no dreno e confirmamos o lote para não criar órfãos nem loop infinito.
+        const ackResult = await ackFn(batch.batchId);
+        return Response.json({
+          drained: 0,
+          inserted: 0,
+          acked: ackResult.acked,
+          missingHashes: batch.missingHashes?.length ?? 0,
+          malformedEntries: batch.malformedEntries?.length ?? 0,
+        });
+      }
       return Response.json({ drained: 0, inserted: 0 });
     }
 
     const items = batch.items;
-    const sql = await getSql();
+    const sql = await getSqlFn();
 
     // Montar query de inserção em lote (batch upsert)
     const valueClauses: string[] = [];
@@ -88,17 +109,26 @@ async function handleDrain(request: Request): Promise<Response> {
 
     await sql.query(query, params);
 
-    // Confirma dreno bem-sucedido (remove lote da estrutura de processamento temporário e lease)
-    await ackDrainedProgress(batch.batchId);
+    // Confirma dreno bem-sucedido (valida lease do batchId antes de remover lista e lease)
+    const ackResult = await ackFn(batch.batchId);
 
     return Response.json({
       drained: items.length,
       success: true,
+      acked: ackResult.acked,
+      ...(ackResult.acked ? {} : { ackReason: ackResult.reason }),
+      ...(batch.missingHashes?.length
+        ? { missingHashes: batch.missingHashes.length }
+        : {}),
     });
   } catch (err) {
     console.error("[cron/drain-progress] Erro ao drenar progresso:", err);
-    if (batch && batch.batchId && batch.items.length > 0) {
-      await requeueProgressItems(batch.items, batch.batchId).catch(() => {});
+    if (
+      batch &&
+      batch.batchId &&
+      (batch.items.length > 0 || batch.hasProcessingBatch)
+    ) {
+      await requeueFn(batch.items, batch.batchId).catch(() => {});
     }
     return Response.json(
       { error: "Falha ao drenar progresso para Postgres" },

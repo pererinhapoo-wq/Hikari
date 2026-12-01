@@ -8,7 +8,15 @@ import {
 import {
   recordProgressInRedis,
   getProgressFromRedis,
+  ProgressRedisUnavailableError,
+  isRedisTimeoutError,
+  sanitizeRedisErrorMessage,
 } from "@/lib/redis";
+
+export interface ProgressPostDeps {
+  recordProgressInRedis?: typeof recordProgressInRedis;
+  resolveProgressUserKey?: (request: Request, sessionId?: string) => Promise<string>;
+}
 
 const MAX_PROGRESS_BODY_BYTES = 1024;
 const VALID_PROGRESS_EVENTS = new Set(["interval", "pause", "seek", "hide"]);
@@ -202,94 +210,126 @@ export const Route = createFileRoute("/api/progress")({
         }
       },
 
-      POST: async ({ request }) => {
-        try {
-          // Limite estrito de 1KB
-          const contentLength = request.headers.get("content-length");
-          if (contentLength) {
-            const declaredBytes = Number.parseInt(contentLength, 10);
-            if (Number.isFinite(declaredBytes) && declaredBytes > MAX_PROGRESS_BODY_BYTES) {
-              return new Response("Payload too large", { status: 413 });
-            }
-          }
-
-          const rawText = await request.text();
-          if (Buffer.byteLength(rawText, "utf8") > MAX_PROGRESS_BODY_BYTES) {
-            return new Response("Payload too large", { status: 413 });
-          }
-
-          let body: Record<string, unknown>;
-          try {
-            const parsed = JSON.parse(rawText);
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-              return Response.json({ error: "JSON inválido" }, { status: 400 });
-            }
-            body = parsed as Record<string, unknown>;
-          } catch {
-            return Response.json({ error: "JSON inválido" }, { status: 400 });
-          }
-
-          const { episodeId, position, duration, sessionId, event } = body;
-
-          if (
-            typeof episodeId !== "string" ||
-            !episodeId.trim() ||
-            episodeId.trim().length > 128 ||
-            episodeId.includes("|") ||
-            typeof position !== "number" ||
-            !Number.isFinite(position) ||
-            position < 0 ||
-            typeof duration !== "number" ||
-            !Number.isFinite(duration) ||
-            duration <= 0 ||
-            typeof sessionId !== "string" ||
-            !sessionId.trim() ||
-            sessionId.trim().length > 128 ||
-            sessionId.includes("|") ||
-            typeof event !== "string" ||
-            !VALID_PROGRESS_EVENTS.has(event)
-          ) {
-            return Response.json(
-              { error: "Dados inválidos" },
-              { status: 400 },
-            );
-          }
-
-          // Validação de range (position <= duration + 5)
-          if (position > duration + 5) {
-            return Response.json(
-              { error: "Posição fora do range válido" },
-              { status: 400 },
-            );
-          }
-
-          // Chave de sessão: userId se autenticado, senão anon:<sessionId>
-          const userKey = await resolveProgressUserKey(request, sessionId);
-
-          // Gravar no Redis sem tocar no Postgres (com rate limit de max 1 aceite a cada 5s)
-          const result = await recordProgressInRedis({
-            userKey,
-            episodeId: episodeId.trim(),
-            position: Math.floor(position),
-            duration: Math.floor(duration),
-            event: event as "interval" | "pause" | "seek" | "hide",
-          });
-
-          // Se excedente de rate limit: responder 202 e descartar
-          if (!result.accepted) {
-            return new Response(null, { status: 202 });
-          }
-
-          // Gravado com sucesso no Redis: responder 204
-          return new Response(null, { status: 204 });
-        } catch (err) {
-          console.error("[api/progress] Erro no POST:", err);
-          return Response.json(
-            { error: "Erro interno" },
-            { status: 500 },
-          );
-        }
-      },
+      POST: async ({ request }) => handleProgressPostRequest(request),
     },
   },
 });
+
+export async function handleProgressPostRequest(
+  request: Request,
+  deps?: ProgressPostDeps,
+): Promise<Response> {
+  try {
+    // Limite estrito de 1KB
+    const contentLength = request.headers.get("content-length");
+    if (contentLength) {
+      const declaredBytes = Number.parseInt(contentLength, 10);
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_PROGRESS_BODY_BYTES) {
+        return new Response("Payload too large", { status: 413 });
+      }
+    }
+
+    const rawText = await request.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_PROGRESS_BODY_BYTES) {
+      return new Response("Payload too large", { status: 413 });
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return Response.json({ error: "JSON inválido" }, { status: 400 });
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "JSON inválido" }, { status: 400 });
+    }
+
+    const { episodeId, position, duration, sessionId, event } = body;
+
+    if (
+      typeof episodeId !== "string" ||
+      !episodeId.trim() ||
+      episodeId.trim().length > 128 ||
+      episodeId.includes("|") ||
+      typeof position !== "number" ||
+      !Number.isFinite(position) ||
+      position < 0 ||
+      typeof duration !== "number" ||
+      !Number.isFinite(duration) ||
+      duration <= 0 ||
+      typeof sessionId !== "string" ||
+      !sessionId.trim() ||
+      sessionId.trim().length > 128 ||
+      sessionId.includes("|") ||
+      typeof event !== "string" ||
+      !VALID_PROGRESS_EVENTS.has(event)
+    ) {
+      return Response.json(
+        { error: "Dados inválidos" },
+        { status: 400 },
+      );
+    }
+
+    // Validação de range (position <= duration + 5)
+    if (position > duration + 5) {
+      return Response.json(
+        { error: "Posição fora do range válido" },
+        { status: 400 },
+      );
+    }
+
+    // Chave de sessão: userId se autenticado, senão anon:<sessionId>
+    const resolveUserKeyFn = deps?.resolveProgressUserKey ?? resolveProgressUserKey;
+    const userKey = await resolveUserKeyFn(request, sessionId);
+
+    // Gravar no Redis sem tocar no Postgres (com rate limit de max 1 aceite a cada 5s)
+    const recordFn = deps?.recordProgressInRedis ?? recordProgressInRedis;
+    let result: { accepted: boolean; storage?: "redis" | "memory" };
+    try {
+      result = await recordFn({
+        userKey,
+        episodeId: episodeId.trim(),
+        position: Math.floor(position),
+        duration: Math.floor(duration),
+        event: event as "interval" | "pause" | "seek" | "hide",
+      });
+    } catch (err) {
+      const { errorName, errorMessage } = sanitizeRedisErrorMessage(err);
+      console.error("[api/progress] Falha ao persistir progresso:", {
+        errorName,
+        errorMessage,
+      });
+      if (isRedisTimeoutError(err)) {
+        return Response.json(
+          { error: "Timeout ao persistir progresso" },
+          { status: 504 },
+        );
+      }
+      if (err instanceof ProgressRedisUnavailableError) {
+        return Response.json(
+          { error: "Serviço de progresso indisponível" },
+          { status: 503 },
+        );
+      }
+      return Response.json(
+        { error: "Falha ao persistir progresso no Redis" },
+        { status: 503 },
+      );
+    }
+
+    // Se excedente de rate limit: responder 202 e descartar
+    if (!result.accepted) {
+      return new Response(null, { status: 202 });
+    }
+
+    // Gravado com sucesso: responder 204
+    return new Response(null, { status: 204 });
+  } catch (err) {
+    console.error("[api/progress] Erro no POST:", err);
+    return Response.json(
+      { error: "Erro interno" },
+      { status: 500 },
+    );
+  }
+}
