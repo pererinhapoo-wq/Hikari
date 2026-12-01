@@ -4663,9 +4663,17 @@ function useProgressiveRail({
   const effectiveImageLimit = Math.max(imageLimit, initImage);
 
   useIsomorphicLayoutEffect(() => {
-    if (railRef.current && railRef.current.scrollLeft !== 0) {
+    if (railRef.current) {
+      railRef.current.scrollLeft = 0;
       railRef.current.scrollTo({ left: 0, top: 0, behavior: "instant" });
     }
+    const raf = requestAnimationFrame(() => {
+      if (railRef.current) {
+        railRef.current.scrollLeft = 0;
+        railRef.current.scrollTo({ left: 0, top: 0, behavior: "instant" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [railRef, resetKey]);
 
   // Avança cards e imagens sob demanda ao rolar o trilho ou clicar na seta

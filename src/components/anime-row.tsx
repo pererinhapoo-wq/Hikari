@@ -58,6 +58,20 @@ export function useHorizontalRailImageLimit(
     setLimit(Math.min(totalCount, initialCount ?? getInitialRailLimit()));
   }
 
+  useEffect(() => {
+    if (railRef.current) {
+      railRef.current.scrollLeft = 0;
+      railRef.current.scrollTo({ left: 0, top: 0, behavior: "instant" });
+    }
+    const raf = requestAnimationFrame(() => {
+      if (railRef.current) {
+        railRef.current.scrollLeft = 0;
+        railRef.current.scrollTo({ left: 0, top: 0, behavior: "instant" });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [railRef, resetKey]);
+
   // Medição segura das dimensões reais do layout fora do evento de rolagem
   const measureLayout = useCallback(() => {
     const el = railRef.current;

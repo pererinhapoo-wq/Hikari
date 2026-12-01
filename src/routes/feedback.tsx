@@ -52,12 +52,41 @@ const CATEGORIES = [
 
 function FeedbackPage() {
   const [selectedCategory, setSelectedCategory] = useState<SubmitFeedbackInput["category"] | null>(null);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [animeName, setAnimeName] = useState("");
-  const [episodeNumber, setEpisodeNumber] = useState<string>("");
-  const [referenceLink, setReferenceLink] = useState("");
-  const [pageUrl, setPageUrl] = useState("");
+  const [categoryDrafts, setCategoryDrafts] = useState<Record<string, {
+    title: string;
+    description: string;
+    animeName: string;
+    episodeNumber: string;
+    referenceLink: string;
+    pageUrl: string;
+  }>>({});
+
+  const currentDraft = selectedCategory ? (categoryDrafts[selectedCategory] || {
+    title: "",
+    description: "",
+    animeName: "",
+    episodeNumber: "",
+    referenceLink: "",
+    pageUrl: "",
+  }) : { title: "", description: "", animeName: "", episodeNumber: "", referenceLink: "", pageUrl: "" };
+
+  const updateField = (field: string, value: string) => {
+    if (!selectedCategory) return;
+    setCategoryDrafts(prev => ({
+      ...prev,
+      [selectedCategory]: {
+        ...(prev[selectedCategory] || {
+          title: "",
+          description: "",
+          animeName: "",
+          episodeNumber: "",
+          referenceLink: "",
+          pageUrl: "",
+        }),
+        [field]: value,
+      }
+    }));
+  };
 
   const [submitting, setSubmitting] = useState(false);
   const [successId, setSuccessId] = useState<number | null>(null);
@@ -69,21 +98,21 @@ function FeedbackPage() {
       setErrorMsg("Selecione uma categoria de feedback.");
       return;
     }
-    if (!title.trim()) {
+    if (!currentDraft.title.trim()) {
       setErrorMsg("O título é obrigatório.");
       return;
     }
-    if (!description.trim()) {
+    if (!currentDraft.description.trim()) {
       setErrorMsg("A descrição detalhada é obrigatória.");
       return;
     }
 
-    if (selectedCategory === "anime_request" && !animeName.trim()) {
+    if (selectedCategory === "anime_request" && !currentDraft.animeName.trim()) {
       setErrorMsg("Informe o nome do anime solicitado.");
       return;
     }
 
-    if (selectedCategory === "episode_issue" && (!animeName.trim() || !episodeNumber)) {
+    if (selectedCategory === "episode_issue" && (!currentDraft.animeName.trim() || !currentDraft.episodeNumber)) {
       setErrorMsg("Informe o nome do anime e o número do episódio.");
       return;
     }
@@ -92,16 +121,16 @@ function FeedbackPage() {
     setErrorMsg(null);
 
     try {
-      const parsedEp = episodeNumber ? parseInt(episodeNumber, 10) : null;
+      const parsedEp = currentDraft.episodeNumber ? parseInt(currentDraft.episodeNumber, 10) : null;
       const res = await submitFeedback({
         data: {
           category: selectedCategory,
-          title: title.trim(),
-          description: description.trim(),
-          animeName: animeName.trim() || null,
+          title: currentDraft.title.trim(),
+          description: currentDraft.description.trim(),
+          animeName: currentDraft.animeName.trim() || null,
           episodeNumber: Number.isNaN(parsedEp) ? null : parsedEp,
-          referenceLink: referenceLink.trim() || null,
-          pageUrl: pageUrl.trim() || null,
+          referenceLink: currentDraft.referenceLink.trim() || null,
+          pageUrl: currentDraft.pageUrl.trim() || null,
         },
       });
 
@@ -122,12 +151,7 @@ function FeedbackPage() {
 
   const resetForm = () => {
     setSelectedCategory(null);
-    setTitle("");
-    setDescription("");
-    setAnimeName("");
-    setEpisodeNumber("");
-    setReferenceLink("");
-    setPageUrl("");
+    setCategoryDrafts({});
     setSuccessId(null);
     setErrorMsg(null);
   };
@@ -267,8 +291,8 @@ function FeedbackPage() {
                   </label>
                   <input
                     type="text"
-                    value={animeName}
-                    onChange={(e) => setAnimeName(e.target.value)}
+                    value={currentDraft.animeName}
+                    onChange={(e) => updateField("animeName", e.target.value)}
                     placeholder="Ex: Solo Leveling Season 2"
                     maxLength={150}
                     className="w-full rounded-xl border border-purple-500/25 bg-black/40 px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
@@ -285,8 +309,8 @@ function FeedbackPage() {
                     type="number"
                     min={1}
                     max={9999}
-                    value={episodeNumber}
-                    onChange={(e) => setEpisodeNumber(e.target.value)}
+                    value={currentDraft.episodeNumber}
+                    onChange={(e) => updateField("episodeNumber", e.target.value)}
                     placeholder="Ex: 4"
                     className="w-full rounded-xl border border-purple-500/25 bg-black/40 px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
                   />
@@ -300,8 +324,8 @@ function FeedbackPage() {
                 </label>
                 <input
                   type="text"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  value={currentDraft.title}
+                  onChange={(e) => updateField("title", e.target.value)}
                   placeholder="Resumo direto do seu feedback"
                   maxLength={150}
                   className="w-full rounded-xl border border-purple-500/25 bg-black/40 px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
@@ -314,14 +338,14 @@ function FeedbackPage() {
                 </label>
                 <textarea
                   rows={4}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
+                  value={currentDraft.description}
+                  onChange={(e) => updateField("description", e.target.value)}
                   placeholder="Descreva detalhadamente sua sugestão, o erro ocorrido ou o problema no episódio..."
                   maxLength={2000}
                   className="w-full rounded-xl border border-purple-500/25 bg-black/40 px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500/30 resize-y custom-scrollbar"
                 />
                 <div className="text-right text-[11px] text-zinc-500">
-                  {description.length}/2000 caracteres
+                  {currentDraft.description.length}/2000 caracteres
                 </div>
               </div>
 
@@ -332,8 +356,8 @@ function FeedbackPage() {
                   </label>
                   <input
                     type="url"
-                    value={selectedCategory === "bug" ? pageUrl : referenceLink}
-                    onChange={(e) => (selectedCategory === "bug" ? setPageUrl(e.target.value) : setReferenceLink(e.target.value))}
+                    value={selectedCategory === "bug" ? currentDraft.pageUrl : currentDraft.referenceLink}
+                    onChange={(e) => updateField(selectedCategory === "bug" ? "pageUrl" : "referenceLink", e.target.value)}
                     placeholder="https://..."
                     maxLength={500}
                     className="w-full rounded-xl border border-purple-500/25 bg-black/40 px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-purple-400 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
