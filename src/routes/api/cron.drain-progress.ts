@@ -4,6 +4,9 @@ import {
   drainProgressFromQueue,
   ackDrainedProgress,
   requeueProgressItems,
+  ProgressRedisUnavailableError,
+  isRedisTimeoutError,
+  sanitizeRedisErrorMessage,
   type DrainProgressResult,
 } from "@/lib/redis";
 
@@ -17,7 +20,9 @@ export interface DrainProgressCronDeps {
 
 export function verifyCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
-  const isProduction = process.env.NODE_ENV === "production";
+  const isProduction =
+    process.env.NODE_ENV?.trim().toLowerCase() === "production" ||
+    process.env.VERCEL_ENV?.trim().toLowerCase() === "production";
   if (!cronSecret) {
     if (isProduction) {
       return false; // Falha fechada em produção se CRON_SECRET não estiver configurado
@@ -55,6 +60,8 @@ export async function handleDrainProgressRequest(
   const getSqlFn = deps?.getSql ?? getSql;
 
   let batch: DrainProgressResult | null = null;
+  let stage: "drain" | "db" | "ack" = "drain";
+  let persistedInDb = false;
 
   try {
     batch = await drainFn(500);
@@ -62,6 +69,7 @@ export async function handleDrainProgressRequest(
       if (batch?.hasProcessingBatch && batch.batchId) {
         // Todos os itens drenados estavam com hash ausente/expirado ou malformado:
         // a inconsistência já foi registrada no dreno e confirmamos o lote para não criar órfãos nem loop infinito.
+        stage = "ack";
         const ackResult = await ackFn(batch.batchId);
         return Response.json({
           drained: 0,
@@ -74,6 +82,7 @@ export async function handleDrainProgressRequest(
       return Response.json({ drained: 0, inserted: 0 });
     }
 
+    stage = "db";
     const items = batch.items;
     const sql = await getSqlFn();
 
@@ -108,8 +117,10 @@ export async function handleDrainProgressRequest(
     `;
 
     await sql.query(query, params);
+    persistedInDb = true;
 
     // Confirma dreno bem-sucedido (valida lease do batchId antes de remover lista e lease)
+    stage = "ack";
     const ackResult = await ackFn(batch.batchId);
 
     return Response.json({
@@ -122,13 +133,32 @@ export async function handleDrainProgressRequest(
         : {}),
     });
   } catch (err) {
-    console.error("[cron/drain-progress] Erro ao drenar progresso:", err);
+    const { errorName, errorMessage } = sanitizeRedisErrorMessage(err);
+    console.error("[cron/drain-progress] Erro ao drenar progresso:", {
+      stage,
+      errorName,
+      errorMessage,
+    });
     if (
       batch &&
       batch.batchId &&
+      !persistedInDb &&
+      !(err instanceof ProgressRedisUnavailableError) &&
       (batch.items.length > 0 || batch.hasProcessingBatch)
     ) {
       await requeueFn(batch.items, batch.batchId).catch(() => {});
+    }
+    if (stage !== "db" && isRedisTimeoutError(err)) {
+      return Response.json(
+        { error: "Timeout no Redis ao drenar progresso" },
+        { status: 504 },
+      );
+    }
+    if (err instanceof ProgressRedisUnavailableError) {
+      return Response.json(
+        { error: "Serviço de fila Redis obrigatório indisponível ou não configurado" },
+        { status: 503 },
+      );
     }
     return Response.json(
       { error: "Falha ao drenar progresso para Postgres" },

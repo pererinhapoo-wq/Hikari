@@ -3,20 +3,71 @@ import { pendingMigrations } from "../../scripts/migration-plan.mjs";
 /** Which database backend is active. */
 export type DbSource = "neon" | "pglite";
 
-// An empty/whitespace DATABASE_URL (an easy misconfig in deploy UIs) must mean
-// "unset" — otherwise production would silently run on the PGLite fallback.
-const rawDatabaseUrl =
-  typeof process !== "undefined" ? process.env.DATABASE_URL : undefined;
-const databaseUrl =
-  rawDatabaseUrl && rawDatabaseUrl.trim() ? rawDatabaseUrl : undefined;
+export class DatabaseConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "DatabaseConfigurationError";
+  }
+}
+
+export interface DbRuntimeEnv {
+  DATABASE_URL?: string | undefined;
+  NODE_ENV?: string | undefined;
+  VERCEL_ENV?: string | undefined;
+}
+
+export function readDatabaseUrl(
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
+    ? process.env
+    : {},
+): string | undefined {
+  const raw = envObj.DATABASE_URL;
+  return raw && raw.trim() ? raw.trim() : undefined;
+}
+
+export function isNeonProductionEnvironment(
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
+    ? process.env
+    : {},
+): boolean {
+  const nodeEnv = envObj.NODE_ENV?.trim().toLowerCase();
+  const vercelEnv = envObj.VERCEL_ENV?.trim().toLowerCase();
+  return nodeEnv === "production" || vercelEnv === "production";
+}
+
+export function resolveDbBackend(
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
+    ? process.env
+    : {},
+): { source: DbSource; databaseUrl?: string; isProduction: boolean } {
+  const databaseUrl = readDatabaseUrl(envObj);
+  const isProduction = isNeonProductionEnvironment(envObj);
+
+  if (databaseUrl) {
+    return { source: "neon", databaseUrl, isProduction };
+  }
+
+  if (isProduction) {
+    throw new DatabaseConfigurationError(
+      "DATABASE_URL não está configurada em ambiente de produção. O fallback automático para PGLite está desabilitado para impedir inicialização com banco em memória.",
+    );
+  }
+
+  return { source: "pglite", isProduction };
+}
+
+const initialDbConfig =
+  typeof window === "undefined"
+    ? resolveDbBackend()
+    : ({ source: "pglite", isProduction: false } as const);
 
 /**
  * Active backend: real **Neon** when `DATABASE_URL` is set (deployed / configured
- * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) so
- * the app has a working database even with nothing configured — the live preview
- * included. Swap in Neon later by just setting `DATABASE_URL`; no code changes.
+ * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) in
+ * development/tests only. In production (`NODE_ENV === "production"` or
+ * `VERCEL_ENV === "production"`), missing `DATABASE_URL` fails explicitly.
  */
-export const dbSource: DbSource = databaseUrl ? "neon" : "pglite";
+export const dbSource: DbSource = initialDbConfig.source;
 
 /**
  * Minimal shared SQL surface, satisfied by both Neon and PGLite. Both the
@@ -47,6 +98,7 @@ export interface Sql {
 const globalRef = globalThis as typeof globalThis & {
   __pgSqlPromise__?: Promise<Sql>;
   __pgPool__?: import("pg").Pool;
+  __pgPoolUrl__?: string;
   __pgliteInstance__?: Promise<import("@electric-sql/pglite").PGlite>;
   __pgliteMigrateChain__?: Promise<void>;
 };
@@ -86,8 +138,12 @@ function toSql(run: Run): Sql {
   return sql;
 }
 
-function createNeonSql(): Promise<Sql> {
-  globalRef.__pgSqlPromise__ ??= (async () => {
+function createNeonSql(connectionString: string): Promise<Sql> {
+  if (globalRef.__pgSqlPromise__ && globalRef.__pgPoolUrl__ === connectionString) {
+    return globalRef.__pgSqlPromise__;
+  }
+  globalRef.__pgPoolUrl__ = connectionString;
+  globalRef.__pgSqlPromise__ = (async () => {
     // Regular Postgres driver: node-postgres (`pg`) — works directly with Neon's
     // pooled endpoint. One pool per process; warm serverless instances reuse it.
     const { Pool, types } = await import("pg");
@@ -95,7 +151,7 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
     const pool = new Pool({
-      connectionString: databaseUrl,
+      connectionString,
       max: 2,
       connectionTimeoutMillis: 5000,
       idleTimeoutMillis: 30000,
@@ -114,12 +170,18 @@ function createNeonSql(): Promise<Sql> {
   })().catch((err) => {
     globalRef.__pgSqlPromise__ = undefined;
     globalRef.__pgPool__ = undefined;
+    globalRef.__pgPoolUrl__ = undefined;
     throw err;
   });
   return globalRef.__pgSqlPromise__;
 }
 
 async function createPgliteSql(): Promise<Sql> {
+  if (isNeonProductionEnvironment()) {
+    throw new DatabaseConfigurationError(
+      "DATABASE_URL não está configurada em ambiente de produção. O fallback automático para PGLite está desabilitado para impedir inicialização com banco em memória.",
+    );
+  }
   // Embedded Postgres, imported on demand so it never loads on the Neon path.
   // One in-memory instance per process, shared across HMR module instances, so
   // data survives source edits (it resets on dev-server restart).
@@ -252,15 +314,14 @@ async function createPgliteSql(): Promise<Sql> {
 }
 
 let sqlPromise: Promise<Sql> | null = null;
+let sqlPromiseKey: string | null = null;
 
-async function createSql(): Promise<Sql> {
-  if (typeof window !== "undefined") {
-    throw new Error(
-      "@/lib/db is server-only — call getSql() from a createServerFn handler " +
-        "or a server route loader, never from client code.",
-    );
-  }
-  const client = await (dbSource === "neon" ? createNeonSql() : createPgliteSql());
+async function createSql(
+  backend: ReturnType<typeof resolveDbBackend>,
+): Promise<Sql> {
+  const client = await (backend.source === "neon"
+    ? createNeonSql(backend.databaseUrl!)
+    : createPgliteSql());
   import("./profile-provision.ts")
     .then(({ provisionMissingProfiles }) => provisionMissingProfiles(client))
     .catch((err) => {
@@ -271,26 +332,42 @@ async function createSql(): Promise<Sql> {
 
 /**
  * Get the shared, **server-only** SQL client. Neon when `DATABASE_URL` is set,
- * otherwise the local PGLite fallback. Memoized — safe to call per request.
+ * otherwise the local PGLite fallback (development/tests only). Memoized — safe to call per request.
  *
  * Schema comes from `migrations/*.sql`, auto-applied before the first query on
  * both backends — define tables there, never inline in server functions.
  */
-export function getSql(): Promise<Sql> {
-  sqlPromise ??= createSql().catch((err) => {
-    sqlPromise = null; // don't memoize failures — let the next call retry
-    throw err;
-  });
+export async function getSql(): Promise<Sql> {
+  if (typeof window !== "undefined") {
+    throw new Error(
+      "@/lib/db is server-only — call getSql() from a createServerFn handler " +
+        "or a server route loader, never from client code.",
+    );
+  }
+  const backend = resolveDbBackend();
+  const cacheKey =
+    backend.source === "neon" ? `neon:${backend.databaseUrl}` : "pglite";
+  if (!sqlPromise || sqlPromiseKey !== cacheKey) {
+    sqlPromiseKey = cacheKey;
+    sqlPromise = createSql(backend).catch((err) => {
+      if (sqlPromiseKey === cacheKey) {
+        sqlPromise = null; // don't memoize failures — let the next call retry
+        sqlPromiseKey = null;
+      }
+      throw err;
+    });
+  }
   return sqlPromise;
 }
 
 /**
- * The shared PGLite instance (preview only), with `migrations/*.sql` applied.
+ * The shared PGLite instance (preview/dev/test only), with `migrations/*.sql` applied.
  * Lets Better Auth persist to the SAME embedded DB as app data in preview (via a
- * Kysely dialect). Throws when `DATABASE_URL` is set (that path uses Neon).
+ * Kysely dialect). Throws when `DATABASE_URL` is set or in production.
  */
 export async function getPglite(): Promise<import("@electric-sql/pglite").PGlite> {
-  if (dbSource !== "pglite") {
+  const backend = resolveDbBackend();
+  if (backend.source !== "pglite") {
     throw new Error("getPglite() is only available on the PGLite fallback (no DATABASE_URL)");
   }
   await getSql();
@@ -308,7 +385,8 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
   if (typeof window !== "undefined") {
     throw new Error("@/lib/db is server-only — call withTransaction() on the server.");
   }
-  if (dbSource === "neon") {
+  const backend = resolveDbBackend();
+  if (backend.source === "neon") {
     await getSql();
     const pool = globalRef.__pgPool__;
     if (!pool) {
@@ -349,24 +427,28 @@ export async function withTransaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T
 /**
  * Finish DB bootstrap before the server handles traffic.
  *
- * - **PGLite** (preview / no `DATABASE_URL`): open the in-memory DB and apply
+ * - **PGLite** (preview / dev / test, no `DATABASE_URL`): open the in-memory DB and apply
  *   `migrations/*.sql`. Idempotent — concurrent callers share one promise.
  * - **Neon**: no-op (pool is created lazily on first query).
+ * - **Production without `DATABASE_URL`**: rejects with `DatabaseConfigurationError`.
  *
  * Vite `configureServer` awaits this at dev startup; production imports of this
- * module kick it off immediately (see bottom of file).
+ * module fail immediately at module load if `DATABASE_URL` is absent.
  */
-export function ensureDbReady(): Promise<void> {
-  if (dbSource !== "pglite") return Promise.resolve();
-  return getSql().then(() => undefined);
+export async function ensureDbReady(): Promise<void> {
+  if (typeof window !== "undefined") return;
+  const backend = resolveDbBackend();
+  if (backend.source !== "pglite") return;
+  await getSql();
 }
 
 // Server-only eager start: kick PGLite bootstrap as soon as this module loads in
-// Node. Client bundles never hit this path (`getSql` throws in the browser).
+// Node (development/test only). In production without DATABASE_URL, resolveDbBackend()
+// above has already thrown synchronously before reaching this block.
 const globalBoot = globalThis as typeof globalThis & {
   __pgBootstrapPromise__?: Promise<void>;
 };
-if (typeof window === "undefined" && dbSource === "pglite") {
+if (typeof window === "undefined" && initialDbConfig.source === "pglite") {
   globalBoot.__pgBootstrapPromise__ ??= ensureDbReady().catch((err) => {
     globalBoot.__pgBootstrapPromise__ = undefined;
     console.error("[db] PGLite bootstrap failed:", err);

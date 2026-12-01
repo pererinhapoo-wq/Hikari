@@ -1651,4 +1651,253 @@ describe("Prioridade 1 (D1 & D2) — Confiabilidade de falha, timeout e SDK @ups
       console.error = origErr;
     }
   });
+
+  it("19. Produção sem ambas as variáveis Redis: dreno e /api/cron/drain-progress falham explicitamente (sem falso 200 nem fallback em memória)", async () => {
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      for (const envCase of [
+        {
+          NODE_ENV: "production",
+          VERCEL_ENV: undefined,
+          UPSTASH_REDIS_REST_URL: undefined,
+          UPSTASH_REDIS_REST_TOKEN: undefined,
+          HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+          CRON_SECRET: "cron-test-secret",
+        },
+        {
+          NODE_ENV: "development",
+          VERCEL_ENV: "production",
+          UPSTASH_REDIS_REST_URL: undefined,
+          UPSTASH_REDIS_REST_TOKEN: undefined,
+          HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+          CRON_SECRET: "cron-test-secret",
+        },
+      ]) {
+        await withTempEnv(envCase, async () => {
+          await assert.rejects(
+            () => drainProgressFromQueue(500),
+            (err: unknown) => err instanceof ProgressRedisUnavailableError,
+          );
+
+          await assert.rejects(
+            () => recoverExpiredProgressLeases(),
+            (err: unknown) => err instanceof ProgressRedisUnavailableError,
+          );
+
+          const cronRes = await handleDrainProgressRequest(
+            new Request("http://localhost/api/cron/drain-progress", {
+              headers: { authorization: "Bearer cron-test-secret" },
+            }),
+          );
+          assert.equal(cronRes.status, 503);
+        });
+      }
+    } finally {
+      console.error = origErr;
+    }
+  });
+
+  it("20. Produção com configuração parcial de Redis não permite fallback em memória no dreno, ACK ou requeue", async () => {
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      for (const partialEnv of [
+        {
+          NODE_ENV: "production",
+          UPSTASH_REDIS_REST_URL: "https://only-url.upstash.local",
+          UPSTASH_REDIS_REST_TOKEN: undefined,
+          CRON_SECRET: "cron-test-secret",
+        },
+        {
+          NODE_ENV: "production",
+          UPSTASH_REDIS_REST_URL: undefined,
+          UPSTASH_REDIS_REST_TOKEN: "only-token",
+          CRON_SECRET: "cron-test-secret",
+        },
+      ]) {
+        await withTempEnv(partialEnv, async () => {
+          await assert.rejects(
+            () => drainProgressFromQueue(500),
+            (err: unknown) => err instanceof ProgressRedisUnavailableError,
+          );
+          await assert.rejects(
+            () => ackDrainedProgress("b-partial-1"),
+            (err: unknown) => err instanceof ProgressRedisUnavailableError,
+          );
+          await assert.rejects(
+            () => requeueProgressItems([{ userKey: "u1", episodeId: "ep1" }], "b-partial-1"),
+            (err: unknown) => err instanceof ProgressRedisUnavailableError,
+          );
+
+          const cronRes = await handleDrainProgressRequest(
+            new Request("http://localhost/api/cron/drain-progress", {
+              headers: { authorization: "Bearer cron-test-secret" },
+            }),
+          );
+          assert.equal(cronRes.status, 503);
+        });
+      }
+    } finally {
+      console.error = origErr;
+    }
+  });
+
+  it("21. Redis configurado porém indisponível/timeout no dreno retorna erro HTTP apropriado no cron (503/504)", async () => {
+    const origErr = console.error;
+    const origWarn = console.warn;
+    console.warn = () => {};
+    console.error = () => {};
+    try {
+      await withTempEnv(
+        {
+          NODE_ENV: "production",
+          UPSTASH_REDIS_REST_URL: "https://isolated-upstash.test",
+          UPSTASH_REDIS_REST_TOKEN: "isolated-token",
+          CRON_SECRET: "cron-test-secret",
+        },
+        async () => {
+          await withMockedGlobalFetch(
+            (async () =>
+              new Response(JSON.stringify({ error: "ERR upstash unavailable" }), {
+                status: 500,
+                headers: { "Content-Type": "application/json" },
+              })) as typeof globalThis.fetch,
+            async () => {
+              const res = await handleDrainProgressRequest(
+                new Request("http://localhost/api/cron/drain-progress", {
+                  headers: { authorization: "Bearer cron-test-secret" },
+                }),
+              );
+              assert.equal(res.status, 500);
+            },
+          );
+
+          const timeoutRes = await handleDrainProgressRequest(
+            new Request("http://localhost/api/cron/drain-progress", {
+              headers: { authorization: "Bearer cron-test-secret" },
+            }),
+            {
+              drainProgressFromQueue: async () => {
+                throw new Error("Redis timeout");
+              },
+            },
+          );
+          assert.equal(timeoutRes.status, 504);
+        },
+      );
+    } finally {
+      console.warn = origWarn;
+      console.error = origErr;
+    }
+  });
+
+  it("22. ACK e Requeue em produção sem Redis não simulam conclusão e não tocam fila em memória", async () => {
+    // Semear cenário em desenvolvimento apenas para provar que a estrutura em memória não é tocada em produção
+    await withTempEnv(
+      {
+        NODE_ENV: "development",
+        VERCEL_ENV: undefined,
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        await recordProgressInRedis({
+          userKey: "u-mem-guard",
+          episodeId: "ep1",
+          position: 100,
+          duration: 1200,
+          event: "interval",
+        });
+        const memDrained = await drainProgressFromQueue(100, {
+          batchId: "b-mem-guard",
+        });
+        assert.equal(memDrained.items.length, 1);
+      },
+    );
+
+    // Em produção sem Redis, ACK e Requeue DEVEM falhar e NÃO concluir nem manipular memória
+    await withTempEnv(
+      {
+        NODE_ENV: "production",
+        VERCEL_ENV: undefined,
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        await assert.rejects(
+          () => ackDrainedProgress("b-mem-guard"),
+          (err: unknown) => err instanceof ProgressRedisUnavailableError,
+        );
+        await assert.rejects(
+          () => requeueProgressItems([{ userKey: "u-mem-guard", episodeId: "ep1" }], "b-mem-guard"),
+          (err: unknown) => err instanceof ProgressRedisUnavailableError,
+        );
+        await assert.rejects(
+          () => requeueProgressItems([{ userKey: "u-mem-guard-2", episodeId: "ep2" }]),
+          (err: unknown) => err instanceof ProgressRedisUnavailableError,
+        );
+      },
+    );
+
+    // Em desenvolvimento o lote em memória continua intacto (não foi confirmado nem descartado pela tentativa em produção)
+    await withTempEnv(
+      {
+        NODE_ENV: "development",
+        VERCEL_ENV: undefined,
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        const devAck = await ackDrainedProgress("b-mem-guard");
+        assert.equal(devAck.acked, true);
+      },
+    );
+  });
+
+  it("23. Desenvolvimento sem Redis obrigatório preserva dreno, ACK e requeue em memória", async () => {
+    await withTempEnv(
+      {
+        NODE_ENV: "development",
+        VERCEL_ENV: undefined,
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        const rec = await recordProgressInRedis({
+          userKey: "u-dev-flow",
+          episodeId: "ep1",
+          position: 222,
+          duration: 1400,
+          event: "pause",
+        });
+        assert.equal(rec.accepted, true);
+        assert.equal(rec.storage, "memory");
+
+        const drained = await drainProgressFromQueue(500, {
+          batchId: "b-dev-1",
+        });
+        assert.equal(drained.items.length, 1);
+        assert.equal(drained.items[0].position, 222);
+
+        const reqRes = await requeueProgressItems(
+          drained.items.map((i) => ({ userKey: i.userKey, episodeId: i.episodeId })),
+          "b-dev-1",
+        );
+        assert.equal(reqRes.requeued, true);
+
+        const drainedAgain = await drainProgressFromQueue(500, {
+          batchId: "b-dev-2",
+        });
+        assert.equal(drainedAgain.items.length, 1);
+
+        const ackRes = await ackDrainedProgress("b-dev-2");
+        assert.equal(ackRes.acked, true);
+      },
+    );
+  });
 });

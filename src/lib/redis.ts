@@ -3687,7 +3687,10 @@ export function isProgressRedisRequired(requireRedisOverride?: boolean): boolean
       : undefined;
   if (explicit === "true") return true;
   if (explicit === "false") return false;
-  return typeof process !== "undefined" && process.env.NODE_ENV === "production";
+  if (typeof process === "undefined") return false;
+  const nodeEnv = process.env.NODE_ENV?.trim().toLowerCase();
+  const vercelEnv = process.env.VERCEL_ENV?.trim().toLowerCase();
+  return nodeEnv === "production" || vercelEnv === "production";
 }
 
 type ProgressRedisAccess =
@@ -3935,7 +3938,7 @@ export async function getProgressFromRedis(
 export async function recoverExpiredProgressLeases(
   options?: Pick<
     ProgressQueueRedisOptions,
-    "redisOverride" | "nowMs" | "timeoutMs"
+    "redisOverride" | "nowMs" | "timeoutMs" | "requireRedis"
   >,
 ): Promise<ProgressLeaseRecoveryResult> {
   if (typeof window !== "undefined") {
@@ -4032,6 +4035,12 @@ export async function recoverExpiredProgressLeases(
         error: errorMessage,
       };
     }
+  }
+
+  if (isProgressRedisRequired(options?.requireRedis)) {
+    throw new ProgressRedisUnavailableError(
+      "Redis obrigatório para recuperação de leases da fila de progresso não está configurado.",
+    );
   }
 
   const batches: ProgressLeaseRecoveryBatchReport[] = [];
@@ -4151,10 +4160,17 @@ export async function drainProgressFromQueue(
 
     hasProcessingBatch = rawItems.length > 0;
   } else {
-    // Fallback em memória (somente quando Redis não está configurado)
+    if (isProgressRedisRequired(options?.requireRedis)) {
+      throw new ProgressRedisUnavailableError(
+        "Redis obrigatório para dreno da fila de progresso não está configurado.",
+      );
+    }
+
+    // Fallback em memória (somente quando Redis não está configurado e não é obrigatório)
     recovery = await recoverExpiredProgressLeases({
       redisOverride: null,
       nowMs: now,
+      requireRedis: false,
     });
     for (const item of inMemoryDirtySet) {
       if (rawItems.length >= safeLimit) break;
@@ -4325,7 +4341,7 @@ export async function ackDrainedProgress(
   batchId: string,
   options?: Pick<
     ProgressQueueRedisOptions,
-    "redisOverride" | "nowMs" | "timeoutMs"
+    "redisOverride" | "nowMs" | "timeoutMs" | "requireRedis"
   >,
 ): Promise<AckDrainedProgressResult> {
   if (!batchId || batchId === "client") {
@@ -4390,6 +4406,12 @@ export async function ackDrainedProgress(
     }
   }
 
+  if (isProgressRedisRequired(options?.requireRedis)) {
+    throw new ProgressRedisUnavailableError(
+      "Redis obrigatório para confirmação de lote (ACK) da fila de progresso não está configurado.",
+    );
+  }
+
   const memBatch = inMemoryProcessingMap.get(batchId);
   if (!memBatch) {
     console.warn("[redis] ACK em memória rejeitado (lease ausente):", {
@@ -4412,7 +4434,7 @@ export async function requeueProgressItems(
   batchId?: string,
   options?: Pick<
     ProgressQueueRedisOptions,
-    "redisOverride" | "nowMs" | "timeoutMs"
+    "redisOverride" | "nowMs" | "timeoutMs" | "requireRedis"
   >,
 ): Promise<RequeueProgressResult> {
   const serializedItems = Array.from(
@@ -4483,6 +4505,12 @@ export async function requeueProgressItems(
       );
       return { requeued: false, count: 0, reason: "redis_error" };
     }
+  }
+
+  if (isProgressRedisRequired(options?.requireRedis)) {
+    throw new ProgressRedisUnavailableError(
+      "Redis obrigatório para re-enfileiramento da fila de progresso não está configurado.",
+    );
   }
 
   if (batchId && batchId !== "client") {
