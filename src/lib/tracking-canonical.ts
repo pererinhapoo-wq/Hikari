@@ -67,7 +67,7 @@ interface NormalizedIdentity {
   year: number | null;
 }
 
-const STATUS_PRIORITY: Record<TrackingStatus, number> = {
+export const STATUS_PRIORITY: Record<TrackingStatus, number> = {
   completed: 5,
   watching: 4,
   on_hold: 3,
@@ -505,7 +505,7 @@ async function fetchJoinedTrackingRowsForUser(
   });
 }
 
-function chooseWinnerRow(
+export function chooseWinnerRow(
   rows: JoinedUserTrackingRow[],
   preferredCatalogId?: string | null,
 ): JoinedUserTrackingRow {
@@ -906,13 +906,61 @@ export function dedupePublicTrackingItems(
       if (epDiff !== 0) return epDiff;
       const stDiff = (STATUS_PRIORITY[b.status] ?? 0) - (STATUS_PRIORITY[a.status] ?? 0);
       if (stDiff !== 0) return stDiff;
+      const aHasScore = a.score !== null && a.score !== undefined ? 1 : 0;
+      const bHasScore = b.score !== null && b.score !== undefined ? 1 : 0;
+      if (bHasScore !== aHasScore) return bHasScore - aHasScore;
       return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
     });
     const best = sorted[0];
     const maxEpisodes = Math.max(...group.map((g) => g.episodesWatched || 0));
+
+    let bestStatus: TrackingStatus = best.status;
+    let bestStatusPr = STATUS_PRIORITY[best.status] ?? 0;
+    let bestStatusUpdated = Date.parse(best.updatedAt) || 0;
+    for (const g of group) {
+      const pr = STATUS_PRIORITY[g.status] ?? 0;
+      const upd = Date.parse(g.updatedAt) || 0;
+      if (pr > bestStatusPr || (pr === bestStatusPr && upd > bestStatusUpdated)) {
+        bestStatusPr = pr;
+        bestStatus = g.status;
+        bestStatusUpdated = upd;
+      }
+    }
+
+    let resolvedScore: number | null =
+      best.score !== null && best.score !== undefined ? best.score : null;
+    if (resolvedScore === null) {
+      for (const g of sorted) {
+        if (g.score !== null && g.score !== undefined) {
+          resolvedScore = g.score;
+          break;
+        }
+      }
+    }
+
+    const startedAt = pickEarliestDate(group.map((g) => g.startedAt));
+    const completedAt =
+      bestStatus === "completed" ? pickEarliestDate(group.map((g) => g.completedAt)) : null;
+    const createdAt = pickEarliestDate(group.map((g) => g.createdAt)) ?? best.createdAt;
+    let latestUpdatedAt = best.updatedAt;
+    let latestMs = Date.parse(best.updatedAt) || 0;
+    for (const g of group) {
+      const ms = Date.parse(g.updatedAt) || 0;
+      if (ms > latestMs) {
+        latestMs = ms;
+        latestUpdatedAt = g.updatedAt;
+      }
+    }
+
     return {
       ...best,
+      status: bestStatus,
+      score: resolvedScore,
       episodesWatched: maxEpisodes,
+      startedAt,
+      completedAt,
+      createdAt,
+      updatedAt: latestUpdatedAt,
     };
   });
 }

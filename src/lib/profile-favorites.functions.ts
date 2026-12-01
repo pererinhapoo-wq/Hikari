@@ -31,24 +31,16 @@ import {
   type ProfileFavoritesGrouped,
   type ProfileFavoritesResponse,
 } from "@/types/favorite";
-
-function parseJsonSnapshot(raw: unknown): Record<string, unknown> | null {
-  if (!raw) return null;
-  if (typeof raw === "object" && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
-  }
-  if (typeof raw === "string") {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
+import type { TrackingStatus } from "@/types/profile-tracking";
+import {
+  buildReadSnapshotMap,
+  deriveEffectiveIsDubbed,
+  groupConvergentEntriesByIdentity,
+  mergeReadSnapshots,
+  parseReadSnapshot,
+  pickCanonicalNumberField,
+  pickCanonicalTextField,
+} from "@/lib/canonical-read-resolver";
 
 function buildFavoriteAnimeSnapshot(
   catalogRow: {
@@ -1062,9 +1054,7 @@ export async function executeAddProfileFavorite(
           EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = ${finalTargetId} AND (
             LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
             LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%' OR
-            LOWER(COALESCE(cp."primaryOccupation", '')) LIKE '%dublador%' OR
-            LOWER(COALESCE(cp."primaryOccupation", '')) LIKE '%seiyuu%'
+            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
           ))
         ) AS is_va
       `;
@@ -1080,9 +1070,7 @@ export async function executeAddProfileFavorite(
           EXISTS(SELECT 1 FROM "catalog_person" cp WHERE cp."id" = uf."personId" AND (
             LOWER(COALESCE(cp."biography", '')) LIKE '%dublador%' OR
             LOWER(COALESCE(cp."biography", '')) LIKE '%voice actor%' OR
-            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%' OR
-            LOWER(COALESCE(cp."primaryOccupation", '')) LIKE '%dublador%' OR
-            LOWER(COALESCE(cp."primaryOccupation", '')) LIKE '%seiyuu%'
+            LOWER(COALESCE(cp."biography", '')) LIKE '%seiyuu%'
           ))
         ) AS is_va
         FROM "user_favorite" uf
@@ -1222,6 +1210,179 @@ export const addProfileFavorite = createServerFn({
     return executeAddProfileFavorite(context.userId, data);
   });
 
+export async function executeRemoveProfileFavorite(
+  sql: Sql,
+  userId: string,
+  data: {
+    favoriteId?: string;
+    targetType?: FavoriteTargetType;
+    targetId?: string;
+  },
+): Promise<{
+  success: boolean;
+  removedId: string;
+  targetType: FavoriteTargetType;
+}> {
+  const { favoriteId, targetType, targetId } = data;
+  const cleanTargetId = targetId?.trim() || null;
+
+  if (targetType === "anime" && cleanTargetId && !favoriteId) {
+    const userAnimeFavs = await sql.query<{
+      id: string;
+      animeId: string | null;
+      animeSnapshot: unknown;
+    }>(
+      `SELECT "id", "animeId", "animeSnapshot"
+       FROM "user_favorite"
+       WHERE "userId" = $1 AND "targetType" = 'anime'
+       ORDER BY "position" ASC, "createdAt" ASC`,
+      [userId],
+    );
+
+    const favSnaps = buildReadSnapshotMap(
+      userAnimeFavs,
+      (r) => r.animeId ?? "",
+      (r) => r.animeSnapshot,
+    );
+    const allIds = Array.from(
+      new Set([
+        cleanTargetId,
+        ...userAnimeFavs
+          .map((r) => r.animeId?.trim() || "")
+          .filter(Boolean),
+      ]),
+    );
+    const [metaMap, candRes] = await Promise.all([
+      resolveCatalogMetadataMap(sql, allIds, favSnaps),
+      resolveAnimeCandidateIdsFromDb(sql, cleanTargetId),
+    ]);
+
+    const targetMeta = metaMap.get(cleanTargetId);
+    const targetCanonicalId =
+      targetMeta?.canonicalId ??
+      (candRes.row ? candRes.canonicalId : null);
+    const targetIsDubbed: boolean | null = targetMeta
+      ? targetMeta.isDubbed
+      : candRes.row
+        ? Boolean(inferIsDubbedFromTitles(candRes.row))
+        : null;
+    const candSet = new Set<string>([cleanTargetId, ...candRes.candidateIds]);
+
+    const matchedFavIds: string[] = [];
+    for (const fav of userAnimeFavs) {
+      const rawAnimeId = fav.animeId?.trim() || "";
+      if (!rawAnimeId) continue;
+      const favSnap = parseReadSnapshot(fav.animeSnapshot);
+      const favMeta = metaMap.get(rawAnimeId);
+      const favIsDubbed = deriveEffectiveIsDubbed(rawAnimeId, favSnap, favMeta);
+
+      // Strict Sub/Dub isolation unless literal exact same ID was explicitly passed
+      if (
+        rawAnimeId !== cleanTargetId &&
+        targetIsDubbed !== null &&
+        favIsDubbed !== targetIsDubbed
+      ) {
+        continue;
+      }
+
+      const matchesByExactOrCandidate =
+        rawAnimeId === cleanTargetId || candSet.has(rawAnimeId);
+      const matchesByCanonical =
+        Boolean(targetCanonicalId) &&
+        Boolean(favMeta?.canonicalId) &&
+        favMeta!.canonicalId === targetCanonicalId &&
+        (targetIsDubbed === null || favIsDubbed === targetIsDubbed);
+
+      if (matchesByExactOrCandidate || matchesByCanonical) {
+        matchedFavIds.push(fav.id);
+      }
+    }
+
+    if (matchedFavIds.length === 0) {
+      throw new Error("Favorito não encontrado ou não pertence ao usuário.");
+    }
+
+    const deletedRows = await sql.query<{
+      id: string;
+      targetType: FavoriteTargetType;
+      position: number;
+    }>(
+      `WITH user_lock AS (
+         SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+       )
+       DELETE FROM "user_favorite" uf
+       USING user_lock ul
+       WHERE uf."userId" = ul."id"
+         AND uf."targetType" = 'anime'
+         AND uf."id" = ANY($2::text[])
+       RETURNING uf."id", uf."targetType", uf."position";`,
+      [userId, matchedFavIds],
+    );
+
+    if (deletedRows.length === 0) {
+      throw new Error("Favorito não encontrado ou não pertence ao usuário.");
+    }
+
+    return {
+      success: true,
+      removedId: deletedRows[0].id,
+      targetType: deletedRows[0].targetType,
+    };
+  }
+
+  const candidateAnimeIds =
+    targetType === "anime" && cleanTargetId
+      ? (await resolveAnimeCandidateIdsFromDb(sql, cleanTargetId)).candidateIds
+      : [];
+
+  const deleteQuery = `
+    WITH user_lock AS (
+      SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
+    )
+    DELETE FROM "user_favorite" uf
+    USING user_lock ul
+    WHERE uf."userId" = ul."id"
+      AND (
+        ($2::text IS NOT NULL AND uf."id" = $2)
+        OR (
+          $3::text IS NOT NULL AND $4::text IS NOT NULL AND uf."targetType" = $3 AND (
+            ($3 = 'anime' AND (
+              uf."animeId" = $4
+              OR uf."animeId" = ANY($5::text[])
+            )) OR
+            ($3 = 'character' AND (uf."characterId" = $4 OR uf."characterId" IN (SELECT cc."id" FROM "catalog_character" cc WHERE LOWER(TRIM(cc."name")) = LOWER(TRIM($4))))) OR
+            ($3 = 'studio' AND (uf."studioId" = $4 OR uf."studioId" IN (SELECT cs."id" FROM "catalog_studio" cs WHERE LOWER(TRIM(cs."name")) = LOWER(TRIM($4))))) OR
+            ($3 = 'company' AND (uf."companyId" = $4 OR uf."companyId" IN (SELECT cco."id" FROM "catalog_company" cco WHERE LOWER(TRIM(cco."name")) = LOWER(TRIM($4))))) OR
+            ($3 = 'person' AND (uf."personId" = $4 OR uf."personId" IN (SELECT cp."id" FROM "catalog_person" cp WHERE LOWER(TRIM(cp."name")) = LOWER(TRIM($4)))))
+          )
+        )
+      )
+    RETURNING uf."id", uf."targetType", uf."position";
+  `;
+
+  const deletedRows = await sql.query<{
+    id: string;
+    targetType: FavoriteTargetType;
+    position: number;
+  }>(deleteQuery, [
+    userId,
+    favoriteId ?? null,
+    targetType ?? null,
+    cleanTargetId,
+    candidateAnimeIds,
+  ]);
+
+  if (deletedRows.length === 0) {
+    throw new Error("Favorito não encontrado ou não pertence ao usuário.");
+  }
+
+  return {
+    success: true,
+    removedId: deletedRows[0].id,
+    targetType: deletedRows[0].targetType,
+  };
+}
+
 /**
  * 2. Remover favorito oficial do perfil.
  * Remove somente o favorito pertencente ao usuário autenticado de maneira atômica.
@@ -1233,62 +1394,12 @@ export const removeProfileFavorite = createServerFn({
   .middleware([authMiddleware])
   .validator(removeFavoriteSchema)
   .handler(async ({ context, data }) => {
-    const userId = context.userId;
-    const { favoriteId, targetType, targetId } = data;
-
     const sql = await getSql();
-
-    const candidateAnimeIds =
-      targetType === "anime" && targetId
-        ? (await resolveAnimeCandidateIdsFromDb(sql, targetId)).candidateIds
-        : [];
-
-    const deleteQuery = `
-      WITH user_lock AS (
-        SELECT "id" FROM "user" WHERE "id" = $1 FOR UPDATE
-      )
-      DELETE FROM "user_favorite" uf
-      USING user_lock ul
-      WHERE uf."userId" = ul."id"
-        AND (
-          ($2::text IS NOT NULL AND uf."id" = $2)
-          OR (
-            $3::text IS NOT NULL AND $4::text IS NOT NULL AND uf."targetType" = $3 AND (
-              ($3 = 'anime' AND (
-                uf."animeId" = $4
-                OR uf."animeId" = ANY($5::text[])
-              )) OR
-              ($3 = 'character' AND (uf."characterId" = $4 OR uf."characterId" IN (SELECT cc."id" FROM "catalog_character" cc WHERE cc."name" = $4))) OR
-              ($3 = 'studio' AND (uf."studioId" = $4 OR uf."studioId" IN (SELECT cs."id" FROM "catalog_studio" cs WHERE cs."name" = $4))) OR
-              ($3 = 'company' AND (uf."companyId" = $4 OR uf."companyId" IN (SELECT cco."id" FROM "catalog_company" cco WHERE cco."name" = $4))) OR
-              ($3 = 'person' AND (uf."personId" = $4 OR uf."personId" IN (SELECT cp."id" FROM "catalog_person" cp WHERE cp."name" = $4)))
-            )
-          )
-        )
-      RETURNING uf."id", uf."targetType", uf."position";
-    `;
-
-    const deletedRows = await sql.query<{
-      id: string;
-      targetType: FavoriteTargetType;
-      position: number;
-    }>(deleteQuery, [
-      userId,
-      favoriteId ?? null,
-      targetType ?? null,
-      targetId ?? null,
-      candidateAnimeIds,
-    ]);
-
-    if (deletedRows.length === 0) {
-      throw new Error("Favorito não encontrado ou não pertence ao usuário.");
-    }
-
-    return {
-      success: true,
-      removedId: deletedRows[0].id,
-      targetType: deletedRows[0].targetType,
-    };
+    return executeRemoveProfileFavorite(sql, context.userId, {
+      favoriteId: data.favoriteId,
+      targetType: data.targetType,
+      targetId: data.targetId,
+    });
   });
 
 export function createEmptyFavoritesGrouped(): ProfileFavoritesGrouped {
@@ -1301,9 +1412,100 @@ export function createEmptyFavoritesGrouped(): ProfileFavoritesGrouped {
   };
 }
 
-export async function executeGetMyProfileFavorites(
+const FAVORITE_TRACKING_STATUS_PRIORITY: Record<TrackingStatus, number> = {
+  completed: 5,
+  watching: 4,
+  on_hold: 3,
+  dropped: 2,
+  planning: 1,
+};
+
+interface RawFavoriteSqlRow {
+  id: string;
+  userId: string;
+  targetType: FavoriteTargetType;
+  position: number;
+  createdAt: string;
+  animeSnapshot: unknown;
+  targetId: string;
+  title: string;
+  nativeTitle: string | null;
+  image: string | null;
+  banner: string | null;
+  description: string | null;
+  subtitle: string | null;
+}
+
+interface RawFavoriteTrackingRow {
+  animeId: string;
+  status: TrackingStatus;
+  score: number | string | null;
+  episodesWatched: number;
+  animeSnapshot: unknown;
+  updatedAt: string;
+}
+
+function pickCanonicalTrackingScore(
+  trackRows: RawFavoriteTrackingRow[],
+  preferredCanonicalId: string | null,
+): number | null {
+  if (trackRows.length === 0) return null;
+  const sorted = [...trackRows].sort((a, b) => {
+    if (preferredCanonicalId) {
+      if (
+        a.animeId === preferredCanonicalId &&
+        b.animeId !== preferredCanonicalId
+      ) {
+        return -1;
+      }
+      if (
+        b.animeId === preferredCanonicalId &&
+        a.animeId !== preferredCanonicalId
+      ) {
+        return 1;
+      }
+    }
+    const epDiff =
+      (Number(b.episodesWatched) || 0) - (Number(a.episodesWatched) || 0);
+    if (epDiff !== 0) return epDiff;
+
+    const stDiff =
+      (FAVORITE_TRACKING_STATUS_PRIORITY[b.status] ?? 0) -
+      (FAVORITE_TRACKING_STATUS_PRIORITY[a.status] ?? 0);
+    if (stDiff !== 0) return stDiff;
+
+    const aHasScore =
+      a.score !== null && a.score !== undefined && String(a.score).trim() !== ""
+        ? 1
+        : 0;
+    const bHasScore =
+      b.score !== null && b.score !== undefined && String(b.score).trim() !== ""
+        ? 1
+        : 0;
+    if (bHasScore !== aHasScore) return bHasScore - aHasScore;
+
+    return (
+      (Date.parse(String(b.updatedAt)) || 0) -
+      (Date.parse(String(a.updatedAt)) || 0)
+    );
+  });
+
+  for (const r of sorted) {
+    if (
+      r.score !== null &&
+      r.score !== undefined &&
+      String(r.score).trim() !== ""
+    ) {
+      const n = Number(r.score);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+async function resolveProfileFavoritesForUser(
   sql: Sql,
-  userId: string,
+  targetUserId: string,
   options?: {
     targetType?: FavoriteTargetType | null;
     targetId?: string | null;
@@ -1327,18 +1529,7 @@ export async function executeGetMyProfileFavorites(
       COALESCE(ca."banner", (uf."animeSnapshot"->>'banner')) AS "banner",
       COALESCE(ca."synopsis", (uf."animeSnapshot"->>'synopsis'), cc."description", cs."description", cp."biography") AS "description",
       CASE
-        WHEN uf."targetType" = 'anime' THEN
-          CASE
-            WHEN ca."id" IS NOT NULL THEN
-              CASE
-                WHEN ca."year" IS NOT NULL AND ca."format" IS NOT NULL THEN ca."format" || ' • ' || ca."year"
-                WHEN ca."year" IS NOT NULL THEN ca."year"::text
-                ELSE ca."format"
-              END
-            WHEN (uf."animeSnapshot"->>'year') IS NOT NULL AND (uf."animeSnapshot"->>'format') IS NOT NULL THEN
-              (uf."animeSnapshot"->>'format') || ' • ' || (uf."animeSnapshot"->>'year')
-            ELSE COALESCE((uf."animeSnapshot"->>'format'), (uf."animeSnapshot"->>'year'))
-          END
+        WHEN uf."targetType" = 'anime' THEN NULL
         WHEN uf."targetType" = 'character' THEN
           COALESCE(
             (SELECT CASE
@@ -1347,7 +1538,17 @@ export async function executeGetMyProfileFavorites(
               ELSE 'Personagem'
              END
              FROM "anime_character" ac
+             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = ac."animeId"
              WHERE ac."characterId" = cc."id"
+             ORDER BY
+               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
+               CASE ac."role"
+                 WHEN 'main' THEN 0
+                 WHEN 'supporting' THEN 1
+                 ELSE 2
+               END,
+               COALESCE(ca_rel."updatedAt", ac."createdAt") DESC,
+               ac."animeId" ASC
              LIMIT 1
             ),
             'Personagem'
@@ -1360,132 +1561,315 @@ export async function executeGetMyProfileFavorites(
         WHEN uf."targetType" = 'company' THEN cco."website"
         WHEN uf."targetType" = 'person' THEN
           COALESCE(
-            (SELECT ans."role" FROM "anime_staff" ans WHERE ans."personId" = cp."id" LIMIT 1),
-            (SELECT 'Dublador(a) (' || cva."language" || ')' FROM "character_voice_actor" cva WHERE cva."personId" = cp."id" LIMIT 1),
+            (SELECT ans."role"
+             FROM "anime_staff" ans
+             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = ans."animeId"
+             WHERE ans."personId" = cp."id"
+             ORDER BY
+               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
+               COALESCE(ca_rel."updatedAt", ans."createdAt") DESC,
+               ans."role" ASC,
+               ans."animeId" ASC
+             LIMIT 1),
+            (SELECT 'Dublador(a) (' || cva."language" || ')'
+             FROM "character_voice_actor" cva
+             LEFT JOIN "catalog_anime" ca_rel ON ca_rel."id" = cva."animeId"
+             WHERE cva."personId" = cp."id"
+             ORDER BY
+               CASE WHEN ca_rel."id" IS NOT NULL AND ca_rel."archived_at" IS NULL THEN 0 ELSE 1 END,
+               CASE
+                 WHEN LOWER(cva."language") LIKE '%portugu%' OR LOWER(cva."language") LIKE '%pt%' THEN 0
+                 WHEN LOWER(cva."language") LIKE '%japan%' THEN 1
+                 ELSE 2
+               END,
+               COALESCE(ca_rel."updatedAt", cva."createdAt") DESC,
+               cva."animeId" ASC
+             LIMIT 1),
             NULLIF(cp."biography", ''),
             'Produção & Elenco'
           )
         ELSE NULL
-      END AS "subtitle",
-      uat."score" AS "userScore"
+      END AS "subtitle"
     FROM "user_favorite" uf
     LEFT JOIN "catalog_anime" ca ON ca."id" = uf."animeId" AND ca."archived_at" IS NULL
     LEFT JOIN "catalog_character" cc ON cc."id" = uf."characterId"
     LEFT JOIN "catalog_studio" cs ON cs."id" = uf."studioId"
     LEFT JOIN "catalog_company" cco ON cco."id" = uf."companyId"
     LEFT JOIN "catalog_person" cp ON cp."id" = uf."personId"
-    LEFT JOIN "user_anime_tracking" uat ON uat."userId" = uf."userId" AND uat."animeId" = uf."animeId"
     WHERE uf."userId" = $1
       AND ($2::text IS NULL OR uf."targetType" = $2)
-      AND ($3::text IS NULL OR COALESCE(uf."animeId", uf."characterId", uf."studioId", uf."companyId", uf."personId") = $3)
     ORDER BY uf."targetType" ASC, uf."position" ASC, uf."createdAt" ASC;
   `;
 
-  const rawRows = await sql.query<{
-    id: string;
-    userId: string;
-    targetType: FavoriteTargetType;
-    position: number;
-    createdAt: string;
-    animeSnapshot: unknown;
-    targetId: string;
-    title: string;
-    nativeTitle: string | null;
-    image: string | null;
-    banner: string | null;
-    description: string | null;
-    subtitle: string | null;
-    userScore: number | string | null;
-  }>(query, [userId, targetTypeFilter, targetIdFilter]);
+  const rawRows = await sql.query<RawFavoriteSqlRow>(query, [
+    targetUserId,
+    targetTypeFilter,
+  ]);
 
-  const animeTargetIds = rawRows
-    .filter((r) => r.targetType === "anime" && r.targetId)
-    .map((r) => r.targetId);
-  const resolvedMetaMap =
-    animeTargetIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, animeTargetIds)
-      : new Map();
+  const animeRawRows = rawRows.filter(
+    (r) => r.targetType === "anime" && r.targetId,
+  );
 
-  const seenEntities = new Set<string>();
-  const items: ProfileFavoriteItem[] = [];
+  // Batch resolve anime identities & tracking scores across aliases without DB writes
+  const animeResolvedItems: ProfileFavoriteItem[] = [];
+  if (animeRawRows.length > 0) {
+    const trackingRows = await sql.query<RawFavoriteTrackingRow>(
+      `SELECT "animeId", "status", "score", "episodesWatched", "animeSnapshot", "updatedAt"
+       FROM "user_anime_tracking"
+       WHERE "userId" = $1
+       ORDER BY "updatedAt" DESC`,
+      [targetUserId],
+    );
+
+    const favSnapMap = buildReadSnapshotMap(
+      animeRawRows,
+      (r) => r.targetId,
+      (r) => r.animeSnapshot,
+    );
+    const trackSnapMap = buildReadSnapshotMap(
+      trackingRows,
+      (r) => r.animeId,
+      (r) => r.animeSnapshot,
+    );
+    const combinedSnapshots = new Map<string, Record<string, unknown>>(
+      favSnapMap,
+    );
+    for (const [id, tSnap] of trackSnapMap.entries()) {
+      const existing = combinedSnapshots.get(id);
+      if (!existing) {
+        combinedSnapshots.set(id, tSnap);
+      } else {
+        const merged = mergeReadSnapshots([existing, tSnap]);
+        if (merged) combinedSnapshots.set(id, merged);
+      }
+    }
+
+    const allAnimeIds = Array.from(
+      new Set([
+        ...animeRawRows.map((r) => r.targetId),
+        ...trackingRows.map((r) => r.animeId),
+        ...(targetIdFilter ? [targetIdFilter] : []),
+      ]),
+    );
+
+    const [resolvedMetaMap, filterCandidates] = await Promise.all([
+      resolveCatalogMetadataMap(sql, allAnimeIds, combinedSnapshots),
+      targetIdFilter
+        ? resolveAnimeCandidateIdsFromDb(sql, targetIdFilter)
+        : Promise.resolve(null),
+    ]);
+
+    type TaggedEntry =
+      | { kind: "fav"; animeId: string; snapshot: unknown; row: RawFavoriteSqlRow }
+      | {
+          kind: "track";
+          animeId: string;
+          snapshot: unknown;
+          row: RawFavoriteTrackingRow;
+        };
+
+    const combinedEntries: TaggedEntry[] = [
+      ...animeRawRows.map((row) => ({
+        kind: "fav" as const,
+        animeId: row.targetId,
+        snapshot: row.animeSnapshot,
+        row,
+      })),
+      ...trackingRows.map((row) => ({
+        kind: "track" as const,
+        animeId: row.animeId,
+        snapshot: row.animeSnapshot,
+        row,
+      })),
+    ];
+
+    const groups = groupConvergentEntriesByIdentity(combinedEntries, {
+      getAnimeId: (e) => e.animeId,
+      getSnapshot: (e) => e.snapshot,
+      metaMap: resolvedMetaMap,
+    });
+
+    const filterMeta = targetIdFilter
+      ? resolvedMetaMap.get(targetIdFilter)
+      : undefined;
+    const filterCandSet = filterCandidates
+      ? new Set([targetIdFilter!, ...filterCandidates.candidateIds])
+      : null;
+    const filterIsDubbed: boolean | null = filterMeta
+      ? filterMeta.isDubbed
+      : filterCandidates?.row
+        ? Boolean(inferIsDubbedFromTitles(filterCandidates.row))
+        : null;
+
+    for (const group of groups) {
+      const favEntries = group.entries.filter(
+        (e): e is Extract<TaggedEntry, { kind: "fav" }> => e.kind === "fav",
+      );
+      if (favEntries.length === 0) continue;
+
+      if (targetIdFilter && filterCandSet) {
+        if (
+          filterIsDubbed !== null &&
+          group.isDubbed !== filterIsDubbed &&
+          !favEntries.some((f) => f.row.targetId === targetIdFilter)
+        ) {
+          continue;
+        }
+        const matchesDirectOrCandidate = favEntries.some(
+          (f) =>
+            f.row.targetId === targetIdFilter ||
+            filterCandSet.has(f.row.targetId),
+        );
+        const matchesCanonical =
+          Boolean(filterMeta?.canonicalId) &&
+          Boolean(group.canonicalId) &&
+          filterMeta!.canonicalId === group.canonicalId &&
+          (filterMeta!.isActive === group.isActive ||
+            (filterMeta!.isActive && group.isActive));
+        if (!matchesDirectOrCandidate && !matchesCanonical) {
+          continue;
+        }
+      }
+
+      const trackEntries = group.entries
+        .filter(
+          (e): e is Extract<TaggedEntry, { kind: "track" }> =>
+            e.kind === "track",
+        )
+        .map((e) => e.row);
+
+      const firstFav = favEntries[0].row;
+      const canonicalFav =
+        (group.isActive && group.canonicalId
+          ? favEntries.find((f) => f.row.targetId === group.canonicalId)?.row
+          : undefined) ?? firstFav;
+
+      const meta = group.meta;
+      const isActive = group.isActive && Boolean(meta?.isActive);
+      const resolvedTargetId =
+        isActive && meta ? meta.canonicalId : canonicalFav.targetId;
+
+      const mergedSnap = mergeReadSnapshots([
+        parseReadSnapshot(canonicalFav.animeSnapshot),
+        ...favEntries.map((f) => parseReadSnapshot(f.row.animeSnapshot)),
+      ]);
+
+      const title =
+        pickCanonicalTextField({
+          isActive,
+          activeValue: meta?.title,
+          snapshotValue: mergedSnap?.title,
+          archivedValue: meta?.title,
+        }) ?? "Sem título";
+      const nativeTitle = pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.titleNative,
+        snapshotValue: mergedSnap?.titleNative,
+        archivedValue: meta?.titleNative,
+      });
+      const image = pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.cover,
+        snapshotValue: mergedSnap?.cover,
+        archivedValue: meta?.cover,
+      });
+      const banner = pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.banner,
+        snapshotValue: mergedSnap?.banner,
+        archivedValue: meta?.banner,
+      });
+      const description = pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.synopsis,
+        snapshotValue: mergedSnap?.synopsis,
+        archivedValue: meta?.synopsis,
+      });
+      const format = pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.format,
+        snapshotValue: mergedSnap?.format,
+        archivedValue: meta?.format,
+      });
+      const year = pickCanonicalNumberField({
+        isActive,
+        activeValue: meta?.year,
+        snapshotValue: mergedSnap?.year,
+        archivedValue: meta?.year,
+      });
+      const subtitle =
+        year !== null && format
+          ? `${format} • ${year}`
+          : year !== null
+            ? String(year)
+            : format ?? null;
+
+      const userScore = pickCanonicalTrackingScore(
+        trackEntries,
+        isActive ? resolvedTargetId : null,
+      );
+
+      animeResolvedItems.push({
+        id: canonicalFav.id,
+        userId: firstFav.userId,
+        targetType: "anime",
+        targetId: resolvedTargetId,
+        position: Number(firstFav.position),
+        createdAt: String(firstFav.createdAt),
+        title,
+        nativeTitle,
+        image,
+        banner,
+        description,
+        subtitle,
+        userScore,
+      });
+    }
+  }
+
+  const seenNonAnime = new Set<string>();
+  const nonAnimeItems: ProfileFavoriteItem[] = [];
 
   for (const row of rawRows) {
-    const aliasMeta =
-      row.targetType === "anime" ? resolvedMetaMap.get(row.targetId) : undefined;
-    const activeAliasMeta = aliasMeta?.isActive ? aliasMeta : undefined;
-    const snap = parseJsonSnapshot(row.animeSnapshot);
+    if (row.targetType === "anime") continue;
+    if (targetIdFilter && row.targetId !== targetIdFilter) continue;
 
-    const resolvedTargetId =
-      row.targetType === "anime" && activeAliasMeta
-        ? activeAliasMeta.canonicalId
-        : row.targetId;
-    const entityKey = `${row.targetType}:${resolvedTargetId}`;
-    const titleKey =
-      row.targetType === "anime"
-        ? null
-        : `${row.targetType}:${(row.title || "").toLowerCase().trim()}`;
+    const entityKey = `${row.targetType}:${row.targetId}`;
+    const titleKey = `${row.targetType}:${(row.title || "").toLowerCase().trim()}`;
 
     if (
-      seenEntities.has(entityKey) ||
-      (titleKey && row.title && row.title !== "Sem título" && seenEntities.has(titleKey))
+      seenNonAnime.has(entityKey) ||
+      (row.title && row.title !== "Sem título" && seenNonAnime.has(titleKey))
     ) {
       continue;
     }
-    seenEntities.add(entityKey);
-    if (titleKey && row.title && row.title !== "Sem título") {
-      seenEntities.add(titleKey);
+    seenNonAnime.add(entityKey);
+    if (row.title && row.title !== "Sem título") {
+      seenNonAnime.add(titleKey);
     }
 
-    const title =
-      activeAliasMeta?.title ||
-      (row.title && row.title !== "Sem título" ? row.title : null) ||
-      (typeof snap?.title === "string" && snap.title.trim()) ||
-      aliasMeta?.title ||
-      "Sem título";
-    const nativeTitle =
-      activeAliasMeta?.titleNative ??
-      row.nativeTitle ??
-      (typeof snap?.titleNative === "string" ? snap.titleNative : null) ??
-      aliasMeta?.titleNative ??
-      null;
+    const title = row.title && row.title !== "Sem título" ? row.title : "Sem título";
     const image =
-      activeAliasMeta?.cover ||
-      row.image ||
-      (typeof snap?.cover === "string" ? snap.cover : null) ||
-      aliasMeta?.cover ||
-      (row.targetType === "studio" ? getStudioLogo(title) : null);
-    const banner =
-      activeAliasMeta?.banner ??
-      row.banner ??
-      (typeof snap?.banner === "string" ? snap.banner : null) ??
-      aliasMeta?.banner ??
-      null;
-    const subtitle =
-      row.targetType === "anime" && activeAliasMeta
-        ? activeAliasMeta.year != null && activeAliasMeta.format
-          ? `${activeAliasMeta.format} • ${activeAliasMeta.year}`
-          : activeAliasMeta.year != null
-            ? String(activeAliasMeta.year)
-            : activeAliasMeta.format
-        : row.subtitle ?? null;
+      row.image || (row.targetType === "studio" ? getStudioLogo(title) : null);
 
-    items.push({
+    nonAnimeItems.push({
       id: row.id,
       userId: row.userId,
       targetType: row.targetType,
-      targetId: resolvedTargetId,
+      targetId: row.targetId,
       position: Number(row.position),
-      createdAt: row.createdAt,
+      createdAt: String(row.createdAt),
       title,
-      nativeTitle,
+      nativeTitle: row.nativeTitle ?? null,
       image,
-      banner,
+      banner: row.banner ?? null,
       description: row.description ?? null,
-      subtitle,
-      userScore: row.userScore !== null && row.userScore !== undefined ? Number(row.userScore) : null,
+      subtitle: row.subtitle ?? null,
+      userScore: null,
     });
   }
 
+  const items: ProfileFavoriteItem[] = [...animeResolvedItems, ...nonAnimeItems];
   const grouped = createEmptyFavoritesGrouped();
 
   for (const item of items) {
@@ -1500,9 +1884,20 @@ export async function executeGetMyProfileFavorites(
   };
 }
 
+export async function executeGetMyProfileFavorites(
+  sql: Sql,
+  userId: string,
+  options?: {
+    targetType?: FavoriteTargetType | null;
+    targetId?: string | null;
+  },
+): Promise<ProfileFavoritesResponse> {
+  return resolveProfileFavoritesForUser(sql, userId, options);
+}
+
 /**
  * 3. Consultar favoritos do usuário autenticado.
- * Retorna itens enriquecidos com os dados canônicos do catálogo via LEFT JOIN.
+ * Retorna itens enriquecidos com os dados canônicos do catálogo via resolução read-only.
  */
 export const getMyProfileFavorites = createServerFn({
   method: "GET",
@@ -1539,193 +1934,9 @@ export async function executeGetPublicProfileFavorites(
     throw new Error("Os favoritos deste perfil são privados.");
   }
 
-  const targetTypeFilter = options?.targetType ?? null;
-
-  const query = `
-    SELECT
-      uf."id",
-      uf."userId",
-      uf."targetType",
-      uf."position",
-      uf."createdAt",
-      uf."animeSnapshot",
-      COALESCE(uf."animeId", uf."characterId", uf."studioId", uf."companyId", uf."personId") AS "targetId",
-      COALESCE(ca."title", (uf."animeSnapshot"->>'title'), cc."name", cs."name", cco."name", cp."name", 'Sem título') AS "title",
-      COALESCE(ca."titleNative", (uf."animeSnapshot"->>'titleNative'), cc."nativeName", cp."nativeName") AS "nativeTitle",
-      COALESCE(ca."cover", (uf."animeSnapshot"->>'cover'), cc."imageUrl", cs."logoUrl", cco."logoUrl", cp."imageUrl") AS "image",
-      COALESCE(ca."banner", (uf."animeSnapshot"->>'banner')) AS "banner",
-      COALESCE(ca."synopsis", (uf."animeSnapshot"->>'synopsis'), cc."description", cs."description", cp."biography") AS "description",
-      CASE
-        WHEN uf."targetType" = 'anime' THEN
-          CASE
-            WHEN ca."id" IS NOT NULL THEN
-              CASE
-                WHEN ca."year" IS NOT NULL AND ca."format" IS NOT NULL THEN ca."format" || ' • ' || ca."year"
-                WHEN ca."year" IS NOT NULL THEN ca."year"::text
-                ELSE ca."format"
-              END
-            WHEN (uf."animeSnapshot"->>'year') IS NOT NULL AND (uf."animeSnapshot"->>'format') IS NOT NULL THEN
-              (uf."animeSnapshot"->>'format') || ' • ' || (uf."animeSnapshot"->>'year')
-            ELSE COALESCE((uf."animeSnapshot"->>'format'), (uf."animeSnapshot"->>'year'))
-          END
-        WHEN uf."targetType" = 'character' THEN
-          COALESCE(
-            (SELECT CASE
-              WHEN ac."role" = 'main' THEN 'Protagonista'
-              WHEN ac."role" = 'supporting' THEN 'Secundário'
-              ELSE 'Personagem'
-             END
-             FROM "anime_character" ac
-             WHERE ac."characterId" = cc."id"
-             LIMIT 1
-            ),
-            'Personagem'
-          )
-        WHEN uf."targetType" = 'studio' THEN
-          CASE
-            WHEN cs."establishedYear" IS NOT NULL THEN 'Fundado em ' || cs."establishedYear"
-            ELSE 'Estúdio de animação'
-          END
-        WHEN uf."targetType" = 'company' THEN cco."website"
-        WHEN uf."targetType" = 'person' THEN
-          COALESCE(
-            (SELECT ans."role" FROM "anime_staff" ans WHERE ans."personId" = cp."id" LIMIT 1),
-            (SELECT 'Dublador(a) (' || cva."language" || ')' FROM "character_voice_actor" cva WHERE cva."personId" = cp."id" LIMIT 1),
-            NULLIF(cp."biography", ''),
-            'Produção & Elenco'
-          )
-        ELSE NULL
-      END AS "subtitle",
-      uat."score" AS "userScore"
-    FROM "user_favorite" uf
-    LEFT JOIN "catalog_anime" ca ON ca."id" = uf."animeId" AND ca."archived_at" IS NULL
-    LEFT JOIN "catalog_character" cc ON cc."id" = uf."characterId"
-    LEFT JOIN "catalog_studio" cs ON cs."id" = uf."studioId"
-    LEFT JOIN "catalog_company" cco ON cco."id" = uf."companyId"
-    LEFT JOIN "catalog_person" cp ON cp."id" = uf."personId"
-    LEFT JOIN "user_anime_tracking" uat ON uat."userId" = uf."userId" AND uat."animeId" = uf."animeId"
-    WHERE uf."userId" = $1
-      AND ($2::text IS NULL OR uf."targetType" = $2)
-    ORDER BY uf."targetType" ASC, uf."position" ASC, uf."createdAt" ASC;
-  `;
-
-  const rawRows = await sql.query<{
-    id: string;
-    userId: string;
-    targetType: FavoriteTargetType;
-    position: number;
-    createdAt: string;
-    animeSnapshot: unknown;
-    targetId: string;
-    title: string;
-    nativeTitle: string | null;
-    image: string | null;
-    banner: string | null;
-    description: string | null;
-    subtitle: string | null;
-    userScore: number | string | null;
-  }>(query, [cleanTargetUserId, targetTypeFilter]);
-
-  const animeTargetIds = rawRows
-    .filter((r) => r.targetType === "anime" && r.targetId)
-    .map((r) => r.targetId);
-  const resolvedMetaMap =
-    animeTargetIds.length > 0
-      ? await resolveCatalogMetadataMap(sql, animeTargetIds)
-      : new Map();
-
-  const seenEntities = new Set<string>();
-  const items: ProfileFavoriteItem[] = [];
-
-  for (const row of rawRows) {
-    const aliasMeta =
-      row.targetType === "anime" ? resolvedMetaMap.get(row.targetId) : undefined;
-    const activeAliasMeta = aliasMeta?.isActive ? aliasMeta : undefined;
-    const snap = parseJsonSnapshot(row.animeSnapshot);
-
-    const resolvedTargetId =
-      row.targetType === "anime" && activeAliasMeta
-        ? activeAliasMeta.canonicalId
-        : row.targetId;
-    const entityKey = `${row.targetType}:${resolvedTargetId}`;
-    const titleKey =
-      row.targetType === "anime"
-        ? null
-        : `${row.targetType}:${(row.title || "").toLowerCase().trim()}`;
-
-    if (
-      seenEntities.has(entityKey) ||
-      (titleKey && row.title && row.title !== "Sem título" && seenEntities.has(titleKey))
-    ) {
-      continue;
-    }
-    seenEntities.add(entityKey);
-    if (titleKey && row.title && row.title !== "Sem título") {
-      seenEntities.add(titleKey);
-    }
-
-    const title =
-      activeAliasMeta?.title ||
-      (row.title && row.title !== "Sem título" ? row.title : null) ||
-      (typeof snap?.title === "string" && snap.title.trim()) ||
-      aliasMeta?.title ||
-      "Sem título";
-    const nativeTitle =
-      activeAliasMeta?.titleNative ??
-      row.nativeTitle ??
-      (typeof snap?.titleNative === "string" ? snap.titleNative : null) ??
-      aliasMeta?.titleNative ??
-      null;
-    const image =
-      activeAliasMeta?.cover ||
-      row.image ||
-      (typeof snap?.cover === "string" ? snap.cover : null) ||
-      aliasMeta?.cover ||
-      (row.targetType === "studio" ? getStudioLogo(title) : null);
-    const banner =
-      activeAliasMeta?.banner ??
-      row.banner ??
-      (typeof snap?.banner === "string" ? snap.banner : null) ??
-      aliasMeta?.banner ??
-      null;
-    const subtitle =
-      row.targetType === "anime" && activeAliasMeta
-        ? activeAliasMeta.year != null && activeAliasMeta.format
-          ? `${activeAliasMeta.format} • ${activeAliasMeta.year}`
-          : activeAliasMeta.year != null
-            ? String(activeAliasMeta.year)
-            : activeAliasMeta.format
-        : row.subtitle ?? null;
-
-    items.push({
-      id: row.id,
-      userId: row.userId,
-      targetType: row.targetType,
-      targetId: resolvedTargetId,
-      position: Number(row.position),
-      createdAt: row.createdAt,
-      title,
-      nativeTitle,
-      image,
-      banner,
-      description: row.description ?? null,
-      subtitle,
-      userScore: row.userScore !== null && row.userScore !== undefined ? Number(row.userScore) : null,
-    });
-  }
-
-  const grouped = createEmptyFavoritesGrouped();
-
-  for (const item of items) {
-    if (grouped[item.targetType]) {
-      grouped[item.targetType].push(item);
-    }
-  }
-
-  return {
-    items,
-    grouped,
-  };
+  return resolveProfileFavoritesForUser(sql, cleanTargetUserId, {
+    targetType: options?.targetType ?? null,
+  });
 }
 
 /**

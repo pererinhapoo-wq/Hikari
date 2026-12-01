@@ -26,15 +26,24 @@ import {
   type AnimeUserInitialState,
 } from "@/types/profile-tracking";
 import {
-  consolidateUserTrackingDuplicates,
-  dedupePublicTrackingItems,
+  STATUS_PRIORITY,
   resolveAndConsolidateTrackingTarget,
 } from "@/lib/tracking-canonical";
 import {
+  inferIsDubbedFromTitles,
   resolveAnimeCandidateIdsFromDb,
   resolveCatalogMetadataMap,
   resolveEquivalentEpisodeIdsFromDb,
+  type ResolvedCatalogMetadata,
 } from "@/lib/anime-identity";
+import {
+  buildReadSnapshotMap,
+  groupConvergentEntriesByIdentity,
+  mergeReadSnapshots,
+  parseReadSnapshot,
+  pickCanonicalNumberField,
+  pickCanonicalTextField,
+} from "@/lib/canonical-read-resolver";
 
 /**
  * 1. upsertAnimeTracking — Criar ou atualizar acompanhamento de anime.
@@ -183,6 +192,637 @@ export const upsertAnimeTracking = createServerFn({
     };
   });
 
+interface RawTrackingCatalogJoinRow {
+  userId: string;
+  animeId: string;
+  status: TrackingStatus;
+  score: string | number | null;
+  episodesWatched: number;
+  animeSnapshot: unknown;
+  startedAt: string | null;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  catalogId: string | null;
+  catalogArchivedAt: string | null;
+  catalogTitle: string | null;
+  catalogAnilistId: number | null;
+  catalogMalId: number | null;
+  catalogKitsuId: number | null;
+  catalogTitleRomaji: string | null;
+  catalogTitleEnglish: string | null;
+  catalogTitleNative: string | null;
+  catalogCover: string | null;
+  catalogBanner: string | null;
+  catalogFormat: string | null;
+  catalogYear: number | null;
+  catalogEpisodesCount: number | null;
+  catalogStatus: string | null;
+  catalogDuplicateOfId: string | null;
+}
+
+interface CanonicalTrackingEntry {
+  item: UserAnimeTrackingItem;
+  sourceAnimeIds: Set<string>;
+  canonicalId: string | null;
+  isActive: boolean;
+  isDubbed: boolean;
+}
+
+function pickEarliestTrackingTimestamp(
+  values: ReadonlyArray<string | null | undefined>,
+): string | null {
+  const nonEmpty = values.filter(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  if (nonEmpty.length === 0) return null;
+  if (nonEmpty.length === 1) return String(nonEmpty[0]);
+  let bestStr: string | null = null;
+  let bestMs = Number.POSITIVE_INFINITY;
+  for (const val of nonEmpty) {
+    const ms = Date.parse(String(val));
+    if (Number.isFinite(ms) && ms < bestMs) {
+      bestMs = ms;
+      bestStr = String(val);
+    }
+  }
+  return bestStr;
+}
+
+function pickLatestTrackingTimestamp(
+  values: ReadonlyArray<string | null | undefined>,
+): string {
+  let bestStr = String(values[0] ?? "");
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const val of values) {
+    if (!val) continue;
+    const ms = Date.parse(String(val));
+    if (Number.isFinite(ms) && ms > bestMs) {
+      bestMs = ms;
+      bestStr = String(val);
+    }
+  }
+  return bestStr;
+}
+
+function toMinimalTrackingItem(
+  item: UserAnimeTrackingItem,
+): UserAnimeTrackingItem {
+  return {
+    userId: item.userId,
+    animeId: item.animeId,
+    status: item.status,
+    score: item.score,
+    episodesWatched: item.episodesWatched,
+    title: "",
+    titleRomaji: null,
+    titleEnglish: null,
+    titleNative: null,
+    cover: null,
+    banner: null,
+    format: null,
+    year: null,
+    episodesCount: null,
+    animeStatus: null,
+    startedAt: item.startedAt,
+    completedAt: item.completedAt,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    animeSnapshot: null,
+  };
+}
+
+/**
+ * Resolve, canonicaliza e deduplica em modo estritamente somente-leitura
+ * todos os acompanhamentos de um usuário, respeitando isolamento Sub/Dub,
+ * prioridade catálogo ativo -> snapshot -> catálogo arquivado e preservação
+ * de registros históricos/arquivados.
+ */
+async function resolveCanonicalUserTrackingEntries(
+  sql: Sql,
+  userId: string,
+): Promise<CanonicalTrackingEntry[]> {
+  const rows = await sql.query<RawTrackingCatalogJoinRow>(
+    `SELECT
+       uat."userId",
+       uat."animeId",
+       uat."status",
+       uat."score",
+       uat."episodesWatched",
+       uat."animeSnapshot",
+       uat."startedAt",
+       uat."completedAt",
+       uat."createdAt",
+       uat."updatedAt",
+       ca."id" AS "catalogId",
+       ca."archived_at" AS "catalogArchivedAt",
+       ca."title" AS "catalogTitle",
+       ca."anilistId" AS "catalogAnilistId",
+       ca."malId" AS "catalogMalId",
+       ca."kitsuId" AS "catalogKitsuId",
+       ca."titleRomaji" AS "catalogTitleRomaji",
+       ca."titleEnglish" AS "catalogTitleEnglish",
+       ca."titleNative" AS "catalogTitleNative",
+       ca."cover" AS "catalogCover",
+       ca."banner" AS "catalogBanner",
+       ca."format" AS "catalogFormat",
+       ca."year" AS "catalogYear",
+       ca."episodesCount" AS "catalogEpisodesCount",
+       ca."status" AS "catalogStatus",
+       ca."duplicate_of_id" AS "catalogDuplicateOfId"
+     FROM "user_anime_tracking" uat
+     LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId"
+     WHERE uat."userId" = $1
+     ORDER BY uat."updatedAt" DESC, uat."createdAt" DESC;`,
+    [userId],
+  );
+
+  if (rows.length === 0) {
+    return [];
+  }
+
+  const metaMap = new Map<string, ResolvedCatalogMetadata>();
+  const missingRows: RawTrackingCatalogJoinRow[] = [];
+
+  for (const r of rows) {
+    if (r.catalogId !== null && r.catalogArchivedAt === null) {
+      metaMap.set(r.animeId, {
+        requestedId: r.animeId,
+        canonicalId: r.catalogId,
+        isActive: true,
+        title: r.catalogTitle ?? "",
+        titleRomaji: r.catalogTitleRomaji,
+        titleEnglish: r.catalogTitleEnglish,
+        titleNative: r.catalogTitleNative,
+        cover: r.catalogCover,
+        banner: r.catalogBanner,
+        synopsis: null,
+        format: r.catalogFormat,
+        year: r.catalogYear !== null ? Number(r.catalogYear) : null,
+        episodesCount:
+          r.catalogEpisodesCount !== null ? Number(r.catalogEpisodesCount) : null,
+        status: r.catalogStatus,
+        anilistId: r.catalogAnilistId !== null ? Number(r.catalogAnilistId) : null,
+        malId: r.catalogMalId !== null ? Number(r.catalogMalId) : null,
+        kitsuId: r.catalogKitsuId !== null ? Number(r.catalogKitsuId) : null,
+        isDubbed: Boolean(
+          inferIsDubbedFromTitles({
+            id: r.catalogId,
+            title: r.catalogTitle,
+            titleRomaji: r.catalogTitleRomaji,
+            titleEnglish: r.catalogTitleEnglish,
+            titleNative: r.catalogTitleNative,
+            duplicate_of_id: r.catalogDuplicateOfId,
+          }),
+        ),
+      });
+    } else {
+      missingRows.push(r);
+    }
+  }
+
+  if (missingRows.length > 0) {
+    const snapshotsById = buildReadSnapshotMap(
+      missingRows,
+      (r) => r.animeId,
+      (r) => r.animeSnapshot,
+    );
+    const resolvedMissing = await resolveCatalogMetadataMap(
+      sql,
+      missingRows.map((r) => r.animeId),
+      snapshotsById,
+    );
+    for (const [key, val] of resolvedMissing.entries()) {
+      metaMap.set(key, val);
+    }
+  }
+
+  const groups = groupConvergentEntriesByIdentity(rows, {
+    getAnimeId: (r) => r.animeId,
+    getSnapshot: (r) => r.animeSnapshot,
+    metaMap,
+  });
+
+  const resolvedEntries: CanonicalTrackingEntry[] = [];
+
+  for (const group of groups) {
+    const preferredCanonicalId =
+      group.isActive && group.canonicalId ? group.canonicalId : null;
+
+    const sorted = [...group.entries].sort((a, b) => {
+      if (preferredCanonicalId) {
+        if (
+          a.animeId === preferredCanonicalId &&
+          b.animeId !== preferredCanonicalId
+        ) {
+          return -1;
+        }
+        if (
+          b.animeId === preferredCanonicalId &&
+          a.animeId !== preferredCanonicalId
+        ) {
+          return 1;
+        }
+      }
+      const epDiff =
+        (Number(b.episodesWatched) || 0) - (Number(a.episodesWatched) || 0);
+      if (epDiff !== 0) return epDiff;
+      const stDiff =
+        (STATUS_PRIORITY[b.status] ?? 0) - (STATUS_PRIORITY[a.status] ?? 0);
+      if (stDiff !== 0) return stDiff;
+      const aHasScore =
+        a.score !== null &&
+        a.score !== undefined &&
+        String(a.score).trim() !== ""
+          ? 1
+          : 0;
+      const bHasScore =
+        b.score !== null &&
+        b.score !== undefined &&
+        String(b.score).trim() !== ""
+          ? 1
+          : 0;
+      if (bHasScore !== aHasScore) return bHasScore - aHasScore;
+      return (
+        (Date.parse(String(b.updatedAt)) || 0) -
+        (Date.parse(String(a.updatedAt)) || 0)
+      );
+    });
+
+    const winner = sorted[0];
+    const maxEpisodesWatched = Math.max(
+      ...group.entries.map((r) => Math.max(0, Number(r.episodesWatched) || 0)),
+    );
+
+    let bestStatus: TrackingStatus = winner.status;
+    let bestStatusPr = STATUS_PRIORITY[winner.status] ?? 0;
+    let bestStatusUpdated = Date.parse(String(winner.updatedAt)) || 0;
+    for (const r of group.entries) {
+      const pr = STATUS_PRIORITY[r.status] ?? 0;
+      const upd = Date.parse(String(r.updatedAt)) || 0;
+      if (
+        pr > bestStatusPr ||
+        (pr === bestStatusPr && upd > bestStatusUpdated)
+      ) {
+        bestStatusPr = pr;
+        bestStatus = r.status;
+        bestStatusUpdated = upd;
+      }
+    }
+
+    let resolvedScore: number | null =
+      winner.score !== null &&
+      winner.score !== undefined &&
+      String(winner.score).trim() !== ""
+        ? Number(winner.score)
+        : null;
+    if (resolvedScore === null) {
+      const byRecent = [...group.entries].sort(
+        (a, b) =>
+          (Date.parse(String(b.updatedAt)) || 0) -
+          (Date.parse(String(a.updatedAt)) || 0),
+      );
+      for (const r of byRecent) {
+        if (
+          r.score !== null &&
+          r.score !== undefined &&
+          String(r.score).trim() !== ""
+        ) {
+          resolvedScore = Number(r.score);
+          break;
+        }
+      }
+    }
+
+    const startedAt = pickEarliestTrackingTimestamp(
+      group.entries.map((r) => r.startedAt),
+    );
+    const completedAt =
+      bestStatus === "completed"
+        ? pickEarliestTrackingTimestamp(group.entries.map((r) => r.completedAt))
+        : null;
+    const createdAt =
+      pickEarliestTrackingTimestamp(group.entries.map((r) => r.createdAt)) ??
+      String(winner.createdAt);
+    const updatedAt = pickLatestTrackingTimestamp(
+      group.entries.map((r) => r.updatedAt),
+    );
+
+    const mergedSnap = mergeReadSnapshots([
+      parseReadSnapshot(winner.animeSnapshot),
+      ...sorted.map((r) => parseReadSnapshot(r.animeSnapshot)),
+    ]) as AnimeSnapshot | null;
+
+    const meta = group.meta;
+    const isActive = group.isActive && Boolean(meta?.isActive);
+    const finalAnimeId = isActive && meta ? meta.canonicalId : winner.animeId;
+
+    const title =
+      pickCanonicalTextField({
+        isActive,
+        activeValue: meta?.title,
+        snapshotValue: mergedSnap?.title,
+        archivedValue: meta?.title,
+      }) ?? "Sem título";
+    const titleRomaji = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.titleRomaji,
+      snapshotValue: mergedSnap?.titleRomaji,
+      archivedValue: meta?.titleRomaji,
+    });
+    const titleEnglish = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.titleEnglish,
+      snapshotValue: mergedSnap?.titleEnglish,
+      archivedValue: meta?.titleEnglish,
+    });
+    const titleNative = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.titleNative,
+      snapshotValue: mergedSnap?.titleNative,
+      archivedValue: meta?.titleNative,
+    });
+    const cover = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.cover,
+      snapshotValue: mergedSnap?.cover,
+      archivedValue: meta?.cover,
+    });
+    const banner = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.banner,
+      snapshotValue: mergedSnap?.banner,
+      archivedValue: meta?.banner,
+    });
+    const format = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.format,
+      snapshotValue: mergedSnap?.format,
+      archivedValue: meta?.format,
+    });
+    const year = pickCanonicalNumberField({
+      isActive,
+      activeValue: meta?.year,
+      snapshotValue: mergedSnap?.year,
+      archivedValue: meta?.year,
+    });
+    const episodesCount = pickCanonicalNumberField({
+      isActive,
+      activeValue: meta?.episodesCount,
+      snapshotValue: mergedSnap?.episodesCount,
+      archivedValue: meta?.episodesCount,
+    });
+    const animeStatus = pickCanonicalTextField({
+      isActive,
+      activeValue: meta?.status,
+      snapshotValue: mergedSnap?.status,
+      archivedValue: meta?.status,
+    });
+
+    const sourceAnimeIds = new Set<string>(
+      group.entries.map((r) => r.animeId),
+    );
+    sourceAnimeIds.add(finalAnimeId);
+    if (group.canonicalId) {
+      sourceAnimeIds.add(group.canonicalId);
+    }
+
+    resolvedEntries.push({
+      item: {
+        userId: winner.userId,
+        animeId: finalAnimeId,
+        status: bestStatus,
+        score: resolvedScore,
+        episodesWatched: maxEpisodesWatched,
+        title,
+        titleRomaji,
+        titleEnglish,
+        titleNative,
+        cover,
+        banner,
+        format,
+        year,
+        episodesCount,
+        animeStatus,
+        startedAt: startedAt ? String(startedAt) : null,
+        completedAt: completedAt ? String(completedAt) : null,
+        createdAt: String(createdAt),
+        updatedAt: String(updatedAt),
+        animeSnapshot: mergedSnap,
+      },
+      sourceAnimeIds,
+      canonicalId: group.canonicalId,
+      isActive,
+      isDubbed: group.isDubbed,
+    });
+  }
+
+  resolvedEntries.sort((a, b) => {
+    const updDiff =
+      (Date.parse(String(b.item.updatedAt)) || 0) -
+      (Date.parse(String(a.item.updatedAt)) || 0);
+    if (updDiff !== 0) return updDiff;
+    return (
+      (Date.parse(String(b.item.createdAt)) || 0) -
+      (Date.parse(String(a.item.createdAt)) || 0)
+    );
+  });
+
+  return resolvedEntries;
+}
+
+async function filterCanonicalTrackingEntries(
+  sql: Sql,
+  entries: CanonicalTrackingEntry[],
+  options?: {
+    status?: TrackingStatus;
+    animeId?: string;
+    animeIds?: string[];
+    animeSnapshot?: AnimeSnapshot | null;
+  },
+): Promise<CanonicalTrackingEntry[]> {
+  let filtered = entries;
+  if (options?.status) {
+    filtered = filtered.filter((e) => e.item.status === options.status);
+  }
+
+  const animeIdFilter = options?.animeId ? options.animeId.trim() : null;
+  const requestedIds = Array.from(
+    new Set([
+      ...(animeIdFilter ? [animeIdFilter] : []),
+      ...(options?.animeIds ?? []).map((id) => id.trim()).filter(Boolean),
+    ]),
+  );
+
+  if (requestedIds.length === 0 || filtered.length === 0) {
+    return filtered;
+  }
+
+  const filterSnapMap = new Map<string, unknown>();
+  if (animeIdFilter && options?.animeSnapshot) {
+    filterSnapMap.set(animeIdFilter, options.animeSnapshot);
+  }
+
+  const [filterMetaMap, candResults] = await Promise.all([
+    resolveCatalogMetadataMap(sql, requestedIds, filterSnapMap),
+    Promise.all(requestedIds.map((id) => resolveAnimeCandidateIdsFromDb(sql, id))),
+  ]);
+
+  const matchers = requestedIds.map((reqId, idx) => {
+    const reqMeta = filterMetaMap.get(reqId);
+    const reqCand = candResults[idx];
+    const reqCandSet = new Set<string>([reqId, ...reqCand.candidateIds]);
+    const reqCanonicalId =
+      reqMeta?.canonicalId ?? (reqCand.row ? reqCand.canonicalId : null);
+    const reqDubbed: boolean | null = reqMeta
+      ? reqMeta.isDubbed
+      : reqCand.row
+        ? Boolean(inferIsDubbedFromTitles(reqCand.row))
+        : reqId === animeIdFilter && options?.animeSnapshot
+          ? inferIsDubbedFromTitles(options.animeSnapshot)
+          : null;
+    return {
+      reqId,
+      reqMeta,
+      reqCandSet,
+      reqCanonicalId,
+      reqDubbed,
+      reqSnapshot:
+        reqId === animeIdFilter ? options?.animeSnapshot ?? null : null,
+    };
+  });
+
+  return filtered.filter((entry) =>
+    matchers.some((m) => {
+      if (entry.sourceAnimeIds.has(m.reqId)) {
+        return true;
+      }
+      if (m.reqDubbed !== null && entry.isDubbed !== m.reqDubbed) {
+        return false;
+      }
+      for (const candId of m.reqCandSet) {
+        if (entry.sourceAnimeIds.has(candId)) {
+          return true;
+        }
+      }
+      if (m.reqCanonicalId && entry.canonicalId === m.reqCanonicalId) {
+        return true;
+      }
+      if (m.reqSnapshot && !m.reqMeta?.isActive && !entry.isActive) {
+        const pairMetaMap = new Map<string, ResolvedCatalogMetadata>();
+        if (m.reqMeta) pairMetaMap.set(m.reqId, m.reqMeta);
+        const pairGroups = groupConvergentEntriesByIdentity(
+          [
+            { animeId: m.reqId, snapshot: m.reqSnapshot },
+            {
+              animeId: entry.item.animeId,
+              snapshot: entry.item.animeSnapshot,
+            },
+          ],
+          {
+            getAnimeId: (x) => x.animeId,
+            getSnapshot: (x) => x.snapshot,
+            metaMap: pairMetaMap,
+          },
+        );
+        return pairGroups.length === 1;
+      }
+      return false;
+    }),
+  );
+}
+
+function buildTrackingStatsSummaryFromCanonicalEntries(
+  entries: ReadonlyArray<CanonicalTrackingEntry>,
+): AnimeTrackingStatsSummary {
+  const summary = createEmptyTrackingStatsSummary();
+  let totalEntries = 0;
+  let totalEpisodes = 0;
+  let totalScoredCount = 0;
+  let totalScoreSum = 0;
+
+  for (const { item } of entries) {
+    if (item.status in summary.counts && (item.status as string) !== "all") {
+      summary.counts[item.status] += 1;
+    }
+    totalEntries += 1;
+    totalEpisodes += Math.max(0, Number(item.episodesWatched) || 0);
+    if (
+      typeof item.score === "number" &&
+      Number.isFinite(item.score) &&
+      item.score > 0
+    ) {
+      totalScoredCount += 1;
+      totalScoreSum += item.score;
+    }
+  }
+
+  summary.counts.all = totalEntries;
+  summary.totalEntries = totalEntries;
+  summary.episodesWatched = totalEpisodes;
+  summary.scoredCount = totalScoredCount;
+  summary.scoreSum =
+    totalScoredCount > 0 ? Math.round(totalScoreSum * 100) / 100 : 0;
+  summary.meanScore =
+    totalScoredCount > 0
+      ? (summary.scoreSum / totalScoredCount).toFixed(1)
+      : null;
+
+  return summary;
+}
+
+function buildPaginatedTrackingFromCanonicalEntries(
+  entries: ReadonlyArray<CanonicalTrackingEntry>,
+  options?: {
+    status?: TrackingStatus;
+    page?: number;
+    limit?: number;
+  },
+): PaginatedAnimeTrackingResponse {
+  const statusFilter =
+    options?.status && options.status !== ("all" as unknown)
+      ? options.status
+      : null;
+  const page = Math.max(1, options?.page ?? 1);
+  const limit = Math.min(100, Math.max(1, options?.limit ?? 24));
+  const offset = (page - 1) * limit;
+
+  const counts: Record<"all" | TrackingStatus, number> = {
+    all: 0,
+    watching: 0,
+    completed: 0,
+    on_hold: 0,
+    dropped: 0,
+    planning: 0,
+  };
+
+  for (const { item } of entries) {
+    if (item.status in counts && (item.status as string) !== "all") {
+      counts[item.status] += 1;
+    }
+    counts.all += 1;
+  }
+
+  const filtered = statusFilter
+    ? entries.filter((e) => e.item.status === statusFilter)
+    : entries;
+
+  const currentTotal = filtered.length;
+  const totalPages = Math.ceil(currentTotal / limit) || 1;
+  const items = filtered.slice(offset, offset + limit).map((e) => e.item);
+  const hasMore = offset + items.length < currentTotal;
+
+  return {
+    items,
+    total: currentTotal,
+    page,
+    limit,
+    totalPages,
+    hasMore,
+    counts,
+  };
+}
+
 export async function executeGetMyAnimeTracking(
   sql: Sql,
   userId: string,
@@ -194,263 +834,15 @@ export async function executeGetMyAnimeTracking(
     minimal?: boolean;
   },
 ): Promise<UserAnimeTrackingItem[]> {
-  const statusFilter = options?.status ?? null;
-  const animeIdFilter = options?.animeId ? options.animeId.trim() : null;
-  const isMinimal = Boolean(options?.minimal);
-
-  const rawCandidateIds = [
-    ...(animeIdFilter ? [animeIdFilter] : []),
-    ...(options?.animeIds ?? []).map((id) => id.trim()).filter(Boolean),
-  ];
-
-  if (animeIdFilter) {
-    const resolved = await resolveAndConsolidateTrackingTarget(
-      sql,
-      userId,
-      animeIdFilter,
-      options?.animeSnapshot,
-    );
-    rawCandidateIds.push(...resolved.candidateIds);
-  }
-
-  const uniqueCandidateIds = Array.from(new Set(rawCandidateIds));
-  const animeIdsFilter =
-    uniqueCandidateIds.length > 0 ? uniqueCandidateIds : null;
-
-  if (isMinimal) {
-    const rows = await sql.query<{
-      userId: string;
-      animeId: string;
-      status: TrackingStatus;
-      score: string | number | null;
-      episodesWatched: number;
-      startedAt: string | null;
-      completedAt: string | null;
-      createdAt: string;
-      updatedAt: string;
-    }>(
-      `SELECT
-         uat."userId",
-         uat."animeId",
-         uat."status",
-         uat."score",
-         uat."episodesWatched",
-         uat."startedAt",
-         uat."completedAt",
-         uat."createdAt",
-         uat."updatedAt"
-       FROM "user_anime_tracking" uat
-       WHERE uat."userId" = $1
-         AND ($2::text IS NULL OR uat."status" = $2)
-         AND ($3::text[] IS NULL OR uat."animeId" = ANY($3::text[]))
-       ORDER BY uat."updatedAt" DESC;`,
-      [userId, statusFilter, animeIdsFilter],
-    );
-
-    return rows.map((row) => ({
-      userId: row.userId,
-      animeId: row.animeId,
-      status: row.status,
-      score: row.score !== null && row.score !== undefined ? Number(row.score) : null,
-      episodesWatched: Number(row.episodesWatched) || 0,
-      title: "",
-      titleRomaji: null,
-      titleEnglish: null,
-      titleNative: null,
-      cover: null,
-      banner: null,
-      format: null,
-      year: null,
-      episodesCount: null,
-      animeStatus: null,
-      startedAt: row.startedAt ? String(row.startedAt) : null,
-      completedAt: row.completedAt ? String(row.completedAt) : null,
-      createdAt: String(row.createdAt),
-      updatedAt: String(row.updatedAt),
-      animeSnapshot: null,
-    }));
-  }
-
-  const query = `
-    SELECT
-      uat."userId",
-      uat."animeId",
-      uat."status",
-      uat."score",
-      uat."episodesWatched",
-      uat."animeSnapshot",
-      uat."startedAt",
-      uat."completedAt",
-      uat."createdAt",
-      uat."updatedAt",
-      ca."title" AS "catalogTitle",
-      ca."titleRomaji" AS "catalogTitleRomaji",
-      ca."titleEnglish" AS "catalogTitleEnglish",
-      ca."titleNative" AS "catalogTitleNative",
-      ca."cover" AS "catalogCover",
-      ca."banner" AS "catalogBanner",
-      ca."format" AS "catalogFormat",
-      ca."year" AS "catalogYear",
-      ca."episodesCount" AS "catalogEpisodesCount",
-      ca."status" AS "catalogStatus"
-    FROM "user_anime_tracking" uat
-    LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-    WHERE uat."userId" = $1
-      AND ($2::text IS NULL OR uat."status" = $2)
-      AND ($3::text[] IS NULL OR uat."animeId" = ANY($3::text[]))
-    ORDER BY uat."updatedAt" DESC;
-  `;
-
-  const rows = await sql.query<{
-    userId: string;
-    animeId: string;
-    status: TrackingStatus;
-    score: string | number | null;
-    episodesWatched: number;
-    animeSnapshot: unknown;
-    startedAt: string | null;
-    completedAt: string | null;
-    createdAt: string;
-    updatedAt: string;
-    catalogTitle: string | null;
-    catalogTitleRomaji: string | null;
-    catalogTitleEnglish: string | null;
-    catalogTitleNative: string | null;
-    catalogCover: string | null;
-    catalogBanner: string | null;
-    catalogFormat: string | null;
-    catalogYear: number | null;
-    catalogEpisodesCount: number | null;
-    catalogStatus: string | null;
-  }>(query, [userId, statusFilter, animeIdsFilter]);
-
-  return mapTrackingRowsWithCatalogResolution(sql, rows);
-}
-
-interface RawJoinedTrackingItemRow {
-  userId: string;
-  animeId: string;
-  status: TrackingStatus;
-  score: string | number | null;
-  episodesWatched: number;
-  animeSnapshot: unknown;
-  startedAt: string | null;
-  completedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  catalogTitle: string | null;
-  catalogTitleRomaji: string | null;
-  catalogTitleEnglish: string | null;
-  catalogTitleNative: string | null;
-  catalogCover: string | null;
-  catalogBanner: string | null;
-  catalogFormat: string | null;
-  catalogYear: number | null;
-  catalogEpisodesCount: number | null;
-  catalogStatus: string | null;
-}
-
-async function mapTrackingRowsWithCatalogResolution(
-  sql: Sql,
-  rows: RawJoinedTrackingItemRow[],
-): Promise<UserAnimeTrackingItem[]> {
-  const missingIds = rows.filter((r) => !r.catalogTitle).map((r) => r.animeId);
-  const resolvedMetaMap =
-    missingIds.length > 0 ? await resolveCatalogMetadataMap(sql, missingIds) : new Map();
-
-  return rows.map((row) => {
-    let snapshotObj: AnimeSnapshot | null = null;
-    if (
-      row.animeSnapshot &&
-      typeof row.animeSnapshot === "object" &&
-      !Array.isArray(row.animeSnapshot)
-    ) {
-      snapshotObj = row.animeSnapshot as AnimeSnapshot;
-    } else if (typeof row.animeSnapshot === "string") {
-      try {
-        snapshotObj = JSON.parse(row.animeSnapshot) as AnimeSnapshot;
-      } catch {
-        snapshotObj = null;
-      }
-    }
-
-    const resolvedMeta = !row.catalogTitle ? resolvedMetaMap.get(row.animeId) : undefined;
-
-    const title =
-      row.catalogTitle ||
-      resolvedMeta?.title ||
-      (typeof snapshotObj?.title === "string" ? snapshotObj.title : null) ||
-      "Sem título";
-
-    const cover =
-      row.catalogCover ||
-      resolvedMeta?.cover ||
-      (typeof snapshotObj?.cover === "string" ? snapshotObj.cover : null);
-
-    const banner =
-      row.catalogBanner ||
-      resolvedMeta?.banner ||
-      (typeof snapshotObj?.banner === "string" ? snapshotObj.banner : null);
-
-    const format =
-      row.catalogFormat ||
-      resolvedMeta?.format ||
-      (typeof snapshotObj?.format === "string" ? snapshotObj.format : null);
-
-    const year =
-      row.catalogYear !== null && row.catalogYear !== undefined
-        ? Number(row.catalogYear)
-        : resolvedMeta?.year !== null && resolvedMeta?.year !== undefined
-          ? Number(resolvedMeta.year)
-          : typeof snapshotObj?.year === "number"
-            ? snapshotObj.year
-            : null;
-
-    const episodesCount =
-      row.catalogEpisodesCount !== null && row.catalogEpisodesCount !== undefined
-        ? Number(row.catalogEpisodesCount)
-        : resolvedMeta?.episodesCount !== null && resolvedMeta?.episodesCount !== undefined
-          ? Number(resolvedMeta.episodesCount)
-          : typeof snapshotObj?.episodesCount === "number"
-            ? snapshotObj.episodesCount
-            : null;
-
-    const animeStatus =
-      row.catalogStatus ||
-      resolvedMeta?.status ||
-      (typeof snapshotObj?.status === "string" ? snapshotObj.status : null);
-
-    return {
-      userId: row.userId,
-      animeId: resolvedMeta?.isActive ? resolvedMeta.canonicalId : row.animeId,
-      status: row.status,
-      score:
-        row.score !== null &&
-        row.score !== undefined &&
-        String(row.score).trim() !== ""
-          ? Number(row.score)
-          : null,
-      episodesWatched: Number(row.episodesWatched) || 0,
-      title,
-      titleRomaji:
-        row.catalogTitleRomaji || resolvedMeta?.titleRomaji || snapshotObj?.titleRomaji || null,
-      titleEnglish:
-        row.catalogTitleEnglish || resolvedMeta?.titleEnglish || snapshotObj?.titleEnglish || null,
-      titleNative:
-        row.catalogTitleNative || resolvedMeta?.titleNative || snapshotObj?.titleNative || null,
-      cover,
-      banner,
-      format,
-      year,
-      episodesCount,
-      animeStatus,
-      startedAt: row.startedAt ? String(row.startedAt) : null,
-      completedAt: row.completedAt ? String(row.completedAt) : null,
-      createdAt: String(row.createdAt),
-      updatedAt: String(row.updatedAt),
-      animeSnapshot: snapshotObj,
-    };
-  });
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(sql, userId);
+  const filtered = await filterCanonicalTrackingEntries(
+    sql,
+    canonicalEntries,
+    options,
+  );
+  return options?.minimal
+    ? filtered.map((e) => toMinimalTrackingItem(e.item))
+    : filtered.map((e) => e.item);
 }
 
 /**
@@ -508,112 +900,22 @@ export async function executeGetPublicAnimeTracking(
     throw new Error("Não foi possível acessar as estatísticas deste perfil.");
   }
 
-  const statusFilter = options?.status ?? null;
-  const animeIdFilter = options?.animeId ? options.animeId.trim() : null;
-  const isMinimal = Boolean(options?.minimal);
-
-  const animeIdsFilter = animeIdFilter
-    ? (await resolveAnimeCandidateIdsFromDb(sql, animeIdFilter)).candidateIds
-    : null;
-
-  if (isMinimal) {
-    const rows = await sql.query<{
-      userId: string;
-      animeId: string;
-      status: TrackingStatus;
-      score: string | number | null;
-      episodesWatched: number;
-      startedAt: string | null;
-      completedAt: string | null;
-      createdAt: string;
-      updatedAt: string;
-    }>(
-      `SELECT
-         uat."userId",
-         uat."animeId",
-         uat."status",
-         uat."score",
-         uat."episodesWatched",
-         uat."startedAt",
-         uat."completedAt",
-         uat."createdAt",
-         uat."updatedAt"
-       FROM "user_anime_tracking" uat
-       WHERE uat."userId" = $1
-         AND ($2::text IS NULL OR uat."status" = $2)
-         AND ($3::text[] IS NULL OR uat."animeId" = ANY($3::text[]))
-       ORDER BY uat."updatedAt" DESC;`,
-      [cleanTargetUserId, statusFilter, animeIdsFilter],
-    );
-
-    return rows.map((row) => ({
-      userId: row.userId,
-      animeId: row.animeId,
-      status: row.status,
-      score:
-        row.score !== null &&
-        row.score !== undefined &&
-        String(row.score).trim() !== ""
-          ? Number(row.score)
-          : null,
-      episodesWatched: Number(row.episodesWatched) || 0,
-      title: "",
-      titleRomaji: null,
-      titleEnglish: null,
-      titleNative: null,
-      cover: null,
-      banner: null,
-      format: null,
-      year: null,
-      episodesCount: null,
-      animeStatus: null,
-      startedAt: row.startedAt ? String(row.startedAt) : null,
-      completedAt: row.completedAt ? String(row.completedAt) : null,
-      createdAt: String(row.createdAt),
-      updatedAt: String(row.updatedAt),
-      animeSnapshot: null,
-    }));
-  }
-
-  const query = `
-    SELECT
-      uat."userId",
-      uat."animeId",
-      uat."status",
-      uat."score",
-      uat."episodesWatched",
-      uat."animeSnapshot",
-      uat."startedAt",
-      uat."completedAt",
-      uat."createdAt",
-      uat."updatedAt",
-      ca."title" AS "catalogTitle",
-      ca."titleRomaji" AS "catalogTitleRomaji",
-      ca."titleEnglish" AS "catalogTitleEnglish",
-      ca."titleNative" AS "catalogTitleNative",
-      ca."cover" AS "catalogCover",
-      ca."banner" AS "catalogBanner",
-      ca."format" AS "catalogFormat",
-      ca."year" AS "catalogYear",
-      ca."episodesCount" AS "catalogEpisodesCount",
-      ca."status" AS "catalogStatus"
-    FROM "user_anime_tracking" uat
-    LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-    WHERE uat."userId" = $1
-      AND ($2::text IS NULL OR uat."status" = $2)
-      AND ($3::text[] IS NULL OR uat."animeId" = ANY($3::text[]))
-    ORDER BY uat."updatedAt" DESC;
-  `;
-
-  const rows = await sql.query<RawJoinedTrackingItemRow>(query, [
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(
+    sql,
     cleanTargetUserId,
-    statusFilter,
-    animeIdsFilter,
-  ]);
+  );
+  const filtered = await filterCanonicalTrackingEntries(
+    sql,
+    canonicalEntries,
+    {
+      status: options?.status,
+      animeId: options?.animeId,
+    },
+  );
 
-  const items = await mapTrackingRowsWithCatalogResolution(sql, rows);
-
-  return animeIdFilter ? items : dedupePublicTrackingItems(items);
+  return options?.minimal
+    ? filtered.map((e) => toMinimalTrackingItem(e.item))
+    : filtered.map((e) => e.item);
 }
 
 export const getPublicAnimeTracking = createServerFn({
@@ -638,18 +940,6 @@ interface TrackingStatsAggRow {
   scoredCount: number | string;
   scoreSum: number | string;
 }
-
-const TRACKING_STATS_SUMMARY_QUERY = `
-  SELECT
-    "status",
-    COUNT(*)::int AS "entryCount",
-    COALESCE(SUM(GREATEST(0, COALESCE("episodesWatched", 0))), 0)::bigint AS "episodesSum",
-    COUNT(*) FILTER (WHERE "score" IS NOT NULL AND "score" > 0)::int AS "scoredCount",
-    COALESCE(SUM("score") FILTER (WHERE "score" IS NOT NULL AND "score" > 0), 0)::double precision AS "scoreSum"
-  FROM "user_anime_tracking"
-  WHERE "userId" = $1
-  GROUP BY "status";
-`;
 
 export function buildTrackingStatsSummaryFromRows(
   rows: ReadonlyArray<TrackingStatsAggRow>,
@@ -690,8 +980,8 @@ export function buildTrackingStatsSummaryFromRows(
 
 /**
  * 2a-stats. executeGetMyTrackingStatsSummary & getMyTrackingStatsSummary —
- * Calcula estatísticas agregadas diretamente no PostgreSQL para o usuário autenticado,
- * evitando transferir todos os registros de acompanhamento na abertura do perfil.
+ * Calcula estatísticas agregadas após canonicalização e deduplicação somente-leitura,
+ * evitando dupla contagem de duplicatas históricas.
  */
 export async function executeGetMyTrackingStatsSummary(
   sql: Sql,
@@ -702,12 +992,11 @@ export async function executeGetMyTrackingStatsSummary(
     throw new Error("Usuário não autenticado.");
   }
 
-  const rows = await sql.query<TrackingStatsAggRow>(
-    TRACKING_STATS_SUMMARY_QUERY,
-    [cleanUserId],
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(
+    sql,
+    cleanUserId,
   );
-
-  return buildTrackingStatsSummaryFromRows(rows);
+  return buildTrackingStatsSummaryFromCanonicalEntries(canonicalEntries);
 }
 
 export const getMyTrackingStatsSummary = createServerFn({
@@ -721,8 +1010,8 @@ export const getMyTrackingStatsSummary = createServerFn({
 
 /**
  * 2b-stats. executeGetPublicTrackingStatsSummary —
- * Calcula estatísticas agregadas diretamente no PostgreSQL para perfis públicos,
- * respeitando privacidade da conta e bloqueios mútuos avaliados no servidor.
+ * Calcula estatísticas agregadas após canonicalização e deduplicação somente-leitura
+ * para perfis públicos, respeitando privacidade da conta e bloqueios mútuos avaliados no servidor.
  */
 export async function executeGetPublicTrackingStatsSummary(
   sql: Sql,
@@ -751,18 +1040,29 @@ export async function executeGetPublicTrackingStatsSummary(
     throw new Error("Não foi possível acessar as estatísticas deste perfil.");
   }
 
-  const rows = await sql.query<TrackingStatsAggRow>(
-    TRACKING_STATS_SUMMARY_QUERY,
-    [cleanTargetUserId],
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(
+    sql,
+    cleanTargetUserId,
   );
+  return buildTrackingStatsSummaryFromCanonicalEntries(canonicalEntries);
+}
 
-  return buildTrackingStatsSummaryFromRows(rows);
+export async function executeGetMyAnimeTrackingPaginated(
+  sql: Sql,
+  userId: string,
+  options?: {
+    status?: TrackingStatus;
+    page?: number;
+    limit?: number;
+  },
+): Promise<PaginatedAnimeTrackingResponse> {
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(sql, userId);
+  return buildPaginatedTrackingFromCanonicalEntries(canonicalEntries, options);
 }
 
 /**
- * 2b. getMyAnimeTrackingPaginated — Consultar acompanhamentos com paginação real
- * no banco de dados em lotes configuráveis (padrão 24).
- * Retorna itens da página requisitada, contagens completas por status e metadados de paginação.
+ * 2b. getMyAnimeTrackingPaginated — Consultar acompanhamentos com paginação consistente
+ * após canonicalização e deduplicação somente-leitura (lotes configuráveis, padrão 24).
  */
 export const getMyAnimeTrackingPaginated = createServerFn({
   method: "GET",
@@ -770,106 +1070,18 @@ export const getMyAnimeTrackingPaginated = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyAnimeTrackingPaginatedSchema)
   .handler(async ({ context, data }): Promise<PaginatedAnimeTrackingResponse> => {
-    const userId = context.userId;
-    const statusFilter = data?.status && data.status !== ("all" as unknown) ? data.status : null;
-    const page = Math.max(1, data?.page ?? 1);
-    const limit = Math.min(100, Math.max(1, data?.limit ?? 24));
-    const offset = (page - 1) * limit;
-
     const sql = await getSql();
-
-    if (page === 1) {
-      await consolidateUserTrackingDuplicates(sql, userId);
-    }
-
-    // 1. Contagens totais agrupadas por status em uma consulta rápida única
-    const countRows = await sql.query<{ status: TrackingStatus; count: number }>(
-      `SELECT "status", count(*)::int AS count
-       FROM "user_anime_tracking"
-       WHERE "userId" = $1
-       GROUP BY "status"`,
-      [userId],
-    );
-
-    const counts: Record<"all" | TrackingStatus, number> = {
-      all: 0,
-      watching: 0,
-      completed: 0,
-      on_hold: 0,
-      dropped: 0,
-      planning: 0,
-    };
-
-    let totalAll = 0;
-    for (const r of countRows) {
-      if (r.status in counts) {
-        const c = Number(r.count) || 0;
-        counts[r.status] = c;
-        totalAll += c;
-      }
-    }
-    counts.all = totalAll;
-
-    const currentTotal = statusFilter ? counts[statusFilter] ?? 0 : totalAll;
-    const totalPages = Math.ceil(currentTotal / limit) || 1;
-
-    // 2. Consulta paginada das obras com LIMIT e OFFSET reais na fonte de dados
-    const itemsQuery = `
-      SELECT
-        uat."userId",
-        uat."animeId",
-        uat."status",
-        uat."score",
-        uat."episodesWatched",
-        uat."animeSnapshot",
-        uat."startedAt",
-        uat."completedAt",
-        uat."createdAt",
-        uat."updatedAt",
-        ca."title" AS "catalogTitle",
-        ca."titleRomaji" AS "catalogTitleRomaji",
-        ca."titleEnglish" AS "catalogTitleEnglish",
-        ca."titleNative" AS "catalogTitleNative",
-        ca."cover" AS "catalogCover",
-        ca."banner" AS "catalogBanner",
-        ca."format" AS "catalogFormat",
-        ca."year" AS "catalogYear",
-        ca."episodesCount" AS "catalogEpisodesCount",
-        ca."status" AS "catalogStatus"
-      FROM "user_anime_tracking" uat
-      LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-      WHERE uat."userId" = $1
-        AND ($2::text IS NULL OR uat."status" = $2)
-      ORDER BY uat."updatedAt" DESC
-      LIMIT $3 OFFSET $4;
-    `;
-
-    const rows = await sql.query<RawJoinedTrackingItemRow>(itemsQuery, [
-      userId,
-      statusFilter,
-      limit,
-      offset,
-    ]);
-
-    const items: UserAnimeTrackingItem[] = await mapTrackingRowsWithCatalogResolution(sql, rows);
-
-    const hasMore = offset + items.length < currentTotal;
-
-    return {
-      items,
-      total: currentTotal,
-      page,
-      limit,
-      totalPages,
-      hasMore,
-      counts,
-    };
+    return executeGetMyAnimeTrackingPaginated(sql, context.userId, {
+      status: data?.status,
+      page: data?.page,
+      limit: data?.limit,
+    });
   });
 
 /**
  * 2c-pub. executeGetPublicAnimeTrackingPaginated & getPublicAnimeTrackingPaginated —
- * Consulta paginada real no banco de dados para listas públicas de acompanhamento de outro perfil,
- * filtrando estritamente pelo userId visitado e respeitando privacidade da conta e bloqueios mútuos.
+ * Consulta paginada para listas públicas de acompanhamento de outro perfil,
+ * canonicalizando e deduplicando antes de contar/paginar e respeitando privacidade e bloqueios.
  */
 export async function executeGetPublicAnimeTrackingPaginated(
   sql: Sql,
@@ -901,93 +1113,11 @@ export async function executeGetPublicAnimeTrackingPaginated(
     throw new Error("Não foi possível acessar as listas de animes deste perfil.");
   }
 
-  const statusFilter =
-    options?.status && options.status !== ("all" as unknown) ? options.status : null;
-  const page = Math.max(1, options?.page ?? 1);
-  const limit = Math.min(100, Math.max(1, options?.limit ?? 24));
-  const offset = (page - 1) * limit;
-
-  const countRows = await sql.query<{ status: TrackingStatus; count: number }>(
-    `SELECT "status", count(*)::int AS count
-     FROM "user_anime_tracking"
-     WHERE "userId" = $1
-     GROUP BY "status"`,
-    [cleanTargetUserId],
-  );
-
-  const counts: Record<"all" | TrackingStatus, number> = {
-    all: 0,
-    watching: 0,
-    completed: 0,
-    on_hold: 0,
-    dropped: 0,
-    planning: 0,
-  };
-
-  let totalAll = 0;
-  for (const r of countRows) {
-    if (r.status in counts) {
-      const c = Number(r.count) || 0;
-      counts[r.status] = c;
-      totalAll += c;
-    }
-  }
-  counts.all = totalAll;
-
-  const currentTotal = statusFilter ? counts[statusFilter] ?? 0 : totalAll;
-  const totalPages = Math.ceil(currentTotal / limit) || 1;
-
-  const itemsQuery = `
-    SELECT
-      uat."userId",
-      uat."animeId",
-      uat."status",
-      uat."score",
-      uat."episodesWatched",
-      uat."animeSnapshot",
-      uat."startedAt",
-      uat."completedAt",
-      uat."createdAt",
-      uat."updatedAt",
-      ca."title" AS "catalogTitle",
-      ca."titleRomaji" AS "catalogTitleRomaji",
-      ca."titleEnglish" AS "catalogTitleEnglish",
-      ca."titleNative" AS "catalogTitleNative",
-      ca."cover" AS "catalogCover",
-      ca."banner" AS "catalogBanner",
-      ca."format" AS "catalogFormat",
-      ca."year" AS "catalogYear",
-      ca."episodesCount" AS "catalogEpisodesCount",
-      ca."status" AS "catalogStatus"
-    FROM "user_anime_tracking" uat
-    LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-    WHERE uat."userId" = $1
-      AND ($2::text IS NULL OR uat."status" = $2)
-    ORDER BY uat."updatedAt" DESC
-    LIMIT $3 OFFSET $4;
-  `;
-
-  const rows = await sql.query<RawJoinedTrackingItemRow>(itemsQuery, [
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(
+    sql,
     cleanTargetUserId,
-    statusFilter,
-    limit,
-    offset,
-  ]);
-
-  const items: UserAnimeTrackingItem[] = await mapTrackingRowsWithCatalogResolution(sql, rows);
-
-  const dedupedItems = dedupePublicTrackingItems(items);
-  const hasMore = offset + items.length < currentTotal;
-
-  return {
-    items: dedupedItems,
-    total: currentTotal,
-    page,
-    limit,
-    totalPages,
-    hasMore,
-    counts,
-  };
+  );
+  return buildPaginatedTrackingFromCanonicalEntries(canonicalEntries, options);
 }
 
 export const getPublicAnimeTrackingPaginated = createServerFn({
@@ -1005,8 +1135,20 @@ export const getPublicAnimeTrackingPaginated = createServerFn({
     });
   });
 
+export async function executeGetAnimeTrackingByStatus(
+  sql: Sql,
+  userId: string,
+  status: TrackingStatus,
+): Promise<UserAnimeTrackingItem[]> {
+  const canonicalEntries = await resolveCanonicalUserTrackingEntries(sql, userId);
+  return canonicalEntries
+    .filter((e) => e.item.status === status)
+    .map((e) => e.item);
+}
+
 /**
- * 3. getAnimeTrackingByStatus — Consultar acompanhamentos filtrados por status.
+ * 3. getAnimeTrackingByStatus — Consultar acompanhamentos filtrados por status
+ * em modo estritamente somente-leitura após canonicalização e deduplicação.
  */
 export const getAnimeTrackingByStatus = createServerFn({
   method: "GET",
@@ -1014,43 +1156,8 @@ export const getAnimeTrackingByStatus = createServerFn({
   .middleware([authMiddleware])
   .validator(getAnimeTrackingByStatusSchema)
   .handler(async ({ context, data }): Promise<UserAnimeTrackingItem[]> => {
-    const userId = context.userId;
-    const status = data.status;
-
     const sql = await getSql();
-    await consolidateUserTrackingDuplicates(sql, userId);
-
-    const query = `
-      SELECT
-        uat."userId",
-        uat."animeId",
-        uat."status",
-        uat."score",
-        uat."episodesWatched",
-        uat."animeSnapshot",
-        uat."startedAt",
-        uat."completedAt",
-        uat."createdAt",
-        uat."updatedAt",
-        ca."title" AS "catalogTitle",
-        ca."titleRomaji" AS "catalogTitleRomaji",
-        ca."titleEnglish" AS "catalogTitleEnglish",
-        ca."titleNative" AS "catalogTitleNative",
-        ca."cover" AS "catalogCover",
-        ca."banner" AS "catalogBanner",
-        ca."format" AS "catalogFormat",
-        ca."year" AS "catalogYear",
-        ca."episodesCount" AS "catalogEpisodesCount",
-        ca."status" AS "catalogStatus"
-      FROM "user_anime_tracking" uat
-      LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
-      WHERE uat."userId" = $1
-        AND uat."status" = $2
-      ORDER BY uat."updatedAt" DESC;
-    `;
-
-    const rows = await sql.query<RawJoinedTrackingItemRow>(query, [userId, status]);
-    return mapTrackingRowsWithCatalogResolution(sql, rows);
+    return executeGetAnimeTrackingByStatus(sql, context.userId, data.status);
   });
 
 /**

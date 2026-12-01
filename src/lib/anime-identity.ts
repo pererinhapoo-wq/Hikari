@@ -1467,9 +1467,19 @@ export async function resolveAnimeCandidateIdsFromDb(
     };
   }
 
-  // Also include transitive aliases pointing directly to cleanId if cleanId is not in catalog_anime
+  // Also include forward & backward aliases when no active catalog row exists
+  const chain = await resolveAliasChainTarget(sql, cleanId);
+  for (const v of chain.visitedIds) ids.add(v);
+  const terminalId =
+    chain.visitedIds.length > 0
+      ? chain.visitedIds[chain.visitedIds.length - 1]
+      : cleanId;
   const backAliases = await getAllAliasIdsForCanonical(sql, cleanId);
   for (const a of backAliases) ids.add(a);
+  if (terminalId !== cleanId) {
+    const terminalBackAliases = await getAllAliasIdsForCanonical(sql, terminalId);
+    for (const a of terminalBackAliases) ids.add(a);
+  }
 
   return {
     canonicalId: cleanId,
@@ -2331,9 +2341,15 @@ export async function reconcileAnimeIdentityReferences(
   migratedWatchedRows: number;
   migratedComments: number;
   migratedNotifications: number;
+  migratedCharacters: number;
+  migratedVoiceActors: number;
+  migratedStudios: number;
+  migratedCompanies: number;
+  migratedStaff: number;
+  migratedSearchAliases: number;
 }> {
   const canonicalId = params.canonicalId.trim();
-  const sourceIds = Array.from(
+  const rawSourceIds = Array.from(
     new Set(
       params.oldIds
         .map((x) => x.trim())
@@ -2350,8 +2366,90 @@ export async function reconcileAnimeIdentityReferences(
       migratedWatchedRows: 0,
       migratedComments: 0,
       migratedNotifications: 0,
+      migratedCharacters: 0,
+      migratedVoiceActors: 0,
+      migratedStudios: 0,
+      migratedCompanies: 0,
+      migratedStaff: 0,
+      migratedSearchAliases: 0,
     };
   }
+
+  // Enforce strict Sub/Dub isolation across sourceIds and detect whether canonicalId exists in catalog_anime
+  const inspectIds = Array.from(new Set([canonicalId, ...rawSourceIds]));
+  const [inspectCatalogRows, inspectAliasRows] = await Promise.all([
+    sql<{
+      id: string;
+      title: string | null;
+      titleRomaji: string | null;
+      titleEnglish: string | null;
+      titleNative: string | null;
+      duplicate_of_id: string | null;
+    }>`
+      SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative", "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "id" = ANY(${inspectIds})
+    `,
+    sql<{ old_id: string; is_dubbed: boolean | null }>`
+      SELECT "old_id", "is_dubbed"
+      FROM "catalog_anime_id_alias"
+      WHERE "old_id" = ANY(${inspectIds})
+    `,
+  ]);
+
+  const catalogInfoById = new Map(inspectCatalogRows.map((r) => [r.id, r]));
+  const aliasDubById = new Map(
+    inspectAliasRows.map((a) => [a.old_id, a.is_dubbed]),
+  );
+  const canonicalCatalogRow = catalogInfoById.get(canonicalId) ?? null;
+
+  const targetIsDubbed: boolean | null = canonicalCatalogRow
+    ? Boolean(inferIsDubbedFromTitles(canonicalCatalogRow))
+    : typeof aliasDubById.get(canonicalId) === "boolean"
+      ? (aliasDubById.get(canonicalId) ?? null)
+      : params.canonicalSnapshot
+        ? inferIsDubbedFromTitles({
+            id: canonicalId,
+            title:
+              typeof params.canonicalSnapshot.title === "string"
+                ? params.canonicalSnapshot.title
+                : undefined,
+            titleRomaji:
+              typeof params.canonicalSnapshot.titleRomaji === "string"
+                ? params.canonicalSnapshot.titleRomaji
+                : undefined,
+            titleEnglish:
+              typeof params.canonicalSnapshot.titleEnglish === "string"
+                ? params.canonicalSnapshot.titleEnglish
+                : undefined,
+            titleNative:
+              typeof params.canonicalSnapshot.titleNative === "string"
+                ? params.canonicalSnapshot.titleNative
+                : undefined,
+            isDubbed:
+              typeof params.canonicalSnapshot.isDubbed === "boolean"
+                ? params.canonicalSnapshot.isDubbed
+                : undefined,
+          })
+        : null;
+
+  const sourceIds = rawSourceIds.filter((sid) => {
+    const catRow = catalogInfoById.get(sid);
+    const aliasDub = aliasDubById.get(sid);
+    const srcIsDubbed: boolean | null = catRow
+      ? Boolean(inferIsDubbedFromTitles(catRow))
+      : typeof aliasDub === "boolean"
+        ? aliasDub
+        : inferIsDubbedFromTitles({ id: sid });
+    if (
+      targetIsDubbed !== null &&
+      srcIsDubbed !== null &&
+      srcIsDubbed !== targetIsDubbed
+    ) {
+      return false;
+    }
+    return true;
+  });
 
   const allIds = [canonicalId, ...sourceIds];
   const snapshotJson = params.canonicalSnapshot
@@ -2361,6 +2459,12 @@ export async function reconcileAnimeIdentityReferences(
   let migratedTrackingUsers = 0;
   let migratedListItems = 0;
   let migratedFavorites = 0;
+  let migratedCharacters = 0;
+  let migratedVoiceActors = 0;
+  let migratedStudios = 0;
+  let migratedCompanies = 0;
+  let migratedStaff = 0;
+  let migratedSearchAliases = 0;
 
   if (sourceIds.length > 0) {
   // 1. Reconcile user_anime_tracking
@@ -2981,6 +3085,212 @@ export async function reconcileAnimeIdentityReferences(
   }
   await remapSimpleProgressEpisodeIds(sql, Array.from(progressEpPairsMap.values()));
 
+  // 9. Reconcile related catalog entities when canonicalId exists in catalog_anime
+  // Order is strict: parent anime_character BEFORE child character_voice_actor,
+  // and delete character_voice_actor BEFORE deleting anime_character (composite FK).
+  if (sourceIds.length > 0 && canonicalCatalogRow !== null) {
+    // 9a. anime_character
+    const charSrcCountRows = await sql<{ count: number }>`
+      SELECT count(*)::int AS count
+      FROM "anime_character"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+    migratedCharacters = Number(charSrcCountRows[0]?.count ?? 0);
+    if (migratedCharacters > 0) {
+      await sql`
+        INSERT INTO "anime_character" ("animeId", "characterId", "role", "createdAt")
+        SELECT
+          ${canonicalId},
+          src."characterId",
+          CASE MAX(
+            CASE src."role"
+              WHEN 'main' THEN 3
+              WHEN 'supporting' THEN 2
+              ELSE 1
+            END
+          )
+            WHEN 3 THEN 'main'
+            WHEN 2 THEN 'supporting'
+            ELSE 'background'
+          END,
+          MIN(src."createdAt")
+        FROM "anime_character" src
+        WHERE src."animeId" = ANY(${sourceIds})
+        GROUP BY src."characterId"
+        ON CONFLICT ("animeId", "characterId") DO UPDATE SET
+          "role" = CASE
+            WHEN (
+              CASE "anime_character"."role"
+                WHEN 'main' THEN 3
+                WHEN 'supporting' THEN 2
+                ELSE 1
+              END
+            ) >= (
+              CASE EXCLUDED."role"
+                WHEN 'main' THEN 3
+                WHEN 'supporting' THEN 2
+                ELSE 1
+              END
+            )
+            THEN "anime_character"."role"
+            ELSE EXCLUDED."role"
+          END
+      `;
+    }
+
+    // 9b. character_voice_actor (copy BEFORE deleting source anime_character!)
+    const vaSrcCountRows = await sql<{ count: number }>`
+      SELECT count(*)::int AS count
+      FROM "character_voice_actor"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+    migratedVoiceActors = Number(vaSrcCountRows[0]?.count ?? 0);
+    if (migratedVoiceActors > 0) {
+      await sql`
+        INSERT INTO "character_voice_actor" ("animeId", "characterId", "personId", "language", "createdAt")
+        SELECT
+          ${canonicalId},
+          cva."characterId",
+          cva."personId",
+          cva."language",
+          MIN(cva."createdAt")
+        FROM "character_voice_actor" cva
+        INNER JOIN "anime_character" ac_target
+          ON ac_target."animeId" = ${canonicalId}
+         AND ac_target."characterId" = cva."characterId"
+        WHERE cva."animeId" = ANY(${sourceIds})
+        GROUP BY cva."characterId", cva."personId", cva."language"
+        ON CONFLICT ("animeId", "characterId", "personId", "language") DO NOTHING
+      `;
+
+      await sql`
+        DELETE FROM "character_voice_actor"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
+
+    if (migratedCharacters > 0) {
+      await sql`
+        DELETE FROM "anime_character"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
+
+    // 9c. anime_studio
+    const studioSrcCountRows = await sql<{ count: number }>`
+      SELECT count(*)::int AS count
+      FROM "anime_studio"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+    migratedStudios = Number(studioSrcCountRows[0]?.count ?? 0);
+    if (migratedStudios > 0) {
+      await sql`
+        INSERT INTO "anime_studio" ("animeId", "studioId", "isMain", "createdAt")
+        SELECT
+          ${canonicalId},
+          src."studioId",
+          BOOL_OR(COALESCE(src."isMain", true)),
+          MIN(src."createdAt")
+        FROM "anime_studio" src
+        WHERE src."animeId" = ANY(${sourceIds})
+        GROUP BY src."studioId"
+        ON CONFLICT ("animeId", "studioId") DO UPDATE SET
+          "isMain" = ("anime_studio"."isMain" OR EXCLUDED."isMain")
+      `;
+
+      await sql`
+        DELETE FROM "anime_studio"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
+
+    // 9d. anime_company
+    const companySrcCountRows = await sql<{ count: number }>`
+      SELECT count(*)::int AS count
+      FROM "anime_company"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+    migratedCompanies = Number(companySrcCountRows[0]?.count ?? 0);
+    if (migratedCompanies > 0) {
+      await sql`
+        INSERT INTO "anime_company" ("animeId", "companyId", "role", "createdAt")
+        SELECT
+          ${canonicalId},
+          src."companyId",
+          src."role",
+          MIN(src."createdAt")
+        FROM "anime_company" src
+        WHERE src."animeId" = ANY(${sourceIds})
+        GROUP BY src."companyId", src."role"
+        ON CONFLICT ("animeId", "companyId", "role") DO NOTHING
+      `;
+
+      await sql`
+        DELETE FROM "anime_company"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
+
+    // 9e. anime_staff
+    const staffSrcCountRows = await sql<{ count: number }>`
+      SELECT count(*)::int AS count
+      FROM "anime_staff"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+    migratedStaff = Number(staffSrcCountRows[0]?.count ?? 0);
+    if (migratedStaff > 0) {
+      await sql`
+        INSERT INTO "anime_staff" ("animeId", "personId", "role", "createdAt")
+        SELECT
+          ${canonicalId},
+          src."personId",
+          src."role",
+          MIN(src."createdAt")
+        FROM "anime_staff" src
+        WHERE src."animeId" = ANY(${sourceIds})
+        GROUP BY src."personId", src."role"
+        ON CONFLICT ("animeId", "personId", "role") DO NOTHING
+      `;
+
+      await sql`
+        DELETE FROM "anime_staff"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
+
+    // 9f. anime_alias (search aliases)
+    try {
+      const aliasSrcCountRows = await sql<{ count: number }>`
+        SELECT count(*)::int AS count
+        FROM "anime_alias"
+        WHERE "anime_id" = ANY(${sourceIds})
+      `;
+      migratedSearchAliases = Number(aliasSrcCountRows[0]?.count ?? 0);
+      if (migratedSearchAliases > 0) {
+        await sql`
+          INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
+          SELECT
+            ${canonicalId},
+            MIN(src."alias"),
+            src."alias_norm"
+          FROM "anime_alias" src
+          WHERE src."anime_id" = ANY(${sourceIds})
+          GROUP BY src."alias_norm"
+          ON CONFLICT ("anime_id", "alias_norm") DO NOTHING
+        `;
+
+        await sql`
+          DELETE FROM "anime_alias"
+          WHERE "anime_id" = ANY(${sourceIds})
+        `;
+      }
+    } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code !== "42P01") {
+        throw err;
+      }
+    }
+  }
+
   return {
     migratedTrackingUsers,
     migratedListItems,
@@ -2989,6 +3299,12 @@ export async function reconcileAnimeIdentityReferences(
     migratedWatchedRows,
     migratedComments,
     migratedNotifications,
+    migratedCharacters,
+    migratedVoiceActors,
+    migratedStudios,
+    migratedCompanies,
+    migratedStaff,
+    migratedSearchAliases,
   };
 }
 
@@ -3389,12 +3705,14 @@ export type ResolvedCatalogMetadata = {
   requestedId: string;
   canonicalId: string;
   isActive: boolean;
+  isDubbed: boolean;
   title: string;
   titleRomaji: string | null;
   titleEnglish: string | null;
   titleNative: string | null;
   cover: string | null;
   banner: string | null;
+  synopsis: string | null;
   format: string | null;
   status: string | null;
   episodesCount: number | null;
@@ -3404,16 +3722,45 @@ export type ResolvedCatalogMetadata = {
   kitsuId: number | null;
 };
 
+function toResolvedCatalogMetadata(
+  requestedId: string,
+  row: CatalogAnimeIdentityRow,
+  isActive: boolean,
+): ResolvedCatalogMetadata {
+  return {
+    requestedId,
+    canonicalId: row.id,
+    isActive,
+    isDubbed: rowIsDubbed(row),
+    title: row.title,
+    titleRomaji: row.titleRomaji,
+    titleEnglish: row.titleEnglish,
+    titleNative: row.titleNative,
+    cover: row.cover,
+    banner: row.banner,
+    synopsis: row.synopsis ?? null,
+    format: row.format,
+    status: row.status,
+    episodesCount: row.episodesCount,
+    year: row.year,
+    anilistId: row.anilistId,
+    malId: row.malId,
+    kitsuId: row.kitsuId,
+  };
+}
+
 /**
  * Batch-resolves catalog metadata for a list of `animeId`s (which may include
  * old/deleted IDs, alias chains, archived IDs, or external prefix IDs).
  * Prioritizes active `catalog_anime` rows (both direct & via `catalog_anime_id_alias`),
+ * respects Sub/Dub isolation, guards against cycles up to MAX_ALIAS_HOPS,
  * and only falls back to archived/tombstone metadata with `isActive: false` when
  * no active target exists.
  */
 export async function resolveCatalogMetadataMap(
   sql: Sql,
   rawIds: Array<string | null | undefined>,
+  snapshotsById?: Map<string, unknown>,
 ): Promise<Map<string, ResolvedCatalogMetadata>> {
   const uniqueIds = Array.from(
     new Set(
@@ -3425,15 +3772,29 @@ export async function resolveCatalogMetadataMap(
   const result = new Map<string, ResolvedCatalogMetadata>();
   if (uniqueIds.length === 0) return result;
 
+  const extraServerIds: string[] = [];
+  if (snapshotsById) {
+    for (const id of uniqueIds) {
+      const snap = snapshotsById.get(id);
+      if (snap && typeof snap === "object" && !Array.isArray(snap)) {
+        const srv = (snap as Record<string, unknown>).serverCatalogId;
+        if (typeof srv === "string" && srv.trim() && !uniqueIds.includes(srv.trim())) {
+          extraServerIds.push(srv.trim());
+        }
+      }
+    }
+  }
+  const initialLookupIds = Array.from(new Set([...uniqueIds, ...extraServerIds]));
+
   // 1. Direct lookup on catalog_anime (both active & archived)
   const directRows = await sql<CatalogAnimeIdentityRow>`
     SELECT "id", "title", "anilistId", "malId", "kitsuId",
            "titleRomaji", "titleEnglish", "titleNative",
            "cover", "banner", "synopsis", "format", "status",
            "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
-             "country_of_origin", "duplicate_of_id"
+           "country_of_origin", "duplicate_of_id"
     FROM "catalog_anime"
-    WHERE "id" = ANY(${uniqueIds})
+    WHERE "id" = ANY(${initialLookupIds})
   `;
 
   const rowById = new Map<string, CatalogAnimeIdentityRow>();
@@ -3441,21 +3802,22 @@ export async function resolveCatalogMetadataMap(
     rowById.set(r.id, r);
   }
 
-  // 2. Follow alias chains for any requested ID missing or archived
-  const unresolvedForAlias = uniqueIds.filter((id) => {
+  // 2. Follow alias chains up to MAX_ALIAS_HOPS for any requested ID missing or archived
+  const unresolvedForAlias = initialLookupIds.filter((id) => {
     const row = rowById.get(id);
     return !row || row.archived_at !== null;
   });
 
   const aliasChainTargetById = new Map<string, string>();
   const tombstoneById = new Map<string, CatalogAnimeIdAliasRow>();
+  const edges = new Map<string, CatalogAnimeIdAliasRow>();
 
   if (unresolvedForAlias.length > 0) {
     let frontier = [...unresolvedForAlias];
     const visited = new Set<string>(frontier);
-    const edges = new Map<string, CatalogAnimeIdAliasRow>();
+    const allChainNodes = new Set<string>(frontier);
 
-    for (let depth = 0; depth < 16 && frontier.length > 0; depth += 1) {
+    for (let depth = 0; depth < MAX_ALIAS_HOPS && frontier.length > 0; depth += 1) {
       const aliasRows = await sql<CatalogAnimeIdAliasRow>`
         SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
                "title_norm", "format", "year", "is_dubbed", "episode_history",
@@ -3466,90 +3828,183 @@ export async function resolveCatalogMetadataMap(
       const nextFrontier: string[] = [];
       for (const a of aliasRows) {
         edges.set(a.old_id, a);
-        if (a.current_id && !visited.has(a.current_id)) {
-          visited.add(a.current_id);
-          nextFrontier.push(a.current_id);
+        const curId = a.current_id?.trim() || null;
+        if (curId) {
+          allChainNodes.add(curId);
+          if (!visited.has(curId)) {
+            visited.add(curId);
+            nextFrontier.push(curId);
+          }
         }
       }
       frontier = nextFrontier;
     }
 
-    const terminalCandidateIds = new Set<string>();
+    const missingNodeIds = Array.from(allChainNodes).filter(
+      (id) => !rowById.has(id),
+    );
+    if (missingNodeIds.length > 0) {
+      const nodeRows = await sql<CatalogAnimeIdentityRow>`
+        SELECT "id", "title", "anilistId", "malId", "kitsuId",
+               "titleRomaji", "titleEnglish", "titleNative",
+               "cover", "banner", "synopsis", "format", "status",
+               "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+               "country_of_origin", "duplicate_of_id"
+        FROM "catalog_anime"
+        WHERE "id" = ANY(${missingNodeIds})
+      `;
+      for (const r of nodeRows) {
+        rowById.set(r.id, r);
+      }
+    }
+
     for (const startId of unresolvedForAlias) {
       let cur: string | null = startId;
       const seen = new Set<string>();
       let lastRow: CatalogAnimeIdAliasRow | undefined;
-      while (cur && !seen.has(cur)) {
+      let resolvedTarget: string | null = null;
+      let circular = false;
+
+      for (let hop = 0; hop <= MAX_ALIAS_HOPS && cur; hop += 1) {
+        if (seen.has(cur)) {
+          circular = true;
+          break;
+        }
         seen.add(cur);
+
+        const existingRow = rowById.get(cur);
+        if (cur !== startId && existingRow && existingRow.archived_at === null) {
+          resolvedTarget = existingRow.id;
+          break;
+        }
+
         const edge = edges.get(cur);
-        if (!edge) break;
+        if (!edge) {
+          if (cur !== startId) {
+            resolvedTarget = cur;
+          }
+          break;
+        }
         lastRow = edge;
         if (!edge.current_id) {
           cur = null;
           break;
         }
-        cur = edge.current_id;
+        const nextId = edge.current_id.trim();
+        if (seen.has(nextId)) {
+          circular = true;
+          break;
+        }
+        cur = nextId;
       }
-      if (cur && cur !== startId) {
-        aliasChainTargetById.set(startId, cur);
-        terminalCandidateIds.add(cur);
+
+      if (!circular && resolvedTarget && resolvedTarget !== startId) {
+        aliasChainTargetById.set(startId, resolvedTarget);
       }
       if (lastRow) {
         tombstoneById.set(startId, lastRow);
       }
     }
-
-    const missingTerminalIds = Array.from(terminalCandidateIds).filter(
-      (id) => !rowById.has(id),
-    );
-    if (missingTerminalIds.length > 0) {
-      const termRows = await sql<CatalogAnimeIdentityRow>`
-        SELECT "id", "title", "anilistId", "malId", "kitsuId",
-               "titleRomaji", "titleEnglish", "titleNative",
-               "cover", "banner", "synopsis", "format", "status",
-               "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
-             "country_of_origin", "duplicate_of_id"
-        FROM "catalog_anime"
-        WHERE "id" = ANY(${missingTerminalIds})
-      `;
-      for (const r of termRows) {
-        rowById.set(r.id, r);
-      }
-    }
   }
 
-  // 3. External prefix fallback for IDs still without an active catalog row
+  // 3. External ID fallback (and serverCatalogId check) for IDs still without an active catalog row
   const stillMissingActive = uniqueIds.filter((id) => {
     const direct = rowById.get(id);
     if (direct && direct.archived_at === null) return false;
     const aliasedId = aliasChainTargetById.get(id);
     const aliasedRow = aliasedId ? rowById.get(aliasedId) : undefined;
-    return !aliasedRow || aliasedRow.archived_at !== null;
+    if (aliasedRow && aliasedRow.archived_at === null) return false;
+    return true;
   });
 
   const extMatchByRequestedId = new Map<string, CatalogAnimeIdentityRow>();
+  const hintByReq = new Map<
+    string,
+    {
+      anilistId: number | null;
+      malId: number | null;
+      kitsuId: number | null;
+      isDubbedHint: boolean | null;
+      format: string | null;
+      year: number | null;
+      titles: string[];
+    }
+  >();
+
   if (stillMissingActive.length > 0) {
     const anilistLookups: number[] = [];
     const malLookups: number[] = [];
     const kitsuLookups: number[] = [];
-    const parsedByReq = new Map<
-      string,
-      { anilistId: number | null; malId: number | null; kitsuId: number | null; isDubbedHint: boolean | null }
-    >();
 
     for (const id of stillMissingActive) {
-      const parsed = extractIdentityFromSnapshot(null, id);
+      const rawSnap = snapshotsById?.get(id);
+      const parsedFromSnap = extractIdentityFromSnapshot(rawSnap ?? null, id);
       const direct = rowById.get(id);
       const tomb = tombstoneById.get(id);
-      const aId = parsed.anilistId ?? direct?.anilistId ?? tomb?.anilist_id ?? null;
-      const mId = parsed.malId ?? direct?.malId ?? tomb?.mal_id ?? null;
-      const kId = parsed.kitsuId ?? direct?.kitsuId ?? tomb?.kitsu_id ?? null;
-      const dubbedHint = direct
+
+      const dubbedHint: boolean | null = direct
         ? rowIsDubbed(direct)
         : tomb
-          ? tomb.is_dubbed
-          : null;
-      parsedByReq.set(id, { anilistId: aId, malId: mId, kitsuId: kId, isDubbedHint: dubbedHint });
+          ? Boolean(tomb.is_dubbed)
+          : typeof parsedFromSnap.isDubbed === "boolean"
+            ? parsedFromSnap.isDubbed
+            : null;
+
+      // Check snapshot serverCatalogId if it resolves cleanly to an active row with compatible Sub/Dub & format/year
+      const srvId = parsedFromSnap.serverCatalogId?.trim() || null;
+      if (srvId && srvId !== id) {
+        const srvTargetId = aliasChainTargetById.get(srvId) ?? srvId;
+        const srvRow = rowById.get(srvTargetId);
+        if (
+          srvRow &&
+          srvRow.archived_at === null &&
+          (dubbedHint === null || rowIsDubbed(srvRow) === dubbedHint) &&
+          !hasExternalIdConflict(parsedFromSnap, srvRow) &&
+          areFormatsCompatible(parsedFromSnap.format, srvRow.format) &&
+          areYearsCompatible(parsedFromSnap.year, srvRow.year)
+        ) {
+          extMatchByRequestedId.set(id, srvRow);
+          continue;
+        }
+      }
+
+      const aId =
+        parsePositiveIntId(direct?.anilistId) ??
+        parsePositiveIntId(tomb?.anilist_id) ??
+        parsePositiveIntId(parsedFromSnap.anilistId);
+      const mId =
+        parsePositiveIntId(direct?.malId) ??
+        parsePositiveIntId(tomb?.mal_id) ??
+        parsePositiveIntId(parsedFromSnap.malId);
+      const kId =
+        parsePositiveIntId(direct?.kitsuId) ??
+        parsePositiveIntId(tomb?.kitsu_id) ??
+        parsePositiveIntId(parsedFromSnap.kitsuId);
+
+      const format = direct?.format ?? tomb?.format ?? parsedFromSnap.format ?? null;
+      const year =
+        parseNullableYear(direct?.year) ??
+        parseNullableYear(tomb?.year) ??
+        parseNullableYear(parsedFromSnap.year);
+
+      const titles = Array.from(
+        new Set([
+          ...(direct ? collectNormalizedTitles(direct) : []),
+          ...(tomb?.title_norm ? [normalizeIdentityTitle(tomb.title_norm)].filter(Boolean) : []),
+          ...collectNormalizedTitles(parsedFromSnap),
+        ]),
+      );
+
+      hintByReq.set(id, {
+        anilistId: aId,
+        malId: mId,
+        kitsuId: kId,
+        isDubbedHint: dubbedHint,
+        format,
+        year,
+        titles,
+      });
+
       if (aId) anilistLookups.push(aId);
       if (mId) malLookups.push(mId);
       if (kId) kitsuLookups.push(kId);
@@ -3561,7 +4016,7 @@ export async function resolveCatalogMetadataMap(
                "titleRomaji", "titleEnglish", "titleNative",
                "cover", "banner", "synopsis", "format", "status",
                "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
-             "country_of_origin", "duplicate_of_id"
+               "country_of_origin", "duplicate_of_id"
         FROM "catalog_anime"
         WHERE "archived_at" IS NULL
           AND (
@@ -3572,19 +4027,24 @@ export async function resolveCatalogMetadataMap(
       `;
 
       for (const reqId of stillMissingActive) {
-        const ref = parsedByReq.get(reqId);
+        if (extMatchByRequestedId.has(reqId)) continue;
+        const ref = hintByReq.get(reqId);
         if (!ref) continue;
+        if (ref.anilistId === null && ref.malId === null && ref.kitsuId === null) continue;
+
         const matching = extCandidates.filter((c) => {
           const idMatches =
             (ref.anilistId !== null && c.anilistId === ref.anilistId) ||
             (ref.malId !== null && c.malId === ref.malId) ||
             (ref.kitsuId !== null && c.kitsuId === ref.kitsuId);
           if (!idMatches) return false;
+          if (hasExternalIdConflict(ref, c)) return false;
           if (ref.isDubbedHint !== null) {
             return rowIsDubbed(c) === ref.isDubbedHint;
           }
           return true;
         });
+
         if (matching.length === 1) {
           extMatchByRequestedId.set(reqId, matching[0]);
         } else if (matching.length > 1 && ref.isDubbedHint === null) {
@@ -3595,100 +4055,93 @@ export async function resolveCatalogMetadataMap(
         }
       }
     }
+
+    // 4. Unambiguous normalized title + format + year + isDubbed fallback when no external IDs exist
+    const titleFallbackIds = stillMissingActive.filter((reqId) => {
+      if (extMatchByRequestedId.has(reqId)) return false;
+      const ref = hintByReq.get(reqId);
+      if (!ref) return false;
+      if (ref.anilistId !== null || ref.malId !== null || ref.kitsuId !== null) {
+        return false;
+      }
+      return ref.titles.length > 0;
+    });
+
+    if (titleFallbackIds.length > 0) {
+      const allActive = await sql<CatalogAnimeIdentityRow>`
+        SELECT "id", "title", "anilistId", "malId", "kitsuId",
+               "titleRomaji", "titleEnglish", "titleNative",
+               "cover", "banner", "synopsis", "format", "status",
+               "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+               "country_of_origin", "duplicate_of_id"
+        FROM "catalog_anime"
+        WHERE "archived_at" IS NULL
+      `;
+
+      const activeNormMap = new Map<string, string[]>();
+      for (const row of allActive) {
+        activeNormMap.set(row.id, collectNormalizedTitles(row));
+      }
+
+      for (const reqId of titleFallbackIds) {
+        const ref = hintByReq.get(reqId);
+        if (!ref) continue;
+        const refTitleSet = new Set(ref.titles);
+        const matches = allActive.filter((cand) => {
+          if (ref.isDubbedHint !== null && rowIsDubbed(cand) !== ref.isDubbedHint) {
+            return false;
+          }
+          const candTitles = activeNormMap.get(cand.id) ?? [];
+          const matchedNorms = candTitles.filter((t) => refTitleSet.has(t));
+          if (matchedNorms.length === 0) return false;
+          return isTitleFallbackCompatible(
+            {
+              titleNorms: matchedNorms,
+              format: ref.format,
+              year: ref.year,
+            },
+            {
+              format: cand.format,
+              year: cand.year,
+              anilistId: cand.anilistId,
+              malId: cand.malId,
+              kitsuId: cand.kitsuId,
+            },
+          );
+        });
+
+        // Strictly require a single unambiguous candidate; never guess between multiple
+        if (matches.length === 1) {
+          extMatchByRequestedId.set(reqId, matches[0]);
+        }
+      }
+    }
   }
 
   for (const reqId of uniqueIds) {
     const direct = rowById.get(reqId);
     if (direct && direct.archived_at === null) {
-      result.set(reqId, {
-        requestedId: reqId,
-        canonicalId: direct.id,
-        isActive: true,
-        title: direct.title,
-        titleRomaji: direct.titleRomaji,
-        titleEnglish: direct.titleEnglish,
-        titleNative: direct.titleNative,
-        cover: direct.cover,
-        banner: direct.banner,
-        format: direct.format,
-        status: direct.status,
-        episodesCount: direct.episodesCount,
-        year: direct.year,
-        anilistId: direct.anilistId,
-        malId: direct.malId,
-        kitsuId: direct.kitsuId,
-      });
+      result.set(reqId, toResolvedCatalogMetadata(reqId, direct, true));
       continue;
     }
 
     const aliasedId = aliasChainTargetById.get(reqId);
     const aliasedRow = aliasedId ? rowById.get(aliasedId) : undefined;
     if (aliasedRow && aliasedRow.archived_at === null) {
-      result.set(reqId, {
-        requestedId: reqId,
-        canonicalId: aliasedRow.id,
-        isActive: true,
-        title: aliasedRow.title,
-        titleRomaji: aliasedRow.titleRomaji,
-        titleEnglish: aliasedRow.titleEnglish,
-        titleNative: aliasedRow.titleNative,
-        cover: aliasedRow.cover,
-        banner: aliasedRow.banner,
-        format: aliasedRow.format,
-        status: aliasedRow.status,
-        episodesCount: aliasedRow.episodesCount,
-        year: aliasedRow.year,
-        anilistId: aliasedRow.anilistId,
-        malId: aliasedRow.malId,
-        kitsuId: aliasedRow.kitsuId,
-      });
+      result.set(reqId, toResolvedCatalogMetadata(reqId, aliasedRow, true));
       continue;
     }
 
     const extMatch = extMatchByRequestedId.get(reqId);
     if (extMatch && extMatch.archived_at === null) {
-      result.set(reqId, {
-        requestedId: reqId,
-        canonicalId: extMatch.id,
-        isActive: true,
-        title: extMatch.title,
-        titleRomaji: extMatch.titleRomaji,
-        titleEnglish: extMatch.titleEnglish,
-        titleNative: extMatch.titleNative,
-        cover: extMatch.cover,
-        banner: extMatch.banner,
-        format: extMatch.format,
-        status: extMatch.status,
-        episodesCount: extMatch.episodesCount,
-        year: extMatch.year,
-        anilistId: extMatch.anilistId,
-        malId: extMatch.malId,
-        kitsuId: extMatch.kitsuId,
-      });
+      result.set(reqId, toResolvedCatalogMetadata(reqId, extMatch, true));
       continue;
     }
 
     // Fallback to archived catalog_anime row if no active catalog entry exists
     const archivedOrTerm = aliasedRow ?? direct;
     if (archivedOrTerm) {
-      result.set(reqId, {
-        requestedId: reqId,
-        canonicalId: archivedOrTerm.id,
-        isActive: false,
-        title: archivedOrTerm.title,
-        titleRomaji: archivedOrTerm.titleRomaji,
-        titleEnglish: archivedOrTerm.titleEnglish,
-        titleNative: archivedOrTerm.titleNative,
-        cover: archivedOrTerm.cover,
-        banner: archivedOrTerm.banner,
-        format: archivedOrTerm.format,
-        status: archivedOrTerm.status,
-        episodesCount: archivedOrTerm.episodesCount,
-        year: archivedOrTerm.year,
-        anilistId: archivedOrTerm.anilistId,
-        malId: archivedOrTerm.malId,
-        kitsuId: archivedOrTerm.kitsuId,
-      });
+      result.set(reqId, toResolvedCatalogMetadata(reqId, archivedOrTerm, false));
       continue;
     }
   }
@@ -4246,4 +4699,536 @@ export async function resolveCanonicalProgressEpisodeIdsBatch(
   }
 
   return remapped;
+}
+
+export interface ResolvedRelatedVoiceActor {
+  personId: string;
+  name: string;
+  nativeName: string | null;
+  imageUrl: string | null;
+  language: string;
+}
+
+export interface ResolvedRelatedCharacter {
+  characterId: string;
+  name: string;
+  nativeName: string | null;
+  imageUrl: string | null;
+  description: string | null;
+  role: "main" | "supporting" | "background";
+  voiceActors: ResolvedRelatedVoiceActor[];
+}
+
+export interface ResolvedRelatedStudio {
+  studioId: string;
+  name: string;
+  logoUrl: string | null;
+  establishedYear: number | null;
+  description: string | null;
+  isMain: boolean;
+}
+
+export interface ResolvedRelatedCompany {
+  companyId: string;
+  name: string;
+  logoUrl: string | null;
+  website: string | null;
+  role: "producer" | "licensor" | "distributor";
+}
+
+export interface ResolvedRelatedStaff {
+  personId: string;
+  name: string;
+  nativeName: string | null;
+  imageUrl: string | null;
+  role: string;
+}
+
+export interface ResolvedRelatedSearchAlias {
+  alias: string;
+  aliasNorm: string;
+}
+
+export interface ResolvedAnimeRelatedEntities {
+  found: boolean;
+  canonicalId: string | null;
+  archived: boolean;
+  resolvedAnimeIds: string[];
+  characters: ResolvedRelatedCharacter[];
+  studios: ResolvedRelatedStudio[];
+  companies: ResolvedRelatedCompany[];
+  staff: ResolvedRelatedStaff[];
+  searchAliases: ResolvedRelatedSearchAlias[];
+}
+
+const CHARACTER_ROLE_RANK: Record<string, number> = {
+  main: 3,
+  supporting: 2,
+  background: 1,
+};
+
+function normalizeCharacterRole(
+  role: unknown,
+): "main" | "supporting" | "background" {
+  if (role === "main" || role === "supporting" || role === "background") {
+    return role;
+  }
+  return "supporting";
+}
+
+function normalizeCompanyRole(
+  role: unknown,
+): "producer" | "licensor" | "distributor" {
+  if (role === "producer" || role === "licensor" || role === "distributor") {
+    return role;
+  }
+  return "producer";
+}
+
+/**
+ * Strictly read-only resolver for all anime related entities (`anime_character`,
+ * `character_voice_actor`, `anime_studio`, `anime_company`, `anime_staff`, `anime_alias`).
+ * Follows multi-hop alias chains, enforces Sub/Dub isolation, respects `includeArchived`,
+ * and deduplicates pre-migration records deterministically without performing any DB writes.
+ */
+export async function resolveAnimeRelatedEntitiesFromDb(
+  sql: Sql,
+  rawAnimeId: string,
+  options?: {
+    includeArchived?: boolean;
+    isDubbed?: boolean | null;
+  },
+): Promise<ResolvedAnimeRelatedEntities> {
+  const cleanId = typeof rawAnimeId === "string" ? rawAnimeId.trim() : "";
+  const emptyResult: ResolvedAnimeRelatedEntities = {
+    found: false,
+    canonicalId: null,
+    archived: false,
+    resolvedAnimeIds: [],
+    characters: [],
+    studios: [],
+    companies: [],
+    staff: [],
+    searchAliases: [],
+  };
+  if (!cleanId) return emptyResult;
+
+  const includeArchived = Boolean(options?.includeArchived);
+  const requestedDubFlag =
+    typeof options?.isDubbed === "boolean" ? options.isDubbed : null;
+
+  // 1. Resolve canonical identity via alias chain + active catalog lookup
+  const [chain, directCatalogRows, activeLookup] = await Promise.all([
+    resolveAliasChainTarget(sql, cleanId),
+    sql<{
+      id: string;
+      title: string;
+      titleRomaji: string | null;
+      titleEnglish: string | null;
+      titleNative: string | null;
+      archived_at: string | null;
+      duplicate_of_id: string | null;
+    }>`
+      SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative",
+             "archived_at"::text, "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "id" = ${cleanId}
+      LIMIT 1
+    `,
+    findCanonicalCatalogAnime(sql, { id: cleanId }),
+  ]);
+
+  let canonicalId: string | null = activeLookup.canonicalId;
+  let canonicalArchived = false;
+  let canonicalIsDubbed: boolean | null = activeLookup.row
+    ? Boolean(inferIsDubbedFromTitles(activeLookup.row))
+    : null;
+
+  if (!canonicalId) {
+    const chainTarget = chain.canonicalId?.trim() || null;
+    const probeIds = Array.from(
+      new Set([chainTarget, cleanId].filter((v): v is string => Boolean(v))),
+    );
+    const probeRows =
+      probeIds.length > 0
+        ? await sql<{
+            id: string;
+            title: string;
+            titleRomaji: string | null;
+            titleEnglish: string | null;
+            titleNative: string | null;
+            archived_at: string | null;
+            duplicate_of_id: string | null;
+          }>`
+            SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative",
+                   "archived_at"::text, "duplicate_of_id"
+            FROM "catalog_anime"
+            WHERE "id" = ANY(${probeIds})
+          `
+        : [];
+    const probeById = new Map(probeRows.map((r) => [r.id, r]));
+    const matchedRow =
+      (chainTarget ? probeById.get(chainTarget) : undefined) ??
+      probeById.get(cleanId) ??
+      directCatalogRows[0] ??
+      null;
+
+    if (matchedRow) {
+      canonicalId = matchedRow.id;
+      canonicalArchived = matchedRow.archived_at !== null;
+      canonicalIsDubbed = Boolean(inferIsDubbedFromTitles(matchedRow));
+    }
+  }
+
+  if (!canonicalId) {
+    return emptyResult;
+  }
+
+  if (canonicalArchived && !includeArchived) {
+    return {
+      ...emptyResult,
+      canonicalId,
+      archived: true,
+    };
+  }
+
+  const effectiveIsDubbed =
+    requestedDubFlag !== null ? requestedDubFlag : canonicalIsDubbed;
+
+  if (
+    requestedDubFlag !== null &&
+    canonicalIsDubbed !== null &&
+    canonicalIsDubbed !== requestedDubFlag
+  ) {
+    return emptyResult;
+  }
+
+  // 2. Collect all historical alias IDs pointing to canonicalId (+ visited chain IDs)
+  const backAliases = await getAllAliasIdsForCanonical(sql, canonicalId);
+  const rawCandidateIds = Array.from(
+    new Set([canonicalId, cleanId, ...chain.visitedIds, ...backAliases]),
+  );
+
+  // Filter candidate IDs strictly by Sub/Dub compatibility so opposite versions never leak
+  const [candidateCatalogRows, candidateAliasRows] = await Promise.all([
+    sql<{
+      id: string;
+      title: string;
+      titleRomaji: string | null;
+      titleEnglish: string | null;
+      titleNative: string | null;
+      duplicate_of_id: string | null;
+      archived_at: string | null;
+    }>`
+      SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative",
+             "duplicate_of_id", "archived_at"::text
+      FROM "catalog_anime"
+      WHERE "id" = ANY(${rawCandidateIds})
+    `,
+    sql<{ old_id: string; is_dubbed: boolean | null }>`
+      SELECT "old_id", "is_dubbed"
+      FROM "catalog_anime_id_alias"
+      WHERE "old_id" = ANY(${rawCandidateIds})
+    `,
+  ]);
+
+  const candCatMap = new Map(candidateCatalogRows.map((r) => [r.id, r]));
+  const candAliasDubMap = new Map(
+    candidateAliasRows.map((a) => [a.old_id, a.is_dubbed]),
+  );
+
+  const safeCandidateIds = rawCandidateIds.filter((cid) => {
+    const cat = candCatMap.get(cid);
+    const aliasDub = candAliasDubMap.get(cid);
+    const cidIsDubbed: boolean | null = cat
+      ? Boolean(inferIsDubbedFromTitles(cat))
+      : typeof aliasDub === "boolean"
+        ? aliasDub
+        : inferIsDubbedFromTitles({ id: cid });
+    if (
+      effectiveIsDubbed !== null &&
+      cidIsDubbed !== null &&
+      cidIsDubbed !== effectiveIsDubbed
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  if (safeCandidateIds.length === 0) {
+    return emptyResult;
+  }
+
+  // 3. Batch-query all related entity tables read-only
+  const [charRows, vaRows, studioRows, companyRows, staffRows, searchAliasRows] =
+    await Promise.all([
+      sql<{
+        animeId: string;
+        characterId: string;
+        role: string;
+        name: string;
+        nativeName: string | null;
+        imageUrl: string | null;
+        description: string | null;
+      }>`
+        SELECT
+          ac."animeId",
+          ac."characterId",
+          ac."role",
+          cc."name",
+          cc."nativeName",
+          cc."imageUrl",
+          cc."description"
+        FROM "anime_character" ac
+        INNER JOIN "catalog_character" cc ON cc."id" = ac."characterId"
+        WHERE ac."animeId" = ANY(${safeCandidateIds})
+        ORDER BY
+          CASE WHEN ac."animeId" = ${canonicalId} THEN 0 ELSE 1 END,
+          CASE ac."role"
+            WHEN 'main' THEN 1
+            WHEN 'supporting' THEN 2
+            ELSE 3
+          END,
+          cc."name" ASC
+      `,
+      sql<{
+        animeId: string;
+        characterId: string;
+        personId: string;
+        language: string;
+        name: string;
+        nativeName: string | null;
+        imageUrl: string | null;
+      }>`
+        SELECT
+          cva."animeId",
+          cva."characterId",
+          cva."personId",
+          cva."language",
+          cp."name",
+          cp."nativeName",
+          cp."imageUrl"
+        FROM "character_voice_actor" cva
+        INNER JOIN "catalog_person" cp ON cp."id" = cva."personId"
+        WHERE cva."animeId" = ANY(${safeCandidateIds})
+        ORDER BY
+          CASE WHEN cva."animeId" = ${canonicalId} THEN 0 ELSE 1 END,
+          CASE
+            WHEN LOWER(cva."language") LIKE '%portugu%' OR LOWER(cva."language") LIKE '%pt%' THEN 0
+            WHEN LOWER(cva."language") LIKE '%japan%' THEN 1
+            ELSE 2
+          END,
+          cp."name" ASC
+      `,
+      sql<{
+        animeId: string;
+        studioId: string;
+        isMain: boolean;
+        name: string;
+        logoUrl: string | null;
+        establishedYear: number | null;
+        description: string | null;
+      }>`
+        SELECT
+          ans."animeId",
+          ans."studioId",
+          ans."isMain",
+          cs."name",
+          cs."logoUrl",
+          cs."establishedYear",
+          cs."description"
+        FROM "anime_studio" ans
+        INNER JOIN "catalog_studio" cs ON cs."id" = ans."studioId"
+        WHERE ans."animeId" = ANY(${safeCandidateIds})
+        ORDER BY
+          ans."isMain" DESC,
+          CASE WHEN ans."animeId" = ${canonicalId} THEN 0 ELSE 1 END,
+          cs."name" ASC
+      `,
+      sql<{
+        animeId: string;
+        companyId: string;
+        role: string;
+        name: string;
+        logoUrl: string | null;
+        website: string | null;
+      }>`
+        SELECT
+          aco."animeId",
+          aco."companyId",
+          aco."role",
+          cco."name",
+          cco."logoUrl",
+          cco."website"
+        FROM "anime_company" aco
+        INNER JOIN "catalog_company" cco ON cco."id" = aco."companyId"
+        WHERE aco."animeId" = ANY(${safeCandidateIds})
+        ORDER BY
+          aco."role" ASC,
+          CASE WHEN aco."animeId" = ${canonicalId} THEN 0 ELSE 1 END,
+          cco."name" ASC
+      `,
+      sql<{
+        animeId: string;
+        personId: string;
+        role: string;
+        name: string;
+        nativeName: string | null;
+        imageUrl: string | null;
+      }>`
+        SELECT
+          ast."animeId",
+          ast."personId",
+          ast."role",
+          cp."name",
+          cp."nativeName",
+          cp."imageUrl"
+        FROM "anime_staff" ast
+        INNER JOIN "catalog_person" cp ON cp."id" = ast."personId"
+        WHERE ast."animeId" = ANY(${safeCandidateIds})
+        ORDER BY
+          CASE WHEN ast."animeId" = ${canonicalId} THEN 0 ELSE 1 END,
+          ast."role" ASC,
+          cp."name" ASC
+      `,
+      sql<{ anime_id: string; alias: string; alias_norm: string }>`
+        SELECT "anime_id", "alias", "alias_norm"
+        FROM "anime_alias"
+        WHERE "anime_id" = ANY(${safeCandidateIds})
+        ORDER BY
+          CASE WHEN "anime_id" = ${canonicalId} THEN 0 ELSE 1 END,
+          "alias" ASC
+      `.catch((err: unknown) => {
+        if ((err as { code?: string } | null)?.code === "42P01") {
+          return [];
+        }
+        throw err;
+      }),
+    ]);
+
+  // 4. Deduplicate deterministically across alias + canonical rows
+  const vaByCharMap = new Map<string, Map<string, ResolvedRelatedVoiceActor>>();
+  for (const va of vaRows) {
+    let charVas = vaByCharMap.get(va.characterId);
+    if (!charVas) {
+      charVas = new Map();
+      vaByCharMap.set(va.characterId, charVas);
+    }
+    const vaKey = `${va.personId}::${va.language.trim().toLowerCase()}`;
+    if (!charVas.has(vaKey)) {
+      charVas.set(vaKey, {
+        personId: va.personId,
+        name: va.name,
+        nativeName: va.nativeName,
+        imageUrl: va.imageUrl,
+        language: va.language,
+      });
+    }
+  }
+
+  const charMap = new Map<string, ResolvedRelatedCharacter>();
+  for (const ch of charRows) {
+    const role = normalizeCharacterRole(ch.role);
+    const existing = charMap.get(ch.characterId);
+    if (!existing) {
+      charMap.set(ch.characterId, {
+        characterId: ch.characterId,
+        name: ch.name,
+        nativeName: ch.nativeName,
+        imageUrl: ch.imageUrl,
+        description: ch.description,
+        role,
+        voiceActors: Array.from(vaByCharMap.get(ch.characterId)?.values() ?? []),
+      });
+    } else if (
+      (CHARACTER_ROLE_RANK[role] ?? 0) >
+      (CHARACTER_ROLE_RANK[existing.role] ?? 0)
+    ) {
+      existing.role = role;
+    }
+  }
+
+  const characters = Array.from(charMap.values()).sort((a, b) => {
+    const rankDiff =
+      (CHARACTER_ROLE_RANK[b.role] ?? 0) - (CHARACTER_ROLE_RANK[a.role] ?? 0);
+    if (rankDiff !== 0) return rankDiff;
+    return a.name.localeCompare(b.name);
+  });
+
+  const studioMap = new Map<string, ResolvedRelatedStudio>();
+  for (const st of studioRows) {
+    const existing = studioMap.get(st.studioId);
+    if (!existing) {
+      studioMap.set(st.studioId, {
+        studioId: st.studioId,
+        name: st.name,
+        logoUrl: st.logoUrl,
+        establishedYear: st.establishedYear,
+        description: st.description,
+        isMain: Boolean(st.isMain),
+      });
+    } else if (st.isMain) {
+      existing.isMain = true;
+    }
+  }
+  const studios = Array.from(studioMap.values()).sort((a, b) => {
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  const companyMap = new Map<string, ResolvedRelatedCompany>();
+  for (const co of companyRows) {
+    const role = normalizeCompanyRole(co.role);
+    const key = `${co.companyId}::${role}`;
+    if (!companyMap.has(key)) {
+      companyMap.set(key, {
+        companyId: co.companyId,
+        name: co.name,
+        logoUrl: co.logoUrl,
+        website: co.website,
+        role,
+      });
+    }
+  }
+  const companies = Array.from(companyMap.values());
+
+  const staffMap = new Map<string, ResolvedRelatedStaff>();
+  for (const sf of staffRows) {
+    const key = `${sf.personId}::${sf.role.trim().toLowerCase()}`;
+    if (!staffMap.has(key)) {
+      staffMap.set(key, {
+        personId: sf.personId,
+        name: sf.name,
+        nativeName: sf.nativeName,
+        imageUrl: sf.imageUrl,
+        role: sf.role,
+      });
+    }
+  }
+  const staff = Array.from(staffMap.values());
+
+  const searchAliasMap = new Map<string, ResolvedRelatedSearchAlias>();
+  for (const al of searchAliasRows) {
+    const norm = al.alias_norm.trim().toLowerCase();
+    if (!norm) continue;
+    if (!searchAliasMap.has(norm)) {
+      searchAliasMap.set(norm, {
+        alias: al.alias,
+        aliasNorm: norm,
+      });
+    }
+  }
+  const searchAliases = Array.from(searchAliasMap.values());
+
+  return {
+    found: true,
+    canonicalId,
+    archived: canonicalArchived,
+    resolvedAnimeIds: safeCandidateIds,
+    characters,
+    studios,
+    companies,
+    staff,
+    searchAliases,
+  };
 }

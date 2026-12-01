@@ -221,7 +221,8 @@ async function runEtapa4ServerTests() {
       assert.equal(bundle.profile.bio, "Bio secreta da Alice");
       assert.equal(bundle.profile.commentCount, 2);
       assert.equal(bundle.profile.followersCount, 1);
-      assert.equal(bundle.trackingItems.length, 1);
+      assert.equal(bundle.trackingStats.totalEntries, 1);
+      assert.equal(bundle.trackingStats.counts.watching, 1);
       assert.equal(bundle.favoritesGrouped.anime.length, 1);
       assert.equal(bundle.favoritesGrouped.character.length, 1);
       assert.equal(bundle.favoritesGrouped.studio.length, 1);
@@ -244,7 +245,7 @@ async function runEtapa4ServerTests() {
       const bundle = await executeGetPublicProfileBundle(sql, ownerNick, strangerId);
 
       assert.equal(bundle.viewerUserId, strangerId);
-      assert.equal(bundle.trackingItems.length, 1);
+      assert.equal(bundle.trackingStats.totalEntries, 1);
       assert.equal(bundle.favoritesGrouped.anime.length, 1);
 
       const blockQueries = queries.filter((q) => q.sql.includes('"user_block"'));
@@ -263,7 +264,7 @@ async function runEtapa4ServerTests() {
 
       assert.equal(bundle.privacy.isOwner, true);
       assert.equal(bundle.profile.isOwner, true);
-      assert.equal(bundle.trackingItems.length, 0, "Não deve buscar tracking público no redirect do dono");
+      assert.equal(bundle.trackingStats.totalEntries, 0, "Não deve buscar tracking público no redirect do dono");
       assert.equal(bundle.favoritesGrouped.anime.length, 0, "Não deve buscar favoritos públicos no redirect do dono");
 
       const skippedTables = ['"user_anime_tracking"', '"user_favorite"', '"comment"'];
@@ -291,7 +292,7 @@ async function runEtapa4ServerTests() {
       assert.equal(bundle.profile.isBlocked, true);
       assert.equal(bundle.profile.bio, "");
       assert.equal(bundle.profile.bannerUrl, null);
-      assert.equal(bundle.trackingItems.length, 0);
+      assert.equal(bundle.trackingStats.totalEntries, 0);
       assert.equal(bundle.favoritesGrouped.anime.length, 0);
       assert.equal(
         queries.some((q) => q.sql.includes('"user_anime_tracking"') || q.sql.includes('"user_favorite"')),
@@ -318,7 +319,7 @@ async function runEtapa4ServerTests() {
         assert.equal(bundleAnon.profile.bannerUrl, null);
         assert.equal(bundleAnon.profile.commentCount, 0);
         assert.equal(bundleAnon.profile.followersCount, 0);
-        assert.equal(bundleAnon.trackingItems.length, 0);
+        assert.equal(bundleAnon.trackingStats.totalEntries, 0);
         assert.equal(bundleAnon.favoritesGrouped.anime.length, 0);
         assert.equal(
           queries.some((q) => q.sql.includes('"user_anime_tracking"') || q.sql.includes('"user_favorite"')),
@@ -332,7 +333,7 @@ async function runEtapa4ServerTests() {
         const bundleStranger = await executeGetPublicProfileBundle(sql, ownerNick, strangerId);
         assert.equal(bundleStranger.privacy.canViewAccount, false);
         assert.equal(bundleStranger.profile.isFollowing, false);
-        assert.equal(bundleStranger.trackingItems.length, 0);
+        assert.equal(bundleStranger.trackingStats.totalEntries, 0);
         assert.equal(bundleStranger.favoritesGrouped.anime.length, 0);
       }
 
@@ -343,7 +344,7 @@ async function runEtapa4ServerTests() {
         assert.equal(bundleFollower.privacy.canViewAccount, true);
         assert.equal(bundleFollower.profile.isFollowing, true);
         assert.equal(bundleFollower.profile.bio, "Bio secreta da Alice");
-        assert.equal(bundleFollower.trackingItems.length, 1);
+        assert.equal(bundleFollower.trackingStats.totalEntries, 1);
         assert.equal(bundleFollower.favoritesGrouped.anime.length, 1);
       }
       console.log("✓ 6. Perfil privado bloqueia anônimo/não-seguidor e libera para seguidor aprovado.");
@@ -367,7 +368,7 @@ async function runEtapa4ServerTests() {
       assert.equal(bundleStranger.privacy.canViewAccount, true);
       assert.equal(bundleStranger.privacy.canViewLists, false, "Listas privadas bloqueadas para não-seguidor");
       assert.equal(bundleStranger.privacy.canViewHistory, false, "Histórico followers bloqueado para não-seguidor");
-      assert.equal(bundleStranger.trackingItems.length, 1, "Anime Stats segue visibilidade da conta pública");
+      assert.equal(bundleStranger.trackingStats.totalEntries, 1, "Anime Stats segue visibilidade da conta pública");
       assert.equal(bundleStranger.favoritesGrouped.anime.length, 0, "Favoritos followers bloqueados para não-seguidor");
       assert.equal(bundleStranger.profile.commentCount, 0);
       assert.equal(bundleStranger.profile.followersCount, 0);
@@ -401,7 +402,7 @@ async function runEtapa4ServerTests() {
 
       assert.equal(accountBundle.profile.userId, ownerId);
       assert.equal(accountBundle.profile.nick, ownerNick);
-      assert.equal(accountBundle.trackingItems.length, 1);
+      assert.equal(accountBundle.trackingStats.totalEntries, 1);
       assert.equal(accountBundle.favoritesItems.length, 3);
       assert.equal(accountBundle.favoritesGrouped.anime.length, 1);
       assert.equal(accountBundle.requestsCount, 1, "Deve retornar apenas a contagem de solicitações (1)");
@@ -428,7 +429,12 @@ async function runEtapa4ServerTests() {
       assert.equal(previewRes.items.length, 6, "Preview da Visão Geral deve retornar até 6 itens");
       assert.equal(previewRes.hasMore, true, "Com 6 itens no preview, hasMore deve ser true");
       assert.equal(previewRes.total, 6, "Preview pula countQuery pesado e mantém total igual ao tamanho do lote");
-      assert.equal(qPreview.length, 1, "Preview deve executar exatamente 1 query (sem countQuery)");
+      assert.equal(
+        qPreview.filter((q) => q.sql.toLowerCase().includes("count(*)")).length,
+        0,
+        "Preview não deve executar countQuery",
+      );
+      assert.ok(qPreview.length <= 2, "Preview executa apenas busca de atividades (+ resolução batch de metadados)");
 
       const { sql: sqlFullPage6, queries: qFullPage6 } = createCountingSql(baseSql);
       const fullPage6 = await executeGetUserActivities(sqlFullPage6, ownerId, true, 1, 6, {
@@ -437,7 +443,11 @@ async function runEtapa4ServerTests() {
       assert.equal(fullPage6.items.length, 6);
       assert.equal(fullPage6.total, 11);
       assert.equal(fullPage6.hasMore, true);
-      assert.equal(qFullPage6.length, 2, "Listagem completa paginada executa select + countQuery quando lota a página");
+      assert.equal(
+        qFullPage6.filter((q) => q.sql.toLowerCase().includes("count(*)")).length,
+        1,
+        "Listagem completa paginada executa countQuery quando lota a página",
+      );
 
       const { sql: sqlFull } = createCountingSql(baseSql);
       const fullRes = await executeGetUserActivities(sqlFull, ownerId, true, 1, 15, {

@@ -32,8 +32,10 @@ import {
 import {
   findCanonicalCatalogAnime,
   resolveAnimeCandidateIdsFromDb,
+  resolveAnimeRelatedEntitiesFromDb,
   getAllAliasIdsForCanonical,
   extractIdentityFromSnapshot,
+  parsePositiveIntId,
   rowIsDubbed,
 } from "@/lib/anime-identity";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
@@ -968,6 +970,73 @@ export async function buildLocalAnimeFromDb(
     const seasons = Array.from(seasonMap.values()).sort((a, b) => a.number - b.number);
     const updatedAtMs = toTimestampMs(row.updatedAt);
 
+    const toNumericEntityId = (rawId: string): number => {
+      const direct = parsePositiveIntId(rawId);
+      if (direct !== null) return direct;
+      const tailMatch = /(\d+)$/.exec(rawId);
+      if (tailMatch) {
+        const tailNum = parsePositiveIntId(tailMatch[1]);
+        if (tailNum !== null) return tailNum;
+      }
+      let hash = 0;
+      for (let i = 0; i < rawId.length; i += 1) {
+        hash = ((hash * 31) + rawId.charCodeAt(i)) | 0;
+      }
+      return Math.abs(hash) || 1;
+    };
+
+    const relatedEntities = await resolveAnimeRelatedEntitiesFromDb(sql, row.id, {
+      includeArchived: Boolean(options?.includeBlocked),
+      isDubbed: rowIsDubbed(row),
+    }).catch(() => null);
+
+    const studiosList = relatedEntities
+      ? relatedEntities.studios.map((s) => s.name)
+      : [];
+    const producersList = relatedEntities
+      ? relatedEntities.companies
+          .filter((c) => c.role === "producer" || c.role === "distributor")
+          .map((c) => c.name)
+      : [];
+    const licensorsList = relatedEntities
+      ? relatedEntities.companies
+          .filter((c) => c.role === "licensor")
+          .map((c) => c.name)
+      : [];
+    const charactersList = relatedEntities
+      ? relatedEntities.characters.map((c) => ({
+          id: toNumericEntityId(c.characterId),
+          name: {
+            full: c.name,
+            ...(c.nativeName ? { native: c.nativeName } : {}),
+          },
+          ...(c.imageUrl ? { image: c.imageUrl } : {}),
+          role:
+            c.role === "main"
+              ? "MAIN"
+              : c.role === "background"
+                ? "BACKGROUND"
+                : "SUPPORTING",
+          voiceActors: c.voiceActors.map((va) => ({
+            id: toNumericEntityId(va.personId),
+            name: {
+              full: va.name,
+              ...(va.nativeName ? { native: va.nativeName } : {}),
+            },
+            ...(va.imageUrl ? { image: va.imageUrl } : {}),
+            language: va.language,
+          })),
+        }))
+      : [];
+    const staffList = relatedEntities
+      ? relatedEntities.staff.map((sf) => ({
+          id: toNumericEntityId(sf.personId),
+          name: sf.name,
+          role: sf.role,
+          ...(sf.imageUrl ? { image: sf.imageUrl } : {}),
+        }))
+      : [];
+
     return {
       id: row.id,
       anilistId: row.anilistId ?? undefined,
@@ -994,12 +1063,14 @@ export async function buildLocalAnimeFromDb(
       ),
       duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
       source: "local",
-      studios: [],
+      studios: studiosList,
+      ...(producersList.length > 0 ? { producers: producersList } : {}),
+      ...(licensorsList.length > 0 ? { licensors: licensorsList } : {}),
       streamingEpisodes: [],
       seasons: seasons.length > 0 ? seasons : [{ id: `s-${row.id}-1`, number: 1, title: "Temporada 1", episodes: [] }],
       recommendations: [],
-      characters: [],
-      staff: [],
+      characters: charactersList,
+      staff: staffList,
       catalogUpdatedAt: updatedAtMs || undefined,
       serverCatalogId: row.id,
       resolvedFromAliasId: resolvedFromAliasId ?? (animeId !== row.id ? animeId : undefined),
