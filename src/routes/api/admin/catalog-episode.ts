@@ -42,6 +42,7 @@ import {
 import {
   findCanonicalCatalogAnime,
   getAllAliasIdsForCanonical,
+  isTemporaryAnimeId,
   reconcileEpisodeIdentityReferences,
   rowIsDubbed,
 } from "@/lib/anime-identity";
@@ -113,8 +114,9 @@ export async function handlePostCatalogEpisode(
             !rowIsDubbed(rawIdentityLookup.row) &&
             rawIdentityLookup.canonicalId !== data.animeId;
 
+          const isTempAnime = isTemporaryAnimeId(data.animeId);
           const shouldRejectLocalTitleRedirect =
-            (data.animeId.startsWith("local-") &&
+            (isTempAnime &&
               rawIdentityLookup.matchedBy === "title" &&
               rawIdentityLookup.canonicalId !== null &&
               rawIdentityLookup.canonicalId !== data.animeId) ||

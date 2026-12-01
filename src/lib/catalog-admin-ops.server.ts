@@ -172,7 +172,11 @@ export async function executeAdminUpsertCatalogAnime(
       year: data.year,
       isDubbed: incomingIsDubbed,
     });
-    const targetId = reregResolution.targetId || data.id;
+    const rawTargetId = reregResolution.targetId || data.id;
+    const targetId =
+      !rawTargetId || rawTargetId.trim().toLowerCase() === "new"
+        ? `local-${crypto.randomUUID()}`
+        : rawTargetId.trim();
 
     // Buscar linhas existentes (ativas OU arquivadas) para targetId, data.id ou IDs externos
     const existingRows = await tx.query<CatalogAnimeIdentityRow>(

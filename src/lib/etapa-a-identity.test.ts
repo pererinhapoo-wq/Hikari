@@ -6,10 +6,10 @@ import {
   resolveReregistrationTargetId,
   inferIsDubbedFromTitles,
   normalizeIdentityTitle,
+  isTemporaryAnimeId,
 } from "@/lib/anime-identity";
 import {
   executeAdminUpsertCatalogAnime,
-  executeAdminArchiveCatalogAnime,
 } from "@/lib/catalog-admin-ops.server";
 
 describe("Hikari Etapa A — Anime Identity & Duplication Prevention Suite", () => {
@@ -185,5 +185,160 @@ describe("Hikari Etapa A — Anime Identity & Duplication Prevention Suite", () 
       year: 1999,
     });
     assert.equal(upsertTemp.animeId, "orig-db-id", "Should resolve local- temporary ID to canonical 'orig-db-id' via anilistId");
+  });
+
+  it("Test 12 — Classificação de formatos temporários: isTemporaryAnimeId identifies local-, temp-, and new while preserving UUIDs and slugs", () => {
+    // Formatos temporários
+    assert.equal(isTemporaryAnimeId("local-f1d063f5-cf66-4729-aab7-d2c3cc807c25"), true);
+    assert.equal(isTemporaryAnimeId("local-12345"), true);
+    assert.equal(isTemporaryAnimeId("temp-1718000000000"), true);
+    assert.equal(isTemporaryAnimeId("new"), true);
+    assert.equal(isTemporaryAnimeId("NEW"), true);
+    assert.equal(isTemporaryAnimeId(""), true);
+    assert.equal(isTemporaryAnimeId("   "), true);
+
+    // IDs persistentes legítimos
+    assert.equal(isTemporaryAnimeId("f1d063f5-cf66-4729-aab7-d2c3cc807c25"), false);
+    assert.equal(isTemporaryAnimeId("naruto-tv"), false);
+    assert.equal(isTemporaryAnimeId("20"), false);
+    assert.equal(isTemporaryAnimeId("kitsu-12345"), false);
+  });
+
+  it("Test 13 — Resolução de temp- e new: Upserting with temp-* or resolving with 'new' maps to canonical record when external ID matches", async () => {
+    const upsertTemp = await executeAdminUpsertCatalogAnime({
+      id: `temp-${Date.now()}`,
+      title: "One Piece",
+      anilistId: 21,
+      format: "TV",
+      year: 1999,
+    });
+    assert.equal(upsertTemp.animeId, "orig-db-id", "Should resolve temp- timestamp ID to canonical 'orig-db-id'");
+
+    const reregNew = await resolveReregistrationTargetId(await getSql(), {
+      requestedId: "new",
+      anilistId: 21,
+      title: "One Piece",
+      format: "TV",
+      year: 1999,
+    });
+    assert.equal(reregNew.targetId, "orig-db-id", "Should resolve route placeholder 'new' to canonical 'orig-db-id'");
+  });
+
+  it("Test 14 — Cadastro novo com 'new': Generating new anime with 'new' generates safe local-UUID and never persists 'new'", async () => {
+    const reregBrandNew = await resolveReregistrationTargetId(await getSql(), {
+      requestedId: "new",
+      title: "Brand New Unique Anime XYZ",
+      format: "TV",
+      year: 2026,
+    });
+    assert.notEqual(reregBrandNew.targetId, "new");
+    assert.equal(reregBrandNew.targetId.startsWith("local-"), true);
+    assert.equal(reregBrandNew.matchedBy, "new");
+
+    const upsertNew = await executeAdminUpsertCatalogAnime({
+      id: "new",
+      title: "Brand New Unique Anime XYZ",
+      format: "TV",
+      year: 2026,
+    });
+    assert.notEqual(upsertNew.animeId, "new");
+    assert.equal(upsertNew.animeId.startsWith("local-"), true);
+
+    const sql = await getSql();
+    const rows = await sql`SELECT "id" FROM "catalog_anime" WHERE "id" = 'new'`;
+    assert.equal(rows.length, 0, "Literal string 'new' must never be persisted as a primary key in catalog_anime");
+  });
+
+  it("Test 15 — Associação de Temporadas: Upserting seasons binds to canonical ID and updates in place", async () => {
+    const sql = await getSql();
+    const upsertSeasons = await executeAdminUpsertCatalogAnime({
+      id: "seasons-test-anime",
+      title: "Seasons Anime Test",
+      format: "TV",
+      year: 2025,
+      anilistId: 99991,
+      seasons: [
+        { number: 1, title: "Temporada 1" },
+        { number: 2, title: "Temporada 2" },
+      ],
+    });
+    assert.equal(upsertSeasons.animeId, "seasons-test-anime");
+
+    const seasonRows = await sql`
+      SELECT "number", "title" FROM "catalog_season"
+      WHERE "animeId" = 'seasons-test-anime'
+      ORDER BY "number" ASC
+    `;
+    assert.equal(seasonRows.length, 2);
+    assert.equal(seasonRows[0].title, "Temporada 1");
+    assert.equal(seasonRows[1].title, "Temporada 2");
+
+    // Upsert again with temporary local ID and updated season title
+    const upsertSeasons2 = await executeAdminUpsertCatalogAnime({
+      id: "local-temp-seasons-editor",
+      title: "Seasons Anime Test",
+      format: "TV",
+      year: 2025,
+      anilistId: 99991,
+      seasons: [
+        { number: 1, title: "Temporada 1: Arco 1 Atualizado" },
+        { number: 2, title: "Temporada 2: Arco 2 Atualizado" },
+      ],
+    });
+    assert.equal(upsertSeasons2.animeId, "seasons-test-anime", "Must resolve to canonical ID and not create new anime");
+
+    const updatedSeasonRows = await sql`
+      SELECT "number", "title" FROM "catalog_season"
+      WHERE "animeId" = 'seasons-test-anime'
+      ORDER BY "number" ASC
+    `;
+    assert.equal(updatedSeasonRows.length, 2, "Season count must remain 2 without duplicate seasons");
+    assert.equal(updatedSeasonRows[0].title, "Temporada 1: Arco 1 Atualizado");
+  });
+
+  it("Test 16 — Proteção de Concorrência: Simultaneous saves with temporary IDs resolve to same canonical record", async () => {
+    const sql = await getSql();
+    // Pre-create canonical anime
+    await executeAdminUpsertCatalogAnime({
+      id: "concurrent-base-anime",
+      title: "Concurrent Anime Test",
+      anilistId: 88882,
+      format: "TV",
+      year: 2024,
+    });
+
+    // Disparar 3 salvamentos simultâneos com IDs locais temporários distintos
+    const p1 = executeAdminUpsertCatalogAnime({
+      id: `local-c1-${Date.now()}`,
+      title: "Concurrent Anime Test",
+      anilistId: 88882,
+      format: "TV",
+      year: 2024,
+    });
+    const p2 = executeAdminUpsertCatalogAnime({
+      id: `local-c2-${Date.now()}`,
+      title: "Concurrent Anime Test",
+      anilistId: 88882,
+      format: "TV",
+      year: 2024,
+    });
+    const p3 = executeAdminUpsertCatalogAnime({
+      id: `local-c3-${Date.now()}`,
+      title: "Concurrent Anime Test",
+      anilistId: 88882,
+      format: "TV",
+      year: 2024,
+    });
+
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.animeId, "concurrent-base-anime");
+    assert.equal(r2.animeId, "concurrent-base-anime");
+    assert.equal(r3.animeId, "concurrent-base-anime");
+
+    const countRows = await sql`
+      SELECT COUNT(*)::int AS cnt FROM "catalog_anime"
+      WHERE "anilistId" = 88882 AND "archived_at" IS NULL
+    `;
+    assert.equal(countRows[0].cnt, 1, "Must have exactly 1 active record for anilistId 88882");
   });
 });

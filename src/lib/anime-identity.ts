@@ -1348,6 +1348,24 @@ export type ReregistrationTargetResolution = {
 };
 
 /**
+ * Detects temporary or client-side placeholder anime IDs that must not be directly
+ * matched or persisted as definitive primary keys when resolving anime identity.
+ * Handles:
+ * - "local-*" (admin editor local state, e.g. local-UUID)
+ * - "temp-*" (ephemeral preview state, e.g. temp-timestamp)
+ * - "new" (route parameter placeholder)
+ * - empty or whitespace-only strings
+ * Legitimate UUIDs (e.g. "f1d063f5-cf66-4729-aab7-d2c3cc807c25") and standard slugs
+ * do not match and are treated as persistent IDs.
+ */
+export function isTemporaryAnimeId(id: unknown): boolean {
+  if (typeof id !== "string") return false;
+  const clean = id.trim().toLowerCase();
+  if (!clean || clean === "new") return true;
+  return clean.startsWith("local-") || clean.startsWith("temp-");
+}
+
+/**
  * Resolves the canonical internal ID to use when an admin creates, saves, or imports an anime.
  * Order of precedence:
  * 1. Existing active `catalog_anime` (exact ID, alias chain, external ID with same sub/dub version, or unambiguous title+format+year+isDubbed).
@@ -1367,7 +1385,7 @@ export async function resolveReregistrationTargetId(
   const normTitles = collectNormalizedTitles(input);
 
   // 1. Check exact active ID match (skip if requestedId is a temporary/local client ID)
-  if (requestedId && !requestedId.startsWith("local-") && !requestedId.startsWith("temp-")) {
+  if (requestedId && !isTemporaryAnimeId(requestedId)) {
     const activeExact = await sql<CatalogAnimeIdentityRow>`
       SELECT "id", "title", "anilistId", "malId", "kitsuId",
              "titleRomaji", "titleEnglish", "titleNative",
@@ -1589,8 +1607,13 @@ export async function resolveReregistrationTargetId(
     }
   }
 
+  const safeTargetId =
+    !requestedId || requestedId.toLowerCase() === "new"
+      ? `local-${crypto.randomUUID()}`
+      : requestedId;
+
   return {
-    targetId: requestedId,
+    targetId: safeTargetId,
     reusedOriginalId: false,
     matchedBy: "new",
     sourceOldIds: [],
