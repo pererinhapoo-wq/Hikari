@@ -149,6 +149,7 @@ export const Route = createFileRoute("/calendar")({
         loaderError: false,
         weekOffset,
         targetDateKey,
+        weekKey: weekInfo.weekKey,
       };
     } catch (err) {
       console.error("[Hikari] Falha no loader do calendário semanal:", err);
@@ -157,6 +158,7 @@ export const Route = createFileRoute("/calendar")({
         loaderError: true,
         weekOffset,
         targetDateKey,
+        weekKey: weekInfo.weekKey,
       };
     }
   },
@@ -418,6 +420,21 @@ function DayCarouselSection({
 }
 
 /* =========================================================
+   CLIENT-SIDE WEEK CACHE & PREFETCH CONFIG
+========================================================= */
+
+const CLIENT_WEEK_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
+const MAX_CACHED_WEEKS = 30;
+
+interface CachedWeekEntry {
+  schedules: AiringScheduleItem[];
+  timestamp: number;
+}
+
+const clientWeekCache = new Map<number, CachedWeekEntry>();
+const prefetchingWeeks = new Set<number>();
+
+/* =========================================================
    COMPONENTE PRINCIPAL DO CALENDÁRIO
 ========================================================= */
 
@@ -434,6 +451,54 @@ function CalendarPage() {
   const weekOffset = loaderData?.weekOffset ?? 0;
   const targetDateKey = loaderData?.targetDateKey ?? getDayKeySaoPaulo(new Date());
 
+  // Store in client-side cache and manage size
+  useEffect(() => {
+    if (initialSchedules.length > 0) {
+      if (clientWeekCache.size >= MAX_CACHED_WEEKS) {
+        const oldestKey = clientWeekCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          clientWeekCache.delete(oldestKey);
+        }
+      }
+      clientWeekCache.set(weekOffset, {
+        schedules: initialSchedules,
+        timestamp: Date.now(),
+      });
+    }
+  }, [weekOffset, initialSchedules]);
+
+  // Background prefetch adjacent weeks (weekOffset - 1 and weekOffset + 1)
+  useEffect(() => {
+    const adjacentOffsets = [weekOffset - 1, weekOffset + 1];
+    for (const adj of adjacentOffsets) {
+      const cached = clientWeekCache.get(adj);
+      const isFresh = cached && Date.now() - cached.timestamp <= CLIENT_WEEK_CACHE_TTL_MS;
+      if (!isFresh && !prefetchingWeeks.has(adj)) {
+        prefetchingWeeks.add(adj);
+        const adjWeekInfo = getWeekInfoSaoPaulo(adj);
+        fetchWeeklyScheduleFn({
+          data: {
+            start: adjWeekInfo.startTimestamp,
+            end: adjWeekInfo.endTimestamp,
+            weekKey: adjWeekInfo.weekKey,
+          },
+        })
+          .then((res) => {
+            if (Array.isArray(res) && res.length > 0) {
+              clientWeekCache.set(adj, {
+                schedules: res,
+                timestamp: Date.now(),
+              });
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            prefetchingWeeks.delete(adj);
+          });
+      }
+    }
+  }, [weekOffset]);
+
   useEffect(() => {
     if (!search.date) {
       navigate({
@@ -445,23 +510,41 @@ function CalendarPage() {
 
   const weekInfo = useMemo(() => getWeekInfoSaoPaulo(weekOffset), [weekOffset]);
 
-  const [schedules, setSchedules] = useState<AiringScheduleItem[]>(initialSchedules);
+  // Resolve active schedules instantly from client cache if available and fresh
+  const activeSchedules = useMemo(() => {
+    const cached = clientWeekCache.get(weekOffset);
+    if (cached && Date.now() - cached.timestamp <= CLIENT_WEEK_CACHE_TTL_MS) {
+      return cached.schedules;
+    }
+    return initialSchedules;
+  }, [weekOffset, initialSchedules]);
+
+  const [schedules, setSchedules] = useState<AiringScheduleItem[]>(activeSchedules);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(
     initialLoaderError ? "Não foi possível carregar os lançamentos da semana." : null,
   );
 
   useEffect(() => {
-    setSchedules(initialSchedules);
+    setSchedules(activeSchedules);
     setLoading(false);
     setError(
       initialLoaderError
         ? "Não foi possível carregar os lançamentos da semana."
         : null,
     );
-  }, [initialSchedules, initialLoaderError, weekOffset]);
+  }, [activeSchedules, initialLoaderError, weekOffset]);
+
+  const lastNavigationRef = useRef<number>(0);
 
   const handleWeekChange = (deltaWeeks: number) => {
+    const now = Date.now();
+    if (now - lastNavigationRef.current < 120) {
+      // Debounce rapid clicks to prevent thrashing
+      return;
+    }
+    lastNavigationRef.current = now;
+
     const currentSelected = search.date || targetDateKey;
     const shifted = shiftDateKey(currentSelected, deltaWeeks * 7);
     navigate({
