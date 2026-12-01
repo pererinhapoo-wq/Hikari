@@ -198,6 +198,14 @@ html[data-theme="light"] {
     flex-shrink: 0;
   }
 
+  .font-outfit {
+    font-family: "Outfit", sans-serif;
+  }
+
+  .font-inter {
+    font-family: "Inter", sans-serif;
+  }
+
   .custom-scrollbar::-webkit-scrollbar {
     width: 6px;
     height: 6px;

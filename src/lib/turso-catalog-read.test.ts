@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { createClient } from "@libsql/client/node";
-import type { Client, ResultSet } from "@libsql/client/web";
+import type { Client, InStatement, ResultSet } from "@libsql/client/web";
 import type { Sql } from "@/lib/db";
 import {
   buildLocalAnimeFromDb,
@@ -30,7 +30,11 @@ import {
   invalidateHomeRecentlyAddedCacheAsync,
   invalidateHomeRecentlyAddedLocalCache,
 } from "@/lib/home-recently-added.server";
-import { BLOCKED_ANILIST_IDS } from "@/lib/public-visibility";
+import {
+  BLOCKED_ANILIST_IDS,
+  EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  type VisibilityIndexContext,
+} from "@/lib/public-visibility";
 import {
   getServerPublicVisibilityContext,
   invalidatePublicVisibilityCache,
@@ -1637,3 +1641,606 @@ test("18. Browser environment guard blocks server-only Turso read functions with
     }
   }
 });
+
+interface SpyQueryRecord {
+  sql: string;
+  rowCount: number;
+}
+
+function wrapClientWithQuerySpy(inner: Client): {
+  client: Client;
+  queries: SpyQueryRecord[];
+  reset: () => void;
+} {
+  const queries: SpyQueryRecord[] = [];
+  const client = {
+    protocol: inner.protocol,
+    closed: inner.closed,
+    close: () => inner.close(),
+    execute: async (stmt: InStatement | string, args?: unknown[]) => {
+      const sqlText = typeof stmt === "string" ? stmt : stmt.sql;
+      const res =
+        args !== undefined
+          ? await (inner.execute as unknown as (s: unknown, a?: unknown[]) => Promise<ResultSet>)(
+              stmt,
+              args,
+            )
+          : await inner.execute(stmt as InStatement);
+      queries.push({
+        sql: sqlText,
+        rowCount: Array.isArray(res.rows) ? res.rows.length : 0,
+      });
+      return res;
+    },
+    batch: inner.batch?.bind(inner),
+  } as unknown as Client;
+  return {
+    client,
+    queries,
+    reset: () => {
+      queries.length = 0;
+    },
+  };
+}
+
+test("19. Episode pagination runs in SQL (COUNT + LIMIT/OFFSET), avoids duplicates/skips across pages, and adjusts totalCount on lookahead drops", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+  const spy = wrapClientWithQuerySpy(rawClient);
+
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES (?, ?, ?, 0, 'JP', '[]')`,
+    args: ["anime-p", "Paged Hero", 88001],
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES (?, ?, ?, 0, 'CN', '[]')`,
+    args: ["anime-p-cn", "Blocked CN Show", 88002],
+  });
+
+  // Insert 15 playable episodes + 1 YouTube-only (unplayable) + 1 CN + 1 edge-case malformed playerricas URL (passes SQL prefilter %.mp4% and drops in JS)
+  for (let i = 1; i <= 15; i += 1) {
+    const ts = `2026-02-${String(i).padStart(2, "0")}T12:00:00.000Z`;
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_episode" (
+        "id", "animeId", "seasonNumber", "number", "title", "videoUrl", "videoUrl2",
+        "hikari_player_episode_id", "published", "publishedAt", "createdAt", "updatedAt"
+      ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      args: [
+        `ep-p-${i}`,
+        "anime-p",
+        i,
+        `Episode ${i}`,
+        i === 2 ? "https://www.youtube.com/watch?v=dQw4w9WgXcQ" : `https://cdn.example/p-${i}.m3u8`,
+        i === 2 ? `https://cdn.example/p-2-fallback.m3u8` : null,
+        i === 3 ? "hp-paged-3" : null,
+        ts,
+        ts,
+        ts,
+      ],
+    });
+  }
+
+  // Unplayable YouTube-only (excluded by SQL)
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+          VALUES ('ep-p-yt', 'anime-p', 1, 99, 'Trailer', 'https://youtu.be/abc123', 1, '2026-02-20T12:00:00.000Z')`,
+  });
+  // CN episode (excluded by SQL)
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+          VALUES ('ep-p-cn', 'anime-p-cn', 1, 1, 'CN Ep', 'https://cdn.example/cn.m3u8', 1, '2026-02-21T12:00:00.000Z')`,
+  });
+  // Edge-case malformed playerricas.php URL: passes SQL prefilter (%.mp4% + name= + url=) but fails strict JS parser (no numeric id) -> triggers bounded lookahead!
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+          VALUES ('ep-p-edge', 'anime-p', 1, 100, 'Edge Malformed', 'https://anitube22.vip/playerricas.php?name=bad-slug&url=notanid.mp4', 1, '2026-02-15T18:00:00.000Z')`,
+  });
+
+  spy.reset();
+  const page1 = await getTursoPaginatedPublicEpisodes(
+    { page: 1, pageSize: 6 },
+    { clientOverride: spy.client },
+  );
+  assert.equal(page1.status, "success");
+  assert.equal(page1.episodes.length, 6);
+  assert.equal(page1.totalCount, 15);
+  assert.equal(page1.totalPages, 3);
+  assert.ok(!page1.episodes.some((e) => e.id === "ep-p-edge" || e.id === "ep-p-yt" || e.id === "ep-p-cn"));
+
+  const sqlTexts = spy.queries.map((q) => q.sql);
+  assert.ok(sqlTexts.some((s) => /SELECT COUNT\(\*\)/i.test(s)));
+  assert.ok(sqlTexts.some((s) => /LIMIT \? OFFSET \?/i.test(s)));
+  // None of the queries returned all 18 rows
+  assert.ok(spy.queries.every((q) => q.rowCount <= 6));
+
+  const page2 = await getTursoPaginatedPublicEpisodes(
+    { page: 2, pageSize: 6 },
+    { clientOverride: spy.client },
+  );
+  const page3 = await getTursoPaginatedPublicEpisodes(
+    { page: 3, pageSize: 6 },
+    { clientOverride: spy.client },
+  );
+  assert.equal(page2.episodes.length, 6);
+  assert.equal(page3.episodes.length, 3);
+
+  const collectedIds = [
+    ...page1.episodes.map((e) => e.id),
+    ...page2.episodes.map((e) => e.id),
+    ...page3.episodes.map((e) => e.id),
+  ];
+  assert.equal(collectedIds.length, 15);
+  assert.equal(new Set(collectedIds).size, 15, "Must never duplicate or skip episodes across pages");
+});
+
+test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed), avoids substring false positives, and slices via LIMIT/OFFSET", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+  const spy = wrapClientWithQuerySpy(rawClient);
+
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('anime-dublin', 'Dublin Chronicles', 77001, 0, 'JP', '[]')`,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('anime-subway', 'Subway Legends', 77002, 0, 'JP', '[]')`,
+  });
+  // Alias linking old ID to the same Anilist canonical group as anime-dublin
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
+          VALUES ('anime-dublin-old', 'anime-dublin', 77001)`,
+  });
+
+  // 4 episodes for anime-dublin (S1, all sub despite "Dublin" containing "dub"): keeps ep 1 & 4, drops 2 & 3
+  for (let i = 1; i <= 4; i += 1) {
+    const ts = `2026-03-0${i}T10:00:00.000Z`;
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, ?, ?, ?, 1, ?, ?)`,
+      args: [
+        `ep-dublin-${i}`,
+        i === 4 ? "anime-dublin-old" : "anime-dublin",
+        i,
+        `Dublin Night ${i}`,
+        `https://cdn.example/dublin-${i}.m3u8`,
+        ts,
+        ts,
+      ],
+    });
+  }
+
+  // Missing catalog_anime row for old alias? Insert it so INNER JOIN succeeds and alias grouping merges them!
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('anime-dublin-old', 'Dublin Chronicles Mirror', NULL, 0, 'JP', '[]')`,
+  });
+
+  // anime-subway: ep 1 has valid dub source in episode_sources, ep 2 is plain sub -> separate dubbed vs sub groups
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+          VALUES ('ep-subway-1', 'anime-subway', 1, 1, 'Subway Start', 'https://cdn.example/subway-1.m3u8', 1, '2026-03-10T10:00:00.000Z', '2026-03-10T10:00:00.000Z')`,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+          VALUES ('ep-subway-2', 'anime-subway', 1, 2, 'Subway Return', 'https://cdn.example/subway-2.m3u8', 1, '2026-03-11T10:00:00.000Z', '2026-03-11T10:00:00.000Z')`,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "priority", "status", "direct_url")
+          VALUES ('src-subway-1-dub', 'ep-subway-1', 'custom-hls', 'dub', 1, 'active', 'https://cdn.example/subway-1-dub.m3u8')`,
+  });
+
+  spy.reset();
+  const homeAll = await getTursoHomePublicEpisodes(
+    { limit: 20, offset: 0 },
+    { clientOverride: spy.client },
+  );
+  assert.equal(homeAll.status, "success");
+  const ids = homeAll.episodes.map((e) => e.id);
+  // Keeps ep-dublin-1 & ep-dublin-4 (grouped across alias!), drops 2 & 3; keeps both subway eps because ep 1 is dub and ep 2 is sub
+  assert.deepEqual(ids.sort(), [
+    "ep-dublin-1",
+    "ep-dublin-4",
+    "ep-subway-1",
+    "ep-subway-2",
+  ]);
+  assert.ok(spy.queries.some((q) => /ROW_NUMBER\(\)\s+OVER/i.test(q.sql) && /"rn_first"\s*=\s*1\s+OR\s+"rn_last"\s*=\s*1/i.test(q.sql)));
+
+  // Verify LIMIT/OFFSET slice
+  const slice1 = await getTursoHomePublicEpisodes(
+    { limit: 2, offset: 0 },
+    { clientOverride: spy.client },
+  );
+  const slice2 = await getTursoHomePublicEpisodes(
+    { limit: 2, offset: 2 },
+    { clientOverride: spy.client },
+  );
+  assert.equal(slice1.episodes.length, 2);
+  assert.equal(slice2.episodes.length, 2);
+  assert.equal(
+    new Set([...slice1.episodes, ...slice2.episodes].map((e) => e.id)).size,
+    4,
+  );
+});
+
+test("21. Anime options query uses EXISTS on catalog_episode without JOIN row multiplication", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+  const spy = wrapClientWithQuerySpy(rawClient);
+
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('opt-alpha', 'Alpha Show', 66001, 0, 'JP', '[]'),
+                 ('opt-zulu', 'Zulu Show', 66002, 0, 'JP', '[]'),
+                 ('opt-yt-only', 'Only YouTube', 66003, 0, 'JP', '[]'),
+                 ('opt-cn', 'CN Hidden', 66004, 0, 'CN', '[]')`,
+  });
+
+  for (let i = 1; i <= 12; i += 1) {
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+            VALUES (?, 'opt-alpha', 1, ?, 'Ep', 'https://cdn.example/a.m3u8', 1)`,
+      args: [`opt-a-${i}`, i],
+    });
+  }
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+          VALUES ('opt-z-1', 'opt-zulu', 1, 1, 'Ep', 'https://cdn.example/z.m3u8', 1),
+                 ('opt-y-1', 'opt-yt-only', 1, 1, 'YT', 'https://www.youtube.com/watch?v=12345', 1),
+                 ('opt-cn-1', 'opt-cn', 1, 1, 'CN', 'https://cdn.example/cn.m3u8', 1)`,
+  });
+
+  spy.reset();
+  const opts = await getTursoPublicCatalogAnimeOptions({ clientOverride: spy.client });
+  assert.deepEqual(
+    opts.map((o) => o.id),
+    ["opt-alpha", "opt-zulu"],
+  );
+
+  const mainQuery = spy.queries.find((q) => /FROM "catalog_anime"/i.test(q.sql));
+  assert.ok(mainQuery);
+  assert.ok(/EXISTS\s*\(/i.test(mainQuery.sql));
+  assert.ok(!/JOIN\s+"catalog_episode"/i.test(mainQuery.sql));
+  assert.equal(mainQuery.rowCount, 2, "SQLite returns exactly 1 row per eligible anime");
+});
+
+test("22. visCtx L1 & Redis L2 cache are reused across listEpisodeSources, resolveEpisode, and Turso readers without visibility table rescans", async () => {
+  const rawClient = createMemoryClient();
+  await seedRichPublicCatalog(rawClient);
+  const spy = wrapClientWithQuerySpy(rawClient);
+  installGlobalTursoMemoryClient(spy.client);
+  process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+  delete process.env.DATABASE_URL;
+  const redis = new MockRedis();
+
+  // Warm visibility cache (L1 + Redis L2)
+  const warmed = await getServerPublicVisibilityContext(undefined, {
+    redisOverride: redis,
+    sourceOverride: "turso",
+  });
+  assert.ok(warmed.blockedCatalogIds.has("anime-donghua"));
+
+  spy.reset();
+  const sources1 = await listEpisodeSources("ep-frieren-1", {
+    redisOverride: redis,
+  });
+  assert.equal(sources1.length, 1);
+
+  const res1 = await resolveEpisode("ep-frieren-1", null, {
+    redisOverride: redis,
+  });
+  assert.equal(res1.unavailable, false);
+  assert.equal(res1.provider, "anitube22");
+
+  // Clear L1 RAM visibility cache, keeping Redis L2 warm -> next call must read Redis L2, NOT scan Turso visibility tables
+  invalidatePublicVisibilityCache();
+  await listEpisodeSources("ep-frieren-1", {
+    redisOverride: redis,
+  });
+
+  const paged = await getTursoPaginatedPublicEpisodes({ page: 1, pageSize: 10 });
+  assert.equal(paged.status, "success");
+
+  const visScanQueries = spy.queries.filter(
+    (q) =>
+      /FROM "catalog_anime" WHERE/i.test(q.sql) ||
+      /FROM "catalog_anime_id_alias"/i.test(q.sql) ||
+      (/FROM "catalog_anime"$/i.test(q.sql.trim()) && !/JOIN/i.test(q.sql)),
+  );
+  assert.equal(visScanQueries.length, 0, "Expected 0 standalone visibility scans when L1/Redis L2 is warm");
+});
+
+test("23. resolveEpisode under Turso enforces public eligibility, preserves anitube22 & /api/hls, uses Redis L2 cache, and releases lock in finally", async () => {
+  const rawClient = createMemoryClient();
+  await seedRichPublicCatalog(rawClient);
+  installGlobalTursoMemoryClient(rawClient);
+  process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+  delete process.env.DATABASE_URL;
+
+  const events: string[] = [];
+  let cachedEntry: {
+    directUrl: string | null;
+    iframeUrl: string | null;
+    provider: string;
+    resolvedAt: string;
+    pageUrl?: string | null;
+  } | null = null;
+  const fakeCache = {
+    get: async (_epId: string, scope?: string) => {
+      events.push(`get:${scope ?? "default"}`);
+      return cachedEntry;
+    },
+    acquireLock: async (_epId: string, token: string, scope?: string) => {
+      events.push(`lock:${scope ?? "default"}:${token ? "ok" : "empty"}`);
+      return { acquired: true, generation: 7 };
+    },
+    releaseLock: async (_epId: string, _token: string, scope?: string) => {
+      events.push(`unlock:${scope ?? "default"}`);
+      return true;
+    },
+    setWithFence: async (
+      _epId: string,
+      value: NonNullable<typeof cachedEntry>,
+      ttlSec: number,
+      gen: number | null,
+      scope?: string,
+    ) => {
+      events.push(`set:${scope ?? "default"}:ttl=${ttlSec}:gen=${gen}`);
+      cachedEntry = value;
+      return true;
+    },
+  };
+
+  const visCtx: VisibilityIndexContext = {
+    ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    blockedCatalogIds: new Set(["anime-donghua", "anime-hidden", "anime-archived"]),
+  };
+
+  // (a) Blocked / hidden / unpublished episodes fail BEFORE touching Redis or worker fetch
+  let fetchCalled = 0;
+  const countingFetch = (async () => {
+    fetchCalled += 1;
+    throw new Error("Should not fetch");
+  }) as unknown as typeof fetch;
+
+  for (const blockedEp of ["ep-hidden-1", "ep-donghua-1", "ep-frieren-3-draft"]) {
+    const out = await resolveEpisode(blockedEp, null, {
+      visCtx,
+      clientOverride: rawClient,
+      episodeSourceCache: fakeCache as never,
+      fetchImpl: countingFetch,
+    });
+    assert.equal(out.unavailable, true);
+  }
+  assert.equal(events.length, 0, "Blocked/draft episodes must not touch Redis cache");
+  assert.equal(fetchCalled, 0);
+
+  // (b) anitube22 resolves immediately without Redis or worker
+  const anitubeOut = await resolveEpisode("ep-frieren-1", null, {
+    visCtx,
+    clientOverride: rawClient,
+    episodeSourceCache: fakeCache as never,
+    fetchImpl: countingFetch,
+  });
+  assert.equal(anitubeOut.unavailable, false);
+  assert.equal(anitubeOut.provider, "anitube22");
+  assert.ok(anitubeOut.iframeUrl?.includes("playerricas.php"));
+  assert.equal(anitubeOut.directUrl, null);
+  assert.equal(events.length, 0);
+
+  // (c) Worker resolution with expired/null resolved_at writes to Redis L2 in turso scope and releases lock
+  const fixedNow = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const workerFetch = (async (input: RequestInfo | URL) => {
+    const urlStr = String(input);
+    assert.ok(urlStr.startsWith("https://hikari-hls.workers.dev/resolve?page_url="));
+    return new Response(
+      JSON.stringify({ directUrl: "https://fresh-cdn.example/video/index.m3u8" }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as unknown as typeof fetch;
+
+  const resolvedWorker = await resolveEpisode("ep-solo-1", null, {
+    visCtx,
+    clientOverride: rawClient,
+    episodeSourceCache: fakeCache as never,
+    fetchImpl: workerFetch,
+    nowMs: fixedNow,
+  });
+  assert.equal(resolvedWorker.unavailable, false);
+  assert.equal(
+    resolvedWorker.directUrl,
+    `/api/hls?u=${encodeURIComponent("https://fresh-cdn.example/video/index.m3u8")}`,
+  );
+  assert.ok(events.includes("lock:turso:ok"));
+  assert.ok(events.includes("unlock:turso"));
+  assert.ok(events.some((e) => e.startsWith("set:turso:")));
+
+  // Verify Turso direct_url was NOT overwritten (read-only guarantee)
+  const dbCheck = await rawClient.execute({
+    sql: `SELECT "direct_url", "resolved_at" FROM "episode_sources" WHERE "id" = 'src-solo-1-direct'`,
+  });
+  assert.equal(dbCheck.rows[0].direct_url, "https://cdn.example/solo-1/master.m3u8");
+  assert.equal(dbCheck.rows[0].resolved_at, null);
+
+  // (d) Subsequent call hits fresh Redis L2 cache without acquiring lock or calling worker
+  events.length = 0;
+  const cachedHit = await resolveEpisode("ep-solo-1", null, {
+    visCtx,
+    clientOverride: rawClient,
+    episodeSourceCache: fakeCache as never,
+    fetchImpl: countingFetch,
+    nowMs: fixedNow + 60_000,
+  });
+  assert.equal(cachedHit.unavailable, false);
+  assert.equal(
+    cachedHit.directUrl,
+    `/api/hls?u=${encodeURIComponent("https://fresh-cdn.example/video/index.m3u8")}`,
+  );
+  assert.deepEqual(events, ["get:turso"]);
+
+  // (e) Worker failure STILL releases distributed lock in finally
+  cachedEntry = null;
+  events.length = 0;
+  const failingFetch = (async () => {
+    throw new Error("Worker 502");
+  }) as unknown as typeof fetch;
+  const fallbackOnFail = await resolveEpisode("ep-solo-1", null, {
+    visCtx,
+    clientOverride: rawClient,
+    episodeSourceCache: fakeCache as never,
+    fetchImpl: failingFetch,
+    nowMs: fixedNow,
+  });
+  assert.equal(fallbackOnFail.unavailable, false);
+  assert.ok(events.includes("lock:turso:ok"));
+  assert.ok(events.includes("unlock:turso"));
+});
+
+test("24. listTursoPublicCatalogAnimes keeps totalCount and totalPages coherent with all visibility filters across pages", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
+  const blockedAnilist = BLOCKED_ANILIST_IDS.values().next().value as number;
+
+  const seed = [
+    ["vis-1", "Public 1", 1001, null, null, "JP", null, 500],
+    ["vis-2", "Public 2", 1002, null, null, "JP", null, 400],
+    ["vis-3", "Public 3", 1003, null, null, "JP", null, 300],
+    ["vis-4", "Public 4", 1004, null, null, "JP", null, 200],
+    ["vis-5", "Public 5", 1005, null, null, "JP", null, 100],
+    ["blk-mal", "Blocked MAL", 1006, 888001, null, "JP", null, 999],
+    ["blk-kitsu", "Blocked Kitsu", 1007, null, 777001, "JP", null, 998],
+    ["blk-ani", "Blocked Anilist", blockedAnilist, null, null, "JP", null, 997],
+    ["blk-cn", "Blocked CN", 1008, null, null, "CN", null, 996],
+    ["blk-dup-cn", "Dup of CN", 1009, null, null, "JP", "blk-cn", 995],
+    ["ANILIST-999111", "Upper Prefixed Blocked", 999111, null, null, "JP", null, 994],
+  ] as const;
+
+  for (const [id, title, ani, mal, kitsu, country, dupOf, pop] of seed) {
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "malId", "kitsuId", "hidden", "country_of_origin", "duplicate_of_id", "popularity", "genres")
+            VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, '[]')`,
+      args: [id, title, ani, mal, kitsu, country, dupOf, pop],
+    });
+  }
+
+  const visCtx: VisibilityIndexContext = {
+    ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    blockedCatalogIds: new Set(["anilist-999111", "blk-cn"]),
+    blockedAnilistIds: new Set([blockedAnilist]),
+    blockedMalIds: new Set([888001]),
+    blockedKitsuIds: new Set([777001]),
+    countryByCatalogId: new Map([["blk-cn", "CN"]]),
+  };
+
+  const p1 = await listTursoPublicCatalogAnimes(
+    { page: 1, pageSize: 2 },
+    { clientOverride: client, visCtx },
+  );
+  const p2 = await listTursoPublicCatalogAnimes(
+    { page: 2, pageSize: 2 },
+    { clientOverride: client, visCtx },
+  );
+  const p3 = await listTursoPublicCatalogAnimes(
+    { page: 3, pageSize: 2 },
+    { clientOverride: client, visCtx },
+  );
+
+  assert.equal(p1.totalCount, 5);
+  assert.equal(p1.totalPages, 3);
+  assert.equal(p2.totalCount, 5);
+  assert.equal(p3.totalCount, 5);
+
+  const allIds = [
+    ...p1.items.map((i) => i.id),
+    ...p2.items.map((i) => i.id),
+    ...p3.items.map((i) => i.id),
+  ];
+  assert.deepEqual(allIds, ["vis-1", "vis-2", "vis-3", "vis-4", "vis-5"]);
+});
+
+test("25. Synthetic isolated scale test confirms bounded SQL rows and query counts across all optimized Turso paths", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+  const spy = wrapClientWithQuerySpy(rawClient);
+
+  const totalAnimes = 40;
+  const epsPerAnime = 10; // 400 episodes total
+  for (let a = 1; a <= totalAnimes; a += 1) {
+    const isCn = a > 35;
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "popularity", "genres", "updatedAt")
+            VALUES (?, ?, ?, 0, ?, ?, '["Action"]', ?)`,
+      args: [
+        `scale-anime-${a}`,
+        `Scale Anime ${a}`,
+        50000 + a,
+        isCn ? "CN" : "JP",
+        1000 - a,
+        `2026-04-01T00:${String(a).padStart(2, "0")}:00.000Z`,
+      ],
+    });
+    for (let e = 1; e <= epsPerAnime; e += 1) {
+      const ts = `2026-04-${String((a % 28) + 1).padStart(2, "0")}T${String(e).padStart(2, "0")}:00:00.000Z`;
+      await rawClient.execute({
+        sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "audio", "published", "publishedAt", "createdAt")
+              VALUES (?, ?, 1, ?, ?, ?, ?, 1, ?, ?)`,
+        args: [
+          `scale-ep-${a}-${e}`,
+          `scale-anime-${a}`,
+          e,
+          `Ep ${e}`,
+          `https://cdn.example/scale-${a}-${e}.m3u8`,
+          e % 2 === 0 ? "dub" : "sub",
+          ts,
+          ts,
+        ],
+      });
+    }
+  }
+
+  const visCtx: VisibilityIndexContext = {
+    ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    blockedCatalogIds: new Set(["scale-anime-36", "scale-anime-37", "scale-anime-38", "scale-anime-39", "scale-anime-40"]),
+  };
+
+  spy.reset();
+  const pagedEps = await getTursoPaginatedPublicEpisodes(
+    { page: 1, pageSize: 20 },
+    { clientOverride: spy.client, visCtx },
+  );
+  assert.equal(pagedEps.episodes.length, 20);
+  assert.equal(pagedEps.totalCount, 350);
+  assert.ok(spy.queries.length <= 2);
+  assert.ok(Math.max(...spy.queries.map((q) => q.rowCount)) <= 20);
+
+  spy.reset();
+  const homeEps = await getTursoHomePublicEpisodes(
+    { limit: 12, offset: 0 },
+    { clientOverride: spy.client, visCtx },
+  );
+  assert.equal(homeEps.episodes.length, 12);
+  assert.equal(spy.queries.length, 1);
+  assert.equal(spy.queries[0].rowCount, 12);
+
+  spy.reset();
+  const options = await getTursoPublicCatalogAnimeOptions({
+    clientOverride: spy.client,
+    visCtx,
+  });
+  assert.equal(options.length, 35);
+  assert.equal(spy.queries.length, 1);
+  assert.equal(spy.queries[0].rowCount, 35);
+
+  spy.reset();
+  const animePage = await listTursoPublicCatalogAnimes(
+    { page: 1, pageSize: 12 },
+    { clientOverride: spy.client, visCtx },
+  );
+  assert.equal(animePage.items.length, 12);
+  assert.equal(animePage.totalCount, 35);
+  assert.ok(spy.queries.length <= 3);
+  assert.ok(Math.max(...spy.queries.map((q) => q.rowCount)) <= 12);
+});
+

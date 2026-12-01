@@ -1,5 +1,7 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
+import type { Client } from "@libsql/client/web";
 import { getSql } from "@/lib/db";
+import type { VisibilityIndexContext } from "@/lib/public-visibility";
 import {
   ANITUBE22_INVALID_URL_ERROR,
   ANITUBE22_NOT_FOUND_ERROR,
@@ -21,10 +23,14 @@ import {
   releaseEpisodeResolutionLock,
   setRedisEpisodeSourceWithFence,
   invalidateRedisEpisodeSource,
+  type RedisEvalClient,
 } from "@/lib/redis";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
+);
+const loadPublicVisibilityServer = createServerOnlyFn(() =>
+  import("@/lib/public-visibility-server"),
 );
 
 export class SourceValidationError extends Error {
@@ -158,17 +164,37 @@ export async function listEpisodeSources(
   options?: {
     includeBroken?: boolean;
     lang?: SourceLang;
+    visCtx?: VisibilityIndexContext;
+    redisOverride?: RedisEvalClient | null;
+    clientOverride?: Client | null;
   },
 ): Promise<EpisodeSourceItem[]> {
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return [];
 
   if (typeof window === "undefined" && getActiveRedisCatalogSource() === "turso") {
-    const { listTursoEpisodeSources } = await loadTursoCatalogRead();
-    return listTursoEpisodeSources(cleanEpId, {
-      includeBroken: options?.includeBroken,
-      lang: options?.lang,
-    });
+    const [{ listTursoEpisodeSources }, { getServerPublicVisibilityContext }] =
+      await Promise.all([
+        loadTursoCatalogRead(),
+        loadPublicVisibilityServer(),
+      ]);
+    const visCtx =
+      options?.visCtx ??
+      (await getServerPublicVisibilityContext(undefined, {
+        redisOverride: options?.redisOverride,
+        sourceOverride: "turso",
+      }));
+    return listTursoEpisodeSources(
+      cleanEpId,
+      {
+        includeBroken: options?.includeBroken,
+        lang: options?.lang,
+      },
+      {
+        visCtx,
+        clientOverride: options?.clientOverride,
+      },
+    );
   }
 
   const sql = await getSql();
@@ -907,9 +933,24 @@ export async function checkAndRecordEpisodeSource(
   };
 }
 
+export interface ResolveEpisodeOptions {
+  visCtx?: VisibilityIndexContext;
+  redisOverride?: RedisEvalClient | null;
+  clientOverride?: Client | null;
+  fetchImpl?: typeof fetch;
+  nowMs?: number;
+  episodeSourceCache?: {
+    get: typeof getRedisEpisodeSource;
+    acquireLock: typeof acquireEpisodeResolutionLock;
+    releaseLock: typeof releaseEpisodeResolutionLock;
+    setWithFence: typeof setRedisEpisodeSourceWithFence;
+  };
+}
+
 export async function resolveEpisode(
   episodeId: string,
   fallbackIframeUrl?: string | null,
+  options?: ResolveEpisodeOptions,
 ): Promise<ResolvedEpisodeSource> {
   const iframeUrl = fallbackIframeUrl ?? null;
   const cleanEpId = episodeId?.trim();
@@ -919,15 +960,210 @@ export async function resolveEpisode(
 
   const activeSource = getActiveRedisCatalogSource();
   if (typeof window === "undefined" && activeSource === "turso") {
-    const { resolveTursoEpisodeSource } = await loadTursoCatalogRead();
-    const resolved = await resolveTursoEpisodeSource(cleanEpId, iframeUrl);
-    if (resolved.directUrl && resolved.directUrl.startsWith("http")) {
+    const nowMs = options?.nowMs ?? Date.now();
+    const tenMinutes = 10 * 60 * 1000;
+    const safetyMarginMs = 30000;
+    const toProxyUrl = (rawUrl: string): string =>
+      rawUrl.startsWith("http")
+        ? `/api/hls?u=${encodeURIComponent(rawUrl)}`
+        : rawUrl;
+    const cache = options?.episodeSourceCache ?? {
+      get: getRedisEpisodeSource,
+      acquireLock: acquireEpisodeResolutionLock,
+      releaseLock: releaseEpisodeResolutionLock,
+      setWithFence: setRedisEpisodeSourceWithFence,
+    };
+
+    try {
+      const [
+        { resolveTursoEpisodeSourceCandidate },
+        { getServerPublicVisibilityContext },
+      ] = await Promise.all([
+        loadTursoCatalogRead(),
+        loadPublicVisibilityServer(),
+      ]);
+
+      const visCtx =
+        options?.visCtx ??
+        (await getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+          sourceOverride: "turso",
+        }));
+
+      // 1. Valida elegibilidade pública no Turso ANTES de tocar Redis ou resolver externamente
+      const candidate = await resolveTursoEpisodeSourceCandidate(cleanEpId, {
+        visCtx,
+        clientOverride: options?.clientOverride,
+      });
+      if (!candidate.eligible) {
+        return { directUrl: null, iframeUrl, unavailable: true };
+      }
+
+      const primary = candidate.primary;
+      if (
+        primary &&
+        primary.provider === ANITUBE22_PROVIDER &&
+        primary.namePath?.trim() &&
+        primary.urlPath?.trim()
+      ) {
+        return {
+          directUrl: null,
+          iframeUrl: buildAnitube22PlayerUrlFromParts({
+            namePath: primary.namePath,
+            urlPath: primary.urlPath,
+            imgUrl: primary.imgUrl || "",
+          }),
+          provider: ANITUBE22_PROVIDER,
+          unavailable: false,
+        };
+      }
+
+      // 2. Consulta cache L2 no Redis (escopo turso) respeitando TTL e margem de segurança
+      const cached = await cache.get(cleanEpId, "turso");
+      if (cached && cached.directUrl && cached.provider !== ANITUBE22_PROVIDER) {
+        const cachedResolvedAtTime = cached.resolvedAt
+          ? new Date(cached.resolvedAt).getTime()
+          : 0;
+        const remainingMs = tenMinutes - (nowMs - cachedResolvedAtTime);
+        if (
+          remainingMs > safetyMarginMs &&
+          nowMs - cachedResolvedAtTime <= tenMinutes
+        ) {
+          return {
+            directUrl: toProxyUrl(cached.directUrl),
+            iframeUrl,
+            provider: cached.provider,
+            unavailable: false,
+          };
+        }
+      }
+
+      if (!primary) {
+        return { directUrl: null, iframeUrl, unavailable: true };
+      }
+
+      if (!primary.pageUrl) {
+        if (!primary.directUrl) {
+          return { directUrl: null, iframeUrl, unavailable: true };
+        }
+        return {
+          directUrl: toProxyUrl(primary.directUrl),
+          iframeUrl,
+          provider: primary.provider,
+          unavailable: false,
+        };
+      }
+
+      // 3. Adquire lock distribuído e resolve via Worker sem gravar no Neon
+      const lockToken =
+        Math.random().toString(36).substring(2) + nowMs.toString(36);
+      const { acquired, generation } = await cache.acquireLock(
+        cleanEpId,
+        lockToken,
+        "turso",
+      );
+
+      let directUrl = primary.directUrl;
+      let resolvedAtStr = primary.resolvedAt;
+      let usedWorkerResolution = false;
+
+      try {
+        const rechecked = await cache.get(cleanEpId, "turso");
+        if (
+          rechecked &&
+          rechecked.directUrl &&
+          rechecked.provider !== ANITUBE22_PROVIDER
+        ) {
+          const recheckTime = rechecked.resolvedAt
+            ? new Date(rechecked.resolvedAt).getTime()
+            : 0;
+          const recheckRemainingMs = tenMinutes - (nowMs - recheckTime);
+          if (
+            recheckRemainingMs > safetyMarginMs &&
+            nowMs - recheckTime <= tenMinutes
+          ) {
+            return {
+              directUrl: toProxyUrl(rechecked.directUrl),
+              iframeUrl,
+              provider: rechecked.provider,
+              unavailable: false,
+            };
+          }
+        }
+
+        const resolvedAtTime = primary.resolvedAt
+          ? new Date(primary.resolvedAt).getTime()
+          : 0;
+        const currentCheckMs = options?.nowMs ?? Date.now();
+
+        if (!directUrl || currentCheckMs - resolvedAtTime > tenMinutes) {
+          try {
+            const fetchFn = options?.fetchImpl ?? fetch;
+            const workerResolveUrl = `https://hikari-hls.workers.dev/resolve?page_url=${encodeURIComponent(primary.pageUrl)}`;
+            const res = await fetchFn(workerResolveUrl, {
+              signal: AbortSignal.timeout(5000),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { directUrl?: string };
+              if (data?.directUrl) {
+                directUrl = data.directUrl;
+                resolvedAtStr = new Date(
+                  options?.nowMs ?? Date.now(),
+                ).toISOString();
+                usedWorkerResolution = true;
+              }
+            }
+          } catch {
+            // Falha na re-resolução de rede: preserva eventual directUrl existente
+          }
+        }
+      } finally {
+        if (acquired) {
+          await cache.releaseLock(cleanEpId, lockToken, "turso");
+        }
+      }
+
+      if (!directUrl) {
+        return { directUrl: null, iframeUrl, unavailable: true };
+      }
+
+      const finalNowMs = options?.nowMs ?? Date.now();
+      const finalResolvedAtTime = resolvedAtStr
+        ? new Date(resolvedAtStr).getTime()
+        : finalNowMs;
+      const remainingMs = tenMinutes - (finalNowMs - finalResolvedAtTime);
+      const ttlSec = Math.floor((remainingMs - safetyMarginMs) / 1000);
+
+      if (ttlSec > 10 && (usedWorkerResolution || finalResolvedAtTime > 0)) {
+        await cache.setWithFence(
+          cleanEpId,
+          {
+            directUrl,
+            iframeUrl,
+            provider: primary.provider,
+            resolvedAt:
+              resolvedAtStr ?? new Date(finalResolvedAtTime).toISOString(),
+            pageUrl: primary.pageUrl,
+          },
+          ttlSec,
+          generation,
+          "turso",
+        );
+      }
+
       return {
-        ...resolved,
-        directUrl: `/api/hls?u=${encodeURIComponent(resolved.directUrl)}`,
+        directUrl: toProxyUrl(directUrl),
+        iframeUrl,
+        provider: primary.provider,
+        unavailable: false,
       };
+    } catch (err) {
+      console.warn(
+        "[Hikari] Falha segura ao resolver fonte do episódio via Turso:",
+        err,
+      );
+      return { directUrl: null, iframeUrl, unavailable: true };
     }
-    return resolved;
   }
 
   const now = Date.now();

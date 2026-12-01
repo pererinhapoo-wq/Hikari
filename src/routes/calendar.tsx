@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Calendar as CalendarIcon,
   RotateCcw,
+  Sparkles,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
@@ -187,6 +188,19 @@ export const Route = createFileRoute("/calendar")({
           rel: "canonical",
           href: url,
         },
+        {
+          rel: "preconnect",
+          href: "https://fonts.googleapis.com",
+        },
+        {
+          rel: "preconnect",
+          href: "https://fonts.gstatic.com",
+          crossOrigin: "anonymous",
+        },
+        {
+          rel: "stylesheet",
+          href: "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Outfit:wght@500;600;700;800&display=swap",
+        },
       ],
     };
   },
@@ -194,7 +208,7 @@ export const Route = createFileRoute("/calendar")({
 });
 
 /* =========================================================
-   COMPONENTE DO CARD DE ANIME NO CALENDÁRIO
+   COMPONENTE DO CARD DE ANIME NO CALENDÁRIO (~15% MAIS COMPACTO)
 ========================================================= */
 
 function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
@@ -231,19 +245,19 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
       to="/anime/$id"
       params={{ id: targetAnimeParam }}
       onClick={triggerMonetagSmartLinkOnNavigationClick}
-      className="group relative flex flex-col w-full overflow-hidden rounded-xl md:rounded-2xl border border-purple-500/15 bg-[#100e1b] p-1.5 sm:p-2 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#151224] hover:shadow-[0_8px_24px_rgba(168,85,247,0.18)] active:scale-[0.98] active:brightness-110 motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
+      className="group relative flex flex-col w-full overflow-hidden rounded-xl border border-purple-500/18 bg-[#0d0c16] p-1.5 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#141022] hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
     >
       {/* Imagem de Capa */}
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg md:rounded-xl bg-[#0d0c16]">
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-[#08070d]">
         <HikariImage
           src={cover ? coverAttrs.src : null}
           srcSet={cover ? coverAttrs.srcSet : undefined}
-          sizes="(min-width: 1024px) 195px, (min-width: 768px) 175px, 150px"
+          sizes="(min-width: 1024px) 165px, (min-width: 768px) 150px, 130px"
           fallbackSrc={coverAttrs.fallbackSrc}
           alt={title}
-          width={160}
-          height={240}
-          fallbackClassName="bg-[#0d0c16]"
+          width={140}
+          height={210}
+          fallbackClassName="bg-[#08070d]"
           className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
           loading="lazy"
           decoding="async"
@@ -251,10 +265,10 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
 
         {/* Selo DUB */}
         {isDub && (
-          <div className="absolute top-1.5 left-1.5 sm:top-2 sm:left-2 flex items-center z-10 select-none pointer-events-none">
+          <div className="absolute top-1 left-1 flex items-center z-10 select-none pointer-events-none">
             <span
               data-badge="dub"
-              className="inline-flex items-center justify-center h-4 sm:h-[18px] px-1.5 rounded bg-emerald-600/95 border border-emerald-300/50 text-[8px] sm:text-[9px] font-bold tracking-wider text-white shadow-sm leading-none uppercase"
+              className="inline-flex items-center justify-center h-4 px-1 rounded bg-emerald-600/95 border border-emerald-300/40 font-outfit text-[8px] font-bold tracking-wider text-white shadow-sm leading-none uppercase"
             >
               DUB
             </span>
@@ -263,25 +277,25 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
       </div>
 
       {/* Informações do Anime */}
-      <div className="flex min-w-0 flex-1 flex-col justify-between pt-2">
+      <div className="flex min-w-0 flex-1 flex-col justify-between pt-1.5">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-1 text-xs min-w-0">
+          <div className="flex flex-wrap items-center gap-1 min-w-0">
             {typeof item.episode === "number" && item.episode > 0 && (
-              <span className="inline-flex items-center rounded-md border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 text-[9px] sm:text-[10px] font-semibold text-purple-300 shrink-0">
+              <span className="inline-flex items-center rounded border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 font-inter text-[9px] font-semibold text-purple-300 shrink-0">
                 Ep. {item.episode}
               </span>
             )}
           </div>
 
           <h3
-            className="mt-1 line-clamp-2 font-display text-xs sm:text-sm font-bold text-fg leading-tight transition-colors group-hover:text-purple-300 break-words"
+            className="mt-1 line-clamp-2 font-outfit text-xs font-semibold text-fg leading-snug transition-colors group-hover:text-purple-300 break-words"
             title={title}
           >
             {title}
           </h3>
         </div>
 
-        <div className="mt-1.5 border-t border-white/5 pt-1 text-[9px] sm:text-[10px] text-subtle truncate">
+        <div className="mt-1 border-t border-white/5 pt-1 font-inter text-[9px] text-muted truncate">
           {item.media.genres && item.media.genres.length > 0
             ? item.media.genres.slice(0, 2).join(" • ")
             : item.media.format || "Anime"}
@@ -349,25 +363,31 @@ function DayCarouselSection({
   };
 
   return (
-    <section className="space-y-3">
-      <div className="flex items-center justify-between border-b border-purple-500/25 pb-2 px-0.5">
-        <div className="flex items-center gap-2.5">
-          <h2 className="font-display text-base sm:text-lg font-bold text-fg capitalize">
-            {day.fullDateStr}
-          </h2>
+    <section className="space-y-2.5">
+      <div className="flex items-center justify-between border-b border-purple-500/20 pb-2 px-0.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2">
+            <h2 className="font-outfit text-base sm:text-lg font-bold text-fg capitalize tracking-tight">
+              {day.cleanName}
+            </h2>
+            <span className="font-inter text-xs text-muted font-medium">
+              {day.fullDateStr}
+            </span>
+          </div>
           {day.isToday && (
-            <span className="rounded-full bg-purple-500 px-2.5 py-0.5 text-[9px] font-bold text-white uppercase tracking-wider leading-none shadow-sm">
+            <span className="font-outfit inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-purple-600 to-indigo-600 px-3 py-0.5 text-[10px] font-extrabold text-white uppercase tracking-wider leading-none shadow-md shadow-purple-500/30 animate-pulse">
+              <Sparkles className="size-3 text-purple-200" />
               Hoje
             </span>
           )}
         </div>
-        <span className="text-xs text-subtle font-medium tabular-nums">
+        <span className="font-inter text-xs text-muted font-medium tabular-nums">
           {items.length} {items.length === 1 ? "lançamento" : "lançamentos"}
         </span>
       </div>
 
       {items.length === 0 ? (
-        <div className="rounded-2xl border border-purple-500/15 bg-[#100e1b]/70 px-4 py-5 text-xs sm:text-sm text-muted">
+        <div className="rounded-xl border border-purple-500/15 bg-[#0d0c16]/70 px-4 py-4 font-inter text-xs sm:text-sm text-muted">
           Nenhum lançamento previsto para este dia.
         </div>
       ) : (
@@ -381,7 +401,7 @@ function DayCarouselSection({
           className="rail -mx-4 px-4 sm:-mx-6 sm:px-6 gap-2.5 sm:gap-3.5 md:gap-4 py-2 overscroll-x-contain select-none cursor-grab touch-pan-y"
         >
           {items.map((item) => (
-            <div key={item.id} className="w-[150px] sm:w-[175px] md:w-[195px] shrink-0">
+            <div key={item.id} className="w-[130px] sm:w-[150px] md:w-[165px] shrink-0">
               <CalendarAnimeCard item={item} />
             </div>
           ))}
@@ -506,26 +526,31 @@ function CalendarPage() {
   }, [episodesByDay]);
 
   return (
-    <div className="space-y-8 pb-16">
-      {/* Cabeçalho */}
-      <header className="relative overflow-hidden rounded-3xl border border-purple-500/20 bg-gradient-to-r from-[#120f24] via-[#0d0b17] to-[#0a0814] p-6 sm:p-8 shadow-[0_20px_50px_rgba(0,0,0,0.7)]">
+    <div className="space-y-8 pb-16 font-sans">
+      {/* Cabeçalho Premium com identidade visual exclusiva */}
+      <header className="relative overflow-hidden rounded-3xl border border-purple-500/25 bg-gradient-to-r from-[#141022] via-[#0d0c16] to-[#090812] p-6 sm:p-8 shadow-[0_20px_50px_rgba(0,0,0,0.7)] backdrop-blur-xl">
         <div className="absolute -right-12 -top-12 size-64 rounded-full bg-purple-500/10 blur-3xl pointer-events-none" />
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-2 rounded-xl border border-purple-500/35 bg-purple-500/15 px-3 py-1 text-xs font-semibold text-purple-300 shadow-sm">
+        <div className="absolute -left-12 -bottom-12 size-64 rounded-full bg-indigo-500/10 blur-3xl pointer-events-none" />
+        
+        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-5">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 rounded-xl border border-purple-500/35 bg-purple-500/15 px-3 py-1 font-outfit text-xs font-semibold text-purple-300 shadow-sm backdrop-blur-md">
               <CalendarIcon className="size-3.5 text-purple-400" />
-              <span>Programação Oficial</span>
+              <span>Programação Oficial Hikari</span>
             </div>
-            <h1 className="font-display text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-fg">
-              Calendário da Semana
+            <h1 className="font-outfit text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-fg">
+              Calendário de Lançamentos
             </h1>
+            <p className="font-inter text-xs sm:text-sm text-muted">
+              Acompanhe a agenda semanal de episódios atualizada em tempo real.
+            </p>
           </div>
 
-          <div className="flex items-center gap-2.5 self-start md:self-auto bg-black/40 border border-white/10 rounded-2xl p-1.5 backdrop-blur-md">
+          <div className="flex items-center gap-2 self-start md:self-auto bg-[#08070d]/70 border border-purple-500/20 rounded-2xl p-1.5 backdrop-blur-md shadow-inner">
             <button
               type="button"
               onClick={() => handleWeekChange(-1)}
-              className="px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-300 text-xs font-semibold text-muted transition-colors"
+              className="font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
             >
               Semana Anterior
             </button>
@@ -533,7 +558,7 @@ function CalendarPage() {
               <button
                 type="button"
                 onClick={handleToday}
-                className="px-3 py-2 rounded-xl bg-purple-500 text-white hover:bg-purple-600 text-xs font-semibold transition-colors shadow-md shadow-purple-500/20"
+                className="font-outfit px-3 py-2 rounded-xl bg-purple-500 text-white hover:bg-purple-600 text-xs font-semibold transition-colors shadow-md shadow-purple-500/25"
               >
                 Hoje
               </button>
@@ -541,7 +566,7 @@ function CalendarPage() {
             <button
               type="button"
               onClick={() => handleWeekChange(1)}
-              className="px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-300 text-xs font-semibold text-muted transition-colors"
+              className="font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
             >
               Próxima Semana
             </button>
@@ -551,10 +576,10 @@ function CalendarPage() {
 
       {/* Período e Resumo */}
       <div className="flex items-center justify-between px-1 text-xs text-muted">
-        <span className="font-medium">
-          Período: <strong className="text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
+        <span className="font-inter font-medium">
+          Período: <strong className="font-outfit text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
         </span>
-        <span className="tabular-nums text-purple-300 font-medium">
+        <span className="font-inter tabular-nums text-purple-300 font-medium">
           {loading ? "Carregando..." : `${totalWeekEpisodes} lançamentos programados`}
         </span>
       </div>
@@ -567,7 +592,7 @@ function CalendarPage() {
               <div className="h-6 w-48 animate-pulse rounded bg-white/10" />
               <div className="flex gap-3 overflow-hidden">
                 {Array.from({ length: 4 }).map((_, j) => (
-                  <div key={j} className="w-[175px] shrink-0 h-64 animate-pulse rounded-xl bg-white/10" />
+                  <div key={j} className="w-[150px] shrink-0 h-60 animate-pulse rounded-xl bg-white/10" />
                 ))}
               </div>
             </div>
@@ -578,7 +603,7 @@ function CalendarPage() {
       {!loading && error && (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-red-500/30 bg-red-500/10 p-8 text-center">
           <AlertCircle className="size-10 text-red-400" />
-          <p className="mt-3 text-base font-semibold text-red-200">
+          <p className="mt-3 font-outfit text-base font-semibold text-red-200">
             {error}
           </p>
           <button
@@ -586,7 +611,7 @@ function CalendarPage() {
             onClick={() => {
               navigate({ search: { date: targetDateKey } });
             }}
-            className="mt-4 flex items-center gap-2 rounded-xl bg-red-500/20 px-4 py-2 text-xs font-semibold text-red-200 hover:bg-red-500/30 transition-colors"
+            className="mt-4 flex items-center gap-2 rounded-xl bg-red-500/20 px-4 py-2 font-outfit text-xs font-semibold text-red-200 hover:bg-red-500/30 transition-colors"
           >
             <RotateCcw className="size-3.5" />
             Tentar novamente
