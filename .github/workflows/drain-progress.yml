@@ -1,0 +1,46 @@
+name: Hikari Drain Progress
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: hikari-drain-progress
+  cancel-in-progress: false
+
+jobs:
+  drain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Executar dreno de progresso
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "Erro: CRON_SECRET nao esta configurado nos GitHub Actions Secrets."
+            exit 1
+          fi
+
+          echo "Iniciando requisicao HTTP para o dreno de progresso..."
+          http_code=""
+          if ! http_code=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+            --output /dev/null \
+            --write-out "%{http_code}" \
+            -X POST "https://hikaritv.cc.cd/api/cron/drain-progress" \
+            -H "Authorization: Bearer $CRON_SECRET"); then
+            echo "Erro: Falha de conexao, DNS ou timeout ao contatar o endpoint de dreno."
+            exit 1
+          fi
+
+          echo "HTTP Status recebido: $http_code"
+
+          if [ "$http_code" -ne 200 ]; then
+            echo "Erro: Endpoint de dreno retornou status HTTP nao esperado."
+            exit 1
+          fi
+
+          echo "Dreno executado com sucesso (HTTP 200)."
