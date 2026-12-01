@@ -86,6 +86,7 @@ export interface Sql {
     text: string,
     params?: unknown[],
   ): Promise<T[]>;
+  transaction?<T>(fn: (tx: Sql) => Promise<T>): Promise<T>;
 }
 
 /**

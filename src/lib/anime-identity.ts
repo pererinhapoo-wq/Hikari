@@ -2465,7 +2465,7 @@ export async function reconcileEpisodeIdentityReferences(
   return { remappedOldEpisodeIds: matchingOldEpisodeIds };
 }
 
-async function remapSimpleProgressEpisodeIds(
+export async function remapSimpleProgressEpisodeIds(
   sql: Sql,
   pairs: Array<{ oldEpId: string; newEpId: string }>,
 ): Promise<void> {
@@ -2512,12 +2512,8 @@ async function remapSimpleProgressEpisodeIds(
       }
       const freshest = group[0];
 
-      await sql`
-        DELETE FROM "progress"
-        WHERE "user_key" = ${userKey}
-          AND "episode_id" IN (${oldEpId}, ${newEpId})
-      `;
-
+      // Grava/mescla primeiro o destino (newEpId) com ON CONFLICT para preservar maior progresso e data mais recente,
+      // e só depois remove o registro antigo (oldEpId), evitando perda de dados mesmo fora de transação.
       await sql`
         INSERT INTO "progress" ("user_key", "episode_id", "position", "duration", "updated_at")
         VALUES (
@@ -2528,9 +2524,22 @@ async function remapSimpleProgressEpisodeIds(
           ${freshest.updated_at}::timestamptz
         )
         ON CONFLICT ("user_key", "episode_id") DO UPDATE SET
-          "position" = GREATEST("progress"."position", EXCLUDED."position"),
+          "position" = CASE
+            WHEN GREATEST("progress"."duration", EXCLUDED."duration") > 0
+              THEN LEAST(
+                GREATEST("progress"."position", EXCLUDED."position"),
+                GREATEST("progress"."duration", EXCLUDED."duration")
+              )
+            ELSE GREATEST("progress"."position", EXCLUDED."position")
+          END,
           "duration" = GREATEST("progress"."duration", EXCLUDED."duration"),
           "updated_at" = GREATEST("progress"."updated_at", EXCLUDED."updated_at")
+      `;
+
+      await sql`
+        DELETE FROM "progress"
+        WHERE "user_key" = ${userKey}
+          AND "episode_id" = ${oldEpId}
       `;
     }
   }

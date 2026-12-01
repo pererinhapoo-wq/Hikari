@@ -54,8 +54,18 @@ export const SUPABASE_CALENDAR_MIGRATIONS = [
   `,
 ];
 
+const initializedSupabaseClients = new WeakSet<object>();
+
 export async function ensureSupabaseCalendarSchema(sql: import("@/lib/db").Sql): Promise<void> {
+  if (typeof sql === "object" || typeof sql === "function") {
+    if (initializedSupabaseClients.has(sql)) {
+      return;
+    }
+  }
   for (const query of SUPABASE_CALENDAR_MIGRATIONS) {
     await sql.query(query);
+  }
+  if (typeof sql === "object" || typeof sql === "function") {
+    initializedSupabaseClients.add(sql);
   }
 }

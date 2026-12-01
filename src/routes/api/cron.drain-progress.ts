@@ -73,13 +73,25 @@ export async function handleDrainProgressRequest(
         const ackResult = await ackFn(batch.batchId);
         return Response.json({
           drained: 0,
+          processed: 0,
           inserted: 0,
+          updated: 0,
+          skipped: 0,
+          success: true,
           acked: ackResult.acked,
+          ...(ackResult.acked ? {} : { ackReason: ackResult.reason }),
           missingHashes: batch.missingHashes?.length ?? 0,
           malformedEntries: batch.malformedEntries?.length ?? 0,
         });
       }
-      return Response.json({ drained: 0, inserted: 0 });
+      return Response.json({
+        drained: 0,
+        processed: 0,
+        inserted: 0,
+        updated: 0,
+        skipped: 0,
+        success: true,
+      });
     }
 
     stage = "db";
@@ -113,11 +125,27 @@ export async function handleDrainProgressRequest(
         "position" = EXCLUDED."position",
         "duration" = EXCLUDED."duration",
         "updated_at" = EXCLUDED."updated_at"
-      WHERE "progress"."updated_at" < EXCLUDED."updated_at";
+      WHERE "progress"."updated_at" < EXCLUDED."updated_at"
+      RETURNING (xmax = 0) AS "inserted";
     `;
 
-    await sql.query(query, params);
+    const upsertRows = await sql.query<{ inserted?: boolean }>(query, params);
     persistedInDb = true;
+
+    const hasReturningBreakdown =
+      Array.isArray(upsertRows) &&
+      upsertRows.every((row) => typeof row?.inserted === "boolean");
+
+    const insertedCount = hasReturningBreakdown
+      ? upsertRows.filter((row) => row.inserted === true).length
+      : undefined;
+    const updatedCount = hasReturningBreakdown
+      ? upsertRows.filter((row) => row.inserted === false).length
+      : undefined;
+    const skippedCount =
+      insertedCount !== undefined && updatedCount !== undefined
+        ? Math.max(0, items.length - insertedCount - updatedCount)
+        : undefined;
 
     // Confirma dreno bem-sucedido (valida lease do batchId antes de remover lista e lease)
     stage = "ack";
@@ -125,11 +153,18 @@ export async function handleDrainProgressRequest(
 
     return Response.json({
       drained: items.length,
+      processed: items.length,
+      ...(insertedCount !== undefined ? { inserted: insertedCount } : {}),
+      ...(updatedCount !== undefined ? { updated: updatedCount } : {}),
+      ...(skippedCount !== undefined ? { skipped: skippedCount } : {}),
       success: true,
       acked: ackResult.acked,
       ...(ackResult.acked ? {} : { ackReason: ackResult.reason }),
       ...(batch.missingHashes?.length
         ? { missingHashes: batch.missingHashes.length }
+        : {}),
+      ...(batch.malformedEntries?.length
+        ? { malformedEntries: batch.malformedEntries.length }
         : {}),
     });
   } catch (err) {

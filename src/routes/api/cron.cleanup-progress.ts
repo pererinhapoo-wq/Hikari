@@ -1,9 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 
-function verifyCronSecret(request: Request): boolean {
+export function verifyCleanupCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
-  const isProduction = process.env.NODE_ENV === "production";
+  const isProduction =
+    process.env.NODE_ENV?.trim().toLowerCase() === "production" ||
+    process.env.VERCEL_ENV?.trim().toLowerCase() === "production";
   if (!cronSecret) {
     if (isProduction) {
       return false; // Falha fechada em produção se CRON_SECRET não estiver configurado
@@ -27,7 +29,7 @@ export const Route = createFileRoute("/api/cron/cleanup-progress")({
 });
 
 async function handleCleanup(request: Request): Promise<Response> {
-  if (!verifyCronSecret(request)) {
+  if (!verifyCleanupCronSecret(request)) {
     return new Response("Unauthorized", { status: 401 });
   }
 

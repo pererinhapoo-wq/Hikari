@@ -131,6 +131,9 @@ export const Route = createFileRoute("/api/admin/supabase-calendar")({
               recurrencesSyncedCount: result.recurrencesSyncedCount,
               sourceConnected: result.sourceConnected,
               destinationConnected: result.destinationConnected,
+              ...(result.orphanDiagnostics
+                ? { orphanDiagnostics: result.orphanDiagnostics }
+                : {}),
               errors: result.errors,
             },
             {

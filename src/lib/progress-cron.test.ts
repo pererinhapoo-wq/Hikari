@@ -1,5 +1,8 @@
 import { beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
 import {
   ACK_DRAINED_PROGRESS_SCRIPT,
   DRAIN_TO_PROCESSING_SCRIPT,
@@ -29,8 +32,10 @@ import {
   handleDrainProgressRequest,
   verifyCronSecret,
 } from "@/routes/api/cron.drain-progress";
+import { verifyCleanupCronSecret } from "@/routes/api/cron.cleanup-progress";
 import { handleProgressPostRequest } from "@/routes/api/progress";
-import type { getSql } from "@/lib/db";
+import { remapSimpleProgressEpisodeIds } from "@/lib/anime-identity";
+import type { Sql, getSql } from "@/lib/db";
 
 class MockProgressRedis implements ProgressQueueRedisClient {
   hashes = new Map<string, Record<string, string>>();
@@ -103,8 +108,14 @@ class MockProgressRedis implements ProgressQueueRedisClient {
       const [rlKey, hashKey, dirtyKey] = keys;
       const [rlSec, position, duration, event, updatedAt, ttlSec, queueVal] =
         strArgs;
+      this.pruneIfExpired(hashKey);
+      const existingHash = this.hashes.get(hashKey);
+      if (existingHash?.updated_at && updatedAt < existingHash.updated_at) {
+        return 0 as TData;
+      }
       this.pruneIfExpired(rlKey);
-      if (this.strings.has(rlKey)) {
+      const isPeriodic = event === "interval";
+      if (isPeriodic && this.strings.has(rlKey)) {
         return 0 as TData;
       }
       this.strings.set(rlKey, "1");
@@ -1897,6 +1908,881 @@ describe("Prioridade 1 (D1 & D2) — Confiabilidade de falha, timeout e SDK @ups
 
         const ackRes = await ackDrainedProgress("b-dev-2");
         assert.equal(ackRes.acked, true);
+      },
+    );
+  });
+});
+
+async function createPgliteProgressSql(): Promise<{ pg: PGlite; sql: Sql }> {
+  const pg = new PGlite();
+  const migrationSql = readFileSync(
+    resolve(process.cwd(), "migrations/0035_progress.sql"),
+    "utf8",
+  );
+  await pg.exec(migrationSql);
+
+  const run = async <T>(text: string, params: unknown[] = []): Promise<T[]> => {
+    const res = await pg.query<T>(text, params);
+    return res.rows;
+  };
+
+  const sql = (async <T = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T[]> => {
+    let text = strings[0];
+    for (let i = 0; i < values.length; i += 1) {
+      text += `$${i + 1}${strings[i + 1]}`;
+    }
+    return run<T>(text, values);
+  }) as unknown as Sql;
+
+  sql.query = <T = Record<string, unknown>>(text: string, params: unknown[] = []) =>
+    run<T>(text, params);
+
+  return { pg, sql };
+}
+
+describe("Etapa 2.2 — Persistência real PGLite (0035_progress.sql), eventos críticos e remapeamento seguro", () => {
+  let redis: MockProgressRedis;
+
+  beforeEach(() => {
+    redis = new MockProgressRedis();
+    resetInMemoryProgressQueueForTests();
+  });
+
+  it("24. Eventos críticos (pause, seek, hide) e troca de episódio não são descartados dentro de 5s; interval duplicado continua limitado", async () => {
+    const t0 = redis.nowMs;
+
+    // 1. Interval inicial aceito
+    const r1 = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 100,
+        duration: 1400,
+        event: "interval",
+        updated_at: new Date(t0).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 },
+    );
+    assert.equal(r1.accepted, true);
+
+    // 2. Interval <5s depois para o MESMO episódio -> bloqueado contra flood (HTTP 202)
+    const r2 = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 102,
+        duration: 1400,
+        event: "interval",
+        updated_at: new Date(t0 + 1000).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 1000 },
+    );
+    assert.equal(r2.accepted, false);
+
+    // 3. Troca de episódio dentro dos 5s (mesmo usuário, outro episódio) -> aceito!
+    const rSwitch = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-b",
+        position: 5,
+        duration: 1400,
+        event: "interval",
+        updated_at: new Date(t0 + 1200).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 1200 },
+    );
+    assert.equal(rSwitch.accepted, true);
+
+    // 4. Pause, seek e hide dentro de 5s no ep-a -> todos aceitos e último progresso preservado
+    const rPause = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 145,
+        duration: 1400,
+        event: "pause",
+        updated_at: new Date(t0 + 1500).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 1500 },
+    );
+    assert.equal(rPause.accepted, true);
+
+    const rSeek = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 320,
+        duration: 1400,
+        event: "seek",
+        updated_at: new Date(t0 + 2000).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 2000 },
+    );
+    assert.equal(rSeek.accepted, true);
+
+    const rHide = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 325,
+        duration: 1400,
+        event: "hide",
+        updated_at: new Date(t0 + 2500).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 2500 },
+    );
+    assert.equal(rHide.accepted, true);
+
+    const cachedA = await getProgressFromRedis("u-crit", "ep-a", { redisOverride: redis });
+    assert.deepEqual(cachedA, { position: 325, duration: 1400 });
+
+    const cachedB = await getProgressFromRedis("u-crit", "ep-b", { redisOverride: redis });
+    assert.deepEqual(cachedB, { position: 5, duration: 1400 });
+
+    // Interval logo após hide (<5s) continua throttled para não gerar flood
+    const rPostHideInterval = await recordProgressInRedis(
+      {
+        userKey: "u-crit",
+        episodeId: "ep-a",
+        position: 326,
+        duration: 1400,
+        event: "interval",
+        updated_at: new Date(t0 + 3000).toISOString(),
+      },
+      { redisOverride: redis, nowMs: t0 + 3000 },
+    );
+    assert.equal(rPostHideInterval.accepted, false);
+
+    // Também valida o fallback em memória com a mesma regra
+    await withTempEnv(
+      {
+        NODE_ENV: "development",
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        const m1 = await recordProgressInRedis(
+          {
+            userKey: "u-mem",
+            episodeId: "ep-1",
+            position: 10,
+            duration: 1000,
+            event: "interval",
+          },
+          { redisOverride: null, nowMs: t0 },
+        );
+        const m2 = await recordProgressInRedis(
+          {
+            userKey: "u-mem",
+            episodeId: "ep-1",
+            position: 12,
+            duration: 1000,
+            event: "interval",
+          },
+          { redisOverride: null, nowMs: t0 + 1000 },
+        );
+        const mHide = await recordProgressInRedis(
+          {
+            userKey: "u-mem",
+            episodeId: "ep-1",
+            position: 55,
+            duration: 1000,
+            event: "hide",
+          },
+          { redisOverride: null, nowMs: t0 + 1500 },
+        );
+        const mSwitch = await recordProgressInRedis(
+          {
+            userKey: "u-mem",
+            episodeId: "ep-2",
+            position: 20,
+            duration: 1000,
+            event: "interval",
+          },
+          { redisOverride: null, nowMs: t0 + 1800 },
+        );
+        assert.equal(m1.accepted, true);
+        assert.equal(m2.accepted, false);
+        assert.equal(mHide.accepted, true);
+        assert.equal(mSwitch.accepted, true);
+      },
+    );
+  });
+
+  it("25. Integração real PGLite (0035_progress.sql): deduplica fila, persiste UPSERT, rejeita evento antigo fora de ordem e valida métricas", async () => {
+    const { pg, sql } = await createPgliteProgressSql();
+    try {
+      const tNew = "2026-12-01T12:00:10.000Z";
+      const tOld = "2026-12-01T12:00:02.000Z";
+
+      // Duplicados no mesmo (userKey, episodeId): prog:dirty mantém 1 entrada e hash mantém o mais novo
+      await recordProgressInRedis(
+        {
+          userKey: "u-pg-1",
+          episodeId: "ep-1",
+          position: 200,
+          duration: 1400,
+          event: "interval",
+          updated_at: "2026-12-01T12:00:05.000Z",
+        },
+        { redisOverride: redis, nowMs: redis.nowMs },
+      );
+      await recordProgressInRedis(
+        {
+          userKey: "u-pg-1",
+          episodeId: "ep-1",
+          position: 480,
+          duration: 1400,
+          event: "hide",
+          updated_at: tNew,
+        },
+        { redisOverride: redis, nowMs: redis.nowMs + 1000 },
+      );
+      assert.equal(redis.sets.get(PROGRESS_DIRTY_SET_KEY)?.size, 1);
+
+      // Adiciona uma entrada malformada no set para verificar métrica malformedEntries
+      redis.sets.get(PROGRESS_DIRTY_SET_KEY)?.add("entrada-sem-pipe");
+
+      const origWarn = console.warn;
+      console.warn = () => {};
+      try {
+        const res1 = await handleDrainProgressRequest(
+          new Request("http://localhost/api/cron/drain-progress"),
+          {
+            verifyCronSecret: () => true,
+            getSql: async () => sql,
+            drainProgressFromQueue: (lim) =>
+              drainProgressFromQueue(lim, {
+                redisOverride: redis,
+                nowMs: redis.nowMs + 2000,
+                batchId: "b-pg-1",
+              }),
+            ackDrainedProgress: (id) =>
+              ackDrainedProgress(id, {
+                redisOverride: redis,
+                nowMs: redis.nowMs + 2500,
+              }),
+          },
+        );
+
+        assert.equal(res1.status, 200);
+        const body1 = (await res1.json()) as {
+          drained: number;
+          processed: number;
+          inserted: number;
+          updated: number;
+          skipped: number;
+          success: boolean;
+          acked: boolean;
+          malformedEntries?: number;
+        };
+        assert.equal(body1.drained, 1);
+        assert.equal(body1.processed, 1);
+        assert.equal(body1.inserted, 1);
+        assert.equal(body1.updated, 0);
+        assert.equal(body1.skipped, 0);
+        assert.equal(body1.success, true);
+        assert.equal(body1.acked, true);
+        assert.equal(body1.malformedEntries, 1);
+      } finally {
+        console.warn = origWarn;
+      }
+
+      // Simula chegada tardia (fora de ordem) de evento antigo enquanto hash ainda está no Redis:
+      // proteção no Redis recusa sobrescrever o progresso mais recente
+      const staleRedisWrite = await recordProgressInRedis(
+        {
+          userKey: "u-pg-1",
+          episodeId: "ep-1",
+          position: 95,
+          duration: 1400,
+          event: "seek",
+          updated_at: tOld,
+        },
+        { redisOverride: redis, nowMs: redis.nowMs + 10_000 },
+      );
+      assert.equal(staleRedisWrite.accepted, false);
+
+      // Mesmo se o hash tiver expirado no Redis e o evento antigo chegar ao Postgres,
+      // a cláusula WHERE updated_at < EXCLUDED.updated_at impede regressão e contabiliza skipped: 1
+      redis.hashes.delete("prog:u-pg-1:ep-1");
+      await recordProgressInRedis(
+        {
+          userKey: "u-pg-1",
+          episodeId: "ep-1",
+          position: 95,
+          duration: 1400,
+          event: "seek",
+          updated_at: tOld,
+        },
+        { redisOverride: redis, nowMs: redis.nowMs + 10_500 },
+      );
+
+      const res2 = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, {
+              redisOverride: redis,
+              nowMs: redis.nowMs + 11_000,
+              batchId: "b-pg-2",
+            }),
+          ackDrainedProgress: (id) =>
+            ackDrainedProgress(id, {
+              redisOverride: redis,
+              nowMs: redis.nowMs + 11_500,
+            }),
+        },
+      );
+      assert.equal(res2.status, 200);
+      const body2 = (await res2.json()) as {
+        drained: number;
+        processed: number;
+        inserted: number;
+        updated: number;
+        skipped: number;
+      };
+      assert.equal(body2.drained, 1);
+      assert.equal(body2.processed, 1);
+      assert.equal(body2.inserted, 0);
+      assert.equal(body2.updated, 0);
+      assert.equal(body2.skipped, 1);
+
+      // O registro real em Postgres deve permanecer em 480s (tNew), protegido pela cláusula WHERE updated_at < EXCLUDED.updated_at
+      const rows = await sql<{
+        user_key: string;
+        episode_id: string;
+        position: number;
+        duration: number;
+        updated_at: string;
+      }>`
+        SELECT "user_key", "episode_id", "position", "duration", "updated_at"::text
+        FROM "progress"
+        WHERE "user_key" = 'u-pg-1' AND "episode_id" = 'ep-1'
+      `;
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].position, 480);
+      assert.equal(rows[0].duration, 1400);
+      assert.equal(new Date(rows[0].updated_at).toISOString(), tNew);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("26. Integração real PGLite: falha de banco realiza requeue e falha de ACK recupera lote via lease sem perda nem regressão", async () => {
+    const { pg, sql } = await createPgliteProgressSql();
+    const origErr = console.error;
+    const origWarn = console.warn;
+    console.error = () => {};
+    console.warn = () => {};
+
+    try {
+      const t1 = redis.nowMs;
+      await recordProgressInRedis(
+        {
+          userKey: "u-rec",
+          episodeId: "ep-rec",
+          position: 610,
+          duration: 1500,
+          event: "pause",
+          updated_at: new Date(t1).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t1 },
+      );
+
+      // A. Falha simulada na camada SQL -> cron devolve 500 e faz requeue para prog:dirty
+      const failSqlRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => {
+            throw new Error("Simulated Neon temporary outage");
+          },
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, {
+              redisOverride: redis,
+              nowMs: t1 + 100,
+              batchId: "b-pg-fail",
+            }),
+          requeueProgressItems: (items, id) =>
+            requeueProgressItems(items, id, {
+              redisOverride: redis,
+              nowMs: t1 + 200,
+            }),
+        },
+      );
+      assert.equal(failSqlRes.status, 500);
+      assert.equal(redis.sets.get(PROGRESS_DIRTY_SET_KEY)?.has("u-rec|ep-rec"), true);
+
+      // B. Banco volta, grava no PGLite, mas ACK falha no Redis -> HTTP 200 com acked: false e lote preservado para lease recovery
+      const ackFailRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, {
+              redisOverride: redis,
+              nowMs: t1 + 1000,
+              batchId: "b-pg-ack-fail",
+            }),
+          ackDrainedProgress: async () => ({
+            acked: false,
+            reason: "redis_error",
+          }),
+        },
+      );
+      assert.equal(ackFailRes.status, 200);
+      const ackFailBody = (await ackFailRes.json()) as {
+        drained: number;
+        acked: boolean;
+        ackReason?: string;
+      };
+      assert.equal(ackFailBody.drained, 1);
+      assert.equal(ackFailBody.acked, false);
+      assert.equal(ackFailBody.ackReason, "redis_error");
+      assert.equal(redis.lists.has(`${PROGRESS_PROC_KEY_PREFIX}b-pg-ack-fail`), true);
+      assert.equal(redis.zsets.get(PROGRESS_LEASES_KEY)?.has("b-pg-ack-fail"), true);
+
+      // C. Lease expira -> próxima drenagem recupera b-pg-ack-fail e reexecuta UPSERT idempotente no PGLite com ACK ok
+      const afterLease = t1 + 1000 + PROGRESS_LEASE_TTL_MS + 1;
+      const recoveryRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, {
+              redisOverride: redis,
+              nowMs: afterLease,
+              batchId: "b-pg-recovered",
+            }),
+          ackDrainedProgress: (id) =>
+            ackDrainedProgress(id, {
+              redisOverride: redis,
+              nowMs: afterLease + 50,
+            }),
+        },
+      );
+      assert.equal(recoveryRes.status, 200);
+      const recBody = (await recoveryRes.json()) as { drained: number; acked: boolean };
+      assert.equal(recBody.drained, 1);
+      assert.equal(recBody.acked, true);
+      assert.equal(redis.lists.has(`${PROGRESS_PROC_KEY_PREFIX}b-pg-ack-fail`), false);
+      assert.equal(redis.lists.has(`${PROGRESS_PROC_KEY_PREFIX}b-pg-recovered`), false);
+
+      const persisted = await sql<{ position: number; duration: number }>`
+        SELECT "position", "duration"
+        FROM "progress"
+        WHERE "user_key" = 'u-rec' AND "episode_id" = 'ep-rec'
+      `;
+      assert.deepEqual(persisted, [{ position: 610, duration: 1500 }]);
+    } finally {
+      console.error = origErr;
+      console.warn = origWarn;
+      await pg.close();
+    }
+  });
+
+  it("27. Remapeamento seguro em PGLite preserva maior progresso/data na colisão e não perde oldEpId se gravação falhar", async () => {
+    const { pg, sql } = await createPgliteProgressSql();
+    try {
+      const olderTs = "2026-11-20T10:00:00.000Z";
+      const newerTs = "2026-11-25T15:30:00.000Z";
+
+      // Caso 1: colisão onde oldEpId tem posição maior (950s) porém timestamp mais antigo,
+      // e newEpId tem posição menor (300s) porém timestamp mais recente (ou vice-versa).
+      await sql`
+        INSERT INTO "progress" ("user_key", "episode_id", "position", "duration", "updated_at")
+        VALUES
+          ('u-map', 'ep-old', 950, 1400, ${olderTs}::timestamptz),
+          ('u-map', 'ep-new', 300, 1440, ${newerTs}::timestamptz)
+      `;
+
+      await remapSimpleProgressEpisodeIds(sql, [{ oldEpId: "ep-old", newEpId: "ep-new" }]);
+
+      const afterMerge = await sql<{
+        episode_id: string;
+        position: number;
+        duration: number;
+        updated_at: string;
+      }>`
+        SELECT "episode_id", "position", "duration", "updated_at"::text
+        FROM "progress"
+        WHERE "user_key" = 'u-map'
+      `;
+      assert.equal(afterMerge.length, 1);
+      assert.equal(afterMerge[0].episode_id, "ep-new");
+      assert.equal(afterMerge[0].position, 950);
+      assert.equal(afterMerge[0].duration, 1440);
+      assert.equal(new Date(afterMerge[0].updated_at).toISOString(), newerTs);
+
+      // Caso 2: simula falha na etapa de UPSERT -> oldEpId NÃO pode ter sido removido antes
+      await sql`
+        INSERT INTO "progress" ("user_key", "episode_id", "position", "duration", "updated_at")
+        VALUES ('u-fail-map', 'ep-old-2', 410, 1200, ${olderTs}::timestamptz)
+      `;
+
+      const failingWriteSql = (async (
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ) => {
+        const text = strings.join("?");
+        if (text.includes('INSERT INTO "progress"')) {
+          throw new Error("Simulated UPSERT failure");
+        }
+        return sql(strings, ...values);
+      }) as unknown as Sql;
+      failingWriteSql.query = sql.query;
+
+      await assert.rejects(() =>
+        remapSimpleProgressEpisodeIds(failingWriteSql, [
+          { oldEpId: "ep-old-2", newEpId: "ep-new-2" },
+        ]),
+      );
+
+      const intact = await sql<{ episode_id: string; position: number }>`
+        SELECT "episode_id", "position"
+        FROM "progress"
+        WHERE "user_key" = 'u-fail-map'
+      `;
+      assert.deepEqual(intact, [{ episode_id: "ep-old-2", position: 410 }]);
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("28. verifyCleanupCronSecret falha fechado em NODE_ENV=production e VERCEL_ENV=production sem CRON_SECRET", async () => {
+    await withTempEnv(
+      { NODE_ENV: "development", VERCEL_ENV: "production", CRON_SECRET: undefined },
+      async () => {
+        assert.equal(
+          verifyCleanupCronSecret(
+            new Request("http://localhost/api/cron/cleanup-progress"),
+          ),
+          false,
+        );
+      },
+    );
+    await withTempEnv(
+      { NODE_ENV: "production", VERCEL_ENV: undefined, CRON_SECRET: "cleanup-secret" },
+      async () => {
+        assert.equal(
+          verifyCleanupCronSecret(
+            new Request("http://localhost/api/cron/cleanup-progress", {
+              headers: { authorization: "Bearer cleanup-secret" },
+            }),
+          ),
+          true,
+        );
+      },
+    );
+  });
+
+  it("29. Métricas precisas do dreno no Neon (PGLite): fila vazia, inserções novas, atualizações e ACK não confirmado", async () => {
+    const { pg, sql } = await createPgliteProgressSql();
+    const origWarn = console.warn;
+    console.warn = () => {};
+
+    try {
+      const t0 = redis.nowMs;
+
+      // 1. Fila vazia
+      const emptyRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, { redisOverride: redis, nowMs: t0, batchId: "b-empty" }),
+        },
+      );
+      assert.equal(emptyRes.status, 200);
+      const emptyJson = (await emptyRes.json()) as Record<string, unknown>;
+      assert.deepEqual(emptyJson, {
+        drained: 0,
+        processed: 0,
+        inserted: 0,
+        updated: 0,
+        skipped: 0,
+        success: true,
+      });
+
+      // 2. Inserções novas (2 novos registros)
+      await recordProgressInRedis(
+        {
+          userKey: "u-m1",
+          episodeId: "ep-1",
+          position: 100,
+          duration: 1400,
+          event: "interval",
+          updated_at: new Date(t0).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 },
+      );
+      await recordProgressInRedis(
+        {
+          userKey: "u-m2",
+          episodeId: "ep-2",
+          position: 200,
+          duration: 1400,
+          event: "pause",
+          updated_at: new Date(t0).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 },
+      );
+
+      const insRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, { redisOverride: redis, nowMs: t0 + 100, batchId: "b-ins" }),
+          ackDrainedProgress: (id) =>
+            ackDrainedProgress(id, { redisOverride: redis, nowMs: t0 + 200 }),
+        },
+      );
+      assert.equal(insRes.status, 200);
+      const insJson = (await insRes.json()) as Record<string, unknown>;
+      assert.deepEqual(insJson, {
+        drained: 2,
+        processed: 2,
+        inserted: 2,
+        updated: 0,
+        skipped: 0,
+        success: true,
+        acked: true,
+      });
+
+      // 3. Lote misto: 2 atualizações (u-m1, u-m2) + 1 inserção nova (u-m3)
+      await recordProgressInRedis(
+        {
+          userKey: "u-m1",
+          episodeId: "ep-1",
+          position: 350,
+          duration: 1400,
+          event: "seek",
+          updated_at: new Date(t0 + 6000).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 + 6000 },
+      );
+      await recordProgressInRedis(
+        {
+          userKey: "u-m2",
+          episodeId: "ep-2",
+          position: 420,
+          duration: 1400,
+          event: "hide",
+          updated_at: new Date(t0 + 6000).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 + 6000 },
+      );
+      await recordProgressInRedis(
+        {
+          userKey: "u-m3",
+          episodeId: "ep-3",
+          position: 50,
+          duration: 1400,
+          event: "interval",
+          updated_at: new Date(t0 + 6000).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 + 6000 },
+      );
+
+      const mixRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, { redisOverride: redis, nowMs: t0 + 6100, batchId: "b-mix" }),
+          ackDrainedProgress: (id) =>
+            ackDrainedProgress(id, { redisOverride: redis, nowMs: t0 + 6200 }),
+        },
+      );
+      assert.equal(mixRes.status, 200);
+      const mixJson = (await mixRes.json()) as Record<string, unknown>;
+      assert.deepEqual(mixJson, {
+        drained: 3,
+        processed: 3,
+        inserted: 1,
+        updated: 2,
+        skipped: 0,
+        success: true,
+        acked: true,
+      });
+
+      // 4. Atualização pura com ACK não confirmado (acked: false, ackReason)
+      await recordProgressInRedis(
+        {
+          userKey: "u-m1",
+          episodeId: "ep-1",
+          position: 510,
+          duration: 1400,
+          event: "pause",
+          updated_at: new Date(t0 + 12_000).toISOString(),
+        },
+        { redisOverride: redis, nowMs: t0 + 12_000 },
+      );
+
+      const unackedRes = await handleDrainProgressRequest(
+        new Request("http://localhost/api/cron/drain-progress"),
+        {
+          verifyCronSecret: () => true,
+          getSql: async () => sql,
+          drainProgressFromQueue: (lim) =>
+            drainProgressFromQueue(lim, {
+              redisOverride: redis,
+              nowMs: t0 + 12_100,
+              batchId: "b-unacked",
+            }),
+          ackDrainedProgress: async () => ({
+            acked: false,
+            reason: "redis_error",
+          }),
+        },
+      );
+      assert.equal(unackedRes.status, 200);
+      const unackedJson = (await unackedRes.json()) as Record<string, unknown>;
+      assert.deepEqual(unackedJson, {
+        drained: 1,
+        processed: 1,
+        inserted: 0,
+        updated: 1,
+        skipped: 0,
+        success: true,
+        acked: false,
+        ackReason: "redis_error",
+      });
+    } finally {
+      console.warn = origWarn;
+      await pg.close();
+    }
+  });
+
+  it("30. Proteção contra evento fora de ordem (updated_at antigo) e paridade estrita entre Redis Lua e fallback em memória", async () => {
+    // Confirma que o script Lua real verifica updated_at ANTES de SET NX/HSET/SADD
+    const hgetIdx = RECORD_PROGRESS_SCRIPT.indexOf('HGET", KEYS[2], "updated_at"');
+    const setIdx = RECORD_PROGRESS_SCRIPT.indexOf('SET", KEYS[1]');
+    assert.ok(hgetIdx > -1 && setIdx > hgetIdx, "Lua deve validar updated_at antes de gravar rate limit");
+
+    const t0 = redis.nowMs;
+    const tNew = new Date(t0 + 10_000).toISOString();
+    const tOld = new Date(t0 + 2_000).toISOString();
+    const tEvenNewer = new Date(t0 + 11_000).toISOString();
+
+    // A. Caminho Redis: grava progresso mais recente (pause)
+    const rNew = await recordProgressInRedis(
+      {
+        userKey: "u-ooo",
+        episodeId: "ep-1",
+        position: 500,
+        duration: 1400,
+        event: "pause",
+        updated_at: tNew,
+      },
+      { redisOverride: redis, nowMs: t0 + 10_000 },
+    );
+    assert.equal(rNew.accepted, true);
+
+    // Eventos antigos (inclusive críticos hide/seek/pause e interval) NÃO sobrescrevem progresso mais novo
+    for (const staleEvent of ["interval", "pause", "seek", "hide"] as const) {
+      const rStale = await recordProgressInRedis(
+        {
+          userKey: "u-ooo",
+          episodeId: "ep-1",
+          position: 50,
+          duration: 1400,
+          event: staleEvent,
+          updated_at: tOld,
+        },
+        { redisOverride: redis, nowMs: t0 + 10_500 },
+      );
+      assert.equal(rStale.accepted, false, `Evento antigo ${staleEvent} não pode sobrescrever Redis`);
+    }
+
+    const afterStaleRedis = await getProgressFromRedis("u-ooo", "ep-1", { redisOverride: redis });
+    assert.deepEqual(afterStaleRedis, { position: 500, duration: 1400 });
+
+    // Evento crítico mais recente dentro dos 5s ainda é aceito e registrado em prog:dirty
+    const rHideNewer = await recordProgressInRedis(
+      {
+        userKey: "u-ooo",
+        episodeId: "ep-1",
+        position: 540,
+        duration: 1400,
+        event: "hide",
+        updated_at: tEvenNewer,
+      },
+      { redisOverride: redis, nowMs: t0 + 11_000 },
+    );
+    assert.equal(rHideNewer.accepted, true);
+    assert.equal(redis.sets.get(PROGRESS_DIRTY_SET_KEY)?.has("u-ooo|ep-1"), true);
+    assert.deepEqual(await getProgressFromRedis("u-ooo", "ep-1", { redisOverride: redis }), {
+      position: 540,
+      duration: 1400,
+    });
+
+    // B. Fallback em memória reproduz exatamente a mesma regra
+    await withTempEnv(
+      {
+        NODE_ENV: "development",
+        UPSTASH_REDIS_REST_URL: undefined,
+        UPSTASH_REDIS_REST_TOKEN: undefined,
+        HIKARI_PROGRESS_REQUIRE_REDIS: undefined,
+      },
+      async () => {
+        const mNew = await recordProgressInRedis(
+          {
+            userKey: "u-ooo-mem",
+            episodeId: "ep-1",
+            position: 600,
+            duration: 1400,
+            event: "pause",
+            updated_at: tNew,
+          },
+          { redisOverride: null, nowMs: t0 + 10_000 },
+        );
+        assert.equal(mNew.accepted, true);
+
+        const mStale = await recordProgressInRedis(
+          {
+            userKey: "u-ooo-mem",
+            episodeId: "ep-1",
+            position: 100,
+            duration: 1400,
+            event: "seek",
+            updated_at: tOld,
+          },
+          { redisOverride: null, nowMs: t0 + 10_500 },
+        );
+        assert.equal(mStale.accepted, false);
+
+        // Evento antigo não pode ativar bloqueio de rate limit para um novo interval de outro episódio
+        const mOtherEp = await recordProgressInRedis(
+          {
+            userKey: "u-ooo-mem",
+            episodeId: "ep-2",
+            position: 15,
+            duration: 1400,
+            event: "interval",
+            updated_at: tEvenNewer,
+          },
+          { redisOverride: null, nowMs: t0 + 11_000 },
+        );
+        assert.equal(mOtherEp.accepted, true);
+
+        assert.deepEqual(
+          await getProgressFromRedis("u-ooo-mem", "ep-1", { redisOverride: null }),
+          { position: 600, duration: 1400 },
+        );
       },
     );
   });

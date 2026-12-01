@@ -3419,9 +3419,18 @@ export const PROGRESS_LEASES_KEY = "prog:proc:leases";
 export const LEGACY_PROGRESS_QUEUE_KEY = "prog:queue";
 
 export const RECORD_PROGRESS_SCRIPT = `
-local rl = redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]), "NX")
-if not rl then
+local existingUpdatedAt = redis.call("HGET", KEYS[2], "updated_at")
+if existingUpdatedAt and existingUpdatedAt ~= "" and ARGV[5] < existingUpdatedAt then
   return 0
+end
+local isPeriodic = (ARGV[4] == "interval")
+if isPeriodic then
+  local rl = redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]), "NX")
+  if not rl then
+    return 0
+  end
+else
+  redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]))
 end
 redis.call("HSET", KEYS[2], "position", ARGV[2], "duration", ARGV[3], "event", ARGV[4], "updated_at", ARGV[5])
 redis.call("EXPIRE", KEYS[2], tonumber(ARGV[6]))
@@ -3827,8 +3836,10 @@ export async function recordProgressInRedis(
 ): Promise<{ accepted: boolean; storage?: "redis" | "memory" }> {
   const { userKey, episodeId, position, duration, event } = payload;
   const nowMs = options?.nowMs ?? Date.now();
-  const nowIso = payload.updated_at || new Date(nowMs).toISOString();
-  const rlKey = `prog:rl:${userKey}`;
+  const parsedUpdatedMs = payload.updated_at ? Date.parse(payload.updated_at) : NaN;
+  const effectiveUpdatedMs = Number.isFinite(parsedUpdatedMs) ? parsedUpdatedMs : nowMs;
+  const nowIso = new Date(effectiveUpdatedMs).toISOString();
+  const rlKey = `prog:rl:${userKey}:${episodeId}`;
   const hashKey = `prog:${userKey}:${episodeId}`;
   const queueVal = `${userKey}|${episodeId}`;
   const access = resolveProgressRedisAccess(options?.redisOverride);
@@ -3872,11 +3883,20 @@ export async function recordProgressInRedis(
     );
   }
 
-  const lastTime = inMemoryRateLimit.get(userKey) || 0;
-  if (nowMs - lastTime < 5000) {
+  const existingMem = inMemoryProgressStore.get(hashKey);
+  if (existingMem?.updated_at) {
+    const existingMs = Date.parse(existingMem.updated_at);
+    if (Number.isFinite(existingMs) && effectiveUpdatedMs < existingMs) {
+      return { accepted: false, storage: "memory" };
+    }
+  }
+
+  const rlMemKey = `${userKey}|${episodeId}`;
+  const lastTime = inMemoryRateLimit.get(rlMemKey);
+  if (event === "interval" && lastTime !== undefined && nowMs - lastTime < 5000) {
     return { accepted: false, storage: "memory" };
   }
-  inMemoryRateLimit.set(userKey, nowMs);
+  inMemoryRateLimit.set(rlMemKey, nowMs);
   inMemoryProgressStore.set(hashKey, {
     position: String(position),
     duration: String(duration),
