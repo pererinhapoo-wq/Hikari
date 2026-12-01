@@ -26,15 +26,23 @@ jobs:
           fi
 
           echo "Iniciando requisicao HTTP para o dreno de progresso..."
-          http_code=""
-          if ! http_code=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+          
+          HTTP_CODE_FILE=$(mktemp)
+          
+          if ! curl --silent --show-error \
+            --connect-timeout 10 \
+            --max-time 30 \
             --output /dev/null \
             --write-out "%{http_code}" \
             -X POST "https://hikaritv.cc.cd/api/cron/drain-progress" \
-            -H "Authorization: Bearer $CRON_SECRET"); then
+            -H "Authorization: Bearer $CRON_SECRET" > "$HTTP_CODE_FILE"; then
             echo "Erro: Falha de conexao, DNS ou timeout ao contatar o endpoint de dreno."
+            rm -f "$HTTP_CODE_FILE"
             exit 1
           fi
+
+          http_code=$(cat "$HTTP_CODE_FILE")
+          rm -f "$HTTP_CODE_FILE"
 
           echo "HTTP Status recebido: $http_code"
 
