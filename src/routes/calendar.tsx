@@ -208,7 +208,7 @@ export const Route = createFileRoute("/calendar")({
 });
 
 /* =========================================================
-   COMPONENTE DO CARD DE ANIME NO CALENDÁRIO (~15% MAIS COMPACTO)
+   COMPONENTE DO CARD DE ANIME NO CALENDÁRIO (ALINHAMENTO UNIFORME)
 ========================================================= */
 
 function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
@@ -245,10 +245,10 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
       to="/anime/$id"
       params={{ id: targetAnimeParam }}
       onClick={triggerMonetagSmartLinkOnNavigationClick}
-      className="group relative flex flex-col w-full overflow-hidden rounded-xl border border-purple-500/18 bg-[#0d0c16] p-1.5 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#141022] hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
+      className="group relative flex flex-col h-full w-full overflow-hidden rounded-xl border border-purple-500/18 bg-[#0d0c16] p-1.5 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#141022] hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
     >
       {/* Imagem de Capa */}
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-[#08070d]">
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-[#08070d] shrink-0">
         <HikariImage
           src={cover ? coverAttrs.src : null}
           srcSet={cover ? coverAttrs.srcSet : undefined}
@@ -278,24 +278,29 @@ function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
 
       {/* Informações do Anime */}
       <div className="flex min-w-0 flex-1 flex-col justify-between pt-1.5">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-1 min-w-0">
+        <div className="min-w-0 space-y-1">
+          {/* Badge de Episódio com altura fixa */}
+          <div className="flex items-center min-h-[18px]">
             {typeof item.episode === "number" && item.episode > 0 && (
-              <span className="inline-flex items-center rounded border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 font-inter text-[9px] font-semibold text-purple-300 shrink-0">
+              <span className="inline-flex items-center rounded border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 font-inter text-[9px] font-semibold text-purple-300 shrink-0 leading-none">
                 Ep. {item.episode}
               </span>
             )}
           </div>
 
-          <h3
-            className="mt-1 line-clamp-2 font-outfit text-xs font-semibold text-fg leading-snug transition-colors group-hover:text-purple-300 break-words"
-            title={title}
-          >
-            {title}
-          </h3>
+          {/* Título com altura fixa para exatamente duas linhas */}
+          <div className="h-[2.5rem] flex items-start overflow-hidden">
+            <h3
+              className="line-clamp-2 font-outfit text-xs font-semibold text-fg leading-snug transition-colors group-hover:text-purple-300 break-words text-left w-full"
+              title={title}
+            >
+              {title}
+            </h3>
+          </div>
         </div>
 
-        <div className="mt-1 border-t border-white/5 pt-1 font-inter text-[9px] text-muted truncate">
+        {/* Gêneros com região inferior fixa */}
+        <div className="mt-1 border-t border-white/5 pt-1 font-inter text-[9px] text-muted truncate h-[18px] flex items-center text-left">
           {item.media.genres && item.media.genres.length > 0
             ? item.media.genres.slice(0, 2).join(" • ")
             : item.media.format || "Anime"}
@@ -401,7 +406,7 @@ function DayCarouselSection({
           className="rail -mx-4 px-4 sm:-mx-6 sm:px-6 gap-2.5 sm:gap-3.5 md:gap-4 py-2 overscroll-x-contain select-none cursor-grab touch-pan-y"
         >
           {items.map((item) => (
-            <div key={item.id} className="w-[130px] sm:w-[150px] md:w-[165px] shrink-0">
+            <div key={item.id} className="w-[130px] sm:w-[150px] md:w-[165px] shrink-0 flex">
               <CalendarAnimeCard item={item} />
             </div>
           ))}
