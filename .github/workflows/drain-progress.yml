@@ -20,9 +20,49 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "Versao do curl no runner:"
+          curl --version | head -n 2
+
           if [ -z "${CRON_SECRET:-}" ]; then
-            echo "Erro: CRON_SECRET nao esta configurado nos GitHub Actions Secrets."
+            echo "Erro: CRON_SECRET esta vazio ou nao configurado nos GitHub Actions Secrets."
             exit 1
+          fi
+
+          secret_bytes=$(printf '%s' "$CRON_SECRET" | wc -c | tr -d '[:space:]')
+          echo "Diagnostico CRON_SECRET: definido (nao vazio), tamanho em bytes: $secret_bytes"
+
+          lf_count=$(printf '%s' "$CRON_SECRET" | wc -l | tr -d '[:space:]')
+          cr_count=$(printf '%s' "$CRON_SECRET" | tr -cd '\r' | wc -c | tr -d '[:space:]')
+          other_ctrl_count=$(printf '%s' "$CRON_SECRET" | LC_ALL=C tr -d '\r\n' | LC_ALL=C tr -cd '[:cntrl:]' | wc -c | tr -d '[:space:]')
+          space_count=$(printf '%s' "$CRON_SECRET" | tr -cd ' ' | wc -c | tr -d '[:space:]')
+
+          has_secret_format_issue=0
+          if [ "$cr_count" -gt 0 ]; then
+            echo "Diagnostico CRON_SECRET: contem caractere CR (carriage return)."
+            has_secret_format_issue=1
+          fi
+          if [ "$lf_count" -gt 0 ]; then
+            echo "Diagnostico CRON_SECRET: contem caractere LF (quebra de linha)."
+            has_secret_format_issue=1
+          fi
+          if [ "$other_ctrl_count" -gt 0 ]; then
+            echo "Diagnostico CRON_SECRET: contem outros caracteres de controle."
+            has_secret_format_issue=1
+          fi
+          if [ "$space_count" -gt 0 ]; then
+            echo "Diagnostico CRON_SECRET: contem espaco(s) inesperado(s)."
+            has_secret_format_issue=1
+          fi
+          if [[ "$CRON_SECRET" =~ ^[[:space:]] ]]; then
+            echo "Diagnostico CRON_SECRET: contem espacamento no inicio."
+            has_secret_format_issue=1
+          fi
+          if [[ "$CRON_SECRET" =~ [[:space:]]$ ]]; then
+            echo "Diagnostico CRON_SECRET: contem espacamento no final."
+            has_secret_format_issue=1
+          fi
+          if [ "$has_secret_format_issue" -eq 0 ]; then
+            echo "Diagnostico CRON_SECRET: nenhum caractere de controle, CR, LF ou espaco detectado."
           fi
 
           echo "Iniciando requisicao HTTP para o dreno de progresso..."
@@ -30,15 +70,25 @@ jobs:
           HTTP_CODE_FILE=$(mktemp)
           trap 'rm -f "${HTTP_CODE_FILE:-}"' EXIT
 
-          if ! curl --silent --show-error \
-            --connect-timeout 10 \
-            --max-time 30 \
-            --output /dev/null \
-            --write-out "%{http_code}" \
-            -X POST "https://hikaritv.cc.cd/api/cron/drain-progress" \
-            -H "Authorization: Bearer $CRON_SECRET" > "$HTTP_CODE_FILE"; then
-            echo "Erro: Falha de transporte ao contatar o endpoint de dreno (conexao, DNS, TLS ou timeout)."
-            exit 1
+          auth_header="Authorization: Bearer ${CRON_SECRET}"
+          curl_args=(
+            "--silent"
+            "--show-error"
+            "--connect-timeout" "10"
+            "--max-time" "30"
+            "--output" "/dev/null"
+            "--write-out" "%{http_code}"
+            "--request" "POST"
+            "--header" "$auth_header"
+            "https://hikaritv.cc.cd/api/cron/drain-progress"
+          )
+
+          curl_exit=0
+          curl "${curl_args[@]}" > "$HTTP_CODE_FILE" || curl_exit=$?
+
+          if [ "$curl_exit" -ne 0 ]; then
+            echo "Erro: Falha na chamada curl (codigo de saida curl: $curl_exit)."
+            exit "$curl_exit"
           fi
 
           http_code=$(cat "$HTTP_CODE_FILE")
