@@ -68,7 +68,8 @@ jobs:
           echo "Iniciando requisicao HTTP para o dreno de progresso..."
 
           HTTP_CODE_FILE=$(mktemp)
-          trap 'rm -f "${HTTP_CODE_FILE:-}"' EXIT
+          RESP_BODY_FILE=$(mktemp)
+          trap 'rm -f "${HTTP_CODE_FILE:-}" "${RESP_BODY_FILE:-}"' EXIT
 
           auth_header="Authorization: Bearer ${CRON_SECRET}"
           curl_args=(
@@ -76,7 +77,7 @@ jobs:
             "--show-error"
             "--connect-timeout" "10"
             "--max-time" "30"
-            "--output" "/dev/null"
+            "--output" "$RESP_BODY_FILE"
             "--write-out" "%{http_code}"
             "--request" "POST"
             "--header" "$auth_header"
@@ -104,5 +105,73 @@ jobs:
             echo "Erro: Endpoint de dreno retornou status HTTP nao esperado ($http_code)."
             exit 1
           fi
+
+          python3 - "$RESP_BODY_FILE" <<'PY'
+          import json
+          import sys
+
+          ALLOWED_FIELDS = (
+              "drained",
+              "inserted",
+              "success",
+              "acked",
+              "ackReason",
+              "missingHashes",
+              "malformedEntries",
+          )
+
+          def format_val(v):
+              if isinstance(v, bool):
+                  return "true" if v else "false"
+              if isinstance(v, (int, float)):
+                  return str(v)
+              if isinstance(v, str):
+                  clean = "".join(ch for ch in v if 32 <= ord(ch) <= 126)[:64]
+                  return clean if clean else "(vazio)"
+              if v is None:
+                  return "null"
+              return "(tipo nao escalar)"
+
+          body_path = sys.argv[1]
+          with open(body_path, "r", encoding="utf-8", errors="replace") as f:
+              raw = f.read()
+
+          if not raw.strip():
+              print("Diagnostico resposta HTTP 200: corpo da resposta vazio (nao e JSON valido).")
+              sys.exit(0)
+
+          try:
+              data = json.loads(raw)
+          except Exception:
+              print("Diagnostico resposta HTTP 200: corpo da resposta nao e JSON valido.")
+              sys.exit(0)
+
+          if not isinstance(data, dict):
+              print("Diagnostico resposta HTTP 200: JSON valido, mas nao e um objeto esperado.")
+              sys.exit(0)
+
+          print("Metricas do dreno (campos confirmados):")
+          for field in ALLOWED_FIELDS:
+              if field in data:
+                  print(f"  - {field}: {format_val(data[field])}")
+              else:
+                  print(f"  - {field}: nao retornado")
+
+          drained = data.get("drained")
+          missing = data.get("missingHashes")
+          malformed = data.get("malformedEntries")
+          is_num_drained = isinstance(drained, (int, float)) and not isinstance(drained, bool)
+          missing_n = missing if isinstance(missing, (int, float)) and not isinstance(missing, bool) else 0
+          malformed_n = malformed if isinstance(malformed, (int, float)) and not isinstance(malformed, bool) else 0
+
+          if is_num_drained and drained == 0 and (missing_n > 0 or malformed_n > 0):
+              print("Resumo do dreno: lote sem itens validos persistidos (apenas hashes ausentes ou entradas malformadas).")
+          elif is_num_drained and drained == 0:
+              print("Resumo do dreno: fila vazia (0 eventos drenados).")
+          elif is_num_drained and drained > 0:
+              print(f"Resumo do dreno: drenagem processada ({int(drained)} evento(s) drenado(s)).")
+          else:
+              print("Resumo do dreno: campo 'drained' ausente ou invalido na resposta.")
+          PY
 
           echo "Dreno executado com sucesso (HTTP 200)."
