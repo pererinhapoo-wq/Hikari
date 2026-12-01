@@ -1366,8 +1366,8 @@ export async function resolveReregistrationTargetId(
   const kitsuId = parsePositiveIntId(input.kitsuId);
   const normTitles = collectNormalizedTitles(input);
 
-  // 1. Check exact active ID match
-  if (requestedId) {
+  // 1. Check exact active ID match (skip if requestedId is a temporary/local client ID)
+  if (requestedId && !requestedId.startsWith("local-") && !requestedId.startsWith("temp-")) {
     const activeExact = await sql<CatalogAnimeIdentityRow>`
       SELECT "id", "title", "anilistId", "malId", "kitsuId",
              "titleRomaji", "titleEnglish", "titleNative",
