@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { isExternalEpisodeId } from "@/lib/episode-id";
 
 export type EpisodeHistoryEntry = {
   episodeId: string;
@@ -48,6 +49,7 @@ export type CatalogAnimeIdAliasRow = {
 
 export type IdentityMatchInput = {
   id?: string | null;
+  requestedId?: string | null;
   serverCatalogId?: string | null;
   anilistId?: number | null;
   malId?: number | null;
@@ -59,6 +61,8 @@ export type IdentityMatchInput = {
   format?: string | null;
   year?: number | null;
   isDubbed?: boolean | null;
+  duplicateOfId?: string | null;
+  duplicate_of_id?: string | null;
 };
 
 export type CanonicalLookupResult = {
@@ -118,13 +122,32 @@ export function isDubbedTitleText(title: string | null | undefined): boolean {
 }
 
 export function inferIsDubbedFromTitles(input: {
+  id?: string | null;
+  requestedId?: string | null;
   title?: string | null;
   titleRomaji?: string | null;
   titleEnglish?: string | null;
   titleNative?: string | null;
   isDubbed?: boolean | null;
+  duplicateOfId?: string | null;
+  duplicate_of_id?: string | null;
 }): boolean | null {
   if (typeof input.isDubbed === "boolean") return input.isDubbed;
+  const dupOf =
+    typeof input.duplicateOfId === "string"
+      ? input.duplicateOfId.trim()
+      : typeof input.duplicate_of_id === "string"
+        ? input.duplicate_of_id.trim()
+        : "";
+  const ownId =
+    typeof input.id === "string" && input.id.trim()
+      ? input.id.trim()
+      : typeof input.requestedId === "string"
+        ? input.requestedId.trim()
+        : "";
+  if (dupOf && dupOf !== ownId) {
+    return true;
+  }
   const texts = [
     input.title,
     input.titleRomaji,
@@ -292,22 +315,20 @@ export function rowIsDubbed(row: {
   titleNative?: string | null;
   duplicate_of_id?: string | null;
   duplicateOfId?: string | null;
+  isDubbed?: boolean | null;
+  is_dubbed?: boolean | null;
 }): boolean {
-  const dupOf =
-    typeof row.duplicate_of_id === "string"
-      ? row.duplicate_of_id.trim()
-      : typeof row.duplicateOfId === "string"
-        ? row.duplicateOfId.trim()
-        : "";
-  if (dupOf && dupOf !== (row.id?.trim() || "")) {
-    return true;
-  }
+  if (typeof row.isDubbed === "boolean") return row.isDubbed;
+  if (typeof row.is_dubbed === "boolean") return row.is_dubbed;
   return Boolean(
     inferIsDubbedFromTitles({
+      id: row.id,
       title: row.title,
       titleRomaji: row.titleRomaji,
       titleEnglish: row.titleEnglish,
       titleNative: row.titleNative,
+      duplicateOfId: row.duplicateOfId,
+      duplicate_of_id: row.duplicate_of_id,
     }),
   );
 }
@@ -366,6 +387,87 @@ export function mergeEpisodeHistory(
   return Array.from(byEpisodeId.values());
 }
 
+export function parseSyntheticEpisodeId(
+  episodeId: string | null | undefined,
+): { animeId: string; number: number } | null {
+  if (typeof episodeId !== "string") return null;
+  const trimmed = episodeId.trim();
+  if (!trimmed || isExternalEpisodeId(trimmed)) return null;
+  const match = /^(.+)-ep-(\d+)$/.exec(trimmed);
+  if (!match) return null;
+  const animeId = match[1]?.trim() ?? "";
+  const number = Number.parseInt(match[2] ?? "", 10);
+  if (
+    !animeId ||
+    !Number.isSafeInteger(number) ||
+    number < 0 ||
+    /^(?:kitsu|mal|anilist|ep)$/i.test(animeId)
+  ) {
+    return null;
+  }
+  return { animeId, number };
+}
+
+type SyntheticCatalogEpisodeRow = {
+  id: string;
+  animeId?: string;
+  seasonNumber: number | null;
+  number: number;
+};
+
+function buildUnambiguousSyntheticNumberMap<T extends SyntheticCatalogEpisodeRow>(
+  episodes: T[],
+  episodeHistory: EpisodeHistoryEntry[] = [],
+  declaredSeasonNumbers: Iterable<number> = [],
+): Map<number, T> {
+  const byNumber = new Map<number, T[]>();
+  const distinctSeasons = new Set<number>();
+
+  for (const s of declaredSeasonNumbers) {
+    if (Number.isFinite(s) && s > 0) {
+      distinctSeasons.add(Math.trunc(s));
+    }
+  }
+  for (const ep of episodes) {
+    const s = Math.trunc(Number(ep.seasonNumber ?? 1));
+    const n = Math.trunc(Number(ep.number));
+    distinctSeasons.add(s);
+    const list = byNumber.get(n) ?? [];
+    list.push(ep);
+    byNumber.set(n, list);
+  }
+  const histSeasonsByNumber = new Map<number, Set<number>>();
+  for (const entry of episodeHistory) {
+    distinctSeasons.add(entry.seasonNumber);
+    const set = histSeasonsByNumber.get(entry.number) ?? new Set<number>();
+    set.add(entry.seasonNumber);
+    histSeasonsByNumber.set(entry.number, set);
+  }
+
+  const out = new Map<number, T>();
+  for (const [num, list] of byNumber.entries()) {
+    if (list.length !== 1) continue;
+    const ep = list[0];
+    const epSeason = Math.trunc(Number(ep.seasonNumber ?? 1));
+    const histSeasons = histSeasonsByNumber.get(num);
+    if (histSeasons) {
+      let hasDifferentSeason = false;
+      for (const hs of histSeasons) {
+        if (hs !== epSeason) {
+          hasDifferentSeason = true;
+          break;
+        }
+      }
+      if (hasDifferentSeason) continue;
+    }
+    if (epSeason !== 1 && distinctSeasons.size > 1) {
+      continue;
+    }
+    out.set(num, ep);
+  }
+  return out;
+}
+
 export function extractIdentityFromSnapshot(
   snapshot: unknown,
   fallbackId?: string | null,
@@ -395,9 +497,16 @@ export function extractIdentityFromSnapshot(
     typeof obj.serverCatalogId === "string" && obj.serverCatalogId.trim()
       ? obj.serverCatalogId.trim()
       : null;
+  const duplicateOfId =
+    typeof obj.duplicateOfId === "string" && obj.duplicateOfId.trim()
+      ? obj.duplicateOfId.trim()
+      : typeof obj.duplicate_of_id === "string" && obj.duplicate_of_id.trim()
+        ? obj.duplicate_of_id.trim()
+        : null;
+  const resolvedId = serverCatalogId ?? fallbackId ?? undefined;
 
   return {
-    id: serverCatalogId ?? fallbackId ?? undefined,
+    id: resolvedId,
     serverCatalogId,
     anilistId,
     malId,
@@ -408,12 +517,18 @@ export function extractIdentityFromSnapshot(
     titleNative,
     format,
     year,
-    isDubbed: inferIsDubbedFromTitles({
-      title,
-      titleRomaji,
-      titleEnglish,
-      titleNative,
-    }),
+    duplicateOfId,
+    isDubbed:
+      typeof obj.isDubbed === "boolean"
+        ? obj.isDubbed
+        : inferIsDubbedFromTitles({
+            id: resolvedId,
+            title,
+            titleRomaji,
+            titleEnglish,
+            titleNative,
+            duplicateOfId,
+          }),
   };
 }
 
@@ -793,14 +908,88 @@ async function matchActiveCatalogByTitleAndAttributes(
   return { match: null, ambiguous: false };
 }
 
-/**
- * Finds archived tombstones in `catalog_anime_id_alias` (`current_id IS NULL`)
- * matching external IDs or unambiguous compatible title+format+year+isDubbed.
- */
-export async function findMatchingTombstoneAliases(
+type ComparableExternalCandidate = {
+  id: string;
+  anilistId: number | null;
+  malId: number | null;
+  kitsuId: number | null;
+  format: string | null;
+  year: number | null;
+  titleNorm: string;
+  isDubbed: boolean;
+};
+
+function hasExternalIdConflict(
+  a: { anilistId?: number | null; malId?: number | null; kitsuId?: number | null },
+  b: { anilistId?: number | null; malId?: number | null; kitsuId?: number | null },
+): boolean {
+  const aAnilist = parsePositiveIntId(a.anilistId);
+  const bAnilist = parsePositiveIntId(b.anilistId);
+  if (aAnilist !== null && bAnilist !== null && aAnilist !== bAnilist) return true;
+
+  const aMal = parsePositiveIntId(a.malId);
+  const bMal = parsePositiveIntId(b.malId);
+  if (aMal !== null && bMal !== null && aMal !== bMal) return true;
+
+  const aKitsu = parsePositiveIntId(a.kitsuId);
+  const bKitsu = parsePositiveIntId(b.kitsuId);
+  if (aKitsu !== null && bKitsu !== null && aKitsu !== bKitsu) return true;
+
+  return false;
+}
+
+function sharesAnyExternalId(
+  a: { anilistId?: number | null; malId?: number | null; kitsuId?: number | null },
+  b: { anilistId?: number | null; malId?: number | null; kitsuId?: number | null },
+): boolean {
+  const aAnilist = parsePositiveIntId(a.anilistId);
+  const bAnilist = parsePositiveIntId(b.anilistId);
+  if (aAnilist !== null && bAnilist !== null && aAnilist === bAnilist) return true;
+
+  const aMal = parsePositiveIntId(a.malId);
+  const bMal = parsePositiveIntId(b.malId);
+  if (aMal !== null && bMal !== null && aMal === bMal) return true;
+
+  const aKitsu = parsePositiveIntId(a.kitsuId);
+  const bKitsu = parsePositiveIntId(b.kitsuId);
+  if (aKitsu !== null && bKitsu !== null && aKitsu === bKitsu) return true;
+
+  return false;
+}
+
+function areExternalIdentityCandidatesConflicting(
+  candidates: ComparableExternalCandidate[],
+): boolean {
+  if (candidates.length <= 1) return false;
+  for (let i = 0; i < candidates.length; i++) {
+    for (let j = i + 1; j < candidates.length; j++) {
+      const a = candidates[i];
+      const b = candidates[j];
+      if (a.isDubbed !== b.isDubbed) return true;
+      if (hasExternalIdConflict(a, b)) return true;
+      if (!areFormatsCompatible(a.format, b.format)) return true;
+      if (!areYearsCompatible(a.year, b.year)) return true;
+      const aHasAnyExt = a.anilistId !== null || a.malId !== null || a.kitsuId !== null;
+      const bHasAnyExt = b.anilistId !== null || b.malId !== null || b.kitsuId !== null;
+      if (aHasAnyExt && bHasAnyExt && !sharesAnyExternalId(a, b)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function findMatchingTombstoneAliasesDetailed(
   sql: Sql,
   input: IdentityMatchInput,
-): Promise<CatalogAnimeIdAliasRow[]> {
+): Promise<{
+  matches: CatalogAnimeIdAliasRow[];
+  extMatched: CatalogAnimeIdAliasRow[];
+  titleMatched: CatalogAnimeIdAliasRow[];
+  extConflict: boolean;
+  titleConflict: boolean;
+  conflictingCandidateIds: string[];
+}> {
   const anilistId = parsePositiveIntId(input.anilistId);
   const malId = parsePositiveIntId(input.malId);
   const kitsuId = parsePositiveIntId(input.kitsuId);
@@ -817,6 +1006,7 @@ export async function findMatchingTombstoneAliases(
   `;
 
   const extMatched: CatalogAnimeIdAliasRow[] = [];
+  const extConflictingRows: CatalogAnimeIdAliasRow[] = [];
   const titleMatched: CatalogAnimeIdAliasRow[] = [];
   const normSet = new Set(normTitles);
 
@@ -831,7 +1021,16 @@ export async function findMatchingTombstoneAliases(
       (kitsuId !== null && row.kitsu_id === kitsuId);
 
     if (extMatch) {
-      extMatched.push(row);
+      if (
+        hasExternalIdConflict(
+          { anilistId, malId, kitsuId },
+          { anilistId: row.anilist_id, malId: row.mal_id, kitsuId: row.kitsu_id },
+        )
+      ) {
+        extConflictingRows.push(row);
+      } else {
+        extMatched.push(row);
+      }
       continue;
     }
 
@@ -861,8 +1060,41 @@ export async function findMatchingTombstoneAliases(
     }
   }
 
-  if (extMatched.length > 0) {
-    return extMatched;
+  if (extMatched.length > 0 || extConflictingRows.length > 0) {
+    const extComparable: ComparableExternalCandidate[] = extMatched.map((r) => ({
+      id: r.old_id,
+      anilistId: parsePositiveIntId(r.anilist_id),
+      malId: parsePositiveIntId(r.mal_id),
+      kitsuId: parsePositiveIntId(r.kitsu_id),
+      format: r.format,
+      year: parseNullableYear(r.year),
+      titleNorm: r.title_norm ? normalizeIdentityTitle(r.title_norm) : "",
+      isDubbed: Boolean(r.is_dubbed),
+    }));
+    const hasConflict =
+      (extConflictingRows.length > 0 && extMatched.length === 0) ||
+      areExternalIdentityCandidatesConflicting(extComparable);
+    if (hasConflict) {
+      const conflictingIds = Array.from(
+        new Set([...extMatched, ...extConflictingRows].map((r) => r.old_id)),
+      );
+      return {
+        matches: [],
+        extMatched: [],
+        titleMatched: [],
+        extConflict: true,
+        titleConflict: false,
+        conflictingCandidateIds: conflictingIds,
+      };
+    }
+    return {
+      matches: extMatched,
+      extMatched,
+      titleMatched: [],
+      extConflict: false,
+      titleConflict: false,
+      conflictingCandidateIds: [],
+    };
   }
 
   // Only return title-matched tombstones if they don't represent multiple conflicting identities
@@ -870,16 +1102,50 @@ export async function findMatchingTombstoneAliases(
     const distinctExternalKeys = new Set(
       titleMatched
         .map((r) =>
-          [r.anilist_id ?? "", r.mal_id ?? "", r.kitsu_id ?? "", normalizeCatalogFormat(r.format), r.year ?? ""].join("|"),
+          [
+            r.anilist_id ?? "",
+            r.mal_id ?? "",
+            r.kitsu_id ?? "",
+            normalizeCatalogFormat(r.format),
+            r.year ?? "",
+            r.is_dubbed ? "dub" : "sub",
+          ].join("|"),
         )
-        .filter((k) => k !== "||||"),
+        .filter((k) => k !== "|||||sub" && k !== "|||||dub"),
     );
-    if (distinctExternalKeys.size > 1) {
-      return [];
+    const distinctDubStates = new Set(titleMatched.map((r) => Boolean(r.is_dubbed)));
+    if (distinctExternalKeys.size > 1 || distinctDubStates.size > 1) {
+      return {
+        matches: [],
+        extMatched: [],
+        titleMatched: [],
+        extConflict: false,
+        titleConflict: true,
+        conflictingCandidateIds: Array.from(new Set(titleMatched.map((r) => r.old_id))),
+      };
     }
   }
 
-  return titleMatched;
+  return {
+    matches: titleMatched,
+    extMatched: [],
+    titleMatched,
+    extConflict: false,
+    titleConflict: false,
+    conflictingCandidateIds: [],
+  };
+}
+
+/**
+ * Finds archived tombstones in `catalog_anime_id_alias` (`current_id IS NULL`)
+ * matching external IDs or unambiguous compatible title+format+year+isDubbed.
+ */
+export async function findMatchingTombstoneAliases(
+  sql: Sql,
+  input: IdentityMatchInput,
+): Promise<CatalogAnimeIdAliasRow[]> {
+  const detailed = await findMatchingTombstoneAliasesDetailed(sql, input);
+  return detailed.matches;
 }
 
 /**
@@ -905,7 +1171,7 @@ export async function findCanonicalCatalogAnime(
         typeof input.serverCatalogId === "string"
           ? input.serverCatalogId.trim()
           : "",
-      ].filter(Boolean),
+      ].filter((id) => Boolean(id) && id.toLowerCase() !== "new"),
     ),
   );
 
@@ -957,7 +1223,7 @@ export async function findCanonicalCatalogAnime(
     }
   }
 
-  if (rawId) {
+  if (rawId && rawId.toLowerCase() !== "new") {
     const chain = await resolveAliasChainTarget(sql, rawId);
     visitedChainIds = chain.visitedIds;
 
@@ -1187,9 +1453,11 @@ export async function resolveAnimeCandidateIdsFromDb(
   if (lookup.canonicalId && lookup.row) {
     ids.add(lookup.canonicalId);
     for (const a of lookup.aliasIds) ids.add(a);
-    if (lookup.row.anilistId) ids.add(String(lookup.row.anilistId));
-    if (lookup.row.malId) ids.add(String(lookup.row.malId));
-    if (lookup.row.kitsuId) ids.add(String(lookup.row.kitsuId));
+    if (!rowIsDubbed(lookup.row)) {
+      if (lookup.row.anilistId) ids.add(String(lookup.row.anilistId));
+      if (lookup.row.malId) ids.add(String(lookup.row.malId));
+      if (lookup.row.kitsuId) ids.add(String(lookup.row.kitsuId));
+    }
     return {
       canonicalId: lookup.canonicalId,
       candidateIds: Array.from(ids),
@@ -1345,18 +1613,22 @@ export type ReregistrationTargetResolution = {
   matchedBy: "active_id" | "active_alias" | "active_external" | "active_title" | "archived_reuse" | "tombstone_reuse" | "new";
   sourceOldIds: string[];
   mergedEpisodeHistory: EpisodeHistoryEntry[];
+  ambiguous?: boolean;
+  conflictingCandidateIds?: string[];
 };
 
 /**
- * Detects temporary or client-side placeholder anime IDs that must not be directly
- * matched or persisted as definitive primary keys when resolving anime identity.
- * Handles:
- * - "local-*" (admin editor local state, e.g. local-UUID)
- * - "temp-*" (ephemeral preview state, e.g. temp-timestamp)
- * - "new" (route parameter placeholder)
- * - empty or whitespace-only strings
- * Legitimate UUIDs (e.g. "f1d063f5-cf66-4729-aab7-d2c3cc807c25") and standard slugs
- * do not match and are treated as persistent IDs.
+ * Classifica sintaticamente formatos de IDs temporários e de rascunho de interface:
+ * - "local-*" (rascunho/estado local do editor, ex.: local-UUID)
+ * - "temp-*" (estado volátil de preview, ex.: temp-timestamp)
+ * - "new" (marcador de rota de criação)
+ * - strings vazias ou apenas espaços
+ *
+ * NOTA DE ARQUITETURA:
+ * Esta função é um classificador sintático de formato de string.
+ * Na resolução canônica de banco de dados, a existência real de um registro ativo
+ * em catalog_anime sempre tem precedência sobre o prefixo: se "local-123" já existe
+ * persistido no catálogo, é reconhecido como identidade válida persistente e preservado em todas as edições.
  */
 export function isTemporaryAnimeId(id: unknown): boolean {
   if (typeof id !== "string") return false;
@@ -1368,24 +1640,41 @@ export function isTemporaryAnimeId(id: unknown): boolean {
 /**
  * Resolves the canonical internal ID to use when an admin creates, saves, or imports an anime.
  * Order of precedence:
- * 1. Existing active `catalog_anime` (exact ID, alias chain, external ID with same sub/dub version, or unambiguous title+format+year+isDubbed).
- * 2. Archived `catalog_anime` (`archived_at IS NOT NULL`) matching ID, external ID, or unambiguous title+format+year+isDubbed — reuses original ID when safe & compatible!
- * 3. Historical tombstone in `catalog_anime_id_alias` (`current_id IS NULL`) — reuses original ID when safe & not held by another active anime.
- * 4. Otherwise keeps `requestedId`.
+ * 1. Se o ID recebido existe como registro ativo no catálogo (inclusive local-* persistido), reutilizá-lo imediatamente.
+ * 2. Se for temporário/inexistente no banco: procurar aliases, identificadores externos ou título via findCanonicalCatalogAnime.
+ * 3. Correspondência EXATA por identificadores externos (AniList/MAL/Kitsu) em registros arquivados OU tombstones (catalog_anime_id_alias),
+ *    priorizando sempre correspondência exata de ID externo sobre fallback por título.
+ * 4. Registro arquivado correspondente exatamente ao requestedId (quando compatível e não contradito por ID externo).
+ * 5. Fallback seguro por título normalizado + formato + ano + isDubbed em registros arquivados ou tombstones, abortando em ambiguidade.
+ * 6. Criar novo ID somente quando nenhuma identidade existente (ou segura) for encontrada.
  */
 export async function resolveReregistrationTargetId(
   sql: Sql,
-  input: IdentityMatchInput & { requestedId: string },
+  input: IdentityMatchInput & { requestedId?: string },
 ): Promise<ReregistrationTargetResolution> {
-  const requestedId = input.requestedId.trim();
-  const isDubbed = Boolean(inferIsDubbedFromTitles(input));
+  const requestedId = (input.requestedId ?? input.id ?? "").trim();
+  const isDubbed = Boolean(
+    inferIsDubbedFromTitles({
+      id: input.id ?? requestedId,
+      requestedId,
+      title: input.title,
+      titleRomaji: input.titleRomaji,
+      titleEnglish: input.titleEnglish,
+      titleNative: input.titleNative,
+      isDubbed: input.isDubbed,
+      duplicateOfId: input.duplicateOfId,
+      duplicate_of_id: input.duplicate_of_id,
+    }),
+  );
   const anilistId = parsePositiveIntId(input.anilistId);
   const malId = parsePositiveIntId(input.malId);
   const kitsuId = parsePositiveIntId(input.kitsuId);
   const normTitles = collectNormalizedTitles(input);
 
-  // 1. Check exact active ID match (skip if requestedId is a temporary/local client ID)
-  if (requestedId && !isTemporaryAnimeId(requestedId)) {
+  // 1. Se o ID recebido existe como registro ativo, reutilizá-lo.
+  // Validação real de existência no banco tem precedência sobre classificação de formato temporário.
+  // A string literal "new" nunca deve ser tratada como chave primária nem consultada como registro existente.
+  if (requestedId && requestedId.toLowerCase() !== "new") {
     const activeExact = await sql<CatalogAnimeIdentityRow>`
       SELECT "id", "title", "anilistId", "malId", "kitsuId",
              "titleRomaji", "titleEnglish", "titleNative",
@@ -1409,35 +1698,54 @@ export async function resolveReregistrationTargetId(
     }
   }
 
-  // 2. Check active alias/external/title resolution via findCanonicalCatalogAnime
+  // 2. Verificar correspondência ativa via aliases, identificadores externos ou título.
+  // Retornar imediatamente apenas em match direto por ID ou alias ativo;
+  // matches por external_id/title serão confrontados com registros arquivados/tombstones
+  // para evitar sequestro de IDs externos pertencentes a outra obra ativa.
   const activeCanonical = await findCanonicalCatalogAnime(sql, {
     ...input,
     id: requestedId,
     isDubbed,
   });
-  if (activeCanonical.canonicalId && activeCanonical.row) {
+  const returnActiveCanonical = (): ReregistrationTargetResolution => {
     const matchedBy =
-      activeCanonical.matchedBy === "alias"
-        ? "active_alias"
-        : activeCanonical.matchedBy === "external_id"
-          ? "active_external"
-          : "active_title";
+      activeCanonical.matchedBy === "id"
+        ? "active_id"
+        : activeCanonical.matchedBy === "alias"
+          ? "active_alias"
+          : activeCanonical.matchedBy === "external_id"
+            ? "active_external"
+            : "active_title";
     const sourceOldIds = Array.from(
       new Set([
-        ...(requestedId && requestedId !== activeCanonical.canonicalId ? [requestedId] : []),
+        ...(requestedId &&
+        requestedId.toLowerCase() !== "new" &&
+        requestedId !== activeCanonical.canonicalId
+          ? [requestedId]
+          : []),
         ...activeCanonical.aliasIds,
       ]),
     );
     return {
-      targetId: activeCanonical.canonicalId,
+      targetId: activeCanonical.canonicalId!,
       reusedOriginalId: activeCanonical.canonicalId !== requestedId,
       matchedBy,
       sourceOldIds,
-      mergedEpisodeHistory: parseEpisodeHistoryArray(activeCanonical.row.episode_history),
+      mergedEpisodeHistory: parseEpisodeHistoryArray(
+        activeCanonical.row?.episode_history,
+      ),
     };
+  };
+
+  if (
+    activeCanonical.canonicalId &&
+    activeCanonical.row &&
+    (activeCanonical.matchedBy === "id" || activeCanonical.matchedBy === "alias")
+  ) {
+    return returnActiveCanonical();
   }
 
-  // 3. No active match: look for archived catalog_anime rows with matching is_dubbed
+  // 3. Buscar registros arquivados e tombstones históricos
   const archivedRows = await sql<CatalogAnimeIdentityRow>`
     SELECT "id", "title", "anilistId", "malId", "kitsuId",
            "titleRomaji", "titleEnglish", "titleNative",
@@ -1449,36 +1757,116 @@ export async function resolveReregistrationTargetId(
     ORDER BY "archived_at" DESC
   `;
 
+  const archivedById = new Map<string, CatalogAnimeIdentityRow>(
+    archivedRows.map((r) => [r.id, r]),
+  );
+
+  // Carregar IDs externos preservados nos tombstones correspondentes aos registros arquivados
+  // (pois o arquivamento zera anilistId/malId/kitsuId em catalog_anime)
+  const archivedExtFromTombstones = new Map<
+    string,
+    { anilistId: number | null; malId: number | null; kitsuId: number | null }
+  >();
+  if (archivedRows.length > 0) {
+    const archivedIds = archivedRows.map((r) => r.id);
+    const archivedAliasRows = await sql<{
+      old_id: string;
+      anilist_id: number | null;
+      mal_id: number | null;
+      kitsu_id: number | null;
+    }>`
+      SELECT "old_id", "anilist_id", "mal_id", "kitsu_id"
+      FROM "catalog_anime_id_alias"
+      WHERE "old_id" = ANY(${archivedIds})
+    `;
+    for (const a of archivedAliasRows) {
+      archivedExtFromTombstones.set(a.old_id, {
+        anilistId: parsePositiveIntId(a.anilist_id),
+        malId: parsePositiveIntId(a.mal_id),
+        kitsuId: parsePositiveIntId(a.kitsu_id),
+      });
+    }
+  }
+
+  const buildNewSafeResult = (
+    ambiguous = false,
+    conflictingCandidateIds?: string[],
+  ): ReregistrationTargetResolution => {
+    const isVolatilePattern =
+      !requestedId ||
+      requestedId.toLowerCase() === "new" ||
+      requestedId.toLowerCase().startsWith("temp-");
+    const requestedOccupiedByArchived = Boolean(
+      requestedId && archivedById.has(requestedId),
+    );
+    const safeTargetId =
+      isVolatilePattern || requestedOccupiedByArchived || activeCanonical.ambiguous
+        ? `local-${crypto.randomUUID()}`
+        : requestedId;
+
+    return {
+      targetId: safeTargetId,
+      reusedOriginalId: false,
+      matchedBy: "new",
+      sourceOldIds: [],
+      mergedEpisodeHistory: [],
+      ...(ambiguous ? { ambiguous: true } : {}),
+      ...(conflictingCandidateIds && conflictingCandidateIds.length > 0
+        ? { conflictingCandidateIds }
+        : {}),
+    };
+  };
+
+  if (activeCanonical.ambiguous) {
+    return buildNewSafeResult(true);
+  }
+
+  const tombstoneDetail = await findMatchingTombstoneAliasesDetailed(sql, {
+    ...input,
+    id: requestedId,
+    isDubbed,
+  });
+
   const compatibleArchivedByExt: CatalogAnimeIdentityRow[] = [];
+  const conflictingArchivedByExt: CatalogAnimeIdentityRow[] = [];
   const compatibleArchivedByTitle: CatalogAnimeIdentityRow[] = [];
+  let requestedArchivedMatch: CatalogAnimeIdentityRow | null = null;
 
   for (const row of archivedRows) {
     if (rowIsDubbed(row) !== isDubbed) continue;
 
+    const tombExt = archivedExtFromTombstones.get(row.id);
+    const rowAnilistId = parsePositiveIntId(row.anilistId) ?? tombExt?.anilistId ?? null;
+    const rowMalId = parsePositiveIntId(row.malId) ?? tombExt?.malId ?? null;
+    const rowKitsuId = parsePositiveIntId(row.kitsuId) ?? tombExt?.kitsuId ?? null;
+
     if (requestedId && row.id === requestedId) {
-      // Exact archived ID match — verify it isn't a totally different anime
-      const conflictingExt =
-        (anilistId !== null && row.anilistId !== null && row.anilistId !== anilistId) ||
-        (malId !== null && row.malId !== null && row.malId !== malId) ||
-        (kitsuId !== null && row.kitsuId !== null && row.kitsuId !== kitsuId);
+      const conflictingExt = hasExternalIdConflict(
+        { anilistId, malId, kitsuId },
+        { anilistId: rowAnilistId, malId: rowMalId, kitsuId: rowKitsuId },
+      );
       if (!conflictingExt) {
-        return {
-          targetId: row.id,
-          reusedOriginalId: true,
-          matchedBy: "archived_reuse",
-          sourceOldIds: [],
-          mergedEpisodeHistory: parseEpisodeHistoryArray(row.episode_history),
-        };
+        requestedArchivedMatch = row;
       }
     }
 
-    const extMatch =
+    // Correspondência direta de ID externo ainda presente na linha arquivada
+    const directExtMatch =
       (anilistId !== null && row.anilistId === anilistId) ||
       (malId !== null && row.malId === malId) ||
       (kitsuId !== null && row.kitsuId === kitsuId);
 
-    if (extMatch) {
-      compatibleArchivedByExt.push(row);
+    if (directExtMatch) {
+      if (
+        hasExternalIdConflict(
+          { anilistId, malId, kitsuId },
+          { anilistId: rowAnilistId, malId: rowMalId, kitsuId: rowKitsuId },
+        )
+      ) {
+        conflictingArchivedByExt.push(row);
+      } else {
+        compatibleArchivedByExt.push(row);
+      }
       continue;
     }
 
@@ -1500,9 +1888,9 @@ export async function resolveReregistrationTargetId(
           {
             format: row.format,
             year: row.year,
-            anilistId: row.anilistId,
-            malId: row.malId,
-            kitsuId: row.kitsuId,
+            anilistId: rowAnilistId,
+            malId: rowMalId,
+            kitsuId: rowKitsuId,
           },
         )
       ) {
@@ -1511,31 +1899,333 @@ export async function resolveReregistrationTargetId(
     }
   }
 
-  // Pick candidate from archived catalog_anime
-  let archivedCandidates =
-    compatibleArchivedByExt.length > 0
-      ? compatibleArchivedByExt
-      : compatibleArchivedByTitle;
-
-  // Ambiguity check on title-only archived candidates: if >1 distinct identities, abort auto-reuse
-  if (compatibleArchivedByExt.length === 0 && compatibleArchivedByTitle.length > 1) {
-    const distinctKeys = new Set(
-      compatibleArchivedByTitle.map((r) =>
-        [r.anilistId ?? "", r.malId ?? "", r.kitsuId ?? "", normalizeCatalogFormat(r.format), r.year ?? ""].join("|"),
-      ),
+  if (activeCanonical.canonicalId && activeCanonical.row) {
+    const activeRow = activeCanonical.row;
+    const normInputSet = new Set(normTitles);
+    const activeExtHits =
+      (anilistId !== null && activeRow.anilistId === anilistId ? 1 : 0) +
+      (malId !== null && activeRow.malId === malId ? 1 : 0) +
+      (kitsuId !== null && activeRow.kitsuId === kitsuId ? 1 : 0);
+    const activeTitleHit = collectNormalizedTitles(activeRow).some((t) =>
+      normInputSet.has(t),
     );
-    if (distinctKeys.size > 1) {
-      archivedCandidates = [];
+
+    const hasExplicitRequestedArchivedOverride = (() => {
+      if (!requestedArchivedMatch) return false;
+      const tombExt = archivedExtFromTombstones.get(requestedArchivedMatch.id);
+      const reqExt = {
+        anilistId:
+          parsePositiveIntId(requestedArchivedMatch.anilistId) ??
+          tombExt?.anilistId ??
+          null,
+        malId:
+          parsePositiveIntId(requestedArchivedMatch.malId) ??
+          tombExt?.malId ??
+          null,
+        kitsuId:
+          parsePositiveIntId(requestedArchivedMatch.kitsuId) ??
+          tombExt?.kitsuId ??
+          null,
+      };
+      return !sharesAnyExternalId(activeRow, reqExt);
+    })();
+
+    const hasStrongerArchivedExtCandidate =
+      !tombstoneDetail.extConflict &&
+      (() => {
+        const candidates: Array<{
+          anilistId: number | null;
+          malId: number | null;
+          kitsuId: number | null;
+          titleHit: boolean;
+        }> = [
+          ...compatibleArchivedByExt.map((r) => {
+            const tombExt = archivedExtFromTombstones.get(r.id);
+            return {
+              anilistId: parsePositiveIntId(r.anilistId) ?? tombExt?.anilistId ?? null,
+              malId: parsePositiveIntId(r.malId) ?? tombExt?.malId ?? null,
+              kitsuId: parsePositiveIntId(r.kitsuId) ?? tombExt?.kitsuId ?? null,
+              titleHit: collectNormalizedTitles(r).some((t) => normInputSet.has(t)),
+            };
+          }),
+          ...tombstoneDetail.extMatched.map((t) => {
+            const tombTitle = t.title_norm ? normalizeIdentityTitle(t.title_norm) : "";
+            return {
+              anilistId: parsePositiveIntId(t.anilist_id),
+              malId: parsePositiveIntId(t.mal_id),
+              kitsuId: parsePositiveIntId(t.kitsu_id),
+              titleHit: Boolean(tombTitle && normInputSet.has(tombTitle)),
+            };
+          }),
+        ];
+
+        for (const c of candidates) {
+          if (sharesAnyExternalId(activeRow, c)) continue;
+          if (activeCanonical.matchedBy === "title") {
+            return true;
+          }
+          const cExtHits =
+            (anilistId !== null && c.anilistId === anilistId ? 1 : 0) +
+            (malId !== null && c.malId === malId ? 1 : 0) +
+            (kitsuId !== null && c.kitsuId === kitsuId ? 1 : 0);
+          if (
+            cExtHits > activeExtHits ||
+            (cExtHits === activeExtHits && c.titleHit && !activeTitleHit)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      })();
+
+    if (!hasExplicitRequestedArchivedOverride && !hasStrongerArchivedExtCandidate) {
+      return returnActiveCanonical();
     }
   }
 
-  const tombstones = await findMatchingTombstoneAliases(sql, {
-    ...input,
-    isDubbed,
-  });
+  // 3A. PRIORIDADE MÁXIMA NA REATIVAÇÃO: correspondência exata por ID externo
+  // em tombstones (catalog_anime_id_alias) ou archivedRows com external IDs.
+  // Isso sempre precede qualquer fallback por título em archivedRows.
+  const hasExternalCandidateSignal =
+    tombstoneDetail.extConflict ||
+    tombstoneDetail.extMatched.length > 0 ||
+    compatibleArchivedByExt.length > 0 ||
+    conflictingArchivedByExt.length > 0;
+
+  if (hasExternalCandidateSignal) {
+    if (
+      tombstoneDetail.extConflict ||
+      (conflictingArchivedByExt.length > 0 &&
+        compatibleArchivedByExt.length === 0 &&
+        tombstoneDetail.extMatched.length === 0)
+    ) {
+      const conflictIds = Array.from(
+        new Set([
+          ...tombstoneDetail.conflictingCandidateIds,
+          ...conflictingArchivedByExt.map((r) => r.id),
+        ]),
+      );
+      return buildNewSafeResult(true, conflictIds);
+    }
+
+    // Verificar quais old_id de tombstones não estão ocupados por registros ATIVOS no catálogo
+    const candidateTombstoneIds = Array.from(
+      new Set(tombstoneDetail.extMatched.map((t) => t.old_id)),
+    );
+    const activeOccupiedIds = new Set<string>();
+    if (candidateTombstoneIds.length > 0) {
+      const activeRows = await sql<{ id: string }>`
+        SELECT "id" FROM "catalog_anime"
+        WHERE "id" = ANY(${candidateTombstoneIds})
+          AND "archived_at" IS NULL
+      `;
+      for (const ar of activeRows) {
+        activeOccupiedIds.add(ar.id);
+      }
+    }
+
+    const reusableExtTombstones = tombstoneDetail.extMatched.filter(
+      (t) => !activeOccupiedIds.has(t.old_id),
+    );
+
+    if (compatibleArchivedByExt.length === 0 && reusableExtTombstones.length === 0) {
+      return buildNewSafeResult(
+        true,
+        tombstoneDetail.extMatched.map((t) => t.old_id),
+      );
+    }
+
+    // Checar consistência cruzada entre archivedRows com external ID e tombstones com external ID
+    const comparableExtCandidates: ComparableExternalCandidate[] = [
+      ...compatibleArchivedByExt.map((r) => {
+        const tombExt = archivedExtFromTombstones.get(r.id);
+        return {
+          id: r.id,
+          anilistId: parsePositiveIntId(r.anilistId) ?? tombExt?.anilistId ?? null,
+          malId: parsePositiveIntId(r.malId) ?? tombExt?.malId ?? null,
+          kitsuId: parsePositiveIntId(r.kitsuId) ?? tombExt?.kitsuId ?? null,
+          format: r.format,
+          year: parseNullableYear(r.year),
+          titleNorm: normalizeIdentityTitle(r.title || r.titleRomaji || r.titleEnglish || r.titleNative),
+          isDubbed: rowIsDubbed(r),
+        };
+      }),
+      ...reusableExtTombstones.map((t) => ({
+        id: t.old_id,
+        anilistId: parsePositiveIntId(t.anilist_id),
+        malId: parsePositiveIntId(t.mal_id),
+        kitsuId: parsePositiveIntId(t.kitsu_id),
+        format: t.format,
+        year: parseNullableYear(t.year),
+        titleNorm: t.title_norm ? normalizeIdentityTitle(t.title_norm) : "",
+        isDubbed: Boolean(t.is_dubbed),
+      })),
+    ];
+
+    if (areExternalIdentityCandidatesConflicting(comparableExtCandidates)) {
+      return buildNewSafeResult(
+        true,
+        Array.from(new Set(comparableExtCandidates.map((c) => c.id))),
+      );
+    }
+
+    let chosenId: string | null = null;
+    let matchedBy: "archived_reuse" | "tombstone_reuse" = "tombstone_reuse";
+
+    if (compatibleArchivedByExt.length > 0) {
+      const chosenRow =
+        compatibleArchivedByExt.find((r) => r.id === requestedId) ??
+        compatibleArchivedByExt[0];
+      chosenId = chosenRow.id;
+      matchedBy = "archived_reuse";
+    } else {
+      const tombMatchingArchivedRow = reusableExtTombstones.find((t) => {
+        const arch = archivedById.get(t.old_id);
+        return Boolean(arch && rowIsDubbed(arch) === isDubbed);
+      });
+      const preferredTomb =
+        reusableExtTombstones.find(
+          (t) => t.old_id === requestedId && archivedById.has(t.old_id),
+        ) ??
+        tombMatchingArchivedRow ??
+        reusableExtTombstones.find((t) => t.old_id === requestedId) ??
+        reusableExtTombstones[0];
+      chosenId = preferredTomb?.old_id ?? null;
+      matchedBy = chosenId && archivedById.has(chosenId) ? "archived_reuse" : "tombstone_reuse";
+    }
+
+    if (chosenId) {
+      let mergedHistory: EpisodeHistoryEntry[] = [];
+      const chosenArchivedRow = archivedById.get(chosenId);
+      if (chosenArchivedRow) {
+        mergedHistory = mergeEpisodeHistory(
+          mergedHistory,
+          parseEpisodeHistoryArray(chosenArchivedRow.episode_history),
+        );
+      }
+      const sourceOldIds = new Set<string>();
+      for (const r of compatibleArchivedByExt) {
+        mergedHistory = mergeEpisodeHistory(
+          mergedHistory,
+          parseEpisodeHistoryArray(r.episode_history),
+        );
+        if (r.id !== chosenId) sourceOldIds.add(r.id);
+      }
+      for (const t of reusableExtTombstones) {
+        mergedHistory = mergeEpisodeHistory(
+          mergedHistory,
+          parseEpisodeHistoryArray(t.episode_history),
+        );
+        if (t.old_id !== chosenId) sourceOldIds.add(t.old_id);
+      }
+      // Apenas incluir requestedId em sourceOldIds se ele não pertencer a outro registro incompatível
+      if (
+        requestedId &&
+        requestedId.toLowerCase() !== "new" &&
+        requestedId !== chosenId &&
+        !activeOccupiedIds.has(requestedId) &&
+        !archivedById.has(requestedId)
+      ) {
+        sourceOldIds.add(requestedId);
+      }
+
+      return {
+        targetId: chosenId,
+        reusedOriginalId: true,
+        matchedBy,
+        sourceOldIds: Array.from(sourceOldIds),
+        mergedEpisodeHistory: mergedHistory,
+      };
+    }
+  }
+
+  // 4. Correspondência direta pelo requestedId em registro arquivado (sem ID externo conflitante)
+  if (requestedArchivedMatch) {
+    let mergedHistory = parseEpisodeHistoryArray(requestedArchivedMatch.episode_history);
+    const relatedTomb = tombstoneDetail.titleMatched.filter(
+      (t) => t.old_id === requestedArchivedMatch!.id,
+    );
+    for (const t of relatedTomb) {
+      mergedHistory = mergeEpisodeHistory(
+        mergedHistory,
+        parseEpisodeHistoryArray(t.episode_history),
+      );
+    }
+    return {
+      targetId: requestedArchivedMatch.id,
+      reusedOriginalId: true,
+      matchedBy: "archived_reuse",
+      sourceOldIds: [],
+      mergedEpisodeHistory: mergedHistory,
+    };
+  }
+
+  // 5. Fallback seguro por título normalizado + formato + ano + isDubbed
+  if (tombstoneDetail.titleConflict) {
+    return buildNewSafeResult(true, tombstoneDetail.conflictingCandidateIds);
+  }
+
+  let archivedCandidates = compatibleArchivedByTitle;
+  if (compatibleArchivedByTitle.length > 1) {
+    const distinctKeys = new Set(
+      compatibleArchivedByTitle.map((r) => {
+        const tombExt = archivedExtFromTombstones.get(r.id);
+        return [
+          parsePositiveIntId(r.anilistId) ?? tombExt?.anilistId ?? "",
+          parsePositiveIntId(r.malId) ?? tombExt?.malId ?? "",
+          parsePositiveIntId(r.kitsuId) ?? tombExt?.kitsuId ?? "",
+          normalizeCatalogFormat(r.format),
+          r.year ?? "",
+        ].join("|");
+      }),
+    );
+    if (distinctKeys.size > 1) {
+      return buildNewSafeResult(
+        true,
+        compatibleArchivedByTitle.map((r) => r.id),
+      );
+    }
+    archivedCandidates = [compatibleArchivedByTitle[0]];
+  }
+
+  const titleTombstones = tombstoneDetail.titleMatched;
+
+  // Verificar se archivedCandidates e titleTombstones divergem entre si
+  if (archivedCandidates.length > 0 && titleTombstones.length > 0) {
+    const combinedComparable: ComparableExternalCandidate[] = [
+      ...archivedCandidates.map((r) => {
+        const tombExt = archivedExtFromTombstones.get(r.id);
+        return {
+          id: r.id,
+          anilistId: parsePositiveIntId(r.anilistId) ?? tombExt?.anilistId ?? null,
+          malId: parsePositiveIntId(r.malId) ?? tombExt?.malId ?? null,
+          kitsuId: parsePositiveIntId(r.kitsuId) ?? tombExt?.kitsuId ?? null,
+          format: r.format,
+          year: parseNullableYear(r.year),
+          titleNorm: normalizeIdentityTitle(r.title || r.titleRomaji || r.titleEnglish || r.titleNative),
+          isDubbed: rowIsDubbed(r),
+        };
+      }),
+      ...titleTombstones.map((t) => ({
+        id: t.old_id,
+        anilistId: parsePositiveIntId(t.anilist_id),
+        malId: parsePositiveIntId(t.mal_id),
+        kitsuId: parsePositiveIntId(t.kitsu_id),
+        format: t.format,
+        year: parseNullableYear(t.year),
+        titleNorm: t.title_norm ? normalizeIdentityTitle(t.title_norm) : "",
+        isDubbed: Boolean(t.is_dubbed),
+      })),
+    ];
+    if (areExternalIdentityCandidatesConflicting(combinedComparable)) {
+      return buildNewSafeResult(
+        true,
+        Array.from(new Set(combinedComparable.map((c) => c.id))),
+      );
+    }
+  }
 
   if (archivedCandidates.length > 0) {
-    // Prefer exact requestedId if present among candidates, else most recently archived
     const chosen =
       archivedCandidates.find((r) => r.id === requestedId) ??
       archivedCandidates[0];
@@ -1548,14 +2238,19 @@ export async function resolveReregistrationTargetId(
       );
       if (c.id !== chosen.id) sourceOldIds.add(c.id);
     }
-    for (const t of tombstones) {
+    for (const t of titleTombstones) {
       mergedHistory = mergeEpisodeHistory(
         mergedHistory,
         parseEpisodeHistoryArray(t.episode_history),
       );
       if (t.old_id !== chosen.id) sourceOldIds.add(t.old_id);
     }
-    if (requestedId && requestedId !== chosen.id) {
+    if (
+      requestedId &&
+      requestedId.toLowerCase() !== "new" &&
+      requestedId !== chosen.id &&
+      !archivedById.has(requestedId)
+    ) {
       sourceOldIds.add(requestedId);
     }
     return {
@@ -1567,39 +2262,42 @@ export async function resolveReregistrationTargetId(
     };
   }
 
-  // 4. Fallback: check tombstone aliases from pre-soft-archive deletes
-  if (tombstones.length > 0) {
-    let reusableTombstoneId: string | null = null;
-    for (const t of tombstones) {
-      const existingActive = await sql<{ id: string }>`
-        SELECT "id" FROM "catalog_anime"
-        WHERE "id" = ${t.old_id} AND "archived_at" IS NULL
-        LIMIT 1
-      `;
-      if (!existingActive[0]) {
-        reusableTombstoneId = t.old_id;
-        break;
+  // Fallback para tombstones encontrados apenas por título compatível
+  if (titleTombstones.length > 0) {
+    const tombIds = Array.from(new Set(titleTombstones.map((t) => t.old_id)));
+    const activeRows = await sql<{ id: string }>`
+      SELECT "id" FROM "catalog_anime"
+      WHERE "id" = ANY(${tombIds}) AND "archived_at" IS NULL
+    `;
+    const activeSet = new Set(activeRows.map((r) => r.id));
+    const reusableTitleTombstones = titleTombstones.filter(
+      (t) => !activeSet.has(t.old_id),
+    );
+    const reusableTombstoneId = reusableTitleTombstones[0]?.old_id ?? null;
+
+    if (reusableTombstoneId) {
+      let mergedHistory: EpisodeHistoryEntry[] = [];
+      const sourceOldIds = new Set<string>();
+      for (const t of reusableTitleTombstones) {
+        mergedHistory = mergeEpisodeHistory(
+          mergedHistory,
+          parseEpisodeHistoryArray(t.episode_history),
+        );
+        if (t.old_id !== reusableTombstoneId) sourceOldIds.add(t.old_id);
       }
-    }
+      if (
+        requestedId &&
+        requestedId.toLowerCase() !== "new" &&
+        requestedId !== reusableTombstoneId &&
+        !activeSet.has(requestedId) &&
+        !archivedById.has(requestedId)
+      ) {
+        sourceOldIds.add(requestedId);
+      }
 
-    const chosenId = reusableTombstoneId || requestedId;
-    let mergedHistory: EpisodeHistoryEntry[] = [];
-    const sourceOldIds = new Set<string>();
-    for (const t of tombstones) {
-      mergedHistory = mergeEpisodeHistory(
-        mergedHistory,
-        parseEpisodeHistoryArray(t.episode_history),
-      );
-      if (t.old_id !== chosenId) sourceOldIds.add(t.old_id);
-    }
-    if (requestedId && requestedId !== chosenId) {
-      sourceOldIds.add(requestedId);
-    }
-
-    if (chosenId) {
       return {
-        targetId: chosenId,
-        reusedOriginalId: Boolean(reusableTombstoneId),
+        targetId: reusableTombstoneId,
+        reusedOriginalId: true,
         matchedBy: "tombstone_reuse",
         sourceOldIds: Array.from(sourceOldIds),
         mergedEpisodeHistory: mergedHistory,
@@ -1607,18 +2305,8 @@ export async function resolveReregistrationTargetId(
     }
   }
 
-  const safeTargetId =
-    !requestedId || requestedId.toLowerCase() === "new"
-      ? `local-${crypto.randomUUID()}`
-      : requestedId;
-
-  return {
-    targetId: safeTargetId,
-    reusedOriginalId: false,
-    matchedBy: "new",
-    sourceOldIds: [],
-    mergedEpisodeHistory: [],
-  };
+  // 6. Criar novo ID somente quando nenhuma identidade existente for encontrada.
+  return buildNewSafeResult(false);
 }
 
 /**
@@ -1653,7 +2341,7 @@ export async function reconcileAnimeIdentityReferences(
     ),
   );
 
-  if (!canonicalId || sourceIds.length === 0) {
+  if (!canonicalId) {
     return {
       migratedTrackingUsers: 0,
       migratedListItems: 0,
@@ -1670,6 +2358,11 @@ export async function reconcileAnimeIdentityReferences(
     ? JSON.stringify(params.canonicalSnapshot)
     : null;
 
+  let migratedTrackingUsers = 0;
+  let migratedListItems = 0;
+  let migratedFavorites = 0;
+
+  if (sourceIds.length > 0) {
   // 1. Reconcile user_anime_tracking
   const trackingRows = await sql<{
     userId: string;
@@ -1698,7 +2391,6 @@ export async function reconcileAnimeIdentityReferences(
     trackingByUser.set(row.userId, group);
   }
 
-  let migratedTrackingUsers = 0;
   for (const [userId, group] of trackingByUser.entries()) {
     const hasNonCanonical = group.some((r) => r.animeId !== canonicalId);
     if (!hasNonCanonical && group.length <= 1) continue;
@@ -1798,7 +2490,6 @@ export async function reconcileAnimeIdentityReferences(
     itemsByList.set(row.listId, group);
   }
 
-  let migratedListItems = 0;
   for (const [listId, group] of itemsByList.entries()) {
     const hasNonCanonical = group.some((r) => r.animeId !== canonicalId);
     if (!hasNonCanonical) continue;
@@ -1864,7 +2555,6 @@ export async function reconcileAnimeIdentityReferences(
     favsByUser.set(row.userId, group);
   }
 
-  let migratedFavorites = 0;
   for (const [, group] of favsByUser.entries()) {
     const hasNonCanonical = group.some((r) => r.animeId !== canonicalId);
     if (!hasNonCanonical) continue;
@@ -1892,28 +2582,64 @@ export async function reconcileAnimeIdentityReferences(
       WHERE "id" = ${winner.id}
     `;
   }
-
-  // 4. Build episode remapping table from episodeHistory -> current active catalog_episode
-  const oldEpMeta = new Map<string, { seasonNumber: number; number: number }>();
-  if (params.episodeHistory) {
-    for (const entry of params.episodeHistory) {
-      oldEpMeta.set(entry.episodeId, {
-        seasonNumber: entry.seasonNumber,
-        number: entry.number,
-      });
-    }
   }
 
-  const currentEpisodes = await sql<{
-    id: string;
-    seasonNumber: number | null;
-    number: number;
-  }>`
-    SELECT "id", "seasonNumber", "number"
-    FROM "catalog_episode"
-    WHERE "animeId" = ${canonicalId}
-  `;
+  const allIdSet = new Set(allIds);
+  const existingPointingAliases = await getAllAliasIdsForCanonical(sql, canonicalId);
+  for (const a of existingPointingAliases) {
+    allIdSet.add(a);
+  }
+  const episodeLookupAnimeIds = Array.from(allIdSet);
 
+  // 4. Build episode remapping table from episodeHistory (+ DB history) -> current active catalog_episode
+  const [animeHistRows, aliasHistRows, currentEpisodes, seasonRows] =
+    await Promise.all([
+      sql<{ episode_history: unknown }>`
+        SELECT "episode_history"
+        FROM "catalog_anime"
+        WHERE "id" = ANY(${episodeLookupAnimeIds})
+      `,
+      sql<{ episode_history: unknown }>`
+        SELECT "episode_history"
+        FROM "catalog_anime_id_alias"
+        WHERE "old_id" = ANY(${episodeLookupAnimeIds})
+           OR "current_id" = ${canonicalId}
+      `,
+      sql<{
+        id: string;
+        seasonNumber: number | null;
+        number: number;
+      }>`
+        SELECT "id", "seasonNumber", "number"
+        FROM "catalog_episode"
+        WHERE "animeId" = ${canonicalId}
+      `,
+      sql<{ number: number }>`
+        SELECT "number"
+        FROM "catalog_season"
+        WHERE "animeId" = ${canonicalId}
+      `,
+    ]);
+
+  let combinedHistory: EpisodeHistoryEntry[] = params.episodeHistory
+    ? [...params.episodeHistory]
+    : [];
+  for (const row of [...animeHistRows, ...aliasHistRows]) {
+    combinedHistory = mergeEpisodeHistory(
+      combinedHistory,
+      parseEpisodeHistoryArray(row.episode_history),
+    );
+  }
+
+  const oldEpMeta = new Map<string, { seasonNumber: number; number: number }>();
+  for (const entry of combinedHistory) {
+    oldEpMeta.set(entry.episodeId, {
+      seasonNumber: entry.seasonNumber,
+      number: entry.number,
+    });
+  }
+
+  const activeEpIdSet = new Set(currentEpisodes.map((ep) => ep.id));
   const bySeasonNum = new Map<string, string>();
   for (const ep of currentEpisodes) {
     const s = Number(ep.seasonNumber ?? 1);
@@ -1921,11 +2647,30 @@ export async function reconcileAnimeIdentityReferences(
     bySeasonNum.set(`${s}:${n}`, ep.id);
   }
 
+  const unambiguousSyntheticByNum = buildUnambiguousSyntheticNumberMap(
+    currentEpisodes,
+    combinedHistory,
+    seasonRows.map((s) => Number(s.number)),
+  );
+
   const mapEpisodeId = (oldEpId: string): string => {
+    if (activeEpIdSet.has(oldEpId)) {
+      return oldEpId;
+    }
     const meta = oldEpMeta.get(oldEpId);
     if (meta) {
       const exact = bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`);
       if (exact) return exact;
+    }
+    const syn = parseSyntheticEpisodeId(oldEpId);
+    if (syn && allIdSet.has(syn.animeId)) {
+      const unambiguous = unambiguousSyntheticByNum.get(syn.number);
+      if (unambiguous) {
+        return unambiguous.id;
+      }
+      if (syn.animeId !== canonicalId) {
+        return `${canonicalId}-ep-${syn.number}`;
+      }
     }
     return oldEpId;
   };
@@ -2172,41 +2917,28 @@ export async function reconcileAnimeIdentityReferences(
   }>`
     SELECT "id", "animeId", "episodeId"
     FROM "comment"
-    WHERE "animeId" = ANY(${sourceIds})
+    WHERE "animeId" = ANY(${allIds})
   `;
   let migratedComments = 0;
   for (const c of commentRows) {
-    const meta = oldEpMeta.get(c.episodeId);
-    const mappedEp =
-      meta && bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`)
-        ? bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`)!
-        : c.episodeId;
-    await sql`
-      UPDATE "comment"
-      SET "animeId" = ${canonicalId},
-          "episodeId" = ${mappedEp}
-      WHERE "id" = ${c.id}
-    `;
-    migratedComments += 1;
-  }
-
-  // Also remap comments already on canonicalId that still carry an old episodeId
-  for (const [oldEpId, meta] of oldEpMeta.entries()) {
-    const mappedEp = bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`);
-    if (mappedEp && mappedEp !== oldEpId) {
+    const mappedEp = mapEpisodeId(c.episodeId);
+    if (c.animeId !== canonicalId || mappedEp !== c.episodeId) {
       await sql`
         UPDATE "comment"
-        SET "episodeId" = ${mappedEp}
-        WHERE "animeId" = ${canonicalId}
-          AND "episodeId" = ${oldEpId}
+        SET "animeId" = ${canonicalId},
+            "episodeId" = ${mappedEp}
+        WHERE "id" = ${c.id}
       `;
+      migratedComments += 1;
     }
   }
 
-  await sql`
-    DELETE FROM "comment_typing"
-    WHERE "animeId" = ANY(${sourceIds})
-  `;
+  if (sourceIds.length > 0) {
+    await sql`
+      DELETE FROM "comment_typing"
+      WHERE "animeId" = ANY(${sourceIds})
+    `;
+  }
 
   const notifRows = await sql<{
     id: string;
@@ -2215,35 +2947,39 @@ export async function reconcileAnimeIdentityReferences(
   }>`
     SELECT "id", "animeId", "episodeId"
     FROM "notification"
-    WHERE "animeId" = ANY(${sourceIds})
+    WHERE "animeId" = ANY(${allIds})
   `;
   let migratedNotifications = 0;
   for (const n of notifRows) {
-    let mappedEp = n.episodeId;
-    if (n.episodeId) {
-      const meta = oldEpMeta.get(n.episodeId);
-      if (meta) {
-        mappedEp = bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`) ?? n.episodeId;
-      }
+    const mappedEp = n.episodeId ? mapEpisodeId(n.episodeId) : null;
+    if (n.animeId !== canonicalId || mappedEp !== n.episodeId) {
+      await sql`
+        UPDATE "notification"
+        SET "animeId" = ${canonicalId},
+            "episodeId" = ${mappedEp}
+        WHERE "id" = ${n.id}
+      `;
+      migratedNotifications += 1;
     }
-    await sql`
-      UPDATE "notification"
-      SET "animeId" = ${canonicalId},
-          "episodeId" = ${mappedEp}
-      WHERE "id" = ${n.id}
-    `;
-    migratedNotifications += 1;
   }
 
   // 8. Reconcile unauthenticated/lightweight `progress` table rows when episode IDs changed
-  const progressEpPairs: Array<{ oldEpId: string; newEpId: string }> = [];
-  for (const [oldEpId, meta] of oldEpMeta.entries()) {
-    const mappedEp = bySeasonNum.get(`${meta.seasonNumber}:${meta.number}`);
-    if (mappedEp && mappedEp !== oldEpId) {
-      progressEpPairs.push({ oldEpId, newEpId: mappedEp });
+  const progressEpPairsMap = new Map<string, { oldEpId: string; newEpId: string }>();
+  for (const oldEpId of oldEpMeta.keys()) {
+    const mappedEp = mapEpisodeId(oldEpId);
+    if (mappedEp !== oldEpId) {
+      progressEpPairsMap.set(oldEpId, { oldEpId, newEpId: mappedEp });
     }
   }
-  await remapSimpleProgressEpisodeIds(sql, progressEpPairs);
+  for (const aid of episodeLookupAnimeIds) {
+    for (const [epNum, ep] of unambiguousSyntheticByNum.entries()) {
+      const synId = `${aid}-ep-${epNum}`;
+      if (synId !== ep.id && !activeEpIdSet.has(synId)) {
+        progressEpPairsMap.set(synId, { oldEpId: synId, newEpId: ep.id });
+      }
+    }
+  }
+  await remapSimpleProgressEpisodeIds(sql, Array.from(progressEpPairsMap.values()));
 
   return {
     migratedTrackingUsers,
@@ -2280,12 +3016,28 @@ export async function reconcileEpisodeIdentityReferences(
     return { remappedOldEpisodeIds: [] };
   }
 
-  const animeRows = await sql<{ episode_history: unknown }>`
-    SELECT "episode_history"
-    FROM "catalog_anime"
-    WHERE "id" = ${animeId}
-    LIMIT 1
-  `;
+  const [canonicalAnimeRows, activeEpisodes, seasonRows] = await Promise.all([
+    sql<CatalogAnimeIdentityRow>`
+      SELECT "id", "title", "anilistId", "malId", "kitsuId",
+             "titleRomaji", "titleEnglish", "titleNative",
+             "cover", "banner", "synopsis", "format", "status",
+             "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+             "country_of_origin", "duplicate_of_id"
+      FROM "catalog_anime"
+      WHERE "id" = ${animeId}
+      LIMIT 1
+    `,
+    sql<{ id: string; seasonNumber: number | null; number: number }>`
+      SELECT "id", "seasonNumber", "number"
+      FROM "catalog_episode"
+      WHERE "animeId" = ${animeId}
+    `,
+    sql<{ number: number }>`
+      SELECT "number"
+      FROM "catalog_season"
+      WHERE "animeId" = ${animeId}
+    `,
+  ]);
 
   const aliasIds = await getAllAliasIdsForCanonical(sql, animeId);
   const aliasRows =
@@ -2298,31 +3050,75 @@ export async function reconcileEpisodeIdentityReferences(
       : [];
 
   let combinedHistory: EpisodeHistoryEntry[] = [];
-  for (const row of [...animeRows, ...aliasRows]) {
+  for (const row of [...canonicalAnimeRows, ...aliasRows]) {
     combinedHistory = mergeEpisodeHistory(
       combinedHistory,
       parseEpisodeHistoryArray(row.episode_history),
     );
   }
 
-  const matchingOldEpisodeIds = Array.from(
-    new Set(
-      combinedHistory
-        .filter(
-          (entry) =>
-            entry.seasonNumber === seasonNumber &&
-            entry.number === number &&
-            entry.episodeId !== episodeId,
-        )
-        .map((entry) => entry.episodeId),
-    ),
+  const matchingOldSet = new Set<string>(
+    combinedHistory
+      .filter(
+        (entry) =>
+          entry.seasonNumber === seasonNumber &&
+          entry.number === number &&
+          entry.episodeId !== episodeId,
+      )
+      .map((entry) => entry.episodeId),
   );
+
+  // Inclui IDs sintéticos (<animeId>-ep-<number>) apenas quando não houver ambiguidade multi-temporada
+  // e mantendo estrito isolamento Sub/Dub.
+  const unambiguousSyn = buildUnambiguousSyntheticNumberMap(
+    activeEpisodes,
+    combinedHistory,
+    seasonRows.map((s) => Number(s.number)),
+  );
+  const unambiguousSlotEp = unambiguousSyn.get(number);
+  const matchesTargetSlot =
+    unambiguousSlotEp &&
+    Math.trunc(Number(unambiguousSlotEp.seasonNumber ?? 1)) === seasonNumber &&
+    unambiguousSlotEp.id === episodeId;
+  const canonicalAnimeRow = canonicalAnimeRows[0] ?? null;
+  const canonicalIsDubbed = canonicalAnimeRow
+    ? rowIsDubbed(canonicalAnimeRow)
+    : false;
+  const safeExternalCandidateIds: string[] = [];
+  if (canonicalAnimeRow && !canonicalIsDubbed) {
+    if (canonicalAnimeRow.anilistId) {
+      safeExternalCandidateIds.push(String(canonicalAnimeRow.anilistId));
+    }
+    if (canonicalAnimeRow.malId) {
+      safeExternalCandidateIds.push(`mal-${canonicalAnimeRow.malId}`);
+    }
+    if (canonicalAnimeRow.kitsuId) {
+      safeExternalCandidateIds.push(`kitsu-${canonicalAnimeRow.kitsuId}`);
+    }
+  }
+  const activeIdSet = new Set(activeEpisodes.map((e) => e.id));
+  const syntheticCandidateAnimeIds = Array.from(
+    new Set([animeId, ...aliasIds, ...safeExternalCandidateIds]),
+  );
+
+  if (matchesTargetSlot) {
+    for (const synAnimeId of syntheticCandidateAnimeIds) {
+      const synId = `${synAnimeId}-ep-${number}`;
+      if (synId !== episodeId && !activeIdSet.has(synId)) {
+        matchingOldSet.add(synId);
+      }
+    }
+  }
+
+  const matchingOldEpisodeIds = Array.from(matchingOldSet);
 
   if (matchingOldEpisodeIds.length === 0) {
     return { remappedOldEpisodeIds: [] };
   }
 
-  const candidateAnimeIds = [animeId, ...aliasIds];
+  const candidateAnimeIds = Array.from(
+    new Set([animeId, ...aliasIds, ...safeExternalCandidateIds]),
+  );
   const candidateEpisodeIds = [episodeId, ...matchingOldEpisodeIds];
 
   // Remap user_episode_progress safely (merge duplicates per userId before delete+insert)
@@ -2468,14 +3264,16 @@ export async function reconcileEpisodeIdentityReferences(
 
   await sql`
     UPDATE "comment"
-    SET "episodeId" = ${episodeId}
+    SET "animeId" = ${animeId},
+        "episodeId" = ${episodeId}
     WHERE "animeId" = ANY(${candidateAnimeIds})
       AND "episodeId" = ANY(${matchingOldEpisodeIds})
   `;
 
   await sql`
     UPDATE "notification"
-    SET "episodeId" = ${episodeId}
+    SET "animeId" = ${animeId},
+        "episodeId" = ${episodeId}
     WHERE "animeId" = ANY(${candidateAnimeIds})
       AND "episodeId" = ANY(${matchingOldEpisodeIds})
   `;
@@ -2492,9 +3290,28 @@ export async function remapSimpleProgressEpisodeIds(
   sql: Sql,
   pairs: Array<{ oldEpId: string; newEpId: string }>,
 ): Promise<void> {
-  const validPairs = pairs.filter(
-    (p) => p.oldEpId && p.newEpId && p.oldEpId !== p.newEpId,
-  );
+  const directNext = new Map<string, string>();
+  for (const p of pairs) {
+    const oldEp = p.oldEpId?.trim();
+    const newEp = p.newEpId?.trim();
+    if (oldEp && newEp && oldEp !== newEp) {
+      directNext.set(oldEp, newEp);
+    }
+  }
+  if (directNext.size === 0) return;
+
+  const validPairs: Array<{ oldEpId: string; newEpId: string }> = [];
+  for (const [oldEpId] of directNext.entries()) {
+    let terminal = directNext.get(oldEpId)!;
+    const seen = new Set<string>([oldEpId]);
+    while (directNext.has(terminal) && !seen.has(terminal)) {
+      seen.add(terminal);
+      terminal = directNext.get(terminal)!;
+    }
+    if (terminal && terminal !== oldEpId) {
+      validPairs.push({ oldEpId, newEpId: terminal });
+    }
+  }
   if (validPairs.length === 0) return;
 
   for (const { oldEpId, newEpId } of validPairs) {
@@ -2899,7 +3716,7 @@ export async function resolveEquivalentEpisodeIdsFromDb(
     return { canonicalEpisodeId: cleanEpId, candidateEpisodeIds: [cleanEpId] };
   }
 
-  const [activeEpisodes, animeHistRows, aliasHistRows] = await Promise.all([
+  const [activeEpisodes, animeHistRows, aliasHistRows, seasonRows] = await Promise.all([
     sql<{ id: string; animeId: string; seasonNumber: number | null; number: number }>`
       SELECT "id", "animeId", "seasonNumber", "number"
       FROM "catalog_episode"
@@ -2915,6 +3732,11 @@ export async function resolveEquivalentEpisodeIdsFromDb(
       FROM "catalog_anime_id_alias"
       WHERE "old_id" = ANY(${cleanAnimeIds})
          OR "current_id" = ANY(${cleanAnimeIds})
+    `,
+    sql<{ number: number }>`
+      SELECT "number"
+      FROM "catalog_season"
+      WHERE "animeId" = ANY(${cleanAnimeIds})
     `,
   ]);
 
@@ -2945,7 +3767,36 @@ export async function resolveEquivalentEpisodeIdsFromDb(
     }
   }
 
+  const cleanAnimeIdSet = new Set(cleanAnimeIds);
+  const unambiguousSynMap = buildUnambiguousSyntheticNumberMap(
+    activeEpisodes,
+    combinedHistory,
+    seasonRows.map((s) => Number(s.number)),
+  );
+  const parsedSyn = parseSyntheticEpisodeId(cleanEpId);
+  const synBelongsToAnime = Boolean(parsedSyn && cleanAnimeIdSet.has(parsedSyn.animeId));
+
+  if (!targetKey && parsedSyn && synBelongsToAnime) {
+    const synActive = unambiguousSynMap.get(parsedSyn.number);
+    if (synActive) {
+      targetKey = {
+        seasonNumber: Math.trunc(Number(synActive.seasonNumber ?? 1)),
+        number: Math.trunc(Number(synActive.number)),
+      };
+    }
+  }
+
   if (!targetKey) {
+    if (parsedSyn && synBelongsToAnime) {
+      const equivalentSynIds = new Set<string>([cleanEpId]);
+      for (const aid of cleanAnimeIds) {
+        equivalentSynIds.add(`${aid}-ep-${parsedSyn.number}`);
+      }
+      return {
+        canonicalEpisodeId: cleanEpId,
+        candidateEpisodeIds: Array.from(equivalentSynIds),
+      };
+    }
     return { canonicalEpisodeId: cleanEpId, candidateEpisodeIds: [cleanEpId] };
   }
 
@@ -2972,8 +3823,427 @@ export async function resolveEquivalentEpisodeIdsFromDb(
     }
   }
 
+  const slotUnambiguousEp = unambiguousSynMap.get(targetKey.number);
+  if (
+    slotUnambiguousEp &&
+    Math.trunc(Number(slotUnambiguousEp.seasonNumber ?? 1)) ===
+      targetKey.seasonNumber
+  ) {
+    for (const aid of cleanAnimeIds) {
+      equivalentIds.add(`${aid}-ep-${targetKey.number}`);
+    }
+  }
+
   return {
     canonicalEpisodeId: canonicalEpId || cleanEpId,
     candidateEpisodeIds: Array.from(equivalentIds),
   };
+}
+
+/**
+ * Batch-resolves historical or synthetic `episodeId`s for progress draining
+ * (`cron.drain-progress`) back to the single unambiguous active `catalog_episode.id`.
+ * Never remaps when target is missing, inactive, or ambiguous across seasons/works.
+ */
+export async function resolveCanonicalProgressEpisodeIdsBatch(
+  sql: Sql,
+  rawEpisodeIds: string[],
+): Promise<Map<string, string>> {
+  const uniqueIds = Array.from(
+    new Set(
+      rawEpisodeIds
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  const remapped = new Map<string, string>();
+  if (uniqueIds.length === 0) return remapped;
+
+  // 1. Direct active episodes need no remapping
+  const directActiveRows = await sql<{ id: string }>`
+    SELECT "id"
+    FROM "catalog_episode"
+    WHERE "id" = ANY(${uniqueIds})
+  `;
+  const directActiveSet = new Set(directActiveRows.map((r) => r.id));
+  const unresolvedIds = uniqueIds.filter((id) => !directActiveSet.has(id));
+  if (unresolvedIds.length === 0) return remapped;
+
+  const syntheticByEpId = new Map<
+    string,
+    { animeId: string; number: number }
+  >();
+  const syntheticAnimeIdsSet = new Set<string>();
+  for (const epId of unresolvedIds) {
+    const parsed = parseSyntheticEpisodeId(epId);
+    if (parsed) {
+      syntheticByEpId.set(epId, parsed);
+      syntheticAnimeIdsSet.add(parsed.animeId);
+    }
+  }
+  const syntheticAnimeIds = Array.from(syntheticAnimeIdsSet);
+
+  // 2. Batch lookup of episode_history in catalog_anime & catalog_anime_id_alias
+  const [histAnimeRows, histAliasRows, synDirectAnimeRows, synDirectAliasRows] =
+    await Promise.all([
+      sql<{
+        id: string;
+        anilistId: number | null;
+        malId: number | null;
+        kitsuId: number | null;
+        title: string;
+        titleRomaji: string | null;
+        titleEnglish: string | null;
+        titleNative: string | null;
+        duplicate_of_id: string | null;
+        archived_at: string | null;
+        episode_history: unknown;
+      }>`
+        SELECT "id", "anilistId", "malId", "kitsuId",
+               "title", "titleRomaji", "titleEnglish", "titleNative",
+               "duplicate_of_id", "archived_at", "episode_history"
+        FROM "catalog_anime"
+        WHERE "episode_history" IS NOT NULL
+          AND jsonb_typeof("episode_history") = 'array'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements("episode_history") AS elem
+            WHERE elem->>'episodeId' = ANY(${unresolvedIds})
+          )
+      `,
+      sql<{
+        old_id: string;
+        current_id: string | null;
+        anilist_id: number | null;
+        mal_id: number | null;
+        kitsu_id: number | null;
+        title_norm: string | null;
+        format: string | null;
+        year: number | null;
+        is_dubbed: boolean;
+        episode_history: unknown;
+      }>`
+        SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
+               "title_norm", "format", "year", "is_dubbed", "episode_history"
+        FROM "catalog_anime_id_alias"
+        WHERE "episode_history" IS NOT NULL
+          AND jsonb_typeof("episode_history") = 'array'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements("episode_history") AS elem
+            WHERE elem->>'episodeId' = ANY(${unresolvedIds})
+          )
+      `,
+      syntheticAnimeIds.length > 0
+        ? sql<{
+            id: string;
+            archived_at: string | null;
+            episode_history: unknown;
+          }>`
+            SELECT "id", "archived_at", "episode_history"
+            FROM "catalog_anime"
+            WHERE "id" = ANY(${syntheticAnimeIds})
+          `
+        : Promise.resolve([]),
+      syntheticAnimeIds.length > 0
+        ? sql<{
+            old_id: string;
+            current_id: string | null;
+            anilist_id: number | null;
+            mal_id: number | null;
+            kitsu_id: number | null;
+            is_dubbed: boolean;
+            episode_history: unknown;
+          }>`
+            SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
+                   "is_dubbed", "episode_history"
+            FROM "catalog_anime_id_alias"
+            WHERE "old_id" = ANY(${syntheticAnimeIds})
+          `
+        : Promise.resolve([]),
+    ]);
+
+  // Follow alias chains in batch for any referenced old/current anime IDs
+  const seedAliasIds = new Set<string>(syntheticAnimeIds);
+  for (const r of histAnimeRows) {
+    if (r.archived_at !== null) seedAliasIds.add(r.id);
+  }
+  for (const a of histAliasRows) {
+    seedAliasIds.add(a.old_id);
+    if (a.current_id) seedAliasIds.add(a.current_id);
+  }
+  for (const a of synDirectAliasRows) {
+    if (a.current_id) seedAliasIds.add(a.current_id);
+  }
+
+  const aliasEdges = new Map<string, string | null>();
+  for (const a of [...histAliasRows, ...synDirectAliasRows]) {
+    aliasEdges.set(a.old_id, a.current_id);
+  }
+
+  let frontier = Array.from(seedAliasIds).filter((id) => !aliasEdges.has(id));
+  for (const a of [...histAliasRows, ...synDirectAliasRows]) {
+    if (a.current_id && !aliasEdges.has(a.current_id)) {
+      frontier.push(a.current_id);
+    }
+  }
+  frontier = Array.from(new Set(frontier));
+  const visitedEdges = new Set<string>(aliasEdges.keys());
+
+  for (let depth = 0; depth < MAX_ALIAS_HOPS && frontier.length > 0; depth += 1) {
+    const edgeRows = await sql<{ old_id: string; current_id: string | null }>`
+      SELECT "old_id", "current_id"
+      FROM "catalog_anime_id_alias"
+      WHERE "old_id" = ANY(${frontier})
+    `;
+    const next: string[] = [];
+    for (const id of frontier) {
+      visitedEdges.add(id);
+    }
+    for (const edge of edgeRows) {
+      aliasEdges.set(edge.old_id, edge.current_id);
+      if (edge.current_id && !visitedEdges.has(edge.current_id)) {
+        next.push(edge.current_id);
+      }
+    }
+    frontier = Array.from(new Set(next));
+  }
+
+  const resolveChainTarget = (startId: string): string => {
+    let cur: string | null = startId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const next = aliasEdges.get(cur);
+      if (next === undefined || next === null) break;
+      cur = next;
+    }
+    return cur || startId;
+  };
+
+  // External fallback for synthetic prefix IDs like "154587", "mal-20", "kitsu-42" (Sub-only)
+  const synExtAnilist = new Set<number>();
+  const synExtMal = new Set<number>();
+  const synExtKitsu = new Set<number>();
+  for (const rawAid of syntheticAnimeIds) {
+    const directNum = parsePositiveIntId(rawAid);
+    if (directNum !== null) synExtAnilist.add(directNum);
+    const malM = /^mal-(\d+)$/i.exec(rawAid);
+    if (malM) {
+      const n = parsePositiveIntId(malM[1]);
+      if (n !== null) synExtMal.add(n);
+    }
+    const kitsuM = /^kitsu-(\d+)$/i.exec(rawAid);
+    if (kitsuM) {
+      const n = parsePositiveIntId(kitsuM[1]);
+      if (n !== null) synExtKitsu.add(n);
+    }
+  }
+
+  const candidateAnimeLookupIds = new Set<string>(syntheticAnimeIds);
+  for (const r of histAnimeRows) {
+    candidateAnimeLookupIds.add(r.id);
+    candidateAnimeLookupIds.add(resolveChainTarget(r.id));
+  }
+  for (const a of [...histAliasRows, ...synDirectAliasRows]) {
+    candidateAnimeLookupIds.add(a.old_id);
+    if (a.current_id) {
+      candidateAnimeLookupIds.add(a.current_id);
+      candidateAnimeLookupIds.add(resolveChainTarget(a.current_id));
+    }
+    candidateAnimeLookupIds.add(resolveChainTarget(a.old_id));
+  }
+  for (const r of synDirectAnimeRows) {
+    candidateAnimeLookupIds.add(r.id);
+    candidateAnimeLookupIds.add(resolveChainTarget(r.id));
+  }
+
+  const extAnilistArr = Array.from(synExtAnilist);
+  const extMalArr = Array.from(synExtMal);
+  const extKitsuArr = Array.from(synExtKitsu);
+  const lookupIdsArr = Array.from(candidateAnimeLookupIds);
+
+  const candidateCatalogRows =
+    lookupIdsArr.length > 0 ||
+    extAnilistArr.length > 0 ||
+    extMalArr.length > 0 ||
+    extKitsuArr.length > 0
+      ? await sql<CatalogAnimeIdentityRow>`
+          SELECT "id", "title", "anilistId", "malId", "kitsuId",
+                 "titleRomaji", "titleEnglish", "titleNative",
+                 "cover", "banner", "synopsis", "format", "status",
+                 "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+                 "country_of_origin", "duplicate_of_id"
+          FROM "catalog_anime"
+          WHERE "archived_at" IS NULL
+            AND (
+              (${lookupIdsArr.length > 0}::boolean AND "id" = ANY(${lookupIdsArr}))
+              OR (${extAnilistArr.length > 0}::boolean AND "anilistId" = ANY(${extAnilistArr}))
+              OR (${extMalArr.length > 0}::boolean AND "malId" = ANY(${extMalArr}))
+              OR (${extKitsuArr.length > 0}::boolean AND "kitsuId" = ANY(${extKitsuArr}))
+            )
+        `
+      : [];
+
+  const activeCatalogById = new Map<string, CatalogAnimeIdentityRow>();
+  for (const row of candidateCatalogRows) {
+    activeCatalogById.set(row.id, row);
+  }
+  const activeAnimeIds = Array.from(activeCatalogById.keys());
+  if (activeAnimeIds.length === 0) return remapped;
+
+  const [activeEpisodes, activeSeasons, allActiveAliases] = await Promise.all([
+    sql<{ id: string; animeId: string; seasonNumber: number | null; number: number }>`
+      SELECT "id", "animeId", "seasonNumber", "number"
+      FROM "catalog_episode"
+      WHERE "animeId" = ANY(${activeAnimeIds})
+    `,
+    sql<{ animeId: string; number: number }>`
+      SELECT "animeId", "number"
+      FROM "catalog_season"
+      WHERE "animeId" = ANY(${activeAnimeIds})
+    `,
+    sql<{ current_id: string | null; episode_history: unknown }>`
+      SELECT "current_id", "episode_history"
+      FROM "catalog_anime_id_alias"
+      WHERE "current_id" = ANY(${activeAnimeIds})
+    `,
+  ]);
+
+  const activeEpBySlot = new Map<string, string>();
+  const episodesByAnime = new Map<
+    string,
+    Array<{ id: string; animeId: string; seasonNumber: number | null; number: number }>
+  >();
+  for (const ep of activeEpisodes) {
+    const s = Math.trunc(Number(ep.seasonNumber ?? 1));
+    const n = Math.trunc(Number(ep.number));
+    activeEpBySlot.set(`${ep.animeId}::${s}::${n}`, ep.id);
+    const list = episodesByAnime.get(ep.animeId) ?? [];
+    list.push(ep);
+    episodesByAnime.set(ep.animeId, list);
+  }
+
+  const seasonsByAnime = new Map<string, number[]>();
+  for (const s of activeSeasons) {
+    const list = seasonsByAnime.get(s.animeId) ?? [];
+    list.push(Number(s.number));
+    seasonsByAnime.set(s.animeId, list);
+  }
+
+  const historyByAnime = new Map<string, EpisodeHistoryEntry[]>();
+  const addAnimeHistory = (animeId: string, rawHist: unknown) => {
+    const parsed = parseEpisodeHistoryArray(rawHist);
+    if (parsed.length === 0) return;
+    historyByAnime.set(
+      animeId,
+      mergeEpisodeHistory(historyByAnime.get(animeId) ?? [], parsed),
+    );
+  };
+  for (const r of activeCatalogById.values()) {
+    addAnimeHistory(r.id, r.episode_history);
+  }
+  for (const a of allActiveAliases) {
+    if (a.current_id) addAnimeHistory(a.current_id, a.episode_history);
+  }
+
+  // Index episode_history matches per unresolved oldEpId -> set of active target epIds
+  const unresolvedSet = new Set(unresolvedIds);
+  const historyTargetsByOldEp = new Map<string, Set<string>>();
+  const recordHistoryTarget = (
+    rawOldAnimeId: string | null | undefined,
+    rawHistory: unknown,
+  ) => {
+    if (!rawOldAnimeId) return;
+    const resolvedAnimeId = resolveChainTarget(rawOldAnimeId);
+    if (!activeCatalogById.has(resolvedAnimeId)) return;
+    const entries = parseEpisodeHistoryArray(rawHistory);
+    for (const entry of entries) {
+      if (!unresolvedSet.has(entry.episodeId)) continue;
+      const targetEpId = activeEpBySlot.get(
+        `${resolvedAnimeId}::${entry.seasonNumber}::${entry.number}`,
+      );
+      if (!targetEpId) continue;
+      const targets = historyTargetsByOldEp.get(entry.episodeId) ?? new Set<string>();
+      targets.add(targetEpId);
+      historyTargetsByOldEp.set(entry.episodeId, targets);
+    }
+  };
+
+  for (const r of histAnimeRows) {
+    recordHistoryTarget(r.id, r.episode_history);
+  }
+  for (const a of histAliasRows) {
+    recordHistoryTarget(a.current_id ?? a.old_id, a.episode_history);
+  }
+
+  // Precompute unambiguous synthetic maps for each active anime
+  const synMapByActiveAnime = new Map<
+    string,
+    Map<number, { id: string; seasonNumber: number | null; number: number }>
+  >();
+  for (const activeId of activeAnimeIds) {
+    synMapByActiveAnime.set(
+      activeId,
+      buildUnambiguousSyntheticNumberMap(
+        episodesByAnime.get(activeId) ?? [],
+        historyByAnime.get(activeId) ?? [],
+        seasonsByAnime.get(activeId) ?? [],
+      ),
+    );
+  }
+
+  for (const rawEpId of unresolvedIds) {
+    const histTargets = historyTargetsByOldEp.get(rawEpId);
+    if (histTargets && histTargets.size > 0) {
+      if (histTargets.size === 1) {
+        const [onlyTarget] = Array.from(histTargets);
+        if (onlyTarget && onlyTarget !== rawEpId) {
+          remapped.set(rawEpId, onlyTarget);
+        }
+      }
+      continue;
+    }
+
+    const parsedSyn = syntheticByEpId.get(rawEpId);
+    if (!parsedSyn) continue;
+
+    const matchedActiveIds = new Set<string>();
+    const chainTarget = resolveChainTarget(parsedSyn.animeId);
+    if (activeCatalogById.has(chainTarget)) {
+      matchedActiveIds.add(chainTarget);
+    }
+    if (activeCatalogById.has(parsedSyn.animeId)) {
+      matchedActiveIds.add(parsedSyn.animeId);
+    }
+    if (matchedActiveIds.size === 0) {
+      const directNum = parsePositiveIntId(parsedSyn.animeId);
+      const malM = /^mal-(\d+)$/i.exec(parsedSyn.animeId);
+      const malNum = malM ? parsePositiveIntId(malM[1]) : null;
+      const kitsuM = /^kitsu-(\d+)$/i.exec(parsedSyn.animeId);
+      const kitsuNum = kitsuM ? parsePositiveIntId(kitsuM[1]) : null;
+
+      if (directNum !== null || malNum !== null || kitsuNum !== null) {
+        for (const row of activeCatalogById.values()) {
+          if (rowIsDubbed(row)) continue;
+          if (
+            (directNum !== null && row.anilistId === directNum) ||
+            (malNum !== null && row.malId === malNum) ||
+            (kitsuNum !== null && row.kitsuId === kitsuNum)
+          ) {
+            matchedActiveIds.add(row.id);
+          }
+        }
+      }
+    }
+
+    if (matchedActiveIds.size !== 1) continue;
+    const [onlyAnimeId] = Array.from(matchedActiveIds);
+    const synEp = synMapByActiveAnime.get(onlyAnimeId)?.get(parsedSyn.number);
+    if (synEp && synEp.id !== rawEpId) {
+      remapped.set(rawEpId, synEp.id);
+    }
+  }
+
+  return remapped;
 }

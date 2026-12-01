@@ -60,7 +60,7 @@ export const animeAdminPostSchema = z.object({
   anilistId: z.number().int().optional().nullable(),
   malId: z.number().int().optional().nullable(),
   kitsuId: z.number().int().optional().nullable(),
-  hidden: z.boolean().default(false).optional(),
+  hidden: z.boolean().optional().nullable(),
   score: z.number().int().min(0).max(100).optional().nullable(),
   recentBadges: z
     .object({
@@ -119,18 +119,15 @@ export async function executeAdminUpsertCatalogAnime(
     ? data.genres.map((g) => g.trim()).filter(Boolean)
     : null;
 
-  const hasDuplicateOf =
-    typeof data.duplicateOfId === "string" &&
-    Boolean(data.duplicateOfId.trim()) &&
-    data.duplicateOfId.trim() !== data.id;
-
   const incomingIsDubbed = Boolean(
     inferIsDubbedFromTitles({
+      id: data.id,
       title: canonicalTitle,
       titleRomaji: data.titleRomaji,
       titleEnglish: data.titleEnglish,
       titleNative: data.titleNative,
-    }) || hasDuplicateOf,
+      duplicateOfId: data.duplicateOfId ?? null,
+    }),
   );
 
   const manualFields: string[] = [];
@@ -171,19 +168,23 @@ export async function executeAdminUpsertCatalogAnime(
       format: data.format,
       year: data.year,
       isDubbed: incomingIsDubbed,
+      duplicateOfId: data.duplicateOfId ?? null,
     });
     const rawTargetId = reregResolution.targetId || data.id;
-    const targetId =
-      !rawTargetId || rawTargetId.trim().toLowerCase() === "new"
-        ? `local-${crypto.randomUUID()}`
-        : rawTargetId.trim();
+    const isVolatileTarget =
+      !rawTargetId ||
+      rawTargetId.trim().toLowerCase() === "new" ||
+      rawTargetId.trim().toLowerCase().startsWith("temp-");
+    const targetId = isVolatileTarget
+      ? `local-${crypto.randomUUID()}`
+      : rawTargetId.trim();
 
     // Buscar linhas existentes (ativas OU arquivadas) para targetId, data.id ou IDs externos
     const existingRows = await tx.query<CatalogAnimeIdentityRow>(
       `SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative",
               "anilistId", "malId", "kitsuId", "format", "year",
               "cover", "banner", "synopsis", "status", "episodesCount", "season",
-              "hidden", "archived_at", "episode_history"
+              "hidden", "archived_at", "episode_history", "duplicate_of_id"
        FROM "catalog_anime"
        WHERE "id" = $1
           OR "id" = $5
@@ -243,34 +244,52 @@ export async function executeAdminUpsertCatalogAnime(
     const previousRow = existingRows.find((r) => r.id === targetId) ?? null;
     const targetExists = previousRow !== null;
 
-    // Descobrir tombstones históricos (aliases com current_id IS NULL) e referências órfãs legadas
-    const matchingTombstones = await findMatchingTombstoneAliases(tx, {
-      id: data.id,
-      anilistId: resolvedAnilistId,
-      malId: resolvedMalId,
-      kitsuId: resolvedKitsuId,
-      title: canonicalTitle,
-      titleRomaji: data.titleRomaji,
-      titleEnglish: data.titleEnglish,
-      titleNative: data.titleNative,
-      format: data.format,
-      year: data.year,
-      isDubbed: incomingIsDubbed,
-    });
+    const isExistingRowCompatibleArchived = (row: CatalogAnimeIdentityRow): boolean => {
+      if (!row.archived_at || row.id === targetId) return false;
+      if (rowIsDubbed(row) !== incomingIsDubbed) return false;
+      const anilistConflict =
+        resolvedAnilistId !== null && row.anilistId !== null && row.anilistId !== resolvedAnilistId;
+      const malConflict =
+        resolvedMalId !== null && row.malId !== null && row.malId !== resolvedMalId;
+      const kitsuConflict =
+        resolvedKitsuId !== null && row.kitsuId !== null && row.kitsuId !== resolvedKitsuId;
+      return !anilistConflict && !malConflict && !kitsuConflict;
+    };
 
-    const legacyOrphanIds = await discoverMatchingOrphanIdsFromUserTables(tx, {
-      canonicalId: targetId,
-      anilistId: resolvedAnilistId,
-      malId: resolvedMalId,
-      kitsuId: resolvedKitsuId,
-      title: canonicalTitle,
-      titleRomaji: data.titleRomaji,
-      titleEnglish: data.titleEnglish,
-      titleNative: data.titleNative,
-      format: data.format,
-      year: data.year,
-      isDubbed: incomingIsDubbed,
-    });
+    // Descobrir tombstones históricos (aliases com current_id IS NULL) e referências órfãs legadas
+    const matchingTombstones = reregResolution.ambiguous
+      ? []
+      : await findMatchingTombstoneAliases(tx, {
+          id: data.id,
+          anilistId: resolvedAnilistId,
+          malId: resolvedMalId,
+          kitsuId: resolvedKitsuId,
+          title: canonicalTitle,
+          titleRomaji: data.titleRomaji,
+          titleEnglish: data.titleEnglish,
+          titleNative: data.titleNative,
+          format: data.format,
+          year: data.year,
+          isDubbed: incomingIsDubbed,
+          duplicateOfId: data.duplicateOfId ?? null,
+        });
+
+    const legacyOrphanIds = reregResolution.ambiguous
+      ? []
+      : await discoverMatchingOrphanIdsFromUserTables(tx, {
+          canonicalId: targetId,
+          anilistId: resolvedAnilistId,
+          malId: resolvedMalId,
+          kitsuId: resolvedKitsuId,
+          title: canonicalTitle,
+          titleRomaji: data.titleRomaji,
+          titleEnglish: data.titleEnglish,
+          titleNative: data.titleNative,
+          format: data.format,
+          year: data.year,
+          isDubbed: incomingIsDubbed,
+          duplicateOfId: data.duplicateOfId ?? null,
+        });
 
     let mergedEpisodeHistory: EpisodeHistoryEntry[] = mergeEpisodeHistory(
       parseEpisodeHistoryArray(previousRow?.episode_history),
@@ -282,12 +301,14 @@ export async function executeAdminUpsertCatalogAnime(
         parseEpisodeHistoryArray(tomb.episode_history),
       );
     }
-    for (const row of existingRows) {
-      if (row.archived_at && row.id !== targetId) {
-        mergedEpisodeHistory = mergeEpisodeHistory(
-          mergedEpisodeHistory,
-          parseEpisodeHistoryArray(row.episode_history),
-        );
+    if (!reregResolution.ambiguous) {
+      for (const row of existingRows) {
+        if (isExistingRowCompatibleArchived(row)) {
+          mergedEpisodeHistory = mergeEpisodeHistory(
+            mergedEpisodeHistory,
+            parseEpisodeHistoryArray(row.episode_history),
+          );
+        }
       }
     }
 
@@ -480,6 +501,7 @@ export async function executeAdminUpsertCatalogAnime(
          END,
          "hidden" = CASE
            WHEN $23::boolean THEN EXCLUDED."hidden"
+           WHEN "catalog_anime"."archived_at" IS NOT NULL THEN false
            ELSE "catalog_anime"."hidden"
          END,
          "score" = CASE
@@ -536,9 +558,25 @@ export async function executeAdminUpsertCatalogAnime(
     );
 
     const oldIdsSet = new Set<string>();
-    if (data.id !== canonicalSavedId) oldIdsSet.add(data.id);
+    const existingDataIdRow = existingRows.find((r) => r.id === data.id);
+    const dataIdIsConflictingExistingRow = Boolean(
+      existingDataIdRow &&
+        existingDataIdRow.id !== canonicalSavedId &&
+        (!existingDataIdRow.archived_at || !isExistingRowCompatibleArchived(existingDataIdRow)),
+    );
+    if (
+      data.id &&
+      data.id.toLowerCase() !== "new" &&
+      data.id !== canonicalSavedId &&
+      !reregResolution.ambiguous &&
+      !dataIdIsConflictingExistingRow
+    ) {
+      oldIdsSet.add(data.id);
+    }
     for (const srcId of reregResolution.sourceOldIds) {
-      if (srcId && srcId !== canonicalSavedId) oldIdsSet.add(srcId);
+      if (srcId && srcId.toLowerCase() !== "new" && srcId !== canonicalSavedId) {
+        oldIdsSet.add(srcId);
+      }
     }
     for (const tomb of matchingTombstones) {
       if (tomb.old_id !== canonicalSavedId) oldIdsSet.add(tomb.old_id);
@@ -546,13 +584,11 @@ export async function executeAdminUpsertCatalogAnime(
     for (const legacyId of legacyOrphanIds) {
       if (legacyId !== canonicalSavedId) oldIdsSet.add(legacyId);
     }
-    for (const row of existingRows) {
-      if (
-        row.id !== canonicalSavedId &&
-        row.archived_at &&
-        rowIsDubbed(row) === incomingIsDubbed
-      ) {
-        oldIdsSet.add(row.id);
+    if (!reregResolution.ambiguous) {
+      for (const row of existingRows) {
+        if (row.id !== canonicalSavedId && isExistingRowCompatibleArchived(row)) {
+          oldIdsSet.add(row.id);
+        }
       }
     }
     const existingPointingAliases = await getAllAliasIdsForCanonical(
@@ -730,7 +766,8 @@ export async function executeAdminArchiveCatalogAnime(
         `SELECT "id", "title", "anilistId", "malId", "kitsuId",
                 "titleRomaji", "titleEnglish", "titleNative",
                 "cover", "banner", "synopsis", "format", "status",
-                "episodesCount", "year", "season", "hidden", "archived_at", "episode_history"
+                "episodesCount", "year", "season", "hidden", "archived_at", "episode_history",
+                "duplicate_of_id"
          FROM "catalog_anime"
          WHERE "id" = $1
          LIMIT 1;`,

@@ -87,14 +87,40 @@ export async function executeStartEpisodeSession(
               "accumulatedRemainderMs", "autoCompleteSuppressed"
        FROM "user_episode_progress"
        WHERE "userId" = $1
-         AND "animeId" = $2
+         AND "animeId" = ANY($2::text[])
          AND "episodeId" = ANY($3::text[])
-       ORDER BY "updatedAt" DESC
-       LIMIT 1`,
-      [userId, targetAnimeId, altEpIds],
+       ORDER BY "updatedAt" DESC`,
+      [userId, resolved.candidateIds, altEpIds],
     );
-    const legacyProg = legacyProgRows[0];
-    if (legacyProg) {
+    if (legacyProgRows.length > 0) {
+      const durations = legacyProgRows
+        .map((r) => r.duration)
+        .filter((d): d is number => typeof d === "number" && d > 0);
+      const mergedLegacyDuration =
+        durations.length > 0 ? Math.max(...durations) : durationParam;
+      let mergedLegacyCurrent = Math.max(
+        0,
+        ...legacyProgRows.map((r) => Number(r.currentTime) || 0),
+      );
+      let mergedLegacyAccum = Math.max(
+        0,
+        ...legacyProgRows.map((r) => Number(r.accumulatedTime) || 0),
+      );
+      if (mergedLegacyDuration !== null && mergedLegacyDuration > 0) {
+        mergedLegacyCurrent = Math.min(mergedLegacyCurrent, mergedLegacyDuration);
+        mergedLegacyAccum = Math.min(mergedLegacyAccum, mergedLegacyDuration);
+      }
+      const mergedRemainder = Math.min(
+        999,
+        Math.max(
+          0,
+          ...legacyProgRows.map((r) => Number(r.accumulatedRemainderMs) || 0),
+        ),
+      );
+      const mergedSuppressed = legacyProgRows.some((r) =>
+        Boolean(r.autoCompleteSuppressed),
+      );
+
       await sql.query(
         `INSERT INTO "user_episode_progress" (
           "userId", "animeId", "episodeId", "episodeNumber",
@@ -103,21 +129,45 @@ export async function executeStartEpisodeSession(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
         ON CONFLICT ("userId", "animeId", "episodeId") DO UPDATE SET
-          "currentTime" = GREATEST("user_episode_progress"."currentTime", EXCLUDED."currentTime"),
+          "currentTime" = CASE
+            WHEN COALESCE(EXCLUDED."duration", "user_episode_progress"."duration") IS NOT NULL
+              AND COALESCE(EXCLUDED."duration", "user_episode_progress"."duration") > 0
+            THEN LEAST(
+              GREATEST("user_episode_progress"."currentTime", EXCLUDED."currentTime"),
+              COALESCE(EXCLUDED."duration", "user_episode_progress"."duration")
+            )
+            ELSE GREATEST("user_episode_progress"."currentTime", EXCLUDED."currentTime")
+          END,
           "duration" = COALESCE(EXCLUDED."duration", "user_episode_progress"."duration"),
-          "accumulatedTime" = GREATEST("user_episode_progress"."accumulatedTime", EXCLUDED."accumulatedTime"),
+          "accumulatedTime" = CASE
+            WHEN COALESCE(EXCLUDED."duration", "user_episode_progress"."duration") IS NOT NULL
+              AND COALESCE(EXCLUDED."duration", "user_episode_progress"."duration") > 0
+            THEN LEAST(
+              GREATEST("user_episode_progress"."accumulatedTime", EXCLUDED."accumulatedTime"),
+              COALESCE(EXCLUDED."duration", "user_episode_progress"."duration")
+            )
+            ELSE GREATEST("user_episode_progress"."accumulatedTime", EXCLUDED."accumulatedTime")
+          END,
           "autoCompleteSuppressed" = ("user_episode_progress"."autoCompleteSuppressed" OR EXCLUDED."autoCompleteSuppressed")`,
         [
           userId,
           targetAnimeId,
           targetEpisodeId,
           episodeNumber,
-          Number(legacyProg.currentTime) || 0,
-          legacyProg.duration !== null ? Number(legacyProg.duration) : durationParam,
-          Number(legacyProg.accumulatedTime) || 0,
-          Number(legacyProg.accumulatedRemainderMs) || 0,
-          Boolean(legacyProg.autoCompleteSuppressed),
+          mergedLegacyCurrent,
+          mergedLegacyDuration,
+          mergedLegacyAccum,
+          mergedRemainder,
+          mergedSuppressed,
         ],
+      );
+
+      await sql.query(
+        `DELETE FROM "user_episode_progress"
+         WHERE "userId" = $1
+           AND "animeId" = ANY($2::text[])
+           AND "episodeId" = ANY($3::text[])`,
+        [userId, resolved.candidateIds, altEpIds],
       );
     }
   }

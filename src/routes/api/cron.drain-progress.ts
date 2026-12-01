@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import {
+  remapSimpleProgressEpisodeIds,
+  resolveCanonicalProgressEpisodeIdsBatch,
+} from "@/lib/anime-identity";
+import {
   drainProgressFromQueue,
   ackDrainedProgress,
   requeueProgressItems,
@@ -98,12 +102,68 @@ export async function handleDrainProgressRequest(
     const items = batch.items;
     const sql = await getSqlFn();
 
+    // Resolver episodeIds históricos/sintéticos de forma em lote para evitar gravação de órfãos
+    const canonicalEpisodeMap = await resolveCanonicalProgressEpisodeIdsBatch(
+      sql,
+      items.map((item) => item.episodeId),
+    );
+
+    if (canonicalEpisodeMap.size > 0) {
+      const remapPairs: Array<{ oldEpId: string; newEpId: string }> = [];
+      for (const [oldEpId, newEpId] of canonicalEpisodeMap.entries()) {
+        if (oldEpId && newEpId && oldEpId !== newEpId) {
+          remapPairs.push({ oldEpId, newEpId });
+        }
+      }
+      if (remapPairs.length > 0) {
+        await remapSimpleProgressEpisodeIds(sql, remapPairs);
+      }
+    }
+
+    // Deduplicar itens no mesmo lote que convergem para o mesmo (userKey, episodeId canônico)
+    // preservando o timestamp mais recente (e maior posição em caso de empate), evitando erro 21000
+    const mergedItemsMap = new Map<string, (typeof items)[number]>();
+    for (const rawItem of items) {
+      const resolvedEpisodeId =
+        canonicalEpisodeMap.get(rawItem.episodeId) ?? rawItem.episodeId;
+      const item =
+        resolvedEpisodeId === rawItem.episodeId
+          ? rawItem
+          : { ...rawItem, episodeId: resolvedEpisodeId };
+      const key = `${item.userKey}\u0000${item.episodeId}`;
+      const existing = mergedItemsMap.get(key);
+      if (!existing) {
+        mergedItemsMap.set(key, item);
+        continue;
+      }
+      const existingMs = Date.parse(existing.updated_at);
+      const nextMs = Date.parse(item.updated_at);
+      const existingValid = Number.isFinite(existingMs);
+      const nextValid = Number.isFinite(nextMs);
+      let takeIncoming = false;
+      if (existingValid && nextValid) {
+        if (nextMs > existingMs) {
+          takeIncoming = true;
+        } else if (nextMs === existingMs) {
+          takeIncoming =
+            item.position > existing.position ||
+            (item.position === existing.position && item.duration > existing.duration);
+        }
+      } else if (item.updated_at > existing.updated_at) {
+        takeIncoming = true;
+      }
+      if (takeIncoming) {
+        mergedItemsMap.set(key, item);
+      }
+    }
+    const canonicalItems = Array.from(mergedItemsMap.values());
+
     // Montar query de inserção em lote (batch upsert)
     const valueClauses: string[] = [];
     const params: unknown[] = [];
     let pIdx = 1;
 
-    for (const item of items) {
+    for (const item of canonicalItems) {
       valueClauses.push(
         `($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}::timestamptz)`,
       );
@@ -144,7 +204,7 @@ export async function handleDrainProgressRequest(
       : undefined;
     const skippedCount =
       insertedCount !== undefined && updatedCount !== undefined
-        ? Math.max(0, items.length - insertedCount - updatedCount)
+        ? Math.max(0, canonicalItems.length - insertedCount - updatedCount)
         : undefined;
 
     // Confirma dreno bem-sucedido (valida lease do batchId antes de remover lista e lease)

@@ -3907,11 +3907,11 @@ export async function recordProgressInRedis(
   return { accepted: true, storage: "memory" };
 }
 
-export async function getProgressFromRedis(
+export async function getProgressEntryWithTimestampFromRedis(
   userKey: string,
   episodeId: string,
   options?: Pick<ProgressQueueRedisOptions, "redisOverride" | "timeoutMs">,
-): Promise<{ position: number; duration: number } | null> {
+): Promise<{ position: number; duration: number; updated_at: string | null } | null> {
   const hashKey = `prog:${userKey}:${episodeId}`;
   let access: ProgressRedisAccess = { kind: "unconfigured" };
   try {
@@ -3935,6 +3935,10 @@ export async function getProgressFromRedis(
         return {
           position: Math.max(0, parseInt(String(data.position), 10) || 0),
           duration: Math.max(0, parseInt(String(data.duration), 10) || 0),
+          updated_at:
+            typeof data.updated_at === "string" && data.updated_at.trim()
+              ? data.updated_at.trim()
+              : null,
         };
       }
       return null;
@@ -3950,9 +3954,30 @@ export async function getProgressFromRedis(
     return {
       position: Math.max(0, parseInt(mem.position, 10) || 0),
       duration: Math.max(0, parseInt(mem.duration, 10) || 0),
+      updated_at:
+        typeof mem.updated_at === "string" && mem.updated_at.trim()
+          ? mem.updated_at.trim()
+          : null,
     };
   }
   return null;
+}
+
+export async function getProgressFromRedis(
+  userKey: string,
+  episodeId: string,
+  options?: Pick<ProgressQueueRedisOptions, "redisOverride" | "timeoutMs">,
+): Promise<{ position: number; duration: number } | null> {
+  const entry = await getProgressEntryWithTimestampFromRedis(
+    userKey,
+    episodeId,
+    options,
+  );
+  if (!entry) return null;
+  return {
+    position: entry.position,
+    duration: entry.duration,
+  };
 }
 
 export async function recoverExpiredProgressLeases(

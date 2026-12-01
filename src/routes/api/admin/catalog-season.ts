@@ -2,13 +2,15 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql } from "@/lib/db";
+import { getSql, withTransaction, type Sql } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import {
   findCanonicalCatalogAnime,
   getAllAliasIdsForCanonical,
+  mergeEpisodeHistory,
+  parseEpisodeHistoryArray,
 } from "@/lib/anime-identity";
 
 async function resolveSeasonInvalidationAliases(
@@ -168,49 +170,67 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
           const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
           const targetAnimeId = lookup.canonicalId ?? animeId;
 
-          const seasonEpRows = await sql.query<{
-            id: string;
-            seasonNumber: number | null;
-            number: number;
-          }>(
-            `SELECT "id", "seasonNumber", "number"
-             FROM "catalog_episode"
-             WHERE "animeId" = $1 AND "seasonNumber" = $2;`,
-            [targetAnimeId, seasonNumber],
-          );
+          const { seasonResult, episodeResult } = await withTransaction(async (tx: Sql) => {
+            const seasonEpRows = await tx.query<{
+              id: string;
+              seasonNumber: number | null;
+              number: number;
+            }>(
+              `SELECT "id", "seasonNumber", "number"
+               FROM "catalog_episode"
+               WHERE "animeId" = $1 AND "seasonNumber" = $2;`,
+              [targetAnimeId, seasonNumber],
+            );
 
-          if (seasonEpRows.length > 0) {
-            const histJson = JSON.stringify(
-              seasonEpRows.map((ep) => ({
+            if (seasonEpRows.length > 0) {
+              const lookupRow = await tx.query<{ episode_history: unknown }>(
+                `SELECT "episode_history" FROM "catalog_anime" WHERE "id" = $1`,
+                [targetAnimeId],
+              );
+              const existingHist = parseEpisodeHistoryArray(lookupRow[0]?.episode_history);
+              const newEntries = seasonEpRows.map((ep) => ({
                 episodeId: ep.id,
                 seasonNumber: Number(ep.seasonNumber ?? seasonNumber),
                 number: Number(ep.number),
-              })),
-            );
-            await sql.query(
-              `UPDATE "catalog_anime"
-               SET "episode_history" = COALESCE("episode_history", '[]'::jsonb) || $2::jsonb,
-                   "updatedAt" = CURRENT_TIMESTAMP
-               WHERE "id" = $1;`,
-              [targetAnimeId, histJson],
-            );
-          }
+              }));
+              const merged = mergeEpisodeHistory(existingHist, newEntries);
+              const mergedJson = JSON.stringify(merged);
 
-          // 1. Deletar a linha correspondente em catalog_season
-          const seasonResult = await sql.query<{ number: number }>(
-            `DELETE FROM "catalog_season"
-             WHERE "animeId" = $1 AND "number" = $2
-             RETURNING "number";`,
-            [targetAnimeId, seasonNumber],
-          );
+              await tx.query(
+                `UPDATE "catalog_anime"
+                 SET "episode_history" = $2::jsonb,
+                     "updatedAt" = CURRENT_TIMESTAMP
+                 WHERE "id" = $1;`,
+                [targetAnimeId, mergedJson],
+              );
 
-          // 2. Deletar os episódios vinculados a esta temporada em catalog_episode
-          const episodeResult = await sql.query<{ id: string }>(
-            `DELETE FROM "catalog_episode"
-             WHERE "animeId" = $1 AND "seasonNumber" = $2
-             RETURNING "id";`,
-            [targetAnimeId, seasonNumber],
-          );
+              await tx.query(
+                `UPDATE "catalog_anime_id_alias"
+                 SET "episode_history" = $2::jsonb,
+                     "updated_at" = CURRENT_TIMESTAMP
+                 WHERE "current_id" = $1 OR "old_id" = $1;`,
+                [targetAnimeId, mergedJson],
+              );
+            }
+
+            // 1. Deletar a linha correspondente em catalog_season
+            const sRes = await tx.query<{ number: number }>(
+              `DELETE FROM "catalog_season"
+               WHERE "animeId" = $1 AND "number" = $2
+               RETURNING "number";`,
+              [targetAnimeId, seasonNumber],
+            );
+
+            // 2. Deletar os episódios vinculados a esta temporada em catalog_episode
+            const eRes = await tx.query<{ id: string }>(
+              `DELETE FROM "catalog_episode"
+               WHERE "animeId" = $1 AND "seasonNumber" = $2
+               RETURNING "id";`,
+              [targetAnimeId, seasonNumber],
+            );
+
+            return { seasonResult: sRes, episodeResult: eRes };
+          });
 
           const deletedEpIds = episodeResult.map((e) => e.id);
           if (deletedEpIds.length > 0) {

@@ -2,16 +2,24 @@ import { createFileRoute } from "@tanstack/react-router";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getSql } from "@/lib/db";
 import {
+  parseSyntheticEpisodeId,
   resolveAnimeCandidateIdsFromDb,
   resolveEquivalentEpisodeIdsFromDb,
 } from "@/lib/anime-identity";
 import {
   recordProgressInRedis,
-  getProgressFromRedis,
+  getProgressEntryWithTimestampFromRedis,
   ProgressRedisUnavailableError,
   isRedisTimeoutError,
   sanitizeRedisErrorMessage,
 } from "@/lib/redis";
+import type { Sql } from "@/lib/db";
+
+export interface ProgressGetDeps {
+  getSql?: () => Promise<Sql>;
+  getProgressEntryFromRedis?: typeof getProgressEntryWithTimestampFromRedis;
+  resolveProgressUserKey?: (request: Request, sessionId?: string) => Promise<string>;
+}
 
 export interface ProgressPostDeps {
   recordProgressInRedis?: typeof recordProgressInRedis;
@@ -20,6 +28,9 @@ export interface ProgressPostDeps {
 
 const MAX_PROGRESS_BODY_BYTES = 1024;
 const VALID_PROGRESS_EVENTS = new Set(["interval", "pause", "seek", "hide"]);
+const NO_CACHE_HEADERS = {
+  "Cache-Control": "private, no-cache, no-store, must-revalidate",
+};
 
 function hasSessionCredentials(request: Request): boolean {
   const authHeader = request.headers.get("authorization");
@@ -59,156 +70,217 @@ async function resolveProgressUserKey(
   return fallbackKey;
 }
 
+type ProgressCandidate = {
+  position: number;
+  duration: number;
+  updatedAtMs: number;
+};
+
+function pickNewerProgressCandidate(
+  current: ProgressCandidate | null,
+  incoming: { position: number; duration: number; updated_at?: string | Date | null } | null,
+): ProgressCandidate | null {
+  if (!incoming || incoming.position <= 0) return current;
+  const parsedMs =
+    incoming.updated_at instanceof Date
+      ? incoming.updated_at.getTime()
+      : typeof incoming.updated_at === "string" && incoming.updated_at.trim()
+        ? Date.parse(incoming.updated_at)
+        : 0;
+  const incomingMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+  const candidate: ProgressCandidate = {
+    position: Math.max(0, Number(incoming.position) || 0),
+    duration: Math.max(0, Number(incoming.duration) || 0),
+    updatedAtMs: incomingMs,
+  };
+  if (!current) return candidate;
+  if (candidate.updatedAtMs > current.updatedAtMs) return candidate;
+  if (
+    candidate.updatedAtMs === current.updatedAtMs &&
+    candidate.position > current.position
+  ) {
+    return candidate;
+  }
+  return current;
+}
+
+export async function handleProgressGetRequest(
+  request: Request,
+  deps?: ProgressGetDeps,
+): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const episodeId = url.searchParams.get("episodeId")?.trim();
+    const sessionId = url.searchParams.get("sessionId")?.trim();
+
+    if (!episodeId || episodeId.length > 128 || episodeId.includes("|")) {
+      return Response.json(
+        { error: "episodeId inválido" },
+        { status: 400 },
+      );
+    }
+
+    if (sessionId && (sessionId.length > 128 || sessionId.includes("|"))) {
+      return Response.json(
+        { error: "sessionId inválido" },
+        { status: 400 },
+      );
+    }
+
+    const resolveUserKeyFn = deps?.resolveProgressUserKey ?? resolveProgressUserKey;
+    const readRedisFn =
+      deps?.getProgressEntryFromRedis ?? getProgressEntryWithTimestampFromRedis;
+    const getSqlFn = deps?.getSql ?? getSql;
+
+    // Resolver chave de sessão: userId se autenticado, senão anon:<sessionId>
+    const userKey = await resolveUserKeyFn(request, sessionId);
+
+    // 1. Tentar ler do Redis para o episodeId requisitado
+    const cached = await readRedisFn(userKey, episodeId);
+    let bestCandidate = pickNewerProgressCandidate(null, cached);
+
+    // 2. Consultar Postgres e verificar IDs equivalentes (históricos/sintéticos) mantendo o mais recente
+    try {
+      const sql = await getSqlFn();
+
+      const directEpHit = await sql.query<{ animeId: string }>(
+        `SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1 LIMIT 1`,
+        [episodeId],
+      );
+      let matchedAnimeId = directEpHit?.[0]?.animeId?.trim();
+
+      // Fast-path: se o episódio está ativo e não tem histórico nem sintético,
+      // comparar apenas Redis(episodeId) vs Postgres(episodeId)
+      if (matchedAnimeId) {
+        const metaRows = await sql.query<{ hasHistory: boolean }>(
+          `SELECT (
+             (ca."episode_history" IS NOT NULL AND jsonb_typeof(ca."episode_history") = 'array' AND jsonb_array_length(ca."episode_history") > 0)
+             OR EXISTS (SELECT 1 FROM "catalog_anime_id_alias" a WHERE a."current_id" = ca."id")
+           ) AS "hasHistory"
+           FROM "catalog_anime" ca
+           WHERE ca."id" = $1
+           LIMIT 1`,
+          [matchedAnimeId],
+        );
+        const hasHistory = Boolean(metaRows?.[0]?.hasHistory);
+        const directPgRows = await sql.query<{
+          position: number;
+          duration: number;
+          updated_at: string;
+        }>(
+          `SELECT position, duration, updated_at::text FROM progress WHERE user_key = $1 AND episode_id = $2 LIMIT 1`,
+          [userKey, episodeId],
+        );
+        if (directPgRows?.[0]) {
+          bestCandidate = pickNewerProgressCandidate(bestCandidate, directPgRows[0]);
+        }
+        if (!hasHistory && bestCandidate) {
+          return Response.json(
+            {
+              position: bestCandidate.position,
+              duration: bestCandidate.duration,
+            },
+            { headers: NO_CACHE_HEADERS },
+          );
+        }
+      }
+
+      if (!matchedAnimeId) {
+        const animeHit = await sql.query<{ animeId: string }>(
+          `
+            SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1
+            UNION
+            SELECT "id" AS "animeId" FROM "catalog_anime"
+            WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
+            UNION
+            SELECT COALESCE("current_id", "old_id") AS "animeId" FROM "catalog_anime_id_alias"
+            WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
+            LIMIT 5
+          `,
+          [episodeId],
+        );
+        matchedAnimeId = animeHit?.[0]?.animeId?.trim();
+      }
+
+      if (!matchedAnimeId) {
+        const syn = parseSyntheticEpisodeId(episodeId);
+        if (syn) {
+          matchedAnimeId = syn.animeId;
+        }
+      }
+
+      let candidateEpIds = [episodeId];
+      if (matchedAnimeId) {
+        const resolvedAnime = await resolveAnimeCandidateIdsFromDb(
+          sql,
+          matchedAnimeId,
+        );
+        const resolvedEp = await resolveEquivalentEpisodeIdsFromDb(
+          sql,
+          resolvedAnime.candidateIds,
+          episodeId,
+        );
+        if (resolvedEp.candidateEpisodeIds.length > 0) {
+          candidateEpIds = resolvedEp.candidateEpisodeIds;
+        }
+      }
+
+      const altIds = candidateEpIds.filter((id) => id !== episodeId);
+      if (altIds.length > 0) {
+        const altRedisResults = await Promise.all(
+          altIds.map((altEpId) => readRedisFn(userKey, altEpId)),
+        );
+        for (const altCached of altRedisResults) {
+          bestCandidate = pickNewerProgressCandidate(bestCandidate, altCached);
+        }
+      }
+
+      const pgRows = await sql.query<{
+        position: number;
+        duration: number;
+        updated_at: string;
+      }>(
+        `SELECT position, duration, updated_at::text
+         FROM progress
+         WHERE user_key = $1 AND episode_id = ANY($2::text[])
+         ORDER BY updated_at DESC, position DESC
+         LIMIT 5`,
+        [userKey, candidateEpIds],
+      );
+      for (const pgRow of pgRows) {
+        bestCandidate = pickNewerProgressCandidate(bestCandidate, pgRow);
+      }
+    } catch {
+      // fallback safe para Redis caso Postgres falhe
+    }
+
+    if (bestCandidate && bestCandidate.position > 0) {
+      return Response.json(
+        {
+          position: bestCandidate.position,
+          duration: bestCandidate.duration,
+        },
+        { headers: NO_CACHE_HEADERS },
+      );
+    }
+
+    // 3. Padrão zero
+    return Response.json(
+      { position: 0, duration: 0 },
+      { headers: NO_CACHE_HEADERS },
+    );
+  } catch {
+    return Response.json(
+      { error: "Falha ao consultar progresso" },
+      { status: 500 },
+    );
+  }
+}
+
 export const Route = createFileRoute("/api/progress")({
   server: {
     handlers: {
-      GET: async ({ request }) => {
-        try {
-          const url = new URL(request.url);
-          const episodeId = url.searchParams.get("episodeId")?.trim();
-          const sessionId = url.searchParams.get("sessionId")?.trim();
-
-          if (!episodeId || episodeId.length > 128 || episodeId.includes("|")) {
-            return Response.json(
-              { error: "episodeId inválido" },
-              { status: 400 },
-            );
-          }
-
-          if (sessionId && (sessionId.length > 128 || sessionId.includes("|"))) {
-            return Response.json(
-              { error: "sessionId inválido" },
-              { status: 400 },
-            );
-          }
-
-          // Resolver chave de sessão: userId se autenticado, senão anon:<sessionId>
-          const userKey = await resolveProgressUserKey(request, sessionId);
-
-          // 1. Tentar ler do Redis
-          const cached = await getProgressFromRedis(userKey, episodeId);
-          if (cached && cached.position > 0) {
-            return Response.json(cached, {
-              headers: {
-                "Cache-Control": "private, no-cache, no-store, must-revalidate",
-              },
-            });
-          }
-
-          // 2. Fallback para Postgres
-          try {
-            const sql = await getSql();
-            const rows = await sql.query<{
-              position: number;
-              duration: number;
-            }>(
-              `SELECT position, duration FROM progress WHERE user_key = $1 AND episode_id = $2 LIMIT 1`,
-              [userKey, episodeId],
-            );
-            if (rows && rows.length > 0) {
-              return Response.json(
-                {
-                  position: Number(rows[0].position) || 0,
-                  duration: Number(rows[0].duration) || 0,
-                },
-                {
-                  headers: {
-                    "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                  },
-                },
-              );
-            }
-
-            // Otimização Etapa 2.1: Verificar primeiro o caminho direto em catalog_episode (índice primário),
-            // evitando varreduras JSONB caras em catalog_anime e catalog_anime_id_alias para episódios normais.
-            const directEpHit = await sql.query<{ animeId: string }>(
-              `SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1 LIMIT 1`,
-              [episodeId],
-            );
-            let matchedAnimeId = directEpHit?.[0]?.animeId?.trim();
-
-            if (!matchedAnimeId) {
-              const animeHit = await sql.query<{ animeId: string }>(
-                `
-                  SELECT "animeId" FROM "catalog_episode" WHERE "id" = $1
-                  UNION
-                  SELECT "id" AS "animeId" FROM "catalog_anime"
-                  WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
-                  UNION
-                  SELECT COALESCE("current_id", "old_id") AS "animeId" FROM "catalog_anime_id_alias"
-                  WHERE "episode_history" @> jsonb_build_array(jsonb_build_object('episodeId', $1::text))
-                  LIMIT 5
-                `,
-                [episodeId],
-              );
-              matchedAnimeId = animeHit?.[0]?.animeId?.trim();
-            }
-            if (matchedAnimeId) {
-              const resolvedAnime = await resolveAnimeCandidateIdsFromDb(
-                sql,
-                matchedAnimeId,
-              );
-              const resolvedEp = await resolveEquivalentEpisodeIdsFromDb(
-                sql,
-                resolvedAnime.candidateIds,
-                episodeId,
-              );
-              const altIds = resolvedEp.candidateEpisodeIds.filter(
-                (id) => id !== episodeId,
-              );
-              if (altIds.length > 0) {
-                for (const altEpId of altIds) {
-                  const altCached = await getProgressFromRedis(userKey, altEpId);
-                  if (altCached && altCached.position > 0) {
-                    return Response.json(altCached, {
-                      headers: {
-                        "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                      },
-                    });
-                  }
-                }
-                const altRows = await sql.query<{
-                  position: number;
-                  duration: number;
-                }>(
-                  `SELECT position, duration FROM progress WHERE user_key = $1 AND episode_id = ANY($2::text[]) ORDER BY updated_at DESC LIMIT 1`,
-                  [userKey, altIds],
-                );
-                if (altRows && altRows.length > 0) {
-                  return Response.json(
-                    {
-                      position: Number(altRows[0].position) || 0,
-                      duration: Number(altRows[0].duration) || 0,
-                    },
-                    {
-                      headers: {
-                        "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                      },
-                    },
-                  );
-                }
-              }
-            }
-          } catch {
-            // fallback safe
-          }
-
-          // 3. Padrão zero
-          return Response.json(
-            { position: 0, duration: 0 },
-            {
-              headers: {
-                "Cache-Control": "private, no-cache, no-store, must-revalidate",
-              },
-            },
-          );
-        } catch {
-          return Response.json(
-            { error: "Falha ao consultar progresso" },
-            { status: 500 },
-          );
-        }
-      },
+      GET: async ({ request }) => handleProgressGetRequest(request),
 
       POST: async ({ request }) => handleProgressPostRequest(request),
     },

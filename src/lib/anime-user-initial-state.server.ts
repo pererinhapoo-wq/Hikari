@@ -7,6 +7,7 @@ import {
   inferIsDubbedFromTitles,
   isTitleFallbackCompatible,
   resolveAnimeCandidateIdsFromDb,
+  rowIsDubbed,
 } from "@/lib/anime-identity";
 import type {
   AnimeUserInitialState,
@@ -82,16 +83,18 @@ export async function executeFetchAnimeUserInitialState(
       catalogRow = resolvedCatalog;
       if (catalogRow) {
         rawCandidateIds.push(catalogRow.id);
-        if (catalogRow.anilistId && catalogRow.anilistId > 0) {
-          rawCandidateIds.push(String(catalogRow.anilistId));
-        }
-        if (catalogRow.malId && catalogRow.malId > 0) {
-          rawCandidateIds.push(`mal-${catalogRow.malId}`);
-          rawCandidateIds.push(String(catalogRow.malId));
-        }
-        if (catalogRow.kitsuId && catalogRow.kitsuId > 0) {
-          rawCandidateIds.push(`kitsu-${catalogRow.kitsuId}`);
-          rawCandidateIds.push(String(catalogRow.kitsuId));
+        if (!rowIsDubbed(catalogRow)) {
+          if (catalogRow.anilistId && catalogRow.anilistId > 0) {
+            rawCandidateIds.push(String(catalogRow.anilistId));
+          }
+          if (catalogRow.malId && catalogRow.malId > 0) {
+            rawCandidateIds.push(`mal-${catalogRow.malId}`);
+            rawCandidateIds.push(String(catalogRow.malId));
+          }
+          if (catalogRow.kitsuId && catalogRow.kitsuId > 0) {
+            rawCandidateIds.push(`kitsu-${catalogRow.kitsuId}`);
+            rawCandidateIds.push(String(catalogRow.kitsuId));
+          }
         }
       }
     } catch {

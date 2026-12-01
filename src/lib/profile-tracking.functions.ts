@@ -142,11 +142,18 @@ export const upsertAnimeTracking = createServerFn({
     const finalWatched = Number(record.episodesWatched) || 0;
     if (hasEpisodesWatched && finalWatched > 0 && (prevEpWatched === null || prevEpWatched !== finalWatched)) {
       try {
-        const epRows = await sql.query<{ id: string }>(
-          `SELECT "id" FROM "catalog_episode" WHERE "animeId" = $1 AND "number" = $2 LIMIT 1`,
+        const epRows = await sql.query<{ id: string; seasonNumber: number | null }>(
+          `SELECT "id", "seasonNumber"
+           FROM "catalog_episode"
+           WHERE "animeId" = $1 AND "number" = $2
+           ORDER BY "seasonNumber" ASC
+           LIMIT 2`,
           [targetAnimeId, finalWatched],
         );
-        const resolvedEpId = epRows[0]?.id || `${targetAnimeId}-ep-${finalWatched}`;
+        const resolvedEpId =
+          epRows.length === 1 && (Number(epRows[0].seasonNumber ?? 1) === 1 || epRows[0].seasonNumber !== null)
+            ? epRows[0].id
+            : `${targetAnimeId}-ep-${finalWatched}`;
 
         await sql.query(
           `INSERT INTO "user_watched_episode" (
