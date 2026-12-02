@@ -73,6 +73,7 @@ import {
 } from "@/lib/turso";
 import {
   assertTursoCatalogSchemaAndReady,
+  isTursoSchemaNotReadyError,
   type CatalogFeatureFlagEnv,
 } from "@/lib/turso-catalog-config";
 import {
@@ -2195,6 +2196,8 @@ export async function buildTursoLocalAnimeById(
       audio: normalizeEpisodeAudio(ep.audio) ?? undefined,
       ...(ep.hasValidDubSource ? { hasValidDubSource: true } : {}),
       published: true,
+      publishedAt: ep.publishedAt ?? null,
+      createdAt: ep.createdAt ?? null,
       recentBadges: normalizeAnimeRecentBadges({
         lancamento: Boolean(ep.badgeLancamento),
         novo: Boolean(ep.badgeNovo),
@@ -3177,7 +3180,9 @@ export async function getTursoHomeRecentlyAdded(
       status: "error",
       items: [],
       total: 0,
-      errorCode: "TURSO_QUERY_ERROR",
+      errorCode: isTursoSchemaNotReadyError(err)
+        ? "SCHEMA_NOT_READY"
+        : "TURSO_QUERY_ERROR",
       error: sanitized.errorMessage,
     };
   }
@@ -3467,6 +3472,9 @@ export async function getTursoHomePublicEpisodes(
       status: "error",
       episodes: [],
       total: 0,
+      errorCode: isTursoSchemaNotReadyError(err)
+        ? "SCHEMA_NOT_READY"
+        : "TURSO_QUERY_ERROR",
       error: sanitized.errorMessage,
     };
   }

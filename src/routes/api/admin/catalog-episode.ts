@@ -739,6 +739,7 @@ export async function handlePostCatalogEpisode(
         thumbnail: string | null;
         published: boolean;
         publishedAt: string | null;
+        createdAt: string | null;
         hikariPlayerEpisodeId: string | null;
         audio: string | null;
         openingStartSeconds: number | null;
@@ -836,7 +837,7 @@ export async function handlePostCatalogEpisode(
              ELSE "catalog_episode"."publishedAt"
            END,
            "updatedAt" = CURRENT_TIMESTAMP
-         RETURNING "id", "thumbnail", "published", "publishedAt", "hikari_player_episode_id" AS "hikariPlayerEpisodeId", "audio", "opening_start_seconds" AS "openingStartSeconds", "opening_end_seconds" AS "openingEndSeconds", "badge_lancamento" AS "badgeLancamento", "badge_novo" AS "badgeNovo", "badge_final" AS "badgeFinal", "authorId";`,
+         RETURNING "id", "thumbnail", "published", "publishedAt", "createdAt", "hikari_player_episode_id" AS "hikariPlayerEpisodeId", "audio", "opening_start_seconds" AS "openingStartSeconds", "opening_end_seconds" AS "openingEndSeconds", "badge_lancamento" AS "badgeLancamento", "badge_novo" AS "badgeNovo", "badge_final" AS "badgeFinal", "authorId";`,
         [
           canonicalId,
           canonicalAnimeId,
@@ -945,6 +946,7 @@ export async function handlePostCatalogEpisode(
     let finalThumbnail = savedRow ? savedRow.thumbnail : thumbnail;
     const finalPublished = savedRow ? savedRow.published : published;
     const finalPublishedAt = savedRow ? savedRow.publishedAt : null;
+    const finalCreatedAt = savedRow ? savedRow.createdAt : null;
     const finalHikariPlayerEpisodeId = savedRow
       ? savedRow.hikariPlayerEpisodeId
       : hikariPlayerEpisodeId;
@@ -1114,6 +1116,7 @@ export async function handlePostCatalogEpisode(
       thumbnail: finalThumbnail,
       published: finalPublished,
       publishedAt: finalPublishedAt,
+      createdAt: finalCreatedAt,
       hikariPlayerEpisodeId: finalHikariPlayerEpisodeId,
       audio: finalAudio,
       openingStartSeconds: finalOpeningStartSeconds,

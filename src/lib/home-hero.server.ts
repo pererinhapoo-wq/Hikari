@@ -48,6 +48,8 @@ import {
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
 import {
   getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 import {
@@ -2130,21 +2132,30 @@ export async function getHomeHeroPoolWithDeps(
       const dbStart = performance.now();
       let catalogRows: HeroCatalogAnimeCandidateRow[];
       let hasDegradedNeonSignals = trendingFailed;
+      let usedTursoSchemaFallback = false;
 
       try {
         if (isDefaultRuntimeDeps && activeSource === "turso") {
-          // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
-          const tursoRes = await queryHeroCatalogCandidatesForTurso({
-            trendingItems,
-            nowMs,
-            redisOverride: options?.redisOverride,
-            tursoOptions: options?.tursoOptions,
-            neonSqlOverride: options?.neonSqlOverride,
-            queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
-          });
-          catalogRows = tursoRes.rows;
-          if (!tursoRes.calendarOk) {
-            hasDegradedNeonSignals = true;
+          try {
+            const tursoRes = await queryHeroCatalogCandidatesForTurso({
+              trendingItems,
+              nowMs,
+              redisOverride: options?.redisOverride,
+              tursoOptions: options?.tursoOptions,
+              neonSqlOverride: options?.neonSqlOverride,
+              queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+            });
+            catalogRows = tursoRes.rows;
+            if (!tursoRes.calendarOk) {
+              hasDegradedNeonSignals = true;
+            }
+          } catch (tursoErr) {
+            if (!isTursoSchemaNotReadyError(tursoErr)) {
+              throw tursoErr;
+            }
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("home_hero", tursoErr);
+            catalogRows = await deps.queryCatalog(trendingItems, nowMs);
           }
         } else {
           catalogRows = await deps.queryCatalog(trendingItems, nowMs);
@@ -2152,7 +2163,10 @@ export async function getHomeHeroPoolWithDeps(
 
         emitCacheDiagnostic({
           domain: "hero_banner",
-          event: activeSource === "turso" ? "turso_query" : "neon_query",
+          event:
+            activeSource === "turso" && !usedTursoSchemaFallback
+              ? "turso_query"
+              : "neon_query",
           count: catalogRows.length,
           durationMs: performance.now() - dbStart,
         });
@@ -2209,6 +2223,7 @@ export async function getHomeHeroPoolWithDeps(
 
       if (
         !hasDegradedNeonSignals &&
+        !usedTursoSchemaFallback &&
         requestEpoch === heroPoolEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {

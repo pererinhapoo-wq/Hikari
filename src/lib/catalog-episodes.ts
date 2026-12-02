@@ -56,6 +56,10 @@ import {
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
+import {
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+} from "@/lib/turso-catalog-config";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
@@ -421,60 +425,69 @@ export async function executeGetCatalogEpisodes(
       }
     }
 
+    let usedTursoSchemaFallback = false;
     try {
       if (!wantUnpublished && !options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
-        const dbStart = performance.now();
-        const { getTursoPublishedEpisodes } = await loadTursoCatalogRead();
-        const result = await getTursoPublishedEpisodes(cleanId, {
-          visCtx: visCtx !== EMPTY_PUBLIC_VISIBILITY_CONTEXT ? visCtx : undefined,
-        });
-        const candidateIds = Array.from(
-          new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
-        );
-
-        emitCacheDiagnostic({
-          domain: "catalog_episodes",
-          event: "turso_query",
-          key: ramKey,
-          count: result.episodes.length,
-          durationMs: performance.now() - dbStart,
-          meta: { source: "turso" },
-        });
-
-        if (
-          requestEpoch === serverCatalogEpisodesCacheEpoch &&
-          resolvedVisEpoch === getSharedPublicVisibilityEpoch()
-        ) {
-          setServerCatalogEpisodesRamCache(
-            ramKey,
-            cleanId,
-            activeSource,
-            result,
-            candidateIds,
-            resolvedVisEpoch,
+        try {
+          const dbStart = performance.now();
+          const { getTursoPublishedEpisodes } = await loadTursoCatalogRead();
+          const result = await getTursoPublishedEpisodes(cleanId, {
+            visCtx: visCtx !== EMPTY_PUBLIC_VISIBILITY_CONTEXT ? visCtx : undefined,
+          });
+          const candidateIds = Array.from(
+            new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
           );
-          if (redisRead && redisRead.status === "miss" && redisRead.gens) {
-            scheduleRedisBackgroundWrite(
-              setRedisCatalogEpisodesWithFence(
-                cleanId,
-                result,
-                candidateIds,
-                redisRead.gens,
-                { redisOverride, sourceScope: activeSource },
-              ),
-              "setRedisCatalogEpisodesWithFence",
-            );
-          }
+
           emitCacheDiagnostic({
             domain: "catalog_episodes",
-            event: "rebuild",
+            event: "turso_query",
             key: ramKey,
             count: result.episodes.length,
-            durationMs: performance.now() - startMs,
+            durationMs: performance.now() - dbStart,
+            meta: { source: "turso" },
           });
-        }
 
-        return result;
+          if (
+            requestEpoch === serverCatalogEpisodesCacheEpoch &&
+            resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+          ) {
+            setServerCatalogEpisodesRamCache(
+              ramKey,
+              cleanId,
+              activeSource,
+              result,
+              candidateIds,
+              resolvedVisEpoch,
+            );
+            if (redisRead && redisRead.status === "miss" && redisRead.gens) {
+              scheduleRedisBackgroundWrite(
+                setRedisCatalogEpisodesWithFence(
+                  cleanId,
+                  result,
+                  candidateIds,
+                  redisRead.gens,
+                  { redisOverride, sourceScope: activeSource },
+                ),
+                "setRedisCatalogEpisodesWithFence",
+              );
+            }
+            emitCacheDiagnostic({
+              domain: "catalog_episodes",
+              event: "rebuild",
+              key: ramKey,
+              count: result.episodes.length,
+              durationMs: performance.now() - startMs,
+            });
+          }
+
+          return result;
+        } catch (tursoErr) {
+          if (!isTursoSchemaNotReadyError(tursoErr)) {
+            throw tursoErr;
+          }
+          usedTursoSchemaFallback = true;
+          logTursoSchemaFallbackWarning("catalog_episodes", tursoErr);
+        }
       }
 
       const dbStart = performance.now();
@@ -621,6 +634,7 @@ export async function executeGetCatalogEpisodes(
 
       if (
         !wantUnpublished &&
+        !usedTursoSchemaFallback &&
         requestEpoch === serverCatalogEpisodesCacheEpoch &&
         resolvedVisEpoch === getSharedPublicVisibilityEpoch()
       ) {
@@ -1169,11 +1183,12 @@ export async function executeGetPublicCatalogEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      // 3. Terceira camada: DB ativo em miss de RAM + Redis (Turso ou Neon, sem fallback)
+      // 3. Terceira camada: DB ativo em miss de RAM + Redis (Turso ou Neon, fallback estrito em SCHEMA_NOT_READY)
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: PublicEpisodesResult;
+      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const dbStart = performance.now();
         try {
@@ -1188,6 +1203,14 @@ export async function executeGetPublicCatalogEpisodes(options?: {
             meta: { limit, offset },
             ...(result.error ? { error: result.error } : {}),
           });
+          if (result.status === "error" && isTursoSchemaNotReadyError(result)) {
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("public_catalog_episodes", result.error);
+            result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
+              visCtx,
+              redisOverride,
+            });
+          }
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : String(err);
           emitCacheDiagnostic({
@@ -1197,12 +1220,21 @@ export async function executeGetPublicCatalogEpisodes(options?: {
             durationMs: performance.now() - dbStart,
             error: message,
           });
-          result = {
-            status: "error",
-            episodes: [],
-            total: 0,
-            error: message,
-          };
+          if (isTursoSchemaNotReadyError(err)) {
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("public_catalog_episodes", err);
+            result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
+              visCtx,
+              redisOverride,
+            });
+          } else {
+            result = {
+              status: "error",
+              episodes: [],
+              total: 0,
+              error: message,
+            };
+          }
         }
       } else {
         result = await queryPublicCatalogEpisodesFromDb(limit, offset, {
@@ -1214,6 +1246,7 @@ export async function executeGetPublicCatalogEpisodes(options?: {
 
       if (
         result.status !== "error" &&
+        !usedTursoSchemaFallback &&
         requestEpoch === publicCatalogEpisodesCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
@@ -1659,59 +1692,90 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
       const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
 
+      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
-        const { getTursoPaginatedPublicEpisodes } = await loadTursoCatalogRead();
-        const result = await getTursoPaginatedPublicEpisodes(
-          { page, pageSize, animeId, q },
-          { visCtx },
-        );
+        try {
+          const { getTursoPaginatedPublicEpisodes } = await loadTursoCatalogRead();
+          const result = await getTursoPaginatedPublicEpisodes(
+            { page, pageSize, animeId, q },
+            { visCtx },
+          );
 
-        emitCacheDiagnostic({
-          domain: "paginated_episodes",
-          event: result.status === "error" ? "turso_query_error" : "turso_query",
-          key: cacheKey,
-          count: result.episodes.length,
-          durationMs: performance.now() - dbStart,
-          meta: { source: "turso" },
-          ...(result.error ? { error: result.error } : {}),
-        });
-
-        if (
-          result.status !== "error" &&
-          requestEpoch === paginatedEpisodesCacheEpoch &&
-          visEpochOnRebuild === getSharedPublicVisibilityEpoch()
-        ) {
-          if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
-            const firstKey = clientPaginatedEpisodesCache.keys().next().value;
-            if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
-          }
-          clientPaginatedEpisodesCache.set(cacheKey, {
-            timestamp: Date.now(),
-            visEpoch: visEpochOnRebuild,
-            data: result,
-          });
-
-          if (redisRead.status === "miss" && redisRead.gens) {
-            scheduleRedisBackgroundWrite(
-              setRedisPaginatedPublicEpisodesWithFence(
-                { page, pageSize, animeId, q },
-                result,
-                redisRead.gens,
-                { redisOverride, sourceScope: activeSource },
-              ),
-              "setRedisPaginatedPublicEpisodesWithFence",
-            );
-          }
           emitCacheDiagnostic({
             domain: "paginated_episodes",
-            event: "rebuild",
+            event: result.status === "error" ? "turso_query_error" : "turso_query",
             key: cacheKey,
             count: result.episodes.length,
-            durationMs: performance.now() - startMs,
+            durationMs: performance.now() - dbStart,
+            meta: { source: "turso" },
+            ...(result.error ? { error: result.error } : {}),
           });
-        }
 
-        return result;
+          if (result.status === "error" && isTursoSchemaNotReadyError(result)) {
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("paginated_episodes", result.error);
+          } else {
+            if (
+              result.status !== "error" &&
+              requestEpoch === paginatedEpisodesCacheEpoch &&
+              visEpochOnRebuild === getSharedPublicVisibilityEpoch()
+            ) {
+              if (clientPaginatedEpisodesCache.size >= MAX_PAGINATED_EPISODES_L1_ENTRIES) {
+                const firstKey = clientPaginatedEpisodesCache.keys().next().value;
+                if (firstKey !== undefined) clientPaginatedEpisodesCache.delete(firstKey);
+              }
+              clientPaginatedEpisodesCache.set(cacheKey, {
+                timestamp: Date.now(),
+                visEpoch: visEpochOnRebuild,
+                data: result,
+              });
+
+              if (redisRead.status === "miss" && redisRead.gens) {
+                scheduleRedisBackgroundWrite(
+                  setRedisPaginatedPublicEpisodesWithFence(
+                    { page, pageSize, animeId, q },
+                    result,
+                    redisRead.gens,
+                    { redisOverride, sourceScope: activeSource },
+                  ),
+                  "setRedisPaginatedPublicEpisodesWithFence",
+                );
+              }
+              emitCacheDiagnostic({
+                domain: "paginated_episodes",
+                event: "rebuild",
+                key: cacheKey,
+                count: result.episodes.length,
+                durationMs: performance.now() - startMs,
+              });
+            }
+
+            return result;
+          }
+        } catch (tursoErr: unknown) {
+          if (isTursoSchemaNotReadyError(tursoErr)) {
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("paginated_episodes", tursoErr);
+          } else {
+            const message =
+              tursoErr instanceof Error ? tursoErr.message : String(tursoErr);
+            emitCacheDiagnostic({
+              domain: "paginated_episodes",
+              event: "turso_query_error",
+              key: cacheKey,
+              error: message,
+            });
+            return {
+              status: "error",
+              episodes: [],
+              totalCount: 0,
+              page,
+              pageSize,
+              totalPages: 0,
+              error: message,
+            };
+          }
+        }
       }
 
       const sql = options?.sqlOverride ?? (await getSql());
@@ -1900,6 +1964,7 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
       };
 
       if (
+        !usedTursoSchemaFallback &&
         requestEpoch === paginatedEpisodesCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
@@ -2063,17 +2128,27 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const dbStart = performance.now();
 
-      let validRows: PublicCatalogAnimeOption[];
+      let validRows: PublicCatalogAnimeOption[] | null = null;
+      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
-        const { getTursoPublicCatalogAnimeOptions } = await loadTursoCatalogRead();
-        validRows = await getTursoPublicCatalogAnimeOptions({ visCtx });
-        emitCacheDiagnostic({
-          domain: "public_catalog_anime_options",
-          event: "turso_query",
-          count: validRows.length,
-          durationMs: performance.now() - dbStart,
-        });
-      } else {
+        try {
+          const { getTursoPublicCatalogAnimeOptions } = await loadTursoCatalogRead();
+          validRows = await getTursoPublicCatalogAnimeOptions({ visCtx });
+          emitCacheDiagnostic({
+            domain: "public_catalog_anime_options",
+            event: "turso_query",
+            count: validRows.length,
+            durationMs: performance.now() - dbStart,
+          });
+        } catch (tursoErr) {
+          if (!isTursoSchemaNotReadyError(tursoErr)) {
+            throw tursoErr;
+          }
+          usedTursoSchemaFallback = true;
+          logTursoSchemaFallbackWarning("public_catalog_anime_options", tursoErr);
+        }
+      }
+      if (validRows === null) {
         const sql = options?.sqlOverride ?? (await getSql());
 
         const runOptionsQuery = async (includeOriginCol: boolean) => {
@@ -2159,6 +2234,7 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
       }
 
       if (
+        !usedTursoSchemaFallback &&
         requestEpoch === publicCatalogAnimeOptionsCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
@@ -2450,6 +2526,11 @@ export function buildResolvedSeasons(
               lep.aired ||
               (rep.publishedAt ? new Date(rep.publishedAt).toLocaleDateString("pt-BR") : undefined),
             published: rep.published ?? lep.published ?? false,
+            publishedAt:
+              (rep.published ?? lep.published ?? false)
+                ? (rep.publishedAt ?? lep.publishedAt ?? null)
+                : null,
+            createdAt: rep.createdAt ?? lep.createdAt ?? null,
             recentBadges: normalizeAnimeRecentBadges({
               lancamento: rep.badgeLancamento,
               novo: rep.badgeNovo,
@@ -2489,6 +2570,10 @@ export function buildResolvedSeasons(
             localByIdMatch?.aired ||
             (rep.publishedAt ? new Date(rep.publishedAt).toLocaleDateString("pt-BR") : undefined),
           published: rep.published ?? false,
+          publishedAt: rep.published
+            ? (rep.publishedAt ?? localByIdMatch?.publishedAt ?? null)
+            : null,
+          createdAt: rep.createdAt ?? localByIdMatch?.createdAt ?? null,
           recentBadges: normalizeAnimeRecentBadges({
             lancamento: rep.badgeLancamento,
             novo: rep.badgeNovo,
@@ -2667,6 +2752,8 @@ export function catalogItemToEpisode(item: CatalogEpisodeItem): Episode {
     openingEndSeconds:
       typeof item.openingEndSeconds === "number" ? item.openingEndSeconds : null,
     published: item.published ?? false,
+    publishedAt: item.published ? (item.publishedAt ?? null) : null,
+    createdAt: item.createdAt ?? null,
     recentBadges: normalizeAnimeRecentBadges({
       lancamento: item.badgeLancamento,
       novo: item.badgeNovo,

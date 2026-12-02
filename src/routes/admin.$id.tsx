@@ -610,10 +610,18 @@ function AdminEditor() {
         latestThumbnailValuesRef.current[eid] = patch.thumbnail ?? "";
       }
 
+      const effectivePatch: Partial<Episode> =
+        patch.published === false && !("publishedAt" in patch)
+          ? { ...patch, publishedAt: null }
+          : patch;
+      const effectiveEntries = Object.entries(effectivePatch) as Array<
+        [keyof Episode, Episode[keyof Episode]]
+      >;
+
       const liveSeason = formRef.current?.seasons.find((s) => s.id === sid);
       const liveEp = liveSeason?.episodes.find((e) => e.id === eid);
       if (liveEp) {
-        const changedVsRef = patchEntries.some(([k, v]) => !Object.is(liveEp[k], v));
+        const changedVsRef = effectiveEntries.some(([k, v]) => !Object.is(liveEp[k], v));
         if (!changedVsRef) {
           return;
         }
@@ -630,13 +638,13 @@ function AdminEditor() {
         if (eIdx === -1) return f;
 
         const currentEp = season.episodes[eIdx];
-        const hasActualChange = patchEntries.some(
+        const hasActualChange = effectiveEntries.some(
           ([k, v]) => !Object.is(currentEp[k], v),
         );
         if (!hasActualChange) return f;
 
         const nextEpisodes = season.episodes.slice();
-        nextEpisodes[eIdx] = { ...currentEp, ...patch };
+        nextEpisodes[eIdx] = { ...currentEp, ...effectivePatch };
         const nextSeasons = f.seasons.slice();
         nextSeasons[sIdx] = { ...season, episodes: nextEpisodes };
         return { ...f, seasons: nextSeasons };
@@ -2104,6 +2112,13 @@ function AdminEditor() {
               typeof match.published === "boolean"
                 ? match.published
                 : Boolean(ep.published);
+            const nextPublishedAt = nextPublished
+              ? match.publishedAt !== undefined
+                ? match.publishedAt
+                : ep.publishedAt
+              : null;
+            const nextCreatedAt =
+              match.createdAt !== undefined ? match.createdAt : ep.createdAt;
             const nextAired = nextPublished
               ? match.publishedAt
                 ? new Date(match.publishedAt).toLocaleDateString("pt-BR")
@@ -2141,6 +2156,8 @@ function AdminEditor() {
               nextId !== ep.id ||
               nextThumbnail !== ep.thumbnail ||
               nextPublished !== Boolean(ep.published) ||
+              nextPublishedAt !== ep.publishedAt ||
+              nextCreatedAt !== ep.createdAt ||
               nextAired !== ep.aired ||
               nextHikariPlayerEpisodeId !== ep.hikariPlayerEpisodeId ||
               nextAudio !== currentNormalizedAudio ||
@@ -2152,6 +2169,8 @@ function AdminEditor() {
                 id: nextId,
                 thumbnail: nextThumbnail,
                 published: nextPublished,
+                ...(nextPublishedAt !== undefined ? { publishedAt: nextPublishedAt } : {}),
+                ...(nextCreatedAt !== undefined ? { createdAt: nextCreatedAt } : {}),
                 aired: nextAired,
                 hikariPlayerEpisodeId: nextHikariPlayerEpisodeId,
                 audio: nextAudio,
@@ -2466,6 +2485,8 @@ function AdminEditor() {
         title: `Episódio ${number}`,
         recentBadges: { lancamento: false, novo: false, final: false },
         published: false,
+        publishedAt: null,
+        createdAt: new Date().toISOString(),
       };
       const nextSeasons = f.seasons.slice();
       nextSeasons[sIdx] = {

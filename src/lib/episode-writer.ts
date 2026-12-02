@@ -441,6 +441,7 @@ export interface PersistEpisodeResult {
   thumbnail?: string | null;
   published?: boolean;
   publishedAt?: string | null;
+  createdAt?: string | null;
   hikariPlayerEpisodeId?: string | null;
   audio?: EpisodeAudio | null;
   openingStartSeconds?: number | null;
@@ -726,36 +727,54 @@ export function hasPendingWrites(): boolean {
  * e nas operações pendentes relacionadas no Outbox quando o servidor retorna
  * um ID canônico preexistente no PostgreSQL.
  */
+export interface ReconcileEpisodeMetadata {
+  published?: boolean;
+  publishedAt?: string | null;
+  createdAt?: string | null;
+}
+
 export function reconcileLocalEpisode(
   animeId: string,
   seasonNumber: number,
   oldId: string,
   canonicalId: string,
+  metadata?: ReconcileEpisodeMetadata,
 ): void {
-  if (!oldId || !canonicalId || oldId === canonicalId) return;
+  const cleanOldId = oldId?.trim() || "";
+  const cleanCanonicalId = canonicalId?.trim() || cleanOldId;
+  const idChanged = Boolean(cleanOldId && cleanCanonicalId && cleanOldId !== cleanCanonicalId);
+  const hasMetadata = Boolean(
+    metadata &&
+      (metadata.published !== undefined ||
+        metadata.publishedAt !== undefined ||
+        metadata.createdAt !== undefined),
+  );
+  if (!cleanOldId || (!idChanged && !hasMetadata)) return;
 
-  // 1. Atualizar referências locais no Outbox
-  const ops = readOutbox();
-  let opsChanged = false;
-  const updatedOps = ops.map((op) => {
-    if (op.animeId === animeId && op.episodeId === oldId) {
-      opsChanged = true;
-      return {
-        ...op,
-        episodeId: canonicalId,
-        payload: op.payload
-          ? {
-              ...op.payload,
-              id: canonicalId,
-            }
-          : undefined,
-      };
+  // 1. Atualizar referências locais no Outbox quando o ID canônico muda
+  if (idChanged) {
+    const ops = readOutbox();
+    let opsChanged = false;
+    const updatedOps = ops.map((op) => {
+      if (op.animeId === animeId && op.episodeId === cleanOldId) {
+        opsChanged = true;
+        return {
+          ...op,
+          episodeId: cleanCanonicalId,
+          payload: op.payload
+            ? {
+                ...op.payload,
+                id: cleanCanonicalId,
+              }
+            : undefined,
+        };
+      }
+      return op;
+    });
+
+    if (opsChanged) {
+      writeOutbox(updatedOps);
     }
-    return op;
-  });
-
-  if (opsChanged) {
-    writeOutbox(updatedOps);
   }
 
   // 2. Atualizar store Zustand em memória e IndexedDB
@@ -766,23 +785,49 @@ export function reconcileLocalEpisode(
         if (animeIdx === -1) return s;
 
         const anime = s.animes[animeIdx];
-        let epFound = false;
+        let epChanged = false;
 
         const updatedSeasons = anime.seasons.map((season) => {
           if (season.number !== seasonNumber) return season;
           return {
             ...season,
             episodes: season.episodes.map((ep) => {
-              if (ep.id === oldId) {
-                epFound = true;
-                return { ...ep, id: canonicalId };
+              if (ep.id !== cleanOldId && ep.id !== cleanCanonicalId) {
+                return ep;
+              }
+              const nextId = idChanged && ep.id === cleanOldId ? cleanCanonicalId : ep.id;
+              const nextPublished =
+                metadata?.published !== undefined ? metadata.published : ep.published;
+              const nextPublishedAt =
+                metadata?.published === false && metadata?.publishedAt === undefined
+                  ? null
+                  : metadata?.publishedAt !== undefined
+                    ? metadata.publishedAt
+                    : ep.publishedAt;
+              const nextCreatedAt =
+                metadata?.createdAt !== undefined ? metadata.createdAt : ep.createdAt;
+
+              if (
+                nextId !== ep.id ||
+                nextPublished !== ep.published ||
+                nextPublishedAt !== ep.publishedAt ||
+                nextCreatedAt !== ep.createdAt
+              ) {
+                epChanged = true;
+                return {
+                  ...ep,
+                  id: nextId,
+                  ...(nextPublished !== undefined ? { published: nextPublished } : {}),
+                  ...(nextPublishedAt !== undefined ? { publishedAt: nextPublishedAt } : {}),
+                  ...(nextCreatedAt !== undefined ? { createdAt: nextCreatedAt } : {}),
+                };
               }
               return ep;
             }),
           };
         });
 
-        if (!epFound) return s;
+        if (!epChanged) return s;
 
         const nextAnimes = [...s.animes];
         nextAnimes[animeIdx] = {
@@ -1690,9 +1735,32 @@ export async function flushOutbox(options?: {
         try {
           const json = await res.json();
           const returnedId = json?.episodeId || json?.canonicalId;
-          if (typeof returnedId === "string" && returnedId.trim() && returnedId !== op.episodeId) {
+          if (typeof returnedId === "string" && returnedId.trim()) {
             canonicalId = returnedId.trim();
-            reconcileLocalEpisode(op.animeId, op.seasonNumber, op.episodeId, canonicalId);
+          }
+          const metadata: ReconcileEpisodeMetadata = {};
+          if (typeof json?.published === "boolean") {
+            metadata.published = json.published;
+          }
+          if (json?.publishedAt !== undefined) {
+            metadata.publishedAt = json.publishedAt ?? null;
+          }
+          if (json?.createdAt !== undefined) {
+            metadata.createdAt = json.createdAt ?? null;
+          }
+          if (
+            canonicalId !== op.episodeId ||
+            metadata.published !== undefined ||
+            metadata.publishedAt !== undefined ||
+            metadata.createdAt !== undefined
+          ) {
+            reconcileLocalEpisode(
+              op.animeId,
+              op.seasonNumber,
+              op.episodeId,
+              canonicalId,
+              metadata,
+            );
           }
         } catch {
           // ignore
@@ -2156,7 +2224,8 @@ export async function persistEpisode(
       let canonicalId = effectiveEpisodeId;
       let serverThumbnail: string | null | undefined = undefined;
       let serverPublished: boolean = isPublished;
-      let serverPublishedAt: string | null = null;
+      let serverPublishedAt: string | null | undefined = undefined;
+      let serverCreatedAt: string | null | undefined = undefined;
       let serverHikariPlayerEpisodeId: string | null | undefined = undefined;
       let serverAudio: EpisodeAudio | null | undefined = undefined;
       let serverOpeningStartSeconds: number | null | undefined = undefined;
@@ -2177,7 +2246,10 @@ export async function persistEpisode(
           serverPublished = j.published;
         }
         if (j?.publishedAt !== undefined) {
-          serverPublishedAt = j.publishedAt;
+          serverPublishedAt = j.publishedAt ?? null;
+        }
+        if (j?.createdAt !== undefined) {
+          serverCreatedAt = j.createdAt ?? null;
         }
         if (j?.hikariPlayerEpisodeId !== undefined) {
           serverHikariPlayerEpisodeId = normalizeHikariPlayerEpisodeId(
@@ -2200,17 +2272,54 @@ export async function persistEpisode(
         // ignore
       }
 
-      // Reconcilia o ID se for diferente do ID local (considerando ID original e efetivo)
-      if (canonicalId !== effectiveEpisodeId) {
-        reconcileLocalEpisode(effectiveAnimeId, seasonNumber, effectiveEpisodeId, canonicalId);
+      const reconciledMetadata: ReconcileEpisodeMetadata | undefined =
+        serverPublishedAt !== undefined || serverCreatedAt !== undefined
+          ? {
+              published: serverPublished,
+              ...(serverPublishedAt !== undefined
+                ? { publishedAt: serverPublishedAt }
+                : {}),
+              ...(serverCreatedAt !== undefined
+                ? { createdAt: serverCreatedAt }
+                : {}),
+            }
+          : undefined;
+
+      // Reconcilia o ID e metadados de publicação se houve alteração
+      if (canonicalId !== effectiveEpisodeId || reconciledMetadata) {
+        reconcileLocalEpisode(
+          effectiveAnimeId,
+          seasonNumber,
+          effectiveEpisodeId,
+          canonicalId,
+          reconciledMetadata,
+        );
         if (effectiveAnimeId !== animeId) {
-          reconcileLocalEpisode(animeId, seasonNumber, effectiveEpisodeId, canonicalId);
+          reconcileLocalEpisode(
+            animeId,
+            seasonNumber,
+            effectiveEpisodeId,
+            canonicalId,
+            reconciledMetadata,
+          );
         }
       }
-      if (canonicalId !== episode.id) {
-        reconcileLocalEpisode(effectiveAnimeId, seasonNumber, episode.id, canonicalId);
+      if (canonicalId !== episode.id || reconciledMetadata) {
+        reconcileLocalEpisode(
+          effectiveAnimeId,
+          seasonNumber,
+          episode.id,
+          canonicalId,
+          reconciledMetadata,
+        );
         if (effectiveAnimeId !== animeId) {
-          reconcileLocalEpisode(animeId, seasonNumber, episode.id, canonicalId);
+          reconcileLocalEpisode(
+            animeId,
+            seasonNumber,
+            episode.id,
+            canonicalId,
+            reconciledMetadata,
+          );
         }
       }
 
@@ -2236,7 +2345,8 @@ export async function persistEpisode(
         canonicalId,
         thumbnail: serverThumbnail,
         published: serverPublished,
-        publishedAt: serverPublishedAt,
+        ...(serverPublishedAt !== undefined ? { publishedAt: serverPublishedAt } : {}),
+        ...(serverCreatedAt !== undefined ? { createdAt: serverCreatedAt } : {}),
         hikariPlayerEpisodeId: serverHikariPlayerEpisodeId,
         audio: serverAudio,
         openingStartSeconds: serverOpeningStartSeconds,

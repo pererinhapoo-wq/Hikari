@@ -59,6 +59,8 @@ import {
 } from "@/lib/public-visibility-server";
 import {
   getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 
@@ -267,13 +269,9 @@ export async function loadCatalogIndex(options?: {
 
       const dbStart = performance.now();
       let rows: DbCatalogAnimeRow[];
+      let usedTursoSchemaFallback = false;
 
-      if (activeSource === "turso") {
-        const { loadTursoCatalogIndexRows } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        rows = await loadTursoCatalogIndexRows();
-      } else {
+      const queryNeonCatalogIndexRows = async () => {
         const sql = await getSql();
         const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
              a."id",
@@ -325,19 +323,39 @@ export async function loadCatalogIndex(options?: {
             ORDER BY a."updatedAt" DESC;`;
 
         try {
-          rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
+          return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
         } catch (err: unknown) {
           if ((err as { code?: string } | null)?.code === "42703") {
-            rows = await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
-          } else {
-            throw err;
+            return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
           }
+          throw err;
         }
+      };
+
+      if (activeSource === "turso") {
+        try {
+          const { loadTursoCatalogIndexRows } = await import(
+            "@/lib/turso-catalog-read.server"
+          );
+          rows = await loadTursoCatalogIndexRows();
+        } catch (tursoErr) {
+          if (!isTursoSchemaNotReadyError(tursoErr)) {
+            throw tursoErr;
+          }
+          usedTursoSchemaFallback = true;
+          logTursoSchemaFallbackWarning("catalog_index", tursoErr);
+          rows = await queryNeonCatalogIndexRows();
+        }
+      } else {
+        rows = await queryNeonCatalogIndexRows();
       }
 
       emitCacheDiagnostic({
         domain: "catalog_index",
-        event: activeSource === "turso" ? "turso_query" : "neon_query",
+        event:
+          activeSource === "turso" && !usedTursoSchemaFallback
+            ? "turso_query"
+            : "neon_query",
         count: Array.isArray(rows) ? rows.length : 0,
         durationMs: performance.now() - dbStart,
       });
@@ -346,7 +364,7 @@ export async function loadCatalogIndex(options?: {
         return null;
       }
 
-      if (redisRead.status === "miss" && redisRead.gens) {
+      if (!usedTursoSchemaFallback && redisRead.status === "miss" && redisRead.gens) {
         scheduleRedisBackgroundWrite(
           setRedisCatalogIndexWithFence(rows, redisRead.gens, {
             redisOverride,
@@ -358,6 +376,7 @@ export async function loadCatalogIndex(options?: {
 
       const index = buildCatalogIndexFromRows(rows);
       if (
+        !usedTursoSchemaFallback &&
         requestEpoch === catalogIndexCacheEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {
@@ -535,10 +554,19 @@ export async function resolveCatalogDetailAliasesForId(
 
     let candidateInfo: { canonicalId: string; candidateIds: string[] };
     if (activeSource === "turso") {
-      const { resolveTursoAnimeCandidateIds } = await import(
-        "@/lib/turso-catalog-read.server"
-      );
-      candidateInfo = await resolveTursoAnimeCandidateIds(cleanId);
+      try {
+        const { resolveTursoAnimeCandidateIds } = await import(
+          "@/lib/turso-catalog-read.server"
+        );
+        candidateInfo = await resolveTursoAnimeCandidateIds(cleanId);
+      } catch (tursoErr) {
+        if (!isTursoSchemaNotReadyError(tursoErr)) {
+          throw tursoErr;
+        }
+        logTursoSchemaFallbackWarning("catalog_detail_aliases", tursoErr);
+        const sql = await getSql();
+        candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+      }
     } else {
       const sql = await getSql();
       candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
@@ -921,21 +949,30 @@ export async function buildLocalAnimeFromDb(
   },
 ): Promise<Anime | null> {
   const activeSource = getConfiguredCatalogReadSource();
+  let usedTursoSchemaFallback = false;
   if (activeSource === "turso") {
-    const visCtx = options?.includeBlocked
-      ? undefined
-      : options?.visCtx ??
-        (await getServerPublicVisibilityContext(undefined, {
-          redisOverride: options?.redisOverride,
-          sourceOverride: activeSource,
-        }));
-    const { buildTursoLocalAnimeById } = await import(
-      "@/lib/turso-catalog-read.server"
-    );
-    return buildTursoLocalAnimeById(animeId, {
-      includeBlocked: options?.includeBlocked,
-      ...(visCtx ? { visCtx } : {}),
-    });
+    try {
+      const visCtx = options?.includeBlocked
+        ? undefined
+        : options?.visCtx ??
+          (await getServerPublicVisibilityContext(undefined, {
+            redisOverride: options?.redisOverride,
+            sourceOverride: activeSource,
+          }));
+      const { buildTursoLocalAnimeById } = await import(
+        "@/lib/turso-catalog-read.server"
+      );
+      return await buildTursoLocalAnimeById(animeId, {
+        includeBlocked: options?.includeBlocked,
+        ...(visCtx ? { visCtx } : {}),
+      });
+    } catch (tursoErr) {
+      if (!isTursoSchemaNotReadyError(tursoErr)) {
+        throw tursoErr;
+      }
+      usedTursoSchemaFallback = true;
+      logTursoSchemaFallbackWarning("anime_detail", tursoErr);
+    }
   }
 
   try {
@@ -1068,7 +1105,8 @@ export async function buildLocalAnimeFromDb(
       audio: string | null;
       hasValidDubSource: boolean;
       published: boolean;
-      publishedAt: string | null;
+      publishedAt: string | Date | null;
+      createdAt: string | Date | null;
       badgeLancamento: boolean;
       badgeNovo: boolean;
       badgeFinal: boolean;
@@ -1086,7 +1124,7 @@ export async function buildLocalAnimeFromDb(
              AND es."lang" = 'dub'
              AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
          ) AS "hasValidDubSource",
-         "published", "publishedAt",
+         "published", "publishedAt", "createdAt",
          COALESCE("badge_lancamento", false) AS "badgeLancamento",
          COALESCE("badge_novo", false) AS "badgeNovo",
          COALESCE("badge_final", false) AS "badgeFinal"
@@ -1117,6 +1155,14 @@ export async function buildLocalAnimeFromDb(
         };
         seasonMap.set(ep.seasonNumber, targetSeason);
       }
+      const normalizedPublishedAt =
+        ep.publishedAt instanceof Date
+          ? ep.publishedAt.toISOString()
+          : ep.publishedAt ?? null;
+      const normalizedCreatedAt =
+        ep.createdAt instanceof Date
+          ? ep.createdAt.toISOString()
+          : ep.createdAt ?? null;
       targetSeason.episodes.push({
         id: ep.id,
         number: ep.number,
@@ -1133,6 +1179,8 @@ export async function buildLocalAnimeFromDb(
         audio: normalizeEpisodeAudio(ep.audio) ?? undefined,
         ...(ep.hasValidDubSource ? { hasValidDubSource: true } : {}),
         published: ep.published,
+        publishedAt: ep.published ? normalizedPublishedAt : null,
+        createdAt: normalizedCreatedAt,
         recentBadges: normalizeAnimeRecentBadges({
           lancamento: ep.badgeLancamento,
           novo: ep.badgeNovo,
@@ -1260,6 +1308,9 @@ export async function buildLocalAnimeFromDb(
       event: "neon_query_error",
       error: err instanceof Error ? err.message : String(err),
     });
+    if (usedTursoSchemaFallback) {
+      throw err;
+    }
     console.warn("[catalog-server-overlay] Falha ao montar anime local do banco:", err);
     return null;
   }
@@ -1315,17 +1366,32 @@ export async function applyDbCatalogOverlayToDetail(
     if (!match) {
       const activeSource = getConfiguredCatalogReadSource();
       if (activeSource === "turso") {
-        const { resolveTursoAnimeCandidateIds } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        const candidateInfo = await resolveTursoAnimeCandidateIds(requestedId, {
-          ...(visCtx ? { visCtx } : {}),
-        });
-        resolvedAliasIds = candidateInfo.candidateIds.filter(
-          (cid) => cid !== candidateInfo.canonicalId,
-        );
-        if (candidateInfo.canonicalId) {
-          match = index?.byId.get(candidateInfo.canonicalId);
+        try {
+          const { resolveTursoAnimeCandidateIds } = await import(
+            "@/lib/turso-catalog-read.server"
+          );
+          const candidateInfo = await resolveTursoAnimeCandidateIds(requestedId, {
+            ...(visCtx ? { visCtx } : {}),
+          });
+          resolvedAliasIds = candidateInfo.candidateIds.filter(
+            (cid) => cid !== candidateInfo.canonicalId,
+          );
+          if (candidateInfo.canonicalId) {
+            match = index?.byId.get(candidateInfo.canonicalId);
+          }
+        } catch (tursoErr) {
+          if (!isTursoSchemaNotReadyError(tursoErr)) {
+            throw tursoErr;
+          }
+          logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
+          const sql = await getSql();
+          const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
+          resolvedAliasIds = candidateInfo.candidateIds.filter(
+            (cid) => cid !== candidateInfo.canonicalId,
+          );
+          if (candidateInfo.canonicalId) {
+            match = index?.byId.get(candidateInfo.canonicalId);
+          }
         }
       } else {
         try {
@@ -1570,27 +1636,10 @@ export async function searchLocalCatalogAnime(
 
       // 4. Consulta no banco configurado (Turso quando ativo, Neon por padrão)
       const dbStart = performance.now();
-      let results: SlimAnime[];
+      let results: SlimAnime[] = [];
+      let usedTursoSchemaFallback = false;
 
-      if (activeSource === "turso") {
-        const { searchTursoCatalogAnimes } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        results = await searchTursoCatalogAnimes(clean, safeLimit, {
-          includeBlocked,
-          ...(visCtx ? { visCtx } : {}),
-        });
-        emitCacheDiagnostic({
-          domain: "catalog_search",
-          event: "turso_query",
-          count: results.length,
-          durationMs: performance.now() - dbStart,
-          meta: { limit: safeLimit },
-        });
-        if (includeBlocked) {
-          return results;
-        }
-      } else {
+      const queryNeonSearch = async (): Promise<SlimAnime[]> => {
         const sql = await getSql();
         const escaped = clean.replace(/[\\%_]/g, "\\$&");
         const pattern = `%${escaped}%`;
@@ -1674,13 +1723,48 @@ export async function searchLocalCatalogAnime(
           return mappedResults;
         }
 
-        results = visCtx
+        return visCtx
           ? filterPublicAnimes(mappedResults, visCtx)
           : await filterServerPublicAnimes(mappedResults);
+      };
+
+      if (activeSource === "turso") {
+        try {
+          const { searchTursoCatalogAnimes } = await import(
+            "@/lib/turso-catalog-read.server"
+          );
+          results = await searchTursoCatalogAnimes(clean, safeLimit, {
+            includeBlocked,
+            ...(visCtx ? { visCtx } : {}),
+          });
+          emitCacheDiagnostic({
+            domain: "catalog_search",
+            event: "turso_query",
+            count: results.length,
+            durationMs: performance.now() - dbStart,
+            meta: { limit: safeLimit },
+          });
+        } catch (tursoErr) {
+          if (!isTursoSchemaNotReadyError(tursoErr)) {
+            throw tursoErr;
+          }
+          usedTursoSchemaFallback = true;
+          logTursoSchemaFallbackWarning("catalog_search", tursoErr);
+          results = await queryNeonSearch();
+        }
+        if (includeBlocked) {
+          return results;
+        }
+      } else {
+        results = await queryNeonSearch();
+        if (includeBlocked) {
+          return results;
+        }
       }
 
       // 5. Salva no Redis com fencing (inclui [] como negative cache) e na memória local
       if (
+        !usedTursoSchemaFallback &&
         requestEpoch === localSearchCacheEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {

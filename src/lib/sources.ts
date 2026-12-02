@@ -26,6 +26,11 @@ import {
   type RedisEvalClient,
 } from "@/lib/redis";
 
+import {
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+} from "@/lib/turso-catalog-config";
+
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
 );
@@ -173,28 +178,35 @@ export async function listEpisodeSources(
   if (!cleanEpId) return [];
 
   if (typeof window === "undefined" && getActiveRedisCatalogSource() === "turso") {
-    const [{ listTursoEpisodeSources }, { getServerPublicVisibilityContext }] =
-      await Promise.all([
-        loadTursoCatalogRead(),
-        loadPublicVisibilityServer(),
-      ]);
-    const visCtx =
-      options?.visCtx ??
-      (await getServerPublicVisibilityContext(undefined, {
-        redisOverride: options?.redisOverride,
-        sourceOverride: "turso",
-      }));
-    return listTursoEpisodeSources(
-      cleanEpId,
-      {
-        includeBroken: options?.includeBroken,
-        lang: options?.lang,
-      },
-      {
-        visCtx,
-        clientOverride: options?.clientOverride,
-      },
-    );
+    try {
+      const [{ listTursoEpisodeSources }, { getServerPublicVisibilityContext }] =
+        await Promise.all([
+          loadTursoCatalogRead(),
+          loadPublicVisibilityServer(),
+        ]);
+      const visCtx =
+        options?.visCtx ??
+        (await getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+          sourceOverride: "turso",
+        }));
+      return await listTursoEpisodeSources(
+        cleanEpId,
+        {
+          includeBroken: options?.includeBroken,
+          lang: options?.lang,
+        },
+        {
+          visCtx,
+          clientOverride: options?.clientOverride,
+        },
+      );
+    } catch (tursoErr) {
+      if (!isTursoSchemaNotReadyError(tursoErr)) {
+        throw tursoErr;
+      }
+      logTursoSchemaFallbackWarning("episode_sources", tursoErr);
+    }
   }
 
   const sql = await getSql();
@@ -959,6 +971,7 @@ export async function resolveEpisode(
   }
 
   const activeSource = getActiveRedisCatalogSource();
+  let effectiveRedisSource = activeSource;
   if (typeof window === "undefined" && activeSource === "turso") {
     const nowMs = options?.nowMs ?? Date.now();
     const tenMinutes = 10 * 60 * 1000;
@@ -1158,11 +1171,16 @@ export async function resolveEpisode(
         unavailable: false,
       };
     } catch (err) {
-      console.warn(
-        "[Hikari] Falha segura ao resolver fonte do episódio via Turso:",
-        err,
-      );
-      return { directUrl: null, iframeUrl, unavailable: true };
+      if (isTursoSchemaNotReadyError(err)) {
+        logTursoSchemaFallbackWarning("resolve_episode", err);
+        effectiveRedisSource = "neon";
+      } else {
+        console.warn(
+          "[Hikari] Falha segura ao resolver fonte do episódio via Turso:",
+          err,
+        );
+        return { directUrl: null, iframeUrl, unavailable: true };
+      }
     }
   }
 
@@ -1209,7 +1227,7 @@ export async function resolveEpisode(
       }
     }
 
-    const cached = await getRedisEpisodeSource(cleanEpId, activeSource);
+    const cached = await getRedisEpisodeSource(cleanEpId, effectiveRedisSource);
     if (cached && cached.directUrl && cached.provider !== ANITUBE22_PROVIDER) {
       const cachedResolvedAtTime = cached.resolvedAt
         ? new Date(cached.resolvedAt).getTime()
@@ -1240,7 +1258,7 @@ export async function resolveEpisode(
     const { acquired, generation } = await acquireEpisodeResolutionLock(
       cleanEpId,
       lockToken,
-      activeSource,
+      effectiveRedisSource,
     );
 
     let directUrl = sourceRecord.direct_url;
@@ -1264,7 +1282,7 @@ export async function resolveEpisode(
               [directUrl, sourceRecord.id],
             );
             resolvedAtStr = new Date().toISOString();
-            await invalidateRedisEpisodeSource(cleanEpId, activeSource);
+            await invalidateRedisEpisodeSource(cleanEpId, effectiveRedisSource);
           }
         }
       } catch {
@@ -1273,7 +1291,7 @@ export async function resolveEpisode(
     }
 
     if (acquired) {
-      await releaseEpisodeResolutionLock(cleanEpId, lockToken, activeSource);
+      await releaseEpisodeResolutionLock(cleanEpId, lockToken, effectiveRedisSource);
     }
 
     if (!directUrl) {
@@ -1298,7 +1316,7 @@ export async function resolveEpisode(
         },
         ttlSec,
         generation,
-        activeSource,
+        effectiveRedisSource,
       );
     }
 

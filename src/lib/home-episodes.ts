@@ -25,6 +25,10 @@ import {
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
+import {
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+} from "@/lib/turso-catalog-config";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
@@ -76,6 +80,7 @@ export interface HomeEpisodesResult {
   status: "success" | "empty" | "error";
   episodes: HomeEpisodeRow[];
   total: number;
+  errorCode?: string;
   error?: string;
 }
 
@@ -506,6 +511,7 @@ export async function executeGetHomePublicEpisodes(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
+      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const dbStart = performance.now();
         try {
@@ -519,6 +525,14 @@ export async function executeGetHomePublicEpisodes(options?: {
               durationMs: performance.now() - dbStart,
               error: result.error,
             });
+            if (result.errorCode === "SCHEMA_NOT_READY") {
+              usedTursoSchemaFallback = true;
+              logTursoSchemaFallbackWarning("home_episodes", result.error);
+              result = await queryHomePublicEpisodesFromDb(limit, offset, {
+                visCtx,
+                redisOverride,
+              });
+            }
           } else {
             emitCacheDiagnostic({
               domain: "home_episodes",
@@ -537,7 +551,16 @@ export async function executeGetHomePublicEpisodes(options?: {
             durationMs: performance.now() - dbStart,
             error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
           });
-          throw tursoErr;
+          if (isTursoSchemaNotReadyError(tursoErr)) {
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("home_episodes", tursoErr);
+            result = await queryHomePublicEpisodesFromDb(limit, offset, {
+              visCtx,
+              redisOverride,
+            });
+          } else {
+            throw tursoErr;
+          }
         }
       } else {
         result = await queryHomePublicEpisodesFromDb(limit, offset, {
@@ -549,6 +572,7 @@ export async function executeGetHomePublicEpisodes(options?: {
 
       if (
         result.status !== "error" &&
+        !usedTursoSchemaFallback &&
         requestEpoch === homePublicEpisodesCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
@@ -589,6 +613,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: "error",
         episodes: [],
         total: 0,
+        errorCode: isTursoSchemaNotReadyError(err) ? "SCHEMA_NOT_READY" : "TURSO_QUERY_ERROR",
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {

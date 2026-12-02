@@ -54,6 +54,8 @@ import {
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
 import {
   getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 import {
@@ -2285,6 +2287,7 @@ export async function getHomeTrendingPayloadWithDeps(
       let badgesLookup: AnimeRecentBadgesLookup;
       let audienceSignals: TrendingUserAnimeSignalRow[];
       let hasDegradedNeonSignals = false;
+      let usedTursoSchemaFallback = false;
 
       try {
         if (isDefaultRuntimeDeps && activeSource === "turso") {
@@ -2315,14 +2318,22 @@ export async function getHomeTrendingPayloadWithDeps(
           audienceSignals = audienceRes.signals;
           badgesLookup = badgesRes;
 
-          // Nunca cai para Neon se Turso falhar aqui: erro propaga para catch seguro
-          catalogRows = await queryTrendingCatalogCandidatesForTurso({
-            nowMs,
-            calendarRes,
-            audienceSignals,
-            redisOverride: options?.redisOverride,
-            tursoOptions: options?.tursoOptions,
-          });
+          try {
+            catalogRows = await queryTrendingCatalogCandidatesForTurso({
+              nowMs,
+              calendarRes,
+              audienceSignals,
+              redisOverride: options?.redisOverride,
+              tursoOptions: options?.tursoOptions,
+            });
+          } catch (tursoErr) {
+            if (!isTursoSchemaNotReadyError(tursoErr)) {
+              throw tursoErr;
+            }
+            usedTursoSchemaFallback = true;
+            logTursoSchemaFallbackWarning("home_trending", tursoErr);
+            catalogRows = await deps.queryCatalog();
+          }
         } else if (isDefaultRuntimeDeps) {
           const [catRows, badgesRes, audienceRes] = await Promise.all([
             deps.queryCatalog(),
@@ -2365,7 +2376,10 @@ export async function getHomeTrendingPayloadWithDeps(
 
         emitCacheDiagnostic({
           domain: "home_trending",
-          event: activeSource === "turso" ? "turso_query" : "neon_query",
+          event:
+            activeSource === "turso" && !usedTursoSchemaFallback
+              ? "turso_query"
+              : "neon_query",
           count: catalogRows.length,
           durationMs: performance.now() - dbStart,
         });
@@ -2397,6 +2411,7 @@ export async function getHomeTrendingPayloadWithDeps(
         };
         if (
           !hasDegradedNeonSignals &&
+          !usedTursoSchemaFallback &&
           requestEpoch === trendingEpoch &&
           visEpochBeforeRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -2418,6 +2433,7 @@ export async function getHomeTrendingPayloadWithDeps(
 
       if (
         !hasDegradedNeonSignals &&
+        !usedTursoSchemaFallback &&
         requestEpoch === trendingEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {

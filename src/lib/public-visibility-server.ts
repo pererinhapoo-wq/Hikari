@@ -29,6 +29,8 @@ import {
 } from "@/lib/redis";
 import {
   getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 
@@ -637,20 +639,34 @@ export async function getServerPublicVisibilityContext(
         status: resolveRedisReadDiagnosticStatus(l2Read),
       });
 
+      let usedTursoSchemaFallback = false;
       const loadFromDb = async (): Promise<VisibilityIndexContext> => {
         const dbStart = performance.now();
         let catalogRows: VisibilityDbCatalogRow[];
         let aliasRows: VisibilityDbAliasRow[];
+        let effectiveSource: CatalogReadSource = activeSource;
         try {
           if (options?.queryRows) {
             const customRows = await options.queryRows();
             catalogRows = customRows.catalogRows;
             aliasRows = customRows.aliasRows;
           } else if (activeSource === "turso") {
-            const { queryTursoPublicVisibilityRows } = await loadTursoCatalogRead();
-            const tursoRows = await queryTursoPublicVisibilityRows();
-            catalogRows = tursoRows.catalogRows;
-            aliasRows = tursoRows.aliasRows;
+            try {
+              const { queryTursoPublicVisibilityRows } = await loadTursoCatalogRead();
+              const tursoRows = await queryTursoPublicVisibilityRows();
+              catalogRows = tursoRows.catalogRows;
+              aliasRows = tursoRows.aliasRows;
+            } catch (tursoErr) {
+              if (!isTursoSchemaNotReadyError(tursoErr)) {
+                throw tursoErr;
+              }
+              usedTursoSchemaFallback = true;
+              effectiveSource = "neon";
+              logTursoSchemaFallbackWarning("public_visibility", tursoErr);
+              const neonRows = await queryVisibilityRowsFromSql(await getSql());
+              catalogRows = neonRows.catalogRows;
+              aliasRows = neonRows.aliasRows;
+            }
           } else {
             const neonRows = await queryVisibilityRowsFromSql(await getSql());
             catalogRows = neonRows.catalogRows;
@@ -658,7 +674,7 @@ export async function getServerPublicVisibilityContext(
           }
           emitCacheDiagnostic({
             domain: "visibility",
-            event: activeSource === "turso" ? "turso_query" : "neon_query",
+            event: effectiveSource === "turso" ? "turso_query" : "neon_query",
             count: catalogRows.length + aliasRows.length,
             durationMs: performance.now() - dbStart,
           });
@@ -666,7 +682,7 @@ export async function getServerPublicVisibilityContext(
         } catch (dbErr) {
           emitCacheDiagnostic({
             domain: "visibility",
-            event: activeSource === "turso" ? "turso_query_error" : "neon_query_error",
+            event: effectiveSource === "turso" ? "turso_query_error" : "neon_query_error",
             durationMs: performance.now() - dbStart,
             error: dbErr instanceof Error ? dbErr.message : String(dbErr),
           });
@@ -707,7 +723,7 @@ export async function getServerPublicVisibilityContext(
           const expectedGens =
             doubleCheck.status === "miss" ? doubleCheck.gens : lock.generations;
           const ctx = await loadFromDb();
-          if (requestEpoch === visibilityCacheEpoch) {
+          if (!usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
             cachedVisibilityContext = {
               ctx,
               timestamp: Date.now(),
@@ -758,7 +774,7 @@ export async function getServerPublicVisibilityContext(
       }
 
       const ctx = await loadFromDb();
-      if (requestEpoch === visibilityCacheEpoch) {
+      if (!usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
         cachedVisibilityContext = {
           ctx,
           timestamp: Date.now(),
