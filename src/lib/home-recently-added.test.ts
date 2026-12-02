@@ -250,12 +250,10 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     assert.ok(res.items.length <= 18, "Máximo de 18 itens permitidos");
   });
 
-  it("7. Anime sem episódio publicado ou com episódio não publicado não aparece", async () => {
+  it("7. Anime recém-cadastrado sem episódios publicados aparece em Recém-Adicionados com hasEpisode: false", async () => {
     const sql = await getSql();
     const id = `rec-noep-${runId}`;
     testAnimeIds.push(id);
-    const epId = `ep-noep-${runId}`;
-    testEpisodeIds.push(epId);
 
     await executeAdminUpsertCatalogAnime({
       id,
@@ -264,14 +262,12 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
       countryOfOrigin: "JP",
       seasons: [{ number: 1, title: "Temporada 1" }],
     });
-    await sql.query(
-      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
-       VALUES ($1, $2, 1, 1, 'Ep', 'https://cdn.example.com/noep.mp4', false, CURRENT_TIMESTAMP);`,
-      [epId, id],
-    );
 
     const res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
-    assert.equal(res.items.some((a) => a.id === id), false);
+    assert.equal(res.status, "success");
+    const found = res.items.find((a) => a.id === id);
+    assert.ok(found);
+    assert.equal(found.hasEpisode, false);
   });
 
   it("8. Anime com episódio publicado e fonte reproduzível aparece", async () => {

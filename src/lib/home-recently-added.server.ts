@@ -52,6 +52,7 @@ export interface HomeRecentlyAddedDbRow {
   trailerId: string | null;
   countryOfOrigin: string | null;
   duplicateOfId: string | null;
+  hasEpisode: boolean;
   hasDubbedEpisode: boolean;
   createdAt: string | Date | null;
   updatedAt: string | Date | null;
@@ -174,7 +175,7 @@ export function mapRecentlyAddedDbRowToSlim(
     source: "local",
     catalogUpdatedAt: updatedAtMs || createdAtMs || undefined,
     serverCatalogId: row.id,
-    hasEpisode: true,
+    hasEpisode: Boolean(row.hasEpisode),
     isDubbed: Boolean(row.hasDubbedEpisode),
     countryOfOrigin: normalizeCountryOfOrigin(row.countryOfOrigin),
     duplicateOfId: row.duplicateOfId?.trim() || null,
@@ -289,6 +290,16 @@ export async function queryHomeRecentlyAddedFromDb(
              WHERE e."animeId" = a."id"
                AND e."published" = true
                AND ${PLAYABLE_EPISODE_SQL_CONDITION}
+           ) AS "hasEpisode",
+           EXISTS (
+             SELECT 1
+             FROM "catalog_episode" e
+             LEFT JOIN "catalog_season" cs
+               ON cs."animeId" = e."animeId"
+              AND cs."number" = e."seasonNumber"
+             WHERE e."animeId" = a."id"
+               AND e."published" = true
+               AND ${PLAYABLE_EPISODE_SQL_CONDITION}
                AND ${dubbedCondition}
            ) AS "hasDubbedEpisode",
            a."createdAt",
@@ -296,13 +307,6 @@ export async function queryHomeRecentlyAddedFromDb(
          FROM "catalog_anime" a
          WHERE a."archived_at" IS NULL
            AND COALESCE(a."hidden", false) = false
-           AND EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             WHERE e."animeId" = a."id"
-               AND e."published" = true
-               AND ${PLAYABLE_EPISODE_SQL_CONDITION}
-           )
            ${visSql}
          ORDER BY a."updatedAt" DESC NULLS LAST, a."createdAt" DESC NULLS LAST, a."id" ASC
          LIMIT $1;`,

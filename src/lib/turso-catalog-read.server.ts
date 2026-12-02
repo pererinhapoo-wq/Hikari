@@ -3018,20 +3018,6 @@ export async function getTursoHomeRecentlyAdded(
        WHERE a."archived_at" IS NULL
          AND COALESCE(a."hidden", 0) = 0
          AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'
-         AND EXISTS (
-           SELECT 1
-           FROM "catalog_episode" e
-           WHERE e."animeId" = a."id"
-             AND e."published" = 1
-             AND (
-               NULLIF(TRIM(COALESCE(e."videoUrl", '')), '') IS NOT NULL
-               OR NULLIF(TRIM(COALESCE(e."videoUrl2", '')), '') IS NOT NULL
-               OR NULLIF(TRIM(COALESCE(e."videoUrl3", '')), '') IS NOT NULL
-               OR NULLIF(TRIM(COALESCE(e."videoUrl4", '')), '') IS NOT NULL
-               OR NULLIF(TRIM(COALESCE(e."videoUrl5", '')), '') IS NOT NULL
-               OR NULLIF(TRIM(COALESCE(e."hikari_player_episode_id", '')), '') IS NOT NULL
-             )
-         )
        ORDER BY CASE WHEN a."updatedAt" IS NULL THEN 1 ELSE 0 END ASC,
                 a."updatedAt" DESC,
                 CASE WHEN a."createdAt" IS NULL THEN 1 ELSE 0 END ASC,
@@ -3046,13 +3032,12 @@ export async function getTursoHomeRecentlyAdded(
     const flagsById = await computeEpisodeFlagsByAnimeIds(rawRows, options, true);
 
     const mapped = rawRows
-      .filter((r) => flagsById.get(toStringOrEmpty(r.id))?.hasEpisode === true)
       .map((r) => {
         const id = toStringOrEmpty(r.id);
-        const flags = flagsById.get(id)!;
+        const flags = flagsById.get(id);
         return mapRawAnimeRowToSlim(r, {
-          hasEpisode: true,
-          isDubbed: flags.hasDubbedEpisode,
+          hasEpisode: Boolean(flags?.hasEpisode),
+          isDubbed: Boolean(flags?.hasDubbedEpisode),
         });
       });
 
