@@ -13,6 +13,8 @@ import {
   UserX,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { UserBadges } from "@/components/ui/UserBadges";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -44,6 +46,10 @@ export interface ProfileIdentityHeaderProps {
   canManageVerification?: boolean;
   onToggleVerification?: () => void;
   onOpenReport?: () => void;
+  userId?: string;
+  email?: string;
+  role?: string;
+  nexus?: boolean;
 }
 
 export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
@@ -71,6 +77,10 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
   canManageVerification = false,
   onToggleVerification,
   onOpenReport,
+  userId,
+  email,
+  role,
+  nexus,
 }: ProfileIdentityHeaderProps) {
   const displayHandle = nick ? `@${nick}` : "@hikari_membro";
   const initial = (nick || name || "U").charAt(0).toUpperCase();
@@ -394,9 +404,19 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
         <div className="mt-3.5 space-y-1">
           {/* Nome de exibição sozinho na linha com tipografia elegante idêntica à referência Ren Amano */}
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-sans text-2xl sm:text-3xl font-bold tracking-tight text-white leading-tight">
-              {name || nick || "Membro do Hikari"}
-            </h1>
+            {userId === 'pererinha_id' || nick?.toLowerCase() === 'pererinha' || email === 'pererinhapoo@gmail.com' || email === 'matheuspererinhaholtmail@gmail.com' ? (
+              <PererinhaIdentity />
+            ) : (
+              <>
+                <h1 className="font-sans text-2xl sm:text-3xl font-bold tracking-tight text-white leading-tight">
+                  {name || nick || "Membro do Hikari"}
+                </h1>
+                <UserBadges
+                  isAdmin={role === 'admin' || email === 'matheuspererinhaholtmail@gmail.com'}
+                  isNexus={nexus}
+                />
+              </>
+            )}
 
             {isVerified && (
               <span title="Perfil Verificado">

@@ -3447,11 +3447,12 @@ function AnimePageContent({
   }
 
   const continueTarget =
-    continueEpisode ??
-    allEpisodes[0];
+    isAuthenticated && continueEpisode
+      ? continueEpisode
+      : allEpisodes[0];
 
   const watchButtonLabel =
-    continueEpisode
+    isAuthenticated && continueEpisode
       ? `Continuar no ep. ${continueEpisode.number}`
       : "Assistir";
 

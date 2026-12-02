@@ -1589,6 +1589,9 @@ function PublicProfile() {
             }
             setReportModalOpen(true);
           }}
+          userId={profile.userId}
+          role={(profile as any).role}
+          nexus={(profile as any).nexus}
         />
 
         {/* Notificação se o usuário estiver bloqueado */}

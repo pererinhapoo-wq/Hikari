@@ -1595,6 +1595,10 @@ function AccountProfile() {
           onOpenFollowers={handleOpenFollowers}
           onOpenFollowing={handleOpenFollowing}
           onOpenRequests={handleOpenRequests}
+          userId={user?.id}
+          email={user?.primaryEmail ?? undefined}
+          role={(profile as any)?.role}
+          nexus={(profile as any)?.nexus}
         />
 
         {/* Navegação Horizontal: Visão geral | Animes | Comentários | Sobre | Atividades */}
