@@ -262,10 +262,10 @@ export const EpisodeCard = memo(function EpisodeCard({
               <span
                 data-testid="episode-relative-time"
                 suppressHydrationWarning
-                style={{ color: "#a855f7" }}
+                style={{ color: "#FFFFFF" }}
                 className="min-w-0 text-[10.5px] sm:text-[11px] font-normal truncate text-right shrink-0"
               >
-                ◷ {relativePublishedLabel}
+                {relativePublishedLabel}
               </span>
             )}
           </div>
