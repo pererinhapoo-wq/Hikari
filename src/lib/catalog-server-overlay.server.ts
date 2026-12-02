@@ -761,9 +761,7 @@ export function mergeCurrentSeasonDbItems(
       ? rawExtras
       : filterPublicAnimes(rawExtras, options.visCtx)
   ).sort(
-    (a, b) =>
-      Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode)) ||
-      (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0),
+    (a, b) => (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0),
   );
 
   return [...scoped, ...filteredExtras];
@@ -909,7 +907,7 @@ export async function applyDbCatalogOverlayToHome(
     trending: selectHomeSectionItems(trending, homeWithEpisodeCount),
     popular: selectHomeSectionItems(popular, homeWithEpisodeCount),
     top: selectHomeSectionItems(top, homeWithEpisodeCount),
-    season: selectHomeSectionItems(season, homeWithEpisodeCount),
+    season: season.slice(0, 18),
     releases: selectHomeSectionItems(releases, homeWithEpisodeCount),
   };
 }

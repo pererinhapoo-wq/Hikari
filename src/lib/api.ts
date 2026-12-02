@@ -5841,15 +5841,11 @@ export const fetchSeasonSection = createServerFn({
     } = await import("@/lib/catalog-server-overlay.server");
     const overlaid = await applyDbCatalogOverlayToSlimList(items);
     const withDbSeason = await appendCurrentSeasonDbItems(overlaid, season, year);
-    return sortByHasEpisodeFirst(
-      withDbSeason.filter((item) => matchesAnimeSeasonYear(item, season, year)),
-    );
+    return withDbSeason.filter((item) => matchesAnimeSeasonYear(item, season, year));
   } catch {
     const visCtx = await getSafePublicVisibilityCtx();
-    return sortByHasEpisodeFirst(
-      filterPublicAnimes(items, visCtx).filter((item) =>
-        matchesAnimeSeasonYear(item, season, year),
-      ),
+    return filterPublicAnimes(items, visCtx).filter((item) =>
+      matchesAnimeSeasonYear(item, season, year),
     );
   }
 });

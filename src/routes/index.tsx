@@ -9,7 +9,6 @@ import { useHikariStore } from "@/lib/store";
 import { overlayList, overlaySeasonList } from "@/lib/overlay";
 import {
   countDistinctTitlesWithEpisode,
-  selectHomeSectionItems,
 } from "@/lib/anime-search-ranking";
 import { currentAnimeSeason, type OfficialAnimeSeason } from "@/lib/utils";
 import { type SlimAnime } from "@/lib/types";
@@ -552,11 +551,8 @@ function SeasonAnimeRow({
 
   const season = useMemo(
     () =>
-      selectHomeSectionItems(
-        overlaySeasonList(seasonItems, locals, resolvedSeasonCode, seasonYear),
-        homeWithEpisodeCount,
-      ),
-    [seasonItems, locals, resolvedSeasonCode, seasonYear, homeWithEpisodeCount],
+      overlaySeasonList(seasonItems, locals, resolvedSeasonCode, seasonYear).slice(0, 18),
+    [seasonItems, locals, resolvedSeasonCode, seasonYear],
   );
 
   if (season.length === 0) {

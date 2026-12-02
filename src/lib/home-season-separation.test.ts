@@ -1083,4 +1083,156 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
       ["turso-season-1", "turso-old-1", "turso-aliased-cur"],
     );
   });
+
+  it("12. Publicar episódio de anime da temporada NÃO altera a ordem nem a composição de Animes da Temporada", async () => {
+    const itemA = makeSlim("season-a", {
+      titles: { romaji: "Anime A", english: "Anime A", native: "" },
+      season: cur.season,
+      year: cur.year,
+      hasEpisode: false,
+    });
+    const itemB = makeSlim("season-b", {
+      titles: { romaji: "Anime B", english: "Anime B", native: "" },
+      season: cur.season,
+      year: cur.year,
+      hasEpisode: false,
+    });
+
+    const indexBefore = buildCatalogIndexFromRows([
+      {
+        id: "season-a",
+        title: "Anime A",
+        anilistId: 800001,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Anime A",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 80,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: false,
+      },
+      {
+        id: "season-b",
+        title: "Anime B",
+        anilistId: 800002,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Anime B",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 85,
+        updatedAt: "2026-01-02T00:00:00.000Z",
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: false,
+      },
+    ]);
+
+    const homeBefore = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, [itemA, itemB]),
+      {
+        catalogIndex: indexBefore,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+
+    assert.deepEqual(
+      homeBefore.season.map((i) => i.id),
+      ["season-a", "season-b"],
+    );
+
+    const indexAfter = buildCatalogIndexFromRows([
+      {
+        id: "season-a",
+        title: "Anime A",
+        anilistId: 800001,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Anime A",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 80,
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: false,
+      },
+      {
+        id: "season-b",
+        title: "Anime B",
+        anilistId: 800002,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Anime B",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 85,
+        updatedAt: "2026-01-03T00:00:00.000Z",
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+      },
+    ]);
+
+    const homeAfter = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, [itemA, itemB]),
+      {
+        catalogIndex: indexAfter,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+
+    assert.deepEqual(
+      homeAfter.season.map((i) => i.id),
+      ["season-a", "season-b"],
+      "Publicar episódio não deve alterar a ordem de Animes da Temporada",
+    );
+  });
 });
