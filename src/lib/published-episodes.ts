@@ -1313,9 +1313,9 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
           : {}),
         publishedAt,
         published: item.ep.published === true,
-        publishedTimestamp: parseEpisodePublicationTimestamp(
-          epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
-        ),
+        publishedTimestamp:
+          parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt) ??
+          parseEpisodePublicationTimestamp(epWithPublishedAt.createdAt),
         badge: epPrimaryBadge,
         recentBadges: epBadges,
         ...(item.ep.audio ? { audio: item.ep.audio } : {}),
@@ -1430,9 +1430,9 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
             : {}),
           publishedAt: epTime,
           published: ep.published === true,
-          publishedTimestamp: parseEpisodePublicationTimestamp(
-            epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
-          ),
+          publishedTimestamp:
+            parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt) ??
+            parseEpisodePublicationTimestamp(epWithPublishedAt.createdAt),
           badge: epPrimaryBadge,
           recentBadges: epBadges,
           ...(ep.audio ? { audio: ep.audio } : {}),
@@ -1883,9 +1883,9 @@ export function resolvePublicEpisodes(
             : {}),
           publishedAt: epTime,
           published: ep.published === true,
-          publishedTimestamp: parseEpisodePublicationTimestamp(
-            epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
-          ),
+          publishedTimestamp:
+            parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt) ??
+            parseEpisodePublicationTimestamp(epWithPublishedAt.createdAt),
           badge: epPrimaryBadge,
           recentBadges: epBadges,
           ...(typeof ep.audio === "string" && ep.audio.trim() ? { audio: ep.audio.trim() } : {}),

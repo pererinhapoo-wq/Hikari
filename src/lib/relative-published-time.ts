@@ -70,7 +70,7 @@ export function parseEpisodePublicationTimestamp(
  *
  * Padrões exigidos:
  * - Agora mesmo (< 1 min)
- * - Há 1 min, Há 2 min, Há 15 min, Há 59 min (< 60 min)
+ * - Há 1 minuto, Há 5 minutos, Há 59 minutos (< 60 min)
  * - Há 1 hora, Há 3 horas, Há 23 horas (< 24 h)
  * - Há 1 dia, Há 2 dias, Há 7 dias (>= 1 dia)
  */
@@ -97,7 +97,7 @@ export function formatEpisodeRelativeTime(
 
   const diffMinutes = Math.floor(diffMs / MINUTE_MS);
   if (diffMinutes < 60) {
-    return diffMinutes === 1 ? "Há 1 min" : `Há ${diffMinutes} min`;
+    return diffMinutes === 1 ? "Há 1 minuto" : `Há ${diffMinutes} minutos`;
   }
 
   const diffHours = Math.floor(diffMs / HOUR_MS);

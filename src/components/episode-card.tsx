@@ -130,12 +130,15 @@ export const EpisodeCard = memo(function EpisodeCard({
   const optimizedThumb = rawThumb ? anilistImage(rawThumb, 320) : "";
   const hasValidThumbnail = Boolean(optimizedThumb);
 
-  const relativePublishedLabel =
-    relativeTimeNowMs !== undefined
-      ? formatEpisodeRelativeTime(episode.publishedTimestamp, relativeTimeNowMs, {
-          published: episode.published,
-        })
-      : null;
+  const [fallbackNowMs] = useState(() => Date.now());
+  const effectiveRelativeNowMs = relativeTimeNowMs ?? fallbackNowMs;
+  const relativePublishedLabel = formatEpisodeRelativeTime(
+    episode.publishedTimestamp,
+    effectiveRelativeNowMs,
+    {
+      published: episode.published,
+    },
+  );
 
   const formattedDuration = useMemo(
     () => formatEpisodeDuration(episode.duration),

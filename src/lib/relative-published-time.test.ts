@@ -1,12 +1,31 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from "@tanstack/react-router";
+import { PGlite } from "@electric-sql/pglite";
+import type { Sql } from "./db";
 import {
   formatEpisodeRelativeTime,
   getNextEpisodeRelativeTickMs,
   parseEpisodePublicationTimestamp,
 } from "./relative-published-time";
-import { resolvePublicRecentEpisodes } from "./published-episodes";
+import {
+  resolvePublicRecentEpisodes,
+  type PublishedEpisode,
+} from "./published-episodes";
 import type { PublicEpisodeRow } from "./catalog-episodes";
+import {
+  executeGetHomePublicEpisodes,
+  invalidateHomePublicEpisodesLocalCache,
+} from "./home-episodes";
+import { EMPTY_PUBLIC_VISIBILITY_CONTEXT } from "./public-visibility";
+import { EpisodeCard } from "../components/episode-card";
 
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
@@ -53,15 +72,15 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 1 * MINUTE, now, { published: true }),
-      "Há 1 min",
+      "Há 1 minuto",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 5 * MINUTE, now, { published: true }),
-      "Há 5 min",
+      "Há 5 minutos",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 30 * MINUTE, now, { published: true }),
-      "Há 30 min",
+      "Há 30 minutos",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 1 * HOUR, now, { published: true }),
@@ -145,7 +164,7 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
       null,
     );
 
-    // Episódio lançado há 50s muda para "Há 1 min" em 10s (+50ms de margem)
+    // Episódio lançado há 50s muda para "Há 1 minuto" em 10s (+50ms de margem)
     assert.equal(
       getNextEpisodeRelativeTickMs(
         [
@@ -248,7 +267,7 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
         Date.UTC(2026, 10, 23, 15, 0, 0),
         { published: epReal?.published },
       ),
-      "Há 5 min",
+      "Há 5 minutos",
     );
 
     // 2. Quando publishedAt é null, usa fallback seguro em createdAt do próprio episódio (1 hora atrás)
@@ -279,5 +298,168 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
       ),
       null,
     );
+  });
+
+  it("transporta publishedAt real do banco (PGlite) até EpisodeCard, ignora criação de rascunho/edição recente e não confunde com duration", async () => {
+    invalidateHomePublicEpisodesLocalCache();
+    const pg = new PGlite();
+    try {
+      await pg.exec(`
+        CREATE TABLE "catalog_anime" (
+          "id" text PRIMARY KEY,
+          "title" text NOT NULL,
+          "anilistId" integer,
+          "malId" integer,
+          "kitsuId" integer,
+          "titleRomaji" text,
+          "titleEnglish" text,
+          "titleNative" text,
+          "cover" text,
+          "banner" text,
+          "status" text,
+          "episodesCount" integer,
+          "country_of_origin" text DEFAULT 'JP',
+          "duplicate_of_id" text,
+          "archived_at" timestamptz
+        );
+        CREATE TABLE "catalog_anime_id_alias" (
+          "old_id" text PRIMARY KEY,
+          "current_id" text NOT NULL,
+          "anilist_id" integer
+        );
+        CREATE TABLE "catalog_season" (
+          "animeId" text NOT NULL,
+          "number" integer NOT NULL,
+          "title" text
+        );
+        CREATE TABLE "catalog_episode" (
+          "id" text PRIMARY KEY,
+          "animeId" text NOT NULL,
+          "seasonNumber" integer DEFAULT 1,
+          "number" integer NOT NULL,
+          "title" text,
+          "thumbnail" text,
+          "duration" text,
+          "videoUrl" text,
+          "videoUrl2" text,
+          "videoUrl3" text,
+          "videoUrl4" text,
+          "videoUrl5" text,
+          "hikari_player_episode_id" text,
+          "audio" text,
+          "badge_lancamento" boolean DEFAULT false,
+          "badge_novo" boolean DEFAULT false,
+          "badge_final" boolean DEFAULT false,
+          "published" boolean DEFAULT true,
+          "publishedAt" timestamptz,
+          "createdAt" timestamptz,
+          "updatedAt" timestamptz
+        );
+        CREATE TABLE "episode_sources" (
+          "id" text PRIMARY KEY,
+          "episode_id" text NOT NULL,
+          "lang" text,
+          "status" text
+        );
+      `);
+
+      const sql = Object.assign(async () => [], {
+        query: async <T = Record<string, unknown>>(
+          text: string,
+          params: unknown[] = [],
+        ) => {
+          const res = await pg.query<T>(text, params);
+          return res.rows;
+        },
+      }) as unknown as Sql;
+
+      const baseNow = Date.now();
+      const fiveMinAgoIso = new Date(baseNow - 5 * MINUTE).toISOString();
+      const threeDaysAgoIso = new Date(baseNow - 3 * DAY).toISOString();
+      const draftTenDaysAgoIso = new Date(baseNow - 10 * DAY).toISOString();
+      const recentEditTenSecAgoIso = new Date(baseNow - 10 * SECOND).toISOString();
+
+      await pg.query(`
+        INSERT INTO "catalog_anime" ("id", "title", "anilistId", "titleRomaji", "cover", "country_of_origin")
+        VALUES
+          ('anime-rel-1', 'Anime Recente 5m', 950001, 'Anime Recente 5m', 'https://cdn.example.com/1.jpg', 'JP'),
+          ('anime-rel-2', 'Anime Publicação Antiga Editada', 950002, 'Anime Publicação Antiga Editada', 'https://cdn.example.com/2.jpg', 'JP');
+      `);
+
+      // Ep 1: rascunho criado há 10 dias, publicado há 5 minutos
+      // Ep 2: publicado há 3 dias, editado há 10 segundos (updatedAt recente NÃO pode sobrescrever publishedAt)
+      await pg.query(
+        `
+        INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "duration", "videoUrl", "published", "publishedAt", "createdAt", "updatedAt")
+        VALUES
+          ('ep-rel-1', 'anime-rel-1', 1, 1, 'Ep 1', '24 min', 'https://cdn.example.com/e1.mp4', true, $1, $2, $1),
+          ('ep-rel-2', 'anime-rel-2', 1, 4, 'Ep 4', '48 min', 'https://cdn.example.com/e2.mp4', true, $3, $2, $4);
+        `,
+        [fiveMinAgoIso, draftTenDaysAgoIso, threeDaysAgoIso, recentEditTenSecAgoIso],
+      );
+
+      const dbRes = await executeGetHomePublicEpisodes({
+        sqlOverride: sql,
+        redisOverride: null,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      } as Parameters<typeof executeGetHomePublicEpisodes>[0]);
+      assert.equal(dbRes.status, "success");
+
+      const recent = resolvePublicRecentEpisodes(dbRes, []);
+      const epRecent = recent.find((e) => e.episodeId === "ep-rel-1") as PublishedEpisode;
+      const epEdited = recent.find((e) => e.episodeId === "ep-rel-2") as PublishedEpisode;
+
+      assert.ok(epRecent);
+      assert.ok(epEdited);
+      // Preserva ordem original (ep-rel-1 publicado há 5m antes de ep-rel-2 publicado há 3d mesmo após edição recente)
+      assert.equal(recent[0]?.episodeId, "ep-rel-1");
+      assert.equal(recent[1]?.episodeId, "ep-rel-2");
+
+      // Renderiza EpisodeCard em SSR
+      const renderCard = async (
+        episode: PublishedEpisode,
+        relativeTimeNowMs?: number,
+      ) => {
+        const rootRoute = createRootRoute({
+          component: () =>
+            React.createElement(EpisodeCard, {
+              episode,
+              ...(relativeTimeNowMs !== undefined ? { relativeTimeNowMs } : {}),
+            }),
+        });
+        const router = createRouter({
+          routeTree: rootRoute,
+          history: createMemoryHistory({ initialEntries: ["/"] }),
+        });
+        await router.load();
+        return renderToStaticMarkup(React.createElement(RouterProvider, { router }));
+      };
+
+      const html5m = await renderCard(epRecent, baseNow);
+      assert.match(html5m, /Episódio 1/);
+      assert.match(html5m, /24 min/);
+      assert.match(html5m, /data-testid="episode-relative-time"[^>]*>.*Há 5 minutos/);
+
+      // Publicação antiga (3 dias) com edição recente (10s atrás) mostra "Há 3 dias" (não "Agora mesmo")
+      const htmlEdited = await renderCard(epEdited, baseNow);
+      assert.match(htmlEdited, /Episódio 4/);
+      assert.match(htmlEdited, /48 min/);
+      assert.match(htmlEdited, /data-testid="episode-relative-time"[^>]*>.*Há 3 dias/);
+      assert.doesNotMatch(htmlEdited, /Agora mesmo/);
+
+      // Mesmo sem passar relativeTimeNowMs explicitamente, renderiza usando Date.now()
+      const htmlStandalone = await renderCard(epEdited);
+      assert.match(htmlStandalone, /data-testid="episode-relative-time"[^>]*>.*Há 3 dias/);
+
+      // Timestamp ausente ou inválido não exibe nada falso
+      const htmlNoTimestamp = await renderCard(
+        { ...epRecent, publishedTimestamp: null },
+        baseNow,
+      );
+      assert.doesNotMatch(htmlNoTimestamp, /data-testid="episode-relative-time"/);
+      assert.match(htmlNoTimestamp, /Episódio 1/);
+    } finally {
+      await pg.close();
+    }
   });
 });
