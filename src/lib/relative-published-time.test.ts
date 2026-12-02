@@ -437,13 +437,13 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
 
       const html5m = await renderCard(epRecent, baseNow);
       assert.match(html5m, /Episódio 1/);
-      assert.match(html5m, /24 min/);
+      assert.doesNotMatch(html5m, /24 min/);
       assert.match(html5m, /data-testid="episode-relative-time"[^>]*>.*Há 5 minutos/);
 
       // Publicação antiga (3 dias) com edição recente (10s atrás) mostra "Há 3 dias" (não "Agora mesmo")
       const htmlEdited = await renderCard(epEdited, baseNow);
       assert.match(htmlEdited, /Episódio 4/);
-      assert.match(htmlEdited, /48 min/);
+      assert.doesNotMatch(htmlEdited, /48 min/);
       assert.match(htmlEdited, /data-testid="episode-relative-time"[^>]*>.*Há 3 dias/);
       assert.doesNotMatch(htmlEdited, /Agora mesmo/);
 

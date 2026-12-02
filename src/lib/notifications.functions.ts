@@ -3,23 +3,41 @@ import { z } from "zod";
 
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
-import {
-  buildNotificationDedupKey,
-  dispatchEpisodePublishedNotifications,
-  executeCreateNotification,
-  type CreateNotificationParams,
-  type DispatchEpisodeNotificationsParams,
-  type NotificationType,
+import type {
+  CreateNotificationParams,
+  DispatchEpisodeNotificationsParams,
+  NotificationType,
 } from "@/lib/notification-create.server";
 
-export {
-  buildNotificationDedupKey,
-  dispatchEpisodePublishedNotifications,
-  executeCreateNotification,
-  type CreateNotificationParams,
-  type DispatchEpisodeNotificationsParams,
-  type NotificationType,
+export type {
+  CreateNotificationParams,
+  DispatchEpisodeNotificationsParams,
+  NotificationType,
 };
+
+export async function executeCreateNotification(
+  sql: Sql,
+  params: CreateNotificationParams,
+): Promise<{ success: boolean; notificationId?: string; reason?: string }> {
+  const { executeCreateNotification: runCreateNotification } = await import(
+    "@/lib/notification-create.server"
+  );
+  return runCreateNotification(sql, params);
+}
+
+export async function dispatchEpisodePublishedNotifications(
+  sql: Sql,
+  params: DispatchEpisodeNotificationsParams,
+): Promise<{
+  notifiedCount: number;
+  excludedUserIds: string[];
+  resolvedAuthorId: string | null;
+}> {
+  const { dispatchEpisodePublishedNotifications: runDispatch } = await import(
+    "@/lib/notification-create.server"
+  );
+  return runDispatch(sql, params);
+}
 
 export type NotificationItem = {
   id: string;

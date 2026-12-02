@@ -15,7 +15,6 @@ import {
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { formatEpisodeRelativeTime } from "@/lib/relative-published-time";
-import { formatEpisodeDuration } from "@/lib/episode-duration";
 
 export const EpisodeCard = memo(function EpisodeCard({
   episode,
@@ -140,11 +139,6 @@ export const EpisodeCard = memo(function EpisodeCard({
     },
   );
 
-  const formattedDuration = useMemo(
-    () => formatEpisodeDuration(episode.duration),
-    [episode.duration],
-  );
-
   return (
     <article className="group relative w-full episode-card-cv">
       <Link
@@ -263,15 +257,6 @@ export const EpisodeCard = memo(function EpisodeCard({
               <span className="whitespace-nowrap">
                 Episódio {episode.episodeNumber}
               </span>
-              {formattedDuration && (
-                <span
-                  data-testid="episode-duration"
-                  className="text-zinc-500 font-normal whitespace-nowrap"
-                >
-                  {" · "}
-                  {formattedDuration}
-                </span>
-              )}
             </p>
             {relativePublishedLabel && (
               <span

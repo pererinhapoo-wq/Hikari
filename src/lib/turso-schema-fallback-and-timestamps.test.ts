@@ -67,6 +67,7 @@ test('7. Episode type preserves publishedAt and createdAt', () => {
   const ep: Episode = {
     id: 'ep-1',
     animeId: 'anime-1',
+    number: 1,
     episodeNumber: 1,
     title: 'Pilot',
     publishedAt: '2026-12-01T12:00:00Z',
@@ -85,14 +86,14 @@ test('8. Fallback to createdAt ONLY when publishedAt is absent/null (never updat
   };
 
   const epWithPublished: Episode = {
-    id: '1', animeId: 'a', episodeNumber: 1, title: 'T',
+    id: '1', animeId: 'a', number: 1, episodeNumber: 1, title: 'T',
     publishedAt: '2026-12-02T01:00:00Z',
     createdAt: '2026-12-01T01:00:00Z'
   };
   assert.strictEqual(getDisplayTimestamp(epWithPublished), '2026-12-02T01:00:00Z');
 
   const epWithoutPublished: Episode = {
-    id: '2', animeId: 'a', episodeNumber: 2, title: 'T2',
+    id: '2', animeId: 'a', number: 2, episodeNumber: 2, title: 'T2',
     publishedAt: null,
     createdAt: '2026-12-01T02:00:00Z'
   };

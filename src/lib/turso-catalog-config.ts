@@ -1,36 +1,457 @@
-import { TursoError } from './turso';
+import type { Client } from "@libsql/client/web";
+import {
+  TursoError,
+  executeTursoQuery,
+  getTursoClient,
+  isTursoConfigured,
+  readTursoConfig,
+} from "./turso";
+
+export type CatalogReadSource = "neon" | "turso";
+
+export interface CatalogFeatureFlagEnv {
+  HIKARI_CATALOG_READ_SOURCE?: string;
+  HIKARI_CATALOG_WRITE_SYNC?: string;
+  HIKARI_ENABLE_TURSO_SYNC?: string;
+  TURSO_DATABASE_URL?: string;
+  TURSO_AUTH_TOKEN?: string;
+  [key: string]: string | undefined;
+}
+
+export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
+export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 2;
+
+export const TURSO_PUBLIC_CATALOG_TABLES = [
+  "catalog_anime",
+  "catalog_season",
+  "catalog_episode",
+  "episode_sources",
+  "catalog_anime_id_alias",
+  "anime_alias",
+] as const;
+
+export const TURSO_CONTROL_TABLES = [
+  "_turso_migrations",
+  "turso_sync_state",
+] as const;
+
+export const TURSO_EXPECTED_CATALOG_INDEXES = [
+  "catalog_anime_anilist_idx",
+  "catalog_anime_mal_idx",
+  "catalog_anime_kitsu_idx",
+  "catalog_anime_title_norm_idx",
+  "idx_catalog_anime_hidden",
+  "catalog_anime_active_idx",
+  "idx_catalog_anime_popularity",
+  "idx_catalog_anime_trending",
+  "idx_catalog_anime_score",
+  "idx_catalog_anime_season_year",
+  "catalog_anime_country_of_origin_idx",
+  "catalog_anime_duplicate_of_id_idx",
+  "catalog_anime_updated_id_idx",
+  "catalog_season_anime_position_idx",
+  "catalog_episode_animeId_idx",
+  "catalog_episode_published_recent_idx",
+  "catalog_episode_updated_id_idx",
+  "episode_sources_ep",
+  "episode_sources_ep_lang_prio_idx",
+  "episode_sources_ep_prov_lang_url_uidx",
+  "idx_catalog_anime_id_alias_current_id",
+  "idx_catalog_anime_id_alias_anilist_dub",
+  "idx_catalog_anime_id_alias_mal_dub",
+  "idx_catalog_anime_id_alias_kitsu_dub",
+  "idx_catalog_anime_id_alias_identity_attr",
+  "anime_alias_norm_idx",
+] as const;
+
+export const TURSO_CATALOG_REQUIRED_TABLES = [
+  ...TURSO_PUBLIC_CATALOG_TABLES,
+  ...TURSO_CONTROL_TABLES,
+] as const;
+
+export interface TursoPendingMigrationInfo {
+  version: number;
+  name: string;
+}
+
+export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
+  [
+    { version: 1, name: "0001_turso_public_catalog_core" },
+    { version: 2, name: "0002_turso_public_catalog_indexes" },
+  ];
+
+export interface TursoCatalogReadinessResult {
+  ready: boolean;
+  configured: boolean;
+  reachable: boolean;
+  schemaValid: boolean;
+  schemaVersion: number;
+  currentVersion: number;
+  expectedVersion: number;
+  hasRequiredTables: boolean;
+  missingTables: string[];
+  missingIndexes: string[];
+  pendingMigrations: TursoPendingMigrationInfo[];
+  errorCode?: string;
+  errorMessage?: string;
+  checkedAt: number;
+}
+
+let cachedReadiness: {
+  key: string;
+  result: TursoCatalogReadinessResult;
+  expiresAt: number;
+} | null = null;
+
+export function resetTursoCatalogReadinessCacheForTests(): void {
+  cachedReadiness = null;
+}
+
+function resolveEnv(envOverride?: CatalogFeatureFlagEnv): CatalogFeatureFlagEnv {
+  if (envOverride) return envOverride;
+  if (typeof process !== "undefined" && process.env) {
+    return process.env as CatalogFeatureFlagEnv;
+  }
+  return {};
+}
+
+export function getConfiguredCatalogReadSource(
+  envOverride?: CatalogFeatureFlagEnv,
+): CatalogReadSource {
+  const env = resolveEnv(envOverride);
+  const raw =
+    typeof env.HIKARI_CATALOG_READ_SOURCE === "string"
+      ? env.HIKARI_CATALOG_READ_SOURCE.trim().toLowerCase()
+      : "";
+  if (raw === "turso") {
+    return "turso";
+  }
+  return "neon";
+}
+
+export function isTursoCatalogReadEnabled(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  if (typeof window !== "undefined" && !envOverride) {
+    return false;
+  }
+  return getConfiguredCatalogReadSource(envOverride) === "turso";
+}
+
+export function isTursoCatalogSyncEnabled(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  if (typeof window !== "undefined" && !envOverride) {
+    return false;
+  }
+  const env = resolveEnv(envOverride);
+  const syncFlag = (
+    env.HIKARI_CATALOG_WRITE_SYNC ??
+    env.HIKARI_ENABLE_TURSO_SYNC ??
+    ""
+  )
+    .trim()
+    .toLowerCase();
+  if (syncFlag === "true" || syncFlag === "1" || syncFlag === "yes") {
+    return isTursoConfigured(envOverride);
+  }
+  if (syncFlag === "false" || syncFlag === "0" || syncFlag === "no") {
+    return false;
+  }
+  return (
+    isTursoCatalogReadEnabled(envOverride) && isTursoConfigured(envOverride)
+  );
+}
+
+export function assertTursoCatalogReadReady(
+  envOverride?: CatalogFeatureFlagEnv,
+): void {
+  if (typeof window !== "undefined" && !envOverride) {
+    throw new TursoError("Turso catalog read is server-only", {
+      code: "SERVER_ONLY",
+      statusCode: 403,
+    });
+  }
+  const source = getConfiguredCatalogReadSource(envOverride);
+  if (source !== "turso") {
+    return;
+  }
+  const cfg = readTursoConfig(envOverride);
+  if (!cfg.configured) {
+    throw new TursoError(`Turso is not configured (${cfg.reason})`, {
+      code: "CONFIG_ERROR",
+      reason: cfg.reason,
+      statusCode: 503,
+    });
+  }
+}
 
 export function isTursoSchemaNotReadyError(err: unknown): boolean {
   if (!err) return false;
   if (err instanceof TursoError) {
-    if (err.detailCode === 'SCHEMA_NOT_READY' || err.code === 'SCHEMA_NOT_READY') {
+    if (
+      err.detailCode === "SCHEMA_NOT_READY" ||
+      err.code === "SCHEMA_NOT_READY"
+    ) {
       return true;
     }
   }
-  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  const msg =
+    err instanceof Error
+      ? err.message.toLowerCase()
+      : String(err).toLowerCase();
+  return (
+    msg.includes("schema_not_ready") ||
+    msg.includes("no such table") ||
+    msg.includes("no such column") ||
+    msg.includes("version 0") ||
+    msg.includes("incomplete schema")
+  );
+}
+
+export function logTursoSchemaFallbackWarning(
+  reason: string,
+  details?: unknown,
+): void {
+  console.warn(
+    `[Turso Schema Fallback] Falling back to Neon due to schema incompatibility or uninitialized schema: ${reason}`,
+    details,
+  );
+}
+
+export async function verifyTursoCatalogReadiness(options?: {
+  clientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  timeoutMs?: number;
+  bypassCache?: boolean;
+  forceCheck?: boolean;
+}): Promise<TursoCatalogReadinessResult> {
+  const now = Date.now();
+  const bypass = Boolean(options?.bypassCache || options?.forceCheck);
+  const useCache = !bypass && !options?.clientOverride;
+  const cfg = options?.clientOverride
+    ? null
+    : readTursoConfig(options?.envOverride);
+  const cacheKey = cfg?.hostHash ?? "default";
+
   if (
-    msg.includes('schema_not_ready') ||
-    msg.includes('no such table') ||
-    msg.includes('no such column') ||
-    msg.includes('version 0') ||
-    msg.includes('incomplete schema')
+    useCache &&
+    cachedReadiness &&
+    cachedReadiness.key === cacheKey &&
+    cachedReadiness.expiresAt > now
   ) {
-    return true;
+    return cachedReadiness.result;
   }
-  return false;
-}
 
-export function logTursoSchemaFallbackWarning(reason: string, details?: unknown): void {
-  console.warn(`[Turso Schema Fallback] Falling back to Neon due to schema incompatibility or uninitialized schema: ${reason}`, details);
-}
+  const client =
+    options?.clientOverride ??
+    getTursoClient({ envOverride: options?.envOverride });
+  if (!client) {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      hasRequiredTables: false,
+      missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
+      missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+      errorCode: "CONFIG_ERROR",
+      errorMessage: "Turso client not configured",
+      checkedAt: now,
+    };
+  }
 
-export function assertTursoCatalogSchemaAndReady(schemaVersion: number, hasRequiredTables: boolean): void {
-  if (schemaVersion <= 0 || !hasRequiredTables) {
-    throw new TursoError(
-      'Turso catalog schema is not ready (version 0 or missing tables/indexes)',
-      'SCHEMA_NOT_READY',
-      503,
-      'SCHEMA_NOT_READY'
+  try {
+    const masterRes = await executeTursoQuery(
+      `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')`,
+      [],
+      {
+        clientOverride: client,
+        envOverride: options?.envOverride,
+        timeoutMs: options?.timeoutMs,
+      },
     );
+
+    const existingTables = new Set<string>();
+    const existingIndexes = new Set<string>();
+    for (const r of masterRes.rows ?? []) {
+      const row = r as Record<string, unknown>;
+      const kind = String(row.type ?? "");
+      const name = String(row.name ?? "");
+      if (!name) continue;
+      if (kind === "table") existingTables.add(name);
+      if (kind === "index") existingIndexes.add(name);
+    }
+
+    const missingTables = TURSO_CATALOG_REQUIRED_TABLES.filter(
+      (t) => !existingTables.has(t),
+    );
+    const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
+      (idx) => !existingIndexes.has(idx),
+    );
+    const hasRequiredTables = missingTables.length === 0;
+
+    let appliedVersions = new Set<number>();
+    let currentVersion = 0;
+    if (existingTables.has("_turso_migrations")) {
+      try {
+        const verRes = await executeTursoQuery(
+          `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+          [],
+          {
+            clientOverride: client,
+            envOverride: options?.envOverride,
+            timeoutMs: options?.timeoutMs,
+          },
+        );
+        for (const r of verRes.rows ?? []) {
+          const v = Number((r as Record<string, unknown>).version);
+          if (Number.isInteger(v) && v > 0) {
+            appliedVersions.add(v);
+            if (v > currentVersion) currentVersion = v;
+          }
+        }
+      } catch {
+        appliedVersions = new Set<number>();
+        currentVersion = 0;
+      }
+    }
+
+    const pendingMigrations = TURSO_CATALOG_MIGRATION_MANIFEST.filter(
+      (m) => !appliedVersions.has(m.version),
+    );
+
+    const schemaValid =
+      hasRequiredTables &&
+      missingIndexes.length === 0 &&
+      pendingMigrations.length === 0 &&
+      currentVersion >= LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+
+    const result: TursoCatalogReadinessResult = {
+      ready: schemaValid,
+      configured: true,
+      reachable: true,
+      schemaValid,
+      schemaVersion: currentVersion,
+      currentVersion,
+      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      hasRequiredTables,
+      missingTables,
+      missingIndexes,
+      pendingMigrations,
+      ...(schemaValid
+        ? {}
+        : {
+            errorCode: "SCHEMA_NOT_READY",
+            errorMessage:
+              missingTables.length > 0
+                ? `Missing tables: ${missingTables.join(", ")}`
+                : missingIndexes.length > 0
+                  ? `Missing indexes: ${missingIndexes.join(", ")}`
+                  : `Schema version ${currentVersion} < ${LATEST_TURSO_CATALOG_SCHEMA_VERSION}`,
+          }),
+      checkedAt: now,
+    };
+
+    if (useCache) {
+      cachedReadiness = {
+        key: cacheKey,
+        result,
+        expiresAt: now + TURSO_CATALOG_READINESS_CACHE_TTL_MS,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    return {
+      ready: false,
+      configured: true,
+      reachable: false,
+      schemaValid: false,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      hasRequiredTables: false,
+      missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
+      missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+      errorCode:
+        err instanceof TursoError
+          ? err.code === "TIMEOUT"
+            ? "timeout"
+            : err.code
+          : "QUERY_ERROR",
+      errorMessage: err instanceof Error ? err.message : String(err),
+      checkedAt: now,
+    };
   }
+}
+
+export function assertTursoCatalogSchemaAndReady(
+  schemaVersion: number,
+  hasRequiredTables: boolean,
+): void;
+export function assertTursoCatalogSchemaAndReady(options?: {
+  clientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  timeoutMs?: number;
+  bypassCache?: boolean;
+  forceCheck?: boolean;
+}): Promise<TursoCatalogReadinessResult>;
+export function assertTursoCatalogSchemaAndReady(
+  schemaVersionOrOptions?:
+    | number
+    | {
+        clientOverride?: Client | null;
+        envOverride?: CatalogFeatureFlagEnv;
+        timeoutMs?: number;
+        bypassCache?: boolean;
+        forceCheck?: boolean;
+      },
+  hasRequiredTables?: boolean,
+): void | Promise<TursoCatalogReadinessResult> {
+  if (typeof schemaVersionOrOptions === "number") {
+    if (schemaVersionOrOptions <= 0 || !hasRequiredTables) {
+      throw new TursoError(
+        "Turso catalog schema is not ready (version 0 or missing tables/indexes)",
+        "SCHEMA_NOT_READY",
+        503,
+        "SCHEMA_NOT_READY",
+      );
+    }
+    return;
+  }
+
+  const options = schemaVersionOrOptions;
+  return (async () => {
+    if (
+      typeof window !== "undefined" &&
+      !options?.envOverride &&
+      !options?.clientOverride
+    ) {
+      throw new TursoError("Turso catalog read is server-only", {
+        code: "SERVER_ONLY",
+        statusCode: 403,
+      });
+    }
+    if (!options?.clientOverride) {
+      assertTursoCatalogReadReady(options?.envOverride);
+    }
+    const readiness = await verifyTursoCatalogReadiness(options);
+    if (!readiness.ready) {
+      throw new TursoError(
+        readiness.errorMessage || "Turso catalog schema is not ready",
+        {
+          code: "CONFIG_ERROR",
+          detailCode: readiness.errorCode || "SCHEMA_NOT_READY",
+          statusCode: 503,
+        },
+      );
+    }
+    return readiness;
+  })();
 }

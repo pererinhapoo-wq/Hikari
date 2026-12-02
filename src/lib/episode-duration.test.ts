@@ -289,20 +289,22 @@ describe("Duração dos episódios na página inicial", () => {
       assert.equal(resolvedR1Last?.duration, "01:24:00");
       assert.equal(resolvedR2?.duration, undefined);
 
-      // Renderização de EpisodeCard
+      // Renderização de EpisodeCard (seção Episódios Recentes: exibe apenas "Episódio N", sem duração visual)
       const cardWithDurationHtml = await renderWithRouter(
         React.createElement(EpisodeCard, {
           episode: resolvedR1Last as PublishedEpisode,
         }),
       );
-      assert.match(cardWithDurationHtml, /data-testid="episode-duration"/);
-      assert.match(cardWithDurationHtml, /1h 24min/);
+      assert.match(cardWithDurationHtml, /Episódio\s*<!--\s*-->\s*2|Episódio 2/);
+      assert.doesNotMatch(cardWithDurationHtml, /data-testid="episode-duration"/);
+      assert.doesNotMatch(cardWithDurationHtml, /1h 24min/);
 
       const cardWithoutDurationHtml = await renderWithRouter(
         React.createElement(EpisodeCard, {
           episode: resolvedR2 as PublishedEpisode,
         }),
       );
+      assert.match(cardWithoutDurationHtml, /Episódio\s*<!--\s*-->\s*1|Episódio 1/);
       assert.doesNotMatch(cardWithoutDurationHtml, /data-testid="episode-duration"/);
 
       const cardInvalidDurationHtml = await renderWithRouter(
