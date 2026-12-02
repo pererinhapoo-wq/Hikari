@@ -53,6 +53,8 @@ export type PublishedEpisode = {
   publishedAt: number;
   published?: boolean;
   publishedTimestamp?: number | null;
+  episodePublishedAtTimestamp?: number | null;
+  animeCreatedAtTimestamp?: number | null;
   badge?: PublishedEpisodeBadge;
   recentBadges?: AnimeRecentBadges;
   audio?: string;
@@ -1433,6 +1435,10 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
           publishedTimestamp:
             parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt) ??
             parseEpisodePublicationTimestamp(epWithPublishedAt.createdAt),
+          episodePublishedAtTimestamp:
+            parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt),
+          animeCreatedAtTimestamp:
+            parseEpisodePublicationTimestamp(anime.createdAt),
           badge: epPrimaryBadge,
           recentBadges: epBadges,
           ...(ep.audio ? { audio: ep.audio } : {}),
@@ -1680,6 +1686,11 @@ export function resolvePublicEpisodes(
 
     const realPublishedMs = parseEpisodePublicationTimestamp(row.publishedAt);
     const rawCreatedMs = parseEpisodePublicationTimestamp(row.createdAt);
+    const rowAnimeCreatedMs = parseEpisodePublicationTimestamp(row.animeCreatedAt);
+    const localAnimeCreatedMs = localAnime?.createdAt
+      ? parseEpisodePublicationTimestamp(localAnime.createdAt)
+      : null;
+    const effectiveAnimeCreatedMs = rowAnimeCreatedMs ?? localAnimeCreatedMs;
     const publishedAt =
       realPublishedMs !== null
         ? realPublishedMs
@@ -1747,6 +1758,8 @@ export function resolvePublicEpisodes(
       publishedAt,
       published: row.published === true,
       publishedTimestamp: realPublishedMs !== null ? realPublishedMs : rawCreatedMs,
+      episodePublishedAtTimestamp: realPublishedMs,
+      animeCreatedAtTimestamp: effectiveAnimeCreatedMs,
       badge: resolvePrimaryBadgeFromRecentBadges(resolvedBadges),
       recentBadges: resolvedBadges,
       ...(resolvedAudio ? { audio: resolvedAudio } : {}),
@@ -1886,6 +1899,10 @@ export function resolvePublicEpisodes(
           publishedTimestamp:
             parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt) ??
             parseEpisodePublicationTimestamp(epWithPublishedAt.createdAt),
+          episodePublishedAtTimestamp:
+            parseEpisodePublicationTimestamp(epWithPublishedAt.publishedAt),
+          animeCreatedAtTimestamp:
+            parseEpisodePublicationTimestamp(anime.createdAt),
           badge: epPrimaryBadge,
           recentBadges: epBadges,
           ...(typeof ep.audio === "string" && ep.audio.trim() ? { audio: ep.audio.trim() } : {}),

@@ -15,6 +15,7 @@ import {
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { formatEpisodeRelativeTime } from "@/lib/relative-published-time";
+import { resolveEffectiveEpisodeBadges } from "@/lib/episode-badges";
 
 export const EpisodeCard = memo(function EpisodeCard({
   episode,
@@ -34,20 +35,17 @@ export const EpisodeCard = memo(function EpisodeCard({
   // Selo DUB apenas quando o episódio efetivamente exibido for dublado
   const isDub = useMemo(() => isPublishedEpisodeDubbed(episode), [episode]);
 
-  const showLancamento = Boolean(
-    showRecentBadges &&
-      (episode.recentBadges?.lancamento ||
-        (!episode.recentBadges && episode.badge === "LANÇAMENTO")),
-  );
-  const showNovo = Boolean(
-    showRecentBadges &&
-      (episode.recentBadges?.novo ||
-        (!episode.recentBadges && episode.badge === "NOVO")),
-  );
-  const showFinal = Boolean(
-    showRecentBadges &&
-      (episode.recentBadges?.final ||
-        (!episode.recentBadges && episode.badge === "FINAL")),
+  const [fallbackNowMs] = useState(() => Date.now());
+  const effectiveRelativeNowMs = relativeTimeNowMs ?? fallbackNowMs;
+
+  const { showLancamento, showNovo, showFinal } = useMemo(
+    () =>
+      resolveEffectiveEpisodeBadges({
+        episode,
+        nowMs: effectiveRelativeNowMs,
+        showRecentBadges,
+      }),
+    [episode, effectiveRelativeNowMs, showRecentBadges],
   );
 
   const hasManualThumbnail =
@@ -129,8 +127,6 @@ export const EpisodeCard = memo(function EpisodeCard({
   const optimizedThumb = rawThumb ? anilistImage(rawThumb, 320) : "";
   const hasValidThumbnail = Boolean(optimizedThumb);
 
-  const [fallbackNowMs] = useState(() => Date.now());
-  const effectiveRelativeNowMs = relativeTimeNowMs ?? fallbackNowMs;
   const relativePublishedLabel = formatEpisodeRelativeTime(
     episode.publishedTimestamp,
     effectiveRelativeNowMs,

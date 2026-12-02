@@ -40,6 +40,13 @@ import {
   type LocalAnime,
   type Season,
 } from "./types";
+import {
+  BADGE_EXPIRATION_WINDOW_MS,
+  shouldDisplayBadgeLancamento,
+  shouldDisplayBadgeNovo,
+  shouldDisplayBadgeFinal,
+  resolveEffectiveEpisodeBadges,
+} from "./episode-badges";
 
 const UPSERT_EPISODE_SQL = `
   INSERT INTO "catalog_episode" (
@@ -726,3 +733,293 @@ describe("Selos individuais por episódio — DB (PGLite), API, Admin e Exibiç�
     assert.deepEqual(normalizeAnimeRecentBadges(undefined), DEFAULT_ANIME_RECENT_BADGES);
   });
 });
+
+describe("Expiração visual automática dos selos LANÇAMENTO e NOVO (24h) e permanência de FINAL", () => {
+  const BASE_NOW = 1733150000000; // Mock de relógio controlado
+  const ONE_HOUR = 60 * 60 * 1000;
+  const TWENTY_FOUR_HOURS = BADGE_EXPIRATION_WINDOW_MS; // 86.400.000 ms
+
+  it("garante que a constante de expiração é exatamente 24 horas (86.400.000 ms)", () => {
+    assert.equal(BADGE_EXPIRATION_WINDOW_MS, 86_400_000);
+    assert.equal(BADGE_EXPIRATION_WINDOW_MS, 24 * 60 * 60 * 1000);
+  });
+
+  describe("Selo LANÇAMENTO", () => {
+    it("exibe quando badge_lancamento está ativo e menos de 24h se passaram desde a publicação", () => {
+      // 1 hora atrás
+      const publishedAt = BASE_NOW - ONE_HOUR;
+      const visible = shouldDisplayBadgeLancamento({
+        badgeLancamentoActive: true,
+        publishedAtMs: publishedAt,
+        nowMs: BASE_NOW,
+      });
+      assert.equal(visible, true);
+
+      // 23 horas e 59 minutos atrás (< 24h)
+      const almostExpired = BASE_NOW - (TWENTY_FOUR_HOURS - 60_000);
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: almostExpired,
+          nowMs: BASE_NOW,
+        }),
+        true,
+      );
+    });
+
+    it("oculta quando completa exatamente 24 horas ou mais desde a publicação", () => {
+      // Exatamente 24 horas
+      const exactly24h = BASE_NOW - TWENTY_FOUR_HOURS;
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: exactly24h,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+
+      // Mais de 24 horas (25 horas)
+      const expired = BASE_NOW - (TWENTY_FOUR_HOURS + ONE_HOUR);
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: expired,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+
+    it("oculta se a flag administrativa badge_lancamento for false mesmo que dentro de 24h", () => {
+      const publishedAt = BASE_NOW - ONE_HOUR;
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: false,
+          publishedAtMs: publishedAt,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+
+    it("oculta e não inventa dados se publishedAt for nulo, indefinido, inválido ou futuro", () => {
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: null,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: undefined,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: 0,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: -1000,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      // Data no futuro
+      assert.equal(
+        shouldDisplayBadgeLancamento({
+          badgeLancamentoActive: true,
+          publishedAtMs: BASE_NOW + ONE_HOUR,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+  });
+
+  describe("Selo NOVO", () => {
+    it("exibe quando badge_novo está ativo e menos de 24h se passaram desde o cadastro original do anime", () => {
+      // Anime cadastrado há 3 horas
+      const animeCreatedAt = BASE_NOW - 3 * ONE_HOUR;
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: animeCreatedAt,
+          nowMs: BASE_NOW,
+        }),
+        true,
+      );
+    });
+
+    it("oculta quando completa exatamente 24 horas ou mais desde o cadastro original do anime", () => {
+      // Exatamente 24 horas
+      const exactly24h = BASE_NOW - TWENTY_FOUR_HOURS;
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: exactly24h,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+
+      // Mais de 24 horas (ex.: 28 horas)
+      const expired = BASE_NOW - 28 * ONE_HOUR;
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: expired,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+
+    it("garante que edição posterior do anime ou novos episódios NÃO reiniciam o prazo de NOVO", () => {
+      // Anime cadastrado há 48 horas (já expirado)
+      const originalCreatedAt = BASE_NOW - 48 * ONE_HOUR;
+
+      // Mesmo que o anime tenha sido editado há 10 minutos (updatedAt) ou episódio lançado há 5 minutos,
+      // o selo NOVO continua estritamente oculto
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: originalCreatedAt,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+
+    it("oculta se a flag administrativa badge_novo for false mesmo que recém cadastrado", () => {
+      const animeCreatedAt = BASE_NOW - 10 * 60 * 1000; // 10 minutos
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: false,
+          animeCreatedAtMs: animeCreatedAt,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+
+    it("oculta se animeCreatedAt for nulo, indefinido, inválido ou futuro", () => {
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: null,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: undefined,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: 0,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+      assert.equal(
+        shouldDisplayBadgeNovo({
+          badgeNovoActive: true,
+          animeCreatedAtMs: BASE_NOW + ONE_HOUR,
+          nowMs: BASE_NOW,
+        }),
+        false,
+      );
+    });
+  });
+
+  describe("Selo FINAL", () => {
+    it("permanece visível enquanto marcado como final, sem prazo de expiração de 24 horas", () => {
+      // Mesmo após 1 dia, 30 dias ou 1 ano
+      assert.equal(
+        shouldDisplayBadgeFinal({ badgeFinalActive: true }),
+        true,
+      );
+      assert.equal(
+        shouldDisplayBadgeFinal({ badgeFinalActive: true, animeStatus: "FINISHED" }),
+        true,
+      );
+    });
+
+    it("oculta quando a flag administrativa badge_final for false", () => {
+      assert.equal(
+        shouldDisplayBadgeFinal({ badgeFinalActive: false }),
+        false,
+      );
+    });
+  });
+
+  describe("resolveEffectiveEpisodeBadges (composição)", () => {
+    it("resolve combinação de selos ativos e expirados corretamente", () => {
+      const episode = {
+        badge: null,
+        recentBadges: {
+          lancamento: true,
+          novo: true,
+          final: true,
+        },
+        episodePublishedAtTimestamp: BASE_NOW - 2 * ONE_HOUR, // 2h (< 24h) => LANÇAMENTO visível
+        animeCreatedAtTimestamp: BASE_NOW - 30 * ONE_HOUR,    // 30h (>= 24h) => NOVO expirado
+      };
+
+      const result = resolveEffectiveEpisodeBadges({
+        episode,
+        nowMs: BASE_NOW,
+        showRecentBadges: true,
+      });
+
+      assert.deepEqual(result, {
+        showLancamento: true,
+        showNovo: false,
+        showFinal: true,
+      });
+    });
+
+    it("respeita showRecentBadges = false desativando todos os selos visuais", () => {
+      const episode = {
+        recentBadges: {
+          lancamento: true,
+          novo: true,
+          final: true,
+        },
+        episodePublishedAtTimestamp: BASE_NOW - ONE_HOUR,
+        animeCreatedAtTimestamp: BASE_NOW - ONE_HOUR,
+      };
+
+      const result = resolveEffectiveEpisodeBadges({
+        episode,
+        nowMs: BASE_NOW,
+        showRecentBadges: false,
+      });
+
+      assert.deepEqual(result, {
+        showLancamento: false,
+        showNovo: false,
+        showFinal: false,
+      });
+    });
+  });
+});
+

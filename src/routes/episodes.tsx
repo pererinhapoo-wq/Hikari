@@ -28,6 +28,7 @@ import {
   buildClientVisibilityContext,
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
+import { resolveEffectiveEpisodeBadges } from "@/lib/episode-badges";
 
 export interface EpisodesSearch {
   page?: number;
@@ -51,6 +52,16 @@ const AllEpisodesCard = memo(function AllEpisodesCard({
   relativeTimeNowMs: number;
 }) {
   const isDub = useMemo(() => isPublishedEpisodeDubbed(episode), [episode]);
+
+  const { showLancamento, showNovo, showFinal } = useMemo(
+    () =>
+      resolveEffectiveEpisodeBadges({
+        episode,
+        nowMs: relativeTimeNowMs,
+        showRecentBadges: true,
+      }),
+    [episode, relativeTimeNowMs],
+  );
 
   const rawThumb = resolveEpisodeThumbnailUrl({
     thumbnail: episode.thumbnail,
@@ -125,6 +136,40 @@ const AllEpisodesCard = memo(function AllEpisodesCard({
               </span>
             </div>
           )}
+
+          {/* Selos manuais superiores (NOVO: menor/âmbar; LANÇAMENTO: médio/violeta) */}
+          {(showNovo || showLancamento) && (
+            <div className="absolute top-1.5 right-1.5 sm:top-2 sm:right-2 flex flex-wrap items-center justify-end gap-1 max-w-[74%] z-10 select-none pointer-events-none">
+              {showNovo && (
+                <span
+                  data-badge="novo"
+                  className="inline-flex items-center justify-center h-[15px] sm:h-[17px] px-1.5 rounded bg-amber-400/95 border border-amber-200/75 text-[7.5px] sm:text-[8.5px] font-extrabold tracking-wider text-zinc-950 shadow-sm leading-none uppercase"
+                >
+                  NOVO
+                </span>
+              )}
+              {showLancamento && (
+                <span
+                  data-badge="lancamento"
+                  className="inline-flex items-center justify-center h-[18px] sm:h-[21px] px-2 sm:px-2.5 rounded bg-violet-600/95 border border-violet-300/60 text-[8.5px] sm:text-[9.5px] font-extrabold tracking-wider text-white shadow-md leading-none uppercase"
+                >
+                  LANÇAMENTO
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Selo manual FINAL sobre a imagem (maior/vermelho carmesim) */}
+          {showFinal && (
+            <div className="absolute bottom-1.5 right-1.5 sm:bottom-2 sm:right-2 flex items-center z-10 select-none pointer-events-none">
+              <span
+                data-badge="final"
+                className="inline-flex items-center justify-center h-[21px] sm:h-[24px] px-2.5 sm:px-3 rounded-md bg-rose-600/95 border border-rose-300/65 text-[9.5px] sm:text-[11px] font-black tracking-widest text-white shadow-[0_2px_10px_rgba(225,29,72,0.45)] leading-none uppercase"
+              >
+                FINAL
+              </span>
+            </div>
+          )}
         </div>
 
         <div className="mt-2 px-0.5 space-y-0.5">
@@ -143,10 +188,10 @@ const AllEpisodesCard = memo(function AllEpisodesCard({
               <span
                 data-testid="episode-relative-time"
                 suppressHydrationWarning
-                style={{ color: "#a855f7" }}
+                style={{ color: "#FFFFFF" }}
                 className="min-w-0 text-[11px] sm:text-xs font-normal truncate text-right shrink-0"
               >
-                ◷ {relativePublishedLabel}
+                {relativePublishedLabel}
               </span>
             )}
           </div>
