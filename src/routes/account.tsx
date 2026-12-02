@@ -1585,6 +1585,9 @@ function AccountProfile() {
           bannerUrl={profile?.bannerUrl || null}
           accountType={profile?.accountType}
           isVerified={Boolean(profile?.isVerified)}
+          badgeH={Boolean(profile?.badgeH)}
+          badgeAdmin={Boolean(profile?.badgeAdmin)}
+          badgeNexus={Boolean(profile?.badgeNexus)}
           followersCount={followersCount}
           followingCount={followingCount}
           requestsCount={requestsCount}
@@ -1597,8 +1600,6 @@ function AccountProfile() {
           onOpenRequests={handleOpenRequests}
           userId={user?.id}
           email={user?.primaryEmail ?? undefined}
-          role={(profile as any)?.role}
-          nexus={(profile as any)?.nexus}
         />
 
         {/* Navegação Horizontal: Visão geral | Animes | Comentários | Sobre | Atividades */}

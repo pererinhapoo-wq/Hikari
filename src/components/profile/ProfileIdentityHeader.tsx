@@ -2,7 +2,9 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   BadgeCheck,
   Camera,
+  Check,
   Clock,
+  Loader2,
   Lock,
   MoreHorizontal,
   Pencil,
@@ -15,6 +17,8 @@ import {
 import { cn } from "@/lib/utils";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
+
+type ManageableBadge = "H" | "ADMIN" | "NEXUS";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -43,13 +47,15 @@ export interface ProfileIdentityHeaderProps {
   onOpenFollowing: () => void;
   onOpenRequests?: () => void;
   isVerified?: boolean;
-  canManageVerification?: boolean;
-  onToggleVerification?: () => void;
+  badgeH?: boolean;
+  badgeAdmin?: boolean;
+  badgeNexus?: boolean;
+  canManageBadges?: boolean;
+  onToggleBadge?: (badge: ManageableBadge) => Promise<void> | void;
+  pendingBadge?: ManageableBadge | null;
   onOpenReport?: () => void;
   userId?: string;
   email?: string;
-  role?: string;
-  nexus?: boolean;
 }
 
 export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
@@ -74,18 +80,27 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
   onOpenFollowing,
   onOpenRequests,
   isVerified = false,
-  canManageVerification = false,
-  onToggleVerification,
+  badgeH = false,
+  badgeAdmin = false,
+  badgeNexus = false,
+  canManageBadges = false,
+  onToggleBadge,
+  pendingBadge = null,
   onOpenReport,
   userId,
   email,
-  role,
-  nexus,
 }: ProfileIdentityHeaderProps) {
   const displayHandle = nick ? `@${nick}` : "@hikari_membro";
   const initial = (nick || name || "U").charAt(0).toUpperCase();
+  const isPererinhaIdentity =
+    userId === "pererinha_id" ||
+    email === "pererinhapoo@gmail.com" ||
+    email === "matheuspererinhaholtmail@gmail.com";
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [confirmingBadge, setConfirmingBadge] = useState<ManageableBadge | null>(
+    null,
+  );
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const bannerImgRef = useRef<HTMLImageElement | null>(null);
   const [bannerStatus, setBannerStatus] = useState<BannerLoadStatus>(
@@ -108,17 +123,22 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
 
   // Fecha o menu de três pontinhos ao clicar fora ou pressionar Escape
   useEffect(() => {
-    if (!moreMenuOpen) return;
+    if (!moreMenuOpen) {
+      setConfirmingBadge(null);
+      return;
+    }
 
     const handleMouseDown = (event: MouseEvent) => {
       if (moreMenuRef.current && !moreMenuRef.current.contains(event.target as Node)) {
         setMoreMenuOpen(false);
+        setConfirmingBadge(null);
       }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         setMoreMenuOpen(false);
+        setConfirmingBadge(null);
       }
     };
 
@@ -129,6 +149,40 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [moreMenuOpen]);
+
+  const manageableBadges: Array<{
+    key: ManageableBadge;
+    active: boolean;
+    iconSrc: string;
+    grantLabel: string;
+    revokeLabel: string;
+    accentClass: string;
+  }> = [
+    {
+      key: "H",
+      active: badgeH,
+      iconSrc: "/assets/badges/h-emblem.webp",
+      grantLabel: "Conceder H",
+      revokeLabel: "Retirar H",
+      accentClass: "text-violet-300",
+    },
+    {
+      key: "ADMIN",
+      active: badgeAdmin,
+      iconSrc: "/assets/badges/admin-diamond.webp",
+      grantLabel: "Conceder selo ADMIN",
+      revokeLabel: "Retirar selo ADMIN",
+      accentClass: "text-sky-300",
+    },
+    {
+      key: "NEXUS",
+      active: badgeNexus,
+      iconSrc: "/assets/badges/nexus-emblem.webp",
+      grantLabel: "Conceder HIKARI NEXUS",
+      revokeLabel: "Retirar HIKARI NEXUS",
+      accentClass: "text-fuchsia-300",
+    },
+  ];
 
   return (
     <header className="relative z-10 w-full overflow-hidden rounded-2xl border border-purple-900/30 bg-[#130E24] shadow-[0_16px_50px_rgba(0,0,0,0.7)]">
@@ -301,7 +355,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 <div
                   role="menu"
                   aria-label="Opções do perfil"
-                  className="absolute right-0 top-full mt-2 w-56 sm:w-60 origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
+                  className="absolute right-0 top-full mt-2 w-64 sm:w-72 max-w-[calc(100vw-2rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
                 >
                   <div className="px-3 py-1.5 border-b border-white/[0.08] mb-1">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -346,20 +400,121 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                       </button>
                     )}
 
-                    {/* Conceder / Remover Verificação (exclusivo conta pererinha para terceiros) */}
-                    {canManageVerification && !isOwner && onToggleVerification && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          onToggleVerification();
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-violet-300 hover:bg-violet-500/10 hover:text-white transition-colors text-left cursor-pointer"
+                    {/* Gestão dos três selos independentes (somente administradores autorizados) */}
+                    {canManageBadges && !isOwner && onToggleBadge && (
+                      <div
+                        className="my-1 border-y border-white/[0.08] py-1.5"
+                        data-admin-badge-menu="true"
                       >
-                        <BadgeCheck className="size-4 text-violet-400 shrink-0" />
-                        <span>{isVerified ? "Remover Selo de Verificado" : "Conceder Selo de Verificado"}</span>
-                      </button>
+                        <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                          Selos do Hikari
+                        </p>
+                        <div className="space-y-1">
+                          {manageableBadges.map((item) => {
+                            const isPending = pendingBadge === item.key;
+                            const isConfirming = confirmingBadge === item.key;
+                            const label = item.active
+                              ? item.revokeLabel
+                              : item.grantLabel;
+
+                            return (
+                              <div key={item.key} className="rounded-xl">
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  disabled={Boolean(pendingBadge)}
+                                  onClick={() => {
+                                    setConfirmingBadge((prev) =>
+                                      prev === item.key ? null : item.key,
+                                    );
+                                  }}
+                                  data-badge-action={item.key}
+                                  className={cn(
+                                    "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
+                                    isConfirming
+                                      ? "bg-white/[0.09] text-white"
+                                      : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
+                                  )}
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <img
+                                      src={item.iconSrc}
+                                      alt=""
+                                      width={18}
+                                      height={18}
+                                      decoding="async"
+                                      className="size-[18px] shrink-0 object-contain"
+                                    />
+                                    <span
+                                      className={cn(
+                                        "truncate",
+                                        item.active
+                                          ? "text-rose-200"
+                                          : item.accentClass,
+                                      )}
+                                    >
+                                      {label}
+                                    </span>
+                                  </span>
+
+                                  <span className="inline-flex shrink-0 items-center gap-1">
+                                    {isPending ? (
+                                      <Loader2 className="size-3.5 animate-spin text-violet-300" />
+                                    ) : item.active ? (
+                                      <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25">
+                                        <Check className="size-2.5" />
+                                        Ativo
+                                      </span>
+                                    ) : (
+                                      <span className="text-[10px] text-zinc-500">
+                                        Inativo
+                                      </span>
+                                    )}
+                                  </span>
+                                </button>
+
+                                {isConfirming && (
+                                  <div
+                                    className="mx-1.5 mt-1 mb-0.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5"
+                                    data-badge-confirm={item.key}
+                                  >
+                                    <span className="text-[11px] text-zinc-300">
+                                      {item.active ? "Retirar selo?" : "Conceder selo?"}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        disabled={isPending}
+                                        onClick={() => setConfirmingBadge(null)}
+                                        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:bg-white/10 cursor-pointer"
+                                      >
+                                        Cancelar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isPending}
+                                        onClick={async () => {
+                                          await onToggleBadge(item.key);
+                                          setConfirmingBadge(null);
+                                        }}
+                                        data-badge-confirm-submit={item.key}
+                                        className={cn(
+                                          "rounded-md px-2 py-0.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-60",
+                                          item.active
+                                            ? "bg-rose-600 hover:bg-rose-500"
+                                            : "bg-violet-600 hover:bg-violet-500",
+                                        )}
+                                      >
+                                        Confirmar
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
                     )}
 
                     {/* Bloquear / Desbloquear Usuário (quando não é dono) */}
@@ -401,19 +556,29 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
         </div>
 
         {/* Linha de Nome e Username posicionados ABAIXO da foto de perfil */}
-        <div className="mt-3.5 space-y-1">
-          {/* Nome de exibição sozinho na linha com tipografia elegante idêntica à referência Ren Amano */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            {userId === 'pererinha_id' || nick?.toLowerCase() === 'pererinha' || email === 'pererinhapoo@gmail.com' || email === 'matheuspererinhaholtmail@gmail.com' ? (
-              <PererinhaIdentity />
+        <div className="mt-3.5 space-y-1 overflow-visible">
+          {/* Nome de exibição com identidade visual e selos independentes */}
+          <div className="flex flex-wrap items-center gap-2.5 overflow-visible">
+            {isPererinhaIdentity ? (
+              <>
+                <PererinhaIdentity />
+                {(badgeH || badgeAdmin || badgeNexus) && (
+                  <UserBadges
+                    badgeH={badgeH}
+                    badgeAdmin={badgeAdmin}
+                    badgeNexus={badgeNexus}
+                  />
+                )}
+              </>
             ) : (
               <>
                 <h1 className="font-sans text-2xl sm:text-3xl font-bold tracking-tight text-white leading-tight">
                   {name || nick || "Membro do Hikari"}
                 </h1>
                 <UserBadges
-                  isAdmin={role === 'admin' || email === 'matheuspererinhaholtmail@gmail.com'}
-                  isNexus={nexus}
+                  badgeH={badgeH}
+                  badgeAdmin={badgeAdmin}
+                  badgeNexus={badgeNexus}
                 />
                 {isVerified && (
                   <span title="Perfil Verificado">
@@ -421,18 +586,6 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   </span>
                 )}
               </>
-            )}
-
-            {canManageVerification && !isOwner && onToggleVerification && (
-              <button
-                type="button"
-                onClick={onToggleVerification}
-                className="inline-flex items-center gap-1 rounded-full border border-violet-500/30 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-violet-300 hover:bg-violet-500/30 transition-all cursor-pointer"
-                title={isVerified ? "Remover selo de verificado" : "Conceder selo de verificado"}
-              >
-                <BadgeCheck className="size-3 text-violet-400" />
-                <span>{isVerified ? "Remover Verificado" : "Verificar"}</span>
-              </button>
             )}
           </div>
 

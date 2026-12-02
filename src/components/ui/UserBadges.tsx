@@ -2,47 +2,91 @@ import { memo } from "react";
 import { cn } from "@/lib/utils";
 
 export interface UserBadgesProps {
-  isAdmin?: boolean;
-  isNexus?: boolean;
+  badgeH?: boolean;
+  badgeAdmin?: boolean;
+  badgeNexus?: boolean;
   className?: string;
 }
 
 export const UserBadges = memo(function UserBadges({
-  isAdmin,
-  isNexus,
+  badgeH = false,
+  badgeAdmin = false,
+  badgeNexus = false,
   className,
 }: UserBadgesProps) {
-  if (!isAdmin && !isNexus) return null;
+  if (!badgeH && !badgeAdmin && !badgeNexus) return null;
 
   return (
-    <div className={cn("inline-flex items-center gap-1.5", className)}>
-      {isAdmin && (
+    <div
+      className={cn("inline-flex items-center gap-1.5 align-middle", className)}
+      data-user-badges="true"
+    >
+      {badgeH && (
         <span
-          className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-950/70 px-2.5 py-0.5 text-[11px] font-bold text-violet-200 shadow-[0_0_12px_rgba(168,85,247,0.35)] backdrop-blur-sm"
-          title="Administrador do Sistema Hikari"
+          className="hikari-badge-slot size-[22px] sm:size-6"
+          title="H — Reconhecimento Hikari"
+          aria-label="H — Reconhecimento Hikari"
+          data-badge="h"
         >
           <img
-            src="/assets/badges/admin-diamond.webp"
-            alt="Admin"
-            className="size-3.5 object-contain filter drop-shadow-[0_0_5px_rgba(168,85,247,0.95)]"
+            src="/assets/badges/h-emblem.webp"
+            alt="H — Reconhecimento Hikari"
+            width={24}
+            height={24}
             decoding="async"
+            draggable={false}
+            className="hikari-badge-h-img h-full w-full object-contain pointer-events-none select-none"
           />
-          <span className="bg-gradient-to-r from-violet-200 to-fuchsia-200 bg-clip-text text-transparent">ADMIN</span>
+          <span
+            aria-hidden="true"
+            className="hikari-badge-sheen hikari-badge-sheen-h"
+          />
         </span>
       )}
 
-      {isNexus && (
+      {badgeAdmin && (
         <span
-          className="inline-flex items-center gap-1 rounded-full border border-cyan-500/40 bg-cyan-950/70 px-2.5 py-0.5 text-[11px] font-bold text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.35)] backdrop-blur-sm"
-          title="Hikari Nexus — Reconhecimento Especial"
+          className="hikari-badge-slot size-[22px] sm:size-6"
+          title="ADMIN — Diamante azul"
+          aria-label="ADMIN — Diamante azul"
+          data-badge="admin"
+        >
+          <img
+            src="/assets/badges/admin-diamond.webp"
+            alt="ADMIN — Diamante azul"
+            width={24}
+            height={24}
+            decoding="async"
+            draggable={false}
+            className="hikari-badge-admin-img h-full w-full object-contain pointer-events-none select-none"
+          />
+          <span
+            aria-hidden="true"
+            className="hikari-badge-sheen hikari-badge-sheen-admin"
+          />
+        </span>
+      )}
+
+      {badgeNexus && (
+        <span
+          className="hikari-badge-slot size-[22px] sm:size-6"
+          title="HIKARI NEXUS — Reconhecimento especial"
+          aria-label="HIKARI NEXUS — Reconhecimento especial"
+          data-badge="nexus"
         >
           <img
             src="/assets/badges/nexus-emblem.webp"
-            alt="Nexus"
-            className="size-3.5 object-contain filter drop-shadow-[0_0_5px_rgba(6,182,212,0.95)]"
+            alt="HIKARI NEXUS — Reconhecimento especial"
+            width={24}
+            height={24}
             decoding="async"
+            draggable={false}
+            className="hikari-badge-nexus-img h-full w-full object-contain pointer-events-none select-none"
           />
-          <span className="bg-gradient-to-r from-cyan-200 to-teal-200 bg-clip-text text-transparent">NEXUS</span>
+          <span
+            aria-hidden="true"
+            className="hikari-badge-sheen hikari-badge-sheen-nexus"
+          />
         </span>
       )}
     </div>

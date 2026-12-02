@@ -1,7 +1,11 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
-import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
+import {
+  adminMiddleware,
+  authMiddleware,
+  optionalAuthMiddleware,
+} from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
 import { executeCreateNotification } from "@/lib/notifications.functions";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
@@ -24,6 +28,7 @@ import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
 
 export type SectionPrivacyLevel = "public" | "followers" | "private";
 export type AccountType = "public" | "private";
+export type ProfileBadgeType = "H" | "ADMIN" | "NEXUS";
 
 export interface EvaluatedPrivacy {
   isOwner: boolean;
@@ -67,6 +72,9 @@ export type UserProfile = {
   privacyComments: SectionPrivacyLevel;
   privacyFollowers: SectionPrivacyLevel;
   isVerified?: boolean;
+  badgeH?: boolean;
+  badgeAdmin?: boolean;
+  badgeNexus?: boolean;
   createdAt?: string | null;
 };
 
@@ -153,7 +161,10 @@ export type PublicUserProfile = {
   canViewComments: boolean;
   canViewFollowers: boolean;
   isVerified: boolean;
-  canManageVerification?: boolean;
+  badgeH: boolean;
+  badgeAdmin: boolean;
+  badgeNexus: boolean;
+  canManageBadges?: boolean;
   createdAt?: string | null;
 };
 
@@ -526,6 +537,9 @@ export async function executeGetProfile(
       privacyComments: string | null;
       privacyFollowers: string | null;
       isVerified: boolean | null;
+      badgeH: boolean | null;
+      badgeAdmin: boolean | null;
+      badgeNexus: boolean | null;
       createdAt?: string | Date | null;
     }>`
       select
@@ -547,7 +561,10 @@ export async function executeGetProfile(
         p."privacyComments",
         p."privacyFollowers",
         p."createdAt",
-        coalesce(p."isVerified", false) as "isVerified"
+        coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."badgeH", false) as "badgeH",
+        coalesce(p."badgeAdmin", false) as "badgeAdmin",
+        coalesce(p."badgeNexus", false) as "badgeNexus"
       from "user" u
       left join "profile" p on p."userId" = u."id"
       where u."id" = ${userId}
@@ -591,6 +608,9 @@ export async function executeGetProfile(
       privacyComments: string | null;
       privacyFollowers: string | null;
       isVerified: boolean | null;
+      badgeH: boolean | null;
+      badgeAdmin: boolean | null;
+      badgeNexus: boolean | null;
       createdAt?: string | Date | null;
     }>`
       select
@@ -608,7 +628,10 @@ export async function executeGetProfile(
         "privacyComments",
         "privacyFollowers",
         "createdAt",
-        coalesce("isVerified", false) as "isVerified"
+        coalesce("isVerified", false) as "isVerified",
+        coalesce("badgeH", false) as "badgeH",
+        coalesce("badgeAdmin", false) as "badgeAdmin",
+        coalesce("badgeNexus", false) as "badgeNexus"
       from "profile"
       where "userId" = ${userId}
       limit 1
@@ -645,6 +668,9 @@ export async function executeGetProfile(
     privacyComments: (row?.privacyComments as SectionPrivacyLevel) || "public",
     privacyFollowers: (row?.privacyFollowers as SectionPrivacyLevel) || "public",
     isVerified: Boolean(row?.isVerified),
+    badgeH: Boolean(row?.badgeH),
+    badgeAdmin: Boolean(row?.badgeAdmin),
+    badgeNexus: Boolean(row?.badgeNexus),
     createdAt: row?.userCreatedAt
       ? new Date(row.userCreatedAt).toISOString()
       : row?.createdAt
@@ -677,6 +703,9 @@ type PublicProfileLookupRow = {
   image: string | null;
   bannerUrl: string | null;
   isVerified: boolean | null;
+  badgeH: boolean | null;
+  badgeAdmin: boolean | null;
+  badgeNexus: boolean | null;
   userCreatedAt: string | Date | null;
   profileCreatedAt: string | Date | null;
   accountType: string | null;
@@ -712,6 +741,9 @@ async function resolvePublicProfileRow(
       coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
       nullif(trim(p."bannerUrl"), '') as "bannerUrl",
       coalesce(p."isVerified", false) as "isVerified",
+      coalesce(p."badgeH", false) as "badgeH",
+      coalesce(p."badgeAdmin", false) as "badgeAdmin",
+      coalesce(p."badgeNexus", false) as "badgeNexus",
       u."createdAt" as "userCreatedAt",
       p."createdAt" as "profileCreatedAt",
       p."accountType",
@@ -740,6 +772,9 @@ async function resolvePublicProfileRow(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."badgeH", false) as "badgeH",
+        coalesce(p."badgeAdmin", false) as "badgeAdmin",
+        coalesce(p."badgeNexus", false) as "badgeNexus",
         u."createdAt" as "userCreatedAt",
         p."createdAt" as "profileCreatedAt",
         p."accountType",
@@ -769,6 +804,9 @@ async function resolvePublicProfileRow(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."badgeH", false) as "badgeH",
+        coalesce(p."badgeAdmin", false) as "badgeAdmin",
+        coalesce(p."badgeNexus", false) as "badgeNexus",
         u."createdAt" as "userCreatedAt",
         p."createdAt" as "profileCreatedAt",
         p."accountType",
@@ -813,7 +851,7 @@ function buildPublicUserProfile(params: {
   followingCount: number;
   hasPendingRequest: boolean;
   isFollowedBy: boolean;
-  canManageVerification: boolean;
+  canManageBadges: boolean;
 }): PublicUserProfile {
   const {
     row,
@@ -823,7 +861,7 @@ function buildPublicUserProfile(params: {
     followingCount,
     hasPendingRequest,
     isFollowedBy,
-    canManageVerification,
+    canManageBadges,
   } = params;
 
   const isBlocked = privacy.isBlocked;
@@ -870,7 +908,10 @@ function buildPublicUserProfile(params: {
     canViewComments: privacy.canViewComments,
     canViewFollowers: privacy.canViewFollowers,
     isVerified: Boolean(row.isVerified),
-    canManageVerification,
+    badgeH: Boolean(row.badgeH),
+    badgeAdmin: Boolean(row.badgeAdmin),
+    badgeNexus: Boolean(row.badgeNexus),
+    canManageBadges,
     createdAt: row.userCreatedAt
       ? new Date(row.userCreatedAt).toISOString()
       : row.profileCreatedAt
@@ -895,7 +936,7 @@ export async function executeGetPublicProfile(
   const checkFollowedBy = Boolean(
     viewerUserId && !privacy.isOwner && !privacy.isBlocked,
   );
-  const checkViewerNick = Boolean(viewerUserId && !privacy.isOwner);
+  const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
 
   const metaRows = await sql<{
     commentCount: string;
@@ -903,7 +944,8 @@ export async function executeGetPublicProfile(
     followingCount: string;
     hasPendingRequest: boolean;
     isFollowedBy: boolean;
-    viewerNick: string | null;
+    viewerEmail: string | null;
+    viewerRole: string | null;
   }>`
     select
       case
@@ -943,19 +985,37 @@ export async function executeGetPublicProfile(
         else false
       end as "isFollowedBy",
       case
-        when ${checkViewerNick}
+        when ${checkViewerAdmin}
           then (
-            select p."nick"
+            select u."email"
+            from "user" u
+            where u."id" = ${viewerUserId}
+            limit 1
+          )
+        else null
+      end as "viewerEmail",
+      case
+        when ${checkViewerAdmin}
+          then (
+            select p."role"
             from "profile" p
             where p."userId" = ${viewerUserId}
             limit 1
           )
         else null
-      end as "viewerNick"
+      end as "viewerRole"
   `;
 
   const meta = metaRows[0];
-  const vNick = (meta?.viewerNick || "").trim().toLowerCase();
+  let canManageBadges = false;
+  if (checkViewerAdmin && viewerUserId) {
+    const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
+    canManageBadges = await isAuthorizedAdminAccount({
+      userId: viewerUserId,
+      email: meta?.viewerEmail ?? null,
+      profileRole: meta?.viewerRole ?? null,
+    });
+  }
 
   return buildPublicUserProfile({
     row,
@@ -965,7 +1025,7 @@ export async function executeGetPublicProfile(
     followingCount: Number(meta?.followingCount ?? "0"),
     hasPendingRequest: !privacy.isBlocked && Boolean(meta?.hasPendingRequest),
     isFollowedBy: !privacy.isBlocked && Boolean(meta?.isFollowedBy),
-    canManageVerification: vNick === "pererinha",
+    canManageBadges,
   });
 }
 
@@ -1006,7 +1066,7 @@ export async function executeGetPublicProfileBundle(
         followingCount: 0,
         hasPendingRequest: false,
         isFollowedBy: false,
-        canManageVerification: false,
+        canManageBadges: false,
       }),
       privacy,
       trackingStats: createEmptyTrackingStatsSummary(),
@@ -1021,7 +1081,7 @@ export async function executeGetPublicProfileBundle(
 
   const checkPending = Boolean(viewerUserId && !privacy.isFollower && !privacy.isBlocked);
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
-  const checkViewerNick = Boolean(viewerUserId);
+  const checkViewerAdmin = Boolean(viewerUserId);
 
   const [metaRows, trackingStats, favoritesRes] = await Promise.all([
     sql<{
@@ -1030,7 +1090,8 @@ export async function executeGetPublicProfileBundle(
       followingCount: string;
       hasPendingRequest: boolean;
       isFollowedBy: boolean;
-      viewerNick: string | null;
+      viewerEmail: string | null;
+      viewerRole: string | null;
     }>`
       select
         case
@@ -1070,15 +1131,25 @@ export async function executeGetPublicProfileBundle(
           else false
         end as "isFollowedBy",
         case
-          when ${checkViewerNick}
+          when ${checkViewerAdmin}
             then (
-              select p."nick"
+              select u."email"
+              from "user" u
+              where u."id" = ${viewerUserId}
+              limit 1
+            )
+          else null
+        end as "viewerEmail",
+        case
+          when ${checkViewerAdmin}
+            then (
+              select p."role"
               from "profile" p
               where p."userId" = ${viewerUserId}
               limit 1
             )
           else null
-        end as "viewerNick"
+        end as "viewerRole"
     `,
     canFetchTracking
       ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
@@ -1093,7 +1164,15 @@ export async function executeGetPublicProfileBundle(
   ]);
 
   const meta = metaRows[0];
-  const vNick = (meta?.viewerNick || "").trim().toLowerCase();
+  let canManageBadges = false;
+  if (checkViewerAdmin && viewerUserId) {
+    const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
+    canManageBadges = await isAuthorizedAdminAccount({
+      userId: viewerUserId,
+      email: meta?.viewerEmail ?? null,
+      profileRole: meta?.viewerRole ?? null,
+    });
+  }
 
   return {
     profile: buildPublicUserProfile({
@@ -1104,7 +1183,7 @@ export async function executeGetPublicProfileBundle(
       followingCount: Number(meta?.followingCount ?? "0"),
       hasPendingRequest: !privacy.isBlocked && Boolean(meta?.hasPendingRequest),
       isFollowedBy: !privacy.isBlocked && Boolean(meta?.isFollowedBy),
-      canManageVerification: vNick === "pererinha",
+      canManageBadges,
     }),
     privacy,
     trackingStats,
@@ -3763,55 +3842,164 @@ export const searchUsers = createServerFn({
   });
 
 /* ============================================================ */
-/* GESTÃO DE SELO DE VERIFICAÇÃO (EXCLUSIVO @pererinha)         */
+/* GESTÃO ADMINISTRATIVA DE SELOS DE IDENTIDADE DO HIKARI       */
 /* ============================================================ */
 
-export const setUserVerification = createServerFn({
-  method: "POST",
-})
-  .middleware([authMiddleware])
-  .validator((d: { targetUserId: string; isVerified: boolean }) =>
-    z
-      .object({
-        targetUserId: z.string().trim().min(1, "ID do usuário é obrigatório"),
-        isVerified: z.boolean(),
-      })
-      .parse(d),
-  )
-  .handler(async ({ context, data }) => {
-    const viewerUserId = context.userId;
-    const sql = await getSql();
+export const setUserBadgeSchema = z.object({
+  targetUserId: z.string().trim().min(1, "ID do usuário é obrigatório"),
+  badge: z.enum(["H", "ADMIN", "NEXUS"]),
+  enabled: z.boolean(),
+});
 
-    // 1. Autorização estrita no servidor: apenas @pererinha pode conceder/remover o selo
-    const viewerRows = await sql<{ nick: string | null }>`
-      select p."nick"
-      from "profile" p
-      where p."userId" = ${viewerUserId}
-      limit 1
-    `;
-    const viewerNick = (viewerRows[0]?.nick || "").trim().toLowerCase();
-    if (viewerNick !== "pererinha") {
-      throw new Error(
-        "Apenas o usuário @pererinha tem permissão para alterar selos de verificação.",
-      );
-    }
+export interface SetUserBadgeResult {
+  success: true;
+  targetUserId: string;
+  badge: ProfileBadgeType;
+  enabled: boolean;
+  badgeH: boolean;
+  badgeAdmin: boolean;
+  badgeNexus: boolean;
+}
 
-    const { targetUserId, isVerified } = data;
+export async function executeSetUserBadge(
+  sql: Sql,
+  actor: { userId: string; email?: string | null },
+  rawInput: {
+    targetUserId: string;
+    badge: ProfileBadgeType;
+    enabled: boolean;
+  },
+): Promise<SetUserBadgeResult> {
+  const parsed = setUserBadgeSchema.parse(rawInput);
 
-    // 2. Atualizar selo no perfil do usuário alvo
-    await sql`
+  // Validação canônica no servidor: somente administradores autorizados podem conceder/remover selos.
+  // O selo ADMIN ("badgeAdmin") é exclusivamente visual e nunca concede privilégios administrativos.
+  const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
+  const actorRows = await sql<{ email: string | null; role: string | null }>`
+    select u."email", p."role"
+    from "user" u
+    left join "profile" p on p."userId" = u."id"
+    where u."id" = ${actor.userId}
+    limit 1
+  `;
+  const actorRow = actorRows[0];
+  const authorized = await isAuthorizedAdminAccount({
+    userId: actor.userId,
+    email: actorRow?.email ?? actor.email ?? null,
+    profileRole: actorRow?.role ?? null,
+  });
+  if (!authorized) {
+    throw new Error(
+      "Acesso negado. Apenas administradores autorizados podem conceder ou remover selos.",
+    );
+  }
+
+  const targetUsers = await sql<{
+    id: string;
+    name: string | null;
+    image: string | null;
+  }>`
+    select "id", "name", "image"
+    from "user"
+    where "id" = ${parsed.targetUserId}
+    limit 1
+  `;
+  const targetUser = targetUsers[0];
+  if (!targetUser) {
+    throw new Error("Usuário alvo não encontrado.");
+  }
+
+  await ensureUserProfile(sql, targetUser);
+
+  let updatedRows: Array<{
+    badgeH: boolean;
+    badgeAdmin: boolean;
+    badgeNexus: boolean;
+  }>;
+
+  if (parsed.badge === "H") {
+    updatedRows = await sql<{
+      badgeH: boolean;
+      badgeAdmin: boolean;
+      badgeNexus: boolean;
+    }>`
       update "profile"
       set
-        "isVerified" = ${isVerified},
+        "badgeH" = ${parsed.enabled},
         "updatedAt" = current_timestamp
-      where "userId" = ${targetUserId}
+      where "userId" = ${parsed.targetUserId}
+      returning
+        coalesce("badgeH", false) as "badgeH",
+        coalesce("badgeAdmin", false) as "badgeAdmin",
+        coalesce("badgeNexus", false) as "badgeNexus"
     `;
+  } else if (parsed.badge === "ADMIN") {
+    updatedRows = await sql<{
+      badgeH: boolean;
+      badgeAdmin: boolean;
+      badgeNexus: boolean;
+    }>`
+      update "profile"
+      set
+        "badgeAdmin" = ${parsed.enabled},
+        "updatedAt" = current_timestamp
+      where "userId" = ${parsed.targetUserId}
+      returning
+        coalesce("badgeH", false) as "badgeH",
+        coalesce("badgeAdmin", false) as "badgeAdmin",
+        coalesce("badgeNexus", false) as "badgeNexus"
+    `;
+  } else {
+    updatedRows = await sql<{
+      badgeH: boolean;
+      badgeAdmin: boolean;
+      badgeNexus: boolean;
+    }>`
+      update "profile"
+      set
+        "badgeNexus" = ${parsed.enabled},
+        "updatedAt" = current_timestamp
+      where "userId" = ${parsed.targetUserId}
+      returning
+        coalesce("badgeH", false) as "badgeH",
+        coalesce("badgeAdmin", false) as "badgeAdmin",
+        coalesce("badgeNexus", false) as "badgeNexus"
+    `;
+  }
 
-    return {
-      success: true,
-      targetUserId,
-      isVerified,
-    };
+  const updated = updatedRows[0];
+  if (!updated) {
+    throw new Error("Não foi possível atualizar o selo do perfil.");
+  }
+
+  return {
+    success: true,
+    targetUserId: parsed.targetUserId,
+    badge: parsed.badge,
+    enabled: parsed.enabled,
+    badgeH: Boolean(updated.badgeH),
+    badgeAdmin: Boolean(updated.badgeAdmin),
+    badgeNexus: Boolean(updated.badgeNexus),
+  };
+}
+
+export const setUserBadge = createServerFn({
+  method: "POST",
+})
+  .middleware([adminMiddleware])
+  .validator((d: { targetUserId: string; badge: ProfileBadgeType; enabled: boolean }) =>
+    setUserBadgeSchema.parse(d),
+  )
+  .handler(async ({ context, data }) => {
+    const sql = await getSql();
+    return executeSetUserBadge(
+      sql,
+      {
+        userId: context.adminSession.id,
+        email: context.adminSession.email,
+      },
+      data,
+    );
   });
 
 export async function executeGetReceivedFollowRequestsCount(

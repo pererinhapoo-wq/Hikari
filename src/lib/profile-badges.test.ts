@@ -1,0 +1,300 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import React from "react";
+import { renderToString } from "react-dom/server";
+
+import { getSql } from "./db";
+import { isAuthorizedAdminAccount } from "./auth/admin-guard";
+import {
+  executeGetProfile,
+  executeGetPublicProfile,
+  executeGetPublicProfileBundle,
+  executeSetUserBadge,
+} from "./profile.functions";
+import { UserBadges } from "../components/ui/UserBadges";
+import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
+
+describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
+  it("aplies migration 0053_profile_badges preserving role, isVerified, and seeded Pererinha", async () => {
+    const sql = await getSql();
+
+    const cols = await sql<{ column_name: string; is_nullable: string }>`
+      select column_name, is_nullable
+      from information_schema.columns
+      where table_name = 'profile'
+        and column_name in ('badgeH', 'badgeAdmin', 'badgeNexus')
+      order by column_name
+    `;
+    assert.deepEqual(
+      cols.map((c) => c.column_name),
+      ["badgeAdmin", "badgeH", "badgeNexus"],
+    );
+    for (const col of cols) {
+      assert.equal(col.is_nullable, "NO");
+    }
+
+    const pererinhaProfile = await executeGetProfile(sql, "pererinha_id");
+    assert.equal(pererinhaProfile.nick, "pererinha");
+    assert.equal(pererinhaProfile.isVerified, true);
+    assert.equal(pererinhaProfile.badgeH, false);
+    assert.equal(pererinhaProfile.badgeAdmin, false);
+    assert.equal(pererinhaProfile.badgeNexus, false);
+  });
+
+  it("grants and revokes H, ADMIN, and HIKARI NEXUS independently and persists across profile loaders", async () => {
+    const sql = await getSql();
+    const adminId = "badge_test_admin_1";
+    const targetId = "badge_test_target_1";
+
+    await sql`delete from "profile" where "userId" in (${adminId}, ${targetId})`;
+    await sql`delete from "user" where "id" in (${adminId}, ${targetId})`;
+
+    await sql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values
+        (${adminId}, 'Admin Tester', 'badge-admin-tester@hikari.test', true),
+        (${targetId}, 'Target Member', 'badge-target-tester@hikari.test', true)
+    `;
+
+    await sql`
+      insert into "profile" ("userId", "nick", "displayName", "role", "isVerified", "accountType")
+      values
+        (${adminId}, 'badge_admin_tester', 'Admin Tester', 'admin', false, 'public'),
+        (${targetId}, 'badge_target_tester', 'Target Member', 'user', true, 'public')
+    `;
+
+    try {
+      // 1. Conceder H sem afetar ADMIN ou NEXUS
+      const resH = await executeSetUserBadge(
+        sql,
+        { userId: adminId, email: "badge-admin-tester@hikari.test" },
+        { targetUserId: targetId, badge: "H", enabled: true },
+      );
+      assert.equal(resH.badgeH, true);
+      assert.equal(resH.badgeAdmin, false);
+      assert.equal(resH.badgeNexus, false);
+
+      // 2. Conceder ADMIN sem afetar H ou NEXUS e sem alterar profile.role
+      const resAdmin = await executeSetUserBadge(
+        sql,
+        { userId: adminId },
+        { targetUserId: targetId, badge: "ADMIN", enabled: true },
+      );
+      assert.equal(resAdmin.badgeH, true);
+      assert.equal(resAdmin.badgeAdmin, true);
+      assert.equal(resAdmin.badgeNexus, false);
+
+      const roleAfterAdminBadge = await sql<{ role: string; isVerified: boolean }>`
+        select "role", "isVerified" from "profile" where "userId" = ${targetId}
+      `;
+      assert.equal(roleAfterAdminBadge[0]?.role, "user");
+      assert.equal(roleAfterAdminBadge[0]?.isVerified, true);
+
+      // 3. Conceder HIKARI NEXUS
+      const resNexus = await executeSetUserBadge(
+        sql,
+        { userId: adminId },
+        { targetUserId: targetId, badge: "NEXUS", enabled: true },
+      );
+      assert.equal(resNexus.badgeH, true);
+      assert.equal(resNexus.badgeAdmin, true);
+      assert.equal(resNexus.badgeNexus, true);
+
+      // 4. Verificar persistência em executeGetProfile, executeGetPublicProfile e executeGetPublicProfileBundle
+      const ownProfile = await executeGetProfile(sql, targetId);
+      assert.equal(ownProfile.badgeH, true);
+      assert.equal(ownProfile.badgeAdmin, true);
+      assert.equal(ownProfile.badgeNexus, true);
+
+      const pubAsAnon = await executeGetPublicProfile(sql, "badge_target_tester", null);
+      assert.equal(pubAsAnon.badgeH, true);
+      assert.equal(pubAsAnon.badgeAdmin, true);
+      assert.equal(pubAsAnon.badgeNexus, true);
+      assert.equal(pubAsAnon.canManageBadges, false);
+
+      const bundleAsAdmin = await executeGetPublicProfileBundle(
+        sql,
+        "badge_target_tester",
+        adminId,
+      );
+      assert.equal(bundleAsAdmin.profile.badgeH, true);
+      assert.equal(bundleAsAdmin.profile.badgeAdmin, true);
+      assert.equal(bundleAsAdmin.profile.badgeNexus, true);
+      assert.equal(bundleAsAdmin.profile.canManageBadges, true);
+
+      // 5. Retirar somente selo ADMIN
+      const resRevokeAdmin = await executeSetUserBadge(
+        sql,
+        { userId: adminId },
+        { targetUserId: targetId, badge: "ADMIN", enabled: false },
+      );
+      assert.equal(resRevokeAdmin.badgeH, true);
+      assert.equal(resRevokeAdmin.badgeAdmin, false);
+      assert.equal(resRevokeAdmin.badgeNexus, true);
+    } finally {
+      await sql`delete from "profile" where "userId" in (${adminId}, ${targetId})`;
+      await sql`delete from "user" where "id" in (${adminId}, ${targetId})`;
+    }
+  });
+
+  it("enforces canonical server authorization and guarantees badgeAdmin never grants admin privileges", async () => {
+    const sql = await getSql();
+    const commonUserId = "badge_test_common_user";
+    const otherUserId = "badge_test_other_user";
+
+    await sql`delete from "profile" where "userId" in (${commonUserId}, ${otherUserId})`;
+    await sql`delete from "user" where "id" in (${commonUserId}, ${otherUserId})`;
+
+    await sql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values
+        (${commonUserId}, 'Common With Diamond', 'common-diamond@hikari.test', true),
+        (${otherUserId}, 'Other Member', 'other-member@hikari.test', true)
+    `;
+
+    // Usuário comum que recebeu visualmente o diamante ADMIN (badgeAdmin = true), mas role continua 'user'
+    await sql`
+      insert into "profile" ("userId", "nick", "displayName", "role", "badgeAdmin", "accountType")
+      values
+        (${commonUserId}, 'common_diamond', 'Common With Diamond', 'user', true, 'public'),
+        (${otherUserId}, 'other_member', 'Other Member', 'user', false, 'public')
+    `;
+
+    try {
+      // badgeAdmin=true NÃO autoriza acesso admin
+      const authCheck = await isAuthorizedAdminAccount({
+        userId: commonUserId,
+        email: "common-diamond@hikari.test",
+        profileRole: "user",
+      });
+      assert.equal(authCheck, false);
+
+      const devUserCheck = await isAuthorizedAdminAccount({
+        userId: "dev-user",
+        email: "dev@example.com",
+        profileRole: "admin",
+      });
+      assert.equal(devUserCheck, false);
+
+      // Usuário comum com badgeAdmin=true não vê ações administrativas no perfil de terceiros
+      const publicView = await executeGetPublicProfile(sql, "other_member", commonUserId);
+      assert.equal(publicView.canManageBadges, false);
+
+      // Tentativa direta de alterar o próprio selo deve falhar no servidor
+      await assert.rejects(
+        () =>
+          executeSetUserBadge(
+            sql,
+            { userId: commonUserId, email: "common-diamond@hikari.test" },
+            { targetUserId: commonUserId, badge: "NEXUS", enabled: true },
+          ),
+        /Acesso negado/,
+      );
+
+      // Tentativa direta de alterar selo de terceiro deve falhar no servidor
+      await assert.rejects(
+        () =>
+          executeSetUserBadge(
+            sql,
+            { userId: commonUserId, email: "common-diamond@hikari.test" },
+            { targetUserId: otherUserId, badge: "H", enabled: true },
+          ),
+        /Acesso negado/,
+      );
+
+      // Tentativa via dev-user deve falhar no servidor
+      await assert.rejects(
+        () =>
+          executeSetUserBadge(
+            sql,
+            { userId: "dev-user", email: "dev@example.com" },
+            { targetUserId: otherUserId, badge: "H", enabled: true },
+          ),
+        /Acesso negado/,
+      );
+
+      // Pererinha oficial é reconhecida pela regra canônica via allowlist de e-mail
+      const officialPererinhaAuth = await isAuthorizedAdminAccount({
+        userId: "pererinha_id",
+        email: "pererinhapoo@gmail.com",
+        profileRole: "user",
+      });
+      assert.equal(officialPererinhaAuth, true);
+    } finally {
+      await sql`delete from "profile" where "userId" in (${commonUserId}, ${otherUserId})`;
+      await sql`delete from "user" where "id" in (${commonUserId}, ${otherUserId})`;
+    }
+  });
+
+  it("renders UserBadges and ProfileIdentityHeader cleanly while keeping Pererinha crown-only", () => {
+    const emptyHtml = renderToString(React.createElement(UserBadges, {}));
+    assert.equal(emptyHtml, "");
+
+    const allBadgesHtml = renderToString(
+      React.createElement(UserBadges, {
+        badgeH: true,
+        badgeAdmin: true,
+        badgeNexus: true,
+      }),
+    );
+    assert.match(allBadgesHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.match(allBadgesHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    assert.match(allBadgesHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+    assert.match(allBadgesHtml, /hikari-badge-sheen-h/);
+    assert.match(allBadgesHtml, /hikari-badge-sheen-admin/);
+    assert.match(allBadgesHtml, /hikari-badge-sheen-nexus/);
+    assert.match(allBadgesHtml, /width="24" height="24"/);
+    assert.doesNotMatch(allBadgesHtml, /mix-blend/);
+
+    const pererinhaHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Matheus Pererinha",
+        nick: "pererinha",
+        bio: "Criador do Hikari Animes.",
+        image: null,
+        isOwner: false,
+        followersCount: 10,
+        followingCount: 5,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "pererinha_id",
+        email: "pererinhapoo@gmail.com",
+        badgeH: false,
+        badgeAdmin: false,
+        badgeNexus: false,
+      }),
+    );
+    assert.match(pererinhaHeaderHtml, /Pererinha/);
+    assert.match(pererinhaHeaderHtml, /pererinha-name-base/);
+    assert.doesNotMatch(pererinhaHeaderHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.doesNotMatch(pererinhaHeaderHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    assert.doesNotMatch(pererinhaHeaderHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+
+    const memberHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Ren Member",
+        nick: "ren_member",
+        bio: "Bio",
+        image: null,
+        isOwner: false,
+        followersCount: 1,
+        followingCount: 2,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "ren_id",
+        badgeH: true,
+        badgeAdmin: false,
+        badgeNexus: true,
+        canManageBadges: true,
+        onToggleBadge: () => {},
+      }),
+    );
+    assert.match(memberHeaderHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.match(memberHeaderHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+    assert.doesNotMatch(memberHeaderHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    // Garante remoção do botão duplicado "Verificar" ao lado do nome
+    assert.doesNotMatch(memberHeaderHtml, />Verificar</);
+  });
+});

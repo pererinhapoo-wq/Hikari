@@ -2055,3 +2055,227 @@ button, a, [role="button"] {
   }
 }
 
+/* =========================================================
+   PERERINHA — IDENTIDADE PESSOAL & REFLEXO LUMINOSO
+   ========================================================= */
+
+@keyframes pererinhaLightSweep {
+  0% {
+    background-position: 112% 0%;
+  }
+  34% {
+    background-position: -12% 0%;
+  }
+  100% {
+    background-position: -12% 0%;
+  }
+}
+
+.pererinha-name-base {
+  background: linear-gradient(
+    108deg,
+    #9333ea 0%,
+    #a855f7 26%,
+    #c084fc 48%,
+    #d8b4fe 62%,
+    #e879f9 74%,
+    #a855f7 88%,
+    #7e22ce 100%
+  );
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+
+.pererinha-name-sheen {
+  background: linear-gradient(
+    112deg,
+    transparent 0%,
+    transparent 38%,
+    rgba(233, 213, 255, 0.22) 44%,
+    rgba(255, 255, 255, 0.72) 50%,
+    rgba(240, 171, 252, 0.26) 56%,
+    transparent 62%,
+    transparent 100%
+  );
+  background-size: 260% 100%;
+  background-position: 112% 0%;
+  color: transparent;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: pererinhaLightSweep 7s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: background-position;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pererinha-name-sheen {
+    animation: none !important;
+    background: none !important;
+    opacity: 0 !important;
+  }
+}
+
+/* =========================================================
+   HIKARI — SELOS DE IDENTIDADE DE PERFIL (H, ADMIN, NEXUS)
+   ========================================================= */
+
+@keyframes hikariBadgeSheenH {
+  0% {
+    transform: translate3d(-150%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+  4% {
+    opacity: 0.92;
+  }
+  20% {
+    opacity: 0.92;
+  }
+  24%, 100% {
+    transform: translate3d(240%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes hikariBadgeSheenAdmin {
+  0% {
+    transform: translate3d(-150%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  5% {
+    opacity: 0.95;
+  }
+  23% {
+    opacity: 0.95;
+  }
+  28%, 100% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes hikariBadgeSheenNexus {
+  0% {
+    transform: translate3d(-150%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+  4% {
+    opacity: 0.88;
+  }
+  17% {
+    opacity: 0.88;
+  }
+  21%, 100% {
+    transform: translate3d(240%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+.hikari-badge-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  contain: layout style;
+}
+
+.hikari-badge-h-img {
+  filter: drop-shadow(0 0 3.5px rgba(168, 85, 247, 0.44));
+}
+
+.hikari-badge-admin-img {
+  filter:
+    drop-shadow(0 0 1px rgba(114, 217, 255, 0.65))
+    drop-shadow(0 0 3.5px rgba(23, 107, 255, 0.5));
+}
+
+.hikari-badge-nexus-img {
+  filter: drop-shadow(0 0 3px rgba(147, 51, 234, 0.42));
+}
+
+.hikari-badge-sheen {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+}
+
+.hikari-badge-sheen::before {
+  content: "";
+  position: absolute;
+  top: -20%;
+  left: 0;
+  width: 62%;
+  height: 140%;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.hikari-badge-sheen-h {
+  -webkit-mask-image: url("/assets/badges/h-emblem.webp");
+  mask-image: url("/assets/badges/h-emblem.webp");
+}
+
+.hikari-badge-sheen-h::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(216, 180, 254, 0.28) 34%,
+    rgba(255, 255, 255, 0.78) 50%,
+    rgba(192, 132, 252, 0.3) 66%,
+    transparent 100%
+  );
+  animation: hikariBadgeSheenH 6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+.hikari-badge-sheen-admin {
+  -webkit-mask-image: url("/assets/badges/admin-diamond.webp");
+  mask-image: url("/assets/badges/admin-diamond.webp");
+}
+
+.hikari-badge-sheen-admin::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(37, 139, 255, 0.25) 28%,
+    rgba(114, 217, 255, 0.62) 44%,
+    rgba(234, 248, 255, 0.92) 52%,
+    rgba(114, 217, 255, 0.48) 64%,
+    transparent 100%
+  );
+  animation: hikariBadgeSheenAdmin 5s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+.hikari-badge-sheen-nexus {
+  -webkit-mask-image: url("/assets/badges/nexus-emblem.webp");
+  mask-image: url("/assets/badges/nexus-emblem.webp");
+}
+
+.hikari-badge-sheen-nexus::before {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(192, 132, 252, 0.26) 32%,
+    rgba(243, 232, 255, 0.78) 50%,
+    rgba(168, 85, 247, 0.28) 68%,
+    transparent 100%
+  );
+  animation: hikariBadgeSheenNexus 7s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hikari-badge-sheen,
+  .hikari-badge-sheen::before {
+    animation: none !important;
+    opacity: 0 !important;
+    display: none !important;
+    will-change: auto !important;
+  }
+}
+

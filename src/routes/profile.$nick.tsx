@@ -26,7 +26,8 @@ import {
   unfollowUser,
   getPublicProfileFollowers,
   getPublicProfileFollowing,
-  setUserVerification,
+  setUserBadge,
+  type ProfileBadgeType,
   type PublicProfileBundle,
   type PublicProfileComment,
   type PublicUserProfile,
@@ -422,7 +423,8 @@ function PublicProfile() {
   const cancelFollowRequestFn = useServerFn(cancelFollowRequest);
   const blockUserFn = useServerFn(blockUser);
   const unblockUserFn = useServerFn(unblockUser);
-  const setUserVerificationFn = useServerFn(setUserVerification);
+  const setUserBadgeFn = useServerFn(setUserBadge);
+  const [pendingBadge, setPendingBadge] = useState<ProfileBadgeType | null>(null);
 
   const getPublicProfileBundleFnRef = useRef(getPublicProfileBundleFn);
   getPublicProfileBundleFnRef.current = getPublicProfileBundleFn;
@@ -919,34 +921,65 @@ function PublicProfile() {
     }
   }, [profile, nick, currentUser?.id, blockLoading, isBlockedByMe, unblockUserFn, blockUserFn]);
 
-  const handleToggleVerification = useCallback(async () => {
-    if (!profile) return;
-    const newVerified = !profile.isVerified;
-    try {
-      await setUserVerificationFn({
-        data: {
-          targetUserId: profile.userId,
-          isVerified: newVerified,
-        },
-      });
-      setProfile((prev) => (prev ? { ...prev, isVerified: newVerified } : prev));
-      invalidatePublicProfileCache(profile.nick);
-      invalidatePublicProfileCache(nick);
-      invalidateAccountProfileCache(profile.userId);
-      toast.success(
-        newVerified
-          ? `Selo de verificado concedido a @${profile.nick}.`
-          : `Selo de verificado removido de @${profile.nick}.`,
-      );
-    } catch (err) {
-      console.error("Erro ao alterar verificação:", err);
-      toast.error(
-        err instanceof Error
-          ? err.message
-          : "Não foi possível alterar o selo de verificação.",
-      );
-    }
-  }, [profile, nick, setUserVerificationFn]);
+  const handleToggleBadge = useCallback(
+    async (badge: ProfileBadgeType) => {
+      if (!profile || pendingBadge) return;
+
+      const currentActive =
+        badge === "H"
+          ? Boolean(profile.badgeH)
+          : badge === "ADMIN"
+            ? Boolean(profile.badgeAdmin)
+            : Boolean(profile.badgeNexus);
+      const nextEnabled = !currentActive;
+
+      const badgeLabel =
+        badge === "H"
+          ? "selo H"
+          : badge === "ADMIN"
+            ? "selo ADMIN"
+            : "selo HIKARI NEXUS";
+
+      setPendingBadge(badge);
+      try {
+        const res = await setUserBadgeFn({
+          data: {
+            targetUserId: profile.userId,
+            badge,
+            enabled: nextEnabled,
+          },
+        });
+        setProfile((prev) =>
+          prev
+            ? {
+                ...prev,
+                badgeH: res.badgeH,
+                badgeAdmin: res.badgeAdmin,
+                badgeNexus: res.badgeNexus,
+              }
+            : prev,
+        );
+        invalidatePublicProfileCache(profile.nick);
+        invalidatePublicProfileCache(nick);
+        invalidateAccountProfileCache(profile.userId);
+        toast.success(
+          nextEnabled
+            ? `${badgeLabel} concedido a @${profile.nick}.`
+            : `${badgeLabel} retirado de @${profile.nick}.`,
+        );
+      } catch (err) {
+        console.error("Erro ao alterar selo do perfil:", err);
+        toast.error(
+          err instanceof Error
+            ? err.message
+            : "Não foi possível atualizar o selo do usuário.",
+        );
+      } finally {
+        setPendingBadge(null);
+      }
+    },
+    [profile, nick, pendingBadge, setUserBadgeFn],
+  );
 
   const handleFollowBack = async (targetUserId: string) => {
     try {
@@ -1572,8 +1605,12 @@ function PublicProfile() {
           accountType={profile.accountType}
           isOwner={false}
           isVerified={Boolean(profile.isVerified)}
-          canManageVerification={Boolean(profile.canManageVerification)}
-          onToggleVerification={handleToggleVerification}
+          badgeH={Boolean(profile.badgeH)}
+          badgeAdmin={Boolean(profile.badgeAdmin)}
+          badgeNexus={Boolean(profile.badgeNexus)}
+          canManageBadges={Boolean(profile.canManageBadges)}
+          onToggleBadge={handleToggleBadge}
+          pendingBadge={pendingBadge}
           followersCount={followersCount}
           followingCount={followingCount}
           favorites={userFavoritesList}
@@ -1590,8 +1627,6 @@ function PublicProfile() {
             setReportModalOpen(true);
           }}
           userId={profile.userId}
-          role={(profile as any).role}
-          nexus={(profile as any).nexus}
         />
 
         {/* Notificação se o usuário estiver bloqueado */}
