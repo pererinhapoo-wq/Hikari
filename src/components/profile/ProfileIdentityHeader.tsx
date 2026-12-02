@@ -415,13 +415,12 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   isAdmin={role === 'admin' || email === 'matheuspererinhaholtmail@gmail.com'}
                   isNexus={nexus}
                 />
+                {isVerified && (
+                  <span title="Perfil Verificado">
+                    <BadgeCheck className="size-5 sm:size-5.5 text-violet-400 fill-violet-500/20" />
+                  </span>
+                )}
               </>
-            )}
-
-            {isVerified && (
-              <span title="Perfil Verificado">
-                <BadgeCheck className="size-5 sm:size-5.5 text-violet-400 fill-violet-500/20" />
-              </span>
             )}
 
             {canManageVerification && !isOwner && onToggleVerification && (
