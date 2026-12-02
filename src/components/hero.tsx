@@ -8,6 +8,14 @@ import { getAnimeLogo } from "@/lib/anime-logos";
 import { anilistImage, withCatalogImageVersion } from "@/lib/image-utils";
 import { useSynchronizedImageRef } from "@/lib/presentation-sync";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
+import {
+  areHeroIdListsEqual,
+  areHeroTransitionsEqual,
+  clampHeroIndex,
+  reconcileHeroRotationState,
+  sanitizeHeroTransition,
+  type HeroTransition,
+} from "@/lib/hero-rotation";
 
 /**
  * Determina o total de temporadas confirmadas para o anime em formato compacto (ex.: "S1–S3").
@@ -804,45 +812,45 @@ export function Hero({
     [animes, anime],
   );
   const total = items.length;
-  const itemsKey = useMemo(
-    () => items.map((item) => item.id).join("|"),
-    [items],
-  );
+  const itemIds = useMemo(() => items.map((item) => item.id), [items]);
 
-  const [prevItemsKey, setPrevItemsKey] = useState(itemsKey);
+  const [prevIds, setPrevIds] = useState<string[]>(itemIds);
   const [index, setIndex] = useState(0);
-  const [transitioning, setTransitioning] = useState<{
-    fromIndex: number;
-    toIndex: number;
-    direction: "next" | "prev";
-  } | null>(null);
+  const [transitioning, setTransitioning] = useState<HeroTransition | null>(null);
 
-  if (itemsKey !== prevItemsKey) {
-    setPrevItemsKey(itemsKey);
-    if (index !== 0) {
-      setIndex(0);
+  const listChanged = !areHeroIdListsEqual(itemIds, prevIds);
+  const reconciled = listChanged
+    ? reconcileHeroRotationState({
+        prevIds,
+        nextIds: itemIds,
+        index,
+        transitioning,
+      })
+    : {
+        index: clampHeroIndex(index, total),
+        transitioning: sanitizeHeroTransition(transitioning, total),
+      };
+
+  if (listChanged) {
+    setPrevIds(itemIds);
+    if (reconciled.index !== index) {
+      setIndex(reconciled.index);
     }
-    if (transitioning !== null) {
-      setTransitioning(null);
+    if (!areHeroTransitionsEqual(reconciled.transitioning, transitioning)) {
+      setTransitioning(reconciled.transitioning);
     }
   }
 
-  const activeIndex = itemsKey !== prevItemsKey || index >= total || index < 0 ? 0 : index;
-  const activeTransition =
-    itemsKey === prevItemsKey &&
-    transitioning &&
-    transitioning.fromIndex >= 0 &&
-    transitioning.fromIndex < total &&
-    transitioning.toIndex >= 0 &&
-    transitioning.toIndex < total
-      ? transitioning
-      : null;
+  const activeIndex = reconciled.index;
+  const activeTransition = reconciled.transitioning;
 
-  const transitioningRef = useRef<{
-    fromIndex: number;
-    toIndex: number;
-    direction: "next" | "prev";
-  } | null>(null);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+
+  const transitioningRef = useRef<HeroTransition | null>(null);
   transitioningRef.current = activeTransition;
 
   const containerRef = useRef<HTMLElement>(null);
@@ -987,11 +995,13 @@ export function Hero({
   // Garante o pré-carregamento imediato do slide necessário se o usuário interagir
   const ensureSlidePreloaded = useCallback(
     (direction: "next" | "prev") => {
-      if (items.length < 2) return;
+      const currentItems = itemsRef.current;
+      if (currentItems.length < 2) return;
+      const currentIdx = activeIndexRef.current;
       const targetIndex =
         direction === "next"
-          ? (activeIndex + 1) % items.length
-          : (activeIndex - 1 + items.length) % items.length;
+          ? (currentIdx + 1) % currentItems.length
+          : (currentIdx - 1 + currentItems.length) % currentItems.length;
 
       // Se houver agendamento ocioso pendente para o slide reverso, cancela para evitar trabalho redundante
       if (direction === "prev" && idleHandleRef.current !== null) {
@@ -999,9 +1009,9 @@ export function Hero({
         idleHandleRef.current = null;
       }
 
-      preloadSlide(items[targetIndex]);
+      preloadSlide(currentItems[targetIndex]);
     },
-    [items, activeIndex, cancelIdleTask, preloadSlide]
+    [cancelIdleTask, preloadSlide]
   );
 
   // Pré-carregamento otimizado: prioriza o próximo slide inicialmente e adia o reverso para oportunidade ociosa
@@ -1056,12 +1066,17 @@ export function Hero({
   // Disparo da transição suave com crossfade e sobreposição
   const triggerTransition = useCallback(
     (direction: "next" | "prev") => {
-      if (total < 2 || transitioningRef.current !== null) return;
+      const currentItems = itemsRef.current;
+      const currentTotal = currentItems.length;
+      if (currentTotal < 2 || transitioningRef.current !== null) return;
 
       ensureSlidePreloaded(direction);
 
+      const currentIdx = activeIndexRef.current;
       const targetIndex =
-        direction === "next" ? (activeIndex + 1) % total : (activeIndex - 1 + total) % total;
+        direction === "next"
+          ? (currentIdx + 1) % currentTotal
+          : (currentIdx - 1 + currentTotal) % currentTotal;
 
       const prefersReduced =
         typeof window !== "undefined" &&
@@ -1073,12 +1088,12 @@ export function Hero({
       }
 
       setTransitioning({
-        fromIndex: activeIndex,
+        fromIndex: currentIdx,
         toIndex: targetIndex,
         direction,
       });
     },
-    [total, activeIndex, ensureSlidePreloaded]
+    [ensureSlidePreloaded]
   );
 
   // Reinicia o temporizador automático de aproximadamente 8 segundos
@@ -1087,7 +1102,7 @@ export function Hero({
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    if (total < 2) return;
+    if (itemsRef.current.length < 2) return;
 
     timerRef.current = window.setInterval(() => {
       if (
@@ -1099,9 +1114,13 @@ export function Hero({
       }
       triggerTransition("next");
     }, 8000);
-  }, [total, triggerTransition]);
+  }, [triggerTransition]);
 
-  // Efeito do temporizador automático: reinicia após cada mudança de anime ou transição
+  const hasMultipleSlides = total >= 2;
+  const activeAnimeId = items[activeIndex]?.id ?? "";
+
+  // Efeito do temporizador automático: reinicia apenas quando o anime visível muda
+  // ou quando o carrossel alterna entre 1 e múltiplos slides
   useEffect(() => {
     resetAutoTimer();
     return () => {
@@ -1110,19 +1129,24 @@ export function Hero({
         timerRef.current = null;
       }
     };
-  }, [resetAutoTimer, activeIndex]);
+  }, [resetAutoTimer, hasMultipleSlides, activeAnimeId]);
+
+  const isTransitioning = activeTransition !== null;
 
   // Conclui a animação após exatamente 1800ms com aceleração e desaceleração naturais
   useEffect(() => {
-    if (!activeTransition) return;
+    if (!isTransitioning) return;
 
     const timeout = window.setTimeout(() => {
-      setIndex(activeTransition.toIndex);
+      const currentTransition = transitioningRef.current;
+      if (currentTransition) {
+        setIndex(currentTransition.toIndex);
+      }
       setTransitioning(null);
     }, 1800);
 
     return () => window.clearTimeout(timeout);
-  }, [activeTransition]);
+  }, [isTransitioning]);
 
 
 
@@ -1305,22 +1329,33 @@ export function Hero({
       style={{ touchAction: "pan-y" }}
       className="relative -mx-4 overflow-hidden bg-black border-b border-white/5 shadow-[0_12px_40px_rgba(0,0,0,0.85)] sm:-mx-6 md:mx-0 md:rounded-3xl md:border md:border-white/10 md:shadow-[0_20px_50px_rgba(0,0,0,0.7)] min-h-[560px] sm:min-h-[620px] md:min-h-[560px] lg:min-h-[600px] flex flex-col justify-end select-none touch-pan-y cursor-default [contain:layout_style]"
     >
-      {/* Camadas da transição ou anime ativo (key estável preserva instância entre idle e crossfade) */}
+      {/* Camadas da transição ou anime ativo (key estável preserva instância entre idle, reordenação e crossfade) */}
       <div className="relative size-full min-h-[560px] sm:min-h-[620px] md:min-h-[560px] lg:min-h-[600px] flex flex-col justify-end">
-        {(activeTransition
-          ? [
-              { slideIndex: activeTransition.fromIndex, role: "outgoing" as const },
-              { slideIndex: activeTransition.toIndex, role: "incoming" as const },
-            ]
-          : [{ slideIndex: activeIndex, role: "active" as const }]
-        ).map((slide) => {
-          const slideAnime = items[slide.slideIndex];
-          const isOutgoing = slide.role === "outgoing";
-          const isIncoming = slide.role === "incoming";
+        {(() => {
+          const hasDuplicateTransitionIds =
+            activeTransition !== null &&
+            items[activeTransition.fromIndex]?.id ===
+              items[activeTransition.toIndex]?.id;
 
           return (
-            <div
-              key={`slide-${slide.slideIndex}-${slideAnime.id}`}
+            activeTransition
+              ? [
+                  { slideIndex: activeTransition.fromIndex, role: "outgoing" as const },
+                  { slideIndex: activeTransition.toIndex, role: "incoming" as const },
+                ]
+              : [{ slideIndex: activeIndex, role: "active" as const }]
+          ).map((slide) => {
+            const slideAnime = items[slide.slideIndex];
+            const isOutgoing = slide.role === "outgoing";
+            const isIncoming = slide.role === "incoming";
+
+            return (
+              <div
+                key={
+                  hasDuplicateTransitionIds && isOutgoing
+                    ? `slide-outgoing-${slideAnime.id}`
+                    : `slide-${slideAnime.id}`
+                }
               className={
                 isOutgoing
                   ? "absolute inset-0 size-full pointer-events-none overflow-hidden z-10 will-change-[opacity] [contain:paint] [transform:translateZ(0)]"
@@ -1354,8 +1389,9 @@ export function Hero({
                 />
               )}
             </div>
-          );
-        })}
+            );
+          });
+        })()}
       </div>
     </section>
   );

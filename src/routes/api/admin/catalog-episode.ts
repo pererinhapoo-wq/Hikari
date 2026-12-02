@@ -1087,7 +1087,9 @@ export async function handlePostCatalogEpisode(
 
     // Invalida cache em memória e Redis do anime (todos os aliases), catálogo e Home
     const epRes = await invalidateCatalogEpisodesCacheAsync(...cacheAliasIds);
-    const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+    const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
+      skipHeroAndTrending: true,
+    });
     const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
     const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
     const sitemapRes = await invalidateSitemapCacheAsync();
