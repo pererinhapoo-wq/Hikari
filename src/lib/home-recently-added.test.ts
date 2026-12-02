@@ -562,4 +562,19 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     const res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
     assert.equal(res.items.some((a) => a.id === phantomId), false);
   });
+
+  it("17. Erro de consulta ao banco retorna status 'error' e errorCode sem mascarar como vazio", async () => {
+    const mockSql = {
+      query: async () => {
+        throw new Error("Simulated database failure");
+      },
+    };
+    const res = await executeGetHomeRecentlyAdded({
+      sqlOverride: mockSql as never,
+      bypassCache: true,
+    });
+    assert.equal(res.status, "error");
+    assert.equal(res.items.length, 0);
+    assert.equal(res.errorCode, "DB_QUERY_ERROR");
+  });
 });

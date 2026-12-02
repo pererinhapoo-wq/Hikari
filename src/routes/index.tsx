@@ -64,6 +64,7 @@ export const Route = createFileRoute("/")({
           status: "error" as const,
           items: [],
           total: 0,
+          errorCode: "LOADER_CATCH",
           error: String(err),
         })),
       ]);
@@ -77,6 +78,10 @@ export const Route = createFileRoute("/")({
       publicEpisodesStatus: publicEpisodesResult.status,
       recentlyAddedAnimes: recentlyAddedResult.items ?? [],
       recentlyAddedStatus: recentlyAddedResult.status,
+      recentlyAddedError:
+        recentlyAddedResult.status === "error"
+          ? (recentlyAddedResult.error || recentlyAddedResult.errorCode)
+          : undefined,
     };
   },
   head: ({ loaderData }) => {
@@ -488,7 +493,11 @@ function Home() {
       )}
 
       {/* 4. Animes Recém-Adicionados — Nova seção dedicada */}
-      <HomeRecentlyAddedSection initialItems={recentlyAddedAnimes} />
+      <HomeRecentlyAddedSection
+        initialItems={recentlyAddedAnimes}
+        status={data.recentlyAddedStatus}
+        error={data.recentlyAddedError}
+      />
 
       {/* 5. Animes da Temporada */}
       <SeasonAnimeRow

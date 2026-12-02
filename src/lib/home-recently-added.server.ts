@@ -58,12 +58,19 @@ export interface HomeRecentlyAddedDbRow {
   updatedAt: string | Date | null;
 }
 
-export interface HomeRecentlyAddedResult {
-  status: "success" | "empty" | "error";
-  items: SlimAnime[];
-  total: number;
-  error?: string;
-}
+export type HomeRecentlyAddedResult =
+  | {
+      status: "success" | "empty";
+      items: SlimAnime[];
+      total: number;
+    }
+  | {
+      status: "error";
+      items: [];
+      total: 0;
+      errorCode?: string;
+      error?: string;
+    };
 
 const cachedHomeRecentlyAddedResultBySource = new Map<
   CatalogReadSource,
@@ -355,6 +362,7 @@ export async function queryHomeRecentlyAddedFromDb(
       status: "error",
       items: [],
       total: 0,
+      errorCode: "DB_QUERY_ERROR",
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -580,6 +588,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         status: "error",
         items: [],
         total: 0,
+        errorCode: "EXECUTE_ERROR",
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {

@@ -8,21 +8,25 @@ import type { SlimAnime } from "@/lib/types";
 
 export function HomeRecentlyAddedSection({
   initialItems = [],
+  status = "success",
 }: {
   initialItems?: SlimAnime[];
+  status?: "success" | "empty" | "error";
+  error?: string;
 }) {
   const locals = useHikariStore((s) => s.animes);
 
   const recentlyAdded = useMemo(() => {
+    if (status === "error") return [];
     const base = Array.isArray(initialItems) ? initialItems : [];
     const filtered = filterPublicAnimes(base, EMPTY_PUBLIC_VISIBILITY_CONTEXT);
     if (locals.length === 0) {
       return filtered.slice(0, 18);
     }
     return overlayList(filtered, locals, { includeExtras: false }).slice(0, 18);
-  }, [initialItems, locals]);
+  }, [initialItems, locals, status]);
 
-  if (recentlyAdded.length === 0) {
+  if (status === "error" || recentlyAdded.length === 0) {
     return null;
   }
 
