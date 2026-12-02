@@ -14,7 +14,11 @@ import {
   type Season,
 } from "@/lib/types";
 import { overlaySlim, type OverlaySlimOptions } from "@/lib/store";
-import { normalizeAnimeSeason, type OfficialAnimeSeason } from "@/lib/utils";
+import {
+  matchesAnimeSeasonYear,
+  normalizeAnimeSeason,
+  type OfficialAnimeSeason,
+} from "@/lib/utils";
 import {
   hasEpisodePlayableSource,
   isEpisodePublished,
@@ -90,12 +94,18 @@ export function overlaySeasonList(
         doesLocalAnimeMatchSeason(local, targetSeason, targetYear, {
           allowRemoteLinked: remote.length === 0,
         }),
-      mapMatched: (mappedItem, remoteItem) => ({
+      mapMatched: (mappedItem, remoteItem, local) => ({
         ...mappedItem,
-        season: mappedItem.season || remoteItem.season,
-        year: mappedItem.year ?? remoteItem.year,
+        season:
+          local.season !== undefined
+            ? local.season
+            : (mappedItem.season ?? remoteItem.season),
+        year:
+          local.year !== undefined
+            ? local.year
+            : (mappedItem.year ?? remoteItem.year),
       }),
-    }),
+    }).filter((item) => matchesAnimeSeasonYear(item, targetSeason, targetYear)),
     visCtx,
   );
 }

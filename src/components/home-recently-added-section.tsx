@@ -20,10 +20,19 @@ export function HomeRecentlyAddedSection({
     if (status === "error") return [];
     const base = Array.isArray(initialItems) ? initialItems : [];
     const filtered = filterPublicAnimes(base, EMPTY_PUBLIC_VISIBILITY_CONTEXT);
-    if (locals.length === 0) {
-      return filtered.slice(0, 18);
+    const overlaid =
+      locals.length === 0
+        ? filtered
+        : overlayList(filtered, locals, { includeExtras: false });
+    const seenIds = new Set<string>();
+    const deduped: SlimAnime[] = [];
+    for (const item of overlaid) {
+      if (!item?.id || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      deduped.push(item);
+      if (deduped.length >= 18) break;
     }
-    return overlayList(filtered, locals, { includeExtras: false }).slice(0, 18);
+    return deduped;
   }, [initialItems, locals, status]);
 
   if (status === "error" || recentlyAdded.length === 0) {

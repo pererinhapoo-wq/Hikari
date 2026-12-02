@@ -1,0 +1,969 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { after, beforeEach, describe, it } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from "@tanstack/react-router";
+import { createClient } from "@libsql/client/node";
+import type { Client } from "@libsql/client/web";
+
+import { getSql } from "@/lib/db";
+import {
+  executeAdminUpsertCatalogAnime,
+} from "@/lib/catalog-admin-ops.server";
+import {
+  applyDbCatalogOverlayToHome,
+  mergeRowIntoSlim,
+  type CatalogIndex,
+  type DbCatalogAnimeRow,
+} from "@/lib/catalog-server-overlay.server";
+import {
+  executeGetHomePublicEpisodes,
+  invalidateHomePublicEpisodesLocalCache,
+} from "@/lib/home-episodes";
+import {
+  executeGetHomeRecentlyAdded,
+  resetHomeRecentlyAddedTestState,
+} from "@/lib/home-recently-added.server";
+import { getEmergencyFallbackCatalog } from "@/lib/fallback-catalog";
+import { overlaySeasonList } from "@/lib/overlay";
+import {
+  BLOCKED_ANILIST_IDS,
+  EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+  type VisibilityIndexContext,
+} from "@/lib/public-visibility";
+import { overlaySlim } from "@/lib/store";
+import {
+  getTursoHomeRecentlyAdded,
+} from "@/lib/turso-catalog-read.server";
+import { ensureTursoCatalogSchema } from "@/lib/turso-schema.server";
+import { resetTursoCatalogReadinessCacheForTests } from "@/lib/turso-catalog-config";
+import { HomeRecentlyAddedSection } from "@/components/home-recently-added-section";
+import {
+  localToAnime,
+  type HomeCatalog,
+  type LocalAnime,
+  type SlimAnime,
+} from "@/lib/types";
+import {
+  currentAnimeSeason,
+  matchesAnimeSeasonYear,
+  stepAnimeSeason,
+} from "@/lib/utils";
+import { executeBrowseCatalog, invalidateServerCatalogCaches } from "@/lib/api";
+
+function makeSlim(
+  id: string,
+  overrides: Partial<SlimAnime> = {},
+): SlimAnime {
+  return {
+    id,
+    titles: {
+      romaji: overrides.titles?.romaji ?? `Anime ${id}`,
+      english: overrides.titles?.english ?? `Anime ${id}`,
+      native: overrides.titles?.native ?? "",
+    },
+    cover: "https://cdn.example.com/cover.jpg",
+    banner: "",
+    synopsis: "",
+    score: 80,
+    genres: ["Action"],
+    format: "TV",
+    status: "RELEASING",
+    episodesCount: 12,
+    season: null,
+    year: null,
+    trailerId: null,
+    source: "anilist",
+    hasEpisode: false,
+    isDubbed: false,
+    countryOfOrigin: "JP",
+    ...overrides,
+  };
+}
+
+function makeLocal(
+  id: string,
+  overrides: Partial<LocalAnime> = {},
+): LocalAnime {
+  return {
+    id,
+    titleRomaji: overrides.titleRomaji ?? `Local ${id}`,
+    titleEnglish: overrides.titleEnglish ?? `Local ${id}`,
+    titleNative: "",
+    cover: "https://cdn.example.com/local-cover.jpg",
+    banner: "",
+    synopsis: "",
+    score: 80,
+    genres: ["Action"],
+    format: "TV",
+    status: "FINISHED",
+    episodesCount: 12,
+    season: null,
+    year: null,
+    trailerId: null,
+    hidden: false,
+    countryOfOrigin: "JP",
+    seasons: [],
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000,
+    ...overrides,
+  };
+}
+
+function buildCatalogIndexFromRows(rows: DbCatalogAnimeRow[]): CatalogIndex {
+  const byId = new Map<string, DbCatalogAnimeRow>();
+  const byAnilistId = new Map<number, DbCatalogAnimeRow>();
+  const byMalId = new Map<number, DbCatalogAnimeRow>();
+  const byKitsuId = new Map<number, DbCatalogAnimeRow>();
+
+  for (const row of rows) {
+    if (row.hidden) continue;
+    byId.set(row.id, row);
+    if (row.anilistId && !byAnilistId.has(row.anilistId)) {
+      byAnilistId.set(row.anilistId, row);
+    }
+    if (row.malId && !byMalId.has(row.malId)) {
+      byMalId.set(row.malId, row);
+    }
+    if (row.kitsuId && !byKitsuId.has(row.kitsuId)) {
+      byKitsuId.set(row.kitsuId, row);
+    }
+  }
+
+  return { byId, byAnilistId, byMalId, byKitsuId };
+}
+
+function makeBaseHomeCatalog(
+  seasonCode: "WINTER" | "SPRING" | "SUMMER" | "FALL",
+  seasonYear: number,
+  seasonItems: SlimAnime[] = [],
+): HomeCatalog {
+  return {
+    todaySchedule: [],
+    trending: [],
+    popular: [],
+    top: [],
+    season: seasonItems,
+    releases: [],
+    seasonName: "Temporada",
+    seasonYear,
+    seasonCode,
+    source: "anilist",
+    genres: [],
+  };
+}
+
+describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recentes e Animes da Temporada", () => {
+  const runId = Date.now();
+  const testAnimeIds: string[] = [];
+  const testEpisodeIds: string[] = [];
+  const tursoClients: Client[] = [];
+
+  const cur = currentAnimeSeason();
+  const prevSeason = stepAnimeSeason(cur.season, cur.year, -1);
+
+  beforeEach(() => {
+    resetHomeRecentlyAddedTestState();
+    invalidateHomePublicEpisodesLocalCache();
+    invalidateServerCatalogCaches();
+    resetTursoCatalogReadinessCacheForTests();
+  });
+
+  after(async () => {
+    const sql = await getSql();
+    if (testEpisodeIds.length > 0) {
+      await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = ANY($1::text[]);`, [
+        testEpisodeIds,
+      ]);
+    }
+    if (testAnimeIds.length > 0) {
+      await sql.query(`DELETE FROM "catalog_season" WHERE "animeId" = ANY($1::text[]);`, [
+        testAnimeIds,
+      ]);
+      await sql.query(`DELETE FROM "catalog_anime" WHERE "id" = ANY($1::text[]);`, [
+        testAnimeIds,
+      ]);
+    }
+    for (const c of tursoClients) {
+      c.close();
+    }
+  });
+
+  it("1. Cadastro de anime sem episódios publicados (temporada nula ou passada) entra em Animes Recém-Adicionados e NÃO entra em Animes da Temporada", async () => {
+    const sql = await getSql();
+    const idNoSeason = `sep-no-ep-null-${runId}`;
+    const idPastSeason = `sep-no-ep-past-${runId}`;
+    testAnimeIds.push(idNoSeason, idPastSeason);
+
+    await executeAdminUpsertCatalogAnime({
+      id: idNoSeason,
+      title: `Sem Temporada Sem Ep ${runId}`,
+      anilistId: 991001,
+      season: null,
+      year: null,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    await executeAdminUpsertCatalogAnime({
+      id: idPastSeason,
+      title: `Temporada Passada Sem Ep ${runId}`,
+      anilistId: 991002,
+      season: prevSeason.season,
+      year: prevSeason.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    const recentRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      bypassCache: true,
+    });
+    assert.equal(recentRes.status, "success");
+    const recentNull = recentRes.items.find((i) => i.id === idNoSeason);
+    const recentPast = recentRes.items.find((i) => i.id === idPastSeason);
+    assert.ok(recentNull, "Anime sem episódio e sem temporada deve aparecer em Recém-Adicionados");
+    assert.equal(recentNull.hasEpisode, false);
+    assert.ok(recentPast, "Anime sem episódio e de temporada passada deve aparecer em Recém-Adicionados");
+    assert.equal(recentPast.hasEpisode, false);
+
+    const index = buildCatalogIndexFromRows([
+      {
+        id: idNoSeason,
+        title: `Sem Temporada Sem Ep ${runId}`,
+        anilistId: 991001,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: `Sem Temporada Sem Ep ${runId}`,
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "FINISHED",
+        episodesCount: 12,
+        year: null,
+        season: null,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: false,
+        hasDubbedEpisode: false,
+      },
+      {
+        id: idPastSeason,
+        title: `Temporada Passada Sem Ep ${runId}`,
+        anilistId: 991002,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: `Temporada Passada Sem Ep ${runId}`,
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "FINISHED",
+        episodesCount: 12,
+        year: prevSeason.year,
+        season: prevSeason.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: false,
+        hasDubbedEpisode: false,
+      },
+    ]);
+
+    const overlaidHome = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year),
+      {
+        catalogIndex: index,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+    assert.equal(overlaidHome.season.some((i) => i.id === idNoSeason), false);
+    assert.equal(overlaidHome.season.some((i) => i.id === idPastSeason), false);
+  });
+
+  it("2. Publicação do primeiro episódio do mesmo anime entra em Episódios Recentes, permanece em Animes Recém-Adicionados e NÃO entra em Animes da Temporada", async () => {
+    const sql = await getSql();
+    const idNoSeason = `sep-first-ep-${runId}`;
+    const epId = `ep-sep-first-${runId}`;
+    testAnimeIds.push(idNoSeason);
+    testEpisodeIds.push(epId);
+
+    await executeAdminUpsertCatalogAnime({
+      id: idNoSeason,
+      title: `Primeiro Episódio ${runId}`,
+      anilistId: 991003,
+      season: null,
+      year: null,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Episódio 1', 'https://cdn.example.com/first-ep.mp4', true, CURRENT_TIMESTAMP);`,
+      [epId, idNoSeason],
+    );
+
+    const recentRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      bypassCache: true,
+    });
+    const foundRecent = recentRes.items.find((i) => i.id === idNoSeason);
+    assert.ok(foundRecent);
+    assert.equal(foundRecent.hasEpisode, true);
+
+    const epsRes = await executeGetHomePublicEpisodes({ sqlOverride: sql });
+    assert.equal(epsRes.status, "success");
+    assert.ok(
+      epsRes.episodes.some((ep) => ep.id === epId && ep.animeId === idNoSeason),
+      "Episódio publicado deve aparecer em Episódios Recentes",
+    );
+
+    const index = buildCatalogIndexFromRows([
+      {
+        id: idNoSeason,
+        title: `Primeiro Episódio ${runId}`,
+        anilistId: 991003,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: `Primeiro Episódio ${runId}`,
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: null,
+        season: null,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+        hasDubbedEpisode: false,
+      },
+    ]);
+    const overlaidHome = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year),
+      {
+        catalogIndex: index,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+    assert.equal(overlaidHome.season.some((i) => i.id === idNoSeason), false);
+  });
+
+  it("3. Publicação de episódio em anime de temporada passada NÃO o reclassifica para a temporada atual", async () => {
+    const pastYear = cur.year - 2;
+    const pastSeason = cur.season === "WINTER" ? "FALL" : "WINTER";
+    const pastRow: DbCatalogAnimeRow = {
+      id: `past-repub-${runId}`,
+      title: `Clássico Passado ${runId}`,
+      anilistId: 991004,
+      malId: null,
+      kitsuId: null,
+      titleRomaji: `Clássico Passado ${runId}`,
+      titleEnglish: null,
+      titleNative: null,
+      cover: "https://cdn.example.com/past.jpg",
+      banner: null,
+      synopsis: null,
+      format: "TV",
+      status: "FINISHED",
+      episodesCount: 24,
+      year: pastYear,
+      season: pastSeason,
+      genres: ["Action"],
+      trailerId: null,
+      hidden: false,
+      score: 88,
+      updatedAt: new Date().toISOString(),
+      countryOfOrigin: "JP",
+      duplicateOfId: null,
+      hasEpisode: true,
+      hasDubbedEpisode: false,
+    };
+
+    const index = buildCatalogIndexFromRows([pastRow]);
+
+    const contaminatedRemote = makeSlim("991004", {
+      anilistId: 991004,
+      season: pastSeason,
+      year: pastYear,
+      hasEpisode: true,
+    });
+    const nullSeasonRemote = makeSlim("untagged-remote", {
+      season: null,
+      year: null,
+      hasEpisode: true,
+    });
+
+    const overlaidHome = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, [contaminatedRemote, nullSeasonRemote]),
+      {
+        catalogIndex: index,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+    assert.equal(overlaidHome.season.length, 0);
+
+    const clientSeason = overlaySeasonList(
+      [contaminatedRemote, nullSeasonRemote],
+      [
+        makeLocal(`past-repub-${runId}`, {
+          anilistId: 991004,
+          season: pastSeason,
+          year: pastYear,
+        }),
+        makeLocal(`local-no-season-${runId}`, {
+          season: null,
+          year: cur.year,
+        }),
+      ],
+      cur.season,
+      cur.year,
+    );
+    assert.equal(clientSeason.length, 0);
+
+    const browseSeason = await executeBrowseCatalog(
+      { section: "season", season: cur.season, year: cur.year, page: 1 },
+      {
+        allowBlocked: true,
+        fetchFreshFn: async () => ({
+          items: [contaminatedRemote, nullSeasonRemote],
+          page: 1,
+          hasNext: false,
+          source: "jikan",
+        }),
+      },
+    );
+    assert.equal(
+      browseSeason.items.some(
+        (i) => i.anilistId === 991004 || i.id === "untagged-remote",
+      ),
+      false,
+    );
+  });
+
+  it("4. Anime cadastrado na temporada atual aparece em Animes da Temporada sem quebrar Animes Recém-Adicionados", async () => {
+    const sql = await getSql();
+    const curId = `sep-current-${runId}`;
+    const epId = `ep-sep-current-${runId}`;
+    testAnimeIds.push(curId);
+    testEpisodeIds.push(epId);
+
+    await executeAdminUpsertCatalogAnime({
+      id: curId,
+      title: `Temporada Atual ${runId}`,
+      anilistId: 991005,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/cur.mp4', true, CURRENT_TIMESTAMP);`,
+      [epId, curId],
+    );
+
+    const recentRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      bypassCache: true,
+    });
+    assert.ok(recentRes.items.some((i) => i.id === curId));
+
+    const index = buildCatalogIndexFromRows([
+      {
+        id: curId,
+        title: `Temporada Atual ${runId}`,
+        anilistId: 991005,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: `Temporada Atual ${runId}`,
+        titleEnglish: null,
+        titleNative: null,
+        cover: "https://cdn.example.com/cur.jpg",
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: ["Action"],
+        trailerId: null,
+        hidden: false,
+        score: 85,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+        hasDubbedEpisode: false,
+      },
+    ]);
+
+    const overlaidHome = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year),
+      {
+        catalogIndex: index,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+    assert.ok(overlaidHome.season.some((i) => i.id === curId));
+
+    const browseCur = await executeBrowseCatalog(
+      { section: "season", season: cur.season, year: cur.year, page: 1 },
+      {
+        allowBlocked: true,
+        fetchFreshFn: async () => ({
+          items: [
+            makeSlim("991005", {
+              anilistId: 991005,
+              season: cur.season,
+              year: cur.year,
+            }),
+          ],
+          page: 1,
+          hasNext: false,
+          source: "anilist",
+        }),
+      },
+    );
+    assert.ok(browseCur.items.some((i) => i.anilistId === 991005));
+  });
+
+  it("5. Atualização de anime preserva classificação legítima de temporadas anteriores", () => {
+    const oldRemote = makeSlim("5114", {
+      anilistId: 5114,
+      season: "SPRING",
+      year: 2009,
+    });
+    const episodeOnlyStubRow: DbCatalogAnimeRow = {
+      id: "anilist-5114",
+      title: "Fullmetal Alchemist: Brotherhood",
+      anilistId: 5114,
+      malId: 5114,
+      kitsuId: 3936,
+      titleRomaji: "Fullmetal Alchemist: Brotherhood",
+      titleEnglish: "Fullmetal Alchemist: Brotherhood",
+      titleNative: null,
+      cover: null,
+      banner: null,
+      synopsis: null,
+      format: "TV",
+      status: "FINISHED",
+      episodesCount: 64,
+      year: null,
+      season: null,
+      genres: null,
+      trailerId: null,
+      hidden: false,
+      score: 91,
+      updatedAt: new Date().toISOString(),
+      hasEpisode: true,
+      hasDubbedEpisode: false,
+    };
+
+    const merged = mergeRowIntoSlim(oldRemote, episodeOnlyStubRow);
+    assert.equal(merged.season, "SPRING");
+    assert.equal(merged.year, 2009);
+    assert.equal(matchesAnimeSeasonYear(merged, "SPRING", 2009), true);
+    assert.equal(matchesAnimeSeasonYear(merged, cur.season, cur.year), false);
+
+    const historicalSeason = overlaySeasonList(
+      [merged],
+      [makeLocal("anilist-5114", { anilistId: 5114, season: "SPRING", year: 2009 })],
+      "SPRING",
+      2009,
+    );
+    assert.equal(historicalSeason.length, 1);
+    assert.equal(historicalSeason[0].season, "SPRING");
+    assert.equal(historicalSeason[0].year, 2009);
+  });
+
+  it("6. Não há duplicação nem contaminação indevida entre versões legendada e dublada", async () => {
+    const remoteSub = makeSlim("777001", {
+      anilistId: 777001,
+      titles: { romaji: "Kaguya-sama", english: "Kaguya-sama", native: "" },
+      hasEpisode: true,
+      isDubbed: false,
+      season: cur.season,
+      year: cur.year,
+    });
+    const remoteDub = makeSlim("local-dub-777001", {
+      anilistId: 777001,
+      duplicateOfId: "777001",
+      titles: {
+        romaji: "Kaguya-sama (Dublado)",
+        english: "Kaguya-sama (Dublado)",
+        native: "",
+      },
+      hasEpisode: true,
+      isDubbed: true,
+      season: cur.season,
+      year: cur.year,
+    });
+    const localDub = makeLocal("local-dub-777001", {
+      anilistId: 777001,
+      duplicateOfId: "777001",
+      titleRomaji: "Kaguya-sama (Dublado)",
+      titleEnglish: "Kaguya-sama (Dublado)",
+      season: cur.season,
+      year: cur.year,
+    });
+
+    const overlaid = overlaySlim([remoteSub, remoteDub], [localDub], localToAnime, {
+      includeExtras: false,
+    });
+    assert.equal(overlaid.length, 2);
+    assert.equal(overlaid[0].id, "777001");
+    assert.equal(overlaid[0].isDubbed, false);
+    assert.equal(overlaid[1].id, "local-dub-777001");
+    assert.equal(overlaid.filter((i) => i.id === "local-dub-777001").length, 1);
+
+    const seasonIndex = buildCatalogIndexFromRows([
+      {
+        id: "777001",
+        title: "Kaguya-sama",
+        anilistId: 777001,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Kaguya-sama",
+        titleEnglish: "Kaguya-sama",
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 85,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+        hasDubbedEpisode: false,
+      },
+      {
+        id: "local-dub-777001",
+        title: "Kaguya-sama (Dublado)",
+        anilistId: null,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Kaguya-sama (Dublado)",
+        titleEnglish: "Kaguya-sama (Dublado)",
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 85,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: "777001",
+        hasEpisode: true,
+        hasDubbedEpisode: true,
+      },
+    ]);
+    const homeWithSub = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, [remoteSub]),
+      {
+        catalogIndex: seasonIndex,
+        visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      },
+    );
+    assert.deepEqual(
+      homeWithSub.season.map((s) => s.id),
+      ["777001"],
+    );
+
+    const rootRoute = createRootRoute({
+      component: () =>
+        React.createElement(HomeRecentlyAddedSection, {
+          status: "success",
+          initialItems: [remoteSub, remoteSub, remoteDub],
+        }),
+    });
+    const router = createRouter({
+      routeTree: rootRoute,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+    const html = renderToStaticMarkup(React.createElement(RouterProvider, { router }));
+    assert.equal(html.match(/\/anime\/777001/g)?.length ?? 0, 1);
+    assert.equal(html.match(/\/anime\/local-dub-777001/g)?.length ?? 0, 1);
+  });
+
+  it("7. Respeito a hidden, archived, CN e blocklist em Recém-Adicionados e Temporada", async () => {
+    const sql = await getSql();
+    const idHidden = `sep-hid-${runId}`;
+    const idArchived = `sep-arc-${runId}`;
+    const idCn = `sep-cn-${runId}`;
+    const idBlocked = `sep-blk-${runId}`;
+    testAnimeIds.push(idHidden, idArchived, idCn, idBlocked);
+
+    await executeAdminUpsertCatalogAnime({
+      id: idHidden,
+      title: `Oculto ${runId}`,
+      anilistId: 991010,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: true,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await executeAdminUpsertCatalogAnime({
+      id: idArchived,
+      title: `Arquivado ${runId}`,
+      anilistId: 991011,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await sql.query(`UPDATE "catalog_anime" SET "archived_at" = NOW() WHERE "id" = $1;`, [
+      idArchived,
+    ]);
+    await executeAdminUpsertCatalogAnime({
+      id: idCn,
+      title: `Donghua ${runId}`,
+      anilistId: 991012,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "CN",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await executeAdminUpsertCatalogAnime({
+      id: idBlocked,
+      title: `Bloqueado ${runId}`,
+      anilistId: BLOCKED_ANILIST_IDS[0],
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    const recentRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      bypassCache: true,
+    });
+    for (const forbidden of [idHidden, idArchived, idCn, idBlocked]) {
+      assert.equal(recentRes.items.some((i) => i.id === forbidden), false);
+    }
+
+    const visCtx: VisibilityIndexContext = {
+      ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      blockedCatalogIds: new Set([idHidden, idArchived, idCn, idBlocked]),
+      blockedAnilistIds: new Set([BLOCKED_ANILIST_IDS[0], 991010, 991011, 991012]),
+    };
+    const index = buildCatalogIndexFromRows([
+      {
+        id: idHidden,
+        title: "Hidden",
+        anilistId: 991010,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Hidden",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: true,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+      },
+      {
+        id: idCn,
+        title: "CN",
+        anilistId: 991012,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "CN",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "CN",
+        duplicateOfId: null,
+        hasEpisode: true,
+      },
+      {
+        id: idBlocked,
+        title: "Blocked",
+        anilistId: BLOCKED_ANILIST_IDS[0],
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Blocked",
+        titleEnglish: null,
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: null,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+      },
+    ]);
+
+    const homeRes = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year),
+      { catalogIndex: index, visCtx },
+    );
+    assert.equal(homeRes.season.length, 0);
+  });
+
+  it("8. Preserva distinção entre erro real e lista vazia em Animes Recém-Adicionados (Neon e Turso)", async () => {
+    const mockEmptySql = { query: async () => [] };
+    const neonEmpty = await executeGetHomeRecentlyAdded({
+      sqlOverride: mockEmptySql as never,
+      bypassCache: true,
+    });
+    assert.equal(neonEmpty.status, "empty");
+    assert.deepEqual(neonEmpty.items, []);
+
+    const mockErrorSql = {
+      query: async () => {
+        throw new Error("Simulated Neon outage");
+      },
+    };
+    const neonError = await executeGetHomeRecentlyAdded({
+      sqlOverride: mockErrorSql as never,
+      bypassCache: true,
+    });
+    assert.equal(neonError.status, "error");
+    assert.equal(neonError.errorCode, "DB_QUERY_ERROR");
+    assert.deepEqual(neonError.items, []);
+
+    const client = createClient({ url: ":memory:" });
+    tursoClients.push(client);
+    await ensureTursoCatalogSchema({ clientOverride: client });
+
+    const tursoEmpty = await getTursoHomeRecentlyAdded({
+      clientOverride: client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      bypassCache: true,
+    });
+    assert.equal(tursoEmpty.status, "empty");
+    assert.deepEqual(tursoEmpty.items, []);
+
+    const brokenTurso = {
+      execute: async () => {
+        throw new Error("Simulated Turso outage");
+      },
+    } as unknown as Client;
+    const tursoError = await getTursoHomeRecentlyAdded({
+      clientOverride: brokenTurso,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      bypassCache: true,
+    });
+    assert.equal(tursoError.status, "error");
+    assert.equal(tursoError.errorCode, "TURSO_QUERY_ERROR");
+    assert.deepEqual(tursoError.items, []);
+  });
+
+  it("9. Ordem das seções na Home permanece Episódios Recentes -> Animes Recém-Adicionados -> Animes da Temporada", () => {
+    const indexSource = readFileSync(
+      resolve(process.cwd(), "src/routes/index.tsx"),
+      "utf8",
+    );
+    const recentEpPos = indexSource.indexOf("<RecentEpisodesSection");
+    const recentlyAddedPos = indexSource.indexOf("<HomeRecentlyAddedSection");
+    const seasonRowPos = indexSource.indexOf("<SeasonAnimeRow");
+
+    assert.ok(recentEpPos > 0);
+    assert.ok(recentlyAddedPos > recentEpPos);
+    assert.ok(seasonRowPos > recentlyAddedPos);
+  });
+
+  it("10. Fallback de contingência e helper estrito matchesAnimeSeasonYear não inferem temporada", () => {
+    assert.equal(matchesAnimeSeasonYear({ season: null, year: cur.year }, cur.season, cur.year), false);
+    assert.equal(matchesAnimeSeasonYear({ season: "", year: cur.year }, cur.season, cur.year), false);
+    assert.equal(matchesAnimeSeasonYear({ season: cur.season, year: null }, cur.season, cur.year), false);
+    assert.equal(matchesAnimeSeasonYear({ season: cur.season, year: cur.year }, cur.season, cur.year), true);
+
+    const fallback = getEmergencyFallbackCatalog();
+    assert.equal(fallback.seasonCode, cur.season);
+    assert.equal(fallback.seasonYear, cur.year);
+    for (const item of fallback.season) {
+      assert.equal(matchesAnimeSeasonYear(item, cur.season, cur.year), true);
+    }
+  });
+});

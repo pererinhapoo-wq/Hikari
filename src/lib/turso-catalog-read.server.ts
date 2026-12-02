@@ -3001,8 +3001,9 @@ export async function searchTursoCatalogAnimes(
 
 /**
  * Consulta "Animes Recém-Adicionados" da Home no Turso:
- * apenas animes ativos, visíveis (`hidden = 0`, não CN, não bloqueados),
- * com ao menos 1 episódio publicado e reproduzível, ordenados por `updatedAt DESC, createdAt DESC, id ASC`.
+ * inclui animes ativos e visíveis (`hidden = 0`, não arquivados, não CN, não bloqueados),
+ * independentemente de já terem episódios publicados ou da temporada atual,
+ * ordenados por `updatedAt DESC, createdAt DESC, id ASC`.
  */
 export async function getTursoHomeRecentlyAdded(
   options?: TursoCatalogReadOptions,
@@ -3011,40 +3012,52 @@ export async function getTursoHomeRecentlyAdded(
     await assertTursoCatalogReadAdapterReady(options);
     const visCtx = await resolveTursoVisibilityContext(options);
     const queryOpts = toQueryOpts(options);
+    const visFilter = buildTursoVisibilitySqlFilter(visCtx, {
+      animeAlias: "a",
+      includeOriginCol: true,
+      checkDuplicateTarget: true,
+    });
+    const visSql =
+      visFilter.conditions.length > 0
+        ? `AND ${visFilter.conditions.join(" AND ")}`
+        : "";
 
     const res = await executeTursoQuery(
-      `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
+      `${visFilter.ctePrefix}SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
        FROM "catalog_anime" a
        WHERE a."archived_at" IS NULL
          AND COALESCE(a."hidden", 0) = 0
-         AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'
+         ${visSql}
        ORDER BY CASE WHEN a."updatedAt" IS NULL THEN 1 ELSE 0 END ASC,
                 a."updatedAt" DESC,
                 CASE WHEN a."createdAt" IS NULL THEN 1 ELSE 0 END ASC,
                 a."createdAt" DESC,
                 a."id" ASC
        LIMIT ?`,
-      [MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
+      [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 2],
       queryOpts,
     );
 
     const rawRows = res.rows as unknown as RawTursoAnimeRow[];
     const flagsById = await computeEpisodeFlagsByAnimeIds(rawRows, options, true);
 
-    const mapped = rawRows
-      .map((r) => {
-        const id = toStringOrEmpty(r.id);
-        const flags = flagsById.get(id);
-        return mapRawAnimeRowToSlim(r, {
-          hasEpisode: Boolean(flags?.hasEpisode),
-          isDubbed: Boolean(flags?.hasDubbedEpisode),
-        });
+    const mapped = rawRows.map((r) => {
+      const id = toStringOrEmpty(r.id);
+      const flags = flagsById.get(id);
+      return mapRawAnimeRowToSlim(r, {
+        hasEpisode: Boolean(flags?.hasEpisode),
+        isDubbed: Boolean(flags?.hasDubbedEpisode),
       });
+    });
 
-    const items = filterPublicAnimes(mapped, visCtx).slice(
-      0,
-      MAX_HOME_RECENTLY_ADDED_ITEMS,
-    );
+    const seenIds = new Set<string>();
+    const items: SlimAnime[] = [];
+    for (const item of filterPublicAnimes(mapped, visCtx)) {
+      if (!item?.id || seenIds.has(item.id)) continue;
+      seenIds.add(item.id);
+      items.push(item);
+      if (items.length >= MAX_HOME_RECENTLY_ADDED_ITEMS) break;
+    }
 
     return {
       status: items.length > 0 ? "success" : "empty",
@@ -3057,6 +3070,7 @@ export async function getTursoHomeRecentlyAdded(
       status: "error",
       items: [],
       total: 0,
+      errorCode: "TURSO_QUERY_ERROR",
       error: sanitized.errorMessage,
     };
   }

@@ -4,6 +4,7 @@ import { traceServerFn } from "@/lib/telemetry";
 
 import {
   currentAnimeSeason,
+  matchesAnimeSeasonYear,
   stripHtml,
   youtubeIdFrom,
 } from "@/lib/utils";
@@ -5497,7 +5498,7 @@ async function fetchHomeFromJikan(): Promise<HomeCatalog> {
   const seasonItems = filterPublicAnimes(
     (now.data ?? []).map(mapJikanSlim),
     visCtx,
-  );
+  ).filter((item) => matchesAnimeSeasonYear(item, season, year));
   const popularItems = filterPublicAnimes(
     (popular.data ?? []).map(mapJikanSlim),
     visCtx,
@@ -5714,7 +5715,12 @@ export const fetchSeasonSection = createServerFn({
       // 2. Tenta Redis compartilhado (somente lista válida do AniList)
       const redisItems = await getRedisHomeSeason(year, season);
       if (redisItems && redisItems.length > 0) {
-        return filterPublicAnimes(redisItems, visCtx);
+        const scopedRedis = filterPublicAnimes(redisItems, visCtx).filter((item) =>
+          matchesAnimeSeasonYear(item, season, year),
+        );
+        if (scopedRedis.length > 0) {
+          return scopedRedis;
+        }
       }
 
       // 3. Tenta AniList (fonte principal)
@@ -5742,7 +5748,7 @@ export const fetchSeasonSection = createServerFn({
             .filter((anime) => !isAdultAnime(anime))
             .map(mapAniSlim),
           visCtx,
-        );
+        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
 
         if (items.length > 0) {
           scheduleRedisBackgroundWrite(
@@ -5763,7 +5769,7 @@ export const fetchSeasonSection = createServerFn({
         const jikanItems = filterPublicAnimes(
           (jikanRes.data ?? []).map(mapJikanSlim),
           visCtx,
-        );
+        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
         if (jikanItems.length > 0) {
           return jikanItems;
         }
@@ -5778,7 +5784,7 @@ export const fetchSeasonSection = createServerFn({
         const kitsuItems = filterPublicAnimes(
           (kitsuRes.data ?? []).map(mapKitsuSlim),
           visCtx,
-        );
+        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
         if (kitsuItems.length > 0) {
           return kitsuItems;
         }
@@ -5786,14 +5792,24 @@ export const fetchSeasonSection = createServerFn({
         console.warn("[Hikari] Falha ao carregar animes da temporada de Kitsu:", err);
       }
 
-      return filterPublicAnimes(FALLBACK_ANIMES.slice(2, 18), visCtx);
+      return filterPublicAnimes(
+        FALLBACK_ANIMES.filter((item) =>
+          matchesAnimeSeasonYear(item, season, year),
+        ),
+        visCtx,
+      );
     },
     {
       shouldCache: (items) =>
         Array.isArray(items) &&
         items.length > 0 &&
         items.some((item) => item?.source !== "cache"),
-      fallback: () => filterPublicAnimes(FALLBACK_ANIMES.slice(2, 18)),
+      fallback: () =>
+        filterPublicAnimes(
+          FALLBACK_ANIMES.filter((item) =>
+            matchesAnimeSeasonYear(item, season, year),
+          ),
+        ),
       cacheFallback: false,
       freshTtl: 15 * 60 * 1000,
       swrWindow: 60 * 60 * 1000,
@@ -5801,14 +5817,22 @@ export const fetchSeasonSection = createServerFn({
   );
 
   try {
-    const { applyDbCatalogOverlayToSlimList } = await import(
-      "@/lib/catalog-server-overlay.server"
-    );
+    const {
+      appendCurrentSeasonDbItems,
+      applyDbCatalogOverlayToSlimList,
+    } = await import("@/lib/catalog-server-overlay.server");
     const overlaid = await applyDbCatalogOverlayToSlimList(items);
-    return sortByHasEpisodeFirst(overlaid);
+    const withDbSeason = await appendCurrentSeasonDbItems(overlaid, season, year);
+    return sortByHasEpisodeFirst(
+      withDbSeason.filter((item) => matchesAnimeSeasonYear(item, season, year)),
+    );
   } catch {
     const visCtx = await getSafePublicVisibilityCtx();
-    return sortByHasEpisodeFirst(filterPublicAnimes(items, visCtx));
+    return sortByHasEpisodeFirst(
+      filterPublicAnimes(items, visCtx).filter((item) =>
+        matchesAnimeSeasonYear(item, season, year),
+      ),
+    );
   }
 });
 
@@ -5851,13 +5875,10 @@ async function fetchBrowseFromKitsu(
     }>(path);
 
     const rawItems = (json.data ?? []).map(mapKitsuSlim);
-    const expectedSeason = targetSeason.toUpperCase();
     const scopedItems =
       section === "season"
-        ? rawItems.filter(
-            (item) =>
-              (!item.season || item.season.toUpperCase() === expectedSeason) &&
-              (!item.year || item.year === targetYear),
+        ? rawItems.filter((item) =>
+            matchesAnimeSeasonYear(item, targetSeason, targetYear),
           )
         : rawItems;
     const items = options?.allowBlocked
@@ -5871,14 +5892,11 @@ async function fetchBrowseFromKitsu(
       source: "kitsu",
     };
   } catch {
-    const expectedSeason = targetSeason.toUpperCase();
     let fallbackItems = FALLBACK_ANIMES;
 
     if (section === "season") {
-      fallbackItems = fallbackItems.filter(
-        (item) =>
-          item.season?.toUpperCase() === expectedSeason &&
-          item.year === targetYear,
+      fallbackItems = fallbackItems.filter((item) =>
+        matchesAnimeSeasonYear(item, targetSeason, targetYear),
       );
     }
 
@@ -9627,10 +9645,8 @@ export async function executeBrowseCatalog(
         const mappedJikan = (json.data ?? []).map(mapJikanSlim);
         const scopedJikan =
           data.section === "season"
-            ? mappedJikan.filter(
-                (item) =>
-                  (!item.season || item.season.toUpperCase() === season) &&
-                  (!item.year || item.year === year),
+            ? mappedJikan.filter((item) =>
+                matchesAnimeSeasonYear(item, season, year),
               )
             : mappedJikan;
 
@@ -9656,19 +9672,39 @@ export async function executeBrowseCatalog(
   if (allowBlocked) {
     const rawResult = await runBrowseSource();
     try {
-      const { applyDbCatalogOverlayToSlimList } = await import(
-        "@/lib/catalog-server-overlay.server"
-      );
-      const overlaid = await applyDbCatalogOverlayToSlimList(rawResult.items, {
+      const {
+        appendCurrentSeasonDbItems,
+        applyDbCatalogOverlayToSlimList,
+      } = await import("@/lib/catalog-server-overlay.server");
+      let overlaid = await applyDbCatalogOverlayToSlimList(rawResult.items, {
         includeBlocked: true,
         redisOverride: options?.redisOverride,
       });
+      if (data.section === "season") {
+        if (page === 1 && !genre) {
+          overlaid = await appendCurrentSeasonDbItems(overlaid, season, year, {
+            includeBlocked: true,
+            redisOverride: options?.redisOverride,
+          });
+        }
+        overlaid = overlaid.filter((item) =>
+          matchesAnimeSeasonYear(item, season, year),
+        );
+      }
       return {
         ...rawResult,
         items: sortByHasEpisodeFirst(overlaid),
       };
     } catch {
-      return rawResult;
+      return {
+        ...rawResult,
+        items:
+          data.section === "season"
+            ? rawResult.items.filter((item) =>
+                matchesAnimeSeasonYear(item, season, year),
+              )
+            : rawResult.items,
+      };
     }
   }
 
@@ -9722,13 +9758,25 @@ export async function executeBrowseCatalog(
   const visibleItems = filterPublicAnimes(result.items, visCtx);
 
   try {
-    const { applyDbCatalogOverlayToSlimList } = await import(
-      "@/lib/catalog-server-overlay.server"
-    );
-    const overlaid = await applyDbCatalogOverlayToSlimList(visibleItems, {
+    const {
+      appendCurrentSeasonDbItems,
+      applyDbCatalogOverlayToSlimList,
+    } = await import("@/lib/catalog-server-overlay.server");
+    let overlaid = await applyDbCatalogOverlayToSlimList(visibleItems, {
       visCtx,
       redisOverride: options?.redisOverride,
     });
+    if (data.section === "season") {
+      if (page === 1 && !genre) {
+        overlaid = await appendCurrentSeasonDbItems(overlaid, season, year, {
+          visCtx,
+          redisOverride: options?.redisOverride,
+        });
+      }
+      overlaid = overlaid.filter((item) =>
+        matchesAnimeSeasonYear(item, season, year),
+      );
+    }
     const finalItems = sortByHasEpisodeFirst(overlaid);
     emitCacheDiagnostic({
       domain: "browse",
@@ -9750,7 +9798,12 @@ export async function executeBrowseCatalog(
   } catch {
     return {
       ...result,
-      items: visibleItems,
+      items:
+        data.section === "season"
+          ? visibleItems.filter((item) =>
+              matchesAnimeSeasonYear(item, season, year),
+            )
+          : visibleItems,
     };
   }
 }

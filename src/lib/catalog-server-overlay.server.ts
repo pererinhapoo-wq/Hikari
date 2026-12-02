@@ -25,6 +25,11 @@ import {
 } from "@/lib/types";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import {
+  currentAnimeSeason,
+  matchesAnimeSeasonYear,
+  type OfficialAnimeSeason,
+} from "@/lib/utils";
+import {
   countDistinctTitlesWithEpisode,
   selectHomeSectionItems,
   sortByHasEpisodeFirst,
@@ -627,6 +632,174 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
   };
 }
 
+export function dbCatalogRowToSlim(row: DbCatalogAnimeRow): SlimAnime {
+  const isStubTitle =
+    !row.title ||
+    row.title.trim() === row.id ||
+    (typeof row.anilistId === "number" && row.title.trim() === String(row.anilistId));
+  const romaji =
+    row.titleRomaji?.trim() ||
+    (!isStubTitle ? row.title.trim() : "") ||
+    row.titleEnglish?.trim() ||
+    row.titleNative?.trim() ||
+    "";
+
+  return {
+    id: row.id,
+    ...(typeof row.anilistId === "number" && row.anilistId > 0
+      ? { anilistId: row.anilistId }
+      : {}),
+    ...(typeof row.malId === "number" && row.malId > 0
+      ? { malId: row.malId }
+      : {}),
+    ...(typeof row.kitsuId === "number" && row.kitsuId > 0
+      ? { kitsuId: row.kitsuId }
+      : {}),
+    titles: {
+      romaji,
+      english: row.titleEnglish?.trim() || "",
+      native: row.titleNative?.trim() || "",
+    },
+    cover: stripCatalogImageVersion(row.cover),
+    banner: stripCatalogImageVersion(row.banner),
+    synopsis: row.synopsis?.trim() || "",
+    format: row.format?.trim() || "TV",
+    status: row.status?.trim() || "FINISHED",
+    episodesCount: row.episodesCount ?? null,
+    season: row.season?.trim() || null,
+    year: row.year ?? null,
+    genres: Array.isArray(row.genres) ? row.genres.filter(Boolean) : [],
+    score: row.score ?? null,
+    trailerId: row.trailerId?.trim() || null,
+    countryOfOrigin: normalizeCountryOfOrigin(
+      row.countryOfOrigin ?? row.country_of_origin,
+    ),
+    duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
+    catalogUpdatedAt: toTimestampMs(row.updatedAt) || undefined,
+    serverCatalogId: row.id,
+    hasEpisode: Boolean(row.hasEpisode),
+    isDubbed: resolveCatalogRowIsDubbed(row),
+    source: "local",
+  };
+}
+
+export function mergeCurrentSeasonDbItems(
+  items: SlimAnime[],
+  seasonCode: OfficialAnimeSeason | string | null | undefined,
+  seasonYear: number,
+  options?: {
+    index?: CatalogIndex | null;
+    visCtx?: VisibilityIndexContext | null;
+    includeBlocked?: boolean;
+  },
+): SlimAnime[] {
+  const scoped = items.filter((item) =>
+    matchesAnimeSeasonYear(item, seasonCode, seasonYear),
+  );
+  const index = options?.index;
+  if (!index || index.byId.size === 0 || !seasonCode) {
+    return scoped;
+  }
+
+  const seenIds = new Set<string>();
+  const seenAnilistIds = new Set<number>();
+  const seenMalIds = new Set<number>();
+  const seenKitsuIds = new Set<number>();
+
+  for (const item of scoped) {
+    if (item.id) seenIds.add(item.id);
+    if (item.serverCatalogId) seenIds.add(item.serverCatalogId);
+    if (typeof item.anilistId === "number" && item.anilistId > 0) {
+      seenAnilistIds.add(item.anilistId);
+    }
+    if (typeof item.malId === "number" && item.malId > 0) {
+      seenMalIds.add(item.malId);
+    }
+    if (typeof item.kitsuId === "number" && item.kitsuId > 0) {
+      seenKitsuIds.add(item.kitsuId);
+    }
+  }
+
+  const rawExtras: SlimAnime[] = [];
+  for (const row of index.byId.values()) {
+    if (row.hidden) continue;
+    if (!matchesAnimeSeasonYear(row, seasonCode, seasonYear)) continue;
+    if (seenIds.has(row.id)) continue;
+
+    const dupTarget = (row.duplicateOfId ?? row.duplicate_of_id)?.trim() || null;
+    if (dupTarget && seenIds.has(dupTarget)) continue;
+    if (!dupTarget) {
+      if (typeof row.anilistId === "number" && row.anilistId > 0 && seenAnilistIds.has(row.anilistId)) {
+        continue;
+      }
+      if (typeof row.malId === "number" && row.malId > 0 && seenMalIds.has(row.malId)) {
+        continue;
+      }
+      if (typeof row.kitsuId === "number" && row.kitsuId > 0 && seenKitsuIds.has(row.kitsuId)) {
+        continue;
+      }
+    }
+
+    const slim = dbCatalogRowToSlim(row);
+    if (!matchesAnimeSeasonYear(slim, seasonCode, seasonYear)) continue;
+
+    seenIds.add(row.id);
+    if (typeof slim.anilistId === "number" && slim.anilistId > 0) {
+      seenAnilistIds.add(slim.anilistId);
+    }
+    if (typeof slim.malId === "number" && slim.malId > 0) {
+      seenMalIds.add(slim.malId);
+    }
+    if (typeof slim.kitsuId === "number" && slim.kitsuId > 0) {
+      seenKitsuIds.add(slim.kitsuId);
+    }
+    rawExtras.push(slim);
+  }
+
+  const filteredExtras = (
+    options?.includeBlocked || !options?.visCtx
+      ? rawExtras
+      : filterPublicAnimes(rawExtras, options.visCtx)
+  ).sort(
+    (a, b) =>
+      Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode)) ||
+      (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0),
+  );
+
+  return [...scoped, ...filteredExtras];
+}
+
+export async function appendCurrentSeasonDbItems(
+  items: SlimAnime[],
+  seasonCode: OfficialAnimeSeason | string | null | undefined,
+  seasonYear: number,
+  options?: {
+    includeBlocked?: boolean;
+    visCtx?: VisibilityIndexContext;
+    catalogIndex?: CatalogIndex | null;
+    redisOverride?: RedisEvalClient | null;
+  },
+): Promise<SlimAnime[]> {
+  const includeBlocked = Boolean(options?.includeBlocked);
+  const [index, visCtx] = await Promise.all([
+    options?.catalogIndex !== undefined
+      ? Promise.resolve(options.catalogIndex)
+      : loadCatalogIndex({ redisOverride: options?.redisOverride }),
+    includeBlocked
+      ? Promise.resolve(null)
+      : options?.visCtx
+        ? Promise.resolve(options.visCtx)
+        : getServerPublicVisibilityContext(undefined, {
+            redisOverride: options?.redisOverride,
+          }),
+  ]);
+  return mergeCurrentSeasonDbItems(items, seasonCode, seasonYear, {
+    index,
+    visCtx,
+    includeBlocked,
+  });
+}
+
 export async function applyDbCatalogOverlayToSlimList(
   items: SlimAnime[],
   options?: {
@@ -709,7 +882,13 @@ export async function applyDbCatalogOverlayToHome(
   const trending = enrichList(catalog.trending);
   const popular = enrichList(catalog.popular);
   const top = enrichList(catalog.top);
-  const season = enrichList(catalog.season);
+  const resolvedSeasonCode = catalog.seasonCode ?? currentAnimeSeason().season;
+  const season = mergeCurrentSeasonDbItems(
+    enrichList(catalog.season),
+    resolvedSeasonCode,
+    catalog.seasonYear,
+    { index, visCtx },
+  );
   const releases = enrichList(catalog.releases);
 
   const primaryEmAlta =

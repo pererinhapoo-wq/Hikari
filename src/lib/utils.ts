@@ -67,6 +67,32 @@ export function normalizeAnimeSeason(
   return null;
 }
 
+export function matchesAnimeSeasonYear(
+  item: { season?: unknown; year?: unknown } | null | undefined,
+  targetSeason: OfficialAnimeSeason | string | null | undefined,
+  targetYear: number | null | undefined,
+): boolean {
+  if (!item) return false;
+  const expectedSeason = normalizeAnimeSeason(targetSeason);
+  if (!expectedSeason) return false;
+  if (
+    typeof targetYear !== "number" ||
+    !Number.isInteger(targetYear) ||
+    targetYear <= 0
+  ) {
+    return false;
+  }
+  const itemSeason = normalizeAnimeSeason(item.season);
+  if (!itemSeason || itemSeason !== expectedSeason) {
+    return false;
+  }
+  return (
+    typeof item.year === "number" &&
+    Number.isInteger(item.year) &&
+    item.year === targetYear
+  );
+}
+
 export function currentAnimeSeason(now = new Date()): {
   season: OfficialAnimeSeason;
   year: number;

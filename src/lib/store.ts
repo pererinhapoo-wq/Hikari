@@ -1263,6 +1263,7 @@ export function overlaySlim<
   );
 
   const isDubbed = (a: LocalAnime) =>
+    Boolean(a.duplicateOfId?.trim()) ||
     /\b(dub|dublado|dublada)\b/i.test(`${a.titleRomaji} ${a.titleEnglish} ${a.titleNative}`);
 
   const usedLocalIds = new Set<string>();
@@ -1276,7 +1277,9 @@ export function overlaySlim<
     )
     .map((r) => {
       // 1. Direct ID match
-      const direct = locals.find((a) => !a.hidden && a.id === r.id);
+      const direct = locals.find(
+        (a) => !a.hidden && !usedLocalIds.has(a.id) && a.id === r.id,
+      );
       if (direct) {
         usedLocalIds.add(direct.id);
         const rawItem = toLocalItem(direct) as T & { hasEpisode?: boolean; isDubbed?: boolean };
@@ -1296,22 +1299,16 @@ export function overlaySlim<
         return mapMatched ? mapMatched(item, r, direct) : item;
       }
 
-      // 2. AniList ID match: prefer original/non-dubbed local anime to replace the canonical remote entry
-      if (r.anilistId) {
-        const aniLocal =
-          locals.find(
-            (a) =>
-              !a.hidden &&
-              !usedLocalIds.has(a.id) &&
-              a.anilistId === r.anilistId &&
-              !isDubbed(a),
-          ) ||
-          locals.find(
-            (a) =>
-              !a.hidden &&
-              !usedLocalIds.has(a.id) &&
-              a.anilistId === r.anilistId,
-          );
+      // 2. AniList ID match: only merge non-dubbed local anime onto canonical non-duplicate remote entries
+      const remoteDuplicateOfId = (r as T & { duplicateOfId?: string | null }).duplicateOfId;
+      if (r.anilistId && !remoteDuplicateOfId) {
+        const aniLocal = locals.find(
+          (a) =>
+            !a.hidden &&
+            !usedLocalIds.has(a.id) &&
+            a.anilistId === r.anilistId &&
+            !isDubbed(a),
+        );
 
         if (aniLocal) {
           usedLocalIds.add(aniLocal.id);

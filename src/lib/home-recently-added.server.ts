@@ -193,7 +193,15 @@ function applyPublicVisibilityFilter(
   items: ReadonlyArray<SlimAnime>,
   visCtx: VisibilityIndexContext,
 ): SlimAnime[] {
-  return filterPublicAnimes(items, visCtx).slice(0, MAX_HOME_RECENTLY_ADDED_ITEMS);
+  const seenIds = new Set<string>();
+  const deduped: SlimAnime[] = [];
+  for (const item of filterPublicAnimes(items, visCtx)) {
+    if (!item?.id || seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    deduped.push(item);
+    if (deduped.length >= MAX_HOME_RECENTLY_ADDED_ITEMS) break;
+  }
+  return deduped;
 }
 
 async function resolveSafePublicVisibilityContext(
@@ -391,7 +399,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
           event: res.status === "error" ? "turso_query_error" : "turso_query",
           count: res.total,
           durationMs: performance.now() - dbStart,
-          ...(res.error ? { error: res.error } : {}),
+          ...(res.status === "error" && res.error ? { error: res.error } : {}),
         });
         return res;
       } catch (tursoErr: unknown) {
@@ -438,14 +446,11 @@ export async function executeGetHomeRecentlyAdded(options?: {
     if (filtered.length === cachedEntry.data.items.length) {
       return cachedEntry.data;
     }
+    if (cachedEntry.data.status === "error") {
+      return cachedEntry.data;
+    }
     return {
-      ...cachedEntry.data,
-      status:
-        filtered.length > 0
-          ? "success"
-          : cachedEntry.data.status === "error"
-            ? "error"
-            : "empty",
+      status: filtered.length > 0 ? "success" : "empty",
       items: filtered,
       total: filtered.length,
     };
@@ -484,7 +489,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
                 total: filtered.length,
               };
         if (
-          normalizedHit.status !== "error" &&
           requestEpoch === homeRecentlyAddedCacheEpoch &&
           visEpochAfterRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -528,7 +532,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             event: result.status === "error" ? "turso_query_error" : "turso_query",
             count: result.total,
             durationMs: performance.now() - dbStart,
-            ...(result.error ? { error: result.error } : {}),
+            ...(result.status === "error" && result.error ? { error: result.error } : {}),
           });
         } catch (tursoErr: unknown) {
           emitCacheDiagnostic({
