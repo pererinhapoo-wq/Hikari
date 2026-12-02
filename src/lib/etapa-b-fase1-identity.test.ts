@@ -1018,8 +1018,17 @@ describe("Etapa B / Fase 1 — Identidade Canônica, Tombstones, Sub/Dub, Hidden
     assert.ok(histAfterUpsert.some((e) => e.episodeId === ep1Id && e.seasonNumber === 1 && e.number === 1));
     assert.ok(histAfterUpsert.some((e) => e.episodeId === ep2Id && e.seasonNumber === 1 && e.number === 2));
 
-    // Arquivar novamente e re-importar em lote preservando episode_history acumulado
+    // Arquivar novamente: episódios originais permanecem preservados (sem apagamento físico)
     await executeAdminArchiveCatalogAnime(animeId);
+    const preservedAfterSecondArchive = await sql<{ id: string }>`
+      SELECT "id" FROM "catalog_episode" WHERE "animeId" = ${animeId} ORDER BY "seasonNumber" ASC, "number" ASC
+    `;
+    assert.deepEqual(
+      preservedAfterSecondArchive.map((e) => e.id),
+      [ep1Id, ep2Id],
+    );
+
+    // Re-importar em lote preservando ep1Id e adicionando novo ep3Id no episódio 3
     const ep3Id = `ep-tl-3-${runTag}`;
     trackEpIds.add(ep3Id);
     const importResp = await handlePostCatalogImport(
@@ -1039,9 +1048,14 @@ describe("Etapa B / Fase 1 — Identidade Canônica, Tombstones, Sub/Dub, Hidden
                   title: "Temporada 1",
                   episodes: [
                     {
-                      id: ep3Id,
+                      id: ep1Id,
                       number: 1,
-                      title: "Ep 1 Recriado",
+                      title: "Ep 1 Atualizado",
+                    },
+                    {
+                      id: ep3Id,
+                      number: 3,
+                      title: "Ep 3 Adicionado",
                     },
                   ],
                 },
@@ -1054,6 +1068,14 @@ describe("Etapa B / Fase 1 — Identidade Canônica, Tombstones, Sub/Dub, Hidden
     );
     assert.equal(importResp.status, 200);
 
+    const epsAfterImport = await sql<{ id: string; number: number }>`
+      SELECT "id", "number" FROM "catalog_episode" WHERE "animeId" = ${animeId} ORDER BY "number" ASC
+    `;
+    assert.deepEqual(
+      epsAfterImport.map((e) => e.id),
+      [ep1Id, ep2Id, ep3Id],
+    );
+
     const afterImport = await sql<{
       episode_history: Array<{ episodeId: string; seasonNumber: number; number: number }>;
     }>`
@@ -1063,7 +1085,7 @@ describe("Etapa B / Fase 1 — Identidade Canônica, Tombstones, Sub/Dub, Hidden
     assert.ok(histAfterImport.some((e) => e.episodeId === ep1Id));
     assert.ok(histAfterImport.some((e) => e.episodeId === ep2Id));
 
-    const lookup = await findCanonicalCatalogAnime(sql, { id: ep1Id ? animeId : animeId });
+    const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
     assert.equal(lookup.canonicalId, animeId);
   });
 });

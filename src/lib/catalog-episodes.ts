@@ -498,60 +498,109 @@ export async function executeGetCatalogEpisodes(
         }
       }
 
-      const whereClause = wantUnpublished
-        ? `WHERE "animeId" = ANY($1::text[])`
-        : `WHERE "animeId" = ANY($1::text[]) AND "published" = true`;
-
-      // Executa consultas de episódios e temporadas em paralelo após resolver candidateIds
+      // Executa consultas de episódios e temporadas em paralelo após resolver candidateIds.
+      // No modo público (!wantUnpublished), bloqueia episódios e temporadas pertencentes a animes arquivados.
+      // No painel administrativo (wantUnpublished), mantém visíveis episódios e temporadas preservados.
       const [episodeRows, seasonRows] = await Promise.all([
         sql.query<CatalogEpisodeItem>(
-          `SELECT
-             "id",
-             "animeId",
-             "seasonNumber",
-             "number",
-             "title",
-             "thumbnail",
-             "duration",
-             "synopsis",
-             "videoUrl",
-             "videoUrl2",
-             "videoUrl3",
-             "videoUrl4",
-             "videoUrl5",
-             "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-             "audio",
-             EXISTS (
-               SELECT 1
-               FROM "episode_sources" es
-               WHERE es."episode_id" = "catalog_episode"."id"
-                 AND es."lang" = 'dub'
-                 AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
-             ) AS "hasValidDubSource",
-             "opening_start_seconds" AS "openingStartSeconds",
-             "opening_end_seconds" AS "openingEndSeconds",
-             COALESCE("badge_lancamento", false) AS "badgeLancamento",
-             COALESCE("badge_novo", false) AS "badgeNovo",
-             COALESCE("badge_final", false) AS "badgeFinal",
-             "published",
-             "publishedAt",
-             "createdAt",
-             "updatedAt"
-           FROM "catalog_episode"
-           ${whereClause}
-           ORDER BY "seasonNumber" ASC, "number" ASC;`,
+          wantUnpublished
+            ? `SELECT
+                 e."id",
+                 e."animeId",
+                 e."seasonNumber",
+                 e."number",
+                 e."title",
+                 e."thumbnail",
+                 e."duration",
+                 e."synopsis",
+                 e."videoUrl",
+                 e."videoUrl2",
+                 e."videoUrl3",
+                 e."videoUrl4",
+                 e."videoUrl5",
+                 e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+                 e."audio",
+                 EXISTS (
+                   SELECT 1
+                   FROM "episode_sources" es
+                   WHERE es."episode_id" = e."id"
+                     AND es."lang" = 'dub'
+                     AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+                 ) AS "hasValidDubSource",
+                 e."opening_start_seconds" AS "openingStartSeconds",
+                 e."opening_end_seconds" AS "openingEndSeconds",
+                 COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+                 COALESCE(e."badge_novo", false) AS "badgeNovo",
+                 COALESCE(e."badge_final", false) AS "badgeFinal",
+                 e."published",
+                 e."publishedAt",
+                 e."createdAt",
+                 e."updatedAt"
+               FROM "catalog_episode" e
+               WHERE e."animeId" = ANY($1::text[])
+               ORDER BY e."seasonNumber" ASC, e."number" ASC;`
+            : `SELECT
+                 e."id",
+                 e."animeId",
+                 e."seasonNumber",
+                 e."number",
+                 e."title",
+                 e."thumbnail",
+                 e."duration",
+                 e."synopsis",
+                 e."videoUrl",
+                 e."videoUrl2",
+                 e."videoUrl3",
+                 e."videoUrl4",
+                 e."videoUrl5",
+                 e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+                 e."audio",
+                 EXISTS (
+                   SELECT 1
+                   FROM "episode_sources" es
+                   WHERE es."episode_id" = e."id"
+                     AND es."lang" = 'dub'
+                     AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+                 ) AS "hasValidDubSource",
+                 e."opening_start_seconds" AS "openingStartSeconds",
+                 e."opening_end_seconds" AS "openingEndSeconds",
+                 COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+                 COALESCE(e."badge_novo", false) AS "badgeNovo",
+                 COALESCE(e."badge_final", false) AS "badgeFinal",
+                 e."published",
+                 e."publishedAt",
+                 e."createdAt",
+                 e."updatedAt"
+               FROM "catalog_episode" e
+               LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+               WHERE e."animeId" = ANY($1::text[])
+                 AND e."published" = true
+                 AND (a."id" IS NULL OR a."archived_at" IS NULL)
+               ORDER BY e."seasonNumber" ASC, e."number" ASC;`,
           [candidateIds],
         ),
         sql.query<CatalogSeasonItem>(
-          `SELECT
-             "animeId",
-             "number",
-             "title",
-             "position",
-             "createdAt"
-           FROM "catalog_season"
-           WHERE "animeId" = ANY($1::text[])
-           ORDER BY "position" ASC, "number" ASC;`,
+          wantUnpublished
+            ? `SELECT
+                 s."animeId",
+                 s."number",
+                 s."title",
+                 s."position",
+                 s."createdAt"
+               FROM "catalog_season" s
+               WHERE s."animeId" = ANY($1::text[])
+               ORDER BY s."position" ASC, s."number" ASC;`
+            : `SELECT
+                 s."animeId",
+                 s."number",
+                 s."title",
+                 s."position",
+                 s."createdAt"
+               FROM "catalog_season" s
+               LEFT JOIN "catalog_anime" a ON a."id" = s."animeId"
+               WHERE s."animeId" = ANY($1::text[])
+                 AND (a."id" IS NULL OR a."archived_at" IS NULL)
+               ORDER BY s."position" ASC, s."number" ASC;`,
           [candidateIds],
         ),
       ]);

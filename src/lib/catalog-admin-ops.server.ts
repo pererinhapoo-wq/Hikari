@@ -888,22 +888,8 @@ export async function executeAdminArchiveCatalogAnime(
       [target.id, historyJson],
     );
 
-    const epRows = await tx.query<{ id: string }>(
-      `DELETE FROM "catalog_episode"
-       WHERE "animeId" = $1
-       RETURNING "id";`,
-      [target.id],
-    );
-    const deletedEpIds = epRows.map((e) => e.id);
-    if (deletedEpIds.length > 0) {
-      await tx.query(
-        `DELETE FROM "episode_sources" WHERE "episode_id" = ANY($1);`,
-        [deletedEpIds],
-      );
-    }
-    await tx.query(`DELETE FROM "catalog_season" WHERE "animeId" = $1;`, [
-      target.id,
-    ]);
+    // Preservar temporadas, episódios e episode_sources durante o arquivamento lógico
+    // para que IDs originais, URLs e estado published sobrevivam intactos à reativação.
     await tx.query(
       `DELETE FROM "catalog_airing_schedule" WHERE "animeId" = $1;`,
       [target.id],

@@ -273,6 +273,10 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
     );
     await executeAdminArchiveCatalogAnime(aid);
     await executeAdminUpsertCatalogAnime({ id: aid, title: "Test 2", format: "TV" });
+    const preserved = await sql<{ id: string }>`SELECT "id" FROM "catalog_episode" WHERE "id" = 'ep-old-2'`;
+    assert.equal(preserved.length, 1);
+    // Simula exclusão individual explícita do episódio antes da recriação manual com novo ID
+    await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = 'ep-old-2';`);
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title")
        VALUES ('ep-new-2', $1, 1, 1, 'New Ep');`,
@@ -303,6 +307,9 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
     );
     await executeAdminArchiveCatalogAnime(aid);
     await executeAdminUpsertCatalogAnime({ id: aid, title: "Test 3", format: "TV" });
+    const preserved = await sql<{ id: string }>`SELECT "id" FROM "catalog_episode" WHERE "id" = 'ep-old-3'`;
+    assert.equal(preserved.length, 1);
+    await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = 'ep-old-3';`);
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title")
        VALUES ('ep-new-3', $1, 1, 1, 'New');`,
@@ -735,6 +742,9 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
     );
     await executeAdminArchiveCatalogAnime(aid);
     await executeAdminUpsertCatalogAnime({ id: aid, title: "Test 24", format: "TV" });
+    const preserved = await sql<{ id: string }>`SELECT "id" FROM "catalog_episode" WHERE "id" = 'ep-old-24'`;
+    assert.equal(preserved.length, 1);
+    await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = 'ep-old-24';`);
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title")
        VALUES ('ep-new-24', $1, 1, 1, 'New 24');`,
@@ -759,6 +769,9 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
     );
     await executeAdminArchiveCatalogAnime(aid);
     await executeAdminUpsertCatalogAnime({ id: aid, title: "Test 25", format: "TV" });
+    const preserved = await sql<{ id: string }>`SELECT "id" FROM "catalog_episode" WHERE "id" = 'ep-orig-25'`;
+    assert.equal(preserved.length, 1);
+    await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = 'ep-orig-25';`);
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title")
        VALUES ('ep-recreated-25', $1, 1, 1, 'Recreated');`,
