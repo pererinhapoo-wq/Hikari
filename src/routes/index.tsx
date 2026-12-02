@@ -31,6 +31,7 @@ import { Hero } from "@/components/hero";
 import { AnimeRow } from "@/components/anime-row";
 import { TodayEpisodesSection } from "@/components/today-episodes-section";
 import { RecentEpisodesSection } from "@/components/recent-episodes-section";
+import { HomeRecentlyAddedSection } from "@/components/home-recently-added-section";
 import {
   getRecentEpisodesSection,
   resolvePublicRecentEpisodes,
@@ -486,18 +487,8 @@ function Home() {
         </SectionReveal>
       )}
 
-      {/* 4. Animes Recém-Adicionados (fonte pública do servidor; renderiza quando há itens elegíveis) */}
-      {recentlyAddedAnimes.length > 0 && (
-        <SectionReveal minHeight="260px" rootMargin="300px 0px" lazy={false}>
-          <AnimeRow
-            title="Animes Recém-Adicionados"
-            items={recentlyAddedAnimes}
-            showBookmark={false}
-            showRank={false}
-            priorityCount={0}
-          />
-        </SectionReveal>
-      )}
+      {/* 4. Animes Recém-Adicionados — Nova seção dedicada */}
+      <HomeRecentlyAddedSection initialItems={recentlyAddedAnimes} />
 
       {/* 5. Animes da Temporada */}
       <SeasonAnimeRow
