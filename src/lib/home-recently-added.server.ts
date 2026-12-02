@@ -3,6 +3,7 @@ import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
+  BLOCKED_ANILIST_IDS,
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
   getSharedPublicVisibilityEpoch,
@@ -54,6 +55,7 @@ export interface HomeRecentlyAddedDbRow {
   duplicateOfId: string | null;
   hasEpisode: boolean;
   hasDubbedEpisode: boolean;
+  lastPublishedAt?: string | Date | null;
   createdAt: string | Date | null;
   updatedAt: string | Date | null;
 }
@@ -149,6 +151,7 @@ export function mapRecentlyAddedDbRowToSlim(
     row.titleNative?.trim() ||
     "Anime";
 
+  const lastPublishedAtMs = toTimestampMs(row.lastPublishedAt);
   const updatedAtMs = toTimestampMs(row.updatedAt);
   const createdAtMs = toTimestampMs(row.createdAt);
 
@@ -180,7 +183,7 @@ export function mapRecentlyAddedDbRowToSlim(
     year: row.year ?? null,
     trailerId: row.trailerId?.trim() || null,
     source: "local",
-    catalogUpdatedAt: updatedAtMs || createdAtMs || undefined,
+    catalogUpdatedAt: lastPublishedAtMs || updatedAtMs || createdAtMs || undefined,
     serverCatalogId: row.id,
     hasEpisode: Boolean(row.hasEpisode),
     isDubbed: Boolean(row.hasDubbedEpisode),
@@ -231,8 +234,11 @@ export async function queryHomeRecentlyAddedFromDb(
       visCtxOverride ??
       (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
 
-    const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 2;
+    const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 3;
     const dubbedCondition = buildEpisodeDubbedSqlCondition("e", "cs", "a");
+    const effectiveBlockedAnilistIds = Array.from(
+      new Set([...BLOCKED_ANILIST_IDS, ...visCtx.blockedAnilistIds]),
+    );
 
     const runQuery = async (includeVisibilityCols: boolean) => {
       const params: unknown[] = [sqlFetchLimit];
@@ -242,16 +248,32 @@ export async function queryHomeRecentlyAddedFromDb(
         visConds.push(
           `COALESCE(UPPER(BTRIM(a."country_of_origin")), '') <> 'CN'`,
         );
+        visConds.push(
+          `(dup_a."id" IS NULL OR (dup_a."archived_at" IS NULL AND COALESCE(dup_a."hidden", false) = false AND COALESCE(UPPER(BTRIM(dup_a."country_of_origin")), '') <> 'CN'))`,
+        );
       }
       if (visCtx.blockedCatalogIds.size > 0) {
         params.push(Array.from(visCtx.blockedCatalogIds));
-        visConds.push(`NOT (a."id" = ANY($${params.length}::text[]))`);
+        const idx = params.length;
+        visConds.push(`NOT (a."id" = ANY($${idx}::text[]))`);
+        visConds.push(`NOT (e."animeId" = ANY($${idx}::text[]))`);
+        if (includeVisibilityCols) {
+          visConds.push(
+            `(NULLIF(BTRIM(COALESCE(a."duplicate_of_id", '')), '') IS NULL OR NOT (BTRIM(a."duplicate_of_id") = ANY($${idx}::text[])))`,
+          );
+        }
       }
-      if (visCtx.blockedAnilistIds.size > 0) {
-        params.push(Array.from(visCtx.blockedAnilistIds));
+      if (effectiveBlockedAnilistIds.length > 0) {
+        params.push(effectiveBlockedAnilistIds);
+        const idx = params.length;
         visConds.push(
-          `(a."anilistId" IS NULL OR NOT (a."anilistId" = ANY($${params.length}::integer[])))`,
+          `(a."anilistId" IS NULL OR NOT (a."anilistId" = ANY($${idx}::integer[])))`,
         );
+        if (includeVisibilityCols) {
+          visConds.push(
+            `(dup_a."anilistId" IS NULL OR NOT (dup_a."anilistId" = ANY($${idx}::integer[])))`,
+          );
+        }
       }
       if (visCtx.blockedMalIds.size > 0) {
         params.push(Array.from(visCtx.blockedMalIds));
@@ -269,61 +291,139 @@ export async function queryHomeRecentlyAddedFromDb(
       const visSql = visConds.length > 0 ? `AND ${visConds.join(" AND ")}` : "";
 
       return sql.query<HomeRecentlyAddedDbRow>(
-        `SELECT
-           a."id",
-           a."title",
-           a."anilistId",
-           a."malId",
-           a."kitsuId",
-           a."titleRomaji",
-           a."titleEnglish",
-           a."titleNative",
-           a."cover",
-           a."banner",
-           a."synopsis",
-           a."format",
-           a."status",
-           a."episodesCount",
-           a."year",
-           a."season",
-           a."genres",
-           a."score",
-           a."trailerId",
+        `WITH resolved_episodes AS (
+           SELECT
+             a."id" AS "animeRowId",
+             COALESCE(e."publishedAt", e."createdAt") AS "effectivePublishedAt",
+             ${dubbedCondition} AS "epIsDubbed"
+           FROM "catalog_episode" e
+           LEFT JOIN "catalog_anime" direct_a
+             ON direct_a."id" = e."animeId"
+           LEFT JOIN "catalog_anime_id_alias" alias_id
+             ON alias_id."old_id" = e."animeId"
+           LEFT JOIN "catalog_anime" alias_a
+             ON alias_id."current_id" IS NOT NULL
+            AND alias_a."id" = alias_id."current_id"
+           INNER JOIN "catalog_anime" a
+             ON a."id" = COALESCE(
+               CASE WHEN direct_a."id" IS NOT NULL AND direct_a."archived_at" IS NULL THEN direct_a."id" END,
+               CASE WHEN alias_a."id" IS NOT NULL AND alias_a."archived_at" IS NULL THEN alias_a."id" END
+             )
+           LEFT JOIN "catalog_season" cs
+             ON cs."animeId" = e."animeId"
+            AND cs."number" = e."seasonNumber"
            ${
              includeVisibilityCols
-               ? `a."country_of_origin" AS "countryOfOrigin",
-           a."duplicate_of_id" AS "duplicateOfId",`
-               : `NULL::text AS "countryOfOrigin",
-           NULL::text AS "duplicateOfId",`
+               ? `LEFT JOIN "catalog_anime" dup_a
+                    ON NULLIF(BTRIM(COALESCE(a."duplicate_of_id", '')), '') IS NOT NULL
+                   AND dup_a."id" = BTRIM(a."duplicate_of_id")`
+               : ""
            }
-           EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             LEFT JOIN "catalog_season" cs
-               ON cs."animeId" = e."animeId"
-              AND cs."number" = e."seasonNumber"
-             WHERE e."animeId" = a."id"
-               AND e."published" = true
-               AND ${PLAYABLE_EPISODE_SQL_CONDITION}
-           ) AS "hasEpisode",
-           EXISTS (
-             SELECT 1
-             FROM "catalog_episode" e
-             LEFT JOIN "catalog_season" cs
-               ON cs."animeId" = e."animeId"
-              AND cs."number" = e."seasonNumber"
-             WHERE e."animeId" = a."id"
-               AND e."published" = true
-               AND ${PLAYABLE_EPISODE_SQL_CONDITION}
-               AND ${dubbedCondition}
-           ) AS "hasDubbedEpisode",
-           a."createdAt",
-           a."updatedAt"
-         FROM "catalog_anime" a
-         WHERE a."archived_at" IS NULL
-           AND COALESCE(a."hidden", false) = false
-           ${visSql}
-         ORDER BY a."updatedAt" DESC NULLS LAST, a."createdAt" DESC NULLS LAST, a."id" ASC
+           WHERE e."published" = true
+             AND ${PLAYABLE_EPISODE_SQL_CONDITION}
+             AND a."archived_at" IS NULL
+             AND COALESCE(a."hidden", false) = false
+             ${visSql}
+         ),
+         grouped_by_anime AS (
+           SELECT
+             "animeRowId",
+             MAX("effectivePublishedAt") AS "lastPublishedAt",
+             BOOL_OR("epIsDubbed") AS "hasDubbedEpisode"
+           FROM resolved_episodes
+           GROUP BY "animeRowId"
+         ),
+         canonical_ranked AS (
+           SELECT
+             a."id",
+             a."title",
+             a."anilistId",
+             a."malId",
+             a."kitsuId",
+             a."titleRomaji",
+             a."titleEnglish",
+             a."titleNative",
+             a."cover",
+             a."banner",
+             a."synopsis",
+             a."format",
+             a."status",
+             a."episodesCount",
+             a."year",
+             a."season",
+             a."genres",
+             a."score",
+             a."trailerId",
+             ${
+               includeVisibilityCols
+                 ? `a."country_of_origin" AS "countryOfOrigin",
+             a."duplicate_of_id" AS "duplicateOfId",`
+                 : `NULL::text AS "countryOfOrigin",
+             NULL::text AS "duplicateOfId",`
+             }
+             true AS "hasEpisode",
+             g."hasDubbedEpisode",
+             g."lastPublishedAt",
+             a."createdAt",
+             a."updatedAt",
+             ROW_NUMBER() OVER (
+               PARTITION BY COALESCE(
+                 CASE WHEN a."anilistId" IS NOT NULL THEN 'anilist:' || a."anilistId"::text END,
+                 CASE WHEN a."malId" IS NOT NULL THEN 'mal:' || a."malId"::text END,
+                 CASE WHEN a."kitsuId" IS NOT NULL THEN 'kitsu:' || a."kitsuId"::text END,
+                 ${
+                   includeVisibilityCols
+                     ? `CASE WHEN dup_a."anilistId" IS NOT NULL THEN 'anilist:' || dup_a."anilistId"::text END,
+                 CASE WHEN dup_a."malId" IS NOT NULL THEN 'mal:' || dup_a."malId"::text END,
+                 CASE WHEN dup_a."kitsuId" IS NOT NULL THEN 'kitsu:' || dup_a."kitsuId"::text END,
+                 NULLIF(BTRIM(COALESCE(a."duplicate_of_id", '')), ''),`
+                     : ""
+                 }
+                 a."id"
+               ), g."hasDubbedEpisode"
+               ORDER BY g."lastPublishedAt" DESC NULLS LAST, a."updatedAt" DESC NULLS LAST, a."id" ASC
+             ) AS "canonical_rn"
+           FROM grouped_by_anime g
+           INNER JOIN "catalog_anime" a
+             ON a."id" = g."animeRowId"
+           ${
+             includeVisibilityCols
+               ? `LEFT JOIN "catalog_anime" dup_a
+                    ON NULLIF(BTRIM(COALESCE(a."duplicate_of_id", '')), '') IS NOT NULL
+                   AND dup_a."id" = BTRIM(a."duplicate_of_id")`
+               : ""
+           }
+         )
+         SELECT
+           "id",
+           "title",
+           "anilistId",
+           "malId",
+           "kitsuId",
+           "titleRomaji",
+           "titleEnglish",
+           "titleNative",
+           "cover",
+           "banner",
+           "synopsis",
+           "format",
+           "status",
+           "episodesCount",
+           "year",
+           "season",
+           "genres",
+           "score",
+           "trailerId",
+           "countryOfOrigin",
+           "duplicateOfId",
+           "hasEpisode",
+           "hasDubbedEpisode",
+           "lastPublishedAt",
+           "createdAt",
+           "updatedAt"
+         FROM canonical_ranked
+         WHERE "canonical_rn" = 1
+         ORDER BY "lastPublishedAt" DESC NULLS LAST, "updatedAt" DESC NULLS LAST, "id" ASC
          LIMIT $1;`,
         params,
       );

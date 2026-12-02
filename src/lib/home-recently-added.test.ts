@@ -191,54 +191,78 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     assert.equal(res.items[0]?.id, id, "Anime recém-cadastrado deve aparecer no topo");
   });
 
-  it("4. Anime atualizado recentemente (updatedAt mais recente) retorna ao topo", async () => {
+  it("4. Ordenação usa publishedAt do episódio mais recente (não updatedAt/createdAt do anime) e nova publicação volta ao topo", async () => {
     const sql = await getSql();
-    const idOld = `rec-old-${runId}`;
-    const idUpdated = `rec-upd-${runId}`;
-    testAnimeIds.push(idOld, idUpdated);
-    const epOld = `ep-old-${runId}`;
-    const epUpd = `ep-upd-${runId}`;
-    testEpisodeIds.push(epOld, epUpd);
+    const idOldCatalogNewEp = `rec-old-newep-${runId}`;
+    const idNewCatalogOldEp = `rec-new-oldep-${runId}`;
+    testAnimeIds.push(idOldCatalogNewEp, idNewCatalogOldEp);
+    const epOlderAnimeFirst = `ep-old-1-${runId}`;
+    const epNewerAnime = `ep-new-1-${runId}`;
+    const epOlderAnimeSecond = `ep-old-2-${runId}`;
+    testEpisodeIds.push(epOlderAnimeFirst, epNewerAnime, epOlderAnimeSecond);
 
     await executeAdminUpsertCatalogAnime({
-      id: idOld,
-      title: `Antigo ${runId}`,
+      id: idOldCatalogNewEp,
+      title: `Antigo Com Ep Novo ${runId}`,
       anilistId: 980003,
       countryOfOrigin: "JP",
       seasons: [{ number: 1, title: "Temporada 1" }],
     });
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
-       VALUES ($1, $2, 1, 1, 'Ep', 'https://cdn.example.com/old.mp4', true, CURRENT_TIMESTAMP);`,
-      [epOld, idOld],
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/old-1.mp4', true, NOW() + INTERVAL '10 minutes');`,
+      [epOlderAnimeFirst, idOldCatalogNewEp],
     );
     await sql.query(
-      `UPDATE "catalog_anime" SET "updatedAt" = NOW() - INTERVAL '10 days' WHERE "id" = $1;`,
-      [idOld],
+      `UPDATE "catalog_anime" SET "createdAt" = NOW() - INTERVAL '30 days', "updatedAt" = NOW() - INTERVAL '30 days' WHERE "id" = $1;`,
+      [idOldCatalogNewEp],
     );
 
     await executeAdminUpsertCatalogAnime({
-      id: idUpdated,
-      title: `Atualizado ${runId}`,
+      id: idNewCatalogOldEp,
+      title: `Novo Com Ep Mais Antigo ${runId}`,
       anilistId: 980004,
       countryOfOrigin: "JP",
       seasons: [{ number: 1, title: "Temporada 1" }],
     });
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
-       VALUES ($1, $2, 1, 1, 'Ep', 'https://cdn.example.com/upd.mp4', true, CURRENT_TIMESTAMP);`,
-      [epUpd, idUpdated],
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/new-1.mp4', true, NOW() + INTERVAL '20 minutes');`,
+      [epNewerAnime, idNewCatalogOldEp],
     );
-    await sql.query(`UPDATE "catalog_anime" SET "updatedAt" = NOW() WHERE "id" = $1;`, [
-      idUpdated,
+    await sql.query(`UPDATE "catalog_anime" SET "updatedAt" = NOW() + INTERVAL '20 minutes' WHERE "id" = $1;`, [
+      idNewCatalogOldEp,
     ]);
 
-    const res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
+    let res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
     assert.equal(res.status, "success");
-    assert.equal(res.items[0]?.id, idUpdated, "Anime com updatedAt mais recente deve voltar ao topo");
+    const posNewerFirst = res.items.findIndex((i) => i.id === idNewCatalogOldEp);
+    const posOlderFirst = res.items.findIndex((i) => i.id === idOldCatalogNewEp);
+    assert.ok(posNewerFirst !== -1 && posOlderFirst !== -1);
+    assert.ok(posNewerFirst < posOlderFirst, "Anime com episódio publicado mais recentemente vem antes");
+
+    // Mesmo mantendo updatedAt antigo no cadastro do anime, publicar episódio mais recente volta o anime ao topo
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 2, 'Ep 2', 'https://cdn.example.com/old-2.mp4', true, NOW() + INTERVAL '40 minutes');`,
+      [epOlderAnimeSecond, idOldCatalogNewEp],
+    );
+
+    res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
+    assert.equal(res.status, "success");
+    assert.equal(
+      res.items[0]?.id,
+      idOldCatalogNewEp,
+      "Nova publicação de episódio deve retornar o anime antigo ao topo mesmo sem alterar updatedAt do anime",
+    );
+    assert.equal(
+      res.items.filter((i) => i.id === idOldCatalogNewEp).length,
+      1,
+      "Múltiplos episódios do mesmo anime não devem duplicar o card",
+    );
   });
 
-  it("5. Ordenação utiliza updatedAt DESC, createdAt DESC e ID determinístico", async () => {
+  it("5. Ordenação utiliza lastPublishedAt DESC, updatedAt DESC e ID determinístico", async () => {
     const sql = await getSql();
     const res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
     assert.ok(Array.isArray(res.items));
@@ -250,27 +274,55 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     assert.ok(res.items.length <= 18, "Máximo de 18 itens permitidos");
   });
 
-  it("7. Anime recém-cadastrado sem episódios publicados aparece em Recém-Adicionados com hasEpisode: false", async () => {
+  it("7. Anime sem episódios publicados, apenas com rascunho (published=false) ou fonte inválida não aparece", async () => {
     const sql = await getSql();
-    const id = `rec-noep-${runId}`;
-    testAnimeIds.push(id);
+    const idNoEp = `rec-noep-${runId}`;
+    const idDraft = `rec-draft-${runId}`;
+    const idBlockedSrc = `rec-badsrc-${runId}`;
+    testAnimeIds.push(idNoEp, idDraft, idBlockedSrc);
+    const epDraft = `ep-draft-${runId}`;
+    const epBadSrc = `ep-badsrc-${runId}`;
+    testEpisodeIds.push(epDraft, epBadSrc);
 
     await executeAdminUpsertCatalogAnime({
-      id,
-      title: `Sem Ep Publicado ${runId}`,
+      id: idNoEp,
+      title: `Sem Ep ${runId}`,
       anilistId: 980005,
       countryOfOrigin: "JP",
       seasons: [{ number: 1, title: "Temporada 1" }],
     });
+    await executeAdminUpsertCatalogAnime({
+      id: idDraft,
+      title: `Rascunho ${runId}`,
+      anilistId: 980016,
+      countryOfOrigin: "JP",
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Ep Draft', 'https://cdn.example.com/draft.mp4', false, NULL);`,
+      [epDraft, idDraft],
+    );
+    await executeAdminUpsertCatalogAnime({
+      id: idBlockedSrc,
+      title: `Fonte Bloqueada ${runId}`,
+      anilistId: 980017,
+      countryOfOrigin: "JP",
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Ep BadSrc', 'https://www.crunchyroll.com/watch/bad', true, CURRENT_TIMESTAMP);`,
+      [epBadSrc, idBlockedSrc],
+    );
 
     const res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
-    assert.equal(res.status, "success");
-    const found = res.items.find((a) => a.id === id);
-    assert.ok(found);
-    assert.equal(found.hasEpisode, false);
+    assert.equal(res.items.some((a) => a.id === idNoEp), false);
+    assert.equal(res.items.some((a) => a.id === idDraft), false);
+    assert.equal(res.items.some((a) => a.id === idBlockedSrc), false);
   });
 
-  it("17. Anime recém-cadastrado sem episódios que recebe seu primeiro episódio publicado continua elegível e atualiza hasEpisode para true", async () => {
+  it("17. Anime sem episódios não aparece antes da publicação e entra no topo assim que recebe o primeiro episódio publicado", async () => {
     const sql = await getSql();
     const id = `rec-first-ep-${runId}`;
     testAnimeIds.push(id);
@@ -285,24 +337,23 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
       seasons: [{ number: 1, title: "Temporada 1" }],
     });
 
-    // Check before publishing episode (appears with hasEpisode: false)
+    // Before publishing episode: must NOT appear
     let res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
-    let found = res.items.find((a) => a.id === id);
-    assert.ok(found);
-    assert.equal(found.hasEpisode, false);
+    assert.equal(res.items.some((a) => a.id === id), false);
 
-    // Publish first episode
+    // Publish first episode with explicit recent publishedAt
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
-       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/ep1.mp4', true, CURRENT_TIMESTAMP);`,
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/ep1.mp4', true, NOW() + INTERVAL '50 minutes');`,
       [epId, id],
     );
 
-    // Check after publishing episode (remains in Recém-Adicionados with hasEpisode: true)
+    // After publishing episode: appears at the top with hasEpisode: true
     res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
-    found = res.items.find((a) => a.id === id);
+    const found = res.items.find((a) => a.id === id);
     assert.ok(found);
     assert.equal(found.hasEpisode, true);
+    assert.equal(res.items[0]?.id, id);
   });
 
   it("8. Anime com episódio publicado e fonte reproduzível aparece", async () => {
@@ -576,5 +627,65 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     assert.equal(res.status, "error");
     assert.equal(res.items.length, 0);
     assert.equal(res.errorCode, "DB_QUERY_ERROR");
+  });
+
+  it("18. Publicação de episódio invalida L1 e Redis e exibe o anime na leitura em cache subsequente", async () => {
+    const mockRedis = new MockRecentlyAddedRedis();
+    const sql = await getSql();
+    const id = `rec-cache-pub-${runId}`;
+    const epId = `ep-cache-pub-${runId}`;
+    testAnimeIds.push(id);
+    testEpisodeIds.push(epId);
+
+    await executeAdminUpsertCatalogAnime({
+      id,
+      title: `Cache Publish ${runId}`,
+      anilistId: 980018,
+      countryOfOrigin: "JP",
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    const writes: Promise<unknown>[] = [];
+    const beforePublish = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      redisOverride: mockRedis,
+      scheduleWrite: (p) => {
+        writes.push(p);
+      },
+    });
+    assert.equal(beforePublish.items.some((i) => i.id === id), false);
+    await Promise.all(writes);
+
+    // Warm L1 hit before publish does not contain the anime yet
+    const warmHit = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      redisOverride: mockRedis,
+    });
+    assert.equal(warmHit.items.some((i) => i.id === id), false);
+
+    // Publish episode + trigger cache invalidation
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/cache-pub.mp4', true, NOW() + INTERVAL '60 minutes');`,
+      [epId, id],
+    );
+    await invalidateHomeRecentlyAddedCacheAsync({ redisOverride: mockRedis });
+
+    const writesAfter: Promise<unknown>[] = [];
+    const afterPublish = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      redisOverride: mockRedis,
+      scheduleWrite: (p) => {
+        writesAfter.push(p);
+      },
+    });
+    await Promise.all(writesAfter);
+
+    assert.equal(afterPublish.status, "success");
+    assert.equal(
+      afterPublish.items[0]?.id,
+      id,
+      "Anime com episódio recém-publicado deve ir direto ao topo após invalidação de cache",
+    );
   });
 });

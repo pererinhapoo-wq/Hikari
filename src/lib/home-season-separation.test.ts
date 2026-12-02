@@ -228,13 +228,16 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
       sqlOverride: sql,
       bypassCache: true,
     });
-    assert.equal(recentRes.status, "success");
-    const recentNull = recentRes.items.find((i) => i.id === idNoSeason);
-    const recentPast = recentRes.items.find((i) => i.id === idPastSeason);
-    assert.ok(recentNull, "Anime sem episódio e sem temporada deve aparecer em Recém-Adicionados");
-    assert.equal(recentNull.hasEpisode, false);
-    assert.ok(recentPast, "Anime sem episódio e de temporada passada deve aparecer em Recém-Adicionados");
-    assert.equal(recentPast.hasEpisode, false);
+    assert.equal(
+      recentRes.items.some((i) => i.id === idNoSeason),
+      false,
+      "Anime sem episódio publicado não deve aparecer em Recém-Adicionados",
+    );
+    assert.equal(
+      recentRes.items.some((i) => i.id === idPastSeason),
+      false,
+      "Anime de temporada passada sem episódio publicado não deve aparecer em Recém-Adicionados",
+    );
 
     const index = buildCatalogIndexFromRows([
       {
@@ -324,7 +327,7 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
 
     await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
-       VALUES ($1, $2, 1, 1, 'Episódio 1', 'https://cdn.example.com/first-ep.mp4', true, CURRENT_TIMESTAMP);`,
+       VALUES ($1, $2, 1, 1, 'Episódio 1', 'https://cdn.example.com/first-ep.mp4', true, NOW() + INTERVAL '5 minutes');`,
       [epId, idNoSeason],
     );
 
@@ -333,7 +336,7 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
       bypassCache: true,
     });
     const foundRecent = recentRes.items.find((i) => i.id === idNoSeason);
-    assert.ok(foundRecent);
+    assert.ok(foundRecent, "Anime antigo/sem temporada entra em Recém-Adicionados ao receber episódio publicado");
     assert.equal(foundRecent.hasEpisode, true);
 
     const epsRes = await executeGetHomePublicEpisodes({ sqlOverride: sql });
@@ -965,5 +968,119 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
     for (const item of fallback.season) {
       assert.equal(matchesAnimeSeasonYear(item, cur.season, cur.year), true);
     }
+  });
+
+  it("11. Turso: ordenação por última publicação de episódio, retorno ao topo, deduplicação de episódios/aliases e bloqueio de rascunho/fonte inválida", async () => {
+    const client = createClient({ url: ":memory:" });
+    tursoClients.push(client);
+    await ensureTursoCatalogSchema({ clientOverride: client });
+
+    // 1. Anime da temporada atual com ep antigo
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "season", "year", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, ?, ?, 'JP', 0, '2026-03-01T00:00:00.000Z', '2026-03-01T00:00:00.000Z')`,
+      args: ["turso-season-1", "Season Anime", 500001, cur.season, cur.year],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 1, 'Ep 1', 'https://cdn.example.com/s1.mp4', 1, '2026-03-05T10:00:00.000Z', '2026-03-05T10:00:00.000Z')`,
+      args: ["ep-ts-1", "turso-season-1"],
+    });
+
+    // 2. Anime antigo fora de temporada com 2 episódios e createdAt antigo, mas ep2 mais recente que todos
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "season", "year", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, ?, ?, 'JP', 0, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z')`,
+      args: ["turso-old-1", "Classic Anime", 500002, "WINTER", 2020],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 1, 'Ep 1', 'https://cdn.example.com/o1.mp4', 1, '2026-03-01T10:00:00.000Z', '2026-03-01T10:00:00.000Z')`,
+      args: ["ep-to-1", "turso-old-1"],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 2, 'Ep 2', 'https://cdn.example.com/o2.mp4', 1, '2026-03-10T10:00:00.000Z', '2026-03-10T10:00:00.000Z')`,
+      args: ["ep-to-2", "turso-old-1"],
+    });
+
+    // 3. Anime novo cadastrado SEM episódio publicado (updatedAt muito novo!) -> NÃO deve aparecer
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "season", "year", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, ?, ?, 'JP', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+      args: ["turso-no-ep", "No Ep Show", 500003, cur.season, cur.year],
+    });
+
+    // 4. Anime com episódio apenas draft (published=0) e anime com URL bloqueada -> NÃO devem aparecer
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, 'JP', 0, '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z')`,
+      args: ["turso-draft", "Draft Only", 500004],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 1, 'Draft', 'https://cdn.example.com/d.mp4', 0, NULL, '2026-11-01T00:00:00.000Z')`,
+      args: ["ep-td-1", "turso-draft"],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, 'JP', 0, '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z')`,
+      args: ["turso-badsrc", "Blocked Src", 500005],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 1, 'Bad', 'https://www.netflix.com/watch/123', 1, '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z')`,
+      args: ["ep-tb-1", "turso-badsrc"],
+    });
+
+    // 5. Anime alias-linked (episódio ligado ao old_id arquivado) -> deve resolver e aparecer
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "country_of_origin", "hidden", "archived_at", "createdAt", "updatedAt")
+            VALUES (?, ?, NULL, 'JP', 0, '2025-06-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z', '2024-01-01T00:00:00.000Z')`,
+      args: ["turso-aliased-old", "Aliased Anime Old"],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "country_of_origin", "hidden", "createdAt", "updatedAt")
+            VALUES (?, ?, ?, 'JP', 0, '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z')`,
+      args: ["turso-aliased-cur", "Aliased Anime", 500006],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
+            VALUES (?, ?, ?)`,
+      args: ["turso-aliased-old", "turso-aliased-cur", 500006],
+    });
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 1, 'Alias Ep', 'https://cdn.example.com/alias.mp4', 1, '2026-03-07T10:00:00.000Z', '2026-03-07T10:00:00.000Z')`,
+      args: ["ep-tal-1", "turso-aliased-old"],
+    });
+
+    let res = await getTursoHomeRecentlyAdded({
+      clientOverride: client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      bypassCache: true,
+    });
+    assert.equal(res.status, "success");
+    assert.deepEqual(
+      res.items.map((i) => i.id),
+      ["turso-old-1", "turso-aliased-cur", "turso-season-1"],
+    );
+
+    // Nova publicação em turso-season-1 deve movê-lo de volta ao topo
+    await client.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+            VALUES (?, ?, 1, 2, 'Ep 2', 'https://cdn.example.com/s2.mp4', 1, '2026-03-15T10:00:00.000Z', '2026-03-15T10:00:00.000Z')`,
+      args: ["ep-ts-2", "turso-season-1"],
+    });
+
+    res = await getTursoHomeRecentlyAdded({
+      clientOverride: client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      bypassCache: true,
+    });
+    assert.deepEqual(
+      res.items.map((i) => i.id),
+      ["turso-season-1", "turso-old-1", "turso-aliased-cur"],
+    );
   });
 });

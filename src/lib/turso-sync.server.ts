@@ -3514,6 +3514,25 @@ export async function syncCatalogNeonToTurso(
             );
           }
         }),
+        import("@/lib/home-recently-added.server").then(async (recentMod) => {
+          recentMod.invalidateHomeRecentlyAddedLocalCache();
+          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
+            await recentMod.invalidateHomeRecentlyAddedCacheAsync({
+              redisOverride: options?.cacheInvalidationRedisOverride,
+              sourceScope: "turso",
+            });
+          }
+        }),
+        import("@/lib/home-episodes").then(async (epMod) => {
+          epMod.invalidateHomePublicEpisodesLocalCache();
+          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
+            await epMod.invalidateHomePublicEpisodesCacheAsync({
+              skipHeroAndTrending: true,
+              redisOverride: options?.cacheInvalidationRedisOverride,
+              sourceScope: "turso",
+            });
+          }
+        }),
       ]);
     }
 

@@ -21,6 +21,7 @@ import {
 import { getSql } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
+import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";
 import { findCanonicalCatalogAnime, getAllAliasIdsForCanonical } from "@/lib/anime-identity";
 
@@ -76,6 +77,7 @@ async function invalidateCachesForEpisodeSource(
 
       await invalidateCatalogEpisodesCacheAsync(...allIds);
       await invalidateHomePublicEpisodesCacheAsync();
+      await invalidateHomeRecentlyAddedCacheAsync();
       await invalidateServerCatalogCachesAsync(canonicalId, {
         anilistId: matched?.anilistId,
         malId: matched?.malId,
@@ -86,6 +88,7 @@ async function invalidateCachesForEpisodeSource(
     }
 
     await invalidateHomePublicEpisodesCacheAsync();
+    await invalidateHomeRecentlyAddedCacheAsync();
   } catch (err) {
     console.warn("[api/episode-sources] Falha ao invalidar cache após alteração de fonte:", err);
   }

@@ -3001,9 +3001,9 @@ export async function searchTursoCatalogAnimes(
 
 /**
  * Consulta "Animes Recém-Adicionados" da Home no Turso:
- * inclui animes ativos e visíveis (`hidden = 0`, não arquivados, não CN, não bloqueados),
- * independentemente de já terem episódios publicados ou da temporada atual,
- * ordenados por `updatedAt DESC, createdAt DESC, id ASC`.
+ * inclui exclusivamente animes públicos ativos com pelo menos 1 episódio publicado e reproduzível,
+ * agrupados por identidade canônica + modo de áudio (Legendado vs Dublado) e ordenados pela
+ * data efetiva mais recente de publicação de episódio (`COALESCE(publishedAt, createdAt) DESC`).
  */
 export async function getTursoHomeRecentlyAdded(
   options?: TursoCatalogReadOptions,
@@ -3014,6 +3014,9 @@ export async function getTursoHomeRecentlyAdded(
     const queryOpts = toQueryOpts(options);
     const visFilter = buildTursoVisibilitySqlFilter(visCtx, {
       animeAlias: "a",
+      episodeAlias: "e",
+      aliasIdAlias: "alias_id",
+      targetAnimeAlias: "a_alias",
       includeOriginCol: true,
       checkDuplicateTarget: true,
     });
@@ -3022,33 +3025,137 @@ export async function getTursoHomeRecentlyAdded(
         ? `AND ${visFilter.conditions.join(" AND ")}`
         : "";
 
+    const resolvedEpisodesCte = `resolved_episodes AS (
+      SELECT
+        a."id" AS "animeRowId",
+        COALESCE(NULLIF(TRIM(COALESCE(e."publishedAt", '')), ''), e."createdAt") AS "effectivePublishedAt",
+        ${SQLITE_EPISODE_DUBBED_EXPR} AS "epIsDubbed",
+        CASE WHEN e."animeId" = a."id" THEN 1 ELSE 0 END AS "isDirectEp"
+      FROM "catalog_episode" e
+      LEFT JOIN "catalog_anime" direct_a
+        ON direct_a."id" = e."animeId"
+      LEFT JOIN "catalog_anime_id_alias" alias_id
+        ON alias_id."old_id" = e."animeId"
+      LEFT JOIN "catalog_anime" a_alias
+        ON alias_id."current_id" IS NOT NULL
+       AND a_alias."id" = alias_id."current_id"
+      INNER JOIN "catalog_anime" a
+        ON a."id" = COALESCE(
+          CASE WHEN direct_a."id" IS NOT NULL AND direct_a."archived_at" IS NULL THEN direct_a."id" END,
+          CASE WHEN a_alias."id" IS NOT NULL AND a_alias."archived_at" IS NULL THEN a_alias."id" END
+        )
+      LEFT JOIN "catalog_season" s
+        ON s."animeId" = e."animeId"
+       AND s."number" = e."seasonNumber"
+      LEFT JOIN "catalog_anime" dup_a
+        ON NULLIF(TRIM(COALESCE(a."duplicate_of_id", '')), '') IS NOT NULL
+       AND dup_a."id" = TRIM(a."duplicate_of_id")
+      WHERE e."published" = 1
+        AND a."archived_at" IS NULL
+        AND COALESCE(a."hidden", 0) = 0
+        AND ${SQLITE_PLAYABLE_EPISODE_CONDITION}
+        AND (dup_a."id" IS NULL OR (dup_a."archived_at" IS NULL AND COALESCE(dup_a."hidden", 0) = 0))
+        ${visSql}
+    )`;
+
+    const groupedByAnimeCte = `grouped_by_anime AS (
+      SELECT
+        "animeRowId",
+        MAX("effectivePublishedAt") AS "lastPublishedAt",
+        MAX("epIsDubbed") AS "hasDubbedEpisode",
+        MAX("isDirectEp") AS "hasDirectEpisode"
+      FROM resolved_episodes
+      GROUP BY "animeRowId"
+    )`;
+
+    const canonicalRankedCte = `canonical_ranked AS (
+      SELECT
+        ${TURSO_PUBLIC_ANIME_COLUMNS},
+        g."lastPublishedAt",
+        g."hasDubbedEpisode",
+        g."hasDirectEpisode",
+        ROW_NUMBER() OVER (
+          PARTITION BY COALESCE(
+            CASE WHEN a."anilistId" IS NOT NULL THEN 'anilist:' || CAST(a."anilistId" AS TEXT) END,
+            CASE WHEN a."malId" IS NOT NULL THEN 'mal:' || CAST(a."malId" AS TEXT) END,
+            CASE WHEN a."kitsuId" IS NOT NULL THEN 'kitsu:' || CAST(a."kitsuId" AS TEXT) END,
+            CASE WHEN dup_a."anilistId" IS NOT NULL THEN 'anilist:' || CAST(dup_a."anilistId" AS TEXT) END,
+            CASE WHEN dup_a."malId" IS NOT NULL THEN 'mal:' || CAST(dup_a."malId" AS TEXT) END,
+            CASE WHEN dup_a."kitsuId" IS NOT NULL THEN 'kitsu:' || CAST(dup_a."kitsuId" AS TEXT) END,
+            NULLIF(TRIM(COALESCE(a."duplicate_of_id", '')), ''),
+            a."id"
+          ), g."hasDubbedEpisode"
+          ORDER BY
+            CASE WHEN g."lastPublishedAt" IS NULL OR TRIM(g."lastPublishedAt") = '' THEN 1 ELSE 0 END ASC,
+            g."lastPublishedAt" DESC,
+            CASE WHEN a."updatedAt" IS NULL OR TRIM(a."updatedAt") = '' THEN 1 ELSE 0 END ASC,
+            a."updatedAt" DESC,
+            a."id" ASC
+        ) AS "canonical_rn"
+      FROM grouped_by_anime g
+      INNER JOIN "catalog_anime" a
+        ON a."id" = g."animeRowId"
+      LEFT JOIN "catalog_anime" dup_a
+        ON NULLIF(TRIM(COALESCE(a."duplicate_of_id", '')), '') IS NOT NULL
+       AND dup_a."id" = TRIM(a."duplicate_of_id")
+    )`;
+
+    const allCtes = [
+      ...visFilter.cteClauses,
+      resolvedEpisodesCte,
+      groupedByAnimeCte,
+      canonicalRankedCte,
+    ];
+
     const res = await executeTursoQuery(
-      `${visFilter.ctePrefix}SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
-       FROM "catalog_anime" a
-       WHERE a."archived_at" IS NULL
-         AND COALESCE(a."hidden", 0) = 0
-         ${visSql}
-       ORDER BY CASE WHEN a."updatedAt" IS NULL THEN 1 ELSE 0 END ASC,
-                a."updatedAt" DESC,
-                CASE WHEN a."createdAt" IS NULL THEN 1 ELSE 0 END ASC,
-                a."createdAt" DESC,
-                a."id" ASC
+      `WITH ${allCtes.join(",\n")}
+       SELECT
+         "id", "title", "anilistId", "malId", "kitsuId",
+         "titleRomaji", "titleEnglish", "titleNative",
+         "cover", "banner", "synopsis", "format", "status",
+         "episodesCount", "year", "season", "genres", "trailerId",
+         "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
+         "archived_at", "episode_history", "country_of_origin", "duplicate_of_id",
+         "createdAt", "updatedAt",
+         "lastPublishedAt", "hasDubbedEpisode", "hasDirectEpisode"
+       FROM canonical_ranked
+       WHERE "canonical_rn" = 1
+       ORDER BY CASE WHEN "lastPublishedAt" IS NULL OR TRIM("lastPublishedAt") = '' THEN 1 ELSE 0 END ASC,
+                "lastPublishedAt" DESC,
+                CASE WHEN "updatedAt" IS NULL OR TRIM("updatedAt") = '' THEN 1 ELSE 0 END ASC,
+                "updatedAt" DESC,
+                "id" ASC
        LIMIT ?`,
-      [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 2],
+      [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
       queryOpts,
     );
 
     const rawRows = res.rows as unknown as RawTursoAnimeRow[];
     const flagsById = await computeEpisodeFlagsByAnimeIds(rawRows, options, true);
 
-    const mapped = rawRows.map((r) => {
+    const mapped: SlimAnime[] = [];
+    for (const r of rawRows) {
+      const extRow = r as RawTursoAnimeRow & {
+        lastPublishedAt?: unknown;
+        hasDubbedEpisode?: unknown;
+        hasDirectEpisode?: unknown;
+      };
       const id = toStringOrEmpty(r.id);
       const flags = flagsById.get(id);
-      return mapRawAnimeRowToSlim(r, {
-        hasEpisode: Boolean(flags?.hasEpisode),
-        isDubbed: Boolean(flags?.hasDubbedEpisode),
+      const hasDirectEpisode = Number(extRow.hasDirectEpisode ?? 0) === 1;
+      if (hasDirectEpisode && !flags?.hasEpisode) {
+        continue;
+      }
+      const slim = mapRawAnimeRowToSlim(r, {
+        hasEpisode: true,
+        isDubbed: Boolean(flags?.hasDubbedEpisode) || toBool(extRow.hasDubbedEpisode),
       });
-    });
+      const lastPublishedMs = toTimestampMs(extRow.lastPublishedAt);
+      if (lastPublishedMs > 0) {
+        slim.catalogUpdatedAt = lastPublishedMs;
+      }
+      mapped.push(slim);
+    }
 
     const seenIds = new Set<string>();
     const items: SlimAnime[] = [];

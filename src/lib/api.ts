@@ -1153,7 +1153,16 @@ export async function invalidateSelectiveCatalogCachesAsync(
     tasks.push(
       { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
       { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
-      { domain: "home_recently_added", execute: () => invalidateRedisHomeRecentlyAdded(redisOverride) },
+      {
+        domain: "home_recently_added",
+        execute: async () => {
+          const [rNeon, rTurso] = await Promise.all([
+            invalidateRedisHomeRecentlyAdded(redisOverride, "neon"),
+            invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
+          ]);
+          return !rNeon.ok ? rNeon : rTurso;
+        },
+      },
       { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
       { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
@@ -1221,7 +1230,16 @@ export async function invalidateSelectiveCatalogCachesAsync(
       },
       { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
       { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
-      { domain: "home_recently_added", execute: () => invalidateRedisHomeRecentlyAdded(redisOverride) },
+      {
+        domain: "home_recently_added",
+        execute: async () => {
+          const [rNeon, rTurso] = await Promise.all([
+            invalidateRedisHomeRecentlyAdded(redisOverride, "neon"),
+            invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
+          ]);
+          return !rNeon.ok ? rNeon : rTurso;
+        },
+      },
       { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
       { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
