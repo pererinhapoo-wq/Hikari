@@ -270,6 +270,41 @@ describe("Animes Recém-Adicionados públicos (PostgreSQL + Cache + Invalidaçã
     assert.equal(found.hasEpisode, false);
   });
 
+  it("17. Anime recém-cadastrado sem episódios que recebe seu primeiro episódio publicado continua elegível e atualiza hasEpisode para true", async () => {
+    const sql = await getSql();
+    const id = `rec-first-ep-${runId}`;
+    testAnimeIds.push(id);
+    const epId = `ep-first-${runId}`;
+    testEpisodeIds.push(epId);
+
+    await executeAdminUpsertCatalogAnime({
+      id,
+      title: `Primeiro Ep ${runId}`,
+      anilistId: 980015,
+      countryOfOrigin: "JP",
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    // Check before publishing episode (appears with hasEpisode: false)
+    let res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
+    let found = res.items.find((a) => a.id === id);
+    assert.ok(found);
+    assert.equal(found.hasEpisode, false);
+
+    // Publish first episode
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Ep 1', 'https://cdn.example.com/ep1.mp4', true, CURRENT_TIMESTAMP);`,
+      [epId, id],
+    );
+
+    // Check after publishing episode (remains in Recém-Adicionados with hasEpisode: true)
+    res = await executeGetHomeRecentlyAdded({ sqlOverride: sql, bypassCache: true });
+    found = res.items.find((a) => a.id === id);
+    assert.ok(found);
+    assert.equal(found.hasEpisode, true);
+  });
+
   it("8. Anime com episódio publicado e fonte reproduzível aparece", async () => {
     const sql = await getSql();
     const id = `rec-play-${runId}`;
