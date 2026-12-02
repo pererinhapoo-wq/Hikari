@@ -36,6 +36,7 @@ import {
 } from "react";
 
 interface FavoritesEntityContextType {
+  canFavoriteEntities: boolean;
   isEntityFavorited: (
     targetType: "character" | "studio" | "person",
     targetId: string,
@@ -69,6 +70,7 @@ interface FavoritesEntityContextType {
 }
 
 const FavoritesEntityContext = createContext<FavoritesEntityContextType>({
+  canFavoriteEntities: false,
   isEntityFavorited: () => false,
   toggleEntityFavorite: async () => {},
 });
@@ -1126,11 +1128,12 @@ function AnimePageContent({
   const toggleList = useHikariStore((s) => s.toggleList);
 
   const continueEntry = useHikariStore((s) => {
-    const list = user?.id
-      ? (s.userContinueWatching?.[user.id] ??
-        (s.currentUserId === user.id ? s.continueWatching : undefined))
-      : (s.anonymousContinueWatching ??
-        (s.currentUserId === null ? s.continueWatching : undefined));
+    if (!isAuthenticated || !user?.id) {
+      return undefined;
+    }
+    const list =
+      s.userContinueWatching?.[user.id] ??
+      (s.currentUserId === user.id ? s.continueWatching : undefined);
     return list?.find(
       (entry) => candidateAnimeIdSet.has(entry.animeId) || entry.animeId === id,
     );
@@ -2316,8 +2319,7 @@ function AnimePageContent({
         primaryOccupation?: string | null;
       };
     }) => {
-      if (!user) {
-        setShowAuthModal(true);
+      if (!isAuthenticated || !user?.id) {
         return;
       }
 
@@ -2417,15 +2419,16 @@ function AnimePageContent({
         notifyToast("error", msg);
       }
     },
-    [user, favoriteEntities],
+    [isAuthenticated, user, favoriteEntities],
   );
 
   const favoritesEntityContextValue = useMemo(
     () => ({
+      canFavoriteEntities: isAuthenticated,
       isEntityFavorited,
       toggleEntityFavorite: handleToggleEntityFavorite,
     }),
-    [isEntityFavorited, handleToggleEntityFavorite],
+    [isAuthenticated, isEntityFavorited, handleToggleEntityFavorite],
   );
 
   // Ações de salvar e remover da coleção
@@ -3297,22 +3300,27 @@ function AnimePageContent({
    * e zustand store (continueWatching) para exibição imediata sem flash de "Assistir".
    */
   const persistedContinueInfo = useMemo(() => {
-    if (
-      user?.id &&
-      initialUserStatus?.userId === user.id &&
-      initialUserStatus.continueEpisode
-    ) {
+    if (!isAuthenticated || !user?.id) {
+      return null;
+    }
+    const hasAuthoritativeUserStatus = initialUserStatus?.userId === user.id;
+    if (hasAuthoritativeUserStatus && initialUserStatus.continueEpisode) {
       return {
         id: initialUserStatus.continueEpisode.id,
         number: initialUserStatus.continueEpisode.number,
       };
     }
-    const cached = getAnimeUserClientCache(candidateAnimeIds, user?.id ?? null);
-    if (cached?.continueEpisode) {
-      return {
-        id: cached.continueEpisode.id,
-        number: cached.continueEpisode.number,
-      };
+    if (
+      !hasAuthoritativeUserStatus ||
+      initialUserStatus.continueEpisode !== null
+    ) {
+      const cached = getAnimeUserClientCache(candidateAnimeIds, user.id);
+      if (cached?.continueEpisode) {
+        return {
+          id: cached.continueEpisode.id,
+          number: cached.continueEpisode.number,
+        };
+      }
     }
     if (continueEntry) {
       return {
@@ -3322,6 +3330,7 @@ function AnimePageContent({
     }
     return null;
   }, [
+    isAuthenticated,
     user?.id,
     initialUserStatus?.userId,
     initialUserStatus?.continueEpisode,
@@ -3344,20 +3353,27 @@ function AnimePageContent({
   }, [allEpisodes, persistedContinueInfo]);
 
   const continueEpisode = useMemo(() => {
+    if (!isAuthenticated || !user?.id || !persistedContinueInfo) {
+      return undefined;
+    }
     if (matchedEpisodeFromAll) {
       return matchedEpisodeFromAll;
     }
-    if (persistedContinueInfo) {
-      return {
-        id: persistedContinueInfo.id || `ep-${persistedContinueInfo.number}`,
-        number: persistedContinueInfo.number,
-        title: continueEntry?.episodeTitle || `Episódio ${persistedContinueInfo.number}`,
-        numberDisplay: String(persistedContinueInfo.number),
-        seasonId: currentSeason?.id ?? "",
-      };
-    }
-    return undefined;
-  }, [matchedEpisodeFromAll, persistedContinueInfo, continueEntry?.episodeTitle, currentSeason?.id]);
+    return {
+      id: persistedContinueInfo.id || `ep-${persistedContinueInfo.number}`,
+      number: persistedContinueInfo.number,
+      title: continueEntry?.episodeTitle || `Episódio ${persistedContinueInfo.number}`,
+      numberDisplay: String(persistedContinueInfo.number),
+      seasonId: currentSeason?.id ?? "",
+    };
+  }, [
+    isAuthenticated,
+    user?.id,
+    matchedEpisodeFromAll,
+    persistedContinueInfo,
+    continueEntry?.episodeTitle,
+    currentSeason?.id,
+  ]);
 
   useEffect(() => {
     if (continueEpisode && user?.id) {
@@ -3858,7 +3874,7 @@ function AnimePageContent({
 
                 <script
                   dangerouslySetInnerHTML={{
-                    __html: `(function(){try{var rc=localStorage.getItem("hikari_anime_user_cache_v1");var rs=localStorage.getItem("hikari-user-state-v1");var c=rc?JSON.parse(rc):null;var s=rs?JSON.parse(rs):null;var signedOut=false;try{signedOut=sessionStorage.getItem("hikari_signed_out")==="true";}catch(err){}var ssrUid=${JSON.stringify(typeof user?.id === "string" ? user.id : null)};var hasSsrUser=${JSON.stringify(Boolean(matchesInitialUser))};var uid=signedOut?null:ssrUid;var entries=uid&&c&&typeof c==="object"&&typeof c.ownerUserId==="string"&&c.ownerUserId===uid&&c.entries&&typeof c.entries==="object"?c.entries:{};var ids=${JSON.stringify(Array.isArray(candidateAnimeIds) ? candidateAnimeIds : [])};if(!Array.isArray(ids)){ids=[];}var k=null;for(var i=0;i<ids.length;i++){if(entries[ids[i]]){k=entries[ids[i]];break;}}var num=k&&k.continueEpisode?k.continueEpisode.number:null;var cw=uid&&s&&s.state&&s.state.userContinueWatching&&Array.isArray(s.state.userContinueWatching[uid])?s.state.userContinueWatching[uid]:(!uid&&s&&s.state&&Array.isArray(s.state.anonymousContinueWatching)?s.state.anonymousContinueWatching:[]);if(Array.isArray(cw)&&cw.length){for(var j=0;j<cw.length;j++){var e=cw[j];if(e&&e.animeId&&(ids.indexOf(e.animeId)!==-1||e.animeId===${JSON.stringify(typeof id === "string" ? id : "")})){num=e.episodeNumber||1;break;}}}if(num){var w=document.getElementById("hikari-watch-btn-text");if(w)w.textContent="Continuar no ep. "+num;}if(ssrUid&&!hasSsrUser){var st=k&&k.trackingStatus?k.trackingStatus:null;if(st){var m={watching:"Assistindo",completed:"Concluído",on_hold:"Em espera",dropped:"Abandonado",planning:"Planejado"};var cl=document.getElementById("hikari-collection-btn-text");if(cl&&m[st])cl.textContent=m[st];}var fav=k&&k.isFavorite===true;if(fav){var f=document.getElementById("hikari-favorite-btn-text");if(f)f.textContent="Favoritado";}}}catch(e){}})();`,
+                    __html: `(function(){try{var rc=localStorage.getItem("hikari_anime_user_cache_v1");var rs=localStorage.getItem("hikari-user-state-v1");var c=rc?JSON.parse(rc):null;var s=rs?JSON.parse(rs):null;var signedOut=false;try{signedOut=sessionStorage.getItem("hikari_signed_out")==="true";}catch(err){}var ssrUid=${JSON.stringify(typeof user?.id === "string" ? user.id : null)};var hasSsrUser=${JSON.stringify(Boolean(matchesInitialUser))};var ssrContinueNum=${JSON.stringify(matchesInitialUser && initialUserStatus?.continueEpisode?.number ? initialUserStatus.continueEpisode.number : null)};var uid=signedOut?null:ssrUid;if(!uid)return;var entries=c&&typeof c==="object"&&typeof c.ownerUserId==="string"&&c.ownerUserId===uid&&c.entries&&typeof c.entries==="object"?c.entries:{};var ids=${JSON.stringify(Array.isArray(candidateAnimeIds) ? candidateAnimeIds : [])};if(!Array.isArray(ids)){ids=[];}var k=null;for(var i=0;i<ids.length;i++){if(entries[ids[i]]){k=entries[ids[i]];break;}}var num=ssrContinueNum||(hasSsrUser?null:(k&&k.continueEpisode?k.continueEpisode.number:null));var cw=s&&s.state&&s.state.userContinueWatching&&Array.isArray(s.state.userContinueWatching[uid])?s.state.userContinueWatching[uid]:[];if(!ssrContinueNum&&Array.isArray(cw)&&cw.length){for(var j=0;j<cw.length;j++){var e=cw[j];if(e&&e.animeId&&(ids.indexOf(e.animeId)!==-1||e.animeId===${JSON.stringify(typeof id === "string" ? id : "")})){num=e.episodeNumber||1;break;}}}if(num){var w=document.getElementById("hikari-watch-btn-text");if(w)w.textContent="Continuar no ep. "+num;}if(ssrUid&&!hasSsrUser){var st=k&&k.trackingStatus?k.trackingStatus:null;if(st){var m={watching:"Assistindo",completed:"Concluído",on_hold:"Em espera",dropped:"Abandonado",planning:"Planejado"};var cl=document.getElementById("hikari-collection-btn-text");if(cl&&m[st])cl.textContent=m[st];}var fav=k&&k.isFavorite===true;if(fav){var f=document.getElementById("hikari-favorite-btn-text");if(f)f.textContent="Favoritado";}}}catch(e){}})();`,
                   }}
                 />
 
@@ -5662,16 +5678,20 @@ const ElencoCard = memo(function ElencoCard({
   char: AnimeCharacter;
   loadImage: boolean;
 }) {
-  const { isEntityFavorited, toggleEntityFavorite } = useFavoritesEntity();
+  const { canFavoriteEntities, isEntityFavorited, toggleEntityFavorite } =
+    useFavoritesEntity();
 
   const charName = char.name?.full?.trim() || char.name?.native?.trim() || "";
   const isMain = (char.role ?? "").toUpperCase() === "MAIN";
   const roleLabel = isMain ? "Protagonista" : "Secundário";
 
   const charTargetId = char.id ? String(char.id) : charName;
-  const isFav = isEntityFavorited("character", charTargetId, charName);
+  const isFav = canFavoriteEntities
+    ? isEntityFavorited("character", charTargetId, charName)
+    : false;
 
   const handleToggleFav = useCallback(async () => {
+    if (!canFavoriteEntities) return;
     await toggleEntityFavorite({
       targetType: "character",
       targetId: charTargetId,
@@ -5683,7 +5703,7 @@ const ElencoCard = memo(function ElencoCard({
         role: roleLabel,
       },
     });
-  }, [toggleEntityFavorite, charTargetId, charName, char.name?.native, char.image, roleLabel]);
+  }, [canFavoriteEntities, toggleEntityFavorite, charTargetId, charName, char.name?.native, char.image, roleLabel]);
 
   return (
     <div className="group relative flex w-[110px] sm:w-[126px] md:w-[136px] shrink-0 flex-col overflow-hidden rounded-xl border border-purple-500/15 bg-[#100e1b] shadow-sm [contain:layout_paint_style] motion-safe:transition-[transform,border-color,box-shadow] motion-safe:duration-300 [@media(hover:hover)]:hover:-translate-y-1 [@media(hover:hover)]:hover:border-purple-500/45 [@media(hover:hover)]:hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)]">
@@ -5705,15 +5725,17 @@ const ElencoCard = memo(function ElencoCard({
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#100e1b] via-transparent to-black/20 opacity-60" />
 
         {/* Botão de Favorito com animação padronizada */}
-        <CardFavoriteButton
-          isFavorite={isFav}
-          onToggle={handleToggleFav}
-          ariaLabel={
-            isFav
-              ? `Remover ${charName} dos favoritos`
-              : `Adicionar ${charName} aos favoritos`
-          }
-        />
+        {canFavoriteEntities && (
+          <CardFavoriteButton
+            isFavorite={isFav}
+            onToggle={handleToggleFav}
+            ariaLabel={
+              isFav
+                ? `Remover ${charName} dos favoritos`
+                : `Adicionar ${charName} aos favoritos`
+            }
+          />
+        )}
 
         {/* Linha discreta para a função (Principal / Secundário) protegida contra overflow */}
         <span
@@ -6068,12 +6090,16 @@ const DubladorCard = memo(function DubladorCard({
   isSelected?: boolean;
   onSelect?: (item: DubladorItem) => void;
 }) {
-  const { isEntityFavorited, toggleEntityFavorite } = useFavoritesEntity();
+  const { canFavoriteEntities, isEntityFavorited, toggleEntityFavorite } =
+    useFavoritesEntity();
 
   const vaTargetId = item.vaId ? String(item.vaId) : item.vaName;
-  const isFav = isEntityFavorited("person", vaTargetId, item.vaName);
+  const isFav = canFavoriteEntities
+    ? isEntityFavorited("person", vaTargetId, item.vaName)
+    : false;
 
   const handleToggleFav = useCallback(async () => {
+    if (!canFavoriteEntities) return;
     await toggleEntityFavorite({
       targetType: "person",
       targetId: vaTargetId,
@@ -6086,7 +6112,7 @@ const DubladorCard = memo(function DubladorCard({
           : `Dublador(a) (${item.language})`,
       },
     });
-  }, [toggleEntityFavorite, vaTargetId, item.vaName, item.vaImage, item.characterName, item.language]);
+  }, [canFavoriteEntities, toggleEntityFavorite, vaTargetId, item.vaName, item.vaImage, item.characterName, item.language]);
 
   return (
     <div
@@ -6123,17 +6149,19 @@ const DubladorCard = memo(function DubladorCard({
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#100e1b] via-transparent to-black/20 opacity-60" />
 
         {/* Botão de Favorito com animação padronizada (não propaga clique de seleção) */}
-        <div onClick={(e) => e.stopPropagation()}>
-          <CardFavoriteButton
-            isFavorite={isFav}
-            onToggle={handleToggleFav}
-            ariaLabel={
-              isFav
-                ? `Remover ${item.vaName} dos favoritos`
-                : `Adicionar ${item.vaName} aos favoritos`
-            }
-          />
-        </div>
+        {canFavoriteEntities && (
+          <div onClick={(e) => e.stopPropagation()}>
+            <CardFavoriteButton
+              isFavorite={isFav}
+              onToggle={handleToggleFav}
+              ariaLabel={
+                isFav
+                  ? `Remover ${item.vaName} dos favoritos`
+                  : `Adicionar ${item.vaName} aos favoritos`
+              }
+            />
+          </div>
+        )}
 
         {/* Badge do idioma da dublagem */}
         {item.language && (
@@ -6439,7 +6467,8 @@ const StaffCard = memo(function StaffCard({
     isStudio?: boolean;
   }) => void;
 }) {
-  const { isEntityFavorited, toggleEntityFavorite } = useFavoritesEntity();
+  const { canFavoriteEntities, isEntityFavorited, toggleEntityFavorite } =
+    useFavoritesEntity();
 
   const roleText = staffRoleLabel(item.role);
 
@@ -6451,9 +6480,12 @@ const StaffCard = memo(function StaffCard({
     ? String(item.id)
     : item.name;
 
-  const isFav = isEntityFavorited(targetType, targetId, item.name);
+  const isFav = canFavoriteEntities
+    ? isEntityFavorited(targetType, targetId, item.name)
+    : false;
 
   const handleToggleFav = useCallback(async () => {
+    if (!canFavoriteEntities) return;
     if (isStudio) {
       let logoUrl = item.image;
       if (!logoUrl) {
@@ -6482,7 +6514,7 @@ const StaffCard = memo(function StaffCard({
         },
       });
     }
-  }, [isStudio, item.image, item.name, item.role, roleText, targetId, toggleEntityFavorite]);
+  }, [canFavoriteEntities, isStudio, item.image, item.name, item.role, roleText, targetId, toggleEntityFavorite]);
 
   const itemAriaLabel = isFav
     ? `Remover ${item.name} dos favoritos`
@@ -6541,13 +6573,15 @@ const StaffCard = memo(function StaffCard({
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#100e1b] via-transparent to-black/20 opacity-60" />
 
         {/* Botão de Favorito com animação padronizada (não propaga seleção) */}
-        <div onClick={(e) => e.stopPropagation()}>
-          <CardFavoriteButton
-            isFavorite={isFav}
-            onToggle={handleToggleFav}
-            ariaLabel={itemAriaLabel}
-          />
-        </div>
+        {canFavoriteEntities && (
+          <div onClick={(e) => e.stopPropagation()}>
+            <CardFavoriteButton
+              isFavorite={isFav}
+              onToggle={handleToggleFav}
+              ariaLabel={itemAriaLabel}
+            />
+          </div>
+        )}
       </div>
 
       {/* Textos abaixo da imagem protegidos com min-w-0 e flexbox */}

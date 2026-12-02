@@ -42,6 +42,17 @@ import {
   pickCanonicalTextField,
 } from "@/lib/canonical-read-resolver";
 
+function assertAuthenticatedFavoriteUserId(userId: unknown): string {
+  const cleanUserId = typeof userId === "string" ? userId.trim() : "";
+  if (!cleanUserId) {
+    const err = new Error("Unauthorized") as Error & { status?: number };
+    err.name = "UnauthorizedError";
+    err.status = 401;
+    throw err;
+  }
+  return cleanUserId;
+}
+
 function buildFavoriteAnimeSnapshot(
   catalogRow: {
     id?: string;
@@ -887,6 +898,7 @@ export async function executeAddProfileFavorite(
   userId: string,
   rawData: unknown,
 ) {
+  const cleanUserId = assertAuthenticatedFavoriteUserId(userId);
   const data = addFavoriteSchema.parse(rawData);
   const {
     targetType,
@@ -967,7 +979,7 @@ export async function executeAddProfileFavorite(
     // 2. Pré-validação de duplicata rápida e segura (com separação estrita sub/dub e alias)
     const duplicateCheck = await sql<{ id: string }>`
       SELECT uf."id" FROM "user_favorite" uf
-      WHERE uf."userId" = ${userId}
+      WHERE uf."userId" = ${cleanUserId}
         AND (
           (${targetType} = 'anime' AND uf."animeId" = ANY(${candidateAnimeIds})) OR
           (${targetType} = 'character' AND (
@@ -1018,7 +1030,7 @@ export async function executeAddProfileFavorite(
     if (targetType === "anime") {
       const animeCount = await sql<{ count: number }>`
         SELECT count(*)::int AS count FROM "user_favorite"
-        WHERE "userId" = ${userId} AND "targetType" = 'anime'
+        WHERE "userId" = ${cleanUserId} AND "targetType" = 'anime'
       `;
       if ((animeCount[0]?.count ?? 0) >= 10) {
         throw new Error("Você atingiu o limite de 10 animes favoritos.");
@@ -1026,7 +1038,7 @@ export async function executeAddProfileFavorite(
     } else if (targetType === "character") {
       const charCount = await sql<{ count: number }>`
         SELECT count(*)::int AS count FROM "user_favorite"
-        WHERE "userId" = ${userId} AND "targetType" = 'character'
+        WHERE "userId" = ${cleanUserId} AND "targetType" = 'character'
       `;
       if ((charCount[0]?.count ?? 0) >= 10) {
         throw new Error("Você atingiu o limite de 10 personagens favoritos.");
@@ -1034,7 +1046,7 @@ export async function executeAddProfileFavorite(
     } else if (targetType === "studio" || targetType === "company") {
       const studioCount = await sql<{ count: number }>`
         SELECT count(*)::int AS count FROM "user_favorite"
-        WHERE "userId" = ${userId} AND "targetType" IN ('studio', 'company')
+        WHERE "userId" = ${cleanUserId} AND "targetType" IN ('studio', 'company')
       `;
       if ((studioCount[0]?.count ?? 0) >= 10) {
         throw new Error("Você atingiu o limite de 10 estúdios favoritos.");
@@ -1074,7 +1086,7 @@ export async function executeAddProfileFavorite(
           ))
         ) AS is_va
         FROM "user_favorite" uf
-        WHERE uf."userId" = ${userId} AND uf."targetType" = 'person'
+        WHERE uf."userId" = ${cleanUserId} AND uf."targetType" = 'person'
       `;
 
       let dubladoresCount = 0;
@@ -1156,7 +1168,7 @@ export async function executeAddProfileFavorite(
         position: number;
         createdAt: string;
       }>(insertQuery, [
-        userId,
+        cleanUserId,
         targetType,
         favoriteId,
         animeId,
@@ -1207,7 +1219,8 @@ export const addProfileFavorite = createServerFn({
   .middleware([authMiddleware])
   .validator(addFavoriteSchema)
   .handler(async ({ context, data }) => {
-    return executeAddProfileFavorite(context.userId, data);
+    const userId = assertAuthenticatedFavoriteUserId(context?.userId);
+    return executeAddProfileFavorite(userId, data);
   });
 
 export async function executeRemoveProfileFavorite(
@@ -1223,6 +1236,7 @@ export async function executeRemoveProfileFavorite(
   removedId: string;
   targetType: FavoriteTargetType;
 }> {
+  const cleanUserId = assertAuthenticatedFavoriteUserId(userId);
   const { favoriteId, targetType, targetId } = data;
   const cleanTargetId = targetId?.trim() || null;
 
@@ -1236,7 +1250,7 @@ export async function executeRemoveProfileFavorite(
        FROM "user_favorite"
        WHERE "userId" = $1 AND "targetType" = 'anime'
        ORDER BY "position" ASC, "createdAt" ASC`,
-      [userId],
+      [cleanUserId],
     );
 
     const favSnaps = buildReadSnapshotMap(
@@ -1316,7 +1330,7 @@ export async function executeRemoveProfileFavorite(
          AND uf."targetType" = 'anime'
          AND uf."id" = ANY($2::text[])
        RETURNING uf."id", uf."targetType", uf."position";`,
-      [userId, matchedFavIds],
+      [cleanUserId, matchedFavIds],
     );
 
     if (deletedRows.length === 0) {
@@ -1365,7 +1379,7 @@ export async function executeRemoveProfileFavorite(
     targetType: FavoriteTargetType;
     position: number;
   }>(deleteQuery, [
-    userId,
+    cleanUserId,
     favoriteId ?? null,
     targetType ?? null,
     cleanTargetId,
@@ -1394,8 +1408,9 @@ export const removeProfileFavorite = createServerFn({
   .middleware([authMiddleware])
   .validator(removeFavoriteSchema)
   .handler(async ({ context, data }) => {
+    const userId = assertAuthenticatedFavoriteUserId(context?.userId);
     const sql = await getSql();
-    return executeRemoveProfileFavorite(sql, context.userId, {
+    return executeRemoveProfileFavorite(sql, userId, {
       favoriteId: data.favoriteId,
       targetType: data.targetType,
       targetId: data.targetId,
@@ -1892,7 +1907,8 @@ export async function executeGetMyProfileFavorites(
     targetId?: string | null;
   },
 ): Promise<ProfileFavoritesResponse> {
-  return resolveProfileFavoritesForUser(sql, userId, options);
+  const cleanUserId = assertAuthenticatedFavoriteUserId(userId);
+  return resolveProfileFavoritesForUser(sql, cleanUserId, options);
 }
 
 /**
@@ -1905,8 +1921,9 @@ export const getMyProfileFavorites = createServerFn({
   .middleware([authMiddleware])
   .validator(getFavoritesSchema)
   .handler(async ({ context, data }): Promise<ProfileFavoritesResponse> => {
+    const userId = assertAuthenticatedFavoriteUserId(context?.userId);
     const sql = await getSql();
-    return executeGetMyProfileFavorites(sql, context.userId, {
+    return executeGetMyProfileFavorites(sql, userId, {
       targetType: data?.targetType ?? null,
       targetId: data?.targetId ?? null,
     });
@@ -1969,7 +1986,7 @@ export const reorderProfileFavorites = createServerFn({
   .middleware([authMiddleware])
   .validator(reorderFavoritesSchema)
   .handler(async ({ context, data }) => {
-    const userId = context.userId;
+    const userId = assertAuthenticatedFavoriteUserId(context?.userId);
     const { targetType, orderedFavoriteIds } = data;
 
     // 1. Rejeita IDs duplicados na lista informada antes de ir ao banco
