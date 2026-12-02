@@ -9,10 +9,7 @@ import {
 import { getHomePublicEpisodes } from "@/lib/home-episodes.functions";
 import type { PublicEpisodesResult } from "@/lib/catalog-episodes";
 import { EpisodeCard } from "@/components/episode-card";
-import {
-  formatEpisodeRelativeTime,
-  getNextEpisodeRelativeTickMs,
-} from "@/lib/relative-published-time";
+import { useRelativeEpisodesNow } from "@/lib/relative-published-time";
 import {
   buildClientVisibilityContext,
   isPubliclyBlockedAnime,
@@ -20,95 +17,6 @@ import {
 } from "@/lib/public-visibility";
 
 const FOCUS_REFRESH_THROTTLE_MS = 180_000;
-
-function useRelativeEpisodesNow(
-  episodes: ReadonlyArray<
-    Pick<PublishedEpisode, "published" | "publishedTimestamp">
-  >,
-): number {
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const nowMsRef = useRef(nowMs);
-  nowMsRef.current = nowMs;
-
-  useEffect(() => {
-    if (typeof window === "undefined" || episodes.length === 0) {
-      return;
-    }
-
-    let timerId: number | null = null;
-
-    const clearTimer = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const syncIfChanged = (forceFreshOnStale = false) => {
-      const currentNow = Date.now();
-      const prevNow = nowMsRef.current;
-      const changed =
-        (forceFreshOnStale && currentNow - prevNow > 5_000) ||
-        episodes.some(
-          (ep) =>
-            formatEpisodeRelativeTime(ep.publishedTimestamp, prevNow, {
-              published: ep.published,
-            }) !==
-            formatEpisodeRelativeTime(ep.publishedTimestamp, currentNow, {
-              published: ep.published,
-            }),
-        );
-      if (changed) {
-        nowMsRef.current = currentNow;
-        setNowMs(currentNow);
-      }
-      return currentNow;
-    };
-
-    const scheduleNext = (referenceNow: number) => {
-      clearTimer();
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      const delay = getNextEpisodeRelativeTickMs(episodes, referenceNow);
-      if (delay === null) return;
-
-      timerId = window.setTimeout(() => {
-        const updatedNow = syncIfChanged(false);
-        scheduleNext(updatedNow);
-      }, delay);
-    };
-
-    const initialNow = syncIfChanged(true);
-    scheduleNext(initialNow);
-
-    const handleVisibilityOrFocus = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        clearTimer();
-        return;
-      }
-      const updatedNow = syncIfChanged(true);
-      scheduleNext(updatedNow);
-    };
-
-    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
-    window.addEventListener("focus", handleVisibilityOrFocus);
-
-    return () => {
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
-      window.removeEventListener("focus", handleVisibilityOrFocus);
-    };
-  }, [episodes]);
-
-  return nowMs;
-}
 
 function EpisodeCardSkeleton() {
   return (

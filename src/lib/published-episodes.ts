@@ -1286,6 +1286,7 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
     ): PublishedEpisode => {
       const epWithPublishedAt = item.ep as Episode & {
         publishedAt?: string | number | null;
+        createdAt?: string | number | null;
       };
       const epBadges = normalizeAnimeRecentBadges(item.ep.recentBadges);
       const epPrimaryBadge = resolvePrimaryBadgeFromRecentBadges(epBadges);
@@ -1313,7 +1314,7 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
         publishedAt,
         published: item.ep.published === true,
         publishedTimestamp: parseEpisodePublicationTimestamp(
-          epWithPublishedAt.publishedAt,
+          epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
         ),
         badge: epPrimaryBadge,
         recentBadges: epBadges,
@@ -1403,6 +1404,7 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
             : undefined;
         const epWithPublishedAt = ep as Episode & {
           publishedAt?: string | number | null;
+          createdAt?: string | number | null;
         };
         const epBadges = normalizeAnimeRecentBadges(ep.recentBadges);
         const epPrimaryBadge = resolvePrimaryBadgeFromRecentBadges(epBadges);
@@ -1429,7 +1431,7 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
           publishedAt: epTime,
           published: ep.published === true,
           publishedTimestamp: parseEpisodePublicationTimestamp(
-            epWithPublishedAt.publishedAt,
+            epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
           ),
           badge: epPrimaryBadge,
           recentBadges: epBadges,
@@ -1744,7 +1746,7 @@ export function resolvePublicEpisodes(
         : {}),
       publishedAt,
       published: row.published === true,
-      publishedTimestamp: realPublishedMs,
+      publishedTimestamp: realPublishedMs !== null ? realPublishedMs : rawCreatedMs,
       badge: resolvePrimaryBadgeFromRecentBadges(resolvedBadges),
       recentBadges: resolvedBadges,
       ...(resolvedAudio ? { audio: resolvedAudio } : {}),
@@ -1855,6 +1857,7 @@ export function resolvePublicEpisodes(
         const epTime = baseTime + season.number * 1000 + ep.number;
         const epWithPublishedAt = ep as Episode & {
           publishedAt?: string | number | null;
+          createdAt?: string | number | null;
         };
         const epBadges = normalizeAnimeRecentBadges(ep.recentBadges);
         const epPrimaryBadge = resolvePrimaryBadgeFromRecentBadges(epBadges);
@@ -1881,7 +1884,7 @@ export function resolvePublicEpisodes(
           publishedAt: epTime,
           published: ep.published === true,
           publishedTimestamp: parseEpisodePublicationTimestamp(
-            epWithPublishedAt.publishedAt,
+            epWithPublishedAt.publishedAt ?? epWithPublishedAt.createdAt,
           ),
           badge: epPrimaryBadge,
           recentBadges: epBadges,

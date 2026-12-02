@@ -53,15 +53,15 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 1 * MINUTE, now, { published: true }),
-      "Há 1 minuto",
+      "Há 1 min",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 5 * MINUTE, now, { published: true }),
-      "Há 5 minutos",
+      "Há 5 min",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 30 * MINUTE, now, { published: true }),
-      "Há 30 minutos",
+      "Há 30 min",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 1 * HOUR, now, { published: true }),
@@ -81,11 +81,11 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 7 * DAY, now, { published: true }),
-      "Há 1 semana",
+      "Há 7 dias",
     );
     assert.equal(
       formatEpisodeRelativeTime(now - 14 * DAY, now, { published: true }),
-      "Há 2 semanas",
+      "Há 14 dias",
     );
 
     const oneMonthAgo = Date.UTC(2026, 9, 23, 15, 0, 0);
@@ -145,7 +145,7 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
       null,
     );
 
-    // Episódio lançado há 50s muda para "Há 1 minuto" em 10s (+50ms de margem)
+    // Episódio lançado há 50s muda para "Há 1 min" em 10s (+50ms de margem)
     assert.equal(
       getNextEpisodeRelativeTickMs(
         [
@@ -167,7 +167,7 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
     );
   });
 
-  it("usa publishedAt real em resolvePublicRecentEpisodes sem substituir por updatedAt ou createdAt", () => {
+  it("prioriza publishedAt do episódio e faz fallback para createdAt do episódio quando publishedAt for nulo", () => {
     const realPublishedAt = "2026-11-23T14:55:00.000Z";
     const rowWithRealDate: PublicEpisodeRow = {
       id: "ep-real",
@@ -195,33 +195,51 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
       animeBanner: null,
       animeStatus: "RELEASING",
       animeEpisodesCount: 12,
-      animeCreatedAt: null,
-      animeUpdatedAt: null,
+      animeCreatedAt: "2026-11-01T00:00:00.000Z",
+      animeUpdatedAt: "2026-11-23T14:59:59.000Z",
       seasonTitle: "Temporada 1",
     };
 
-    const rowWithoutPublishedAt: PublicEpisodeRow = {
+    // Episódio sem publishedAt mas com createdAt próprio do episódio
+    const rowWithCreatedAtFallback: PublicEpisodeRow = {
       ...rowWithRealDate,
-      id: "ep-no-date",
+      id: "ep-created-fallback",
       animeId: "anime-2",
       publishedAt: null,
       createdAt: "2026-11-23T14:00:00.000Z",
       updatedAt: "2026-11-23T14:59:00.000Z",
+      animeTitle: "Anime Com Fallback",
+      animeCreatedAt: "2026-10-01T00:00:00.000Z",
+      animeUpdatedAt: "2026-11-23T14:58:00.000Z",
+    };
+
+    // Episódio sem publishedAt e com createdAt ausente/inválido
+    const rowWithoutAnyDate: PublicEpisodeRow = {
+      ...rowWithRealDate,
+      id: "ep-no-date",
+      animeId: "anime-3",
+      publishedAt: null,
+      createdAt: "",
+      updatedAt: "2026-11-23T14:59:00.000Z",
       animeTitle: "Anime Sem Data",
+      animeCreatedAt: "2026-10-01T00:00:00.000Z",
+      animeUpdatedAt: "2026-11-23T14:58:00.000Z",
     };
 
     const recent = resolvePublicRecentEpisodes(
       {
         status: "success",
-        episodes: [rowWithRealDate, rowWithoutPublishedAt],
-        total: 2,
+        episodes: [rowWithRealDate, rowWithCreatedAtFallback, rowWithoutAnyDate],
+        total: 3,
       },
       [],
     );
 
     const epReal = recent.find((e) => e.episodeId === "ep-real");
+    const epFallback = recent.find((e) => e.episodeId === "ep-created-fallback");
     const epNoDate = recent.find((e) => e.episodeId === "ep-no-date");
 
+    // 1. Prioridade absoluta para publishedAt do episódio
     assert.equal(epReal?.published, true);
     assert.equal(epReal?.publishedTimestamp, Date.parse(realPublishedAt));
     assert.equal(
@@ -230,10 +248,28 @@ describe("Tempo relativo de publicação nos Episódios recentes", () => {
         Date.UTC(2026, 10, 23, 15, 0, 0),
         { published: epReal?.published },
       ),
-      "Há 5 minutos",
+      "Há 5 min",
     );
 
-    // Quando publishedAt é null, NÃO pode usar updatedAt nem createdAt para tempo relativo
+    // 2. Quando publishedAt é null, usa fallback seguro em createdAt do próprio episódio (1 hora atrás)
+    assert.equal(
+      epFallback?.publishedTimestamp,
+      Date.parse("2026-11-23T14:00:00.000Z"),
+    );
+    assert.equal(
+      formatEpisodeRelativeTime(
+        epFallback?.publishedTimestamp,
+        Date.UTC(2026, 10, 23, 15, 0, 0),
+        { published: epFallback?.published },
+      ),
+      "Há 1 hora",
+    );
+
+    // 3. NUNCA utiliza updatedAt do episódio nem datas do anime (animeCreatedAt/animeUpdatedAt)
+    assert.notEqual(epFallback?.publishedTimestamp, Date.parse(rowWithCreatedAtFallback.updatedAt));
+    assert.notEqual(epFallback?.publishedTimestamp, Date.parse(rowWithCreatedAtFallback.animeCreatedAt!));
+
+    // 4. Sem publishedAt e sem createdAt do episódio: publishedTimestamp é null e oculta o indicador
     assert.equal(epNoDate?.publishedTimestamp, null);
     assert.equal(
       formatEpisodeRelativeTime(

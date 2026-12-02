@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { memo, useState, useMemo, useEffect, useRef } from "react";
+import { memo, useState, useMemo, useEffect } from "react";
 import { ChevronLeft, ChevronRight, Search as SearchIcon, Film, Clapperboard } from "lucide-react";
 import { useHikariStore } from "@/lib/store";
 import {
@@ -22,7 +22,7 @@ import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
   formatEpisodeRelativeTime,
-  getNextEpisodeRelativeTickMs,
+  useRelativeEpisodesNow,
 } from "@/lib/relative-published-time";
 import {
   buildClientVisibilityContext,
@@ -40,95 +40,6 @@ let clientCachedAnimeOptions: {
   data: Awaited<ReturnType<typeof executeGetPublicCatalogAnimeOptions>>;
   timestamp: number;
 } | null = null;
-
-function useRelativeEpisodesNow(
-  episodes: ReadonlyArray<
-    Pick<PublishedEpisode, "published" | "publishedTimestamp">
-  >,
-): number {
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const nowMsRef = useRef(nowMs);
-  nowMsRef.current = nowMs;
-
-  useEffect(() => {
-    if (typeof window === "undefined" || episodes.length === 0) {
-      return;
-    }
-
-    let timerId: number | null = null;
-
-    const clearTimer = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const syncIfChanged = (forceFreshOnStale = false) => {
-      const currentNow = Date.now();
-      const prevNow = nowMsRef.current;
-      const changed =
-        (forceFreshOnStale && currentNow - prevNow > 5_000) ||
-        episodes.some(
-          (ep) =>
-            formatEpisodeRelativeTime(ep.publishedTimestamp, prevNow, {
-              published: ep.published,
-            }) !==
-            formatEpisodeRelativeTime(ep.publishedTimestamp, currentNow, {
-              published: ep.published,
-            }),
-        );
-      if (changed) {
-        nowMsRef.current = currentNow;
-        setNowMs(currentNow);
-      }
-      return currentNow;
-    };
-
-    const scheduleNext = (referenceNow: number) => {
-      clearTimer();
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        return;
-      }
-      const delay = getNextEpisodeRelativeTickMs(episodes, referenceNow);
-      if (delay === null) return;
-
-      timerId = window.setTimeout(() => {
-        const updatedNow = syncIfChanged(false);
-        scheduleNext(updatedNow);
-      }, delay);
-    };
-
-    const initialNow = syncIfChanged(true);
-    scheduleNext(initialNow);
-
-    const handleVisibilityOrFocus = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.visibilityState === "hidden"
-      ) {
-        clearTimer();
-        return;
-      }
-      const updatedNow = syncIfChanged(true);
-      scheduleNext(updatedNow);
-    };
-
-    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
-    window.addEventListener("focus", handleVisibilityOrFocus);
-
-    return () => {
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
-      window.removeEventListener("focus", handleVisibilityOrFocus);
-    };
-  }, [episodes]);
-
-  return nowMs;
-}
 
 const AllEpisodesCard = memo(function AllEpisodesCard({
   episode,
@@ -232,9 +143,10 @@ const AllEpisodesCard = memo(function AllEpisodesCard({
               <span
                 data-testid="episode-relative-time"
                 suppressHydrationWarning
-                className="min-w-0 text-[11px] sm:text-xs font-normal text-zinc-400/80 truncate text-right"
+                style={{ color: "#a855f7" }}
+                className="min-w-0 text-[11px] sm:text-xs font-normal truncate text-right shrink-0"
               >
-                {relativePublishedLabel}
+                ◷ {relativePublishedLabel}
               </span>
             )}
           </div>

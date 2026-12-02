@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -65,6 +67,12 @@ export function parseEpisodePublicationTimestamp(
  * Formata o tempo relativo de publicação em português (Brasil) exclusivamente
  * para episódios já lançados (`published !== false` e `publishedAt <= nowMs`).
  * Retorna `null` para episódios futuros, agendados, não publicados ou sem data real.
+ *
+ * Padrões exigidos:
+ * - Agora mesmo (< 1 min)
+ * - Há 1 min, Há 2 min, Há 15 min, Há 59 min (< 60 min)
+ * - Há 1 hora, Há 3 horas, Há 23 horas (< 24 h)
+ * - Há 1 dia, Há 2 dias, Há 7 dias (>= 1 dia)
  */
 export function formatEpisodeRelativeTime(
   publishedAt: string | number | Date | null | undefined,
@@ -89,7 +97,7 @@ export function formatEpisodeRelativeTime(
 
   const diffMinutes = Math.floor(diffMs / MINUTE_MS);
   if (diffMinutes < 60) {
-    return diffMinutes === 1 ? "Há 1 minuto" : `Há ${diffMinutes} minutos`;
+    return diffMinutes === 1 ? "Há 1 min" : `Há ${diffMinutes} min`;
   }
 
   const diffHours = Math.floor(diffMs / HOUR_MS);
@@ -133,12 +141,7 @@ export function formatEpisodeRelativeTime(
   }
 
   const diffDays = Math.max(1, Math.floor(diffMs / DAY_MS));
-  if (diffDays < 7) {
-    return diffDays === 1 ? "Há 1 dia" : `Há ${diffDays} dias`;
-  }
-
-  const diffWeeks = Math.floor(diffDays / 7);
-  return diffWeeks === 1 ? "Há 1 semana" : `Há ${diffWeeks} semanas`;
+  return diffDays === 1 ? "Há 1 dia" : `Há ${diffDays} dias`;
 }
 
 /**
@@ -189,3 +192,99 @@ export function getNextEpisodeRelativeTickMs(
     Math.max(MIN_RELATIVE_TICK_DELAY_MS, minDelayMs + 50),
   );
 }
+
+/**
+ * Hook reutilizável para atualizar dinamicamente o tempo relativo de publicação dos episódios
+ * exibidos na página (Home e /episodes), recalculando no intervalo ótimo calculado por
+ * `getNextEpisodeRelativeTickMs` e pausando quando a aba estiver em segundo plano.
+ */
+export function useRelativeEpisodesNow(
+  episodes: ReadonlyArray<{
+    published?: boolean;
+    publishedTimestamp?: number | null;
+  }>,
+): number {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const nowMsRef = useRef(nowMs);
+  nowMsRef.current = nowMs;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || episodes.length === 0) {
+      return;
+    }
+
+    let timerId: number | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const syncIfChanged = (forceFreshOnStale = false) => {
+      const currentNow = Date.now();
+      const prevNow = nowMsRef.current;
+      const changed =
+        (forceFreshOnStale && currentNow - prevNow > 5_000) ||
+        episodes.some(
+          (ep) =>
+            formatEpisodeRelativeTime(ep.publishedTimestamp, prevNow, {
+              published: ep.published,
+            }) !==
+            formatEpisodeRelativeTime(ep.publishedTimestamp, currentNow, {
+              published: ep.published,
+            }),
+        );
+      if (changed) {
+        nowMsRef.current = currentNow;
+        setNowMs(currentNow);
+      }
+      return currentNow;
+    };
+
+    const scheduleNext = (referenceNow: number) => {
+      clearTimer();
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      const delay = getNextEpisodeRelativeTickMs(episodes, referenceNow);
+      if (delay === null) return;
+
+      timerId = window.setTimeout(() => {
+        const updatedNow = syncIfChanged(false);
+        scheduleNext(updatedNow);
+      }, delay);
+    };
+
+    const initialNow = syncIfChanged(true);
+    scheduleNext(initialNow);
+
+    const handleVisibilityOrFocus = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        clearTimer();
+        return;
+      }
+      const updatedNow = syncIfChanged(true);
+      scheduleNext(updatedNow);
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+
+    return () => {
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+    };
+  }, [episodes]);
+
+  return nowMs;
+}
+
