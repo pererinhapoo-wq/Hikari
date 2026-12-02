@@ -85,10 +85,12 @@ export type SlimAnime = {
   todayEpisode?: {
     number: number;
     airingAt: number;
+    duration?: string | null;
   };
   todayUpcomingEpisodes?: {
     number: number;
     airingAt: number;
+    duration?: string | null;
   }[];
   source: "anilist" | "jikan" | "kitsu" | "local" | "cache";
   characters?: AnimeCharacter[];

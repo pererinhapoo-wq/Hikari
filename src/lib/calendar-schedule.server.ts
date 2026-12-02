@@ -61,6 +61,7 @@ export interface DbTodayScheduleRow {
   duplicateOfId?: string | null;
   hasEpisode: boolean;
   hasDubbedEpisode?: boolean;
+  duration?: string | null;
 }
 
 export interface DbWeeklyScheduleRow {
@@ -289,7 +290,7 @@ export function mapTodayScheduleRowsToSlimAnime(
     string,
     {
       row: DbTodayScheduleRow;
-      episodes: Array<{ number: number; airingAt: number }>;
+      episodes: Array<{ number: number; airingAt: number; duration?: string | null }>;
     }
   >();
 
@@ -311,14 +312,24 @@ export function mapTodayScheduleRowsToSlimAnime(
       specificAnilistIds.add(row.anilistId);
     }
 
+    const normalizedDuration =
+      typeof row.duration === "string" && row.duration.trim()
+        ? row.duration.trim()
+        : null;
+
     const existing = grouped.get(groupKey);
     if (existing) {
-      if (
-        !existing.episodes.some(
-          (ep) => ep.number === row.episode && ep.airingAt === airingAt,
-        )
-      ) {
-        existing.episodes.push({ number: row.episode, airingAt });
+      const existingEpisode = existing.episodes.find(
+        (ep) => ep.number === row.episode && ep.airingAt === airingAt,
+      );
+      if (!existingEpisode) {
+        existing.episodes.push({
+          number: row.episode,
+          airingAt,
+          duration: normalizedDuration,
+        });
+      } else if (!existingEpisode.duration && normalizedDuration) {
+        existingEpisode.duration = normalizedDuration;
       }
       if (row.hasEpisode && !existing.row.hasEpisode) {
         existing.row = { ...existing.row, hasEpisode: true };
@@ -329,7 +340,13 @@ export function mapTodayScheduleRowsToSlimAnime(
     } else {
       grouped.set(groupKey, {
         row,
-        episodes: [{ number: row.episode, airingAt }],
+        episodes: [
+          {
+            number: row.episode,
+            airingAt,
+            duration: normalizedDuration,
+          },
+        ],
       });
     }
   }
@@ -393,7 +410,11 @@ export function mapTodayScheduleRowsToSlimAnime(
     }
     seenRecurringAnimeIds.add(rec.animeId);
 
-    const anchorEpisode = { number: 0, airingAt: recurrenceNoonSec };
+    const anchorEpisode = {
+      number: 0,
+      airingAt: recurrenceNoonSec,
+      duration: null,
+    };
     items.push({
       id: rec.animeId,
       serverCatalogId: rec.animeId,
@@ -737,9 +758,30 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
          WHERE e."animeId" = a."id"
            AND e."published" = true
            AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
-       ) AS "hasDubbedEpisode"
+       ) AS "hasDubbedEpisode",
+       ep_dur."duration" AS "duration"
      FROM "catalog_airing_schedule" s
      JOIN "catalog_anime" a ON s."animeId" = a."id"
+     LEFT JOIN LATERAL (
+       SELECT e."duration"
+       FROM "catalog_episode" e
+       WHERE e."animeId" = s."animeId"
+         AND COALESCE(NULLIF(e."seasonNumber", 0), 1) = COALESCE(
+           (
+             SELECT cs."number"
+             FROM "catalog_season" cs
+             WHERE cs."animeId" = s."animeId"
+               AND cs."number" > 0
+             ORDER BY cs."position" ASC, cs."number" ASC
+             LIMIT 1
+           ),
+           1
+         )
+         AND e."number" = s."episode"
+         AND e."published" = true
+       ORDER BY e."updatedAt" DESC NULLS LAST, e."id" ASC
+       LIMIT 1
+     ) ep_dur ON true
      WHERE s."airingAt" >= to_timestamp($1)
        AND s."airingAt" <= to_timestamp($2)
        AND (a."hidden" IS NOT TRUE)
@@ -796,7 +838,8 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
          WHERE e."animeId" = a."id"
            AND e."published" = true
            AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
-       ) AS "hasDubbedEpisode"
+       ) AS "hasDubbedEpisode",
+       NULL::text AS "duration"
      FROM "catalog_weekly_recurrence" r
      JOIN "catalog_anime" a ON r."animeId" = a."id"
      WHERE r."active" = true

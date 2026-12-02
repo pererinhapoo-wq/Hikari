@@ -15,6 +15,7 @@ import {
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { formatEpisodeRelativeTime } from "@/lib/relative-published-time";
+import { formatEpisodeDuration } from "@/lib/episode-duration";
 
 export const EpisodeCard = memo(function EpisodeCard({
   episode,
@@ -136,6 +137,11 @@ export const EpisodeCard = memo(function EpisodeCard({
         })
       : null;
 
+  const formattedDuration = useMemo(
+    () => formatEpisodeDuration(episode.duration),
+    [episode.duration],
+  );
+
   return (
     <article className="group relative w-full episode-card-cv">
       <Link
@@ -249,9 +255,20 @@ export const EpisodeCard = memo(function EpisodeCard({
             <span className="truncate">{episode.animeTitle}</span>
           </h4>
 
-          <div className="mt-0.5 flex items-baseline justify-between gap-2 min-w-0">
-            <p className="text-[11px] sm:text-xs font-medium text-zinc-400 whitespace-nowrap shrink-0">
-              Episódio {episode.episodeNumber}
+          <div className="mt-0.5 flex items-baseline justify-between gap-1.5 sm:gap-2 min-w-0">
+            <p className="min-w-0 truncate text-[11px] sm:text-xs font-medium text-zinc-400">
+              <span className="whitespace-nowrap">
+                Episódio {episode.episodeNumber}
+              </span>
+              {formattedDuration && (
+                <span
+                  data-testid="episode-duration"
+                  className="text-zinc-500 font-normal whitespace-nowrap"
+                >
+                  {" · "}
+                  {formattedDuration}
+                </span>
+              )}
             </p>
             {relativePublishedLabel && (
               <span

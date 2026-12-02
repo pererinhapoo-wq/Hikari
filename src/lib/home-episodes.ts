@@ -37,7 +37,7 @@ export interface HomeEpisodeRow {
   number: number;
   title: string | null;
   thumbnail: string | null;
-  duration: null;
+  duration: string | null;
   synopsis: null;
   videoUrl: string | null;
   videoUrl2: null;
@@ -240,6 +240,7 @@ async function queryHomePublicEpisodesFromDb(
              e."number",
              e."title",
              e."thumbnail",
+             e."duration",
              ${FIRST_PLAYABLE_VIDEO_URL_SQL} AS "videoUrl",
              e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
              e."audio",
@@ -301,7 +302,7 @@ async function queryHomePublicEpisodesFromDb(
            "number",
            "title",
            "thumbnail",
-           NULL AS "duration",
+           "duration",
            NULL AS "synopsis",
            "videoUrl",
            NULL AS "videoUrl2",
@@ -355,6 +356,7 @@ async function queryHomePublicEpisodesFromDb(
 
     const mapped = (Array.isArray(rows) ? rows : []).map((row) => ({
       ...row,
+      duration: typeof row.duration === "string" ? row.duration : null,
       audio: row.audio ?? null,
       animeCountryOfOrigin: normalizeCountryOfOrigin(row.animeCountryOfOrigin),
       animeDuplicateOfId: row.animeDuplicateOfId ?? null,

@@ -17,6 +17,7 @@ import { useHikariStore } from "@/lib/store";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { isAnimeDubbed } from "@/lib/published-episodes";
+import { formatEpisodeDuration } from "@/lib/episode-duration";
 
 export const AnimeCard = memo(function AnimeCard({
   anime,
@@ -89,6 +90,13 @@ export const AnimeCard = memo(function AnimeCard({
   const yearText = anime.year ? String(anime.year) : "";
 
   const isDub = useMemo(() => isAnimeDubbed(anime), [anime]);
+  const todayEpisodeDuration = useMemo(
+    () =>
+      anime.todayEpisode?.number
+        ? formatEpisodeDuration(anime.todayEpisode.duration)
+        : null,
+    [anime.todayEpisode?.number, anime.todayEpisode?.duration],
+  );
 
   return (
     <article className={cn("group relative flex flex-col min-w-0 shrink-0 [contain:layout_paint]", width)}>
@@ -175,9 +183,20 @@ export const AnimeCard = memo(function AnimeCard({
           {/* Gênero e ano abaixo do título, em tamanho menor (sem notas nem estrelas) */}
           <div className="mt-0.5 text-[10.5px] sm:text-xs text-zinc-400 truncate">
             {anime.todayEpisode?.number ? (
-              <span className="font-semibold text-purple-400">
-                Episódio {anime.todayEpisode.number}
-              </span>
+              <>
+                <span className="font-semibold text-purple-400">
+                  Episódio {anime.todayEpisode.number}
+                </span>
+                {todayEpisodeDuration && (
+                  <span
+                    data-testid="today-episode-duration"
+                    className="text-zinc-400 font-normal"
+                  >
+                    {" · "}
+                    {todayEpisodeDuration}
+                  </span>
+                )}
+              </>
             ) : (
               <>
                 {primaryGenre}
