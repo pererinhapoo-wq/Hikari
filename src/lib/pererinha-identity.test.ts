@@ -31,7 +31,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.equal(isPererinhaUser(undefined), false);
   });
 
-  it("renders metallic violet/silver/amethyst wordmark and stationary crown across all sizes without sweep-bar or gold tones", () => {
+  it("renders deep metallic violet/silver/amethyst wordmark, restored diagonal sheen sweep, and stationary crown across all sizes without gold tones", () => {
     const sizes = ["xs", "sm", "md", "lg"] as const;
     for (const size of sizes) {
       const html = renderToString(
@@ -43,17 +43,22 @@ describe("Pererinha Global Visual Identity", () => {
       assert.match(html, /Pererinha/);
       assert.match(html, /width="190"/);
       assert.match(html, /height="38"/);
-      assert.match(html, /pererinha-metallic-luster/);
-      assert.match(html, /pererinha-edge-rim-luster/);
-      assert.match(html, /pererinha-crystal-glint-a/);
-      assert.match(html, /pererinha-crystal-glint-b/);
+      assert.match(html, /pererinha-svg-sheen/);
+      assert.match(html, /<polygon[^>]*points="0,0 52,0 32,38 -20,38"/);
       assert.match(html, /data-pererinha-crown="stationary"/);
-      // Must NOT use generic sweep-bar crossing letters
-      assert.doesNotMatch(html, /pererinha-svg-sheen/);
-      // Metallic violet, silver rim, amethyst highlights
+      // Must NOT stack washed-out full-letter luster overlays
+      assert.doesNotMatch(
+        html,
+        /pererinha-metallic-luster|pererinha-edge-rim-luster|pererinha-crystal-glint-a|pererinha-crystal-glint-b/,
+      );
+      // Deep metallic violet, silver rim, amethyst highlights (no pale lavender whitewash in body)
+      assert.match(html, /#9333ea/i);
       assert.match(html, /#7e22ce/i);
+      assert.match(html, /#4c1d95/i);
+      assert.match(html, /#2e1065/i);
       assert.match(html, /#cbd5e1/i);
       assert.match(html, /#c084fc/i);
+      assert.doesNotMatch(html, /#f3e8ff/i);
       // No legacy gold tones
       assert.doesNotMatch(html, /#D9A441|#FFE8A3|#91621E/i);
       // No bouncing/spinning/pulsing crown animations
@@ -165,7 +170,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(officialWithBadgesHtml, /\/assets\/badges\/admin-diamond\.webp/);
   });
 
-  it("defines metallic luster and reduced-motion CSS safeguards without sweep-bar or gold colors in styles.css", () => {
+  it("defines restored metallic sweep animation and reduced-motion CSS safeguards without gold colors in styles.css", () => {
     const cssPath = path.resolve(process.cwd(), "src/styles.css");
     const css = fs.readFileSync(cssPath, "utf8");
     const pererinhaSectionStart = css.indexOf("PERERINHA — IDENTIDADE PESSOAL");
@@ -173,10 +178,15 @@ describe("Pererinha Global Visual Identity", () => {
     assert.ok(pererinhaSectionStart !== -1 && pererinhaSectionEnd > pererinhaSectionStart);
     const block = css.slice(pererinhaSectionStart, pererinhaSectionEnd);
 
-    assert.match(block, /\.pererinha-metallic-luster/);
-    assert.match(block, /\.pererinha-edge-rim-luster/);
-    assert.match(block, /\.pererinha-crystal-glint-a/);
-    assert.doesNotMatch(block, /pererinhaMetallicSweep|pererinhaLightSweep|pererinha-svg-sheen/);
+    assert.match(block, /@keyframes pererinhaMetallicSweep/);
+    assert.match(block, /translate3d\(-64px,\s*0,\s*0\)/);
+    assert.match(block, /translate3d\(218px,\s*0,\s*0\)/);
+    assert.match(block, /\.pererinha-svg-sheen/);
+    assert.match(block, /pererinhaMetallicSweep\s+7s/);
+    assert.doesNotMatch(
+      block,
+      /\.pererinha-metallic-luster|\.pererinha-edge-rim-luster|\.pererinha-crystal-glint-a/,
+    );
     assert.match(block, /prefers-reduced-motion:\s*reduce/);
     assert.doesNotMatch(block, /#D9A441|#FFE8A3|#91621E|217,\s*164,\s*65/i);
   });
@@ -257,7 +267,7 @@ describe("Pererinha Global Visual Identity", () => {
     );
     assert.match(ownerAccountHeaderHtml, /data-pererinha-identity="true"/);
     assert.match(ownerAccountHeaderHtml, /data-size="lg"/);
-    assert.match(ownerAccountHeaderHtml, /pererinha-metallic-luster/);
+    assert.match(ownerAccountHeaderHtml, /pererinha-svg-sheen/);
     assert.match(ownerAccountHeaderHtml, /data-pererinha-crown="stationary"/);
     assert.doesNotMatch(ownerAccountHeaderHtml, /text-white[^>]*>Pererinha_<\/h1>/);
     assert.match(ownerAccountHeaderHtml, /\/assets\/badges\/h-emblem\.webp/);
