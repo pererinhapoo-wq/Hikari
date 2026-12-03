@@ -59,9 +59,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 x2="50%"
                 y2="100%"
               >
-                <stop offset="0%" stopColor="#6b21a8" />
-                <stop offset="55%" stopColor="#4c1d95" />
-                <stop offset="100%" stopColor="#2e1065" />
+                <stop offset="0%" stopColor="#91621E" />
+                <stop offset="55%" stopColor="#7026C9" />
+                <stop offset="100%" stopColor="#3b0764" />
               </linearGradient>
 
               <linearGradient
@@ -71,10 +71,10 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 x2="100%"
                 y2="100%"
               >
-                <stop offset="0%" stopColor="#faf5ff" />
-                <stop offset="30%" stopColor="#d8b4fe" />
-                <stop offset="75%" stopColor="#a855f7" />
-                <stop offset="100%" stopColor="#6b21a8" />
+                <stop offset="0%" stopColor="#FFE8A3" />
+                <stop offset="30%" stopColor="#D9A441" />
+                <stop offset="75%" stopColor="#91621E" />
+                <stop offset="100%" stopColor="#7026C9" />
               </linearGradient>
 
               <linearGradient
@@ -85,9 +85,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 y2="100%"
               >
                 <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="22%" stopColor="#e9d5ff" />
-                <stop offset="65%" stopColor="#a855f7" />
-                <stop offset="100%" stopColor="#7e22ce" />
+                <stop offset="22%" stopColor="#FFE8A3" />
+                <stop offset="65%" stopColor="#D9A441" />
+                <stop offset="100%" stopColor="#91621E" />
               </linearGradient>
 
               <linearGradient
@@ -97,9 +97,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 x2="100%"
                 y2="100%"
               >
-                <stop offset="0%" stopColor="#c084fc" />
-                <stop offset="45%" stopColor="#7e22ce" />
-                <stop offset="100%" stopColor="#3b0764" />
+                <stop offset="0%" stopColor="#D9A441" />
+                <stop offset="45%" stopColor="#91621E" />
+                <stop offset="100%" stopColor="#7026C9" />
               </linearGradient>
 
               <linearGradient
@@ -109,9 +109,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 x2="100%"
                 y2="100%"
               >
-                <stop offset="0%" stopColor="#9333ea" />
-                <stop offset="60%" stopColor="#581c87" />
-                <stop offset="100%" stopColor="#3b0764" />
+                <stop offset="0%" stopColor="#D9A441" />
+                <stop offset="60%" stopColor="#91621E" />
+                <stop offset="100%" stopColor="#7026C9" />
               </linearGradient>
 
               <linearGradient
@@ -121,25 +121,25 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                 x2="100%"
                 y2="0%"
               >
-                <stop offset="0%" stopColor="#3b0764" />
-                <stop offset="22%" stopColor="#9333ea" />
-                <stop offset="48%" stopColor="#f3e8ff" />
-                <stop offset="72%" stopColor="#a855f7" />
-                <stop offset="100%" stopColor="#3b0764" />
+                <stop offset="0%" stopColor="#7026C9" />
+                <stop offset="22%" stopColor="#D9A441" />
+                <stop offset="48%" stopColor="#FFE8A3" />
+                <stop offset="72%" stopColor="#A855F7" />
+                <stop offset="100%" stopColor="#7026C9" />
               </linearGradient>
 
               <radialGradient id={gradOrb} cx="35%" cy="30%" r="70%">
                 <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="32%" stopColor="#e9d5ff" />
-                <stop offset="70%" stopColor="#9333ea" />
-                <stop offset="100%" stopColor="#3b0764" />
+                <stop offset="32%" stopColor="#FFE8A3" />
+                <stop offset="70%" stopColor="#D9A441" />
+                <stop offset="100%" stopColor="#91621E" />
               </radialGradient>
 
               <radialGradient id={gradGem} cx="35%" cy="30%" r="70%">
-                <stop offset="0%" stopColor="#fdf4ff" />
-                <stop offset="40%" stopColor="#f0abfc" />
-                <stop offset="80%" stopColor="#c026d3" />
-                <stop offset="100%" stopColor="#581c87" />
+                <stop offset="0%" stopColor="#ffffff" />
+                <stop offset="40%" stopColor="#C084FC" />
+                <stop offset="80%" stopColor="#A855F7" />
+                <stop offset="100%" stopColor="#7026C9" />
               </radialGradient>
             </defs>
 
