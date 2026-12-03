@@ -14,6 +14,11 @@ import {
   X,
 } from "lucide-react";
 import { authClient, authEnabled, signIn } from "@/lib/auth/client";
+import { TurnstileWidget } from "@/components/auth/TurnstileWidget";
+import {
+  getTurnstileSiteKey,
+  type TurnstileWidgetStatus,
+} from "@/lib/auth/turnstile-client";
 import { Logo } from "@/components/logo";
 import { useScrollLock } from "@/lib/scroll-lock";
 import { cn } from "@/lib/utils";
@@ -88,6 +93,27 @@ function translateAuthError(
     return "Origem não autorizada para autenticação neste endereço.";
   }
 
+  if (
+    code.includes("MISSING_RESPONSE") ||
+    msg.toLowerCase().includes("missing captcha response")
+  ) {
+    return "Complete a verificação de segurança antes de continuar.";
+  }
+
+  if (
+    code.includes("VERIFICATION_FAILED") ||
+    msg.toLowerCase().includes("captcha verification failed")
+  ) {
+    return "A verificação de segurança falhou ou expirou. Conclua o desafio novamente.";
+  }
+
+  if (
+    code.includes("UNKNOWN_ERROR") ||
+    msg.toLowerCase().includes("something went wrong")
+  ) {
+    return "Não foi possível validar a verificação de segurança no momento. Tente novamente em instantes.";
+  }
+
   return msg || fallback;
 }
 
@@ -135,11 +161,19 @@ export function LoginMenu({
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
+  const turnstileSiteKey = getTurnstileSiteKey();
+  const isTurnstileActive = Boolean(turnstileSiteKey);
+
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [feedback, setFeedback] = useState<FeedbackState>(null);
   const [loadingAction, setLoadingAction] = useState<
     "google" | "email" | null
   >(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileStatus, setTurnstileStatus] =
+    useState<TurnstileWidgetStatus>("loading");
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [turnstileError, setTurnstileError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -148,6 +182,13 @@ export function LoginMenu({
       setFeedback(null);
       setShowPassword(false);
       setShowConfirmPassword(false);
+      setTurnstileToken(null);
+      setTurnstileStatus("loading");
+      setTurnstileResetKey(0);
+      setTurnstileError(null);
+    } else {
+      setTurnstileToken(null);
+      setTurnstileError(null);
     }
   }, [isOpen, initialMode]);
 
@@ -174,6 +215,34 @@ export function LoginMenu({
 
   const isBusy = loadingAction !== null;
 
+  const resetTurnstile = () => {
+    setTurnstileToken(null);
+    setTurnstileError(null);
+    setTurnstileResetKey((prev) => prev + 1);
+  };
+
+  const ensureTurnstileToken = (): string | null => {
+    if (!isTurnstileActive) return null;
+    if (turnstileToken) {
+      setTurnstileError(null);
+      return turnstileToken;
+    }
+    if (turnstileStatus === "loading") {
+      setTurnstileError("Aguarde a conclusão da verificação de segurança.");
+    } else if (turnstileStatus === "expired") {
+      setTurnstileError(
+        "A verificação de segurança expirou. Conclua o desafio novamente.",
+      );
+    } else if (turnstileStatus === "error") {
+      setTurnstileError(
+        "Não foi possível concluir a verificação de segurança. Recarregue o desafio.",
+      );
+    } else {
+      setTurnstileError("Conclua a verificação de segurança antes de continuar.");
+    }
+    return null;
+  };
+
   const switchMode = (nextMode: AuthMenuMode) => {
     if (isBusy) return;
     setMode(nextMode);
@@ -181,6 +250,10 @@ export function LoginMenu({
     setFeedback(null);
     setShowPassword(false);
     setShowConfirmPassword(false);
+    setTurnstileToken(null);
+    setTurnstileStatus("loading");
+    setTurnstileResetKey(0);
+    setTurnstileError(null);
   };
 
   const clearFieldError = (key: keyof FieldErrors) => {
@@ -287,6 +360,11 @@ export function LoginMenu({
       return;
     }
 
+    const captchaToken = ensureTurnstileToken();
+    if (isTurnstileActive && !captchaToken) {
+      return;
+    }
+
     setFieldErrors({});
     setLoadingAction("email");
 
@@ -294,9 +372,15 @@ export function LoginMenu({
       const { error } = await authClient.signIn.email({
         email: trimmedEmail,
         password,
+        ...(captchaToken
+          ? { fetchOptions: { headers: { "x-captcha-response": captchaToken } } }
+          : {}),
       });
 
       if (error) {
+        if (isTurnstileActive) {
+          resetTurnstile();
+        }
         setFeedback({
           type: "error",
           text: translateAuthError(
@@ -307,8 +391,12 @@ export function LoginMenu({
         return;
       }
 
+      setTurnstileToken(null);
       await completeEmailSuccess("Sessão iniciada com sucesso. Redirecionando...");
     } catch (err) {
+      if (isTurnstileActive) {
+        resetTurnstile();
+      }
       setFeedback({
         type: "error",
         text: translateAuthError(
@@ -358,6 +446,11 @@ export function LoginMenu({
       return;
     }
 
+    const captchaToken = ensureTurnstileToken();
+    if (isTurnstileActive && !captchaToken) {
+      return;
+    }
+
     setFieldErrors({});
     setLoadingAction("email");
 
@@ -367,9 +460,15 @@ export function LoginMenu({
         email: trimmedEmail,
         password,
         callbackURL,
+        ...(captchaToken
+          ? { fetchOptions: { headers: { "x-captcha-response": captchaToken } } }
+          : {}),
       });
 
       if (error) {
+        if (isTurnstileActive) {
+          resetTurnstile();
+        }
         setFeedback({
           type: "error",
           text: translateAuthError(
@@ -380,10 +479,14 @@ export function LoginMenu({
         return;
       }
 
+      setTurnstileToken(null);
       await completeEmailSuccess(
         "Conta criada com sucesso! Preparando seu perfil no Hikari...",
       );
     } catch (err) {
+      if (isTurnstileActive) {
+        resetTurnstile();
+      }
       setFeedback({
         type: "error",
         text: translateAuthError(
@@ -414,6 +517,11 @@ export function LoginMenu({
       return;
     }
 
+    const captchaToken = ensureTurnstileToken();
+    if (isTurnstileActive && !captchaToken) {
+      return;
+    }
+
     setFieldErrors({});
     setLoadingAction("email");
 
@@ -426,6 +534,9 @@ export function LoginMenu({
       const { error } = await authClient.requestPasswordReset({
         email: trimmedEmail,
         redirectTo,
+        ...(captchaToken
+          ? { fetchOptions: { headers: { "x-captcha-response": captchaToken } } }
+          : {}),
       });
 
       if (error) {
@@ -456,6 +567,9 @@ export function LoginMenu({
         ),
       });
     } finally {
+      if (isTurnstileActive) {
+        resetTurnstile();
+      }
       setLoadingAction(null);
     }
   };
@@ -769,6 +883,28 @@ export function LoginMenu({
               )}
             </div>
 
+            {isTurnstileActive && (
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                action="login"
+                resetKey={turnstileResetKey}
+                disabled={isBusy}
+                externalError={turnstileError}
+                onStatusChange={(nextStatus) => {
+                  setTurnstileStatus(nextStatus);
+                  if (nextStatus === "verified" || nextStatus === "ready") {
+                    setTurnstileError(null);
+                  }
+                }}
+                onTokenChange={(token) => {
+                  setTurnstileToken(token);
+                  if (token) {
+                    setTurnstileError(null);
+                  }
+                }}
+              />
+            )}
+
             <button
               type="submit"
               disabled={isBusy}
@@ -1013,6 +1149,28 @@ export function LoginMenu({
               )}
             </div>
 
+            {isTurnstileActive && (
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                action="register"
+                resetKey={turnstileResetKey}
+                disabled={isBusy}
+                externalError={turnstileError}
+                onStatusChange={(nextStatus) => {
+                  setTurnstileStatus(nextStatus);
+                  if (nextStatus === "verified" || nextStatus === "ready") {
+                    setTurnstileError(null);
+                  }
+                }}
+                onTokenChange={(token) => {
+                  setTurnstileToken(token);
+                  if (token) {
+                    setTurnstileError(null);
+                  }
+                }}
+              />
+            )}
+
             <button
               type="submit"
               disabled={isBusy}
@@ -1082,6 +1240,28 @@ export function LoginMenu({
                 </p>
               )}
             </div>
+
+            {isTurnstileActive && (
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                action="forgot"
+                resetKey={turnstileResetKey}
+                disabled={isBusy}
+                externalError={turnstileError}
+                onStatusChange={(nextStatus) => {
+                  setTurnstileStatus(nextStatus);
+                  if (nextStatus === "verified" || nextStatus === "ready") {
+                    setTurnstileError(null);
+                  }
+                }}
+                onTokenChange={(token) => {
+                  setTurnstileToken(token);
+                  if (token) {
+                    setTurnstileError(null);
+                  }
+                }}
+              />
+            )}
 
             <button
               type="submit"
