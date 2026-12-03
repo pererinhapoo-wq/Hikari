@@ -306,7 +306,7 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
     const followerId = "resilience_test_follower";
 
     await realSql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
-    await realSql`delete from "profile_favorite" where "userId" in (${targetId}, ${followerId})`;
+    await realSql`delete from "user_favorite" where "userId" in (${targetId}, ${followerId})`;
     await realSql`delete from "user_anime_tracking" where "userId" in (${targetId}, ${followerId})`;
     await realSql`delete from "profile" where "userId" in (${targetId}, ${followerId})`;
     await realSql`delete from "user" where "id" in (${targetId}, ${followerId})`;
@@ -331,17 +331,28 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
     `;
 
     await realSql`
-      insert into "profile_favorite" ("userId", "targetType", "targetId", "title", "imageUrl", "position")
+      insert into "catalog_anime" ("id", "title")
+      values ('21', 'One Piece')
+      on conflict ("id") do nothing
+    `;
+    await realSql`
+      insert into "catalog_character" ("id", "name")
+      values ('40', 'Monkey D. Luffy')
+      on conflict ("id") do nothing
+    `;
+
+    await realSql`
+      insert into "user_favorite" ("id", "userId", "targetType", "animeId", "characterId", "position")
       values
-        (${targetId}, 'anime', '21', 'One Piece', 'https://example.com/op.jpg', 0),
-        (${targetId}, 'character', '40', 'Monkey D. Luffy', 'https://example.com/luffy.jpg', 0)
+        ('fav_res_1', ${targetId}, 'anime', '21', null, 0),
+        ('fav_res_2', ${targetId}, 'character', null, '40', 0)
     `;
 
     // Wrapper que simula banco ainda sem as colunas da migração 0053
     const createSimulatedPre0053Sql = (): Sql => {
       const fn = (strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join(" ");
-        if (/\b(badgeH|badgeAdmin|badgeNexus)\b/.test(text)) {
+        if (/\bp\."badge(H|Admin|Nexus)"/.test(text) || /\bupdate "profile"/i.test(text)) {
           const err = new Error('column p.badgeH does not exist') as Error & { code?: string };
           err.code = "42703";
           return Promise.reject(err);
@@ -350,7 +361,7 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
       };
       const wrapped = fn as unknown as Sql;
       wrapped.query = (queryText: string, params?: unknown[]) => {
-        if (/\b(badgeH|badgeAdmin|badgeNexus)\b/.test(queryText)) {
+        if (/\bp\."badge(H|Admin|Nexus)"/.test(queryText) || /\bupdate "profile"/i.test(queryText)) {
           const err = new Error('column "badgeH" does not exist') as Error & { code?: string };
           err.code = "42703";
           return Promise.reject(err);
@@ -414,13 +425,13 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
       // 4. Isolamento de falha parcial: erro em favoritos não apaga perfil, seguidores ou bio
       const partialFailSql = ((strings: TemplateStringsArray, ...values: unknown[]) => {
         const text = strings.join(" ");
-        if (text.includes('"profile_favorite"')) {
+        if (text.includes('"user_favorite"')) {
           return Promise.reject(new Error("simulated favorites failure"));
         }
         return realSql(strings, ...values);
       }) as unknown as Sql;
       partialFailSql.query = (queryText: string, params?: unknown[]) => {
-        if (queryText.includes('"profile_favorite"')) {
+        if (queryText.includes('"user_favorite"')) {
           return Promise.reject(new Error("simulated favorites failure"));
         }
         return realSql.query(queryText, params);
@@ -455,7 +466,7 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
       );
     } finally {
       await realSql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
-      await realSql`delete from "profile_favorite" where "userId" in (${targetId}, ${followerId})`;
+      await realSql`delete from "user_favorite" where "userId" in (${targetId}, ${followerId})`;
       await realSql`delete from "user_anime_tracking" where "userId" in (${targetId}, ${followerId})`;
       await realSql`delete from "profile" where "userId" in (${targetId}, ${followerId})`;
       await realSql`delete from "user" where "id" in (${targetId}, ${followerId})`;
