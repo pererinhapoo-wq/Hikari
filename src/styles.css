@@ -2061,45 +2061,54 @@ button, a, [role="button"] {
 
 @keyframes pererinhaMetallicLuster {
   0%, 100% {
-    opacity: 0.24;
+    opacity: 0.08;
   }
   50% {
-    opacity: 0.66;
+    opacity: 0.92;
+  }
+}
+
+@keyframes pererinhaMetallicLusterCounter {
+  0%, 100% {
+    opacity: 0.85;
+  }
+  50% {
+    opacity: 0.06;
   }
 }
 
 @keyframes pererinhaEdgeLuster {
   0%, 100% {
-    opacity: 0.26;
+    opacity: 0.14;
   }
-  45% {
-    opacity: 0.78;
+  48% {
+    opacity: 0.96;
   }
-  70% {
-    opacity: 0.42;
+  75% {
+    opacity: 0.44;
   }
 }
 
 @keyframes pererinhaCrystalGlint {
-  0%, 72%, 100% {
-    opacity: 0.14;
+  0%, 48%, 100% {
+    opacity: 0.12;
   }
-  84% {
-    opacity: 0.92;
+  68% {
+    opacity: 0.98;
   }
-  92% {
-    opacity: 0.34;
+  82% {
+    opacity: 0.42;
   }
 }
 
 .pererinha-name-base {
   background: linear-gradient(
     180deg,
-    #f1f5f9 0%,
-    #d8b4fe 24%,
-    #7e22ce 56%,
-    #3b0764 84%,
-    #9333ea 100%
+    #c084fc 0%,
+    #9333ea 28%,
+    #581c87 62%,
+    #2e1065 88%,
+    #6b21a8 100%
   );
   color: transparent;
   -webkit-background-clip: text;
@@ -2107,42 +2116,52 @@ button, a, [role="button"] {
 }
 
 .pererinha-metallic-luster {
-  opacity: 0.44;
-  animation: pererinhaMetallicLuster 5.6s ease-in-out infinite;
+  opacity: 0.5;
+  animation: pererinhaMetallicLuster 4.2s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.pererinha-metallic-luster-counter {
+  opacity: 0.4;
+  animation: pererinhaMetallicLusterCounter 4.2s ease-in-out infinite;
   will-change: opacity;
 }
 
 .pererinha-edge-rim-luster {
-  opacity: 0.48;
-  animation: pererinhaEdgeLuster 6.4s ease-in-out infinite;
+  opacity: 0.55;
+  animation: pererinhaEdgeLuster 4.2s ease-in-out infinite;
   will-change: opacity;
 }
 
 .pererinha-crystal-glint-a {
-  opacity: 0.2;
-  animation: pererinhaCrystalGlint 6.2s ease-in-out infinite;
+  opacity: 0.25;
+  animation: pererinhaCrystalGlint 3.6s ease-in-out infinite;
   will-change: opacity;
 }
 
 .pererinha-crystal-glint-b {
-  opacity: 0.2;
-  animation: pererinhaCrystalGlint 6.2s ease-in-out 2.8s infinite;
+  opacity: 0.25;
+  animation: pererinhaCrystalGlint 3.6s ease-in-out 1.8s infinite;
   will-change: opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pererinha-metallic-luster {
     animation: none !important;
-    opacity: 0.46 !important;
+    opacity: 0.52 !important;
+  }
+  .pererinha-metallic-luster-counter {
+    animation: none !important;
+    opacity: 0.34 !important;
   }
   .pererinha-edge-rim-luster {
     animation: none !important;
-    opacity: 0.52 !important;
+    opacity: 0.58 !important;
   }
   .pererinha-crystal-glint-a,
   .pererinha-crystal-glint-b {
     animation: none !important;
-    opacity: 0.32 !important;
+    opacity: 0.38 !important;
   }
 }
 

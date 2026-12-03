@@ -85,6 +85,7 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
   const uid = useId().replace(/:/g, "");
   const gradBody = `pererinhaBody-${uid}`;
   const gradTopHighlight = `pererinhaHighlight-${uid}`;
+  const gradBaseSilverRim = `pererinhaBaseSilverRim-${uid}`;
   const gradSilverRim = `pererinhaSilverRim-${uid}`;
   const gradExtrude = `pererinhaExtrude-${uid}`;
   const gradCrownLeft = `pererinhaCrownL-${uid}`;
@@ -95,6 +96,8 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
   const gradCrownBand = `pererinhaCrownBand-${uid}`;
   const gradGem = `pererinhaGem-${uid}`;
   const gradFacetLuster = `pererinhaFacetLuster-${uid}`;
+  const gradFacetCounter = `pererinhaFacetCounter-${uid}`;
+  const gradUpperMaskFade = `pererinhaUpperMaskFade-${uid}`;
   const lusterMaskId = `pererinhaMask-${uid}`;
   const upperSpecMaskId = `pererinhaUpperMask-${uid}`;
 
@@ -126,47 +129,70 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           "block aspect-[190/38] w-auto max-w-full shrink-0 overflow-visible",
           SIZE_CLASSES[size],
           size === "lg"
-            ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)]"
-            : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)]",
+            ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)] drop-shadow-[0_0_5px_rgba(126,34,206,0.24)]"
+            : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)] drop-shadow-[0_0_3px_rgba(126,34,206,0.18)]",
         )}
       >
         <defs>
-          {/* Corpo metálico em violeta profundo com reflexos ametista */}
-          <linearGradient id={gradBody} x1="0%" y1="0%" x2="10%" y2="100%">
-            <stop offset="0%" stopColor="#f3e8ff" />
-            <stop offset="18%" stopColor="#c084fc" />
-            <stop offset="46%" stopColor="#7e22ce" />
-            <stop offset="72%" stopColor="#3b0764" />
+          {/* Corpo principal em violeta metálico profundo com contraste esculpido (nunca branco lavado) */}
+          <linearGradient id={gradBody} x1="0%" y1="0%" x2="8%" y2="100%">
+            <stop offset="0%" stopColor="#9333ea" />
+            <stop offset="22%" stopColor="#7e22ce" />
+            <stop offset="52%" stopColor="#4c1d95" />
+            <stop offset="80%" stopColor="#2e1065" />
             <stop offset="100%" stopColor="#6b21a8" />
           </linearGradient>
 
-          {/* Reflexo especular da metade superior para volume chanfrado 3D */}
+          {/* Reflexo chanfrado suave em ametista (mantém o corpo violeta profundo visível) */}
           <linearGradient id={gradTopHighlight} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.92" />
-            <stop offset="38%" stopColor="#d8b4fe" stopOpacity="0.55" />
-            <stop offset="100%" stopColor="#7e22ce" stopOpacity="0" />
+            <stop offset="0%" stopColor="#e9d5ff" stopOpacity="0.46" />
+            <stop offset="36%" stopColor="#c084fc" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="#581c87" stopOpacity="0" />
           </linearGradient>
 
-          {/* Iluminação especular metálica estacionária nas facetas */}
-          <linearGradient id={gradFacetLuster} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.88" />
-            <stop offset="36%" stopColor="#e9d5ff" stopOpacity="0.52" />
-            <stop offset="72%" stopColor="#c084fc" stopOpacity="0.2" />
+          {/* Transição suave para a máscara do chanfro superior sem corte rígido */}
+          <linearGradient id={gradUpperMaskFade} x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
+            <stop offset="55%" stopColor="#ffffff" stopOpacity="0.65" />
             <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
           </linearGradient>
 
-          {/* Borda metálica prateada discreta */}
+          {/* Iluminação metálica primária nas facetas (ametista intenso + brilho prateado inclinado) */}
+          <linearGradient id={gradFacetLuster} x1="0%" y1="0%" x2="100%" y2="85%">
+            <stop offset="0%" stopColor="#f1f5f9" stopOpacity="0.88" />
+            <stop offset="22%" stopColor="#c084fc" stopOpacity="0.82" />
+            <stop offset="48%" stopColor="#7e22ce" stopOpacity="0.32" />
+            <stop offset="76%" stopColor="#e9d5ff" stopOpacity="0.68" />
+            <stop offset="100%" stopColor="#a855f7" stopOpacity="0.18" />
+          </linearGradient>
+
+          {/* Iluminação metálica complementar em contrafase para alternância perceptível de facetas */}
+          <linearGradient id={gradFacetCounter} x1="100%" y1="100%" x2="0%" y2="0%">
+            <stop offset="0%" stopColor="#e9d5ff" stopOpacity="0.72" />
+            <stop offset="34%" stopColor="#a855f7" stopOpacity="0.78" />
+            <stop offset="68%" stopColor="#4c1d95" stopOpacity="0.18" />
+            <stop offset="100%" stopColor="#cbd5e1" stopOpacity="0.48" />
+          </linearGradient>
+
+          {/* Borda base discreta em prata escovada para recorte nítido */}
+          <linearGradient id={gradBaseSilverRim} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#cbd5e1" stopOpacity="0.66" />
+            <stop offset="50%" stopColor="#64748b" stopOpacity="0.54" />
+            <stop offset="100%" stopColor="#94a3b8" stopOpacity="0.66" />
+          </linearGradient>
+
+          {/* Borda metálica prateada especular (animada para captura de luz nas arestas) */}
           <linearGradient id={gradSilverRim} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.92" />
-            <stop offset="32%" stopColor="#cbd5e1" stopOpacity="0.78" />
-            <stop offset="68%" stopColor="#94a3b8" stopOpacity="0.68" />
-            <stop offset="100%" stopColor="#e2e8f0" stopOpacity="0.88" />
+            <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.96" />
+            <stop offset="32%" stopColor="#cbd5e1" stopOpacity="0.82" />
+            <stop offset="68%" stopColor="#d8b4fe" stopOpacity="0.78" />
+            <stop offset="100%" stopColor="#f1f5f9" stopOpacity="0.92" />
           </linearGradient>
 
           {/* Extrusão 3D traseira em violeta-obsidiana */}
           <linearGradient id={gradExtrude} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#2e1065" />
-            <stop offset="100%" stopColor="#0f0524" />
+            <stop offset="0%" stopColor="#24074a" />
+            <stop offset="100%" stopColor="#090214" />
           </linearGradient>
 
           {/* Facetas metálicas da coroa arquitetônica (100% roxo/violeta/ametista/prata) */}
@@ -216,9 +242,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
             <stop offset="100%" stopColor="#4c1d95" />
           </radialGradient>
 
-          {/* Máscara para brilho superior suave apenas na metade superior */}
+          {/* Máscara para brilho superior suave apenas no topo das letras */}
           <mask id={upperSpecMaskId}>
-            <rect x="0" y="0" width="160" height="21" fill="white" />
+            <rect x="0" y="5" width="160" height="19" fill={`url(#${gradUpperMaskFade})`} />
           </mask>
 
           {/* Máscara exata das letras para iluminação metálica interna sem atravessamento */}
@@ -236,7 +262,7 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
         </defs>
 
         {/* 1. Extrusão tridimensional profunda (sombra sólida deslocada) */}
-        <g transform="translate(1.15, 1.55)" fill={`url(#${gradExtrude})`} opacity="0.96">
+        <g transform="translate(1.25, 1.65)" fill={`url(#${gradExtrude})`} opacity="0.98">
           {WORDMARK_PATHS.map((p, idx) => (
             <path
               key={idx}
@@ -247,11 +273,11 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           <path d={CROWN_SILHOUETTE_PATH} />
         </g>
 
-        {/* 2. Borda prateada metálica sutil + corpo principal em violeta profundo */}
+        {/* 2. Borda prateada discreta + corpo principal em violeta metálico profundo */}
         <g
           fill={`url(#${gradBody})`}
-          stroke={`url(#${gradSilverRim})`}
-          strokeWidth="0.68"
+          stroke={`url(#${gradBaseSilverRim})`}
+          strokeWidth="0.65"
           strokeLinejoin="round"
         >
           {WORDMARK_PATHS.map((p, idx) => (
@@ -263,11 +289,11 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           ))}
         </g>
 
-        {/* 3. Chanfro superior especular em prata/ametista para profundidade metálica */}
+        {/* 3. Chanfro superior especular suave em ametista */}
         <g
           mask={`url(#${upperSpecMaskId})`}
           fill={`url(#${gradTopHighlight})`}
-          opacity="0.72"
+          opacity="0.64"
         >
           {WORDMARK_PATHS.map((p, idx) => (
             <path
@@ -278,22 +304,31 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           ))}
         </g>
 
-        {/* 4. Iluminação metálica estacionária nas facetas + arestas prateadas (sem faixa cruzando letras) */}
+        {/* 4. Modulação metálica contínua em contrafase nas facetas + brilho nas arestas prateadas */}
         <g mask={`url(#${lusterMaskId})`} className="pointer-events-none">
           <g className="pererinha-metallic-luster">
             <rect
               x="0"
               y="5"
               width="160"
-              height="16"
+              height="30"
               fill={`url(#${gradFacetLuster})`}
+            />
+          </g>
+          <g className="pererinha-metallic-luster-counter">
+            <rect
+              x="0"
+              y="5"
+              width="160"
+              height="30"
+              fill={`url(#${gradFacetCounter})`}
             />
           </g>
           <g
             className="pererinha-edge-rim-luster"
             fill="none"
             stroke={`url(#${gradSilverRim})`}
-            strokeWidth="0.55"
+            strokeWidth="0.72"
             strokeLinejoin="round"
           >
             {WORDMARK_PATHS.map((p, idx) => (
@@ -309,12 +344,12 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
         {/* 5. Cintilação cristalina discreta em vértices prateado/ametista estacionários */}
         <g className="pointer-events-none">
           <path
-            d="M5.4 4.8 L6.0 6.4 L7.6 7.0 L6.0 7.6 L5.4 9.2 L4.8 7.6 L3.2 7.0 L4.8 6.4 Z"
+            d="M5.4 4.1 L6.2 6.2 L8.3 7.0 L6.2 7.8 L5.4 9.9 L4.6 7.8 L2.5 7.0 L4.6 6.2 Z"
             fill="#f8fafc"
             className="pererinha-crystal-glint-a"
           />
           <path
-            d="M94.4 3.9 L95.0 5.6 L96.7 6.2 L95.0 6.8 L94.4 8.5 L93.8 6.8 L92.1 6.2 L93.8 5.6 Z"
+            d="M94.4 3.2 L95.2 5.4 L97.4 6.2 L95.2 7.0 L94.4 9.2 L93.6 7.0 L91.4 6.2 L93.6 5.4 Z"
             fill="#e9d5ff"
             className="pererinha-crystal-glint-b"
           />
