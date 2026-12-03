@@ -5,7 +5,11 @@ import path from "node:path";
 import React from "react";
 import { renderToString } from "react-dom/server";
 
-import { PERERINHA_USER_ID, isPererinhaUser } from "./identity/pererinha";
+import {
+  PERERINHA_USER_ID,
+  isPererinhaUser,
+  resolveAccountIdentityUserId,
+} from "./identity/pererinha";
 import {
   PererinhaIdentity,
   UserIdentityName,
@@ -175,5 +179,108 @@ describe("Pererinha Global Visual Identity", () => {
     assert.doesNotMatch(block, /pererinhaMetallicSweep|pererinhaLightSweep|pererinha-svg-sheen/);
     assert.match(block, /prefers-reduced-motion:\s*reduce/);
     assert.doesNotMatch(block, /#D9A441|#FFE8A3|#91621E|217,\s*164,\s*65/i);
+  });
+
+  it("resolves /account identity canonically via authenticated session userId without nick/displayName/email bypass", () => {
+    // 1. Identificador canônico do Pererinha ativa a identidade mesmo com cache/profile desatualizado
+    const resolvedOwnerId = resolveAccountIdentityUserId(
+      "pererinha_id",
+      "cached_other_user",
+    );
+    assert.equal(resolvedOwnerId, "pererinha_id");
+    assert.equal(isPererinhaUser(resolvedOwnerId), true);
+
+    // Fallback seguro quando sessionUserId não está presente ainda, mas profileUserId é válido
+    assert.equal(
+      resolveAccountIdentityUserId(undefined, "pererinha_id"),
+      "pererinha_id",
+    );
+
+    // 2. Identificador diferente não ativa a identidade
+    assert.equal(
+      isPererinhaUser(resolveAccountIdentityUserId("dev-user", "dev-user")),
+      false,
+    );
+    assert.equal(
+      isPererinhaUser(resolveAccountIdentityUserId("ba_user_999", "ba_user_999")),
+      false,
+    );
+
+    // Verifica que src/routes/account.tsx utiliza resolveAccountIdentityUserId(user?.id, profile?.userId)
+    const accountSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/account.tsx"),
+      "utf8",
+    );
+    assert.match(
+      accountSource,
+      /userId=\{resolveAccountIdentityUserId\(user\?\.id,\s*profile\?\.userId\)\}/,
+    );
+
+    // 3 & 4. Nickname e DisplayName "Pererinha" / "Pererinha_" não concedem identidade a terceiros
+    const thirdPartyHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Pererinha_",
+        nick: "Pererinha",
+        bio: "Outro usuário tentando se passar pelo dono",
+        image: null,
+        isOwner: true,
+        followersCount: 0,
+        followingCount: 0,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: resolveAccountIdentityUserId("ba_other_id", "ba_other_id"),
+        email: "pererinhapoo@gmail.com",
+      }),
+    );
+    assert.doesNotMatch(thirdPartyHeaderHtml, /data-pererinha-identity="true"/);
+    assert.match(thirdPartyHeaderHtml, /text-white[^>]*>Pererinha_<\/h1>/);
+
+    // 6. Conta proprietária legítima em /account renderiza o SVG metálico animado com coroa fixa e sem o <h1> branco substituto
+    const ownerAccountHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Pererinha_",
+        nick: "pererinha",
+        bio: "Criador do Hikari Animes.",
+        image: null,
+        isOwner: true,
+        followersCount: 100,
+        followingCount: 10,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: resolveAccountIdentityUserId("pererinha_id", "pererinha_id"),
+        badgeH: true,
+        badgeAdmin: true,
+        badgeNexus: true,
+      }),
+    );
+    assert.match(ownerAccountHeaderHtml, /data-pererinha-identity="true"/);
+    assert.match(ownerAccountHeaderHtml, /data-size="lg"/);
+    assert.match(ownerAccountHeaderHtml, /pererinha-metallic-luster/);
+    assert.match(ownerAccountHeaderHtml, /data-pererinha-crown="stationary"/);
+    assert.doesNotMatch(ownerAccountHeaderHtml, /text-white[^>]*>Pererinha_<\/h1>/);
+    assert.match(ownerAccountHeaderHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.match(ownerAccountHeaderHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    assert.match(ownerAccountHeaderHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+
+    // 7. Outros usuários continuam vendo suas identidades normais em /account
+    const regularUserHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Hikari Fan",
+        nick: "hikari_fan",
+        bio: "Membro",
+        image: null,
+        isOwner: true,
+        followersCount: 2,
+        followingCount: 5,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: resolveAccountIdentityUserId("user_regular_42", "user_regular_42"),
+      }),
+    );
+    assert.doesNotMatch(regularUserHtml, /data-pererinha-identity="true"/);
+    assert.match(regularUserHtml, /text-white[^>]*>Hikari Fan<\/h1>/);
   });
 });

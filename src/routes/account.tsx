@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { RedirectToSignIn } from "@/lib/auth/gates";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
+import { resolveAccountIdentityUserId } from "@/lib/identity/pererinha";
 
 import {
   getMyComments,
@@ -1664,7 +1665,7 @@ function AccountProfile() {
           onOpenFollowers={handleOpenFollowers}
           onOpenFollowing={handleOpenFollowing}
           onOpenRequests={handleOpenRequests}
-          userId={profile?.userId || user?.id}
+          userId={resolveAccountIdentityUserId(user?.id, profile?.userId)}
           email={user?.primaryEmail ?? undefined}
         />
 
