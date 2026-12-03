@@ -37,6 +37,8 @@ import {
   isPermanentBan,
 } from "@/lib/moderation-ban-types";
 import { cn } from "@/lib/utils";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { AdminUserListItem } from "@/routes/api/admin/users";
 
 export const Route = createFileRoute("/admin/users")({
@@ -492,7 +494,11 @@ function AdminUsersPage() {
                 </div>
                 <div>
                   <h3 className="flex items-center gap-1.5 text-base font-bold text-zinc-100">
-                    {selectedUser.displayName || selectedUser.name}
+                    {isPererinhaUser(selectedUser.id) ? (
+                      <PererinhaIdentity size="md" />
+                    ) : (
+                      selectedUser.displayName || selectedUser.name
+                    )}
                     {selectedUser.isVerified && (
                       <CheckCircle2 className="size-4 text-emerald-400" />
                     )}
@@ -827,9 +833,13 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="truncate text-sm font-semibold text-zinc-100">
-                {displayName}
-              </span>
+              {isPererinhaUser(u.id) ? (
+                <PererinhaIdentity size="sm" />
+              ) : (
+                <span className="truncate text-sm font-semibold text-zinc-100">
+                  {displayName}
+                </span>
+              )}
               {u.isVerified && (
                 <CheckCircle2 className="size-3.5 shrink-0 text-emerald-400" />
               )}
@@ -969,9 +979,13 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
 
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className="max-w-[190px] truncate font-semibold text-zinc-100">
-                {displayName}
-              </span>
+              {isPererinhaUser(u.id) ? (
+                <PererinhaIdentity size="sm" />
+              ) : (
+                <span className="max-w-[190px] truncate font-semibold text-zinc-100">
+                  {displayName}
+                </span>
+              )}
               {u.isVerified && (
                 <span
                   title="Perfil Verificado Oficial"

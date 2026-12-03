@@ -56,6 +56,8 @@ import {
   type EnrichedActiveUserBan,
 } from "@/lib/moderation-ban-types";
 import { cn } from "@/lib/utils";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type {
   AdminCommentItem,
   AdminCommentsSummary,
@@ -1280,7 +1282,11 @@ function AdminModeration() {
                         </td>
                         <td className="px-4 py-3">
                           <div className="font-semibold text-zinc-100">
-                            {entry.userName || entry.userId}
+                            {isPererinhaUser(entry.userId) ? (
+                              <PererinhaIdentity size="xs" />
+                            ) : (
+                              entry.userName || entry.userId
+                            )}
                           </div>
                           {(entry.userNick || entry.userEmail) && (
                             <div className="studio-mono text-[11px] text-zinc-400">
@@ -1733,9 +1739,13 @@ const CommentModerationCard = memo(function CommentModerationCard({
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="truncate text-sm font-semibold text-zinc-100">
-                {comment.userName}
-              </span>
+              {isPererinhaUser(comment.userId) ? (
+                <PererinhaIdentity size="sm" />
+              ) : (
+                <span className="truncate text-sm font-semibold text-zinc-100">
+                  {comment.userName}
+                </span>
+              )}
               {comment.userNick && (
                 <span className="studio-mono text-xs text-zinc-400">
                   @{comment.userNick}

@@ -15,6 +15,7 @@ import {
   UserX,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
 
@@ -92,10 +93,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
 }: ProfileIdentityHeaderProps) {
   const displayHandle = nick ? `@${nick}` : "@hikari_membro";
   const initial = (nick || name || "U").charAt(0).toUpperCase();
-  const isPererinhaIdentity =
-    userId === "pererinha_id" ||
-    email === "pererinhapoo@gmail.com" ||
-    email === "matheuspererinhaholtmail@gmail.com";
+  const isPererinhaIdentity = isPererinhaUser(userId);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmingBadge, setConfirmingBadge] = useState<ManageableBadge | null>(
@@ -565,7 +563,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
           <div className="flex flex-wrap items-center gap-2.5 overflow-visible">
             {isPererinhaIdentity ? (
               <>
-                <PererinhaIdentity />
+                <PererinhaIdentity size="lg" />
                 {(badgeH || badgeAdmin || badgeNexus) && (
                   <UserBadges
                     badgeH={badgeH}

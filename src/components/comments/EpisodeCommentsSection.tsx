@@ -58,6 +58,8 @@ import {
   useCommentUpdates,
 } from "@/components/comments/useCommentUpdates";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 
 /* ========================================================= */
 /* TIPO DO COMENTÁRIO                                        */
@@ -3485,12 +3487,23 @@ export function EpisodeCommentsSection({
                           const replyRecipient = mentionMatch
                             ? mentionMatch[1]
                             : parentComment.userName || "Usuário";
+                          const replyToUserId =
+                            !mentionMatch ||
+                            (parentComment.userNick &&
+                              mentionMatch[1].toLowerCase() ===
+                                parentComment.userNick.toLowerCase()) ||
+                            (parentComment.userName &&
+                              mentionMatch[1].toLowerCase() ===
+                                parentComment.userName.toLowerCase())
+                              ? parentComment.userId
+                              : undefined;
 
                           return (
                             <div key={reply.id}>
                               <CommentCard
                                 comment={reply}
                                 replyToName={replyRecipient}
+                                replyToUserId={replyToUserId}
                                 isPendingReaction={Boolean(
                                   pendingReactionIds[reply.id],
                                 )}
@@ -4437,6 +4450,7 @@ function CommentCard({
   comment,
   replyCount: _replyCount,
   replyToName,
+  replyToUserId,
   isPendingReaction,
   replyingId,
   replyText,
@@ -4470,6 +4484,7 @@ function CommentCard({
   comment: Comment;
   replyCount?: number;
   replyToName?: string;
+  replyToUserId?: string;
   isPendingReaction: boolean;
   replyingId: string | null;
   replyText: string;
@@ -4597,10 +4612,21 @@ function CommentCard({
                   <Link
                     to="/profile/$nick"
                     params={{ nick: comment.userNick }}
-                    className="min-w-0 max-w-full text-[13px] sm:text-sm font-bold text-white hover:text-[#c084fc] leading-tight [overflow-wrap:anywhere] transition-colors"
+                    className={cn(
+                      "min-w-0 max-w-full leading-tight transition-colors",
+                      isPererinhaUser(comment.userId)
+                        ? "inline-flex items-center py-0.5 hover:brightness-110"
+                        : "text-[13px] sm:text-sm font-bold text-white hover:text-[#c084fc] [overflow-wrap:anywhere]",
+                    )}
                   >
-                    {authorName}
+                    {isPererinhaUser(comment.userId) ? (
+                      <PererinhaIdentity size="sm" />
+                    ) : (
+                      authorName
+                    )}
                   </Link>
+                ) : isPererinhaUser(comment.userId) ? (
+                  <PererinhaIdentity size="sm" className="py-0.5" />
                 ) : (
                   <span className="min-w-0 max-w-full text-[13px] sm:text-sm font-bold text-white leading-tight [overflow-wrap:anywhere]">
                     {authorName}
@@ -4613,9 +4639,13 @@ function CommentCard({
                     title={`Em resposta a ${cleanReplyToName}`}
                   >
                     <Forward className="size-3 shrink-0 text-[#c084fc]" />
-                    <span className="min-w-0 truncate max-w-[135px] sm:max-w-[200px]">
-                      {cleanReplyToName}
-                    </span>
+                    {isPererinhaUser(replyToUserId) ? (
+                      <PererinhaIdentity size="xs" inline showTitle={false} />
+                    ) : (
+                      <span className="min-w-0 truncate max-w-[135px] sm:max-w-[200px]">
+                        {cleanReplyToName}
+                      </span>
+                    )}
                   </span>
                 )}
               </div>

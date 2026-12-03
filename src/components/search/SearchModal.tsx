@@ -10,6 +10,8 @@ import {
 import { searchCatalog } from "@/lib/api";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { searchUsers, type SearchUserItem } from "@/lib/profile.functions";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { runWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import {
   getCachedAnimeSearch,
@@ -1344,9 +1346,15 @@ export function SearchModal({
                         />
 
                         <div className="min-w-0 flex-1">
-                          <p className="sr-title">
-                            {person.displayName || person.nick}
-                          </p>
+                          {isPererinhaUser(person.userId) ? (
+                            <div className="flex items-center min-w-0 py-0.5">
+                              <PererinhaIdentity size="sm" />
+                            </div>
+                          ) : (
+                            <p className="sr-title">
+                              {person.displayName || person.nick}
+                            </p>
+                          )}
 
                           <p
                             className="truncate text-[13px] max-[560px]:text-[12px] mt-0.5"

@@ -12,6 +12,8 @@ import {
   setCachedProfileMeta,
 } from "@/lib/profile-client-cache";
 import { useDropdownScrollLock } from "@/lib/scroll-lock";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { cn } from "@/lib/utils";
 
 interface ProfileDropdownMenuProps {
@@ -291,9 +293,15 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
               </div>
             )}
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[13px] font-bold leading-tight tracking-tight text-white">
-                {displayName}
-              </p>
+              {isPererinhaUser(user.id) ? (
+                <div className="flex items-center min-w-0">
+                  <PererinhaIdentity size="md" className="max-w-full" />
+                </div>
+              ) : (
+                <p className="truncate text-[13px] font-bold leading-tight tracking-tight text-white">
+                  {displayName}
+                </p>
+              )}
               {user.primaryEmail && (
                 <p className="mt-0.5 truncate text-[11px] leading-snug text-purple-300/80 font-medium">
                   {user.primaryEmail}

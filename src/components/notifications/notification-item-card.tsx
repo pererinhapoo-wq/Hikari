@@ -19,7 +19,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { getBearerToken } from "@/lib/auth/client";
@@ -37,6 +37,8 @@ import type { LocalAnime } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 
 export type NotificationItem = {
   id: string;
@@ -657,10 +659,7 @@ export function NotificationItemCard({
     if (isGroupedFollowers) {
       const total = notification.totalFollowersCount || notification.groupedFollowers?.length || 3;
       const followers = notification.groupedFollowers || [];
-      const firstNames = followers
-        .slice(0, 2)
-        .map((f) => f.name || (f.nick ? `@${f.nick}` : "Usuário"))
-        .join(", ");
+      const firstFollowers = followers.slice(0, 2);
       const others = total - 2;
 
       return (
@@ -669,9 +668,20 @@ export function NotificationItemCard({
             Você tem {total} novos seguidores
           </p>
           <p className={cn("text-zinc-300 leading-snug", compact ? "text-[10.5px]" : "text-[11px]")}>
-            {firstNames ? (
+            {firstFollowers.length > 0 ? (
               <>
-                <span className="font-semibold text-purple-200">{firstNames}</span>
+                {firstFollowers.map((f, idx) => (
+                  <Fragment key={f.id}>
+                    {idx > 0 && ", "}
+                    {isPererinhaUser(f.id) ? (
+                      <PererinhaIdentity size="xs" inline />
+                    ) : (
+                      <span className="font-semibold text-purple-200">
+                        {f.name || (f.nick ? `@${f.nick}` : "Usuário")}
+                      </span>
+                    )}
+                  </Fragment>
+                ))}
                 {others > 0 ? ` e outras ${others} pessoas` : ""} começaram a seguir você.
               </>
             ) : (
@@ -686,10 +696,14 @@ export function NotificationItemCard({
     if (isIndividualFollower && actorName) {
       return (
         <div className="flex flex-col gap-0.5">
-          <div className="flex flex-wrap items-baseline gap-1.5 min-w-0">
-            <span className={cn("font-bold text-white truncate", compact ? "text-[11.5px] max-w-[130px] sm:max-w-[190px]" : "text-xs sm:text-[13px] max-w-[140px] sm:max-w-[200px]")}>
-              {actorName}
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            {isPererinhaUser(notification.actorId) ? (
+              <PererinhaIdentity size="sm" inline />
+            ) : (
+              <span className={cn("font-bold text-white truncate", compact ? "text-[11.5px] max-w-[130px] sm:max-w-[190px]" : "text-xs sm:text-[13px] max-w-[140px] sm:max-w-[200px]")}>
+                {actorName}
+              </span>
+            )}
             {notification.actorNick && (
               <span className={cn("font-medium text-purple-300/80 truncate max-w-[110px]", compact ? "text-[10px]" : "text-[11px]")}>
                 @{notification.actorNick}
@@ -710,15 +724,27 @@ export function NotificationItemCard({
     // 3. Curtidas (Likes)
     if (isLikeNotification) {
       if (likeAvatars.length >= 2) {
-        const name1 = likeAvatars[0].name || "Usuário";
-        const name2 = likeAvatars[1].name || "Usuário";
+        const avatar1 = likeAvatars[0];
+        const avatar2 = likeAvatars[1];
+        const name1 = avatar1.name || "Usuário";
+        const name2 = avatar2.name || "Usuário";
         const others = Math.max(0, likeCount - 2);
+
+        const actorNode1 = isPererinhaUser(avatar1.id) ? (
+          <PererinhaIdentity size="xs" inline />
+        ) : (
+          <span className="font-bold text-white">{name1}</span>
+        );
+        const actorNode2 = isPererinhaUser(avatar2.id) ? (
+          <PererinhaIdentity size="xs" inline />
+        ) : (
+          <span className="font-bold text-white">{name2}</span>
+        );
 
         if (others > 0) {
           return (
             <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11px] sm:text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-              <span className="font-bold text-white">{name1}</span>,{" "}
-              <span className="font-bold text-white">{name2}</span> e mais{" "}
+              {actorNode1}, {actorNode2} e mais{" "}
               <span className="font-semibold text-purple-300">{others} {others === 1 ? "pessoa" : "pessoas"}</span>{" "}
               curtiram seu comentário.
             </span>
@@ -727,18 +753,23 @@ export function NotificationItemCard({
 
         return (
           <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11px] sm:text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-            <span className="font-bold text-white">{name1}</span> e{" "}
-            <span className="font-bold text-white">{name2}</span> curtiram seu comentário.
+            {actorNode1} e {actorNode2} curtiram seu comentário.
           </span>
         );
       }
 
       if (actorName) {
+        const actorNode = isPererinhaUser(notification.actorId) ? (
+          <PererinhaIdentity size="xs" inline />
+        ) : (
+          <span className="font-bold text-white">{actorName}</span>
+        );
+
         if (likeCount > 1) {
           const others = likeCount - 1;
           return (
             <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11px] sm:text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-              <span className="font-bold text-white">{actorName}</span> e mais{" "}
+              {actorNode} e mais{" "}
               <span className="font-semibold text-purple-300">{others} {others === 1 ? "pessoa" : "pessoas"}</span>{" "}
               curtiram seu comentário.
             </span>
@@ -746,7 +777,7 @@ export function NotificationItemCard({
         }
         return (
           <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11px] sm:text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-            <span className="font-bold text-white">{actorName}</span> curtiu seu comentário.
+            {actorNode} curtiu seu comentário.
           </span>
         );
       }
@@ -756,7 +787,11 @@ export function NotificationItemCard({
     if (isReplyNotification && actorName) {
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          <span className="font-bold text-white">{actorName}</span>{" "}
+          {isPererinhaUser(notification.actorId) ? (
+            <PererinhaIdentity size="xs" inline />
+          ) : (
+            <span className="font-bold text-white">{actorName}</span>
+          )}{" "}
           <span className="text-purple-300/90 font-medium">respondeu</span> ao seu comentário.
         </span>
       );
@@ -766,7 +801,12 @@ export function NotificationItemCard({
     if (isCommentNotification && actorName) {
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          <span className="font-bold text-white">{actorName}</span> comentou em uma publicação.
+          {isPererinhaUser(notification.actorId) ? (
+            <PererinhaIdentity size="xs" inline />
+          ) : (
+            <span className="font-bold text-white">{actorName}</span>
+          )}{" "}
+          comentou em uma publicação.
         </span>
       );
     }
@@ -810,7 +850,11 @@ export function NotificationItemCard({
       const rest = notification.message.slice(actorName.length);
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          <span className="font-bold text-white">{actorName}</span>
+          {isPererinhaUser(notification.actorId) ? (
+            <PererinhaIdentity size="xs" inline />
+          ) : (
+            <span className="font-bold text-white">{actorName}</span>
+          )}
           <span className="text-zinc-300">{rest}</span>
         </span>
       );

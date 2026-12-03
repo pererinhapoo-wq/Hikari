@@ -55,6 +55,8 @@ import {
   searchScore,
 } from "@/lib/anime-search-ranking";
 import { searchUsers, type SearchUserItem } from "@/lib/profile.functions";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { runWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { buildCleanCanonical, DEFAULT_OG_IMAGE } from "@/lib/seo";
 import { useHikariStore } from "@/lib/store";
@@ -1500,9 +1502,13 @@ function SearchPage() {
 
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <p className="truncate text-sm font-semibold text-zinc-100 group-hover:text-purple-300 transition-colors">
-                              {person.displayName || person.nick}
-                            </p>
+                            {isPererinhaUser(person.userId) ? (
+                              <PererinhaIdentity size="sm" />
+                            ) : (
+                              <p className="truncate text-sm font-semibold text-zinc-100 group-hover:text-purple-300 transition-colors">
+                                {person.displayName || person.nick}
+                              </p>
+                            )}
                             {person.accountType === "private" && (
                               <span
                                 className="inline-flex items-center gap-0.5 rounded bg-white/[0.06] px-1 py-0.5 text-[9px] font-medium text-zinc-400 border border-white/[0.08]"

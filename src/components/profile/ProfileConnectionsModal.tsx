@@ -9,6 +9,8 @@ import {
   X,
 } from "lucide-react";
 import { HikariImage } from "@/components/ui/hikari-image";
+import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { FollowRequestItem, ProfileUser } from "@/lib/profile.functions";
 import { useScrollLock } from "@/lib/scroll-lock";
 
@@ -235,9 +237,15 @@ export function ProfileConnectionsModal({
                       </div>
 
                       <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs sm:text-sm font-semibold text-zinc-100 transition-colors group-hover:text-violet-300">
-                          {req.name || req.nick}
-                        </p>
+                        {isPererinhaUser(req.requesterId) ? (
+                          <div className="flex items-center min-w-0 py-0.5">
+                            <PererinhaIdentity size="sm" />
+                          </div>
+                        ) : (
+                          <p className="truncate text-xs sm:text-sm font-semibold text-zinc-100 transition-colors group-hover:text-violet-300">
+                            {req.name || req.nick}
+                          </p>
+                        )}
                         <p className="truncate text-[11px] text-zinc-500">
                           @{req.nick}
                         </p>
@@ -318,10 +326,14 @@ export function ProfileConnectionsModal({
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <p className="truncate text-xs sm:text-sm font-semibold text-zinc-100 transition-colors group-hover:text-violet-300">
-                          {person.name || person.nick}
-                        </p>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isPererinhaUser(person.userId) ? (
+                          <PererinhaIdentity size="sm" />
+                        ) : (
+                          <p className="truncate text-xs sm:text-sm font-semibold text-zinc-100 transition-colors group-hover:text-violet-300">
+                            {person.name || person.nick}
+                          </p>
+                        )}
                         {person.isVerified && (
                           <BadgeCheck className="size-3.5 text-violet-400 shrink-0 fill-violet-500/20" />
                         )}

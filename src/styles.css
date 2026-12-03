@@ -2056,7 +2056,7 @@ button, a, [role="button"] {
 }
 
 /* =========================================================
-   PERERINHA — IDENTIDADE PESSOAL & REFLEXO LUMINOSO
+   PERERINHA — IDENTIDADE PESSOAL & REFLEXO METÁLICO
    ========================================================= */
 
 @keyframes pererinhaLightSweep {
@@ -2071,15 +2071,32 @@ button, a, [role="button"] {
   }
 }
 
+@keyframes pererinhaMetallicSweep {
+  0% {
+    transform: translate3d(-64px, 0, 0);
+    opacity: 0;
+  }
+  6% {
+    opacity: 1;
+  }
+  32% {
+    transform: translate3d(218px, 0, 0);
+    opacity: 1;
+  }
+  38%, 100% {
+    transform: translate3d(218px, 0, 0);
+    opacity: 0;
+  }
+}
+
 .pererinha-name-base {
   background: linear-gradient(
-    108deg,
-    #7026C9 0%,
-    #9333EA 24%,
-    #C084FC 48%,
-    #E9D5FF 68%,
-    #D9A441 85%,
-    #7026C9 100%
+    180deg,
+    #f1f5f9 0%,
+    #d8b4fe 24%,
+    #7e22ce 56%,
+    #3b0764 84%,
+    #9333ea 100%
   );
   color: transparent;
   -webkit-background-clip: text;
@@ -2091,9 +2108,9 @@ button, a, [role="button"] {
     112deg,
     transparent 0%,
     transparent 35%,
-    rgba(233, 213, 255, 0.25) 42%,
-    rgba(255, 255, 255, 0.8) 50%,
-    rgba(217, 164, 65, 0.35) 58%,
+    rgba(226, 232, 240, 0.28) 42%,
+    rgba(248, 250, 252, 0.78) 50%,
+    rgba(192, 132, 252, 0.35) 58%,
     transparent 65%,
     transparent 100%
   );
@@ -2102,12 +2119,18 @@ button, a, [role="button"] {
   color: transparent;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: pererinhaLightSweep 6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  animation: pererinhaLightSweep 6.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
   will-change: background-position;
 }
 
+.pererinha-svg-sheen {
+  animation: pererinhaMetallicSweep 7s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .pererinha-name-sheen {
+  .pererinha-name-sheen,
+  .pererinha-svg-sheen {
     animation: none !important;
     background: none !important;
     opacity: 0 !important;
