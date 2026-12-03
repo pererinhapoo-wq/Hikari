@@ -13,11 +13,19 @@ import {
   resolveEquivalentEpisodeIdsFromDb,
 } from "@/lib/anime-identity";
 import { bumpRedisRoomVersion } from "@/lib/redis";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
+import type { Sql } from "@/lib/db";
 
-export const Route = createFileRoute("/api/comments")({
-  server: {
-    handlers: {
-      GET: async ({ request }) => {
+export async function handleGetComments(
+  request: Request,
+  deps?: {
+    getSql?: () => Promise<Sql>;
+    evaluateGate?: typeof evaluateAdaptiveGate;
+  },
+): Promise<Response> {
         try {
           const url = new URL(request.url);
           const animeId = url.searchParams.get("animeId")?.trim();
@@ -156,7 +164,15 @@ export const Route = createFileRoute("/api/comments")({
             }
           }
 
-          const sql = await getSql();
+          const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
+            request,
+            scope: "comments_read",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
+          const sql = await (deps?.getSql ?? getSql)();
           const apiUser = await resolveApiUser(request, sql);
           const currentUserId = apiUser?.id ?? null;
           const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
@@ -607,10 +623,23 @@ export const Route = createFileRoute("/api/comments")({
             },
           );
         }
-      },
+}
+
+export const Route = createFileRoute("/api/comments")({
+  server: {
+    handlers: {
+      GET: async ({ request }) => handleGetComments(request),
 
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

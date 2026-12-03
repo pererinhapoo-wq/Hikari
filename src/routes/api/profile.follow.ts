@@ -2,12 +2,24 @@ import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { executeCreateNotification } from "@/lib/notifications.functions";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 export const Route = createFileRoute("/api/profile/follow")({
   server: {
     handlers: {
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

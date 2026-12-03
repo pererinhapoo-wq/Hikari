@@ -107,6 +107,12 @@ const LazyNotificationItemCard = lazy(() =>
   })),
 );
 
+const LazyAdaptiveChallengeModal = lazy(() =>
+  import("@/components/security/AdaptiveChallengeModal").then((mod) => ({
+    default: mod.AdaptiveChallengeModal,
+  })),
+);
+
 function useNotificationPanelPresence(open: boolean, exitMs = 170) {
   const [mounted, setMounted] = useState(open);
 
@@ -2280,6 +2286,13 @@ export function Shell() {
           NOTIFICAÇÃO MODERNA DE SALVAMENTO DO PERFIL (CANTO SUPERIOR)
       ========================================================== */}
       <ProfileSaveNotification />
+
+      {/* =========================================================
+          MODAL DE VERIFICAÇÃO ADAPTATIVA SOB DEMANDA (TURNSTILE)
+      ========================================================== */}
+      <Suspense fallback={null}>
+        <LazyAdaptiveChallengeModal />
+      </Suspense>
 
     </div>
   );

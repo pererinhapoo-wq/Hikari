@@ -57,6 +57,7 @@ import {
   type AppliedNewCommentsPayload,
   useCommentUpdates,
 } from "@/components/comments/useCommentUpdates";
+import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 
 /* ========================================================= */
 /* TIPO DO COMENTÁRIO                                        */
@@ -1605,11 +1606,14 @@ export function EpisodeCommentsSection({
           params.set("targetCommentId", targetCommentId);
         }
 
-        const response = await fetch(`/api/comments?${params.toString()}`, {
-          method: "GET",
-          credentials: "include",
-          headers,
-        });
+        const response = await fetchWithAdaptiveChallenge(
+          `/api/comments?${params.toString()}`,
+          {
+            method: "GET",
+            credentials: "include",
+            headers,
+          },
+        );
 
         if (!response.ok) {
           const errData = await response.json().catch(() => null);
@@ -1908,7 +1912,7 @@ export function EpisodeCommentsSection({
         };
 
         const response =
-          await fetch(
+          await fetchWithAdaptiveChallenge(
             "/api/comments",
             {
               method: "POST",
@@ -2012,7 +2016,7 @@ export function EpisodeCommentsSection({
         };
 
         const response =
-          await fetch(
+          await fetchWithAdaptiveChallenge(
             "/api/comments",
             {
               method: "POST",
@@ -2149,7 +2153,7 @@ export function EpisodeCommentsSection({
         };
 
         const response =
-          await fetch(
+          await fetchWithAdaptiveChallenge(
             "/api/comments/like",
             {
               method: "POST",
@@ -2270,7 +2274,7 @@ export function EpisodeCommentsSection({
         };
 
         const response =
-          await fetch(
+          await fetchWithAdaptiveChallenge(
             "/api/comments/edit",
             {
               method: "POST",
@@ -2387,7 +2391,7 @@ export function EpisodeCommentsSection({
         };
 
         const response =
-          await fetch(
+          await fetchWithAdaptiveChallenge(
             "/api/comments/edit",
             {
               method: "POST",

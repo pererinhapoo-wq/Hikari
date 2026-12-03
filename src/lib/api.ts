@@ -7013,12 +7013,56 @@ async function runSearchCatalogQuery(
   }
 }
 
+const ADAPTIVE_GATE_ERROR_PREFIX_RE =
+  /^(CHALLENGE_REQUIRED|STEP_UP_REQUIRED|RATE_LIMITED|TOO_MANY_REQUESTS):/;
+
+function isAdaptiveGateThrownError(error: unknown): boolean {
+  return (
+    error instanceof Error && ADAPTIVE_GATE_ERROR_PREFIX_RE.test(error.message)
+  );
+}
+
+async function assertSearchCatalogMissAllowed(options?: {
+  requestOverride?: Request | null;
+  evaluateGateOverride?: typeof import("@/lib/security/adaptive-gate.server").evaluateAdaptiveGate;
+}): Promise<void> {
+  if (typeof window !== "undefined") return;
+
+  let request: Request | null = options?.requestOverride ?? null;
+  if (!request) {
+    try {
+      const { getRequest } = await import("@tanstack/react-start/server");
+      request = getRequest() ?? null;
+    } catch {
+      request = null;
+    }
+  }
+  if (!request) return;
+
+  const evaluateFn =
+    options?.evaluateGateOverride ??
+    (await import("@/lib/security/adaptive-gate.server")).evaluateAdaptiveGate;
+  const gate = await evaluateFn({
+    request,
+    scope: "search_catalog_miss",
+  });
+  if (gate.status !== "allow") {
+    throw new Error(
+      `${gate.code ?? "CHALLENGE_REQUIRED"}: ${
+        gate.message ?? "Verificação de segurança necessária para continuar."
+      }`,
+    );
+  }
+}
+
 export async function executeSearchCatalog(
   data: z.infer<typeof searchSchema>,
   options?: {
     allowBlocked?: boolean;
     redisOverride?: RedisEvalClient | null;
     queryFn?: (normalized: SearchRequestParams) => Promise<SearchResult>;
+    requestOverride?: Request | null;
+    evaluateGateOverride?: typeof import("@/lib/security/adaptive-gate.server").evaluateAdaptiveGate;
   },
 ): Promise<SearchResult> {
   const allowBlocked = Boolean(options?.allowBlocked);
@@ -7091,6 +7135,10 @@ export async function executeSearchCatalog(
           status: resolveRedisReadDiagnosticStatus(l2Read),
           meta: { page: normalizedData.page ?? 1 },
         });
+        await assertSearchCatalogMissAllowed({
+          requestOverride: options?.requestOverride,
+          evaluateGateOverride: options?.evaluateGateOverride,
+        });
         const fresh = options?.queryFn
           ? await options.queryFn(normalizedData)
           : await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
@@ -7105,11 +7153,18 @@ export async function executeSearchCatalog(
         }
         return fresh;
       } catch (err) {
+        if (isAdaptiveGateThrownError(err)) {
+          throw err;
+        }
         emitCacheDiagnostic({
           domain: "public_search",
           event: "miss",
           status: isRedisTimeoutError(err) ? "timeout" : "failed",
           meta: { page: normalizedData.page ?? 1 },
+        });
+        await assertSearchCatalogMissAllowed({
+          requestOverride: options?.requestOverride,
+          evaluateGateOverride: options?.evaluateGateOverride,
         });
         sourceStatus = "rebuild_fallback";
         return options?.queryFn
@@ -7120,12 +7175,17 @@ export async function executeSearchCatalog(
     {
       shouldCache: (res, stale) =>
         res.items.length > 0 || !stale || stale.items.length === 0,
-      fallback: () => ({
-        items: [],
-        page: normalizedData.page ?? 1,
-        hasNext: false,
-        source: "anilist" as const,
-      }),
+      fallback: (err) => {
+        if (isAdaptiveGateThrownError(err)) {
+          throw err;
+        }
+        return {
+          items: [],
+          page: normalizedData.page ?? 1,
+          hasNext: false,
+          source: "anilist" as const,
+        };
+      },
     },
   );
 

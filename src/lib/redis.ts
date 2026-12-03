@@ -8972,6 +8972,200 @@ export async function invalidateRedisPublicSearch(
   }
 }
 
+/* ============================================================================
+ * Segurança adaptativa: Rate limiting atômico e revogação de cookie de confiança
+ * ========================================================================== */
+
+const SECURITY_GATE_ATOMIC_SCRIPT = `
+local checkRevoked = tonumber(ARGV[1]) or 0
+local windowSec = tonumber(ARGV[2]) or 60
+local weight = tonumber(ARGV[3]) or 1
+
+local revoked = 0
+if checkRevoked == 1 and KEYS[1] ~= "__none__" then
+  revoked = redis.call("EXISTS", KEYS[1])
+end
+
+local primaryCount = 0
+local primaryTtl = windowSec
+if KEYS[2] ~= "__none__" then
+  if weight > 0 then
+    primaryCount = redis.call("INCRBY", KEYS[2], weight)
+    if primaryCount == weight then
+      redis.call("EXPIRE", KEYS[2], windowSec)
+      primaryTtl = windowSec
+    else
+      local ttl = redis.call("TTL", KEYS[2])
+      if ttl < 0 then
+        redis.call("EXPIRE", KEYS[2], windowSec)
+        primaryTtl = windowSec
+      else
+        primaryTtl = ttl
+      end
+    end
+  else
+    primaryCount = tonumber(redis.call("GET", KEYS[2]) or "0") or 0
+    local ttl = redis.call("TTL", KEYS[2])
+    primaryTtl = ttl > 0 and ttl or 0
+  end
+end
+
+local secondaryCount = 0
+local secondaryTtl = windowSec
+if KEYS[3] ~= "__none__" then
+  if weight > 0 then
+    secondaryCount = redis.call("INCRBY", KEYS[3], weight)
+    if secondaryCount == weight then
+      redis.call("EXPIRE", KEYS[3], windowSec)
+      secondaryTtl = windowSec
+    else
+      local ttl = redis.call("TTL", KEYS[3])
+      if ttl < 0 then
+        redis.call("EXPIRE", KEYS[3], windowSec)
+        secondaryTtl = windowSec
+      else
+        secondaryTtl = ttl
+      end
+    end
+  else
+    secondaryCount = tonumber(redis.call("GET", KEYS[3]) or "0") or 0
+    local ttl = redis.call("TTL", KEYS[3])
+    secondaryTtl = ttl > 0 and ttl or 0
+  end
+end
+
+return { revoked, primaryCount, primaryTtl, secondaryCount, secondaryTtl }
+`;
+
+const SECURITY_REVOKE_JTI_SCRIPT = `
+local ttl = tonumber(ARGV[1]) or 86400
+if ttl < 60 then ttl = 60 end
+redis.call("SET", KEYS[1], "1", "EX", ttl)
+return 1
+`;
+
+export function buildTrustRevokedRedisKey(jti: string): string {
+  return `sec:trust:revoked:${jti}`;
+}
+
+export interface AdaptiveSecurityRedisCheckInput {
+  revokedKey?: string | null;
+  primaryKey?: string | null;
+  secondaryKey?: string | null;
+  windowSec: number;
+  weight?: number;
+  redisOverride?: RedisEvalClient | null;
+  timeoutMs?: number;
+}
+
+export interface AdaptiveSecurityRedisCheckResult {
+  available: boolean;
+  revoked: boolean;
+  primaryCount: number;
+  primaryTtlSec: number;
+  secondaryCount: number;
+  secondaryTtlSec: number;
+}
+
+export async function checkAndTrackAdaptiveSecurityGate(
+  input: AdaptiveSecurityRedisCheckInput,
+): Promise<AdaptiveSecurityRedisCheckResult> {
+  const client = resolveScopedRedisClient(input.redisOverride);
+  if (!client) {
+    return {
+      available: false,
+      revoked: false,
+      primaryCount: 0,
+      primaryTtlSec: 0,
+      secondaryCount: 0,
+      secondaryTtlSec: 0,
+    };
+  }
+
+  const key1 = input.revokedKey?.trim() || "__none__";
+  const key2 = input.primaryKey?.trim() || "__none__";
+  const key3 = input.secondaryKey?.trim() || "__none__";
+  const checkRevoked = key1 !== "__none__" ? "1" : "0";
+  const windowSec = Math.max(1, Math.floor(input.windowSec));
+  const weight = Math.max(0, Math.floor(input.weight ?? 1));
+
+  try {
+    const raw = await withRedisTimeout(
+      client.eval<[string, string, string], unknown>(
+        SECURITY_GATE_ATOMIC_SCRIPT,
+        [key1, key2, key3],
+        [checkRevoked, String(windowSec), String(weight)],
+      ),
+      "checkAndTrackAdaptiveSecurityGate",
+      input.timeoutMs ?? REDIS_TIMEOUT_MS,
+    );
+
+    const arr = Array.isArray(raw) ? raw : [];
+    return {
+      available: true,
+      revoked: Number(arr[0]) === 1,
+      primaryCount: Number(arr[1]) || 0,
+      primaryTtlSec: Math.max(0, Number(arr[2]) || 0),
+      secondaryCount: Number(arr[3]) || 0,
+      secondaryTtlSec: Math.max(0, Number(arr[4]) || 0),
+    };
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Falha no rate limit adaptativo (fallback seguro):", errorMessage);
+    return {
+      available: false,
+      revoked: false,
+      primaryCount: 0,
+      primaryTtlSec: 0,
+      secondaryCount: 0,
+      secondaryTtlSec: 0,
+    };
+  }
+}
+
+export async function revokeTrustJtiInRedis(
+  jti: string,
+  ttlSec: number,
+  options?: { redisOverride?: RedisEvalClient | null; timeoutMs?: number },
+): Promise<boolean> {
+  const cleanJti = jti.trim();
+  if (!cleanJti) return false;
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client) return false;
+
+  try {
+    await withRedisTimeout(
+      client.eval<[string], number>(
+        SECURITY_REVOKE_JTI_SCRIPT,
+        [buildTrustRevokedRedisKey(cleanJti)],
+        [String(Math.max(60, Math.floor(ttlSec)))],
+      ),
+      "revokeTrustJtiInRedis",
+      options?.timeoutMs ?? REDIS_TIMEOUT_MS,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteSecurityRedisKey(
+  key: string,
+  options?: { redisOverride?: RedisEvalClient | null; timeoutMs?: number },
+): Promise<void> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client || !key.trim()) return;
+  try {
+    await withRedisTimeout(
+      client.del(key.trim()),
+      "deleteSecurityRedisKey",
+      options?.timeoutMs ?? REDIS_TIMEOUT_MS,
+    );
+  } catch {
+    // ignore
+  }
+}
+
 
 
 

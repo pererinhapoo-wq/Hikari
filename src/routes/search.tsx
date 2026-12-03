@@ -55,6 +55,7 @@ import {
   searchScore,
 } from "@/lib/anime-search-ranking";
 import { searchUsers, type SearchUserItem } from "@/lib/profile.functions";
+import { runWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { buildCleanCanonical, DEFAULT_OG_IMAGE } from "@/lib/seo";
 import { useHikariStore } from "@/lib/store";
 import { displayTitle, type SlimAnime } from "@/lib/types";
@@ -172,9 +173,11 @@ export const Route =
 
       let result = getCachedAnimeSearch(searchParams);
       if (!result) {
-        result = await searchCatalog({
-          data: searchParams,
-        });
+        result = await runWithAdaptiveChallenge(() =>
+          searchCatalog({
+            data: searchParams,
+          }),
+        );
         if (result && Array.isArray(result.items)) {
           setCachedAnimeSearch(searchParams, result);
         }
@@ -437,9 +440,11 @@ function SearchPage() {
 
       let results = getCachedUserSearch(userParams, currentUserId);
       if (!results) {
-        results = await searchUsers({
-          data: userParams,
-        });
+        results = await runWithAdaptiveChallenge(() =>
+          searchUsers({
+            data: userParams,
+          }),
+        );
         if (reqId !== userReqIdRef.current) return;
         if (Array.isArray(results)) {
           setCachedUserSearch(userParams, currentUserId, results);
@@ -534,9 +539,11 @@ function SearchPage() {
 
       let moreUsers = getCachedUserSearch(userParams, currentUserId);
       if (!moreUsers) {
-        moreUsers = await searchUsers({
-          data: userParams,
-        });
+        moreUsers = await runWithAdaptiveChallenge(() =>
+          searchUsers({
+            data: userParams,
+          }),
+        );
         if (reqId !== userReqIdRef.current) return;
         if (Array.isArray(moreUsers)) {
           setCachedUserSearch(userParams, currentUserId, moreUsers);

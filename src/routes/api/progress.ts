@@ -13,12 +13,17 @@ import {
   isRedisTimeoutError,
   sanitizeRedisErrorMessage,
 } from "@/lib/redis";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 import type { Sql } from "@/lib/db";
 
 export interface ProgressGetDeps {
   getSql?: () => Promise<Sql>;
   getProgressEntryFromRedis?: typeof getProgressEntryWithTimestampFromRedis;
   resolveProgressUserKey?: (request: Request, sessionId?: string) => Promise<string>;
+  evaluateGate?: typeof evaluateAdaptiveGate;
 }
 
 export interface ProgressPostDeps {
@@ -138,6 +143,17 @@ export async function handleProgressGetRequest(
     // 1. Tentar ler do Redis para o episodeId requisitado
     const cached = await readRedisFn(userKey, episodeId);
     let bestCandidate = pickNewerProgressCandidate(null, cached);
+
+    // Gate adaptativo somente em miss anônimo antes de abrir conexão com o Neon
+    if (userKey.startsWith("anon:") && !bestCandidate) {
+      const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
+        request,
+        scope: "progress_anon_miss",
+      });
+      if (gate.status !== "allow") {
+        return buildAdaptiveGateErrorResponse(gate);
+      }
+    }
 
     // 2. Consultar Postgres e verificar IDs equivalentes (históricos/sintéticos) mantendo o mais recente
     try {

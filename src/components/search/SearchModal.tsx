@@ -10,6 +10,7 @@ import {
 import { searchCatalog } from "@/lib/api";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { searchUsers, type SearchUserItem } from "@/lib/profile.functions";
+import { runWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import {
   getCachedAnimeSearch,
   setCachedAnimeSearch,
@@ -325,9 +326,11 @@ export function SearchModal({
 
         let result = getCachedAnimeSearch(searchParams);
         if (!result) {
-          result = await searchCatalog({
-            data: searchParams,
-          });
+          result = await runWithAdaptiveChallenge(() =>
+            searchCatalog({
+              data: searchParams,
+            }),
+          );
           if (result && Array.isArray(result.items)) {
             setCachedAnimeSearch(searchParams, result);
           }
@@ -414,9 +417,11 @@ export function SearchModal({
 
       let users = getCachedUserSearch(userParams, currentUserId);
       if (!users) {
-        users = await searchUsers({
-          data: userParams,
-        });
+        users = await runWithAdaptiveChallenge(() =>
+          searchUsers({
+            data: userParams,
+          }),
+        );
         if (reqId !== userReqIdRef.current) return;
         if (Array.isArray(users)) {
           setCachedUserSearch(userParams, currentUserId, users);
@@ -663,9 +668,11 @@ export function SearchModal({
 
       let result = getCachedAnimeSearch(searchParams);
       if (!result) {
-        result = await searchCatalog({
-          data: searchParams,
-        });
+        result = await runWithAdaptiveChallenge(() =>
+          searchCatalog({
+            data: searchParams,
+          }),
+        );
         if (result && Array.isArray(result.items)) {
           setCachedAnimeSearch(searchParams, result);
         }
@@ -736,9 +743,11 @@ export function SearchModal({
 
       let users = getCachedUserSearch(userParams, currentUserId);
       if (!users) {
-        users = await searchUsers({
-          data: userParams,
-        });
+        users = await runWithAdaptiveChallenge(() =>
+          searchUsers({
+            data: userParams,
+          }),
+        );
         if (reqId !== userReqIdRef.current) return;
         if (Array.isArray(users)) {
           setCachedUserSearch(userParams, currentUserId, users);

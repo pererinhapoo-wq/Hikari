@@ -1,5 +1,8 @@
 import type { AppUser } from "@/lib/auth/use-current-user";
-import { hasPotentialAuthCredentials } from "./ssr-cache-policy";
+import {
+  hasPlausibleHikariAuthCredential,
+  hasPotentialAuthCredentials,
+} from "./ssr-cache-policy";
 
 export interface RootSessionProfileRow {
   displayName: string | null;
@@ -29,6 +32,8 @@ export interface RootSessionDeps {
   }) => Promise<boolean>;
   markPrivate: () => void;
   markAnonymousRoot: () => void;
+  hasPlausibleCredentials?: (headers: Headers) => boolean;
+  onImplausibleCredentials?: (request: Request) => void;
 }
 
 /**
@@ -58,6 +63,20 @@ export async function resolveRootSessionUserWithDeps(
       if (!hasCredentials) {
         deps.markAnonymousRoot();
       }
+      return null;
+    }
+
+    if (
+      hasCredentials &&
+      deps.hasPlausibleCredentials &&
+      !deps.hasPlausibleCredentials(request.headers)
+    ) {
+      deps.onImplausibleCredentials?.(request);
+      return null;
+    }
+
+    if (!hasCredentials && deps.hasPlausibleCredentials) {
+      deps.markAnonymousRoot();
       return null;
     }
 
@@ -129,10 +148,24 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
     );
     const { getSql } = await import("@/lib/db");
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
+    const { scheduleRedisBackgroundWrite } = await import("@/lib/redis");
+    const { evaluateAdaptiveGate } = await import(
+      "@/lib/security/adaptive-gate.server"
+    );
 
     return await resolveRootSessionUserWithDeps({
       getRequest: getCurrentRequestSafe,
       isRealAuthActive: () => authConfigured || gateIdentityEnabled(),
+      hasPlausibleCredentials: hasPlausibleHikariAuthCredential,
+      onImplausibleCredentials: (req) => {
+        scheduleRedisBackgroundWrite(
+          evaluateAdaptiveGate({
+            request: req,
+            scope: "fake_credentials",
+          }),
+          "trackImplausibleSsrCredentials",
+        );
+      },
       getSession: (headers) => auth.api.getSession({ headers }),
       loadProfile: async (userId) => {
         const sql = await getSql();

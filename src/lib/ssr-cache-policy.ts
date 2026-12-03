@@ -29,6 +29,15 @@ const NON_AUTH_UI_COOKIE_NAMES = new Set([
   "hikari_theme",
 ]);
 
+/**
+ * O cookie `__Host-hikari_trust` carrega apenas prova stateless anônima de navegador
+ * (v, kid, jti, iat, exp, ciat, lvl, uah) — sem PII, sem userId e sem alterar HTML SSR.
+ * Portanto, sua presença no Cookie header não desativa o cache público CDN de páginas
+ * anônimas, enquanto `Set-Cookie`, `Vary: Accept-Encoding` e qualquer credencial real/falsa
+ * continuam impondo `private, no-store`.
+ */
+const NON_AUTH_TRUST_COOKIE_NAMES = new Set(["__host-hikari_trust"]);
+
 const EXACT_AUTH_COOKIE_NAMES = new Set([
   "__host-grok-auth.session_token",
   "__host-grok-auth.session_data",
@@ -70,7 +79,11 @@ const AUTH_COOKIE_SUFFIXES = [
 
 export function isPotentialAuthCookieName(rawName: string): boolean {
   const name = rawName.trim().toLowerCase();
-  if (!name || NON_AUTH_UI_COOKIE_NAMES.has(name)) {
+  if (
+    !name ||
+    NON_AUTH_UI_COOKIE_NAMES.has(name) ||
+    NON_AUTH_TRUST_COOKIE_NAMES.has(name)
+  ) {
     return false;
   }
   if (EXACT_AUTH_COOKIE_NAMES.has(name)) {
@@ -114,6 +127,78 @@ export function hasPotentialAuthCredentials(headers: Headers): boolean {
     const cookieName = eqIndex === -1 ? trimmed : trimmed.slice(0, eqIndex);
     if (isPotentialAuthCookieName(cookieName)) {
       return true;
+    }
+  }
+
+  return false;
+}
+
+const COMPACT_JWT_REGEX =
+  /^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/;
+const PLAUSIBLE_BEARER_REGEX = /^[A-Za-z0-9._~+/=%-]{16,}$/;
+const PLAUSIBLE_SIGNED_SESSION_REGEX =
+  /^[A-Za-z0-9_-]{12,}\.[A-Za-z0-9%+/=_-]{20,}$/;
+
+/**
+ * Pré-validação sintática barata (zero I/O e zero criptografia) antes de acionar
+ * Better Auth / Neon. Rejeita lixo óbvio como `session_token=foo` ou `Bearer abc`,
+ * sem jamais alterar `hasPotentialAuthCredentials()` (que continua forçando `private, no-store`)
+ * e sem permitir bypass de autenticação (toda credencial plausível ainda passa pelo Better Auth).
+ */
+export function hasPlausibleHikariAuthCredential(headers: Headers): boolean {
+  const gateIdentity = headers.get("x-grok-identity")?.trim();
+  if (gateIdentity && COMPACT_JWT_REGEX.test(gateIdentity)) {
+    return true;
+  }
+
+  const authorization = headers.get("authorization")?.trim();
+  if (authorization) {
+    const match = authorization.match(/^bearer\s+(\S+)$/i);
+    if (match?.[1] && PLAUSIBLE_BEARER_REGEX.test(match[1])) {
+      return true;
+    }
+  }
+
+  const cookieHeader = headers.get("cookie");
+  if (!cookieHeader || cookieHeader.trim().length === 0) {
+    return false;
+  }
+
+  const pairs = cookieHeader.split(";");
+  for (const pair of pairs) {
+    const trimmed = pair.trim();
+    if (!trimmed) continue;
+    const eqIndex = trimmed.indexOf("=");
+    if (eqIndex <= 0) continue;
+    const name = trimmed.slice(0, eqIndex).trim().toLowerCase();
+    const rawValue = trimmed.slice(eqIndex + 1).trim();
+    if (!rawValue || /\s/.test(rawValue)) continue;
+
+    if (
+      name === "__host-grok-auth.session_token" ||
+      name === "better-auth.session_token" ||
+      name === "__secure-better-auth.session_token"
+    ) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(rawValue);
+      } catch {
+        decoded = rawValue;
+      }
+      if (PLAUSIBLE_SIGNED_SESSION_REGEX.test(decoded)) {
+        return true;
+      }
+    }
+
+    if (
+      name === "__host-grok-auth.session_data" ||
+      name.startsWith("__host-grok-auth.session_data.") ||
+      name === "better-auth.session_data" ||
+      name.startsWith("better-auth.session_data.")
+    ) {
+      if (rawValue.length >= 20) {
+        return true;
+      }
     }
   }
 

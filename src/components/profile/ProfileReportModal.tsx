@@ -10,6 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { getBearerToken } from "@/lib/auth/client";
+import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { cn } from "@/lib/utils";
 
 interface ProfileReportModalProps {
@@ -56,7 +57,7 @@ export function ProfileReportModal({
 
     try {
       const token = getBearerToken();
-      const res = await fetch("/api/profile/report", {
+      const res = await fetchWithAdaptiveChallenge("/api/profile/report", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 const ALLOWED_PROFILE_REPORT_REASONS = new Set([
   "harassment",
@@ -16,6 +20,14 @@ export const Route = createFileRoute("/api/profile/report")({
     handlers: {
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

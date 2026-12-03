@@ -5,12 +5,24 @@ import {
   buildBannedCommentResponse,
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 export const Route = createFileRoute("/api/comments/like")({
   server: {
     handlers: {
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

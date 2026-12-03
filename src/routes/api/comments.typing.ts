@@ -10,6 +10,10 @@ import {
   buildBannedCommentResponse,
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -31,6 +35,14 @@ export const Route = createFileRoute("/api/comments/typing")({
               { error: "Parâmetros 'animeId' e 'episodeId' inválidos." },
               { status: 400, headers: NO_STORE_HEADERS },
             );
+          }
+
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_read",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
           }
 
           const sql = await getSql();
@@ -55,6 +67,14 @@ export const Route = createFileRoute("/api/comments/typing")({
 
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

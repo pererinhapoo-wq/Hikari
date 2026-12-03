@@ -15,6 +15,7 @@ import {
 import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import type { MyProfileComment } from "@/lib/profile.functions";
 import { useScrollLock } from "@/lib/scroll-lock";
+import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 
 interface ProfileCommentsSpaceProps {
@@ -151,7 +152,7 @@ export function ProfileCommentsSpace({
     setEditError("");
 
     try {
-      const response = await fetch("/api/comments/edit", {
+      const response = await fetchWithAdaptiveChallenge("/api/comments/edit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -181,7 +182,7 @@ export function ProfileCommentsSpace({
   const handleConfirmDelete = async (commentId: string) => {
     setDeleteSubmitting(true);
     try {
-      const response = await fetch("/api/comments/edit", {
+      const response = await fetchWithAdaptiveChallenge("/api/comments/edit", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

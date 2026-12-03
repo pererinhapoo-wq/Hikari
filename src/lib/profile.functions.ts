@@ -4103,6 +4103,37 @@ export const searchUsers = createServerFn({
     searchUsersSchema.parse(d),
   )
   .handler(async ({ context, data }): Promise<SearchUserItem[]> => {
+    const cleanQuery = (data.query || "").replace(/^@+/, "").trim();
+    if (cleanQuery.length < 2) {
+      return [];
+    }
+
+    const { getRequest } = await import("@tanstack/react-start/server");
+    let request: Request | null = null;
+    try {
+      request = getRequest() ?? null;
+    } catch {
+      request = null;
+    }
+
+    if (request) {
+      const { evaluateAdaptiveGate } = await import(
+        "@/lib/security/adaptive-gate.server"
+      );
+      const gate = await evaluateAdaptiveGate({
+        request,
+        scope: "search_users",
+      });
+      if (gate.status !== "allow") {
+        throw new Error(
+          `${gate.code ?? "CHALLENGE_REQUIRED"}: ${
+            gate.message ??
+            "Verificação de segurança necessária para continuar."
+          }`,
+        );
+      }
+    }
+
     const sql = await getSql();
     const viewerUserId = context?.userId ?? null;
     return executeSearchUsers(sql, viewerUserId, data);

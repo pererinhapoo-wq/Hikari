@@ -1,6 +1,7 @@
 import { auth, authConfigured } from "@/lib/auth/server";
 import { gateIdentityEnabled } from "@/lib/auth/gate-identity.server";
 import { type Sql } from "@/lib/db";
+import { hasPlausibleHikariAuthCredential } from "@/lib/ssr-cache-policy";
 
 export type ApiUser = {
   id: string;
@@ -19,8 +20,11 @@ export async function resolveApiUser(
   request: Request,
   sql?: Sql,
 ): Promise<ApiUser | null> {
-  // 1. Try Better Auth with request headers (handles both cookies and Bearer tokens via bearer() plugin)
-  if (authConfigured || gateIdentityEnabled()) {
+  // 1. Try Better Auth only when a syntactically plausible credential is present
+  if (
+    (authConfigured || gateIdentityEnabled()) &&
+    hasPlausibleHikariAuthCredential(request.headers)
+  ) {
     try {
       const session = await auth.api.getSession({
         headers: request.headers,

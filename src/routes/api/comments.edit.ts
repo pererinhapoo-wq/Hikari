@@ -7,12 +7,24 @@ import {
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
 import { bumpRedisRoomVersion } from "@/lib/redis";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 export const Route = createFileRoute("/api/comments/edit")({
   server: {
     handlers: {
       POST: async ({ request }) => {
         try {
+          const gate = await evaluateAdaptiveGate({
+            request,
+            scope: "comments_write",
+          });
+          if (gate.status !== "allow") {
+            return buildAdaptiveGateErrorResponse(gate);
+          }
+
           const sql = await getSql();
           const apiUser = await resolveApiUser(request, sql);
 

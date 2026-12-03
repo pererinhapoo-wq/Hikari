@@ -132,7 +132,7 @@ function loadTurnstileScript(): Promise<TurnstileApi> {
 
 interface TurnstileWidgetProps {
   siteKey?: string;
-  action?: "login" | "register" | "forgot";
+  action?: "login" | "register" | "forgot" | "trust_challenge";
   resetKey?: number;
   disabled?: boolean;
   externalError?: string | null;

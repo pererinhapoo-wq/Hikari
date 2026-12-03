@@ -5,6 +5,10 @@ import {
   getRedisPlaylistCache,
   setRedisPlaylistCache,
 } from "@/lib/redis";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
 
 const ALLOWED = ["maximaimg.online"];
 const DEFAULT_REFERERS: Record<string, string> = {
@@ -170,6 +174,22 @@ async function handleHlsProxy(req: Request): Promise<Response> {
     return new Response(null, {
       status: 204,
       headers: { ...CORS, "access-control-allow-headers": "*" },
+    });
+  }
+
+  const gate = await evaluateAdaptiveGate({
+    request: req,
+    scope: "media_proxy",
+  });
+  if (gate.status !== "allow") {
+    const errRes = buildAdaptiveGateErrorResponse(gate);
+    const mergedHeaders = new Headers(errRes.headers);
+    for (const [k, v] of Object.entries(CORS)) {
+      mergedHeaders.set(k, v);
+    }
+    return new Response(errRes.body, {
+      status: errRes.status,
+      headers: mergedHeaders,
     });
   }
 

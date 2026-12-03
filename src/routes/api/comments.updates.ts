@@ -1,90 +1,125 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
 import { getRedisRoomSyncState, setRedisCacheSyncedAt } from "@/lib/redis";
+import {
+  buildAdaptiveGateErrorResponse,
+  evaluateAdaptiveGate,
+} from "@/lib/security/adaptive-gate.server";
+import { hasPlausibleHikariAuthCredential } from "@/lib/ssr-cache-policy";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
 };
 
-export const Route = createFileRoute("/api/comments/updates")({
-  server: {
-    handlers: {
-      GET: async ({ request }) => {
-        try {
-          const url = new URL(request.url);
-          const animeId = url.searchParams.get("animeId")?.trim() ?? "";
-          const rawEpisodeId = url.searchParams.get("episodeId")?.trim() ?? "";
-          const episodeId = rawEpisodeId || "anime";
-          const rawSince = url.searchParams.get("since")?.trim() ?? "";
-          const includeComments = url.searchParams.get("includeComments") === "1";
-          const includeTyping = url.searchParams.get("includeTyping") === "1";
+export async function handleGetCommentUpdates(
+  request: Request,
+  deps?: {
+    getSql?: () => Promise<Sql>;
+    evaluateGate?: typeof evaluateAdaptiveGate;
+    getSyncState?: typeof getRedisRoomSyncState;
+  },
+): Promise<Response> {
+  try {
+    const url = new URL(request.url);
+    const animeId = url.searchParams.get("animeId")?.trim() ?? "";
+    const rawEpisodeId = url.searchParams.get("episodeId")?.trim() ?? "";
+    const episodeId = rawEpisodeId || "anime";
+    const rawSince = url.searchParams.get("since")?.trim() ?? "";
+    const includeComments = url.searchParams.get("includeComments") === "1";
+    const includeTyping = url.searchParams.get("includeTyping") === "1";
 
-          if (!animeId || animeId.length > 100 || episodeId.length > 100) {
-            return Response.json(
-              { error: "Parâmetros 'animeId' e 'episodeId' inválidos." },
-              { status: 400, headers: NO_STORE_HEADERS },
-            );
-          }
+    if (!animeId || animeId.length > 100 || episodeId.length > 100) {
+      return Response.json(
+        { error: "Parâmetros 'animeId' e 'episodeId' inválidos." },
+        { status: 400, headers: NO_STORE_HEADERS },
+      );
+    }
 
-          if (!rawSince) {
-            return Response.json(
-              { error: "O parâmetro 'since' é obrigatório." },
-              { status: 400, headers: NO_STORE_HEADERS },
-            );
-          }
+    if (!rawSince) {
+      return Response.json(
+        { error: "O parâmetro 'since' é obrigatório." },
+        { status: 400, headers: NO_STORE_HEADERS },
+      );
+    }
 
-          const sinceDate = new Date(rawSince);
-          if (Number.isNaN(sinceDate.getTime())) {
-            return Response.json(
-              { error: "Timestamp 'since' inválido." },
-              { status: 400, headers: NO_STORE_HEADERS },
-            );
-          }
+    const sinceDate = new Date(rawSince);
+    if (Number.isNaN(sinceDate.getTime())) {
+      return Response.json(
+        { error: "Timestamp 'since' inválido." },
+        { status: 400, headers: NO_STORE_HEADERS },
+      );
+    }
 
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
-          const currentUserId = apiUser?.id ?? null;
+    const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
+      request,
+      scope: "comments_read",
+    });
+    if (gate.status !== "allow") {
+      return buildAdaptiveGateErrorResponse(gate);
+    }
 
-          // Etapa 3: Verificar no Redis se cacheSyncedAt é recente e roomts <= since
-          let shortCircuitEmpty = false;
-          try {
-            const syncState = await getRedisRoomSyncState(animeId, episodeId);
-            const now = Date.now();
-            const MAX_CACHE_AGE_MS = 45000; // 45 segundos de janela de frescor avaliando cacheSyncedAt
+    // Verificar no Redis antes de abrir conexão ou consultar o Neon
+    let shortCircuitEmpty = false;
+    try {
+      const syncState = await (deps?.getSyncState ?? getRedisRoomSyncState)(
+        animeId,
+        episodeId,
+      );
+      const now = Date.now();
+      const MAX_CACHE_AGE_MS = 45000;
 
-            if (
-              syncState.roomts !== null &&
-              syncState.cacheSyncedAt !== null &&
-              (now - syncState.cacheSyncedAt) <= MAX_CACHE_AGE_MS &&
-              syncState.roomts <= sinceDate.getTime()
-            ) {
-              shortCircuitEmpty = true;
-            }
-          } catch {
-            // Fallback para Neon em caso de erro no Redis
-          }
+      if (
+        syncState.roomts !== null &&
+        syncState.cacheSyncedAt !== null &&
+        now - syncState.cacheSyncedAt <= MAX_CACHE_AGE_MS &&
+        syncState.roomts <= sinceDate.getTime()
+      ) {
+        shortCircuitEmpty = true;
+      }
+    } catch {
+      // Fallback para Neon em caso de erro no Redis
+    }
 
-          if (shortCircuitEmpty) {
-            const typing = includeTyping
-              ? await getTypingViewForViewer(sql, { animeId, episodeId, viewerUserId: currentUserId })
-              : null;
-            const serverTime = new Date().toISOString();
-            return Response.json(
-              {
-                items: [],
-                serverTime,
-                ...(typing ? { typing } : {}),
-              },
-              { headers: NO_STORE_HEADERS },
-            );
-          }
+    // Visitante anônimo sem typing não precisa sequer chamar getSql() no short-circuit
+    if (
+      shortCircuitEmpty &&
+      !includeTyping &&
+      !hasPlausibleHikariAuthCredential(request.headers)
+    ) {
+      return Response.json(
+        {
+          items: [],
+          serverTime: new Date().toISOString(),
+        },
+        { headers: NO_STORE_HEADERS },
+      );
+    }
 
-          // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
-          void setRedisCacheSyncedAt(animeId, episodeId, Date.now()).catch(() => {});
+    const sql = await (deps?.getSql ?? getSql)();
+    const apiUser = await resolveApiUser(request, sql);
+    const currentUserId = apiUser?.id ?? null;
 
-          const [rawPollRows, typing] = await Promise.all([
+    if (shortCircuitEmpty) {
+      const typing = includeTyping
+        ? await getTypingViewForViewer(sql, { animeId, episodeId, viewerUserId: currentUserId })
+        : null;
+      const serverTime = new Date().toISOString();
+      return Response.json(
+        {
+          items: [],
+          serverTime,
+          ...(typing ? { typing } : {}),
+        },
+        { headers: NO_STORE_HEADERS },
+      );
+    }
+
+    // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
+    void setRedisCacheSyncedAt(animeId, episodeId, Date.now()).catch(() => {});
+
+    const [rawPollRows, typing] = await Promise.all([
             sql.query(
               `
                 with server_now as (
@@ -298,14 +333,20 @@ export const Route = createFileRoute("/api/comments/updates")({
             },
             { headers: NO_STORE_HEADERS },
           );
-        } catch (error) {
-          console.error("[api/comments/updates] Erro no GET:", error);
-          return Response.json(
-            { error: "Não foi possível verificar novos comentários." },
-            { status: 500, headers: NO_STORE_HEADERS },
-          );
-        }
-      },
+  } catch (error) {
+    console.error("[api/comments/updates] Erro no GET:", error);
+    return Response.json(
+      { error: "Não foi possível verificar novos comentários." },
+      { status: 500, headers: NO_STORE_HEADERS },
+    );
+  }
+}
+
+export const Route = createFileRoute("/api/comments/updates")({
+  server: {
+    handlers: {
+      GET: async ({ request }) => handleGetCommentUpdates(request),
     },
   },
 });
+

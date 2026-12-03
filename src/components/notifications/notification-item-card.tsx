@@ -35,6 +35,7 @@ import {
 } from "@/lib/profile-client-cache";
 import type { LocalAnime } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 
 export type NotificationItem = {
@@ -472,7 +473,7 @@ export function NotificationItemCard({
     setFollowLoading(true);
     try {
       const bearer = getBearerToken();
-      const res = await fetch("/api/profile/follow", {
+      const res = await fetchWithAdaptiveChallenge("/api/profile/follow", {
         method: "POST",
         credentials: "include",
         headers: {
