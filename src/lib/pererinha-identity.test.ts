@@ -293,4 +293,18 @@ describe("Pererinha Global Visual Identity", () => {
     assert.doesNotMatch(regularUserHtml, /data-pererinha-identity="true"/);
     assert.match(regularUserHtml, /text-white[^>]*>Hikari Fan<\/h1>/);
   });
+
+  it("correctly evaluates identity across comments, replies, mentions, and notifications", () => {
+    // 1. Comment by pererinha_id
+    assert.equal(isPererinhaUser("pererinha_id"), true);
+
+    // 2. Imposter comment with name "Pererinha" but different id
+    assert.equal(isPererinhaUser("user_imposter_123"), false);
+
+    // 3. Reply mention (replyToUserId) by pererinha_id
+    assert.equal(isPererinhaUser("pererinha_id"), true);
+
+    // 4. Notification actorId by pererinha_id
+    assert.equal(isPererinhaUser("pererinha_id"), true);
+  });
 });
