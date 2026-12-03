@@ -157,6 +157,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
     grantLabel: string;
     revokeLabel: string;
     accentClass: string;
+    borderAnimClass?: string;
   }> = [
     {
       key: "H",
@@ -165,6 +166,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       grantLabel: "Conceder H",
       revokeLabel: "Retirar H",
       accentClass: "text-violet-300",
+      borderAnimClass: badgeH ? "hikari-animated-border-h" : undefined,
     },
     {
       key: "ADMIN",
@@ -181,6 +183,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       grantLabel: "Conceder HIKARI NEXUS",
       revokeLabel: "Retirar HIKARI NEXUS",
       accentClass: "text-fuchsia-300",
+      borderAnimClass: !badgeNexus ? "hikari-animated-border-nexus" : undefined,
     },
   ];
 
@@ -431,6 +434,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                                   data-badge-action={item.key}
                                   className={cn(
                                     "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
+                                    item.borderAnimClass,
                                     isConfirming
                                       ? "bg-white/[0.09] text-white"
                                       : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
