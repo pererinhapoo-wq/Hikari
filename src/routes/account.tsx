@@ -1664,7 +1664,7 @@ function AccountProfile() {
           onOpenFollowers={handleOpenFollowers}
           onOpenFollowing={handleOpenFollowing}
           onOpenRequests={handleOpenRequests}
-          userId={user?.id}
+          userId={profile?.userId || user?.id}
           email={user?.primaryEmail ?? undefined}
         />
 

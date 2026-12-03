@@ -27,7 +27,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.equal(isPererinhaUser(undefined), false);
   });
 
-  it("renders metallic violet/silver/amethyst wordmark and stationary crown across all sizes without gold tones", () => {
+  it("renders metallic violet/silver/amethyst wordmark and stationary crown across all sizes without sweep-bar or gold tones", () => {
     const sizes = ["xs", "sm", "md", "lg"] as const;
     for (const size of sizes) {
       const html = renderToString(
@@ -37,7 +37,15 @@ describe("Pererinha Global Visual Identity", () => {
       assert.match(html, new RegExp(`data-size="${size}"`));
       assert.match(html, /pererinha-name-base/);
       assert.match(html, /Pererinha/);
-      assert.match(html, /pererinha-svg-sheen/);
+      assert.match(html, /width="190"/);
+      assert.match(html, /height="38"/);
+      assert.match(html, /pererinha-metallic-luster/);
+      assert.match(html, /pererinha-edge-rim-luster/);
+      assert.match(html, /pererinha-crystal-glint-a/);
+      assert.match(html, /pererinha-crystal-glint-b/);
+      assert.match(html, /data-pererinha-crown="stationary"/);
+      // Must NOT use generic sweep-bar crossing letters
+      assert.doesNotMatch(html, /pererinha-svg-sheen/);
       // Metallic violet, silver rim, amethyst highlights
       assert.match(html, /#7e22ce/i);
       assert.match(html, /#cbd5e1/i);
@@ -106,7 +114,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.doesNotMatch(imposterHeaderHtml, /data-pererinha-identity="true"/);
     assert.match(imposterHeaderHtml, /\/assets\/badges\/admin-diamond\.webp/);
 
-    // Official Pererinha without badges gets signature + crown without any role badges
+    // Official Pererinha without badges gets signature + crown inside <h1> without any role badges
     const officialNoBadgesHtml = renderToString(
       React.createElement(ProfileIdentityHeader, {
         name: "Matheus Pererinha",
@@ -125,7 +133,7 @@ describe("Pererinha Global Visual Identity", () => {
         badgeNexus: false,
       }),
     );
-    assert.match(officialNoBadgesHtml, /data-pererinha-identity="true"/);
+    assert.match(officialNoBadgesHtml, /<h1[^>]*>.*data-pererinha-identity="true"/);
     assert.match(officialNoBadgesHtml, /data-size="lg"/);
     assert.doesNotMatch(officialNoBadgesHtml, /\/assets\/badges\//);
 
@@ -153,7 +161,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(officialWithBadgesHtml, /\/assets\/badges\/admin-diamond\.webp/);
   });
 
-  it("defines reduced-motion CSS safeguards and zero gold colors in styles.css", () => {
+  it("defines metallic luster and reduced-motion CSS safeguards without sweep-bar or gold colors in styles.css", () => {
     const cssPath = path.resolve(process.cwd(), "src/styles.css");
     const css = fs.readFileSync(cssPath, "utf8");
     const pererinhaSectionStart = css.indexOf("PERERINHA — IDENTIDADE PESSOAL");
@@ -161,7 +169,10 @@ describe("Pererinha Global Visual Identity", () => {
     assert.ok(pererinhaSectionStart !== -1 && pererinhaSectionEnd > pererinhaSectionStart);
     const block = css.slice(pererinhaSectionStart, pererinhaSectionEnd);
 
-    assert.match(block, /\.pererinha-svg-sheen/);
+    assert.match(block, /\.pererinha-metallic-luster/);
+    assert.match(block, /\.pererinha-edge-rim-luster/);
+    assert.match(block, /\.pererinha-crystal-glint-a/);
+    assert.doesNotMatch(block, /pererinhaMetallicSweep|pererinhaLightSweep|pererinha-svg-sheen/);
     assert.match(block, /prefers-reduced-motion:\s*reduce/);
     assert.doesNotMatch(block, /#D9A441|#FFE8A3|#91621E|217,\s*164,\s*65/i);
   });

@@ -1572,8 +1572,12 @@ function AdminModeration() {
                       className="flex items-center justify-between gap-3 bg-[#12101e] px-3.5 py-2.5"
                     >
                       <div className="min-w-0">
-                        <p className="truncate text-xs font-semibold text-zinc-100">
-                          {u.displayName || u.name}
+                        <p className="flex items-center gap-1.5 truncate text-xs font-semibold text-zinc-100">
+                          {isPererinhaUser(u.id) ? (
+                            <PererinhaIdentity size="xs" inline />
+                          ) : (
+                            u.displayName || u.name
+                          )}
                           {u.activeBan && (
                             <span className="ml-2 rounded border border-rose-500/30 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
                               Já banido

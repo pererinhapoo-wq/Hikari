@@ -2059,33 +2059,36 @@ button, a, [role="button"] {
    PERERINHA — IDENTIDADE PESSOAL & REFLEXO METÁLICO
    ========================================================= */
 
-@keyframes pererinhaLightSweep {
-  0% {
-    background-position: 112% 0%;
+@keyframes pererinhaMetallicLuster {
+  0%, 100% {
+    opacity: 0.24;
   }
-  34% {
-    background-position: -12% 0%;
-  }
-  100% {
-    background-position: -12% 0%;
+  50% {
+    opacity: 0.66;
   }
 }
 
-@keyframes pererinhaMetallicSweep {
-  0% {
-    transform: translate3d(-64px, 0, 0);
-    opacity: 0;
+@keyframes pererinhaEdgeLuster {
+  0%, 100% {
+    opacity: 0.26;
   }
-  6% {
-    opacity: 1;
+  45% {
+    opacity: 0.78;
   }
-  32% {
-    transform: translate3d(218px, 0, 0);
-    opacity: 1;
+  70% {
+    opacity: 0.42;
   }
-  38%, 100% {
-    transform: translate3d(218px, 0, 0);
-    opacity: 0;
+}
+
+@keyframes pererinhaCrystalGlint {
+  0%, 72%, 100% {
+    opacity: 0.14;
+  }
+  84% {
+    opacity: 0.92;
+  }
+  92% {
+    opacity: 0.34;
   }
 }
 
@@ -2103,37 +2106,43 @@ button, a, [role="button"] {
   background-clip: text;
 }
 
-.pererinha-name-sheen {
-  background: linear-gradient(
-    112deg,
-    transparent 0%,
-    transparent 35%,
-    rgba(226, 232, 240, 0.28) 42%,
-    rgba(248, 250, 252, 0.78) 50%,
-    rgba(192, 132, 252, 0.35) 58%,
-    transparent 65%,
-    transparent 100%
-  );
-  background-size: 260% 100%;
-  background-position: 112% 0%;
-  color: transparent;
-  -webkit-background-clip: text;
-  background-clip: text;
-  animation: pererinhaLightSweep 6.8s cubic-bezier(0.37, 0, 0.63, 1) infinite;
-  will-change: background-position;
+.pererinha-metallic-luster {
+  opacity: 0.44;
+  animation: pererinhaMetallicLuster 5.6s ease-in-out infinite;
+  will-change: opacity;
 }
 
-.pererinha-svg-sheen {
-  animation: pererinhaMetallicSweep 7s cubic-bezier(0.37, 0, 0.63, 1) infinite;
-  will-change: transform, opacity;
+.pererinha-edge-rim-luster {
+  opacity: 0.48;
+  animation: pererinhaEdgeLuster 6.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.pererinha-crystal-glint-a {
+  opacity: 0.2;
+  animation: pererinhaCrystalGlint 6.2s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.pererinha-crystal-glint-b {
+  opacity: 0.2;
+  animation: pererinhaCrystalGlint 6.2s ease-in-out 2.8s infinite;
+  will-change: opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pererinha-name-sheen,
-  .pererinha-svg-sheen {
+  .pererinha-metallic-luster {
     animation: none !important;
-    background: none !important;
-    opacity: 0 !important;
+    opacity: 0.46 !important;
+  }
+  .pererinha-edge-rim-luster {
+    animation: none !important;
+    opacity: 0.52 !important;
+  }
+  .pererinha-crystal-glint-a,
+  .pererinha-crystal-glint-b {
+    animation: none !important;
+    opacity: 0.32 !important;
   }
 }
 

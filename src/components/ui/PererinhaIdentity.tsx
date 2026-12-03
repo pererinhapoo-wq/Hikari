@@ -94,8 +94,8 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
   const gradCrownBack = `pererinhaCrownBack-${uid}`;
   const gradCrownBand = `pererinhaCrownBand-${uid}`;
   const gradGem = `pererinhaGem-${uid}`;
-  const gradSheen = `pererinhaSheen-${uid}`;
-  const sheenMaskId = `pererinhaMask-${uid}`;
+  const gradFacetLuster = `pererinhaFacetLuster-${uid}`;
+  const lusterMaskId = `pererinhaMask-${uid}`;
   const upperSpecMaskId = `pererinhaUpperMask-${uid}`;
 
   return (
@@ -117,15 +117,17 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
       {/* Assinatura tipográfica 3D metálica em violeta profundo, bordas prateadas e coroa arquitetônica integrada */}
       <svg
         aria-hidden="true"
+        width={190}
+        height={38}
         viewBox="0 0 190 38"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         className={cn(
-          "block w-auto max-w-full shrink-0 overflow-visible",
+          "block aspect-[190/38] w-auto max-w-full shrink-0 overflow-visible",
           SIZE_CLASSES[size],
           size === "lg"
-            ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)] drop-shadow-[0_0_8px_rgba(168,85,247,0.28)]"
-            : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)] drop-shadow-[0_0_4px_rgba(168,85,247,0.22)]",
+            ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)]"
+            : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)]",
         )}
       >
         <defs>
@@ -143,6 +145,14 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
             <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.92" />
             <stop offset="38%" stopColor="#d8b4fe" stopOpacity="0.55" />
             <stop offset="100%" stopColor="#7e22ce" stopOpacity="0" />
+          </linearGradient>
+
+          {/* Iluminação especular metálica estacionária nas facetas */}
+          <linearGradient id={gradFacetLuster} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="#f8fafc" stopOpacity="0.88" />
+            <stop offset="36%" stopColor="#e9d5ff" stopOpacity="0.52" />
+            <stop offset="72%" stopColor="#c084fc" stopOpacity="0.2" />
+            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
           </linearGradient>
 
           {/* Borda metálica prateada discreta */}
@@ -206,22 +216,13 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
             <stop offset="100%" stopColor="#4c1d95" />
           </radialGradient>
 
-          {/* Varredura de reflexo metálico sutil */}
-          <linearGradient id={gradSheen} x1="0%" y1="0%" x2="100%" y2="20%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="36%" stopColor="#e9d5ff" stopOpacity="0.18" />
-            <stop offset="50%" stopColor="#f8fafc" stopOpacity="0.62" />
-            <stop offset="64%" stopColor="#c084fc" stopOpacity="0.2" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-
           {/* Máscara para brilho superior suave apenas na metade superior */}
           <mask id={upperSpecMaskId}>
-            <rect x="0" y="0" width="190" height="22" fill="white" />
+            <rect x="0" y="0" width="160" height="21" fill="white" />
           </mask>
 
-          {/* Máscara exata da assinatura completa (tipografia + coroa) para animar o reflexo metálico */}
-          <mask id={sheenMaskId}>
+          {/* Máscara exata das letras para iluminação metálica interna sem atravessamento */}
+          <mask id={lusterMaskId}>
             <g fill="white">
               {WORDMARK_PATHS.map((p, idx) => (
                 <path
@@ -230,7 +231,6 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
                   fillRule={p.evenOdd ? "evenodd" : undefined}
                 />
               ))}
-              <path d={CROWN_SILHOUETTE_PATH} />
             </g>
           </mask>
         </defs>
@@ -278,8 +278,50 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           ))}
         </g>
 
-        {/* 4. Coroa metálica roxa arquitetônica integrada ao final da assinatura (totalmente estacionária) */}
-        <g>
+        {/* 4. Iluminação metálica estacionária nas facetas + arestas prateadas (sem faixa cruzando letras) */}
+        <g mask={`url(#${lusterMaskId})`} className="pointer-events-none">
+          <g className="pererinha-metallic-luster">
+            <rect
+              x="0"
+              y="5"
+              width="160"
+              height="16"
+              fill={`url(#${gradFacetLuster})`}
+            />
+          </g>
+          <g
+            className="pererinha-edge-rim-luster"
+            fill="none"
+            stroke={`url(#${gradSilverRim})`}
+            strokeWidth="0.55"
+            strokeLinejoin="round"
+          >
+            {WORDMARK_PATHS.map((p, idx) => (
+              <path
+                key={idx}
+                d={p.d}
+                fillRule={p.evenOdd ? "evenodd" : undefined}
+              />
+            ))}
+          </g>
+        </g>
+
+        {/* 5. Cintilação cristalina discreta em vértices prateado/ametista estacionários */}
+        <g className="pointer-events-none">
+          <path
+            d="M5.4 4.8 L6.0 6.4 L7.6 7.0 L6.0 7.6 L5.4 9.2 L4.8 7.6 L3.2 7.0 L4.8 6.4 Z"
+            fill="#f8fafc"
+            className="pererinha-crystal-glint-a"
+          />
+          <path
+            d="M94.4 3.9 L95.0 5.6 L96.7 6.2 L95.0 6.8 L94.4 8.5 L93.8 6.8 L92.1 6.2 L93.8 5.6 Z"
+            fill="#e9d5ff"
+            className="pererinha-crystal-glint-b"
+          />
+        </g>
+
+        {/* 6. Coroa metálica roxa arquitetônica integrada ao final da assinatura (100% estacionária) */}
+        <g data-pererinha-crown="stationary">
           {/* Faceta traseira de profundidade */}
           <path
             d="M165.6 22.8 L168.4 13.4 L173.0 18.2 L177.6 13.4 L180.4 22.8 Z"
@@ -346,16 +388,6 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
             strokeOpacity="0.8"
             strokeWidth="0.35"
           />
-        </g>
-
-        {/* 5. Reflexo metálico animado discreto (desligado em prefers-reduced-motion) */}
-        <g mask={`url(#${sheenMaskId})`} className="pointer-events-none">
-          <g className="pererinha-svg-sheen">
-            <polygon
-              points="0,0 52,0 32,38 -20,38"
-              fill={`url(#${gradSheen})`}
-            />
-          </g>
         </g>
       </svg>
     </span>
