@@ -39,7 +39,7 @@ import {
   executeGetPublicCatalogEpisodes,
   invalidateCatalogEpisodesCache,
   invalidatePublicCatalogEpisodesLocalCache,
-} from "@/lib/catalog-episodes";
+} from "@/lib/catalog-episodes.server";
 import {
   executeFetchAnimeDetail,
   invalidateServerCatalogCaches,

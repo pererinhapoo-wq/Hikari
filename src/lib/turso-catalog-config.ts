@@ -6,8 +6,19 @@ import {
   isTursoConfigured,
   readTursoConfig,
 } from "./turso";
+import {
+  getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+  type CatalogReadSource,
+} from "./turso-errors";
 
-export type CatalogReadSource = "neon" | "turso";
+export {
+  getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+  type CatalogReadSource,
+};
 
 export interface CatalogFeatureFlagEnv {
   HIKARI_CATALOG_READ_SOURCE?: string;
@@ -115,20 +126,6 @@ function resolveEnv(envOverride?: CatalogFeatureFlagEnv): CatalogFeatureFlagEnv 
   return {};
 }
 
-export function getConfiguredCatalogReadSource(
-  envOverride?: CatalogFeatureFlagEnv,
-): CatalogReadSource {
-  const env = resolveEnv(envOverride);
-  const raw =
-    typeof env.HIKARI_CATALOG_READ_SOURCE === "string"
-      ? env.HIKARI_CATALOG_READ_SOURCE.trim().toLowerCase()
-      : "";
-  if (raw === "turso") {
-    return "turso";
-  }
-  return "neon";
-}
-
 export function isTursoCatalogReadEnabled(
   envOverride?: CatalogFeatureFlagEnv,
 ): boolean {
@@ -184,39 +181,6 @@ export function assertTursoCatalogReadReady(
       statusCode: 503,
     });
   }
-}
-
-export function isTursoSchemaNotReadyError(err: unknown): boolean {
-  if (!err) return false;
-  if (err instanceof TursoError) {
-    if (
-      err.detailCode === "SCHEMA_NOT_READY" ||
-      err.code === "SCHEMA_NOT_READY"
-    ) {
-      return true;
-    }
-  }
-  const msg =
-    err instanceof Error
-      ? err.message.toLowerCase()
-      : String(err).toLowerCase();
-  return (
-    msg.includes("schema_not_ready") ||
-    msg.includes("no such table") ||
-    msg.includes("no such column") ||
-    msg.includes("version 0") ||
-    msg.includes("incomplete schema")
-  );
-}
-
-export function logTursoSchemaFallbackWarning(
-  reason: string,
-  details?: unknown,
-): void {
-  console.warn(
-    `[Turso Schema Fallback] Falling back to Neon due to schema incompatibility or uninitialized schema: ${reason}`,
-    details,
-  );
 }
 
 export async function verifyTursoCatalogReadiness(options?: {

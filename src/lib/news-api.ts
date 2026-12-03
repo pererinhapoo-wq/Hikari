@@ -1,4 +1,4 @@
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 
 import { reviewHikariAINews } from "../routes/api-hikari-ai-review";
 
@@ -2593,6 +2593,10 @@ export type ConventionalNewsDeps = {
   rethrowOnError?: boolean;
 };
 
+const loadPublicVisibilityServer = createServerOnlyFn(() =>
+  import("@/lib/public-visibility-server"),
+);
+
 async function resolveNewsVisibility(
   deps?: ConventionalNewsDeps,
 ): Promise<{ ctx: VisibilityIndexContext; epoch: number }> {
@@ -2615,7 +2619,7 @@ async function resolveNewsVisibility(
   }
   if (typeof window === "undefined") {
     try {
-      const mod = await import("@/lib/public-visibility-server");
+      const mod = await loadPublicVisibilityServer();
       getServerNewsVisibilityEpochFn = mod.getPublicVisibilityEpoch;
       const ctx = await mod.getServerPublicVisibilityContext();
       return {

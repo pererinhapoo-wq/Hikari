@@ -29,7 +29,7 @@ import {
 import {
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
-} from "@/lib/turso-catalog-config";
+} from "@/lib/turso-errors";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),

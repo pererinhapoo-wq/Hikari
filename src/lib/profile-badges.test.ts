@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import React from "react";
 import { renderToString } from "react-dom/server";
 
-import { getSql } from "./db";
+import { getSql, type Sql } from "./db";
 import { isAuthorizedAdminAccount } from "./auth/admin-guard";
 import {
+  executeGetAccountProfileBundle,
   executeGetProfile,
   executeGetPublicProfile,
   executeGetPublicProfileBundle,
   executeSetUserBadge,
+  isMissingBadgeColumnError,
 } from "./profile.functions";
 import { UserBadges } from "../components/ui/UserBadges";
 import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
@@ -297,4 +299,167 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
     // Garante remoção do botão duplicado "Verificar" ao lado do nome
     assert.doesNotMatch(memberHeaderHtml, />Verificar</);
   });
+
+  it("falls back safely on SQLSTATE 42703 missing badge columns while preserving bio, followers, following, and favorites", async () => {
+    const realSql = await getSql();
+    const targetId = "resilience_test_target";
+    const followerId = "resilience_test_follower";
+
+    await realSql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
+    await realSql`delete from "profile_favorite" where "userId" in (${targetId}, ${followerId})`;
+    await realSql`delete from "user_anime_tracking" where "userId" in (${targetId}, ${followerId})`;
+    await realSql`delete from "profile" where "userId" in (${targetId}, ${followerId})`;
+    await realSql`delete from "user" where "id" in (${targetId}, ${followerId})`;
+
+    await realSql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values
+        (${targetId}, 'Resilience User', 'resilience@hikari.test', true),
+        (${followerId}, 'Resilience Follower', 'follower@hikari.test', true)
+    `;
+
+    await realSql`
+      insert into "profile" ("userId", "nick", "displayName", "bio", "role", "isVerified", "accountType", "badgeH")
+      values
+        (${targetId}, 'resilience_user', 'Resilience User', 'Bio preservada no fallback.', 'admin', true, 'public', true),
+        (${followerId}, 'resilience_follower', 'Resilience Follower', 'Follower bio', 'user', false, 'public', false)
+    `;
+
+    await realSql`
+      insert into "user_follow" ("followerId", "followingId")
+      values (${followerId}, ${targetId}), (${targetId}, ${followerId})
+    `;
+
+    await realSql`
+      insert into "profile_favorite" ("userId", "targetType", "targetId", "title", "imageUrl", "position")
+      values
+        (${targetId}, 'anime', '21', 'One Piece', 'https://example.com/op.jpg', 0),
+        (${targetId}, 'character', '40', 'Monkey D. Luffy', 'https://example.com/luffy.jpg', 0)
+    `;
+
+    // Wrapper que simula banco ainda sem as colunas da migração 0053
+    const createSimulatedPre0053Sql = (): Sql => {
+      const fn = (strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join(" ");
+        if (/\b(badgeH|badgeAdmin|badgeNexus)\b/.test(text)) {
+          const err = new Error('column p.badgeH does not exist') as Error & { code?: string };
+          err.code = "42703";
+          return Promise.reject(err);
+        }
+        return realSql(strings, ...values);
+      };
+      const wrapped = fn as unknown as Sql;
+      wrapped.query = (queryText: string, params?: unknown[]) => {
+        if (/\b(badgeH|badgeAdmin|badgeNexus)\b/.test(queryText)) {
+          const err = new Error('column "badgeH" does not exist') as Error & { code?: string };
+          err.code = "42703";
+          return Promise.reject(err);
+        }
+        return realSql.query(queryText, params);
+      };
+      return wrapped;
+    };
+
+    try {
+      const pre0053Sql = createSimulatedPre0053Sql();
+
+      assert.equal(
+        isMissingBadgeColumnError(Object.assign(new Error('column p.badgeH does not exist'), { code: "42703" })),
+        true,
+      );
+      assert.equal(
+        isMissingBadgeColumnError(Object.assign(new Error('column p.bio does not exist'), { code: "42703" })),
+        false,
+      );
+      assert.equal(
+        isMissingBadgeColumnError(Object.assign(new Error('connect ECONNREFUSED'), { code: "ECONNREFUSED" })),
+        false,
+      );
+
+      // 1. Account bundle funciona com bio, seguidores, seguindo e favoritos mesmo sem 0053
+      const accBundle = await executeGetAccountProfileBundle(pre0053Sql, targetId);
+      assert.equal(accBundle.profile.nick, "resilience_user");
+      assert.equal(accBundle.profile.bio, "Bio preservada no fallback.");
+      assert.equal(accBundle.profile.followersCount, 1);
+      assert.equal(accBundle.profile.followingCount, 1);
+      assert.equal(accBundle.profile.badgeH, false);
+      assert.equal(accBundle.profile.badgeAdmin, false);
+      assert.equal(accBundle.profile.badgeNexus, false);
+      assert.equal(accBundle.favoritesGrouped.anime.length, 1);
+      assert.equal(accBundle.favoritesGrouped.character.length, 1);
+      assert.equal(accBundle.sectionErrors, undefined);
+
+      // 2. Public bundle funciona com bio, seguidores, seguindo e favoritos mesmo sem 0053
+      const pubBundle = await executeGetPublicProfileBundle(pre0053Sql, "resilience_user", null);
+      assert.equal(pubBundle.profile.nick, "resilience_user");
+      assert.equal(pubBundle.profile.bio, "Bio preservada no fallback.");
+      assert.equal(pubBundle.profile.followersCount, 1);
+      assert.equal(pubBundle.profile.followingCount, 1);
+      assert.equal(pubBundle.profile.badgeH, false);
+      assert.equal(pubBundle.favoritesGrouped.anime.length, 1);
+      assert.equal(pubBundle.favoritesGrouped.character.length, 1);
+      assert.equal(pubBundle.sectionErrors, undefined);
+
+      // 3. Alterar selos sem 0053 deve falhar com mensagem explícita de migração
+      await assert.rejects(
+        () =>
+          executeSetUserBadge(
+            pre0053Sql,
+            { userId: targetId, email: "resilience@hikari.test" },
+            { targetUserId: followerId, badge: "H", enabled: true },
+          ),
+        /0053_profile_badges\.sql/,
+      );
+
+      // 4. Isolamento de falha parcial: erro em favoritos não apaga perfil, seguidores ou bio
+      const partialFailSql = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+        const text = strings.join(" ");
+        if (text.includes('"profile_favorite"')) {
+          return Promise.reject(new Error("simulated favorites failure"));
+        }
+        return realSql(strings, ...values);
+      }) as unknown as Sql;
+      partialFailSql.query = (queryText: string, params?: unknown[]) => {
+        if (queryText.includes('"profile_favorite"')) {
+          return Promise.reject(new Error("simulated favorites failure"));
+        }
+        return realSql.query(queryText, params);
+      };
+
+      const accPartial = await executeGetAccountProfileBundle(partialFailSql, targetId);
+      assert.equal(accPartial.profile.bio, "Bio preservada no fallback.");
+      assert.equal(accPartial.profile.followersCount, 1);
+      assert.equal(accPartial.profile.badgeH, true);
+      assert.equal(accPartial.sectionErrors?.favorites, true);
+      assert.equal(accPartial.sectionErrors?.requests, undefined);
+
+      const pubPartial = await executeGetPublicProfileBundle(partialFailSql, "resilience_user", null);
+      assert.equal(pubPartial.profile.bio, "Bio preservada no fallback.");
+      assert.equal(pubPartial.profile.followersCount, 1);
+      assert.equal(pubPartial.profile.badgeH, true);
+      assert.equal(pubPartial.sectionErrors?.favorites, true);
+
+      // 5. Erro real de conexão continua propagando em vez de virar "Perfil não encontrado"
+      const brokenConnSql = (() =>
+        Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }))) as unknown as Sql;
+      brokenConnSql.query = () =>
+        Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
+
+      await assert.rejects(
+        () => executeGetPublicProfileBundle(brokenConnSql, "resilience_user", null),
+        /ECONNREFUSED/,
+      );
+      await assert.rejects(
+        () => executeGetAccountProfileBundle(brokenConnSql, targetId),
+        /ECONNREFUSED/,
+      );
+    } finally {
+      await realSql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
+      await realSql`delete from "profile_favorite" where "userId" in (${targetId}, ${followerId})`;
+      await realSql`delete from "user_anime_tracking" where "userId" in (${targetId}, ${followerId})`;
+      await realSql`delete from "profile" where "userId" in (${targetId}, ${followerId})`;
+      await realSql`delete from "user" where "id" in (${targetId}, ${followerId})`;
+    }
+  });
 });
+

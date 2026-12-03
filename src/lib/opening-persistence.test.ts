@@ -15,7 +15,7 @@ import {
   invalidateCatalogEpisodesCacheAsync,
   invalidatePublicCatalogEpisodesCache,
   mergeAdminEpisodesWithServer,
-} from "./catalog-episodes";
+} from "./catalog-episodes.server";
 import {
   mergeSeasonsWithRemoteForAdmin,
   resolveAdminAnimeWithRemote,

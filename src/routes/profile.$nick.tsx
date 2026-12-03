@@ -2,9 +2,11 @@ import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRe
 import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import {
+  AlertTriangle,
   ArrowLeft,
   Clock,
   Lock,
+  RotateCcw,
   UserCheck,
   UserPlus,
   Users,
@@ -462,6 +464,9 @@ function PublicProfile() {
     () => !initialBundle && !loaderData?.errorMessage,
   );
   const [error, setError] = useState<string>(() => loaderData?.errorMessage ?? "");
+  const [sectionErrors, setSectionErrors] = useState<PublicProfileBundle["sectionErrors"]>(
+    () => initialBundle?.sectionErrors,
+  );
 
   const [activeSpace, setActiveSpace] = useState<ProfileSpace>(() => {
     if (search.tab === "comments") return "comments";
@@ -539,6 +544,7 @@ function PublicProfile() {
     (bundle: PublicProfileBundle) => {
       setBundleViewerUserId(bundle.viewerUserId);
       setProfile(bundle.profile);
+      setSectionErrors(bundle.sectionErrors);
       setFollowing(bundle.profile.isFollowing);
       setHasPendingRequest(Boolean(bundle.profile.hasPendingRequest));
       setFollowersCount(bundle.profile.followersCount);
@@ -624,6 +630,7 @@ function PublicProfile() {
       if (lastAppliedKeyRef.current !== targetKey) {
         lastAppliedKeyRef.current = targetKey;
         resetLazySections();
+        setSectionErrors(undefined);
         setError(loaderData.errorMessage);
         setProfile(null);
         setLoading(false);
@@ -676,6 +683,7 @@ function PublicProfile() {
       .catch((err) => {
         if (!active || reqId !== bundleRequestIdRef.current) return;
         lastAppliedKeyRef.current = targetKey;
+        setSectionErrors(undefined);
         setError(err instanceof Error ? err.message : "Erro ao carregar o perfil.");
         setProfile(null);
         setLoading(false);
@@ -699,6 +707,38 @@ function PublicProfile() {
     resetLazySections,
     stableGetPublicProfileBundle,
   ]);
+
+  const handleRetryBundle = useCallback(() => {
+    invalidatePublicProfileCache(nick);
+    const reqId = ++bundleRequestIdRef.current;
+    setLoading(true);
+    setError("");
+    setSectionErrors(undefined);
+    setStatusCounts(null);
+    resetLazySections();
+
+    void stableGetPublicProfileBundle({
+      data: { nick },
+    })
+      .then((bundle) => {
+        if (reqId !== bundleRequestIdRef.current) return;
+        if (bundle.viewerUserId) {
+          setKnownViewerId(bundle.viewerUserId);
+        }
+        setCachedPublicProfileBundle(bundle.viewerUserId, nick, bundle);
+        const normalizedNick = nick.trim().replace(/^@+/, "").toLowerCase();
+        lastAppliedKeyRef.current = `${bundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+        applyBundle(bundle);
+      })
+      .catch((err) => {
+        if (reqId !== bundleRequestIdRef.current) return;
+        setError(err instanceof Error ? err.message : "Erro ao carregar o perfil.");
+        setProfile(null);
+        setLoading(false);
+        setTrackingLoading(false);
+        setFavoritesLoading(false);
+      });
+  }, [nick, stableGetPublicProfileBundle, applyBundle, resetLazySections]);
 
   // Redirecionamento preservado para o próprio perfil (/profile/$nick -> /account)
   useEffect(() => {
@@ -1487,6 +1527,11 @@ function PublicProfile() {
   }
 
   if (!profile) {
+    const isNotFoundError =
+      !error ||
+      error === "Esse perfil não existe." ||
+      error === "Nick não informado.";
+
     return (
       <div className="mx-auto max-w-4xl px-4 py-12 text-white">
         <Link
@@ -1498,13 +1543,27 @@ function PublicProfile() {
         </Link>
 
         <div className="rounded-3xl border border-red-500/20 bg-[#0d0c18] p-8 text-center shadow-xl">
-          <Users className="mx-auto size-12 text-red-400 mb-3" />
+          {isNotFoundError ? (
+            <Users className="mx-auto size-12 text-red-400 mb-3" />
+          ) : (
+            <AlertTriangle className="mx-auto size-12 text-amber-400 mb-3" />
+          )}
           <h1 className="text-xl font-bold text-white">
-            Perfil não encontrado
+            {isNotFoundError ? "Perfil não encontrado" : "Erro ao carregar perfil"}
           </h1>
           <p className="mt-2 text-sm text-zinc-400">
             {error || "O perfil solicitado não existe ou não está mais disponível."}
           </p>
+          {!isNotFoundError && (
+            <button
+              type="button"
+              onClick={handleRetryBundle}
+              className="mt-5 inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-violet-500"
+            >
+              <RotateCcw className="size-4" />
+              Tentar novamente
+            </button>
+          )}
         </div>
       </div>
     );
@@ -1628,6 +1687,25 @@ function PublicProfile() {
           }}
           userId={profile.userId}
         />
+
+        {(sectionErrors?.trackingStats || sectionErrors?.favorites) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-200">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="size-4 shrink-0 text-amber-400" />
+              <span>
+                Algumas seções deste perfil falharam temporariamente ao carregar.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleRetryBundle}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/15 px-3 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-400/25"
+            >
+              <RotateCcw className="size-3.5" />
+              Recarregar
+            </button>
+          </div>
+        )}
 
         {/* Notificação se o usuário estiver bloqueado */}
         {isBlockedByTarget && (

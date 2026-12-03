@@ -17,7 +17,7 @@ import {
   executeGetPublicCatalogEpisodes,
   invalidateCatalogEpisodesCacheAsync,
   mergeAdminEpisodesWithServer,
-} from "./catalog-episodes";
+} from "./catalog-episodes.server";
 import {
   executeGetHomePublicEpisodes,
   invalidateHomePublicEpisodesCache,

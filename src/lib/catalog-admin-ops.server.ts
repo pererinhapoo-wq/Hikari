@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { withTransaction } from "@/lib/db";
-import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
+import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import {

@@ -5,7 +5,7 @@ import {
   PLAYABLE_EPISODE_SQL_CONDITION,
   invalidatePublicCatalogEpisodesCache,
   invalidatePublicCatalogEpisodesCacheAsync,
-} from "@/lib/catalog-episodes";
+} from "@/lib/catalog-episodes.server";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {
   emitCacheDiagnostic,
@@ -28,7 +28,7 @@ import {
 import {
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
-} from "@/lib/turso-catalog-config";
+} from "@/lib/turso-errors";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),

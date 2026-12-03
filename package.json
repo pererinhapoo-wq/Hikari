@@ -8,7 +8,10 @@
     "build": "node scripts/with-app-env.mjs vite build",
     "preview": "node scripts/with-app-env.mjs vite preview --host 127.0.0.1 --port 8081",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:migrate:status": "node scripts/migrate.mjs --status",
+    "db:migrate:check": "node scripts/migrate.mjs --check"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

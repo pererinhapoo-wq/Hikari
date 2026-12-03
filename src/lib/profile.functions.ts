@@ -270,12 +270,24 @@ export interface PreloadedProfilePrivacyRow {
   privacyFollowers: string | null;
 }
 
+export interface PublicProfileSectionErrors {
+  trackingStats?: boolean;
+  favorites?: boolean;
+}
+
 export interface PublicProfileBundle {
   profile: PublicUserProfile;
   privacy: EvaluatedPrivacy;
   trackingStats: AnimeTrackingStatsSummary;
   favoritesGrouped: ProfileFavoritesGrouped;
   viewerUserId: string | null;
+  sectionErrors?: PublicProfileSectionErrors;
+}
+
+export interface AccountProfileSectionErrors {
+  requests?: boolean;
+  trackingStats?: boolean;
+  favorites?: boolean;
 }
 
 export interface AccountProfileBundle {
@@ -284,6 +296,43 @@ export interface AccountProfileBundle {
   favoritesItems: ProfileFavoriteItem[];
   favoritesGrouped: ProfileFavoritesGrouped;
   requestsCount: number;
+  sectionErrors?: AccountProfileSectionErrors;
+}
+
+const MISSING_BADGE_COLUMN_WARNING_KEYS = new Set<string>();
+
+export function isMissingBadgeColumnError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const errObj = err as { code?: unknown; message?: unknown; cause?: unknown };
+  const causeObj =
+    errObj.cause && typeof errObj.cause === "object"
+      ? (errObj.cause as { code?: unknown; message?: unknown })
+      : null;
+
+  const code =
+    typeof errObj.code === "string"
+      ? errObj.code
+      : typeof causeObj?.code === "string"
+        ? causeObj.code
+        : "";
+
+  const message = `${typeof errObj.message === "string" ? errObj.message : ""} ${
+    typeof causeObj?.message === "string" ? causeObj.message : ""
+  }`;
+
+  const isUndefinedColumn =
+    code === "42703" || /column\b.*\bdoes not exist/i.test(message);
+  if (!isUndefinedColumn) return false;
+
+  return /\b(badgeh|badgeadmin|badgenexus)\b/i.test(message);
+}
+
+function logMissingBadgeColumnWarning(context: string): void {
+  if (MISSING_BADGE_COLUMN_WARNING_KEYS.has(context)) return;
+  MISSING_BADGE_COLUMN_WARNING_KEYS.add(context);
+  console.warn(
+    `[profile] Colunas de selos (0053_profile_badges.sql) ausentes em "${context}" (SQLSTATE 42703). Aplicando fallback seguro com selos = false até executar npm run db:migrate.`,
+  );
 }
 
 function parseFavorites(
@@ -513,35 +562,58 @@ export async function evaluateUserPrivacy(
 /* MEU PERFIL                                                     */
 /* ============================================================ */
 
-export async function executeGetProfile(
+type ExecuteGetProfileMainRow = {
+  userName: string | null;
+  email: string | null;
+  userImage: string | null;
+  userCreatedAt: string | Date | null;
+  nick: string | null;
+  bio: string | null;
+  favorites: string | null;
+  displayName: string | null;
+  avatarUrl: string | null;
+  bannerUrl: string | null;
+  accountType: string | null;
+  allowFollowers: boolean | null;
+  privacyLists: string | null;
+  privacyFavorites: string | null;
+  privacyHistory: string | null;
+  privacyComments: string | null;
+  privacyFollowers: string | null;
+  isVerified: boolean | null;
+  badgeH: boolean | null;
+  badgeAdmin: boolean | null;
+  badgeNexus: boolean | null;
+  createdAt?: string | Date | null;
+};
+
+type ExecuteGetProfileRefreshedRow = {
+  nick: string | null;
+  bio: string | null;
+  favorites: string | null;
+  displayName: string | null;
+  avatarUrl: string | null;
+  bannerUrl: string | null;
+  accountType: string | null;
+  allowFollowers: boolean | null;
+  privacyLists: string | null;
+  privacyFavorites: string | null;
+  privacyHistory: string | null;
+  privacyComments: string | null;
+  privacyFollowers: string | null;
+  isVerified: boolean | null;
+  badgeH: boolean | null;
+  badgeAdmin: boolean | null;
+  badgeNexus: boolean | null;
+  createdAt?: string | Date | null;
+};
+
+async function queryMainUserProfileRow(
   sql: Sql,
   userId: string,
-): Promise<UserProfile> {
-  const [userProfileRows, countsRows] = await Promise.all([
-    sql<{
-      userName: string | null;
-      email: string | null;
-      userImage: string | null;
-      userCreatedAt: string | Date | null;
-      nick: string | null;
-      bio: string | null;
-      favorites: string | null;
-      displayName: string | null;
-      avatarUrl: string | null;
-      bannerUrl: string | null;
-      accountType: string | null;
-      allowFollowers: boolean | null;
-      privacyLists: string | null;
-      privacyFavorites: string | null;
-      privacyHistory: string | null;
-      privacyComments: string | null;
-      privacyFollowers: string | null;
-      isVerified: boolean | null;
-      badgeH: boolean | null;
-      badgeAdmin: boolean | null;
-      badgeNexus: boolean | null;
-      createdAt?: string | Date | null;
-    }>`
+): Promise<ExecuteGetProfileMainRow | undefined> {
+  try {
+    const rows = await sql<ExecuteGetProfileMainRow>`
       select
         u."name" as "userName",
         u."email",
@@ -569,50 +641,50 @@ export async function executeGetProfile(
       left join "profile" p on p."userId" = u."id"
       where u."id" = ${userId}
       limit 1
-    `,
-    sql<{
-      commentCount: string;
-      followersCount: string;
-      followingCount: string;
-    }>`
+    `;
+    return rows[0];
+  } catch (err) {
+    if (!isMissingBadgeColumnError(err)) throw err;
+    logMissingBadgeColumnWarning("executeGetProfile:main");
+    const rows = await sql<ExecuteGetProfileMainRow>`
       select
-        (select count(*)::text from "comment" where "userId" = ${userId}) as "commentCount",
-        (select count(*)::text from "user_follow" where "followingId" = ${userId}) as "followersCount",
-        (select count(*)::text from "user_follow" where "followerId" = ${userId}) as "followingCount"
-    `,
-  ]);
+        u."name" as "userName",
+        u."email",
+        u."image" as "userImage",
+        u."createdAt" as "userCreatedAt",
+        p."nick",
+        p."bio",
+        p."favorites",
+        p."displayName",
+        p."avatarUrl",
+        p."bannerUrl",
+        p."accountType",
+        p."allowFollowers",
+        p."privacyLists",
+        p."privacyFavorites",
+        p."privacyHistory",
+        p."privacyComments",
+        p."privacyFollowers",
+        p."createdAt",
+        coalesce(p."isVerified", false) as "isVerified",
+        false as "badgeH",
+        false as "badgeAdmin",
+        false as "badgeNexus"
+      from "user" u
+      left join "profile" p on p."userId" = u."id"
+      where u."id" = ${userId}
+      limit 1
+    `;
+    return rows[0];
+  }
+}
 
-  let row = userProfileRows[0];
-  const counts = countsRows[0];
-
-  // Auto-provisionamento seguro e idempotente para contas existentes sem perfil ou sem nick
-  if (!row?.nick) {
-    await ensureUserProfile(sql, {
-      id: userId,
-      name: row?.userName,
-      image: row?.userImage,
-    });
-
-    const refreshedRows = await sql<{
-      nick: string | null;
-      bio: string | null;
-      favorites: string | null;
-      displayName: string | null;
-      avatarUrl: string | null;
-      bannerUrl: string | null;
-      accountType: string | null;
-      allowFollowers: boolean | null;
-      privacyLists: string | null;
-      privacyFavorites: string | null;
-      privacyHistory: string | null;
-      privacyComments: string | null;
-      privacyFollowers: string | null;
-      isVerified: boolean | null;
-      badgeH: boolean | null;
-      badgeAdmin: boolean | null;
-      badgeNexus: boolean | null;
-      createdAt?: string | Date | null;
-    }>`
+async function queryRefreshedProfileRow(
+  sql: Sql,
+  userId: string,
+): Promise<ExecuteGetProfileRefreshedRow | undefined> {
+  try {
+    const rows = await sql<ExecuteGetProfileRefreshedRow>`
       select
         "nick",
         "bio",
@@ -636,7 +708,68 @@ export async function executeGetProfile(
       where "userId" = ${userId}
       limit 1
     `;
-    const refreshed = refreshedRows[0];
+    return rows[0];
+  } catch (err) {
+    if (!isMissingBadgeColumnError(err)) throw err;
+    logMissingBadgeColumnWarning("executeGetProfile:refreshed");
+    const rows = await sql<ExecuteGetProfileRefreshedRow>`
+      select
+        "nick",
+        "bio",
+        "favorites",
+        "displayName",
+        "avatarUrl",
+        "bannerUrl",
+        "accountType",
+        "allowFollowers",
+        "privacyLists",
+        "privacyFavorites",
+        "privacyHistory",
+        "privacyComments",
+        "privacyFollowers",
+        "createdAt",
+        coalesce("isVerified", false) as "isVerified",
+        false as "badgeH",
+        false as "badgeAdmin",
+        false as "badgeNexus"
+      from "profile"
+      where "userId" = ${userId}
+      limit 1
+    `;
+    return rows[0];
+  }
+}
+
+export async function executeGetProfile(
+  sql: Sql,
+  userId: string,
+): Promise<UserProfile> {
+  const [initialRow, countsRows] = await Promise.all([
+    queryMainUserProfileRow(sql, userId),
+    sql<{
+      commentCount: string;
+      followersCount: string;
+      followingCount: string;
+    }>`
+      select
+        (select count(*)::text from "comment" where "userId" = ${userId}) as "commentCount",
+        (select count(*)::text from "user_follow" where "followingId" = ${userId}) as "followersCount",
+        (select count(*)::text from "user_follow" where "followerId" = ${userId}) as "followingCount"
+    `,
+  ]);
+
+  let row = initialRow;
+  const counts = countsRows[0];
+
+  // Auto-provisionamento seguro e idempotente para contas existentes sem perfil ou sem nick
+  if (!row?.nick) {
+    await ensureUserProfile(sql, {
+      id: userId,
+      name: row?.userName,
+      image: row?.userImage,
+    });
+
+    const refreshed = await queryRefreshedProfileRow(sql, userId);
     if (refreshed) {
       row = {
         userName: row?.userName ?? null,
@@ -717,6 +850,144 @@ type PublicProfileLookupRow = {
   privacyFollowers: string | null;
 };
 
+async function queryPublicProfileByNick(
+  sql: Sql,
+  nick: string,
+): Promise<PublicProfileLookupRow | undefined> {
+  try {
+    const rows = await sql<PublicProfileLookupRow>`
+      select
+        u."id" as "userId",
+        u."name" as "userName",
+        u."image" as "userImage",
+        coalesce(p."displayName", u."name") as "name",
+        p."nick",
+        p."bio",
+        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+        coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."badgeH", false) as "badgeH",
+        coalesce(p."badgeAdmin", false) as "badgeAdmin",
+        coalesce(p."badgeNexus", false) as "badgeNexus",
+        u."createdAt" as "userCreatedAt",
+        p."createdAt" as "profileCreatedAt",
+        p."accountType",
+        p."allowFollowers",
+        p."privacyLists",
+        p."privacyFavorites",
+        p."privacyHistory",
+        p."privacyComments",
+        p."privacyFollowers"
+      from "profile" p
+      inner join "user" u on u."id" = p."userId"
+      where lower(p."nick") = ${nick}
+      limit 1
+    `;
+    return rows[0];
+  } catch (err) {
+    if (!isMissingBadgeColumnError(err)) throw err;
+    logMissingBadgeColumnWarning("resolvePublicProfileRow:byNick");
+    const rows = await sql<PublicProfileLookupRow>`
+      select
+        u."id" as "userId",
+        u."name" as "userName",
+        u."image" as "userImage",
+        coalesce(p."displayName", u."name") as "name",
+        p."nick",
+        p."bio",
+        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+        coalesce(p."isVerified", false) as "isVerified",
+        false as "badgeH",
+        false as "badgeAdmin",
+        false as "badgeNexus",
+        u."createdAt" as "userCreatedAt",
+        p."createdAt" as "profileCreatedAt",
+        p."accountType",
+        p."allowFollowers",
+        p."privacyLists",
+        p."privacyFavorites",
+        p."privacyHistory",
+        p."privacyComments",
+        p."privacyFollowers"
+      from "profile" p
+      inner join "user" u on u."id" = p."userId"
+      where lower(p."nick") = ${nick}
+      limit 1
+    `;
+    return rows[0];
+  }
+}
+
+async function queryPublicProfileByUserId(
+  sql: Sql,
+  targetUserId: string,
+): Promise<PublicProfileLookupRow | undefined> {
+  try {
+    const rows = await sql<PublicProfileLookupRow>`
+      select
+        u."id" as "userId",
+        u."name" as "userName",
+        u."image" as "userImage",
+        coalesce(p."displayName", u."name") as "name",
+        p."nick",
+        p."bio",
+        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+        coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."badgeH", false) as "badgeH",
+        coalesce(p."badgeAdmin", false) as "badgeAdmin",
+        coalesce(p."badgeNexus", false) as "badgeNexus",
+        u."createdAt" as "userCreatedAt",
+        p."createdAt" as "profileCreatedAt",
+        p."accountType",
+        p."allowFollowers",
+        p."privacyLists",
+        p."privacyFavorites",
+        p."privacyHistory",
+        p."privacyComments",
+        p."privacyFollowers"
+      from "user" u
+      left join "profile" p on p."userId" = u."id"
+      where u."id" = ${targetUserId}
+      limit 1
+    `;
+    return rows[0];
+  } catch (err) {
+    if (!isMissingBadgeColumnError(err)) throw err;
+    logMissingBadgeColumnWarning("resolvePublicProfileRow:byUserId");
+    const rows = await sql<PublicProfileLookupRow>`
+      select
+        u."id" as "userId",
+        u."name" as "userName",
+        u."image" as "userImage",
+        coalesce(p."displayName", u."name") as "name",
+        p."nick",
+        p."bio",
+        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+        coalesce(p."isVerified", false) as "isVerified",
+        false as "badgeH",
+        false as "badgeAdmin",
+        false as "badgeNexus",
+        u."createdAt" as "userCreatedAt",
+        p."createdAt" as "profileCreatedAt",
+        p."accountType",
+        p."allowFollowers",
+        p."privacyLists",
+        p."privacyFavorites",
+        p."privacyHistory",
+        p."privacyComments",
+        p."privacyFollowers"
+      from "user" u
+      left join "profile" p on p."userId" = u."id"
+      where u."id" = ${targetUserId}
+      limit 1
+    `;
+    return rows[0];
+  }
+}
+
 async function resolvePublicProfileRow(
   sql: Sql,
   rawNick: unknown,
@@ -730,100 +1001,18 @@ async function resolvePublicProfileRow(
     typeof rawNick === "string" ? rawNick.trim().replace(/^@+/, "") : "";
 
   // 1. Busca prioritária por nick utilizando diretamente o índice "profile_nick_unique_idx" em lower("nick")
-  let rows = await sql<PublicProfileLookupRow>`
-    select
-      u."id" as "userId",
-      u."name" as "userName",
-      u."image" as "userImage",
-      coalesce(p."displayName", u."name") as "name",
-      p."nick",
-      p."bio",
-      coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-      nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-      coalesce(p."isVerified", false) as "isVerified",
-      coalesce(p."badgeH", false) as "badgeH",
-      coalesce(p."badgeAdmin", false) as "badgeAdmin",
-      coalesce(p."badgeNexus", false) as "badgeNexus",
-      u."createdAt" as "userCreatedAt",
-      p."createdAt" as "profileCreatedAt",
-      p."accountType",
-      p."allowFollowers",
-      p."privacyLists",
-      p."privacyFavorites",
-      p."privacyHistory",
-      p."privacyComments",
-      p."privacyFollowers"
-    from "profile" p
-    inner join "user" u on u."id" = p."userId"
-    where lower(p."nick") = ${nick}
-    limit 1
-  `;
+  let row = await queryPublicProfileByNick(sql, nick);
 
   // 2. Se não encontrado por nick, buscar por ID exato utilizando a chave primária de "user" (Index Scan direto)
-  if (!rows[0] && rawInput) {
-    rows = await sql<PublicProfileLookupRow>`
-      select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."badgeH", false) as "badgeH",
-        coalesce(p."badgeAdmin", false) as "badgeAdmin",
-        coalesce(p."badgeNexus", false) as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${rawInput}
-      limit 1
-    `;
+  if (!row && rawInput) {
+    row = await queryPublicProfileByUserId(sql, rawInput);
   }
 
   // 3. Fallback adicional para IDs normalizados caso rawInput divirja
-  if (!rows[0] && nick && nick !== rawInput) {
-    rows = await sql<PublicProfileLookupRow>`
-      select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."badgeH", false) as "badgeH",
-        coalesce(p."badgeAdmin", false) as "badgeAdmin",
-        coalesce(p."badgeNexus", false) as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${nick}
-      limit 1
-    `;
+  if (!row && nick && nick !== rawInput) {
+    row = await queryPublicProfileByUserId(sql, nick);
   }
 
-  let row = rows[0];
   if (!row) {
     throw new Error("Esse perfil não existe.");
   }
@@ -1083,6 +1272,9 @@ export async function executeGetPublicProfileBundle(
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
 
+  let trackingStatsFailed = false;
+  let favoritesFailed = false;
+
   const [metaRows, trackingStats, favoritesRes] = await Promise.all([
     sql<{
       commentCount: string;
@@ -1154,12 +1346,26 @@ export async function executeGetPublicProfileBundle(
     canFetchTracking
       ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
           privacy,
-        }).catch(() => createEmptyTrackingStatsSummary())
+        }).catch((err) => {
+          trackingStatsFailed = true;
+          console.warn(
+            "[profile] Falha parcial ao carregar Anime Stats no perfil público:",
+            err instanceof Error ? err.message : err,
+          );
+          return createEmptyTrackingStatsSummary();
+        })
       : Promise.resolve(createEmptyTrackingStatsSummary()),
     canFetchFavorites
       ? executeGetPublicProfileFavorites(sql, row.userId, viewerUserId, {
           privacy,
-        }).catch(() => ({ items: [], grouped: createEmptyFavoritesGrouped() }))
+        }).catch((err) => {
+          favoritesFailed = true;
+          console.warn(
+            "[profile] Falha parcial ao carregar favoritos no perfil público:",
+            err instanceof Error ? err.message : err,
+          );
+          return { items: [], grouped: createEmptyFavoritesGrouped() };
+        })
       : Promise.resolve({ items: [], grouped: createEmptyFavoritesGrouped() }),
   ]);
 
@@ -1173,6 +1379,14 @@ export async function executeGetPublicProfileBundle(
       profileRole: meta?.viewerRole ?? null,
     });
   }
+
+  const sectionErrors: PublicProfileSectionErrors | undefined =
+    trackingStatsFailed || favoritesFailed
+      ? {
+          ...(trackingStatsFailed ? { trackingStats: true } : {}),
+          ...(favoritesFailed ? { favorites: true } : {}),
+        }
+      : undefined;
 
   return {
     profile: buildPublicUserProfile({
@@ -1189,6 +1403,7 @@ export async function executeGetPublicProfileBundle(
     trackingStats,
     favoritesGrouped: favoritesRes.grouped,
     viewerUserId,
+    ...(sectionErrors ? { sectionErrors } : {}),
   };
 }
 
@@ -1213,7 +1428,8 @@ export const getPublicProfileBundle = createServerFn({
 /**
  * Loader agregado para o próprio perfil (/account):
  * Valida sessão exclusivamente no servidor (cookie ou Bearer token) e reúne
- * perfil, contagem de solicitações, resumo agregado de tracking e favoritos em paralelo.
+ * perfil, contagem de solicitações, resumo agregado de tracking e favoritos em paralelo
+ * com isolamento de falhas parciais nas seções auxiliares.
  */
 export async function executeGetAccountProfileBundle(
   sql: Sql,
@@ -1224,19 +1440,70 @@ export async function executeGetAccountProfileBundle(
     throw new Error("Usuário não autenticado.");
   }
 
-  const [profile, requestsRes, trackingStats, favoritesRes] = await Promise.all([
-    executeGetProfile(sql, cleanUserId),
-    executeGetReceivedFollowRequestsCount(sql, cleanUserId),
-    executeGetMyTrackingStatsSummary(sql, cleanUserId),
-    executeGetMyProfileFavorites(sql, cleanUserId, {}),
-  ]);
+  const [profileSettled, requestsSettled, trackingSettled, favoritesSettled] =
+    await Promise.allSettled([
+      executeGetProfile(sql, cleanUserId),
+      executeGetReceivedFollowRequestsCount(sql, cleanUserId),
+      executeGetMyTrackingStatsSummary(sql, cleanUserId),
+      executeGetMyProfileFavorites(sql, cleanUserId, {}),
+    ]);
+
+  if (profileSettled.status === "rejected") {
+    throw profileSettled.reason;
+  }
+
+  const sectionErrors: AccountProfileSectionErrors = {};
+
+  let requestsCount = 0;
+  if (requestsSettled.status === "fulfilled") {
+    requestsCount = requestsSettled.value.count;
+  } else {
+    sectionErrors.requests = true;
+    console.warn(
+      "[profile] Falha parcial ao carregar contagem de solicitações em /account:",
+      requestsSettled.reason instanceof Error
+        ? requestsSettled.reason.message
+        : requestsSettled.reason,
+    );
+  }
+
+  let trackingStats = createEmptyTrackingStatsSummary();
+  if (trackingSettled.status === "fulfilled") {
+    trackingStats = trackingSettled.value;
+  } else {
+    sectionErrors.trackingStats = true;
+    console.warn(
+      "[profile] Falha parcial ao carregar Anime Stats em /account:",
+      trackingSettled.reason instanceof Error
+        ? trackingSettled.reason.message
+        : trackingSettled.reason,
+    );
+  }
+
+  let favoritesItems: ProfileFavoriteItem[] = [];
+  let favoritesGrouped = createEmptyFavoritesGrouped();
+  if (favoritesSettled.status === "fulfilled") {
+    favoritesItems = favoritesSettled.value.items;
+    favoritesGrouped = favoritesSettled.value.grouped;
+  } else {
+    sectionErrors.favorites = true;
+    console.warn(
+      "[profile] Falha parcial ao carregar favoritos em /account:",
+      favoritesSettled.reason instanceof Error
+        ? favoritesSettled.reason.message
+        : favoritesSettled.reason,
+    );
+  }
+
+  const hasSectionErrors = Object.keys(sectionErrors).length > 0;
 
   return {
-    profile,
+    profile: profileSettled.value,
     trackingStats,
-    favoritesItems: favoritesRes.items,
-    favoritesGrouped: favoritesRes.grouped,
-    requestsCount: requestsRes.count,
+    favoritesItems,
+    favoritesGrouped,
+    requestsCount,
+    ...(hasSectionErrors ? { sectionErrors } : {}),
   };
 }
 
@@ -3917,54 +4184,64 @@ export async function executeSetUserBadge(
     badgeNexus: boolean;
   }>;
 
-  if (parsed.badge === "H") {
-    updatedRows = await sql<{
-      badgeH: boolean;
-      badgeAdmin: boolean;
-      badgeNexus: boolean;
-    }>`
-      update "profile"
-      set
-        "badgeH" = ${parsed.enabled},
-        "updatedAt" = current_timestamp
-      where "userId" = ${parsed.targetUserId}
-      returning
-        coalesce("badgeH", false) as "badgeH",
-        coalesce("badgeAdmin", false) as "badgeAdmin",
-        coalesce("badgeNexus", false) as "badgeNexus"
-    `;
-  } else if (parsed.badge === "ADMIN") {
-    updatedRows = await sql<{
-      badgeH: boolean;
-      badgeAdmin: boolean;
-      badgeNexus: boolean;
-    }>`
-      update "profile"
-      set
-        "badgeAdmin" = ${parsed.enabled},
-        "updatedAt" = current_timestamp
-      where "userId" = ${parsed.targetUserId}
-      returning
-        coalesce("badgeH", false) as "badgeH",
-        coalesce("badgeAdmin", false) as "badgeAdmin",
-        coalesce("badgeNexus", false) as "badgeNexus"
-    `;
-  } else {
-    updatedRows = await sql<{
-      badgeH: boolean;
-      badgeAdmin: boolean;
-      badgeNexus: boolean;
-    }>`
-      update "profile"
-      set
-        "badgeNexus" = ${parsed.enabled},
-        "updatedAt" = current_timestamp
-      where "userId" = ${parsed.targetUserId}
-      returning
-        coalesce("badgeH", false) as "badgeH",
-        coalesce("badgeAdmin", false) as "badgeAdmin",
-        coalesce("badgeNexus", false) as "badgeNexus"
-    `;
+  try {
+    if (parsed.badge === "H") {
+      updatedRows = await sql<{
+        badgeH: boolean;
+        badgeAdmin: boolean;
+        badgeNexus: boolean;
+      }>`
+        update "profile"
+        set
+          "badgeH" = ${parsed.enabled},
+          "updatedAt" = current_timestamp
+        where "userId" = ${parsed.targetUserId}
+        returning
+          coalesce("badgeH", false) as "badgeH",
+          coalesce("badgeAdmin", false) as "badgeAdmin",
+          coalesce("badgeNexus", false) as "badgeNexus"
+      `;
+    } else if (parsed.badge === "ADMIN") {
+      updatedRows = await sql<{
+        badgeH: boolean;
+        badgeAdmin: boolean;
+        badgeNexus: boolean;
+      }>`
+        update "profile"
+        set
+          "badgeAdmin" = ${parsed.enabled},
+          "updatedAt" = current_timestamp
+        where "userId" = ${parsed.targetUserId}
+        returning
+          coalesce("badgeH", false) as "badgeH",
+          coalesce("badgeAdmin", false) as "badgeAdmin",
+          coalesce("badgeNexus", false) as "badgeNexus"
+      `;
+    } else {
+      updatedRows = await sql<{
+        badgeH: boolean;
+        badgeAdmin: boolean;
+        badgeNexus: boolean;
+      }>`
+        update "profile"
+        set
+          "badgeNexus" = ${parsed.enabled},
+          "updatedAt" = current_timestamp
+        where "userId" = ${parsed.targetUserId}
+        returning
+          coalesce("badgeH", false) as "badgeH",
+          coalesce("badgeAdmin", false) as "badgeAdmin",
+          coalesce("badgeNexus", false) as "badgeNexus"
+      `;
+    }
+  } catch (err) {
+    if (isMissingBadgeColumnError(err)) {
+      throw new Error(
+        "As colunas de selos (migração 0053_profile_badges.sql) ainda não foram aplicadas ao banco de dados.",
+        { cause: err },
+      );
+    }
+    throw err;
   }
 
   const updated = updatedRows[0];

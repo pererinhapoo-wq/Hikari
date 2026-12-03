@@ -1,4 +1,4 @@
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 
 import {
   runCoordinatedConventionalCache,
@@ -457,6 +457,10 @@ export type AnimeInfoDeps = {
   rethrowOnError?: boolean;
 };
 
+const loadPublicVisibilityServer = createServerOnlyFn(() =>
+  import("@/lib/public-visibility-server"),
+);
+
 async function resolveAnimeInfoVisibility(
   deps?: AnimeInfoDeps,
 ): Promise<VisibilityIndexContext> {
@@ -468,7 +472,7 @@ async function resolveAnimeInfoVisibility(
   }
   if (typeof window === "undefined") {
     try {
-      const mod = await import("@/lib/public-visibility-server");
+      const mod = await loadPublicVisibilityServer();
       getServerAnimeInfoVisibilityEpochFn = mod.getPublicVisibilityEpoch;
       return await mod.getServerPublicVisibilityContext();
     } catch {

@@ -9,10 +9,9 @@ import {
   type PublishedEpisode,
 } from "@/lib/published-episodes";
 import {
-  executeGetPaginatedPublicCatalogEpisodes,
   getPaginatedPublicCatalogEpisodes,
-  executeGetPublicCatalogAnimeOptions,
   getPublicCatalogAnimeOptionsFn,
+  type PublicCatalogAnimeOption,
 } from "@/lib/catalog-episodes";
 import { HikariImage } from "@/components/ui/hikari-image";
 import { anilistImage } from "@/lib/image-utils";
@@ -38,7 +37,7 @@ export interface EpisodesSearch {
 
 const CLIENT_ANIME_OPTIONS_TTL_MS = 180 * 1000;
 let clientCachedAnimeOptions: {
-  data: Awaited<ReturnType<typeof executeGetPublicCatalogAnimeOptions>>;
+  data: PublicCatalogAnimeOption[];
   timestamp: number;
 } | null = null;
 
@@ -231,10 +230,9 @@ export const Route = createFileRoute("/episodes")({
       Date.now() - clientCachedAnimeOptions.timestamp < CLIENT_ANIME_OPTIONS_TTL_MS;
 
     const [paginatedResult, animeOptions] = await Promise.all([
-      (!isClient
-        ? executeGetPaginatedPublicCatalogEpisodes({ page, pageSize: 24, q, animeId })
-        : getPaginatedPublicCatalogEpisodes({ data: { page, pageSize: 24, q, animeId } })
-      ).catch((err) => ({
+      getPaginatedPublicCatalogEpisodes({
+        data: { page, pageSize: 24, q, animeId },
+      }).catch((err) => ({
         status: "error" as const,
         episodes: [],
         totalCount: 0,
@@ -245,10 +243,7 @@ export const Route = createFileRoute("/episodes")({
       })),
       hasFreshClientOptions && clientCachedAnimeOptions
         ? Promise.resolve(clientCachedAnimeOptions.data)
-        : (!isClient
-            ? executeGetPublicCatalogAnimeOptions()
-            : getPublicCatalogAnimeOptionsFn()
-          )
+        : getPublicCatalogAnimeOptionsFn()
             .then((opts) => {
               if (isClient && Array.isArray(opts) && opts.length > 0) {
                 clientCachedAnimeOptions = {

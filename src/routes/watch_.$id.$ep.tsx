@@ -35,7 +35,6 @@ import { useHikariStore } from "@/lib/store";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
   buildResolvedSeasons,
-  executeGetCatalogEpisodes,
   getCachedCatalogEpisodes,
   getCachedResolvedSeasons,
   getCatalogEpisodes,
@@ -174,10 +173,7 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
           }),
       cachedClientEpisodes
         ? Promise.resolve(cachedClientEpisodes)
-        : (typeof window === "undefined"
-            ? executeGetCatalogEpisodes(params.id)
-            : getCatalogEpisodes({ data: { animeId: params.id } })
-          ).catch(() => null),
+        : getCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
     ]);
 
     if (!remote && !initialCatalogEpisodes?.episodes?.length) {
@@ -196,10 +192,9 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
           : null;
       catalogEpisodes =
         cachedServerEps ??
-        (await (typeof window === "undefined"
-          ? executeGetCatalogEpisodes(remote.serverCatalogId)
-          : getCatalogEpisodes({ data: { animeId: remote.serverCatalogId } })
-        ).catch(() => catalogEpisodes));
+        (await getCatalogEpisodes({
+          data: { animeId: remote.serverCatalogId },
+        }).catch(() => catalogEpisodes));
     }
 
     return { remote, catalogEpisodes };

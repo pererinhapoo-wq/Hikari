@@ -1,4 +1,4 @@
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 
 import { CALENDAR_TIMEZONE, getDayKeySaoPaulo } from "@/lib/calendar-timezone";
 import {
@@ -408,6 +408,10 @@ export type AnimeCalendarDeps = {
   rethrowOnError?: boolean;
 };
 
+const loadPublicVisibilityServer = createServerOnlyFn(() =>
+  import("@/lib/public-visibility-server"),
+);
+
 async function resolveWidgetVisibility(
   localEpochGetter: () => number,
   deps?: {
@@ -439,7 +443,7 @@ async function resolveWidgetVisibility(
   }
   if (typeof window === "undefined") {
     try {
-      const mod = await import("@/lib/public-visibility-server");
+      const mod = await loadPublicVisibilityServer();
       getServerWidgetVisibilityEpochFn = mod.getPublicVisibilityEpoch;
       const ctx = await mod.getServerPublicVisibilityContext();
       return {

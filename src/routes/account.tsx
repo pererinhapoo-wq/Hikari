@@ -1,6 +1,7 @@
 import { lazy, startTransition, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
+import { AlertTriangle, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 
 import { RedirectToSignIn } from "@/lib/auth/gates";
@@ -524,6 +525,10 @@ function AccountProfile() {
     () => initialBundle?.profile ?? null,
   );
   const [profileLoading, setProfileLoading] = useState<boolean>(() => !initialBundle);
+  const [bundleError, setBundleError] = useState<string>("");
+  const [sectionErrors, setSectionErrors] = useState<AccountProfileBundle["sectionErrors"]>(
+    () => initialBundle?.sectionErrors,
+  );
 
   // Espaço ativo na navegação horizontal do perfil:
   // "overview" (Visão geral) como espaço inicial padrão, respeitando ?tab=
@@ -779,6 +784,8 @@ function AccountProfile() {
 
   const applyAccountBundle = useCallback(
     (bundle: AccountProfileBundle) => {
+      setBundleError("");
+      setSectionErrors(bundle.sectionErrors);
       setProfile(bundle.profile);
       setRequestsCount(bundle.requestsCount);
       setTrackingStats(bundle.trackingStats ?? createEmptyTrackingStatsSummary());
@@ -793,6 +800,35 @@ function AccountProfile() {
     },
     [syncShellProfileMeta],
   );
+
+  const reloadAccountBundle = useCallback(() => {
+    if (!user?.id) return;
+    invalidateAccountProfileCache(user.id);
+    const reqId = ++profileRequestIdRef.current;
+    setBundleError("");
+    setProfileLoading(true);
+    setTrackingLoading(true);
+    setFavoritesLoading(true);
+
+    void stableGetAccountBundle()
+      .then((bundle) => {
+        if (reqId !== profileRequestIdRef.current) return;
+        setCachedAccountProfileBundle(bundle);
+        applyAccountBundle(bundle);
+      })
+      .catch((err) => {
+        if (reqId !== profileRequestIdRef.current) return;
+        console.warn("Erro ao recarregar bundle da conta:", err);
+        setBundleError(
+          err instanceof Error
+            ? err.message
+            : "Não foi possível carregar os dados do seu perfil.",
+        );
+        setProfileLoading(false);
+        setTrackingLoading(false);
+        setFavoritesLoading(false);
+      });
+  }, [user?.id, stableGetAccountBundle, applyAccountBundle]);
 
   // Carregamento agregado e reconciliação entre SSR, Preview Bearer Token e Cache
   const bearerPresent = isClientReady && Boolean(getBearerToken());
@@ -824,6 +860,7 @@ function AccountProfile() {
     }
 
     const reqId = ++profileRequestIdRef.current;
+    setBundleError("");
     setProfileLoading(true);
     setTrackingLoading(true);
     setFavoritesLoading(true);
@@ -837,6 +874,11 @@ function AccountProfile() {
       .catch((err) => {
         if (reqId !== profileRequestIdRef.current) return;
         console.warn("Erro ao carregar bundle da conta:", err);
+        setBundleError(
+          err instanceof Error
+            ? err.message
+            : "Não foi possível carregar os dados do seu perfil.",
+        );
         setProfileLoading(false);
         setTrackingLoading(false);
         setFavoritesLoading(false);
@@ -1439,6 +1481,30 @@ function AccountProfile() {
     );
   }
 
+  if (!statusParam && !profile && bundleError) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-12 text-white">
+        <div className="rounded-3xl border border-red-500/25 bg-[#0d0c18] p-8 text-center shadow-xl">
+          <AlertTriangle className="mx-auto size-11 text-amber-400 mb-3" />
+          <h1 className="text-xl font-bold text-white">
+            Não foi possível carregar seu perfil
+          </h1>
+          <p className="mt-2 text-sm text-zinc-400">
+            {bundleError}
+          </p>
+          <button
+            type="button"
+            onClick={reloadAccountBundle}
+            className="mt-5 inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-violet-500"
+          >
+            <RotateCcw className="size-4" />
+            Tentar novamente
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (studioParam) {
     return (
       <Suspense fallback={<WorksViewSkeleton />}>
@@ -1601,6 +1667,27 @@ function AccountProfile() {
           userId={user?.id}
           email={user?.primaryEmail ?? undefined}
         />
+
+        {(sectionErrors?.trackingStats ||
+          sectionErrors?.favorites ||
+          sectionErrors?.requests) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-200">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="size-4 shrink-0 text-amber-400" />
+              <span>
+                Algumas seções do perfil falharam temporariamente ao carregar.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={reloadAccountBundle}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-amber-400/15 px-3 py-1 text-xs font-medium text-amber-100 transition hover:bg-amber-400/25"
+            >
+              <RotateCcw className="size-3.5" />
+              Recarregar
+            </button>
+          </div>
+        )}
 
         {/* Navegação Horizontal: Visão geral | Animes | Comentários | Sobre | Atividades */}
         <ProfileNavRail

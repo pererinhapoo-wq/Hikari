@@ -29,7 +29,7 @@ import {
 } from "./thumbnail-probe-guard";
 import { handleGetHikariPlayerEpisode } from "@/routes/api/admin/hikari-player-episode.$id";
 import { handlePostCatalogEpisode } from "@/routes/api/admin/catalog-episode";
-import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes";
+import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes.server";
 
 const TEST_BASE_URL = "https://hikariplayer.cc.cd";
 const TEST_SECRET_TOKEN = "super-secret-player-token-do-not-leak-12345";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { ANITUBE22_PROVIDER } from "./anitube22";
-import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes";
+import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes.server";
 import { dbSource, getSql } from "./db";
 import {
   listEpisodeSources,

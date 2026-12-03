@@ -11,7 +11,7 @@ import {
   executeGetPaginatedPublicCatalogEpisodes,
   executeGetPublicCatalogAnimeOptions,
   executeGetPublicCatalogEpisodes,
-} from "@/lib/catalog-episodes";
+} from "@/lib/catalog-episodes.server";
 import { buildLocalAnimeFromDb } from "@/lib/catalog-server-overlay.server";
 import { executeGetHomePublicEpisodes } from "@/lib/home-episodes";
 import { executeGetHomeRecentlyAdded } from "@/lib/home-recently-added.server";

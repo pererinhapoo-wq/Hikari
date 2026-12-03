@@ -93,6 +93,12 @@ export function setCachedPublicProfileBundle(
   data: PublicProfileBundle,
 ): void {
   if (!isBrowser()) return;
+  if (
+    data.sectionErrors &&
+    (data.sectionErrors.trackingStats || data.sectionErrors.favorites)
+  ) {
+    return;
+  }
   const now = Date.now();
   const normalizedNick = normalizeNickKey(nick);
   if (normalizedNick) {
@@ -167,13 +173,21 @@ export function setCachedAccountProfileBundle(data: AccountProfileBundle): void 
   if (!isBrowser() || !data.profile.userId) return;
   const userId = data.profile.userId;
   knownViewerId = userId;
-  accountProfileBundleCache.set(userId, {
-    data,
-    timestamp: Date.now(),
-  });
   setCachedProfileMeta(userId, {
     image: data.profile.image ?? null,
     nick: data.profile.nick ?? null,
+  });
+  if (
+    data.sectionErrors &&
+    (data.sectionErrors.requests ||
+      data.sectionErrors.trackingStats ||
+      data.sectionErrors.favorites)
+  ) {
+    return;
+  }
+  accountProfileBundleCache.set(userId, {
+    data,
+    timestamp: Date.now(),
   });
 }
 

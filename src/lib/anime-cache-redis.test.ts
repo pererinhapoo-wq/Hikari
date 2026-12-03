@@ -8,7 +8,7 @@ import {
   invalidateServerCatalogCachesAsync,
   type AnimeCreditsResult,
 } from "@/lib/api";
-import { invalidateCatalogEpisodesCache } from "@/lib/catalog-episodes";
+import { invalidateCatalogEpisodesCache } from "@/lib/catalog-episodes.server";
 import {
   buildCreditsRedisKey,
   buildCreditsRedisScopeKey,

@@ -17,7 +17,7 @@ import {
 import {
   executeGetPaginatedPublicCatalogEpisodes,
   invalidatePublicCatalogEpisodesLocalCache,
-} from "@/lib/catalog-episodes";
+} from "@/lib/catalog-episodes.server";
 import {
   applyDbCatalogOverlayToDetail,
   invalidateCatalogIndexAsync,

@@ -29,7 +29,7 @@ import {
   invalidateCatalogEpisodesCache,
   primeCatalogEpisodesCache,
   type PublicEpisodesResult,
-} from "./catalog-episodes";
+} from "./catalog-episodes.server";
 import {
   executeGetHomePublicEpisodes,
   invalidateHomePublicEpisodesCache,

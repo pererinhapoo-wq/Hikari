@@ -6,7 +6,7 @@ import {
   executeGetPublicCatalogAnimeOptions,
   executeGetPublicCatalogEpisodes,
   parsePublicEpisodeSearchQuery,
-} from "./catalog-episodes";
+} from "./catalog-episodes.server";
 
 describe("catalog-episodes — Etapa 8A (paginação real no servidor)", () => {
   before(async () => {

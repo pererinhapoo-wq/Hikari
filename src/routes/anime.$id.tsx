@@ -130,12 +130,12 @@ import {
 } from "@/lib/store";
 import {
   buildResolvedSeasons,
-  executeGetCatalogEpisodes,
   getCachedCatalogEpisodes,
   getCachedResolvedSeasons,
   getCatalogEpisodes,
   primeCatalogEpisodesCache,
   resolveEpisodes,
+  type CatalogEpisodesResult,
 } from "@/lib/catalog-episodes";
 import { resolveEpisodeThumbnailUrl } from "@/lib/published-episodes";
 import {
@@ -406,10 +406,7 @@ export const Route = createFileRoute("/anime/$id")({
           }),
       cachedClientEpisodes
         ? Promise.resolve(cachedClientEpisodes)
-        : (typeof window === "undefined"
-            ? executeGetCatalogEpisodes(params.id)
-            : getCatalogEpisodes({ data: { animeId: params.id } })
-          ).catch(() => null),
+        : getCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
     ]);
 
     const remote = resolvedRemote;
@@ -419,10 +416,9 @@ export const Route = createFileRoute("/anime/$id")({
       remote.serverCatalogId !== params.id &&
       (!catalogEpisodes || catalogEpisodes.episodes.length === 0)
     ) {
-      catalogEpisodes = await (typeof window === "undefined"
-        ? executeGetCatalogEpisodes(remote.serverCatalogId)
-        : getCatalogEpisodes({ data: { animeId: remote.serverCatalogId } })
-      ).catch(() => catalogEpisodes);
+      catalogEpisodes = await getCatalogEpisodes({
+        data: { animeId: remote.serverCatalogId },
+      }).catch(() => catalogEpisodes);
     }
 
     if (typeof window !== "undefined" && remote) {
@@ -925,7 +921,7 @@ function AnimePageContent({
 }: {
   id: string;
   remote: Anime | null;
-  catalogEpisodes: Awaited<ReturnType<typeof executeGetCatalogEpisodes>> | null;
+  catalogEpisodes: CatalogEpisodesResult | null;
   initialUserStatus: AnimeUserInitialState | null;
   initialStateRequestId?: string;
 }) {

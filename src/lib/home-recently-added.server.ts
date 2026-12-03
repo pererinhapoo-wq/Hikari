@@ -1,5 +1,5 @@
 import { getSql, type Sql } from "@/lib/db";
-import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes";
+import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
 import {

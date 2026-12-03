@@ -19,7 +19,7 @@ import {
   upsertEpisodeSource,
 } from "@/lib/sources";
 import { getSql } from "@/lib/db";
-import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes";
+import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";

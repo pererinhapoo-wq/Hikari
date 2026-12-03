@@ -32,7 +32,7 @@ import {
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
   type CatalogReadSource,
-} from "@/lib/turso-catalog-config";
+} from "@/lib/turso-errors";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),

@@ -6,20 +6,18 @@ import {
   type InStatement,
   type ResultSet,
 } from "@libsql/client/web";
+import {
+  TursoError,
+  type TursoConfigReason,
+  type TursoErrorOptions,
+} from "./turso-errors";
+
+export { TursoError, type TursoConfigReason, type TursoErrorOptions };
 
 export const TURSO_DEFAULT_TIMEOUT_MS = 2500;
 export const TURSO_MAX_TIMEOUT_MS = 2500;
 
 export type TursoEnvInput = Record<string, string | undefined>;
-
-export type TursoConfigReason =
-  | "ok"
-  | "missing_both"
-  | "missing_url"
-  | "missing_token"
-  | "invalid_url"
-  | "unsupported_protocol"
-  | "browser_env";
 
 export interface TursoConfigResult {
   configured: boolean;
@@ -35,42 +33,6 @@ export interface TursoConfigStatus {
   reason: TursoConfigReason;
   protocol?: string;
   hostHash?: string;
-}
-
-export interface TursoErrorOptions {
-  code?: string;
-  reason?: TursoConfigReason | string;
-  statusCode?: number;
-  detailCode?: string;
-  cause?: unknown;
-}
-
-export class TursoError extends Error {
-  public readonly code: string;
-  public readonly reason?: string;
-  public readonly detailCode?: string;
-  public readonly statusCode?: number;
-
-  constructor(
-    message: string,
-    codeOrOptions: string | TursoErrorOptions = "TURSO_ERROR",
-    statusCode?: number,
-    detailCode?: string,
-  ) {
-    const opts: TursoErrorOptions =
-      typeof codeOrOptions === "string"
-        ? { code: codeOrOptions, statusCode, detailCode }
-        : codeOrOptions;
-    super(
-      message,
-      opts.cause !== undefined ? { cause: opts.cause } : undefined,
-    );
-    this.name = "TursoError";
-    this.code = opts.code ?? "TURSO_ERROR";
-    this.reason = opts.reason;
-    this.statusCode = opts.statusCode;
-    this.detailCode = opts.detailCode;
-  }
 }
 
 export function sanitizeTursoErrorMessage(

@@ -21,7 +21,7 @@ import {
   animeAdminPostSchema,
   executeAdminUpsertCatalogAnime,
 } from "./catalog-admin-ops.server";
-import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes";
+import { invalidateCatalogEpisodesCacheAsync } from "./catalog-episodes.server";
 import { dbSource, getSql } from "./db";
 import { useHikariStore } from "./store";
 import type { Anime, LocalAnime } from "./types";

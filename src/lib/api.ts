@@ -1,4 +1,4 @@
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { traceServerFn } from "@/lib/telemetry";
 
@@ -136,13 +136,23 @@ const ANILIST = "https://graphql.anilist.co";
 const JIKAN = "https://api.jikan.moe/v4";
 const KITSU = "https://kitsu.io/api/edge";
 
+const loadPublicVisibilityServer = createServerOnlyFn(() =>
+  import("@/lib/public-visibility-server"),
+);
+
+const loadHomeEpisodesServer = createServerOnlyFn(() =>
+  import("@/lib/home-episodes"),
+);
+
 async function getSafePublicVisibilityCtx(
   redisOverride?: RedisEvalClient | null,
 ): Promise<VisibilityIndexContext> {
+  if (typeof window !== "undefined") {
+    return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+  }
   try {
-    const { getServerPublicVisibilityContext } = await import(
-      "@/lib/public-visibility-server"
-    );
+    const { getServerPublicVisibilityContext } =
+      await loadPublicVisibilityServer();
     return await getServerPublicVisibilityContext(undefined, { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
@@ -155,11 +165,19 @@ async function getSafePublicVisibilityState(): Promise<{
   epoch: number;
   getEpoch: () => number;
 }> {
+  if (typeof window !== "undefined") {
+    return {
+      ctx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      healthy: false,
+      epoch: -1,
+      getEpoch: () => -1,
+    };
+  }
   try {
     const {
       getPublicVisibilityEpoch,
       getServerPublicVisibilityContext,
-    } = await import("@/lib/public-visibility-server");
+    } = await loadPublicVisibilityServer();
     const epoch = getPublicVisibilityEpoch();
     const ctx = await getServerPublicVisibilityContext();
     return { ctx, healthy: true, epoch, getEpoch: getPublicVisibilityEpoch };
@@ -782,9 +800,11 @@ function applyLocalServerCatalogInvalidation(
     m.invalidateCatalogEpisodesLocalCache(...targetIds);
   }).catch(() => {});
 
-  import("@/lib/home-episodes").then((m) => {
-    m.invalidateHomePublicEpisodesLocalCache();
-  }).catch(() => {});
+  if (typeof window === "undefined") {
+    loadHomeEpisodesServer().then((m) => {
+      m.invalidateHomePublicEpisodesLocalCache();
+    }).catch(() => {});
+  }
 
   import("@/lib/news-api").then((m) => {
     m.invalidateConventionalNewsLocalCache();
@@ -803,9 +823,11 @@ function applyLocalServerCatalogInvalidation(
     m.invalidateSitemapCache();
   }).catch(() => {});
 
-  import("@/lib/public-visibility-server").then((m) => {
-    m.invalidatePublicVisibilityCache();
-  }).catch(() => {});
+  if (typeof window === "undefined") {
+    loadPublicVisibilityServer().then((m) => {
+      m.invalidatePublicVisibilityCache();
+    }).catch(() => {});
+  }
 
   const candidateDetailKeys = new Set<string>(
     targetIds.map((tid) => `detail:v7:${tid}`),
@@ -916,7 +938,11 @@ async function applyLocalServerCatalogInvalidationAsync(
       m.invalidatePublicCatalogEpisodesLocalCache();
       m.invalidateCatalogEpisodesLocalCache(...targetIds);
     }),
-    import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+    ...(typeof window === "undefined"
+      ? [
+          loadHomeEpisodesServer().then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+        ]
+      : []),
     import("@/lib/news-api").then((m) => m.invalidateConventionalNewsLocalCache()),
     import("@/lib/news-calendar-rec").then((m) => {
       m.invalidateNewsCalendarLocalCache();
@@ -926,7 +952,11 @@ async function applyLocalServerCatalogInvalidationAsync(
       m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined),
     ),
     import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
-    import("@/lib/public-visibility-server").then((m) => m.invalidatePublicVisibilityCache()),
+    ...(typeof window === "undefined"
+      ? [
+          loadPublicVisibilityServer().then((m) => m.invalidatePublicVisibilityCache()),
+        ]
+      : []),
   ]);
 
   return targetIds;
@@ -1100,7 +1130,11 @@ export async function invalidateSelectiveCatalogCachesAsync(
         m.invalidatePublicCatalogEpisodesLocalCache();
         m.invalidateCatalogEpisodesLocalCache(...targetIds);
       }),
-      import("@/lib/home-episodes").then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+      ...(typeof window === "undefined"
+        ? [
+            loadHomeEpisodesServer().then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+          ]
+        : []),
       import("@/lib/home-recently-added.server").then((m) =>
         m.invalidateHomeRecentlyAddedLocalCache(),
       ),
