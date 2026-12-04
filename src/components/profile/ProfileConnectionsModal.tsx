@@ -8,7 +8,10 @@ import {
   X,
 } from "lucide-react";
 import { HikariImage } from "@/components/ui/hikari-image";
-import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import {
+  PererinhaIdentity,
+  PERERINHA_WORDMARK_LINE_CLASSES,
+} from "@/components/ui/PererinhaIdentity";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { FollowRequestItem, ProfileUser } from "@/lib/profile.functions";
@@ -340,11 +343,26 @@ export function ProfileConnectionsModal({
                             {person.name || person.nick}
                           </p>
                         )}
-                        <VerifiedBadge
-                          userId={person.userId}
-                          verifiedBlue={Boolean(person.verifiedBlue)}
-                          size="xs"
-                        />
+                        {isPererinhaUser(person.userId) ? (
+                          <span
+                            className={cn(
+                              "inline-flex items-center shrink-0",
+                              PERERINHA_WORDMARK_LINE_CLASSES.sm,
+                            )}
+                          >
+                            <VerifiedBadge
+                              userId={person.userId}
+                              verifiedBlue={Boolean(person.verifiedBlue)}
+                              size="xs"
+                            />
+                          </span>
+                        ) : (
+                          <VerifiedBadge
+                            userId={person.userId}
+                            verifiedBlue={Boolean(person.verifiedBlue)}
+                            size="xs"
+                          />
+                        )}
                       </div>
                       <p className="truncate text-[11px] text-zinc-500">
                         @{person.nick}

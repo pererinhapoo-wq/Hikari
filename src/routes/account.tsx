@@ -1,4 +1,4 @@
-import { lazy, startTransition, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { AlertTriangle, RotateCcw } from "lucide-react";
@@ -8,6 +8,12 @@ import { RedirectToSignIn } from "@/lib/auth/gates";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { resolveAccountIdentityUserId } from "@/lib/identity/pererinha";
+import {
+  buildProfileSearchWithTab,
+  resolveAccountProfileSpace,
+  validateProfileTabParam,
+  type ProfileTabParam,
+} from "@/lib/profile-search";
 
 import {
   getMyComments,
@@ -280,7 +286,7 @@ function WorksViewSkeleton() {
 }
 
 interface AccountSearchParams {
-  tab?: "comments" | "activity" | "favorites";
+  tab?: ProfileTabParam;
   status?: TrackingStatus;
   edit?: string;
   studio?: string;
@@ -353,10 +359,7 @@ export const Route = createFileRoute("/account")({
         ? (raw.connections as "followers" | "following" | "requests")
         : undefined;
 
-    const tab =
-      raw.tab === "comments" || raw.tab === "activity" || raw.tab === "favorites"
-        ? (raw.tab as "comments" | "activity" | "favorites")
-        : undefined;
+    const tab = validateProfileTabParam(raw.tab);
 
     return {
       tab,
@@ -531,19 +534,9 @@ function AccountProfile() {
     () => initialBundle?.sectionErrors,
   );
 
-  // Espaço ativo na navegação horizontal do perfil:
-  // "overview" (Visão geral) como espaço inicial padrão, respeitando ?tab=
-  const [activeSpace, setActiveSpace] = useState<ProfileSpace>(() => {
-    if (search.tab === "comments") return "comments";
-    if (search.tab === "activity") return "activity";
-    return "overview";
-  });
-
-  useEffect(() => {
-    if (search.tab === "comments") setActiveSpace("comments");
-    else if (search.tab === "activity") setActiveSpace("activity");
-    else if (search.tab === "favorites") setActiveSpace("overview");
-  }, [search.tab]);
+  // Espaço ativo na navegação horizontal do perfil derivado diretamente de ?tab= na URL
+  // ("overview" / Visão Geral como padrão quando ?tab= está ausente)
+  const activeSpace: ProfileSpace = resolveAccountProfileSpace(search.tab);
 
   // Resumo agregado de acompanhamento de animes (calculado no PostgreSQL)
   const [trackingStats, setTrackingStats] = useState<AnimeTrackingStatsSummary | null>(
@@ -1484,14 +1477,17 @@ function AccountProfile() {
 
   const handleSpaceChange = useCallback(
     (nextSpace: ProfileSpace) => {
+      if (nextSpace === activeSpace) return;
       if (typeof window !== "undefined") {
         scrollPositionsRef.current[activeSpace] = window.scrollY;
       }
-      startTransition(() => {
-        setActiveSpace(nextSpace);
+      void navigate({
+        to: "/account",
+        search: (prev) => buildProfileSearchWithTab(prev, nextSpace),
+        resetScroll: false,
       });
     },
-    [activeSpace],
+    [activeSpace, navigate],
   );
 
   useEffect(() => {

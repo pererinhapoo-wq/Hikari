@@ -22,6 +22,7 @@ import {
 import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import { HikariImage } from "@/components/ui/hikari-image";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
+import { validateProfileTabParam } from "@/lib/profile-search";
 import { getStudioLogo } from "@/lib/studio-logos";
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
@@ -131,8 +132,7 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
       ? s
       : undefined;
 
-  const narrowTab = (t: unknown) =>
-    t === "favorites" || t === "comments" || t === "activity" ? t : undefined;
+  const narrowTab = (t: unknown) => validateProfileTabParam(t);
 
   const handleDubladorClick = useCallback((item: ProfileFavoriteItem) => {
     void navigate({

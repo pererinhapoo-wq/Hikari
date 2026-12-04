@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
-import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { PererinhaIdentity, PERERINHA_WORDMARK_LINE_CLASSES } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 
@@ -350,7 +350,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
             <div
               className={cn(
                 "h-[112px] w-[112px] sm:h-[144px] sm:w-[144px] rounded-2xl overflow-hidden bg-[#1a1333] shadow-xl shadow-black/80",
-                isPererinhaIdentity ? "ring-1 ring-purple-400/20" : "ring-2 ring-purple-600/40",
+                isPererinhaIdentity ? "" : "ring-2 ring-purple-600/40",
                 isOwner && onOpenEdit ? "cursor-pointer" : "",
               )}
               onClick={isOwner ? onOpenEdit : undefined}
@@ -375,9 +375,9 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
               <div
                 aria-hidden="true"
                 data-pererinha-avatar-border="true"
-                className="hikari-pererinha-avatar-border pointer-events-none absolute -inset-[2px] z-[2]"
+                className="hikari-pererinha-avatar-border pointer-events-none absolute -inset-[1.5px] z-[2]"
               >
-                <span className="hikari-pererinha-avatar-sparkle absolute top-2 -left-[2.5px] size-[6px] pointer-events-none">
+                <span className="hikari-pererinha-avatar-sparkle absolute top-3 -left-[1.25px] size-[4px] pointer-events-none">
                   <svg viewBox="0 0 12 12" fill="none" className="size-full">
                     <path
                       d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
@@ -385,7 +385,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                     />
                   </svg>
                 </span>
-                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-1 absolute -top-[2.5px] right-4 size-[5.5px] pointer-events-none">
+                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-1 absolute -top-[1.25px] right-5 size-[3.5px] pointer-events-none">
                   <svg viewBox="0 0 12 12" fill="none" className="size-full">
                     <path
                       d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
@@ -393,7 +393,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                     />
                   </svg>
                 </span>
-                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-2 absolute bottom-4 -left-[2.5px] size-[5.5px] pointer-events-none">
+                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-2 absolute bottom-5 -left-[1.25px] size-[3.5px] pointer-events-none">
                   <svg viewBox="0 0 12 12" fill="none" className="size-full">
                     <path
                       d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
@@ -650,8 +650,8 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
           <div
             className={cn(
               "flex flex-wrap",
-              isPererinhaIdentity ? "items-end" : "items-center",
-              "gap-2.5 overflow-visible",
+              isPererinhaIdentity ? "items-end gap-1.5 sm:gap-2" : "items-center gap-2.5",
+              "overflow-visible",
             )}
           >
             {isPererinhaIdentity ? (
@@ -659,20 +659,26 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 <h1 className="m-0 flex items-center leading-none max-w-full">
                   <PererinhaIdentity size="lg" animated />
                 </h1>
-                <VerifiedBadge
-                  userId={userId}
-                  verifiedBlue={verifiedBlue}
-                  size="lg"
-                  className="mb-[1px]"
-                />
-                {(badgeH || badgeAdmin || badgeNexus) && (
-                  <UserBadges
-                    badgeH={badgeH}
-                    badgeAdmin={badgeAdmin}
-                    badgeNexus={badgeNexus}
-                    className="mb-[1px]"
+                <div
+                  data-pererinha-badges-row="true"
+                  className={cn(
+                    "inline-flex items-center gap-2 shrink-0",
+                    PERERINHA_WORDMARK_LINE_CLASSES.lg,
+                  )}
+                >
+                  <VerifiedBadge
+                    userId={userId}
+                    verifiedBlue={verifiedBlue}
+                    size="lg"
                   />
-                )}
+                  {(badgeH || badgeAdmin || badgeNexus) && (
+                    <UserBadges
+                      badgeH={badgeH}
+                      badgeAdmin={badgeAdmin}
+                      badgeNexus={badgeNexus}
+                    />
+                  )}
+                </div>
               </>
             ) : (
               <>

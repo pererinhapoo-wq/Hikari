@@ -12,16 +12,19 @@ export interface PererinhaIdentityProps {
   animated?: boolean;
 }
 
-const SIZE_CLASSES: Record<PererinhaIdentitySize, string> = {
-  xs: "h-[17px] sm:h-[18px]",
-  sm: "h-[21px] sm:h-[22px]",
-  md: "h-[24px] sm:h-[27px]",
-  lg: "h-[34px] sm:h-[41px] lg:h-[46px]",
+const CROWN_SIZE_CLASSES: Record<PererinhaIdentitySize, string> = {
+  xs: "h-[6.5px] sm:h-[7px] mb-[0.5px]",
+  sm: "h-[8px] sm:h-[8.5px] mb-[1px]",
+  md: "h-[9.5px] sm:h-[10.5px] mb-[1.5px]",
+  lg: "h-[13px] sm:h-[15.5px] lg:h-[17px] mb-[2px]",
 };
 
-const WORDMARK_OFFSET_Y = 17;
-const WORDMARK_TRANSFORM = `translate(0, ${WORDMARK_OFFSET_Y})`;
-const CROWN_TRANSFORM = "translate(79.5, 1.2) scale(0.88) translate(-173, -7)";
+export const PERERINHA_WORDMARK_LINE_CLASSES: Record<PererinhaIdentitySize, string> = {
+  xs: "h-[11px] sm:h-[11.5px]",
+  sm: "h-[13px] sm:h-[14px]",
+  md: "h-[15px] sm:h-[16.5px]",
+  lg: "h-[21px] sm:h-[25px] lg:h-[28px]",
+};
 
 /**
  * Silhueta vetorial tipográfica exclusiva e futurista da assinatura "Pererinha".
@@ -115,8 +118,8 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
       data-size={size}
       title={showTitle ? "Pererinha — Fundador & Administrador do Hikari" : undefined}
       className={cn(
-        "relative inline-flex items-center max-w-full overflow-visible select-none bg-transparent border-none p-0 shadow-none",
-        inline ? "align-middle -translate-y-[0.04em]" : "align-middle",
+        "relative inline-flex flex-col items-center max-w-full overflow-visible select-none bg-transparent border-none p-0 shadow-none",
+        inline ? "align-middle -translate-y-[0.04em]" : "align-bottom",
         className,
       )}
     >
@@ -125,216 +128,105 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
         Pererinha
       </span>
 
-      {/* Assinatura tipográfica 3D metálica em violeta profundo com coroa dourada metálica centralizada acima */}
-      <svg
-        aria-hidden="true"
-        width={160}
-        height={52}
-        viewBox="0 0 160 52"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        className={cn(
-          "block aspect-[160/52] w-auto max-w-full shrink-0 overflow-visible",
-          SIZE_CLASSES[size],
-          size === "lg"
-            ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)] drop-shadow-[0_0_6px_rgba(126,34,206,0.26)]"
-            : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)] drop-shadow-[0_0_3px_rgba(126,34,206,0.2)]",
-        )}
-      >
-        <defs>
-          {/* Corpo principal em violeta metálico profundo */}
-          <linearGradient id={gradBody} x1="0%" y1="0%" x2="8%" y2="100%">
-            <stop offset="0%" stopColor="#9333ea" />
-            <stop offset="22%" stopColor="#7e22ce" />
-            <stop offset="52%" stopColor="#4c1d95" />
-            <stop offset="80%" stopColor="#2e1065" />
-            <stop offset="100%" stopColor="#6b21a8" />
-          </linearGradient>
-
-          {/* Reflexo chanfrado suave em ametista */}
-          <linearGradient id={gradTopHighlight} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#e9d5ff" stopOpacity="0.42" />
-            <stop offset="36%" stopColor="#c084fc" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="#581c87" stopOpacity="0" />
-          </linearGradient>
-
-          {/* Transição suave para a máscara do chanfro superior sem corte rígido */}
-          <linearGradient id={gradUpperMaskFade} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
-            <stop offset="55%" stopColor="#ffffff" stopOpacity="0.65" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-
-          {/* Borda metálica prateada discreta das letras */}
-          <linearGradient id={gradSilverRim} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#cbd5e1" stopOpacity="0.78" />
-            <stop offset="35%" stopColor="#94a3b8" stopOpacity="0.64" />
-            <stop offset="70%" stopColor="#d8b4fe" stopOpacity="0.62" />
-            <stop offset="100%" stopColor="#e2e8f0" stopOpacity="0.76" />
-          </linearGradient>
-
-          {/* Extrusão 3D traseira das letras em violeta-obsidiana */}
-          <linearGradient id={gradExtrude} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#24074a" />
-            <stop offset="100%" stopColor="#090214" />
-          </linearGradient>
-
-          {/* Extrusão 3D traseira da coroa em bronze/âmbar escuro */}
-          <linearGradient id={gradCrownExtrude} x1="0%" y1="0%" x2="0%" y2="100%">
-            <stop offset="0%" stopColor="#5c3a08" />
-            <stop offset="100%" stopColor="#1f1102" />
-          </linearGradient>
-
-          {/* Arestas douradas com filetes prateados discretos */}
-          <linearGradient id={gradCrownRim} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#fef9c3" stopOpacity="0.92" />
-            <stop offset="34%" stopColor="#f8fafc" stopOpacity="0.82" />
-            <stop offset="68%" stopColor="#fde047" stopOpacity="0.88" />
-            <stop offset="100%" stopColor="#a16207" stopOpacity="0.86" />
-          </linearGradient>
-
-          {/* Facetas metálicas da coroa arquitetônica em ouro/amarelo metálico */}
-          <linearGradient id={gradCrownBack} x1="50%" y1="0%" x2="50%" y2="100%">
-            <stop offset="0%" stopColor="#926213" />
-            <stop offset="100%" stopColor="#452704" />
-          </linearGradient>
-
-          <linearGradient id={gradCrownLeft} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#fffbeb" />
-            <stop offset="26%" stopColor="#fde047" />
-            <stop offset="66%" stopColor="#d9a441" />
-            <stop offset="100%" stopColor="#78490a" />
-          </linearGradient>
-
-          <linearGradient id={gradCrownRight} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#eab308" />
-            <stop offset="55%" stopColor="#a16207" />
-            <stop offset="100%" stopColor="#5c3807" />
-          </linearGradient>
-
-          <linearGradient id={gradCrownCenterL} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#ffffff" />
-            <stop offset="22%" stopColor="#fef08a" />
-            <stop offset="62%" stopColor="#eab308" />
-            <stop offset="100%" stopColor="#854d0e" />
-          </linearGradient>
-
-          <linearGradient id={gradCrownCenterR} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#facc15" />
-            <stop offset="52%" stopColor="#a16207" />
-            <stop offset="100%" stopColor="#4d2d05" />
-          </linearGradient>
-
-          <linearGradient id={gradCrownBand} x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor="#713f12" />
-            <stop offset="26%" stopColor="#eab308" />
-            <stop offset="46%" stopColor="#fef9c3" />
-            <stop offset="52%" stopColor="#f8fafc" />
-            <stop offset="74%" stopColor="#ca8a04" />
-            <stop offset="100%" stopColor="#5c3807" />
-          </linearGradient>
-
-          {/* Reflexo metálico dourado-prateado sutil exclusivamente sobre a coroa estacionária */}
-          <linearGradient id={gradCrownSheen} x1="0%" y1="0%" x2="100%" y2="20%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="35%" stopColor="#fef08a" stopOpacity="0.28" />
-            <stop offset="50%" stopColor="#f8fafc" stopOpacity="0.64" />
-            <stop offset="65%" stopColor="#fde047" stopOpacity="0.25" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-
-          {/* Cristal ametista lapidado centralizado no aro (preservado) */}
-          <radialGradient id={gradGem} cx="35%" cy="30%" r="70%">
-            <stop offset="0%" stopColor="#ffffff" />
-            <stop offset="35%" stopColor="#e9d5ff" />
-            <stop offset="75%" stopColor="#a855f7" />
-            <stop offset="100%" stopColor="#4c1d95" />
-          </radialGradient>
-
-          {/* Varredura original de reflexo metálico prateado/ametista atravessando as letras */}
-          <linearGradient id={gradSheen} x1="0%" y1="0%" x2="100%" y2="20%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
-            <stop offset="36%" stopColor="#e9d5ff" stopOpacity="0.22" />
-            <stop offset="50%" stopColor="#f8fafc" stopOpacity="0.68" />
-            <stop offset="64%" stopColor="#c084fc" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-          </linearGradient>
-
-          {/* Máscara para brilho superior suave apenas no topo das letras */}
-          <mask id={upperSpecMaskId}>
-            <rect x="0" y="5" width="160" height="19" fill={`url(#${gradUpperMaskFade})`} />
-          </mask>
-
-          {/* Máscara exata das letras da assinatura para animar o reflexo metálico */}
-          <mask id={sheenMaskId}>
-            <g transform={WORDMARK_TRANSFORM} fill="white">
-              {WORDMARK_PATHS.map((p, idx) => (
-                <path
-                  key={idx}
-                  d={p.d}
-                  fillRule={p.evenOdd ? "evenodd" : undefined}
-                />
-              ))}
-            </g>
-          </mask>
-
-          {/* Máscara exata da coroa para reflexo especular discreto */}
-          <mask id={crownMaskId}>
-            <path d={CROWN_SILHOUETTE_PATH} fill="white" />
-          </mask>
-        </defs>
-
-        {/* 1. Extrusão tridimensional profunda das letras */}
-        <g transform={WORDMARK_TRANSFORM}>
-          <g transform="translate(1.25, 1.65)" fill={`url(#${gradExtrude})`} opacity="0.98">
-            {WORDMARK_PATHS.map((p, idx) => (
-              <path
-                key={idx}
-                d={p.d}
-                fillRule={p.evenOdd ? "evenodd" : undefined}
-              />
-            ))}
-          </g>
-
-          {/* 2. Borda prateada metálica sutil + corpo principal em violeta profundo */}
-          <g
-            fill={`url(#${gradBody})`}
-            stroke={`url(#${gradSilverRim})`}
-            strokeWidth="0.68"
-            strokeLinejoin="round"
-          >
-            {WORDMARK_PATHS.map((p, idx) => (
-              <path
-                key={idx}
-                d={p.d}
-                fillRule={p.evenOdd ? "evenodd" : undefined}
-              />
-            ))}
-          </g>
-
-          {/* 3. Chanfro superior especular suave em ametista para profundidade metálica */}
-          <g
-            mask={`url(#${upperSpecMaskId})`}
-            fill={`url(#${gradTopHighlight})`}
-            opacity="0.62"
-          >
-            {WORDMARK_PATHS.map((p, idx) => (
-              <path
-                key={idx}
-                d={p.d}
-                fillRule={p.evenOdd ? "evenodd" : undefined}
-              />
-            ))}
-          </g>
-        </g>
-
-        {/* 4. Coroa metálica dourada arquitetônica centralizada acima do nome (100% estacionária) */}
-        <g
+      {/* Coroa metálica dourada arquitetônica em linha superior própria, centralizada sobre o nome */}
+      <span className="flex w-full items-center justify-center overflow-visible leading-none">
+        <svg
+          aria-hidden="true"
+          width={30}
+          height={25}
+          viewBox="158 5 30 25"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
           data-pererinha-crown="stationary"
           data-pererinha-crown-position="top-center"
           data-pererinha-crown-palette="gold"
-          transform={CROWN_TRANSFORM}
+          className={cn(
+            "block aspect-[30/25] w-auto shrink-0 overflow-visible",
+            CROWN_SIZE_CLASSES[size],
+            size === "lg"
+              ? "drop-shadow-[0_1.5px_3px_rgba(6,2,16,0.9)]"
+              : "drop-shadow-[0_1px_1.5px_rgba(6,2,16,0.88)]",
+          )}
         >
+          <defs>
+            {/* Extrusão 3D traseira da coroa em bronze/âmbar escuro */}
+            <linearGradient id={gradCrownExtrude} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#5c3a08" />
+              <stop offset="100%" stopColor="#1f1102" />
+            </linearGradient>
+
+            {/* Arestas douradas com filetes prateados discretos */}
+            <linearGradient id={gradCrownRim} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#fef9c3" stopOpacity="0.92" />
+              <stop offset="34%" stopColor="#f8fafc" stopOpacity="0.82" />
+              <stop offset="68%" stopColor="#fde047" stopOpacity="0.88" />
+              <stop offset="100%" stopColor="#a16207" stopOpacity="0.86" />
+            </linearGradient>
+
+            {/* Facetas metálicas da coroa arquitetônica em ouro/amarelo metálico */}
+            <linearGradient id={gradCrownBack} x1="50%" y1="0%" x2="50%" y2="100%">
+              <stop offset="0%" stopColor="#926213" />
+              <stop offset="100%" stopColor="#452704" />
+            </linearGradient>
+
+            <linearGradient id={gradCrownLeft} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#fffbeb" />
+              <stop offset="26%" stopColor="#fde047" />
+              <stop offset="66%" stopColor="#d9a441" />
+              <stop offset="100%" stopColor="#78490a" />
+            </linearGradient>
+
+            <linearGradient id={gradCrownRight} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#eab308" />
+              <stop offset="55%" stopColor="#a16207" />
+              <stop offset="100%" stopColor="#5c3807" />
+            </linearGradient>
+
+            <linearGradient id={gradCrownCenterL} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="22%" stopColor="#fef08a" />
+              <stop offset="62%" stopColor="#eab308" />
+              <stop offset="100%" stopColor="#854d0e" />
+            </linearGradient>
+
+            <linearGradient id={gradCrownCenterR} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#facc15" />
+              <stop offset="52%" stopColor="#a16207" />
+              <stop offset="100%" stopColor="#4d2d05" />
+            </linearGradient>
+
+            <linearGradient id={gradCrownBand} x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stopColor="#713f12" />
+              <stop offset="26%" stopColor="#eab308" />
+              <stop offset="46%" stopColor="#fef9c3" />
+              <stop offset="52%" stopColor="#f8fafc" />
+              <stop offset="74%" stopColor="#ca8a04" />
+              <stop offset="100%" stopColor="#5c3807" />
+            </linearGradient>
+
+            {/* Reflexo metálico dourado-prateado sutil exclusivamente sobre a coroa estacionária */}
+            <linearGradient id={gradCrownSheen} x1="0%" y1="0%" x2="100%" y2="20%">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
+              <stop offset="35%" stopColor="#fef08a" stopOpacity="0.28" />
+              <stop offset="50%" stopColor="#f8fafc" stopOpacity="0.64" />
+              <stop offset="65%" stopColor="#fde047" stopOpacity="0.25" />
+              <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            </linearGradient>
+
+            {/* Cristal ametista lapidado centralizado no aro (preservado) */}
+            <radialGradient id={gradGem} cx="35%" cy="30%" r="70%">
+              <stop offset="0%" stopColor="#ffffff" />
+              <stop offset="35%" stopColor="#e9d5ff" />
+              <stop offset="75%" stopColor="#a855f7" />
+              <stop offset="100%" stopColor="#4c1d95" />
+            </radialGradient>
+
+            {/* Máscara exata da coroa para reflexo especular discreto */}
+            <mask id={crownMaskId}>
+              <path d={CROWN_SILHOUETTE_PATH} fill="white" />
+            </mask>
+          </defs>
+
           {/* Extrusão 3D traseira dourado-âmbar */}
           <path
             d={CROWN_SILHOUETTE_PATH}
@@ -419,18 +311,148 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
             strokeOpacity="0.8"
             strokeWidth="0.35"
           />
-        </g>
+        </svg>
+      </span>
 
-        {/* 5. Reflexo metálico animado original atravessando as letras */}
-        <g mask={`url(#${sheenMaskId})`} className="pointer-events-none">
-          <g className={cn("pererinha-svg-sheen", animated && "pererinha-svg-sheen-active")}>
-            <polygon
-              points="0,15 52,15 32,52 -20,52"
-              fill={`url(#${gradSheen})`}
-            />
+      {/* Assinatura tipográfica 3D metálica em violeta profundo na linha exata do nome */}
+      <span
+        data-pererinha-wordmark="true"
+        className="flex items-center overflow-visible leading-none"
+      >
+        <svg
+          aria-hidden="true"
+          width={157}
+          height={31.5}
+          viewBox="1 5.5 157 31.5"
+          fill="none"
+          xmlns="http://www.w3.org/2000/svg"
+          className={cn(
+            "block aspect-[157/31.5] w-auto max-w-full shrink-0 overflow-visible",
+            PERERINHA_WORDMARK_LINE_CLASSES[size],
+            size === "lg"
+              ? "drop-shadow-[0_2px_4px_rgba(6,2,16,0.92)] drop-shadow-[0_0_6px_rgba(126,34,206,0.26)]"
+              : "drop-shadow-[0_1px_2px_rgba(6,2,16,0.9)] drop-shadow-[0_0_3px_rgba(126,34,206,0.2)]",
+          )}
+        >
+          <defs>
+            {/* Corpo principal em violeta metálico profundo */}
+            <linearGradient id={gradBody} x1="0%" y1="0%" x2="8%" y2="100%">
+              <stop offset="0%" stopColor="#9333ea" />
+              <stop offset="22%" stopColor="#7e22ce" />
+              <stop offset="52%" stopColor="#4c1d95" />
+              <stop offset="80%" stopColor="#2e1065" />
+              <stop offset="100%" stopColor="#6b21a8" />
+            </linearGradient>
+
+            {/* Reflexo chanfrado suave em ametista */}
+            <linearGradient id={gradTopHighlight} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#e9d5ff" stopOpacity="0.42" />
+              <stop offset="36%" stopColor="#c084fc" stopOpacity="0.24" />
+              <stop offset="100%" stopColor="#581c87" stopOpacity="0" />
+            </linearGradient>
+
+            {/* Transição suave para a máscara do chanfro superior sem corte rígido */}
+            <linearGradient id={gradUpperMaskFade} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="1" />
+              <stop offset="55%" stopColor="#ffffff" stopOpacity="0.65" />
+              <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            </linearGradient>
+
+            {/* Borda metálica prateada discreta das letras */}
+            <linearGradient id={gradSilverRim} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="#cbd5e1" stopOpacity="0.78" />
+              <stop offset="35%" stopColor="#94a3b8" stopOpacity="0.64" />
+              <stop offset="70%" stopColor="#d8b4fe" stopOpacity="0.62" />
+              <stop offset="100%" stopColor="#e2e8f0" stopOpacity="0.76" />
+            </linearGradient>
+
+            {/* Extrusão 3D traseira das letras em violeta-obsidiana */}
+            <linearGradient id={gradExtrude} x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stopColor="#24074a" />
+              <stop offset="100%" stopColor="#090214" />
+            </linearGradient>
+
+            {/* Varredura original de reflexo metálico prateado/ametista atravessando as letras */}
+            <linearGradient id={gradSheen} x1="0%" y1="0%" x2="100%" y2="20%">
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="0" />
+              <stop offset="36%" stopColor="#e9d5ff" stopOpacity="0.22" />
+              <stop offset="50%" stopColor="#f8fafc" stopOpacity="0.68" />
+              <stop offset="64%" stopColor="#c084fc" stopOpacity="0.24" />
+              <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            </linearGradient>
+
+            {/* Máscara para brilho superior suave apenas no topo das letras */}
+            <mask id={upperSpecMaskId}>
+              <rect x="0" y="5" width="160" height="19" fill={`url(#${gradUpperMaskFade})`} />
+            </mask>
+
+            {/* Máscara exata das letras da assinatura para animar o reflexo metálico */}
+            <mask id={sheenMaskId}>
+              <g fill="white">
+                {WORDMARK_PATHS.map((p, idx) => (
+                  <path
+                    key={idx}
+                    d={p.d}
+                    fillRule={p.evenOdd ? "evenodd" : undefined}
+                  />
+                ))}
+              </g>
+            </mask>
+          </defs>
+
+          {/* 1. Extrusão tridimensional profunda das letras */}
+          <g transform="translate(1.25, 1.65)" fill={`url(#${gradExtrude})`} opacity="0.98">
+            {WORDMARK_PATHS.map((p, idx) => (
+              <path
+                key={idx}
+                d={p.d}
+                fillRule={p.evenOdd ? "evenodd" : undefined}
+              />
+            ))}
           </g>
-        </g>
-      </svg>
+
+          {/* 2. Borda prateada metálica sutil + corpo principal em violeta profundo */}
+          <g
+            fill={`url(#${gradBody})`}
+            stroke={`url(#${gradSilverRim})`}
+            strokeWidth="0.68"
+            strokeLinejoin="round"
+          >
+            {WORDMARK_PATHS.map((p, idx) => (
+              <path
+                key={idx}
+                d={p.d}
+                fillRule={p.evenOdd ? "evenodd" : undefined}
+              />
+            ))}
+          </g>
+
+          {/* 3. Chanfro superior especular suave em ametista para profundidade metálica */}
+          <g
+            mask={`url(#${upperSpecMaskId})`}
+            fill={`url(#${gradTopHighlight})`}
+            opacity="0.62"
+          >
+            {WORDMARK_PATHS.map((p, idx) => (
+              <path
+                key={idx}
+                d={p.d}
+                fillRule={p.evenOdd ? "evenodd" : undefined}
+              />
+            ))}
+          </g>
+
+          {/* 4. Reflexo metálico animado original atravessando as letras */}
+          <g mask={`url(#${sheenMaskId})`} className="pointer-events-none">
+            <g className={cn("pererinha-svg-sheen", animated && "pererinha-svg-sheen-active")}>
+              <polygon
+                points="0,0 52,0 32,38 -20,38"
+                fill={`url(#${gradSheen})`}
+              />
+            </g>
+          </g>
+        </svg>
+      </span>
     </span>
   );
 });

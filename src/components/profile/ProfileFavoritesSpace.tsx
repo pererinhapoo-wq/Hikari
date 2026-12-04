@@ -16,6 +16,7 @@ import {
 } from "@/components/anime/EntityWorksExpansion";
 import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import { cn } from "@/lib/utils";
+import { validateProfileTabParam } from "@/lib/profile-search";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import type {
   FavoriteTargetType,
@@ -257,8 +258,7 @@ export const ProfileFavoritesSpace = React.memo(function ProfileFavoritesSpace({
           ? s
           : undefined;
 
-      const narrowTab = (t: unknown) =>
-        t === "favorites" || t === "comments" || t === "activity" ? t : undefined;
+      const narrowTab = (t: unknown) => validateProfileTabParam(t);
 
       if (item.targetType === "studio" || item.targetType === "company") {
         void navigate({

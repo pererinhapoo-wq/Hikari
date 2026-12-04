@@ -1,5 +1,5 @@
-import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createFileRoute, useNavigate, Link } from "@tanstack/react-router";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import {
   AlertTriangle,
@@ -17,6 +17,13 @@ import { cn } from "@/lib/utils";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
+import {
+  buildOwnerRedirectSearch,
+  buildProfileSearchWithTab,
+  resolvePublicProfileSpace,
+  validateProfileTabParam,
+  type ProfileTabParam,
+} from "@/lib/profile-search";
 
 import {
   blockUser,
@@ -236,7 +243,7 @@ function WorksViewSkeleton() {
 }
 
 interface PublicProfileSearchParams {
-  tab?: "comments" | "activity" | "favorites";
+  tab?: ProfileTabParam;
   status?: TrackingStatus;
   studio?: string;
   studioId?: string;
@@ -257,10 +264,7 @@ export const Route = createFileRoute("/profile/$nick")({
         : undefined;
 
     return {
-      tab:
-        raw.tab === "comments" || raw.tab === "activity" || raw.tab === "favorites"
-          ? (raw.tab as "comments" | "activity" | "favorites")
-          : undefined,
+      tab: validateProfileTabParam(raw.tab),
       status,
       studio:
         typeof raw.studio === "string" && raw.studio ? raw.studio : undefined,
@@ -358,7 +362,7 @@ const EMPTY_FAVORITES_GROUPED: ProfileFavoritesGrouped = {
 function PublicProfile() {
   const { nick } = Route.useParams();
   const loaderData = Route.useLoaderData();
-  const navigate = useNavigate();
+  const navigate = Route.useNavigate();
   const search = Route.useSearch();
   const { user: currentUser, isPending: authPending } = useCurrentUserState();
 
@@ -366,6 +370,11 @@ function PublicProfile() {
   useEffect(() => {
     setIsClientReady(true);
   }, []);
+
+  const searchRef = useRef(search);
+  useEffect(() => {
+    searchRef.current = search;
+  }, [search]);
 
   const urlStatus =
     search.status ||
@@ -472,11 +481,15 @@ function PublicProfile() {
     () => initialBundle?.sectionErrors,
   );
 
-  const [activeSpace, setActiveSpace] = useState<ProfileSpace>(() => {
-    if (search.tab === "comments") return "comments";
-    if (search.tab === "activity") return "activity";
-    return "overview";
-  });
+  const activeSpace: ProfileSpace = resolvePublicProfileSpace(
+    search.tab,
+    profile
+      ? {
+          canViewComments: profile.canViewComments,
+          canViewHistory: profile.canViewHistory,
+        }
+      : null,
+  );
 
   // Resumo agregado de acompanhamento de animes para o Anime Stats do perfil visitado
   const [trackingStats, setTrackingStats] = useState<AnimeTrackingStatsSummary | null>(
@@ -584,12 +597,6 @@ function PublicProfile() {
     activityFetchingRef.current = false;
   }, []);
 
-  // Sincroniza aba inicial caso venha via URL search ?tab=
-  useEffect(() => {
-    if (search.tab === "comments") setActiveSpace("comments");
-    else if (search.tab === "activity") setActiveSpace("activity");
-    else if (search.tab === "favorites") setActiveSpace("overview");
-  }, [search.tab]);
 
   // Atualiza viewer conhecido para cache cliente isolado por sessão
   useEffect(() => {
@@ -747,9 +754,13 @@ function PublicProfile() {
   // Redirecionamento preservado para o próprio perfil (/profile/$nick -> /account)
   useEffect(() => {
     if (!isClientReady || !profile?.isOwner) return;
+    const preservedSearch = buildOwnerRedirectSearch(
+      searchRef.current,
+      statusParamRef.current,
+    );
     void navigate({
       to: "/account",
-      search: statusParamRef.current ? { status: statusParamRef.current } : undefined,
+      search: Object.keys(preservedSearch).length > 0 ? preservedSearch : undefined,
       replace: true,
     });
   }, [isClientReady, profile?.isOwner, navigate]);
@@ -1530,14 +1541,18 @@ function PublicProfile() {
 
   const handleSpaceChange = useCallback(
     (nextSpace: ProfileSpace) => {
+      if (nextSpace === activeSpace) return;
       if (typeof window !== "undefined") {
         scrollPositionsRef.current[activeSpace] = window.scrollY;
       }
-      startTransition(() => {
-        setActiveSpace(nextSpace);
+      void navigate({
+        to: "/profile/$nick",
+        params: { nick },
+        search: (prev) => buildProfileSearchWithTab(prev, nextSpace),
+        resetScroll: false,
       });
     },
-    [activeSpace],
+    [activeSpace, navigate, nick],
   );
 
   useEffect(() => {

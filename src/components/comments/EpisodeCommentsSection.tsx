@@ -58,7 +58,10 @@ import {
   useCommentUpdates,
 } from "@/components/comments/useCommentUpdates";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
-import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import {
+  PererinhaIdentity,
+  PERERINHA_WORDMARK_LINE_CLASSES,
+} from "@/components/ui/PererinhaIdentity";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import {
   isPererinhaUser,
@@ -4629,7 +4632,7 @@ function CommentCard({
                     className={cn(
                       "min-w-0 max-w-full leading-tight transition-colors",
                       isPererinhaUser(comment.userId)
-                        ? "inline-flex items-center py-0.5 hover:brightness-110"
+                        ? "inline-flex items-center hover:brightness-110"
                         : "text-[13px] sm:text-sm font-bold text-white hover:text-[#c084fc] [overflow-wrap:anywhere]",
                     )}
                   >
@@ -4640,7 +4643,7 @@ function CommentCard({
                     )}
                   </Link>
                 ) : isPererinhaUser(comment.userId) ? (
-                  <PererinhaIdentity size="sm" animated className="py-0.5" />
+                  <PererinhaIdentity size="sm" animated />
                 ) : (
                   <span className="min-w-0 max-w-full text-[13px] sm:text-sm font-bold text-white leading-tight [overflow-wrap:anywhere]">
                     {authorName}
@@ -4648,7 +4651,14 @@ function CommentCard({
                 )}
 
                 {isPererinhaUser(comment.userId) && (
-                  <VerifiedBadge userId={comment.userId} size="xs" />
+                  <span
+                    className={cn(
+                      "inline-flex items-center shrink-0",
+                      PERERINHA_WORDMARK_LINE_CLASSES.sm,
+                    )}
+                  >
+                    <VerifiedBadge userId={comment.userId} size="xs" />
+                  </span>
                 )}
 
                 {isReply && cleanReplyToName && (

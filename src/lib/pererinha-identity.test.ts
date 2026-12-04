@@ -36,13 +36,19 @@ describe("Pererinha Global Visual Identity", () => {
     assert.equal(isPererinhaUser(undefined), false);
   });
 
-  it("renders deep metallic violet/silver wordmark (~12% reduced), centered stationary gold crown above the name, and restored diagonal sheen sweep across all sizes", () => {
+  it("renders deep metallic violet/silver wordmark in its own baseline-aligned SVG row, centered stationary gold crown above, and diagonal sheen sweep across all sizes", () => {
     const sizes = ["xs", "sm", "md", "lg"] as const;
-    const expectedSizeClasses: Record<(typeof sizes)[number], RegExp> = {
-      xs: /h-\[17px\]\s+sm:h-\[18px\]/,
-      sm: /h-\[21px\]\s+sm:h-\[22px\]/,
-      md: /h-\[24px\]\s+sm:h-\[27px\]/,
-      lg: /h-\[34px\]\s+sm:h-\[41px\]\s+lg:h-\[46px\]/,
+    const expectedCrownClasses: Record<(typeof sizes)[number], RegExp> = {
+      xs: /h-\[6\.5px\]\s+sm:h-\[7px\]\s+mb-\[0\.5px\]/,
+      sm: /h-\[8px\]\s+sm:h-\[8\.5px\]\s+mb-\[1px\]/,
+      md: /h-\[9\.5px\]\s+sm:h-\[10\.5px\]\s+mb-\[1\.5px\]/,
+      lg: /h-\[13px\]\s+sm:h-\[15\.5px\]\s+lg:h-\[17px\]\s+mb-\[2px\]/,
+    };
+    const expectedWordmarkClasses: Record<(typeof sizes)[number], RegExp> = {
+      xs: /h-\[11px\]\s+sm:h-\[11\.5px\]/,
+      sm: /h-\[13px\]\s+sm:h-\[14px\]/,
+      md: /h-\[15px\]\s+sm:h-\[16\.5px\]/,
+      lg: /h-\[21px\]\s+sm:h-\[25px\]\s+lg:h-\[28px\]/,
     };
 
     for (const size of sizes) {
@@ -51,19 +57,23 @@ describe("Pererinha Global Visual Identity", () => {
       );
       assert.match(html, /data-pererinha-identity="true"/);
       assert.match(html, new RegExp(`data-size="${size}"`));
+      assert.match(html, /flex-col items-center/);
       assert.match(html, /pererinha-name-base/);
       assert.match(html, /Pererinha/);
-      assert.match(html, /width="160"/);
-      assert.match(html, /height="52"/);
-      assert.match(html, /viewBox="0 0 160 52"/);
-      assert.match(html, expectedSizeClasses[size]);
-      assert.match(html, /pererinha-svg-sheen/);
-      assert.match(html, /<polygon[^>]*points="0,15 52,15 32,52 -20,52"/);
-      assert.match(html, /transform="translate\(0, 17\)"/);
       assert.match(html, /data-pererinha-crown="stationary"/);
       assert.match(html, /data-pererinha-crown-position="top-center"/);
       assert.match(html, /data-pererinha-crown-palette="gold"/);
-      assert.match(html, /translate\(79\.5, 1\.2\) scale\(0\.88\) translate\(-173, -7\)/);
+      assert.match(html, /width="30"/);
+      assert.match(html, /height="25"/);
+      assert.match(html, /viewBox="158 5 30 25"/);
+      assert.match(html, expectedCrownClasses[size]);
+      assert.match(html, /data-pererinha-wordmark="true"/);
+      assert.match(html, /width="157"/);
+      assert.match(html, /height="31\.5"/);
+      assert.match(html, /viewBox="1 5\.5 157 31\.5"/);
+      assert.match(html, expectedWordmarkClasses[size]);
+      assert.match(html, /pererinha-svg-sheen/);
+      assert.match(html, /<polygon[^>]*points="0,0 52,0 32,38 -20,38"/);
       // Must NOT stack washed-out full-letter luster overlays
       assert.doesNotMatch(
         html,
@@ -172,6 +182,10 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(officialNoBadgesHtml, /data-pererinha-avatar-frame="true"/);
     assert.match(officialNoBadgesHtml, /data-pererinha-avatar-border="true"/);
     assert.match(officialNoBadgesHtml, /hikari-pererinha-avatar-border/);
+    assert.match(officialNoBadgesHtml, /-inset-\[1\.5px\]/);
+    assert.doesNotMatch(officialNoBadgesHtml, /ring-1 ring-purple-400\/20/);
+    assert.match(officialNoBadgesHtml, /data-pererinha-badges-row="true"/);
+    assert.match(officialNoBadgesHtml, /h-\[21px\] sm:h-\[25px\] lg:h-\[28px\]/);
     assert.match(officialNoBadgesHtml, /items-end/);
     assert.doesNotMatch(officialNoBadgesHtml, /\/assets\/badges\//);
 
@@ -196,6 +210,7 @@ describe("Pererinha Global Visual Identity", () => {
     );
     assert.match(officialWithBadgesHtml, /data-pererinha-identity="true"/);
     assert.match(officialWithBadgesHtml, /data-pererinha-avatar-border="true"/);
+    assert.match(officialWithBadgesHtml, /data-pererinha-badges-row="true"/);
     assert.match(officialWithBadgesHtml, /z-10/);
     assert.match(officialWithBadgesHtml, /\/assets\/badges\/h-emblem\.webp/);
     assert.match(officialWithBadgesHtml, /\/assets\/badges\/admin-diamond\.webp/);
@@ -227,7 +242,9 @@ describe("Pererinha Global Visual Identity", () => {
     const avatarBlock = css.slice(avatarBorderStart);
     assert.match(avatarBlock, /@keyframes hikariPererinhaAvatarSheen/);
     assert.match(avatarBlock, /@keyframes hikariPererinhaAvatarSparkle/);
+    assert.match(avatarBlock, /border-radius:\s*17\.5px/);
     assert.match(avatarBlock, /\.hikari-pererinha-avatar-border::before/);
+    assert.match(avatarBlock, /padding:\s*1\.5px/);
     assert.match(avatarBlock, /mask-composite:\s*exclude/);
     assert.match(avatarBlock, /prefers-reduced-motion:\s*reduce/);
 
@@ -600,7 +617,7 @@ describe("Pererinha Global Visual Identity", () => {
     );
     assert.match(
       commentsSectionSource,
-      /isPererinhaUser\(comment\.userId\)\s*&&\s*\(\s*<VerifiedBadge\s+userId=\{comment\.userId\}\s+size="xs"\s*\/>/,
+      /isPererinhaUser\(comment\.userId\)\s*&&\s*\([\s\S]{0,320}<VerifiedBadge\s+userId=\{comment\.userId\}\s+size="xs"\s*\/>/,
     );
 
     // Home ProfileDropdownMenu passes animated to PererinhaIdentity

@@ -39,6 +39,7 @@ import {
 import { cn } from "@/lib/utils";
 import {
   PererinhaIdentity,
+  PERERINHA_WORDMARK_LINE_CLASSES,
   UserIdentityName,
 } from "@/components/ui/PererinhaIdentity";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
@@ -618,11 +619,26 @@ function AdminUsersPage() {
                     ) : (
                       selectedUser.displayName || selectedUser.name
                     )}
-                    <VerifiedBadge
-                      userId={selectedUser.id}
-                      verifiedBlue={Boolean(selectedUser.verifiedBlue)}
-                      size="sm"
-                    />
+                    {isPererinhaUser(selectedUser.id) ? (
+                      <span
+                        className={cn(
+                          "inline-flex items-center shrink-0",
+                          PERERINHA_WORDMARK_LINE_CLASSES.md,
+                        )}
+                      >
+                        <VerifiedBadge
+                          userId={selectedUser.id}
+                          verifiedBlue={Boolean(selectedUser.verifiedBlue)}
+                          size="sm"
+                        />
+                      </span>
+                    ) : (
+                      <VerifiedBadge
+                        userId={selectedUser.id}
+                        verifiedBlue={Boolean(selectedUser.verifiedBlue)}
+                        size="sm"
+                      />
+                    )}
                   </h3>
                   <p className="studio-mono text-xs text-zinc-400">
                     {selectedUser.nick
@@ -1116,11 +1132,26 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
                   {displayName}
                 </span>
               )}
-              <VerifiedBadge
-                userId={u.id}
-                verifiedBlue={Boolean(u.verifiedBlue)}
-                size="sm"
-              />
+              {isOfficialPererinha ? (
+                <span
+                  className={cn(
+                    "inline-flex items-center shrink-0",
+                    PERERINHA_WORDMARK_LINE_CLASSES.sm,
+                  )}
+                >
+                  <VerifiedBadge
+                    userId={u.id}
+                    verifiedBlue={Boolean(u.verifiedBlue)}
+                    size="sm"
+                  />
+                </span>
+              ) : (
+                <VerifiedBadge
+                  userId={u.id}
+                  verifiedBlue={Boolean(u.verifiedBlue)}
+                  size="sm"
+                />
+              )}
             </div>
             <p className="studio-mono truncate text-[11px] text-zinc-400">
               {u.email}
@@ -1300,11 +1331,26 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
                   {displayName}
                 </span>
               )}
-              <VerifiedBadge
-                userId={u.id}
-                verifiedBlue={Boolean(u.verifiedBlue)}
-                size="sm"
-              />
+              {isOfficialPererinha ? (
+                <span
+                  className={cn(
+                    "inline-flex items-center shrink-0",
+                    PERERINHA_WORDMARK_LINE_CLASSES.sm,
+                  )}
+                >
+                  <VerifiedBadge
+                    userId={u.id}
+                    verifiedBlue={Boolean(u.verifiedBlue)}
+                    size="sm"
+                  />
+                </span>
+              ) : (
+                <VerifiedBadge
+                  userId={u.id}
+                  verifiedBlue={Boolean(u.verifiedBlue)}
+                  size="sm"
+                />
+              )}
             </div>
             <div className="studio-mono max-w-[180px] truncate text-[11px] text-zinc-400">
               {u.nick ? `@${u.nick}` : `ID: ${u.id.slice(0, 8)}...`}
