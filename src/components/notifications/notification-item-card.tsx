@@ -38,7 +38,10 @@ import { cn } from "@/lib/utils";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
-import { isPererinhaUser } from "@/lib/identity/pererinha";
+import {
+  extractNotificationActorPrefix,
+  isPererinhaUser,
+} from "@/lib/identity/pererinha";
 
 export type NotificationItem = {
   id: string;
@@ -602,6 +605,14 @@ export function NotificationItemCard({
     : [];
 
   const actorName = notification.actorName?.trim() || null;
+  const hasCanonicalPererinhaActor = isPererinhaUser(notification.actorId);
+  const resolvedActorLabel =
+    actorName ||
+    (hasCanonicalPererinhaActor
+      ? notification.actorNick?.trim()
+        ? `@${notification.actorNick.trim()}`
+        : "Pererinha"
+      : null);
 
   const commentSnippet = formatCommentSnippet({
     content: notification.commentContent,
@@ -693,15 +704,15 @@ export function NotificationItemCard({
     }
 
     // 2. Novo seguidor individual
-    if (isIndividualFollower && actorName) {
+    if (isIndividualFollower && resolvedActorLabel) {
       return (
         <div className="flex flex-col gap-0.5">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            {isPererinhaUser(notification.actorId) ? (
+            {hasCanonicalPererinhaActor ? (
               <PererinhaIdentity size="sm" inline />
             ) : (
               <span className={cn("font-bold text-white truncate", compact ? "text-[11.5px] max-w-[130px] sm:max-w-[190px]" : "text-xs sm:text-[13px] max-w-[140px] sm:max-w-[200px]")}>
-                {actorName}
+                {resolvedActorLabel}
               </span>
             )}
             {notification.actorNick && (
@@ -758,11 +769,11 @@ export function NotificationItemCard({
         );
       }
 
-      if (actorName) {
-        const actorNode = isPererinhaUser(notification.actorId) ? (
+      if (resolvedActorLabel) {
+        const actorNode = hasCanonicalPererinhaActor ? (
           <PererinhaIdentity size="xs" inline />
         ) : (
-          <span className="font-bold text-white">{actorName}</span>
+          <span className="font-bold text-white">{resolvedActorLabel}</span>
         );
 
         if (likeCount > 1) {
@@ -784,13 +795,13 @@ export function NotificationItemCard({
     }
 
     // 4. Respostas (Replies)
-    if (isReplyNotification && actorName) {
+    if (isReplyNotification && resolvedActorLabel) {
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          {isPererinhaUser(notification.actorId) ? (
+          {hasCanonicalPererinhaActor ? (
             <PererinhaIdentity size="xs" inline />
           ) : (
-            <span className="font-bold text-white">{actorName}</span>
+            <span className="font-bold text-white">{resolvedActorLabel}</span>
           )}{" "}
           <span className="text-purple-300/90 font-medium">respondeu</span> ao seu comentário.
         </span>
@@ -798,13 +809,13 @@ export function NotificationItemCard({
     }
 
     // 5. Comentários diretos / Menções
-    if (isCommentNotification && actorName) {
+    if (isCommentNotification && resolvedActorLabel) {
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          {isPererinhaUser(notification.actorId) ? (
+          {hasCanonicalPererinhaActor ? (
             <PererinhaIdentity size="xs" inline />
           ) : (
-            <span className="font-bold text-white">{actorName}</span>
+            <span className="font-bold text-white">{resolvedActorLabel}</span>
           )}{" "}
           comentou em uma publicação.
         </span>
@@ -846,16 +857,22 @@ export function NotificationItemCard({
       );
     }
 
-    if (actorName && notification.message.startsWith(`${actorName} `)) {
-      const rest = notification.message.slice(actorName.length);
+    const matchedActorPrefix = extractNotificationActorPrefix({
+      actorId: notification.actorId,
+      actorName,
+      actorNick: notification.actorNick,
+      message: notification.message,
+    });
+
+    if (matchedActorPrefix) {
       return (
         <span className={cn("text-zinc-200 leading-snug", compact ? "text-[11.5px]" : "text-xs sm:text-[12.5px]")}>
-          {isPererinhaUser(notification.actorId) ? (
+          {hasCanonicalPererinhaActor ? (
             <PererinhaIdentity size="xs" inline />
           ) : (
-            <span className="font-bold text-white">{actorName}</span>
+            <span className="font-bold text-white">{matchedActorPrefix.prefix}</span>
           )}
-          <span className="text-zinc-300">{rest}</span>
+          <span className="text-zinc-300">{matchedActorPrefix.rest}</span>
         </span>
       );
     }

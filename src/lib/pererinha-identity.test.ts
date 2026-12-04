@@ -7,8 +7,10 @@ import { renderToString } from "react-dom/server";
 
 import {
   PERERINHA_USER_ID,
+  extractNotificationActorPrefix,
   isPererinhaUser,
   resolveAccountIdentityUserId,
+  resolveReplyTargetIdentity,
 } from "./identity/pererinha";
 import {
   PererinhaIdentity,
@@ -301,10 +303,206 @@ describe("Pererinha Global Visual Identity", () => {
     // 2. Imposter comment with name "Pererinha" but different id
     assert.equal(isPererinhaUser("user_imposter_123"), false);
 
-    // 3. Reply mention (replyToUserId) by pererinha_id
-    assert.equal(isPererinhaUser("pererinha_id"), true);
+    // 3. Reply mention (replyToUserId) resolution without fragile full-name match or false attribution
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 1,
+        content: "Concordo muito com esse episódio!",
+        parentUserId: "pererinha_id",
+        parentUserNick: "pererinha",
+        parentUserName: "Matheus Pererinha",
+      }),
+      {
+        replyToName: "Matheus Pererinha",
+        replyToUserId: "pererinha_id",
+      },
+    );
 
-    // 4. Notification actorId by pererinha_id
-    assert.equal(isPererinhaUser("pererinha_id"), true);
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 1,
+        content: "@Matheus também achei incrível",
+        parentUserId: "pererinha_id",
+        parentUserNick: "pererinha",
+        parentUserName: "Matheus Pererinha",
+      }),
+      {
+        replyToName: "Matheus",
+        replyToUserId: "pererinha_id",
+      },
+    );
+
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 1,
+        content: "@pererinha boa análise!",
+        parentUserId: "pererinha_id",
+        parentUserNick: "pererinha",
+        parentUserName: "Matheus Pererinha",
+      }),
+      {
+        replyToName: "pererinha",
+        replyToUserId: "pererinha_id",
+      },
+    );
+
+    // Mencionar outro usuário em resposta depth === 1 nunca atribui identidade de Pererinha
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 1,
+        content: "@terceiro_usuario concordo com você também",
+        parentUserId: "pererinha_id",
+        parentUserNick: "pererinha",
+        parentUserName: "Matheus Pererinha",
+      }),
+      {
+        replyToName: "terceiro_usuario",
+        replyToUserId: undefined,
+      },
+    );
+
+    // Mencionar @pererinha quando o comentário pai é de outro usuário não concede pererinha_id
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 1,
+        content: "@pererinha respondendo por aqui",
+        parentUserId: "user_other_42",
+        parentUserNick: "outro_user",
+        parentUserName: "Outro Usuário",
+      }),
+      {
+        replyToName: "pererinha",
+        replyToUserId: undefined,
+      },
+    );
+
+    // Profundidade > 1 mantém parentUserId canônico
+    assert.deepEqual(
+      resolveReplyTargetIdentity({
+        depth: 2,
+        content: "@Matheus resposta aninhada",
+        parentUserId: "pererinha_id",
+        parentUserNick: "pererinha",
+        parentUserName: "Matheus Pererinha",
+      }),
+      {
+        replyToName: "Matheus Pererinha",
+        replyToUserId: "pererinha_id",
+      },
+    );
+
+    // 4. Notification actor prefix extraction requires trusted actorId and supports displayName OR nick
+    assert.deepEqual(
+      extractNotificationActorPrefix({
+        actorId: "pererinha_id",
+        actorName: "Matheus Pererinha",
+        actorNick: "pererinha",
+        message: "pererinha respondeu ao seu comentário.",
+      }),
+      {
+        prefix: "pererinha",
+        rest: " respondeu ao seu comentário.",
+      },
+    );
+
+    assert.deepEqual(
+      extractNotificationActorPrefix({
+        actorId: "pererinha_id",
+        actorName: "Matheus Pererinha",
+        actorNick: "pererinha",
+        message: "@pererinha mencionou você em um episódio.",
+      }),
+      {
+        prefix: "@pererinha",
+        rest: " mencionou você em um episódio.",
+      },
+    );
+
+    // Nunca inferir ator a partir do texto quando actorId estiver ausente
+    assert.equal(
+      extractNotificationActorPrefix({
+        actorId: null,
+        actorName: "Pererinha",
+        actorNick: "pererinha",
+        message: "Pererinha respondeu ao seu comentário.",
+      }),
+      null,
+    );
+    assert.equal(
+      extractNotificationActorPrefix({
+        actorId: "",
+        actorName: "Pererinha",
+        actorNick: "pererinha",
+        message: "pererinha respondeu ao seu comentário.",
+      }),
+      null,
+    );
+  });
+
+  it("gates EpisodeCommentsSection header, ProfileDropdownMenu, NotificationItemCard, and Admin panels strictly on canonical userId", () => {
+    const commentsSectionSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/comments/EpisodeCommentsSection.tsx"),
+      "utf8",
+    );
+    // Cabeçalho da seção de comentários e menu de usuário autenticado usam isPererinhaUser(effectiveUserId)
+    assert.equal(
+      (commentsSectionSource.match(/isPererinhaUser\(effectiveUserId\)/g) ?? []).length >= 2,
+      true,
+    );
+    assert.match(commentsSectionSource, /resolveReplyTargetIdentity\(/);
+    assert.match(commentsSectionSource, /isPererinhaUser\(comment\.userId\)/);
+    assert.match(commentsSectionSource, /isPererinhaUser\(replyToUserId\)/);
+
+    const dropdownSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/profile/ProfileDropdownMenu.tsx"),
+      "utf8",
+    );
+    assert.match(dropdownSource, /isPererinhaUser\(user\.id\)/);
+    assert.doesNotMatch(dropdownSource, /isPererinhaUser\(user\.primaryEmail/);
+
+    const notificationsSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/notifications/notification-item-card.tsx"),
+      "utf8",
+    );
+    assert.match(notificationsSource, /isPererinhaUser\(notification\.actorId\)/);
+    assert.match(notificationsSource, /extractNotificationActorPrefix\(/);
+
+    const adminUsersSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/admin.users.tsx"),
+      "utf8",
+    );
+    assert.match(adminUsersSource, /userId=\{roleChangeTarget\.user\.id\}/);
+    assert.match(adminUsersSource, /isPererinhaUser\(selectedUser\.id\)/);
+    assert.match(adminUsersSource, /isPererinhaUser\(u\.id\)/);
+
+    const adminModerationSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/admin.moderation.tsx"),
+      "utf8",
+    );
+    assert.match(adminModerationSource, /userId=\{report\.reportedUserId\}/);
+    assert.match(adminModerationSource, /userId=\{report\.reporterUserId\}/);
+    assert.match(adminModerationSource, /userId=\{ban\.userId\}/);
+    assert.match(adminModerationSource, /userId=\{ban\.bannedBy\}/);
+    assert.match(adminModerationSource, /userId=\{entry\.actorId\}/);
+    assert.match(adminModerationSource, /userId=\{pendingAction\.comment\.userId\}/);
+    assert.match(adminModerationSource, /userId=\{revokeTarget\?\.userId\}/);
+
+    const adminFeedbackSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/admin.feedback.tsx"),
+      "utf8",
+    );
+    assert.match(adminFeedbackSource, /userId=\{selectedFeedback\.userId\}/);
+
+    // UserIdentityName utilizado nas telas administrativas preserva texto comum para outros IDs mesmo com nome "Pererinha"
+    const adminImposterHtml = renderToString(
+      React.createElement(UserIdentityName, {
+        userId: "other_admin_user",
+        fallbackName: "Pererinha",
+        size: "xs",
+        inline: true,
+      }),
+    );
+    assert.doesNotMatch(adminImposterHtml, /data-pererinha-identity="true"/);
+    assert.match(adminImposterHtml, />Pererinha</);
   });
 });

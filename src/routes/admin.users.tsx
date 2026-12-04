@@ -37,7 +37,10 @@ import {
   isPermanentBan,
 } from "@/lib/moderation-ban-types";
 import { cn } from "@/lib/utils";
-import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import {
+  PererinhaIdentity,
+  UserIdentityName,
+} from "@/components/ui/PererinhaIdentity";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { AdminUserListItem } from "@/routes/api/admin/users";
 
@@ -634,8 +637,15 @@ function AdminUsersPage() {
             <p className="text-xs leading-relaxed text-zinc-300">
               Você tem certeza de que deseja alterar o papel da conta{" "}
               <strong className="text-white">
-                {roleChangeTarget.user.displayName ||
-                  roleChangeTarget.user.name}
+                <UserIdentityName
+                  userId={roleChangeTarget.user.id}
+                  fallbackName={
+                    roleChangeTarget.user.displayName ||
+                    roleChangeTarget.user.name
+                  }
+                  size="xs"
+                  inline
+                />
               </strong>{" "}
               ({roleChangeTarget.user.email}) para{" "}
               <strong className="text-purple-300 uppercase">

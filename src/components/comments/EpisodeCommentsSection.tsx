@@ -59,7 +59,10 @@ import {
 } from "@/components/comments/useCommentUpdates";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
-import { isPererinhaUser } from "@/lib/identity/pererinha";
+import {
+  isPererinhaUser,
+  resolveReplyTargetIdentity,
+} from "@/lib/identity/pererinha";
 
 /* ========================================================= */
 /* TIPO DO COMENTÁRIO                                        */
@@ -2817,9 +2820,15 @@ export function EpisodeCommentsSection({
                         </span>
                       )}
                     </div>
-                    <span className="truncate text-xs sm:text-sm text-white/95 font-medium">
-                      {effectiveUserName}
-                    </span>
+                    {isPererinhaUser(effectiveUserId) ? (
+                      <span className="inline-flex items-center min-w-0 py-0.5">
+                        <PererinhaIdentity size="sm" />
+                      </span>
+                    ) : (
+                      <span className="truncate text-xs sm:text-sm text-white/95 font-medium">
+                        {effectiveUserName}
+                      </span>
+                    )}
                     <ChevronDown
                       className={cn(
                         "size-3 text-white/50 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
@@ -2850,9 +2859,15 @@ export function EpisodeCommentsSection({
                       >
                         {/* Header do Menu com Nome e Email */}
                         <div className="px-3 py-2 border-b border-white/[0.08] mb-1">
-                          <p className="text-xs font-semibold text-white truncate">
-                            {effectiveUserName}
-                          </p>
+                          {isPererinhaUser(effectiveUserId) ? (
+                            <div className="flex items-center min-w-0 py-0.5">
+                              <PererinhaIdentity size="sm" />
+                            </div>
+                          ) : (
+                            <p className="text-xs font-semibold text-white truncate">
+                              {effectiveUserName}
+                            </p>
+                          )}
                           {effectiveUserEmail && (
                             <p className="text-[11px] text-white/40 truncate">
                               {effectiveUserEmail}
@@ -3480,23 +3495,16 @@ export function EpisodeCommentsSection({
                             effectiveUserId && (isReplyAuthor || isAdmin),
                           );
                           const canReportReply = Boolean(!isReplyAuthor);
-                          const mentionMatch =
-                            depth === 1
-                              ? reply.content.match(/^@([^\s:,]+)/)
-                              : null;
-                          const replyRecipient = mentionMatch
-                            ? mentionMatch[1]
-                            : parentComment.userName || "Usuário";
-                          const replyToUserId =
-                            !mentionMatch ||
-                            (parentComment.userNick &&
-                              mentionMatch[1].toLowerCase() ===
-                                parentComment.userNick.toLowerCase()) ||
-                            (parentComment.userName &&
-                              mentionMatch[1].toLowerCase() ===
-                                parentComment.userName.toLowerCase())
-                              ? parentComment.userId
-                              : undefined;
+                          const {
+                            replyToName: replyRecipient,
+                            replyToUserId,
+                          } = resolveReplyTargetIdentity({
+                            depth,
+                            content: reply.content,
+                            parentUserId: parentComment.userId,
+                            parentUserNick: parentComment.userNick,
+                            parentUserName: parentComment.userName,
+                          });
 
                           return (
                             <div key={reply.id}>

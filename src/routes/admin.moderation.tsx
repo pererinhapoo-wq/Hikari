@@ -56,7 +56,10 @@ import {
   type EnrichedActiveUserBan,
 } from "@/lib/moderation-ban-types";
 import { cn } from "@/lib/utils";
-import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import {
+  PererinhaIdentity,
+  UserIdentityName,
+} from "@/components/ui/PererinhaIdentity";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type {
   AdminCommentItem,
@@ -1039,9 +1042,12 @@ function AdminModeration() {
                         )}
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="text-sm font-bold text-zinc-100">
-                              {report.reportedUser.name}
-                            </span>
+                            <UserIdentityName
+                              userId={report.reportedUserId}
+                              fallbackName={report.reportedUser.name}
+                              size="sm"
+                              fallbackClassName="text-sm font-bold text-zinc-100"
+                            />
                             <span className="studio-mono text-xs text-purple-300">
                               @{report.reportedUser.nick}
                             </span>
@@ -1069,8 +1075,17 @@ function AdminModeration() {
                         </p>
                       )}
 
-                      <div className="text-[11px] text-zinc-500">
-                        Denunciante: {report.reporterUser?.name || report.reporterUserId} (Sigilo preservado)
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-500">
+                        <span>Denunciante:</span>
+                        <UserIdentityName
+                          userId={report.reporterUserId}
+                          fallbackName={
+                            report.reporterUser?.name || report.reporterUserId
+                          }
+                          size="xs"
+                          inline
+                        />
+                        <span>(Sigilo preservado)</span>
                       </div>
                     </div>
 
@@ -1178,9 +1193,12 @@ function AdminModeration() {
                     >
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-sm font-semibold text-zinc-100">
-                            {ban.userName}
-                          </span>
+                          <UserIdentityName
+                            userId={ban.userId}
+                            fallbackName={ban.userName}
+                            size="sm"
+                            fallbackClassName="text-sm font-semibold text-zinc-100"
+                          />
                           {ban.userNick && (
                             <span className="studio-mono text-xs text-zinc-400">
                               @{ban.userNick}
@@ -1212,7 +1230,12 @@ function AdminModeration() {
                           <span>
                             Aplicado por:{" "}
                             <strong className="text-zinc-200">
-                              {ban.bannedByName || ban.bannedBy}
+                              <UserIdentityName
+                                userId={ban.bannedBy}
+                                fallbackName={ban.bannedByName || ban.bannedBy}
+                                size="xs"
+                                inline
+                              />
                             </strong>
                           </span>
                         </div>
@@ -1303,7 +1326,12 @@ function AdminModeration() {
                           <span>{entry.reason}</span>
                         </td>
                         <td className="px-4 py-3 text-zinc-300">
-                          {entry.actorName || entry.actorId}
+                          <UserIdentityName
+                            userId={entry.actorId}
+                            fallbackName={entry.actorName || entry.actorId}
+                            size="xs"
+                            inline
+                          />
                         </td>
                         <td className="studio-tabular px-4 py-3 text-right text-zinc-400">
                           {formatBanDateTime(entry.createdAt)}
@@ -1340,8 +1368,14 @@ function AdminModeration() {
               <div className="rounded-xl border border-white/[0.08] bg-[#161226] p-3 text-xs space-y-2">
                 <div>
                   <span className="text-zinc-400">Perfil Denunciado:</span>{" "}
-                  <strong className="text-zinc-100">
-                    {selectedProfileReport.reportedUser.name} (@{selectedProfileReport.reportedUser.nick})
+                  <strong className="inline-flex flex-wrap items-center gap-1 text-zinc-100">
+                    <UserIdentityName
+                      userId={selectedProfileReport.reportedUserId}
+                      fallbackName={selectedProfileReport.reportedUser.name}
+                      size="xs"
+                      inline
+                    />{" "}
+                    (@{selectedProfileReport.reportedUser.nick})
                   </strong>
                 </div>
                 <div>
@@ -1442,7 +1476,12 @@ function AdminModeration() {
           {pendingAction && (
             <div className="mt-3 rounded-lg border border-white/[0.08] bg-[#161226] p-3 text-xs text-zinc-300">
               <p className="font-semibold text-zinc-100">
-                {pendingAction.comment.userName}
+                <UserIdentityName
+                  userId={pendingAction.comment.userId}
+                  fallbackName={pendingAction.comment.userName}
+                  size="xs"
+                  inline
+                />
               </p>
               <p className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-zinc-300">
                 {pendingAction.comment.content}
@@ -1501,7 +1540,12 @@ function AdminModeration() {
           <DialogDescription className="text-xs leading-relaxed text-zinc-400">
             O usuário{" "}
             <strong className="text-zinc-100">
-              {revokeTarget?.userName}
+              <UserIdentityName
+                userId={revokeTarget?.userId}
+                fallbackName={revokeTarget?.userName || ""}
+                size="xs"
+                inline
+              />
             </strong>{" "}
             recuperará imediatamente o acesso para publicar comentários,
             respostas e anexar imagens.

@@ -15,6 +15,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { listAdminFeedbacks, updateFeedbackStatus, type FeedbackItem } from "@/lib/feedback.functions";
 import { StudioPageHeader, StudioPanel, StudioStatStrip } from "@/components/admin/studio-ui";
+import { UserIdentityName } from "@/components/ui/PererinhaIdentity";
 
 export const Route = createFileRoute("/admin/feedback")({
   component: AdminFeedbackPage,
@@ -272,8 +273,27 @@ function AdminFeedbackPage() {
 
               <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3">
                 <span className="text-[10px] font-bold uppercase text-zinc-500">Usuário Remetente</span>
-                <p className="mt-0.5 text-sm font-medium text-white">
-                  {selectedFeedback.userEmail ? `${selectedFeedback.userName || "Usuário"} (${selectedFeedback.userEmail})` : "Visitante Anônimo"}
+                <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-sm font-medium text-white">
+                  {selectedFeedback.userEmail ? (
+                    <>
+                      <UserIdentityName
+                        userId={selectedFeedback.userId}
+                        fallbackName={selectedFeedback.userName || "Usuário"}
+                        size="xs"
+                        inline
+                      />
+                      <span>({selectedFeedback.userEmail})</span>
+                    </>
+                  ) : selectedFeedback.userId ? (
+                    <UserIdentityName
+                      userId={selectedFeedback.userId}
+                      fallbackName={selectedFeedback.userName || "Usuário"}
+                      size="xs"
+                      inline
+                    />
+                  ) : (
+                    "Visitante Anônimo"
+                  )}
                 </p>
               </div>
 
