@@ -1,8 +1,8 @@
-export const PERERINHA_USER_ID = "pererinha_id" as const;
+export const PERERINHA_USER_ID = "8lEvwv6wHS1LAnzBzrQ32lUDPupXeEsN" as const;
 
 /**
  * Identificação canônica do administrador/fundador Pererinha.
- * Verifica exclusivamente o ID permanente no banco de dados ("pererinha_id"),
+ * Verifica exclusivamente o ID permanente no banco de dados ("8lEvwv6wHS1LAnzBzrQ32lUDPupXeEsN"),
  * nunca por nick, displayName ou correspondência textual arbitrária.
  */
 export function isPererinhaUser(userId?: string | null): boolean {
@@ -14,7 +14,7 @@ export type VerifiedPresentation = "pererinha" | "blue" | "none";
 
 /**
  * Resolve qual apresentação de verificado deve ser exibida para um usuário.
- * - "pererinha": exclusivo e permanente para o ID canônico "pererinha_id" (nunca nick, nome ou e-mail).
+ * - "pererinha": exclusivo e permanente para o ID canônico de Pererinha (nunca nick, nome ou e-mail).
  * - "blue": selo verificado azul concedido individualmente a usuários selecionados.
  * - "none": nenhum selo de verificado.
  */

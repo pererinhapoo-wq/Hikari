@@ -1341,7 +1341,7 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
       <td className="px-4 py-3.5">
         {isOfficialPererinha ? (
           <span
-            title="Selo exclusivo permanente identificado pelo ID pererinha_id"
+            title="Selo exclusivo permanente identificado pelo ID oficial do Pererinha"
             className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/35 bg-purple-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-purple-200"
           >
             <Lock className="size-3 text-purple-300" />

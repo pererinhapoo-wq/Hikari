@@ -5,6 +5,7 @@ import { renderToString } from "react-dom/server";
 
 import { getSql, type Sql } from "./db";
 import { isAuthorizedAdminAccount } from "./auth/admin-guard";
+import { PERERINHA_USER_ID } from "./identity/pererinha";
 import {
   executeGetAccountProfileBundle,
   executeGetProfile,
@@ -35,7 +36,20 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
       assert.equal(col.is_nullable, "NO");
     }
 
-    const pererinhaProfile = await executeGetProfile(sql, "pererinha_id");
+    await sql`delete from "profile" where "userId" = 'pererinha_id'`;
+    await sql`delete from "user" where "id" = 'pererinha_id'`;
+    await sql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values (${PERERINHA_USER_ID}, 'Matheus Pererinha', 'pererinhapoo@gmail.com', true)
+      on conflict ("id") do nothing
+    `;
+    await sql`
+      insert into "profile" ("userId", "nick", "displayName", "bio", "accountType", "isVerified")
+      values (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'Criador do Hikari Animes.', 'public', true)
+      on conflict ("userId") do nothing
+    `;
+
+    const pererinhaProfile = await executeGetProfile(sql, PERERINHA_USER_ID);
     assert.equal(pererinhaProfile.nick, "pererinha");
     assert.equal(pererinhaProfile.isVerified, true);
     assert.equal(pererinhaProfile.badgeH, false);
@@ -217,7 +231,7 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
 
       // Pererinha oficial é reconhecida pela regra canônica via allowlist de e-mail
       const officialPererinhaAuth = await isAuthorizedAdminAccount({
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         email: "pererinhapoo@gmail.com",
         profileRole: "user",
       });
@@ -260,7 +274,7 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
         favorites: [],
         onOpenFollowers: () => {},
         onOpenFollowing: () => {},
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         email: "pererinhapoo@gmail.com",
         badgeH: false,
         badgeAdmin: false,

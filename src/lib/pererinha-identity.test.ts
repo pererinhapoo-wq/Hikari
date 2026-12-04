@@ -19,11 +19,13 @@ import {
 import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
 
 describe("Pererinha Global Visual Identity", () => {
-  it("identifies Pererinha exclusively by permanent userId (pererinha_id)", () => {
-    assert.equal(PERERINHA_USER_ID, "pererinha_id");
-    assert.equal(isPererinhaUser("pererinha_id"), true);
-    assert.equal(isPererinhaUser(" pererinha_id "), true);
+  it("identifies Pererinha exclusively by permanent userId (real Neon ID)", () => {
+    assert.equal(PERERINHA_USER_ID, "8lEvwv6wHS1LAnzBzrQ32lUDPupXeEsN");
+    assert.equal(isPererinhaUser("8lEvwv6wHS1LAnzBzrQ32lUDPupXeEsN"), true);
+    assert.equal(isPererinhaUser(" 8lEvwv6wHS1LAnzBzrQ32lUDPupXeEsN "), true);
 
+    assert.equal(isPererinhaUser("pererinha_id"), false);
+    assert.equal(isPererinhaUser("tgMy0fqAwdtJG6KIwFIE6r50rIN9U1OA"), false);
     assert.equal(isPererinhaUser("pererinha"), false);
     assert.equal(isPererinhaUser("Pererinha"), false);
     assert.equal(isPererinhaUser("pererinhapoo@gmail.com"), false);
@@ -85,7 +87,7 @@ describe("Pererinha Global Visual Identity", () => {
   it("renders UserIdentityName strictly by userId and ignores impersonating display names", () => {
     const officialHtml = renderToString(
       React.createElement(UserIdentityName, {
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         fallbackName: "Matheus Pererinha",
         size: "sm",
       }),
@@ -138,7 +140,7 @@ describe("Pererinha Global Visual Identity", () => {
         favorites: [],
         onOpenFollowers: () => {},
         onOpenFollowing: () => {},
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         badgeH: false,
         badgeAdmin: false,
         badgeNexus: false,
@@ -161,7 +163,7 @@ describe("Pererinha Global Visual Identity", () => {
         favorites: [],
         onOpenFollowers: () => {},
         onOpenFollowing: () => {},
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         badgeH: true,
         badgeAdmin: true,
         badgeNexus: false,
@@ -196,16 +198,16 @@ describe("Pererinha Global Visual Identity", () => {
   it("resolves /account identity canonically via authenticated session userId without nick/displayName/email bypass", () => {
     // 1. Identificador canônico do Pererinha ativa a identidade mesmo com cache/profile desatualizado
     const resolvedOwnerId = resolveAccountIdentityUserId(
-      "pererinha_id",
+      PERERINHA_USER_ID,
       "cached_other_user",
     );
-    assert.equal(resolvedOwnerId, "pererinha_id");
+    assert.equal(resolvedOwnerId, PERERINHA_USER_ID);
     assert.equal(isPererinhaUser(resolvedOwnerId), true);
 
     // Fallback seguro quando sessionUserId não está presente ainda, mas profileUserId é válido
     assert.equal(
-      resolveAccountIdentityUserId(undefined, "pererinha_id"),
-      "pererinha_id",
+      resolveAccountIdentityUserId(undefined, PERERINHA_USER_ID),
+      PERERINHA_USER_ID,
     );
 
     // 2. Identificador diferente não ativa a identidade
@@ -261,7 +263,7 @@ describe("Pererinha Global Visual Identity", () => {
         favorites: [],
         onOpenFollowers: () => {},
         onOpenFollowing: () => {},
-        userId: resolveAccountIdentityUserId("pererinha_id", "pererinha_id"),
+        userId: resolveAccountIdentityUserId(PERERINHA_USER_ID, PERERINHA_USER_ID),
         badgeH: true,
         badgeAdmin: true,
         badgeNexus: true,
@@ -297,8 +299,9 @@ describe("Pererinha Global Visual Identity", () => {
   });
 
   it("correctly evaluates identity across comments, replies, mentions, and notifications", () => {
-    // 1. Comment by pererinha_id
-    assert.equal(isPererinhaUser("pererinha_id"), true);
+    // 1. Comment by PERERINHA_USER_ID is recognized, while legacy pererinha_id is not
+    assert.equal(isPererinhaUser(PERERINHA_USER_ID), true);
+    assert.equal(isPererinhaUser("pererinha_id"), false);
 
     // 2. Imposter comment with name "Pererinha" but different id
     assert.equal(isPererinhaUser("user_imposter_123"), false);
@@ -308,13 +311,13 @@ describe("Pererinha Global Visual Identity", () => {
       resolveReplyTargetIdentity({
         depth: 1,
         content: "Concordo muito com esse episódio!",
-        parentUserId: "pererinha_id",
+        parentUserId: PERERINHA_USER_ID,
         parentUserNick: "pererinha",
         parentUserName: "Matheus Pererinha",
       }),
       {
         replyToName: "Matheus Pererinha",
-        replyToUserId: "pererinha_id",
+        replyToUserId: PERERINHA_USER_ID,
       },
     );
 
@@ -322,13 +325,13 @@ describe("Pererinha Global Visual Identity", () => {
       resolveReplyTargetIdentity({
         depth: 1,
         content: "@Matheus também achei incrível",
-        parentUserId: "pererinha_id",
+        parentUserId: PERERINHA_USER_ID,
         parentUserNick: "pererinha",
         parentUserName: "Matheus Pererinha",
       }),
       {
         replyToName: "Matheus",
-        replyToUserId: "pererinha_id",
+        replyToUserId: PERERINHA_USER_ID,
       },
     );
 
@@ -336,13 +339,13 @@ describe("Pererinha Global Visual Identity", () => {
       resolveReplyTargetIdentity({
         depth: 1,
         content: "@pererinha boa análise!",
-        parentUserId: "pererinha_id",
+        parentUserId: PERERINHA_USER_ID,
         parentUserNick: "pererinha",
         parentUserName: "Matheus Pererinha",
       }),
       {
         replyToName: "pererinha",
-        replyToUserId: "pererinha_id",
+        replyToUserId: PERERINHA_USER_ID,
       },
     );
 
@@ -351,7 +354,7 @@ describe("Pererinha Global Visual Identity", () => {
       resolveReplyTargetIdentity({
         depth: 1,
         content: "@terceiro_usuario concordo com você também",
-        parentUserId: "pererinha_id",
+        parentUserId: PERERINHA_USER_ID,
         parentUserNick: "pererinha",
         parentUserName: "Matheus Pererinha",
       }),
@@ -361,7 +364,7 @@ describe("Pererinha Global Visual Identity", () => {
       },
     );
 
-    // Mencionar @pererinha quando o comentário pai é de outro usuário não concede pererinha_id
+    // Mencionar @pererinha quando o comentário pai é de outro usuário não concede PERERINHA_USER_ID
     assert.deepEqual(
       resolveReplyTargetIdentity({
         depth: 1,
@@ -381,20 +384,20 @@ describe("Pererinha Global Visual Identity", () => {
       resolveReplyTargetIdentity({
         depth: 2,
         content: "@Matheus resposta aninhada",
-        parentUserId: "pererinha_id",
+        parentUserId: PERERINHA_USER_ID,
         parentUserNick: "pererinha",
         parentUserName: "Matheus Pererinha",
       }),
       {
         replyToName: "Matheus Pererinha",
-        replyToUserId: "pererinha_id",
+        replyToUserId: PERERINHA_USER_ID,
       },
     );
 
     // 4. Notification actor prefix extraction requires trusted actorId and supports displayName OR nick
     assert.deepEqual(
       extractNotificationActorPrefix({
-        actorId: "pererinha_id",
+        actorId: PERERINHA_USER_ID,
         actorName: "Matheus Pererinha",
         actorNick: "pererinha",
         message: "pererinha respondeu ao seu comentário.",
@@ -407,7 +410,7 @@ describe("Pererinha Global Visual Identity", () => {
 
     assert.deepEqual(
       extractNotificationActorPrefix({
-        actorId: "pererinha_id",
+        actorId: PERERINHA_USER_ID,
         actorName: "Matheus Pererinha",
         actorNick: "pererinha",
         message: "@pererinha mencionou você em um episódio.",

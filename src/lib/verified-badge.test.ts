@@ -62,7 +62,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
 
     const pererinhaSvgHtml = renderToString(
       React.createElement(VerifiedBadge, {
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         verifiedBlue: false,
         size: "lg",
       }),
@@ -88,7 +88,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         favorites: [],
         onOpenFollowers: () => {},
         onOpenFollowing: () => {},
-        userId: "pererinha_id",
+        userId: PERERINHA_USER_ID,
         email: "pererinhapoo@gmail.com",
         verifiedBlue: false,
       }),
@@ -216,7 +216,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       onTabChange: () => {},
       followers: [
         {
-          userId: "pererinha_id",
+          userId: PERERINHA_USER_ID,
           nick: "pererinha",
           name: "Matheus Pererinha",
           image: null,
@@ -276,8 +276,8 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
 
     // Limpeza prévia
     await sql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
-    await sql`delete from "profile" where "userId" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
-    await sql`delete from "user" where "id" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
+    await sql`delete from "profile" where "userId" in (${adminId}, ${targetId}, ${commonId}, ${followerId}, ${PERERINHA_USER_ID}, 'pererinha_id')`;
+    await sql`delete from "user" where "id" in (${adminId}, ${targetId}, ${commonId}, ${followerId}, ${PERERINHA_USER_ID}, 'pererinha_id')`;
     await sql.query(
       `delete from "admin_settings" where "key" like $1 and "value" like $2`,
       [`${VERIFIED_BLUE_LOG_KEY_PREFIX}%`, `%${targetId}%`],
@@ -289,7 +289,8 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         (${adminId}, 'Admin Verifier', 'vb-admin@hikari.test', true),
         (${targetId}, 'Target User', 'vb-target@hikari.test', true),
         (${commonId}, 'Common With Visual Admin', 'vb-common@hikari.test', true),
-        (${followerId}, 'Follower User', 'vb-follower@hikari.test', true)
+        (${followerId}, 'Follower User', 'vb-follower@hikari.test', true),
+        (${PERERINHA_USER_ID}, 'Matheus Pererinha', 'pererinhapoo@gmail.com', true)
     `;
 
     await sql`
@@ -298,7 +299,8 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         (${adminId}, 'vb_admin_user', 'Admin Verifier', 'admin', false, false, false, false, false, 'public'),
         (${targetId}, 'vb_target_user', 'Target User', 'user', false, false, false, false, false, 'public'),
         (${commonId}, 'vb_common_user', 'Common With Visual Admin', 'user', false, false, false, true, false, 'public'),
-        (${followerId}, 'vb_follower_user', 'Follower User', 'user', false, false, false, false, false, 'public')
+        (${followerId}, 'vb_follower_user', 'Follower User', 'user', false, false, false, false, false, 'public'),
+        (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'admin', true, false, false, false, false, 'public')
     `;
 
     await sql`
@@ -640,8 +642,20 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
     assert.match(adminUsersSource, /invalidatePublicProfileCacheByUserId/);
   });
 
-  it("11. Enforces the complete 7-row priority matrix, DB persistence on reload, and single-badge invariant even when verifiedBlue=true on pererinha_id", async () => {
+  it("11. Enforces the complete 7-row priority matrix, DB persistence on reload, and single-badge invariant even when verifiedBlue=true on official pererinha", async () => {
     const sql = await getSql();
+    await sql`delete from "profile" where "userId" = 'pererinha_id'`;
+    await sql`delete from "user" where "id" = 'pererinha_id'`;
+    await sql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values (${PERERINHA_USER_ID}, 'Matheus Pererinha', 'pererinhapoo@gmail.com', true)
+      on conflict ("id") do nothing
+    `;
+    await sql`
+      insert into "profile" ("userId", "nick", "displayName", "bio", "accountType", "isVerified")
+      values (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'Criador do Hikari Animes.', 'public', true)
+      on conflict ("userId") do nothing
+    `;
     const initialPererinhaRows = await sql<{
       verifiedBlue: boolean;
       nick: string | null;
@@ -659,7 +673,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       WHERE "userId" = ${PERERINHA_USER_ID}
       LIMIT 1
     `;
-    assert.ok(initialPererinhaRows.length === 1, "Seeded pererinha_id profile must exist");
+    assert.ok(initialPererinhaRows.length === 1, "Seeded pererinha profile must exist");
     const initialPererinha = initialPererinhaRows[0]!;
     const pererinhaNick = initialPererinha.nick || "pererinha";
 
