@@ -16,6 +16,7 @@ import {
   PererinhaIdentity,
   UserIdentityName,
 } from "../components/ui/PererinhaIdentity";
+import { VerifiedBadge } from "../components/ui/VerifiedBadge";
 import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
 
 describe("Pererinha Global Visual Identity", () => {
@@ -507,5 +508,86 @@ describe("Pererinha Global Visual Identity", () => {
     );
     assert.doesNotMatch(adminImposterHtml, /data-pererinha-identity="true"/);
     assert.match(adminImposterHtml, />Pererinha</);
+  });
+
+  it("activates metallic sweep animation when animated=true and hides inactive sheen via opacity: 0", () => {
+    const sizes = ["xs", "sm", "md", "lg"] as const;
+    for (const size of sizes) {
+      const animatedHtml = renderToString(
+        React.createElement(PererinhaIdentity, { size, animated: true }),
+      );
+      assert.match(animatedHtml, /pererinha-svg-sheen\s+pererinha-svg-sheen-active/);
+
+      const staticHtml = renderToString(
+        React.createElement(PererinhaIdentity, { size, animated: false }),
+      );
+      assert.match(staticHtml, /pererinha-svg-sheen"/);
+      assert.doesNotMatch(staticHtml, /pererinha-svg-sheen-active/);
+    }
+
+    const css = fs.readFileSync(path.resolve(process.cwd(), "src/styles.css"), "utf8");
+    const inactiveRuleMatch = css.match(/\.pererinha-svg-sheen\s*\{[^}]*\}/);
+    assert.ok(inactiveRuleMatch, "Expected .pererinha-svg-sheen rule in styles.css");
+    assert.match(inactiveRuleMatch[0], /animation:\s*none;/);
+    assert.match(inactiveRuleMatch[0], /opacity:\s*0;/);
+  });
+
+  it("keeps PererinhaIdentity animated in comments, comment user menu, and Home ProfileDropdownMenu, and renders exclusive purple VerifiedBadge in comments by canonical ID", () => {
+    const commentsSectionSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/comments/EpisodeCommentsSection.tsx"),
+      "utf8",
+    );
+
+    // Every PererinhaIdentity usage in EpisodeCommentsSection (header button, user dropdown menu, comment author with/without nick, reply chip) must have animated enabled
+    const commentIdentityTags =
+      commentsSectionSource.match(/<PererinhaIdentity\b[^>]*\/>/g) ?? [];
+    assert.equal(commentIdentityTags.length, 5);
+    for (const tag of commentIdentityTags) {
+      assert.match(
+        tag,
+        /\banimated\b/,
+        `Expected PererinhaIdentity tag to enable animated sweep: ${tag}`,
+      );
+    }
+
+    // Comments section imports VerifiedBadge and renders it alongside Pererinha comment author gated strictly by isPererinhaUser(comment.userId)
+    assert.match(
+      commentsSectionSource,
+      /import\s*\{\s*VerifiedBadge\s*\}\s*from\s*["']@\/components\/ui\/VerifiedBadge["']/,
+    );
+    assert.match(
+      commentsSectionSource,
+      /isPererinhaUser\(comment\.userId\)\s*&&\s*\(\s*<VerifiedBadge\s+userId=\{comment\.userId\}\s+size="xs"\s*\/>/,
+    );
+
+    // Home ProfileDropdownMenu passes animated to PererinhaIdentity
+    const dropdownSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/components/profile/ProfileDropdownMenu.tsx"),
+      "utf8",
+    );
+    const dropdownIdentityTags =
+      dropdownSource.match(/<PererinhaIdentity\b[^>]*\/>/g) ?? [];
+    assert.equal(dropdownIdentityTags.length, 1);
+    assert.match(dropdownIdentityTags[0], /\bsize="md"/);
+    assert.match(dropdownIdentityTags[0], /\banimated\b/);
+
+    // Verify rendered VerifiedBadge at size="xs" for Pererinha vs non-Pererinha impersonators
+    const pererinhaCommentBadgeHtml = renderToString(
+      React.createElement(VerifiedBadge, {
+        userId: PERERINHA_USER_ID,
+        size: "xs",
+      }),
+    );
+    assert.match(pererinhaCommentBadgeHtml, /data-verified-badge="pererinha"/);
+    assert.match(pererinhaCommentBadgeHtml, /#A855F7/i);
+    assert.match(pererinhaCommentBadgeHtml, /hikari-verified-pererinha-svg/);
+
+    const imposterCommentBadgeHtml = renderToString(
+      React.createElement(VerifiedBadge, {
+        userId: "user_imposter_pererinha",
+        size: "xs",
+      }),
+    );
+    assert.equal(imposterCommentBadgeHtml, "");
   });
 });

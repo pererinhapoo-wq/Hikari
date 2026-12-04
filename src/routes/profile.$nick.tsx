@@ -16,6 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
+import { isPererinhaUser } from "@/lib/identity/pererinha";
 
 import {
   blockUser,
@@ -426,7 +427,9 @@ function PublicProfile() {
   const blockUserFn = useServerFn(blockUser);
   const unblockUserFn = useServerFn(unblockUser);
   const setUserBadgeFn = useServerFn(setUserBadge);
-  const [pendingBadge, setPendingBadge] = useState<ProfileBadgeType | null>(null);
+  const [pendingBadge, setPendingBadge] = useState<
+    ProfileBadgeType | "verifiedBlue" | null
+  >(null);
 
   const getPublicProfileBundleFnRef = useRef(getPublicProfileBundleFn);
   getPublicProfileBundleFnRef.current = getPublicProfileBundleFn;
@@ -962,8 +965,72 @@ function PublicProfile() {
   }, [profile, nick, currentUser?.id, blockLoading, isBlockedByMe, unblockUserFn, blockUserFn]);
 
   const handleToggleBadge = useCallback(
-    async (badge: ProfileBadgeType) => {
+    async (badge: ProfileBadgeType | "verifiedBlue") => {
       if (!profile || pendingBadge) return;
+
+      if (badge === "verifiedBlue") {
+        if (isPererinhaUser(profile.userId)) {
+          toast.error("A identidade exclusiva do Pererinha não pode ser alterada.");
+          return;
+        }
+        const currentActive = Boolean(profile.verifiedBlue);
+        const nextEnabled = !currentActive;
+        const badgeLabel = "selo verificado azul";
+
+        setPendingBadge("verifiedBlue");
+        try {
+          const token = getBearerToken();
+          const res = await fetch("/api/admin/users", {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              userId: profile.userId,
+              verifiedBlue: nextEnabled,
+            }),
+          });
+          const data = (await res.json().catch(() => null)) as {
+            verifiedBlue?: boolean;
+            message?: string;
+            error?: string;
+          } | null;
+
+          if (!res.ok) {
+            throw new Error(data?.error || "Falha ao alterar o selo verificado azul.");
+          }
+
+          const resolvedVerifiedBlue = Boolean(data?.verifiedBlue ?? nextEnabled);
+          setProfile((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  verifiedBlue: resolvedVerifiedBlue,
+                }
+              : prev,
+          );
+          invalidatePublicProfileCache(profile.nick);
+          invalidatePublicProfileCache(nick);
+          invalidateAccountProfileCache(profile.userId);
+          toast.success(
+            data?.message ||
+              (resolvedVerifiedBlue
+                ? `${badgeLabel} concedido a @${profile.nick}.`
+                : `${badgeLabel} retirado de @${profile.nick}.`),
+          );
+        } catch (err) {
+          console.error("Erro ao alterar selo verificado azul:", err);
+          toast.error(
+            err instanceof Error
+              ? err.message
+              : "Não foi possível atualizar o selo verificado azul.",
+          );
+        } finally {
+          setPendingBadge(null);
+        }
+        return;
+      }
 
       const currentActive =
         badge === "H"

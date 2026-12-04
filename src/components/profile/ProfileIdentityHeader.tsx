@@ -19,7 +19,7 @@ import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 
-type ManageableBadge = "H" | "ADMIN" | "NEXUS";
+export type ManageableBadge = "H" | "ADMIN" | "NEXUS" | "verifiedBlue";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -153,7 +153,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
   const manageableBadges: Array<{
     key: ManageableBadge;
     active: boolean;
-    iconSrc: string;
+    icon: React.ReactNode;
     grantLabel: string;
     revokeLabel: string;
     accentClass: string;
@@ -162,7 +162,16 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
     {
       key: "H",
       active: badgeH,
-      iconSrc: "/assets/badges/h-emblem.webp",
+      icon: (
+        <img
+          src="/assets/badges/h-emblem.webp"
+          alt=""
+          width={18}
+          height={18}
+          decoding="async"
+          className="size-[18px] shrink-0 object-contain"
+        />
+      ),
       grantLabel: "Conceder H",
       revokeLabel: "Retirar H",
       accentClass: "text-violet-300",
@@ -171,7 +180,16 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
     {
       key: "ADMIN",
       active: badgeAdmin,
-      iconSrc: "/assets/badges/admin-diamond.webp",
+      icon: (
+        <img
+          src="/assets/badges/admin-diamond.webp"
+          alt=""
+          width={18}
+          height={18}
+          decoding="async"
+          className="size-[18px] shrink-0 object-contain"
+        />
+      ),
       grantLabel: "Conceder selo ADMIN",
       revokeLabel: "Retirar selo ADMIN",
       accentClass: "text-sky-300",
@@ -179,12 +197,40 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
     {
       key: "NEXUS",
       active: badgeNexus,
-      iconSrc: "/assets/badges/nexus-emblem.webp",
+      icon: (
+        <img
+          src="/assets/badges/nexus-emblem.webp"
+          alt=""
+          width={18}
+          height={18}
+          decoding="async"
+          className="size-[18px] shrink-0 object-contain"
+        />
+      ),
       grantLabel: "Conceder HIKARI NEXUS",
       revokeLabel: "Retirar HIKARI NEXUS",
       accentClass: "text-fuchsia-300",
       borderAnimClass: !badgeNexus ? "hikari-animated-border-nexus" : undefined,
     },
+    ...(isPererinhaIdentity
+      ? []
+      : [
+          {
+            key: "verifiedBlue" as const,
+            active: verifiedBlue,
+            icon: (
+              <VerifiedBadge
+                userId={userId}
+                verifiedBlue={true}
+                size="xs"
+                className="size-[18px] shrink-0"
+              />
+            ),
+            grantLabel: "Conceder selo verificado azul",
+            revokeLabel: "Retirar selo verificado azul",
+            accentClass: "text-sky-400",
+          },
+        ]),
   ];
 
   return (
@@ -412,112 +458,111 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                         <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                           Selos do Hikari
                         </p>
-                        <div className="space-y-1">
-                          {manageableBadges.map((item) => {
-                            const isPending = pendingBadge === item.key;
-                            const isConfirming = confirmingBadge === item.key;
-                            const label = item.active
-                              ? item.revokeLabel
-                              : item.grantLabel;
+                        {isPererinhaIdentity ? (
+                          <div className="px-3 py-2 text-[11px] text-purple-300/90 bg-purple-500/10 rounded-lg mx-2 my-1">
+                            Conta oficial com identidade exclusiva roxa protegida.
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            {manageableBadges.map((item) => {
+                              const isPending = pendingBadge === item.key;
+                              const isConfirming = confirmingBadge === item.key;
+                              const label = item.active
+                                ? item.revokeLabel
+                                : item.grantLabel;
 
-                            return (
-                              <div key={item.key} className="rounded-xl">
-                                <button
-                                  type="button"
-                                  role="menuitem"
-                                  disabled={Boolean(pendingBadge)}
-                                  onClick={() => {
-                                    setConfirmingBadge((prev) =>
-                                      prev === item.key ? null : item.key,
-                                    );
-                                  }}
-                                  data-badge-action={item.key}
-                                  className={cn(
-                                    "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
-                                    item.borderAnimClass,
-                                    isConfirming
-                                      ? "bg-white/[0.09] text-white"
-                                      : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
-                                  )}
-                                >
-                                  <span className="flex min-w-0 items-center gap-2">
-                                    <img
-                                      src={item.iconSrc}
-                                      alt=""
-                                      width={18}
-                                      height={18}
-                                      decoding="async"
-                                      className="size-[18px] shrink-0 object-contain"
-                                    />
-                                    <span
-                                      className={cn(
-                                        "truncate",
-                                        item.active
-                                          ? "text-rose-200"
-                                          : item.accentClass,
-                                      )}
-                                    >
-                                      {label}
-                                    </span>
-                                  </span>
-
-                                  <span className="inline-flex shrink-0 items-center gap-1">
-                                    {isPending ? (
-                                      <Loader2 className="size-3.5 animate-spin text-violet-300" />
-                                    ) : item.active ? (
-                                      <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25">
-                                        <Check className="size-2.5" />
-                                        Ativo
-                                      </span>
-                                    ) : (
-                                      <span className="text-[10px] text-zinc-500">
-                                        Inativo
-                                      </span>
+                              return (
+                                <div key={item.key} className="rounded-xl">
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    disabled={Boolean(pendingBadge)}
+                                    onClick={() => {
+                                      setConfirmingBadge((prev) =>
+                                        prev === item.key ? null : item.key,
+                                      );
+                                    }}
+                                    data-badge-action={item.key}
+                                    className={cn(
+                                      "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
+                                      item.borderAnimClass,
+                                      isConfirming
+                                        ? "bg-white/[0.09] text-white"
+                                        : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
                                     )}
-                                  </span>
-                                </button>
-
-                                {isConfirming && (
-                                  <div
-                                    className="mx-1.5 mt-1 mb-0.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5"
-                                    data-badge-confirm={item.key}
                                   >
-                                    <span className="text-[11px] text-zinc-300">
-                                      {item.active ? "Retirar selo?" : "Conceder selo?"}
-                                    </span>
-                                    <div className="flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        disabled={isPending}
-                                        onClick={() => setConfirmingBadge(null)}
-                                        className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:bg-white/10 cursor-pointer"
-                                      >
-                                        Cancelar
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={isPending}
-                                        onClick={async () => {
-                                          await onToggleBadge(item.key);
-                                          setConfirmingBadge(null);
-                                        }}
-                                        data-badge-confirm-submit={item.key}
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      {item.icon}
+                                      <span
                                         className={cn(
-                                          "rounded-md px-2 py-0.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-60",
+                                          "truncate",
                                           item.active
-                                            ? "bg-rose-600 hover:bg-rose-500"
-                                            : "bg-violet-600 hover:bg-violet-500",
+                                            ? "text-rose-200"
+                                            : item.accentClass,
                                         )}
                                       >
-                                        Confirmar
-                                      </button>
+                                        {label}
+                                      </span>
+                                    </span>
+
+                                    <span className="inline-flex shrink-0 items-center gap-1">
+                                      {isPending ? (
+                                        <Loader2 className="size-3.5 animate-spin text-violet-300" />
+                                      ) : item.active ? (
+                                        <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25">
+                                          <Check className="size-2.5" />
+                                          Ativo
+                                        </span>
+                                      ) : (
+                                        <span className="text-[10px] text-zinc-500">
+                                          Inativo
+                                        </span>
+                                      )}
+                                    </span>
+                                  </button>
+
+                                  {isConfirming && (
+                                    <div
+                                      className="mx-1.5 mt-1 mb-0.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5"
+                                      data-badge-confirm={item.key}
+                                    >
+                                      <span className="text-[11px] text-zinc-300">
+                                        {item.active ? "Retirar selo?" : "Conceder selo?"}
+                                      </span>
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          disabled={isPending}
+                                          onClick={() => setConfirmingBadge(null)}
+                                          className="rounded-md px-2 py-0.5 text-[11px] font-medium text-zinc-300 hover:bg-white/10 cursor-pointer"
+                                        >
+                                          Cancelar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isPending}
+                                          onClick={async () => {
+                                            await onToggleBadge(item.key);
+                                            setConfirmingBadge(null);
+                                          }}
+                                          data-badge-confirm-submit={item.key}
+                                          className={cn(
+                                            "rounded-md px-2 py-0.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-60",
+                                            item.active
+                                              ? "bg-rose-600 hover:bg-rose-500"
+                                              : "bg-violet-600 hover:bg-violet-500",
+                                          )}
+                                        >
+                                          Confirmar
+                                        </button>
+                                      </div>
                                     </div>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
 

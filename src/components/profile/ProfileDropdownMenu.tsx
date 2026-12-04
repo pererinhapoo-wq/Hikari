@@ -295,7 +295,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
             <div className="min-w-0 flex-1">
               {isPererinhaUser(user.id) ? (
                 <div className="flex items-center min-w-0">
-                  <PererinhaIdentity size="md" className="max-w-full" />
+                  <PererinhaIdentity size="md" animated className="max-w-full" />
                 </div>
               ) : (
                 <p className="truncate text-[13px] font-bold leading-tight tracking-tight text-white">

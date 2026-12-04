@@ -59,6 +59,7 @@ import {
 } from "@/components/comments/useCommentUpdates";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import {
   isPererinhaUser,
   resolveReplyTargetIdentity,
@@ -2822,7 +2823,7 @@ export function EpisodeCommentsSection({
                     </div>
                     {isPererinhaUser(effectiveUserId) ? (
                       <span className="inline-flex items-center min-w-0 py-0.5">
-                        <PererinhaIdentity size="sm" />
+                        <PererinhaIdentity size="sm" animated />
                       </span>
                     ) : (
                       <span className="truncate text-xs sm:text-sm text-white/95 font-medium">
@@ -2861,7 +2862,7 @@ export function EpisodeCommentsSection({
                         <div className="px-3 py-2 border-b border-white/[0.08] mb-1">
                           {isPererinhaUser(effectiveUserId) ? (
                             <div className="flex items-center min-w-0 py-0.5">
-                              <PererinhaIdentity size="sm" />
+                              <PererinhaIdentity size="sm" animated />
                             </div>
                           ) : (
                             <p className="text-xs font-semibold text-white truncate">
@@ -4628,17 +4629,21 @@ function CommentCard({
                     )}
                   >
                     {isPererinhaUser(comment.userId) ? (
-                      <PererinhaIdentity size="sm" />
+                      <PererinhaIdentity size="sm" animated />
                     ) : (
                       authorName
                     )}
                   </Link>
                 ) : isPererinhaUser(comment.userId) ? (
-                  <PererinhaIdentity size="sm" className="py-0.5" />
+                  <PererinhaIdentity size="sm" animated className="py-0.5" />
                 ) : (
                   <span className="min-w-0 max-w-full text-[13px] sm:text-sm font-bold text-white leading-tight [overflow-wrap:anywhere]">
                     {authorName}
                   </span>
+                )}
+
+                {isPererinhaUser(comment.userId) && (
+                  <VerifiedBadge userId={comment.userId} size="xs" />
                 )}
 
                 {isReply && cleanReplyToName && (
@@ -4648,7 +4653,7 @@ function CommentCard({
                   >
                     <Forward className="size-3 shrink-0 text-[#c084fc]" />
                     {isPererinhaUser(replyToUserId) ? (
-                      <PererinhaIdentity size="xs" inline showTitle={false} />
+                      <PererinhaIdentity size="xs" inline animated showTitle={false} />
                     ) : (
                       <span className="min-w-0 truncate max-w-[135px] sm:max-w-[200px]">
                         {cleanReplyToName}

@@ -2126,6 +2126,7 @@ button, a, [role="button"] {
 .pererinha-svg-sheen {
   /* desativado por padrão nas demais instâncias */
   animation: none;
+  opacity: 0;
 }
 
 .pererinha-svg-sheen-active {
