@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
-  BadgeCheck,
   Check,
   Clock,
   UserPlus,
@@ -10,6 +9,7 @@ import {
 } from "lucide-react";
 import { HikariImage } from "@/components/ui/hikari-image";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
+import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { FollowRequestItem, ProfileUser } from "@/lib/profile.functions";
 import { useScrollLock } from "@/lib/scroll-lock";
@@ -334,9 +334,11 @@ export function ProfileConnectionsModal({
                             {person.name || person.nick}
                           </p>
                         )}
-                        {person.isVerified && (
-                          <BadgeCheck className="size-3.5 text-violet-400 shrink-0 fill-violet-500/20" />
-                        )}
+                        <VerifiedBadge
+                          userId={person.userId}
+                          verifiedBlue={Boolean(person.verifiedBlue)}
+                          size="xs"
+                        />
                       </div>
                       <p className="truncate text-[11px] text-zinc-500">
                         @{person.nick}

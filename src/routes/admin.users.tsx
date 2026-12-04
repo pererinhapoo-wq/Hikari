@@ -3,13 +3,13 @@ import {
   AlertCircle,
   Ban,
   Calendar,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   ExternalLink,
   Filter,
   Loader2,
+  Lock,
   Mail,
   RefreshCw,
   Search,
@@ -41,7 +41,13 @@ import {
   PererinhaIdentity,
   UserIdentityName,
 } from "@/components/ui/PererinhaIdentity";
+import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
+import {
+  invalidateAccountProfileCache,
+  invalidatePublicProfileCache,
+  invalidatePublicProfileCacheByUserId,
+} from "@/lib/profile-client-cache";
 import type { AdminUserListItem } from "@/routes/api/admin/users";
 
 export const Route = createFileRoute("/admin/users")({
@@ -71,6 +77,12 @@ function AdminUsersPage() {
     newRole: "admin" | "user";
   } | null>(null);
   const [isUpdatingRole, setIsUpdatingRole] = useState(false);
+
+  const [verifiedChangeTarget, setVerifiedChangeTarget] = useState<{
+    user: AdminUserListItem;
+    nextVerifiedBlue: boolean;
+  } | null>(null);
+  const [isUpdatingVerified, setIsUpdatingVerified] = useState(false);
 
   const [banTarget, setBanTarget] = useState<BanModalTargetUser | null>(null);
   const [revokingUserId, setRevokingUserId] = useState<string | null>(null);
@@ -250,6 +262,102 @@ function AdminUsersPage() {
     [],
   );
 
+  const handleOpenVerifiedChange = useCallback(
+    (user: AdminUserListItem, nextVerifiedBlue: boolean) => {
+      if (isPererinhaUser(user.id)) return;
+      setVerifiedChangeTarget({ user, nextVerifiedBlue });
+    },
+    [],
+  );
+
+  const handleConfirmVerifiedChange = async () => {
+    if (!verifiedChangeTarget || isUpdatingVerified) return;
+    if (isPererinhaUser(verifiedChangeTarget.user.id)) {
+      setVerifiedChangeTarget(null);
+      return;
+    }
+
+    setIsUpdatingVerified(true);
+    try {
+      const token = getBearerToken();
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          userId: verifiedChangeTarget.user.id,
+          verifiedBlue: verifiedChangeTarget.nextVerifiedBlue,
+        }),
+      });
+
+      const data = (await res.json().catch(() => null)) as {
+        verifiedBlue?: boolean;
+        changed?: boolean;
+        message?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok) {
+        throw new Error(
+          data?.error || "Falha ao atualizar o selo verificado azul.",
+        );
+      }
+
+      const nextValue = Boolean(
+        data?.verifiedBlue ?? verifiedChangeTarget.nextVerifiedBlue,
+      );
+      const targetUser = verifiedChangeTarget.user;
+
+      toast.success(
+        data?.message ||
+          (nextValue
+            ? "Selo verificado azul concedido com sucesso!"
+            : "Selo verificado azul retirado com sucesso!"),
+      );
+      setVerifiedChangeTarget(null);
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === targetUser.id ? { ...u, verifiedBlue: nextValue } : u,
+        ),
+      );
+
+      if (selectedUser?.id === targetUser.id) {
+        setSelectedUser((prev) =>
+          prev ? { ...prev, verifiedBlue: nextValue } : null,
+        );
+      }
+
+      if (data?.changed) {
+        setStats((prev) => ({
+          ...prev,
+          totalVerified: Math.max(
+            0,
+            prev.totalVerified + (nextValue ? 1 : -1),
+          ),
+        }));
+      }
+
+      invalidatePublicProfileCacheByUserId(targetUser.id);
+      if (targetUser.nick) {
+        invalidatePublicProfileCache(targetUser.nick);
+      }
+      invalidateAccountProfileCache(targetUser.id);
+
+      void fetchUsers();
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : "Erro ao atualizar selo verificado azul.",
+      );
+    } finally {
+      setIsUpdatingVerified(false);
+    }
+  };
+
   const handleOpenBanModal = useCallback((target: BanModalTargetUser) => {
     setBanTarget(target);
   }, []);
@@ -399,6 +507,7 @@ function AdminUsersPage() {
                 onRevokeBan={handleRevokeBan}
                 onOpenBanModal={handleOpenBanModal}
                 onRequestRoleChange={handleOpenRoleChange}
+                onRequestVerifiedChange={handleOpenVerifiedChange}
               />
             ))}
           </div>
@@ -411,6 +520,7 @@ function AdminUsersPage() {
                   <th className="px-4 py-3">Usuário</th>
                   <th className="px-4 py-3">E-mail</th>
                   <th className="px-4 py-3">Papel</th>
+                  <th className="px-4 py-3">Verificado</th>
                   <th className="px-4 py-3">Status Comentários</th>
                   <th className="px-4 py-3">Criado em</th>
                   <th className="px-4 py-3 text-right">Ações</th>
@@ -426,6 +536,7 @@ function AdminUsersPage() {
                     onRevokeBan={handleRevokeBan}
                     onOpenBanModal={handleOpenBanModal}
                     onRequestRoleChange={handleOpenRoleChange}
+                    onRequestVerifiedChange={handleOpenVerifiedChange}
                   />
                 ))}
               </tbody>
@@ -502,9 +613,11 @@ function AdminUsersPage() {
                     ) : (
                       selectedUser.displayName || selectedUser.name
                     )}
-                    {selectedUser.isVerified && (
-                      <CheckCircle2 className="size-4 text-emerald-400" />
-                    )}
+                    <VerifiedBadge
+                      userId={selectedUser.id}
+                      verifiedBlue={Boolean(selectedUser.verifiedBlue)}
+                      size="sm"
+                    />
                   </h3>
                   <p className="studio-mono text-xs text-zinc-400">
                     {selectedUser.nick
@@ -565,6 +678,63 @@ function AdminUsersPage() {
                     {new Date(selectedUser.createdAt).toLocaleString("pt-BR")}
                   </div>
                 </div>
+              </div>
+
+              {/* Status e Gestão do Selo Verificado */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#161226] p-3.5">
+                <div className="space-y-1">
+                  <span className="studio-label">Verificação do Perfil</span>
+                  {isPererinhaUser(selectedUser.id) ? (
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <VerifiedBadge userId={selectedUser.id} size="sm" />
+                      <span className="text-xs font-semibold text-purple-300">
+                        Exclusivo Pererinha (Permanente)
+                      </span>
+                    </div>
+                  ) : selectedUser.verifiedBlue ? (
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <VerifiedBadge
+                        userId={selectedUser.id}
+                        verifiedBlue
+                        size="sm"
+                      />
+                      <span className="text-xs font-semibold text-sky-300">
+                        Verificado Azul Ativo
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="pt-0.5 text-xs text-zinc-400">
+                      Este usuário não possui o selo verificado azul.
+                    </p>
+                  )}
+                </div>
+
+                {isPererinhaUser(selectedUser.id) ? (
+                  <span className="inline-flex items-center gap-1 rounded-lg border border-purple-500/30 bg-purple-500/15 px-2.5 py-1 text-[11px] font-semibold text-purple-200">
+                    <Lock className="size-3" />
+                    Protegido
+                  </span>
+                ) : selectedUser.verifiedBlue ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleOpenVerifiedChange(selectedUser, false)}
+                    className="h-8 border-rose-500/35 bg-rose-500/15 px-3 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25"
+                  >
+                    Retirar Verificado
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleOpenVerifiedChange(selectedUser, true)}
+                    className="h-8 border-sky-500/35 bg-sky-500/15 px-3 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/25"
+                  >
+                    Conceder Verificado
+                  </Button>
+                )}
               </div>
 
               {selectedUser.activeBan && (
@@ -695,6 +865,86 @@ function AdminUsersPage() {
         </div>
       )}
 
+      {/* Modal de Confirmação de Alteração do Selo Verificado Azul */}
+      {verifiedChangeTarget && (
+        <div
+          className="hikari-studio-dialog fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          data-testid="verified-blue-confirm-dialog"
+        >
+          <div className="studio-scroll max-h-[88dvh] w-full max-w-md space-y-4 overflow-y-auto rounded-2xl border border-white/[0.08] bg-[#12101e] p-6 text-zinc-100 shadow-2xl">
+            <div className="flex items-center gap-3 text-sky-400">
+              <div className="grid size-9 place-items-center rounded-lg border border-sky-500/30 bg-sky-500/15">
+                <VerifiedBadge userId="__preview_blue__" verifiedBlue size="md" />
+              </div>
+              <h3 className="font-display text-base font-bold text-zinc-100">
+                {verifiedChangeTarget.nextVerifiedBlue
+                  ? "Conceder Selo Verificado Azul"
+                  : "Retirar Selo Verificado Azul"}
+              </h3>
+            </div>
+
+            <p className="text-xs leading-relaxed text-zinc-300">
+              Você confirma{" "}
+              {verifiedChangeTarget.nextVerifiedBlue ? "a concessão" : "a retirada"}{" "}
+              do <strong className="text-sky-300">selo verificado azul</strong>{" "}
+              para a conta{" "}
+              <strong className="text-white">
+                <UserIdentityName
+                  userId={verifiedChangeTarget.user.id}
+                  fallbackName={
+                    verifiedChangeTarget.user.displayName ||
+                    verifiedChangeTarget.user.name
+                  }
+                  size="xs"
+                  inline
+                />
+              </strong>{" "}
+              ({verifiedChangeTarget.user.email})?
+            </p>
+
+            <div className="rounded-lg border border-sky-500/25 bg-sky-500/10 p-3 text-[11px] text-sky-200/90">
+              {verifiedChangeTarget.nextVerifiedBlue
+                ? "O perfil selecionado passará a exibir o selo verificado azul metálico animado. Os selos H, ADMIN, HIKARI NEXUS e o selo exclusivo do Pererinha não serão afetados."
+                : "O selo verificado azul deixará de ser exibido neste perfil. Os demais selos da plataforma permanecem inalterados."}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.08] pt-4">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={isUpdatingVerified}
+                onClick={() => setVerifiedChangeTarget(null)}
+                className="border-white/[0.08] bg-[#161226] text-xs text-zinc-200 hover:border-purple-500/40 hover:bg-[#1f1a36] hover:text-white"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={isUpdatingVerified}
+                onClick={() => void handleConfirmVerifiedChange()}
+                className={cn(
+                  "text-xs font-semibold text-white",
+                  verifiedChangeTarget.nextVerifiedBlue
+                    ? "bg-sky-600 hover:bg-sky-700"
+                    : "bg-rose-600 hover:bg-rose-700",
+                )}
+              >
+                {isUpdatingVerified && (
+                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                )}
+                {verifiedChangeTarget.nextVerifiedBlue
+                  ? "Confirmar Concessão"
+                  : "Confirmar Retirada"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal Reutilizável de Banimento Temporário */}
       <UserBanModal
         target={banTarget}
@@ -806,6 +1056,10 @@ interface AdminUserRowProps {
   onRevokeBan: (user: AdminUserListItem) => Promise<void>;
   onOpenBanModal: (target: BanModalTargetUser) => void;
   onRequestRoleChange: (user: AdminUserListItem, newRole: "admin" | "user") => void;
+  onRequestVerifiedChange: (
+    user: AdminUserListItem,
+    nextVerifiedBlue: boolean,
+  ) => void;
 }
 
 const AdminUserMobileCard = memo(function AdminUserMobileCard({
@@ -815,11 +1069,13 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
   onRevokeBan,
   onOpenBanModal,
   onRequestRoleChange,
+  onRequestVerifiedChange,
 }: AdminUserRowProps) {
   const avatarSrc = u.avatarUrl || u.image;
   const displayName = u.displayName || u.name;
   const initial = (displayName || u.email || "?")[0]?.toUpperCase();
   const hasPotentialBan = isBanActiveAt(u.activeBan);
+  const isOfficialPererinha = isPererinhaUser(u.id);
 
   return (
     <div className="space-y-3 p-4">
@@ -843,16 +1099,18 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              {isPererinhaUser(u.id) ? (
+              {isOfficialPererinha ? (
                 <PererinhaIdentity size="sm" />
               ) : (
                 <span className="truncate text-sm font-semibold text-zinc-100">
                   {displayName}
                 </span>
               )}
-              {u.isVerified && (
-                <CheckCircle2 className="size-3.5 shrink-0 text-emerald-400" />
-              )}
+              <VerifiedBadge
+                userId={u.id}
+                verifiedBlue={Boolean(u.verifiedBlue)}
+                size="sm"
+              />
             </div>
             <p className="studio-mono truncate text-[11px] text-zinc-400">
               {u.email}
@@ -860,16 +1118,28 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
           </div>
         </div>
 
-        <span
-          className={cn(
-            "studio-mono shrink-0 rounded px-2 py-0.5 text-[10px] font-bold uppercase",
-            u.role === "admin"
-              ? "border border-purple-500/30 bg-purple-500/15 text-purple-300"
-              : "border border-white/[0.08] bg-[#161226] text-zinc-300",
-          )}
-        >
-          {u.role === "admin" ? "Admin" : "Usuário"}
-        </span>
+        <div className="flex shrink-0 flex-col items-end gap-1">
+          <span
+            className={cn(
+              "studio-mono rounded px-2 py-0.5 text-[10px] font-bold uppercase",
+              u.role === "admin"
+                ? "border border-purple-500/30 bg-purple-500/15 text-purple-300"
+                : "border border-white/[0.08] bg-[#161226] text-zinc-300",
+            )}
+          >
+            {u.role === "admin" ? "Admin" : "Usuário"}
+          </span>
+
+          {isOfficialPererinha ? (
+            <span className="studio-mono inline-flex items-center gap-1 rounded border border-purple-500/30 bg-purple-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-purple-200">
+              Exclusivo
+            </span>
+          ) : u.verifiedBlue ? (
+            <span className="studio-mono inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-sky-300">
+              Verificado Azul
+            </span>
+          ) : null}
+        </div>
       </div>
 
       {u.activeBan && <UserBanMobileBanner ban={u.activeBan} />}
@@ -891,6 +1161,23 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
           >
             Detalhes
           </Button>
+
+          {!isOfficialPererinha && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => onRequestVerifiedChange(u, !u.verifiedBlue)}
+              className={cn(
+                "h-8 px-2.5 text-[11px] font-semibold",
+                u.verifiedBlue
+                  ? "border-rose-500/30 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                  : "border-sky-500/30 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25",
+              )}
+            >
+              {u.verifiedBlue ? "Retirar Selo" : "Verificado Azul"}
+            </Button>
+          )}
 
           {!u.isCurrentAdmin && !u.isSystemAdmin && (
             <>
@@ -960,11 +1247,13 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
   onRevokeBan,
   onOpenBanModal,
   onRequestRoleChange,
+  onRequestVerifiedChange,
 }: AdminUserRowProps) {
   const avatarSrc = u.avatarUrl || u.image;
   const displayName = u.displayName || u.name;
   const initial = (displayName || u.email || "?")[0]?.toUpperCase();
   const hasPotentialBan = isBanActiveAt(u.activeBan);
+  const isOfficialPererinha = isPererinhaUser(u.id);
 
   return (
     <tr className="group transition-colors hover:bg-[#1a172e]/70">
@@ -989,21 +1278,18 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
 
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              {isPererinhaUser(u.id) ? (
+              {isOfficialPererinha ? (
                 <PererinhaIdentity size="sm" />
               ) : (
                 <span className="max-w-[190px] truncate font-semibold text-zinc-100">
                   {displayName}
                 </span>
               )}
-              {u.isVerified && (
-                <span
-                  title="Perfil Verificado Oficial"
-                  className="inline-flex items-center text-emerald-400"
-                >
-                  <CheckCircle2 className="size-3.5" />
-                </span>
-              )}
+              <VerifiedBadge
+                userId={u.id}
+                verifiedBlue={Boolean(u.verifiedBlue)}
+                size="sm"
+              />
             </div>
             <div className="studio-mono max-w-[180px] truncate text-[11px] text-zinc-400">
               {u.nick ? `@${u.nick}` : `ID: ${u.id.slice(0, 8)}...`}
@@ -1053,6 +1339,24 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
       </td>
 
       <td className="px-4 py-3.5">
+        {isOfficialPererinha ? (
+          <span
+            title="Selo exclusivo permanente identificado pelo ID pererinha_id"
+            className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/35 bg-purple-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-purple-200"
+          >
+            <Lock className="size-3 text-purple-300" />
+            Exclusivo Pererinha
+          </span>
+        ) : u.verifiedBlue ? (
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200">
+            Verificado Azul
+          </span>
+        ) : (
+          <span className="text-[11px] text-zinc-500">Sem selo</span>
+        )}
+      </td>
+
+      <td className="px-4 py-3.5">
         <UserBanDesktopCell ban={u.activeBan} />
       </td>
 
@@ -1080,6 +1384,28 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
           >
             Detalhes
           </Button>
+
+          {!isOfficialPererinha && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => onRequestVerifiedChange(u, !u.verifiedBlue)}
+              className={cn(
+                "h-8 px-2.5 text-[11px] font-semibold",
+                u.verifiedBlue
+                  ? "text-rose-300 hover:bg-rose-500/15"
+                  : "text-sky-300 hover:bg-sky-500/15",
+              )}
+              title={
+                u.verifiedBlue
+                  ? "Retirar selo verificado azul"
+                  : "Conceder selo verificado azul"
+              }
+            >
+              {u.verifiedBlue ? "Retirar Selo" : "Verificar"}
+            </Button>
+          )}
 
           {!u.isCurrentAdmin && !u.isSystemAdmin && (
             <>

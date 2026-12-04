@@ -10,6 +10,27 @@ export function isPererinhaUser(userId?: string | null): boolean {
   return userId.trim() === PERERINHA_USER_ID;
 }
 
+export type VerifiedPresentation = "pererinha" | "blue" | "none";
+
+/**
+ * Resolve qual apresentação de verificado deve ser exibida para um usuário.
+ * - "pererinha": exclusivo e permanente para o ID canônico "pererinha_id" (nunca nick, nome ou e-mail).
+ * - "blue": selo verificado azul concedido individualmente a usuários selecionados.
+ * - "none": nenhum selo de verificado.
+ */
+export function resolveVerifiedPresentation(params: {
+  userId?: string | null;
+  verifiedBlue?: boolean | null;
+}): VerifiedPresentation {
+  if (isPererinhaUser(params.userId)) {
+    return "pererinha";
+  }
+  if (params.verifiedBlue === true) {
+    return "blue";
+  }
+  return "none";
+}
+
 /**
  * Resolve o identificador permanente utilizado na rota `/account`.
  * Prioriza o `user.id` da sessão autenticada atual para evitar que um `profile`

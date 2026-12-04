@@ -72,6 +72,7 @@ export type UserProfile = {
   privacyComments: SectionPrivacyLevel;
   privacyFollowers: SectionPrivacyLevel;
   isVerified?: boolean;
+  verifiedBlue?: boolean;
   badgeH?: boolean;
   badgeAdmin?: boolean;
   badgeNexus?: boolean;
@@ -161,6 +162,7 @@ export type PublicUserProfile = {
   canViewComments: boolean;
   canViewFollowers: boolean;
   isVerified: boolean;
+  verifiedBlue: boolean;
   badgeH: boolean;
   badgeAdmin: boolean;
   badgeNexus: boolean;
@@ -175,6 +177,7 @@ export type ProfileUser = {
   image: string | null;
   isFollowing: boolean;
   isVerified?: boolean;
+  verifiedBlue?: boolean;
   followsViewer?: boolean;
   followsOpenProfile?: boolean;
   hasPendingRequest?: boolean;
@@ -325,6 +328,32 @@ export function isMissingBadgeColumnError(err: unknown): boolean {
   if (!isUndefinedColumn) return false;
 
   return /\b(badgeh|badgeadmin|badgenexus)\b/i.test(message);
+}
+
+function isMissingVerifiedBlueColumnError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const errObj = err as { code?: unknown; message?: unknown; cause?: unknown };
+  const causeObj =
+    errObj.cause && typeof errObj.cause === "object"
+      ? (errObj.cause as { code?: unknown; message?: unknown })
+      : null;
+
+  const code =
+    typeof errObj.code === "string"
+      ? errObj.code
+      : typeof causeObj?.code === "string"
+        ? causeObj.code
+        : "";
+
+  const message = `${typeof errObj.message === "string" ? errObj.message : ""} ${
+    typeof causeObj?.message === "string" ? causeObj.message : ""
+  }`;
+
+  const isUndefinedColumn =
+    code === "42703" || /column\b.*\bdoes not exist/i.test(message);
+  if (!isUndefinedColumn) return false;
+
+  return /\bverifiedblue\b/i.test(message);
 }
 
 function logMissingBadgeColumnWarning(context: string): void {
@@ -581,6 +610,7 @@ type ExecuteGetProfileMainRow = {
   privacyComments: string | null;
   privacyFollowers: string | null;
   isVerified: boolean | null;
+  verifiedBlue: boolean | null;
   badgeH: boolean | null;
   badgeAdmin: boolean | null;
   badgeNexus: boolean | null;
@@ -602,6 +632,7 @@ type ExecuteGetProfileRefreshedRow = {
   privacyComments: string | null;
   privacyFollowers: string | null;
   isVerified: boolean | null;
+  verifiedBlue: boolean | null;
   badgeH: boolean | null;
   badgeAdmin: boolean | null;
   badgeNexus: boolean | null;
@@ -634,6 +665,7 @@ async function queryMainUserProfileRow(
         p."privacyFollowers",
         p."createdAt",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
         coalesce(p."badgeH", false) as "badgeH",
         coalesce(p."badgeAdmin", false) as "badgeAdmin",
         coalesce(p."badgeNexus", false) as "badgeNexus"
@@ -644,6 +676,39 @@ async function queryMainUserProfileRow(
     `;
     return rows[0];
   } catch (err) {
+    if (isMissingVerifiedBlueColumnError(err)) {
+      const rows = await sql<ExecuteGetProfileMainRow>`
+        select
+          u."name" as "userName",
+          u."email",
+          u."image" as "userImage",
+          u."createdAt" as "userCreatedAt",
+          p."nick",
+          p."bio",
+          p."favorites",
+          p."displayName",
+          p."avatarUrl",
+          p."bannerUrl",
+          p."accountType",
+          p."allowFollowers",
+          p."privacyLists",
+          p."privacyFavorites",
+          p."privacyHistory",
+          p."privacyComments",
+          p."privacyFollowers",
+          p."createdAt",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          coalesce(p."badgeH", false) as "badgeH",
+          coalesce(p."badgeAdmin", false) as "badgeAdmin",
+          coalesce(p."badgeNexus", false) as "badgeNexus"
+        from "user" u
+        left join "profile" p on p."userId" = u."id"
+        where u."id" = ${userId}
+        limit 1
+      `;
+      return rows[0];
+    }
     if (!isMissingBadgeColumnError(err)) throw err;
     logMissingBadgeColumnWarning("executeGetProfile:main");
     const rows = await sql<ExecuteGetProfileMainRow>`
@@ -667,6 +732,7 @@ async function queryMainUserProfileRow(
         p."privacyFollowers",
         p."createdAt",
         coalesce(p."isVerified", false) as "isVerified",
+        false as "verifiedBlue",
         false as "badgeH",
         false as "badgeAdmin",
         false as "badgeNexus"
@@ -701,6 +767,7 @@ async function queryRefreshedProfileRow(
         "privacyFollowers",
         "createdAt",
         coalesce("isVerified", false) as "isVerified",
+        coalesce("verifiedBlue", false) as "verifiedBlue",
         coalesce("badgeH", false) as "badgeH",
         coalesce("badgeAdmin", false) as "badgeAdmin",
         coalesce("badgeNexus", false) as "badgeNexus"
@@ -710,6 +777,34 @@ async function queryRefreshedProfileRow(
     `;
     return rows[0];
   } catch (err) {
+    if (isMissingVerifiedBlueColumnError(err)) {
+      const rows = await sql<ExecuteGetProfileRefreshedRow>`
+        select
+          "nick",
+          "bio",
+          "favorites",
+          "displayName",
+          "avatarUrl",
+          "bannerUrl",
+          "accountType",
+          "allowFollowers",
+          "privacyLists",
+          "privacyFavorites",
+          "privacyHistory",
+          "privacyComments",
+          "privacyFollowers",
+          "createdAt",
+          coalesce("isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          coalesce("badgeH", false) as "badgeH",
+          coalesce("badgeAdmin", false) as "badgeAdmin",
+          coalesce("badgeNexus", false) as "badgeNexus"
+        from "profile"
+        where "userId" = ${userId}
+        limit 1
+      `;
+      return rows[0];
+    }
     if (!isMissingBadgeColumnError(err)) throw err;
     logMissingBadgeColumnWarning("executeGetProfile:refreshed");
     const rows = await sql<ExecuteGetProfileRefreshedRow>`
@@ -729,6 +824,7 @@ async function queryRefreshedProfileRow(
         "privacyFollowers",
         "createdAt",
         coalesce("isVerified", false) as "isVerified",
+        false as "verifiedBlue",
         false as "badgeH",
         false as "badgeAdmin",
         false as "badgeNexus"
@@ -801,6 +897,7 @@ export async function executeGetProfile(
     privacyComments: (row?.privacyComments as SectionPrivacyLevel) || "public",
     privacyFollowers: (row?.privacyFollowers as SectionPrivacyLevel) || "public",
     isVerified: Boolean(row?.isVerified),
+    verifiedBlue: Boolean(row?.verifiedBlue),
     badgeH: Boolean(row?.badgeH),
     badgeAdmin: Boolean(row?.badgeAdmin),
     badgeNexus: Boolean(row?.badgeNexus),
@@ -836,6 +933,7 @@ type PublicProfileLookupRow = {
   image: string | null;
   bannerUrl: string | null;
   isVerified: boolean | null;
+  verifiedBlue: boolean | null;
   badgeH: boolean | null;
   badgeAdmin: boolean | null;
   badgeNexus: boolean | null;
@@ -866,6 +964,7 @@ async function queryPublicProfileByNick(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
         coalesce(p."badgeH", false) as "badgeH",
         coalesce(p."badgeAdmin", false) as "badgeAdmin",
         coalesce(p."badgeNexus", false) as "badgeNexus",
@@ -885,6 +984,38 @@ async function queryPublicProfileByNick(
     `;
     return rows[0];
   } catch (err) {
+    if (isMissingVerifiedBlueColumnError(err)) {
+      const rows = await sql<PublicProfileLookupRow>`
+        select
+          u."id" as "userId",
+          u."name" as "userName",
+          u."image" as "userImage",
+          coalesce(p."displayName", u."name") as "name",
+          p."nick",
+          p."bio",
+          coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+          nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          coalesce(p."badgeH", false) as "badgeH",
+          coalesce(p."badgeAdmin", false) as "badgeAdmin",
+          coalesce(p."badgeNexus", false) as "badgeNexus",
+          u."createdAt" as "userCreatedAt",
+          p."createdAt" as "profileCreatedAt",
+          p."accountType",
+          p."allowFollowers",
+          p."privacyLists",
+          p."privacyFavorites",
+          p."privacyHistory",
+          p."privacyComments",
+          p."privacyFollowers"
+        from "profile" p
+        inner join "user" u on u."id" = p."userId"
+        where lower(p."nick") = ${nick}
+        limit 1
+      `;
+      return rows[0];
+    }
     if (!isMissingBadgeColumnError(err)) throw err;
     logMissingBadgeColumnWarning("resolvePublicProfileRow:byNick");
     const rows = await sql<PublicProfileLookupRow>`
@@ -898,6 +1029,7 @@ async function queryPublicProfileByNick(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        false as "verifiedBlue",
         false as "badgeH",
         false as "badgeAdmin",
         false as "badgeNexus",
@@ -935,6 +1067,7 @@ async function queryPublicProfileByUserId(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
         coalesce(p."badgeH", false) as "badgeH",
         coalesce(p."badgeAdmin", false) as "badgeAdmin",
         coalesce(p."badgeNexus", false) as "badgeNexus",
@@ -954,6 +1087,38 @@ async function queryPublicProfileByUserId(
     `;
     return rows[0];
   } catch (err) {
+    if (isMissingVerifiedBlueColumnError(err)) {
+      const rows = await sql<PublicProfileLookupRow>`
+        select
+          u."id" as "userId",
+          u."name" as "userName",
+          u."image" as "userImage",
+          coalesce(p."displayName", u."name") as "name",
+          p."nick",
+          p."bio",
+          coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
+          nullif(trim(p."bannerUrl"), '') as "bannerUrl",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          coalesce(p."badgeH", false) as "badgeH",
+          coalesce(p."badgeAdmin", false) as "badgeAdmin",
+          coalesce(p."badgeNexus", false) as "badgeNexus",
+          u."createdAt" as "userCreatedAt",
+          p."createdAt" as "profileCreatedAt",
+          p."accountType",
+          p."allowFollowers",
+          p."privacyLists",
+          p."privacyFavorites",
+          p."privacyHistory",
+          p."privacyComments",
+          p."privacyFollowers"
+        from "user" u
+        left join "profile" p on p."userId" = u."id"
+        where u."id" = ${targetUserId}
+        limit 1
+      `;
+      return rows[0];
+    }
     if (!isMissingBadgeColumnError(err)) throw err;
     logMissingBadgeColumnWarning("resolvePublicProfileRow:byUserId");
     const rows = await sql<PublicProfileLookupRow>`
@@ -967,6 +1132,7 @@ async function queryPublicProfileByUserId(
         coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
         nullif(trim(p."bannerUrl"), '') as "bannerUrl",
         coalesce(p."isVerified", false) as "isVerified",
+        false as "verifiedBlue",
         false as "badgeH",
         false as "badgeAdmin",
         false as "badgeNexus",
@@ -1097,6 +1263,7 @@ function buildPublicUserProfile(params: {
     canViewComments: privacy.canViewComments,
     canViewFollowers: privacy.canViewFollowers,
     isVerified: Boolean(row.isVerified),
+    verifiedBlue: Boolean(row.verifiedBlue),
     badgeH: Boolean(row.badgeH),
     badgeAdmin: Boolean(row.badgeAdmin),
     badgeNexus: Boolean(row.badgeNexus),
@@ -1562,6 +1729,7 @@ export const getProfileFollowers =
           isFollowing: boolean;
           hasPendingRequest: boolean;
           isVerified: boolean;
+          verifiedBlue: boolean;
         }>`
           select
             u."id" as "userId",
@@ -1569,6 +1737,7 @@ export const getProfileFollowers =
             coalesce(p."displayName", u."name", 'Usuário') as "name",
             coalesce(p."avatarUrl", u."image") as "image",
             coalesce(p."isVerified", false) as "isVerified",
+            coalesce(p."verifiedBlue", false) as "verifiedBlue",
             exists (
               select 1
               from "user_follow" f
@@ -1588,7 +1757,46 @@ export const getProfileFollowers =
           where uf."followingId" = ${currentUserId}
           order by uf."createdAt" desc, uf."followerId" desc
           limit ${safeLimit} offset ${offset}
-        `,
+        `.catch((err) => {
+          if (!isMissingVerifiedBlueColumnError(err)) throw err;
+          return sql<{
+            userId: string;
+            nick: string | null;
+            name: string | null;
+            image: string | null;
+            isFollowing: boolean;
+            hasPendingRequest: boolean;
+            isVerified: boolean;
+            verifiedBlue: boolean;
+          }>`
+            select
+              u."id" as "userId",
+              coalesce(p."nick", u."id") as "nick",
+              coalesce(p."displayName", u."name", 'Usuário') as "name",
+              coalesce(p."avatarUrl", u."image") as "image",
+              coalesce(p."isVerified", false) as "isVerified",
+              false as "verifiedBlue",
+              exists (
+                select 1
+                from "user_follow" f
+                where f."followerId" = ${currentUserId}
+                  and f."followingId" = u."id"
+              ) as "isFollowing",
+              exists (
+                select 1
+                from "user_follow_request" r
+                where r."requesterId" = ${currentUserId}
+                  and r."targetId" = u."id"
+                  and r."status" = 'pending'
+              ) as "hasPendingRequest"
+            from "user_follow" uf
+            inner join "user" u on u."id" = uf."followerId"
+            left join "profile" p on p."userId" = u."id"
+            where uf."followingId" = ${currentUserId}
+            order by uf."createdAt" desc, uf."followerId" desc
+            limit ${safeLimit} offset ${offset}
+          `;
+        }),
       ]);
 
       const total = Number(countRows[0]?.count ?? "0");
@@ -1602,6 +1810,7 @@ export const getProfileFollowers =
         isFollowing: Boolean(row.isFollowing),
         hasPendingRequest: Boolean(row.hasPendingRequest),
         isVerified: Boolean(row.isVerified),
+        verifiedBlue: Boolean(row.verifiedBlue),
         followsOpenProfile: true,
         followsViewer: true,
       }));
@@ -1661,6 +1870,7 @@ export const getProfileFollowing =
           image: string | null;
           isFollowing: boolean;
           isVerified: boolean;
+          verifiedBlue: boolean;
           followsViewer: boolean;
         }>`
           select
@@ -1669,6 +1879,7 @@ export const getProfileFollowing =
             coalesce(p."displayName", u."name", 'Usuário') as "name",
             coalesce(p."avatarUrl", u."image") as "image",
             coalesce(p."isVerified", false) as "isVerified",
+            coalesce(p."verifiedBlue", false) as "verifiedBlue",
             true as "isFollowing",
             exists (
               select 1
@@ -1682,7 +1893,40 @@ export const getProfileFollowing =
           where uf."followerId" = ${currentUserId}
           order by uf."createdAt" desc, uf."followingId" desc
           limit ${safeLimit} offset ${offset}
-        `,
+        `.catch((err) => {
+          if (!isMissingVerifiedBlueColumnError(err)) throw err;
+          return sql<{
+            userId: string;
+            nick: string | null;
+            name: string | null;
+            image: string | null;
+            isFollowing: boolean;
+            isVerified: boolean;
+            verifiedBlue: boolean;
+            followsViewer: boolean;
+          }>`
+            select
+              u."id" as "userId",
+              coalesce(p."nick", u."id") as "nick",
+              coalesce(p."displayName", u."name", 'Usuário') as "name",
+              coalesce(p."avatarUrl", u."image") as "image",
+              coalesce(p."isVerified", false) as "isVerified",
+              false as "verifiedBlue",
+              true as "isFollowing",
+              exists (
+                select 1
+                from "user_follow" f
+                where f."followerId" = u."id"
+                  and f."followingId" = ${currentUserId}
+              ) as "followsViewer"
+            from "user_follow" uf
+            inner join "user" u on u."id" = uf."followingId"
+            left join "profile" p on p."userId" = u."id"
+            where uf."followerId" = ${currentUserId}
+            order by uf."createdAt" desc, uf."followingId" desc
+            limit ${safeLimit} offset ${offset}
+          `;
+        }),
       ]);
 
       const total = Number(countRows[0]?.count ?? "0");
@@ -1696,6 +1940,7 @@ export const getProfileFollowing =
         isFollowing: true,
         hasPendingRequest: false,
         isVerified: Boolean(row.isVerified),
+        verifiedBlue: Boolean(row.verifiedBlue),
         followsOpenProfile: Boolean(row.followsViewer),
         followsViewer: Boolean(row.followsViewer),
       }));
@@ -2451,6 +2696,7 @@ export async function executeGetPublicProfileFollowers(
       hasPendingRequest: boolean;
       isBlocked: boolean;
       isVerified: boolean;
+      verifiedBlue: boolean;
       followsViewer: boolean;
     }>`
       select
@@ -2459,6 +2705,7 @@ export async function executeGetPublicProfileFollowers(
         coalesce(p."displayName", u."name", 'Usuário') as "name",
         coalesce(p."avatarUrl", u."image") as "image",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
         (${viewerUserId}::text is not null and exists (
           select 1
           from "user_follow" f
@@ -2490,7 +2737,60 @@ export async function executeGetPublicProfileFollowers(
       where uf."followingId" = ${targetUserId}
       order by uf."createdAt" desc, uf."followerId" desc
       limit ${safeLimit} offset ${offset}
-    `,
+    `.catch((err) => {
+      if (!isMissingVerifiedBlueColumnError(err)) throw err;
+      return sql<{
+        userId: string;
+        nick: string | null;
+        name: string | null;
+        image: string | null;
+        isFollowing: boolean;
+        hasPendingRequest: boolean;
+        isBlocked: boolean;
+        isVerified: boolean;
+        verifiedBlue: boolean;
+        followsViewer: boolean;
+      }>`
+        select
+          u."id" as "userId",
+          coalesce(p."nick", u."id") as "nick",
+          coalesce(p."displayName", u."name", 'Usuário') as "name",
+          coalesce(p."avatarUrl", u."image") as "image",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = ${viewerUserId}
+              and f."followingId" = u."id"
+          )) as "isFollowing",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow_request" r
+            where r."requesterId" = ${viewerUserId}
+              and r."targetId" = u."id"
+              and r."status" = 'pending'
+          )) as "hasPendingRequest",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
+               or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
+          )) as "isBlocked",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = u."id"
+              and f."followingId" = ${viewerUserId}
+          )) as "followsViewer"
+        from "user_follow" uf
+        inner join "user" u on u."id" = uf."followerId"
+        left join "profile" p on p."userId" = u."id"
+        where uf."followingId" = ${targetUserId}
+        order by uf."createdAt" desc, uf."followerId" desc
+        limit ${safeLimit} offset ${offset}
+      `;
+    }),
   ]);
 
   const total = Number(countRows[0]?.count ?? "0");
@@ -2507,6 +2807,7 @@ export async function executeGetPublicProfileFollowers(
       hasPendingRequest: isBlocked ? false : Boolean(r.hasPendingRequest),
       isBlocked,
       isVerified: Boolean(r.isVerified),
+      verifiedBlue: Boolean(r.verifiedBlue),
       followsOpenProfile: true,
       followsViewer: isBlocked ? false : Boolean(r.followsViewer),
     };
@@ -2579,6 +2880,7 @@ export async function executeGetPublicProfileFollowing(
       hasPendingRequest: boolean;
       isBlocked: boolean;
       isVerified: boolean;
+      verifiedBlue: boolean;
       followsOpenProfile: boolean;
       followsViewer: boolean;
     }>`
@@ -2588,6 +2890,7 @@ export async function executeGetPublicProfileFollowing(
         coalesce(p."displayName", u."name", 'Usuário') as "name",
         coalesce(p."avatarUrl", u."image") as "image",
         coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
         (${viewerUserId}::text is not null and exists (
           select 1
           from "user_follow" f
@@ -2625,7 +2928,67 @@ export async function executeGetPublicProfileFollowing(
       where uf."followerId" = ${targetUserId}
       order by uf."createdAt" desc, uf."followingId" desc
       limit ${safeLimit} offset ${offset}
-    `,
+    `.catch((err) => {
+      if (!isMissingVerifiedBlueColumnError(err)) throw err;
+      return sql<{
+        userId: string;
+        nick: string | null;
+        name: string | null;
+        image: string | null;
+        isFollowing: boolean;
+        hasPendingRequest: boolean;
+        isBlocked: boolean;
+        isVerified: boolean;
+        verifiedBlue: boolean;
+        followsOpenProfile: boolean;
+        followsViewer: boolean;
+      }>`
+        select
+          u."id" as "userId",
+          coalesce(p."nick", u."id") as "nick",
+          coalesce(p."displayName", u."name", 'Usuário') as "name",
+          coalesce(p."avatarUrl", u."image") as "image",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = ${viewerUserId}
+              and f."followingId" = u."id"
+          )) as "isFollowing",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow_request" r
+            where r."requesterId" = ${viewerUserId}
+              and r."targetId" = u."id"
+              and r."status" = 'pending'
+          )) as "hasPendingRequest",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
+               or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
+          )) as "isBlocked",
+          exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = u."id"
+              and f."followingId" = ${targetUserId}
+          ) as "followsOpenProfile",
+          (${viewerUserId}::text is not null and exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = u."id"
+              and f."followingId" = ${viewerUserId}
+          )) as "followsViewer"
+        from "user_follow" uf
+        inner join "user" u on u."id" = uf."followingId"
+        left join "profile" p on p."userId" = u."id"
+        where uf."followerId" = ${targetUserId}
+        order by uf."createdAt" desc, uf."followingId" desc
+        limit ${safeLimit} offset ${offset}
+      `;
+    }),
   ]);
 
   const total = Number(countRows[0]?.count ?? "0");
@@ -2642,6 +3005,7 @@ export async function executeGetPublicProfileFollowing(
       hasPendingRequest: isBlocked ? false : Boolean(r.hasPendingRequest),
       isBlocked,
       isVerified: Boolean(r.isVerified),
+      verifiedBlue: Boolean(r.verifiedBlue),
       followsOpenProfile: Boolean(r.followsOpenProfile),
       followsViewer: isBlocked ? false : Boolean(r.followsViewer),
     };
@@ -3959,6 +4323,7 @@ export interface SearchUserItem {
   isFollowing: boolean;
   isOwner: boolean;
   isVerified?: boolean;
+  verifiedBlue?: boolean;
 }
 
 export const searchUsersSchema = z.object({
@@ -4002,6 +4367,7 @@ export async function executeSearchUsers(
         isFollowing: boolean;
         isOwner: boolean;
         isVerified: boolean;
+        verifiedBlue: boolean;
       }>`
         select
           u."id" as "userId",
@@ -4010,6 +4376,7 @@ export async function executeSearchUsers(
           coalesce(p."avatarUrl", u."image") as "avatarUrl",
           coalesce(p."accountType", 'public') as "accountType",
           coalesce(p."isVerified", false) as "isVerified",
+          coalesce(p."verifiedBlue", false) as "verifiedBlue",
           exists (
             select 1 from "user_follow" f
             where f."followerId" = ${viewerUserId}
@@ -4039,7 +4406,58 @@ export async function executeSearchUsers(
           u."id" asc
         limit ${limit}
         offset ${offset}
-      `
+      `.catch((err) => {
+        if (!isMissingVerifiedBlueColumnError(err)) throw err;
+        return sql<{
+          userId: string;
+          nick: string | null;
+          displayName: string | null;
+          avatarUrl: string | null;
+          accountType: string;
+          isFollowing: boolean;
+          isOwner: boolean;
+          isVerified: boolean;
+          verifiedBlue: boolean;
+        }>`
+          select
+            u."id" as "userId",
+            coalesce(p."nick", u."id") as "nick",
+            coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
+            coalesce(p."avatarUrl", u."image") as "avatarUrl",
+            coalesce(p."accountType", 'public') as "accountType",
+            coalesce(p."isVerified", false) as "isVerified",
+            false as "verifiedBlue",
+            exists (
+              select 1 from "user_follow" f
+              where f."followerId" = ${viewerUserId}
+                and f."followingId" = u."id"
+            ) as "isFollowing",
+            (u."id" = ${viewerUserId}) as "isOwner"
+          from "user" u
+          left join "profile" p on p."userId" = u."id"
+          where (
+              p."nick" ilike ${searchPattern} escape '\\'
+              or p."displayName" ilike ${searchPattern} escape '\\'
+              or u."name" ilike ${searchPattern} escape '\\'
+              or u."id" ilike ${searchPattern} escape '\\'
+              or lower(u."id") = lower(${cleanQuery})
+            )
+            and not exists (
+              select 1 from "user_block" ub
+              where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
+                 or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
+            )
+          order by
+            case
+              when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
+              else 1
+            end asc,
+            lower(coalesce(p."nick", u."name", u."id")) asc,
+            u."id" asc
+          limit ${limit}
+          offset ${offset}
+        `;
+      })
     : await sql<{
         userId: string;
         nick: string | null;
@@ -4049,6 +4467,7 @@ export async function executeSearchUsers(
         isFollowing: boolean;
         isOwner: boolean;
         isVerified: boolean;
+        verifiedBlue: boolean;
       }>`
         select
           u."id" as "userId",
@@ -4057,6 +4476,7 @@ export async function executeSearchUsers(
           coalesce(p."avatarUrl", u."image") as "avatarUrl",
           coalesce(p."accountType", 'public') as "accountType",
           coalesce(p."isVerified", false) as "isVerified",
+          coalesce(p."verifiedBlue", false) as "verifiedBlue",
           false as "isFollowing",
           false as "isOwner"
         from "user" u
@@ -4077,7 +4497,49 @@ export async function executeSearchUsers(
           u."id" asc
         limit ${limit}
         offset ${offset}
-      `;
+      `.catch((err) => {
+        if (!isMissingVerifiedBlueColumnError(err)) throw err;
+        return sql<{
+          userId: string;
+          nick: string | null;
+          displayName: string | null;
+          avatarUrl: string | null;
+          accountType: string;
+          isFollowing: boolean;
+          isOwner: boolean;
+          isVerified: boolean;
+          verifiedBlue: boolean;
+        }>`
+          select
+            u."id" as "userId",
+            coalesce(p."nick", u."id") as "nick",
+            coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
+            coalesce(p."avatarUrl", u."image") as "avatarUrl",
+            coalesce(p."accountType", 'public') as "accountType",
+            coalesce(p."isVerified", false) as "isVerified",
+            false as "verifiedBlue",
+            false as "isFollowing",
+            false as "isOwner"
+          from "user" u
+          left join "profile" p on p."userId" = u."id"
+          where (
+              p."nick" ilike ${searchPattern} escape '\\'
+              or p."displayName" ilike ${searchPattern} escape '\\'
+              or u."name" ilike ${searchPattern} escape '\\'
+              or u."id" ilike ${searchPattern} escape '\\'
+              or lower(u."id") = lower(${cleanQuery})
+            )
+          order by
+            case
+              when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
+              else 1
+            end asc,
+            lower(coalesce(p."nick", u."name", u."id")) asc,
+            u."id" asc
+          limit ${limit}
+          offset ${offset}
+        `;
+      });
 
   return rows.map((r) => ({
     userId: r.userId,
@@ -4088,6 +4550,7 @@ export async function executeSearchUsers(
     isFollowing: Boolean(r.isFollowing),
     isOwner: Boolean(r.isOwner),
     isVerified: Boolean(r.isVerified),
+    verifiedBlue: Boolean(r.verifiedBlue),
   }));
 }
 

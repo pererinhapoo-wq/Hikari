@@ -1,0 +1,642 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import React from "react";
+import { renderToString } from "react-dom/server";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+} from "@tanstack/react-router";
+
+import { getSql, type Sql } from "./db";
+import { resolveVerifiedPresentation, PERERINHA_USER_ID } from "./identity/pererinha";
+import {
+  executeGetAccountProfileBundle,
+  executeGetProfile,
+  executeGetPublicProfile,
+  executeGetPublicProfileBundle,
+  executeGetPublicProfileFollowers,
+  executeGetPublicProfileFollowing,
+  executeSearchUsers,
+  executeSetUserBadge,
+} from "./profile.functions";
+import {
+  BlueVerifiedError,
+  VERIFIED_BLUE_LOG_KEY_PREFIX,
+  executeSetBlueVerified,
+  isMissingVerifiedBlueColumnError,
+  listVerifiedBlueAuditLogs,
+} from "./verified-badge.server";
+import { loadAllSettingsFromDb } from "./settings/settings.server";
+import {
+  handleAdminUsersPatch,
+  queryAdminUsersFromDb,
+} from "../routes/api/admin/users";
+import { VerifiedBadge } from "../components/ui/VerifiedBadge";
+import { UserBadges } from "../components/ui/UserBadges";
+import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
+import { ProfileConnectionsModal } from "../components/profile/ProfileConnectionsModal";
+
+describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", () => {
+  it("1. Pererinha receives exclusively the metallic amethyst purple presentation (#A855F7) strictly by pererinha_id", () => {
+    assert.equal(
+      resolveVerifiedPresentation({ userId: PERERINHA_USER_ID, verifiedBlue: false }),
+      "pererinha",
+    );
+    assert.equal(
+      resolveVerifiedPresentation({ userId: PERERINHA_USER_ID, verifiedBlue: true }),
+      "pererinha",
+    );
+    // Nickname/email/imposter IDs NEVER receive Pererinha presentation
+    assert.equal(
+      resolveVerifiedPresentation({ userId: "pererinha", verifiedBlue: false }),
+      "none",
+    );
+    assert.equal(
+      resolveVerifiedPresentation({ userId: "pererinha", verifiedBlue: true }),
+      "blue",
+    );
+
+    const pererinhaSvgHtml = renderToString(
+      React.createElement(VerifiedBadge, {
+        userId: "pererinha_id",
+        verifiedBlue: false,
+        size: "lg",
+      }),
+    );
+    assert.match(pererinhaSvgHtml, /data-verified-badge="pererinha"/);
+    assert.match(pererinhaSvgHtml, /data-verified-animated="false"/);
+    assert.match(pererinhaSvgHtml, /#A855F7/i);
+    assert.match(pererinhaSvgHtml, /#cbd5e1/i);
+    assert.match(pererinhaSvgHtml, /hikari-verified-pererinha-svg/);
+    assert.doesNotMatch(pererinhaSvgHtml, /hikari-verified-blue-sheen/);
+    assert.doesNotMatch(pererinhaSvgHtml, /\/assets\/badges\//);
+    assert.doesNotMatch(pererinhaSvgHtml, /animate-spin|animate-bounce|animate-pulse/);
+
+    const pererinhaHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Matheus Pererinha",
+        nick: "pererinha",
+        bio: "Criador do Hikari Animes.",
+        image: null,
+        isOwner: false,
+        followersCount: 10,
+        followingCount: 2,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "pererinha_id",
+        email: "pererinhapoo@gmail.com",
+        verifiedBlue: false,
+      }),
+    );
+    assert.match(pererinhaHeaderHtml, /data-pererinha-identity="true"/);
+    assert.match(pererinhaHeaderHtml, /data-pererinha-crown="stationary"/);
+    assert.equal(
+      (pererinhaHeaderHtml.match(/data-verified-badge="pererinha"/g) ?? []).length,
+      1,
+    );
+    assert.doesNotMatch(pererinhaHeaderHtml, /data-verified-badge="blue"/);
+    assert.doesNotMatch(pererinhaHeaderHtml, /\/assets\/badges\//);
+
+    // Imposter named "Pererinha" with email pererinhapoo@gmail.com MUST NOT receive purple badge
+    const imposterHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Pererinha",
+        nick: "Pererinha",
+        bio: "Tentativa de imitação",
+        image: null,
+        isOwner: false,
+        followersCount: 0,
+        followingCount: 0,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "user_imposter_01",
+        email: "pererinhapoo@gmail.com",
+        verifiedBlue: false,
+      }),
+    );
+    assert.doesNotMatch(imposterHeaderHtml, /data-verified-badge="pererinha"/);
+    assert.doesNotMatch(imposterHeaderHtml, /data-verified-badge="blue"/);
+  });
+
+  it("2. Selected user receives animated metallic blue verified badge without spin/shake/pulse", () => {
+    assert.equal(
+      resolveVerifiedPresentation({ userId: "selected_member_1", verifiedBlue: true }),
+      "blue",
+    );
+
+    const blueSvgHtml = renderToString(
+      React.createElement(VerifiedBadge, {
+        userId: "selected_member_1",
+        verifiedBlue: true,
+        size: "lg",
+      }),
+    );
+    assert.match(blueSvgHtml, /data-verified-badge="blue"/);
+    assert.match(blueSvgHtml, /data-verified-animated="true"/);
+    assert.match(blueSvgHtml, /hikari-badge-slot/);
+    assert.match(blueSvgHtml, /hikari-verified-blue-svg/);
+    assert.match(blueSvgHtml, /hikari-verified-blue-sheen/);
+    assert.match(blueSvgHtml, /#38bdf8/i);
+    assert.match(blueSvgHtml, /#0284c7/i);
+    assert.doesNotMatch(blueSvgHtml, /#A855F7/i);
+    assert.doesNotMatch(blueSvgHtml, /animate-spin|animate-bounce|animate-pulse/);
+
+    const selectedHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Membro Selecionado",
+        nick: "membro_azul",
+        bio: "Perfil selecionado",
+        image: null,
+        isOwner: false,
+        followersCount: 5,
+        followingCount: 3,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "selected_member_1",
+        verifiedBlue: true,
+      }),
+    );
+    assert.equal(
+      (selectedHeaderHtml.match(/data-verified-badge="blue"/g) ?? []).length,
+      1,
+    );
+    assert.doesNotMatch(selectedHeaderHtml, /data-verified-badge="pererinha"/);
+  });
+
+  it("3. Non-selected user receives no verified badge (even if legacy isVerified=true)", async () => {
+    assert.equal(
+      resolveVerifiedPresentation({ userId: "regular_member_1", verifiedBlue: false }),
+      "none",
+    );
+    assert.equal(
+      resolveVerifiedPresentation({ userId: "regular_member_1", verifiedBlue: null }),
+      "none",
+    );
+
+    const emptyVerifiedHtml = renderToString(
+      React.createElement(VerifiedBadge, {
+        userId: "regular_member_1",
+        verifiedBlue: false,
+        size: "lg",
+      }),
+    );
+    assert.equal(emptyVerifiedHtml, "");
+
+    const regularHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Membro Comum",
+        nick: "membro_comum",
+        bio: "Sem verificado",
+        image: null,
+        isOwner: false,
+        followersCount: 1,
+        followingCount: 1,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "regular_member_1",
+        isVerified: true,
+        verifiedBlue: false,
+      }),
+    );
+    assert.doesNotMatch(regularHeaderHtml, /data-verified-badge/);
+    assert.doesNotMatch(regularHeaderHtml, /hikari-verified-blue-sheen/);
+    assert.doesNotMatch(regularHeaderHtml, /#A855F7/i);
+
+    const modalElement = React.createElement(ProfileConnectionsModal, {
+      isOpen: true,
+      activeTab: "followers",
+      onTabChange: () => {},
+      followers: [
+        {
+          userId: "pererinha_id",
+          nick: "pererinha",
+          name: "Matheus Pererinha",
+          image: null,
+          isFollowing: false,
+          verifiedBlue: false,
+        },
+        {
+          userId: "selected_member_1",
+          nick: "membro_azul",
+          name: "Membro Azul",
+          image: null,
+          isFollowing: false,
+          verifiedBlue: true,
+        },
+        {
+          userId: "regular_member_1",
+          nick: "membro_comum",
+          name: "Membro Comum",
+          image: null,
+          isFollowing: false,
+          verifiedBlue: false,
+        },
+      ],
+      following: [],
+      followersCount: 3,
+      followingCount: 0,
+      loading: false,
+      onClose: () => {},
+    });
+    const rootRoute = createRootRoute({
+      component: () => modalElement,
+    });
+    const router = createRouter({
+      routeTree: rootRoute,
+      history: createMemoryHistory({ initialEntries: ["/"] }),
+    });
+    await router.load();
+    const connectionsHtml = renderToString(
+      React.createElement(RouterProvider, { router }),
+    );
+    assert.equal(
+      (connectionsHtml.match(/data-verified-badge="pererinha"/g) ?? []).length,
+      1,
+    );
+    assert.equal(
+      (connectionsHtml.match(/data-verified-badge="blue"/g) ?? []).length,
+      1,
+    );
+  });
+
+  it("4, 5, 6, 7 & 8. Grants/revokes blue verified via authorized server operation with DB persistence, audit log, idempotency, strict permissions, Pererinha protection, and badge isolation", async () => {
+    const sql = await getSql();
+    const adminId = "vb_test_admin_1";
+    const targetId = "vb_test_target_1";
+    const commonId = "vb_test_common_1";
+    const followerId = "vb_test_follower_1";
+
+    // Limpeza prévia
+    await sql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
+    await sql`delete from "profile" where "userId" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
+    await sql`delete from "user" where "id" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
+    await sql.query(
+      `delete from "admin_settings" where "key" like $1 and "value" like $2`,
+      [`${VERIFIED_BLUE_LOG_KEY_PREFIX}%`, `%${targetId}%`],
+    );
+
+    await sql`
+      insert into "user" ("id", "name", "email", "emailVerified")
+      values
+        (${adminId}, 'Admin Verifier', 'vb-admin@hikari.test', true),
+        (${targetId}, 'Target User', 'vb-target@hikari.test', true),
+        (${commonId}, 'Common With Visual Admin', 'vb-common@hikari.test', true),
+        (${followerId}, 'Follower User', 'vb-follower@hikari.test', true)
+    `;
+
+    await sql`
+      insert into "profile" ("userId", "nick", "displayName", "role", "isVerified", "verifiedBlue", "badgeH", "badgeAdmin", "badgeNexus", "accountType")
+      values
+        (${adminId}, 'vb_admin_user', 'Admin Verifier', 'admin', false, false, false, false, false, 'public'),
+        (${targetId}, 'vb_target_user', 'Target User', 'user', false, false, false, false, false, 'public'),
+        (${commonId}, 'vb_common_user', 'Common With Visual Admin', 'user', false, false, false, true, false, 'public'),
+        (${followerId}, 'vb_follower_user', 'Follower User', 'user', false, false, false, false, false, 'public')
+    `;
+
+    await sql`
+      insert into "user_follow" ("followerId", "followingId")
+      values (${followerId}, ${targetId}), (${targetId}, ${followerId})
+    `;
+
+    try {
+      // Snapshot inicial do Pererinha oficial
+      const pererinhaBefore = await executeGetProfile(sql, PERERINHA_USER_ID);
+      assert.equal(pererinhaBefore.verifiedBlue, false);
+      assert.equal(pererinhaBefore.isVerified, true);
+
+      // (6a) Usuário comum (inclusive com badgeAdmin visual = true, mas role = 'user') NÃO pode conceder selo
+      await assert.rejects(
+        () =>
+          executeSetBlueVerified(
+            sql,
+            { userId: commonId, email: "vb-common@hikari.test" },
+            { targetUserId: targetId, enabled: true },
+          ),
+        (err: unknown) =>
+          err instanceof BlueVerifiedError &&
+          err.status === 403 &&
+          /Acesso negado/.test(err.message),
+      );
+
+      // (6b) Usuário fallback local dev-user NÃO pode conceder selo
+      await assert.rejects(
+        () =>
+          executeSetBlueVerified(
+            sql,
+            { userId: "dev-user", email: "dev@example.com" },
+            { targetUserId: targetId, enabled: true },
+          ),
+        (err: unknown) => err instanceof BlueVerifiedError && err.status === 403,
+      );
+
+      // (6c) Chamada direta HTTP ao endpoint PATCH /api/admin/users sem sessão autorizada é rejeitada (401/403)
+      const unauthRes = await handleAdminUsersPatch(
+        new Request("http://localhost:3000/api/admin/users", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ userId: targetId, verifiedBlue: true }),
+        }),
+        { assertSameSite: () => {} },
+      );
+      assert.ok(unauthRes.status === 401 || unauthRes.status === 403);
+
+      // (6d) Mesmo um administrador autorizado NÃO pode alterar/conceder/remover o selo do Pererinha
+      await assert.rejects(
+        () =>
+          executeSetBlueVerified(
+            sql,
+            { userId: adminId, email: "vb-admin@hikari.test" },
+            { targetUserId: PERERINHA_USER_ID, enabled: true },
+          ),
+        (err: unknown) =>
+          err instanceof BlueVerifiedError &&
+          err.status === 403 &&
+          /Pererinha/i.test(err.message),
+      );
+      await assert.rejects(
+        () =>
+          executeSetBlueVerified(
+            sql,
+            { userId: adminId, email: "vb-admin@hikari.test" },
+            { targetUserId: PERERINHA_USER_ID, enabled: false },
+          ),
+        (err: unknown) => err instanceof BlueVerifiedError && err.status === 403,
+      );
+
+      // (7a) Conceder H e HIKARI NEXUS ao usuário alvo antes para provar preservação
+      await executeSetUserBadge(
+        sql,
+        { userId: adminId },
+        { targetUserId: targetId, badge: "H", enabled: true },
+      );
+      await executeSetUserBadge(
+        sql,
+        { userId: adminId },
+        { targetUserId: targetId, badge: "NEXUS", enabled: true },
+      );
+
+      // (4 & 5) Administrador autorizado concede selo azul ao usuário selecionado
+      const grantRes = await executeSetBlueVerified(
+        sql,
+        { userId: adminId, email: "vb-admin@hikari.test", name: "Admin Verifier" },
+        { targetUserId: targetId, enabled: true },
+      );
+      assert.equal(grantRes.ok, true);
+      assert.equal(grantRes.verifiedBlue, true);
+      assert.equal(grantRes.changed, true);
+
+      // Idempotência: conceder novamente não gera alteração duplicada nem segundo log
+      const grantIdempotentRes = await executeSetBlueVerified(
+        sql,
+        { userId: adminId, email: "vb-admin@hikari.test" },
+        { targetUserId: targetId, enabled: true },
+      );
+      assert.equal(grantIdempotentRes.ok, true);
+      assert.equal(grantIdempotentRes.verifiedBlue, true);
+      assert.equal(grantIdempotentRes.changed, false);
+
+      // Persistência nas consultas de perfil, busca, seguidores/seguindo e painel admin
+      const ownProfile = await executeGetProfile(sql, targetId);
+      assert.equal(ownProfile.verifiedBlue, true);
+      const roleRows = await sql<{ role: string }>`
+        select "role" from "profile" where "userId" = ${targetId}
+      `;
+      assert.equal(roleRows[0]?.role, "user");
+      // (7b) Selos H, ADMIN, HIKARI NEXUS preservados integralmente
+      assert.equal(ownProfile.badgeH, true);
+      assert.equal(ownProfile.badgeAdmin, false);
+      assert.equal(ownProfile.badgeNexus, true);
+
+      const pubProfile = await executeGetPublicProfile(sql, "vb_target_user", null);
+      assert.equal(pubProfile.verifiedBlue, true);
+      assert.equal(pubProfile.badgeH, true);
+      assert.equal(pubProfile.badgeNexus, true);
+
+      const pubBundle = await executeGetPublicProfileBundle(sql, "vb_target_user", null);
+      assert.equal(pubBundle.profile.verifiedBlue, true);
+
+      const searchResults = await executeSearchUsers(sql, null, {
+        query: "vb_target_user",
+      });
+      const searchedTarget = searchResults.find((u) => u.userId === targetId);
+      assert.equal(searchedTarget?.verifiedBlue, true);
+
+      const followersOfFollower = await executeGetPublicProfileFollowers(
+        sql,
+        followerId,
+        null,
+      );
+      assert.equal(
+        followersOfFollower.find((f) => f.userId === targetId)?.verifiedBlue,
+        true,
+      );
+
+      const followingOfFollower = await executeGetPublicProfileFollowing(
+        sql,
+        followerId,
+        null,
+      );
+      assert.equal(
+        followingOfFollower.find((f) => f.userId === targetId)?.verifiedBlue,
+        true,
+      );
+
+      const adminListAfterGrant = await queryAdminUsersFromDb(sql, {
+        search: "vb_target_user",
+        callerAdminId: adminId,
+      });
+      const targetRow = adminListAfterGrant.users.find((u) => u.id === targetId);
+      assert.equal(targetRow?.verifiedBlue, true);
+      const verifiedCountAfterGrant = adminListAfterGrant.stats.totalVerified;
+      assert.ok(verifiedCountAfterGrant >= 2); // Pererinha + target
+
+      // (8) Pererinha oficial permanece completamente intacto
+      const pererinhaAfterGrant = await executeGetProfile(sql, PERERINHA_USER_ID);
+      assert.equal(pererinhaAfterGrant.verifiedBlue, false);
+      assert.equal(pererinhaAfterGrant.isVerified, true);
+      assert.equal(pererinhaAfterGrant.badgeH, pererinhaBefore.badgeH);
+      assert.equal(pererinhaAfterGrant.badgeAdmin, pererinhaBefore.badgeAdmin);
+      assert.equal(pererinhaAfterGrant.badgeNexus, pererinhaBefore.badgeNexus);
+
+      // (4b) Retirar selo azul
+      const revokeRes = await executeSetBlueVerified(
+        sql,
+        { userId: adminId, email: "vb-admin@hikari.test", name: "Admin Verifier" },
+        { targetUserId: targetId, enabled: false },
+      );
+      assert.equal(revokeRes.ok, true);
+      assert.equal(revokeRes.verifiedBlue, false);
+      assert.equal(revokeRes.changed, true);
+
+      const ownProfileAfterRevoke = await executeGetProfile(sql, targetId);
+      assert.equal(ownProfileAfterRevoke.verifiedBlue, false);
+      assert.equal(ownProfileAfterRevoke.badgeH, true);
+      assert.equal(ownProfileAfterRevoke.badgeAdmin, false);
+      assert.equal(ownProfileAfterRevoke.badgeNexus, true);
+
+      const adminListAfterRevoke = await queryAdminUsersFromDb(sql, {
+        search: "vb_target_user",
+        callerAdminId: adminId,
+      });
+      assert.equal(adminListAfterRevoke.stats.totalVerified, verifiedCountAfterGrant - 1);
+
+      // Auditoria gravou exatamente 1 grant e 1 revoke (sem duplicar no idempotente)
+      const allLogs = await listVerifiedBlueAuditLogs(sql, 50);
+      const targetLogs = allLogs.filter((l) => l.targetUserId === targetId);
+      assert.equal(targetLogs.length, 2);
+      assert.equal(targetLogs[0]?.action, "revoke");
+      assert.equal(targetLogs[1]?.action, "grant");
+
+      // Chaves de auditoria não vazam nas configurações públicas
+      const settings = await loadAllSettingsFromDb();
+      assert.equal(
+        Object.keys(settings).some((k) => k.startsWith(VERIFIED_BLUE_LOG_KEY_PREFIX)),
+        false,
+      );
+
+      // Fallback SQLSTATE 42703 caso verifiedBlue ainda não exista
+      const pre0054Sql = ((strings: TemplateStringsArray, ...values: unknown[]) =>
+        sql(strings, ...values)) as unknown as Sql;
+      pre0054Sql.query = (queryText: string, params?: unknown[]) => {
+        if (/p\."verifiedBlue"/i.test(queryText)) {
+          const err = new Error('column p."verifiedBlue" does not exist') as Error & {
+            code?: string;
+          };
+          err.code = "42703";
+          return Promise.reject(err);
+        }
+        return sql.query(queryText, params);
+      };
+      assert.equal(
+        isMissingVerifiedBlueColumnError(
+          Object.assign(new Error('column p."verifiedBlue" does not exist'), {
+            code: "42703",
+          }),
+        ),
+        true,
+      );
+      const fallbackBundle = await executeGetAccountProfileBundle(pre0054Sql, targetId);
+      assert.equal(fallbackBundle.profile.verifiedBlue, false);
+      assert.equal(fallbackBundle.profile.badgeH, true);
+      const fallbackAdminList = await queryAdminUsersFromDb(pre0054Sql, {
+        search: "vb_target_user",
+        callerAdminId: adminId,
+      });
+      assert.equal(
+        fallbackAdminList.users.find((u) => u.id === targetId)?.verifiedBlue,
+        false,
+      );
+    } finally {
+      await sql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
+      await sql`delete from "profile" where "userId" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
+      await sql`delete from "user" where "id" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
+      await sql.query(
+        `delete from "admin_settings" where "key" like $1 and "value" like $2`,
+        [`${VERIFIED_BLUE_LOG_KEY_PREFIX}%`, `%${targetId}%`],
+      );
+    }
+  });
+
+  it("7 & 9. Preserves H/ADMIN/NEXUS badges CSS & SVG and respects prefers-reduced-motion", () => {
+    // UserBadges renderiza exatamente os selos H, ADMIN e HIKARI NEXUS inalterados
+    const badgesHtml = renderToString(
+      React.createElement(UserBadges, {
+        badgeH: true,
+        badgeAdmin: true,
+        badgeNexus: true,
+      }),
+    );
+    assert.match(badgesHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.match(badgesHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    assert.match(badgesHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+
+    // Perfil com selo azul + H/ADMIN/NEXUS exibe ambos lado a lado sem interferência
+    const combinedHeaderHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Membro Completo",
+        nick: "membro_completo",
+        bio: "Com verificado azul e selos H/ADMIN/NEXUS",
+        image: null,
+        isOwner: false,
+        followersCount: 12,
+        followingCount: 8,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "member_with_all",
+        verifiedBlue: true,
+        badgeH: true,
+        badgeAdmin: true,
+        badgeNexus: true,
+      }),
+    );
+    assert.equal(
+      (combinedHeaderHtml.match(/data-verified-badge="blue"/g) ?? []).length,
+      1,
+    );
+    assert.match(combinedHeaderHtml, /\/assets\/badges\/h-emblem\.webp/);
+    assert.match(combinedHeaderHtml, /\/assets\/badges\/admin-diamond\.webp/);
+    assert.match(combinedHeaderHtml, /\/assets\/badges\/nexus-emblem\.webp/);
+
+    // Verifica CSS de prefers-reduced-motion para .hikari-verified-blue-sheen sem rotação/shake/escala
+    const css = fs.readFileSync(
+      path.resolve(process.cwd(), "src/styles.css"),
+      "utf8",
+    );
+    const verifiedCssStart = css.indexOf(
+      "HIKARI — SELOS DE VERIFICADO (PERERINHA EXCLUSIVO & AZUL)",
+    );
+    const verifiedCssEnd = css.indexOf(
+      "HIKARI — ANIMAÇÃO DE BORDAS DOS BOTÕES DE SELOS",
+    );
+    assert.ok(verifiedCssStart !== -1 && verifiedCssEnd > verifiedCssStart);
+    const verifiedCssBlock = css.slice(verifiedCssStart, verifiedCssEnd);
+
+    assert.match(verifiedCssBlock, /@keyframes hikariVerifiedBlueSheen/);
+    assert.match(verifiedCssBlock, /\.hikari-verified-blue-sheen/);
+    assert.match(verifiedCssBlock, /prefers-reduced-motion:\s*reduce/);
+    assert.match(verifiedCssBlock, /animation:\s*none\s*!important/);
+    assert.doesNotMatch(verifiedCssBlock, /rotate\(|scale\(/);
+  });
+
+  it("10. Keeps mobile layout, admin controls, confirmation modal, and non-duplicated badge slots responsive", () => {
+    const headerHtml = renderToString(
+      React.createElement(ProfileIdentityHeader, {
+        name: "Membro Responsivo Com Nome Bem Longo",
+        nick: "membro_responsivo",
+        bio: "Bio",
+        image: null,
+        isOwner: false,
+        followersCount: 0,
+        followingCount: 0,
+        favorites: [],
+        onOpenFollowers: () => {},
+        onOpenFollowing: () => {},
+        userId: "responsive_user_1",
+        verifiedBlue: true,
+      }),
+    );
+    // Container usa flex-wrap e VerifiedBadge usa classes responsivas sem causar quebra horizontal
+    assert.match(headerHtml, /flex flex-wrap items-center gap-2\.5/);
+    assert.match(headerHtml, /size-\[22px\] sm:size-6/);
+
+    // Verifica que admin.users.tsx possui controles mobile + desktop + confirmação + proteção ao Pererinha
+    const adminUsersSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/routes/admin.users.tsx"),
+      "utf8",
+    );
+    assert.match(adminUsersSource, /AdminUserMobileCard/);
+    assert.match(adminUsersSource, /AdminUserDesktopRow/);
+    assert.match(adminUsersSource, /verified-blue-confirm-dialog/);
+    assert.match(adminUsersSource, /!isOfficialPererinha/);
+    assert.match(adminUsersSource, /invalidatePublicProfileCacheByUserId/);
+  });
+});

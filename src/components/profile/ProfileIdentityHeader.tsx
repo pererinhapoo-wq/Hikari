@@ -1,6 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  BadgeCheck,
   Camera,
   Check,
   Clock,
@@ -18,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { PererinhaIdentity } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
+import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 
 type ManageableBadge = "H" | "ADMIN" | "NEXUS";
 
@@ -48,6 +48,7 @@ export interface ProfileIdentityHeaderProps {
   onOpenFollowing: () => void;
   onOpenRequests?: () => void;
   isVerified?: boolean;
+  verifiedBlue?: boolean;
   badgeH?: boolean;
   badgeAdmin?: boolean;
   badgeNexus?: boolean;
@@ -80,7 +81,8 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
   onOpenFollowers,
   onOpenFollowing,
   onOpenRequests,
-  isVerified = false,
+  isVerified: _isVerified = false,
+  verifiedBlue = false,
   badgeH = false,
   badgeAdmin = false,
   badgeNexus = false,
@@ -566,6 +568,11 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 <h1 className="m-0 flex items-center leading-none max-w-full">
                   <PererinhaIdentity size="lg" animated />
                 </h1>
+                <VerifiedBadge
+                  userId={userId}
+                  verifiedBlue={verifiedBlue}
+                  size="lg"
+                />
                 {(badgeH || badgeAdmin || badgeNexus) && (
                   <UserBadges
                     badgeH={badgeH}
@@ -579,16 +586,16 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 <h1 className="font-sans text-2xl sm:text-3xl font-bold tracking-tight text-white leading-tight">
                   {name || nick || "Membro do Hikari"}
                 </h1>
+                <VerifiedBadge
+                  userId={userId}
+                  verifiedBlue={verifiedBlue}
+                  size="lg"
+                />
                 <UserBadges
                   badgeH={badgeH}
                   badgeAdmin={badgeAdmin}
                   badgeNexus={badgeNexus}
                 />
-                {isVerified && (
-                  <span title="Perfil Verificado">
-                    <BadgeCheck className="size-5 sm:size-5.5 text-violet-400 fill-violet-500/20" />
-                  </span>
-                )}
               </>
             )}
           </div>

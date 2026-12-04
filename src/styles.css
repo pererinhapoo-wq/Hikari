@@ -2312,6 +2312,54 @@ button, a, [role="button"] {
 }
 
 /* =========================================================
+   HIKARI — SELOS DE VERIFICADO (PERERINHA EXCLUSIVO & AZUL)
+   ========================================================= */
+
+@keyframes hikariVerifiedBlueSheen {
+  0% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  5% {
+    opacity: 0.92;
+  }
+  24% {
+    opacity: 0.92;
+  }
+  29%, 100% {
+    transform: translate3d(44px, 0, 0);
+    opacity: 0;
+  }
+}
+
+.hikari-verified-pererinha-svg {
+  filter:
+    drop-shadow(0 1.5px 2.5px rgba(10, 3, 24, 0.85))
+    drop-shadow(0 0 3.5px rgba(168, 85, 247, 0.36));
+}
+
+.hikari-verified-blue-svg {
+  filter:
+    drop-shadow(0 1.5px 2.5px rgba(2, 12, 30, 0.85))
+    drop-shadow(0 0 4px rgba(56, 189, 248, 0.48));
+}
+
+.hikari-verified-blue-sheen {
+  opacity: 0;
+  animation: hikariVerifiedBlueSheen 6.5s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hikari-verified-blue-sheen {
+    animation: none !important;
+    opacity: 0 !important;
+    display: none !important;
+    will-change: auto !important;
+  }
+}
+
+/* =========================================================
    HIKARI — ANIMAÇÃO DE BORDAS DOS BOTÕES DE SELOS
    ========================================================= */
 

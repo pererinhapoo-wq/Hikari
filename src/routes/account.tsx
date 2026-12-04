@@ -1652,6 +1652,7 @@ function AccountProfile() {
           bannerUrl={profile?.bannerUrl || null}
           accountType={profile?.accountType}
           isVerified={Boolean(profile?.isVerified)}
+          verifiedBlue={Boolean(profile?.verifiedBlue)}
           badgeH={Boolean(profile?.badgeH)}
           badgeAdmin={Boolean(profile?.badgeAdmin)}
           badgeNexus={Boolean(profile?.badgeNexus)}

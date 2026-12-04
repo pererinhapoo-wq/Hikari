@@ -1664,6 +1664,7 @@ function PublicProfile() {
           accountType={profile.accountType}
           isOwner={false}
           isVerified={Boolean(profile.isVerified)}
+          verifiedBlue={Boolean(profile.verifiedBlue)}
           badgeH={Boolean(profile.badgeH)}
           badgeAdmin={Boolean(profile.badgeAdmin)}
           badgeNexus={Boolean(profile.badgeNexus)}
