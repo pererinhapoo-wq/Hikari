@@ -1472,7 +1472,7 @@ async function queryTrendingCatalogCandidatesFromNeon(): Promise<
     currentSeason.year,
   ];
 
-  let rows: TrendingCatalogAnimeCandidateRow[] = [];
+  let rows: TrendingCatalogAnimeCandidateRow[];
   try {
     rows = await sql.query<TrendingCatalogAnimeCandidateRow>(
       buildQuery(true),
@@ -2036,7 +2036,7 @@ async function queryTrendingCatalogCandidatesForTurso(params: {
     if (aid) targetIdSet.add(aid);
   }
 
-  let baseRows: PublicTrendingCatalogCandidateCacheRow[] | null = null;
+  let baseRows: PublicTrendingCatalogCandidateCacheRow[] | null;
   const candRead = await getRedisHomeTrendingCatalogCandidatesWithFence(
     dayKey,
     redisOverride,

@@ -3913,7 +3913,7 @@ export async function getProgressEntryWithTimestampFromRedis(
   options?: Pick<ProgressQueueRedisOptions, "redisOverride" | "timeoutMs">,
 ): Promise<{ position: number; duration: number; updated_at: string | null } | null> {
   const hashKey = `prog:${userKey}:${episodeId}`;
-  let access: ProgressRedisAccess = { kind: "unconfigured" };
+  let access: ProgressRedisAccess;
   try {
     access = resolveProgressRedisAccess(options?.redisOverride);
   } catch (err) {
@@ -9165,6 +9165,66 @@ export async function deleteSecurityRedisKey(
     // ignore
   }
 }
+
+const HOME_CACHE_RELEASE_LOCK_SCRIPT = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end
+`;
+
+export async function acquireHomeCacheLock(
+  lockKey: string,
+  token: string,
+  ttlSec = 10,
+  options?: { redisOverride?: RedisEvalClient | null; timeoutMs?: number },
+): Promise<boolean> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client || !lockKey.trim() || !token.trim()) return false;
+  try {
+    const safeTtl = Math.max(1, Math.floor(ttlSec));
+    if (typeof (client as any).set === "function") {
+      const res = await withRedisTimeout(
+        (client as any).set(lockKey.trim(), token.trim(), { nx: true, ex: safeTtl }),
+        "acquireHomeCacheLock",
+        options?.timeoutMs ?? REDIS_TIMEOUT_MS,
+      );
+      return res === "OK" || res === true;
+    }
+    return false;
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Falha ao adquirir lock distribuído (fail-open):", errorMessage);
+    return false;
+  }
+}
+
+export async function releaseHomeCacheLock(
+  lockKey: string,
+  token: string,
+  options?: { redisOverride?: RedisEvalClient | null; timeoutMs?: number },
+): Promise<boolean> {
+  const client = resolveScopedRedisClient(options?.redisOverride);
+  if (!client || !lockKey.trim() || !token.trim()) return false;
+  try {
+    const res = await withRedisTimeout(
+      client.eval<[string], number>(
+        HOME_CACHE_RELEASE_LOCK_SCRIPT,
+        [lockKey.trim()],
+        [token.trim()],
+      ),
+      "releaseHomeCacheLock",
+      options?.timeoutMs ?? REDIS_TIMEOUT_MS,
+    );
+    return Number(res) === 1;
+  } catch (err) {
+    const { errorMessage } = sanitizeRedisErrorMessage(err);
+    console.warn("[redis] Falha ao liberar lock distribuído:", errorMessage);
+    return false;
+  }
+}
+
 
 
 
