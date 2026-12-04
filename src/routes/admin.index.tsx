@@ -51,6 +51,7 @@ import {
   type SlimAnime,
 } from "@/lib/types";
 import { ensureCatalogLoaded, useHikariStore } from "@/lib/store";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -1551,7 +1552,7 @@ function AdminIndex() {
                   asChild
                   className="h-10 bg-purple-600 px-4 text-xs font-semibold text-white hover:bg-purple-700"
                 >
-                  <Link to="/admin/$id" params={{ id: "new" }}>
+                  <Link to="/admin/$id" preload={false} params={{ id: "new" }}>
                     <Plus className="mr-1.5 size-3.5" />
                     Criar primeiro anime
                   </Link>
@@ -1698,6 +1699,14 @@ function AdminIndex() {
                       variant="outline"
                       onClick={() => {
                         toggleHidden(a.id);
+                        void invalidateRouterRoutes([
+                          "/",
+                          "/episodes",
+                          "/browse/$section",
+                          "/search",
+                          "/calendar",
+                          "/anime/$id",
+                        ], { includeCommitted: false });
                         toast.success(
                           a.hidden
                             ? `${displayTitle(a)} agora está visível no catálogo.`

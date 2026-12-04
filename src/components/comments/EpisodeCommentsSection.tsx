@@ -11,6 +11,12 @@ import React, {
 import { Link } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import {
+  getKnownViewerId,
+  invalidateAccountProfileCache,
+  invalidatePublicProfileCacheByUserId,
+} from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
+import {
   AlertTriangle,
   ArrowUp,
   Ban,
@@ -2077,6 +2083,12 @@ export function EpisodeCommentsSection({
 
         if (data.comment) {
           ownCommentIdsRef.current.add(data.comment.id);
+          const viewerId = getKnownViewerId();
+          if (viewerId) {
+            invalidateAccountProfileCache(viewerId);
+            invalidatePublicProfileCacheByUserId(viewerId);
+          }
+          void invalidateRouterRoutes(["/account", "/profile/$nick"], { includeCommitted: false });
           setComments((current) => {
             if (current.some((c) => c.id === data.comment.id)) return current;
             return [...current, data.comment];
@@ -2335,6 +2347,12 @@ export function EpisodeCommentsSection({
         }
 
         if (data.comment) {
+          const viewerId = getKnownViewerId();
+          if (viewerId) {
+            invalidateAccountProfileCache(viewerId);
+            invalidatePublicProfileCacheByUserId(viewerId);
+          }
+          void invalidateRouterRoutes(["/account", "/profile/$nick"], { includeCommitted: false });
           setComments(
             (current) =>
               current.map(
@@ -2446,6 +2464,13 @@ export function EpisodeCommentsSection({
               "Não foi possível excluir o comentário.",
           );
         }
+
+        const viewerId = getKnownViewerId();
+        if (viewerId) {
+          invalidateAccountProfileCache(viewerId);
+          invalidatePublicProfileCacheByUserId(viewerId);
+        }
+        void invalidateRouterRoutes(["/account", "/profile/$nick"], { includeCommitted: false });
 
         setComments((current) => {
           const toRemove = new Set<string>([deletingComment.id]);
@@ -4652,6 +4677,7 @@ function CommentCard({
                   <Link
                     to="/profile/$nick"
                     params={{ nick: comment.userNick }}
+                    preload={false}
                     className={cn(
                       "min-w-0 max-w-full leading-tight transition-colors",
                       isPererinhaUser(comment.userId)

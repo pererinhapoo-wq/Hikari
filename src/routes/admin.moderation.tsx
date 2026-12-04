@@ -1055,6 +1055,7 @@ function AdminModeration() {
                           <Link
                             to="/profile/$nick"
                             params={{ nick: report.reportedUser.nick }}
+                            preload={false}
                             className="inline-flex items-center gap-1 text-xs text-[#c084fc] hover:underline"
                           >
                             <span>Ver perfil denunciado</span>

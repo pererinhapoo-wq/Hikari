@@ -180,6 +180,7 @@ import {
   seedAnimeFavoriteCache,
   seedAnimeTrackingCache,
   seedFavoriteEntitiesCache,
+  type CachedFavoriteEntityItem,
 } from "@/lib/tracking-client-cache";
 import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { cn, stripHtml, youtubeIdFrom } from "@/lib/utils";
@@ -2101,7 +2102,7 @@ function AnimePageContent({
 
     const applyCachedFavoriteState = (
       fav: { isFavorite: boolean; favFavoriteId: string | null },
-      entities?: AnimeUserInitialState["favoriteEntities"],
+      entities?: Array<{ id: string; targetType: "anime" | "character" | "studio" | "person" | "company"; targetId: string; title?: string | null; nativeTitle?: string | null }>,
     ) => {
       if (Array.isArray(entities)) {
         setFavoriteEntities(buildFavoriteEntitiesMap(entities));
@@ -4020,6 +4021,7 @@ function AnimePageContent({
                 {canEdit && (
                   <Link
                     to="/admin/$id"
+                    preload={false}
                     params={{
                       id: localRecord?.id ?? "new",
                     }}

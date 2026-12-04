@@ -855,6 +855,7 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
 
             <Link
               to="/admin/$id"
+              preload={false}
               params={{ id: "new" }}
               className="hidden h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-purple-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-purple-700 shadow-md shadow-purple-600/25 md:inline-flex"
             >

@@ -31,6 +31,7 @@ const originalNodeEnv = process.env.NODE_ENV;
 
 let routerMod: typeof import("@tanstack/react-router");
 let invalidationMod: typeof import("@/lib/router-invalidation");
+type ClientInvalidatableRouter = import("@/lib/router-invalidation").ClientInvalidatableRouter;
 let trackingCacheMod: typeof import("@/lib/tracking-client-cache");
 let profileCacheMod: typeof import("@/lib/profile-client-cache");
 
@@ -216,7 +217,7 @@ describe("Fase 2.2 — Políticas de Cache, Preload e Invalidação do TanStack 
     });
 
     invalidationMod.registerClientRouter(
-      router as unknown as invalidationMod.ClientInvalidatableRouter,
+      router as unknown as ClientInvalidatableRouter,
     );
 
     await router.load();
@@ -285,7 +286,7 @@ describe("Fase 2.2 — Políticas de Cache, Preload e Invalidação do TanStack 
       defaultPreloadStaleTime: 30_000,
     });
     invalidationMod.registerClientRouter(
-      router as unknown as invalidationMod.ClientInvalidatableRouter,
+      router as unknown as ClientInvalidatableRouter,
     );
     await router.load();
 

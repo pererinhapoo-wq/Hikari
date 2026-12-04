@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import { useHikariStore } from "@/lib/store";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import type { Episode, LocalAnime, Season } from "@/lib/types";
 import {
   ANITUBE22_INVALID_URL_ERROR,
@@ -644,6 +645,13 @@ export function QuickPlayerUpdate() {
       };
 
       upsertAnime(updatedAnime);
+
+      void invalidateRouterRoutes([
+        "/",
+        "/episodes",
+        "/browse/$section",
+        "/anime/$id",
+      ], { includeCommitted: false });
 
       toast.success(
         `${playerConfig.label} do Episódio ${currentEpisode.number} atualizado com sucesso!`,

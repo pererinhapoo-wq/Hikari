@@ -1090,7 +1090,7 @@ export const ProfileTrackingSpace = React.memo(function ProfileTrackingSpace({
       }
       void invalidateRouterRoutes(
         [
-          scopePrefix === "account" ? "/profile/$nick" : "/account",
+          scopePrefix === "account" || scopePrefix === "__self__" ? "/profile/$nick" : "/account",
           "/anime/$id",
         ],
         { includeCommitted: false },

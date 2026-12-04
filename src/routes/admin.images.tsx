@@ -398,6 +398,7 @@ function AdminImagesPage() {
                     {img.type !== "avatar" ? (
                       <Link
                         to="/admin/$id"
+                        preload={false}
                         params={{ id: img.entityId }}
                         className="flex size-7 items-center justify-center rounded text-violet-300 hover:bg-violet-500/20 hover:text-violet-200"
                         title="Editar anime no catálogo"

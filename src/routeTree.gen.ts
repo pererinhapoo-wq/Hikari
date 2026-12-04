@@ -12,7 +12,6 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AccountRouteImport } from './routes/account'
 import { Route as AdminRouteImport } from './routes/admin'
-import { Route as AdultRouteImport } from './routes/adult'
 import { Route as ApiAnilistRouteImport } from './routes/api-anilist'
 import { Route as CalendarRouteImport } from './routes/calendar'
 import { Route as ContatoRouteImport } from './routes/contato'
@@ -22,7 +21,6 @@ import { Route as EpisodesRouteImport } from './routes/episodes'
 import { Route as FeedbackRouteImport } from './routes/feedback'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as MyListRouteImport } from './routes/my-list'
-import { Route as NewsRouteImport } from './routes/news'
 import { Route as NotificationsRouteImport } from './routes/notifications'
 import { Route as PrivacidadeRouteImport } from './routes/privacidade'
 import { Route as SearchRouteImport } from './routes/search'
@@ -51,11 +49,6 @@ import { Route as AdminQuickUpdateRouteImport } from './routes/admin.quick-updat
 import { Route as AdminSettingsRouteImport } from './routes/admin.settings'
 import { Route as AdminTursoCheckRouteImport } from './routes/admin.turso-check'
 import { Route as AdminUsersRouteImport } from './routes/admin.users'
-import { Route as AdultIndexRouteImport } from './routes/adult.index'
-import { Route as AdultHentaiRouteImport } from './routes/adult.hentai'
-import { Route as AdultRecentRouteImport } from './routes/adult.recent'
-import { Route as AdultTagsRouteImport } from './routes/adult.tags'
-import { Route as AdultNewsRouteImport } from './routes/adult_.news'
 import { Route as AnimeIdRouteImport } from './routes/anime.$id'
 import { Route as ApiCommentsRouteImport } from './routes/api/comments'
 import { Route as ApiEpisodeSourcesRouteImport } from './routes/api/episode-sources'
@@ -66,12 +59,11 @@ import { Route as ApiUploadCommentImageRouteImport } from './routes/api/upload-c
 import { Route as ApiUploadImageRouteImport } from './routes/api/upload-image'
 import { Route as ApiVideoProxyRouteImport } from './routes/api/video-proxy'
 import { Route as BrowseSectionRouteImport } from './routes/browse.$section'
-import { Route as NewsIdRouteImport } from './routes/news_.$id'
-import { Route as NewsSearchRouteImport } from './routes/news_.search'
 import { Route as ProfileNickRouteImport } from './routes/profile.$nick'
 import { Route as WatchIdRouteImport } from './routes/watch.$id'
 import { Route as ApiAdminBackupRouteImport } from './routes/api/admin/backup'
 import { Route as ApiAdminBansRouteImport } from './routes/api/admin/bans'
+import { Route as ApiAdminBlobAuditRouteImport } from './routes/api/admin/blob-audit'
 import { Route as ApiAdminCalendarRecurrencesRouteImport } from './routes/api/admin/calendar-recurrences'
 import { Route as ApiAdminCalendarSyncRouteImport } from './routes/api/admin/calendar-sync'
 import { Route as ApiAdminCatalogAnimeRouteImport } from './routes/api/admin/catalog-anime'
@@ -103,6 +95,7 @@ import { Route as ApiCronDrainProgressRouteImport } from './routes/api/cron.drai
 import { Route as ApiPlaybackHeartbeatRouteImport } from './routes/api/playback.heartbeat'
 import { Route as ApiProfileFollowRouteImport } from './routes/api/profile.follow'
 import { Route as ApiProfileReportRouteImport } from './routes/api/profile.report'
+import { Route as ApiStorageCleanupAbandonedRouteImport } from './routes/api/storage/cleanup-abandoned'
 import { Route as ApiTrustVerifyRouteImport } from './routes/api/trust.verify'
 import { Route as WatchIdEpRouteImport } from './routes/watch_.$id.$ep'
 import { Route as ApiAdminHikariPlayerEpisodeIdRouteImport } from './routes/api/admin/hikari-player-episode.$id'
@@ -120,11 +113,6 @@ const AccountRoute = AccountRouteImport.update({
 const AdminRoute = AdminRouteImport.update({
   id: '/admin',
   path: '/admin',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const AdultRoute = AdultRouteImport.update({
-  id: '/adult',
-  path: '/adult',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiAnilistRoute = ApiAnilistRouteImport.update({
@@ -170,11 +158,6 @@ const LoginRoute = LoginRouteImport.update({
 const MyListRoute = MyListRouteImport.update({
   id: '/my-list',
   path: '/my-list',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const NewsRoute = NewsRouteImport.update({
-  id: '/news',
-  path: '/news',
   getParentRoute: () => rootRouteImport,
 } as any)
 const NotificationsRoute = NotificationsRouteImport.update({
@@ -317,31 +300,6 @@ const AdminUsersRoute = AdminUsersRouteImport.update({
   path: '/users',
   getParentRoute: () => AdminRoute,
 } as any)
-const AdultIndexRoute = AdultIndexRouteImport.update({
-  id: '/',
-  path: '/',
-  getParentRoute: () => AdultRoute,
-} as any)
-const AdultHentaiRoute = AdultHentaiRouteImport.update({
-  id: '/hentai',
-  path: '/hentai',
-  getParentRoute: () => AdultRoute,
-} as any)
-const AdultRecentRoute = AdultRecentRouteImport.update({
-  id: '/recent',
-  path: '/recent',
-  getParentRoute: () => AdultRoute,
-} as any)
-const AdultTagsRoute = AdultTagsRouteImport.update({
-  id: '/tags',
-  path: '/tags',
-  getParentRoute: () => AdultRoute,
-} as any)
-const AdultNewsRoute = AdultNewsRouteImport.update({
-  id: '/adult_/news',
-  path: '/adult/news',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const AnimeIdRoute = AnimeIdRouteImport.update({
   id: '/anime/$id',
   path: '/anime/$id',
@@ -392,16 +350,6 @@ const BrowseSectionRoute = BrowseSectionRouteImport.update({
   path: '/browse/$section',
   getParentRoute: () => rootRouteImport,
 } as any)
-const NewsIdRoute = NewsIdRouteImport.update({
-  id: '/news_/$id',
-  path: '/news/$id',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const NewsSearchRoute = NewsSearchRouteImport.update({
-  id: '/news_/search',
-  path: '/news/search',
-  getParentRoute: () => rootRouteImport,
-} as any)
 const ProfileNickRoute = ProfileNickRouteImport.update({
   id: '/profile/$nick',
   path: '/profile/$nick',
@@ -420,6 +368,11 @@ const ApiAdminBackupRoute = ApiAdminBackupRouteImport.update({
 const ApiAdminBansRoute = ApiAdminBansRouteImport.update({
   id: '/api/admin/bans',
   path: '/api/admin/bans',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiAdminBlobAuditRoute = ApiAdminBlobAuditRouteImport.update({
+  id: '/api/admin/blob-audit',
+  path: '/api/admin/blob-audit',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiAdminCalendarRecurrencesRoute =
@@ -581,6 +534,12 @@ const ApiProfileReportRoute = ApiProfileReportRouteImport.update({
   path: '/api/profile/report',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiStorageCleanupAbandonedRoute =
+  ApiStorageCleanupAbandonedRouteImport.update({
+    id: '/api/storage/cleanup-abandoned',
+    path: '/api/storage/cleanup-abandoned',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiTrustVerifyRoute = ApiTrustVerifyRouteImport.update({
   id: '/api/trust/verify',
   path: '/api/trust/verify',
@@ -602,7 +561,6 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/account': typeof AccountRoute
   '/admin': typeof AdminRouteWithChildren
-  '/adult': typeof AdultRouteWithChildren
   '/api-anilist': typeof ApiAnilistRoute
   '/calendar': typeof CalendarRoute
   '/contato': typeof ContatoRoute
@@ -612,7 +570,6 @@ export interface FileRoutesByFullPath {
   '/feedback': typeof FeedbackRoute
   '/login': typeof LoginRoute
   '/my-list': typeof MyListRoute
-  '/news': typeof NewsRoute
   '/notifications': typeof NotificationsRoute
   '/privacidade': typeof PrivacidadeRoute
   '/search': typeof SearchRoute
@@ -640,10 +597,6 @@ export interface FileRoutesByFullPath {
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
-  '/adult/hentai': typeof AdultHentaiRoute
-  '/adult/recent': typeof AdultRecentRoute
-  '/adult/tags': typeof AdultTagsRoute
-  '/adult/news': typeof AdultNewsRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
@@ -654,14 +607,12 @@ export interface FileRoutesByFullPath {
   '/api/upload-image': typeof ApiUploadImageRoute
   '/api/video-proxy': typeof ApiVideoProxyRoute
   '/browse/$section': typeof BrowseSectionRoute
-  '/news/$id': typeof NewsIdRoute
-  '/news/search': typeof NewsSearchRoute
   '/profile/$nick': typeof ProfileNickRoute
   '/watch/$id': typeof WatchIdRoute
   '/admin/': typeof AdminIndexRoute
-  '/adult/': typeof AdultIndexRoute
   '/api/admin/backup': typeof ApiAdminBackupRoute
   '/api/admin/bans': typeof ApiAdminBansRoute
+  '/api/admin/blob-audit': typeof ApiAdminBlobAuditRoute
   '/api/admin/calendar-recurrences': typeof ApiAdminCalendarRecurrencesRoute
   '/api/admin/calendar-sync': typeof ApiAdminCalendarSyncRoute
   '/api/admin/catalog-anime': typeof ApiAdminCatalogAnimeRoute
@@ -693,6 +644,7 @@ export interface FileRoutesByFullPath {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -709,7 +661,6 @@ export interface FileRoutesByTo {
   '/feedback': typeof FeedbackRoute
   '/login': typeof LoginRoute
   '/my-list': typeof MyListRoute
-  '/news': typeof NewsRoute
   '/notifications': typeof NotificationsRoute
   '/privacidade': typeof PrivacidadeRoute
   '/search': typeof SearchRoute
@@ -737,10 +688,6 @@ export interface FileRoutesByTo {
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
-  '/adult/hentai': typeof AdultHentaiRoute
-  '/adult/recent': typeof AdultRecentRoute
-  '/adult/tags': typeof AdultTagsRoute
-  '/adult/news': typeof AdultNewsRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
@@ -751,14 +698,12 @@ export interface FileRoutesByTo {
   '/api/upload-image': typeof ApiUploadImageRoute
   '/api/video-proxy': typeof ApiVideoProxyRoute
   '/browse/$section': typeof BrowseSectionRoute
-  '/news/$id': typeof NewsIdRoute
-  '/news/search': typeof NewsSearchRoute
   '/profile/$nick': typeof ProfileNickRoute
   '/watch/$id': typeof WatchIdRoute
   '/admin': typeof AdminIndexRoute
-  '/adult': typeof AdultIndexRoute
   '/api/admin/backup': typeof ApiAdminBackupRoute
   '/api/admin/bans': typeof ApiAdminBansRoute
+  '/api/admin/blob-audit': typeof ApiAdminBlobAuditRoute
   '/api/admin/calendar-recurrences': typeof ApiAdminCalendarRecurrencesRoute
   '/api/admin/calendar-sync': typeof ApiAdminCalendarSyncRoute
   '/api/admin/catalog-anime': typeof ApiAdminCatalogAnimeRoute
@@ -790,6 +735,7 @@ export interface FileRoutesByTo {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -799,7 +745,6 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/account': typeof AccountRoute
   '/admin': typeof AdminRouteWithChildren
-  '/adult': typeof AdultRouteWithChildren
   '/api-anilist': typeof ApiAnilistRoute
   '/calendar': typeof CalendarRoute
   '/contato': typeof ContatoRoute
@@ -809,7 +754,6 @@ export interface FileRoutesById {
   '/feedback': typeof FeedbackRoute
   '/login': typeof LoginRoute
   '/my-list': typeof MyListRoute
-  '/news': typeof NewsRoute
   '/notifications': typeof NotificationsRoute
   '/privacidade': typeof PrivacidadeRoute
   '/search': typeof SearchRoute
@@ -837,10 +781,6 @@ export interface FileRoutesById {
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
-  '/adult/hentai': typeof AdultHentaiRoute
-  '/adult/recent': typeof AdultRecentRoute
-  '/adult/tags': typeof AdultTagsRoute
-  '/adult_/news': typeof AdultNewsRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
@@ -851,14 +791,12 @@ export interface FileRoutesById {
   '/api/upload-image': typeof ApiUploadImageRoute
   '/api/video-proxy': typeof ApiVideoProxyRoute
   '/browse/$section': typeof BrowseSectionRoute
-  '/news_/$id': typeof NewsIdRoute
-  '/news_/search': typeof NewsSearchRoute
   '/profile/$nick': typeof ProfileNickRoute
   '/watch/$id': typeof WatchIdRoute
   '/admin/': typeof AdminIndexRoute
-  '/adult/': typeof AdultIndexRoute
   '/api/admin/backup': typeof ApiAdminBackupRoute
   '/api/admin/bans': typeof ApiAdminBansRoute
+  '/api/admin/blob-audit': typeof ApiAdminBlobAuditRoute
   '/api/admin/calendar-recurrences': typeof ApiAdminCalendarRecurrencesRoute
   '/api/admin/calendar-sync': typeof ApiAdminCalendarSyncRoute
   '/api/admin/catalog-anime': typeof ApiAdminCatalogAnimeRoute
@@ -890,6 +828,7 @@ export interface FileRoutesById {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch_/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -900,7 +839,6 @@ export interface FileRouteTypes {
     | '/'
     | '/account'
     | '/admin'
-    | '/adult'
     | '/api-anilist'
     | '/calendar'
     | '/contato'
@@ -910,7 +848,6 @@ export interface FileRouteTypes {
     | '/feedback'
     | '/login'
     | '/my-list'
-    | '/news'
     | '/notifications'
     | '/privacidade'
     | '/search'
@@ -938,10 +875,6 @@ export interface FileRouteTypes {
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
-    | '/adult/hentai'
-    | '/adult/recent'
-    | '/adult/tags'
-    | '/adult/news'
     | '/anime/$id'
     | '/api/comments'
     | '/api/episode-sources'
@@ -952,14 +885,12 @@ export interface FileRouteTypes {
     | '/api/upload-image'
     | '/api/video-proxy'
     | '/browse/$section'
-    | '/news/$id'
-    | '/news/search'
     | '/profile/$nick'
     | '/watch/$id'
     | '/admin/'
-    | '/adult/'
     | '/api/admin/backup'
     | '/api/admin/bans'
+    | '/api/admin/blob-audit'
     | '/api/admin/calendar-recurrences'
     | '/api/admin/calendar-sync'
     | '/api/admin/catalog-anime'
@@ -991,6 +922,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/storage/cleanup-abandoned'
     | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -1007,7 +939,6 @@ export interface FileRouteTypes {
     | '/feedback'
     | '/login'
     | '/my-list'
-    | '/news'
     | '/notifications'
     | '/privacidade'
     | '/search'
@@ -1035,10 +966,6 @@ export interface FileRouteTypes {
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
-    | '/adult/hentai'
-    | '/adult/recent'
-    | '/adult/tags'
-    | '/adult/news'
     | '/anime/$id'
     | '/api/comments'
     | '/api/episode-sources'
@@ -1049,14 +976,12 @@ export interface FileRouteTypes {
     | '/api/upload-image'
     | '/api/video-proxy'
     | '/browse/$section'
-    | '/news/$id'
-    | '/news/search'
     | '/profile/$nick'
     | '/watch/$id'
     | '/admin'
-    | '/adult'
     | '/api/admin/backup'
     | '/api/admin/bans'
+    | '/api/admin/blob-audit'
     | '/api/admin/calendar-recurrences'
     | '/api/admin/calendar-sync'
     | '/api/admin/catalog-anime'
@@ -1088,6 +1013,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/storage/cleanup-abandoned'
     | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -1096,7 +1022,6 @@ export interface FileRouteTypes {
     | '/'
     | '/account'
     | '/admin'
-    | '/adult'
     | '/api-anilist'
     | '/calendar'
     | '/contato'
@@ -1106,7 +1031,6 @@ export interface FileRouteTypes {
     | '/feedback'
     | '/login'
     | '/my-list'
-    | '/news'
     | '/notifications'
     | '/privacidade'
     | '/search'
@@ -1134,10 +1058,6 @@ export interface FileRouteTypes {
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
-    | '/adult/hentai'
-    | '/adult/recent'
-    | '/adult/tags'
-    | '/adult_/news'
     | '/anime/$id'
     | '/api/comments'
     | '/api/episode-sources'
@@ -1148,14 +1068,12 @@ export interface FileRouteTypes {
     | '/api/upload-image'
     | '/api/video-proxy'
     | '/browse/$section'
-    | '/news_/$id'
-    | '/news_/search'
     | '/profile/$nick'
     | '/watch/$id'
     | '/admin/'
-    | '/adult/'
     | '/api/admin/backup'
     | '/api/admin/bans'
+    | '/api/admin/blob-audit'
     | '/api/admin/calendar-recurrences'
     | '/api/admin/calendar-sync'
     | '/api/admin/catalog-anime'
@@ -1187,6 +1105,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/storage/cleanup-abandoned'
     | '/api/trust/verify'
     | '/watch_/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -1196,7 +1115,6 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AccountRoute: typeof AccountRoute
   AdminRoute: typeof AdminRouteWithChildren
-  AdultRoute: typeof AdultRouteWithChildren
   ApiAnilistRoute: typeof ApiAnilistRoute
   CalendarRoute: typeof CalendarRoute
   ContatoRoute: typeof ContatoRoute
@@ -1206,7 +1124,6 @@ export interface RootRouteChildren {
   FeedbackRoute: typeof FeedbackRoute
   LoginRoute: typeof LoginRoute
   MyListRoute: typeof MyListRoute
-  NewsRoute: typeof NewsRoute
   NotificationsRoute: typeof NotificationsRoute
   PrivacidadeRoute: typeof PrivacidadeRoute
   SearchRoute: typeof SearchRoute
@@ -1220,7 +1137,6 @@ export interface RootRouteChildren {
   SettingsSecurityRoute: typeof SettingsSecurityRoute
   SobreRoute: typeof SobreRoute
   TermosRoute: typeof TermosRoute
-  AdultNewsRoute: typeof AdultNewsRoute
   AnimeIdRoute: typeof AnimeIdRoute
   ApiCommentsRoute: typeof ApiCommentsRouteWithChildren
   ApiEpisodeSourcesRoute: typeof ApiEpisodeSourcesRoute
@@ -1231,12 +1147,11 @@ export interface RootRouteChildren {
   ApiUploadImageRoute: typeof ApiUploadImageRoute
   ApiVideoProxyRoute: typeof ApiVideoProxyRoute
   BrowseSectionRoute: typeof BrowseSectionRoute
-  NewsIdRoute: typeof NewsIdRoute
-  NewsSearchRoute: typeof NewsSearchRoute
   ProfileNickRoute: typeof ProfileNickRoute
   WatchIdRoute: typeof WatchIdRoute
   ApiAdminBackupRoute: typeof ApiAdminBackupRoute
   ApiAdminBansRoute: typeof ApiAdminBansRoute
+  ApiAdminBlobAuditRoute: typeof ApiAdminBlobAuditRoute
   ApiAdminCalendarRecurrencesRoute: typeof ApiAdminCalendarRecurrencesRoute
   ApiAdminCalendarSyncRoute: typeof ApiAdminCalendarSyncRoute
   ApiAdminCatalogAnimeRoute: typeof ApiAdminCatalogAnimeRoute
@@ -1263,6 +1178,7 @@ export interface RootRouteChildren {
   ApiPlaybackHeartbeatRoute: typeof ApiPlaybackHeartbeatRoute
   ApiProfileFollowRoute: typeof ApiProfileFollowRoute
   ApiProfileReportRoute: typeof ApiProfileReportRoute
+  ApiStorageCleanupAbandonedRoute: typeof ApiStorageCleanupAbandonedRoute
   ApiTrustVerifyRoute: typeof ApiTrustVerifyRoute
   WatchIdEpRoute: typeof WatchIdEpRoute
   ApiAdminHikariPlayerEpisodeIdRoute: typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -1289,13 +1205,6 @@ declare module '@tanstack/react-router' {
       path: '/admin'
       fullPath: '/admin'
       preLoaderRoute: typeof AdminRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/adult': {
-      id: '/adult'
-      path: '/adult'
-      fullPath: '/adult'
-      preLoaderRoute: typeof AdultRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api-anilist': {
@@ -1359,13 +1268,6 @@ declare module '@tanstack/react-router' {
       path: '/my-list'
       fullPath: '/my-list'
       preLoaderRoute: typeof MyListRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/news': {
-      id: '/news'
-      path: '/news'
-      fullPath: '/news'
-      preLoaderRoute: typeof NewsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/notifications': {
@@ -1564,41 +1466,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminUsersRouteImport
       parentRoute: typeof AdminRoute
     }
-    '/adult/': {
-      id: '/adult/'
-      path: '/'
-      fullPath: '/adult/'
-      preLoaderRoute: typeof AdultIndexRouteImport
-      parentRoute: typeof AdultRoute
-    }
-    '/adult/hentai': {
-      id: '/adult/hentai'
-      path: '/hentai'
-      fullPath: '/adult/hentai'
-      preLoaderRoute: typeof AdultHentaiRouteImport
-      parentRoute: typeof AdultRoute
-    }
-    '/adult/recent': {
-      id: '/adult/recent'
-      path: '/recent'
-      fullPath: '/adult/recent'
-      preLoaderRoute: typeof AdultRecentRouteImport
-      parentRoute: typeof AdultRoute
-    }
-    '/adult/tags': {
-      id: '/adult/tags'
-      path: '/tags'
-      fullPath: '/adult/tags'
-      preLoaderRoute: typeof AdultTagsRouteImport
-      parentRoute: typeof AdultRoute
-    }
-    '/adult_/news': {
-      id: '/adult_/news'
-      path: '/adult/news'
-      fullPath: '/adult/news'
-      preLoaderRoute: typeof AdultNewsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/anime/$id': {
       id: '/anime/$id'
       path: '/anime/$id'
@@ -1669,20 +1536,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof BrowseSectionRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/news_/$id': {
-      id: '/news_/$id'
-      path: '/news/$id'
-      fullPath: '/news/$id'
-      preLoaderRoute: typeof NewsIdRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/news_/search': {
-      id: '/news_/search'
-      path: '/news/search'
-      fullPath: '/news/search'
-      preLoaderRoute: typeof NewsSearchRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/profile/$nick': {
       id: '/profile/$nick'
       path: '/profile/$nick'
@@ -1709,6 +1562,13 @@ declare module '@tanstack/react-router' {
       path: '/api/admin/bans'
       fullPath: '/api/admin/bans'
       preLoaderRoute: typeof ApiAdminBansRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/admin/blob-audit': {
+      id: '/api/admin/blob-audit'
+      path: '/api/admin/blob-audit'
+      fullPath: '/api/admin/blob-audit'
+      preLoaderRoute: typeof ApiAdminBlobAuditRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/admin/calendar-recurrences': {
@@ -1928,6 +1788,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiProfileReportRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/storage/cleanup-abandoned': {
+      id: '/api/storage/cleanup-abandoned'
+      path: '/api/storage/cleanup-abandoned'
+      fullPath: '/api/storage/cleanup-abandoned'
+      preLoaderRoute: typeof ApiStorageCleanupAbandonedRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/trust/verify': {
       id: '/api/trust/verify'
       path: '/api/trust/verify'
@@ -1990,22 +1857,6 @@ const AdminRouteChildren: AdminRouteChildren = {
 
 const AdminRouteWithChildren = AdminRoute._addFileChildren(AdminRouteChildren)
 
-interface AdultRouteChildren {
-  AdultHentaiRoute: typeof AdultHentaiRoute
-  AdultRecentRoute: typeof AdultRecentRoute
-  AdultTagsRoute: typeof AdultTagsRoute
-  AdultIndexRoute: typeof AdultIndexRoute
-}
-
-const AdultRouteChildren: AdultRouteChildren = {
-  AdultHentaiRoute: AdultHentaiRoute,
-  AdultRecentRoute: AdultRecentRoute,
-  AdultTagsRoute: AdultTagsRoute,
-  AdultIndexRoute: AdultIndexRoute,
-}
-
-const AdultRouteWithChildren = AdultRoute._addFileChildren(AdultRouteChildren)
-
 interface ApiCommentsRouteChildren {
   ApiCommentsEditRoute: typeof ApiCommentsEditRoute
   ApiCommentsLikeRoute: typeof ApiCommentsLikeRoute
@@ -2030,7 +1881,6 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AccountRoute: AccountRoute,
   AdminRoute: AdminRouteWithChildren,
-  AdultRoute: AdultRouteWithChildren,
   ApiAnilistRoute: ApiAnilistRoute,
   CalendarRoute: CalendarRoute,
   ContatoRoute: ContatoRoute,
@@ -2040,7 +1890,6 @@ const rootRouteChildren: RootRouteChildren = {
   FeedbackRoute: FeedbackRoute,
   LoginRoute: LoginRoute,
   MyListRoute: MyListRoute,
-  NewsRoute: NewsRoute,
   NotificationsRoute: NotificationsRoute,
   PrivacidadeRoute: PrivacidadeRoute,
   SearchRoute: SearchRoute,
@@ -2054,7 +1903,6 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsSecurityRoute: SettingsSecurityRoute,
   SobreRoute: SobreRoute,
   TermosRoute: TermosRoute,
-  AdultNewsRoute: AdultNewsRoute,
   AnimeIdRoute: AnimeIdRoute,
   ApiCommentsRoute: ApiCommentsRouteWithChildren,
   ApiEpisodeSourcesRoute: ApiEpisodeSourcesRoute,
@@ -2065,12 +1913,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiUploadImageRoute: ApiUploadImageRoute,
   ApiVideoProxyRoute: ApiVideoProxyRoute,
   BrowseSectionRoute: BrowseSectionRoute,
-  NewsIdRoute: NewsIdRoute,
-  NewsSearchRoute: NewsSearchRoute,
   ProfileNickRoute: ProfileNickRoute,
   WatchIdRoute: WatchIdRoute,
   ApiAdminBackupRoute: ApiAdminBackupRoute,
   ApiAdminBansRoute: ApiAdminBansRoute,
+  ApiAdminBlobAuditRoute: ApiAdminBlobAuditRoute,
   ApiAdminCalendarRecurrencesRoute: ApiAdminCalendarRecurrencesRoute,
   ApiAdminCalendarSyncRoute: ApiAdminCalendarSyncRoute,
   ApiAdminCatalogAnimeRoute: ApiAdminCatalogAnimeRoute,
@@ -2097,6 +1944,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPlaybackHeartbeatRoute: ApiPlaybackHeartbeatRoute,
   ApiProfileFollowRoute: ApiProfileFollowRoute,
   ApiProfileReportRoute: ApiProfileReportRoute,
+  ApiStorageCleanupAbandonedRoute: ApiStorageCleanupAbandonedRoute,
   ApiTrustVerifyRoute: ApiTrustVerifyRoute,
   WatchIdEpRoute: WatchIdEpRoute,
   ApiAdminHikariPlayerEpisodeIdRoute: ApiAdminHikariPlayerEpisodeIdRoute,

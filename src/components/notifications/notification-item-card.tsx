@@ -1540,6 +1540,7 @@ export function NotificationItemCard({
       <Link
         to="/profile/$nick"
         params={{ nick: notification.actorNick }}
+        preload={false}
         onClick={handleActivate}
         className={interactiveWrapperClass}
       >

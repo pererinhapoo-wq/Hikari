@@ -1487,6 +1487,7 @@ function SearchPage() {
                       key={person.userId}
                       to="/profile/$nick"
                       params={{ nick: person.nick }}
+                      preload={false}
                       className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#141224]/80 p-3 sm:p-3.5 transition-all hover:border-purple-500/40 hover:bg-[#1a1730] hover:shadow-[0_4px_20px_rgba(168,85,247,0.15)] group"
                     >
                       <div className="flex items-center gap-3 min-w-0 flex-1">

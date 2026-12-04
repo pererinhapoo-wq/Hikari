@@ -222,6 +222,7 @@ export function ProfileConnectionsModal({
                     <Link
                       to="/profile/$nick"
                       params={{ nick: req.nick }}
+                      preload={false}
                       onClick={onClose}
                       className="flex items-center gap-3 min-w-0 flex-1 group"
                     >
@@ -311,6 +312,7 @@ export function ProfileConnectionsModal({
                   <Link
                     to="/profile/$nick"
                     params={{ nick: person.nick }}
+                    preload={false}
                     onClick={onClose}
                     className="flex items-center gap-3 min-w-0 flex-1 group"
                   >

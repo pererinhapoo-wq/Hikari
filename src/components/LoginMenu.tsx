@@ -21,7 +21,9 @@ import {
 } from "@/lib/auth/turnstile-client";
 import { Logo } from "@/components/logo";
 import { useScrollLock } from "@/lib/scroll-lock";
-import { clearAllRouterCache } from "@/lib/router-invalidation";
+import { clearAllRouterCache, invalidateAllPrivateAndAuthRouterState } from "@/lib/router-invalidation";
+import { setKnownViewerId, invalidateAllProfileCaches } from "@/lib/profile-client-cache";
+import { useHikariStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
 export type AuthMenuMode = "login" | "register" | "forgot";
@@ -278,13 +280,22 @@ export function LoginMenu({
     }
 
     try {
-      await authClient.getSession();
+      const sessionData = await authClient.getSession();
+      const newUserId = sessionData?.data?.user?.id ?? null;
+      if (typeof window !== "undefined") {
+        if (newUserId) {
+          setKnownViewerId(newUserId);
+          useHikariStore.getState().setCurrentUserId(newUserId);
+        } else {
+          invalidateAllProfileCaches();
+        }
+      }
     } catch {
-      /* session store recovers on next read */
+      invalidateAllProfileCaches();
     }
 
     clearAllRouterCache();
-    await router.invalidate().catch(() => {});
+    await invalidateAllPrivateAndAuthRouterState().catch(() => {});
 
     if (typeof window !== "undefined") {
       const target = new URL(callbackURL, window.location.origin);

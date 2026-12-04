@@ -1337,6 +1337,7 @@ export function SearchModal({
                         key={person.userId}
                         to="/profile/$nick"
                         params={{ nick: person.nick }}
+                        preload={false}
                         onClick={handleClose}
                         className="sr-item group"
                       >
