@@ -68,3 +68,65 @@ export function isPersistentStorageUrl(url: string | null | undefined): boolean 
     trimmed.includes("amazonaws.com")
   );
 }
+
+/**
+ * Verifica no cliente se uma URL pertence estritamente ao Vercel Blob gerenciado.
+ */
+export function isManagedVercelBlobUrlClient(
+  url: string | null | undefined,
+): boolean {
+  if (!url || typeof url !== "string") return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === "https:" &&
+      (host === "blob.vercel-storage.com" ||
+        host.endsWith(".blob.vercel-storage.com"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Solicita limpeza fail-open de uploads temporários/abandonados da sessão atual.
+ * Nunca lança erro e nunca bloqueia a navegação ou salvamento.
+ */
+export async function cleanupAbandonedUploads(
+  urls: Array<string | null | undefined>,
+  options?: { keepalive?: boolean },
+): Promise<void> {
+  const uniqueUrls = Array.from(
+    new Set(
+      urls
+        .map((u) => (typeof u === "string" ? u.trim() : ""))
+        .filter((u) => isManagedVercelBlobUrlClient(u)),
+    ),
+  );
+
+  if (uniqueUrls.length === 0) return;
+
+  try {
+    const token = getBearerToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (token) {
+      headers["Authorization"] = `Bearer ${token}`;
+    }
+
+    await fetch("/api/storage/cleanup-abandoned", {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: JSON.stringify({ urls: uniqueUrls }),
+      keepalive: Boolean(options?.keepalive),
+    });
+  } catch {
+    // Fail-open: erro de rede nunca impede ação do usuário
+  }
+}
+

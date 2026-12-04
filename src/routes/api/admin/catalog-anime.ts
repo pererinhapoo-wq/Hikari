@@ -168,10 +168,10 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
                 [resolvedAnimeId, seasonNumber],
               );
 
-              const epRes = await tx.query<{ id: string }>(
+              const epRes = await tx.query<{ id: string; thumbnail: string | null }>(
                 `DELETE FROM "catalog_episode"
                  WHERE "animeId" = $1 AND "seasonNumber" = $2
-                 RETURNING "id";`,
+                 RETURNING "id", "thumbnail";`,
                 [resolvedAnimeId, seasonNumber],
               );
 
@@ -185,6 +185,23 @@ export const Route = createFileRoute("/api/admin/catalog-anime")({
 
               return { sRes, epRes };
             });
+
+            const deletedThumbUrls = seasonResult.epRes
+              .map((e) => e.thumbnail)
+              .filter((u): u is string => Boolean(u));
+            if (deletedThumbUrls.length > 0) {
+              try {
+                const { deleteUnreferencedBlobsSafely } = await import(
+                  "@/lib/storage/blob-cleanup.server"
+                );
+                await deleteUnreferencedBlobsSafely(deletedThumbUrls, {
+                  sql,
+                  reason: "catalog_season_delete",
+                });
+              } catch {
+                // fail-open
+              }
+            }
 
             const seasonAliases = new Set<string>([
               animeId,

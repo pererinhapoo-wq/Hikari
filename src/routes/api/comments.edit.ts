@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import {
@@ -11,190 +11,263 @@ import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
+import {
+  deleteCommentTreeAndCleanupBlobs,
+  deleteUnreferencedBlobsSafely,
+} from "@/lib/storage/blob-cleanup.server";
+
+export interface CommentsEditDeps {
+  evaluateGate?: typeof evaluateAdaptiveGate;
+  getSql?: typeof getSql;
+  resolveUser?: typeof resolveApiUser;
+  isAdmin?: typeof isAuthorizedAdminAccount;
+  getActiveBan?: typeof getActiveUserBan;
+  bumpRoom?: typeof bumpRedisRoomVersion;
+  deleteBlobs?: typeof deleteUnreferencedBlobsSafely;
+  deleteCommentTree?: typeof deleteCommentTreeAndCleanupBlobs;
+  del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
+  token?: string;
+}
+
+export async function handlePostCommentsEdit(
+  request: Request,
+  deps?: CommentsEditDeps,
+): Promise<Response> {
+  try {
+    const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
+      request,
+      scope: "comments_write",
+    });
+    if (gate.status !== "allow") {
+      return buildAdaptiveGateErrorResponse(gate);
+    }
+
+    const sql = await (deps?.getSql ?? getSql)();
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
+
+    if (!apiUser?.id) {
+      return Response.json(
+        { error: "É necessário estar autenticado para modificar um comentário." },
+        { status: 401 },
+      );
+    }
+
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json(
+        { error: "Formato de dados inválido (esperado JSON)." },
+        { status: 400 },
+      );
+    }
+
+    const commentId =
+      typeof body?.commentId === "string" ? body.commentId.trim() : "";
+    const action =
+      typeof body?.action === "string" ? body.action.trim().toLowerCase() : "";
+
+    if (!commentId) {
+      return Response.json(
+        { error: "O campo 'commentId' é obrigatório." },
+        { status: 400 },
+      );
+    }
+
+    if (action !== "edit" && action !== "delete") {
+      return Response.json(
+        { error: "Ação inválida (esperado 'edit' ou 'delete')." },
+        { status: 400 },
+      );
+    }
+
+    // Busca o comentário no banco (incluindo imageUrl atual para eventual limpeza pós-commit)
+    const commentCheck = await sql.query(
+      `
+        select "id", "userId", "content", "imageUrl", "isSpoiler", "parentId", "animeId", "episodeId"
+        from "comment"
+        where "id" = $1
+        limit 1
+      `,
+      [commentId],
+    );
+
+    const commentRows: any[] = Array.isArray(commentCheck)
+      ? commentCheck
+      : (commentCheck as any)?.rows ?? [];
+
+    if (commentRows.length === 0) {
+      return Response.json(
+        { error: "Comentário não encontrado." },
+        { status: 404 },
+      );
+    }
+
+    const targetComment = commentRows[0];
+    const isOwner = String(targetComment.userId) === apiUser.id;
+    const isAdmin = await (deps?.isAdmin ?? isAuthorizedAdminAccount)({
+      userId: apiUser.id,
+      email: apiUser.email,
+    });
+
+    if (!isOwner && !isAdmin) {
+      return Response.json(
+        { error: "Você não tem permissão para alterar este comentário." },
+        { status: 403 },
+      );
+    }
+
+    if (!isAdmin) {
+      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(sql, apiUser.id);
+      if (activeBan) {
+        return buildBannedCommentResponse(activeBan);
+      }
+    }
+
+    if (action === "edit") {
+      const rawContent =
+        typeof body?.content === "string" ? body.content.trim() : "";
+      const isSpoiler = Boolean(body?.isSpoiler);
+
+      const previousImageUrl: string | null =
+        typeof targetComment.imageUrl === "string" && targetComment.imageUrl.trim()
+          ? targetComment.imageUrl.trim()
+          : null;
+
+      let nextImageUrl: string | null = previousImageUrl;
+      if (body?.removeImage === true || body?.imageUrl === null) {
+        nextImageUrl = null;
+      } else if (typeof body?.imageUrl === "string") {
+        const trimmedImg = body.imageUrl.trim();
+        if (!trimmedImg) {
+          nextImageUrl = null;
+        } else {
+          if (trimmedImg.toLowerCase().startsWith("blob:") || trimmedImg.toLowerCase().startsWith("data:")) {
+            return Response.json(
+              { error: "A URL da imagem do comentário deve ser persistente (https://)." },
+              { status: 400 },
+            );
+          }
+          if (!/^https?:\/\/.+/i.test(trimmedImg) || trimmedImg.length > 2048) {
+            return Response.json(
+              { error: "URL de imagem do comentário inválida." },
+              { status: 400 },
+            );
+          }
+          nextImageUrl = trimmedImg;
+        }
+      }
+
+      if (!rawContent && !nextImageUrl) {
+        return Response.json(
+          { error: "O conteúdo do comentário não pode estar vazio." },
+          { status: 400 },
+        );
+      }
+
+      if (rawContent.length > 5000) {
+        return Response.json(
+          { error: "O comentário excede o limite de 5.000 caracteres." },
+          { status: 400 },
+        );
+      }
+
+      const updateResult = await sql.query(
+        `
+          update "comment"
+          set
+            "content" = $1,
+            "isSpoiler" = $2,
+            "imageUrl" = $3,
+            "updatedAt" = CURRENT_TIMESTAMP
+          where "id" = $4
+          returning "id", "content", "imageUrl", "isSpoiler", "updatedAt"
+        `,
+        [rawContent, isSpoiler, nextImageUrl, commentId],
+      );
+
+      const updatedRows: any[] = Array.isArray(updateResult)
+        ? updateResult
+        : (updateResult as any)?.rows ?? [];
+
+      const updated = updatedRows[0] ?? {
+        id: commentId,
+        content: rawContent,
+        imageUrl: nextImageUrl,
+        isSpoiler,
+        updatedAt: new Date().toISOString(),
+      };
+
+      if (previousImageUrl && previousImageUrl !== nextImageUrl) {
+        try {
+          await (deps?.deleteBlobs ?? deleteUnreferencedBlobsSafely)(
+            [previousImageUrl],
+            {
+              sql: sql as Sql,
+              del: deps?.del,
+              token: deps?.token,
+              reason: "comment_edit",
+            },
+          );
+        } catch {
+          // fail-open: falha de Blob não reverte edição já salva
+        }
+      }
+
+      void (deps?.bumpRoom ?? bumpRedisRoomVersion)(
+        targetComment.animeId,
+        targetComment.episodeId,
+      );
+
+      return Response.json({
+        comment: {
+          id: String(updated.id),
+          content: String(updated.content),
+          imageUrl: updated.imageUrl ?? null,
+          isSpoiler: Boolean(updated.isSpoiler),
+          updatedAt:
+            updated.updatedAt instanceof Date
+              ? updated.updatedAt.toISOString()
+              : new Date(updated.updatedAt).toISOString(),
+        },
+      });
+    }
+
+    if (action === "delete") {
+      await (deps?.deleteCommentTree ?? deleteCommentTreeAndCleanupBlobs)(
+        sql as Sql,
+        commentId,
+        { del: deps?.del, token: deps?.token },
+      );
+
+      void (deps?.bumpRoom ?? bumpRedisRoomVersion)(
+        targetComment.animeId,
+        targetComment.episodeId,
+      );
+
+      return Response.json({
+        success: true,
+      });
+    }
+
+    return Response.json(
+      { error: "Ação não processada." },
+      { status: 400 },
+    );
+  } catch (error) {
+    console.error("[api/comments/edit] Erro ao editar/excluir comentário:", error);
+    return Response.json(
+      { error: "Não foi possível realizar esta ação no comentário." },
+      { status: 500 },
+    );
+  }
+}
 
 export const Route = createFileRoute("/api/comments/edit")({
   server: {
     handlers: {
-      POST: async ({ request }) => {
-        try {
-          const gate = await evaluateAdaptiveGate({
-            request,
-            scope: "comments_write",
-          });
-          if (gate.status !== "allow") {
-            return buildAdaptiveGateErrorResponse(gate);
-          }
-
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
-
-          if (!apiUser?.id) {
-            return Response.json(
-              { error: "É necessário estar autenticado para modificar um comentário." },
-              { status: 401 },
-            );
-          }
-
-          let body: any;
-          try {
-            body = await request.json();
-          } catch {
-            return Response.json(
-              { error: "Formato de dados inválido (esperado JSON)." },
-              { status: 400 },
-            );
-          }
-
-          const commentId =
-            typeof body?.commentId === "string" ? body.commentId.trim() : "";
-          const action =
-            typeof body?.action === "string" ? body.action.trim().toLowerCase() : "";
-
-          if (!commentId) {
-            return Response.json(
-              { error: "O campo 'commentId' é obrigatório." },
-              { status: 400 },
-            );
-          }
-
-          if (action !== "edit" && action !== "delete") {
-            return Response.json(
-              { error: "Ação inválida (esperado 'edit' ou 'delete')." },
-              { status: 400 },
-            );
-          }
-
-          // Busca o comentário no banco
-          const commentCheck = await sql.query(
-            `
-              select "id", "userId", "content", "isSpoiler", "parentId", "animeId", "episodeId"
-              from "comment"
-              where "id" = $1
-              limit 1
-            `,
-            [commentId],
-          );
-
-          const commentRows: any[] = Array.isArray(commentCheck)
-            ? commentCheck
-            : (commentCheck as any)?.rows ?? [];
-
-          if (commentRows.length === 0) {
-            return Response.json(
-              { error: "Comentário não encontrado." },
-              { status: 404 },
-            );
-          }
-
-          const targetComment = commentRows[0];
-          const isOwner = String(targetComment.userId) === apiUser.id;
-          const isAdmin = await isAuthorizedAdminAccount({
-            userId: apiUser.id,
-            email: apiUser.email,
-          });
-
-          if (!isOwner && !isAdmin) {
-            return Response.json(
-              { error: "Você não tem permissão para alterar este comentário." },
-              { status: 403 },
-            );
-          }
-
-          if (!isAdmin) {
-            const activeBan = await getActiveUserBan(sql, apiUser.id);
-            if (activeBan) {
-              return buildBannedCommentResponse(activeBan);
-            }
-          }
-
-          if (action === "edit") {
-            const rawContent =
-              typeof body?.content === "string" ? body.content.trim() : "";
-            const isSpoiler = Boolean(body?.isSpoiler);
-
-            if (!rawContent) {
-              return Response.json(
-                { error: "O conteúdo do comentário não pode estar vazio." },
-                { status: 400 },
-              );
-            }
-
-            if (rawContent.length > 5000) {
-              return Response.json(
-                { error: "O comentário excede o limite de 5.000 caracteres." },
-                { status: 400 },
-              );
-            }
-
-            const updateResult = await sql.query(
-              `
-                update "comment"
-                set
-                  "content" = $1,
-                  "isSpoiler" = $2,
-                  "updatedAt" = CURRENT_TIMESTAMP
-                where "id" = $3
-                returning "id", "content", "isSpoiler", "updatedAt"
-              `,
-              [rawContent, isSpoiler, commentId],
-            );
-
-            const updatedRows: any[] = Array.isArray(updateResult)
-              ? updateResult
-              : (updateResult as any)?.rows ?? [];
-
-            const updated = updatedRows[0] ?? {
-              id: commentId,
-              content: rawContent,
-              isSpoiler,
-              updatedAt: new Date().toISOString(),
-            };
-
-            void bumpRedisRoomVersion(targetComment.animeId, targetComment.episodeId);
-
-            return Response.json({
-              comment: {
-                id: String(updated.id),
-                content: String(updated.content),
-                isSpoiler: Boolean(updated.isSpoiler),
-                updatedAt:
-                  updated.updatedAt instanceof Date
-                    ? updated.updatedAt.toISOString()
-                    : new Date(updated.updatedAt).toISOString(),
-              },
-            });
-          }
-
-          if (action === "delete") {
-            // A chave estrangeira parentId possui onDelete cascade nas migrações reais,
-            // garantindo a exclusão atômica e consistente tanto do comentário quanto de suas respostas.
-            await sql.query(
-              `
-                delete from "comment"
-                where "id" = $1
-              `,
-              [commentId],
-            );
-
-            void bumpRedisRoomVersion(targetComment.animeId, targetComment.episodeId);
-
-            return Response.json({
-              success: true,
-            });
-          }
-
-          return Response.json(
-            { error: "Ação não processada." },
-            { status: 400 },
-          );
-        } catch (error) {
-          console.error("[api/comments/edit] Erro ao editar/excluir comentário:", error);
-          return Response.json(
-            { error: "Não foi possível realizar esta ação no comentário." },
-            { status: 500 },
-          );
-        }
-      },
+      POST: ({ request }) => handlePostCommentsEdit(request),
     },
   },
 });
+

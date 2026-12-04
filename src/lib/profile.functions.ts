@@ -3499,6 +3499,35 @@ export const updateProfile =
           "updatedAt" = CURRENT_TIMESTAMP
       `;
 
+      const replacedMediaUrls = Array.from(
+        new Set(
+          [
+            currentProfileAvatar && currentProfileAvatar !== finalAvatar
+              ? currentProfileAvatar
+              : null,
+            currentUserAvatar && currentUserAvatar !== finalAvatar
+              ? currentUserAvatar
+              : null,
+            currentProfileBanner && currentProfileBanner !== finalBanner
+              ? currentProfileBanner
+              : null,
+          ].filter((u): u is string => Boolean(u)),
+        ),
+      );
+      if (replacedMediaUrls.length > 0) {
+        try {
+          const { deleteUnreferencedBlobsSafely } = await import(
+            "@/lib/storage/blob-cleanup.server"
+          );
+          await deleteUnreferencedBlobsSafely(replacedMediaUrls, {
+            sql,
+            reason: "profile_update",
+          });
+        } catch {
+          // fail-open: falha na limpeza do Blob nunca bloqueia o salvamento do perfil
+        }
+      }
+
       const [commentRows, followerRows, followingRows] = await Promise.all([
         sql<{ count: string }>`
           select count(*)::text as count

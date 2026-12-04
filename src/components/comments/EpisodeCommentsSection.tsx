@@ -39,6 +39,10 @@ import {
 import { upload } from "@vercel/blob/client";
 import { Button } from "@/components/ui/button";
 import { signOut, getBearerToken } from "@/lib/auth/client";
+import {
+  cleanupAbandonedUploads,
+  isManagedVercelBlobUrlClient,
+} from "@/lib/storage/image-storage-client";
 
 const LazyLoginMenu = lazy(() =>
   import("@/components/LoginMenu").then((mod) => ({
@@ -1167,9 +1171,19 @@ export function EpisodeCommentsSection({
         );
       }
 
+      const cleanActor =
+        (effectiveUserId || "anon")
+          .replace(/[^a-zA-Z0-9_-]/g, "")
+          .slice(0, 64) || "anon";
+      const safeName =
+        (file.name || "image")
+          .replace(/[^a-zA-Z0-9._-]/g, "-")
+          .slice(0, 80) || "image";
+      const pathname = `hikari/comments/${cleanActor}-${Date.now()}-${safeName}`;
+
       const blob =
         await upload(
-          `hikari/comments/${file.name}`,
+          pathname,
           file,
           {
             access: "public",
@@ -1893,6 +1907,8 @@ export function EpisodeCommentsSection({
         return;
       }
 
+      let uploadedBlobUrl: string | null = null;
+
       try {
         setSending(true);
         setError("");
@@ -1909,6 +1925,9 @@ export function EpisodeCommentsSection({
             await uploadCommentImage(
               commentImage,
             );
+          if (isManagedVercelBlobUrlClient(imageUrl)) {
+            uploadedBlobUrl = imageUrl;
+          }
         } else if (selectedGifUrl) {
           imageUrl =
             selectedGifUrl;
@@ -1976,6 +1995,9 @@ export function EpisodeCommentsSection({
         setSelectedGifUrl(null);
       } catch (err) {
         console.error(err);
+        if (uploadedBlobUrl) {
+          void cleanupAbandonedUploads([uploadedBlobUrl]);
+        }
 
         setError(
           err instanceof Error

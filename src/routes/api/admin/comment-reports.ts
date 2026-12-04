@@ -172,184 +172,165 @@ export const Route = createFileRoute(
         }
       },
 
-      POST: async ({ request }) => {
-        try {
-          assertSameSiteRequest();
-          let adminSession: { id: string; email: string };
-          try {
-            adminSession = await verifyAdminRequest(request);
-          } catch (err) {
-            if (err instanceof AdminAuthError) {
-              return Response.json({ error: err.message }, { status: err.status });
-            }
-            return Response.json(
-              { error: "Acesso não autorizado." },
-              { status: 403 },
-            );
-          }
-
-          let body: Record<
-            string,
-            unknown
-          >;
-
-          try {
-            body =
-              await request.json();
-          } catch {
-            return Response.json(
-              {
-                error:
-                  "JSON inválido.",
-              },
-              { status: 400 },
-            );
-          }
-
-          const commentId =
-            typeof body.commentId ===
-            "string"
-              ? body.commentId.trim()
-              : "";
-
-          const action =
-            typeof body.action ===
-            "string"
-              ? body.action.trim()
-              : "";
-
-          if (!commentId) {
-            return Response.json(
-              {
-                error:
-                  "commentId é obrigatório.",
-              },
-              { status: 400 },
-            );
-          }
-
-          if (
-            action !== "resolve" &&
-            action !== "delete"
-          ) {
-            return Response.json(
-              {
-                error:
-                  "Ação inválida.",
-              },
-              { status: 400 },
-            );
-          }
-
-          const sql =
-            await getSql();
-
-          const commentResult =
-            await sql.query(
-              `
-                select
-                  "id"
-                from "comment"
-                where "id" = $1
-                limit 1
-              `,
-              [commentId],
-            );
-
-          const commentRows: any[] =
-            Array.isArray(
-              commentResult,
-            )
-              ? commentResult
-              : (commentResult as any)?.rows ??
-                [];
-
-          if (
-            commentRows.length ===
-            0
-          ) {
-            return Response.json(
-              {
-                error:
-                  "Comentário não encontrado.",
-              },
-              { status: 404 },
-            );
-          }
-
-          if (
-            action === "resolve"
-          ) {
-            await sql.query(
-              `
-                update "comment_report"
-                set
-                  "status" = 'resolved',
-                  "resolvedAt" = CURRENT_TIMESTAMP,
-                  "resolvedBy" = $2
-                where "commentId" = $1
-                  and "status" = 'pending'
-              `,
-              [
-                commentId,
-                adminSession.id,
-              ],
-            );
-
-            return Response.json({
-              success: true,
-              action: "resolve",
-            });
-          }
-
-          if (
-            action === "delete"
-          ) {
-            await sql.query(
-              `
-                delete from "comment"
-                where "id" = $1
-              `,
-              [commentId],
-            );
-
-            return Response.json({
-              success: true,
-              action: "delete",
-            });
-          }
-
-          return Response.json(
-            {
-              error:
-                "Ação não processada.",
-            },
-            { status: 400 },
-          );
-        } catch (error) {
-          if (error instanceof CrossSiteRequestError) {
-            return Response.json({ error: error.message }, { status: error.status });
-          }
-          console.error(
-            "ERRO REAL NA MODERAÇÃO ADMINISTRATIVA:",
-            error,
-          );
-
-          const message =
-            error instanceof Error
-              ? error.message
-              : String(error);
-
-          return Response.json(
-            {
-              error:
-                "Não foi possível realizar a ação.",
-              details: message,
-            },
-            { status: 500 },
-          );
-        }
-      },
+      POST: ({ request }) => handlePostAdminCommentReports(request),
     },
   },
 });
+
+export interface AdminCommentReportsPostDeps {
+  assertSameSite?: () => void;
+  verifyAdmin?: typeof verifyAdminRequest;
+  getSql?: typeof getSql;
+  deleteCommentTree?: (
+    sql: Awaited<ReturnType<typeof getSql>>,
+    commentId: string,
+    options?: {
+      del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
+      token?: string;
+    },
+  ) => Promise<unknown>;
+  del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
+  token?: string;
+}
+
+export async function handlePostAdminCommentReports(
+  request: Request,
+  deps?: AdminCommentReportsPostDeps,
+): Promise<Response> {
+  try {
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+    let adminSession: { id: string; email: string };
+    try {
+      adminSession = await (deps?.verifyAdmin ?? verifyAdminRequest)(request);
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        return Response.json({ error: err.message }, { status: err.status });
+      }
+      return Response.json(
+        { error: "Acesso não autorizado." },
+        { status: 403 },
+      );
+    }
+
+    let body: Record<string, unknown>;
+
+    try {
+      body = await request.json();
+    } catch {
+      return Response.json(
+        { error: "JSON inválido." },
+        { status: 400 },
+      );
+    }
+
+    const commentId =
+      typeof body.commentId === "string"
+        ? body.commentId.trim()
+        : "";
+
+    const action =
+      typeof body.action === "string"
+        ? body.action.trim()
+        : "";
+
+    if (!commentId) {
+      return Response.json(
+        { error: "commentId é obrigatório." },
+        { status: 400 },
+      );
+    }
+
+    if (action !== "resolve" && action !== "delete") {
+      return Response.json(
+        { error: "Ação inválida." },
+        { status: 400 },
+      );
+    }
+
+    const sql = await (deps?.getSql ?? getSql)();
+
+    const commentResult = await sql.query(
+      `
+        select "id"
+        from "comment"
+        where "id" = $1
+        limit 1
+      `,
+      [commentId],
+    );
+
+    const commentRows: any[] = Array.isArray(commentResult)
+      ? commentResult
+      : (commentResult as any)?.rows ?? [];
+
+    if (commentRows.length === 0) {
+      return Response.json(
+        { error: "Comentário não encontrado." },
+        { status: 404 },
+      );
+    }
+
+    if (action === "resolve") {
+      await sql.query(
+        `
+          update "comment_report"
+          set
+            "status" = 'resolved',
+            "resolvedAt" = CURRENT_TIMESTAMP,
+            "resolvedBy" = $2
+          where "commentId" = $1
+            and "status" = 'pending'
+        `,
+        [commentId, adminSession.id],
+      );
+
+      return Response.json({
+        success: true,
+        action: "resolve",
+      });
+    }
+
+    if (action === "delete") {
+      if (deps?.deleteCommentTree) {
+        await deps.deleteCommentTree(sql, commentId, {
+          del: deps.del,
+          token: deps.token,
+        });
+      } else {
+        const { deleteCommentTreeAndCleanupBlobs } = await import(
+          "@/lib/storage/blob-cleanup.server"
+        );
+        await deleteCommentTreeAndCleanupBlobs(sql, commentId, {
+          del: deps?.del,
+          token: deps?.token,
+        });
+      }
+
+      return Response.json({
+        success: true,
+        action: "delete",
+      });
+    }
+
+    return Response.json(
+      { error: "Ação não processada." },
+      { status: 400 },
+    );
+  } catch (error) {
+    if (error instanceof CrossSiteRequestError) {
+      return Response.json({ error: error.message }, { status: error.status });
+    }
+    console.error("ERRO REAL NA MODERAÇÃO ADMINISTRATIVA:", error);
+
+    const message = error instanceof Error ? error.message : String(error);
+
+    return Response.json(
+      {
+        error: "Não foi possível realizar a ação.",
+        details: message,
+      },
+      { status: 500 },
+    );
+  }
+}
+

@@ -28,6 +28,10 @@ import { uploadVideoToB2 } from "@/lib/b2";
 import { getBearerToken } from "@/lib/auth/client";
 import { flushAnimes } from "@/lib/catalog-storage";
 import {
+  cleanupAbandonedUploads,
+  isManagedVercelBlobUrlClient,
+} from "@/lib/storage/image-storage-client";
+import {
   buildAdminCatalogAnimeSavePayload,
   resolveAdminAnimeWithRemote,
   resolveAdminDisplayMedia,
@@ -405,9 +409,37 @@ function AdminEditor() {
     setEpisodeCandidates({});
   }, [revokeEpisodePreviewUrls]);
 
+  const sessionUploadedMediaUrlsRef = useRef<Set<string>>(new Set());
+
+  const trackSessionMediaUpload = useCallback((url: string | null | undefined) => {
+    if (!url) return;
+    const trimmed = url.trim();
+    if (isManagedVercelBlobUrlClient(trimmed)) {
+      sessionUploadedMediaUrlsRef.current.add(trimmed);
+    }
+  }, []);
+
+  const releaseUnsavedSessionMediaUrl = useCallback(
+    (url: string | null | undefined, options?: { keepalive?: boolean }) => {
+      if (!url) return;
+      const trimmed = url.trim();
+      if (!sessionUploadedMediaUrlsRef.current.has(trimmed)) return;
+      sessionUploadedMediaUrlsRef.current.delete(trimmed);
+      if (isManagedVercelBlobUrlClient(trimmed)) {
+        void cleanupAbandonedUploads([trimmed], options);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     const tasks = candidateTasksRef.current;
     return () => {
+      if (sessionUploadedMediaUrlsRef.current.size > 0) {
+        const pendingUrls = Array.from(sessionUploadedMediaUrlsRef.current);
+        sessionUploadedMediaUrlsRef.current.clear();
+        void cleanupAbandonedUploads(pendingUrls, { keepalive: true });
+      }
       for (const task of tasks.values()) {
         task.controller.abort();
         for (const url of task.previewUrls) {
@@ -1139,15 +1171,25 @@ function AdminEditor() {
 
       try {
         let finalUrl = candidate.remoteUrl?.trim();
+        let uploadedNewBlob = false;
         if (!finalUrl && candidate.blob) {
           finalUrl = await uploadThumbnailBlob(
             candidate.blob,
             liveEp.title || `episodio-${liveEp.number}`,
           );
+          uploadedNewBlob = true;
         }
 
         if (!finalUrl) {
           throw new Error("A imagem selecionada não pôde ser preparada para salvamento.");
+        }
+
+        if (uploadedNewBlob) {
+          trackSessionMediaUpload(finalUrl);
+        }
+        const previousThumb = liveEp.thumbnail?.trim();
+        if (previousThumb && previousThumb !== finalUrl) {
+          releaseUnsavedSessionMediaUrl(previousThumb);
         }
 
         thumbInputHikariManagerRef.current?.cancel(ep.id, { clearStatus: true });
@@ -1200,7 +1242,13 @@ function AdminEditor() {
         toast.error(`Erro ao aplicar imagem (Ep. ${liveEp.number}): ${errMsg}`);
       }
     },
-    [patchEpisode, setEpisodeThumbnailEditMode, setEpisodeThumbnailOrigin],
+    [
+      patchEpisode,
+      releaseUnsavedSessionMediaUrl,
+      setEpisodeThumbnailEditMode,
+      setEpisodeThumbnailOrigin,
+      trackSessionMediaUpload,
+    ],
   );
 
   const handleCaptureEpisodeFrame = useCallback(
@@ -1253,12 +1301,20 @@ function AdminEditor() {
         const latestThumb = latestEp?.thumbnail?.trim() ?? "";
 
         if (latestThumb && latestThumb !== thumbAtStart) {
+          if (isManagedVercelBlobUrlClient(res.url)) {
+            void cleanupAbandonedUploads([res.url]);
+          }
           setCaptureStatus((prev) => {
             const next = { ...prev };
             delete next[ep.id];
             return next;
           });
           return;
+        }
+
+        trackSessionMediaUpload(res.url);
+        if (thumbAtStart && thumbAtStart !== res.url) {
+          releaseUnsavedSessionMediaUrl(thumbAtStart);
         }
 
         thumbInputHikariManagerRef.current?.cancel(ep.id, { clearStatus: true });
@@ -1289,8 +1345,10 @@ function AdminEditor() {
     [
       handleDiscoverEpisodeThumbnails,
       patchEpisode,
+      releaseUnsavedSessionMediaUrl,
       setEpisodeThumbnailEditMode,
       setEpisodeThumbnailOrigin,
+      trackSessionMediaUpload,
     ],
   );
 
@@ -1614,15 +1672,28 @@ function AdminEditor() {
     [form, remote, clientMobileBanner],
   );
 
-  const set = useCallback(<K extends keyof LocalAnime>(key: K, value: LocalAnime[K]) => {
-    if (key === "cover") {
-      dirtyMediaRef.current.cover = true;
-    } else if (key === "banner") {
-      dirtyMediaRef.current.banner = true;
-    }
-    setForm((f) => (f ? { ...f, [key]: value } : f));
-    setAnimeSyncState((prev) => (prev === "synced" ? "local" : prev));
-  }, []);
+  const set = useCallback(
+    <K extends keyof LocalAnime>(key: K, value: LocalAnime[K]) => {
+      if (key === "cover") {
+        dirtyMediaRef.current.cover = true;
+        const prevCover = formRef.current?.cover?.trim();
+        const nextCover = typeof value === "string" ? value.trim() : "";
+        if (prevCover && prevCover !== nextCover) {
+          releaseUnsavedSessionMediaUrl(prevCover);
+        }
+      } else if (key === "banner") {
+        dirtyMediaRef.current.banner = true;
+        const prevBanner = formRef.current?.banner?.trim();
+        const nextBanner = typeof value === "string" ? value.trim() : "";
+        if (prevBanner && prevBanner !== nextBanner) {
+          releaseUnsavedSessionMediaUrl(prevBanner);
+        }
+      }
+      setForm((f) => (f ? { ...f, [key]: value } : f));
+      setAnimeSyncState((prev) => (prev === "synced" ? "local" : prev));
+    },
+    [releaseUnsavedSessionMediaUrl],
+  );
 
   const handleGenreTextChange = useCallback((val: string) => {
     setGenreText(val);
@@ -1894,6 +1965,18 @@ function AdminEditor() {
             typeof json.banner === "string" ? stripCatalogImageVersion(json.banner) : json.banner,
             shouldSendBanner,
           );
+          if (canonicalCover) {
+            sessionUploadedMediaUrlsRef.current.delete(canonicalCover.trim());
+          }
+          if (effectiveAnime.cover) {
+            sessionUploadedMediaUrlsRef.current.delete(effectiveAnime.cover.trim());
+          }
+          if (canonicalBanner) {
+            sessionUploadedMediaUrlsRef.current.delete(canonicalBanner.trim());
+          }
+          if (effectiveAnime.banner) {
+            sessionUploadedMediaUrlsRef.current.delete(effectiveAnime.banner.trim());
+          }
 
           markAnimeParentConfirmed(effectiveAnime.id, canonicalId);
           if (currentForm.id !== canonicalId) {
@@ -2068,6 +2151,15 @@ function AdminEditor() {
           if (result) {
             resultByPair.set(`${task.seasonId}:${task.episodeId}`, result);
             if (result.confirmed) {
+              if (result.thumbnail) {
+                sessionUploadedMediaUrlsRef.current.delete(result.thumbnail.trim());
+              }
+              const confirmedEp = effectiveAnime.seasons
+                .find((s) => s.id === task.seasonId)
+                ?.episodes.find((e) => e.id === task.episodeId);
+              if (confirmedEp?.thumbnail) {
+                sessionUploadedMediaUrlsRef.current.delete(confirmedEp.thumbnail.trim());
+              }
               dirtyEpisodeIdsRef.current.delete(task.episodeId);
               explicitUserDirtyEpisodeIdsRef.current.delete(task.episodeId);
               if (result.canonicalId) {
@@ -2506,6 +2598,9 @@ function AdminEditor() {
       const currentForm = formRef.current;
       const season = currentForm?.seasons.find((s) => s.id === sid);
       const targetEp = season?.episodes.find((e) => e.id === eid);
+      if (targetEp?.thumbnail) {
+        releaseUnsavedSessionMediaUrl(targetEp.thumbnail);
+      }
       dirtyEpisodeIdsRef.current.delete(eid);
       explicitUserDirtyEpisodeIdsRef.current.delete(eid);
       sourcesSessionRef.current?.removeEpisode(eid);
@@ -2544,6 +2639,7 @@ function AdminEditor() {
       setEpisodeThumbnailEditMode(eid, undefined);
     },
     [
+      releaseUnsavedSessionMediaUrl,
       revokeEpisodePreviewUrls,
       setEpisodeThumbnailEditMode,
       setEpisodeThumbnailOrigin,
@@ -2552,6 +2648,10 @@ function AdminEditor() {
 
   const handleEpisodeThumbnailChange = useCallback(
     (sid: string, ep: Episode, value: string) => {
+      const prevThumb = ep.thumbnail?.trim();
+      if (prevThumb && prevThumb !== value.trim()) {
+        releaseUnsavedSessionMediaUrl(prevThumb);
+      }
       patchEpisode(sid, ep.id, { thumbnail: value });
       const classification = classifyThumbnailInput(value);
       if (classification.kind === "hikari_player_id") {
@@ -2562,11 +2662,19 @@ function AdminEditor() {
         setEpisodeThumbnailOrigin(ep.id, value.trim() ? "manual" : "empty");
       }
     },
-    [patchEpisode, setEpisodeThumbnailEditMode, setEpisodeThumbnailOrigin],
+    [
+      patchEpisode,
+      releaseUnsavedSessionMediaUrl,
+      setEpisodeThumbnailEditMode,
+      setEpisodeThumbnailOrigin,
+    ],
   );
 
   const handleEpisodeThumbnailClear = useCallback(
     (sid: string, ep: Episode) => {
+      if (ep.thumbnail) {
+        releaseUnsavedSessionMediaUrl(ep.thumbnail);
+      }
       thumbInputHikariManagerRef.current?.cancel(ep.id, { clearStatus: true });
       patchEpisode(sid, ep.id, { thumbnail: "" });
       setEpisodeThumbnailEditMode(ep.id, "cleared");
@@ -2896,6 +3004,7 @@ function AdminEditor() {
           onGenreTextChange={handleGenreTextChange}
           resolvedMobileBanner={displayMedia?.mobileBanner ?? null}
           hasCustomDesktopBanner={displayMedia?.hasCustomDesktopBanner ?? false}
+          onSessionMediaUpload={trackSessionMediaUpload}
         />
       )}
 

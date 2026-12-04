@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { withTransaction } from "@/lib/db";
+import { getSql, withTransaction, type Sql } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -15,6 +15,7 @@ import { deleteAnimeRecentBadgesFromDb } from "@/lib/catalog-badges";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import type { RedisEvalClient } from "@/lib/redis";
+import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
 import {
   discoverMatchingOrphanIdsFromUserTables,
   findCanonicalCatalogAnime,
@@ -92,9 +93,33 @@ export function sanitizeAdminCatalogImageUrl(url?: string | null): string | null
   return stripCatalogImageVersion(trimmed);
 }
 
+export function collectReplacedCatalogMediaUrls(
+  previous: { cover?: string | null; banner?: string | null } | null | undefined,
+  next: { cover?: string | null; banner?: string | null },
+): string[] {
+  if (!previous) return [];
+  const urls: string[] = [];
+  const prevCover = typeof previous.cover === "string" ? previous.cover.trim() : "";
+  const nextCover = typeof next.cover === "string" ? next.cover.trim() : "";
+  if (prevCover && prevCover !== nextCover) {
+    urls.push(prevCover);
+  }
+  const prevBanner = typeof previous.banner === "string" ? previous.banner.trim() : "";
+  const nextBanner = typeof next.banner === "string" ? next.banner.trim() : "";
+  if (prevBanner && prevBanner !== nextBanner) {
+    urls.push(prevBanner);
+  }
+  return Array.from(new Set(urls));
+}
+
 export async function executeAdminUpsertCatalogAnime(
   data: AdminCatalogAnimeUpsertInput,
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+    cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
+    del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
+    token?: string;
+  },
 ): Promise<{
   animeId: string;
   reusedOriginalId: boolean;
@@ -736,13 +761,36 @@ export async function executeAdminUpsertCatalogAnime(
       ? parsedUpdatedAt
       : Date.now();
 
+  const finalCover = savedRow?.cover ?? cleanCover;
+  const finalBanner = savedRow?.banner ?? cleanBanner;
+  const replacedMediaUrls = collectReplacedCatalogMediaUrls(previousRow, {
+    cover: finalCover,
+    banner: finalBanner,
+  });
+  if (replacedMediaUrls.length > 0) {
+    try {
+      const sql = await getSql();
+      await (options?.cleanupBlobs ?? deleteUnreferencedBlobsSafely)(
+        replacedMediaUrls,
+        {
+          sql: sql as Sql,
+          del: options?.del,
+          token: options?.token,
+          reason: "catalog_anime_upsert",
+        },
+      );
+    } catch {
+      // fail-open: limpeza do Blob nunca bloqueia o upsert do catálogo
+    }
+  }
+
   return {
     animeId: canonicalSavedId,
     reusedOriginalId,
     matchedBy,
     aliases: allKnownAliases,
-    cover: savedRow?.cover ?? cleanCover,
-    banner: savedRow?.banner ?? cleanBanner,
+    cover: finalCover,
+    banner: finalBanner,
     updatedAt: updatedAtMs,
     cacheInvalidation,
   };

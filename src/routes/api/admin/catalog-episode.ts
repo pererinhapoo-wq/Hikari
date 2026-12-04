@@ -57,6 +57,32 @@ import {
   type EpisodeHistoryEntry,
 } from "@/lib/anime-identity";
 import { dispatchEpisodePublishedNotifications } from "@/lib/notifications.functions";
+import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
+
+export async function cleanupReplacedEpisodeThumbnail(
+  sql: Sql,
+  previousThumbnail: string | null | undefined,
+  nextThumbnail: string | null | undefined,
+  deps?: {
+    cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
+    del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
+    token?: string;
+  },
+): Promise<void> {
+  const prev = typeof previousThumbnail === "string" ? previousThumbnail.trim() : "";
+  const next = typeof nextThumbnail === "string" ? nextThumbnail.trim() : "";
+  if (!prev || prev === next) return;
+  try {
+    await (deps?.cleanupBlobs ?? deleteUnreferencedBlobsSafely)([prev], {
+      sql,
+      del: deps?.del,
+      token: deps?.token,
+      reason: "catalog_episode_upsert",
+    });
+  } catch {
+    // fail-open: erro na limpeza de Blob nunca bloqueia salvamento de episódio
+  }
+}
 
 const episodeDeleteSchema = z.object({
   id: z.string().trim().min(1, "id é obrigatório"),
@@ -1111,6 +1137,13 @@ export async function handlePostCatalogEpisode(
       { domain: "sitemap", result: sitemapRes },
     ]);
 
+    // Limpeza pós-commit da miniatura anterior caso tenha sido substituída ou removida
+    await cleanupReplacedEpisodeThumbnail(
+      sql,
+      existingRow?.thumbnail,
+      finalThumbnail,
+    );
+
     return Response.json({
       ok: true,
       thumbnail: finalThumbnail,
@@ -1156,161 +1189,196 @@ export async function handlePostCatalogEpisode(
   }
 }
 
+export interface CatalogEpisodeDeleteDeps {
+  assertSameSite?: () => void;
+  requireAdmin?: typeof requireAdminUser;
+  getSql?: typeof getSql;
+  withTransaction?: typeof withTransaction;
+  deleteSources?: (episodeId: string) => Promise<void>;
+  cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
+  del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
+  token?: string;
+}
+
+export async function handleDeleteCatalogEpisode(
+  { request }: { request: Request },
+  deps?: CatalogEpisodeDeleteDeps,
+): Promise<Response> {
+  try {
+    // 1. Validar same-site
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+
+    // 2. Validar administrador e obter adminId
+    const adminId = await (deps?.requireAdmin ?? requireAdminUser)(request);
+
+    // 3. Obter ID do episódio a ser excluído
+    let episodeId = "";
+    let animeId: string | undefined;
+
+    const url = new URL(request.url);
+    const qId = url.searchParams.get("id");
+    const qAnimeId = url.searchParams.get("animeId");
+
+    if (qId) {
+      episodeId = qId.trim();
+      if (qAnimeId) animeId = qAnimeId.trim();
+    } else {
+      try {
+        const body = await request.json();
+        const parsed = episodeDeleteSchema.safeParse(body);
+        if (parsed.success) {
+          episodeId = parsed.data.id;
+          animeId = parsed.data.animeId || undefined;
+        }
+      } catch {
+        // Body vazio ou não JSON
+      }
+    }
+
+    if (!episodeId) {
+      return Response.json({ error: "Identificador 'id' do episódio é obrigatório." }, { status: 400 });
+    }
+
+    const sql = await (deps?.getSql ?? getSql)();
+
+    const { deleted, targetAnimeId } = await (deps?.withTransaction ?? withTransaction)(
+      async (tx: Sql) => {
+        const result = await tx.query<{
+          id: string;
+          animeId: string;
+          seasonNumber: number | null;
+          number: number;
+          thumbnail: string | null;
+        }>(
+          `DELETE FROM "catalog_episode"
+           WHERE "id" = $1
+           RETURNING "id", "animeId", "seasonNumber", "number", "thumbnail";`,
+          [episodeId],
+        );
+
+        const del = result[0];
+        const tAnimeId = animeId || del?.animeId;
+        if (del?.animeId) {
+          const lookupRow = await tx.query<{ episode_history: unknown }>(
+            `SELECT "episode_history" FROM "catalog_anime" WHERE "id" = $1`,
+            [del.animeId],
+          );
+          const existingHist = parseEpisodeHistoryArray(lookupRow[0]?.episode_history);
+          const newEntry = {
+            episodeId: del.id,
+            seasonNumber: Number(del.seasonNumber ?? 1),
+            number: Number(del.number),
+          };
+          const merged = mergeEpisodeHistory(existingHist, [newEntry]);
+          const mergedJson = JSON.stringify(merged);
+
+          await tx.query(
+            `UPDATE "catalog_anime"
+             SET "episode_history" = $2::jsonb,
+                 "updatedAt" = CURRENT_TIMESTAMP
+             WHERE "id" = $1;`,
+            [del.animeId, mergedJson],
+          );
+
+          await tx.query(
+            `UPDATE "catalog_anime_id_alias"
+             SET "episode_history" = $2::jsonb,
+                 "updated_at" = CURRENT_TIMESTAMP
+             WHERE "current_id" = $1 OR "old_id" = $1;`,
+            [del.animeId, mergedJson],
+          );
+        }
+        return { deleted: del, targetAnimeId: tAnimeId };
+      },
+    );
+
+    await (deps?.deleteSources ?? deleteEpisodeSourcesForEpisode)(episodeId);
+
+    if (deleted?.thumbnail) {
+      try {
+        await (deps?.cleanupBlobs ?? deleteUnreferencedBlobsSafely)(
+          [deleted.thumbnail],
+          {
+            sql,
+            del: deps?.del,
+            token: deps?.token,
+            reason: "catalog_episode_delete",
+          },
+        );
+      } catch {
+        // fail-open
+      }
+    }
+
+    let matchedDelAnime: Awaited<ReturnType<typeof findCanonicalCatalogAnime>>["row"] = null;
+    let delCanonicalId: string | undefined;
+    let delAliases: string[] = [];
+    let delEpRes: Awaited<ReturnType<typeof invalidateCatalogEpisodesCacheAsync>> | undefined;
+    if (targetAnimeId) {
+      const lookup = await findCanonicalCatalogAnime(sql, { id: targetAnimeId });
+      matchedDelAnime = lookup.row;
+      delCanonicalId = lookup.canonicalId ?? undefined;
+      delAliases = lookup.canonicalId
+        ? await getAllAliasIdsForCanonical(sql, lookup.canonicalId)
+        : [];
+      delEpRes = await invalidateCatalogEpisodesCacheAsync(
+        targetAnimeId,
+        deleted?.animeId,
+        matchedDelAnime?.id,
+        ...delAliases,
+        matchedDelAnime?.anilistId ? String(matchedDelAnime.anilistId) : undefined,
+        matchedDelAnime?.malId ? `mal-${matchedDelAnime.malId}` : undefined,
+        matchedDelAnime?.kitsuId ? `kitsu-${matchedDelAnime.kitsuId}` : undefined,
+      );
+    }
+    let cacheInvalidation;
+    if (deleted) {
+      const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+      const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+      const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+      const sitemapRes = await invalidateSitemapCacheAsync();
+      const baseInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
+        anilistId: matchedDelAnime?.anilistId,
+        malId: matchedDelAnime?.malId,
+        kitsuId: matchedDelAnime?.kitsuId,
+        extraIds: [targetAnimeId, deleted?.animeId, ...delAliases].filter(Boolean) as string[],
+      });
+      cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+        { domain: "catalog_episodes", result: delEpRes },
+        { domain: "home_episodes", result: homeEpRes },
+        { domain: "home_recently_added", result: recentRes },
+        { domain: "sitemap", result: sitemapRes },
+      ]);
+    }
+
+    return Response.json({
+      ok: true,
+      deletedId: episodeId,
+      found: Boolean(deleted),
+      cacheInvalidation,
+      adminId,
+    });
+  } catch (err) {
+    if (err instanceof CrossSiteRequestError) {
+      return Response.json({ error: "Origem cruzada não permitida." }, { status: err.status });
+    }
+    if (err instanceof AdminGuardError) {
+      return Response.json({ error: err.message }, { status: err.status });
+    }
+
+    console.error("[api/admin/catalog-episode] Erro ao excluir episódio:", err);
+    return Response.json(
+      { error: "Erro interno ao excluir episódio.", details: String(err) },
+      { status: 500 },
+    );
+  }
+}
+
 export const Route = createFileRoute("/api/admin/catalog-episode")({
   server: {
     handlers: {
       POST: ({ request }) => handlePostCatalogEpisode({ request }),
-
-      DELETE: async ({ request }) => {
-        try {
-          // 1. Validar same-site
-          assertSameSiteRequest();
-
-          // 2. Validar administrador e obter adminId
-          const adminId = await requireAdminUser(request);
-
-          // 3. Obter ID do episódio a ser excluído
-          let episodeId = "";
-          let animeId: string | undefined;
-
-          const url = new URL(request.url);
-          const qId = url.searchParams.get("id");
-          const qAnimeId = url.searchParams.get("animeId");
-
-          if (qId) {
-            episodeId = qId.trim();
-            if (qAnimeId) animeId = qAnimeId.trim();
-          } else {
-            try {
-              const body = await request.json();
-              const parsed = episodeDeleteSchema.safeParse(body);
-              if (parsed.success) {
-                episodeId = parsed.data.id;
-                animeId = parsed.data.animeId || undefined;
-              }
-            } catch {
-              // Body vazio ou não JSON
-            }
-          }
-
-          if (!episodeId) {
-            return Response.json({ error: "Identificador 'id' do episódio é obrigatório." }, { status: 400 });
-          }
-
-          const sql = await getSql();
-
-          const { deleted, targetAnimeId } = await withTransaction(async (tx: Sql) => {
-            const result = await tx.query<{
-              id: string;
-              animeId: string;
-              seasonNumber: number | null;
-              number: number;
-            }>(
-              `DELETE FROM "catalog_episode"
-               WHERE "id" = $1
-               RETURNING "id", "animeId", "seasonNumber", "number";`,
-              [episodeId],
-            );
-
-            const del = result[0];
-            const tAnimeId = animeId || del?.animeId;
-            if (del?.animeId) {
-              const lookupRow = await tx.query<{ episode_history: unknown }>(
-                `SELECT "episode_history" FROM "catalog_anime" WHERE "id" = $1`,
-                [del.animeId],
-              );
-              const existingHist = parseEpisodeHistoryArray(lookupRow[0]?.episode_history);
-              const newEntry = {
-                episodeId: del.id,
-                seasonNumber: Number(del.seasonNumber ?? 1),
-                number: Number(del.number),
-              };
-              const merged = mergeEpisodeHistory(existingHist, [newEntry]);
-              const mergedJson = JSON.stringify(merged);
-
-              await tx.query(
-                `UPDATE "catalog_anime"
-                 SET "episode_history" = $2::jsonb,
-                     "updatedAt" = CURRENT_TIMESTAMP
-                 WHERE "id" = $1;`,
-                [del.animeId, mergedJson],
-              );
-
-              await tx.query(
-                `UPDATE "catalog_anime_id_alias"
-                 SET "episode_history" = $2::jsonb,
-                     "updated_at" = CURRENT_TIMESTAMP
-                 WHERE "current_id" = $1 OR "old_id" = $1;`,
-                [del.animeId, mergedJson],
-              );
-            }
-            return { deleted: del, targetAnimeId: tAnimeId };
-          });
-
-          await deleteEpisodeSourcesForEpisode(episodeId);
-          let matchedDelAnime: Awaited<ReturnType<typeof findCanonicalCatalogAnime>>["row"] = null;
-          let delCanonicalId: string | undefined;
-          let delAliases: string[] = [];
-          let delEpRes: Awaited<ReturnType<typeof invalidateCatalogEpisodesCacheAsync>> | undefined;
-          if (targetAnimeId) {
-            const lookup = await findCanonicalCatalogAnime(sql, { id: targetAnimeId });
-            matchedDelAnime = lookup.row;
-            delCanonicalId = lookup.canonicalId ?? undefined;
-            delAliases = lookup.canonicalId
-              ? await getAllAliasIdsForCanonical(sql, lookup.canonicalId)
-              : [];
-            delEpRes = await invalidateCatalogEpisodesCacheAsync(
-              targetAnimeId,
-              deleted?.animeId,
-              matchedDelAnime?.id,
-              ...delAliases,
-              matchedDelAnime?.anilistId ? String(matchedDelAnime.anilistId) : undefined,
-              matchedDelAnime?.malId ? `mal-${matchedDelAnime.malId}` : undefined,
-              matchedDelAnime?.kitsuId ? `kitsu-${matchedDelAnime.kitsuId}` : undefined,
-            );
-          }
-          let cacheInvalidation;
-          if (deleted) {
-            const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
-            const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
-            const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-            const sitemapRes = await invalidateSitemapCacheAsync();
-            const baseInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {
-              anilistId: matchedDelAnime?.anilistId,
-              malId: matchedDelAnime?.malId,
-              kitsuId: matchedDelAnime?.kitsuId,
-              extraIds: [targetAnimeId, deleted?.animeId, ...delAliases].filter(Boolean) as string[],
-            });
-            cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
-              { domain: "catalog_episodes", result: delEpRes },
-              { domain: "home_episodes", result: homeEpRes },
-              { domain: "home_recently_added", result: recentRes },
-              { domain: "sitemap", result: sitemapRes },
-            ]);
-          }
-
-          return Response.json({
-            ok: true,
-            deletedId: episodeId,
-            found: Boolean(deleted),
-            cacheInvalidation,
-            adminId,
-          });
-        } catch (err) {
-          if (err instanceof CrossSiteRequestError) {
-            return Response.json({ error: "Origem cruzada não permitida." }, { status: err.status });
-          }
-          if (err instanceof AdminGuardError) {
-            return Response.json({ error: err.message }, { status: err.status });
-          }
-
-          console.error("[api/admin/catalog-episode] Erro ao excluir episódio:", err);
-          return Response.json(
-            { error: "Erro interno ao excluir episódio.", details: String(err) },
-            { status: 500 },
-          );
-        }
-      },
+      DELETE: ({ request }) => handleDeleteCatalogEpisode({ request }),
     },
   },
 });

@@ -20,15 +20,13 @@ async function run() {
   const mobileMeasurements = await mobilePage.evaluate(() => {
     const header = document.querySelector("header");
     const menuBtn = document.querySelector("button[aria-label='Abrir menu']");
-    const charImg = document.querySelector("header img[src*='hikari-elizabeth-character']");
-    const wordmarkImg = document.querySelector("header img[src*='hikari-wordmark']");
-    const logoContainer = charImg?.parentElement;
+    const logoContainer = document.querySelector("header .hikari-animated-logo-container");
+    const logoImg = logoContainer?.querySelector("img[src*='hikari-logo-final-transparent']") ?? logoContainer?.querySelector("img");
     const searchBtn = document.querySelector("header button[aria-label='Pesquisar']");
 
     const headerBox = header?.getBoundingClientRect();
     const menuBox = menuBtn?.getBoundingClientRect();
-    const charBox = charImg?.getBoundingClientRect();
-    const wordmarkBox = wordmarkImg?.getBoundingClientRect();
+    const logoBox = logoImg?.getBoundingClientRect();
     const containerBox = logoContainer?.getBoundingClientRect();
     const searchBox = searchBtn?.getBoundingClientRect();
 
@@ -36,14 +34,12 @@ async function run() {
       header: headerBox ? { height: headerBox.height, width: headerBox.width, top: headerBox.top, bottom: headerBox.bottom } : null,
       menu: menuBox ? { right: menuBox.right, width: menuBox.width, height: menuBox.height } : null,
       container: containerBox ? { top: containerBox.top, bottom: containerBox.bottom, left: containerBox.left, right: containerBox.right, width: containerBox.width, height: containerBox.height } : null,
-      character: charBox ? { top: charBox.top, bottom: charBox.bottom, left: charBox.left, right: charBox.right, width: charBox.width, height: charBox.height } : null,
-      wordmark: wordmarkBox ? { top: wordmarkBox.top, bottom: wordmarkBox.bottom, left: wordmarkBox.left, right: wordmarkBox.right, width: wordmarkBox.width, height: wordmarkBox.height } : null,
+      logoImg: logoBox ? { top: logoBox.top, bottom: logoBox.bottom, left: logoBox.left, right: logoBox.right, width: logoBox.width, height: logoBox.height } : null,
       search: searchBox ? { left: searchBox.left, width: searchBox.width } : null,
       containedInHeader: (containerBox && headerBox) ? (containerBox.top >= headerBox.top && containerBox.bottom <= headerBox.bottom) : null,
       gapLeft: (containerBox && menuBox) ? containerBox.left - menuBox.right : null,
       gapRight: (searchBox && containerBox) ? searchBox.left - containerBox.right : null,
       overflowIntoBanner: (containerBox && headerBox) ? Math.max(0, containerBox.bottom - headerBox.bottom) : null,
-      elizabethAboveLetters: (charBox && wordmarkBox) ? wordmarkBox.top - charBox.top : null,
     };
   });
   console.log("Mobile layout measurements:", JSON.stringify(mobileMeasurements, null, 2));
@@ -77,15 +73,13 @@ async function run() {
   const desktopMeasurements = await desktopPage.evaluate(() => {
     const header = document.querySelector("header");
     const menuBtn = document.querySelector("button[aria-label='Abrir menu']");
-    const charImg = document.querySelector("header img[src*='hikari-elizabeth-character']");
-    const wordmarkImg = document.querySelector("header img[src*='hikari-wordmark']");
-    const logoContainer = charImg?.parentElement;
+    const logoContainer = document.querySelector("header .hikari-animated-logo-container");
+    const logoImg = logoContainer?.querySelector("img[src*='hikari-logo-final-transparent']") ?? logoContainer?.querySelector("img");
     const searchBtn = document.querySelector("header button[aria-label='Pesquisar']");
 
     const headerBox = header?.getBoundingClientRect();
     const menuBox = menuBtn?.getBoundingClientRect();
-    const charBox = charImg?.getBoundingClientRect();
-    const wordmarkBox = wordmarkImg?.getBoundingClientRect();
+    const logoBox = logoImg?.getBoundingClientRect();
     const containerBox = logoContainer?.getBoundingClientRect();
     const searchBox = searchBtn?.getBoundingClientRect();
 
@@ -93,13 +87,11 @@ async function run() {
       header: headerBox ? { height: headerBox.height, width: headerBox.width, top: headerBox.top, bottom: headerBox.bottom } : null,
       menu: menuBox ? { right: menuBox.right, width: menuBox.width } : null,
       container: containerBox ? { top: containerBox.top, bottom: containerBox.bottom, left: containerBox.left, right: containerBox.right, width: containerBox.width, height: containerBox.height } : null,
-      character: charBox ? { top: charBox.top, bottom: charBox.bottom, left: charBox.left, right: charBox.right, width: charBox.width, height: charBox.height } : null,
-      wordmark: wordmarkBox ? { top: wordmarkBox.top, bottom: wordmarkBox.bottom, left: wordmarkBox.left, right: wordmarkBox.right, width: wordmarkBox.width, height: wordmarkBox.height } : null,
+      logoImg: logoBox ? { top: logoBox.top, bottom: logoBox.bottom, left: logoBox.left, right: logoBox.right, width: logoBox.width, height: logoBox.height } : null,
       search: searchBox ? { left: searchBox.left } : null,
       containedInHeader: (containerBox && headerBox) ? (containerBox.top >= headerBox.top && containerBox.bottom <= headerBox.bottom) : null,
       gapLeft: (containerBox && menuBox) ? containerBox.left - menuBox.right : null,
       overflowIntoBanner: (containerBox && headerBox) ? Math.max(0, containerBox.bottom - headerBox.bottom) : null,
-      elizabethAboveLetters: (charBox && wordmarkBox) ? wordmarkBox.top - charBox.top : null,
     };
   });
   console.log("Desktop layout measurements:", JSON.stringify(desktopMeasurements, null, 2));

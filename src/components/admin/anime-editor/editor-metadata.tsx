@@ -70,6 +70,7 @@ interface EditorMetadataProps {
   onGenreTextChange: (text: string) => void;
   resolvedMobileBanner?: ResolvedMobileBannerInfo | null;
   hasCustomDesktopBanner?: boolean;
+  onSessionMediaUpload?: (url: string) => void;
 }
 
 export function EditorMetadata({
@@ -79,6 +80,7 @@ export function EditorMetadata({
   onGenreTextChange,
   resolvedMobileBanner,
   hasCustomDesktopBanner = false,
+  onSessionMediaUpload,
 }: EditorMetadataProps) {
   const [uploadingCover, setUploadingCover] = useState(false);
   const [uploadingBanner, setUploadingBanner] = useState(false);
@@ -172,6 +174,7 @@ export function EditorMetadata({
     setUploadingCover(true);
     try {
       const permanentUrl = await uploadImageFile(file, "anime-covers");
+      onSessionMediaUpload?.(permanentUrl);
       onChange("cover", permanentUrl);
       setCoverLoadError(false);
       toast.success("Capa enviada para o armazenamento permanente!");
@@ -190,6 +193,7 @@ export function EditorMetadata({
     setUploadingBanner(true);
     try {
       const permanentUrl = await uploadImageFile(file, "anime-banners");
+      onSessionMediaUpload?.(permanentUrl);
       onChange("banner", permanentUrl);
       setBannerLoadError(false);
       toast.success("Banner enviado para o armazenamento permanente!");

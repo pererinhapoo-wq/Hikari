@@ -617,121 +617,156 @@ export const Route = createFileRoute("/api/admin/comments")({
         }
       },
 
-      POST: async ({ request }) => {
-        try {
-          assertSameSiteRequest();
-          let adminSession: { id: string; email: string };
-          try {
-            adminSession = await verifyAdminRequest(request);
-          } catch (err) {
-            if (err instanceof AdminAuthError) {
-              return Response.json({ error: err.message }, { status: err.status });
-            }
-            return Response.json({ error: "Acesso não autorizado." }, { status: 403 });
-          }
-
-          let body: Record<string, unknown>;
-          try {
-            body = (await request.json()) as Record<string, unknown>;
-          } catch {
-            return Response.json({ error: "JSON inválido." }, { status: 400 });
-          }
-
-          const commentId =
-            typeof body.commentId === "string" ? body.commentId.trim() : "";
-          const action =
-            typeof body.action === "string"
-              ? body.action.trim().toLowerCase()
-              : "";
-
-          if (!commentId) {
-            return Response.json(
-              { error: "O campo 'commentId' é obrigatório." },
-              { status: 400 },
-            );
-          }
-
-          if (
-            action !== "delete" &&
-            action !== "resolve_reports" &&
-            action !== "toggle_spoiler"
-          ) {
-            return Response.json(
-              { error: "Ação administrativa inválida." },
-              { status: 400 },
-            );
-          }
-
-          const sql = await getSql();
-          const existing = await sql.query<{ id: string; isSpoiler: boolean }>(
-            `SELECT "id", "isSpoiler" FROM "comment" WHERE "id" = $1 LIMIT 1;`,
-            [commentId],
-          );
-
-          if (!existing || existing.length === 0) {
-            return Response.json(
-              { error: "Comentário não encontrado." },
-              { status: 404 },
-            );
-          }
-
-          if (action === "delete") {
-            await sql.query(`DELETE FROM "comment" WHERE "id" = $1;`, [commentId]);
-            void import("@/lib/home-trending.server")
-              .then((m) =>
-                m.invalidateHomeTrendingAudienceSignalsCache({ skipDebounce: true }),
-              )
-              .catch(() => {});
-            return Response.json({ ok: true, action: "delete", commentId });
-          }
-
-          if (action === "resolve_reports") {
-            await sql.query(
-              `UPDATE "comment_report"
-               SET
-                 "status" = 'resolved',
-                 "resolvedAt" = CURRENT_TIMESTAMP,
-                 "resolvedBy" = $2
-               WHERE "commentId" = $1
-                 AND "status" = 'pending';`,
-              [commentId, adminSession.id],
-            );
-            return Response.json({
-              ok: true,
-              action: "resolve_reports",
-              commentId,
-            });
-          }
-
-          const nextSpoiler =
-            typeof body.isSpoiler === "boolean"
-              ? body.isSpoiler
-              : !existing[0].isSpoiler;
-
-          await sql.query(
-            `UPDATE "comment"
-             SET "isSpoiler" = $1, "updatedAt" = CURRENT_TIMESTAMP
-             WHERE "id" = $2;`,
-            [nextSpoiler, commentId],
-          );
-
-          return Response.json({
-            ok: true,
-            action: "toggle_spoiler",
-            commentId,
-            isSpoiler: nextSpoiler,
-          });
-        } catch (err) {
-          if (err instanceof CrossSiteRequestError) {
-            return Response.json({ error: err.message }, { status: err.status });
-          }
-          console.error("[api/admin/comments] Erro no POST:", err);
-          return Response.json(
-            { error: "Não foi possível executar a ação no comentário." },
-            { status: 500 },
-          );
-        }
-      },
+      POST: ({ request }) => handlePostAdminComments(request),
     },
   },
 });
+
+export interface AdminCommentsPostDeps {
+  assertSameSite?: () => void;
+  verifyAdmin?: typeof verifyAdminRequest;
+  getSql?: typeof getSql;
+  deleteCommentTree?: (
+    sql: Awaited<ReturnType<typeof getSql>>,
+    commentId: string,
+    options?: {
+      del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
+      token?: string;
+    },
+  ) => Promise<unknown>;
+  del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
+  token?: string;
+}
+
+export async function handlePostAdminComments(
+  request: Request,
+  deps?: AdminCommentsPostDeps,
+): Promise<Response> {
+  try {
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+    let adminSession: { id: string; email: string };
+    try {
+      adminSession = await (deps?.verifyAdmin ?? verifyAdminRequest)(request);
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        return Response.json({ error: err.message }, { status: err.status });
+      }
+      return Response.json({ error: "Acesso não autorizado." }, { status: 403 });
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await request.json()) as Record<string, unknown>;
+    } catch {
+      return Response.json({ error: "JSON inválido." }, { status: 400 });
+    }
+
+    const commentId =
+      typeof body.commentId === "string" ? body.commentId.trim() : "";
+    const action =
+      typeof body.action === "string"
+        ? body.action.trim().toLowerCase()
+        : "";
+
+    if (!commentId) {
+      return Response.json(
+        { error: "O campo 'commentId' é obrigatório." },
+        { status: 400 },
+      );
+    }
+
+    if (
+      action !== "delete" &&
+      action !== "resolve_reports" &&
+      action !== "toggle_spoiler"
+    ) {
+      return Response.json(
+        { error: "Ação administrativa inválida." },
+        { status: 400 },
+      );
+    }
+
+    const sql = await (deps?.getSql ?? getSql)();
+    const existing = await sql.query<{ id: string; isSpoiler: boolean }>(
+      `SELECT "id", "isSpoiler" FROM "comment" WHERE "id" = $1 LIMIT 1;`,
+      [commentId],
+    );
+
+    if (!existing || existing.length === 0) {
+      return Response.json(
+        { error: "Comentário não encontrado." },
+        { status: 404 },
+      );
+    }
+
+    if (action === "delete") {
+      if (deps?.deleteCommentTree) {
+        await deps.deleteCommentTree(sql, commentId, {
+          del: deps.del,
+          token: deps.token,
+        });
+      } else {
+        const { deleteCommentTreeAndCleanupBlobs } = await import(
+          "@/lib/storage/blob-cleanup.server"
+        );
+        await deleteCommentTreeAndCleanupBlobs(sql, commentId, {
+          del: deps?.del,
+          token: deps?.token,
+        });
+      }
+      void import("@/lib/home-trending.server")
+        .then((m) =>
+          m.invalidateHomeTrendingAudienceSignalsCache({ skipDebounce: true }),
+        )
+        .catch(() => {});
+      return Response.json({ ok: true, action: "delete", commentId });
+    }
+
+    if (action === "resolve_reports") {
+      await sql.query(
+        `UPDATE "comment_report"
+         SET
+           "status" = 'resolved',
+           "resolvedAt" = CURRENT_TIMESTAMP,
+           "resolvedBy" = $2
+         WHERE "commentId" = $1
+           AND "status" = 'pending';`,
+        [commentId, adminSession.id],
+      );
+      return Response.json({
+        ok: true,
+        action: "resolve_reports",
+        commentId,
+      });
+    }
+
+    const nextSpoiler =
+      typeof body.isSpoiler === "boolean"
+        ? body.isSpoiler
+        : !existing[0].isSpoiler;
+
+    await sql.query(
+      `UPDATE "comment"
+       SET "isSpoiler" = $1, "updatedAt" = CURRENT_TIMESTAMP
+       WHERE "id" = $2;`,
+      [nextSpoiler, commentId],
+    );
+
+    return Response.json({
+      ok: true,
+      action: "toggle_spoiler",
+      commentId,
+      isSpoiler: nextSpoiler,
+    });
+  } catch (err) {
+    if (err instanceof CrossSiteRequestError) {
+      return Response.json({ error: err.message }, { status: err.status });
+    }
+    console.error("[api/admin/comments] Erro no POST:", err);
+    return Response.json(
+      { error: "Não foi possível executar a ação no comentário." },
+      { status: 500 },
+    );
+  }
+}
+

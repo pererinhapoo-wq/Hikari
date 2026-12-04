@@ -11,10 +11,15 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { triggerProfileSaveNotification } from "@/components/profile/ProfileSaveNotification";
 import { useScrollLock } from "@/lib/scroll-lock";
-import { uploadImageFile } from "@/lib/storage/image-storage-client";
+import { processProfileImageFile } from "@/lib/storage/client-image-compression";
+import {
+  cleanupAbandonedUploads,
+  isManagedVercelBlobUrlClient,
+  uploadImageFile,
+} from "@/lib/storage/image-storage-client";
 
 interface ProfileEditModalProps {
   isOpen: boolean;
@@ -33,95 +38,6 @@ interface ProfileEditModalProps {
     bannerUrl: string | null;
     favorites: string[];
   }) => Promise<void>;
-}
-
-/**
- * Valida formato e tamanho, e otimiza a imagem no cliente via Canvas.
- * Produz uma imagem WebP leve de alta fidelidade sem inflar o banco de dados.
- */
-async function _processImageFile(
-  file: File,
-  type: "avatar" | "banner",
-): Promise<string> {
-  const validTypes = [
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-  ];
-  if (!validTypes.includes(file.type)) {
-    throw new Error("Formato não suportado. Utilize PNG, JPG, WebP ou GIF.");
-  }
-
-  // Limite de segurança de 5 MB por arquivo
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error("O arquivo selecionado deve ter no máximo 5 MB.");
-  }
-
-  // GIFs animados são preservados diretamente se tiverem até 2.5 MB
-  if (file.type === "image/gif") {
-    if (file.size > 2.5 * 1024 * 1024) {
-      throw new Error("O GIF animado pode ter no máximo 2,5 MB.");
-    }
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(new Error("Falha ao ler o arquivo GIF."));
-      reader.readAsDataURL(file);
-    });
-  }
-
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const canvas = document.createElement("canvas");
-          let targetWidth: number;
-          let targetHeight: number;
-
-          if (type === "avatar") {
-            const maxDim = 320;
-            const aspect = img.width / img.height;
-            if (aspect > 1) {
-              targetWidth = Math.min(img.width, maxDim);
-              targetHeight = Math.round(targetWidth / aspect);
-            } else {
-              targetHeight = Math.min(img.height, maxDim);
-              targetWidth = Math.round(targetHeight * aspect);
-            }
-          } else {
-            const maxWidth = 1200;
-            if (img.width > maxWidth) {
-              targetWidth = maxWidth;
-              targetHeight = Math.round((img.height * maxWidth) / img.width);
-            } else {
-              targetWidth = img.width;
-              targetHeight = img.height;
-            }
-          }
-
-          canvas.width = Math.max(1, targetWidth);
-          canvas.height = Math.max(1, targetHeight);
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            return reject(new Error("Não foi possível processar a imagem no navegador."));
-          }
-
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL("image/webp", 0.88);
-          resolve(dataUrl);
-        } catch {
-          reject(new Error("Erro ao otimizar a imagem selecionada."));
-        }
-      };
-      img.onerror = () => reject(new Error("O arquivo de imagem selecionado é inválido."));
-      img.src = e.target?.result as string;
-    };
-    reader.onerror = () => reject(new Error("Falha ao ler o arquivo no dispositivo."));
-    reader.readAsDataURL(file);
-  });
 }
 
 export function ProfileEditModal({
@@ -157,9 +73,11 @@ export function ProfileEditModal({
   const [imageProcessing, setImageProcessing] = useState<string | null>(null);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
 
-  // Refs de arquivos
+  // Refs de arquivos e rastreamento de uploads temporários da sessão do modal
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionUploadedUrlsRef = useRef<Set<string>>(new Set());
+  const savedSuccessfullyRef = useRef(false);
 
   // Acessibilidade: ids únicos estáveis para labels e inputs
   const nameInputId = useId();
@@ -167,9 +85,34 @@ export function ProfileEditModal({
   const bioInputId = useId();
   const tagsInputId = useId();
 
+  const cleanupUnsavedSessionUrl = useCallback(
+    (url: string | null | undefined, options?: { keepalive?: boolean }) => {
+      if (!url) return;
+      const trimmed = url.trim();
+      if (!sessionUploadedUrlsRef.current.has(trimmed)) return;
+      sessionUploadedUrlsRef.current.delete(trimmed);
+      if (isManagedVercelBlobUrlClient(trimmed)) {
+        void cleanupAbandonedUploads([trimmed], options);
+      }
+    },
+    [],
+  );
+
+  const flushAllAbandonedSessionUploads = useCallback(
+    (options?: { keepalive?: boolean }) => {
+      if (sessionUploadedUrlsRef.current.size === 0) return;
+      const urls = Array.from(sessionUploadedUrlsRef.current);
+      sessionUploadedUrlsRef.current.clear();
+      void cleanupAbandonedUploads(urls, options);
+    },
+    [],
+  );
+
   // Resetar campos ao abrir o modal
   useEffect(() => {
     if (isOpen) {
+      sessionUploadedUrlsRef.current.clear();
+      savedSuccessfullyRef.current = false;
       setName(initialName || "");
       setNick(initialNick || "");
       setBio(initialBio || "");
@@ -195,6 +138,16 @@ export function ProfileEditModal({
     initialFavorites,
   ]);
 
+  // Limpa uploads não salvos caso o componente seja desmontado sem salvar
+  useEffect(() => {
+    const uploadedUrls = sessionUploadedUrlsRef.current;
+    return () => {
+      if (!savedSuccessfullyRef.current && uploadedUrls.size > 0) {
+        flushAllAbandonedSessionUploads({ keepalive: true });
+      }
+    };
+  }, [flushAllAbandonedSessionUploads]);
+
   if (!isOpen) return null;
 
   // Verificação de alterações não salvas (dirty state)
@@ -212,12 +165,14 @@ export function ProfileEditModal({
     if (isDirty) {
       setConfirmDiscardOpen(true);
     } else {
+      flushAllAbandonedSessionUploads({ keepalive: true });
       onClose();
     }
   };
 
   const handleConfirmDiscard = () => {
     setConfirmDiscardOpen(false);
+    flushAllAbandonedSessionUploads({ keepalive: true });
     onClose();
   };
 
@@ -231,7 +186,18 @@ export function ProfileEditModal({
     try {
       setImageProcessing("avatar");
       setError("");
-      const permanentUrl = await uploadImageFile(file, "profile-avatars");
+      const processed = await processProfileImageFile(file, "avatar");
+      const permanentUrl = await uploadImageFile(
+        processed.file,
+        "profile-avatars",
+        processed.filename,
+      );
+      if (isManagedVercelBlobUrlClient(permanentUrl)) {
+        sessionUploadedUrlsRef.current.add(permanentUrl);
+      }
+      if (image && image !== permanentUrl) {
+        cleanupUnsavedSessionUrl(image);
+      }
       setImage(permanentUrl);
       setShowAvatarUrlInput(false);
     } catch (err) {
@@ -254,7 +220,18 @@ export function ProfileEditModal({
     try {
       setImageProcessing("banner");
       setError("");
-      const permanentUrl = await uploadImageFile(file, "profile-banners");
+      const processed = await processProfileImageFile(file, "banner");
+      const permanentUrl = await uploadImageFile(
+        processed.file,
+        "profile-banners",
+        processed.filename,
+      );
+      if (isManagedVercelBlobUrlClient(permanentUrl)) {
+        sessionUploadedUrlsRef.current.add(permanentUrl);
+      }
+      if (bannerUrl && bannerUrl !== permanentUrl) {
+        cleanupUnsavedSessionUrl(bannerUrl);
+      }
       setBannerUrl(permanentUrl);
       setShowBannerUrlInput(false);
     } catch (err) {
@@ -278,6 +255,9 @@ export function ProfileEditModal({
       setError("A URL da foto deve começar com http:// ou https://");
       return;
     }
+    if (image && image !== trimmed) {
+      cleanupUnsavedSessionUrl(image);
+    }
     setImage(trimmed);
     setTempAvatarUrl("");
     setShowAvatarUrlInput(false);
@@ -294,6 +274,9 @@ export function ProfileEditModal({
     if (!/^https?:\/\/.+/i.test(trimmed)) {
       setError("A URL do banner deve começar com http:// ou https://");
       return;
+    }
+    if (bannerUrl && bannerUrl !== trimmed) {
+      cleanupUnsavedSessionUrl(bannerUrl);
     }
     setBannerUrl(trimmed);
     setTempBannerUrl("");
@@ -344,6 +327,11 @@ export function ProfileEditModal({
         bannerUrl,
         favorites: cleanFavorites,
       });
+
+      savedSuccessfullyRef.current = true;
+      if (image) sessionUploadedUrlsRef.current.delete(image.trim());
+      if (bannerUrl) sessionUploadedUrlsRef.current.delete(bannerUrl.trim());
+      flushAllAbandonedSessionUploads({ keepalive: true });
 
       triggerProfileSaveNotification(
         "Perfil atualizado com sucesso.",
@@ -569,7 +557,10 @@ export function ProfileEditModal({
                 {image && (
                   <button
                     type="button"
-                    onClick={() => setImage(null)}
+                    onClick={() => {
+                      cleanupUnsavedSessionUrl(image);
+                      setImage(null);
+                    }}
                     disabled={saving || Boolean(imageProcessing)}
                     className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
                     title="Remover foto e usar inicial padrão"
@@ -651,7 +642,10 @@ export function ProfileEditModal({
                 {bannerUrl && (
                   <button
                     type="button"
-                    onClick={() => setBannerUrl(null)}
+                    onClick={() => {
+                      cleanupUnsavedSessionUrl(bannerUrl);
+                      setBannerUrl(null);
+                    }}
                     disabled={saving || Boolean(imageProcessing)}
                     className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
                     title="Remover banner e usar gradiente padrão"

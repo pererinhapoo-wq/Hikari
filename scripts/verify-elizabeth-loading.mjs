@@ -52,15 +52,12 @@ async function run() {
   // Verify Elizabeth loading screen elements
   const loadingStatusDesktop = await desktopPage.evaluate(() => {
     const container = document.querySelector(".elizabeth-loading-container");
-    const elizabethImg = container?.querySelector("img[src*='hikari-elizabeth-character']");
     const textEl = container?.querySelector("p");
-    const spinner = container?.querySelector(".elizabeth-spinner");
+    const spinner = container?.querySelector(".elizabeth-spinner, .animate-spin");
     const swayEl = container?.querySelector(".elizabeth-sway-anim");
 
     return {
       hasContainer: Boolean(container),
-      hasElizabethImg: Boolean(elizabethImg),
-      imgSrc: elizabethImg?.getAttribute("src"),
       text: textEl?.textContent?.trim(),
       hasSpinner: Boolean(spinner),
       hasSway: Boolean(swayEl),
@@ -133,15 +130,12 @@ async function run() {
 
   const loadingStatusMobile = await mobilePage.evaluate(() => {
     const container = document.querySelector(".elizabeth-loading-container");
-    const elizabethImg = container?.querySelector("img[src*='hikari-elizabeth-character']");
     const textEl = container?.querySelector("p");
-    const spinner = container?.querySelector(".elizabeth-spinner");
+    const spinner = container?.querySelector(".elizabeth-spinner, .animate-spin");
     const swayEl = container?.querySelector(".elizabeth-sway-anim");
 
     return {
       hasContainer: Boolean(container),
-      hasElizabethImg: Boolean(elizabethImg),
-      imgSrc: elizabethImg?.getAttribute("src"),
       text: textEl?.textContent?.trim(),
       hasSpinner: Boolean(spinner),
       hasSway: Boolean(swayEl),

@@ -458,7 +458,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "fx-fighter-kurumi-chan": {
-    src: "/assets/anime-logos/fx-fighter-kurumi-chan.png",
+    src: "/assets/anime-logos/fx-fighter-kurumi-chan.webp",
     alt: "FX Senshi Kurumi-chan",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -496,7 +496,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "tetsuryo-meet-with-tetsudou-musume": {
-    src: "/assets/anime-logos/tetsuryo-meet-with-tetsudou-musume.png",
+    src: "/assets/anime-logos/tetsuryo-meet-with-tetsudou-musume.webp",
     alt: "TetsuRyo! meet with Tetsudou Musume",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -704,7 +704,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "magical-explorer": {
-    src: "/assets/anime-logos/magical-explorer.png",
+    src: "/assets/anime-logos/magical-explorer.webp",
     alt: "Magical Explorer",
     sizeClasses:
       "h-15 sm:h-19 md:h-24 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
