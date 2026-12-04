@@ -182,7 +182,10 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(officialNoBadgesHtml, /data-pererinha-avatar-frame="true"/);
     assert.match(officialNoBadgesHtml, /data-pererinha-avatar-border="true"/);
     assert.match(officialNoBadgesHtml, /hikari-pererinha-avatar-border/);
-    assert.match(officialNoBadgesHtml, /-inset-\[1\.5px\]/);
+    assert.match(officialNoBadgesHtml, /inset-0/);
+    assert.match(officialNoBadgesHtml, /rounded-2xl/);
+    assert.doesNotMatch(officialNoBadgesHtml, /-inset-/);
+    assert.doesNotMatch(officialNoBadgesHtml, /hikari-pererinha-avatar-sparkle/);
     assert.doesNotMatch(officialNoBadgesHtml, /ring-1 ring-purple-400\/20/);
     assert.match(officialNoBadgesHtml, /data-pererinha-badges-row="true"/);
     assert.match(officialNoBadgesHtml, /h-\[21px\] sm:h-\[25px\] lg:h-\[28px\]/);
@@ -238,13 +241,15 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(block, /prefers-reduced-motion:\s*reduce/);
 
     const avatarBorderStart = css.indexOf("PERERINHA — BORDA METÁLICA DO AVATAR PRINCIPAL");
-    assert.ok(avatarBorderStart !== -1);
-    const avatarBlock = css.slice(avatarBorderStart);
+    const avatarBorderEnd = css.indexOf("HIKARI — ANIMAÇÃO DE BORDAS DOS BOTÕES DE SELOS");
+    assert.ok(avatarBorderStart !== -1 && avatarBorderEnd > avatarBorderStart);
+    const avatarBlock = css.slice(avatarBorderStart, avatarBorderEnd);
     assert.match(avatarBlock, /@keyframes hikariPererinhaAvatarSheen/);
-    assert.match(avatarBlock, /@keyframes hikariPererinhaAvatarSparkle/);
-    assert.match(avatarBlock, /border-radius:\s*17\.5px/);
+    assert.doesNotMatch(avatarBlock, /hikariPererinhaAvatarSparkle|hikari-pererinha-avatar-sparkle/);
+    assert.match(avatarBlock, /border-radius:\s*var\(--radius-2xl\)/);
     assert.match(avatarBlock, /\.hikari-pererinha-avatar-border::before/);
-    assert.match(avatarBlock, /padding:\s*1\.5px/);
+    assert.match(avatarBlock, /padding:\s*1px/);
+    assert.doesNotMatch(avatarBlock, /box-shadow:/);
     assert.match(avatarBlock, /mask-composite:\s*exclude/);
     assert.match(avatarBlock, /prefers-reduced-motion:\s*reduce/);
 

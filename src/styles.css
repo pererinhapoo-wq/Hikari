@@ -2430,21 +2430,8 @@ button, a, [role="button"] {
   }
 }
 
-@keyframes hikariPererinhaAvatarSparkle {
-  0%, 100% {
-    opacity: 0.14;
-  }
-  20% {
-    opacity: 0.88;
-  }
-  42% {
-    opacity: 0.2;
-  }
-}
-
 .hikari-pererinha-avatar-border {
-  border-radius: 17.5px;
-  box-shadow: 0 0 8px rgba(147, 51, 234, 0.22);
+  border-radius: var(--radius-2xl);
 }
 
 .hikari-pererinha-avatar-border::before {
@@ -2452,14 +2439,14 @@ button, a, [role="button"] {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 1.5px;
+  padding: 1px;
   background: linear-gradient(
     132deg,
     #4c1d95 0%,
     #7e22ce 24%,
     #c084fc 38%,
     rgba(248, 250, 252, 0.88) 44%,
-    rgba(253, 224, 71, 0.36) 49%,
+    rgba(253, 224, 71, 0.34) 49%,
     #9333ea 56%,
     #3b0764 78%,
     #a855f7 100%
@@ -2473,31 +2460,10 @@ button, a, [role="button"] {
   will-change: background-position;
 }
 
-.hikari-pererinha-avatar-sparkle {
-  opacity: 0.14;
-  animation: hikariPererinhaAvatarSparkle 6.4s ease-in-out infinite;
-  will-change: opacity;
-}
-
-.hikari-pererinha-avatar-sparkle-delay-1 {
-  animation-delay: 2.1s;
-}
-
-.hikari-pererinha-avatar-sparkle-delay-2 {
-  animation-delay: 4.3s;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .hikari-pererinha-avatar-border::before {
     animation: none !important;
     background-position: 24% 24% !important;
-    will-change: auto !important;
-  }
-
-  .hikari-pererinha-avatar-sparkle {
-    animation: none !important;
-    opacity: 0 !important;
-    display: none !important;
     will-change: auto !important;
   }
 }

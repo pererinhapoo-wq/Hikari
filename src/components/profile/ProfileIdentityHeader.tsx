@@ -234,9 +234,14 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
   ];
 
   return (
-    <header className="relative z-10 w-full overflow-hidden rounded-2xl border border-purple-900/30 bg-[#130E24] shadow-[0_16px_50px_rgba(0,0,0,0.7)]">
+    <header
+      className={cn(
+        "relative w-full rounded-2xl border border-purple-900/30 bg-[#130E24] shadow-[0_16px_50px_rgba(0,0,0,0.7)]",
+        moreMenuOpen ? "z-30" : "z-10",
+      )}
+    >
       {/* 1. Banner Panorâmico do Perfil */}
-      <div className="relative h-[192px] sm:h-[256px] md:h-[320px] min-h-[192px] sm:min-h-[256px] md:min-h-[320px] w-full overflow-hidden bg-gradient-to-br from-purple-950 via-[#18112e] to-[#0A0713]">
+      <div className="relative h-[192px] sm:h-[256px] md:h-[320px] min-h-[192px] sm:min-h-[256px] md:min-h-[320px] w-full overflow-hidden rounded-t-2xl bg-gradient-to-br from-purple-950 via-[#18112e] to-[#0A0713]">
         {bannerUrl && bannerStatus !== "error" ? (
           <>
             <img
@@ -375,33 +380,8 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
               <div
                 aria-hidden="true"
                 data-pererinha-avatar-border="true"
-                className="hikari-pererinha-avatar-border pointer-events-none absolute -inset-[1.5px] z-[2]"
-              >
-                <span className="hikari-pererinha-avatar-sparkle absolute top-3 -left-[1.25px] size-[4px] pointer-events-none">
-                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
-                    <path
-                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
-                      fill="#f8fafc"
-                    />
-                  </svg>
-                </span>
-                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-1 absolute -top-[1.25px] right-5 size-[3.5px] pointer-events-none">
-                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
-                    <path
-                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
-                      fill="#fef08a"
-                    />
-                  </svg>
-                </span>
-                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-2 absolute bottom-5 -left-[1.25px] size-[3.5px] pointer-events-none">
-                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
-                    <path
-                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
-                      fill="#e2e8f0"
-                    />
-                  </svg>
-                </span>
-              </div>
+                className="hikari-pererinha-avatar-border pointer-events-none absolute inset-0 z-[2] rounded-2xl"
+              />
             )}
 
             {/* Botão de câmera para substituir a foto */}
@@ -444,15 +424,19 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 <div
                   role="menu"
                   aria-label="Opções do perfil"
-                  className="absolute right-0 top-full mt-2 w-64 sm:w-72 max-w-[calc(100vw-2rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
+                  data-profile-actions-menu="true"
+                  className="absolute right-0 top-full mt-2 w-[min(21rem,calc(100vw-2.75rem))] sm:w-[21rem] max-w-[calc(100vw-2.75rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
                 >
-                  <div className="px-3 py-1.5 border-b border-white/[0.08] mb-1">
+                  <div className="px-2.5 sm:px-3 py-1.5 border-b border-white/[0.08] mb-1.5">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                       Ações do Perfil
                     </p>
                   </div>
 
-                  <div className="space-y-0.5">
+                  <div
+                    data-profile-actions-scroll="true"
+                    className="space-y-1 max-h-[min(58dvh,28rem)] overflow-y-auto overflow-x-hidden overscroll-contain"
+                  >
                     {/* Personalizar Perfil (somente dono) */}
                     {isOwner && onOpenEdit && (
                       <button
@@ -462,10 +446,10 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                           setMoreMenuOpen(false);
                           onOpenEdit();
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-fg/90 hover:bg-white/[0.08] hover:text-white transition-colors text-left cursor-pointer"
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-fg/90 hover:bg-white/[0.08] hover:text-white transition-colors text-left cursor-pointer"
                       >
                         <Pencil className="size-4 text-violet-400 shrink-0" />
-                        <span>Personalizar Perfil</span>
+                        <span className="min-w-0 leading-snug">Personalizar Perfil</span>
                       </button>
                     )}
 
@@ -478,28 +462,28 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                           setMoreMenuOpen(false);
                           onOpenPrivacy();
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-fg/90 hover:bg-white/[0.08] hover:text-white transition-colors text-left cursor-pointer"
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-fg/90 hover:bg-white/[0.08] hover:text-white transition-colors text-left cursor-pointer"
                       >
                         {accountType === "private" ? (
                           <Lock className="size-4 text-amber-400 shrink-0" />
                         ) : (
                           <Shield className="size-4 text-emerald-400 shrink-0" />
                         )}
-                        <span>Privacidade do Perfil</span>
+                        <span className="min-w-0 leading-snug">Privacidade do Perfil</span>
                       </button>
                     )}
 
                     {/* Gestão dos três selos independentes (somente administradores autorizados) */}
                     {canManageBadges && !isOwner && onToggleBadge && (
                       <div
-                        className="my-1 border-y border-white/[0.08] py-1.5"
+                        className="my-1.5 border-y border-white/[0.08] py-2"
                         data-admin-badge-menu="true"
                       >
-                        <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        <p className="px-2.5 sm:px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                           Selos do Hikari
                         </p>
                         {isPererinhaIdentity ? (
-                          <div className="px-3 py-2 text-[11px] text-purple-300/90 bg-purple-500/10 rounded-lg mx-2 my-1">
+                          <div className="px-3 py-2 text-[11px] text-purple-300/90 bg-purple-500/10 rounded-lg mx-1.5 my-1">
                             Conta oficial com identidade exclusiva roxa protegida.
                           </div>
                         ) : (
@@ -524,18 +508,21 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                                     }}
                                     data-badge-action={item.key}
                                     className={cn(
-                                      "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
+                                      "flex w-full items-center justify-between gap-3 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-[13px] font-medium transition-colors text-left cursor-pointer disabled:opacity-60",
                                       item.borderAnimClass,
                                       isConfirming
                                         ? "bg-white/[0.09] text-white"
                                         : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
                                     )}
                                   >
-                                    <span className="flex min-w-0 items-center gap-2">
-                                      {item.icon}
+                                    <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                                      <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
+                                        {item.icon}
+                                      </span>
                                       <span
+                                        data-badge-label={item.key}
                                         className={cn(
-                                          "truncate",
+                                          "min-w-0 flex-1 whitespace-normal break-words leading-snug",
                                           item.active
                                             ? "text-rose-200"
                                             : item.accentClass,
@@ -545,16 +532,19 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                                       </span>
                                     </span>
 
-                                    <span className="inline-flex shrink-0 items-center gap-1">
+                                    <span
+                                      data-badge-status={item.key}
+                                      className="inline-flex shrink-0 items-center justify-end pl-1"
+                                    >
                                       {isPending ? (
                                         <Loader2 className="size-3.5 animate-spin text-violet-300" />
                                       ) : item.active ? (
-                                        <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25">
-                                          <Check className="size-2.5" />
+                                        <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25">
+                                          <Check className="size-2.5 shrink-0" />
                                           Ativo
                                         </span>
                                       ) : (
-                                        <span className="text-[10px] text-zinc-500">
+                                        <span className="whitespace-nowrap rounded-md border border-white/[0.06] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-medium text-zinc-400">
                                           Inativo
                                         </span>
                                       )}
@@ -563,13 +553,13 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
 
                                   {isConfirming && (
                                     <div
-                                      className="mx-1.5 mt-1 mb-0.5 flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5"
+                                      className="mx-1 mt-1 mb-0.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5"
                                       data-badge-confirm={item.key}
                                     >
                                       <span className="text-[11px] text-zinc-300">
                                         {item.active ? "Retirar selo?" : "Conceder selo?"}
                                       </span>
-                                      <div className="flex items-center gap-1.5">
+                                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
                                         <button
                                           type="button"
                                           disabled={isPending}
@@ -615,10 +605,12 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                           setMoreMenuOpen(false);
                           onBlockAction();
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 transition-colors text-left cursor-pointer"
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-rose-400 hover:bg-rose-500/10 hover:text-rose-300 transition-colors text-left cursor-pointer"
                       >
                         <UserX className="size-4 text-rose-400 shrink-0" />
-                        <span>{isBlockedByMe ? "Desbloquear Usuário" : "Bloquear Usuário"}</span>
+                        <span className="min-w-0 leading-snug">
+                          {isBlockedByMe ? "Desbloquear Usuário" : "Bloquear Usuário"}
+                        </span>
                       </button>
                     )}
 
@@ -631,10 +623,10 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                           setMoreMenuOpen(false);
                           onOpenReport?.();
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-sm font-medium text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors text-left cursor-pointer"
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 sm:px-3 py-2 text-xs sm:text-sm font-medium text-rose-300 hover:bg-rose-500/10 hover:text-rose-200 transition-colors text-left cursor-pointer"
                       >
                         <ShieldAlert className="size-4 text-rose-400 shrink-0" />
-                        <span>Denunciar perfil</span>
+                        <span className="min-w-0 leading-snug">Denunciar perfil</span>
                       </button>
                     )}
                   </div>
