@@ -155,6 +155,8 @@ export const Route =
 
     loaderDeps: ({ search }) => search,
 
+    staleTime: 1000 * 30,
+
     loader: async ({ deps }) => {
       const activeTab: SearchCategory = deps.tab ?? "animes";
       if (activeTab !== "animes") {

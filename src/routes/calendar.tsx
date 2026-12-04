@@ -130,6 +130,7 @@ export const Route = createFileRoute("/calendar")({
   loaderDeps: ({ search }) => ({
     date: search.date,
   }),
+  staleTime: 1000 * 60,
   loader: async ({ deps }) => {
     const todayKey = getDayKeySaoPaulo(new Date());
     const targetDateKey =

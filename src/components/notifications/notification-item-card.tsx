@@ -33,6 +33,7 @@ import {
   invalidatePublicProfileCache,
   invalidatePublicProfileCacheByUserId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import type { LocalAnime } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { fetchWithAdaptiveChallenge } from "@/lib/security/adaptive-challenge-client";
@@ -501,6 +502,7 @@ export function NotificationItemCard({
           invalidatePublicProfileCache(notification.actorNick);
         }
         invalidatePublicProfileCacheByUserId(notification.actorId);
+        void invalidateRouterRoutes(["/account", "/profile/$nick"]);
         window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
       }
     } catch {
@@ -524,6 +526,7 @@ export function NotificationItemCard({
       if (viewerId) {
         invalidatePublicProfileCacheByUserId(viewerId);
       }
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
       toast.success("Solicitação aceita.");
       window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
     } catch (err) {
@@ -547,6 +550,7 @@ export function NotificationItemCard({
       setRequestDecision("rejected");
       const viewerId = getKnownViewerId();
       invalidateAccountProfileCache(viewerId ?? undefined);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
       toast.info("Solicitação recusada.");
       window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
     } catch (err) {
@@ -1478,6 +1482,7 @@ export function NotificationItemCard({
     return (
       <Link
         to="/account"
+        preload={false}
         search={{ connections: "followers" }}
         onClick={handleActivate}
         className={interactiveWrapperClass}

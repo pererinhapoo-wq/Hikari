@@ -19,8 +19,10 @@ import {
   useState,
 } from "react";
 
+import { authClient } from "@/lib/auth/client";
 import { auth } from "@/lib/auth/server";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 
 const getAccountSession = createServerFn({
   method: "GET",
@@ -46,6 +48,7 @@ const getAccountSession = createServerFn({
 export const Route = createFileRoute(
   "/settings-account",
 )({
+  staleTime: 0,
   loader: async () => {
     return getAccountSession();
   },
@@ -135,24 +138,29 @@ function SettingsAccount() {
   ] = useState("");
 
   useEffect(() => {
-    const currentEmail =
-      user?.primaryEmail;
+    const resolvedEmail =
+      user?.primaryEmail ||
+      serverEmail;
 
-    if (!currentEmail) {
+    if (!resolvedEmail) {
       return;
     }
 
-    setEmail(currentEmail);
+    setEmail(resolvedEmail);
 
     setNewEmail((currentValue) =>
-      currentValue || currentEmail,
+      currentValue || resolvedEmail,
     );
 
-    window.localStorage.setItem(
-      "hikari-account-email",
-      currentEmail,
-    );
-  }, [user?.primaryEmail]);
+    try {
+      window.localStorage.setItem(
+        "hikari-account-email",
+        resolvedEmail,
+      );
+    } catch {
+      // ignore
+    }
+  }, [serverEmail, user?.primaryEmail]);
 
   const closeModals = () => {
     if (saving) {
@@ -229,10 +237,17 @@ function SettingsAccount() {
         setEmail(value);
         setNewEmail(value);
 
-        window.localStorage.setItem(
-          "hikari-account-email",
-          value,
-        );
+        try {
+          window.localStorage.setItem(
+            "hikari-account-email",
+            value,
+          );
+        } catch {
+          // ignore
+        }
+
+        void authClient.getSession().catch(() => {});
+        void invalidateRouterRoutes(["/settings-account", "/account"]);
 
         setSuccess(
           "Solicitação enviada. Verifique seu novo e-mail para confirmar a alteração.",
@@ -348,6 +363,7 @@ function SettingsAccount() {
       <div className="mb-6">
         <Link
           to="/account"
+          preload={false}
           className="mb-4 inline-flex items-center text-sm text-muted hover:text-fg"
         >
           ← Voltar ao Perfil

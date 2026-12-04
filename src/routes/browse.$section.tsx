@@ -222,6 +222,8 @@ export const Route = createFileRoute(
     search,
   }) => search,
 
+  staleTime: 1000 * 60 * 5,
+
   loader: async ({
     params,
     deps,

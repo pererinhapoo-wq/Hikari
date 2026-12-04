@@ -21,6 +21,7 @@ import {
 } from "@/lib/auth/turnstile-client";
 import { Logo } from "@/components/logo";
 import { useScrollLock } from "@/lib/scroll-lock";
+import { clearAllRouterCache } from "@/lib/router-invalidation";
 import { cn } from "@/lib/utils";
 
 export type AuthMenuMode = "login" | "register" | "forgot";
@@ -282,6 +283,7 @@ export function LoginMenu({
       /* session store recovers on next read */
     }
 
+    clearAllRouterCache();
     await router.invalidate().catch(() => {});
 
     if (typeof window !== "undefined") {

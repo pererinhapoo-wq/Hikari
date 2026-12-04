@@ -40,6 +40,7 @@ import {
   invalidateAccountProfileCache,
   invalidatePublicProfileCacheByUserId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
 import { cn } from "@/lib/utils";
 import {
@@ -1087,6 +1088,13 @@ export const ProfileTrackingSpace = React.memo(function ProfileTrackingSpace({
       } else {
         invalidateAccountProfileCache(undefined);
       }
+      void invalidateRouterRoutes(
+        [
+          scopePrefix === "account" ? "/profile/$nick" : "/account",
+          "/anime/$id",
+        ],
+        { includeCommitted: false },
+      );
       const verifiedOwnerId =
         effectiveViewerId && ownerId === effectiveViewerId ? ownerId : null;
       const existingClientCache = verifiedOwnerId

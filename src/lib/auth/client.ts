@@ -2,6 +2,10 @@ import { genericOAuthClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/react";
 import { runPreSignInSignOut, runSignOut } from "../../../scripts/sign-out-plan.mjs";
 import { invalidateAllProfileCaches } from "@/lib/profile-client-cache";
+import {
+  clearAllRouterCache,
+  invalidateAllPrivateAndAuthRouterState,
+} from "@/lib/router-invalidation";
 import { useHikariStore } from "@/lib/store";
 import { GROK_PROVIDERS } from "./providers";
 
@@ -140,7 +144,13 @@ export async function signIn(
     const token = await waitForPopupToken(popup);
     if (!token) throw new Error("Sign-in was cancelled or failed");
     setBearerToken(token);
+    try {
+      useHikariStore.getState().setCurrentUserId(null);
+    } catch {
+      /* ignore */
+    }
     invalidateAllProfileCaches();
+    clearAllRouterCache();
     // Refresh the client session store with the bearer attached (onRequest).
     // Avoid a full iframe reload when we're already on the destination — that
     // reload was the slow "still loading after the popup closed" feeling.
@@ -154,6 +164,8 @@ export async function signIn(
       const here = window.location;
       if (dest.origin !== here.origin || dest.pathname !== here.pathname || dest.search !== here.search) {
         window.location.href = callbackURL;
+      } else {
+        await invalidateAllPrivateAndAuthRouterState();
       }
     }
     return;
@@ -263,6 +275,7 @@ export async function signOut(redirectTo = "/"): Promise<void> {
           /* ignore */
         }
         invalidateAllProfileCaches();
+        clearAllRouterCache();
         window.location.href = redirectTo;
       }
       return;
@@ -292,6 +305,7 @@ export async function signOut(redirectTo = "/"): Promise<void> {
           }
         }
         invalidateAllProfileCaches();
+        clearAllRouterCache();
       },
       redirect: () => {
         if (typeof window !== "undefined") {

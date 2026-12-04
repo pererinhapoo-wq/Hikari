@@ -2102,6 +2102,7 @@ export function Shell() {
                     <li>
                       <Link
                         to="/admin"
+                        preload={false}
                         onClick={() => setMenuOpen(false)}
                         className={cn(
                           "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",

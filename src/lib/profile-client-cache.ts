@@ -46,6 +46,15 @@ function makePublicKey(viewerId: string | null | undefined, nick: string): strin
   return `${viewerId ?? "anon"}:${normalizeNickKey(nick)}`;
 }
 
+function clearPersistedAccountEmail(): void {
+  if (!isBrowser()) return;
+  try {
+    window.localStorage.removeItem("hikari-account-email");
+  } catch {
+    // ignore
+  }
+}
+
 export function setKnownViewerId(viewerId: string | null): void {
   if (!isBrowser()) return;
   const normalized = viewerId && viewerId.trim() ? viewerId.trim() : null;
@@ -56,6 +65,7 @@ export function setKnownViewerId(viewerId: string | null): void {
       } catch {
         // ignore
       }
+      clearPersistedAccountEmail();
     }
     // Isola sessão anterior em memória ao trocar ou encerrar conta
     accountProfileBundleCache.clear();
@@ -297,6 +307,7 @@ export function invalidateAllProfileCaches(): void {
       // ignore
     }
   }
+  clearPersistedAccountEmail();
   profileMetaCache.clear();
   inFlightProfileMeta.clear();
   clearAllAnimeUserClientCache();

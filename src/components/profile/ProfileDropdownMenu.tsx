@@ -314,6 +314,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
             {/* 1. Meu Perfil */}
             <Link
               to="/account"
+              preload={false}
               role="menuitem"
               onClick={() => setOpen(false)}
               className={cn(
@@ -334,6 +335,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
             {user.primaryEmail && isHikariAdmin(user.primaryEmail) && (
               <Link
                 to="/admin"
+                preload={false}
                 role="menuitem"
                 onClick={() => setOpen(false)}
                 className={cn(

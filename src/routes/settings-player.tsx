@@ -84,6 +84,7 @@ function SettingsPlayer() {
       <div className="mb-6">
         <Link
           to="/account"
+          preload={false}
           className="mb-4 inline-flex items-center text-sm text-muted hover:text-fg"
         >
           ← Voltar ao Perfil

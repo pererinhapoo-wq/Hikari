@@ -161,12 +161,15 @@ import {
   clearInFlightAnimeInitialState,
   consumeInFlightAnimeInitialState,
   fetchAnimeTrackingSingleflight,
+  fetchAnimeUserInitialStateSingleflight,
   getCachedAnimeFavorite,
   getCachedAnimeTracking,
+  getCachedFavoriteEntities,
   getInFlightAnimeInitialState,
   getTrackingCacheEpoch,
   hasFavoriteMutationSince,
   hasTrackedMutationSince,
+  invalidateFavoriteEntitiesCache,
   invalidatePaginatedTrackingCache,
   isInitialAnimeFavoriteFresh,
   isInitialAnimeTrackingFresh,
@@ -176,7 +179,9 @@ import {
   registerInFlightAnimeInitialState,
   seedAnimeFavoriteCache,
   seedAnimeTrackingCache,
+  seedFavoriteEntitiesCache,
 } from "@/lib/tracking-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { cn, stripHtml, youtubeIdFrom } from "@/lib/utils";
 import {
   fetchAnimeUserInitialState,
@@ -365,7 +370,7 @@ export const Route = createFileRoute("/anime/$id")({
   }),
   staleTime: 1000 * 60 * 5,
   gcTime: 1000 * 60 * 15,
-  loader: async ({ params }) => {
+  loader: async ({ params, preload }) => {
     if (isPubliclyBlockedId(params.id)) {
       if (typeof window === "undefined") {
         await markSsrPrivateOnServer();
@@ -375,6 +380,7 @@ export const Route = createFileRoute("/anime/$id")({
         catalogEpisodes: null,
         initialUserStatus: null,
         initialStateRequestId: undefined,
+        userStateSkippedOnPreload: false,
       };
     }
 
@@ -453,6 +459,16 @@ export const Route = createFileRoute("/anime/$id")({
         ].filter((x): x is string => typeof x === "string" && Boolean(x.trim()))
       : [];
 
+    if (preload && typeof window !== "undefined") {
+      return {
+        remote,
+        catalogEpisodes,
+        initialUserStatus: null as AnimeUserInitialState | null,
+        initialStateRequestId: undefined as string | undefined,
+        userStateSkippedOnPreload: true,
+      };
+    }
+
     let initialUserStatus: AnimeUserInitialState | null = null;
     let initialStateRequestId: string | undefined;
     let initialStateFailed = false;
@@ -529,7 +545,13 @@ export const Route = createFileRoute("/anime/$id")({
       }
     }
 
-    return { remote, catalogEpisodes, initialUserStatus, initialStateRequestId };
+    return {
+      remote,
+      catalogEpisodes,
+      initialUserStatus,
+      initialStateRequestId,
+      userStateSkippedOnPreload: false,
+    };
   },
   head: ({ loaderData, params }) => {
     const remote = loaderData?.remote ?? null;
@@ -830,8 +852,13 @@ const TrailerFacade = memo(function TrailerFacade({
 
 function AnimePage() {
   const { id } = Route.useParams();
-  const { remote, catalogEpisodes, initialUserStatus, initialStateRequestId } =
-    Route.useLoaderData();
+  const {
+    remote,
+    catalogEpisodes,
+    initialUserStatus,
+    initialStateRequestId,
+    userStateSkippedOnPreload,
+  } = Route.useLoaderData();
   return (
     <AnimePageContent
       key={id}
@@ -840,6 +867,7 @@ function AnimePage() {
       catalogEpisodes={catalogEpisodes}
       initialUserStatus={initialUserStatus}
       initialStateRequestId={initialStateRequestId}
+      userStateSkippedOnPreload={userStateSkippedOnPreload}
     />
   );
 }
@@ -918,12 +946,14 @@ function AnimePageContent({
   catalogEpisodes,
   initialUserStatus,
   initialStateRequestId,
+  userStateSkippedOnPreload = false,
 }: {
   id: string;
   remote: Anime | null;
   catalogEpisodes: CatalogEpisodesResult | null;
   initialUserStatus: AnimeUserInitialState | null;
   initialStateRequestId?: string;
+  userStateSkippedOnPreload?: boolean;
 }) {
   const activeAnimeIdRef = useRef(id);
   activeAnimeIdRef.current = id;
@@ -1655,8 +1685,17 @@ function AnimePageContent({
     Map<string, { id: string; targetType: FavoriteTargetType; targetId: string }>
   >(() => {
     const map = new Map<string, { id: string; targetType: FavoriteTargetType; targetId: string }>();
-    if (user?.id && initialUserStatus?.userId === user.id && initialUserStatus.favoriteEntities) {
-      for (const item of initialUserStatus.favoriteEntities) {
+    const seedSource =
+      user?.id && initialUserStatus?.userId === user.id && initialUserStatus.favoriteEntities
+        ? initialUserStatus.favoriteEntities
+        : user?.id
+          ? getCachedFavoriteEntities(user.id)
+          : null;
+    if (seedSource) {
+      if (user?.id && initialUserStatus?.userId === user.id && initialUserStatus.favoriteEntities) {
+        seedFavoriteEntitiesCache(user.id, initialUserStatus.favoriteEntities);
+      }
+      for (const item of seedSource) {
         map.set(`${item.targetType}:${item.targetId}`, {
           id: item.id,
           targetType: item.targetType,
@@ -2025,6 +2064,7 @@ function AnimePageContent({
       }
 
       const entities = state.favoriteEntities ?? [];
+      seedFavoriteEntitiesCache(currentUserId, entities);
       setFavoriteEntities(buildFavoriteEntitiesMap(entities));
 
       const matchFromEntities = entities.find((item) => {
@@ -2117,6 +2157,16 @@ function AnimePageContent({
               });
             }
           }
+          seedFavoriteEntitiesCache(
+            currentUserId,
+            res.items.map((item) => ({
+              id: item.id,
+              targetType: item.targetType,
+              targetId: item.targetId,
+              title: item.title,
+              nativeTitle: item.nativeTitle,
+            })),
+          );
           setFavoriteEntities(newMap);
 
           const match = res.items.find((item) => {
@@ -2224,35 +2274,106 @@ function AnimePageContent({
         }
       });
     } else {
-      if (freshTrackingInitial && initialUserStatus) {
-        applyAuthoritativeInitialState(initialUserStatus);
-      } else if (cachedTracking) {
-        if (trackingMutationVersionRef.current === trackingVersionAtStart) {
+      const cachedEntities = getCachedFavoriteEntities(currentUserId);
+      const canHydrateMountFromCache =
+        Boolean(cachedTracking) &&
+        Boolean(cachedFavorite) &&
+        Boolean(cachedEntities);
+
+      if (userStateSkippedOnPreload && !freshTrackingInitial && !freshFavoriteInitial && !canHydrateMountFromCache) {
+        if (cachedTracking && trackingMutationVersionRef.current === trackingVersionAtStart) {
           applyTrackingState(cachedTracking.item);
         }
-        setHydratedTrackingUserId(currentUserId);
-        void syncAuthenticatedWatchedEpisodes(currentUserId, animePrimaryId, {
-          candidateIds: idsToQuery,
+        if (cachedFavorite) {
+          applyCachedFavoriteState(cachedFavorite, cachedEntities ?? undefined);
+        }
+        const mountEpoch = getTrackingCacheEpoch();
+        const mountTitles = [
+          animeModalTitle,
+          animeRomajiTitle,
+          animeEnglishTitle,
+          animeNativeTitle,
+        ].filter((title, idx, arr) => Boolean(title) && arr.indexOf(title) === idx);
+
+        void fetchAnimeUserInitialStateSingleflight(
+          currentUserId,
+          animePrimaryId,
+          () =>
+            fetchAnimeUserInitialState({
+              data: {
+                animeId: animePrimaryId,
+                candidateIds: idsToQuery,
+                titles: mountTitles,
+              },
+            }),
+        ).then((resolved) => {
+          if (!active) return;
+          const epochMatches = getTrackingCacheEpoch() === mountEpoch;
+          if (resolved && resolved.userId === currentUserId && epochMatches) {
+            recordInitialAnimeTrackingLoaded(
+              currentUserId,
+              idsToQuery,
+              resolved,
+            );
+            if (trackingMutationVersionRef.current === trackingVersionAtStart) {
+              applyAuthoritativeInitialState(resolved);
+            } else {
+              setHydratedTrackingUserId(currentUserId);
+            }
+            if (favoriteMutationVersionRef.current === favoriteVersionAtStart) {
+              if (Array.isArray(resolved.favoriteEntities)) {
+                applyFavoriteStateFromInitial(resolved);
+              } else {
+                fallbackFetchFavorites();
+              }
+            } else {
+              setHydratedFavoriteUserId(currentUserId);
+            }
+            return;
+          }
+
+          if (trackingMutationVersionRef.current === trackingVersionAtStart) {
+            fallbackFetchTrackingAndWatched();
+          } else {
+            setHydratedTrackingUserId(currentUserId);
+          }
+          if (favoriteMutationVersionRef.current === favoriteVersionAtStart) {
+            fallbackFetchFavorites();
+          } else {
+            setHydratedFavoriteUserId(currentUserId);
+          }
         });
       } else {
-        fallbackFetchTrackingAndWatched();
-      }
+        if (freshTrackingInitial && initialUserStatus) {
+          applyAuthoritativeInitialState(initialUserStatus);
+        } else if (cachedTracking) {
+          if (trackingMutationVersionRef.current === trackingVersionAtStart) {
+            applyTrackingState(cachedTracking.item);
+          }
+          setHydratedTrackingUserId(currentUserId);
+          void syncAuthenticatedWatchedEpisodes(currentUserId, animePrimaryId, {
+            candidateIds: idsToQuery,
+          });
+        } else {
+          fallbackFetchTrackingAndWatched();
+        }
 
-      if (
-        freshFavoriteInitial &&
-        initialUserStatus &&
-        Array.isArray(initialUserStatus.favoriteEntities)
-      ) {
-        applyFavoriteStateFromInitial(initialUserStatus);
-      } else if (cachedFavorite) {
-        applyCachedFavoriteState(
-          cachedFavorite,
-          initialUserStatus?.userId === currentUserId
-            ? initialUserStatus.favoriteEntities
-            : undefined,
-        );
-      } else {
-        fallbackFetchFavorites();
+        if (
+          freshFavoriteInitial &&
+          initialUserStatus &&
+          Array.isArray(initialUserStatus.favoriteEntities)
+        ) {
+          applyFavoriteStateFromInitial(initialUserStatus);
+        } else if (cachedFavorite) {
+          applyCachedFavoriteState(
+            cachedFavorite,
+            initialUserStatus?.userId === currentUserId
+              ? initialUserStatus.favoriteEntities
+              : (cachedEntities ?? undefined),
+          );
+        } else {
+          fallbackFetchFavorites();
+        }
       }
     }
 
@@ -2270,6 +2391,7 @@ function AnimePageContent({
     candidateAnimeIdsKey,
     initialUserStatus,
     initialStateRequestId,
+    userStateSkippedOnPreload,
   ]);
 
   const isEntityFavorited = useCallback(
@@ -2374,8 +2496,12 @@ function AnimePageContent({
               : params.personSnapshot?.biography?.includes("Dublador")
               ? "Dublador(a)"
               : "Pessoa";
+          invalidateFavoriteEntitiesCache(user.id);
           invalidateAccountProfileCache(user.id);
           invalidatePublicProfileCacheByUserId(user.id);
+          void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+            includeCommitted: false,
+          });
           notifyToast(
             "success",
             `${typeLabel} "${params.name}" adicionado aos favoritos!`,
@@ -2391,8 +2517,12 @@ function AnimePageContent({
                   : undefined,
             },
           });
+          invalidateFavoriteEntitiesCache(user.id);
           invalidateAccountProfileCache(user.id);
           invalidatePublicProfileCacheByUserId(user.id);
+          void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+            includeCommitted: false,
+          });
           notifyToast("info", `"${params.name}" removido dos favoritos.`);
         }
       } catch (err: unknown) {
@@ -2523,6 +2653,9 @@ function AnimePageContent({
       }
       invalidateAccountProfileCache(user.id);
       invalidatePublicProfileCacheByUserId(user.id);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+        includeCommitted: false,
+      });
 
       notifyToast(
         "success",
@@ -2586,6 +2719,9 @@ function AnimePageContent({
       }
       invalidateAccountProfileCache(user.id);
       invalidatePublicProfileCacheByUserId(user.id);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+        includeCommitted: false,
+      });
 
       notifyToast("info", "Anime removido da sua coleção.");
     } catch (err: unknown) {
@@ -2639,6 +2775,9 @@ function AnimePageContent({
         );
         invalidateAccountProfileCache(user.id);
         invalidatePublicProfileCacheByUserId(user.id);
+        void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+          includeCommitted: false,
+        });
         notifyToast("success", "Adicionado aos seus favoritos!");
       } else {
         await removeProfileFavoriteFnRef.current({
@@ -2663,6 +2802,9 @@ function AnimePageContent({
         );
         invalidateAccountProfileCache(user.id);
         invalidatePublicProfileCacheByUserId(user.id);
+        void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+          includeCommitted: false,
+        });
         notifyToast("info", "Removido dos favoritos.");
       }
     } catch (err: unknown) {

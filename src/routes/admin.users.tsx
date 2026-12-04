@@ -49,6 +49,7 @@ import {
   invalidatePublicProfileCache,
   invalidatePublicProfileCacheByUserId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import type { AdminUserListItem } from "@/routes/api/admin/users";
 
 export const Route = createFileRoute("/admin/users")({
@@ -213,6 +214,13 @@ function AdminUsersPage() {
         );
       }
 
+      invalidatePublicProfileCacheByUserId(roleChangeTarget.user.id);
+      if (roleChangeTarget.user.nick) {
+        invalidatePublicProfileCache(roleChangeTarget.user.nick);
+      }
+      invalidateAccountProfileCache(roleChangeTarget.user.id);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
+
       void fetchUsers();
     } catch (err) {
       toast.error(
@@ -346,6 +354,7 @@ function AdminUsersPage() {
         invalidatePublicProfileCache(targetUser.nick);
       }
       invalidateAccountProfileCache(targetUser.id);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
 
       void fetchUsers();
     } catch (err) {

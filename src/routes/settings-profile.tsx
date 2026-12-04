@@ -18,6 +18,7 @@ import {
   invalidateAccountProfileCache,
   invalidatePublicProfileCache,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { updateProfile } from "@/lib/profile.functions";
 
 export const Route = createFileRoute(
@@ -103,6 +104,7 @@ function SettingsProfile() {
 
         invalidateAccountProfileCache(saved?.userId);
         invalidatePublicProfileCache(saved?.nick || nick.trim());
+        void invalidateRouterRoutes(["/account", "/profile/$nick"]);
         if (typeof window !== "undefined") {
           window.dispatchEvent(
             new CustomEvent("hikari:profile-updated", {
@@ -135,6 +137,7 @@ function SettingsProfile() {
       <div className="mb-6">
         <Link
           to="/account"
+          preload={false}
           className="mb-4 inline-flex items-center text-sm text-muted hover:text-fg"
         >
           ← Voltar ao Perfil

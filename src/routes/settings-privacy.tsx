@@ -26,6 +26,7 @@ import {
   invalidatePublicProfileCache,
   invalidatePublicProfileCacheByUserId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import {
   getMyBlockedUsers,
   getProfile,
@@ -147,6 +148,7 @@ export function SettingsPrivacy() {
       await unblockUserFn({ data: { targetUserId: unblockTarget.id } });
       invalidateAccountProfileCache(user?.id);
       invalidatePublicProfileCacheByUserId(unblockTarget.id);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
       if (typeof window !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("hikari:profile-block-updated", {
@@ -210,6 +212,7 @@ export function SettingsPrivacy() {
       setInitialState(nextState);
       invalidateAccountProfileCache(user?.id);
       invalidatePublicProfileCache(updated.nick);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"]);
       setSuccessMsg("Configurações de privacidade salvas com sucesso!");
       setTimeout(() => setSuccessMsg(null), 3500);
     } catch (err: unknown) {
@@ -266,6 +269,7 @@ export function SettingsPrivacy() {
       <div className="mb-6">
         <Link
           to="/account"
+          preload={false}
           className="group mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-zinc-400 transition-colors hover:text-white"
         >
           <ChevronLeft className="size-4 transition-transform group-hover:-translate-x-0.5" />
@@ -492,6 +496,7 @@ export function SettingsPrivacy() {
           <div className="flex items-center gap-3 w-full sm:w-auto">
             <Link
               to="/account"
+              preload={false}
               className="w-full sm:w-auto rounded-xl border border-white/10 bg-white/[0.05] px-4 py-2.5 text-center text-xs sm:text-sm font-medium text-zinc-300 transition-colors hover:bg-white/[0.1] hover:text-white"
             >
               Ver Meu Perfil

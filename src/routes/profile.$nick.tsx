@@ -53,6 +53,7 @@ import {
   setCachedPublicProfileBundle,
   setKnownViewerId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import type { ProfileFavoritesGrouped } from "@/types/favorite";
 import {
   createEmptyTrackingStatsSummary,
@@ -316,6 +317,7 @@ export const Route = createFileRoute("/profile/$nick")({
               : undefined,
     };
   },
+  staleTime: 0,
   loaderDeps: () => ({}),
   loader: async ({ params }) => {
     try {
@@ -553,9 +555,21 @@ function PublicProfile() {
   const bundleRequestIdRef = useRef(0);
   const lastAppliedKeyRef = useRef<string | null>(
     initialBundle
-      ? `${initialBundle.viewerUserId ?? "anon"}:${nick.trim().toLowerCase()}`
+      ? `${initialBundle.viewerUserId ?? "anon"}:${nick.trim().replace(/^@+/, "").toLowerCase()}`
       : null,
   );
+  const lastAppliedBundleRef = useRef<PublicProfileBundle | null>(initialBundle);
+  const hasInPageMutationRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (hasInPageMutationRef.current) {
+        queueMicrotask(() => {
+          void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
+        });
+      }
+    };
+  }, []);
 
   const applyBundle = useCallback(
     (bundle: PublicProfileBundle) => {
@@ -626,10 +640,12 @@ function PublicProfile() {
       loaderData?.bundle &&
       !needsAuthRevalidation &&
       loaderData.bundle.profile.nick.trim().replace(/^@+/, "").toLowerCase() === normalizedNick &&
-      lastAppliedKeyRef.current !==
-        `${loaderData.bundle.viewerUserId ?? "anon"}:${normalizedNick}`
+      (lastAppliedKeyRef.current !==
+        `${loaderData.bundle.viewerUserId ?? "anon"}:${normalizedNick}` ||
+        lastAppliedBundleRef.current !== loaderData.bundle)
     ) {
       lastAppliedKeyRef.current = `${loaderData.bundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+      lastAppliedBundleRef.current = loaderData.bundle;
       setCachedPublicProfileBundle(loaderData.bundle.viewerUserId, nick, loaderData.bundle);
       resetLazySections();
       applyBundle(loaderData.bundle);
@@ -640,6 +656,7 @@ function PublicProfile() {
     if (loaderData?.errorMessage && !needsAuthRevalidation) {
       if (lastAppliedKeyRef.current !== targetKey) {
         lastAppliedKeyRef.current = targetKey;
+        lastAppliedBundleRef.current = null;
         resetLazySections();
         setSectionErrors(undefined);
         setError(loaderData.errorMessage);
@@ -666,6 +683,7 @@ function PublicProfile() {
       const cached = getCachedPublicProfileBundle(viewerCacheKey, nick);
       if (cached && (!bearerPresent || cached.viewerUserId !== null)) {
         lastAppliedKeyRef.current = `${cached.viewerUserId ?? "anon"}:${normalizedNick}`;
+        lastAppliedBundleRef.current = cached;
         resetLazySections();
         applyBundle(cached);
         return;
@@ -689,6 +707,7 @@ function PublicProfile() {
         }
         setCachedPublicProfileBundle(bundle.viewerUserId, nick, bundle);
         lastAppliedKeyRef.current = `${bundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+        lastAppliedBundleRef.current = bundle;
         applyBundle(bundle);
       })
       .catch((err) => {
@@ -739,6 +758,7 @@ function PublicProfile() {
         setCachedPublicProfileBundle(bundle.viewerUserId, nick, bundle);
         const normalizedNick = nick.trim().replace(/^@+/, "").toLowerCase();
         lastAppliedKeyRef.current = `${bundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+        lastAppliedBundleRef.current = bundle;
         applyBundle(bundle);
       })
       .catch((err) => {
@@ -905,21 +925,28 @@ function PublicProfile() {
         await unfollowUserFn({ data: { targetUserId: profile.userId } });
         setFollowing(false);
         setFollowersCount((prev) => Math.max(0, prev - 1));
+        hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
         invalidateAccountProfileCache(currentUser?.id);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.success(`Você deixou de seguir @${profile.nick}`);
       } else if (hasPendingRequest) {
         await cancelFollowRequestFn({ data: { targetUserId: profile.userId } });
         setHasPendingRequest(false);
-        invalidatePublicProfileCache(profile.nick);
-        invalidatePublicProfileCache(nick);
-        toast.info("Solicitação para seguir cancelada.");
-      } else {
-        const res = await followUserFn({ data: { targetUserId: profile.userId } });
+        hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
         invalidateAccountProfileCache(currentUser?.id);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
+        toast.info("Solicitação para seguir cancelada.");
+      } else {
+        const res = await followUserFn({ data: { targetUserId: profile.userId } });
+        hasInPageMutationRef.current = true;
+        invalidatePublicProfileCache(profile.nick);
+        invalidatePublicProfileCache(nick);
+        invalidateAccountProfileCache(currentUser?.id);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         if (res.status === "requested") {
           setHasPendingRequest(true);
           toast.success("Solicitação enviada.");
@@ -972,10 +999,12 @@ function PublicProfile() {
       setFollowersHasMore(false);
       setFollowingHasMore(false);
 
+      hasInPageMutationRef.current = true;
       invalidatePublicProfileCache(profile.nick);
       invalidatePublicProfileCache(nick);
       invalidatePublicProfileCacheByUserId(profile.userId);
       invalidateAccountProfileCache(currentUser?.id);
+      void invalidateRouterRoutes(["/account"], { includeCommitted: false });
 
       if (typeof window !== "undefined") {
         window.dispatchEvent(
@@ -1001,6 +1030,7 @@ function PublicProfile() {
           );
           const normalizedNick = profile.nick.trim().replace(/^@+/, "").toLowerCase();
           lastAppliedKeyRef.current = `${freshBundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+          lastAppliedBundleRef.current = freshBundle;
           resetLazySections();
           applyBundle(freshBundle);
         }
@@ -1072,9 +1102,11 @@ function PublicProfile() {
                 }
               : prev,
           );
+          hasInPageMutationRef.current = true;
           invalidatePublicProfileCache(profile.nick);
           invalidatePublicProfileCache(nick);
           invalidateAccountProfileCache(profile.userId);
+          void invalidateRouterRoutes(["/account"], { includeCommitted: false });
           toast.success(
             data?.message ||
               (resolvedVerifiedBlue
@@ -1128,9 +1160,11 @@ function PublicProfile() {
               }
             : prev,
         );
+        hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
         invalidateAccountProfileCache(profile.userId);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.success(
           nextEnabled
             ? `${badgeLabel} concedido a @${profile.nick}.`
@@ -1168,6 +1202,10 @@ function PublicProfile() {
               : p,
           ),
         );
+        hasInPageMutationRef.current = true;
+        invalidateAccountProfileCache(currentUser?.id);
+        invalidatePublicProfileCacheByUserId(targetUserId);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.success("Você agora está seguindo este usuário.");
       } else if (res.status === "requested") {
         setFollowersList((prev) =>
@@ -1180,6 +1218,10 @@ function PublicProfile() {
             p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
           ),
         );
+        hasInPageMutationRef.current = true;
+        invalidateAccountProfileCache(currentUser?.id);
+        invalidatePublicProfileCacheByUserId(targetUserId);
+        void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {

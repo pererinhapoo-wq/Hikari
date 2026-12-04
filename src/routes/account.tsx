@@ -50,7 +50,9 @@ import { updateAnimeFavoriteInClientCache } from "@/lib/anime-user-client-cache"
 import {
   markFavoriteMutated,
   seedAnimeFavoriteCache,
+  invalidateFavoriteEntitiesCache,
 } from "@/lib/tracking-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 
 import type {
   ProfileFavoriteItem,
@@ -376,6 +378,7 @@ export const Route = createFileRoute("/account")({
       personId: staffId,
     };
   },
+  staleTime: 0,
   loaderDeps: () => ({}),
   loader: async () => {
     try {
@@ -895,6 +898,19 @@ function AccountProfile() {
   // Carregamento agregado e reconciliação entre SSR, Preview Bearer Token e Cache
   const bearerPresent = isClientReady && Boolean(getBearerToken());
   const cachedInitialBundleRef = useRef<AccountProfileBundle | null>(null);
+  const appliedInitialBundleRef = useRef<AccountProfileBundle | null>(initialBundle);
+  const hasInPageMutationRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (hasInPageMutationRef.current) {
+        queueMicrotask(() => {
+          void invalidateRouterRoutes(["/account"], { includeCommitted: false });
+        });
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!isClientReady) return;
     if (!user?.id) {
@@ -905,11 +921,18 @@ function AccountProfile() {
 
     setKnownViewerId(user.id);
 
-    // Se o loader já entregou os dados deste exato usuário, sincroniza o cache inicial uma única vez e não refaz chamada
+    // Se o loader já entregou os dados deste exato usuário, aplica novos bundles quando atualizados
     if (profile?.userId === user.id && trackingLoaded && favoritesLoaded) {
-      if (initialBundle && initialBundle.profile.userId === user.id && cachedInitialBundleRef.current !== initialBundle) {
-        cachedInitialBundleRef.current = initialBundle;
-        setCachedAccountProfileBundle(initialBundle);
+      if (initialBundle && initialBundle.profile.userId === user.id) {
+        if (cachedInitialBundleRef.current !== initialBundle) {
+          cachedInitialBundleRef.current = initialBundle;
+          setCachedAccountProfileBundle(initialBundle);
+        }
+        if (appliedInitialBundleRef.current !== initialBundle) {
+          appliedInitialBundleRef.current = initialBundle;
+          applyAccountBundle(initialBundle);
+          return;
+        }
       }
       syncShellProfileMeta(profile);
       return;
@@ -1125,8 +1148,10 @@ function AccountProfile() {
       setProfile((prev) =>
         prev ? { ...prev, commentCount: Math.max(0, prev.commentCount - 1) } : prev,
       );
+      hasInPageMutationRef.current = true;
       invalidateAccountProfileCache(user?.id);
       invalidatePublicProfileCache(profile?.nick);
+      void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
     },
     [user?.id, profile?.nick],
   );
@@ -1140,8 +1165,12 @@ function AccountProfile() {
             : c,
         ),
       );
+      hasInPageMutationRef.current = true;
+      invalidateAccountProfileCache(user?.id);
+      invalidatePublicProfileCache(profile?.nick);
+      void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
     },
-    [],
+    [user?.id, profile?.nick],
   );
 
   const handleUpdateTrackingItem = useCallback(
@@ -1174,8 +1203,12 @@ function AccountProfile() {
       }
 
       if (settled !== false) {
+        hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
         invalidatePublicProfileCache(profile?.nick);
+        void invalidateRouterRoutes(["/profile/$nick", "/anime/$id"], {
+          includeCommitted: false,
+        });
       }
 
       if (settled === true || !resolvedPrev) {
@@ -1210,18 +1243,26 @@ function AccountProfile() {
           ),
         }));
         setFavoritesItems((prev) => prev.filter((f) => f.id !== item.id));
-        if (user?.id && item.targetType === "anime") {
-          seedAnimeFavoriteCache(user.id, [item.targetId], false, null);
-          markFavoriteMutated(user.id, [item.targetId], item.id);
-          updateAnimeFavoriteInClientCache(
-            user.id,
-            { targetId: item.targetId, favoriteId: item.id },
-            false,
-            null,
-          );
+        if (user?.id) {
+          if (item.targetType === "anime") {
+            seedAnimeFavoriteCache(user.id, [item.targetId], false, null);
+            markFavoriteMutated(user.id, [item.targetId], item.id);
+            updateAnimeFavoriteInClientCache(
+              user.id,
+              { targetId: item.targetId, favoriteId: item.id },
+              false,
+              null,
+            );
+          } else {
+            invalidateFavoriteEntitiesCache(user.id);
+          }
         }
+        hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
         invalidatePublicProfileCache(profile?.nick);
+        void invalidateRouterRoutes(["/profile/$nick", "/anime/$id"], {
+          includeCommitted: false,
+        });
         toast.info(`"${item.title}" removido dos favoritos.`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Erro ao remover favorito.";
@@ -1266,8 +1307,10 @@ function AccountProfile() {
       setProfile((prev) =>
         prev ? { ...prev, followersCount: prev.followersCount + 1 } : prev,
       );
+      hasInPageMutationRef.current = true;
       invalidateAccountProfileCache(user?.id);
       invalidatePublicProfileCache(profile?.nick);
+      void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
       const freshFollowers = await getFollowersFn();
       setFollowersList(Array.isArray(freshFollowers) ? freshFollowers : (freshFollowers?.items ?? []));
     } catch (err) {
@@ -1280,7 +1323,9 @@ function AccountProfile() {
       await rejectRequestFn({ data: { requesterId } });
       setRequestsList((prev) => prev.filter((r) => r.requesterId !== requesterId));
       setRequestsCount((prev) => Math.max(0, prev - 1));
+      hasInPageMutationRef.current = true;
       invalidateAccountProfileCache(user?.id);
+      void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
     } catch (err) {
       console.error("Erro ao recusar solicitação:", err);
     }
@@ -1307,7 +1352,9 @@ function AccountProfile() {
         setProfile((prev) =>
           prev ? { ...prev, followingCount: prev.followingCount + 1 } : prev,
         );
+        hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
+        void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
         toast.success("Você agora está seguindo este usuário.");
       } else if (res.status === "requested") {
         setFollowersList((prev) =>
@@ -1320,6 +1367,8 @@ function AccountProfile() {
             p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
           ),
         );
+        hasInPageMutationRef.current = true;
+        void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
@@ -1345,8 +1394,10 @@ function AccountProfile() {
         setProfile((prev) =>
           prev ? { ...prev, followersCount: Math.max(0, prev.followersCount - 1) } : prev,
         );
+        hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
         invalidatePublicProfileCache(profile?.nick);
+        void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
       }
       toast.success("Seguidor removido.");
     } catch (err) {
@@ -1409,9 +1460,11 @@ function AccountProfile() {
             nick: updated.nick,
           });
         }
+        hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
         invalidatePublicProfileCache(profile?.nick);
         invalidatePublicProfileCache(updated.nick);
+        void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
         window.dispatchEvent(
           new CustomEvent("hikari:profile-updated", {
             detail: {
@@ -1465,8 +1518,10 @@ function AccountProfile() {
     });
 
     setProfile((prev) => (prev ? { ...prev, ...updated } : null));
+    hasInPageMutationRef.current = true;
     invalidateAccountProfileCache(user?.id);
     invalidatePublicProfileCache(profile?.nick);
+    void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
   };
 
   // Filtro selecionado na aba Animes (preservado entre trocas de abas)

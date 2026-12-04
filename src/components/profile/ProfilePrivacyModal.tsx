@@ -23,6 +23,7 @@ import {
   invalidateAccountProfileCache,
   invalidatePublicProfileCacheByUserId,
 } from "@/lib/profile-client-cache";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import {
   getMyBlockedUsers,
   getProfile,
@@ -196,6 +197,9 @@ export function ProfilePrivacyModal({
       await unblockUserFn({ data: { targetUserId } });
       invalidateAccountProfileCache(resolvedProfile?.userId);
       invalidatePublicProfileCacheByUserId(targetUserId);
+      void invalidateRouterRoutes(["/account", "/profile/$nick"], {
+        includeCommitted: false,
+      });
       if (typeof window !== "undefined") {
         window.dispatchEvent(
           new CustomEvent("hikari:profile-block-updated", {

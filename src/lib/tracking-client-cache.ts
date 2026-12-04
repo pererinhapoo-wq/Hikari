@@ -30,10 +30,19 @@ type InFlightAnimeInitialStateEntry = {
   settledWithNull: boolean;
 };
 
+export type CachedFavoriteEntityItem = {
+  id: string;
+  targetType: "anime" | "character" | "studio" | "person" | "company";
+  targetId: string;
+  title?: string | null;
+  nativeTitle?: string | null;
+};
+
 const animeTrackingCache = new Map<string, CachedAnimeTrackingEntry>();
 const animeFavoriteCache = new Map<string, CachedAnimeFavoriteEntry>();
 const inFlightAnimeTracking = new Map<string, Promise<UserAnimeTrackingItem[]>>();
 const inFlightAnimeInitialState = new Map<string, InFlightAnimeInitialStateEntry>();
+const inFlightMountInitialState = new Map<string, Promise<unknown>>();
 const paginatedTrackingCache = new Map<string, CachedPaginatedTrackingEntry>();
 const inFlightPaginatedTracking = new Map<string, Promise<unknown>>();
 const lastTrackingMutationSeqByUser = new Map<string, number>();
@@ -43,6 +52,10 @@ const lastAnimeFavoriteMutationSeqByKey = new Map<string, number>();
 const lastFavoriteIdMutationSeq = new Map<string, number>();
 const loaderInitialFetchSeqByKey = new Map<string, number>();
 const initialStateSeenSeq = new WeakMap<object, number>();
+let favoriteEntitiesCache: {
+  userId: string;
+  items: CachedFavoriteEntityItem[];
+} | null = null;
 
 let activeTrackingUserId: string | null = null;
 let hasSeenAuthenticatedUser = false;
@@ -89,10 +102,12 @@ export function setActiveTrackingCacheUser(userId: string | null): void {
   if (normalized === null || prevUserId !== null) {
     trackingCacheEpoch += 1;
     inFlightAnimeInitialState.clear();
+    inFlightMountInitialState.clear();
   }
   if (normalized !== null) {
     hasSeenAuthenticatedUser = true;
   }
+  favoriteEntitiesCache = null;
   animeTrackingCache.clear();
   animeFavoriteCache.clear();
   inFlightAnimeTracking.clear();
@@ -111,10 +126,12 @@ export function clearAllTrackingClientCaches(): void {
   activeTrackingUserId = null;
   trackingCacheEpoch += 1;
   lastUserResetSeq = nextSeq();
+  favoriteEntitiesCache = null;
   animeTrackingCache.clear();
   animeFavoriteCache.clear();
   inFlightAnimeTracking.clear();
   inFlightAnimeInitialState.clear();
+  inFlightMountInitialState.clear();
   paginatedTrackingCache.clear();
   inFlightPaginatedTracking.clear();
   lastTrackingMutationSeqByUser.clear();
@@ -667,5 +684,68 @@ export function fetchPaginatedTrackingSingleflight<T>(
   });
   flightRef = promise;
   inFlightPaginatedTracking.set(cacheKey, promise);
+  return promise;
+}
+
+export function getCachedFavoriteEntities(
+  userId: string | null | undefined,
+): CachedFavoriteEntityItem[] | null {
+  if (!isBrowser() || !userId) return null;
+  if (activeTrackingUserId && activeTrackingUserId !== userId) return null;
+  if (!favoriteEntitiesCache || favoriteEntitiesCache.userId !== userId) {
+    return null;
+  }
+  return favoriteEntitiesCache.items;
+}
+
+export function seedFavoriteEntitiesCache(
+  userId: string,
+  items: CachedFavoriteEntityItem[],
+): void {
+  if (!isBrowser() || !userId) return;
+  if (activeTrackingUserId && activeTrackingUserId !== userId) return;
+  activeTrackingUserId = userId;
+  favoriteEntitiesCache = { userId, items };
+}
+
+export function invalidateFavoriteEntitiesCache(
+  userId?: string | null,
+): void {
+  if (!isBrowser()) return;
+  if (!userId || favoriteEntitiesCache?.userId === userId) {
+    favoriteEntitiesCache = null;
+  }
+}
+
+export function fetchAnimeUserInitialStateSingleflight<T>(
+  userId: string,
+  animePrimaryId: string,
+  fetcher: () => Promise<T | null>,
+): Promise<T | null> {
+  if (!userId || !animePrimaryId) {
+    return Promise.resolve(null);
+  }
+  if (activeTrackingUserId && activeTrackingUserId !== userId) {
+    setActiveTrackingCacheUser(userId);
+  } else {
+    activeTrackingUserId = userId;
+  }
+
+  const flightKey = makeAnimeKey(userId, animePrimaryId);
+  const existing = inFlightMountInitialState.get(flightKey);
+  if (existing) {
+    return existing as Promise<T | null>;
+  }
+
+  let flightRef: Promise<T | null> | null = null;
+  const promise = fetcher()
+    .catch(() => null)
+    .finally(() => {
+      if (inFlightMountInitialState.get(flightKey) === flightRef) {
+        inFlightMountInitialState.delete(flightKey);
+      }
+    });
+  flightRef = promise;
+  inFlightMountInitialState.set(flightKey, promise);
   return promise;
 }

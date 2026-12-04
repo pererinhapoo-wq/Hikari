@@ -125,6 +125,7 @@ import {
   publishFilledEpisodesInSeason,
   type BulkPublishSeasonEpisodesResult,
 } from "@/lib/editor-episodes-window";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 
 const MemoEditorHeader = memo(EditorHeader);
 const MemoEditorMetadata = memo(EditorMetadata);
@@ -132,6 +133,7 @@ const MemoEditorSeasons = memo(EditorSeasons);
 const MemoEditorMobileBar = memo(EditorMobileBar);
 
 export const Route = createFileRoute("/admin/$id")({
+  staleTime: 0,
   validateSearch: (raw: Record<string, unknown>): { importId?: string } => ({
     importId: typeof raw.importId === "string" && raw.importId ? raw.importId : undefined,
   }),
@@ -1902,6 +1904,7 @@ function AdminEditor() {
     upsertAnime(effectiveAnime);
 
     let metadataSavedOnServer = false;
+    let episodesConfirmedOnServer = false;
     let allEpisodesSynced = true;
     let serverErrorStatus: number | null = null;
     let serverErrorMessage = "";
@@ -2309,6 +2312,7 @@ function AdminEditor() {
         }
 
         const confirmedCount = results.filter((r) => r.confirmed).length;
+        episodesConfirmedOnServer = confirmedCount > 0;
         const authResults = results.filter(
           (r) =>
             r.errorCategory === "auth" ||
@@ -2407,8 +2411,11 @@ function AdminEditor() {
       if (typeof window !== "undefined") {
         setOutboxOps(readOutbox());
       }
-      if (metadataSavedOnServer) {
-        void router.invalidate();
+      if (metadataSavedOnServer || episodesConfirmedOnServer) {
+        void invalidateRouterRoutes(
+          ["/admin/$id", "/anime/$id", "/watch_/$id/$ep", "/episodes", "/"],
+          { router },
+        );
       }
       if (currentRouteId === "new" || (metadataSavedOnServer && effectiveAnime.id !== currentRouteId)) {
         const nextImportId =
@@ -2555,9 +2562,13 @@ function AdminEditor() {
       setForm(updatedAnime);
       upsertAnime(updatedAnime);
       setAnimeSyncState((prev) => (prev === "synced" ? "local" : prev));
+      void invalidateRouterRoutes(
+        ["/admin/$id", "/anime/$id", "/watch_/$id/$ep", "/episodes", "/"],
+        { includeCommitted: false, router },
+      );
       toast.success(`Temporada ${targetSeason.number} removida com sucesso.`);
     },
-    [upsertAnime],
+    [upsertAnime, router],
   );
 
   const addEpisode = useCallback((sid: string) => {
@@ -2629,7 +2640,16 @@ function AdminEditor() {
         };
       });
       if (currentForm && season) {
-        void persistEpisodeDelete(currentForm.id, season.number, eid, targetEp?.number);
+        void persistEpisodeDelete(currentForm.id, season.number, eid, targetEp?.number).then(
+          (res) => {
+            if (res.confirmed) {
+              void invalidateRouterRoutes(
+                ["/admin/$id", "/anime/$id", "/watch_/$id/$ep", "/episodes", "/"],
+                { includeCommitted: false, router },
+              );
+            }
+          },
+        );
       }
       hikariThumbManagerRef.current?.cancel(eid, { clearStatus: true });
       delete latestHikariIdsRef.current[eid];
@@ -2641,6 +2661,7 @@ function AdminEditor() {
     [
       releaseUnsavedSessionMediaUrl,
       revokeEpisodePreviewUrls,
+      router,
       setEpisodeThumbnailEditMode,
       setEpisodeThumbnailOrigin,
     ],

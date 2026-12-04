@@ -36,6 +36,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { getBearerToken } from "@/lib/auth/client";
 import { WEEK_DAY_OPTIONS, getWeekdayLabelSaoPaulo } from "@/lib/calendar-timezone";
+import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/admin/calendar")({
@@ -249,6 +250,7 @@ function AdminCalendarRecurrencesPage() {
       } else {
         await fetchRecurrencesAndInitialCatalog();
       }
+      void invalidateRouterRoutes(["/calendar"]);
       toast.success(
         `${resolveAnimeDisplayTitle(selectedAnime)} programado para ${getWeekdayLabelSaoPaulo(selectedDayOfWeek)}.`,
       );
@@ -290,6 +292,7 @@ function AdminCalendarRecurrencesPage() {
           ),
         );
       }
+      void invalidateRouterRoutes(["/calendar"]);
       toast.success("Programação semanal atualizada!");
     } catch (err) {
       toast.error(
@@ -318,6 +321,7 @@ function AdminCalendarRecurrencesPage() {
 
       setRecurrences((prev) => prev.filter((row) => row.id !== target.id));
       setPendingDelete(null);
+      void invalidateRouterRoutes(["/calendar"]);
       toast.success("Programação semanal removida.");
     } catch (err) {
       toast.error(
