@@ -639,4 +639,264 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
     assert.match(adminUsersSource, /!isOfficialPererinha/);
     assert.match(adminUsersSource, /invalidatePublicProfileCacheByUserId/);
   });
+
+  it("11. Enforces the complete 7-row priority matrix, DB persistence on reload, and single-badge invariant even when verifiedBlue=true on pererinha_id", async () => {
+    const sql = await getSql();
+    const initialPererinhaRows = await sql<{
+      verifiedBlue: boolean;
+      nick: string | null;
+      badgeH: boolean;
+      badgeAdmin: boolean;
+      badgeNexus: boolean;
+    }>`
+      SELECT
+        COALESCE("verifiedBlue", false) as "verifiedBlue",
+        "nick",
+        COALESCE("badgeH", false) as "badgeH",
+        COALESCE("badgeAdmin", false) as "badgeAdmin",
+        COALESCE("badgeNexus", false) as "badgeNexus"
+      FROM "profile"
+      WHERE "userId" = ${PERERINHA_USER_ID}
+      LIMIT 1
+    `;
+    assert.ok(initialPererinhaRows.length === 1, "Seeded pererinha_id profile must exist");
+    const initialPererinha = initialPererinhaRows[0]!;
+    const pererinhaNick = initialPererinha.nick || "pererinha";
+
+    try {
+      // Simula cenário em que profile."verifiedBlue" já esteja true para pererinha_id no banco
+      await sql`
+        UPDATE "profile"
+        SET "verifiedBlue" = true
+        WHERE "userId" = ${PERERINHA_USER_ID}
+      `;
+
+      // Simula recarregamento completo dos loaders de /account e /profile/$nick
+      const accountProfileReload = await executeGetProfile(sql, PERERINHA_USER_ID);
+      const accountBundleReload = await executeGetAccountProfileBundle(sql, PERERINHA_USER_ID);
+      const publicProfileReload = await executeGetPublicProfile(sql, pererinhaNick, null);
+      const publicBundleReload = await executeGetPublicProfileBundle(sql, pererinhaNick, null);
+
+      assert.equal(accountProfileReload.userId, PERERINHA_USER_ID);
+      assert.equal(accountProfileReload.verifiedBlue, true);
+      assert.equal(accountBundleReload.profile.userId, PERERINHA_USER_ID);
+      assert.equal(accountBundleReload.profile.verifiedBlue, true);
+      assert.equal(publicProfileReload.userId, PERERINHA_USER_ID);
+      assert.equal(publicProfileReload.verifiedBlue, true);
+      assert.equal(publicBundleReload.profile.userId, PERERINHA_USER_ID);
+      assert.equal(publicBundleReload.profile.verifiedBlue, true);
+
+      // Matriz Cenário 1: Pererinha + verifiedBlue=false -> somente roxo (#A855F7)
+      const row1Html = renderToString(
+        React.createElement(ProfileIdentityHeader, {
+          name: "Matheus Pererinha",
+          nick: pererinhaNick,
+          bio: "Criador do Hikari Animes.",
+          image: null,
+          isOwner: true,
+          followersCount: 10,
+          followingCount: 2,
+          favorites: [],
+          onOpenFollowers: () => {},
+          onOpenFollowing: () => {},
+          userId: PERERINHA_USER_ID,
+          verifiedBlue: false,
+        }),
+      );
+      assert.equal((row1Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 1);
+      assert.equal((row1Html.match(/data-verified-badge="blue"/g) ?? []).length, 0);
+      assert.match(row1Html, /#A855F7/i);
+
+      // Matriz Cenário 2: Pererinha + verifiedBlue=true (inclusive recarregado de /account e /profile/$nick) -> somente 1 roxo (#A855F7), nunca azul nem duplicado
+      for (const loadedProfile of [accountBundleReload.profile, publicBundleReload.profile]) {
+        const row2Html = renderToString(
+          React.createElement(ProfileIdentityHeader, {
+            name: loadedProfile.name || "Matheus Pererinha",
+            nick: loadedProfile.nick,
+            bio: loadedProfile.bio || "",
+            image: loadedProfile.image ?? null,
+            isOwner: loadedProfile === accountBundleReload.profile,
+            followersCount: loadedProfile.followersCount,
+            followingCount: loadedProfile.followingCount,
+            favorites:
+              "favorites" in loadedProfile && Array.isArray(loadedProfile.favorites)
+                ? loadedProfile.favorites
+                : [],
+            onOpenFollowers: () => {},
+            onOpenFollowing: () => {},
+            userId: loadedProfile.userId,
+            verifiedBlue: loadedProfile.verifiedBlue,
+            badgeH: loadedProfile.badgeH,
+            badgeAdmin: loadedProfile.badgeAdmin,
+            badgeNexus: loadedProfile.badgeNexus,
+          }),
+        );
+        assert.equal((row2Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 1);
+        assert.equal((row2Html.match(/data-verified-badge="blue"/g) ?? []).length, 0);
+        assert.match(row2Html, /#A855F7/i);
+      }
+
+      // Matriz Cenário 3 e 4: Outro usuário com verifiedBlue=true (azul animado) vs verifiedBlue=false (nenhum)
+      const row3Html = renderToString(
+        React.createElement(ProfileIdentityHeader, {
+          name: "Outro Selecionado",
+          nick: "outro_azul",
+          bio: "",
+          image: null,
+          isOwner: false,
+          followersCount: 0,
+          followingCount: 0,
+          favorites: [],
+          onOpenFollowers: () => {},
+          onOpenFollowing: () => {},
+          userId: "other_selected_user_99",
+          verifiedBlue: true,
+        }),
+      );
+      assert.equal((row3Html.match(/data-verified-badge="blue"/g) ?? []).length, 1);
+      assert.equal((row3Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 0);
+      assert.match(row3Html, /hikari-verified-blue-sheen/);
+
+      const row4Html = renderToString(
+        React.createElement(ProfileIdentityHeader, {
+          name: "Outro Comum",
+          nick: "outro_comum",
+          bio: "",
+          image: null,
+          isOwner: false,
+          followersCount: 0,
+          followingCount: 0,
+          favorites: [],
+          onOpenFollowers: () => {},
+          onOpenFollowing: () => {},
+          userId: "other_common_user_99",
+          verifiedBlue: false,
+        }),
+      );
+      assert.equal((row4Html.match(/data-verified-badge=/g) ?? []).length, 0);
+
+      // Matriz Cenário 5: Pererinha + badge H (com verifiedBlue=false e true) -> roxo + H preservados
+      for (const vb of [false, true]) {
+        const row5Html = renderToString(
+          React.createElement(ProfileIdentityHeader, {
+            name: "Matheus Pererinha",
+            nick: pererinhaNick,
+            bio: "",
+            image: null,
+            isOwner: true,
+            followersCount: 0,
+            followingCount: 0,
+            favorites: [],
+            onOpenFollowers: () => {},
+            onOpenFollowing: () => {},
+            userId: PERERINHA_USER_ID,
+            verifiedBlue: vb,
+            badgeH: true,
+          }),
+        );
+        assert.equal((row5Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 1);
+        assert.equal((row5Html.match(/data-verified-badge="blue"/g) ?? []).length, 0);
+        assert.match(row5Html, /\/assets\/badges\/h-emblem\.webp/);
+      }
+
+      // Matriz Cenário 6: Pererinha + badge ADMIN (com verifiedBlue=false e true) -> roxo + ADMIN preservados
+      for (const vb of [false, true]) {
+        const row6Html = renderToString(
+          React.createElement(ProfileIdentityHeader, {
+            name: "Matheus Pererinha",
+            nick: pererinhaNick,
+            bio: "",
+            image: null,
+            isOwner: true,
+            followersCount: 0,
+            followingCount: 0,
+            favorites: [],
+            onOpenFollowers: () => {},
+            onOpenFollowing: () => {},
+            userId: PERERINHA_USER_ID,
+            verifiedBlue: vb,
+            badgeAdmin: true,
+          }),
+        );
+        assert.equal((row6Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 1);
+        assert.equal((row6Html.match(/data-verified-badge="blue"/g) ?? []).length, 0);
+        assert.match(row6Html, /\/assets\/badges\/admin-diamond\.webp/);
+      }
+
+      // Matriz Cenário 7: Outro usuário + HIKARI NEXUS + verifiedBlue=true -> azul animado + NEXUS preservados
+      const row7Html = renderToString(
+        React.createElement(ProfileIdentityHeader, {
+          name: "Membro Nexus",
+          nick: "membro_nexus",
+          bio: "",
+          image: null,
+          isOwner: false,
+          followersCount: 0,
+          followingCount: 0,
+          favorites: [],
+          onOpenFollowers: () => {},
+          onOpenFollowing: () => {},
+          userId: "nexus_member_01",
+          verifiedBlue: true,
+          badgeNexus: true,
+        }),
+      );
+      assert.equal((row7Html.match(/data-verified-badge="blue"/g) ?? []).length, 1);
+      assert.equal((row7Html.match(/data-verified-badge="pererinha"/g) ?? []).length, 0);
+      assert.match(row7Html, /\/assets\/badges\/nexus-emblem\.webp/);
+
+      // Guarda contra falso positivo por nick/e-mail/verifiedBlue em conta distinta de pererinha_id
+      assert.equal(
+        resolveVerifiedPresentation({ userId: "other_account_uuid", verifiedBlue: false }),
+        "none",
+      );
+      assert.equal(
+        resolveVerifiedPresentation({ userId: "other_account_uuid", verifiedBlue: true }),
+        "blue",
+      );
+      const imposterBlueHeaderHtml = renderToString(
+        React.createElement(ProfileIdentityHeader, {
+          name: "Pererinha",
+          nick: "pererinha",
+          bio: "",
+          image: null,
+          isOwner: true,
+          followersCount: 0,
+          followingCount: 0,
+          favorites: [],
+          onOpenFollowers: () => {},
+          onOpenFollowing: () => {},
+          userId: "other_account_uuid",
+          email: "pererinhapoo@gmail.com",
+          verifiedBlue: true,
+        }),
+      );
+      assert.equal((imposterBlueHeaderHtml.match(/data-verified-badge="pererinha"/g) ?? []).length, 0);
+      assert.equal((imposterBlueHeaderHtml.match(/data-verified-badge="blue"/g) ?? []).length, 1);
+
+      // Garante ligação explícita nas rotas /account e /profile/$nick
+      const accountRouteSource = fs.readFileSync(
+        path.resolve(process.cwd(), "src/routes/account.tsx"),
+        "utf8",
+      );
+      assert.match(accountRouteSource, /verifiedBlue=\{Boolean\(profile\?\.verifiedBlue\)\}/);
+      assert.match(
+        accountRouteSource,
+        /userId=\{resolveAccountIdentityUserId\(user\?\.id,\s*profile\?\.userId\)\}/,
+      );
+
+      const publicRouteSource = fs.readFileSync(
+        path.resolve(process.cwd(), "src/routes/profile.$nick.tsx"),
+        "utf8",
+      );
+      assert.match(publicRouteSource, /verifiedBlue=\{Boolean\(profile\.verifiedBlue\)\}/);
+      assert.match(publicRouteSource, /userId=\{profile\.userId\}/);
+    } finally {
+      await sql`
+        UPDATE "profile"
+        SET "verifiedBlue" = ${initialPererinha.verifiedBlue}
+        WHERE "userId" = ${PERERINHA_USER_ID}
+      `;
+    }
+  });
 });
