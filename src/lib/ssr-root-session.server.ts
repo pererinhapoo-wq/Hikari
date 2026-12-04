@@ -134,6 +134,8 @@ export async function resolveRootSessionUserWithDeps(
   }
 }
 
+const rootSessionRequestCache = new WeakMap<Request, Promise<AppUser | null>>();
+
 export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
   const {
     getCurrentRequestSafe,
@@ -141,48 +143,64 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
     markCurrentSsrRootAnonymous,
   } = await import("./ssr-cache-headers.server");
 
-  try {
-    const { auth, authConfigured } = await import("@/lib/auth/server");
-    const { gateIdentityEnabled } = await import(
-      "@/lib/auth/gate-identity.server"
-    );
-    const { getSql } = await import("@/lib/db");
-    const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
-    const { scheduleRedisBackgroundWrite } = await import("@/lib/redis");
-    const { evaluateAdaptiveGate } = await import(
-      "@/lib/security/adaptive-gate.server"
-    );
-
-    return await resolveRootSessionUserWithDeps({
-      getRequest: getCurrentRequestSafe,
-      isRealAuthActive: () => authConfigured || gateIdentityEnabled(),
-      hasPlausibleCredentials: hasPlausibleHikariAuthCredential,
-      onImplausibleCredentials: (req) => {
-        scheduleRedisBackgroundWrite(
-          evaluateAdaptiveGate({
-            request: req,
-            scope: "fake_credentials",
-          }),
-          "trackImplausibleSsrCredentials",
-        );
-      },
-      getSession: (headers) => auth.api.getSession({ headers }),
-      loadProfile: async (userId) => {
-        const sql = await getSql();
-        const profileRows = await sql<RootSessionProfileRow>`
-          select "displayName", "nick", "avatarUrl", "role"
-          from "profile"
-          where "userId" = ${userId}
-          limit 1
-        `;
-        return profileRows[0] ?? null;
-      },
-      isAuthorizedAdminAccount,
-      markPrivate: markCurrentSsrResponsePrivate,
-      markAnonymousRoot: markCurrentSsrRootAnonymous,
-    });
-  } catch {
-    markCurrentSsrResponsePrivate();
-    return null;
+  const req = getCurrentRequestSafe();
+  if (req) {
+    const cached = rootSessionRequestCache.get(req);
+    if (cached) {
+      return cached;
+    }
   }
+
+  const promise = (async (): Promise<AppUser | null> => {
+    try {
+      const { auth, authConfigured } = await import("@/lib/auth/server");
+      const { gateIdentityEnabled } = await import(
+        "@/lib/auth/gate-identity.server"
+      );
+      const { getSql } = await import("@/lib/db");
+      const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
+      const { scheduleRedisBackgroundWrite } = await import("@/lib/redis");
+      const { evaluateAdaptiveGate } = await import(
+        "@/lib/security/adaptive-gate.server"
+      );
+
+      return await resolveRootSessionUserWithDeps({
+        getRequest: () => req,
+        isRealAuthActive: () => authConfigured || gateIdentityEnabled(),
+        hasPlausibleCredentials: hasPlausibleHikariAuthCredential,
+        onImplausibleCredentials: (r) => {
+          scheduleRedisBackgroundWrite(
+            evaluateAdaptiveGate({
+              request: r,
+              scope: "fake_credentials",
+            }),
+            "trackImplausibleSsrCredentials",
+          );
+        },
+        getSession: (headers) => auth.api.getSession({ headers }),
+        loadProfile: async (userId) => {
+          const sql = await getSql();
+          const profileRows = await sql<RootSessionProfileRow>`
+            select "displayName", "nick", "avatarUrl", "role"
+            from "profile"
+            where "userId" = ${userId}
+            limit 1
+          `;
+          return profileRows[0] ?? null;
+        },
+        isAuthorizedAdminAccount,
+        markPrivate: markCurrentSsrResponsePrivate,
+        markAnonymousRoot: markCurrentSsrRootAnonymous,
+      });
+    } catch {
+      markCurrentSsrResponsePrivate();
+      return null;
+    }
+  })();
+
+  if (req) {
+    rootSessionRequestCache.set(req, promise);
+  }
+
+  return promise;
 }

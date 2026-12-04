@@ -178,93 +178,112 @@ export async function saveSettingsToDb(
   return settings;
 }
 
+const publicSettingsRequestCache = new WeakMap<Request, Promise<HikariPublicSettings>>();
+
 export async function loadPublicSettingsFromDb(options?: {
   redisOverride?: RedisEvalClient | null;
 }): Promise<HikariPublicSettings> {
-  const now = Date.now();
-  if (cachedPublicSettings && now - lastPublicCacheTime < PUBLIC_CACHE_TTL_MS) {
-    emitCacheDiagnostic({
-      domain: "public_settings",
-      event: "l1_hit",
-      status: "l1_hit",
-    });
-    return cachedPublicSettings;
+  const { getCurrentRequestSafe } = await import("@/lib/ssr-cache-headers.server");
+  const req = getCurrentRequestSafe();
+  if (req && !options?.redisOverride) {
+    const cached = publicSettingsRequestCache.get(req);
+    if (cached) {
+      return cached;
+    }
   }
 
-  if (publicSettingsInFlightPromise) {
-    return publicSettingsInFlightPromise;
-  }
+  const promise = (async (): Promise<HikariPublicSettings> => {
+    const now = Date.now();
+    if (cachedPublicSettings && now - lastPublicCacheTime < PUBLIC_CACHE_TTL_MS) {
+      emitCacheDiagnostic({
+        domain: "public_settings",
+        event: "l1_hit",
+        status: "l1_hit",
+      });
+      return cachedPublicSettings;
+    }
 
-  const requestEpoch = publicSettingsCacheEpoch;
-  let flightRef: Promise<HikariPublicSettings> | null = null;
+    if (publicSettingsInFlightPromise) {
+      return publicSettingsInFlightPromise;
+    }
 
-  const currentFlight = (async (): Promise<HikariPublicSettings> => {
-    const startedAt = performance.now();
-    try {
-      const redisRead = await getRedisPublicSettingsWithFence(options?.redisOverride);
-      if (redisRead.status === "hit" && redisRead.data) {
+    const requestEpoch = publicSettingsCacheEpoch;
+    let flightRef: Promise<HikariPublicSettings> | null = null;
+
+    const currentFlight = (async (): Promise<HikariPublicSettings> => {
+      const startedAt = performance.now();
+      try {
+        const redisRead = await getRedisPublicSettingsWithFence(options?.redisOverride);
+        if (redisRead.status === "hit" && redisRead.data) {
+          if (requestEpoch === publicSettingsCacheEpoch) {
+            cachedPublicSettings = redisRead.data;
+            lastPublicCacheTime = Date.now();
+          }
+          emitCacheDiagnostic({
+            domain: "public_settings",
+            event: "l2_hit",
+            status: "redis_hit",
+            durationMs: performance.now() - startedAt,
+          });
+          return redisRead.data;
+        }
+
+        emitCacheDiagnostic({
+          domain: "public_settings",
+          event: "miss",
+          status: resolveRedisReadDiagnosticStatus(redisRead),
+        });
+
+        const fetchStartedAt = Date.now();
+        const all = await fetchAllSettingsFromDbStrict();
+        const publicSettings = toPublicSettings(all);
+
         if (requestEpoch === publicSettingsCacheEpoch) {
-          cachedPublicSettings = redisRead.data;
+          cachedPublicSettings = publicSettings;
           lastPublicCacheTime = Date.now();
+          if (redisRead.fence) {
+            scheduleRedisBackgroundWrite(
+              setRedisPublicSettings(
+                publicSettings,
+                redisRead.fence,
+                fetchStartedAt,
+                options?.redisOverride,
+              ),
+              "setRedisPublicSettings",
+            );
+          }
         }
         emitCacheDiagnostic({
           domain: "public_settings",
-          event: "l2_hit",
-          status: "redis_hit",
+          event: "rebuild",
+          status: "ok",
           durationMs: performance.now() - startedAt,
         });
-        return redisRead.data;
-      }
-
-      emitCacheDiagnostic({
-        domain: "public_settings",
-        event: "miss",
-        status: resolveRedisReadDiagnosticStatus(redisRead),
-      });
-
-      const fetchStartedAt = Date.now();
-      const all = await fetchAllSettingsFromDbStrict();
-      const publicSettings = toPublicSettings(all);
-
-      if (requestEpoch === publicSettingsCacheEpoch) {
-        cachedPublicSettings = publicSettings;
-        lastPublicCacheTime = Date.now();
-        if (redisRead.fence) {
-          scheduleRedisBackgroundWrite(
-            setRedisPublicSettings(
-              publicSettings,
-              redisRead.fence,
-              fetchStartedAt,
-              options?.redisOverride,
-            ),
-            "setRedisPublicSettings",
-          );
+        return publicSettings;
+      } catch (err) {
+        console.warn("[settings.server] Falha ao montar configurações públicas:", err);
+        emitCacheDiagnostic({
+          domain: "public_settings",
+          event: "rebuild_failure",
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: performance.now() - startedAt,
+        });
+        return DEFAULT_PUBLIC_SETTINGS;
+      } finally {
+        if (publicSettingsInFlightPromise === flightRef) {
+          publicSettingsInFlightPromise = null;
         }
       }
-      emitCacheDiagnostic({
-        domain: "public_settings",
-        event: "rebuild",
-        status: "ok",
-        durationMs: performance.now() - startedAt,
-      });
-      return publicSettings;
-    } catch (err) {
-      console.warn("[settings.server] Falha ao montar configurações públicas:", err);
-      emitCacheDiagnostic({
-        domain: "public_settings",
-        event: "rebuild_failure",
-        error: err instanceof Error ? err.message : String(err),
-        durationMs: performance.now() - startedAt,
-      });
-      return DEFAULT_PUBLIC_SETTINGS;
-    } finally {
-      if (publicSettingsInFlightPromise === flightRef) {
-        publicSettingsInFlightPromise = null;
-      }
-    }
+    })();
+
+    flightRef = currentFlight;
+    publicSettingsInFlightPromise = currentFlight;
+    return currentFlight;
   })();
 
-  flightRef = currentFlight;
-  publicSettingsInFlightPromise = currentFlight;
-  return currentFlight;
+  if (req && !options?.redisOverride) {
+    publicSettingsRequestCache.set(req, promise);
+  }
+
+  return promise;
 }
