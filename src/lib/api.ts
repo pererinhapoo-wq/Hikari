@@ -74,11 +74,6 @@ import {
   invalidateRedisHomeHeroCatalogCandidates,
   invalidateRedisHomeTrending,
   invalidateRedisHomeTrendingCatalogCandidates,
-  invalidateRedisAdultCatalogAndTags,
-  invalidateRedisAutomaticNews,
-  invalidateRedisNewsCalendar,
-  invalidateRedisRecommendations,
-  invalidateRedisAnimeInfo,
   invalidateRedisSitemap,
   invalidateRedisPublicVisibility,
   invalidateRedisPublicPaginatedEpisodes,
@@ -116,11 +111,6 @@ import {
   type RedisScopedFence,
 } from "@/lib/redis";
 
-import {
-  runCoordinatedAdultCache,
-  type AdultL1Store,
-  type CoordinatedAdultCacheResult,
-} from "@/lib/adult-cache";
 
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -806,18 +796,6 @@ function applyLocalServerCatalogInvalidation(
     }).catch(() => {});
   }
 
-  import("@/lib/news-api").then((m) => {
-    m.invalidateConventionalNewsLocalCache();
-  }).catch(() => {});
-
-  import("@/lib/news-calendar-rec").then((m) => {
-    m.invalidateNewsCalendarLocalCache();
-    m.invalidateRecommendationsLocalCache();
-  }).catch(() => {});
-
-  import("@/lib/news-detail-data").then((m) => {
-    m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined);
-  }).catch(() => {});
 
   import("@/lib/seo").then((m) => {
     m.invalidateSitemapCache();
@@ -943,14 +921,6 @@ async function applyLocalServerCatalogInvalidationAsync(
           loadHomeEpisodesServer().then((m) => m.invalidateHomePublicEpisodesLocalCache()),
         ]
       : []),
-    import("@/lib/news-api").then((m) => m.invalidateConventionalNewsLocalCache()),
-    import("@/lib/news-calendar-rec").then((m) => {
-      m.invalidateNewsCalendarLocalCache();
-      m.invalidateRecommendationsLocalCache();
-    }),
-    import("@/lib/news-detail-data").then((m) =>
-      m.invalidateAnimeInfoLocalCache(targetIds.length > 0 ? targetIds : undefined),
-    ),
     import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
     ...(typeof window === "undefined"
       ? [
@@ -1001,26 +971,7 @@ export function invalidateServerCatalogCaches(
     invalidateRedisHomeRecentlyAdded(),
     "invalidateRedisHomeRecentlyAdded",
   );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisAdultCatalogAndTags(),
-    "invalidateRedisAdultCatalogAndTags",
-  );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisAutomaticNews(),
-    "invalidateRedisAutomaticNews",
-  );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisNewsCalendar(),
-    "invalidateRedisNewsCalendar",
-  );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisRecommendations(),
-    "invalidateRedisRecommendations",
-  );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisAnimeInfo(animeId, externalIds),
-    "invalidateRedisAnimeInfo",
-  );
+
 }
 
 export interface CacheInvalidationReport {
@@ -1104,7 +1055,6 @@ export async function invalidateSelectiveCatalogCachesAsync(
     }
     await Promise.allSettled([
       import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalCalendarCaches()),
-      import("@/lib/news-calendar-rec").then((m) => m.invalidateNewsCalendarLocalCache()),
       import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
       import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
       import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
@@ -1278,11 +1228,6 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
       { domain: "public_visibility", execute: () => invalidateRedisPublicVisibility(redisOverride) },
-      { domain: "adult_catalog", execute: () => invalidateRedisAdultCatalogAndTags(redisOverride) },
-      { domain: "automatic_news", execute: () => invalidateRedisAutomaticNews(undefined, undefined, redisOverride) },
-      { domain: "news_calendar", execute: () => invalidateRedisNewsCalendar(redisOverride) },
-      { domain: "recommendations", execute: () => invalidateRedisRecommendations(redisOverride) },
-      { domain: "anime_info", execute: () => invalidateRedisAnimeInfo(animeId, externalIds, redisOverride) },
     );
   }
 

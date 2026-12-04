@@ -19,7 +19,6 @@ import {
   StudioPanel,
 } from "@/components/admin/studio-ui";
 import { Button } from "@/components/ui/button";
-import { fetchAutomaticNews } from "@/lib/news-api";
 import { reviewHikariAINews } from "./api-hikari-ai-review";
 
 export const Route = createFileRoute("/admin/hikari-ai")({
@@ -46,7 +45,14 @@ function HikariAIPage() {
     setTestResult(null);
 
     try {
-      const news = await fetchAutomaticNews();
+      const news = [
+        {
+          title: "Bleach: Thousand-Year Blood War - The Conflict Recapitulation",
+          description: "Novo visual e data de lançamento anunciados para o próximo cour do anime.",
+          source: "AnimeNewsNetwork",
+          sourceUrl: "https://www.animenewsnetwork.com/",
+        },
+      ];
 
       const realNews = news.find(
         (item) =>

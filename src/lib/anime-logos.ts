@@ -33,7 +33,7 @@ const LOGO_DEFINITIONS: Record<
   }
 > = {
   bleach: {
-    src: "/assets/anime-logos/bleach.png",
+    src: "/assets/anime-logos/bleach.webp",
     alt: "BLEACH",
     sizeClasses:
       "h-12 sm:h-15 md:h-18 w-auto max-w-[230px] sm:max-w-[290px] md:max-w-[350px]",
@@ -48,7 +48,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bbleach\b/i],
   },
   "one-piece": {
-    src: "/assets/anime-logos/one-piece.png",
+    src: "/assets/anime-logos/one-piece.webp",
     alt: "ONE PIECE",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -99,7 +99,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bkimetsu\s+no\s+yaiba\b/i, /\bdemon\s+slayer\b/i],
   },
   "black-clover": {
-    src: "/assets/anime-logos/black-clover.png",
+    src: "/assets/anime-logos/black-clover.webp",
     alt: "Black Clover",
     sizeClasses:
       "h-13 sm:h-16 md:h-20 w-auto max-w-[240px] sm:max-w-[310px] md:max-w-[370px]",
@@ -114,7 +114,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bblack\s+clover\b/i, /ブラッククローバー/],
   },
   "cyberpunk-edgerunners": {
-    src: "/assets/anime-logos/cyberpunk-edgerunners.png",
+    src: "/assets/anime-logos/cyberpunk-edgerunners.webp",
     alt: "Cyberpunk: Edgerunners",
     sizeClasses:
       "h-11 sm:h-14 md:h-17 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -141,7 +141,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bsolo\s+leveling\b/i, /\bore\s+dake\s+level\s+up\b/i],
   },
   "frieren": {
-    src: "/assets/anime-logos/frieren.png",
+    src: "/assets/anime-logos/frieren.webp",
     alt: "Sousou no Frieren",
     sizeClasses:
       "h-14 sm:h-17 md:h-21 w-auto max-w-[230px] sm:max-w-[290px] md:max-w-[350px]",
@@ -168,7 +168,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bdeath\s+note\b/i],
   },
   "my-hero-academia": {
-    src: "/assets/anime-logos/my-hero-academia.png",
+    src: "/assets/anime-logos/my-hero-academia.webp",
     alt: "My Hero Academia",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[220px] sm:max-w-[280px] md:max-w-[340px]",
@@ -195,7 +195,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bnaruto\b/i],
   },
   "dragon-ball-super": {
-    src: "/assets/anime-logos/dragon-ball-super.png",
+    src: "/assets/anime-logos/dragon-ball-super.webp",
     alt: "Dragon Ball Super: Beerus",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -273,7 +273,7 @@ const LOGO_DEFINITIONS: Record<
     titlePatterns: [/\bsteins[;:]?\s*gate\b/i],
   },
   "steel-ball-run": {
-    src: "/assets/anime-logos/steel-ball-run.png",
+    src: "/assets/anime-logos/steel-ball-run.webp",
     alt: "STEEL BALL RUN JoJo's Bizarre Adventure",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -292,7 +292,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-ramparts-of-ice": {
-    src: "/assets/anime-logos/the-ramparts-of-ice.png",
+    src: "/assets/anime-logos/the-ramparts-of-ice.webp",
     alt: "The Ramparts of Ice / 氷の城壁",
     sizeClasses:
       "h-14 sm:h-17 md:h-21 w-auto max-w-[240px] sm:max-w-[310px] md:max-w-[380px]",
@@ -311,7 +311,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-apothecary-diaries": {
-    src: "/assets/anime-logos/the-apothecary-diaries.png",
+    src: "/assets/anime-logos/the-apothecary-diaries.webp",
     alt: "The Apothecary Diaries",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -330,7 +330,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "firefly-wedding": {
-    src: "/assets/anime-logos/firefly-wedding.png",
+    src: "/assets/anime-logos/firefly-wedding.webp",
     alt: "Firefly Wedding",
     sizeClasses:
       "h-13 sm:h-16 md:h-20 w-auto max-w-[240px] sm:max-w-[310px] md:max-w-[380px]",
@@ -365,7 +365,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "tougen-anki": {
-    src: "/assets/anime-logos/tougen-anki.png",
+    src: "/assets/anime-logos/tougen-anki.webp",
     alt: "TOUGEN ANKI / 桃源暗鬼",
     sizeClasses:
       "w-[260px] sm:w-[340px] md:w-[420px] h-auto max-h-14 sm:max-h-18 md:max-h-22 max-w-full",
@@ -383,7 +383,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-exiled-heavy-knight": {
-    src: "/assets/anime-logos/the-exiled-heavy-knight.png",
+    src: "/assets/anime-logos/the-exiled-heavy-knight.webp",
     alt: "The Exiled Heavy Knight Knows How to Game the System / 追放された転生重騎士はゲーム知識で無双する",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -402,7 +402,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "blue-box": {
-    src: "/assets/anime-logos/blue-box.png",
+    src: "/assets/anime-logos/blue-box.webp",
     alt: "Blue Box Season 2 / Ao no Hako / アオのハコ",
     sizeClasses:
       "h-13 sm:h-17 md:h-21 w-auto max-w-[250px] sm:max-w-[320px] md:max-w-[390px]",
@@ -421,7 +421,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "even-the-student-council-has-its-holes": {
-    src: "/assets/anime-logos/even-the-student-council-has-its-holes.png",
+    src: "/assets/anime-logos/even-the-student-council-has-its-holes.webp",
     alt: "Even the Student Council Has Its Holes / 生徒会にも穴はある！",
     sizeClasses:
       "h-15 sm:h-19 md:h-23 w-auto max-w-[210px] sm:max-w-[270px] md:max-w-[330px]",
@@ -440,7 +440,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "fool-night": {
-    src: "/assets/anime-logos/fool-night.png",
+    src: "/assets/anime-logos/fool-night.webp",
     alt: "Fool Night",
     sizeClasses:
       "h-12 sm:h-15 md:h-18 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -477,7 +477,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-iceblade-sorcerer-shall-rule-the-world-ii": {
-    src: "/assets/anime-logos/the-iceblade-sorcerer-shall-rule-the-world-ii.png",
+    src: "/assets/anime-logos/the-iceblade-sorcerer-shall-rule-the-world-ii.webp",
     alt: "The Iceblade Sorcerer Shall Rule the World II",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[280px] sm:max-w-[360px] md:max-w-[440px]",
@@ -514,7 +514,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "nia-liston-the-merciless-maiden": {
-    src: "/assets/anime-logos/nia-liston-the-merciless-maiden.png",
+    src: "/assets/anime-logos/nia-liston-the-merciless-maiden.webp",
     alt: "Nia Liston: The Merciless Maiden",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -533,7 +533,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   overgeared: {
-    src: "/assets/anime-logos/overgeared.png",
+    src: "/assets/anime-logos/overgeared.webp",
     alt: "Overgeared",
     sizeClasses:
       "w-[280px] sm:w-[360px] md:w-[440px] h-auto max-h-14 sm:max-h-18 md:max-h-22 max-w-full",
@@ -552,7 +552,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "aoashi-season-2": {
-    src: "/assets/anime-logos/aoashi-season-2.png",
+    src: "/assets/anime-logos/aoashi-season-2.webp",
     alt: "Aoashi Season 2",
     sizeClasses:
       "w-[270px] sm:w-[350px] md:w-[430px] h-auto max-h-14 sm:max-h-18 md:max-h-22 max-w-full",
@@ -570,7 +570,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "a-certain-dark-item": {
-    src: "/assets/anime-logos/a-certain-dark-item.png",
+    src: "/assets/anime-logos/a-certain-dark-item.webp",
     alt: "A Certain Dark Item",
     sizeClasses:
       "h-13 sm:h-17 md:h-21 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -589,7 +589,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-cold-sato-san-is-only-sweet-to-me": {
-    src: "/assets/anime-logos/the-cold-sato-san-is-only-sweet-to-me.png",
+    src: "/assets/anime-logos/the-cold-sato-san-is-only-sweet-to-me.webp",
     alt: "The Cold Sato-san is Only Sweet to Me",
     sizeClasses:
       "h-15 sm:h-19 md:h-24 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -609,7 +609,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "chitose-is-in-the-ramune-bottle-2nd-cour": {
-    src: "/assets/anime-logos/chitose-is-in-the-ramune-bottle-2nd-cour.png",
+    src: "/assets/anime-logos/chitose-is-in-the-ramune-bottle-2nd-cour.webp",
     alt: "Chitose Is in the Ramune Bottle 2nd Cour",
     sizeClasses:
       "w-[280px] sm:w-[360px] md:w-[440px] h-auto max-h-14 sm:max-h-18 md:max-h-22 max-w-full",
@@ -628,7 +628,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "reincarnated-as-a-sword-season-2": {
-    src: "/assets/anime-logos/reincarnated-as-a-sword-season-2.png",
+    src: "/assets/anime-logos/reincarnated-as-a-sword-season-2.webp",
     alt: "Reincarnated as a Sword Season 2",
     sizeClasses:
       "h-14 sm:h-18 md:h-22 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -647,7 +647,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-worlds-strongest-witch": {
-    src: "/assets/anime-logos/the-worlds-strongest-witch.png",
+    src: "/assets/anime-logos/the-worlds-strongest-witch.webp",
     alt: "The World's Strongest Witch",
     sizeClasses:
       "h-13 sm:h-17 md:h-20 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -666,7 +666,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-detective-is-already-dead-season-2": {
-    src: "/assets/anime-logos/the-detective-is-already-dead-season-2.png",
+    src: "/assets/anime-logos/the-detective-is-already-dead-season-2.webp",
     alt: "The Detective Is Already Dead Season 2",
     sizeClasses:
       "h-16 sm:h-20 md:h-24 w-auto max-w-[200px] sm:max-w-[250px] md:max-w-[290px]",
@@ -685,7 +685,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "ranma-1-2-2024-season-3": {
-    src: "/assets/anime-logos/ranma-1-2-2024-season-3.png",
+    src: "/assets/anime-logos/ranma-1-2-2024-season-3.webp",
     alt: "Ranma 1/2 (2024) Season 3",
     sizeClasses:
       "h-13 sm:h-17 md:h-21 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -722,7 +722,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "romelia-war-chronicle": {
-    src: "/assets/anime-logos/romelia-war-chronicle.png",
+    src: "/assets/anime-logos/romelia-war-chronicle.webp",
     alt: "Romelia War Chronicle",
     sizeClasses:
       "h-13 sm:h-17 md:h-20 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
@@ -741,7 +741,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "a-wild-last-boss-appeared-season-2": {
-    src: "/assets/anime-logos/a-wild-last-boss-appeared-season-2.png",
+    src: "/assets/anime-logos/a-wild-last-boss-appeared-season-2.webp",
     alt: "A Wild Last Boss Appeared! Season 2",
     sizeClasses:
       "h-15 sm:h-19 md:h-24 w-auto max-w-[260px] sm:max-w-[340px] md:max-w-[420px]",
@@ -760,7 +760,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "a-tale-of-the-secret-saint": {
-    src: "/assets/anime-logos/a-tale-of-the-secret-saint.png",
+    src: "/assets/anime-logos/a-tale-of-the-secret-saint.webp",
     alt: "A Tale of the Secret Saint",
     sizeClasses:
       "h-13 sm:h-17 md:h-21 w-auto max-w-[280px] sm:max-w-[360px] md:max-w-[440px]",
@@ -779,7 +779,7 @@ const LOGO_DEFINITIONS: Record<
     ],
   },
   "the-vermilion-mask": {
-    src: "/assets/anime-logos/the-vermilion-mask.png",
+    src: "/assets/anime-logos/the-vermilion-mask.webp",
     alt: "The Vermilion Mask",
     sizeClasses:
       "h-13 sm:h-17 md:h-21 w-auto max-w-[270px] sm:max-w-[350px] md:max-w-[430px]",
