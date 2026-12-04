@@ -42,6 +42,7 @@ import {
   getKnownViewerId,
   invalidateAccountProfileCache,
   invalidatePublicProfileCache,
+  invalidatePublicProfileCacheByUserId,
   setCachedPublicProfileBundle,
   setKnownViewerId,
 } from "@/lib/profile-client-cache";
@@ -938,23 +939,62 @@ function PublicProfile() {
   const handleToggleBlock = useCallback(async () => {
     if (!profile || blockLoading) return;
     setBlockLoading(true);
+    const nextBlocked = !isBlockedByMe;
 
     try {
       if (isBlockedByMe) {
         await unblockUserFn({ data: { targetUserId: profile.userId } });
         setIsBlockedByMe(false);
-        invalidatePublicProfileCache(profile.nick);
-        invalidatePublicProfileCache(nick);
-        invalidateAccountProfileCache(currentUser?.id);
         toast.success(`Usuário @${profile.nick} desbloqueado com sucesso.`);
       } else {
         await blockUserFn({ data: { targetUserId: profile.userId } });
         setIsBlockedByMe(true);
         setFollowing(false);
-        invalidatePublicProfileCache(profile.nick);
-        invalidatePublicProfileCache(nick);
-        invalidateAccountProfileCache(currentUser?.id);
+        setHasPendingRequest(false);
         toast.success(`Usuário @${profile.nick} bloqueado.`);
+      }
+
+      setFollowersList([]);
+      setFollowingList([]);
+      setFollowersPage(1);
+      setFollowingPage(1);
+      setFollowersHasMore(false);
+      setFollowingHasMore(false);
+
+      invalidatePublicProfileCache(profile.nick);
+      invalidatePublicProfileCache(nick);
+      invalidatePublicProfileCacheByUserId(profile.userId);
+      invalidateAccountProfileCache(currentUser?.id);
+
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("hikari:profile-block-updated", {
+            detail: { targetUserId: profile.userId, blocked: nextBlocked },
+          }),
+        );
+      }
+
+      const reqId = ++bundleRequestIdRef.current;
+      try {
+        const freshBundle = await stableGetPublicProfileBundle({
+          data: { nick: profile.nick },
+        });
+        if (reqId === bundleRequestIdRef.current) {
+          if (freshBundle.viewerUserId) {
+            setKnownViewerId(freshBundle.viewerUserId);
+          }
+          setCachedPublicProfileBundle(
+            freshBundle.viewerUserId,
+            profile.nick,
+            freshBundle,
+          );
+          const normalizedNick = profile.nick.trim().replace(/^@+/, "").toLowerCase();
+          lastAppliedKeyRef.current = `${freshBundle.viewerUserId ?? "anon"}:${normalizedNick}`;
+          resetLazySections();
+          applyBundle(freshBundle);
+        }
+      } catch (refreshErr) {
+        console.warn("Erro ao recarregar perfil após alteração de bloqueio:", refreshErr);
       }
     } catch (err) {
       console.error("Erro ao atualizar bloqueio:", err);
@@ -962,7 +1002,18 @@ function PublicProfile() {
     } finally {
       setBlockLoading(false);
     }
-  }, [profile, nick, currentUser?.id, blockLoading, isBlockedByMe, unblockUserFn, blockUserFn]);
+  }, [
+    profile,
+    nick,
+    currentUser?.id,
+    blockLoading,
+    isBlockedByMe,
+    unblockUserFn,
+    blockUserFn,
+    stableGetPublicProfileBundle,
+    resetLazySections,
+    applyBundle,
+  ]);
 
   const handleToggleBadge = useCallback(
     async (badge: ProfileBadgeType | "verifiedBlue") => {

@@ -51,6 +51,7 @@ export const VerifiedBadge = memo(function VerifiedBadge({
     const gradRim = `vbPererinhaRim-${uid}`;
     const gradBevel = `vbPererinhaBevel-${uid}`;
     const gradStaticGlint = `vbPererinhaGlint-${uid}`;
+    const gradSheen = `vbPererinhaSheen-${uid}`;
     const gradCheck = `vbPererinhaCheck-${uid}`;
     const maskId = `vbPererinhaMask-${uid}`;
 
@@ -60,7 +61,7 @@ export const VerifiedBadge = memo(function VerifiedBadge({
         title="Perfil Oficial Verificado — Pererinha"
         aria-label="Perfil Oficial Verificado — Pererinha"
         data-verified-badge="pererinha"
-        data-verified-animated="false"
+        data-verified-animated="true"
       >
         <svg
           aria-hidden="true"
@@ -96,11 +97,20 @@ export const VerifiedBadge = memo(function VerifiedBadge({
               <stop offset="100%" stopColor="#2e1065" stopOpacity="0.24" />
             </linearGradient>
 
-            {/* Reflexo prateado estático discreto */}
+            {/* Reflexo prateado base sutil */}
             <linearGradient id={gradStaticGlint} x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stopColor="#ffffff" stopOpacity="0.28" />
-              <stop offset="48%" stopColor="#e2e8f0" stopOpacity="0.1" />
+              <stop offset="0%" stopColor="#ffffff" stopOpacity="0.2" />
+              <stop offset="48%" stopColor="#e2e8f0" stopOpacity="0.08" />
               <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+            </linearGradient>
+
+            {/* Feixe prateado metálico exclusivo para o selo roxo Pererinha */}
+            <linearGradient id={gradSheen} x1="0%" y1="0%" x2="100%" y2="15%">
+              <stop offset="0%" stopColor="#cbd5e1" stopOpacity="0" />
+              <stop offset="30%" stopColor="#e2e8f0" stopOpacity="0.24" />
+              <stop offset="50%" stopColor="#ffffff" stopOpacity="0.76" />
+              <stop offset="70%" stopColor="#e9d5ff" stopOpacity="0.24" />
+              <stop offset="100%" stopColor="#cbd5e1" stopOpacity="0" />
             </linearGradient>
 
             {/* Símbolo de verificação em prata luminosa */}
@@ -142,12 +152,18 @@ export const VerifiedBadge = memo(function VerifiedBadge({
             strokeWidth="0.45"
           />
 
-          {/* Reflexo metálico prateado discreto e estacionário */}
-          <g mask={`url(#${maskId})`}>
+          {/* Reflexo metálico prateado base + feixe diagonal animado exclusivo */}
+          <g mask={`url(#${maskId})`} className="pointer-events-none">
             <polygon
               points="1,1 16,1 8,14 1,14"
               fill={`url(#${gradStaticGlint})`}
             />
+            <g className="hikari-verified-pererinha-sheen">
+              <polygon
+                points="-14,-2 -2,-2 -10,26 -22,26"
+                fill={`url(#${gradSheen})`}
+              />
+            </g>
           </g>
 
           {/* Recesso do check para relevo 3D */}

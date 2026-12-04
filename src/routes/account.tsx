@@ -831,6 +831,74 @@ function AccountProfile() {
       });
   }, [user?.id, stableGetAccountBundle, applyAccountBundle]);
 
+  // Sincroniza contadores e lista de conexões em /account após bloqueio/desbloqueio
+  useEffect(() => {
+    if (!isClientReady || !user?.id || typeof window === "undefined") return;
+    let active = true;
+
+    const handleBlockUpdated = () => {
+      invalidateAccountProfileCache(user.id);
+      const reqId = ++profileRequestIdRef.current;
+
+      void stableGetAccountBundle()
+        .then((bundle) => {
+          if (!active || reqId !== profileRequestIdRef.current) return;
+          setCachedAccountProfileBundle(bundle);
+          applyAccountBundle(bundle);
+        })
+        .catch((err) => {
+          console.warn("Erro ao sincronizar conta após atualização de bloqueio:", err);
+        });
+
+      if (connectionsModalOpen) {
+        if (connectionsTab === "followers") {
+          void getFollowersFnRef.current({ data: { page: 1, limit: 20 } })
+            .then((data) => {
+              if (!active) return;
+              const items = Array.isArray(data) ? data : (data?.items ?? []);
+              const hasMore = Array.isArray(data) ? false : Boolean(data?.hasMore);
+              setFollowersPage(1);
+              setFollowersList(items);
+              setFollowersHasMore(hasMore);
+            })
+            .catch(() => {});
+        } else if (connectionsTab === "following") {
+          void getFollowingFnRef.current({ data: { page: 1, limit: 20 } })
+            .then((data) => {
+              if (!active) return;
+              const items = Array.isArray(data) ? data : (data?.items ?? []);
+              const hasMore = Array.isArray(data) ? false : Boolean(data?.hasMore);
+              setFollowingPage(1);
+              setFollowingList(items);
+              setFollowingHasMore(hasMore);
+            })
+            .catch(() => {});
+        } else {
+          void getRequestsFnRef.current()
+            .then((data) => {
+              if (!active) return;
+              setRequestsList(data);
+              setRequestsCount(data.length);
+            })
+            .catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener("hikari:profile-block-updated", handleBlockUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener("hikari:profile-block-updated", handleBlockUpdated);
+    };
+  }, [
+    isClientReady,
+    user?.id,
+    connectionsModalOpen,
+    connectionsTab,
+    stableGetAccountBundle,
+    applyAccountBundle,
+  ]);
+
   // Carregamento agregado e reconciliação entre SSR, Preview Bearer Token e Cache
   const bearerPresent = isClientReady && Boolean(getBearerToken());
   const cachedInitialBundleRef = useRef<AccountProfileBundle | null>(null);

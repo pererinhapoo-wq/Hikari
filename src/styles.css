@@ -2134,10 +2134,40 @@ button, a, [role="button"] {
   will-change: transform, opacity;
 }
 
+@keyframes pererinhaCrownGlint {
+  0%, 42% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  48% {
+    opacity: 0.9;
+  }
+  68% {
+    transform: translate3d(42px, 0, 0);
+    opacity: 0.9;
+  }
+  74%, 100% {
+    transform: translate3d(42px, 0, 0);
+    opacity: 0;
+  }
+}
+
+.pererinha-crown-sheen {
+  animation: none;
+  opacity: 0;
+}
+
+.pererinha-crown-sheen-active {
+  animation: pererinhaCrownGlint 7.5s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pererinha-name-sheen,
   .pererinha-svg-sheen,
-  .pererinha-svg-sheen-active {
+  .pererinha-svg-sheen-active,
+  .pererinha-crown-sheen,
+  .pererinha-crown-sheen-active {
     animation: none !important;
     background: none !important;
     opacity: 0 !important;
@@ -2333,10 +2363,33 @@ button, a, [role="button"] {
   }
 }
 
+@keyframes hikariVerifiedPererinhaSheen {
+  0% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0;
+  }
+  6% {
+    opacity: 0.88;
+  }
+  26% {
+    opacity: 0.88;
+  }
+  32%, 100% {
+    transform: translate3d(44px, 0, 0);
+    opacity: 0;
+  }
+}
+
 .hikari-verified-pererinha-svg {
   filter:
     drop-shadow(0 1.5px 2.5px rgba(10, 3, 24, 0.85))
     drop-shadow(0 0 3.5px rgba(168, 85, 247, 0.36));
+}
+
+.hikari-verified-pererinha-sheen {
+  opacity: 0;
+  animation: hikariVerifiedPererinhaSheen 7.2s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
 }
 
 .hikari-verified-blue-svg {
@@ -2352,7 +2405,98 @@ button, a, [role="button"] {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .hikari-verified-blue-sheen {
+  .hikari-verified-blue-sheen,
+  .hikari-verified-pererinha-sheen {
+    animation: none !important;
+    opacity: 0 !important;
+    display: none !important;
+    will-change: auto !important;
+  }
+}
+
+/* =========================================================
+   PERERINHA — BORDA METÁLICA DO AVATAR PRINCIPAL
+   ========================================================= */
+
+@keyframes hikariPererinhaAvatarSheen {
+  0% {
+    background-position: 0% 0%;
+  }
+  50% {
+    background-position: 100% 100%;
+  }
+  100% {
+    background-position: 0% 0%;
+  }
+}
+
+@keyframes hikariPererinhaAvatarSparkle {
+  0%, 100% {
+    opacity: 0.14;
+  }
+  20% {
+    opacity: 0.88;
+  }
+  42% {
+    opacity: 0.2;
+  }
+}
+
+.hikari-pererinha-avatar-border {
+  border-radius: 18px;
+  box-shadow:
+    0 0 0 1px rgba(192, 132, 252, 0.28),
+    0 0 16px rgba(147, 51, 234, 0.26);
+}
+
+.hikari-pererinha-avatar-border::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 2.5px;
+  background: linear-gradient(
+    132deg,
+    #4c1d95 0%,
+    #7e22ce 22%,
+    #c084fc 36%,
+    rgba(248, 250, 252, 0.9) 43%,
+    rgba(253, 224, 71, 0.42) 48%,
+    #9333ea 56%,
+    #3b0764 76%,
+    #a855f7 100%
+  );
+  background-size: 260% 260%;
+  animation: hikariPererinhaAvatarSheen 9s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  will-change: background-position;
+}
+
+.hikari-pererinha-avatar-sparkle {
+  opacity: 0.14;
+  animation: hikariPererinhaAvatarSparkle 6.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.hikari-pererinha-avatar-sparkle-delay-1 {
+  animation-delay: 2.1s;
+}
+
+.hikari-pererinha-avatar-sparkle-delay-2 {
+  animation-delay: 4.3s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hikari-pererinha-avatar-border::before {
+    animation: none !important;
+    background-position: 24% 24% !important;
+    will-change: auto !important;
+  }
+
+  .hikari-pererinha-avatar-sparkle {
     animation: none !important;
     opacity: 0 !important;
     display: none !important;

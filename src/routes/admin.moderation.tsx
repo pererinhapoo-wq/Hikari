@@ -1616,7 +1616,12 @@ function AdminModeration() {
                       className="flex items-center justify-between gap-3 bg-[#12101e] px-3.5 py-2.5"
                     >
                       <div className="min-w-0">
-                        <p className="flex items-center gap-1.5 truncate text-xs font-semibold text-zinc-100">
+                        <p
+                          className={cn(
+                            "flex items-center gap-1.5 text-xs font-semibold text-zinc-100",
+                            isPererinhaUser(u.id) ? "overflow-visible" : "truncate",
+                          )}
+                        >
                           {isPererinhaUser(u.id) ? (
                             <PererinhaIdentity size="xs" inline />
                           ) : (

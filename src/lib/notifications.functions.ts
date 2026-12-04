@@ -661,17 +661,29 @@ export async function executeGetNotifications(
   if (actorIds.length > 0) {
     const [followRows, pendingReqRows] = await Promise.all([
       sql<{ followingId: string }>`
-        select "followingId"
-        from "user_follow"
-        where "followerId" = ${userId}
-          and "followingId" = any(${actorIds}::text[])
+        select uf."followingId"
+        from "user_follow" uf
+        where uf."followerId" = ${userId}
+          and uf."followingId" = any(${actorIds}::text[])
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followingId")
+               or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${userId})
+          )
       `,
       sql<{ targetId: string }>`
-        select "targetId"
-        from "user_follow_request"
-        where "requesterId" = ${userId}
-          and "targetId" = any(${actorIds}::text[])
-          and "status" = 'pending'
+        select r."targetId"
+        from "user_follow_request" r
+        where r."requesterId" = ${userId}
+          and r."targetId" = any(${actorIds}::text[])
+          and r."status" = 'pending'
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${userId} and ub."blockedId" = r."targetId")
+               or (ub."blockerId" = r."targetId" and ub."blockedId" = ${userId})
+          )
       `,
     ]);
     for (const row of followRows) {

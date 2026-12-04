@@ -607,7 +607,12 @@ function AdminUsersPage() {
                   )}
                 </div>
                 <div>
-                  <h3 className="flex items-center gap-1.5 text-base font-bold text-zinc-100">
+                  <h3
+                    className={cn(
+                      "flex gap-1.5 text-base font-bold text-zinc-100",
+                      isPererinhaUser(selectedUser.id) ? "items-end" : "items-center",
+                    )}
+                  >
                     {isPererinhaUser(selectedUser.id) ? (
                       <PererinhaIdentity size="md" />
                     ) : (
@@ -1098,7 +1103,12 @@ const AdminUserMobileCard = memo(function AdminUserMobileCard({
             )}
           </div>
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className={cn(
+                "flex flex-wrap gap-1.5",
+                isOfficialPererinha ? "items-end" : "items-center",
+              )}
+            >
               {isOfficialPererinha ? (
                 <PererinhaIdentity size="sm" />
               ) : (
@@ -1277,7 +1287,12 @@ const AdminUserDesktopRow = memo(function AdminUserDesktopRow({
           </div>
 
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
+            <div
+              className={cn(
+                "flex items-center gap-1.5",
+                isOfficialPererinha ? "items-end" : "items-center",
+              )}
+            >
               {isOfficialPererinha ? (
                 <PererinhaIdentity size="sm" />
               ) : (

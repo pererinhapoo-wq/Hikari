@@ -13,6 +13,7 @@ import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import type { FollowRequestItem, ProfileUser } from "@/lib/profile.functions";
 import { useScrollLock } from "@/lib/scroll-lock";
+import { cn } from "@/lib/utils";
 
 interface ProfileConnectionsModalProps {
   isOpen: boolean;
@@ -326,7 +327,12 @@ export function ProfileConnectionsModal({
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div
+                        className={cn(
+                          "flex gap-1.5 min-w-0",
+                          isPererinhaUser(person.userId) ? "items-end" : "items-center",
+                        )}
+                      >
                         {isPererinhaUser(person.userId) ? (
                           <PererinhaIdentity size="sm" />
                         ) : (

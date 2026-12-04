@@ -343,9 +343,16 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
         {/* Linha superior: Avatar à esquerda sobrepondo o banner, e Menu de Três Pontinhos no extremo direito */}
         <div className="flex items-end justify-between -mt-16 sm:-mt-20">
           {/* Avatar Container com dimensões e moldura geométrica da referência */}
-          <div className="relative group shrink-0">
+          <div
+            className="relative group shrink-0"
+            data-pererinha-avatar-frame={isPererinhaIdentity ? "true" : undefined}
+          >
             <div
-              className={`h-[112px] w-[112px] sm:h-[144px] sm:w-[144px] rounded-2xl overflow-hidden bg-[#1a1333] shadow-xl shadow-black/80 ring-2 ring-purple-600/40 ${isOwner && onOpenEdit ? "cursor-pointer" : ""}`}
+              className={cn(
+                "h-[112px] w-[112px] sm:h-[144px] sm:w-[144px] rounded-2xl overflow-hidden bg-[#1a1333] shadow-xl shadow-black/80",
+                isPererinhaIdentity ? "ring-1 ring-purple-400/20" : "ring-2 ring-purple-600/40",
+                isOwner && onOpenEdit ? "cursor-pointer" : "",
+              )}
               onClick={isOwner ? onOpenEdit : undefined}
               title={isOwner ? "Editar foto e informações do perfil" : name || nick}
             >
@@ -363,6 +370,39 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                 </div>
               )}
             </div>
+
+            {isPererinhaIdentity && (
+              <div
+                aria-hidden="true"
+                data-pererinha-avatar-border="true"
+                className="hikari-pererinha-avatar-border pointer-events-none absolute -inset-[2px] z-[2]"
+              >
+                <span className="hikari-pererinha-avatar-sparkle absolute top-2 -left-[2.5px] size-[6px] pointer-events-none">
+                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
+                    <path
+                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
+                      fill="#f8fafc"
+                    />
+                  </svg>
+                </span>
+                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-1 absolute -top-[2.5px] right-4 size-[5.5px] pointer-events-none">
+                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
+                    <path
+                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
+                      fill="#fef08a"
+                    />
+                  </svg>
+                </span>
+                <span className="hikari-pererinha-avatar-sparkle hikari-pererinha-avatar-sparkle-delay-2 absolute bottom-4 -left-[2.5px] size-[5.5px] pointer-events-none">
+                  <svg viewBox="0 0 12 12" fill="none" className="size-full">
+                    <path
+                      d="M6 0 L7.3 4.7 L12 6 L7.3 7.3 L6 12 L4.7 7.3 L0 6 L4.7 4.7 Z"
+                      fill="#e2e8f0"
+                    />
+                  </svg>
+                </span>
+              </div>
+            )}
 
             {/* Botão de câmera para substituir a foto */}
             {isOwner && onOpenEdit && (
@@ -607,7 +647,13 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
         {/* Linha de Nome e Username posicionados ABAIXO da foto de perfil */}
         <div className="mt-3.5 space-y-1 overflow-visible">
           {/* Nome de exibição com identidade visual e selos independentes */}
-          <div className="flex flex-wrap items-center gap-2.5 overflow-visible">
+          <div
+            className={cn(
+              "flex flex-wrap",
+              isPererinhaIdentity ? "items-end" : "items-center",
+              "gap-2.5 overflow-visible",
+            )}
+          >
             {isPererinhaIdentity ? (
               <>
                 <h1 className="m-0 flex items-center leading-none max-w-full">
@@ -617,12 +663,14 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   userId={userId}
                   verifiedBlue={verifiedBlue}
                   size="lg"
+                  className="mb-[1px]"
                 />
                 {(badgeH || badgeAdmin || badgeNexus) && (
                   <UserBadges
                     badgeH={badgeH}
                     badgeAdmin={badgeAdmin}
                     badgeNexus={badgeNexus}
+                    className="mb-[1px]"
                   />
                 )}
               </>

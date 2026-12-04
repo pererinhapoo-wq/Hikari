@@ -147,6 +147,13 @@ export function SettingsPrivacy() {
       await unblockUserFn({ data: { targetUserId: unblockTarget.id } });
       invalidateAccountProfileCache(user?.id);
       invalidatePublicProfileCacheByUserId(unblockTarget.id);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("hikari:profile-block-updated", {
+            detail: { targetUserId: unblockTarget.id, blocked: false },
+          }),
+        );
+      }
       setBlockedUsers((prev) => prev.filter((u) => u.id !== unblockTarget.id));
       setUnblockSuccess(`Usuário ${unblockTarget.name || unblockTarget.username || "selecionado"} foi desbloqueado.`);
       setUnblockTarget(null);
@@ -631,7 +638,7 @@ export function SettingsPrivacy() {
 
             <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
               Deseja desbloquear <strong className="text-white">@{unblockTarget.username || unblockTarget.name}</strong>?
-              Isso permitirá novas interações públicas, mas <span className="text-amber-300 font-medium">não restaurará automaticamente seguidores ou solicitações anteriores</span>.
+              Isso permitirá novas interações e <span className="text-amber-300 font-medium">restabelecerá vínculos de seguidores preservados antes do bloqueio, sem restaurar solicitações pendentes</span>.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">

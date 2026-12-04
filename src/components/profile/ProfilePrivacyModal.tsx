@@ -196,6 +196,13 @@ export function ProfilePrivacyModal({
       await unblockUserFn({ data: { targetUserId } });
       invalidateAccountProfileCache(resolvedProfile?.userId);
       invalidatePublicProfileCacheByUserId(targetUserId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("hikari:profile-block-updated", {
+            detail: { targetUserId, blocked: false },
+          }),
+        );
+      }
       setBlockedUsers((prev) => prev.filter((u) => u.id !== targetUserId));
       setUnblockSuccess(
         `Usuário ${targetName || "selecionado"} foi desbloqueado.`,

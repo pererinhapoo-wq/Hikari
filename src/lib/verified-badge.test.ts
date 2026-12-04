@@ -68,10 +68,11 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       }),
     );
     assert.match(pererinhaSvgHtml, /data-verified-badge="pererinha"/);
-    assert.match(pererinhaSvgHtml, /data-verified-animated="false"/);
+    assert.match(pererinhaSvgHtml, /data-verified-animated="true"/);
     assert.match(pererinhaSvgHtml, /#A855F7/i);
     assert.match(pererinhaSvgHtml, /#cbd5e1/i);
     assert.match(pererinhaSvgHtml, /hikari-verified-pererinha-svg/);
+    assert.match(pererinhaSvgHtml, /hikari-verified-pererinha-sheen/);
     assert.doesNotMatch(pererinhaSvgHtml, /hikari-verified-blue-sheen/);
     assert.doesNotMatch(pererinhaSvgHtml, /\/assets\/badges\//);
     assert.doesNotMatch(pererinhaSvgHtml, /animate-spin|animate-bounce|animate-pulse/);

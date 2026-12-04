@@ -7,6 +7,24 @@ import {
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
 
+async function countVisibleFollowers(
+  sql: Awaited<ReturnType<typeof getSql>>,
+  targetUserId: string,
+): Promise<number> {
+  const rows = await sql<{ count: string }>`
+    select count(*)::text as count
+    from "user_follow" uf
+    where uf."followingId" = ${targetUserId}
+      and not exists (
+        select 1
+        from "user_block" ub
+        where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+           or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+      )
+  `;
+  return Number(rows[0]?.count ?? "0");
+}
+
 export const Route = createFileRoute("/api/profile/follow")({
   server: {
     handlers: {
@@ -116,17 +134,13 @@ export const Route = createFileRoute("/api/profile/follow")({
                 and "type" = 'follow_request'
             `;
 
-            const followerCountRows = await sql<{ count: string }>`
-              select count(*)::text as count
-              from "user_follow"
-              where "followingId" = ${targetUserId}
-            `;
+            const followersCount = await countVisibleFollowers(sql, targetUserId);
 
             return Response.json({
               status: "none",
               following: false,
               hasPendingRequest: false,
-              followersCount: Number(followerCountRows[0]?.count ?? "0"),
+              followersCount,
             });
           }
 
@@ -159,17 +173,13 @@ export const Route = createFileRoute("/api/profile/follow")({
                 and "type" = 'new_follower'
             `;
 
-            const followerCountRows = await sql<{ count: string }>`
-              select count(*)::text as count
-              from "user_follow"
-              where "followingId" = ${targetUserId}
-            `;
+            const followersCount = await countVisibleFollowers(sql, targetUserId);
 
             return Response.json({
               status: "none",
               following: false,
               hasPendingRequest: false,
-              followersCount: Number(followerCountRows[0]?.count ?? "0"),
+              followersCount,
             });
           }
 
@@ -213,17 +223,13 @@ export const Route = createFileRoute("/api/profile/follow")({
               // Falha não-impeditiva
             }
 
-            const followerCountRows = await sql<{ count: string }>`
-              select count(*)::text as count
-              from "user_follow"
-              where "followingId" = ${targetUserId}
-            `;
+            const followersCount = await countVisibleFollowers(sql, targetUserId);
 
             return Response.json({
               status: "requested",
               following: false,
               hasPendingRequest: true,
-              followersCount: Number(followerCountRows[0]?.count ?? "0"),
+              followersCount,
             });
           } else {
             // Perfil público: vínculo imediato
@@ -256,17 +262,13 @@ export const Route = createFileRoute("/api/profile/follow")({
               // Falha não-impeditiva
             }
 
-            const followerCountRows = await sql<{ count: string }>`
-              select count(*)::text as count
-              from "user_follow"
-              where "followingId" = ${targetUserId}
-            `;
+            const followersCount = await countVisibleFollowers(sql, targetUserId);
 
             return Response.json({
               status: "following",
               following: true,
               hasPendingRequest: false,
-              followersCount: Number(followerCountRows[0]?.count ?? "0"),
+              followersCount,
             });
           }
         } catch (error) {

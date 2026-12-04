@@ -849,8 +849,28 @@ export async function executeGetProfile(
     }>`
       select
         (select count(*)::text from "comment" where "userId" = ${userId}) as "commentCount",
-        (select count(*)::text from "user_follow" where "followingId" = ${userId}) as "followersCount",
-        (select count(*)::text from "user_follow" where "followerId" = ${userId}) as "followingCount"
+        (
+          select count(*)::text
+          from "user_follow" uf
+          where uf."followingId" = ${userId}
+            and not exists (
+              select 1
+              from "user_block" ub
+              where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followerId")
+                 or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${userId})
+            )
+        ) as "followersCount",
+        (
+          select count(*)::text
+          from "user_follow" uf
+          where uf."followerId" = ${userId}
+            and not exists (
+              select 1
+              from "user_block" ub
+              where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followingId")
+                 or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${userId})
+            )
+        ) as "followingCount"
     `,
   ]);
 
@@ -1311,12 +1331,32 @@ export async function executeGetPublicProfile(
       end as "commentCount",
       case
         when ${privacy.canViewFollowers}
-          then (select count(*)::text from "user_follow" where "followingId" = ${row.userId})
+          then (
+            select count(*)::text
+            from "user_follow" uf
+            where uf."followingId" = ${row.userId}
+              and not exists (
+                select 1
+                from "user_block" ub
+                where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+                   or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+              )
+          )
         else '0'
       end as "followersCount",
       case
         when ${privacy.canViewFollowers}
-          then (select count(*)::text from "user_follow" where "followerId" = ${row.userId})
+          then (
+            select count(*)::text
+            from "user_follow" uf
+            where uf."followerId" = ${row.userId}
+              and not exists (
+                select 1
+                from "user_block" ub
+                where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+                   or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+              )
+          )
         else '0'
       end as "followingCount",
       case
@@ -1460,12 +1500,32 @@ export async function executeGetPublicProfileBundle(
         end as "commentCount",
         case
           when ${privacy.canViewFollowers}
-            then (select count(*)::text from "user_follow" where "followingId" = ${row.userId})
+            then (
+              select count(*)::text
+              from "user_follow" uf
+              where uf."followingId" = ${row.userId}
+                and not exists (
+                  select 1
+                  from "user_block" ub
+                  where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+                     or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+                )
+            )
           else '0'
         end as "followersCount",
         case
           when ${privacy.canViewFollowers}
-            then (select count(*)::text from "user_follow" where "followerId" = ${row.userId})
+            then (
+              select count(*)::text
+              from "user_follow" uf
+              where uf."followerId" = ${row.userId}
+                and not exists (
+                  select 1
+                  from "user_block" ub
+                  where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+                     or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+                )
+            )
           else '0'
         end as "followingCount",
         case
@@ -1687,6 +1747,154 @@ export const getAccountProfileBundle = createServerFn({
 /* SEGUIDORES                                                      */
 /* ============================================================ */
 
+export async function executeGetProfileFollowers(
+  sql: Sql,
+  currentUserId: string | null,
+  options?: { page?: number; limit?: number },
+): Promise<PaginatedProfileUsers> {
+  if (!currentUserId) {
+    return {
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 20,
+      totalPages: 1,
+      hasMore: false,
+    };
+  }
+
+  const safePage = Math.max(1, options?.page ?? 1);
+  const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
+  const offset = (safePage - 1) * safeLimit;
+
+  const [countRows, rows] = await Promise.all([
+    sql<{ count: string }>`
+      select count(*)::text as count
+      from "user_follow" uf
+      where uf."followingId" = ${currentUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
+             or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
+        )
+    `,
+    sql<{
+      userId: string;
+      nick: string | null;
+      name: string | null;
+      image: string | null;
+      isFollowing: boolean;
+      hasPendingRequest: boolean;
+      isVerified: boolean;
+      verifiedBlue: boolean;
+    }>`
+      select
+        u."id" as "userId",
+        coalesce(p."nick", u."id") as "nick",
+        coalesce(p."displayName", u."name", 'Usuário') as "name",
+        coalesce(p."avatarUrl", u."image") as "image",
+        coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
+        exists (
+          select 1
+          from "user_follow" f
+          where f."followerId" = ${currentUserId}
+            and f."followingId" = u."id"
+        ) as "isFollowing",
+        exists (
+          select 1
+          from "user_follow_request" r
+          where r."requesterId" = ${currentUserId}
+            and r."targetId" = u."id"
+            and r."status" = 'pending'
+        ) as "hasPendingRequest"
+      from "user_follow" uf
+      inner join "user" u on u."id" = uf."followerId"
+      left join "profile" p on p."userId" = u."id"
+      where uf."followingId" = ${currentUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
+             or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
+        )
+      order by uf."createdAt" desc, uf."followerId" desc
+      limit ${safeLimit} offset ${offset}
+    `.catch((err) => {
+      if (!isMissingVerifiedBlueColumnError(err)) throw err;
+      return sql<{
+        userId: string;
+        nick: string | null;
+        name: string | null;
+        image: string | null;
+        isFollowing: boolean;
+        hasPendingRequest: boolean;
+        isVerified: boolean;
+        verifiedBlue: boolean;
+      }>`
+        select
+          u."id" as "userId",
+          coalesce(p."nick", u."id") as "nick",
+          coalesce(p."displayName", u."name", 'Usuário') as "name",
+          coalesce(p."avatarUrl", u."image") as "image",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = ${currentUserId}
+              and f."followingId" = u."id"
+          ) as "isFollowing",
+          exists (
+            select 1
+            from "user_follow_request" r
+            where r."requesterId" = ${currentUserId}
+              and r."targetId" = u."id"
+              and r."status" = 'pending'
+          ) as "hasPendingRequest"
+        from "user_follow" uf
+        inner join "user" u on u."id" = uf."followerId"
+        left join "profile" p on p."userId" = u."id"
+        where uf."followingId" = ${currentUserId}
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
+               or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
+          )
+        order by uf."createdAt" desc, uf."followerId" desc
+        limit ${safeLimit} offset ${offset}
+      `;
+    }),
+  ]);
+
+  const total = Number(countRows[0]?.count ?? "0");
+  const totalPages = Math.ceil(total / safeLimit) || 1;
+
+  const items: ProfileUser[] = rows.map((row) => ({
+    userId: row.userId,
+    nick: row.nick || row.userId,
+    name: row.name || "Usuário",
+    image: row.image,
+    isFollowing: Boolean(row.isFollowing),
+    hasPendingRequest: Boolean(row.hasPendingRequest),
+    isVerified: Boolean(row.isVerified),
+    verifiedBlue: Boolean(row.verifiedBlue),
+    followsOpenProfile: true,
+    followsViewer: true,
+  }));
+
+  return {
+    items,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    totalPages,
+    hasMore: safePage < totalPages,
+  };
+}
+
 export const getProfileFollowers =
   createServerFn({
     method: "GET",
@@ -1698,136 +1906,148 @@ export const getProfileFollowers =
       data,
     }): Promise<PaginatedProfileUsers> => {
       const sql = await getSql();
-      const currentUserId = context?.userId ?? null;
-
-      if (!currentUserId) {
-        return {
-          items: [],
-          total: 0,
-          page: 1,
-          limit: 20,
-          totalPages: 1,
-          hasMore: false,
-        };
-      }
-
-      const safePage = Math.max(1, data?.page ?? 1);
-      const safeLimit = Math.max(1, Math.min(100, data?.limit ?? 20));
-      const offset = (safePage - 1) * safeLimit;
-
-      const [countRows, rows] = await Promise.all([
-        sql<{ count: string }>`
-          select count(*)::text as count
-          from "user_follow"
-          where "followingId" = ${currentUserId}
-        `,
-        sql<{
-          userId: string;
-          nick: string | null;
-          name: string | null;
-          image: string | null;
-          isFollowing: boolean;
-          hasPendingRequest: boolean;
-          isVerified: boolean;
-          verifiedBlue: boolean;
-        }>`
-          select
-            u."id" as "userId",
-            coalesce(p."nick", u."id") as "nick",
-            coalesce(p."displayName", u."name", 'Usuário') as "name",
-            coalesce(p."avatarUrl", u."image") as "image",
-            coalesce(p."isVerified", false) as "isVerified",
-            coalesce(p."verifiedBlue", false) as "verifiedBlue",
-            exists (
-              select 1
-              from "user_follow" f
-              where f."followerId" = ${currentUserId}
-                and f."followingId" = u."id"
-            ) as "isFollowing",
-            exists (
-              select 1
-              from "user_follow_request" r
-              where r."requesterId" = ${currentUserId}
-                and r."targetId" = u."id"
-                and r."status" = 'pending'
-            ) as "hasPendingRequest"
-          from "user_follow" uf
-          inner join "user" u on u."id" = uf."followerId"
-          left join "profile" p on p."userId" = u."id"
-          where uf."followingId" = ${currentUserId}
-          order by uf."createdAt" desc, uf."followerId" desc
-          limit ${safeLimit} offset ${offset}
-        `.catch((err) => {
-          if (!isMissingVerifiedBlueColumnError(err)) throw err;
-          return sql<{
-            userId: string;
-            nick: string | null;
-            name: string | null;
-            image: string | null;
-            isFollowing: boolean;
-            hasPendingRequest: boolean;
-            isVerified: boolean;
-            verifiedBlue: boolean;
-          }>`
-            select
-              u."id" as "userId",
-              coalesce(p."nick", u."id") as "nick",
-              coalesce(p."displayName", u."name", 'Usuário') as "name",
-              coalesce(p."avatarUrl", u."image") as "image",
-              coalesce(p."isVerified", false) as "isVerified",
-              false as "verifiedBlue",
-              exists (
-                select 1
-                from "user_follow" f
-                where f."followerId" = ${currentUserId}
-                  and f."followingId" = u."id"
-              ) as "isFollowing",
-              exists (
-                select 1
-                from "user_follow_request" r
-                where r."requesterId" = ${currentUserId}
-                  and r."targetId" = u."id"
-                  and r."status" = 'pending'
-              ) as "hasPendingRequest"
-            from "user_follow" uf
-            inner join "user" u on u."id" = uf."followerId"
-            left join "profile" p on p."userId" = u."id"
-            where uf."followingId" = ${currentUserId}
-            order by uf."createdAt" desc, uf."followerId" desc
-            limit ${safeLimit} offset ${offset}
-          `;
-        }),
-      ]);
-
-      const total = Number(countRows[0]?.count ?? "0");
-      const totalPages = Math.ceil(total / safeLimit) || 1;
-
-      const items: ProfileUser[] = rows.map((row) => ({
-        userId: row.userId,
-        nick: row.nick || row.userId,
-        name: row.name || "Usuário",
-        image: row.image,
-        isFollowing: Boolean(row.isFollowing),
-        hasPendingRequest: Boolean(row.hasPendingRequest),
-        isVerified: Boolean(row.isVerified),
-        verifiedBlue: Boolean(row.verifiedBlue),
-        followsOpenProfile: true,
-        followsViewer: true,
-      }));
-
-      return {
-        items,
-        total,
-        page: safePage,
-        limit: safeLimit,
-        totalPages,
-        hasMore: safePage < totalPages,
-      };
+      return executeGetProfileFollowers(sql, context?.userId ?? null, data);
     });
 
 /* ============================================================ */
 /* SEGUINDO                                                        */
 /* ============================================================ */
+
+export async function executeGetProfileFollowing(
+  sql: Sql,
+  currentUserId: string | null,
+  options?: { page?: number; limit?: number },
+): Promise<PaginatedProfileUsers> {
+  if (!currentUserId) {
+    return {
+      items: [],
+      total: 0,
+      page: 1,
+      limit: 20,
+      totalPages: 1,
+      hasMore: false,
+    };
+  }
+
+  const safePage = Math.max(1, options?.page ?? 1);
+  const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
+  const offset = (safePage - 1) * safeLimit;
+
+  const [countRows, rows] = await Promise.all([
+    sql<{ count: string }>`
+      select count(*)::text as count
+      from "user_follow" uf
+      where uf."followerId" = ${currentUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
+             or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
+        )
+    `,
+    sql<{
+      userId: string;
+      nick: string | null;
+      name: string | null;
+      image: string | null;
+      isFollowing: boolean;
+      isVerified: boolean;
+      verifiedBlue: boolean;
+      followsViewer: boolean;
+    }>`
+      select
+        u."id" as "userId",
+        coalesce(p."nick", u."id") as "nick",
+        coalesce(p."displayName", u."name", 'Usuário') as "name",
+        coalesce(p."avatarUrl", u."image") as "image",
+        coalesce(p."isVerified", false) as "isVerified",
+        coalesce(p."verifiedBlue", false) as "verifiedBlue",
+        true as "isFollowing",
+        exists (
+          select 1
+          from "user_follow" f
+          where f."followerId" = u."id"
+            and f."followingId" = ${currentUserId}
+        ) as "followsViewer"
+      from "user_follow" uf
+      inner join "user" u on u."id" = uf."followingId"
+      left join "profile" p on p."userId" = u."id"
+      where uf."followerId" = ${currentUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
+             or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
+        )
+      order by uf."createdAt" desc, uf."followingId" desc
+      limit ${safeLimit} offset ${offset}
+    `.catch((err) => {
+      if (!isMissingVerifiedBlueColumnError(err)) throw err;
+      return sql<{
+        userId: string;
+        nick: string | null;
+        name: string | null;
+        image: string | null;
+        isFollowing: boolean;
+        isVerified: boolean;
+        verifiedBlue: boolean;
+        followsViewer: boolean;
+      }>`
+        select
+          u."id" as "userId",
+          coalesce(p."nick", u."id") as "nick",
+          coalesce(p."displayName", u."name", 'Usuário') as "name",
+          coalesce(p."avatarUrl", u."image") as "image",
+          coalesce(p."isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          true as "isFollowing",
+          exists (
+            select 1
+            from "user_follow" f
+            where f."followerId" = u."id"
+              and f."followingId" = ${currentUserId}
+          ) as "followsViewer"
+        from "user_follow" uf
+        inner join "user" u on u."id" = uf."followingId"
+        left join "profile" p on p."userId" = u."id"
+        where uf."followerId" = ${currentUserId}
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
+               or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
+          )
+        order by uf."createdAt" desc, uf."followingId" desc
+        limit ${safeLimit} offset ${offset}
+      `;
+    }),
+  ]);
+
+  const total = Number(countRows[0]?.count ?? "0");
+  const totalPages = Math.ceil(total / safeLimit) || 1;
+
+  const items: ProfileUser[] = rows.map((row) => ({
+    userId: row.userId,
+    nick: row.nick || row.userId,
+    name: row.name || "Usuário",
+    image: row.image,
+    isFollowing: true,
+    hasPendingRequest: false,
+    isVerified: Boolean(row.isVerified),
+    verifiedBlue: Boolean(row.verifiedBlue),
+    followsOpenProfile: Boolean(row.followsViewer),
+    followsViewer: Boolean(row.followsViewer),
+  }));
+
+  return {
+    items,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    totalPages,
+    hasMore: safePage < totalPages,
+  };
+}
 
 export const getProfileFollowing =
   createServerFn({
@@ -1840,119 +2060,7 @@ export const getProfileFollowing =
       data,
     }): Promise<PaginatedProfileUsers> => {
       const sql = await getSql();
-      const currentUserId = context?.userId ?? null;
-
-      if (!currentUserId) {
-        return {
-          items: [],
-          total: 0,
-          page: 1,
-          limit: 20,
-          totalPages: 1,
-          hasMore: false,
-        };
-      }
-
-      const safePage = Math.max(1, data?.page ?? 1);
-      const safeLimit = Math.max(1, Math.min(100, data?.limit ?? 20));
-      const offset = (safePage - 1) * safeLimit;
-
-      const [countRows, rows] = await Promise.all([
-        sql<{ count: string }>`
-          select count(*)::text as count
-          from "user_follow"
-          where "followerId" = ${currentUserId}
-        `,
-        sql<{
-          userId: string;
-          nick: string | null;
-          name: string | null;
-          image: string | null;
-          isFollowing: boolean;
-          isVerified: boolean;
-          verifiedBlue: boolean;
-          followsViewer: boolean;
-        }>`
-          select
-            u."id" as "userId",
-            coalesce(p."nick", u."id") as "nick",
-            coalesce(p."displayName", u."name", 'Usuário') as "name",
-            coalesce(p."avatarUrl", u."image") as "image",
-            coalesce(p."isVerified", false) as "isVerified",
-            coalesce(p."verifiedBlue", false) as "verifiedBlue",
-            true as "isFollowing",
-            exists (
-              select 1
-              from "user_follow" f
-              where f."followerId" = u."id"
-                and f."followingId" = ${currentUserId}
-            ) as "followsViewer"
-          from "user_follow" uf
-          inner join "user" u on u."id" = uf."followingId"
-          left join "profile" p on p."userId" = u."id"
-          where uf."followerId" = ${currentUserId}
-          order by uf."createdAt" desc, uf."followingId" desc
-          limit ${safeLimit} offset ${offset}
-        `.catch((err) => {
-          if (!isMissingVerifiedBlueColumnError(err)) throw err;
-          return sql<{
-            userId: string;
-            nick: string | null;
-            name: string | null;
-            image: string | null;
-            isFollowing: boolean;
-            isVerified: boolean;
-            verifiedBlue: boolean;
-            followsViewer: boolean;
-          }>`
-            select
-              u."id" as "userId",
-              coalesce(p."nick", u."id") as "nick",
-              coalesce(p."displayName", u."name", 'Usuário') as "name",
-              coalesce(p."avatarUrl", u."image") as "image",
-              coalesce(p."isVerified", false) as "isVerified",
-              false as "verifiedBlue",
-              true as "isFollowing",
-              exists (
-                select 1
-                from "user_follow" f
-                where f."followerId" = u."id"
-                  and f."followingId" = ${currentUserId}
-              ) as "followsViewer"
-            from "user_follow" uf
-            inner join "user" u on u."id" = uf."followingId"
-            left join "profile" p on p."userId" = u."id"
-            where uf."followerId" = ${currentUserId}
-            order by uf."createdAt" desc, uf."followingId" desc
-            limit ${safeLimit} offset ${offset}
-          `;
-        }),
-      ]);
-
-      const total = Number(countRows[0]?.count ?? "0");
-      const totalPages = Math.ceil(total / safeLimit) || 1;
-
-      const items: ProfileUser[] = rows.map((row) => ({
-        userId: row.userId,
-        nick: row.nick || row.userId,
-        name: row.name || "Usuário",
-        image: row.image,
-        isFollowing: true,
-        hasPendingRequest: false,
-        isVerified: Boolean(row.isVerified),
-        verifiedBlue: Boolean(row.verifiedBlue),
-        followsOpenProfile: Boolean(row.followsViewer),
-        followsViewer: Boolean(row.followsViewer),
-      }));
-
-      return {
-        items,
-        total,
-        page: safePage,
-        limit: safeLimit,
-        totalPages,
-        hasMore: safePage < totalPages,
-      };
+      return executeGetProfileFollowing(sql, context?.userId ?? null, data);
     });
 
 /* ============================================================ */
@@ -2684,8 +2792,14 @@ export async function executeGetPublicProfileFollowers(
   const [countRows, rows] = await Promise.all([
     sql<{ count: string }>`
       select count(*)::text as count
-      from "user_follow"
-      where "followingId" = ${targetUserId}
+      from "user_follow" uf
+      where uf."followingId" = ${targetUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+             or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+        )
     `,
     sql<{
       userId: string;
@@ -2735,6 +2849,12 @@ export async function executeGetPublicProfileFollowers(
       inner join "user" u on u."id" = uf."followerId"
       left join "profile" p on p."userId" = u."id"
       where uf."followingId" = ${targetUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+             or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+        )
       order by uf."createdAt" desc, uf."followerId" desc
       limit ${safeLimit} offset ${offset}
     `.catch((err) => {
@@ -2787,6 +2907,12 @@ export async function executeGetPublicProfileFollowers(
         inner join "user" u on u."id" = uf."followerId"
         left join "profile" p on p."userId" = u."id"
         where uf."followingId" = ${targetUserId}
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+               or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+          )
         order by uf."createdAt" desc, uf."followerId" desc
         limit ${safeLimit} offset ${offset}
       `;
@@ -2868,8 +2994,14 @@ export async function executeGetPublicProfileFollowing(
   const [countRows, rows] = await Promise.all([
     sql<{ count: string }>`
       select count(*)::text as count
-      from "user_follow"
-      where "followerId" = ${targetUserId}
+      from "user_follow" uf
+      where uf."followerId" = ${targetUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+             or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+        )
     `,
     sql<{
       userId: string;
@@ -2926,6 +3058,12 @@ export async function executeGetPublicProfileFollowing(
       inner join "user" u on u."id" = uf."followingId"
       left join "profile" p on p."userId" = u."id"
       where uf."followerId" = ${targetUserId}
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+             or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+        )
       order by uf."createdAt" desc, uf."followingId" desc
       limit ${safeLimit} offset ${offset}
     `.catch((err) => {
@@ -2985,6 +3123,12 @@ export async function executeGetPublicProfileFollowing(
         inner join "user" u on u."id" = uf."followingId"
         left join "profile" p on p."userId" = u."id"
         where uf."followerId" = ${targetUserId}
+          and not exists (
+            select 1
+            from "user_block" ub
+            where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
+               or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
+          )
         order by uf."createdAt" desc, uf."followingId" desc
         limit ${safeLimit} offset ${offset}
       `;
@@ -3363,13 +3507,25 @@ export const updateProfile =
         `,
         sql<{ count: string }>`
           select count(*)::text as count
-          from "user_follow"
-          where "followingId" = ${context.userId}
+          from "user_follow" uf
+          where uf."followingId" = ${context.userId}
+            and not exists (
+              select 1
+              from "user_block" ub
+              where (ub."blockerId" = ${context.userId} and ub."blockedId" = uf."followerId")
+                 or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${context.userId})
+            )
         `,
         sql<{ count: string }>`
           select count(*)::text as count
-          from "user_follow"
-          where "followerId" = ${context.userId}
+          from "user_follow" uf
+          where uf."followerId" = ${context.userId}
+            and not exists (
+              select 1
+              from "user_block" ub
+              where (ub."blockerId" = ${context.userId} and ub."blockedId" = uf."followingId")
+                 or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${context.userId})
+            )
         `,
       ]);
 
@@ -4030,6 +4186,12 @@ export const getReceivedFollowRequests = createServerFn({
       left join "profile" p on p."userId" = u."id"
       where r."targetId" = ${ownerId}
         and r."status" = 'pending'
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${ownerId} and ub."blockedId" = r."requesterId")
+             or (ub."blockerId" = r."requesterId" and ub."blockedId" = ${ownerId})
+        )
       order by r."createdAt" desc
     `;
 
@@ -4082,6 +4244,12 @@ export const getSentFollowRequests = createServerFn({
       left join "profile" p on p."userId" = u."id"
       where r."requesterId" = ${viewerId}
         and r."status" = 'pending'
+        and not exists (
+          select 1
+          from "user_block" ub
+          where (ub."blockerId" = ${viewerId} and ub."blockedId" = r."targetId")
+             or (ub."blockerId" = r."targetId" and ub."blockedId" = ${viewerId})
+        )
       order by r."createdAt" desc
     `;
 
@@ -4141,12 +4309,9 @@ export async function executeBlockUser(sql: Sql, blockerId: string, targetId: st
     on conflict ("blockerId", "blockedId") do nothing
   `;
 
-  // 3. Remover os vínculos existentes em "user_follow" nas duas direções
-  await sql`
-    delete from "user_follow"
-    where ("followerId" = ${blockerId} and "followingId" = ${targetId})
-       or ("followerId" = ${targetId} and "followingId" = ${blockerId})
-  `;
+  // 3. Preservar vínculos legítimos em "user_follow" durante o bloqueio:
+  //    a visibilidade e as interações ficam suspensas pelas consultas e guards de "user_block"
+  //    enquanto o bloqueio estiver ativo, voltando automaticamente se o bloqueio for removido.
 
   // 4. Remover solicitações pendentes nas duas direções
   await sql`
@@ -4779,9 +4944,15 @@ export async function executeGetReceivedFollowRequestsCount(
 ): Promise<{ count: number }> {
   const rows = await sql<{ count: string }>`
     select count(*)::text as count
-    from "user_follow_request"
-    where "targetId" = ${ownerId}
-      and "status" = 'pending'
+    from "user_follow_request" r
+    where r."targetId" = ${ownerId}
+      and r."status" = 'pending'
+      and not exists (
+        select 1
+        from "user_block" ub
+        where (ub."blockerId" = ${ownerId} and ub."blockedId" = r."requesterId")
+           or (ub."blockerId" = r."requesterId" and ub."blockedId" = ${ownerId})
+      )
   `;
 
   return { count: Number(rows[0]?.count ?? "0") };

@@ -4616,7 +4616,12 @@ function CommentCard({
           {/* Topo: Nome priorizado + etiqueta roxa de resposta na linha 1; data/hora na linha 2 */}
           <div className="flex items-start justify-between gap-1.5">
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0">
+              <div
+                className={cn(
+                  "flex flex-wrap gap-x-1.5 gap-y-1 min-w-0",
+                  isPererinhaUser(comment.userId) ? "items-end" : "items-center",
+                )}
+              >
                 {comment.userNick ? (
                   <Link
                     to="/profile/$nick"
