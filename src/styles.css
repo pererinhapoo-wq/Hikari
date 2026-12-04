@@ -2124,13 +2124,19 @@ button, a, [role="button"] {
 }
 
 .pererinha-svg-sheen {
-  animation: pererinhaMetallicSweep 7s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  /* desativado por padrão nas demais instâncias */
+  animation: none;
+}
+
+.pererinha-svg-sheen-active {
+  animation: pererinhaMetallicSweep 6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
   will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pererinha-name-sheen,
-  .pererinha-svg-sheen {
+  .pererinha-svg-sheen,
+  .pererinha-svg-sheen-active {
     animation: none !important;
     background: none !important;
     opacity: 0 !important;

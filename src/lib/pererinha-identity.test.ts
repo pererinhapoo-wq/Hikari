@@ -184,7 +184,7 @@ describe("Pererinha Global Visual Identity", () => {
     assert.match(block, /translate3d\(-64px,\s*0,\s*0\)/);
     assert.match(block, /translate3d\(218px,\s*0,\s*0\)/);
     assert.match(block, /\.pererinha-svg-sheen/);
-    assert.match(block, /pererinhaMetallicSweep\s+7s/);
+    assert.match(block, /pererinhaMetallicSweep\s+6s/);
     assert.doesNotMatch(
       block,
       /\.pererinha-metallic-luster|\.pererinha-edge-rim-luster|\.pererinha-crystal-glint-a/,

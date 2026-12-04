@@ -9,6 +9,7 @@ export interface PererinhaIdentityProps {
   inline?: boolean;
   className?: string;
   showTitle?: boolean;
+  animated?: boolean;
 }
 
 const SIZE_CLASSES: Record<PererinhaIdentitySize, string> = {
@@ -81,6 +82,7 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
   inline = false,
   className,
   showTitle = true,
+  animated = false,
 }: PererinhaIdentityProps) {
   const uid = useId().replace(/:/g, "");
   const gradBody = `pererinhaBody-${uid}`;
@@ -358,9 +360,9 @@ export const PererinhaIdentity = memo(function PererinhaIdentity({
           />
         </g>
 
-        {/* 5. Reflexo metálico animado original atravessando as letras (desligado em prefers-reduced-motion) */}
+        {/* 5. Reflexo metálico animado original atravessando as letras (ativado no perfil público ou desligado em prefers-reduced-motion) */}
         <g mask={`url(#${sheenMaskId})`} className="pointer-events-none">
-          <g className="pererinha-svg-sheen">
+          <g className={cn("pererinha-svg-sheen", animated && "pererinha-svg-sheen-active")}>
             <polygon
               points="0,0 52,0 32,38 -20,38"
               fill={`url(#${gradSheen})`}

@@ -564,7 +564,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
             {isPererinhaIdentity ? (
               <>
                 <h1 className="m-0 flex items-center leading-none max-w-full">
-                  <PererinhaIdentity size="lg" />
+                  <PererinhaIdentity size="lg" animated />
                 </h1>
                 {(badgeH || badgeAdmin || badgeNexus) && (
                   <UserBadges

@@ -103,6 +103,7 @@ import { Route as ApiCronDrainProgressRouteImport } from './routes/api/cron.drai
 import { Route as ApiPlaybackHeartbeatRouteImport } from './routes/api/playback.heartbeat'
 import { Route as ApiProfileFollowRouteImport } from './routes/api/profile.follow'
 import { Route as ApiProfileReportRouteImport } from './routes/api/profile.report'
+import { Route as ApiTrustVerifyRouteImport } from './routes/api/trust.verify'
 import { Route as WatchIdEpRouteImport } from './routes/watch_.$id.$ep'
 import { Route as ApiAdminHikariPlayerEpisodeIdRouteImport } from './routes/api/admin/hikari-player-episode.$id'
 
@@ -580,6 +581,11 @@ const ApiProfileReportRoute = ApiProfileReportRouteImport.update({
   path: '/api/profile/report',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiTrustVerifyRoute = ApiTrustVerifyRouteImport.update({
+  id: '/api/trust/verify',
+  path: '/api/trust/verify',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const WatchIdEpRoute = WatchIdEpRouteImport.update({
   id: '/watch_/$id/$ep',
   path: '/watch/$id/$ep',
@@ -687,6 +693,7 @@ export interface FileRoutesByFullPath {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
 }
@@ -783,6 +790,7 @@ export interface FileRoutesByTo {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
 }
@@ -882,6 +890,7 @@ export interface FileRoutesById {
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
+  '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch_/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
 }
@@ -982,6 +991,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
   fileRoutesByTo: FileRoutesByTo
@@ -1078,6 +1088,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
   id:
@@ -1176,6 +1187,7 @@ export interface FileRouteTypes {
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
+    | '/api/trust/verify'
     | '/watch_/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
   fileRoutesById: FileRoutesById
@@ -1251,6 +1263,7 @@ export interface RootRouteChildren {
   ApiPlaybackHeartbeatRoute: typeof ApiPlaybackHeartbeatRoute
   ApiProfileFollowRoute: typeof ApiProfileFollowRoute
   ApiProfileReportRoute: typeof ApiProfileReportRoute
+  ApiTrustVerifyRoute: typeof ApiTrustVerifyRoute
   WatchIdEpRoute: typeof WatchIdEpRoute
   ApiAdminHikariPlayerEpisodeIdRoute: typeof ApiAdminHikariPlayerEpisodeIdRoute
 }
@@ -1915,6 +1928,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiProfileReportRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/trust/verify': {
+      id: '/api/trust/verify'
+      path: '/api/trust/verify'
+      fullPath: '/api/trust/verify'
+      preLoaderRoute: typeof ApiTrustVerifyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/watch_/$id/$ep': {
       id: '/watch_/$id/$ep'
       path: '/watch/$id/$ep'
@@ -2077,6 +2097,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPlaybackHeartbeatRoute: ApiPlaybackHeartbeatRoute,
   ApiProfileFollowRoute: ApiProfileFollowRoute,
   ApiProfileReportRoute: ApiProfileReportRoute,
+  ApiTrustVerifyRoute: ApiTrustVerifyRoute,
   WatchIdEpRoute: WatchIdEpRoute,
   ApiAdminHikariPlayerEpisodeIdRoute: ApiAdminHikariPlayerEpisodeIdRoute,
 }
