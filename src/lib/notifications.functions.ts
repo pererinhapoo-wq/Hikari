@@ -3,6 +3,12 @@ import { z } from "zod";
 
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
+import { getSocialSql } from "@/lib/social-db";
+import {
+  getBlockedUserIds,
+  socialFilterFollowingSet,
+  socialFilterPendingRequestsSet,
+} from "@/lib/social-queries";
 import type {
   CreateNotificationParams,
   DispatchEpisodeNotificationsParams,
@@ -656,44 +662,22 @@ export async function executeGetNotifications(
     ),
   );
 
-  const followingActorIdSet = new Set<string>();
-  const pendingFollowRequestActorIdSet = new Set<string>();
+  let followingActorIdSet = new Set<string>();
+  let pendingFollowRequestActorIdSet = new Set<string>();
   if (actorIds.length > 0) {
-    const [followRows, pendingReqRows] = await Promise.all([
-      sql<{ followingId: string }>`
-        select uf."followingId"
-        from "user_follow" uf
-        where uf."followerId" = ${userId}
-          and uf."followingId" = any(${actorIds}::text[])
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followingId")
-               or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${userId})
-          )
-      `,
-      sql<{ targetId: string }>`
-        select r."targetId"
-        from "user_follow_request" r
-        where r."requesterId" = ${userId}
-          and r."targetId" = any(${actorIds}::text[])
-          and r."status" = 'pending'
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${userId} and ub."blockedId" = r."targetId")
-               or (ub."blockerId" = r."targetId" and ub."blockedId" = ${userId})
-          )
-      `,
-    ]);
-    for (const row of followRows) {
-      if (row.followingId) {
-        followingActorIdSet.add(row.followingId);
-      }
-    }
-    for (const row of pendingReqRows) {
-      if (row.targetId) {
-        pendingFollowRequestActorIdSet.add(row.targetId);
+    const blockedSet = await getBlockedUserIds(sql, userId);
+    const unblockedActorIds = actorIds.filter((id) => !blockedSet.has(id));
+    if (unblockedActorIds.length > 0) {
+      try {
+        const socialSql = await getSocialSql();
+        const [followSet, reqSet] = await Promise.all([
+          socialFilterFollowingSet(socialSql, userId, unblockedActorIds),
+          socialFilterPendingRequestsSet(socialSql, userId, unblockedActorIds),
+        ]);
+        followingActorIdSet = followSet;
+        pendingFollowRequestActorIdSet = reqSet;
+      } catch {
+        // Fail-open se SOCIAL não estiver acessível durante carregamento de notificações
       }
     }
   }

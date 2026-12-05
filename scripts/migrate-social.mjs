@@ -160,8 +160,10 @@ if (isMainModule(import.meta.url)) {
     "migrations",
     "social",
   );
+  const mode = process.argv.includes("--status") ? "status" : "apply";
   runSocialMigrations({
     migrationsDir,
+    mode,
   }).catch((err) => {
     console.error("[social-migrate] failed:", err?.message || err);
     process.exit(1);

@@ -92,6 +92,7 @@ import { Route as ApiCommentsTypingRouteImport } from './routes/api/comments.typ
 import { Route as ApiCommentsUpdatesRouteImport } from './routes/api/comments.updates'
 import { Route as ApiCronCleanupProgressRouteImport } from './routes/api/cron.cleanup-progress'
 import { Route as ApiCronDrainProgressRouteImport } from './routes/api/cron.drain-progress'
+import { Route as ApiCronSocialOutboxRouteImport } from './routes/api/cron.social-outbox'
 import { Route as ApiPlaybackHeartbeatRouteImport } from './routes/api/playback.heartbeat'
 import { Route as ApiProfileFollowRouteImport } from './routes/api/profile.follow'
 import { Route as ApiProfileReportRouteImport } from './routes/api/profile.report'
@@ -519,6 +520,11 @@ const ApiCronDrainProgressRoute = ApiCronDrainProgressRouteImport.update({
   path: '/api/cron/drain-progress',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiCronSocialOutboxRoute = ApiCronSocialOutboxRouteImport.update({
+  id: '/api/cron/social-outbox',
+  path: '/api/cron/social-outbox',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPlaybackHeartbeatRoute = ApiPlaybackHeartbeatRouteImport.update({
   id: '/api/playback/heartbeat',
   path: '/api/playback/heartbeat',
@@ -641,6 +647,7 @@ export interface FileRoutesByFullPath {
   '/api/comments/updates': typeof ApiCommentsUpdatesRoute
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
+  '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
@@ -732,6 +739,7 @@ export interface FileRoutesByTo {
   '/api/comments/updates': typeof ApiCommentsUpdatesRoute
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
+  '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
@@ -825,6 +833,7 @@ export interface FileRoutesById {
   '/api/comments/updates': typeof ApiCommentsUpdatesRoute
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
+  '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
@@ -919,6 +928,7 @@ export interface FileRouteTypes {
     | '/api/comments/updates'
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
+    | '/api/cron/social-outbox'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
@@ -1010,6 +1020,7 @@ export interface FileRouteTypes {
     | '/api/comments/updates'
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
+    | '/api/cron/social-outbox'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
@@ -1102,6 +1113,7 @@ export interface FileRouteTypes {
     | '/api/comments/updates'
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
+    | '/api/cron/social-outbox'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
@@ -1175,6 +1187,7 @@ export interface RootRouteChildren {
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiCronCleanupProgressRoute: typeof ApiCronCleanupProgressRoute
   ApiCronDrainProgressRoute: typeof ApiCronDrainProgressRoute
+  ApiCronSocialOutboxRoute: typeof ApiCronSocialOutboxRoute
   ApiPlaybackHeartbeatRoute: typeof ApiPlaybackHeartbeatRoute
   ApiProfileFollowRoute: typeof ApiProfileFollowRoute
   ApiProfileReportRoute: typeof ApiProfileReportRoute
@@ -1767,6 +1780,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCronDrainProgressRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/cron/social-outbox': {
+      id: '/api/cron/social-outbox'
+      path: '/api/cron/social-outbox'
+      fullPath: '/api/cron/social-outbox'
+      preLoaderRoute: typeof ApiCronSocialOutboxRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/playback/heartbeat': {
       id: '/api/playback/heartbeat'
       path: '/api/playback/heartbeat'
@@ -1941,6 +1961,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiCronCleanupProgressRoute: ApiCronCleanupProgressRoute,
   ApiCronDrainProgressRoute: ApiCronDrainProgressRoute,
+  ApiCronSocialOutboxRoute: ApiCronSocialOutboxRoute,
   ApiPlaybackHeartbeatRoute: ApiPlaybackHeartbeatRoute,
   ApiProfileFollowRoute: ApiProfileFollowRoute,
   ApiProfileReportRoute: ApiProfileReportRoute,

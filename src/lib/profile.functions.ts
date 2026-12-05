@@ -25,6 +25,31 @@ import {
   createEmptyTrackingStatsSummary,
 } from "@/types/profile-tracking";
 import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
+import { getSocialSql } from "@/lib/social-db";
+import {
+  getBlockedUserIds,
+  getMutualBlockedUserIds,
+  hydrateProfilesFromCore,
+  socialCountFollowers,
+  socialCountFollowing,
+  socialGetFollowerIds,
+  socialGetFollowingIds,
+  socialIsFollowing,
+  socialHasPendingRequest,
+  socialFilterFollowingSet,
+  socialFilterFollowersSet,
+  socialFilterPendingRequestsSet,
+  socialGetReceivedFollowRequests,
+  socialGetSentFollowRequests,
+} from "@/lib/social-queries";
+import {
+  socialFollowUser,
+  socialUnfollowUser,
+  socialCancelFollowRequest,
+  socialAcceptFollowRequest,
+  socialRejectFollowRequest,
+  socialRemoveFollower,
+} from "@/lib/social-mutations";
 
 export type SectionPrivacyLevel = "public" | "followers" | "private";
 export type AccountType = "public" | "private";
@@ -484,10 +509,9 @@ export async function evaluateUserPrivacy(
   let isBlockedByTarget = false;
 
   if (viewerUserId) {
-    const relationRows = await sql<{
+    const blockRows = await sql<{
       isBlockedByOwner: boolean;
       isBlockedByViewer: boolean;
-      isFollower: boolean;
     }>`
       select
         exists (
@@ -497,18 +521,22 @@ export async function evaluateUserPrivacy(
         exists (
           select 1 from "user_block"
           where "blockerId" = ${viewerUserId} and "blockedId" = ${ownerUserId}
-        ) as "isBlockedByViewer",
-        exists (
-          select 1 from "user_follow"
-          where "followerId" = ${viewerUserId} and "followingId" = ${ownerUserId}
-        ) as "isFollower"
+        ) as "isBlockedByViewer"
     `;
 
-    const r = relationRows[0];
+    const r = blockRows[0];
     isBlockedByTarget = Boolean(r?.isBlockedByOwner);
     isBlockedByMe = Boolean(r?.isBlockedByViewer);
     isBlocked = Boolean(isBlockedByTarget || isBlockedByMe);
-    isFollower = !isBlocked && Boolean(r?.isFollower);
+
+    if (!isBlocked) {
+      try {
+        const socialSql = await getSocialSql();
+        isFollower = await socialIsFollowing(socialSql, viewerUserId, ownerUserId);
+      } catch {
+        isFollower = false;
+      }
+    }
   }
 
   // Se houver bloqueio mútuo ativo:
@@ -840,42 +868,29 @@ export async function executeGetProfile(
   sql: Sql,
   userId: string,
 ): Promise<UserProfile> {
-  const [initialRow, countsRows] = await Promise.all([
+  const [initialRow, commentCountRows, blockedSet] = await Promise.all([
     queryMainUserProfileRow(sql, userId),
-    sql<{
-      commentCount: string;
-      followersCount: string;
-      followingCount: string;
-    }>`
-      select
-        (select count(*)::text from "comment" where "userId" = ${userId}) as "commentCount",
-        (
-          select count(*)::text
-          from "user_follow" uf
-          where uf."followingId" = ${userId}
-            and not exists (
-              select 1
-              from "user_block" ub
-              where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followerId")
-                 or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${userId})
-            )
-        ) as "followersCount",
-        (
-          select count(*)::text
-          from "user_follow" uf
-          where uf."followerId" = ${userId}
-            and not exists (
-              select 1
-              from "user_block" ub
-              where (ub."blockerId" = ${userId} and ub."blockedId" = uf."followingId")
-                 or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${userId})
-            )
-        ) as "followingCount"
-    `,
+    sql<{ count: string }>`select count(*)::text as count from "comment" where "userId" = ${userId}`,
+    getBlockedUserIds(sql, userId),
   ]);
 
+  let followersCount = 0;
+  let followingCount = 0;
+  try {
+    const socialSql = await getSocialSql();
+    const blockedList = Array.from(blockedSet);
+    const [fCount, ingCount] = await Promise.all([
+      socialCountFollowers(socialSql, userId, blockedList),
+      socialCountFollowing(socialSql, userId, blockedList),
+    ]);
+    followersCount = fCount;
+    followingCount = ingCount;
+  } catch {
+    followersCount = 0;
+    followingCount = 0;
+  }
+
   let row = initialRow;
-  const counts = countsRows[0];
 
   // Auto-provisionamento seguro e idempotente para contas existentes sem perfil ou sem nick
   if (!row?.nick) {
@@ -906,9 +921,9 @@ export async function executeGetProfile(
     nick: row?.nick ?? "",
     bio: row?.bio ?? "",
     favorites: parseFavorites(row?.favorites),
-    commentCount: Number(counts?.commentCount ?? "0"),
-    followersCount: Number(counts?.followersCount ?? "0"),
-    followingCount: Number(counts?.followingCount ?? "0"),
+    commentCount: Number(commentCountRows[0]?.count ?? "0"),
+    followersCount,
+    followingCount,
     accountType: (row?.accountType === "private" ? "private" : "public") as AccountType,
     allowFollowers: row?.allowFollowers ?? true,
     privacyLists: (row?.privacyLists as SectionPrivacyLevel) || "public",
@@ -1314,95 +1329,73 @@ export async function executeGetPublicProfile(
   );
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
 
-  const metaRows = await sql<{
-    commentCount: string;
-    followersCount: string;
-    followingCount: string;
-    hasPendingRequest: boolean;
-    isFollowedBy: boolean;
-    viewerEmail: string | null;
-    viewerRole: string | null;
-  }>`
-    select
-      case
-        when ${privacy.canViewComments}
-          then (select count(*)::text from "comment" where "userId" = ${row.userId})
-        else '0'
-      end as "commentCount",
-      case
-        when ${privacy.canViewFollowers}
-          then (
-            select count(*)::text
-            from "user_follow" uf
-            where uf."followingId" = ${row.userId}
-              and not exists (
-                select 1
-                from "user_block" ub
-                where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-                   or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-              )
-          )
-        else '0'
-      end as "followersCount",
-      case
-        when ${privacy.canViewFollowers}
-          then (
-            select count(*)::text
-            from "user_follow" uf
-            where uf."followerId" = ${row.userId}
-              and not exists (
-                select 1
-                from "user_block" ub
-                where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-                   or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-              )
-          )
-        else '0'
-      end as "followingCount",
-      case
-        when ${checkPending}
-          then exists (
-            select 1
-            from "user_follow_request"
-            where "requesterId" = ${viewerUserId}
-              and "targetId" = ${row.userId}
-              and "status" = 'pending'
-          )
-        else false
-      end as "hasPendingRequest",
-      case
-        when ${checkFollowedBy}
-          then exists (
-            select 1
-            from "user_follow"
-            where "followerId" = ${row.userId}
-              and "followingId" = ${viewerUserId}
-          )
-        else false
-      end as "isFollowedBy",
-      case
-        when ${checkViewerAdmin}
-          then (
-            select u."email"
-            from "user" u
-            where u."id" = ${viewerUserId}
-            limit 1
-          )
-        else null
-      end as "viewerEmail",
-      case
-        when ${checkViewerAdmin}
-          then (
-            select p."role"
-            from "profile" p
-            where p."userId" = ${viewerUserId}
-            limit 1
-          )
-        else null
-      end as "viewerRole"
-  `;
+  const [coreMetaRows, blockedSet] = await Promise.all([
+    sql<{
+      commentCount: string;
+      viewerEmail: string | null;
+      viewerRole: string | null;
+    }>`
+      select
+        case
+          when ${privacy.canViewComments}
+            then (select count(*)::text from "comment" where "userId" = ${row.userId})
+          else '0'
+        end as "commentCount",
+        case
+          when ${checkViewerAdmin}
+            then (
+              select u."email"
+              from "user" u
+              where u."id" = ${viewerUserId}
+              limit 1
+            )
+          else null
+        end as "viewerEmail",
+        case
+          when ${checkViewerAdmin}
+            then (
+              select p."role"
+              from "profile" p
+              where p."userId" = ${viewerUserId}
+              limit 1
+            )
+          else null
+        end as "viewerRole"
+    `,
+    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
+  ]);
 
-  const meta = metaRows[0];
+  let followersCount = 0;
+  let followingCount = 0;
+  let hasPendingRequest = false;
+  let isFollowedBy = false;
+
+  try {
+    const socialSql = await getSocialSql();
+    const blockedList = Array.from(blockedSet);
+    const [fCount, ingCount, pendingReq, followed] = await Promise.all([
+      privacy.canViewFollowers
+        ? socialCountFollowers(socialSql, row.userId, blockedList)
+        : 0,
+      privacy.canViewFollowers
+        ? socialCountFollowing(socialSql, row.userId, blockedList)
+        : 0,
+      checkPending
+        ? socialHasPendingRequest(socialSql, viewerUserId, row.userId)
+        : false,
+      checkFollowedBy
+        ? socialIsFollowing(socialSql, row.userId, viewerUserId)
+        : false,
+    ]);
+    followersCount = fCount;
+    followingCount = ingCount;
+    hasPendingRequest = pendingReq;
+    isFollowedBy = followed;
+  } catch {
+    // Fail-open default
+  }
+
+  const meta = coreMetaRows[0];
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
@@ -1417,10 +1410,10 @@ export async function executeGetPublicProfile(
     row,
     privacy,
     commentCount: Number(meta?.commentCount ?? "0"),
-    followersCount: Number(meta?.followersCount ?? "0"),
-    followingCount: Number(meta?.followingCount ?? "0"),
-    hasPendingRequest: !privacy.isBlocked && Boolean(meta?.hasPendingRequest),
-    isFollowedBy: !privacy.isBlocked && Boolean(meta?.isFollowedBy),
+    followersCount,
+    followingCount,
+    hasPendingRequest: !privacy.isBlocked && hasPendingRequest,
+    isFollowedBy: !privacy.isBlocked && isFollowedBy,
     canManageBadges,
   });
 }
@@ -1482,13 +1475,9 @@ export async function executeGetPublicProfileBundle(
   let trackingStatsFailed = false;
   let favoritesFailed = false;
 
-  const [metaRows, trackingStats, favoritesRes] = await Promise.all([
+  const [coreMetaRows, blockedSet, trackingStats, favoritesRes] = await Promise.all([
     sql<{
       commentCount: string;
-      followersCount: string;
-      followingCount: string;
-      hasPendingRequest: boolean;
-      isFollowedBy: boolean;
       viewerEmail: string | null;
       viewerRole: string | null;
     }>`
@@ -1498,57 +1487,6 @@ export async function executeGetPublicProfileBundle(
             then (select count(*)::text from "comment" where "userId" = ${row.userId})
           else '0'
         end as "commentCount",
-        case
-          when ${privacy.canViewFollowers}
-            then (
-              select count(*)::text
-              from "user_follow" uf
-              where uf."followingId" = ${row.userId}
-                and not exists (
-                  select 1
-                  from "user_block" ub
-                  where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-                     or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-                )
-            )
-          else '0'
-        end as "followersCount",
-        case
-          when ${privacy.canViewFollowers}
-            then (
-              select count(*)::text
-              from "user_follow" uf
-              where uf."followerId" = ${row.userId}
-                and not exists (
-                  select 1
-                  from "user_block" ub
-                  where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-                     or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-                )
-            )
-          else '0'
-        end as "followingCount",
-        case
-          when ${checkPending}
-            then exists (
-              select 1
-              from "user_follow_request"
-              where "requesterId" = ${viewerUserId}
-                and "targetId" = ${row.userId}
-                and "status" = 'pending'
-            )
-          else false
-        end as "hasPendingRequest",
-        case
-          when ${checkFollowedBy}
-            then exists (
-              select 1
-              from "user_follow"
-              where "followerId" = ${row.userId}
-                and "followingId" = ${viewerUserId}
-            )
-          else false
-        end as "isFollowedBy",
         case
           when ${checkViewerAdmin}
             then (
@@ -1570,6 +1508,7 @@ export async function executeGetPublicProfileBundle(
           else null
         end as "viewerRole"
     `,
+    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
       ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
           privacy,
@@ -1596,7 +1535,37 @@ export async function executeGetPublicProfileBundle(
       : Promise.resolve({ items: [], grouped: createEmptyFavoritesGrouped() }),
   ]);
 
-  const meta = metaRows[0];
+  let followersCount = 0;
+  let followingCount = 0;
+  let hasPendingRequest = false;
+  let isFollowedBy = false;
+
+  try {
+    const socialSql = await getSocialSql();
+    const blockedList = Array.from(blockedSet);
+    const [fCount, ingCount, pendingReq, followed] = await Promise.all([
+      privacy.canViewFollowers
+        ? socialCountFollowers(socialSql, row.userId, blockedList)
+        : 0,
+      privacy.canViewFollowers
+        ? socialCountFollowing(socialSql, row.userId, blockedList)
+        : 0,
+      checkPending
+        ? socialHasPendingRequest(socialSql, viewerUserId, row.userId)
+        : false,
+      checkFollowedBy
+        ? socialIsFollowing(socialSql, row.userId, viewerUserId)
+        : false,
+    ]);
+    followersCount = fCount;
+    followingCount = ingCount;
+    hasPendingRequest = pendingReq;
+    isFollowedBy = followed;
+  } catch {
+    // Fail-open default
+  }
+
+  const meta = coreMetaRows[0];
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
@@ -1620,10 +1589,10 @@ export async function executeGetPublicProfileBundle(
       row,
       privacy,
       commentCount: Number(meta?.commentCount ?? "0"),
-      followersCount: Number(meta?.followersCount ?? "0"),
-      followingCount: Number(meta?.followingCount ?? "0"),
-      hasPendingRequest: !privacy.isBlocked && Boolean(meta?.hasPendingRequest),
-      isFollowedBy: !privacy.isBlocked && Boolean(meta?.isFollowedBy),
+      followersCount,
+      followingCount,
+      hasPendingRequest: !privacy.isBlocked && hasPendingRequest,
+      isFollowedBy: !privacy.isBlocked && isFollowedBy,
       canManageBadges,
     }),
     privacy,
@@ -1767,123 +1736,56 @@ export async function executeGetProfileFollowers(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  const [countRows, rows] = await Promise.all([
-    sql<{ count: string }>`
-      select count(*)::text as count
-      from "user_follow" uf
-      where uf."followingId" = ${currentUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
-             or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
-        )
-    `,
-    sql<{
-      userId: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-      isFollowing: boolean;
-      hasPendingRequest: boolean;
-      isVerified: boolean;
-      verifiedBlue: boolean;
-    }>`
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."id") as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = ${currentUserId}
-            and f."followingId" = u."id"
-        ) as "isFollowing",
-        exists (
-          select 1
-          from "user_follow_request" r
-          where r."requesterId" = ${currentUserId}
-            and r."targetId" = u."id"
-            and r."status" = 'pending'
-        ) as "hasPendingRequest"
-      from "user_follow" uf
-      inner join "user" u on u."id" = uf."followerId"
-      left join "profile" p on p."userId" = u."id"
-      where uf."followingId" = ${currentUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
-             or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
-        )
-      order by uf."createdAt" desc, uf."followerId" desc
-      limit ${safeLimit} offset ${offset}
-    `.catch((err) => {
-      if (!isMissingVerifiedBlueColumnError(err)) throw err;
-      return sql<{
-        userId: string;
-        nick: string | null;
-        name: string | null;
-        image: string | null;
-        isFollowing: boolean;
-        hasPendingRequest: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
-      }>`
-        select
-          u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", 'Usuário') as "name",
-          coalesce(p."avatarUrl", u."image") as "image",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = ${currentUserId}
-              and f."followingId" = u."id"
-          ) as "isFollowing",
-          exists (
-            select 1
-            from "user_follow_request" r
-            where r."requesterId" = ${currentUserId}
-              and r."targetId" = u."id"
-              and r."status" = 'pending'
-          ) as "hasPendingRequest"
-        from "user_follow" uf
-        inner join "user" u on u."id" = uf."followerId"
-        left join "profile" p on p."userId" = u."id"
-        where uf."followingId" = ${currentUserId}
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followerId")
-               or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${currentUserId})
-          )
-        order by uf."createdAt" desc, uf."followerId" desc
-        limit ${safeLimit} offset ${offset}
-      `;
-    }),
+  // 1. CORE: Buscar usuários bloqueados
+  const blockedSet = await getBlockedUserIds(sql, currentUserId);
+  const blockedList = Array.from(blockedSet);
+
+  // 2. SOCIAL: Contagem e IDs paginados dos seguidores
+  const socialSql = await getSocialSql();
+  const [total, followerRows] = await Promise.all([
+    socialCountFollowers(socialSql, currentUserId, blockedList),
+    socialGetFollowerIds(socialSql, currentUserId, blockedList, safeLimit, offset),
   ]);
 
-  const total = Number(countRows[0]?.count ?? "0");
-  const totalPages = Math.ceil(total / safeLimit) || 1;
+  if (followerRows.length === 0) {
+    const totalPages = Math.ceil(total / safeLimit) || 1;
+    return {
+      items: [],
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    };
+  }
 
-  const items: ProfileUser[] = rows.map((row) => ({
-    userId: row.userId,
-    nick: row.nick || row.userId,
-    name: row.name || "Usuário",
-    image: row.image,
-    isFollowing: Boolean(row.isFollowing),
-    hasPendingRequest: Boolean(row.hasPendingRequest),
-    isVerified: Boolean(row.isVerified),
-    verifiedBlue: Boolean(row.verifiedBlue),
-    followsOpenProfile: true,
-    followsViewer: true,
-  }));
+  const followerIds = followerRows.map((r) => r.followerId);
+
+  // 3. CORE: Hidratar perfis cadastrais
+  // 4. SOCIAL: Verificar se o usuário segue de volta ou possui solicitação
+  const [profilesMap, followingSet, pendingReqSet] = await Promise.all([
+    hydrateProfilesFromCore(sql, followerIds),
+    socialFilterFollowingSet(socialSql, currentUserId, followerIds),
+    socialFilterPendingRequestsSet(socialSql, currentUserId, followerIds),
+  ]);
+
+  const items: ProfileUser[] = followerRows.map((row) => {
+    const profile = profilesMap.get(row.followerId);
+    return {
+      userId: row.followerId,
+      nick: profile?.nick || row.followerId,
+      name: profile?.name || "Usuário",
+      image: profile?.image || null,
+      isFollowing: followingSet.has(row.followerId),
+      hasPendingRequest: pendingReqSet.has(row.followerId),
+      isVerified: Boolean(profile?.isVerified),
+      verifiedBlue: Boolean(profile?.verifiedBlue),
+      followsOpenProfile: true,
+      followsViewer: true,
+    };
+  });
+
+  const totalPages = Math.ceil(total / safeLimit) || 1;
 
   return {
     items,
@@ -1933,111 +1835,55 @@ export async function executeGetProfileFollowing(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  const [countRows, rows] = await Promise.all([
-    sql<{ count: string }>`
-      select count(*)::text as count
-      from "user_follow" uf
-      where uf."followerId" = ${currentUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
-             or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
-        )
-    `,
-    sql<{
-      userId: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-      isFollowing: boolean;
-      isVerified: boolean;
-      verifiedBlue: boolean;
-      followsViewer: boolean;
-    }>`
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."id") as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        true as "isFollowing",
-        exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = u."id"
-            and f."followingId" = ${currentUserId}
-        ) as "followsViewer"
-      from "user_follow" uf
-      inner join "user" u on u."id" = uf."followingId"
-      left join "profile" p on p."userId" = u."id"
-      where uf."followerId" = ${currentUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
-             or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
-        )
-      order by uf."createdAt" desc, uf."followingId" desc
-      limit ${safeLimit} offset ${offset}
-    `.catch((err) => {
-      if (!isMissingVerifiedBlueColumnError(err)) throw err;
-      return sql<{
-        userId: string;
-        nick: string | null;
-        name: string | null;
-        image: string | null;
-        isFollowing: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
-        followsViewer: boolean;
-      }>`
-        select
-          u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", 'Usuário') as "name",
-          coalesce(p."avatarUrl", u."image") as "image",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          true as "isFollowing",
-          exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = u."id"
-              and f."followingId" = ${currentUserId}
-          ) as "followsViewer"
-        from "user_follow" uf
-        inner join "user" u on u."id" = uf."followingId"
-        left join "profile" p on p."userId" = u."id"
-        where uf."followerId" = ${currentUserId}
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${currentUserId} and ub."blockedId" = uf."followingId")
-               or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${currentUserId})
-          )
-        order by uf."createdAt" desc, uf."followingId" desc
-        limit ${safeLimit} offset ${offset}
-      `;
-    }),
+  // 1. CORE: Buscar usuários bloqueados
+  const blockedSet = await getBlockedUserIds(sql, currentUserId);
+  const blockedList = Array.from(blockedSet);
+
+  // 2. SOCIAL: Contagem e IDs paginados de quem o usuário segue
+  const socialSql = await getSocialSql();
+  const [total, followingRows] = await Promise.all([
+    socialCountFollowing(socialSql, currentUserId, blockedList),
+    socialGetFollowingIds(socialSql, currentUserId, blockedList, safeLimit, offset),
   ]);
 
-  const total = Number(countRows[0]?.count ?? "0");
-  const totalPages = Math.ceil(total / safeLimit) || 1;
+  if (followingRows.length === 0) {
+    const totalPages = Math.ceil(total / safeLimit) || 1;
+    return {
+      items: [],
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    };
+  }
 
-  const items: ProfileUser[] = rows.map((row) => ({
-    userId: row.userId,
-    nick: row.nick || row.userId,
-    name: row.name || "Usuário",
-    image: row.image,
-    isFollowing: true,
-    hasPendingRequest: false,
-    isVerified: Boolean(row.isVerified),
-    verifiedBlue: Boolean(row.verifiedBlue),
-    followsOpenProfile: Boolean(row.followsViewer),
-    followsViewer: Boolean(row.followsViewer),
-  }));
+  const followingIds = followingRows.map((r) => r.followingId);
+
+  // 3. CORE: Hidratar perfis cadastrais
+  // 4. SOCIAL: Verificar se esses usuários seguem de volta o visitante
+  const [profilesMap, followsViewerSet] = await Promise.all([
+    hydrateProfilesFromCore(sql, followingIds),
+    socialFilterFollowersSet(socialSql, currentUserId, followingIds),
+  ]);
+
+  const items: ProfileUser[] = followingRows.map((row) => {
+    const profile = profilesMap.get(row.followingId);
+    return {
+      userId: row.followingId,
+      nick: profile?.nick || row.followingId,
+      name: profile?.name || "Usuário",
+      image: profile?.image || null,
+      isFollowing: true,
+      hasPendingRequest: false,
+      isVerified: Boolean(profile?.isVerified),
+      verifiedBlue: Boolean(profile?.verifiedBlue),
+      followsOpenProfile: followsViewerSet.has(row.followingId),
+      followsViewer: followsViewerSet.has(row.followingId),
+    };
+  });
+
+  const totalPages = Math.ceil(total / safeLimit) || 1;
 
   return {
     items,
@@ -2789,155 +2635,68 @@ export async function executeGetPublicProfileFollowers(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  const [countRows, rows] = await Promise.all([
-    sql<{ count: string }>`
-      select count(*)::text as count
-      from "user_follow" uf
-      where uf."followingId" = ${targetUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-             or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-        )
-    `,
-    sql<{
-      userId: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-      isFollowing: boolean;
-      hasPendingRequest: boolean;
-      isBlocked: boolean;
-      isVerified: boolean;
-      verifiedBlue: boolean;
-      followsViewer: boolean;
-    }>`
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."id") as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = ${viewerUserId}
-            and f."followingId" = u."id"
-        )) as "isFollowing",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow_request" r
-          where r."requesterId" = ${viewerUserId}
-            and r."targetId" = u."id"
-            and r."status" = 'pending'
-        )) as "hasPendingRequest",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-             or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-        )) as "isBlocked",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = u."id"
-            and f."followingId" = ${viewerUserId}
-        )) as "followsViewer"
-      from "user_follow" uf
-      inner join "user" u on u."id" = uf."followerId"
-      left join "profile" p on p."userId" = u."id"
-      where uf."followingId" = ${targetUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-             or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-        )
-      order by uf."createdAt" desc, uf."followerId" desc
-      limit ${safeLimit} offset ${offset}
-    `.catch((err) => {
-      if (!isMissingVerifiedBlueColumnError(err)) throw err;
-      return sql<{
-        userId: string;
-        nick: string | null;
-        name: string | null;
-        image: string | null;
-        isFollowing: boolean;
-        hasPendingRequest: boolean;
-        isBlocked: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
-        followsViewer: boolean;
-      }>`
-        select
-          u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", 'Usuário') as "name",
-          coalesce(p."avatarUrl", u."image") as "image",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = ${viewerUserId}
-              and f."followingId" = u."id"
-          )) as "isFollowing",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow_request" r
-            where r."requesterId" = ${viewerUserId}
-              and r."targetId" = u."id"
-              and r."status" = 'pending'
-          )) as "hasPendingRequest",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-               or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-          )) as "isBlocked",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = u."id"
-              and f."followingId" = ${viewerUserId}
-          )) as "followsViewer"
-        from "user_follow" uf
-        inner join "user" u on u."id" = uf."followerId"
-        left join "profile" p on p."userId" = u."id"
-        where uf."followingId" = ${targetUserId}
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-               or (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-          )
-        order by uf."createdAt" desc, uf."followerId" desc
-        limit ${safeLimit} offset ${offset}
-      `;
-    }),
+  // 1. CORE: Usuários bloqueados mútuos envolvendo target e viewer
+  const [blockedSet, viewerBlockedSet] = await Promise.all([
+    getMutualBlockedUserIds(sql, targetUserId, viewerUserId),
+    viewerUserId ? getBlockedUserIds(sql, viewerUserId) : Promise.resolve(new Set<string>()),
+  ]);
+  const blockedList = Array.from(blockedSet);
+
+  // 2. SOCIAL: Contagem e IDs paginados dos seguidores
+  const socialSql = await getSocialSql();
+  const [total, followerRows] = await Promise.all([
+    socialCountFollowers(socialSql, targetUserId, blockedList),
+    socialGetFollowerIds(socialSql, targetUserId, blockedList, safeLimit, offset),
   ]);
 
-  const total = Number(countRows[0]?.count ?? "0");
-  const totalPages = Math.ceil(total / safeLimit) || 1;
+  if (followerRows.length === 0) {
+    const totalPages = Math.ceil(total / safeLimit) || 1;
+    return Object.assign([], {
+      items: [],
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    });
+  }
 
-  const items: ProfileUser[] = rows.map((r) => {
-    const isBlocked = Boolean(r.isBlocked);
+  const followerIds = followerRows.map((r) => r.followerId);
+
+  // 3. CORE: Hidratar perfis cadastrais
+  // 4. SOCIAL: Relações com o visitante
+  const [profilesMap, followingSet, pendingReqSet, followsViewerSet] = await Promise.all([
+    hydrateProfilesFromCore(sql, followerIds),
+    viewerUserId
+      ? socialFilterFollowingSet(socialSql, viewerUserId, followerIds)
+      : Promise.resolve(new Set<string>()),
+    viewerUserId
+      ? socialFilterPendingRequestsSet(socialSql, viewerUserId, followerIds)
+      : Promise.resolve(new Set<string>()),
+    viewerUserId
+      ? socialFilterFollowersSet(socialSql, viewerUserId, followerIds)
+      : Promise.resolve(new Set<string>()),
+  ]);
+
+  const items: ProfileUser[] = followerRows.map((r) => {
+    const profile = profilesMap.get(r.followerId);
+    const isBlocked = viewerBlockedSet.has(r.followerId);
     return {
-      userId: r.userId,
-      nick: r.nick || r.userId,
-      name: r.name ?? "Usuário",
-      image: r.image,
-      isFollowing: isBlocked ? false : Boolean(r.isFollowing),
-      hasPendingRequest: isBlocked ? false : Boolean(r.hasPendingRequest),
+      userId: r.followerId,
+      nick: profile?.nick || r.followerId,
+      name: profile?.name || "Usuário",
+      image: profile?.image || null,
+      isFollowing: isBlocked ? false : followingSet.has(r.followerId),
+      hasPendingRequest: isBlocked ? false : pendingReqSet.has(r.followerId),
       isBlocked,
-      isVerified: Boolean(r.isVerified),
-      verifiedBlue: Boolean(r.verifiedBlue),
+      isVerified: Boolean(profile?.isVerified),
+      verifiedBlue: Boolean(profile?.verifiedBlue),
       followsOpenProfile: true,
-      followsViewer: isBlocked ? false : Boolean(r.followsViewer),
+      followsViewer: isBlocked ? false : followsViewerSet.has(r.followerId),
     };
   });
+
+  const totalPages = Math.ceil(total / safeLimit) || 1;
 
   return Object.assign([...items], {
     items,
@@ -2991,169 +2750,70 @@ export async function executeGetPublicProfileFollowing(
   const safeLimit = Math.max(1, Math.min(100, options?.limit ?? 20));
   const offset = (safePage - 1) * safeLimit;
 
-  const [countRows, rows] = await Promise.all([
-    sql<{ count: string }>`
-      select count(*)::text as count
-      from "user_follow" uf
-      where uf."followerId" = ${targetUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-             or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-        )
-    `,
-    sql<{
-      userId: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-      isFollowing: boolean;
-      hasPendingRequest: boolean;
-      isBlocked: boolean;
-      isVerified: boolean;
-      verifiedBlue: boolean;
-      followsOpenProfile: boolean;
-      followsViewer: boolean;
-    }>`
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."id") as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = ${viewerUserId}
-            and f."followingId" = u."id"
-        )) as "isFollowing",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow_request" r
-          where r."requesterId" = ${viewerUserId}
-            and r."targetId" = u."id"
-            and r."status" = 'pending'
-        )) as "hasPendingRequest",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-             or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-        )) as "isBlocked",
-        exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = u."id"
-            and f."followingId" = ${targetUserId}
-        ) as "followsOpenProfile",
-        (${viewerUserId}::text is not null and exists (
-          select 1
-          from "user_follow" f
-          where f."followerId" = u."id"
-            and f."followingId" = ${viewerUserId}
-        )) as "followsViewer"
-      from "user_follow" uf
-      inner join "user" u on u."id" = uf."followingId"
-      left join "profile" p on p."userId" = u."id"
-      where uf."followerId" = ${targetUserId}
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-             or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-        )
-      order by uf."createdAt" desc, uf."followingId" desc
-      limit ${safeLimit} offset ${offset}
-    `.catch((err) => {
-      if (!isMissingVerifiedBlueColumnError(err)) throw err;
-      return sql<{
-        userId: string;
-        nick: string | null;
-        name: string | null;
-        image: string | null;
-        isFollowing: boolean;
-        hasPendingRequest: boolean;
-        isBlocked: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
-        followsOpenProfile: boolean;
-        followsViewer: boolean;
-      }>`
-        select
-          u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", 'Usuário') as "name",
-          coalesce(p."avatarUrl", u."image") as "image",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = ${viewerUserId}
-              and f."followingId" = u."id"
-          )) as "isFollowing",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow_request" r
-            where r."requesterId" = ${viewerUserId}
-              and r."targetId" = u."id"
-              and r."status" = 'pending'
-          )) as "hasPendingRequest",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-               or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-          )) as "isBlocked",
-          exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = u."id"
-              and f."followingId" = ${targetUserId}
-          ) as "followsOpenProfile",
-          (${viewerUserId}::text is not null and exists (
-            select 1
-            from "user_follow" f
-            where f."followerId" = u."id"
-              and f."followingId" = ${viewerUserId}
-          )) as "followsViewer"
-        from "user_follow" uf
-        inner join "user" u on u."id" = uf."followingId"
-        left join "profile" p on p."userId" = u."id"
-        where uf."followerId" = ${targetUserId}
-          and not exists (
-            select 1
-            from "user_block" ub
-            where (ub."blockerId" = uf."followerId" and ub."blockedId" = uf."followingId")
-               or (ub."blockerId" = uf."followingId" and ub."blockedId" = uf."followerId")
-          )
-        order by uf."createdAt" desc, uf."followingId" desc
-        limit ${safeLimit} offset ${offset}
-      `;
-    }),
+  // 1. CORE: Bloqueados
+  const [blockedSet, viewerBlockedSet] = await Promise.all([
+    getMutualBlockedUserIds(sql, targetUserId, viewerUserId),
+    viewerUserId ? getBlockedUserIds(sql, viewerUserId) : Promise.resolve(new Set<string>()),
+  ]);
+  const blockedList = Array.from(blockedSet);
+
+  // 2. SOCIAL: Contagem e IDs paginados de quem target segue
+  const socialSql = await getSocialSql();
+  const [total, followingRows] = await Promise.all([
+    socialCountFollowing(socialSql, targetUserId, blockedList),
+    socialGetFollowingIds(socialSql, targetUserId, blockedList, safeLimit, offset),
   ]);
 
-  const total = Number(countRows[0]?.count ?? "0");
-  const totalPages = Math.ceil(total / safeLimit) || 1;
+  if (followingRows.length === 0) {
+    const totalPages = Math.ceil(total / safeLimit) || 1;
+    return Object.assign([], {
+      items: [],
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasMore: safePage < totalPages,
+    });
+  }
 
-  const items: ProfileUser[] = rows.map((r) => {
-    const isBlocked = Boolean(r.isBlocked);
+  const followingIds = followingRows.map((r) => r.followingId);
+
+  // 3. CORE: Hidratar perfis
+  // 4. SOCIAL: Relações com o visitante e target
+  const [profilesMap, followingSet, pendingReqSet, followsOpenProfileSet, followsViewerSet] =
+    await Promise.all([
+      hydrateProfilesFromCore(sql, followingIds),
+      viewerUserId
+        ? socialFilterFollowingSet(socialSql, viewerUserId, followingIds)
+        : Promise.resolve(new Set<string>()),
+      viewerUserId
+        ? socialFilterPendingRequestsSet(socialSql, viewerUserId, followingIds)
+        : Promise.resolve(new Set<string>()),
+      socialFilterFollowersSet(socialSql, targetUserId, followingIds),
+      viewerUserId
+        ? socialFilterFollowersSet(socialSql, viewerUserId, followingIds)
+        : Promise.resolve(new Set<string>()),
+    ]);
+
+  const items: ProfileUser[] = followingRows.map((r) => {
+    const profile = profilesMap.get(r.followingId);
+    const isBlocked = viewerBlockedSet.has(r.followingId);
     return {
-      userId: r.userId,
-      nick: r.nick || r.userId,
-      name: r.name ?? "Usuário",
-      image: r.image,
-      isFollowing: isBlocked ? false : Boolean(r.isFollowing),
-      hasPendingRequest: isBlocked ? false : Boolean(r.hasPendingRequest),
+      userId: r.followingId,
+      nick: profile?.nick || r.followingId,
+      name: profile?.name || "Usuário",
+      image: profile?.image || null,
+      isFollowing: isBlocked ? false : followingSet.has(r.followingId),
+      hasPendingRequest: isBlocked ? false : pendingReqSet.has(r.followingId),
       isBlocked,
-      isVerified: Boolean(r.isVerified),
-      verifiedBlue: Boolean(r.verifiedBlue),
-      followsOpenProfile: Boolean(r.followsOpenProfile),
-      followsViewer: isBlocked ? false : Boolean(r.followsViewer),
+      isVerified: Boolean(profile?.isVerified),
+      verifiedBlue: Boolean(profile?.verifiedBlue),
+      followsOpenProfile: followsOpenProfileSet.has(r.followingId),
+      followsViewer: isBlocked ? false : followsViewerSet.has(r.followingId),
     };
   });
+
+  const totalPages = Math.ceil(total / safeLimit) || 1;
 
   return Object.assign([...items], {
     items,
@@ -3528,35 +3188,29 @@ export const updateProfile =
         }
       }
 
-      const [commentRows, followerRows, followingRows] = await Promise.all([
+      const [commentRows, blockedSet] = await Promise.all([
         sql<{ count: string }>`
           select count(*)::text as count
           from "comment"
           where "userId" = ${context.userId}
         `,
-        sql<{ count: string }>`
-          select count(*)::text as count
-          from "user_follow" uf
-          where uf."followingId" = ${context.userId}
-            and not exists (
-              select 1
-              from "user_block" ub
-              where (ub."blockerId" = ${context.userId} and ub."blockedId" = uf."followerId")
-                 or (ub."blockerId" = uf."followerId" and ub."blockedId" = ${context.userId})
-            )
-        `,
-        sql<{ count: string }>`
-          select count(*)::text as count
-          from "user_follow" uf
-          where uf."followerId" = ${context.userId}
-            and not exists (
-              select 1
-              from "user_block" ub
-              where (ub."blockerId" = ${context.userId} and ub."blockedId" = uf."followingId")
-                 or (ub."blockerId" = uf."followingId" and ub."blockedId" = ${context.userId})
-            )
-        `,
+        getBlockedUserIds(sql, context.userId),
       ]);
+
+      let followersCount = 0;
+      let followingCount = 0;
+      try {
+        const socialSql = await getSocialSql();
+        const blockedList = Array.from(blockedSet);
+        const [fCount, ingCount] = await Promise.all([
+          socialCountFollowers(socialSql, context.userId, blockedList),
+          socialCountFollowing(socialSql, context.userId, blockedList),
+        ]);
+        followersCount = fCount;
+        followingCount = ingCount;
+      } catch {
+        // Fail-open
+      }
 
       return {
         userId: context.userId,
@@ -3567,15 +3221,9 @@ export const updateProfile =
         nick: finalNick,
         bio: finalBio,
         favorites: finalFavorites,
-        commentCount: Number(
-          commentRows[0]?.count ?? "0",
-        ),
-        followersCount: Number(
-          followerRows[0]?.count ?? "0",
-        ),
-        followingCount: Number(
-          followingRows[0]?.count ?? "0",
-        ),
+        commentCount: Number(commentRows[0]?.count ?? "0"),
+        followersCount,
+        followingCount,
         accountType: finalAccountType,
         allowFollowers: finalAllowFollowers,
         privacyLists: finalPrivacyLists,
@@ -3601,323 +3249,82 @@ export const followRequestActionSchema = z.object({
 /**
  * Lógica pura de seguir/solicitar (reutilizável em testes e em Server Functions).
  */
-export async function executeFollowUser(sql: Sql, viewerId: string, targetId: string) {
-  if (viewerId === targetId) {
-    throw new Error("Você não pode seguir a si próprio.");
-  }
-
-  // 1. Verificar se o alvo existe e obter preferências de privacidade
-  const targetRows = await sql<{
-    id: string;
-    name: string | null;
-    image: string | null;
-    accountType: string | null;
-    allowFollowers: boolean | null;
-  }>`
-    select
-      u."id",
-      u."name",
-      u."image",
-      p."accountType",
-      p."allowFollowers"
-    from "user" u
-    left join "profile" p on p."userId" = u."id"
-    where u."id" = ${targetId}
-    limit 1
-  `;
-
-  const targetUser = targetRows[0];
-  if (!targetUser) {
-    throw new Error("Usuário alvo não encontrado.");
-  }
-
-  // Garantir que tanto o alvo quanto o seguidor tenham perfil provisionado
-  await Promise.all([
-    ensureUserProfile(sql, { id: targetId, name: targetUser.name, image: targetUser.image }),
-    ensureUserProfile(sql, { id: viewerId }),
-  ]);
-
-  // 2. Verificar bloqueio mútuo
-  const blockRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_block"
-    where ("blockerId" = ${viewerId} and "blockedId" = ${targetId})
-       or ("blockerId" = ${targetId} and "blockedId" = ${viewerId})
-    limit 1
-  `;
-  if (Number(blockRows[0]?.count ?? "0") > 0) {
-    throw new Error("Não é possível interagir com este perfil devido a um bloqueio.");
-  }
-
-  // 3. Verificar allowFollowers
-  const allowFollowers = targetUser.allowFollowers ?? true;
-  if (!allowFollowers) {
-    throw new Error("Este usuário não está aceitando novos seguidores.");
-  }
-
-  // 4. Verificar se já segue
-  const alreadyFollowingRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow"
-    where "followerId" = ${viewerId}
-      and "followingId" = ${targetId}
-    limit 1
-  `;
-  const isAlreadyFollowing = Number(alreadyFollowingRows[0]?.count ?? "0") > 0;
-  if (isAlreadyFollowing) {
-    return {
-      status: "following" as const,
-      message: "Você já está seguindo este usuário.",
-    };
-  }
-
-  const isPrivate = targetUser.accountType === "private";
-
-  if (isPrivate) {
-    // Perfil privado: criar ou reabrir solicitação pendente
-    await sql`
-      insert into "user_follow_request" ("requesterId", "targetId", "status", "createdAt", "updatedAt")
-      values (${viewerId}, ${targetId}, 'pending', current_timestamp, current_timestamp)
-      on conflict ("requesterId", "targetId")
-      do update set
-        "status" = 'pending',
-        "updatedAt" = current_timestamp
-    `;
-
-    try {
-      const actorRow = await sql<{ name: string | null }>`
-        select coalesce(p."displayName", p."nick", u."name", 'Usuário') as name
-        from "user" u
-        left join "profile" p on p."userId" = u."id"
-        where u."id" = ${viewerId} limit 1
-      `;
-      const actorName = actorRow[0]?.name || "Usuário";
-      await executeCreateNotification(sql, {
-        userId: targetId,
-        actorId: viewerId,
-        type: "follow_request",
-        message: `${actorName} solicitou para seguir você.`,
-      });
-    } catch {
-      // Falha não impeditiva no disparo da notificação
-    }
-
-    return {
-      status: "requested" as const,
-      message: "Solicitação para seguir enviada com sucesso.",
-    };
-  } else {
-    // Perfil público: criar vínculo imediato
-    await sql`
-      insert into "user_follow" ("followerId", "followingId", "createdAt")
-      values (${viewerId}, ${targetId}, current_timestamp)
-      on conflict ("followerId", "followingId") do nothing
-    `;
-
-    // Limpar qualquer solicitação antiga residual
-    await sql`
-      delete from "user_follow_request"
-      where "requesterId" = ${viewerId}
-        and "targetId" = ${targetId}
-    `;
-
-    try {
-      const actorRow = await sql<{ name: string | null }>`
-        select coalesce(p."displayName", p."nick", u."name", 'Usuário') as name
-        from "user" u
-        left join "profile" p on p."userId" = u."id"
-        where u."id" = ${viewerId} limit 1
-      `;
-      const actorName = actorRow[0]?.name || "Usuário";
-      await executeCreateNotification(sql, {
-        userId: targetId,
-        actorId: viewerId,
-        type: "new_follower",
-        message: `${actorName} começou a seguir você.`,
-      });
-    } catch {
-      // Falha não impeditiva no disparo da notificação
-    }
-
-    return {
-      status: "following" as const,
-      message: "Agora você está seguindo este usuário.",
-    };
-  }
+export async function executeFollowUser(
+  sql: Sql,
+  viewerId: string,
+  targetId: string,
+  socialSqlOverride?: Sql,
+) {
+  return socialFollowUser({
+    viewerId,
+    targetUserId: targetId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
 
-export async function executeUnfollowUser(sql: Sql, viewerId: string, targetId: string) {
-  if (viewerId === targetId) {
-    throw new Error("Operação inválida.");
-  }
-
-  await sql`
-    delete from "user_follow"
-    where "followerId" = ${viewerId}
-      and "followingId" = ${targetId}
-  `;
-
-  await sql`
-    delete from "user_follow_request"
-    where "requesterId" = ${viewerId}
-      and "targetId" = ${targetId}
-  `;
-
-  await sql`
-    delete from "notification"
-    where "userId" = ${targetId}
-      and "actorId" = ${viewerId}
-      and "type" = 'new_follower'
-  `;
-
-  return {
-    status: "none" as const,
-    message: "Você deixou de seguir este usuário.",
-  };
+export async function executeUnfollowUser(
+  sql: Sql,
+  viewerId: string,
+  targetId: string,
+  socialSqlOverride?: Sql,
+) {
+  return socialUnfollowUser({
+    viewerId,
+    targetUserId: targetId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
 
-export async function executeCancelFollowRequest(sql: Sql, viewerId: string, targetId: string) {
-  const deleteResult = await sql<{ requesterId: string }>`
-    delete from "user_follow_request"
-    where "requesterId" = ${viewerId}
-      and "targetId" = ${targetId}
-      and "status" = 'pending'
-    returning "requesterId"
-  `;
-
-  if (deleteResult.length === 0) {
-    throw new Error("Nenhuma solicitação pendente encontrada para cancelar.");
-  }
-
-  // Limpar notificação pendente enviada
-  await sql`
-    delete from "notification"
-    where "userId" = ${targetId}
-      and "actorId" = ${viewerId}
-      and "type" = 'follow_request'
-  `;
-
-  return {
-    status: "none" as const,
-    message: "Solicitação cancelada com sucesso.",
-  };
+export async function executeCancelFollowRequest(
+  sql: Sql,
+  viewerId: string,
+  targetId: string,
+  socialSqlOverride?: Sql,
+) {
+  return socialCancelFollowRequest({
+    viewerId,
+    targetUserId: targetId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
 
-export async function executeAcceptFollowRequest(sql: Sql, ownerId: string, requesterId: string) {
-  if (ownerId === requesterId) {
-    throw new Error("Operação inválida.");
-  }
-
-  // 1. Verificar bloqueio
-  const blockRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_block"
-    where ("blockerId" = ${ownerId} and "blockedId" = ${requesterId})
-       or ("blockerId" = ${requesterId} and "blockedId" = ${ownerId})
-    limit 1
-  `;
-  if (Number(blockRows[0]?.count ?? "0") > 0) {
-    throw new Error("Não é possível aceitar solicitação de um usuário bloqueado.");
-  }
-
-  // 2. Verificar solicitação pendente
-  const reqRows = await sql<{ requesterId: string }>`
-    select "requesterId"
-    from "user_follow_request"
-    where "requesterId" = ${requesterId}
-      and "targetId" = ${ownerId}
-      and "status" = 'pending'
-    limit 1
-  `;
-
-  if (reqRows.length === 0) {
-    throw new Error("Solicitação pendente não encontrada.");
-  }
-
-  // 3. Efetivar vínculo de seguidor
-  await sql`
-    insert into "user_follow" ("followerId", "followingId", "createdAt")
-    values (${requesterId}, ${ownerId}, current_timestamp)
-    on conflict ("followerId", "followingId") do nothing
-  `;
-
-  // 4. Remover solicitação concluída e notificação pendente
-  await sql`
-    delete from "user_follow_request"
-    where "requesterId" = ${requesterId}
-      and "targetId" = ${ownerId}
-  `;
-
-  await sql`
-    delete from "notification"
-    where "userId" = ${ownerId}
-      and "actorId" = ${requesterId}
-      and "type" = 'follow_request'
-  `;
-
-  // 5. Disparar notificação de solicitação aceita para o solicitante
-  try {
-    const ownerRow = await sql<{ name: string | null }>`
-      select coalesce(p."displayName", p."nick", u."name", 'Usuário') as name
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${ownerId} limit 1
-    `;
-    const ownerName = ownerRow[0]?.name || "Usuário";
-    await executeCreateNotification(sql, {
-      userId: requesterId,
-      actorId: ownerId,
-      type: "follow_accept",
-      message: `${ownerName} aceitou sua solicitação para seguir.`,
-    });
-  } catch {
-    // Falha não impeditiva no disparo da notificação
-  }
-
-  return {
-    success: true,
-    message: "Solicitação aceita com sucesso.",
-  };
+export async function executeAcceptFollowRequest(
+  sql: Sql,
+  ownerId: string,
+  requesterId: string,
+  socialSqlOverride?: Sql,
+) {
+  return socialAcceptFollowRequest({
+    ownerId,
+    requesterId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
 
-export async function executeRejectFollowRequest(sql: Sql, ownerId: string, requesterId: string) {
-  const reqRows = await sql<{ requesterId: string }>`
-    select "requesterId"
-    from "user_follow_request"
-    where "requesterId" = ${requesterId}
-      and "targetId" = ${ownerId}
-      and "status" = 'pending'
-    limit 1
-  `;
-
-  if (reqRows.length === 0) {
-    throw new Error("Solicitação pendente não encontrada.");
-  }
-
-  await sql`
-    delete from "user_follow_request"
-    where "requesterId" = ${requesterId}
-      and "targetId" = ${ownerId}
-  `;
-
-  // Limpar notificação pendente recebida
-  await sql`
-    delete from "notification"
-    where "userId" = ${ownerId}
-      and "actorId" = ${requesterId}
-      and "type" = 'follow_request'
-  `;
-
-  return {
-    success: true,
-    message: "Solicitação recusada.",
-  };
+export async function executeRejectFollowRequest(
+  sql: Sql,
+  ownerId: string,
+  requesterId: string,
+  socialSqlOverride?: Sql,
+) {
+  return socialRejectFollowRequest({
+    ownerId,
+    requesterId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
+
 
 export async function executeGetUserRelationship(
   sql: Sql,
   viewerId: string | null,
   targetId: string,
+  socialSqlOverride?: Sql,
 ): Promise<UserRelationship> {
   const isSelf = Boolean(viewerId && viewerId === targetId);
 
@@ -3962,7 +3369,7 @@ export async function executeGetUserRelationship(
     };
   }
 
-  // Bloqueio mútuo e direcional
+  // Bloqueio mútuo e direcional em CORE
   const blockRows = await sql<{
     isBlockedByMe: boolean;
     isBlockedByTarget: boolean;
@@ -3999,47 +3406,15 @@ export async function executeGetUserRelationship(
     };
   }
 
-  // isFollowing
-  const followingRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow"
-    where "followerId" = ${viewerId}
-      and "followingId" = ${targetId}
-    limit 1
-  `;
-  const isFollowing = Number(followingRows[0]?.count ?? "0") > 0;
-
-  // isFollowedBy
-  const followedByRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow"
-    where "followerId" = ${targetId}
-      and "followingId" = ${viewerId}
-    limit 1
-  `;
-  const isFollowedBy = Number(followedByRows[0]?.count ?? "0") > 0;
-
-  // Solicitação enviada pelo visitante
-  const sentReqRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow_request"
-    where "requesterId" = ${viewerId}
-      and "targetId" = ${targetId}
-      and "status" = 'pending'
-    limit 1
-  `;
-  const hasPendingRequestFromViewer = Number(sentReqRows[0]?.count ?? "0") > 0;
-
-  // Solicitação recebida pelo visitante
-  const recvReqRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow_request"
-    where "requesterId" = ${targetId}
-      and "targetId" = ${viewerId}
-      and "status" = 'pending'
-    limit 1
-  `;
-  const hasPendingRequestToViewer = Number(recvReqRows[0]?.count ?? "0") > 0;
+  // Consultas ao SOCIAL
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const [isFollowing, isFollowedBy, hasPendingRequestFromViewer, hasPendingRequestToViewer] =
+    await Promise.all([
+      socialIsFollowing(socialSql, viewerId, targetId),
+      socialIsFollowing(socialSql, targetId, viewerId),
+      socialHasPendingRequest(socialSql, viewerId, targetId),
+      socialHasPendingRequest(socialSql, targetId, viewerId),
+    ]);
 
   let relationStatus: FollowRelationshipStatus = "none";
   if (isFollowing) {
@@ -4126,30 +3501,14 @@ export async function executeRemoveFollower(
   sql: Sql,
   ownerId: string,
   followerId: string,
+  socialSqlOverride?: Sql,
 ) {
-  if (ownerId === followerId) {
-    throw new Error("Operação inválida.");
-  }
-
-  const deletedRows = await sql<{ followerId: string }>`
-    delete from "user_follow"
-    where "followerId" = ${followerId}
-      and "followingId" = ${ownerId}
-    returning "followerId"
-  `;
-
-  await sql`
-    delete from "notification"
-    where "userId" = ${ownerId}
-      and "actorId" = ${followerId}
-      and "type" = 'new_follower'
-  `;
-
-  return {
-    success: true,
-    removed: deletedRows.length > 0,
-    message: "Seguidor removido com sucesso.",
-  };
+  return socialRemoveFollower({
+    ownerId,
+    followerId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 }
 
 /**
@@ -4190,50 +3549,33 @@ export const getReceivedFollowRequests = createServerFn({
   .handler(async ({ context }) => {
     const ownerId = context.userId;
     const sql = await getSql();
+    const socialSql = await getSocialSql();
 
-    const rows = await sql<{
-      requesterId: string;
-      targetId: string;
-      status: "pending" | "rejected";
-      createdAt: string;
-      updatedAt: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-    }>`
-      select
-        r."requesterId",
-        r."targetId",
-        r."status",
-        r."createdAt",
-        r."updatedAt",
-        coalesce(p."nick", u."name", 'usuario') as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image"
-      from "user_follow_request" r
-      inner join "user" u on u."id" = r."requesterId"
-      left join "profile" p on p."userId" = u."id"
-      where r."targetId" = ${ownerId}
-        and r."status" = 'pending'
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${ownerId} and ub."blockedId" = r."requesterId")
-             or (ub."blockerId" = r."requesterId" and ub."blockedId" = ${ownerId})
-        )
-      order by r."createdAt" desc
-    `;
+    const blockedIds = await getBlockedUserIds(sql, ownerId);
+    const requests = await socialGetReceivedFollowRequests(
+      socialSql,
+      ownerId,
+      Array.from(blockedIds),
+    );
 
-    const result: FollowRequestItem[] = rows.map((r) => ({
-      requesterId: r.requesterId,
-      targetId: r.targetId,
-      status: r.status,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-      nick: r.nick ?? "usuario",
-      name: r.name ?? "Usuário",
-      image: r.image,
-    }));
+    if (requests.length === 0) return [];
+
+    const requesterIds = requests.map((r) => r.requesterId);
+    const profileMap = await hydrateProfilesFromCore(sql, requesterIds);
+
+    const result: FollowRequestItem[] = requests.map((r) => {
+      const prof = profileMap.get(r.requesterId);
+      return {
+        requesterId: r.requesterId,
+        targetId: r.targetId,
+        status: r.status,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        nick: prof?.nick ?? "usuario",
+        name: prof?.name ?? "Usuário",
+        image: prof?.image ?? null,
+      };
+    });
 
     return result;
   });
@@ -4248,50 +3590,33 @@ export const getSentFollowRequests = createServerFn({
   .handler(async ({ context }) => {
     const viewerId = context.userId;
     const sql = await getSql();
+    const socialSql = await getSocialSql();
 
-    const rows = await sql<{
-      requesterId: string;
-      targetId: string;
-      status: "pending" | "rejected";
-      createdAt: string;
-      updatedAt: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-    }>`
-      select
-        r."requesterId",
-        r."targetId",
-        r."status",
-        r."createdAt",
-        r."updatedAt",
-        coalesce(p."nick", u."name", 'usuario') as "nick",
-        coalesce(p."displayName", u."name", 'Usuário') as "name",
-        coalesce(p."avatarUrl", u."image") as "image"
-      from "user_follow_request" r
-      inner join "user" u on u."id" = r."targetId"
-      left join "profile" p on p."userId" = u."id"
-      where r."requesterId" = ${viewerId}
-        and r."status" = 'pending'
-        and not exists (
-          select 1
-          from "user_block" ub
-          where (ub."blockerId" = ${viewerId} and ub."blockedId" = r."targetId")
-             or (ub."blockerId" = r."targetId" and ub."blockedId" = ${viewerId})
-        )
-      order by r."createdAt" desc
-    `;
+    const blockedIds = await getBlockedUserIds(sql, viewerId);
+    const requests = await socialGetSentFollowRequests(
+      socialSql,
+      viewerId,
+      Array.from(blockedIds),
+    );
 
-    const result: FollowRequestItem[] = rows.map((r) => ({
-      requesterId: r.requesterId,
-      targetId: r.targetId,
-      status: r.status,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-      nick: r.nick ?? "usuario",
-      name: r.name ?? "Usuário",
-      image: r.image,
-    }));
+    if (requests.length === 0) return [];
+
+    const targetIds = requests.map((r) => r.targetId);
+    const profileMap = await hydrateProfilesFromCore(sql, targetIds);
+
+    const result: FollowRequestItem[] = requests.map((r) => {
+      const prof = profileMap.get(r.targetId);
+      return {
+        requesterId: r.requesterId,
+        targetId: r.targetId,
+        status: r.status,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+        nick: prof?.nick ?? "usuario",
+        name: prof?.name ?? "Usuário",
+        image: prof?.image ?? null,
+      };
+    });
 
     return result;
   });
@@ -4342,12 +3667,17 @@ export async function executeBlockUser(sql: Sql, blockerId: string, targetId: st
   //    a visibilidade e as interações ficam suspensas pelas consultas e guards de "user_block"
   //    enquanto o bloqueio estiver ativo, voltando automaticamente se o bloqueio for removido.
 
-  // 4. Remover solicitações pendentes nas duas direções
-  await sql`
-    delete from "user_follow_request"
-    where ("requesterId" = ${blockerId} and "targetId" = ${targetId})
-       or ("requesterId" = ${targetId} and "targetId" = ${blockerId})
-  `;
+  // 4. Remover solicitações pendentes nas duas direções no SOCIAL
+  try {
+    const socialSql = await getSocialSql();
+    await socialSql`
+      delete from "user_follow_request"
+      where ("requesterId" = ${blockerId} and "targetId" = ${targetId})
+         or ("requesterId" = ${targetId} and "targetId" = ${blockerId})
+    `;
+  } catch {
+    // Non-fatal se SOCIAL estiver indisponível
+  }
 
   // 5. Remover notificações mútuas para evitar resíduos visuais
   await sql`
@@ -4532,6 +3862,7 @@ export async function executeSearchUsers(
   sql: Sql,
   viewerUserId: string | null,
   params: { query: string; page?: number; limit?: number },
+  socialSqlOverride?: Sql,
 ): Promise<SearchUserItem[]> {
   let cleanQuery = (params.query || "").trim();
   if (cleanQuery.startsWith("@")) {
@@ -4558,7 +3889,6 @@ export async function executeSearchUsers(
         displayName: string | null;
         avatarUrl: string | null;
         accountType: string;
-        isFollowing: boolean;
         isOwner: boolean;
         isVerified: boolean;
         verifiedBlue: boolean;
@@ -4571,11 +3901,6 @@ export async function executeSearchUsers(
           coalesce(p."accountType", 'public') as "accountType",
           coalesce(p."isVerified", false) as "isVerified",
           coalesce(p."verifiedBlue", false) as "verifiedBlue",
-          exists (
-            select 1 from "user_follow" f
-            where f."followerId" = ${viewerUserId}
-              and f."followingId" = u."id"
-          ) as "isFollowing",
           (u."id" = ${viewerUserId}) as "isOwner"
         from "user" u
         left join "profile" p on p."userId" = u."id"
@@ -4608,7 +3933,6 @@ export async function executeSearchUsers(
           displayName: string | null;
           avatarUrl: string | null;
           accountType: string;
-          isFollowing: boolean;
           isOwner: boolean;
           isVerified: boolean;
           verifiedBlue: boolean;
@@ -4621,11 +3945,6 @@ export async function executeSearchUsers(
             coalesce(p."accountType", 'public') as "accountType",
             coalesce(p."isVerified", false) as "isVerified",
             false as "verifiedBlue",
-            exists (
-              select 1 from "user_follow" f
-              where f."followerId" = ${viewerUserId}
-                and f."followingId" = u."id"
-            ) as "isFollowing",
             (u."id" = ${viewerUserId}) as "isOwner"
           from "user" u
           left join "profile" p on p."userId" = u."id"
@@ -4658,7 +3977,6 @@ export async function executeSearchUsers(
         displayName: string | null;
         avatarUrl: string | null;
         accountType: string;
-        isFollowing: boolean;
         isOwner: boolean;
         isVerified: boolean;
         verifiedBlue: boolean;
@@ -4671,7 +3989,6 @@ export async function executeSearchUsers(
           coalesce(p."accountType", 'public') as "accountType",
           coalesce(p."isVerified", false) as "isVerified",
           coalesce(p."verifiedBlue", false) as "verifiedBlue",
-          false as "isFollowing",
           false as "isOwner"
         from "user" u
         left join "profile" p on p."userId" = u."id"
@@ -4699,7 +4016,6 @@ export async function executeSearchUsers(
           displayName: string | null;
           avatarUrl: string | null;
           accountType: string;
-          isFollowing: boolean;
           isOwner: boolean;
           isVerified: boolean;
           verifiedBlue: boolean;
@@ -4712,7 +4028,6 @@ export async function executeSearchUsers(
             coalesce(p."accountType", 'public') as "accountType",
             coalesce(p."isVerified", false) as "isVerified",
             false as "verifiedBlue",
-            false as "isFollowing",
             false as "isOwner"
           from "user" u
           left join "profile" p on p."userId" = u."id"
@@ -4735,13 +4050,20 @@ export async function executeSearchUsers(
         `;
       });
 
+  let followingSet = new Set<string>();
+  if (viewerUserId && rows.length > 0) {
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
+    const candidateIds = rows.map((r) => r.userId);
+    followingSet = await socialFilterFollowingSet(socialSql, viewerUserId, candidateIds);
+  }
+
   return rows.map((r) => ({
     userId: r.userId,
     nick: r.nick || r.userId,
     displayName: r.displayName || r.nick || "Usuário",
     avatarUrl: r.avatarUrl,
     accountType: (r.accountType === "private" ? "private" : "public") as AccountType,
-    isFollowing: Boolean(r.isFollowing),
+    isFollowing: followingSet.has(r.userId),
     isOwner: Boolean(r.isOwner),
     isVerified: Boolean(r.isVerified),
     verifiedBlue: Boolean(r.verifiedBlue),
@@ -4970,19 +4292,25 @@ export const setUserBadge = createServerFn({
 export async function executeGetReceivedFollowRequestsCount(
   sql: Sql,
   ownerId: string,
+  socialSqlOverride?: Sql,
 ): Promise<{ count: number }> {
-  const rows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "user_follow_request" r
-    where r."targetId" = ${ownerId}
-      and r."status" = 'pending'
-      and not exists (
-        select 1
-        from "user_block" ub
-        where (ub."blockerId" = ${ownerId} and ub."blockedId" = r."requesterId")
-           or (ub."blockerId" = r."requesterId" and ub."blockedId" = ${ownerId})
-      )
-  `;
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
+  const blockedIds = await getBlockedUserIds(sql, ownerId);
+  const rows =
+    blockedIds.size > 0
+      ? await socialSql<{ count: string }>`
+          select count(*)::text as count
+          from "user_follow_request" r
+          where r."targetId" = ${ownerId}
+            and r."status" = 'pending'
+            and not (r."requesterId" = any(${Array.from(blockedIds)}::text[]))
+        `
+      : await socialSql<{ count: string }>`
+          select count(*)::text as count
+          from "user_follow_request" r
+          where r."targetId" = ${ownerId}
+            and r."status" = 'pending'
+        `;
 
   return { count: Number(rows[0]?.count ?? "0") };
 }
