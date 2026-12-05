@@ -192,8 +192,12 @@ export async function runMigrations({
             `Specified migration "${name}" not found in local migrations.`,
           );
         }
+        if (applied.includes(name)) {
+          logger.log(`[migrate] notice: migration "${name}" specified via --only is already applied.`);
+        }
       }
       pending = pending.filter((m) => onlyList.includes(m.name));
+      pending.sort((a, b) => onlyList.indexOf(a.name) - onlyList.indexOf(b.name));
       logger.log(`[migrate] restricted to migrations via --only: ${onlyList.join(", ")}`);
     }
 

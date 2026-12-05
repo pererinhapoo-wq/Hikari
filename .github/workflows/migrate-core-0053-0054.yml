@@ -29,7 +29,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Check migration status
+      - name: Check migration status and verify history
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
@@ -39,22 +39,12 @@ jobs:
           fi
           npm run db:migrate:status
 
-  approval:
-    name: "Phase B — Manual Approval Gate"
+  apply-and-validate:
+    name: "Phase C & D — Controlled Apply & Validation CORE 0053 & 0054"
     needs: pre-check
     runs-on: ubuntu-latest
     environment: production-core
-    timeout-minutes: 4320 # 3 days max approval window
-    steps:
-      - name: Approved for CORE 0053 and 0054 migration
-        run: echo "Environment approval granted for production CORE."
-
-  apply:
-    name: "Phase C — Controlled Apply CORE 0053 & 0054"
-    needs: approval
-    runs-on: ubuntu-latest
-    environment: production-core
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -68,7 +58,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Apply explicit CORE migrations 0053 and 0054 via --only
+      - name: Verify DATABASE_URL secret and apply migrations 0053 and 0054 via --only
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
@@ -76,30 +66,9 @@ jobs:
             echo "Error: DATABASE_URL secret is missing."
             exit 1
           fi
+          echo "Applying CORE migrations 0053 and 0054..."
           npm run db:migrate -- --only 0053_profile_badges.sql --only 0054_profile_blue_verified.sql
 
-  validate:
-    name: "Phase D — Post-Migration Validation"
-    needs: apply
-    runs-on: ubuntu-latest
-    environment: production-core
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify migration status is up-to-date
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: |
+          echo "Running post-migration validation..."
           npm run db:migrate:status
           npm run db:migrate:check
