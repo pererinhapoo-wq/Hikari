@@ -338,4 +338,45 @@ test("runMigrations with --only applies only the specified migration when pendin
   assert.ok(!executed.some((e) => e.sql.includes("t1")));
 });
 
+test("runMigrations with multiple --only arguments applies only the specified migrations in order", async () => {
+  const dir = makeTempMigrations({
+    "0001_init.sql": "CREATE TABLE t1 (id int);",
+    "0053_profile_badges.sql": "CREATE TABLE t53 (id int);",
+    "0054_profile_blue_verified.sql": "CREATE TABLE t54 (id int);",
+    "0055_core_block_outbox.sql": "CREATE TABLE t55 (id int);",
+  });
+
+  const executed = [];
+  const appliedInDb = [];
+
+  const res = await runMigrations({
+    databaseUrl: "postgres://user:pass@host/db",
+    migrationsDir: dir,
+    mode: "apply",
+    only: ["0053_profile_badges.sql", "0054_profile_blue_verified.sql"],
+    logger: noopLogger(),
+    createPool: () => ({
+      connect: async () => ({
+        query: async (sql, params) => {
+          executed.push({ sql: sql.trim(), params });
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ acquired: true }] };
+          if (sql.includes("SELECT name FROM _migrations")) return { rows: appliedInDb.map((name) => ({ name })) };
+          if (sql.includes("INSERT INTO _migrations")) appliedInDb.push(params[0]);
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      end: async () => {},
+    }),
+  });
+
+  assert.equal(res.appliedCount, 2);
+  assert.deepEqual(res.pending, ["0053_profile_badges.sql", "0054_profile_blue_verified.sql"]);
+  assert.deepEqual(appliedInDb, ["0053_profile_badges.sql", "0054_profile_blue_verified.sql"]);
+  assert.ok(executed.some((e) => e.sql.includes("t53")));
+  assert.ok(executed.some((e) => e.sql.includes("t54")));
+  assert.ok(!executed.some((e) => e.sql.includes("t1")));
+  assert.ok(!executed.some((e) => e.sql.includes("t55")));
+});
+
 

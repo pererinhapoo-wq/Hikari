@@ -30,7 +30,7 @@ export function getDatabaseHash(value) {
 
 export function parseMigrateArgs(argv) {
   let mode = "apply";
-  let only = null;
+  let only = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--check") {
@@ -42,13 +42,16 @@ export function parseMigrateArgs(argv) {
       if (!next || next.startsWith("-")) {
         throw new Error("Missing value for --only argument");
       }
-      only = next;
+      only.push(next);
       i++;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { mode, only };
+  return {
+    mode,
+    only: only.length === 1 ? only[0] : only.length > 1 ? only : null,
+  };
 }
 
 async function acquireAdvisoryLock(
@@ -176,19 +179,22 @@ export async function runMigrations({
     let pending = pendingMigrations(migrationEntries, applied);
 
     if (only) {
-      if (only.includes("/") || only.includes("\\") || only.includes("..")) {
-        throw new Error(
-          `Invalid migration name for --only: path traversal characters are prohibited.`,
-        );
+      const onlyList = Array.isArray(only) ? only : [only];
+      for (const name of onlyList) {
+        if (name.includes("/") || name.includes("\\") || name.includes("..")) {
+          throw new Error(
+            `Invalid migration name for --only: path traversal characters are prohibited.`,
+          );
+        }
+        const found = localMigrations.find((m) => m.name === name);
+        if (!found) {
+          throw new Error(
+            `Specified migration "${name}" not found in local migrations.`,
+          );
+        }
       }
-      const found = localMigrations.find((m) => m.name === only);
-      if (!found) {
-        throw new Error(
-          `Specified migration "${only}" not found in local migrations.`,
-        );
-      }
-      pending = pending.filter((m) => m.name === only);
-      logger.log(`[migrate] restricted to single migration via --only: ${only}`);
+      pending = pending.filter((m) => onlyList.includes(m.name));
+      logger.log(`[migrate] restricted to migrations via --only: ${onlyList.join(", ")}`);
     }
 
     logger.log(
