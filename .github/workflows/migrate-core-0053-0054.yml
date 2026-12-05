@@ -38,6 +38,7 @@ jobs:
             exit 1
           fi
           npm run db:migrate:status
+          npm run db:migrate -- --precheck-0053-0054
 
   apply-and-validate:
     name: "Phase C & D — Controlled Apply & Validation CORE 0053 & 0054"

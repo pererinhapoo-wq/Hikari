@@ -28,19 +28,55 @@ export function getDatabaseHash(value) {
     .slice(0, 12);
 }
 
-export function parseMigrateArgs(argv) {
+export function parseMigrateArgs(argv, availableMigrations = null) {
   let mode = "apply";
   let only = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--check") {
+      if (mode !== "apply") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
+      if (only.length > 0) {
+        throw new Error("Cannot combine --only with --check");
+      }
       mode = "check";
     } else if (arg === "--status") {
+      if (mode !== "apply") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
+      if (only.length > 0) {
+        throw new Error("Cannot combine --only with --status");
+      }
       mode = "status";
+    } else if (arg === "--precheck-0053-0054") {
+      if (mode !== "apply") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
+      if (only.length > 0) {
+        throw new Error("Cannot combine --only with --precheck-0053-0054");
+      }
+      mode = "precheck-0053-0054";
     } else if (arg === "--only") {
+      if (mode !== "apply") {
+        throw new Error(`Cannot combine --only with --${mode}`);
+      }
       const next = argv[i + 1];
       if (!next || next.startsWith("-")) {
         throw new Error("Missing value for --only argument");
+      }
+      if (next.includes("/") || next.includes("\\") || next.includes("..")) {
+        throw new Error(
+          "Invalid migration name for --only: path traversal characters are prohibited.",
+        );
+      }
+      if (only.includes(next)) {
+        throw new Error(`Duplicate --only argument: "${next}"`);
+      }
+      if (availableMigrations && !availableMigrations.includes(next)) {
+        throw new Error(
+          `Specified migration "${next}" not found in local migrations.`,
+        );
       }
       only.push(next);
       i++;
@@ -53,6 +89,89 @@ export function parseMigrateArgs(argv) {
     only: only.length === 1 ? only[0] : only.length > 1 ? only : null,
   };
 }
+
+export function verifyCore00530054Precheck({
+  applied = [],
+  pending = [],
+  migrationEntries = [],
+} = {}) {
+  // 1. 0055 must be registered in history
+  if (!applied.includes("0055_core_block_outbox.sql")) {
+    throw new Error(
+      'Validação fail-closed CORE 0053/0054: migration "0055_core_block_outbox.sql" must be registered in _migrations.',
+    );
+  }
+
+  // 2. No unexpected migrations in history (if migrationEntries provided)
+  if (migrationEntries.length > 0) {
+    const unexpectedHistory = applied.filter(
+      (name) => !migrationEntries.includes(name),
+    );
+    if (unexpectedHistory.length > 0) {
+      throw new Error(
+        `Validação fail-closed CORE 0053/0054: unexpected migration(s) found in history: ${unexpectedHistory.join(", ")}`,
+      );
+    }
+  }
+
+  // 3. No unexpected migrations pending
+  const targetMigrations = [
+    "0053_profile_badges.sql",
+    "0054_profile_blue_verified.sql",
+  ];
+  const unexpectedPending = pending.filter(
+    (name) => !targetMigrations.includes(name),
+  );
+  if (unexpectedPending.length > 0) {
+    throw new Error(
+      `Validação fail-closed CORE 0053/0054: unexpected pending migration(s): ${unexpectedPending.join(", ")}. Execução abortada antes de qualquer DDL.`,
+    );
+  }
+
+  const p53 = pending.includes("0053_profile_badges.sql");
+  const p54 = pending.includes("0054_profile_blue_verified.sql");
+  const a53 = applied.includes("0053_profile_badges.sql");
+  const a54 = applied.includes("0054_profile_blue_verified.sql");
+
+  // Estado A — aplicação necessária: 0055 registrada, 0053 e 0054 pendentes, nenhuma outra pendente
+  const isStateA = p53 && p54 && !a53 && !a54 && pending.length === 2;
+
+  // Estado B — aplicação parcial: 0055 registrada, 0053 aplicada, 0054 pendente, nenhuma outra pendente
+  const isStateB = a53 && p54 && !p53 && !a54 && pending.length === 1;
+
+  // Estado C — já concluído: 0055, 0053 e 0054 registradas, nenhuma pendente
+  const isStateC = a53 && a54 && !p53 && !p54 && pending.length === 0;
+
+  if (isStateA) {
+    return {
+      valid: true,
+      state: "A",
+      description: "Estado A — aplicação necessária: 0053 e 0054 pendentes, 0055 registrada.",
+    };
+  }
+
+  if (isStateB) {
+    return {
+      valid: true,
+      state: "B",
+      description: "Estado B — aplicação parcial: 0053 aplicada, 0054 pendente, 0055 registrada.",
+    };
+  }
+
+  if (isStateC) {
+    return {
+      valid: true,
+      state: "C",
+      description: "Estado C — já concluído: 0053, 0054 e 0055 registradas (nenhuma pendente).",
+    };
+  }
+
+  throw new Error(
+    `Validação fail-closed CORE 0053/0054 falhou: estado do banco não corresponde a nenhum estado permitido (Estado A: 0053 e 0054 pendentes; Estado B: 0053 aplicada e 0054 pendente; Estado C: 0053, 0054 e 0055 registradas). Estado encontrado: pending=[${pending.join(", ")}], applied=[0053: ${a53}, 0054: ${a54}, 0055: true]. Execução abortada antes de qualquer DDL.`,
+  );
+}
+
+export const verifyCore00530054State = verifyCore00530054Precheck;
 
 async function acquireAdvisoryLock(
   client,
@@ -77,11 +196,7 @@ async function acquireAdvisoryLock(
 }
 
 async function releaseAdvisoryLock(client, lockId) {
-  try {
-    await client.query("SELECT pg_advisory_unlock($1::bigint)", [lockId]);
-  } catch (err) {
-    throw err;
-  }
+  await client.query("SELECT pg_advisory_unlock($1::bigint)", [lockId]);
 }
 
 export async function runMigrations({
@@ -178,8 +293,34 @@ export async function runMigrations({
 
     let pending = pendingMigrations(migrationEntries, applied);
 
-    if (only) {
-      const onlyList = Array.isArray(only) ? only : [only];
+    const onlyList = only ? (Array.isArray(only) ? only : [only]) : null;
+    const isTargeting00530054 =
+      mode === "precheck-0053-0054" ||
+      (onlyList &&
+        (onlyList.includes("0053_profile_badges.sql") ||
+          onlyList.includes("0054_profile_blue_verified.sql")));
+
+    if (isTargeting00530054) {
+      // Regra crítica: validar lista COMPLETA de pendências sob o advisory lock antes de filtrar
+      const precheckResult = verifyCore00530054Precheck({
+        applied,
+        pending: pending.map((p) => p.name),
+        migrationEntries,
+      });
+      logger.log(`[migrate] ${precheckResult.description}`);
+
+      if (mode === "precheck-0053-0054") {
+        return {
+          mode,
+          applied,
+          pending: pending.map((p) => p.name),
+          appliedCount: 0,
+          precheckState: precheckResult.state,
+        };
+      }
+    }
+
+    if (onlyList) {
       for (const name of onlyList) {
         if (name.includes("/") || name.includes("\\") || name.includes("..")) {
           throw new Error(
@@ -270,15 +411,21 @@ export async function runMigrations({
       } catch {
         try {
           client.release(true);
-        } catch {}
+        } catch {
+          // Ignore connection destroy failure during lock cleanup.
+        }
       }
     }
     try {
       client.release();
-    } catch {}
+    } catch {
+      // Ignore release failure during pool cleanup.
+    }
     try {
       await pool.end();
-    } catch {}
+    } catch {
+      // Ignore pool termination failure.
+    }
   }
 }
 
