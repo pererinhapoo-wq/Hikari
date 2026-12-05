@@ -1,0 +1,105 @@
+name: "Migrate CORE 0055 — Block Outbox"
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: migrate-core-0055
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pre-check:
+    name: "Phase A — Remote Pre-Check"
+    runs-on: ubuntu-latest
+    environment: core-precheck
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check migration status
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "Error: DATABASE_URL secret is missing or empty."
+            exit 1
+          fi
+          npm run db:migrate:status
+
+  approval:
+    name: "Phase B — Manual Approval Gate"
+    needs: pre-check
+    runs-on: ubuntu-latest
+    environment: production-core
+    timeout-minutes: 4320 # 3 days max approval window
+    steps:
+      - name: Approved for CORE 0055 migration
+        run: echo "Environment approval granted for production CORE."
+
+  apply:
+    name: "Phase C — Controlled Apply CORE 0055"
+    needs: approval
+    runs-on: ubuntu-latest
+    environment: production-core
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply explicit CORE migration 0055 via --only
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "Error: DATABASE_URL secret is missing."
+            exit 1
+          fi
+          npm run db:migrate -- --only 0055_core_block_outbox.sql
+
+  validate:
+    name: "Phase D — Post-Migration Validation"
+    needs: apply
+    runs-on: ubuntu-latest
+    environment: production-core
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify migration status is up-to-date
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          npm run db:migrate:status
+          npm run db:migrate:check

@@ -20,6 +20,7 @@ import {
   executeGetUserRelationship,
   executeGetReceivedFollowRequestsCount,
 } from "@/lib/profile.functions";
+import { verifyGlobalLedgerIntegrity } from "@/lib/social-ledger";
 
 function createQueryRunner(
   executor: Pick<PGlite, "query">,
@@ -108,6 +109,12 @@ async function setupDatabases() {
     );
   `);
 
+  const coreBlockOutboxMigration = fs.readFileSync(
+    path.join(process.cwd(), "migrations/0055_core_block_outbox.sql"),
+    "utf8",
+  );
+  await corePg.exec(coreBlockOutboxMigration);
+
   // Setup SOCIAL schema using migration files
   const migration1 = fs.readFileSync(
     path.join(process.cwd(), "migrations/social/0001_social_follow.sql"),
@@ -117,8 +124,13 @@ async function setupDatabases() {
     path.join(process.cwd(), "migrations/social/0002_social_outbox.sql"),
     "utf8",
   );
+  const migration3 = fs.readFileSync(
+    path.join(process.cwd(), "migrations/social/0003_social_ledger.sql"),
+    "utf8",
+  );
   await socialPg.exec(migration1);
   await socialPg.exec(migration2);
+  await socialPg.exec(migration3);
 
   return {
     corePg,
@@ -337,5 +349,17 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
 
     const isStillFollowing = await socialIsFollowing(socialSql, "user_alice", "user_charlie");
     assert.equal(isStillFollowing, false);
+  });
+
+  await t.test("9. Social Ledger recorded all state transitions and passes global integrity check", async () => {
+    const events = await socialSql<{ eventType: string; aggregateId: string }>`
+      SELECT "eventType", "aggregateId"
+      FROM "social_ledger_events"
+      ORDER BY "id" ASC
+    `;
+    assert.ok(events.length >= 8);
+    const integrity = await verifyGlobalLedgerIntegrity(socialSql);
+    assert.equal(integrity.valid, true);
+    assert.equal(integrity.totalEvents, events.length);
   });
 });

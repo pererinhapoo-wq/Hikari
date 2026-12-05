@@ -6,6 +6,7 @@ import { after, before, describe, it } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import type { Sql } from "@/lib/db";
+import { verifyGlobalLedgerIntegrity } from "@/lib/social-ledger";
 import { pendingMigrations } from "../../scripts/migration-plan.mjs";
 import {
   executeAcceptFollowRequest,
@@ -176,6 +177,18 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
       [allUsers],
     );
     await coreSql.query(
+      `DELETE FROM "core_social_outbox_events"
+       WHERE "blockerId" = ANY($1::text[])
+          OR "blockedId" = ANY($1::text[])`,
+      [allUsers],
+    );
+    await coreSql.query(
+      `DELETE FROM "user_block_generations"
+       WHERE "blockerId" = ANY($1::text[])
+          OR "blockedId" = ANY($1::text[])`,
+      [allUsers],
+    );
+    await coreSql.query(
       `DELETE FROM "user_block"
        WHERE "blockerId" = ANY($1::text[])
           OR "blockedId" = ANY($1::text[])`,
@@ -195,6 +208,12 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     );
 
     await socialSql.query(`DELETE FROM "social_outbox_events"`);
+    await socialSql.query(
+      `DELETE FROM "social_block_fences"
+       WHERE "blockerId" = ANY($1::text[])
+          OR "blockedId" = ANY($1::text[])`,
+      [allUsers],
+    );
     await socialSql.query(
       `DELETE FROM "user_follow_request"
        WHERE "requesterId" = ANY($1::text[])
@@ -838,5 +857,9 @@ describe("Bloqueio e Desbloqueio — Preservação de Relacionamentos de Seguido
     assert.equal(relABFinal.hasPendingRequestFromViewer, false);
     assert.equal(relABFinal.isFollowing, false);
     assert.equal(relABFinal.isFollowedBy, true);
+
+    const ledgerIntegrity = await verifyGlobalLedgerIntegrity(socialSql);
+    assert.equal(ledgerIntegrity.valid, true);
+    assert.ok(ledgerIntegrity.totalEvents > 0);
   });
 });

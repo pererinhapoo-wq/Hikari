@@ -24,7 +24,11 @@ import {
   createEmptyTrackingStatsSummary,
 } from "@/types/profile-tracking";
 import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
-import { getSocialSql } from "@/lib/social-db";
+import {
+  getSocialSql,
+  assertTransactionalSocialOverride,
+  readSocialDatabaseUrl,
+} from "@/lib/social-db";
 import {
   getBlockedUserIds,
   getMutualBlockedUserIds,
@@ -42,14 +46,21 @@ import {
   socialGetSentFollowRequests,
 } from "@/lib/social-queries";
 import {
+  capturePreBlockFollowWatermark,
   socialFollowUser,
   socialUnfollowUser,
   socialCancelFollowRequest,
   socialAcceptFollowRequest,
   socialRejectFollowRequest,
   socialRemoveFollower,
-  socialClearFollowRequestsOnBlock,
+  syncSocialBlockFenceOnUnblock,
 } from "@/lib/social-mutations";
+import {
+  dispatchCoreBlockOutboxEventById,
+  parsePreExistingFollowsFromPayload,
+  recordCoreBlockWithOutboxInCoreTx,
+  recordCoreUnblockInCoreTx,
+} from "@/lib/core-block-outbox";
 import {
   socialOperationIdSchema,
   validateSocialOperationId,
@@ -3768,23 +3779,9 @@ export const blockTargetSchema = z.object({
 });
 
 /**
- * Executa o bloqueio entre usuários coordenando CORE (`user_block` + limpeza de notificações)
- * e SOCIAL (`socialClearFollowRequestsOnBlock` + `social_outbox_events`).
- *
- * NOTA TÉCNICA (ETAPA 1.2 — SOMENTE DOCUMENTAÇÃO PARA FUTURA RECONCILIAÇÃO CORE × SOCIAL):
- * - Como CORE (`DATABASE_URL`) e SOCIAL (`DATABASE_URL_SOCIAL`) residem em bancos Neon
- *   independentes sem 2PC, esta chamada ainda possui duas escritas separadas: primeiro CORE
- *   persiste `user_block`, depois SOCIAL limpa solicitações pendentes com `operationId`.
- * - Caso ocorra falha parcial (CORE grava `user_block` e SOCIAL falha temporariamente) e o
- *   cliente realize retry com o mesmo `operationId`, a limpeza no SOCIAL será concluída sem
- *   duplicar eventos na `social_outbox_events`.
- * - Para a futura etapa de reconciliação durável CORE × SOCIAL (sem implementação nesta etapa):
- *   o cenário crítico `block -> unblock -> re-block -> delayed retry do primeiro block` exige
- *   correlação causal por `blockEventId` / época monotônica do bloqueio no CORE (e checkpoint/ledger
- *   correspondente). Assim, um retry atrasado ou evento tardio referente ao primeiro bloqueio
- *   (`blockEventId_1` / época 1) será reconhecido como obsoleto diante do desbloqueio intermediário
- *   ou do segundo bloqueio (`blockEventId_2` / época 2), impedindo que um retry antigo altere
- *   ou invalide o estado social pertencente a um ciclo posterior.
+ * Executa o bloqueio entre usuários coordenando CORE (`user_block` + `user_block_generations`
+ * + limpeza de notificações + outbox durável `core_social_outbox_events`) e SOCIAL
+ * (`socialClearFollowRequestsOnBlock` -> `social_ledger_events` + `social_outbox_events`).
  */
 export async function executeBlockUser(
   sql: Sql,
@@ -3793,6 +3790,7 @@ export async function executeBlockUser(
   socialSqlOverride?: Sql,
   operationId?: string,
 ) {
+  assertTransactionalSocialOverride(socialSqlOverride);
   const validatedOperationId = validateSocialOperationId(
     operationId,
     "operationId",
@@ -3802,40 +3800,39 @@ export async function executeBlockUser(
     throw new Error("Você não pode bloquear a si próprio.");
   }
 
-  // 1. Validar a existência do usuário de destino
+  // 1. Validar a existência do usuário de destino no CORE e obter cliente SOCIAL
   const userCheck = await sql<{ id: string }>`
     select "id" from "user" where "id" = ${targetId} limit 1
   `;
   if (!userCheck[0]) {
     throw new Error("Usuário alvo não encontrado.");
   }
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
 
-  // 2. Inserir bloqueio de forma atômica
-  await sql`
-    insert into "user_block" ("blockerId", "blockedId", "createdAt")
-    values (${blockerId}, ${targetId}, current_timestamp)
-    on conflict ("blockerId", "blockedId") do nothing
-  `;
-
-  // 3. Preservar vínculos legítimos em "user_follow" durante o bloqueio:
-  //    a visibilidade e as interações ficam suspensas pelas consultas e guards de "user_block"
-  //    enquanto o bloqueio estiver ativo, voltando automaticamente se o bloqueio for removido.
-
-  // 4. Remover solicitações pendentes nas duas direções no SOCIAL de forma transacional + outbox
-  await socialClearFollowRequestsOnBlock({
+  // 2. Capturar watermark MVCC (read-only sem lock) dos follows comprometidos no SOCIAL
+  //    antes de persistir o bloqueio no CORE.
+  const preExistingFollows = await capturePreBlockFollowWatermark(
+    socialSql,
     blockerId,
-    targetUserId: targetId,
+    targetId,
+  );
+
+  // 3. Transação CORE: grava `user_block`, incrementa `user_block_generations`,
+  //    limpa notificações mútuas e registra evento durável na `core_social_outbox_events`.
+  const { event } = await recordCoreBlockWithOutboxInCoreTx(sql, {
+    blockerId,
+    targetId,
     operationId: validatedOperationId,
-    coreSqlOverride: sql,
-    socialSqlOverride,
+    preExistingFollows,
   });
 
-  // 5. Remover notificações mútuas para evitar resíduos visuais
-  await sql`
-    delete from "notification"
-    where ("userId" = ${blockerId} and "actorId" = ${targetId})
-       or ("userId" = ${targetId} and "actorId" = ${blockerId})
-  `;
+  // 4. Despacha imediatamente o evento do outbox CORE -> SOCIAL (propagando erros no
+  //    caminho síncrono enquanto a tentativa durável permanece salva no CORE para retry/cron).
+  await dispatchCoreBlockOutboxEventById(event.id, {
+    coreSqlOverride: sql,
+    socialSqlOverride: socialSql,
+    throwOnError: true,
+  });
 
   return {
     success: true,
@@ -3843,17 +3840,57 @@ export async function executeBlockUser(
   };
 }
 
-export async function executeUnblockUser(sql: Sql, blockerId: string, targetId: string) {
+export async function executeUnblockUser(
+  sql: Sql,
+  blockerId: string,
+  targetId: string,
+  socialSqlOverride?: Sql,
+) {
+  assertTransactionalSocialOverride(socialSqlOverride);
   if (blockerId === targetId) {
     throw new Error("Operação inválida.");
   }
 
-  // Somente o proprietário do bloqueio (blockerId) pode removê-lo
-  await sql`
-    delete from "user_block"
-    where "blockerId" = ${blockerId}
-      and "blockedId" = ${targetId}
-  `;
+  // Remove `user_block` e marca `user_block_generations.active = false` sem resetar a geração monotônica
+  const unblockState = await recordCoreUnblockInCoreTx(sql, {
+    blockerId,
+    targetId,
+  });
+
+  // Propagação best-effort para social_block_fences no SOCIAL (fallback seguro mantido
+  // via revalidação CORE dentro da transação SOCIAL + reconciliador)
+  if (
+    unblockState.generation > 0 &&
+    (socialSqlOverride !== undefined || readSocialDatabaseUrl() !== undefined)
+  ) {
+    try {
+      const pendingRows = await sql<{ payload: unknown }>`
+        SELECT "payload"
+        FROM "core_social_outbox_events"
+        WHERE "blockerId" = ${blockerId.trim()}
+          AND "blockedId" = ${targetId.trim()}
+          AND "blockGeneration" = ${unblockState.generation}
+          AND "status" IN ('pending', 'failed', 'processing')
+        ORDER BY "createdAt" DESC
+        LIMIT 1
+      `;
+      const pendingPreExistingFollows = pendingRows[0]
+        ? parsePreExistingFollowsFromPayload(pendingRows[0].payload)
+        : undefined;
+
+      await syncSocialBlockFenceOnUnblock({
+        blockerId,
+        targetUserId: targetId,
+        blockGeneration: unblockState.generation,
+        pendingPreExistingFollows,
+        coreSqlOverride: sql,
+        socialSqlOverride,
+      });
+    } catch {
+      // Non-fatal: a checagem CORE in-tx em socialFollowUser/socialAcceptFollowRequest/socialClearFollowRequestsOnBlock
+      // continua sendo a verdade autoritativa caso o SOCIAL esteja temporariamente indisponível.
+    }
+  }
 
   return {
     success: true,

@@ -414,14 +414,14 @@ test("Etapa 1 — Outbox rejeita colisão de dedupKey com conteúdo incompatíve
     (err) => err instanceof SocialOutboxConflictError,
   );
 
-  // Divergent payload
+  // Divergent semantic payload
   await assert.rejects(
     () =>
       recordSocialOutboxEvent(socialSql, {
         eventType: "new_follower",
         actorId: "user-1",
         targetUserId: "user-2",
-        payload: { actorName: "Malice" },
+        payload: { actorName: "Alice", reason: "conflicting_semantic_reason" },
         dedupKey: "dedup:strict",
       }),
     (err) => err instanceof SocialOutboxConflictError,
@@ -446,4 +446,39 @@ test("Etapa 1 — Outbox rejeita colisão de dedupKey com conteúdo incompatíve
   assert.equal(persisted.targetUserId, "user-2");
   assert.deepEqual(persisted.payload, { actorName: "Alice" });
   assert.equal(persisted.status, "pending");
+});
+
+test("Etapa 1.3 — Mudança apenas em metadados mutáveis de apresentação (actorName/displayName/nick/avatarUrl) é idempotente", async () => {
+  const socialPglite = new PGlite();
+  await setupSocialDb(socialPglite);
+  const socialSql = createPgliteSql(socialPglite, socialPglite);
+
+  const first = await recordSocialOutboxEvent(socialSql, {
+    eventType: "new_follower",
+    actorId: "user-1",
+    targetUserId: "user-2",
+    payload: {
+      actorName: "Alice Antiga",
+      nick: "alice_old",
+      avatarUrl: "https://cdn.example/1.png",
+      source: "profile_card",
+    },
+    dedupKey: "dedup:presentation-meta",
+  });
+
+  const retry = await recordSocialOutboxEvent(socialSql, {
+    eventType: "new_follower",
+    actorId: "user-1",
+    targetUserId: "user-2",
+    payload: {
+      actorName: "Alice Nova",
+      displayName: "Alice Atualizada",
+      nick: "alice_new",
+      avatarUrl: "https://cdn.example/2.png",
+      source: "profile_card",
+    },
+    dedupKey: "dedup:presentation-meta",
+  });
+
+  assert.equal(retry.id, first.id);
 });

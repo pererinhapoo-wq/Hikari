@@ -4,7 +4,7 @@
  * Independent Social Database Migrator (`scripts/migrate-social.mjs`).
  * Uses exclusively `DATABASE_URL_SOCIAL` (no fallback to `DATABASE_URL`).
  * Tracks applied migrations in `_social_migrations`.
- * Applies migrations from `migrations/social/`.
+ * Includes session-level PostgreSQL advisory locks for true mutual exclusion.
  */
 
 import { readdir, readFile } from "node:fs/promises";
@@ -14,6 +14,10 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import pg from "pg";
 import { pendingMigrations } from "./migration-plan.mjs";
+
+export const SOCIAL_ADVISORY_LOCK_ID = "884192038472";
+export const ADVISORY_LOCK_TIMEOUT_MS = 60000;
+export const ADVISORY_LOCK_POLL_INTERVAL_MS = 1000;
 
 function getDatabaseHash(value) {
   if (!value || !String(value).trim()) {
@@ -25,11 +29,43 @@ function getDatabaseHash(value) {
     .slice(0, 12);
 }
 
+async function acquireAdvisoryLock(
+  client,
+  lockId,
+  timeoutMs = ADVISORY_LOCK_TIMEOUT_MS,
+  pollIntervalMs = ADVISORY_LOCK_POLL_INTERVAL_MS,
+) {
+  const start = Date.now();
+  while (true) {
+    const res = await client.query(
+      "SELECT pg_try_advisory_lock($1::bigint) AS acquired",
+      [lockId],
+    );
+    if (res.rows[0]?.acquired) {
+      return true;
+    }
+    if (Date.now() - start >= timeoutMs) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+}
+
+async function releaseAdvisoryLock(client, lockId) {
+  try {
+    await client.query("SELECT pg_advisory_unlock($1::bigint)", [lockId]);
+  } catch (err) {
+    throw err;
+  }
+}
+
 export async function runSocialMigrations({
   databaseUrl = process.env.DATABASE_URL_SOCIAL,
   migrationsDir,
   mode = "apply",
   logger = console,
+  lockId = SOCIAL_ADVISORY_LOCK_ID,
+  timeoutMs = ADVISORY_LOCK_TIMEOUT_MS,
 } = {}) {
   const cleanUrl = typeof databaseUrl === "string" ? databaseUrl.trim() : "";
   logger.log(`[social-migrate] mode: ${mode}`);
@@ -60,8 +96,19 @@ export async function runSocialMigrations({
     connectionTimeoutMillis: 10000,
   });
   const client = await pool.connect();
+  let lockAcquired = false;
 
   try {
+    logger.log("[social-migrate] acquiring advisory lock for SOCIAL...");
+    const acquired = await acquireAdvisoryLock(client, lockId, timeoutMs);
+    if (!acquired) {
+      throw new Error(
+        "BLOQUEIO: Não foi possível adquirir o advisory lock do migrator SOCIAL dentro do tempo limite de 60 segundos.",
+      );
+    }
+    lockAcquired = true;
+    logger.log("[social-migrate] advisory lock acquired successfully.");
+
     let applied = [];
     if (mode === "apply") {
       await client.query(
@@ -138,8 +185,21 @@ export async function runSocialMigrations({
       appliedCount: count,
     };
   } finally {
-    client.release();
-    await pool.end();
+    if (lockAcquired) {
+      try {
+        await releaseAdvisoryLock(client, lockId);
+      } catch {
+        try {
+          client.release(true);
+        } catch {}
+      }
+    }
+    try {
+      client.release();
+    } catch {}
+    try {
+      await pool.end();
+    } catch {}
   }
 }
 

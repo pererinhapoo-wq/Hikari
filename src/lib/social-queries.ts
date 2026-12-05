@@ -1,6 +1,4 @@
 import type { Sql } from "@/lib/db";
-import { getSql } from "@/lib/db";
-import { getSocialSql } from "@/lib/social-db";
 
 export interface HydratedProfileData {
   userId: string;

@@ -2,14 +2,7 @@
 
 /**
  * Explicit database migrator & schema state verifier (node-postgres, `pg`).
- *
- * Decoupled from `npm run build`: must be invoked explicitly via
- * `npm run db:migrate`, `npm run db:migrate:status`, or `npm run db:migrate:check`.
- *
- * Guarantees:
- * - Never claims there are no pending migrations without verifying the real DB.
- * - Never swallows connection/quota errors (e.g. Neon code 53000) as success.
- * - Preserves `_migrations` history and applies each pending `.sql` atomically.
+ * Includes session-level PostgreSQL advisory locks for true mutual exclusion.
  */
 
 import { readdir, readFile } from "node:fs/promises";
@@ -19,6 +12,10 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import pg from "pg";
 import { pendingMigrations } from "./migration-plan.mjs";
+
+export const CORE_ADVISORY_LOCK_ID = "884192038471";
+export const ADVISORY_LOCK_TIMEOUT_MS = 60000;
+export const ADVISORY_LOCK_POLL_INTERVAL_MS = 1000;
 
 export function getDatabaseHash(value) {
   if (!value || !String(value).trim()) {
@@ -33,22 +30,62 @@ export function getDatabaseHash(value) {
 
 export function parseMigrateArgs(argv) {
   let mode = "apply";
-  for (const arg of argv) {
+  let only = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === "--check") {
       mode = "check";
     } else if (arg === "--status") {
       mode = "status";
+    } else if (arg === "--only") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("Missing value for --only argument");
+      }
+      only = next;
+      i++;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { mode };
+  return { mode, only };
+}
+
+async function acquireAdvisoryLock(
+  client,
+  lockId,
+  timeoutMs = ADVISORY_LOCK_TIMEOUT_MS,
+  pollIntervalMs = ADVISORY_LOCK_POLL_INTERVAL_MS,
+) {
+  const start = Date.now();
+  while (true) {
+    const res = await client.query(
+      "SELECT pg_try_advisory_lock($1::bigint) AS acquired",
+      [lockId],
+    );
+    if (res.rows[0]?.acquired) {
+      return true;
+    }
+    if (Date.now() - start >= timeoutMs) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+}
+
+async function releaseAdvisoryLock(client, lockId) {
+  try {
+    await client.query("SELECT pg_advisory_unlock($1::bigint)", [lockId]);
+  } catch (err) {
+    throw err;
+  }
 }
 
 export async function runMigrations({
   databaseUrl,
   migrationsDir,
   mode = "apply",
+  only = null,
   createPool = (url) =>
     new pg.Pool({
       connectionString: url,
@@ -56,9 +93,14 @@ export async function runMigrations({
       connectionTimeoutMillis: 10000,
     }),
   logger = console,
+  lockId = CORE_ADVISORY_LOCK_ID,
+  timeoutMs = ADVISORY_LOCK_TIMEOUT_MS,
 } = {}) {
   const cleanUrl = typeof databaseUrl === "string" ? databaseUrl.trim() : "";
   logger.log(`[migrate] mode: ${mode}`);
+  if (only) {
+    logger.log(`[migrate] only: ${only}`);
+  }
   logger.log(`[migrate] database hash: ${getDatabaseHash(cleanUrl)}`);
 
   if (!cleanUrl) {
@@ -88,8 +130,20 @@ export async function runMigrations({
 
   const pool = createPool(cleanUrl);
   const client = await pool.connect();
+  let lockAcquired = false;
 
   try {
+    // 1. Acquire advisory lock BEFORE querying or creating history table
+    logger.log("[migrate] acquiring advisory lock for CORE...");
+    const acquired = await acquireAdvisoryLock(client, lockId, timeoutMs);
+    if (!acquired) {
+      throw new Error(
+        "BLOQUEIO: Não foi possível adquirir o advisory lock do migrator CORE dentro do tempo limite de 60 segundos.",
+      );
+    }
+    lockAcquired = true;
+    logger.log("[migrate] advisory lock acquired successfully.");
+
     let applied = [];
     if (mode === "apply") {
       await client.query(
@@ -119,7 +173,24 @@ export async function runMigrations({
 
     logger.log("[migrate] migrations already registered:", applied);
 
-    const pending = pendingMigrations(migrationEntries, applied);
+    let pending = pendingMigrations(migrationEntries, applied);
+
+    if (only) {
+      if (only.includes("/") || only.includes("\\") || only.includes("..")) {
+        throw new Error(
+          `Invalid migration name for --only: path traversal characters are prohibited.`,
+        );
+      }
+      const found = localMigrations.find((m) => m.name === only);
+      if (!found) {
+        throw new Error(
+          `Specified migration "${only}" not found in local migrations.`,
+        );
+      }
+      pending = pending.filter((m) => m.name === only);
+      logger.log(`[migrate] restricted to single migration via --only: ${only}`);
+    }
+
     logger.log(
       "[migrate] migrations pending after database check:",
       pending.map(({ name }) => name),
@@ -183,8 +254,21 @@ export async function runMigrations({
       appliedCount: count,
     };
   } finally {
-    client.release();
-    await pool.end();
+    if (lockAcquired) {
+      try {
+        await releaseAdvisoryLock(client, lockId);
+      } catch {
+        try {
+          client.release(true);
+        } catch {}
+      }
+    }
+    try {
+      client.release();
+    } catch {}
+    try {
+      await pool.end();
+    } catch {}
   }
 }
 
@@ -204,12 +288,13 @@ if (isMainModule(import.meta.url)) {
     "..",
     "migrations",
   );
-  const { mode } = parseMigrateArgs(process.argv.slice(2));
+  const { mode, only } = parseMigrateArgs(process.argv.slice(2));
 
   runMigrations({
     databaseUrl: process.env.DATABASE_URL,
     migrationsDir,
     mode,
+    only,
   }).catch((err) => {
     console.error("[migrate] failed:", err?.message || err);
 

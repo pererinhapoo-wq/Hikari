@@ -1,26 +1,41 @@
 import type { Sql } from "@/lib/db";
 import { getSql } from "@/lib/db";
-import { getSocialSql } from "@/lib/social-db";
+import {
+  assertTransactionalSocialOverride,
+  getSocialSql,
+  withSocialTransaction,
+} from "@/lib/social-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
 import {
+  acquireSocialOperationAdvisoryLock,
   buildSocialOperationDedupKey,
   socialFollowUser,
   socialUnfollowUser,
   socialCancelFollowRequest,
+  SocialMutationError,
+  type FollowMutationResult,
+  type SocialPostCommitEffects,
 } from "@/lib/social-mutations";
 import {
+  dispatchSocialOutboxEventImmediately,
   SocialOutboxConflictError,
+  sanitizeSocialErrorMessage,
 } from "@/lib/social-outbox";
-import { sanitizeSocialErrorMessage } from "@/lib/social-outbox";
 import {
   SocialOperationIdValidationError,
   validateSocialOperationId,
 } from "@/lib/social-operation-id";
-import { SocialMutationError } from "@/lib/social-mutations";
+import {
+  deriveScopedLedgerOperationId,
+  findSocialOperationById,
+  formatRelationshipAggregateId,
+  lockSocialAggregatesInTx,
+  SocialLedgerValidationError,
+} from "@/lib/social-ledger";
 import { socialIsFollowing } from "@/lib/social-queries";
 
 export interface ProfileFollowHttpDeps {
@@ -35,6 +50,7 @@ type ExplicitFollowAction = "follow" | "unfollow" | "cancel_request";
 function resolveFollowActionFromExistingOutbox(params: {
   explicitAction: ExplicitFollowAction | "";
   existingKeys: Set<string>;
+  existingOperationType?: string | null;
   kFollowPublic: string;
   kFollowPrivate: string;
   kUnfollowRel: string;
@@ -43,11 +59,15 @@ function resolveFollowActionFromExistingOutbox(params: {
 }): ExplicitFollowAction | "" {
   const hasFollow =
     params.existingKeys.has(params.kFollowPublic) ||
-    params.existingKeys.has(params.kFollowPrivate);
+    params.existingKeys.has(params.kFollowPrivate) ||
+    params.existingOperationType === "follow";
   const hasUnfollow =
     params.existingKeys.has(params.kUnfollowRel) ||
-    params.existingKeys.has(params.kUnfollowCancel);
-  const hasCancelReq = params.existingKeys.has(params.kCancelReq);
+    params.existingKeys.has(params.kUnfollowCancel) ||
+    params.existingOperationType === "unfollow";
+  const hasCancelReq =
+    params.existingKeys.has(params.kCancelReq) ||
+    params.existingOperationType === "cancel_request";
 
   if (params.explicitAction === "follow") {
     if (hasUnfollow || hasCancelReq) {
@@ -189,160 +209,187 @@ export async function executeProfileFollowHttpRequest(
       );
     }
 
+    assertTransactionalSocialOverride(deps.socialSqlOverride);
     const socialSql = deps.socialSqlOverride ?? (await getSocialSql());
-    let resolvedAction: ExplicitFollowAction | "" =
-      rawAction as ExplicitFollowAction | "";
+    const explicitAction = rawAction as ExplicitFollowAction | "";
 
-    if (operationId !== undefined) {
-      const opSuffix = `:op:${operationId}`;
-      const crossTargetReuse = await socialSql<{ dedupKey: string }>`
-        SELECT "dedupKey"
-        FROM "social_outbox_events"
-        WHERE "actorId" = ${viewerId}
-          AND "targetUserId" <> ${targetUserId}
-          AND right("dedupKey", ${opSuffix.length}) = ${opSuffix}
-        LIMIT 1
-      `;
-      if (crossTargetReuse.length > 0) {
-        return Response.json(
-          { error: "Idempotency-Key já utilizado para outro destinatário." },
-          { status: 409 },
-        );
-      }
+    const postCommit: SocialPostCommitEffects = {
+      outboxEventIds: [],
+      deleteNotifications: [],
+    };
 
-      const kFollowPublic = buildSocialOperationDedupKey({
-        operation: "follow_public",
-        actorId: viewerId,
-        targetUserId,
-        operationId,
-      })!;
-      const kFollowPrivate = buildSocialOperationDedupKey({
-        operation: "follow_private",
-        actorId: viewerId,
-        targetUserId,
-        operationId,
-      })!;
-      const kUnfollowRel = buildSocialOperationDedupKey({
-        operation: "unfollow_relationship",
-        actorId: viewerId,
-        targetUserId,
-        operationId,
-      })!;
-      const kUnfollowCancel = buildSocialOperationDedupKey({
-        operation: "unfollow_cancel_request",
-        actorId: viewerId,
-        targetUserId,
-        operationId,
-      })!;
-      const kCancelReq = buildSocialOperationDedupKey({
-        operation: "cancel_request",
-        actorId: viewerId,
-        targetUserId,
-        operationId,
-      })!;
+    const res: FollowMutationResult = await withSocialTransaction(
+      async (tx) => {
+        let resolvedAction: ExplicitFollowAction | "" = explicitAction;
 
-      const existingRows = await socialSql<{ dedupKey: string }>`
-        SELECT "dedupKey"
-        FROM "social_outbox_events"
-        WHERE "dedupKey" IN (
-          ${kFollowPublic},
-          ${kFollowPrivate},
-          ${kUnfollowRel},
-          ${kUnfollowCancel},
-          ${kCancelReq}
-        )
-      `;
-      const existingKeys = new Set(existingRows.map((row) => row.dedupKey));
+        if (operationId !== undefined) {
+          await acquireSocialOperationAdvisoryLock(tx, viewerId, operationId);
 
-      resolvedAction = resolveFollowActionFromExistingOutbox({
-        explicitAction: resolvedAction,
-        existingKeys,
-        kFollowPublic,
-        kFollowPrivate,
-        kUnfollowRel,
-        kUnfollowCancel,
-        kCancelReq,
-      });
-    }
+          const scopedOpId = deriveScopedLedgerOperationId(
+            viewerId,
+            operationId,
+          );
+          const existingOp = await findSocialOperationById(tx, scopedOpId);
+          if (existingOp) {
+            const storedTarget =
+              typeof existingOp.resultSummary?.targetUserId === "string"
+                ? existingOp.resultSummary.targetUserId
+                : null;
+            if (storedTarget && storedTarget !== targetUserId) {
+              throw new SocialOutboxConflictError(
+                scopedOpId,
+                "Idempotency-Key já utilizado para outro destinatário.",
+              );
+            }
+          }
 
-    if (resolvedAction === "cancel_request") {
-      const res = await socialCancelFollowRequest({
-        viewerId,
-        targetUserId,
-        operationId,
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-      return Response.json({
-        status: res.status,
-        following: res.following,
-        hasPendingRequest: res.hasPendingRequest,
-        followersCount: res.followersCount,
-      });
-    }
+          const opSuffix = `:op:${operationId}`;
+          const crossTargetReuse = await tx<{ dedupKey: string }>`
+            SELECT "dedupKey"
+            FROM "social_outbox_events"
+            WHERE "actorId" = ${viewerId}
+              AND "targetUserId" <> ${targetUserId}
+              AND right("dedupKey", ${opSuffix.length}) = ${opSuffix}
+            LIMIT 1
+          `;
+          if (crossTargetReuse.length > 0) {
+            throw new SocialOutboxConflictError(
+              crossTargetReuse[0].dedupKey,
+              "Idempotency-Key já utilizado para outro destinatário.",
+            );
+          }
 
-    if (resolvedAction === "unfollow") {
-      const res = await socialUnfollowUser({
-        viewerId,
-        targetUserId,
-        operationId,
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-      return Response.json({
-        status: res.status,
-        following: res.following,
-        hasPendingRequest: res.hasPendingRequest,
-        followersCount: res.followersCount,
-      });
-    }
+          const kFollowPublic = buildSocialOperationDedupKey({
+            operation: "follow_public",
+            actorId: viewerId,
+            targetUserId,
+            operationId,
+          })!;
+          const kFollowPrivate = buildSocialOperationDedupKey({
+            operation: "follow_private",
+            actorId: viewerId,
+            targetUserId,
+            operationId,
+          })!;
+          const kUnfollowRel = buildSocialOperationDedupKey({
+            operation: "unfollow_relationship",
+            actorId: viewerId,
+            targetUserId,
+            operationId,
+          })!;
+          const kUnfollowCancel = buildSocialOperationDedupKey({
+            operation: "unfollow_cancel_request",
+            actorId: viewerId,
+            targetUserId,
+            operationId,
+          })!;
+          const kCancelReq = buildSocialOperationDedupKey({
+            operation: "cancel_request",
+            actorId: viewerId,
+            targetUserId,
+            operationId,
+          })!;
 
-    if (resolvedAction === "follow") {
-      const res = await socialFollowUser({
-        viewerId,
-        targetUserId,
-        operationId,
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-      return Response.json({
-        status: res.status,
-        following: res.following,
-        hasPendingRequest: res.hasPendingRequest,
-        followersCount: res.followersCount,
-      });
-    }
+          const existingRows = await tx<{ dedupKey: string }>`
+            SELECT "dedupKey"
+            FROM "social_outbox_events"
+            WHERE "dedupKey" IN (
+              ${kFollowPublic},
+              ${kFollowPrivate},
+              ${kUnfollowRel},
+              ${kUnfollowCancel},
+              ${kCancelReq}
+            )
+          `;
+          const existingKeys = new Set(existingRows.map((row) => row.dedupKey));
 
-    // Modo toggle sem histórico prévio para esse Idempotency-Key
-    const isCurrentlyFollowing = await socialIsFollowing(
+          resolvedAction = resolveFollowActionFromExistingOutbox({
+            explicitAction: resolvedAction,
+            existingKeys,
+            existingOperationType: existingOp?.operationType ?? null,
+            kFollowPublic,
+            kFollowPrivate,
+            kUnfollowRel,
+            kUnfollowCancel,
+            kCancelReq,
+          });
+        }
+
+        if (resolvedAction === "") {
+          // Lock explícito do agregado ANTES de decidir a direção do toggle dentro da mesma transação
+          await lockSocialAggregatesInTx(tx, [
+            formatRelationshipAggregateId(viewerId, targetUserId),
+          ]);
+          const isCurrentlyFollowing = await socialIsFollowing(
+            tx,
+            viewerId,
+            targetUserId,
+          );
+          resolvedAction = isCurrentlyFollowing ? "unfollow" : "follow";
+        }
+
+        if (resolvedAction === "cancel_request") {
+          return socialCancelFollowRequest({
+            viewerId,
+            targetUserId,
+            operationId,
+            coreSqlOverride: coreSql,
+            socialSqlOverride: socialSql,
+            _socialTx: tx,
+            _postCommitCollector: postCommit,
+          });
+        }
+
+        if (resolvedAction === "unfollow") {
+          return socialUnfollowUser({
+            viewerId,
+            targetUserId,
+            operationId,
+            coreSqlOverride: coreSql,
+            socialSqlOverride: socialSql,
+            _socialTx: tx,
+            _postCommitCollector: postCommit,
+          });
+        }
+
+        return socialFollowUser({
+          viewerId,
+          targetUserId,
+          operationId,
+          coreSqlOverride: coreSql,
+          socialSqlOverride: socialSql,
+          _socialTx: tx,
+          _postCommitCollector: postCommit,
+        });
+      },
       socialSql,
-      viewerId,
-      targetUserId,
     );
 
-    if (isCurrentlyFollowing) {
-      const res = await socialUnfollowUser({
-        viewerId,
-        targetUserId,
-        operationId,
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-      return Response.json({
-        status: res.status,
-        following: res.following,
-        hasPendingRequest: res.hasPendingRequest,
-        followersCount: res.followersCount,
-      });
+    // Efeitos pós-commit no CORE (somente após commit confirmado da transação SOCIAL)
+    for (const outboxEventId of postCommit.outboxEventIds) {
+      try {
+        await dispatchSocialOutboxEventImmediately(outboxEventId, {
+          coreSqlOverride: coreSql,
+          socialSqlOverride: socialSql,
+        });
+      } catch {
+        // Non-fatal: background cron will retry
+      }
     }
 
-    const res = await socialFollowUser({
-      viewerId,
-      targetUserId,
-      operationId,
-      coreSqlOverride: coreSql,
-      socialSqlOverride: socialSql,
-    });
+    for (const notif of postCommit.deleteNotifications) {
+      if (notif.types.length === 0) continue;
+      try {
+        await coreSql`
+          DELETE FROM "notification"
+          WHERE "userId" = ${notif.userId}
+            AND "actorId" = ${notif.actorId}
+            AND "type" = ANY(${notif.types}::text[])
+        `;
+      } catch {
+        // Non-fatal
+      }
+    }
 
     return Response.json({
       status: res.status,
@@ -351,7 +398,10 @@ export async function executeProfileFollowHttpRequest(
       followersCount: res.followersCount,
     });
   } catch (error) {
-    if (error instanceof SocialOperationIdValidationError) {
+    if (
+      error instanceof SocialOperationIdValidationError ||
+      error instanceof SocialLedgerValidationError
+    ) {
       return Response.json({ error: error.message }, { status: 400 });
     }
     if (error instanceof SocialOutboxConflictError) {

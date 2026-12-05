@@ -24,11 +24,13 @@ function makeTempMigrations(files) {
   return dir;
 }
 
-test("parseMigrateArgs parses apply, check, and status modes", () => {
-  assert.deepEqual(parseMigrateArgs([]), { mode: "apply" });
-  assert.deepEqual(parseMigrateArgs(["--check"]), { mode: "check" });
-  assert.deepEqual(parseMigrateArgs(["--status"]), { mode: "status" });
+test("parseMigrateArgs parses apply, check, status, and --only modes", () => {
+  assert.deepEqual(parseMigrateArgs([]), { mode: "apply", only: null });
+  assert.deepEqual(parseMigrateArgs(["--check"]), { mode: "check", only: null });
+  assert.deepEqual(parseMigrateArgs(["--status"]), { mode: "status", only: null });
+  assert.deepEqual(parseMigrateArgs(["--only", "0055_core_block_outbox.sql"]), { mode: "apply", only: "0055_core_block_outbox.sql" });
   assert.throws(() => parseMigrateArgs(["--unknown"]), /Unknown argument/);
+  assert.throws(() => parseMigrateArgs(["--only"]), /Missing value for --only/);
 });
 
 test("getDatabaseHash never exposes the raw connection string", () => {
@@ -100,6 +102,12 @@ test("check mode rejects when pending migrations exist and succeeds when up to d
         connect: async () => ({
           query: async (sql) => {
             queries.push(sql);
+            if (sql.includes("pg_try_advisory_lock")) {
+              return { rows: [{ acquired: true }] };
+            }
+            if (sql.includes("pg_advisory_unlock")) {
+              return { rows: [] };
+            }
             if (sql.includes("to_regclass")) {
               return { rows: [{ table_name: "_migrations" }] };
             }
@@ -159,6 +167,12 @@ test("apply mode preserves existing _migrations and applies only pending migrati
       connect: async () => ({
         query: async (sql, params) => {
           executed.push({ sql: sql.trim(), params });
+          if (sql.includes("pg_try_advisory_lock")) {
+            return { rows: [{ acquired: true }] };
+          }
+          if (sql.includes("pg_advisory_unlock")) {
+            return { rows: [] };
+          }
           if (sql.includes("SELECT name FROM _migrations")) {
             return { rows: appliedInDb.map((name) => ({ name })) };
           }
@@ -181,3 +195,147 @@ test("apply mode preserves existing _migrations and applies only pending migrati
   assert.ok(executed.some((e) => e.sql === "COMMIT"));
   assert.ok(!executed.some((e) => e.sql === "CREATE TABLE t1 (id int);"));
 });
+
+test("runMigrations acquires advisory lock before history query and releases it on success", async () => {
+  const dir = makeTempMigrations({ "0001_init.sql": "SELECT 1;" });
+  const queries = [];
+
+  await runMigrations({
+    databaseUrl: "postgres://user:pass@host/db",
+    migrationsDir: dir,
+    mode: "apply",
+    logger: noopLogger(),
+    createPool: () => ({
+      connect: async () => ({
+        query: async (sql) => {
+          queries.push(sql);
+          if (sql.includes("pg_try_advisory_lock")) {
+            return { rows: [{ acquired: true }] };
+          }
+          if (sql.includes("pg_advisory_unlock")) {
+            return { rows: [] };
+          }
+          if (sql.includes("SELECT name FROM _migrations")) {
+            return { rows: [] };
+          }
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      end: async () => {},
+    }),
+  });
+
+  const lockIdx = queries.findIndex((q) => q.includes("pg_try_advisory_lock"));
+  const historyIdx = queries.findIndex((q) => q.includes("_migrations"));
+  const unlockIdx = queries.findIndex((q) => q.includes("pg_advisory_unlock"));
+
+  assert.ok(lockIdx >= 0);
+  assert.ok(historyIdx >= 0);
+  assert.ok(unlockIdx >= 0);
+  assert.ok(lockIdx < historyIdx, "Advisory lock must be acquired before querying history");
+  assert.ok(historyIdx < unlockIdx, "History query must happen before unlocking");
+});
+
+test("runMigrations throws timeout error when advisory lock cannot be acquired", async () => {
+  const dir = makeTempMigrations({ "0001_init.sql": "SELECT 1;" });
+
+  await assert.rejects(
+    runMigrations({
+      databaseUrl: "postgres://user:pass@host/db",
+      migrationsDir: dir,
+      mode: "apply",
+      logger: noopLogger(),
+      timeoutMs: 50,
+      createPool: () => ({
+        connect: async () => ({
+          query: async (sql) => {
+            if (sql.includes("pg_try_advisory_lock")) {
+              return { rows: [{ acquired: false }] };
+            }
+            return { rows: [] };
+          },
+          release: () => {},
+        }),
+        end: async () => {},
+      }),
+    }),
+    /Não foi possível adquirir o advisory lock/,
+  );
+});
+
+test("runMigrations with --only rejects path traversal and non-existent migrations", async () => {
+  const dir = makeTempMigrations({ "0001_init.sql": "SELECT 1;" });
+
+  const baseOpts = {
+    databaseUrl: "postgres://user:pass@host/db",
+    migrationsDir: dir,
+    mode: "apply",
+    logger: noopLogger(),
+    createPool: () => ({
+      connect: async () => ({
+        query: async (sql) => {
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ acquired: true }] };
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      end: async () => {},
+    }),
+  };
+
+  // Path traversal rejection
+  await assert.rejects(
+    runMigrations({ ...baseOpts, only: "../0001_init.sql" }),
+    /Invalid migration name for --only/,
+  );
+  await assert.rejects(
+    runMigrations({ ...baseOpts, only: "subdir/0001_init.sql" }),
+    /Invalid migration name for --only/,
+  );
+
+  // Non-existent migration rejection
+  await assert.rejects(
+    runMigrations({ ...baseOpts, only: "9999_nonexistent.sql" }),
+    /not found in local migrations/,
+  );
+});
+
+test("runMigrations with --only applies only the specified migration when pending", async () => {
+  const dir = makeTempMigrations({
+    "0001_init.sql": "CREATE TABLE t1 (id int);",
+    "0055_core_block_outbox.sql": "CREATE TABLE t_outbox (id int);",
+  });
+
+  const executed = [];
+  const appliedInDb = [];
+
+  const res = await runMigrations({
+    databaseUrl: "postgres://user:pass@host/db",
+    migrationsDir: dir,
+    mode: "apply",
+    only: "0055_core_block_outbox.sql",
+    logger: noopLogger(),
+    createPool: () => ({
+      connect: async () => ({
+        query: async (sql, params) => {
+          executed.push({ sql: sql.trim(), params });
+          if (sql.includes("pg_try_advisory_lock")) return { rows: [{ acquired: true }] };
+          if (sql.includes("SELECT name FROM _migrations")) return { rows: appliedInDb.map((name) => ({ name })) };
+          if (sql.includes("INSERT INTO _migrations")) appliedInDb.push(params[0]);
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      end: async () => {},
+    }),
+  });
+
+  assert.equal(res.appliedCount, 1);
+  assert.deepEqual(res.pending, ["0055_core_block_outbox.sql"]);
+  assert.deepEqual(appliedInDb, ["0055_core_block_outbox.sql"]);
+  assert.ok(executed.some((e) => e.sql.includes("t_outbox")));
+  assert.ok(!executed.some((e) => e.sql.includes("t1")));
+});
+
+

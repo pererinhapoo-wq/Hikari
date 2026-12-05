@@ -3,7 +3,6 @@ import assert from "node:assert";
 import {
   getSocialSql,
   readSocialDatabaseUrl,
-  withSocialTransaction,
 } from "./social-db";
 import { DatabaseConfigurationError } from "./db";
 
@@ -49,11 +48,10 @@ test("Fase 1 — Social DB: server-only guard throws on browser context", async 
   }
 });
 
-test("Fase 1 — Social DB: Connectivity test SELECT 1 (if DATABASE_URL_SOCIAL is configured)", async () => {
+test("Fase 1 — Social DB: Connectivity test SELECT 1 (if DATABASE_URL_SOCIAL is configured)", async (t) => {
   const url = process.env.DATABASE_URL_SOCIAL;
   if (!url || !url.trim()) {
-    console.log("[social-db.test] DATABASE_URL_SOCIAL not set in local environment; skipping live SELECT 1 test.");
-    assert.ok(true);
+    t.skip("DATABASE_URL_SOCIAL not set in local environment; skipping live SELECT 1 connectivity test.");
     return;
   }
 

@@ -11,7 +11,20 @@ import {
   dispatchSocialOutboxEventImmediately,
   SocialOutboxConflictError,
 } from "@/lib/social-outbox";
-import { validateSocialOperationId } from "@/lib/social-operation-id";
+import {
+  createSocialOperationId,
+  validateSocialOperationId,
+} from "@/lib/social-operation-id";
+import {
+  appendSocialLedgerEventInTx,
+  claimSocialOperationInTx,
+  computeRequestFingerprint,
+  deriveScopedLedgerOperationId,
+  finalizeSocialOperationInTx,
+  formatRelationshipAggregateId,
+  lockSocialAggregatesInTx,
+  reserveAggregateVersionInTx,
+} from "@/lib/social-ledger";
 import {
   getBlockedUserIds,
   socialCountFollowers,
@@ -77,8 +90,33 @@ export interface FollowMutationResult {
 export interface BlockFollowRequestCleanupResult {
   outgoingCancelled: boolean;
   incomingRejected: boolean;
+  compensatedOutgoingFollow?: boolean;
+  compensatedIncomingFollow?: boolean;
   outboxEventIds: string[];
   replayed?: boolean;
+  skippedObsolete?: boolean;
+  skippedStaleFence?: boolean;
+}
+
+export interface PreExistingFollowSnapshot {
+  exists: boolean;
+  aggregateVersion: number;
+  followOperationId: string | null;
+  followAggregateVersion: number | null;
+}
+
+export interface PreExistingFollowsPairSnapshot {
+  outgoing: PreExistingFollowSnapshot;
+  incoming: PreExistingFollowSnapshot;
+}
+
+export interface SocialPostCommitEffects {
+  outboxEventIds: string[];
+  deleteNotifications: Array<{
+    userId: string;
+    actorId: string;
+    types: string[];
+  }>;
 }
 
 export type SocialMutationOperationKind =
@@ -91,7 +129,9 @@ export type SocialMutationOperationKind =
   | "reject_request"
   | "remove_follower"
   | "block_cancel_request"
-  | "block_reject_request";
+  | "block_reject_request"
+  | "block_compensate_outgoing_follow"
+  | "block_compensate_incoming_follow";
 
 const ALL_SOCIAL_MUTATION_OPERATIONS = new Set<SocialMutationOperationKind>([
   "follow_public",
@@ -104,6 +144,8 @@ const ALL_SOCIAL_MUTATION_OPERATIONS = new Set<SocialMutationOperationKind>([
   "remove_follower",
   "block_cancel_request",
   "block_reject_request",
+  "block_compensate_outgoing_follow",
+  "block_compensate_incoming_follow",
 ]);
 
 export interface ParsedSocialOperationDedupKey {
@@ -171,19 +213,6 @@ export function parseSocialOperationDedupKeyForCaller(
   };
 }
 
-/**
- * Nota arquitetural sobre unicidade atômica de `(actorId, operationId)`:
- * - Alternativa 1 (tabela dedicada `social_operation_idempotency` com PK `(actorId, operationId)`):
- *   exige migration remota no Neon SOCIAL (bloqueada nesta etapa) e um `INSERT` adicional em toda mutação.
- * - Alternativa 2 (índice único direto em `social_outbox_events`): inviável isoladamente porque
- *   operações compostas legítimas (`block` com cancel + reject; `unfollow` com relationship + request)
- *   podem registrar até 2 eventos na mesma transação e operações no-op não gravam eventos fantasma.
- * - Alternativa adotada (menor impacto operacional e 100% compatível com o schema `0001`+`0002`):
- *   lock transacional `pg_advisory_xact_lock(hashtext('social_op_actor:' || callerId), hashtext(operationId))`
- *   combinado com verificação dentro da própria transação em `social_outbox_events`.
- *   Futura migration pode opcionalmente acrescentar `social_operation_idempotency ("actorId", "operationId")`
- *   para reivindicar também operações no-op sequenciais entre transações distintas.
- */
 export async function acquireSocialOperationAdvisoryLock(
   tx: Sql,
   callerId: string,
@@ -203,7 +232,9 @@ export async function acquireSocialOperationAdvisoryLock(
 
 export interface CallerOperationMatch {
   parsed: ParsedSocialOperationDedupKey;
-  event: Awaited<ReturnType<typeof findExistingSocialOutboxEventOrThrowConflict>> & {};
+  event: Awaited<
+    ReturnType<typeof findExistingSocialOutboxEventOrThrowConflict>
+  > & {};
 }
 
 export async function findCallerSocialOperationsByOperationIdInTx(
@@ -219,7 +250,8 @@ export async function findCallerSocialOperationsByOperationIdInTx(
     WHERE "dedupKey" LIKE ${pattern}
   `;
 
-  const matches: { parsed: ParsedSocialOperationDedupKey; dedupKey: string }[] = [];
+  const matches: { parsed: ParsedSocialOperationDedupKey; dedupKey: string }[] =
+    [];
   for (const row of rows) {
     const parsed = parseSocialOperationDedupKeyForCaller(
       row.dedupKey,
@@ -248,7 +280,9 @@ async function assertNoConflictingSocialOperationInTx(
   }
   const cleanCallerId = params.callerId.trim();
   const cleanTargetId = params.targetUserId.trim();
-  const allowedSet = new Set<SocialMutationOperationKind>(params.allowedOperations);
+  const allowedSet = new Set<SocialMutationOperationKind>(
+    params.allowedOperations,
+  );
   const fallbackKey =
     params.requestedDedupKey ??
     `${params.allowedOperations[0]}:${cleanCallerId}:${cleanTargetId}:op:${params.operationId}`;
@@ -316,14 +350,587 @@ async function readCurrentRelationshipStateInTx(
   };
 }
 
+function resolveLedgerOperationId(
+  callerId: string,
+  clientOperationId?: string,
+): string {
+  if (clientOperationId !== undefined) {
+    return deriveScopedLedgerOperationId(callerId, clientOperationId);
+  }
+  return createSocialOperationId();
+}
+
+function fencePairKey(blockerId: string, blockedId: string): string {
+  return `${blockerId}\0${blockedId}`;
+}
+
+async function lockAndReadSocialBlockFencesInTx(
+  tx: Sql,
+  pairs: ReadonlyArray<{ blockerId: string; blockedId: string }>,
+): Promise<Map<string, { lastProcessedGeneration: number; active: boolean }>> {
+  const uniqueMap = new Map<string, { blockerId: string; blockedId: string }>();
+  for (const p of pairs) {
+    const blockerId = p.blockerId.trim();
+    const blockedId = p.blockedId.trim();
+    if (!blockerId || !blockedId || blockerId === blockedId) continue;
+    const key = fencePairKey(blockerId, blockedId);
+    if (!uniqueMap.has(key)) {
+      uniqueMap.set(key, { blockerId, blockedId });
+    }
+  }
+
+  const sorted = Array.from(uniqueMap.entries()).sort((a, b) =>
+    Buffer.compare(Buffer.from(a[0], "utf8"), Buffer.from(b[0], "utf8")),
+  );
+
+  const result = new Map<
+    string,
+    { lastProcessedGeneration: number; active: boolean }
+  >();
+
+  for (const [key, pair] of sorted) {
+    await tx`
+      INSERT INTO "social_block_fences" (
+        "blockerId",
+        "blockedId",
+        "lastProcessedGeneration",
+        "active",
+        "updatedAt"
+      )
+      VALUES (${pair.blockerId}, ${pair.blockedId}, 0, false, clock_timestamp())
+      ON CONFLICT ("blockerId", "blockedId") DO NOTHING
+    `;
+    const rows = await tx<{
+      lastProcessedGeneration: string | number;
+      active: boolean;
+    }>`
+      SELECT "lastProcessedGeneration", "active"
+      FROM "social_block_fences"
+      WHERE "blockerId" = ${pair.blockerId}
+        AND "blockedId" = ${pair.blockedId}
+      FOR UPDATE
+    `;
+    result.set(key, {
+      lastProcessedGeneration: Number(rows[0]?.lastProcessedGeneration ?? 0),
+      active: Boolean(rows[0]?.active),
+    });
+  }
+
+  return result;
+}
+
+async function readLiveCoreBlockState(
+  coreSql: Sql,
+  blockerId: string,
+  blockedId: string,
+): Promise<{
+  blockExists: boolean;
+  generation: number | null;
+  active: boolean;
+}> {
+  const [blockRows, genRows] = await Promise.all([
+    coreSql<{ exists: boolean }>`
+      SELECT EXISTS (
+        SELECT 1 FROM "user_block"
+        WHERE "blockerId" = ${blockerId} AND "blockedId" = ${blockedId}
+      ) AS "exists"
+    `,
+    coreSql<{ generation: string | number; active: boolean }>`
+      SELECT "generation", "active"
+      FROM "user_block_generations"
+      WHERE "blockerId" = ${blockerId} AND "blockedId" = ${blockedId}
+      LIMIT 1
+    `,
+  ]);
+
+  return {
+    blockExists: Boolean(blockRows[0]?.exists),
+    generation:
+      genRows[0] !== undefined ? Number(genRows[0].generation) : null,
+    active: Boolean(genRows[0]?.active),
+  };
+}
+
 /**
- * Execute follow user or request follow if target profile is private.
- * Enforces:
- * 1. Auth check in CORE
- * 2. Block checks in CORE (user_block)
- * 3. Target profile privacy & permissions in CORE (profile)
- * 4. Atomic relationship + outbox event in SOCIAL (user_follow / user_follow_request)
- * 5. Outbox event dispatched to CORE
+ * Executa revalidação autoritativa no CORE dentro da transação SOCIAL já sob lock:
+ * - se houver `user_block` em qualquer direção no CORE, aborta com `BLOCKED_INTERACTION` (403);
+ * - se não houver `user_block` no CORE, avança monotonicamente `social_block_fences`
+ *   para qualquer geração já desbloqueada no CORE (`active = false`), bloqueando
+ *   workers atrasados de bloqueios antigos sem criar falsos bloqueios.
+ *
+ * Limitação arquitetural inerente sem 2PC entre bancos independentes (CORE e SOCIAL):
+ * uma transação concorrente no CORE que commitar `user_block` milissegundos após esta
+ * checagem pode ainda coexistir brevemente com o commit no SOCIAL, sendo então resolvida
+ * pelo outbox worker CORE -> SOCIAL (após desbloqueio de locks) ou por `reconcileCoreBlockOutbox`.
+ */
+async function assertNoLiveCoreBlockAndSyncFenceInTx(
+  tx: Sql,
+  coreSql: Sql,
+  userA: string,
+  userB: string,
+  fenceMap: Map<string, { lastProcessedGeneration: number; active: boolean }>,
+  errorMessage: string,
+): Promise<{ fwdGeneration: number; revGeneration: number }> {
+  const [fwd, rev] = await Promise.all([
+    readLiveCoreBlockState(coreSql, userA, userB),
+    readLiveCoreBlockState(coreSql, userB, userA),
+  ]);
+
+  if (fwd.blockExists || rev.blockExists) {
+    throw new SocialForbiddenError(errorMessage, "BLOCKED_INTERACTION");
+  }
+
+  for (const [blockerId, blockedId, state] of [
+    [userA, userB, fwd] as const,
+    [userB, userA, rev] as const,
+  ]) {
+    const key = fencePairKey(blockerId, blockedId);
+    const fence = fenceMap.get(key);
+    if (state.generation !== null && state.generation > 0 && !state.active) {
+      await tx`
+        UPDATE "social_block_fences"
+        SET
+          "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", ${state.generation}),
+          "active" = CASE
+            WHEN "lastProcessedGeneration" <= ${state.generation} THEN false
+            ELSE "active"
+          END,
+          "updatedAt" = clock_timestamp()
+        WHERE "blockerId" = ${blockerId}
+          AND "blockedId" = ${blockedId}
+      `;
+    } else if (fence?.active) {
+      await tx`
+        UPDATE "social_block_fences"
+        SET
+          "active" = false,
+          "updatedAt" = clock_timestamp()
+        WHERE "blockerId" = ${blockerId}
+          AND "blockedId" = ${blockedId}
+          AND "active" = true
+      `;
+    }
+  }
+
+  const fwdFence = fenceMap.get(fencePairKey(userA, userB));
+  const revFence = fenceMap.get(fencePairKey(userB, userA));
+  return {
+    fwdGeneration: Math.max(
+      fwdFence?.lastProcessedGeneration ?? 0,
+      fwd.generation ?? 0,
+    ),
+    revGeneration: Math.max(
+      revFence?.lastProcessedGeneration ?? 0,
+      rev.generation ?? 0,
+    ),
+  };
+}
+
+function parseJsonRecord(raw: unknown): Record<string, unknown> {
+  if (!raw) return {};
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {};
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function extractObservedBlockGenerationFromPayload(
+  payload: unknown,
+  direction: "followerToTarget" | "targetToFollower",
+): number | null {
+  const obj = parseJsonRecord(payload);
+  const observed = parseJsonRecord(obj.observedBlockGenerations);
+  const val = observed[direction];
+  if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
+    return val;
+  }
+  return null;
+}
+
+async function readDirectionWatermark(
+  socialSql: Sql,
+  followerId: string,
+  followingId: string,
+): Promise<PreExistingFollowSnapshot> {
+  const aggId = formatRelationshipAggregateId(followerId, followingId);
+  const [followRows, versionRows, ledgerRows] = await Promise.all([
+    socialSql<{ exists: boolean }>`
+      SELECT EXISTS (
+        SELECT 1 FROM "user_follow"
+        WHERE "followerId" = ${followerId} AND "followingId" = ${followingId}
+      ) AS "exists"
+    `,
+    socialSql<{ currentVersion: string | number }>`
+      SELECT "currentVersion"
+      FROM "social_aggregate_versions"
+      WHERE "aggregateId" = ${aggId}
+      LIMIT 1
+    `,
+    socialSql<{ operationId: string; aggregateVersion: string | number }>`
+      SELECT "operationId", "aggregateVersion"
+      FROM "social_ledger_events"
+      WHERE "aggregateId" = ${aggId}
+        AND "eventType" = 'follow_created'
+      ORDER BY "id" DESC
+      LIMIT 1
+    `,
+  ]);
+
+  const exists = Boolean(followRows[0]?.exists);
+  const aggregateVersion =
+    versionRows[0] !== undefined ? Number(versionRows[0].currentVersion) : 0;
+  const followOperationId =
+    exists && typeof ledgerRows[0]?.operationId === "string"
+      ? ledgerRows[0].operationId
+      : null;
+  const followAggregateVersion =
+    exists && ledgerRows[0] !== undefined
+      ? Number(ledgerRows[0].aggregateVersion)
+      : null;
+
+  return {
+    exists,
+    aggregateVersion,
+    followOperationId,
+    followAggregateVersion,
+  };
+}
+
+/**
+ * Captura watermark read-only (MVCC sem locks) dos relacionamentos comprometidos
+ * antes do commit de um bloqueio no CORE, permitindo compensar apenas vínculos
+ * criados na janela de corrida sem afetar seguidores legítimos pré-existentes.
+ */
+export async function capturePreBlockFollowWatermark(
+  socialSql: Sql,
+  blockerId: string,
+  targetId: string,
+): Promise<PreExistingFollowsPairSnapshot> {
+  const cleanBlocker = blockerId.trim();
+  const cleanTarget = targetId.trim();
+  const [outgoing, incoming] = await Promise.all([
+    readDirectionWatermark(socialSql, cleanBlocker, cleanTarget),
+    readDirectionWatermark(socialSql, cleanTarget, cleanBlocker),
+  ]);
+  return { outgoing, incoming };
+}
+
+interface LiveRacedFollowCandidate {
+  followerId: string;
+  followingId: string;
+  aggregateId: string;
+  followOperationId: string;
+  followAggregateVersion: number;
+  observedBlockGeneration: number;
+}
+
+async function detectRacedFollowForDirectionInDb(
+  db: Sql,
+  params: {
+    followerId: string;
+    followingId: string;
+    blockerDirection: "followerToTarget" | "targetToFollower";
+    blockGeneration: number;
+    preSnapshot: PreExistingFollowSnapshot;
+  },
+): Promise<LiveRacedFollowCandidate | null> {
+  const aggId = formatRelationshipAggregateId(
+    params.followerId,
+    params.followingId,
+  );
+  const [followRows, latestCreatedRows, latestRemovedRows] = await Promise.all([
+    db<{ exists: boolean }>`
+      SELECT EXISTS (
+        SELECT 1 FROM "user_follow"
+        WHERE "followerId" = ${params.followerId}
+          AND "followingId" = ${params.followingId}
+      ) AS "exists"
+    `,
+    db<{
+      operationId: string;
+      aggregateVersion: string | number;
+      payload: unknown;
+    }>`
+      SELECT "operationId", "aggregateVersion", "payload"
+      FROM "social_ledger_events"
+      WHERE "aggregateId" = ${aggId}
+        AND "eventType" = 'follow_created'
+      ORDER BY "id" DESC
+      LIMIT 1
+    `,
+    db<{ aggregateVersion: string | number }>`
+      SELECT "aggregateVersion"
+      FROM "social_ledger_events"
+      WHERE "aggregateId" = ${aggId}
+        AND "eventType" IN ('follow_removed', 'follower_removed')
+      ORDER BY "id" DESC
+      LIMIT 1
+    `,
+  ]);
+
+  if (!followRows[0]?.exists) {
+    return null;
+  }
+
+  const created = latestCreatedRows[0];
+  if (!created) {
+    // Vínculo legado sem evento follow_created no ledger nunca é removido por heurística
+    return null;
+  }
+
+  const createdVer = Number(created.aggregateVersion);
+  const removedVer =
+    latestRemovedRows[0] !== undefined
+      ? Number(latestRemovedRows[0].aggregateVersion)
+      : null;
+  if (removedVer !== null && createdVer <= removedVer) {
+    return null;
+  }
+
+  const createdAfterPreSnapshot =
+    !params.preSnapshot.exists ||
+    createdVer > (params.preSnapshot.followAggregateVersion ?? 0) ||
+    created.operationId !== params.preSnapshot.followOperationId;
+
+  if (!createdAfterPreSnapshot) {
+    return null;
+  }
+
+  const observedGen = extractObservedBlockGenerationFromPayload(
+    created.payload,
+    params.blockerDirection,
+  );
+  if (observedGen === null || observedGen >= params.blockGeneration) {
+    return null;
+  }
+
+  return {
+    followerId: params.followerId,
+    followingId: params.followingId,
+    aggregateId: aggId,
+    followOperationId: created.operationId,
+    followAggregateVersion: createdVer,
+    observedBlockGeneration: observedGen,
+  };
+}
+
+export async function inspectLingeringRacedFollows(
+  socialSql: Sql,
+  params: {
+    blockerId: string;
+    targetUserId: string;
+    blockGeneration: number;
+    preExistingFollows?: PreExistingFollowsPairSnapshot;
+  },
+): Promise<{
+  outgoingRaced: boolean;
+  incomingRaced: boolean;
+  count: number;
+}> {
+  if (!params.preExistingFollows || params.blockGeneration < 1) {
+    return { outgoingRaced: false, incomingRaced: false, count: 0 };
+  }
+  const blockerId = params.blockerId.trim();
+  const targetId = params.targetUserId.trim();
+
+  const [outCandidate, inCandidate] = await Promise.all([
+    detectRacedFollowForDirectionInDb(socialSql, {
+      followerId: blockerId,
+      followingId: targetId,
+      blockerDirection: "followerToTarget",
+      blockGeneration: params.blockGeneration,
+      preSnapshot: params.preExistingFollows.outgoing,
+    }),
+    detectRacedFollowForDirectionInDb(socialSql, {
+      followerId: targetId,
+      followingId: blockerId,
+      blockerDirection: "targetToFollower",
+      blockGeneration: params.blockGeneration,
+      preSnapshot: params.preExistingFollows.incoming,
+    }),
+  ]);
+
+  const outgoingRaced = outCandidate !== null;
+  const incomingRaced = inCandidate !== null;
+  return {
+    outgoingRaced,
+    incomingRaced,
+    count: (outgoingRaced ? 1 : 0) + (incomingRaced ? 1 : 0),
+  };
+}
+
+/**
+ * Propaga monotonicamente o desbloqueio do CORE para `social_block_fences` no SOCIAL,
+ * impedindo que um worker atrasado da geração desbloqueada (`<= blockGeneration`)
+ * remova uma nova solicitação criada após o desbloqueio.
+ * Quando fornecido `pendingPreExistingFollows` de um outbox ainda não processado
+ * dessa geração, compensa também eventual corrida pendente antes de liberar `active = false`.
+ */
+export async function syncSocialBlockFenceOnUnblock(params: {
+  blockerId: string;
+  targetUserId: string;
+  blockGeneration: number;
+  pendingPreExistingFollows?: PreExistingFollowsPairSnapshot;
+  coreSqlOverride?: Sql;
+  socialSqlOverride?: Sql;
+}): Promise<void> {
+  assertTransactionalSocialOverride(params.socialSqlOverride);
+  const blockerId = params.blockerId.trim();
+  const targetId = params.targetUserId.trim();
+  const blockGeneration = params.blockGeneration;
+
+  if (
+    !blockerId ||
+    !targetId ||
+    blockerId === targetId ||
+    !Number.isSafeInteger(blockGeneration) ||
+    blockGeneration < 1
+  ) {
+    return;
+  }
+
+  const agg1 = formatRelationshipAggregateId(blockerId, targetId);
+  const agg2 = formatRelationshipAggregateId(targetId, blockerId);
+  const ledgerOperationId = createSocialOperationId();
+
+  const postCommit = await withSocialTransaction(async (tx) => {
+    await lockSocialAggregatesInTx(tx, [agg1, agg2]);
+    await lockAndReadSocialBlockFencesInTx(tx, [
+      { blockerId, blockedId: targetId },
+    ]);
+
+    const outboxEventIds: string[] = [];
+    const notifDeletes: Array<{
+      userId: string;
+      actorId: string;
+      types: string[];
+    }> = [];
+
+    if (params.pendingPreExistingFollows) {
+      const directions = [
+        {
+          followerId: blockerId,
+          followingId: targetId,
+          aggId: agg1,
+          blockerDirection: "followerToTarget" as const,
+          preSnapshot: params.pendingPreExistingFollows.outgoing,
+        },
+        {
+          followerId: targetId,
+          followingId: blockerId,
+          aggId: agg2,
+          blockerDirection: "targetToFollower" as const,
+          preSnapshot: params.pendingPreExistingFollows.incoming,
+        },
+      ];
+
+      for (const dir of directions) {
+        const candidate = await detectRacedFollowForDirectionInDb(tx, {
+          followerId: dir.followerId,
+          followingId: dir.followingId,
+          blockerDirection: dir.blockerDirection,
+          blockGeneration,
+          preSnapshot: dir.preSnapshot,
+        });
+        if (!candidate) continue;
+
+        const deleted = await tx<{ followerId: string }>`
+          DELETE FROM "user_follow"
+          WHERE "followerId" = ${dir.followerId}
+            AND "followingId" = ${dir.followingId}
+          RETURNING "followerId"
+        `;
+        if (deleted.length > 0) {
+          const version = await reserveAggregateVersionInTx(tx, dir.aggId);
+          await appendSocialLedgerEventInTx(tx, {
+            eventType: "follow_removed",
+            actorId: blockerId,
+            targetUserId: targetId,
+            operationId: ledgerOperationId,
+            aggregateId: dir.aggId,
+            aggregateVersion: version,
+            eventSeq: 0,
+            payload: {
+              source: "block_race_compensation_pre_unblock",
+              followerId: dir.followerId,
+              followingId: dir.followingId,
+              compensatedOperationId: candidate.followOperationId,
+              compensatedAggregateVersion: candidate.followAggregateVersion,
+              observedBlockGeneration: candidate.observedBlockGeneration,
+              blockGeneration,
+            },
+          });
+          const compOutbox = await recordSocialOutboxEvent(tx, {
+            eventType: "unfollow",
+            actorId: dir.followerId,
+            targetUserId: dir.followingId,
+          });
+          outboxEventIds.push(compOutbox.id);
+          notifDeletes.push({
+            userId: dir.followingId,
+            actorId: dir.followerId,
+            types: ["new_follower", "follow_accept"],
+          });
+          notifDeletes.push({
+            userId: dir.followerId,
+            actorId: dir.followingId,
+            types: ["follow_accept"],
+          });
+        }
+      }
+    }
+
+    await tx`
+      UPDATE "social_block_fences"
+      SET
+        "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", ${blockGeneration}),
+        "active" = CASE
+          WHEN "lastProcessedGeneration" <= ${blockGeneration} THEN false
+          ELSE "active"
+        END,
+        "updatedAt" = clock_timestamp()
+      WHERE "blockerId" = ${blockerId}
+        AND "blockedId" = ${targetId}
+    `;
+
+    return { outboxEventIds, notifDeletes };
+  }, params.socialSqlOverride);
+
+  if (postCommit.outboxEventIds.length > 0 || postCommit.notifDeletes.length > 0) {
+    const coreSql = params.coreSqlOverride;
+    const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+    if (coreSql) {
+      for (const id of postCommit.outboxEventIds) {
+        try {
+          await dispatchSocialOutboxEventImmediately(id, {
+            coreSqlOverride: coreSql,
+            socialSqlOverride: socialSql,
+          });
+        } catch {
+          // Non-fatal: cron will retry
+        }
+      }
+      for (const del of postCommit.notifDeletes) {
+        try {
+          await coreSql`
+            DELETE FROM "notification"
+            WHERE "userId" = ${del.userId}
+              AND "actorId" = ${del.actorId}
+              AND "type" = ANY(${del.types}::text[])
+          `;
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Execute follow user (`follow_public`) or request follow (`follow_private`)
+ * with atomic Social Ledger, Aggregate Locking/Versioning, Manifest, `social_operations`,
+ * and Outbox persistence.
  */
 export async function socialFollowUser(params: {
   viewerId: string;
@@ -332,9 +939,13 @@ export async function socialFollowUser(params: {
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
   _socialTx?: Sql;
+  _postCommitCollector?: SocialPostCommitEffects;
 }): Promise<FollowMutationResult> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const viewerId = params.viewerId.trim();
   const targetId = params.targetUserId.trim();
@@ -399,13 +1010,14 @@ export async function socialFollowUser(params: {
     );
   }
 
-  // 4. Fast pre-check when not running inside an existing HTTP tx (preserves concurrency barrier testability)
-  const preCheckedFollowing = params._socialTx
-    ? false
-    : await socialIsFollowing(socialSql, viewerId, targetId);
+  // 4. Pre-check não autoritativo quando fora de transação HTTP (preserva compatibilidade
+  //    com barreira de concorrência em testes; a decisão real dentro da transação usa
+  //    estritamente `liveState.isFollowing` sob lock do agregado).
+  if (!params._socialTx) {
+    await socialIsFollowing(socialSql, viewerId, targetId);
+  }
   const targetBlockedSet = await getBlockedUserIds(coreSql, targetId);
 
-  // Fetch actor's display name from CORE for notification payload
   const actorRow = await coreSql<{ name: string | null }>`
     SELECT coalesce(p."displayName", p."nick", u."name", 'Usuário') AS name
     FROM "user" u
@@ -415,6 +1027,14 @@ export async function socialFollowUser(params: {
   `;
   const actorName = actorRow[0]?.name || "Usuário";
   const isPrivate = targetUser.accountType === "private";
+
+  const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
+  const ledgerOperationId = resolveLedgerOperationId(viewerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: viewerId,
+    targetUserId: targetId,
+    operationType: "follow",
+  });
 
   const txOutcome = await executeInSocialTx(
     params.socialSqlOverride,
@@ -437,9 +1057,39 @@ export async function socialFollowUser(params: {
         requestedDedupKey,
       });
 
-      const isAlreadyFollowing = preCheckedFollowing
-        ? true
-        : (await readCurrentRelationshipStateInTx(tx, viewerId, targetId)).isFollowing;
+      // Deterministic aggregate lock before any state check or claim
+      await lockSocialAggregatesInTx(tx, [aggregateId]);
+      const fenceMap = await lockAndReadSocialBlockFencesInTx(tx, [
+        { blockerId: viewerId, blockedId: targetId },
+        { blockerId: targetId, blockedId: viewerId },
+      ]);
+
+      const claim = await claimSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        actorId: viewerId,
+        operationType: "follow",
+        requestFingerprint,
+        dedupKeyForConflict: requestedDedupKey,
+      });
+
+      if (!claim.claimed) {
+        const currentState = await readCurrentRelationshipStateInTx(
+          tx,
+          viewerId,
+          targetId,
+        );
+        const storedOutboxId =
+          typeof claim.operation.resultSummary?.outboxEventId === "string"
+            ? claim.operation.resultSummary.outboxEventId
+            : null;
+        return {
+          outboxEventId: storedOutboxId,
+          replayed: true,
+          isPrivate: Boolean(claim.operation.resultSummary?.isPrivate ?? isPrivate),
+          alreadyFollowingOnly: false,
+          currentState,
+        };
+      }
 
       if (operationId !== undefined && priorMatches.length > 0) {
         const existingMatch = priorMatches[0];
@@ -460,6 +1110,15 @@ export async function socialFollowUser(params: {
             viewerId,
             targetId,
           );
+          await finalizeSocialOperationInTx(tx, {
+            operationId: ledgerOperationId,
+            resultSummary: {
+              targetUserId: targetId,
+              isPrivate: existingMatch.parsed.operation === "follow_private",
+              outboxEventId: existing.id,
+              replayedFromOutbox: true,
+            },
+          });
           return {
             outboxEventId: existing.id,
             replayed: true,
@@ -470,28 +1129,91 @@ export async function socialFollowUser(params: {
         }
       }
 
+      // Revalidação autoritativa de bloqueio no CORE após aquisição dos locks no SOCIAL
+      const observedGenerations = await assertNoLiveCoreBlockAndSyncFenceInTx(
+        tx,
+        coreSql,
+        viewerId,
+        targetId,
+        fenceMap,
+        "Não é possível interagir com este perfil devido a um bloqueio.",
+      );
+
+      const liveState = await readCurrentRelationshipStateInTx(
+        tx,
+        viewerId,
+        targetId,
+      );
+      const isAlreadyFollowing = liveState.isFollowing;
+
       if (isAlreadyFollowing) {
-        const currentState = await readCurrentRelationshipStateInTx(
-          tx,
-          viewerId,
-          targetId,
-        );
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            isPrivate,
+            status: "following",
+            noOp: true,
+            outboxEventId: null,
+          },
+        });
         return {
           outboxEventId: null as string | null,
           replayed: false,
           isPrivate,
           alreadyFollowingOnly: true,
-          currentState,
+          currentState: {
+            isFollowing: true,
+            hasPendingRequest: liveState.hasPendingRequest,
+          },
         };
       }
 
       if (isPrivate) {
+        if (liveState.hasPendingRequest) {
+          await finalizeSocialOperationInTx(tx, {
+            operationId: ledgerOperationId,
+            resultSummary: {
+              targetUserId: targetId,
+              isPrivate: true,
+              status: "requested",
+              noOp: true,
+              outboxEventId: null,
+            },
+          });
+          return {
+            outboxEventId: null as string | null,
+            replayed: false,
+            isPrivate: true,
+            alreadyFollowingOnly: false,
+            currentState: { isFollowing: false, hasPendingRequest: true },
+          };
+        }
+
         await tx`
           INSERT INTO "user_follow_request" ("requesterId", "targetId", "status", "createdAt", "updatedAt")
           VALUES (${viewerId}, ${targetId}, 'pending', NOW(), NOW())
           ON CONFLICT ("requesterId", "targetId")
           DO UPDATE SET "status" = 'pending', "updatedAt" = NOW()
         `;
+
+        const aggregateVersion = await reserveAggregateVersionInTx(
+          tx,
+          aggregateId,
+        );
+        await appendSocialLedgerEventInTx(tx, {
+          eventType: "follow_requested",
+          actorId: viewerId,
+          targetUserId: targetId,
+          operationId: ledgerOperationId,
+          aggregateId,
+          aggregateVersion,
+          eventSeq: 0,
+          payload: {
+            targetAccountType: "private",
+          },
+        });
+
         const outbox = await recordSocialOutboxEvent(tx, {
           eventType: "follow_request",
           actorId: viewerId,
@@ -499,6 +1221,17 @@ export async function socialFollowUser(params: {
           payload: { actorName },
           dedupKey: requestedDedupKey,
         });
+
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            isPrivate: true,
+            status: "requested",
+            outboxEventId: outbox.id,
+          },
+        });
+
         return {
           outboxEventId: outbox.id,
           replayed: false,
@@ -514,16 +1247,29 @@ export async function socialFollowUser(params: {
         ON CONFLICT ("followerId", "followingId") DO NOTHING
         RETURNING "followerId"
       `;
-      await tx`
+
+      const deletedRequests = await tx<{ status: string }>`
         DELETE FROM "user_follow_request"
         WHERE "requesterId" = ${viewerId} AND "targetId" = ${targetId}
+        RETURNING "status"
       `;
+
       if (insertedFollows.length === 0) {
         const currentState = await readCurrentRelationshipStateInTx(
           tx,
           viewerId,
           targetId,
         );
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            isPrivate: false,
+            status: "following",
+            noOp: true,
+            outboxEventId: null,
+          },
+        });
         return {
           outboxEventId: null as string | null,
           replayed: false,
@@ -532,6 +1278,45 @@ export async function socialFollowUser(params: {
           currentState,
         };
       }
+
+      const aggregateVersion = await reserveAggregateVersionInTx(
+        tx,
+        aggregateId,
+      );
+      let eventSeq = 0;
+
+      await appendSocialLedgerEventInTx(tx, {
+        eventType: "follow_created",
+        actorId: viewerId,
+        targetUserId: targetId,
+        operationId: ledgerOperationId,
+        aggregateId,
+        aggregateVersion,
+        eventSeq: eventSeq++,
+        payload: {
+          targetAccountType: targetUser.accountType ?? "public",
+          observedBlockGenerations: {
+            followerToTarget: observedGenerations.fwdGeneration,
+            targetToFollower: observedGenerations.revGeneration,
+          },
+        },
+      });
+
+      if (deletedRequests.some((r) => r.status === "pending")) {
+        await appendSocialLedgerEventInTx(tx, {
+          eventType: "follow_request_cancelled",
+          actorId: viewerId,
+          targetUserId: targetId,
+          operationId: ledgerOperationId,
+          aggregateId,
+          aggregateVersion,
+          eventSeq,
+          payload: {
+            reason: "public_follow_superseded_pending_request",
+          },
+        });
+      }
+
       const outbox = await recordSocialOutboxEvent(tx, {
         eventType: "new_follower",
         actorId: viewerId,
@@ -539,6 +1324,17 @@ export async function socialFollowUser(params: {
         payload: { actorName },
         dedupKey: requestedDedupKey,
       });
+
+      await finalizeSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        resultSummary: {
+          targetUserId: targetId,
+          isPrivate: false,
+          status: "following",
+          outboxEventId: outbox.id,
+        },
+      });
+
       return {
         outboxEventId: outbox.id,
         replayed: false,
@@ -551,14 +1347,18 @@ export async function socialFollowUser(params: {
 
   // Attempt non-blocking immediate dispatch to CORE only when transaction has already committed
   const outboxEventId = txOutcome.outboxEventId;
-  if (outboxEventId && !params._socialTx) {
-    try {
-      await dispatchSocialOutboxEventImmediately(outboxEventId, {
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-    } catch {
-      // Non-fatal: background cron will dispatch
+  if (outboxEventId) {
+    if (params._postCommitCollector) {
+      params._postCommitCollector.outboxEventIds.push(outboxEventId);
+    } else if (!params._socialTx) {
+      try {
+        await dispatchSocialOutboxEventImmediately(outboxEventId, {
+          coreSqlOverride: coreSql,
+          socialSqlOverride: socialSql,
+        });
+      } catch {
+        // Non-fatal: background cron will dispatch
+      }
     }
   }
 
@@ -624,7 +1424,9 @@ export async function socialFollowUser(params: {
 }
 
 /**
- * Unfollow user in SOCIAL and record outbox event atomically.
+ * Unfollow user (`unfollow`) in SOCIAL and record ledger events + outbox atomically.
+ * Handles removing active `user_follow` and/or cancelling pending `user_follow_request`
+ * with deterministic `eventSeq` under a single `aggregateVersion`.
  */
 export async function socialUnfollowUser(params: {
   viewerId: string;
@@ -633,9 +1435,13 @@ export async function socialUnfollowUser(params: {
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
   _socialTx?: Sql;
+  _postCommitCollector?: SocialPostCommitEffects;
 }): Promise<FollowMutationResult> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const viewerId = params.viewerId.trim();
   const targetId = params.targetUserId.trim();
@@ -649,6 +1455,14 @@ export async function socialUnfollowUser(params: {
 
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+
+  const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
+  const ledgerOperationId = resolveLedgerOperationId(viewerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: viewerId,
+    targetUserId: targetId,
+    operationType: "unfollow",
+  });
 
   const txResult = await executeInSocialTx(
     params.socialSqlOverride,
@@ -671,6 +1485,30 @@ export async function socialUnfollowUser(params: {
         requestedDedupKey: unfollowDedupKey,
       });
 
+      await lockSocialAggregatesInTx(tx, [aggregateId]);
+
+      const claim = await claimSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        actorId: viewerId,
+        operationType: "unfollow",
+        requestFingerprint,
+        dedupKeyForConflict: unfollowDedupKey,
+      });
+
+      if (!claim.claimed) {
+        const currentState = await readCurrentRelationshipStateInTx(
+          tx,
+          viewerId,
+          targetId,
+        );
+        const storedIds = Array.isArray(
+          claim.operation.resultSummary?.outboxEventIds,
+        )
+          ? (claim.operation.resultSummary.outboxEventIds as string[])
+          : [];
+        return { ids: storedIds, replayed: true, currentState };
+      }
+
       const ids: string[] = [];
       let replayed = false;
 
@@ -684,6 +1522,7 @@ export async function socialUnfollowUser(params: {
           })
         : null;
 
+      let removedFollow = false;
       if (existingUnfollow) {
         ids.push(existingUnfollow.id);
         replayed = true;
@@ -694,6 +1533,7 @@ export async function socialUnfollowUser(params: {
           RETURNING "followerId"
         `;
         if (deletedFollows.length > 0) {
+          removedFollow = true;
           const outbox = await recordSocialOutboxEvent(tx, {
             eventType: "unfollow",
             actorId: viewerId,
@@ -720,6 +1560,7 @@ export async function socialUnfollowUser(params: {
           })
         : null;
 
+      let cancelledRequest = false;
       if (existingCancel) {
         ids.push(existingCancel.id);
         replayed = true;
@@ -732,6 +1573,7 @@ export async function socialUnfollowUser(params: {
           RETURNING "requesterId"
         `;
         if (deletedRequests.length > 0) {
+          cancelledRequest = true;
           const outbox = await recordSocialOutboxEvent(tx, {
             eventType: "cancel_request",
             actorId: viewerId,
@@ -742,6 +1584,51 @@ export async function socialUnfollowUser(params: {
         }
       }
 
+      if (removedFollow || cancelledRequest) {
+        const aggregateVersion = await reserveAggregateVersionInTx(
+          tx,
+          aggregateId,
+        );
+        let eventSeq = 0;
+
+        if (removedFollow) {
+          await appendSocialLedgerEventInTx(tx, {
+            eventType: "follow_removed",
+            actorId: viewerId,
+            targetUserId: targetId,
+            operationId: ledgerOperationId,
+            aggregateId,
+            aggregateVersion,
+            eventSeq: eventSeq++,
+            payload: { source: "unfollow" },
+          });
+        }
+        if (cancelledRequest) {
+          await appendSocialLedgerEventInTx(tx, {
+            eventType: "follow_request_cancelled",
+            actorId: viewerId,
+            targetUserId: targetId,
+            operationId: ledgerOperationId,
+            aggregateId,
+            aggregateVersion,
+            eventSeq,
+            payload: { reason: "unfollow" },
+          });
+        }
+      }
+
+      await finalizeSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        resultSummary: {
+          targetUserId: targetId,
+          status: "none",
+          removedFollow,
+          cancelledRequest,
+          noOp: !removedFollow && !cancelledRequest,
+          outboxEventIds: ids,
+        },
+      });
+
       const currentState = replayed
         ? await readCurrentRelationshipStateInTx(tx, viewerId, targetId)
         : { isFollowing: false, hasPendingRequest: false };
@@ -750,8 +1637,16 @@ export async function socialUnfollowUser(params: {
     },
   );
 
-  // Attempt non-blocking immediate dispatch to clean up CORE notifications after commit
-  if (!params._socialTx) {
+  if (params._postCommitCollector) {
+    params._postCommitCollector.outboxEventIds.push(...txResult.ids);
+    if (!txResult.replayed) {
+      params._postCommitCollector.deleteNotifications.push({
+        userId: targetId,
+        actorId: viewerId,
+        types: ["new_follower", "follow_accept"],
+      });
+    }
+  } else if (!params._socialTx) {
     for (const outboxEventId of txResult.ids) {
       try {
         await dispatchSocialOutboxEventImmediately(outboxEventId, {
@@ -763,7 +1658,6 @@ export async function socialUnfollowUser(params: {
       }
     }
 
-    // Clean up CORE notification immediately as an extra fail-safe only on fresh execution
     if (!txResult.replayed) {
       try {
         await coreSql`
@@ -817,7 +1711,7 @@ export async function socialUnfollowUser(params: {
 }
 
 /**
- * Cancel pending follow request in SOCIAL atomically.
+ * Cancel pending follow request (`cancel_request`) in SOCIAL atomically.
  */
 export async function socialCancelFollowRequest(params: {
   viewerId: string;
@@ -826,9 +1720,13 @@ export async function socialCancelFollowRequest(params: {
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
   _socialTx?: Sql;
+  _postCommitCollector?: SocialPostCommitEffects;
 }): Promise<FollowMutationResult> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const viewerId = params.viewerId.trim();
   const targetId = params.targetUserId.trim();
@@ -842,6 +1740,14 @@ export async function socialCancelFollowRequest(params: {
 
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+
+  const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
+  const ledgerOperationId = resolveLedgerOperationId(viewerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: viewerId,
+    targetUserId: targetId,
+    operationType: "cancel_request",
+  });
 
   const txResult = await executeInSocialTx(
     params.socialSqlOverride,
@@ -864,6 +1770,29 @@ export async function socialCancelFollowRequest(params: {
         requestedDedupKey: dedupKey,
       });
 
+      await lockSocialAggregatesInTx(tx, [aggregateId]);
+
+      const claim = await claimSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        actorId: viewerId,
+        operationType: "cancel_request",
+        requestFingerprint,
+        dedupKeyForConflict: dedupKey,
+      });
+
+      if (!claim.claimed) {
+        const currentState = await readCurrentRelationshipStateInTx(
+          tx,
+          viewerId,
+          targetId,
+        );
+        const storedOutboxId =
+          typeof claim.operation.resultSummary?.outboxEventId === "string"
+            ? claim.operation.resultSummary.outboxEventId
+            : null;
+        return { outboxEventId: storedOutboxId, replayed: true, currentState };
+      }
+
       if (dedupKey) {
         const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
           eventType: "cancel_request",
@@ -878,6 +1807,15 @@ export async function socialCancelFollowRequest(params: {
             viewerId,
             targetId,
           );
+          await finalizeSocialOperationInTx(tx, {
+            operationId: ledgerOperationId,
+            resultSummary: {
+              targetUserId: targetId,
+              status: "none",
+              outboxEventId: existing.id,
+              replayedFromOutbox: true,
+            },
+          });
           return { outboxEventId: existing.id, replayed: true, currentState };
         }
       }
@@ -894,12 +1832,38 @@ export async function socialCancelFollowRequest(params: {
           "Nenhuma solicitação pendente encontrada para cancelar.",
         );
       }
+
+      const aggregateVersion = await reserveAggregateVersionInTx(
+        tx,
+        aggregateId,
+      );
+      await appendSocialLedgerEventInTx(tx, {
+        eventType: "follow_request_cancelled",
+        actorId: viewerId,
+        targetUserId: targetId,
+        operationId: ledgerOperationId,
+        aggregateId,
+        aggregateVersion,
+        eventSeq: 0,
+        payload: { reason: "user_cancelled" },
+      });
+
       const outbox = await recordSocialOutboxEvent(tx, {
         eventType: "cancel_request",
         actorId: viewerId,
         targetUserId: targetId,
         dedupKey,
       });
+
+      await finalizeSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        resultSummary: {
+          targetUserId: targetId,
+          status: "none",
+          outboxEventId: outbox.id,
+        },
+      });
+
       return {
         outboxEventId: outbox.id,
         replayed: false,
@@ -908,27 +1872,40 @@ export async function socialCancelFollowRequest(params: {
     },
   );
 
-  if (txResult.outboxEventId && !params._socialTx) {
-    try {
-      await dispatchSocialOutboxEventImmediately(txResult.outboxEventId, {
-        coreSqlOverride: coreSql,
-        socialSqlOverride: socialSql,
-      });
-    } catch {
-      // Non-fatal
+  if (params._postCommitCollector) {
+    if (txResult.outboxEventId) {
+      params._postCommitCollector.outboxEventIds.push(txResult.outboxEventId);
     }
-  }
+    if (!txResult.replayed) {
+      params._postCommitCollector.deleteNotifications.push({
+        userId: targetId,
+        actorId: viewerId,
+        types: ["follow_request"],
+      });
+    }
+  } else {
+    if (txResult.outboxEventId && !params._socialTx) {
+      try {
+        await dispatchSocialOutboxEventImmediately(txResult.outboxEventId, {
+          coreSqlOverride: coreSql,
+          socialSqlOverride: socialSql,
+        });
+      } catch {
+        // Non-fatal
+      }
+    }
 
-  if (!txResult.replayed && !params._socialTx) {
-    try {
-      await coreSql`
-        DELETE FROM "notification"
-        WHERE "userId" = ${targetId}
-          AND "actorId" = ${viewerId}
-          AND "type" = 'follow_request'
-      `;
-    } catch {
-      // Non-fatal
+    if (!txResult.replayed && !params._socialTx) {
+      try {
+        await coreSql`
+          DELETE FROM "notification"
+          WHERE "userId" = ${targetId}
+            AND "actorId" = ${viewerId}
+            AND "type" = 'follow_request'
+        `;
+      } catch {
+        // Non-fatal
+      }
     }
   }
 
@@ -971,7 +1948,9 @@ export async function socialCancelFollowRequest(params: {
 }
 
 /**
- * Accept received follow request in SOCIAL atomically.
+ * Accept received follow request (`accept_request`) in SOCIAL atomically.
+ * Locks both directional aggregates (`rel:ownerId:requesterId` and `rel:requesterId:ownerId`)
+ * in canonical lexicographical order and records both ledger events atomically.
  */
 export async function socialAcceptFollowRequest(params: {
   ownerId: string;
@@ -987,7 +1966,10 @@ export async function socialAcceptFollowRequest(params: {
   hasPendingRequest?: boolean;
 }> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const ownerId = params.ownerId.trim();
   const requesterId = params.requesterId.trim();
@@ -1002,7 +1984,6 @@ export async function socialAcceptFollowRequest(params: {
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
-  // Check blocks in CORE
   const blockRows = await coreSql<{ count: string }>`
     SELECT count(*)::text AS count
     FROM "user_block"
@@ -1017,7 +1998,6 @@ export async function socialAcceptFollowRequest(params: {
     );
   }
 
-  // Get owner name for notification
   const ownerRow = await coreSql<{ name: string | null }>`
     SELECT coalesce(p."displayName", p."nick", u."name", 'Usuário') AS name
     FROM "user" u
@@ -1026,6 +2006,15 @@ export async function socialAcceptFollowRequest(params: {
     LIMIT 1
   `;
   const ownerName = ownerRow[0]?.name || "Usuário";
+
+  const ownerAggId = formatRelationshipAggregateId(ownerId, requesterId);
+  const requesterAggId = formatRelationshipAggregateId(requesterId, ownerId);
+  const ledgerOperationId = resolveLedgerOperationId(ownerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: ownerId,
+    targetUserId: requesterId,
+    operationType: "accept_request",
+  });
 
   const txResult = await withSocialTransaction(async (tx) => {
     await acquireSocialOperationAdvisoryLock(tx, ownerId, operationId);
@@ -1045,6 +2034,37 @@ export async function socialAcceptFollowRequest(params: {
       requestedDedupKey: dedupKey,
     });
 
+    await lockSocialAggregatesInTx(tx, [ownerAggId, requesterAggId]);
+    const fenceMap = await lockAndReadSocialBlockFencesInTx(tx, [
+      { blockerId: ownerId, blockedId: requesterId },
+      { blockerId: requesterId, blockedId: ownerId },
+    ]);
+
+    const claim = await claimSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      actorId: ownerId,
+      operationType: "accept_request",
+      requestFingerprint,
+      dedupKeyForConflict: dedupKey,
+    });
+
+    if (!claim.claimed) {
+      const currentState = await readCurrentRelationshipStateInTx(
+        tx,
+        requesterId,
+        ownerId,
+      );
+      const storedOutboxId =
+        typeof claim.operation.resultSummary?.outboxEventId === "string"
+          ? claim.operation.resultSummary.outboxEventId
+          : null;
+      return {
+        outboxEventId: storedOutboxId,
+        replayed: true,
+        currentState,
+      };
+    }
+
     if (dedupKey) {
       const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
         eventType: "follow_accept",
@@ -1059,6 +2079,15 @@ export async function socialAcceptFollowRequest(params: {
           requesterId,
           ownerId,
         );
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: requesterId,
+            success: true,
+            outboxEventId: existing.id,
+            replayedFromOutbox: true,
+          },
+        });
         return {
           outboxEventId: existing.id,
           replayed: true,
@@ -1066,6 +2095,16 @@ export async function socialAcceptFollowRequest(params: {
         };
       }
     }
+
+    // Revalidação autoritativa de bloqueio no CORE sob locks do agregado e da cerca
+    const observedGenerations = await assertNoLiveCoreBlockAndSyncFenceInTx(
+      tx,
+      coreSql,
+      ownerId,
+      requesterId,
+      fenceMap,
+      "Não é possível aceitar solicitação de um usuário bloqueado.",
+    );
 
     const deleted = await tx<{ requesterId: string }>`
       DELETE FROM "user_follow_request"
@@ -1077,11 +2116,55 @@ export async function socialAcceptFollowRequest(params: {
     if (deleted.length === 0) {
       throw new SocialNotFoundError("Solicitação pendente não encontrada.");
     }
-    await tx`
+
+    const insertedFollow = await tx<{ followerId: string }>`
       INSERT INTO "user_follow" ("followerId", "followingId", "createdAt")
       VALUES (${requesterId}, ${ownerId}, NOW())
       ON CONFLICT ("followerId", "followingId") DO NOTHING
+      RETURNING "followerId"
     `;
+    const followInserted = insertedFollow.length > 0;
+
+    const ownerAggVersion = await reserveAggregateVersionInTx(tx, ownerAggId);
+    await appendSocialLedgerEventInTx(tx, {
+      eventType: "follow_request_accepted",
+      actorId: ownerId,
+      targetUserId: requesterId,
+      operationId: ledgerOperationId,
+      aggregateId: ownerAggId,
+      aggregateVersion: ownerAggVersion,
+      eventSeq: 0,
+      payload: {
+        requesterId,
+        targetId: ownerId,
+        followInserted,
+      },
+    });
+
+    if (followInserted) {
+      const requesterAggVersion = await reserveAggregateVersionInTx(
+        tx,
+        requesterAggId,
+      );
+      await appendSocialLedgerEventInTx(tx, {
+        eventType: "follow_created",
+        actorId: requesterId,
+        targetUserId: ownerId,
+        operationId: ledgerOperationId,
+        aggregateId: requesterAggId,
+        aggregateVersion: requesterAggVersion,
+        eventSeq: 0,
+        payload: {
+          source: "accept_request",
+          acceptedBy: ownerId,
+          observedBlockGenerations: {
+            followerToTarget: observedGenerations.revGeneration,
+            targetToFollower: observedGenerations.fwdGeneration,
+          },
+        },
+      });
+    }
+
     const outbox = await recordSocialOutboxEvent(tx, {
       eventType: "follow_accept",
       actorId: ownerId,
@@ -1089,6 +2172,17 @@ export async function socialAcceptFollowRequest(params: {
       payload: { actorName: ownerName },
       dedupKey,
     });
+
+    await finalizeSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      resultSummary: {
+        targetUserId: requesterId,
+        success: true,
+        followInserted,
+        outboxEventId: outbox.id,
+      },
+    });
+
     return {
       outboxEventId: outbox.id,
       replayed: false,
@@ -1107,7 +2201,6 @@ export async function socialAcceptFollowRequest(params: {
     }
   }
 
-  // Clean up pending follow_request notification in CORE
   if (!txResult.replayed) {
     try {
       await coreSql`
@@ -1144,7 +2237,8 @@ export async function socialAcceptFollowRequest(params: {
 }
 
 /**
- * Reject received follow request in SOCIAL atomically.
+ * Reject received follow request (`reject_request`) in SOCIAL atomically.
+ * Updates directional aggregate `rel:requesterId:ownerId` (`actorId = ownerId`, `targetUserId = requesterId`).
  */
 export async function socialRejectFollowRequest(params: {
   ownerId: string;
@@ -1160,7 +2254,10 @@ export async function socialRejectFollowRequest(params: {
   hasPendingRequest?: boolean;
 }> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const ownerId = params.ownerId.trim();
   const requesterId = params.requesterId.trim();
@@ -1174,6 +2271,14 @@ export async function socialRejectFollowRequest(params: {
 
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+
+  const requesterAggId = formatRelationshipAggregateId(requesterId, ownerId);
+  const ledgerOperationId = resolveLedgerOperationId(ownerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: ownerId,
+    targetUserId: requesterId,
+    operationType: "reject_request",
+  });
 
   const txResult = await withSocialTransaction(async (tx) => {
     await acquireSocialOperationAdvisoryLock(tx, ownerId, operationId);
@@ -1193,6 +2298,33 @@ export async function socialRejectFollowRequest(params: {
       requestedDedupKey: dedupKey,
     });
 
+    await lockSocialAggregatesInTx(tx, [requesterAggId]);
+
+    const claim = await claimSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      actorId: ownerId,
+      operationType: "reject_request",
+      requestFingerprint,
+      dedupKeyForConflict: dedupKey,
+    });
+
+    if (!claim.claimed) {
+      const currentState = await readCurrentRelationshipStateInTx(
+        tx,
+        requesterId,
+        ownerId,
+      );
+      const storedOutboxId =
+        typeof claim.operation.resultSummary?.outboxEventId === "string"
+          ? claim.operation.resultSummary.outboxEventId
+          : null;
+      return {
+        outboxEventId: storedOutboxId,
+        replayed: true,
+        currentState,
+      };
+    }
+
     if (dedupKey) {
       const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
         eventType: "follow_request_rejected",
@@ -1207,6 +2339,15 @@ export async function socialRejectFollowRequest(params: {
           requesterId,
           ownerId,
         );
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: requesterId,
+            success: true,
+            outboxEventId: existing.id,
+            replayedFromOutbox: true,
+          },
+        });
         return {
           outboxEventId: existing.id,
           replayed: true,
@@ -1225,12 +2366,42 @@ export async function socialRejectFollowRequest(params: {
     if (deleted.length === 0) {
       throw new SocialNotFoundError("Solicitação pendente não encontrada.");
     }
+
+    const aggregateVersion = await reserveAggregateVersionInTx(
+      tx,
+      requesterAggId,
+    );
+    await appendSocialLedgerEventInTx(tx, {
+      eventType: "follow_request_rejected",
+      actorId: ownerId,
+      targetUserId: requesterId,
+      operationId: ledgerOperationId,
+      aggregateId: requesterAggId,
+      aggregateVersion,
+      eventSeq: 0,
+      payload: {
+        requesterId,
+        targetId: ownerId,
+        reason: "owner_rejected",
+      },
+    });
+
     const outbox = await recordSocialOutboxEvent(tx, {
       eventType: "follow_request_rejected",
       actorId: ownerId,
       targetUserId: requesterId,
       dedupKey,
     });
+
+    await finalizeSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      resultSummary: {
+        targetUserId: requesterId,
+        success: true,
+        outboxEventId: outbox.id,
+      },
+    });
+
     return {
       outboxEventId: outbox.id,
       replayed: false,
@@ -1286,7 +2457,8 @@ export async function socialRejectFollowRequest(params: {
 }
 
 /**
- * Remove follower from own follower list in SOCIAL atomically.
+ * Remove follower (`remove_follower`) from own follower list in SOCIAL atomically.
+ * Directional aggregate `rel:followerId:ownerId` with `actorId = ownerId`, `targetUserId = followerId`.
  */
 export async function socialRemoveFollower(params: {
   ownerId: string;
@@ -1302,7 +2474,10 @@ export async function socialRemoveFollower(params: {
   following?: boolean;
 }> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const ownerId = params.ownerId.trim();
   const followerId = params.followerId.trim();
@@ -1316,6 +2491,14 @@ export async function socialRemoveFollower(params: {
 
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+
+  const followerAggId = formatRelationshipAggregateId(followerId, ownerId);
+  const ledgerOperationId = resolveLedgerOperationId(ownerId, operationId);
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: ownerId,
+    targetUserId: followerId,
+    operationType: "remove_follower",
+  });
 
   const txResult = await withSocialTransaction(async (tx) => {
     await acquireSocialOperationAdvisoryLock(tx, ownerId, operationId);
@@ -1335,6 +2518,34 @@ export async function socialRemoveFollower(params: {
       requestedDedupKey: dedupKey,
     });
 
+    await lockSocialAggregatesInTx(tx, [followerAggId]);
+
+    const claim = await claimSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      actorId: ownerId,
+      operationType: "remove_follower",
+      requestFingerprint,
+      dedupKeyForConflict: dedupKey,
+    });
+
+    if (!claim.claimed) {
+      const currentState = await readCurrentRelationshipStateInTx(
+        tx,
+        followerId,
+        ownerId,
+      );
+      const storedOutboxId =
+        typeof claim.operation.resultSummary?.outboxEventId === "string"
+          ? claim.operation.resultSummary.outboxEventId
+          : null;
+      return {
+        outboxEventId: storedOutboxId,
+        replayed: true,
+        removed: !currentState.isFollowing,
+        isFollowingNow: currentState.isFollowing,
+      };
+    }
+
     if (dedupKey) {
       const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
         eventType: "unfollow",
@@ -1349,6 +2560,15 @@ export async function socialRemoveFollower(params: {
           followerId,
           ownerId,
         );
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: followerId,
+            removed: true,
+            outboxEventId: existing.id,
+            replayedFromOutbox: true,
+          },
+        });
         return {
           outboxEventId: existing.id,
           replayed: true,
@@ -1365,12 +2585,40 @@ export async function socialRemoveFollower(params: {
     `;
     const removed = deleted.length > 0;
     if (removed) {
+      const aggregateVersion = await reserveAggregateVersionInTx(
+        tx,
+        followerAggId,
+      );
+      await appendSocialLedgerEventInTx(tx, {
+        eventType: "follower_removed",
+        actorId: ownerId,
+        targetUserId: followerId,
+        operationId: ledgerOperationId,
+        aggregateId: followerAggId,
+        aggregateVersion,
+        eventSeq: 0,
+        payload: {
+          removedFollowerId: followerId,
+          ownerId,
+        },
+      });
+
       const outbox = await recordSocialOutboxEvent(tx, {
         eventType: "unfollow",
         actorId: followerId,
         targetUserId: ownerId,
         dedupKey,
       });
+
+      await finalizeSocialOperationInTx(tx, {
+        operationId: ledgerOperationId,
+        resultSummary: {
+          targetUserId: followerId,
+          removed: true,
+          outboxEventId: outbox.id,
+        },
+      });
+
       return {
         outboxEventId: outbox.id,
         replayed: false,
@@ -1378,6 +2626,17 @@ export async function socialRemoveFollower(params: {
         isFollowingNow: false,
       };
     }
+
+    await finalizeSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      resultSummary: {
+        targetUserId: followerId,
+        removed: false,
+        noOp: true,
+        outboxEventId: null,
+      },
+    });
+
     return {
       outboxEventId: null,
       replayed: false,
@@ -1432,20 +2691,27 @@ export async function socialRemoveFollower(params: {
 }
 
 /**
- * Remove pending follow requests in both directions when blocking a user,
- * executing inside `withSocialTransaction` and recording exact outbox events
- * (`cancel_request` for blocker -> target; `follow_request_rejected` for target -> blocker).
- * Never suppresses errors and never writes phantom events when nothing was deleted.
+ * Remove pending follow requests in both directions when blocking a user (`block_cleanup`),
+ * executing inside `withSocialTransaction`, locking both directional aggregates in
+ * lexicographical order, recording ledger events only for rows actually deleted, and
+ * recording exact outbox events. Never writes phantom events when nothing was deleted.
  */
 export async function socialClearFollowRequestsOnBlock(params: {
   blockerId: string;
   targetUserId: string;
   operationId?: string;
+  internalOperationIdForLedger?: string;
+  blockGeneration?: number;
+  allowReconcileSameGeneration?: boolean;
+  preExistingFollows?: PreExistingFollowsPairSnapshot;
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
 }): Promise<BlockFollowRequestCleanupResult> {
   assertTransactionalSocialOverride(params.socialSqlOverride);
-  const operationId = validateSocialOperationId(params.operationId, "operationId");
+  const operationId = validateSocialOperationId(
+    params.operationId,
+    "operationId",
+  );
 
   const blockerId = params.blockerId.trim();
   const targetId = params.targetUserId.trim();
@@ -1457,8 +2723,29 @@ export async function socialClearFollowRequestsOnBlock(params: {
     throw new SocialSemanticError("Operação inválida.");
   }
 
+  const blockGeneration =
+    params.blockGeneration !== undefined &&
+    Number.isSafeInteger(params.blockGeneration) &&
+    params.blockGeneration >= 1
+      ? params.blockGeneration
+      : undefined;
+
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
+
+  const outgoingAggId = formatRelationshipAggregateId(blockerId, targetId);
+  const incomingAggId = formatRelationshipAggregateId(targetId, blockerId);
+  const ledgerOperationId = resolveLedgerOperationId(
+    blockerId,
+    operationId ?? params.internalOperationIdForLedger,
+  );
+  const requestFingerprint = computeRequestFingerprint({
+    actorId: blockerId,
+    targetUserId: targetId,
+    operationType: "block_cleanup",
+    payload:
+      blockGeneration !== undefined ? { blockGeneration } : undefined,
+  });
 
   const result = await withSocialTransaction(async (tx) => {
     await acquireSocialOperationAdvisoryLock(tx, blockerId, operationId);
@@ -1474,14 +2761,246 @@ export async function socialClearFollowRequestsOnBlock(params: {
       callerId: blockerId,
       targetUserId: targetId,
       operationId,
-      allowedOperations: ["block_cancel_request", "block_reject_request"],
+      allowedOperations: [
+        "block_cancel_request",
+        "block_reject_request",
+        "block_compensate_outgoing_follow",
+        "block_compensate_incoming_follow",
+      ],
       requestedDedupKey: outgoingDedupKey,
     });
 
+    await lockSocialAggregatesInTx(tx, [outgoingAggId, incomingAggId]);
+    const fenceMap = await lockAndReadSocialBlockFencesInTx(tx, [
+      { blockerId, blockedId: targetId },
+    ]);
+    const pairFence = fenceMap.get(fencePairKey(blockerId, targetId)) ?? {
+      lastProcessedGeneration: 0,
+      active: false,
+    };
+
+    const claim = await claimSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      actorId: blockerId,
+      operationType: "block_cleanup",
+      requestFingerprint,
+      dedupKeyForConflict: outgoingDedupKey,
+    });
+
+    if (!claim.claimed) {
+      const [currentOutgoing, currentIncoming] = await Promise.all([
+        readCurrentRelationshipStateInTx(tx, blockerId, targetId),
+        readCurrentRelationshipStateInTx(tx, targetId, blockerId),
+      ]);
+      const storedIds = Array.isArray(
+        claim.operation.resultSummary?.outboxEventIds,
+      )
+        ? (claim.operation.resultSummary.outboxEventIds as string[])
+        : [];
+      const wasOutgoingCancelled =
+        Boolean(claim.operation.resultSummary?.outgoingCancelled) &&
+        !currentOutgoing.hasPendingRequest;
+      const wasIncomingRejected =
+        Boolean(claim.operation.resultSummary?.incomingRejected) &&
+        !currentIncoming.hasPendingRequest;
+      const wasCompensatedOutgoingFollow =
+        Boolean(claim.operation.resultSummary?.compensatedOutgoingFollow) &&
+        !currentOutgoing.isFollowing;
+      const wasCompensatedIncomingFollow =
+        Boolean(claim.operation.resultSummary?.compensatedIncomingFollow) &&
+        !currentIncoming.isFollowing;
+
+      return {
+        outgoingCancelled: wasOutgoingCancelled,
+        incomingRejected: wasIncomingRejected,
+        compensatedOutgoingFollow: wasCompensatedOutgoingFollow,
+        compensatedIncomingFollow: wasCompensatedIncomingFollow,
+        outboxEventIds: storedIds,
+        directNotifDeletes: [] as Array<{
+          userId: string;
+          actorId: string;
+          types: string[];
+        }>,
+        replayed: true,
+        skippedObsolete: Boolean(
+          claim.operation.resultSummary?.skippedObsolete,
+        ),
+        skippedStaleFence: Boolean(
+          claim.operation.resultSummary?.skippedStaleFence,
+        ),
+      };
+    }
+
+    if (blockGeneration !== undefined) {
+      // 1. Checagem monotônica contra social_block_fences
+      if (
+        blockGeneration < pairFence.lastProcessedGeneration ||
+        (blockGeneration === pairFence.lastProcessedGeneration &&
+          !params.allowReconcileSameGeneration)
+      ) {
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            outgoingCancelled: false,
+            incomingRejected: false,
+            compensatedOutgoingFollow: false,
+            compensatedIncomingFollow: false,
+            outboxEventIds: [],
+            noOp: true,
+            skippedStaleFence: true,
+            blockGeneration,
+          },
+        });
+        return {
+          outgoingCancelled: false,
+          incomingRejected: false,
+          compensatedOutgoingFollow: false,
+          compensatedIncomingFollow: false,
+          outboxEventIds: [],
+          directNotifDeletes: [],
+          replayed: false,
+          skippedStaleFence: true,
+        };
+      }
+
+      // 2. Revalidação autoritativa no CORE dentro da transação SOCIAL após locks
+      const coreState = await readLiveCoreBlockState(
+        coreSql,
+        blockerId,
+        targetId,
+      );
+      if (
+        !coreState.blockExists ||
+        (!coreState.active && (coreState.generation ?? 0) >= blockGeneration)
+      ) {
+        const fenceGen = Math.max(
+          blockGeneration,
+          coreState.generation ?? 0,
+        );
+        await tx`
+          UPDATE "social_block_fences"
+          SET
+            "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", ${fenceGen}),
+            "active" = CASE
+              WHEN "lastProcessedGeneration" <= ${fenceGen} THEN false
+              ELSE "active"
+            END,
+            "updatedAt" = clock_timestamp()
+          WHERE "blockerId" = ${blockerId}
+            AND "blockedId" = ${targetId}
+        `;
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            outgoingCancelled: false,
+            incomingRejected: false,
+            compensatedOutgoingFollow: false,
+            compensatedIncomingFollow: false,
+            outboxEventIds: [],
+            noOp: true,
+            skippedObsolete: true,
+            blockGeneration,
+          },
+        });
+        return {
+          outgoingCancelled: false,
+          incomingRejected: false,
+          compensatedOutgoingFollow: false,
+          compensatedIncomingFollow: false,
+          outboxEventIds: [],
+          directNotifDeletes: [],
+          replayed: false,
+          skippedObsolete: true,
+        };
+      }
+
+      if (
+        coreState.blockExists &&
+        coreState.active &&
+        coreState.generation !== null &&
+        coreState.generation > blockGeneration
+      ) {
+        await finalizeSocialOperationInTx(tx, {
+          operationId: ledgerOperationId,
+          resultSummary: {
+            targetUserId: targetId,
+            outgoingCancelled: false,
+            incomingRejected: false,
+            compensatedOutgoingFollow: false,
+            compensatedIncomingFollow: false,
+            outboxEventIds: [],
+            noOp: true,
+            skippedObsolete: true,
+            supersededByGeneration: coreState.generation,
+            blockGeneration,
+          },
+        });
+        return {
+          outgoingCancelled: false,
+          incomingRejected: false,
+          compensatedOutgoingFollow: false,
+          compensatedIncomingFollow: false,
+          outboxEventIds: [],
+          directNotifDeletes: [],
+          replayed: false,
+          skippedObsolete: true,
+        };
+      }
+
+      // CORE confirmou bloqueio ativo na geração corrente: avança cerca monotonicamente
+      await tx`
+        UPDATE "social_block_fences"
+        SET
+          "lastProcessedGeneration" = GREATEST("lastProcessedGeneration", ${blockGeneration}),
+          "active" = true,
+          "lastBlockOperationId" = ${ledgerOperationId},
+          "updatedAt" = clock_timestamp()
+        WHERE "blockerId" = ${blockerId}
+          AND "blockedId" = ${targetId}
+      `;
+    }
+
     const outboxEventIds: string[] = [];
+    const directNotifDeletes: Array<{
+      userId: string;
+      actorId: string;
+      types: string[];
+    }> = [];
     let outgoingCancelled = false;
     let incomingRejected = false;
+    let compensatedOutgoingFollow = false;
+    let compensatedIncomingFollow = false;
     let replayed = false;
+
+    const outgoingVersionState: { version: number | null; nextSeq: number } = {
+      version: null,
+      nextSeq: 0,
+    };
+    const incomingVersionState: { version: number | null; nextSeq: number } = {
+      version: null,
+      nextSeq: 0,
+    };
+
+    const nextVersionSeq = async (
+      aggId: string,
+      state: { version: number | null; nextSeq: number },
+    ): Promise<{ aggregateVersion: number; eventSeq: number }> => {
+      if (state.version === null) {
+        state.version = await reserveAggregateVersionInTx(tx, aggId);
+      }
+      const eventSeq = state.nextSeq;
+      state.nextSeq += 1;
+      return { aggregateVersion: state.version, eventSeq };
+    };
+
+    const ledgerEventPayload: Record<string, unknown> = {
+      reason: params.allowReconcileSameGeneration
+        ? "block_reconciliation"
+        : "block",
+      ...(blockGeneration !== undefined ? { blockGeneration } : {}),
+    };
 
     const existingOutgoing = outgoingDedupKey
       ? await findExistingSocialOutboxEventOrThrowConflict(tx, {
@@ -1512,6 +3031,21 @@ export async function socialClearFollowRequestsOnBlock(params: {
       `;
       if (deletedOutgoing.length > 0) {
         outgoingCancelled = true;
+        const { aggregateVersion, eventSeq } = await nextVersionSeq(
+          outgoingAggId,
+          outgoingVersionState,
+        );
+        await appendSocialLedgerEventInTx(tx, {
+          eventType: "follow_request_cancelled",
+          actorId: blockerId,
+          targetUserId: targetId,
+          operationId: ledgerOperationId,
+          aggregateId: outgoingAggId,
+          aggregateVersion,
+          eventSeq,
+          payload: ledgerEventPayload,
+        });
+
         const outbox = await recordSocialOutboxEvent(tx, {
           eventType: "cancel_request",
           actorId: blockerId,
@@ -1557,6 +3091,21 @@ export async function socialClearFollowRequestsOnBlock(params: {
       `;
       if (deletedIncoming.length > 0) {
         incomingRejected = true;
+        const { aggregateVersion, eventSeq } = await nextVersionSeq(
+          incomingAggId,
+          incomingVersionState,
+        );
+        await appendSocialLedgerEventInTx(tx, {
+          eventType: "follow_request_rejected",
+          actorId: blockerId,
+          targetUserId: targetId,
+          operationId: ledgerOperationId,
+          aggregateId: incomingAggId,
+          aggregateVersion,
+          eventSeq,
+          payload: ledgerEventPayload,
+        });
+
         const outbox = await recordSocialOutboxEvent(tx, {
           eventType: "follow_request_rejected",
           actorId: blockerId,
@@ -1567,10 +3116,158 @@ export async function socialClearFollowRequestsOnBlock(params: {
       }
     }
 
+    // Compensação causal de follow criado em janela de corrida block × (accept_request | follow_public)
+    if (blockGeneration !== undefined && params.preExistingFollows) {
+      const raceDirections = [
+        {
+          kind: "outgoing" as const,
+          followerId: blockerId,
+          followingId: targetId,
+          aggId: outgoingAggId,
+          versionState: outgoingVersionState,
+          blockerDirection: "followerToTarget" as const,
+          preSnapshot: params.preExistingFollows.outgoing,
+          dedupOp: "block_compensate_outgoing_follow" as const,
+        },
+        {
+          kind: "incoming" as const,
+          followerId: targetId,
+          followingId: blockerId,
+          aggId: incomingAggId,
+          versionState: incomingVersionState,
+          blockerDirection: "targetToFollower" as const,
+          preSnapshot: params.preExistingFollows.incoming,
+          dedupOp: "block_compensate_incoming_follow" as const,
+        },
+      ];
+
+      for (const dir of raceDirections) {
+        const compDedupKey = buildSocialOperationDedupKey({
+          operation: dir.dedupOp,
+          actorId: blockerId,
+          targetUserId: targetId,
+          operationId,
+        });
+        const existingCompOutbox = compDedupKey
+          ? await findExistingSocialOutboxEventOrThrowConflict(tx, {
+              eventType: "unfollow",
+              actorId: dir.followerId,
+              targetUserId: dir.followingId,
+              dedupKey: compDedupKey,
+              payload: {},
+            })
+          : null;
+
+        if (existingCompOutbox) {
+          replayed = true;
+          const currentDirState = await readCurrentRelationshipStateInTx(
+            tx,
+            dir.followerId,
+            dir.followingId,
+          );
+          if (dir.kind === "outgoing") {
+            compensatedOutgoingFollow = !currentDirState.isFollowing;
+          } else {
+            compensatedIncomingFollow = !currentDirState.isFollowing;
+          }
+          outboxEventIds.push(existingCompOutbox.id);
+          continue;
+        }
+
+        const candidate = await detectRacedFollowForDirectionInDb(tx, {
+          followerId: dir.followerId,
+          followingId: dir.followingId,
+          blockerDirection: dir.blockerDirection,
+          blockGeneration,
+          preSnapshot: dir.preSnapshot,
+        });
+        if (!candidate) {
+          continue;
+        }
+
+        const deletedFollow = await tx<{ followerId: string }>`
+          DELETE FROM "user_follow"
+          WHERE "followerId" = ${dir.followerId}
+            AND "followingId" = ${dir.followingId}
+          RETURNING "followerId"
+        `;
+
+        if (deletedFollow.length > 0) {
+          if (dir.kind === "outgoing") {
+            compensatedOutgoingFollow = true;
+          } else {
+            compensatedIncomingFollow = true;
+          }
+
+          const { aggregateVersion, eventSeq } = await nextVersionSeq(
+            dir.aggId,
+            dir.versionState,
+          );
+          await appendSocialLedgerEventInTx(tx, {
+            eventType: "follow_removed",
+            actorId: blockerId,
+            targetUserId: targetId,
+            operationId: ledgerOperationId,
+            aggregateId: dir.aggId,
+            aggregateVersion,
+            eventSeq,
+            payload: {
+              source: params.allowReconcileSameGeneration
+                ? "block_race_compensation_reconcile"
+                : "block_race_compensation",
+              followerId: dir.followerId,
+              followingId: dir.followingId,
+              compensatedOperationId: candidate.followOperationId,
+              compensatedAggregateVersion: candidate.followAggregateVersion,
+              observedBlockGeneration: candidate.observedBlockGeneration,
+              blockGeneration,
+            },
+          });
+
+          const compOutbox = await recordSocialOutboxEvent(tx, {
+            eventType: "unfollow",
+            actorId: dir.followerId,
+            targetUserId: dir.followingId,
+            dedupKey: compDedupKey,
+          });
+          outboxEventIds.push(compOutbox.id);
+
+          directNotifDeletes.push({
+            userId: dir.followerId,
+            actorId: dir.followingId,
+            types: ["follow_accept"],
+          });
+        }
+      }
+    }
+
+    const hadMutation =
+      outgoingCancelled ||
+      incomingRejected ||
+      compensatedOutgoingFollow ||
+      compensatedIncomingFollow;
+
+    await finalizeSocialOperationInTx(tx, {
+      operationId: ledgerOperationId,
+      resultSummary: {
+        targetUserId: targetId,
+        outgoingCancelled,
+        incomingRejected,
+        compensatedOutgoingFollow,
+        compensatedIncomingFollow,
+        outboxEventIds,
+        noOp: !hadMutation,
+        ...(blockGeneration !== undefined ? { blockGeneration } : {}),
+      },
+    });
+
     return {
       outgoingCancelled,
       incomingRejected,
+      compensatedOutgoingFollow,
+      compensatedIncomingFollow,
       outboxEventIds,
+      directNotifDeletes,
       replayed,
     };
   }, params.socialSqlOverride);
@@ -1586,5 +3283,27 @@ export async function socialClearFollowRequestsOnBlock(params: {
     }
   }
 
-  return result;
+  for (const del of result.directNotifDeletes) {
+    try {
+      await coreSql`
+        DELETE FROM "notification"
+        WHERE "userId" = ${del.userId}
+          AND "actorId" = ${del.actorId}
+          AND "type" = ANY(${del.types}::text[])
+      `;
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return {
+    outgoingCancelled: result.outgoingCancelled,
+    incomingRejected: result.incomingRejected,
+    compensatedOutgoingFollow: result.compensatedOutgoingFollow,
+    compensatedIncomingFollow: result.compensatedIncomingFollow,
+    outboxEventIds: result.outboxEventIds,
+    replayed: result.replayed,
+    skippedObsolete: result.skippedObsolete,
+    skippedStaleFence: result.skippedStaleFence,
+  };
 }
