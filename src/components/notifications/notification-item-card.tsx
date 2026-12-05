@@ -43,6 +43,7 @@ import {
   extractNotificationActorPrefix,
   isPererinhaUser,
 } from "@/lib/identity/pererinha";
+import { createSocialOperationId } from "@/lib/social-operation-id";
 
 export type NotificationItem = {
   id: string;
@@ -436,9 +437,22 @@ export function NotificationItemCard({
   // Estado local para solicitações de perfil privado ("Aceitar" / "Recusar")
   const acceptRequestFn = useServerFn(acceptFollowRequest);
   const rejectRequestFn = useServerFn(rejectFollowRequest);
+  const pendingOperationIdsRef = useRef<Record<string, string>>({});
   const [requestDecision, setRequestDecision] = useState<"accepted" | "rejected" | null>(null);
   const [requestLoading, setRequestLoading] = useState<"accept" | "reject" | null>(null);
   const [actorImgFailed, setActorImgFailed] = useState(false);
+
+  const getOrCreatePendingOpId = (actionKey: string): string => {
+    const existing = pendingOperationIdsRef.current[actionKey];
+    if (existing) return existing;
+    const generated = createSocialOperationId();
+    pendingOperationIdsRef.current[actionKey] = generated;
+    return generated;
+  };
+
+  const clearPendingOpId = (actionKey: string) => {
+    delete pendingOperationIdsRef.current[actionKey];
+  };
 
   useEffect(() => {
     setIsFollowing(notification.isFollowingActor ?? false);
@@ -476,6 +490,9 @@ export function NotificationItemCard({
     e.stopPropagation();
     if (isFollowing || isRequested || followLoading || !notification.actorId) return;
 
+    const actionKey = `follow-back:${notification.actorId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
+
     setFollowLoading(true);
     try {
       const bearer = getBearerToken();
@@ -484,12 +501,17 @@ export function NotificationItemCard({
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
+          "Idempotency-Key": operationId,
           ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
         },
-        body: JSON.stringify({ targetUserId: notification.actorId }),
+        body: JSON.stringify({
+          targetUserId: notification.actorId,
+          action: "follow",
+        }),
       });
 
       if (res.ok) {
+        clearPendingOpId(actionKey);
         const data = (await res.json().catch(() => ({}))) as { status?: string };
         if (data.status === "requested") {
           setIsRequested(true);
@@ -504,9 +526,16 @@ export function NotificationItemCard({
         invalidatePublicProfileCacheByUserId(notification.actorId);
         void invalidateRouterRoutes(["/account", "/profile/$nick"]);
         window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
+      } else if (
+        res.status >= 400 &&
+        res.status < 500 &&
+        res.status !== 408 &&
+        res.status !== 429
+      ) {
+        clearPendingOpId(actionKey);
       }
     } catch {
-      // Falha não impeditiva
+      // Falha transitória: mantém operationId em memória para eventual retentativa
     } finally {
       setFollowLoading(false);
     }
@@ -517,9 +546,15 @@ export function NotificationItemCard({
     e.stopPropagation();
     if (!notification.actorId || requestLoading || requestDecision) return;
 
+    const actionKey = `accept:${notification.actorId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
+
     setRequestLoading("accept");
     try {
-      await acceptRequestFn({ data: { requesterId: notification.actorId } });
+      await acceptRequestFn({
+        data: { requesterId: notification.actorId, operationId },
+      });
+      clearPendingOpId(actionKey);
       setRequestDecision("accepted");
       const viewerId = getKnownViewerId();
       invalidateAccountProfileCache(viewerId ?? undefined);
@@ -530,6 +565,9 @@ export function NotificationItemCard({
       toast.success("Solicitação aceita.");
       window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       toast.error(
         err instanceof Error ? err.message : "Não foi possível aceitar a solicitação.",
       );
@@ -544,9 +582,15 @@ export function NotificationItemCard({
     e.stopPropagation();
     if (!notification.actorId || requestLoading || requestDecision) return;
 
+    const actionKey = `reject:${notification.actorId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
+
     setRequestLoading("reject");
     try {
-      await rejectRequestFn({ data: { requesterId: notification.actorId } });
+      await rejectRequestFn({
+        data: { requesterId: notification.actorId, operationId },
+      });
+      clearPendingOpId(actionKey);
       setRequestDecision("rejected");
       const viewerId = getKnownViewerId();
       invalidateAccountProfileCache(viewerId ?? undefined);
@@ -554,6 +598,9 @@ export function NotificationItemCard({
       toast.info("Solicitação recusada.");
       window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       toast.error(
         err instanceof Error ? err.message : "Não foi possível recusar a solicitação.",
       );

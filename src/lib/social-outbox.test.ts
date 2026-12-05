@@ -5,27 +5,34 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Sql } from "@/lib/db";
 import {
+  SocialOutboxConflictError,
   recordSocialOutboxEvent,
   processSocialOutboxBatch,
   recoverStaleOutboxLocks,
   getSocialOutboxMetrics,
-  dispatchSocialOutboxEventImmediately,
 } from "./social-outbox";
 
-function createPgliteSql(pglite: PGlite): Sql {
+function createPgliteSql(
+  executor: Pick<PGlite, "query">,
+  pglite?: PGlite,
+): Sql {
   const sql = (async <T = Record<string, unknown>>(
     strings: TemplateStringsArray,
     ...values: unknown[]
   ): Promise<T[]> => {
     let text = strings[0];
     for (let i = 0; i < values.length; i += 1) text += `$${i + 1}${strings[i + 1]}`;
-    const res = await pglite.query<T>(text, values);
+    const res = await executor.query<T>(text, values);
     return res.rows;
   }) as unknown as Sql;
   sql.query = async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
-    const res = await pglite.query<T>(text, params);
+    const res = await executor.query<T>(text, params);
     return res.rows;
   };
+  if (pglite) {
+    sql.transaction = <T>(fn: (tx: Sql) => Promise<T>) =>
+      pglite.transaction((tx) => fn(createPgliteSql(tx)));
+  }
   return sql;
 }
 
@@ -287,4 +294,156 @@ test("Marco 2 — Dispatcher: recovers abandoned locks and reports metrics accur
   const afterMetrics = await getSocialOutboxMetrics(socialSql);
   assert.equal(afterMetrics.processing, 0);
   assert.equal(afterMetrics.pending, 1);
+});
+
+test("Etapa 1 — Outbox dedupKey idempotente preserva status/tentativas/timestamps originais e JSONB com chaves reordenadas", async () => {
+  const socialPglite = new PGlite();
+  await setupSocialDb(socialPglite);
+  const socialSql = createPgliteSql(socialPglite, socialPglite);
+
+  // Seed existing processed/failed/processing events
+  await socialSql`
+    INSERT INTO "social_outbox_events" (
+      "eventType", "actorId", "targetUserId", "dedupKey", "payload",
+      "status", "attempts", "lastError", "processedAt", "createdAt"
+    )
+    VALUES
+      (
+        'new_follower', 'user-a', 'user-b', 'dedup:processed', '{"actorName":"Alice","meta":{"a":1,"b":2}}'::jsonb,
+        'processed', 2, NULL, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '2 hours'
+      ),
+      (
+        'follow_request', 'user-c', 'user-d', 'dedup:processing', '{"actorName":"Carol"}'::jsonb,
+        'processing', 1, NULL, NULL, NOW() - INTERVAL '30 minutes'
+      ),
+      (
+        'unfollow', 'user-e', 'user-f', 'dedup:failed', '{}'::jsonb,
+        'failed', 8, 'Timeout', NULL, NOW() - INTERVAL '10 minutes'
+      )
+  `;
+
+  const [beforeProcessed] = await socialSql<{
+    id: string;
+    status: string;
+    attempts: number;
+    createdAt: Date;
+    processedAt: Date;
+  }>`SELECT "id", "status", "attempts", "createdAt", "processedAt" FROM "social_outbox_events" WHERE "dedupKey" = 'dedup:processed'`;
+
+  const retryProcessed = await recordSocialOutboxEvent(socialSql, {
+    eventType: "new_follower",
+    actorId: "user-a",
+    targetUserId: "user-b",
+    payload: { meta: { b: 2, a: 1 }, actorName: "Alice" },
+    dedupKey: "dedup:processed",
+  });
+  assert.equal(retryProcessed.id, beforeProcessed.id);
+  assert.equal(retryProcessed.status, "processed");
+  assert.equal(retryProcessed.attempts, 2);
+
+  const retryProcessing = await recordSocialOutboxEvent(socialSql, {
+    eventType: "follow_request",
+    actorId: "user-c",
+    targetUserId: "user-d",
+    payload: { actorName: "Carol" },
+    dedupKey: "dedup:processing",
+  });
+  assert.equal(retryProcessing.status, "processing");
+  assert.equal(retryProcessing.attempts, 1);
+
+  const retryFailed = await recordSocialOutboxEvent(socialSql, {
+    eventType: "unfollow",
+    actorId: "user-e",
+    targetUserId: "user-f",
+    dedupKey: "dedup:failed",
+  });
+  assert.equal(retryFailed.status, "failed");
+  assert.equal(retryFailed.attempts, 8);
+  assert.equal(retryFailed.lastError, "Timeout");
+});
+
+test("Etapa 1 — Outbox rejeita colisão de dedupKey com conteúdo incompatível sem alterar registro existente", async () => {
+  const socialPglite = new PGlite();
+  await setupSocialDb(socialPglite);
+  const socialSql = createPgliteSql(socialPglite, socialPglite);
+
+  const original = await recordSocialOutboxEvent(socialSql, {
+    eventType: "new_follower",
+    actorId: "user-1",
+    targetUserId: "user-2",
+    payload: { actorName: "Alice" },
+    dedupKey: "dedup:strict",
+  });
+
+  // Divergent eventType
+  await assert.rejects(
+    () =>
+      recordSocialOutboxEvent(socialSql, {
+        eventType: "unfollow",
+        actorId: "user-1",
+        targetUserId: "user-2",
+        payload: { actorName: "Alice" },
+        dedupKey: "dedup:strict",
+      }),
+    (err) => err instanceof SocialOutboxConflictError,
+  );
+
+  // Divergent actorId
+  await assert.rejects(
+    () =>
+      recordSocialOutboxEvent(socialSql, {
+        eventType: "new_follower",
+        actorId: "user-999",
+        targetUserId: "user-2",
+        payload: { actorName: "Alice" },
+        dedupKey: "dedup:strict",
+      }),
+    (err) => err instanceof SocialOutboxConflictError,
+  );
+
+  // Divergent targetUserId
+  await assert.rejects(
+    () =>
+      recordSocialOutboxEvent(socialSql, {
+        eventType: "new_follower",
+        actorId: "user-1",
+        targetUserId: "user-999",
+        payload: { actorName: "Alice" },
+        dedupKey: "dedup:strict",
+      }),
+    (err) => err instanceof SocialOutboxConflictError,
+  );
+
+  // Divergent payload
+  await assert.rejects(
+    () =>
+      recordSocialOutboxEvent(socialSql, {
+        eventType: "new_follower",
+        actorId: "user-1",
+        targetUserId: "user-2",
+        payload: { actorName: "Malice" },
+        dedupKey: "dedup:strict",
+      }),
+    (err) => err instanceof SocialOutboxConflictError,
+  );
+
+  // Original record remains completely intact
+  const [persisted] = await socialSql<{
+    id: string;
+    eventType: string;
+    actorId: string;
+    targetUserId: string;
+    payload: Record<string, unknown>;
+    status: string;
+  }>`
+    SELECT "id", "eventType", "actorId", "targetUserId", "payload", "status"
+    FROM "social_outbox_events"
+    WHERE "dedupKey" = 'dedup:strict'
+  `;
+  assert.equal(persisted.id, original.id);
+  assert.equal(persisted.eventType, "new_follower");
+  assert.equal(persisted.actorId, "user-1");
+  assert.equal(persisted.targetUserId, "user-2");
+  assert.deepEqual(persisted.payload, { actorName: "Alice" });
+  assert.equal(persisted.status, "pending");
 });

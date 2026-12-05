@@ -1,6 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getSql } from "@/lib/db";
-import { getSocialSql, withSocialTransaction } from "@/lib/social-db";
+import { getSocialSql } from "@/lib/social-db";
 
 export type SocialOutboxEventType =
   | "new_follower"
@@ -40,19 +40,172 @@ export interface RecordOutboxEventParams {
   dedupKey?: string;
 }
 
-function sanitizeErrorMessage(raw: unknown): string {
+export function sanitizeSocialErrorMessage(raw: unknown): string {
   if (!raw) return "Erro desconhecido";
   let message = typeof raw === "string" ? raw : (raw as Error).message || String(raw);
-  // Redact connection strings, passwords, or tokens
+  // Remove stack trace lines if accidentally embedded in message
+  message = message.split(/\r?\n/)[0] || "Erro desconhecido";
+  // Redact connection strings, passwords, tokens, API keys, or query credentials
   message = message
     .replace(/(postgres(?:ql)?:\/\/[^:]+:)[^@]+(@)/gi, "$1***$2")
-    .replace(/(Bearer\s+)[a-zA-Z0-9_\-\.]+/gi, "$1***")
-    .replace(/(password=)[^\s;&]+/gi, "$1***");
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]+/gi, "$1?***")
+    .replace(/(Bearer\s+)[a-zA-Z0-9._-]+/gi, "$1***")
+    .replace(/((?:password|passwd|pwd|token|secret|api_?key|authorization)=)[^\s;&]+/gi, "$1***");
   return message.slice(0, 500);
+}
+
+function sanitizeErrorMessage(raw: unknown): string {
+  return sanitizeSocialErrorMessage(raw);
+}
+
+export class SocialOutboxConflictError extends Error {
+  readonly dedupKey: string;
+
+  constructor(dedupKey: string, message: string) {
+    super(message);
+    this.name = "SocialOutboxConflictError";
+    this.dedupKey = dedupKey;
+  }
+}
+
+/**
+ * Campos mutáveis de apresentação/exibição armazenados no payload da outbox para
+ * compor notificações. Alterações nesses metadados (ex.: troca de displayName/nick
+ * entre uma tentativa e um retry legítimo) não caracterizam conflito semântico.
+ */
+export const SOCIAL_OUTBOX_PRESENTATION_METADATA_KEYS = new Set<string>([
+  "actorName",
+  "ownerName",
+  "displayName",
+  "nick",
+  "actorNick",
+  "avatarUrl",
+  "actorImage",
+]);
+
+function normalizeJsonForComparison(value: unknown): unknown {
+  if (value === undefined) {
+    return null;
+  }
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    return null;
+  }
+  return JSON.parse(serialized);
+}
+
+/**
+ * Extrai apenas os campos semânticos do payload da outbox, removendo metadados
+ * mutáveis de apresentação (`actorName`, `ownerName`, `displayName`, etc.).
+ */
+export function extractSemanticOutboxPayload(
+  value: unknown,
+): Record<string, unknown> {
+  const normalized = normalizeJsonForComparison(value);
+  if (!normalized || typeof normalized !== "object" || Array.isArray(normalized)) {
+    return {};
+  }
+  const semantic: Record<string, unknown> = {};
+  for (const [key, fieldValue] of Object.entries(
+    normalized as Record<string, unknown>,
+  )) {
+    if (!SOCIAL_OUTBOX_PRESENTATION_METADATA_KEYS.has(key)) {
+      semantic[key] = fieldValue;
+    }
+  }
+  return semantic;
+}
+
+function canonicalizeJson(value: unknown): string {
+  const normalized = normalizeJsonForComparison(value);
+  const sortRecursive = (input: unknown): unknown => {
+    if (Array.isArray(input)) {
+      return input.map(sortRecursive);
+    }
+    if (input !== null && typeof input === "object") {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(input as Record<string, unknown>).sort()) {
+        sorted[key] = sortRecursive((input as Record<string, unknown>)[key]);
+      }
+      return sorted;
+    }
+    return input;
+  };
+  return JSON.stringify(sortRecursive(normalized));
+}
+
+export async function findExistingSocialOutboxEventOrThrowConflict(
+  tx: Sql,
+  params: {
+    eventType: SocialOutboxEventType;
+    actorId: string;
+    targetUserId: string;
+    dedupKey: string;
+    payload?: Record<string, unknown>;
+  },
+): Promise<SocialOutboxEvent | null> {
+  const actorId = params.actorId.trim();
+  const targetUserId = params.targetUserId.trim();
+  const payload = params.payload ?? {};
+
+  const existingRows = await tx<SocialOutboxEvent>`
+    SELECT
+      "id",
+      "eventType",
+      "actorId",
+      "targetUserId",
+      "dedupKey",
+      "payload",
+      "status",
+      "attempts",
+      "lastError",
+      "createdAt",
+      "processedAt",
+      "nextAttemptAt",
+      "lockedAt"
+    FROM "social_outbox_events"
+    WHERE "dedupKey" = ${params.dedupKey}
+    LIMIT 1
+  `;
+
+  const existing = existingRows[0];
+  if (!existing) {
+    return null;
+  }
+
+  const existingPayloadRaw =
+    typeof existing.payload === "string"
+      ? JSON.parse(existing.payload)
+      : (existing.payload ?? {});
+
+  const existingSemanticPayload = extractSemanticOutboxPayload(existingPayloadRaw);
+  const incomingSemanticPayload = extractSemanticOutboxPayload(payload);
+
+  const mismatchedFields: string[] = [];
+  if (existing.eventType !== params.eventType) mismatchedFields.push("eventType");
+  if (existing.actorId !== actorId) mismatchedFields.push("actorId");
+  if (existing.targetUserId !== targetUserId) mismatchedFields.push("targetUserId");
+  if (
+    canonicalizeJson(existingSemanticPayload) !==
+    canonicalizeJson(incomingSemanticPayload)
+  ) {
+    mismatchedFields.push("payload");
+  }
+
+  if (mismatchedFields.length > 0) {
+    throw new SocialOutboxConflictError(
+      params.dedupKey,
+      `Conflito de dedupKey "${params.dedupKey}" com conteúdo incompatível (${mismatchedFields.join(", ")}).`,
+    );
+  }
+
+  return existing;
 }
 
 /**
  * Record a social event in the SOCIAL outbox within the same transaction that mutated social state.
+ * Preserves historical records on `dedupKey` conflict: idempotent only when
+ * `eventType`, `actorId`, `targetUserId`, and `payload` match exactly; otherwise throws `SocialOutboxConflictError`.
  */
 export async function recordSocialOutboxEvent(
   tx: Sql,
@@ -60,14 +213,19 @@ export async function recordSocialOutboxEvent(
 ): Promise<SocialOutboxEvent> {
   const actorId = params.actorId.trim();
   const targetUserId = params.targetUserId.trim();
+  if (!actorId || !targetUserId) {
+    throw new Error(
+      "actorId e targetUserId são obrigatórios para registrar evento na social_outbox_events.",
+    );
+  }
   const eventType = params.eventType;
   const payload = params.payload ?? {};
 
   const dedupKey =
     params.dedupKey?.trim() ||
-    `${eventType}:${actorId}:${targetUserId}:${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    `${eventType}:${actorId}:${targetUserId}:${globalThis.crypto.randomUUID()}`;
 
-  const rows = await tx<SocialOutboxEvent>`
+  const inserted = await tx<SocialOutboxEvent>`
     INSERT INTO "social_outbox_events" (
       "eventType",
       "actorId",
@@ -88,11 +246,7 @@ export async function recordSocialOutboxEvent(
       0,
       NOW()
     )
-    ON CONFLICT ("dedupKey") DO UPDATE
-      SET "status" = CASE
-        WHEN "social_outbox_events"."status" = 'processed' THEN "social_outbox_events"."status"
-        ELSE 'pending'
-      END
+    ON CONFLICT ("dedupKey") DO NOTHING
     RETURNING
       "id",
       "eventType",
@@ -109,7 +263,24 @@ export async function recordSocialOutboxEvent(
       "lockedAt"
   `;
 
-  return rows[0];
+  if (inserted.length > 0) {
+    return inserted[0];
+  }
+
+  const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
+    eventType,
+    actorId,
+    targetUserId,
+    dedupKey,
+    payload,
+  });
+  if (!existing) {
+    throw new Error(
+      `Conflito de dedupKey "${dedupKey}" na social_outbox_events, porém o registro original não foi encontrado.`,
+    );
+  }
+
+  return existing;
 }
 
 /**

@@ -92,15 +92,39 @@ export async function getSocialSql(): Promise<Sql> {
 }
 
 /**
+ * Validate that any custom `socialSqlOverride` supports `.transaction()` so tests
+ * or callers can never silently bypass transactional atomicity.
+ */
+export function assertTransactionalSocialOverride(
+  socialSqlOverride?: Sql,
+): void {
+  if (
+    socialSqlOverride !== undefined &&
+    typeof socialSqlOverride.transaction !== "function"
+  ) {
+    throw new Error(
+      "socialSqlOverride deve implementar .transaction() para garantir atomicidade transacional.",
+    );
+  }
+}
+
+/**
  * Execute `fn` inside a social database transaction (`BEGIN` / `COMMIT` / `ROLLBACK`).
+ * If `socialSqlOverride` is supplied (e.g. PGlite in tests), delegates to its
+ * mandatory `.transaction()` implementation instead of bypassing transactions.
  */
 export async function withSocialTransaction<T>(
   fn: (tx: Sql) => Promise<T>,
+  socialSqlOverride?: Sql,
 ): Promise<T> {
   if (typeof window !== "undefined") {
     throw new Error(
       "@/lib/social-db is server-only — call withSocialTransaction() on the server.",
     );
+  }
+  assertTransactionalSocialOverride(socialSqlOverride);
+  if (socialSqlOverride) {
+    return socialSqlOverride.transaction!(fn);
   }
   await getSocialSql();
   const pool = globalSocialRef.__socialPgPool__;

@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
+import { createSocialOperationId } from "@/lib/social-operation-id";
 import {
   buildOwnerRedirectSearch,
   buildProfileSearchWithTab,
@@ -439,6 +440,17 @@ function PublicProfile() {
   const blockUserFn = useServerFn(blockUser);
   const unblockUserFn = useServerFn(unblockUser);
   const setUserBadgeFn = useServerFn(setUserBadge);
+  const pendingOperationIdsRef = useRef<Record<string, string>>({});
+  const getOrCreatePendingOpId = useCallback((actionKey: string): string => {
+    const existing = pendingOperationIdsRef.current[actionKey];
+    if (existing) return existing;
+    const generated = createSocialOperationId();
+    pendingOperationIdsRef.current[actionKey] = generated;
+    return generated;
+  }, []);
+  const clearPendingOpId = useCallback((actionKey: string) => {
+    delete pendingOperationIdsRef.current[actionKey];
+  }, []);
   const [pendingBadge, setPendingBadge] = useState<
     ProfileBadgeType | "verifiedBlue" | null
   >(null);
@@ -920,9 +932,19 @@ function PublicProfile() {
     if (!profile || followLoading) return;
     setFollowLoading(true);
 
+    const actionKey = following
+      ? `unfollow:${profile.userId}`
+      : hasPendingRequest
+        ? `cancel:${profile.userId}`
+        : `follow:${profile.userId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
+
     try {
       if (following) {
-        await unfollowUserFn({ data: { targetUserId: profile.userId } });
+        await unfollowUserFn({
+          data: { targetUserId: profile.userId, operationId },
+        });
+        clearPendingOpId(actionKey);
         setFollowing(false);
         setFollowersCount((prev) => Math.max(0, prev - 1));
         hasInPageMutationRef.current = true;
@@ -932,7 +954,10 @@ function PublicProfile() {
         void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.success(`Você deixou de seguir @${profile.nick}`);
       } else if (hasPendingRequest) {
-        await cancelFollowRequestFn({ data: { targetUserId: profile.userId } });
+        await cancelFollowRequestFn({
+          data: { targetUserId: profile.userId, operationId },
+        });
+        clearPendingOpId(actionKey);
         setHasPendingRequest(false);
         hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
@@ -941,7 +966,10 @@ function PublicProfile() {
         void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.info("Solicitação para seguir cancelada.");
       } else {
-        const res = await followUserFn({ data: { targetUserId: profile.userId } });
+        const res = await followUserFn({
+          data: { targetUserId: profile.userId, operationId },
+        });
+        clearPendingOpId(actionKey);
         hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
@@ -957,6 +985,9 @@ function PublicProfile() {
         }
       }
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao alterar seguidor:", err);
       toast.error(err instanceof Error ? err.message : "Não foi possível realizar esta ação.");
     } finally {
@@ -969,6 +1000,8 @@ function PublicProfile() {
     followLoading,
     following,
     hasPendingRequest,
+    getOrCreatePendingOpId,
+    clearPendingOpId,
     unfollowUserFn,
     cancelFollowRequestFn,
     followUserFn,
@@ -978,6 +1011,10 @@ function PublicProfile() {
     if (!profile || blockLoading) return;
     setBlockLoading(true);
     const nextBlocked = !isBlockedByMe;
+    const blockActionKey = nextBlocked ? `block:${profile.userId}` : null;
+    const blockOperationId = blockActionKey
+      ? getOrCreatePendingOpId(blockActionKey)
+      : undefined;
 
     try {
       if (isBlockedByMe) {
@@ -985,7 +1022,12 @@ function PublicProfile() {
         setIsBlockedByMe(false);
         toast.success(`Usuário @${profile.nick} desbloqueado com sucesso.`);
       } else {
-        await blockUserFn({ data: { targetUserId: profile.userId } });
+        await blockUserFn({
+          data: { targetUserId: profile.userId, operationId: blockOperationId },
+        });
+        if (blockActionKey) {
+          clearPendingOpId(blockActionKey);
+        }
         setIsBlockedByMe(true);
         setFollowing(false);
         setHasPendingRequest(false);
@@ -1038,6 +1080,13 @@ function PublicProfile() {
         console.warn("Erro ao recarregar perfil após alteração de bloqueio:", refreshErr);
       }
     } catch (err) {
+      if (
+        blockActionKey &&
+        err instanceof Error &&
+        /conflito|inválid/i.test(err.message)
+      ) {
+        clearPendingOpId(blockActionKey);
+      }
       console.error("Erro ao atualizar bloqueio:", err);
       toast.error(err instanceof Error ? err.message : "Não foi possível alterar o bloqueio.");
     } finally {
@@ -1049,6 +1098,8 @@ function PublicProfile() {
     currentUser?.id,
     blockLoading,
     isBlockedByMe,
+    getOrCreatePendingOpId,
+    clearPendingOpId,
     unblockUserFn,
     blockUserFn,
     stableGetPublicProfileBundle,
@@ -1185,8 +1236,11 @@ function PublicProfile() {
   );
 
   const handleFollowBack = async (targetUserId: string) => {
+    const actionKey = `follow-back:${targetUserId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
     try {
-      const res = await followUserFn({ data: { targetUserId } });
+      const res = await followUserFn({ data: { targetUserId, operationId } });
+      clearPendingOpId(actionKey);
       if (res.status === "following") {
         setFollowersList((prev) =>
           prev.map((p) =>
@@ -1225,6 +1279,9 @@ function PublicProfile() {
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao seguir de volta:", err);
       toast.error(
         err instanceof Error ? err.message : "Não foi possível seguir o usuário.",

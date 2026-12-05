@@ -9,7 +9,6 @@ test("Fase 2.1 — Social Migrator: throws when DATABASE_URL_SOCIAL is missing",
   try {
     await runSocialMigrations({
       databaseUrl: "",
-      migrationsDir: join(process.cwd(), "migrations", "social"),
       logger: { log: () => {}, error: () => {} } as unknown as Console,
     });
     assert.fail("Should have thrown error for missing DATABASE_URL_SOCIAL");

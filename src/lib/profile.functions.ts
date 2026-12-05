@@ -7,7 +7,6 @@ import {
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
-import { executeCreateNotification } from "@/lib/notifications.functions";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
 import {
@@ -49,7 +48,12 @@ import {
   socialAcceptFollowRequest,
   socialRejectFollowRequest,
   socialRemoveFollower,
+  socialClearFollowRequestsOnBlock,
 } from "@/lib/social-mutations";
+import {
+  socialOperationIdSchema,
+  validateSocialOperationId,
+} from "@/lib/social-operation-id";
 
 export type SectionPrivacyLevel = "public" | "followers" | "private";
 export type AccountType = "public" | "private";
@@ -446,6 +450,7 @@ export async function evaluateUserPrivacy(
   ownerUserId: string,
   viewerUserId: string | null,
   preloadedProfile?: PreloadedProfilePrivacyRow,
+  socialSqlOverride?: Sql,
 ): Promise<EvaluatedPrivacy> {
   const isOwner = Boolean(viewerUserId && viewerUserId === ownerUserId);
 
@@ -531,7 +536,7 @@ export async function evaluateUserPrivacy(
 
     if (!isBlocked) {
       try {
-        const socialSql = await getSocialSql();
+        const socialSql = socialSqlOverride ?? (await getSocialSql());
         isFollower = await socialIsFollowing(socialSql, viewerUserId, ownerUserId);
       } catch {
         isFollower = false;
@@ -867,6 +872,7 @@ async function queryRefreshedProfileRow(
 export async function executeGetProfile(
   sql: Sql,
   userId: string,
+  socialSqlOverride?: Sql,
 ): Promise<UserProfile> {
   const [initialRow, commentCountRows, blockedSet] = await Promise.all([
     queryMainUserProfileRow(sql, userId),
@@ -874,10 +880,10 @@ export async function executeGetProfile(
     getBlockedUserIds(sql, userId),
   ]);
 
-  let followersCount = 0;
-  let followingCount = 0;
+  let followersCount: number;
+  let followingCount: number;
   try {
-    const socialSql = await getSocialSql();
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
@@ -1315,11 +1321,18 @@ export async function executeGetPublicProfile(
   sql: Sql,
   rawNick: unknown,
   viewerUserId: string | null,
+  socialSqlOverride?: Sql,
 ): Promise<PublicUserProfile> {
   const row = await resolvePublicProfileRow(sql, rawNick);
 
   // Avaliação estrita de privacidade no servidor reutilizando os campos já carregados
-  const privacy = await evaluateUserPrivacy(sql, row.userId, viewerUserId, row);
+  const privacy = await evaluateUserPrivacy(
+    sql,
+    row.userId,
+    viewerUserId,
+    row,
+    socialSqlOverride,
+  );
 
   const checkPending = Boolean(
     viewerUserId && !privacy.isOwner && !privacy.isFollower && !privacy.isBlocked,
@@ -1371,7 +1384,7 @@ export async function executeGetPublicProfile(
   let isFollowedBy = false;
 
   try {
-    const socialSql = await getSocialSql();
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
@@ -1441,9 +1454,16 @@ export async function executeGetPublicProfileBundle(
   sql: Sql,
   rawNick: unknown,
   viewerUserId: string | null,
+  socialSqlOverride?: Sql,
 ): Promise<PublicProfileBundle> {
   const row = await resolvePublicProfileRow(sql, rawNick);
-  const privacy = await evaluateUserPrivacy(sql, row.userId, viewerUserId, row);
+  const privacy = await evaluateUserPrivacy(
+    sql,
+    row.userId,
+    viewerUserId,
+    row,
+    socialSqlOverride,
+  );
 
   if (privacy.isOwner) {
     return {
@@ -1541,7 +1561,7 @@ export async function executeGetPublicProfileBundle(
   let isFollowedBy = false;
 
   try {
-    const socialSql = await getSocialSql();
+    const socialSql = socialSqlOverride ?? (await getSocialSql());
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
@@ -1720,6 +1740,7 @@ export async function executeGetProfileFollowers(
   sql: Sql,
   currentUserId: string | null,
   options?: { page?: number; limit?: number },
+  socialSqlOverride?: Sql,
 ): Promise<PaginatedProfileUsers> {
   if (!currentUserId) {
     return {
@@ -1741,7 +1762,7 @@ export async function executeGetProfileFollowers(
   const blockedList = Array.from(blockedSet);
 
   // 2. SOCIAL: Contagem e IDs paginados dos seguidores
-  const socialSql = await getSocialSql();
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [total, followerRows] = await Promise.all([
     socialCountFollowers(socialSql, currentUserId, blockedList),
     socialGetFollowerIds(socialSql, currentUserId, blockedList, safeLimit, offset),
@@ -1819,6 +1840,7 @@ export async function executeGetProfileFollowing(
   sql: Sql,
   currentUserId: string | null,
   options?: { page?: number; limit?: number },
+  socialSqlOverride?: Sql,
 ): Promise<PaginatedProfileUsers> {
   if (!currentUserId) {
     return {
@@ -1840,7 +1862,7 @@ export async function executeGetProfileFollowing(
   const blockedList = Array.from(blockedSet);
 
   // 2. SOCIAL: Contagem e IDs paginados de quem o usuário segue
-  const socialSql = await getSocialSql();
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [total, followingRows] = await Promise.all([
     socialCountFollowing(socialSql, currentUserId, blockedList),
     socialGetFollowingIds(socialSql, currentUserId, blockedList, safeLimit, offset),
@@ -2625,8 +2647,15 @@ export async function executeGetPublicProfileFollowers(
   targetUserId: string,
   viewerUserId: string | null,
   options?: { page?: number; limit?: number },
+  socialSqlOverride?: Sql,
 ) {
-  const privacy = await evaluateUserPrivacy(sql, targetUserId, viewerUserId);
+  const privacy = await evaluateUserPrivacy(
+    sql,
+    targetUserId,
+    viewerUserId,
+    undefined,
+    socialSqlOverride,
+  );
   if (!privacy.canViewFollowers) {
     throw new Error("A lista de seguidores deste perfil é privada.");
   }
@@ -2643,7 +2672,7 @@ export async function executeGetPublicProfileFollowers(
   const blockedList = Array.from(blockedSet);
 
   // 2. SOCIAL: Contagem e IDs paginados dos seguidores
-  const socialSql = await getSocialSql();
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [total, followerRows] = await Promise.all([
     socialCountFollowers(socialSql, targetUserId, blockedList),
     socialGetFollowerIds(socialSql, targetUserId, blockedList, safeLimit, offset),
@@ -2740,8 +2769,15 @@ export async function executeGetPublicProfileFollowing(
   targetUserId: string,
   viewerUserId: string | null,
   options?: { page?: number; limit?: number },
+  socialSqlOverride?: Sql,
 ) {
-  const privacy = await evaluateUserPrivacy(sql, targetUserId, viewerUserId);
+  const privacy = await evaluateUserPrivacy(
+    sql,
+    targetUserId,
+    viewerUserId,
+    undefined,
+    socialSqlOverride,
+  );
   if (!privacy.canViewFollowers) {
     throw new Error("A lista de seguidos deste perfil é privada.");
   }
@@ -2758,7 +2794,7 @@ export async function executeGetPublicProfileFollowing(
   const blockedList = Array.from(blockedSet);
 
   // 2. SOCIAL: Contagem e IDs paginados de quem target segue
-  const socialSql = await getSocialSql();
+  const socialSql = socialSqlOverride ?? (await getSocialSql());
   const [total, followingRows] = await Promise.all([
     socialCountFollowing(socialSql, targetUserId, blockedList),
     socialGetFollowingIds(socialSql, targetUserId, blockedList, safeLimit, offset),
@@ -3240,10 +3276,12 @@ export const updateProfile =
 
 export const followTargetSchema = z.object({
   targetUserId: z.string().trim().min(1, "ID do usuário alvo é obrigatório"),
+  operationId: socialOperationIdSchema.optional(),
 });
 
 export const followRequestActionSchema = z.object({
   requesterId: z.string().trim().min(1, "ID do solicitante é obrigatório"),
+  operationId: socialOperationIdSchema.optional(),
 });
 
 /**
@@ -3254,10 +3292,16 @@ export async function executeFollowUser(
   viewerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialFollowUser({
     viewerId,
     targetUserId: targetId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3268,10 +3312,16 @@ export async function executeUnfollowUser(
   viewerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialUnfollowUser({
     viewerId,
     targetUserId: targetId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3282,10 +3332,16 @@ export async function executeCancelFollowRequest(
   viewerId: string,
   targetId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialCancelFollowRequest({
     viewerId,
     targetUserId: targetId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3296,10 +3352,16 @@ export async function executeAcceptFollowRequest(
   ownerId: string,
   requesterId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialAcceptFollowRequest({
     ownerId,
     requesterId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3310,10 +3372,16 @@ export async function executeRejectFollowRequest(
   ownerId: string,
   requesterId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialRejectFollowRequest({
     ownerId,
     requesterId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3447,10 +3515,18 @@ export const followUser = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { targetUserId: string }) => followTargetSchema.parse(d))
+  .validator((d: { targetUserId: string; operationId?: string }) =>
+    followTargetSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeFollowUser(sql, context.userId, data.targetUserId);
+    return executeFollowUser(
+      sql,
+      context.userId,
+      data.targetUserId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -3460,10 +3536,18 @@ export const unfollowUser = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { targetUserId: string }) => followTargetSchema.parse(d))
+  .validator((d: { targetUserId: string; operationId?: string }) =>
+    followTargetSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeUnfollowUser(sql, context.userId, data.targetUserId);
+    return executeUnfollowUser(
+      sql,
+      context.userId,
+      data.targetUserId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -3473,10 +3557,18 @@ export const cancelFollowRequest = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { targetUserId: string }) => followTargetSchema.parse(d))
+  .validator((d: { targetUserId: string; operationId?: string }) =>
+    followTargetSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeCancelFollowRequest(sql, context.userId, data.targetUserId);
+    return executeCancelFollowRequest(
+      sql,
+      context.userId,
+      data.targetUserId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -3487,14 +3579,23 @@ export const acceptFollowRequest = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { requesterId: string }) => followRequestActionSchema.parse(d))
+  .validator((d: { requesterId: string; operationId?: string }) =>
+    followRequestActionSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeAcceptFollowRequest(sql, context.userId, data.requesterId);
+    return executeAcceptFollowRequest(
+      sql,
+      context.userId,
+      data.requesterId,
+      undefined,
+      data.operationId,
+    );
   });
 
 export const removeFollowerSchema = z.object({
   followerId: z.string().trim().min(1, "ID do seguidor é obrigatório"),
+  operationId: socialOperationIdSchema.optional(),
 });
 
 export async function executeRemoveFollower(
@@ -3502,10 +3603,16 @@ export async function executeRemoveFollower(
   ownerId: string,
   followerId: string,
   socialSqlOverride?: Sql,
+  operationId?: string,
 ) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
   return socialRemoveFollower({
     ownerId,
     followerId,
+    operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
   });
@@ -3519,10 +3626,18 @@ export const rejectFollowRequest = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { requesterId: string }) => followRequestActionSchema.parse(d))
+  .validator((d: { requesterId: string; operationId?: string }) =>
+    followRequestActionSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeRejectFollowRequest(sql, context.userId, data.requesterId);
+    return executeRejectFollowRequest(
+      sql,
+      context.userId,
+      data.requesterId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -3533,10 +3648,18 @@ export const removeFollower = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { followerId: string }) => removeFollowerSchema.parse(d))
+  .validator((d: { followerId: string; operationId?: string }) =>
+    removeFollowerSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeRemoveFollower(sql, context.userId, data.followerId);
+    return executeRemoveFollower(
+      sql,
+      context.userId,
+      data.followerId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -3641,9 +3764,40 @@ export const getUserRelationship = createServerFn({
 
 export const blockTargetSchema = z.object({
   targetUserId: z.string().trim().min(1, "ID do usuário alvo é obrigatório"),
+  operationId: socialOperationIdSchema.optional(),
 });
 
-export async function executeBlockUser(sql: Sql, blockerId: string, targetId: string) {
+/**
+ * Executa o bloqueio entre usuários coordenando CORE (`user_block` + limpeza de notificações)
+ * e SOCIAL (`socialClearFollowRequestsOnBlock` + `social_outbox_events`).
+ *
+ * NOTA TÉCNICA (ETAPA 1.2 — SOMENTE DOCUMENTAÇÃO PARA FUTURA RECONCILIAÇÃO CORE × SOCIAL):
+ * - Como CORE (`DATABASE_URL`) e SOCIAL (`DATABASE_URL_SOCIAL`) residem em bancos Neon
+ *   independentes sem 2PC, esta chamada ainda possui duas escritas separadas: primeiro CORE
+ *   persiste `user_block`, depois SOCIAL limpa solicitações pendentes com `operationId`.
+ * - Caso ocorra falha parcial (CORE grava `user_block` e SOCIAL falha temporariamente) e o
+ *   cliente realize retry com o mesmo `operationId`, a limpeza no SOCIAL será concluída sem
+ *   duplicar eventos na `social_outbox_events`.
+ * - Para a futura etapa de reconciliação durável CORE × SOCIAL (sem implementação nesta etapa):
+ *   o cenário crítico `block -> unblock -> re-block -> delayed retry do primeiro block` exige
+ *   correlação causal por `blockEventId` / época monotônica do bloqueio no CORE (e checkpoint/ledger
+ *   correspondente). Assim, um retry atrasado ou evento tardio referente ao primeiro bloqueio
+ *   (`blockEventId_1` / época 1) será reconhecido como obsoleto diante do desbloqueio intermediário
+ *   ou do segundo bloqueio (`blockEventId_2` / época 2), impedindo que um retry antigo altere
+ *   ou invalide o estado social pertencente a um ciclo posterior.
+ */
+export async function executeBlockUser(
+  sql: Sql,
+  blockerId: string,
+  targetId: string,
+  socialSqlOverride?: Sql,
+  operationId?: string,
+) {
+  const validatedOperationId = validateSocialOperationId(
+    operationId,
+    "operationId",
+  );
+
   if (blockerId === targetId) {
     throw new Error("Você não pode bloquear a si próprio.");
   }
@@ -3667,17 +3821,14 @@ export async function executeBlockUser(sql: Sql, blockerId: string, targetId: st
   //    a visibilidade e as interações ficam suspensas pelas consultas e guards de "user_block"
   //    enquanto o bloqueio estiver ativo, voltando automaticamente se o bloqueio for removido.
 
-  // 4. Remover solicitações pendentes nas duas direções no SOCIAL
-  try {
-    const socialSql = await getSocialSql();
-    await socialSql`
-      delete from "user_follow_request"
-      where ("requesterId" = ${blockerId} and "targetId" = ${targetId})
-         or ("requesterId" = ${targetId} and "targetId" = ${blockerId})
-    `;
-  } catch {
-    // Non-fatal se SOCIAL estiver indisponível
-  }
+  // 4. Remover solicitações pendentes nas duas direções no SOCIAL de forma transacional + outbox
+  await socialClearFollowRequestsOnBlock({
+    blockerId,
+    targetUserId: targetId,
+    operationId: validatedOperationId,
+    coreSqlOverride: sql,
+    socialSqlOverride,
+  });
 
   // 5. Remover notificações mútuas para evitar resíduos visuais
   await sql`
@@ -3787,10 +3938,18 @@ export const blockUser = createServerFn({
   method: "POST",
 })
   .middleware([authMiddleware])
-  .validator((d: { targetUserId: string }) => blockTargetSchema.parse(d))
+  .validator((d: { targetUserId: string; operationId?: string }) =>
+    blockTargetSchema.parse(d),
+  )
   .handler(async ({ context, data }) => {
     const sql = await getSql();
-    return executeBlockUser(sql, context.userId, data.targetUserId);
+    return executeBlockUser(
+      sql,
+      context.userId,
+      data.targetUserId,
+      undefined,
+      data.operationId,
+    );
   });
 
 /**
@@ -4088,7 +4247,7 @@ export const searchUsers = createServerFn({
     }
 
     const { getRequest } = await import("@tanstack/react-start/server");
-    let request: Request | null = null;
+    let request: Request | null;
     try {
       request = getRequest() ?? null;
     } catch {

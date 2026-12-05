@@ -460,6 +460,7 @@ export async function executeGetNotifications(
   sql: Sql,
   userId: string,
   params?: GetNotificationsParams,
+  socialSqlOverride?: Sql,
 ): Promise<GetNotificationsResult> {
   await reconcileUserBanOnNotificationRead(sql, userId);
 
@@ -669,7 +670,7 @@ export async function executeGetNotifications(
     const unblockedActorIds = actorIds.filter((id) => !blockedSet.has(id));
     if (unblockedActorIds.length > 0) {
       try {
-        const socialSql = await getSocialSql();
+        const socialSql = socialSqlOverride ?? (await getSocialSql());
         const [followSet, reqSet] = await Promise.all([
           socialFilterFollowingSet(socialSql, userId, unblockedActorIds),
           socialFilterPendingRequestsSet(socialSql, userId, unblockedActorIds),

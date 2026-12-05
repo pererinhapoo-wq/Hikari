@@ -5,14 +5,8 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import type { Sql } from "@/lib/db";
 import {
-  socialCountFollowers,
-  socialCountFollowing,
   socialIsFollowing,
   socialHasPendingRequest,
-  socialFilterFollowingSet,
-  socialGetReceivedFollowRequests,
-  socialGetSentFollowRequests,
-  hydrateProfilesFromCore,
 } from "@/lib/social-queries";
 import {
   socialFollowUser,
@@ -27,18 +21,39 @@ import {
   executeGetReceivedFollowRequestsCount,
 } from "@/lib/profile.functions";
 
-function wrapPGlite(pg: PGlite): Sql {
-  const sqlFn = (async (strings: TemplateStringsArray, ...values: unknown[]) => {
+function createQueryRunner(
+  executor: Pick<PGlite, "query">,
+): <T = Record<string, unknown>>(text: string, params?: unknown[]) => Promise<T[]> {
+  return async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
+    const res = await executor.query<T>(text, params);
+    return res.rows;
+  };
+}
+
+function wrapSqlExecutor(executor: Pick<PGlite, "query">, pg?: PGlite): Sql {
+  const run = createQueryRunner(executor);
+  const sqlFn = (async <T = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ): Promise<T[]> => {
     let query = strings[0];
     const params: unknown[] = [];
     for (let i = 0; i < values.length; i++) {
       params.push(values[i]);
       query += `$${params.length}${strings[i + 1]}`;
     }
-    const res = await pg.query(query, params);
-    return res.rows;
+    return run<T>(query, params);
   }) as unknown as Sql;
+  sqlFn.query = run;
+  if (pg) {
+    sqlFn.transaction = <T>(fn: (tx: Sql) => Promise<T>) =>
+      pg.transaction((tx) => fn(wrapSqlExecutor(tx)));
+  }
   return sqlFn;
+}
+
+function wrapPGlite(pg: PGlite): Sql {
+  return wrapSqlExecutor(pg, pg);
 }
 
 async function setupDatabases() {

@@ -8,6 +8,7 @@ import { RedirectToSignIn } from "@/lib/auth/gates";
 import { authEnabled, getBearerToken } from "@/lib/auth/client";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { resolveAccountIdentityUserId } from "@/lib/identity/pererinha";
+import { createSocialOperationId } from "@/lib/social-operation-id";
 import {
   buildProfileSearchWithTab,
   resolveAccountProfileSpace,
@@ -480,6 +481,17 @@ function AccountProfile() {
   const getCommentsFn = useServerFn(getMyComments);
   const removeFavoriteFn = useServerFn(removeProfileFavorite);
   const getActivitiesFn = useServerFn(getMyActivities);
+  const pendingOperationIdsRef = useRef<Record<string, string>>({});
+  const getOrCreatePendingOpId = (actionKey: string): string => {
+    const existing = pendingOperationIdsRef.current[actionKey];
+    if (existing) return existing;
+    const generated = createSocialOperationId();
+    pendingOperationIdsRef.current[actionKey] = generated;
+    return generated;
+  };
+  const clearPendingOpId = (actionKey: string) => {
+    delete pendingOperationIdsRef.current[actionKey];
+  };
 
   const getAccountProfileBundleFnRef = useRef(getAccountProfileBundleFn);
   getAccountProfileBundleFnRef.current = getAccountProfileBundleFn;
@@ -1300,8 +1312,11 @@ function AccountProfile() {
   };
 
   const handleAcceptRequest = async (requesterId: string) => {
+    const actionKey = `accept:${requesterId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
     try {
-      await acceptRequestFn({ data: { requesterId } });
+      await acceptRequestFn({ data: { requesterId, operationId } });
+      clearPendingOpId(actionKey);
       setRequestsList((prev) => prev.filter((r) => r.requesterId !== requesterId));
       setRequestsCount((prev) => Math.max(0, prev - 1));
       setProfile((prev) =>
@@ -1314,26 +1329,38 @@ function AccountProfile() {
       const freshFollowers = await getFollowersFn();
       setFollowersList(Array.isArray(freshFollowers) ? freshFollowers : (freshFollowers?.items ?? []));
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao aceitar solicitação:", err);
     }
   };
 
   const handleRejectRequest = async (requesterId: string) => {
+    const actionKey = `reject:${requesterId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
     try {
-      await rejectRequestFn({ data: { requesterId } });
+      await rejectRequestFn({ data: { requesterId, operationId } });
+      clearPendingOpId(actionKey);
       setRequestsList((prev) => prev.filter((r) => r.requesterId !== requesterId));
       setRequestsCount((prev) => Math.max(0, prev - 1));
       hasInPageMutationRef.current = true;
       invalidateAccountProfileCache(user?.id);
       void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao recusar solicitação:", err);
     }
   };
 
   const handleFollowBack = async (targetUserId: string) => {
+    const actionKey = `follow-back:${targetUserId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
     try {
-      const res = await followUserFn({ data: { targetUserId } });
+      const res = await followUserFn({ data: { targetUserId, operationId } });
+      clearPendingOpId(actionKey);
       if (res.status === "following") {
         setFollowersList((prev) =>
           prev.map((p) =>
@@ -1372,6 +1399,9 @@ function AccountProfile() {
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao seguir de volta:", err);
       toast.error(
         err instanceof Error ? err.message : "Não foi possível seguir o usuário.",
@@ -1380,8 +1410,11 @@ function AccountProfile() {
   };
 
   const handleRemoveFollower = async (followerId: string) => {
+    const actionKey = `remove:${followerId}`;
+    const operationId = getOrCreatePendingOpId(actionKey);
     try {
-      const res = await removeFollowerFn({ data: { followerId } });
+      const res = await removeFollowerFn({ data: { followerId, operationId } });
+      clearPendingOpId(actionKey);
       setFollowersList((prev) => prev.filter((p) => p.userId !== followerId));
       setFollowingList((prev) =>
         prev.map((p) =>
@@ -1401,6 +1434,9 @@ function AccountProfile() {
       }
       toast.success("Seguidor removido.");
     } catch (err) {
+      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+        clearPendingOpId(actionKey);
+      }
       console.error("Erro ao remover seguidor:", err);
       toast.error(
         err instanceof Error ? err.message : "Não foi possível remover o seguidor.",
