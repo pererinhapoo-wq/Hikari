@@ -33,6 +33,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
         shell: bash
         run: |
           missing=0
@@ -48,6 +49,10 @@ jobs:
             echo "::error::NEON_API_KEY secret is missing."
             missing=1
           fi
+          if [[ -z "$NEON_ORG_ID" ]]; then
+            echo "::error::NEON_ORG_ID secret is missing."
+            missing=1
+          fi
           if [[ $missing -eq 1 ]]; then
             echo "::error::Required secrets are missing. Aborting audit."
             exit 1
@@ -59,5 +64,6 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
         shell: bash
         run: npm run db:migrate:comments:data:dry-run

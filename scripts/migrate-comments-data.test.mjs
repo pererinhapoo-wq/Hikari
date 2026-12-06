@@ -179,7 +179,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("1. Falha HTTP ao consultar endpoints: aborto", async () => {
     const fetchImpl = createMockFetch("endpoint_http_error");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Erro HTTP 500")
     );
   });
@@ -188,7 +188,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("2. Falha de rede ou timeout: aborto", async () => {
     const fetchImpl = createMockFetch("endpoint_network_error");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Falha de rede")
     );
   });
@@ -197,7 +197,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("3. JSON inválido de endpoint: aborto", async () => {
     const fetchImpl = createMockFetch("endpoint_invalid_json");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Resposta JSON inválida")
     );
   });
@@ -206,7 +206,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("4. Cursor repetido: aborto", async () => {
     const fetchImpl = createMockFetch("repeated_cursor");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Cursor repetido detectado")
     );
   });
@@ -215,7 +215,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("5. Limite máximo de páginas: aborto", async () => {
     const fetchImpl = createMockFetch("infinite_pages");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { maxPages: 2 }),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { maxPages: 2, orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Limite máximo de páginas")
     );
   });
@@ -224,7 +224,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("6. 'branch_id' ausente: aborto", async () => {
     const fetchImpl = createMockFetch("missing_branch_id");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("Campos obrigatórios")
     );
   });
@@ -233,7 +233,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("7. Endpoint associado ao projeto errado: aborto", async () => {
     const fetchImpl = createMockFetch("wrong_project_id");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("associado ao projeto errado")
     );
   });
@@ -242,7 +242,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
   it("8. Endpoint duplicado ou ambíguo: aborto", async () => {
     const fetchImpl = createMockFetch("duplicate_endpoint");
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId: "org-test-123" }),
       (err) => err instanceof CommentsMigrationError && err.message.includes("duplicado ou ambíguo")
     );
   });
@@ -268,6 +268,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -308,6 +309,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -344,6 +346,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
         neonApiKey: "neon_invalid_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -418,6 +421,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -534,6 +538,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: false,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -561,6 +566,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-shared-one.us-east-1.aws.neon.tech/db1",
         commentsUrl: "postgres://u:p@ep-shared-two.us-east-1.aws.neon.tech/db2",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         fetchImpl,
@@ -627,6 +633,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://u:p@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
         neonApiKey: "neon_test_key",
+        orgId: "org-test-123",
         dryRun: true,
         logger: { log: () => {}, error: () => {} },
         poolFactory,
@@ -650,7 +657,10 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       });
 
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsFetch, { timeoutMs: 25 }),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsFetch, {
+        timeoutMs: 25,
+        orgId: "org-test-123",
+      }),
       (err) =>
         err instanceof CommentsMigrationError &&
         err.message.includes("Timeout") &&
@@ -669,7 +679,10 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     };
 
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsJsonFetch, { timeoutMs: 25 }),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsJsonFetch, {
+        timeoutMs: 25,
+        orgId: "org-test-123",
+      }),
       (err) =>
         err instanceof CommentsMigrationError &&
         err.message.includes("Timeout ao ler resposta JSON") &&
@@ -692,7 +705,10 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     };
 
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsFetch, { timeoutMs: 25 }),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsFetch, {
+        timeoutMs: 25,
+        orgId: "org-test-123",
+      }),
       (err) =>
         err instanceof CommentsMigrationError &&
         err.message.includes("Timeout") &&
@@ -720,7 +736,10 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     };
 
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsJsonFetch, { timeoutMs: 25 }),
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsJsonFetch, {
+        timeoutMs: 25,
+        orgId: "org-test-123",
+      }),
       (err) =>
         err instanceof CommentsMigrationError &&
         err.message.includes("Timeout ao ler resposta JSON") &&
@@ -749,6 +768,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         coreUrl: "postgres://admin:s3cr3tPass@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://admin:otherPass@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
         neonApiKey: secretKey,
+        orgId: "org-secret-999",
         dryRun: true,
         logger,
         fetchImpl: leakyFetch,
@@ -758,6 +778,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         assert.equal(err.message.includes("listagem de projetos"), true);
         assert.equal(err.message.includes("Falha de rede"), true);
         assert.equal(err.message.includes(secretKey), false);
+        assert.equal(err.message.includes("org-secret-999"), false);
         assert.equal(err.message.includes("s3cr3tPass"), false);
         assert.equal(err.message.includes("https://"), false);
         assert.equal(err.message.includes("postgres://"), false);
@@ -767,6 +788,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
 
     const joinedLogs = loggedErrors.join("\n");
     assert.equal(joinedLogs.includes(secretKey), false);
+    assert.equal(joinedLogs.includes("org-secret-999"), false);
     assert.equal(joinedLogs.includes("s3cr3tPass"), false);
     assert.equal(joinedLogs.includes("otherPass"), false);
     assert.equal(joinedLogs.includes("https://"), false);
@@ -786,12 +808,13 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     };
 
     await assert.rejects(
-      resolveNeonEndpointIdentity("ep-core-abc", secretKey, httpErrorFetch),
+      resolveNeonEndpointIdentity("ep-core-abc", secretKey, httpErrorFetch, { orgId: "org-secret-999" }),
       (err) =>
         err instanceof CommentsMigrationError &&
         err.message.includes("HTTP 502") &&
         err.message.includes("consulta de endpoints do projeto 'proj-core-111'") &&
-        !err.message.includes(secretKey)
+        !err.message.includes(secretKey) &&
+        !err.message.includes("org-secret-999")
     );
 
     // Verifica sanitizeErrorMessage diretamente
@@ -802,6 +825,195 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     assert.equal(sanitized.includes("console.neon.tech"), false);
     assert.equal(sanitized.includes("ep-core-abc"), false);
   });
+
+  // Teste 18: Envio obrigatório de org_id na listagem de projetos (incluindo paginação e leitura via process.env)
+  it("18. Envia org_id em GET /api/v2/projects para CORE, COMMENTS e páginas seguintes", async () => {
+    const requestedUrls = [];
+    const orgId = "org-neon-abc-987";
+
+    const paginatedFetch = async (rawUrl) => {
+      requestedUrls.push(rawUrl);
+      const urlObj = new URL(rawUrl);
+      const { pathname, searchParams } = urlObj;
+
+      if (pathname === "/api/v2/projects") {
+        assert.equal(searchParams.get("org_id"), orgId);
+        if (!searchParams.get("cursor")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [{ id: "proj-core-111" }],
+              pagination: { cursor: "page-2-cursor" },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: "proj-comments-222" }],
+            pagination: null,
+          }),
+        };
+      }
+
+      if (pathname === "/api/v2/projects/proj-core-111/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" }],
+          }),
+        };
+      }
+
+      if (pathname === "/api/v2/projects/proj-comments-222/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-comments-xyz", project_id: "proj-comments-222", branch_id: "branch-2" }],
+          }),
+        };
+      }
+
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    const prevEnvOrgId = process.env.NEON_ORG_ID;
+    process.env.NEON_ORG_ID = orgId;
+
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const poolFactory = createMockPoolFactory(corePg, commentsPg);
+      const logs = [];
+      const logger = {
+        log: (...args) => logs.push(args.join(" ")),
+        error: (...args) => logs.push(args.join(" ")),
+      };
+
+      const res = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger,
+        poolFactory,
+        fetchImpl: paginatedFetch,
+      });
+
+      assert.equal(res.success, true);
+
+      const projectRequests = requestedUrls
+        .map((u) => new URL(u))
+        .filter((u) => u.pathname === "/api/v2/projects");
+
+      // Deve consultar todas as páginas para CORE e COMMENTS, todas contendo org_id
+      assert.equal(projectRequests.length, 4);
+      for (const reqUrl of projectRequests) {
+        assert.equal(reqUrl.searchParams.get("org_id"), orgId);
+      }
+
+      // Garante que org_id não foi exposto nos logs
+      assert.equal(logs.join("\n").includes(orgId), false);
+    } finally {
+      if (prevEnvOrgId === undefined) {
+        delete process.env.NEON_ORG_ID;
+      } else {
+        process.env.NEON_ORG_ID = prevEnvOrgId;
+      }
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 19: Ausência ou reutilização indevida de NEON_ORG_ID bloqueia antes de qualquer HTTP ou conexão DB
+  it("19. Ausência ou reutilização indevida de NEON_ORG_ID bloqueia antes de HTTP ou pool", async () => {
+    let fetchCalls = 0;
+    let poolCalls = 0;
+
+    const spyFetch = async () => {
+      fetchCalls += 1;
+      return { ok: true, status: 200, json: async () => ({}) };
+    };
+    const spyPoolFactory = () => {
+      poolCalls += 1;
+      throw new Error("Não deveria criar pool");
+    };
+
+    const prevEnvOrgId = process.env.NEON_ORG_ID;
+    delete process.env.NEON_ORG_ID;
+
+    try {
+      for (const badOrgId of [undefined, "", "   "]) {
+        await assert.rejects(
+          runCommentsDataMigration({
+            coreUrl: "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
+            commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+            neonApiKey: "neon_test_key",
+            orgId: badOrgId,
+            dryRun: true,
+            logger: { log: () => {}, error: () => {} },
+            poolFactory: spyPoolFactory,
+            fetchImpl: spyFetch,
+          }),
+          (err) => err instanceof CommentsMigrationError && err.message.includes("NEON_ORG_ID")
+        );
+      }
+
+      // Não reutilizar DATABASE_URL, DATABASE_URL_COMMENTS ou NEON_API_KEY como org_id
+      for (const reusedSecret of [
+        "neon_test_key",
+        "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
+        "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+      ]) {
+        await assert.rejects(
+          runCommentsDataMigration({
+            coreUrl: "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
+            commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+            neonApiKey: "neon_test_key",
+            orgId: reusedSecret,
+            dryRun: true,
+            logger: { log: () => {}, error: () => {} },
+            poolFactory: spyPoolFactory,
+            fetchImpl: spyFetch,
+          }),
+          (err) => err instanceof CommentsMigrationError && err.message.includes("NEON_ORG_ID")
+        );
+      }
+
+      assert.equal(fetchCalls, 0);
+      assert.equal(poolCalls, 0);
+    } finally {
+      if (prevEnvOrgId !== undefined) {
+        process.env.NEON_ORG_ID = prevEnvOrgId;
+      }
+    }
+  });
+
+  // Teste 20: org_id nunca é exposto em logs nem em mensagens sanitizadas de erro
+  it("20. org_id não é exposto em logs ou mensagens de erro sanitizadas", async () => {
+    const secretOrgId = "org-confidential-998877";
+    const leakyErr = new Error(
+      `GET https://console.neon.tech/api/v2/projects?org_id=${secretOrgId}&limit=100 failed`
+    );
+
+    const sanitized = sanitizeErrorMessage(leakyErr, [secretOrgId]);
+    assert.equal(sanitized.includes(secretOrgId), false);
+    assert.equal(sanitized.includes("https://console.neon.tech"), false);
+
+    const sanitizedQueryOnly = sanitizeErrorMessage(`param org_id=${secretOrgId} rejected`);
+    assert.equal(sanitizedQueryOnly.includes(secretOrgId), false);
+  });
 });
+
 
 

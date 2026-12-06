@@ -43,6 +43,7 @@ export function sanitizeErrorMessage(raw, secrets = []) {
     .replace(/(password\s*=\s*)[^\s;&'"]+/gi, "$1***")
     .replace(/(token\s*=\s*)[^\s;&'"]+/gi, "$1***")
     .replace(/(api[_-]?key\s*=\s*)[^\s;&'"]+/gi, "$1***")
+    .replace(/(org[_-]?id\s*=\s*)[^\s;&'"]+/gi, "$1***")
     .replace(/(Bearer\s+)[a-zA-Z0-9_\-.]+/gi, "$1***")
     .replace(/\bnapi_[a-zA-Z0-9_\-.]+\b/g, "***")
     .slice(0, 500);
@@ -257,11 +258,19 @@ export async function resolveNeonEndpointIdentity(
   if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
     throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
   }
+  const rawOrgId = options?.orgId !== undefined ? options.orgId : process.env.NEON_ORG_ID;
+  if (!rawOrgId || typeof rawOrgId !== "string" || !rawOrgId.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
+  }
   if (!endpointId || typeof endpointId !== "string" || !endpointId.trim()) {
     throw new CommentsMigrationError("BLOQUEIO: Endpoint ID do Neon não pôde ser extraído da URL.");
   }
 
   const cleanEndpointId = endpointId.trim();
+  const cleanOrgId = rawOrgId.trim();
+  if (cleanOrgId === apiKey.trim() || /^postgres(?:ql)?:\/\//i.test(cleanOrgId)) {
+    throw new CommentsMigrationError("BLOQUEIO: NEON_ORG_ID inválido.");
+  }
   const timeoutMs = typeof options?.timeoutMs === "number" ? options.timeoutMs : NEON_DEFAULT_TIMEOUT_MS;
   const maxPages = typeof options?.maxPages === "number" ? options.maxPages : NEON_MAX_PROJECT_PAGES;
 
@@ -280,6 +289,7 @@ export async function resolveNeonEndpointIdentity(
       }
 
       const url = new URL(`${NEON_API_BASE_URL}/projects`);
+      url.searchParams.set("org_id", cleanOrgId);
       if (cursor) {
         url.searchParams.set("cursor", cursor);
       }
@@ -428,15 +438,22 @@ export async function verifyDistinctDatabaseIdentities({
   coreClient,
   commentsClient,
   apiKey,
+  orgId = process.env.NEON_ORG_ID,
   fetchImpl = fetch,
   timeoutMs,
   maxPages,
 }) {
+  if (!orgId || typeof orgId !== "string" || !orgId.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
+  }
+
   const coreNeon = await resolveNeonEndpointIdentity(coreConn.endpointId, apiKey, fetchImpl, {
+    orgId,
     timeoutMs,
     maxPages,
   });
   const commentsNeon = await resolveNeonEndpointIdentity(commentsConn.endpointId, apiKey, fetchImpl, {
+    orgId,
     timeoutMs,
     maxPages,
   });
@@ -468,6 +485,8 @@ export async function runCommentsDataMigration({
   coreUrl = process.env.DATABASE_URL,
   commentsUrl = process.env.DATABASE_URL_COMMENTS,
   neonApiKey = process.env.NEON_API_KEY,
+  neonOrgId = process.env.NEON_ORG_ID,
+  orgId,
   dryRun = false,
   logger = console,
   poolFactory = (url) => new pg.Pool({ connectionString: url, max: 1 }),
@@ -480,9 +499,14 @@ export async function runCommentsDataMigration({
 
   log("[comments-data-migrate] Validando conexões e chaves de API Neon...");
 
-  // 1. Validar URLs e variáveis antes de criar pools
+  // 1. Validar URLs e variáveis antes de criar pools ou consultar a API Neon
   if (!neonApiKey || typeof neonApiKey !== "string" || !neonApiKey.trim()) {
     throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
+  }
+
+  const resolvedOrgId = orgId !== undefined ? orgId : neonOrgId;
+  if (!resolvedOrgId || typeof resolvedOrgId !== "string" || !resolvedOrgId.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
   }
 
   const validated = validateCommentsMigrationConnections({
@@ -490,12 +514,25 @@ export async function runCommentsDataMigration({
     commentsUrl,
   });
 
+  const cleanOrgId = resolvedOrgId.trim();
+  if (
+    cleanOrgId === neonApiKey.trim() ||
+    cleanOrgId === validated.coreUrl ||
+    cleanOrgId === validated.commentsUrl ||
+    /^postgres(?:ql)?:\/\//i.test(cleanOrgId)
+  ) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO: NEON_ORG_ID inválido; não é permitido reutilizar DATABASE_URL ou NEON_API_KEY."
+    );
+  }
+
   // 2. Consultar e validar as identidades CORE e COMMENTS pela API Neon antes de abrir transações PostgreSQL
   // e exigir projetos Neon distintos
   const { coreNeon, commentsNeon } = await verifyDistinctDatabaseIdentities({
     coreConn: validated.core,
     commentsConn: validated.comments,
     apiKey: neonApiKey,
+    orgId: cleanOrgId,
     fetchImpl,
     timeoutMs,
     maxPages,
@@ -684,7 +721,7 @@ export async function runCommentsDataMigration({
     caughtErr = err;
     errorLog(
       "[comments-data-migrate] Falha na migração de dados:",
-      sanitizeErrorMessage(err, [neonApiKey, coreUrl, commentsUrl])
+      sanitizeErrorMessage(err, [neonApiKey, cleanOrgId, coreUrl, commentsUrl])
     );
   } finally {
     if (coreClient) {
@@ -767,6 +804,7 @@ if (isMainModule(import.meta.url)) {
         "[comments-data-migrate] Erro fatal:",
         sanitizeErrorMessage(err, [
           process.env.NEON_API_KEY,
+          process.env.NEON_ORG_ID,
           process.env.DATABASE_URL,
           process.env.DATABASE_URL_COMMENTS,
         ])
