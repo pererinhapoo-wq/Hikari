@@ -1013,7 +1013,361 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     const sanitizedQueryOnly = sanitizeErrorMessage(`param org_id=${secretOrgId} rejected`);
     assert.equal(sanitizedQueryOnly.includes(secretOrgId), false);
   });
+
+  // Teste 21: Página com projetos e cursor válido, seguida de página vazia (mesmo repetindo cursor): encerra normalmente
+  it("21. Página com projetos e cursor seguido de página vazia com cursor repetido encerra normalmente", async () => {
+    const requestedProjectUrls = [];
+    const orgId = "org-neon-live-001";
+    let projectPageCalls = 0;
+
+    const fetchImpl = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        requestedProjectUrls.push(urlObj);
+        assert.equal(urlObj.searchParams.get("org_id"), orgId);
+        projectPageCalls += 1;
+
+        if (projectPageCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [{ id: "proj-core-111" }],
+              pagination: { cursor: "2026-01-01T00:00:00Z" },
+            }),
+          };
+        }
+
+        // Segunda página vazia mantendo o mesmo cursor (comportamento real da API Neon)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [],
+            pagination: { cursor: "2026-01-01T00:00:00Z" },
+          }),
+        };
+      }
+
+      if (urlObj.pathname === "/api/v2/projects/proj-core-111/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" }],
+          }),
+        };
+      }
+
+      return { ok: false, status: 404 };
+    };
+
+    const identity = await resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, {
+      orgId,
+    });
+
+    assert.deepEqual(identity, {
+      endpointId: "ep-core-abc",
+      projectId: "proj-core-111",
+      branchId: "branch-1",
+    });
+    assert.equal(requestedProjectUrls.length, 2);
+    assert.equal(requestedProjectUrls[0].searchParams.get("cursor"), null);
+    assert.equal(requestedProjectUrls[1].searchParams.get("cursor"), "2026-01-01T00:00:00Z");
+    for (const u of requestedProjectUrls) {
+      assert.equal(u.searchParams.get("org_id"), orgId);
+    }
+  });
+
+  // Teste 22: Página vazia com cursor encerra imediatamente sem nova requisição
+  it("22. Página vazia com cursor encerra sem tentar buscar próxima página", async () => {
+    const requestedProjectUrls = [];
+    const orgId = "org-neon-live-002";
+
+    const fetchImpl = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        requestedProjectUrls.push(urlObj);
+        assert.equal(urlObj.searchParams.get("org_id"), orgId);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [],
+            pagination: { cursor: "stale-cursor-abc" },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("não foi encontrado")
+    );
+    assert.equal(requestedProjectUrls.length, 1);
+    assert.equal(requestedProjectUrls[0].searchParams.get("org_id"), orgId);
+  });
+
+  // Teste 23: Cursor repetido em página não vazia provoca aborto
+  it("23. Cursor repetido em página não vazia aborta com erro explícito", async () => {
+    let calls = 0;
+    const orgId = "org-neon-live-003";
+
+    const fetchImpl = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        assert.equal(urlObj.searchParams.get("org_id"), orgId);
+        calls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: `proj-${calls}` }],
+            pagination: { cursor: "loop-cursor-xyz" },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Cursor repetido detectado")
+    );
+    assert.equal(calls, 2);
+  });
+
+  // Teste 24: Cursor ausente ou vazio encerra normalmente sem nova requisição
+  it("24. Cursor ausente ou vazio encerra paginação normalmente", async () => {
+    const orgId = "org-neon-live-004";
+
+    for (const paginationValue of [undefined, null, {}, { cursor: null }, { cursor: "" }, { cursor: "   " }]) {
+      let projectCalls = 0;
+      const fetchImpl = async (rawUrl) => {
+        const urlObj = new URL(rawUrl);
+        if (urlObj.pathname === "/api/v2/projects") {
+          assert.equal(urlObj.searchParams.get("org_id"), orgId);
+          projectCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [{ id: "proj-core-111" }],
+              pagination: paginationValue,
+            }),
+          };
+        }
+        if (urlObj.pathname === "/api/v2/projects/proj-core-111/endpoints") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" }],
+            }),
+          };
+        }
+        return { ok: false, status: 404 };
+      };
+
+      const identity = await resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId });
+      assert.equal(identity.projectId, "proj-core-111");
+      assert.equal(projectCalls, 1);
+    }
+  });
+
+  // Teste 25: Limite de 50 páginas aborta com erro controlado se ainda houver próxima página
+  it("25. Limite padrão de 50 páginas aborta quando ainda há próxima página e aprova exatamente na 50ª sem próxima", async () => {
+    const orgId = "org-neon-live-005";
+
+    // 25a. 50 páginas não vazias cada uma com novo cursor -> tentativa de 51ª página aborta
+    const requestedUrlsOverLimit = [];
+    let callsOverLimit = 0;
+    const overLimitFetch = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        requestedUrlsOverLimit.push(urlObj);
+        assert.equal(urlObj.searchParams.get("org_id"), orgId);
+        callsOverLimit += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: `proj-p-${callsOverLimit}` }],
+            pagination: { cursor: `cursor-next-${callsOverLimit}` },
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", overLimitFetch, { orgId }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Limite máximo de páginas (50)")
+    );
+    assert.equal(callsOverLimit, 50);
+    assert.equal(requestedUrlsOverLimit.length, 50);
+
+    // 25b. Exatamente 50 páginas encerrando na 50ª (página 50 vazia) -> conclui normalmente
+    let callsExactLimit = 0;
+    const exactLimitFetch = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        assert.equal(urlObj.searchParams.get("org_id"), orgId);
+        callsExactLimit += 1;
+        if (callsExactLimit === 50) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [],
+              pagination: { cursor: "cursor-next-49" },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: `proj-p-${callsExactLimit}` }],
+            pagination: { cursor: `cursor-next-${callsExactLimit}` },
+          }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-p-49/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-p-49", branch_id: "branch-49" }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ endpoints: [] }),
+      };
+    };
+
+    const identity = await resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", exactLimitFetch, { orgId });
+    assert.equal(identity.projectId, "proj-p-49");
+    assert.equal(callsExactLimit, 50);
+  });
+
+  // Teste 26: org_id continua presente em todas as requisições efetivamente realizadas na auditoria dry-run paginada
+  it("26. org_id permanece presente em todas as requisições de listagem para CORE e COMMENTS quando termina por página vazia", async () => {
+    const requestedProjectUrls = [];
+    const orgId = "org-neon-live-006";
+
+    const fetchImpl = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        requestedProjectUrls.push(urlObj);
+        const cursor = urlObj.searchParams.get("cursor");
+        if (!cursor) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [{ id: "proj-core-111" }, { id: "proj-comments-222" }],
+              pagination: { cursor: "same-end-cursor" },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [],
+            pagination: { cursor: "same-end-cursor" },
+          }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-core-111/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" }],
+          }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-comments-222/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-comments-xyz", project_id: "proj-comments-222", branch_id: "branch-2" }],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const poolFactory = createMockPoolFactory(corePg, commentsPg);
+      const res = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        orgId,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      });
+
+      assert.equal(res.success, true);
+      assert.equal(res.dryRun, true);
+      assert.equal(requestedProjectUrls.length, 4);
+      for (const u of requestedProjectUrls) {
+        assert.equal(u.searchParams.get("org_id"), orgId);
+      }
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 27: Página vazia com pagination inválido é rejeitada
+  it("27. Página vazia com pagination inválido é rejeitada", async () => {
+    const orgId = "org-neon-live-007";
+
+    for (const invalidPagination of [[], "invalid", 123, true]) {
+      let projectCalls = 0;
+      const fetchImpl = async (rawUrl) => {
+        const urlObj = new URL(rawUrl);
+        if (urlObj.pathname === "/api/v2/projects") {
+          assert.equal(urlObj.searchParams.get("org_id"), orgId);
+          projectCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              projects: [],
+              pagination: invalidPagination,
+            }),
+          };
+        }
+        return { ok: false, status: 404 };
+      };
+
+      await assert.rejects(
+        resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { orgId }),
+        (err) =>
+          err instanceof CommentsMigrationError &&
+          err.message.includes("Estrutura de paginação inválida")
+      );
+      assert.equal(projectCalls, 1);
+    }
+  });
 });
-
-
-

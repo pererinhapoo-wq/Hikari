@@ -303,33 +303,63 @@ export async function resolveNeonEndpointIdentity(
         "listagem de projetos"
       );
 
-      const batch = data?.projects;
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new CommentsMigrationError(
+          "FALHA DE API NEON: Resposta incompleta ou estrutura inválida na listagem de projetos."
+        );
+      }
+
+      const batch = data.projects;
       if (!Array.isArray(batch)) {
-        throw new CommentsMigrationError("FALHA DE API NEON: Resposta incompleta (projetos ausentes ou estrutura inválida).");
+        throw new CommentsMigrationError(
+          "FALHA DE API NEON: Resposta incompleta (projetos ausentes ou estrutura inválida)."
+        );
+      }
+
+      if (
+        data.pagination !== undefined &&
+        data.pagination !== null &&
+        (typeof data.pagination !== "object" || Array.isArray(data.pagination))
+      ) {
+        throw new CommentsMigrationError(
+          "FALHA DE API NEON: Estrutura de paginação inválida retornada pela API."
+        );
+      }
+
+      if (batch.length === 0) {
+        cursor = null;
+        break;
       }
 
       for (const p of batch) {
         if (!p || typeof p !== "object" || typeof p.id !== "string" || !p.id.trim()) {
-          throw new CommentsMigrationError("FALHA DE API NEON: Projeto sem identificador 'id' válido retornado pela API.");
+          throw new CommentsMigrationError(
+            "FALHA DE API NEON: Projeto sem identificador 'id' válido retornado pela API."
+          );
         }
         projects.push(p);
       }
 
-      const nextCursor = data?.pagination?.cursor;
-      if (nextCursor) {
-        if (typeof nextCursor !== "string" || !nextCursor.trim()) {
-          throw new CommentsMigrationError("FALHA DE API NEON: Cursor de paginação inválido retornado pela API.");
-        }
-        const cleanCursor = nextCursor.trim();
-        if (seenCursors.has(cleanCursor)) {
-          throw new CommentsMigrationError(
-            "FALHA DE API NEON: Cursor repetido detectado na paginação de projetos (possível loop infinito)."
-          );
-        }
-        seenCursors.add(cleanCursor);
-        cursor = cleanCursor;
-      } else {
+      const nextCursor = data.pagination?.cursor;
+      if (nextCursor === undefined || nextCursor === null) {
         cursor = null;
+      } else if (typeof nextCursor !== "string") {
+        throw new CommentsMigrationError(
+          "FALHA DE API NEON: Cursor de paginação inválido retornado pela API."
+        );
+      } else {
+        const cleanCursor = nextCursor.trim();
+        if (!cleanCursor) {
+          cursor = null;
+        } else {
+          if (seenCursors.has(cleanCursor)) {
+            throw new CommentsMigrationError(
+              "FALHA DE API NEON: Cursor repetido detectado na paginação de projetos (possível loop infinito)."
+            );
+          }
+          seenCursors.add(cleanCursor);
+          cursor = cleanCursor;
+        }
       }
     } while (cursor);
   } catch (err) {
