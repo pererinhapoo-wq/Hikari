@@ -22,6 +22,8 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
+export const COMMENTS_DATA_MIGRATION_LOCK_ID = 884192038473;
+
 export class CommentsMigrationError extends Error {
   constructor(message) {
     super(message);
@@ -613,6 +615,179 @@ export async function verifyDistinctDatabaseIdentities({
   return { coreNeon, commentsNeon };
 }
 
+function normalizeNullableString(value) {
+  if (value === null || value === undefined) return null;
+  return String(value);
+}
+
+function normalizeTimestampMs(value, fieldLabel) {
+  if (value === null || value === undefined) return null;
+  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  if (Number.isNaN(ms)) {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Timestamp inválido encontrado no campo '${fieldLabel}'.`
+    );
+  }
+  return ms;
+}
+
+function compareCommentsDeterministic(a, b) {
+  const timeA = normalizeTimestampMs(a?.createdAt, "comment.createdAt") ?? 0;
+  const timeB = normalizeTimestampMs(b?.createdAt, "comment.createdAt") ?? 0;
+  if (timeA !== timeB) {
+    return timeA - timeB;
+  }
+  const idA = typeof a?.id === "string" ? a.id : "";
+  const idB = typeof b?.id === "string" ? b.id : "";
+  if (idA < idB) return -1;
+  if (idA > idB) return 1;
+  return 0;
+}
+
+export function sortCommentsTopologically(commentRows) {
+  if (!Array.isArray(commentRows)) {
+    throw new CommentsMigrationError("FALHA DE INTEGRIDADE: Lista de comentários de origem inválida.");
+  }
+
+  const byId = new Map();
+  for (const row of commentRows) {
+    if (!row || typeof row !== "object" || typeof row.id !== "string" || !row.id.trim()) {
+      throw new CommentsMigrationError("FALHA DE INTEGRIDADE: Comentário sem identificador 'id' válido.");
+    }
+    if (byId.has(row.id)) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Comentário duplicado detectado na origem (id '${row.id}').`
+      );
+    }
+    byId.set(row.id, row);
+  }
+
+  const sortedRows = [...commentRows].sort(compareCommentsDeterministic);
+  const childrenByParent = new Map();
+  const roots = [];
+
+  for (const row of sortedRows) {
+    const parentId = normalizeNullableString(row.parentId);
+    if (parentId === null) {
+      roots.push(row);
+      continue;
+    }
+
+    if (parentId === row.id) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Ciclo detectado na hierarquia de comentários (auto-referência em '${row.id}').`
+      );
+    }
+
+    if (!byId.has(parentId)) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Comentário '${row.id}' referencia pai inexistente ('${parentId}').`
+      );
+    }
+
+    if (!childrenByParent.has(parentId)) {
+      childrenByParent.set(parentId, []);
+    }
+    childrenByParent.get(parentId).push(row);
+  }
+
+  const ordered = [];
+  const visited = new Set();
+
+  for (let i = 0; i < roots.length; i += 1) {
+    const root = roots[i];
+    if (!visited.has(root.id)) {
+      visited.add(root.id);
+      ordered.push(root);
+    }
+  }
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const current = ordered[i];
+    const children = childrenByParent.get(current.id) || [];
+    for (const child of children) {
+      if (visited.has(child.id)) {
+        throw new CommentsMigrationError(
+          `FALHA DE INTEGRIDADE: Ciclo detectado na hierarquia de comentários envolvendo '${child.id}'.`
+        );
+      }
+      visited.add(child.id);
+      ordered.push(child);
+    }
+  }
+
+  if (ordered.length !== commentRows.length) {
+    throw new CommentsMigrationError(
+      "FALHA DE INTEGRIDADE: Ciclo detectado na hierarquia de comentários (existem registros inacessíveis a partir das raízes)."
+    );
+  }
+
+  return ordered;
+}
+
+function areCommentsEquivalent(src, dest) {
+  return (
+    src.id === dest.id &&
+    src.userId === dest.userId &&
+    src.animeId === dest.animeId &&
+    src.episodeId === dest.episodeId &&
+    src.content === dest.content &&
+    normalizeNullableString(src.parentId) === normalizeNullableString(dest.parentId) &&
+    Boolean(src.isSpoiler ?? false) === Boolean(dest.isSpoiler ?? false) &&
+    normalizeNullableString(src.imageUrl) === normalizeNullableString(dest.imageUrl) &&
+    normalizeTimestampMs(src.createdAt, "comment.createdAt") ===
+      normalizeTimestampMs(dest.createdAt, "comment.createdAt") &&
+    normalizeTimestampMs(src.updatedAt, "comment.updatedAt") ===
+      normalizeTimestampMs(dest.updatedAt, "comment.updatedAt")
+  );
+}
+
+function areLikesEquivalent(src, dest) {
+  return (
+    src.id === dest.id &&
+    src.commentId === dest.commentId &&
+    src.userId === dest.userId &&
+    (src.type ?? "like") === (dest.type ?? "like") &&
+    normalizeTimestampMs(src.createdAt, "comment_like.createdAt") ===
+      normalizeTimestampMs(dest.createdAt, "comment_like.createdAt")
+  );
+}
+
+function areReportsEquivalent(src, dest) {
+  return (
+    src.id === dest.id &&
+    src.commentId === dest.commentId &&
+    src.userId === dest.userId &&
+    src.reason === dest.reason &&
+    (src.status ?? "pending") === (dest.status ?? "pending") &&
+    normalizeTimestampMs(src.resolvedAt, "comment_report.resolvedAt") ===
+      normalizeTimestampMs(dest.resolvedAt, "comment_report.resolvedAt") &&
+    normalizeNullableString(src.resolvedBy) === normalizeNullableString(dest.resolvedBy) &&
+    normalizeTimestampMs(src.createdAt, "comment_report.createdAt") ===
+      normalizeTimestampMs(dest.createdAt, "comment_report.createdAt")
+  );
+}
+
+function areTypingEquivalent(src, dest) {
+  return (
+    src.animeId === dest.animeId &&
+    src.episodeId === dest.episodeId &&
+    src.userId === dest.userId &&
+    normalizeTimestampMs(src.expiresAt, "comment_typing.expiresAt") ===
+      normalizeTimestampMs(dest.expiresAt, "comment_typing.expiresAt") &&
+    normalizeTimestampMs(src.updatedAt, "comment_typing.updatedAt") ===
+      normalizeTimestampMs(dest.updatedAt, "comment_typing.updatedAt")
+  );
+}
+
+function buildPairKey(commentId, userId) {
+  return `${commentId}\u0000${userId}`;
+}
+
+function buildTypingKey(animeId, episodeId, userId) {
+  return `${animeId}\u0000${episodeId}\u0000${userId}`;
+}
+
 /**
  * 4. runCommentsDataMigration(): fluxo completo com ordem segura das operações e liberação resiliente.
  */
@@ -705,8 +880,8 @@ export async function runCommentsDataMigration({
 
     // 4. Depois da validação, conectar aos bancos
     coreClient = await corePool.connect();
-    // Abrir CORE com BEGIN READ ONLY
-    await coreClient.query("BEGIN READ ONLY");
+    // Abrir CORE com snapshot consistente REPEATABLE READ READ ONLY
+    await coreClient.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
 
     commentsClient = await commentsPool.connect();
 
@@ -737,20 +912,54 @@ export async function runCommentsDataMigration({
       await coreClient.query("ROLLBACK");
       result = { success: true, dryRun: true, stats };
     } else {
-      log("[comments-data-migrate] Conectado ao CORE (READ ONLY) e COMMENTS com sucesso (Projetos Neon distintos comprovados).");
+      log("[comments-data-migrate] Conectado ao CORE (REPEATABLE READ READ ONLY) e COMMENTS com sucesso (Projetos Neon distintos comprovados).");
 
-      // 6. Contagens iniciais no CORE
-      const coreCommentCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment";`);
-      const coreLikeCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
-      const coreReportCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
-      const coreTypingCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_typing";`);
+      // 6. Ler todo o snapshot consistente da origem (CORE) dentro da mesma transação REPEATABLE READ READ ONLY
+      const commentsRes = await coreClient.query(
+        `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+         FROM "comment";`
+      );
+      const likesRes = await coreClient.query(
+        `SELECT "id", "commentId", "userId", "type", "createdAt"
+         FROM "comment_like"
+         ORDER BY "createdAt" ASC, "id" ASC;`
+      );
+      const reportsRes = await coreClient.query(
+        `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+         FROM "comment_report"
+         ORDER BY "createdAt" ASC, "id" ASC;`
+      );
+      const typingRes = await coreClient.query(
+        `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+         FROM "comment_typing"
+         ORDER BY "animeId" ASC, "episodeId" ASC, "userId" ASC;`
+      );
+
+      // Ordenação topológica determinística e detecção de ciclos / pais inexistentes antes de escrever
+      const orderedComments = sortCommentsTopologically(commentsRes.rows);
+      const coreCommentsById = new Map(orderedComments.map((c) => [c.id, c]));
+
+      for (const l of likesRes.rows) {
+        if (!coreCommentsById.has(l.commentId)) {
+          throw new CommentsMigrationError(
+            `FALHA DE INTEGRIDADE: Curtida '${l.id}' referencia comentário inexistente ('${l.commentId}') na origem.`
+          );
+        }
+      }
+      for (const r of reportsRes.rows) {
+        if (!coreCommentsById.has(r.commentId)) {
+          throw new CommentsMigrationError(
+            `FALHA DE INTEGRIDADE: Denúncia '${r.id}' referencia comentário inexistente ('${r.commentId}') na origem.`
+          );
+        }
+      }
 
       const stats = {
         core: {
-          comments: coreCommentCount.rows[0].count,
-          likes: coreLikeCount.rows[0].count,
-          reports: coreReportCount.rows[0].count,
-          typing: coreTypingCount.rows[0].count,
+          comments: orderedComments.length,
+          likes: likesRes.rows.length,
+          reports: reportsRes.rows.length,
+          typing: typingRes.rows.length,
         },
         transferred: {
           comments: 0,
@@ -758,101 +967,363 @@ export async function runCommentsDataMigration({
           reports: 0,
           typing: 0,
         },
+        existing: {
+          comments: 0,
+          likes: 0,
+          reports: 0,
+          typing: 0,
+        },
+        validated: {
+          comments: 0,
+          likes: 0,
+          reports: 0,
+          typing: 0,
+        },
       };
 
-      // 7. Transferência hierárquica de comentários (raiz primeiro, depois replies ordenados por data)
-      const commentsRes = await coreClient.query(
-        `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
-         FROM "comment"
-         ORDER BY ("parentId" IS NOT NULL) ASC, "createdAt" ASC;`
-      );
-
+      // 7. Abrir transação explícita no COMMENTS e adquirir advisory lock antes de qualquer escrita
       await commentsClient.query("BEGIN");
       try {
-        for (const c of commentsRes.rows) {
-          const res = await commentsClient.query(
+        try {
+          const lockRes = await commentsClient.query(
+            `SELECT pg_advisory_xact_lock(${COMMENTS_DATA_MIGRATION_LOCK_ID});`
+          );
+          if (lockRes?.rows?.[0]?.pg_advisory_xact_lock === false || lockRes?.acquired === false) {
+            throw new Error("Advisory lock recusado");
+          }
+        } catch (lockErr) {
+          if (lockErr instanceof CommentsMigrationError) throw lockErr;
+          throw new CommentsMigrationError(
+            `BLOQUEIO DE CONCORRÊNCIA: Falha ao adquirir advisory lock (${COMMENTS_DATA_MIGRATION_LOCK_ID}) no banco COMMENTS.`
+          );
+        }
+
+        // Carregar estado atual do destino dentro da transação com lock exclusivo da migração
+        const existingCommentsRes = await commentsClient.query(
+          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+           FROM "comment";`
+        );
+        const existingLikesRes = await commentsClient.query(
+          `SELECT "id", "commentId", "userId", "type", "createdAt"
+           FROM "comment_like";`
+        );
+        const existingReportsRes = await commentsClient.query(
+          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+           FROM "comment_report";`
+        );
+        const existingTypingRes = await commentsClient.query(
+          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+           FROM "comment_typing";`
+        );
+
+        const destCommentsById = new Map(existingCommentsRes.rows.map((row) => [row.id, row]));
+        const destLikesById = new Map(existingLikesRes.rows.map((row) => [row.id, row]));
+        const destLikesByPair = new Map(
+          existingLikesRes.rows.map((row) => [buildPairKey(row.commentId, row.userId), row])
+        );
+        const destReportsById = new Map(existingReportsRes.rows.map((row) => [row.id, row]));
+        const destReportsByPair = new Map(
+          existingReportsRes.rows.map((row) => [buildPairKey(row.commentId, row.userId), row])
+        );
+        const destTypingByKey = new Map(
+          existingTypingRes.rows.map((row) => [
+            buildTypingKey(row.animeId, row.episodeId, row.userId),
+            row,
+          ])
+        );
+
+        // 8. Inserção / validação semântica de comment em ordem topológica (sem ON CONFLICT DO NOTHING)
+        for (const c of orderedComments) {
+          const existing = destCommentsById.get(c.id);
+          if (existing) {
+            if (!areCommentsEquivalent(c, existing)) {
+              throw new CommentsMigrationError(
+                `CONFLITO SEMÂNTICO (comment): Registro '${c.id}' já existe no destino com conteúdo divergente.`
+              );
+            }
+            stats.existing.comments += 1;
+            continue;
+          }
+
+          const parentId = normalizeNullableString(c.parentId);
+          if (parentId !== null && !destCommentsById.has(parentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE (comment): Comentário pai '${parentId}' não está presente no destino antes de '${c.id}'.`
+            );
+          }
+
+          const insertRes = await commentsClient.query(
             `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT ("id") DO NOTHING;`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);`,
             [
               c.id,
               c.userId,
               c.animeId,
               c.episodeId,
               c.content,
-              c.parentId,
-              c.isSpoiler,
-              c.imageUrl,
+              parentId,
+              Boolean(c.isSpoiler ?? false),
+              normalizeNullableString(c.imageUrl),
               c.createdAt,
               c.updatedAt,
             ]
           );
-          if ((res?.rowCount ?? 0) > 0) {
-            stats.transferred.comments += res.rowCount;
+          if ((insertRes?.rowCount ?? 0) !== 1) {
+            throw new CommentsMigrationError(
+              `FALHA DE ESCRITA (comment): Inserção de '${c.id}' não produziu exatamente 1 linha.`
+            );
           }
+          destCommentsById.set(c.id, c);
+          stats.transferred.comments += 1;
         }
 
-        // 8. Transferência de curtidas / dislikes (comment_like)
-        const likesRes = await coreClient.query(
-          `SELECT "id", "commentId", "userId", "type", "createdAt" FROM "comment_like";`
-        );
+        // 9. Inserção / validação semântica de comment_like (PK id + UNIQUE (commentId, userId))
         for (const l of likesRes.rows) {
-          const res = await commentsClient.query(
+          const pairKey = buildPairKey(l.commentId, l.userId);
+          const existingById = destLikesById.get(l.id);
+          const existingByPair = destLikesByPair.get(pairKey);
+
+          if (existingById || existingByPair) {
+            if (
+              !existingById ||
+              !existingByPair ||
+              existingById.id !== existingByPair.id ||
+              !areLikesEquivalent(l, existingById)
+            ) {
+              throw new CommentsMigrationError(
+                `CONFLITO SEMÂNTICO (comment_like): Conflito de chave ou conteúdo divergente para '${l.id}' (${l.commentId}, ${l.userId}).`
+              );
+            }
+            stats.existing.likes += 1;
+            continue;
+          }
+
+          if (!destCommentsById.has(l.commentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE (comment_like): Comentário '${l.commentId}' ausente no destino para '${l.id}'.`
+            );
+          }
+
+          const insertRes = await commentsClient.query(
             `INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt")
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT ("commentId", "userId") DO NOTHING;`,
-            [l.id, l.commentId, l.userId, l.type || "like", l.createdAt]
+             VALUES ($1, $2, $3, $4, $5);`,
+            [l.id, l.commentId, l.userId, l.type ?? "like", l.createdAt]
           );
-          if ((res?.rowCount ?? 0) > 0) {
-            stats.transferred.likes += res.rowCount;
+          if ((insertRes?.rowCount ?? 0) !== 1) {
+            throw new CommentsMigrationError(
+              `FALHA DE ESCRITA (comment_like): Inserção de '${l.id}' não produziu exatamente 1 linha.`
+            );
           }
+          destLikesById.set(l.id, l);
+          destLikesByPair.set(pairKey, l);
+          stats.transferred.likes += 1;
         }
 
-        // 9. Transferência de denúncias (comment_report)
-        const reportsRes = await coreClient.query(
-          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt" FROM "comment_report";`
-        );
+        // 10. Inserção / validação semântica de comment_report (PK id + UNIQUE (commentId, userId))
         for (const r of reportsRes.rows) {
-          const res = await commentsClient.query(
-            `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT ("commentId", "userId") DO NOTHING;`,
-            [r.id, r.commentId, r.userId, r.reason, r.status || "pending", r.resolvedAt, r.resolvedBy, r.createdAt]
-          );
-          if ((res?.rowCount ?? 0) > 0) {
-            stats.transferred.reports += res.rowCount;
+          const pairKey = buildPairKey(r.commentId, r.userId);
+          const existingById = destReportsById.get(r.id);
+          const existingByPair = destReportsByPair.get(pairKey);
+
+          if (existingById || existingByPair) {
+            if (
+              !existingById ||
+              !existingByPair ||
+              existingById.id !== existingByPair.id ||
+              !areReportsEquivalent(r, existingById)
+            ) {
+              throw new CommentsMigrationError(
+                `CONFLITO SEMÂNTICO (comment_report): Conflito de chave ou conteúdo divergente para '${r.id}' (${r.commentId}, ${r.userId}).`
+              );
+            }
+            stats.existing.reports += 1;
+            continue;
           }
+
+          if (!destCommentsById.has(r.commentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE (comment_report): Comentário '${r.commentId}' ausente no destino para '${r.id}'.`
+            );
+          }
+
+          const insertRes = await commentsClient.query(
+            `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8);`,
+            [
+              r.id,
+              r.commentId,
+              r.userId,
+              r.reason,
+              r.status ?? "pending",
+              r.resolvedAt ?? null,
+              normalizeNullableString(r.resolvedBy),
+              r.createdAt,
+            ]
+          );
+          if ((insertRes?.rowCount ?? 0) !== 1) {
+            throw new CommentsMigrationError(
+              `FALHA DE ESCRITA (comment_report): Inserção de '${r.id}' não produziu exatamente 1 linha.`
+            );
+          }
+          destReportsById.set(r.id, r);
+          destReportsByPair.set(pairKey, r);
+          stats.transferred.reports += 1;
         }
 
-        // 10. Transferência de presença de digitação (comment_typing)
-        const typingRes = await coreClient.query(
-          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt" FROM "comment_typing";`
-        );
+        // 11. Inserção / validação semântica de comment_typing (PK (animeId, episodeId, userId))
         for (const t of typingRes.rows) {
-          const res = await commentsClient.query(
+          const typingKey = buildTypingKey(t.animeId, t.episodeId, t.userId);
+          const existing = destTypingByKey.get(typingKey);
+
+          if (existing) {
+            if (!areTypingEquivalent(t, existing)) {
+              throw new CommentsMigrationError(
+                `CONFLITO SEMÂNTICO (comment_typing): Presença já existe no destino com timestamps divergentes (${t.animeId}, ${t.episodeId}, ${t.userId}).`
+              );
+            }
+            stats.existing.typing += 1;
+            continue;
+          }
+
+          const insertRes = await commentsClient.query(
             `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt")
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT ("animeId", "episodeId", "userId") DO NOTHING;`,
+             VALUES ($1, $2, $3, $4, $5);`,
             [t.animeId, t.episodeId, t.userId, t.expiresAt, t.updatedAt]
           );
-          if ((res?.rowCount ?? 0) > 0) {
-            stats.transferred.typing += res.rowCount;
+          if ((insertRes?.rowCount ?? 0) !== 1) {
+            throw new CommentsMigrationError(
+              `FALHA DE ESCRITA (comment_typing): Inserção de presença (${t.animeId}, ${t.episodeId}, ${t.userId}) não produziu exatamente 1 linha.`
+            );
           }
+          destTypingByKey.set(typingKey, t);
+          stats.transferred.typing += 1;
+        }
+
+        // 12. Validação transacional integral ANTES do COMMIT (registro por registro e integridade referencial)
+        const verifyCommentsRes = await commentsClient.query(
+          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+           FROM "comment";`
+        );
+        const verifyLikesRes = await commentsClient.query(
+          `SELECT "id", "commentId", "userId", "type", "createdAt"
+           FROM "comment_like";`
+        );
+        const verifyReportsRes = await commentsClient.query(
+          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+           FROM "comment_report";`
+        );
+        const verifyTypingRes = await commentsClient.query(
+          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+           FROM "comment_typing";`
+        );
+
+        const verifiedCommentsById = new Map(verifyCommentsRes.rows.map((row) => [row.id, row]));
+        const verifiedLikesById = new Map(verifyLikesRes.rows.map((row) => [row.id, row]));
+        const verifiedLikesByPair = new Map(
+          verifyLikesRes.rows.map((row) => [buildPairKey(row.commentId, row.userId), row])
+        );
+        const verifiedReportsById = new Map(verifyReportsRes.rows.map((row) => [row.id, row]));
+        const verifiedReportsByPair = new Map(
+          verifyReportsRes.rows.map((row) => [buildPairKey(row.commentId, row.userId), row])
+        );
+        const verifiedTypingByKey = new Map(
+          verifyTypingRes.rows.map((row) => [
+            buildTypingKey(row.animeId, row.episodeId, row.userId),
+            row,
+          ])
+        );
+
+        for (const destComment of verifyCommentsRes.rows) {
+          const parentId = normalizeNullableString(destComment.parentId);
+          if (parentId !== null && !verifiedCommentsById.has(parentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE PRÉ-COMMIT (comment): Comentário '${destComment.id}' referencia pai inexistente '${parentId}' no destino.`
+            );
+          }
+        }
+
+        for (const c of orderedComments) {
+          const dest = verifiedCommentsById.get(c.id);
+          if (!dest || !areCommentsEquivalent(c, dest)) {
+            throw new CommentsMigrationError(
+              `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment): Comentário '${c.id}' ausente ou divergente no destino.`
+            );
+          }
+          stats.validated.comments += 1;
+        }
+
+        for (const destLike of verifyLikesRes.rows) {
+          if (!verifiedCommentsById.has(destLike.commentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE PRÉ-COMMIT (comment_like): Curtida '${destLike.id}' referencia comentário inexistente '${destLike.commentId}' no destino.`
+            );
+          }
+        }
+
+        for (const l of likesRes.rows) {
+          const destById = verifiedLikesById.get(l.id);
+          const destByPair = verifiedLikesByPair.get(buildPairKey(l.commentId, l.userId));
+          if (
+            !destById ||
+            !destByPair ||
+            destById.id !== destByPair.id ||
+            !areLikesEquivalent(l, destById)
+          ) {
+            throw new CommentsMigrationError(
+              `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_like): Curtida '${l.id}' ausente ou divergente no destino.`
+            );
+          }
+          stats.validated.likes += 1;
+        }
+
+        for (const destReport of verifyReportsRes.rows) {
+          if (!verifiedCommentsById.has(destReport.commentId)) {
+            throw new CommentsMigrationError(
+              `FALHA DE INTEGRIDADE PRÉ-COMMIT (comment_report): Denúncia '${destReport.id}' referencia comentário inexistente '${destReport.commentId}' no destino.`
+            );
+          }
+        }
+
+        for (const r of reportsRes.rows) {
+          const destById = verifiedReportsById.get(r.id);
+          const destByPair = verifiedReportsByPair.get(buildPairKey(r.commentId, r.userId));
+          if (
+            !destById ||
+            !destByPair ||
+            destById.id !== destByPair.id ||
+            !areReportsEquivalent(r, destById)
+          ) {
+            throw new CommentsMigrationError(
+              `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_report): Denúncia '${r.id}' ausente ou divergente no destino.`
+            );
+          }
+          stats.validated.reports += 1;
+        }
+
+        for (const t of typingRes.rows) {
+          const dest = verifiedTypingByKey.get(buildTypingKey(t.animeId, t.episodeId, t.userId));
+          if (!dest || !areTypingEquivalent(t, dest)) {
+            throw new CommentsMigrationError(
+              `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_typing): Presença (${t.animeId}, ${t.episodeId}, ${t.userId}) ausente ou divergente no destino.`
+            );
+          }
+          stats.validated.typing += 1;
         }
 
         await commentsClient.query("COMMIT");
-        log("[comments-data-migrate] Transferência concluída e confirmada com sucesso.");
+        log("[comments-data-migrate] Validação pré-commit e transferência confirmadas com sucesso.");
       } catch (txErr) {
-        await commentsClient.query("ROLLBACK");
+        try {
+          await commentsClient.query("ROLLBACK");
+        } catch {
+          /* rollback failure preserved behind original txErr */
+        }
         throw txErr;
       }
 
-      // 11. Validação de contagens finais em COMMENTS
-      const destCommentCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment";`);
-      const destLikeCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
-      const destReportCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
-
-      log(`[comments-data-migrate] Validação de Integridade — Destino Comentários: ${destCommentCount.rows[0].count} (Core: ${stats.core.comments})`);
+      log(
+        `[comments-data-migrate] Validação de Integridade — Validados: comments=${stats.validated.comments}/${stats.core.comments}, likes=${stats.validated.likes}/${stats.core.likes}, reports=${stats.validated.reports}/${stats.core.reports}, typing=${stats.validated.typing}/${stats.core.typing}.`
+      );
 
       await coreClient.query("ROLLBACK"); // Fecha transação read-only do core
 
@@ -861,9 +1332,11 @@ export async function runCommentsDataMigration({
         dryRun: false,
         stats,
         validation: {
-          commentsMatch: stats.core.comments === destCommentCount.rows[0].count,
-          likesMatch: stats.core.likes === destLikeCount.rows[0].count,
-          reportsMatch: stats.core.reports === destReportCount.rows[0].count,
+          commentsMatch: stats.validated.comments === stats.core.comments,
+          likesMatch: stats.validated.likes === stats.core.likes,
+          reportsMatch: stats.validated.reports === stats.core.reports,
+          typingMatch: stats.validated.typing === stats.core.typing,
+          preCommitVerified: true,
         },
       };
     }
