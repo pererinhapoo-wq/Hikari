@@ -4,7 +4,9 @@
  * Hikari Principal — Script de Migração Segura e Idempotente de Comentários (CORE -> COMMENTS).
  *
  * VALIDAÇÃO DEFINITIVA DE IDENTIDADE DOS PROJETOS NEON (API v2):
- * 1. Integração com a API oficial do Neon (https://console.neon.tech/api/v2) com Bearer NEON_API_KEY.
+ * 1. Integração com a API oficial do Neon (https://console.neon.tech/api/v2):
+ *    - CORE (DATABASE_URL): autenticado exclusivamente com NEON_API_KEY_CORE e NEON_ORG_ID_CORE.
+ *    - COMMENTS (DATABASE_URL_COMMENTS): autenticado exclusivamente com NEON_API_KEY e NEON_ORG_ID.
  * 2. Paginação robusta tratada na listagem de projetos (`cursor` / `limit`).
  * 3. Resolução real de cada Endpoint ID extraído de DATABASE_URL e DATABASE_URL_COMMENTS para:
  *    - endpoint_id
@@ -13,7 +15,7 @@
  * 4. Validação de isolamento estrita:
  *    - Mesmo project_id -> Aborto imediato (BLOQUEIO DE ISOLAMENTO).
  *    - Endpoints desconhecidos, API indisponível, resposta incompleta, HTTP 401/403, timeout ou erro de rede -> Aborto imediato.
- *    - Zero fallback permissivo.
+ *    - Zero fallback silencioso entre credenciais ou bancos.
  */
 
 import { realpathSync } from "node:fs";
@@ -187,7 +189,9 @@ function raceWithSignal(promise, signal) {
   });
 }
 
-async function fetchNeonJson(url, apiKey, fetchImpl, timeoutMs, stageLabel) {
+async function fetchNeonJson(url, apiKey, fetchImpl, timeoutMs, stageLabel, context = {}) {
+  const { targetLabel = "", apiKeyName = "NEON_API_KEY", orgIdName = "NEON_ORG_ID" } = context;
+  const scopePrefix = targetLabel ? ` (${targetLabel})` : "";
   const { signal, cleanup } = createTimeoutSignal(timeoutMs);
   try {
     let response;
@@ -206,23 +210,28 @@ async function fetchNeonJson(url, apiKey, fetchImpl, timeoutMs, stageLabel) {
       );
     } catch (err) {
       if (signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError") {
-        throw new CommentsMigrationError(`FALHA DE API NEON: Timeout na etapa '${stageLabel}'.`);
+        throw new CommentsMigrationError(`FALHA DE API NEON${scopePrefix}: Timeout na etapa '${stageLabel}'.`);
       }
-      throw new CommentsMigrationError(`FALHA DE API NEON: Falha de rede na etapa '${stageLabel}'.`);
+      throw new CommentsMigrationError(`FALHA DE API NEON${scopePrefix}: Falha de rede na etapa '${stageLabel}'.`);
     }
 
     if (!response || typeof response.ok !== "boolean") {
-      throw new CommentsMigrationError(`FALHA DE API NEON: Resposta HTTP inválida na etapa '${stageLabel}'.`);
+      throw new CommentsMigrationError(`FALHA DE API NEON${scopePrefix}: Resposta HTTP inválida na etapa '${stageLabel}'.`);
     }
 
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Autenticação inválida ou sem permissão na etapa '${stageLabel}' (HTTP ${response.status}).`
+          `FALHA DE API NEON${scopePrefix}: Autenticação inválida ou sem permissão na etapa '${stageLabel}' (HTTP ${response.status}). Verifique ${apiKeyName} e ${orgIdName}.`
+        );
+      }
+      if (response.status === 400 && stageLabel === "listagem de projetos") {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON${scopePrefix}: Erro HTTP 400 na etapa '${stageLabel}'. Verifique a organização configurada em ${orgIdName} para ${apiKeyName}.`
         );
       }
       throw new CommentsMigrationError(
-        `FALHA DE API NEON: Erro HTTP ${response.status} na etapa '${stageLabel}'.`
+        `FALHA DE API NEON${scopePrefix}: Erro HTTP ${response.status} na etapa '${stageLabel}'.`
       );
     }
 
@@ -234,11 +243,11 @@ async function fetchNeonJson(url, apiKey, fetchImpl, timeoutMs, stageLabel) {
     } catch (err) {
       if (signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError") {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Timeout ao ler resposta JSON na etapa '${stageLabel}'.`
+          `FALHA DE API NEON${scopePrefix}: Timeout ao ler resposta JSON na etapa '${stageLabel}'.`
         );
       }
       throw new CommentsMigrationError(
-        `FALHA DE API NEON: Resposta JSON inválida na etapa '${stageLabel}'.`
+        `FALHA DE API NEON${scopePrefix}: Resposta JSON inválida na etapa '${stageLabel}'.`
       );
     }
   } finally {
@@ -255,24 +264,45 @@ export async function resolveNeonEndpointIdentity(
   fetchImpl = fetch,
   options = {}
 ) {
+  const targetLabel =
+    typeof options?.targetLabel === "string" && options.targetLabel.trim()
+      ? options.targetLabel.trim()
+      : "";
+  const apiKeyName =
+    typeof options?.apiKeyName === "string" && options.apiKeyName.trim()
+      ? options.apiKeyName.trim()
+      : "NEON_API_KEY";
+  const orgIdName =
+    typeof options?.orgIdName === "string" && options.orgIdName.trim()
+      ? options.orgIdName.trim()
+      : "NEON_ORG_ID";
+  const scopePrefix = targetLabel ? ` (${targetLabel})` : "";
+
   if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
+    throw new CommentsMigrationError(
+      `BLOQUEIO${scopePrefix}: Variável/Secret ${apiKeyName} ausente ou inválida na autenticação.`
+    );
   }
-  const rawOrgId = options?.orgId !== undefined ? options.orgId : process.env.NEON_ORG_ID;
+  const rawOrgId = options?.orgId !== undefined ? options.orgId : process.env[orgIdName];
   if (!rawOrgId || typeof rawOrgId !== "string" || !rawOrgId.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
+    throw new CommentsMigrationError(
+      `BLOQUEIO${scopePrefix}: Variável/Secret ${orgIdName} ausente ou inválida na definição da organização.`
+    );
   }
   if (!endpointId || typeof endpointId !== "string" || !endpointId.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Endpoint ID do Neon não pôde ser extraído da URL.");
+    throw new CommentsMigrationError(
+      `BLOQUEIO${scopePrefix}: Endpoint ID do Neon não pôde ser extraído da URL.`
+    );
   }
 
   const cleanEndpointId = endpointId.trim();
   const cleanOrgId = rawOrgId.trim();
   if (cleanOrgId === apiKey.trim() || /^postgres(?:ql)?:\/\//i.test(cleanOrgId)) {
-    throw new CommentsMigrationError("BLOQUEIO: NEON_ORG_ID inválido.");
+    throw new CommentsMigrationError(`BLOQUEIO${scopePrefix}: ${orgIdName} inválido na definição da organização.`);
   }
   const timeoutMs = typeof options?.timeoutMs === "number" ? options.timeoutMs : NEON_DEFAULT_TIMEOUT_MS;
   const maxPages = typeof options?.maxPages === "number" ? options.maxPages : NEON_MAX_PROJECT_PAGES;
+  const apiContext = { targetLabel, apiKeyName, orgIdName };
 
   const projects = [];
   let cursor = null;
@@ -284,7 +314,7 @@ export async function resolveNeonEndpointIdentity(
       pageCount += 1;
       if (pageCount > maxPages) {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Limite máximo de páginas (${maxPages}) atingido na listagem de projetos.`
+          `FALHA DE API NEON${scopePrefix}: Limite máximo de páginas (${maxPages}) atingido na listagem de projetos.`
         );
       }
 
@@ -300,19 +330,20 @@ export async function resolveNeonEndpointIdentity(
         apiKey,
         fetchImpl,
         timeoutMs,
-        "listagem de projetos"
+        "listagem de projetos",
+        apiContext
       );
 
       if (!data || typeof data !== "object" || Array.isArray(data)) {
         throw new CommentsMigrationError(
-          "FALHA DE API NEON: Resposta incompleta ou estrutura inválida na listagem de projetos."
+          `FALHA DE API NEON${scopePrefix}: Resposta incompleta ou estrutura inválida na listagem de projetos.`
         );
       }
 
       const batch = data.projects;
       if (!Array.isArray(batch)) {
         throw new CommentsMigrationError(
-          "FALHA DE API NEON: Resposta incompleta (projetos ausentes ou estrutura inválida)."
+          `FALHA DE API NEON${scopePrefix}: Resposta incompleta na listagem de projetos (projetos ausentes ou estrutura inválida).`
         );
       }
 
@@ -322,7 +353,7 @@ export async function resolveNeonEndpointIdentity(
         (typeof data.pagination !== "object" || Array.isArray(data.pagination))
       ) {
         throw new CommentsMigrationError(
-          "FALHA DE API NEON: Estrutura de paginação inválida retornada pela API."
+          `FALHA DE API NEON${scopePrefix}: Estrutura de paginação inválida retornada pela API na listagem de projetos.`
         );
       }
 
@@ -334,7 +365,7 @@ export async function resolveNeonEndpointIdentity(
       for (const p of batch) {
         if (!p || typeof p !== "object" || typeof p.id !== "string" || !p.id.trim()) {
           throw new CommentsMigrationError(
-            "FALHA DE API NEON: Projeto sem identificador 'id' válido retornado pela API."
+            `FALHA DE API NEON${scopePrefix}: Projeto sem identificador 'id' válido retornado na listagem de projetos.`
           );
         }
         projects.push(p);
@@ -345,7 +376,7 @@ export async function resolveNeonEndpointIdentity(
         cursor = null;
       } else if (typeof nextCursor !== "string") {
         throw new CommentsMigrationError(
-          "FALHA DE API NEON: Cursor de paginação inválido retornado pela API."
+          `FALHA DE API NEON${scopePrefix}: Cursor de paginação inválido retornado na listagem de projetos.`
         );
       } else {
         const cleanCursor = nextCursor.trim();
@@ -354,7 +385,7 @@ export async function resolveNeonEndpointIdentity(
         } else {
           if (seenCursors.has(cleanCursor)) {
             throw new CommentsMigrationError(
-              "FALHA DE API NEON: Cursor repetido detectado na paginação de projetos (possível loop infinito)."
+              `FALHA DE API NEON${scopePrefix}: Cursor repetido detectado na paginação de projetos (possível loop infinito).`
             );
           }
           seenCursors.add(cleanCursor);
@@ -364,7 +395,7 @@ export async function resolveNeonEndpointIdentity(
     } while (cursor);
   } catch (err) {
     if (err instanceof CommentsMigrationError) throw err;
-    throw new CommentsMigrationError("FALHA DE API NEON: Erro inesperado na listagem de projetos.");
+    throw new CommentsMigrationError(`FALHA DE API NEON${scopePrefix}: Erro inesperado na listagem de projetos.`);
   }
 
   let matchedEndpoint = null;
@@ -378,20 +409,21 @@ export async function resolveNeonEndpointIdentity(
       apiKey,
       fetchImpl,
       timeoutMs,
-      `consulta de endpoints do projeto '${projectId}'`
+      `consulta de endpoints do projeto '${projectId}'`,
+      apiContext
     );
 
     const endpoints = epData?.endpoints;
     if (!Array.isArray(endpoints)) {
       throw new CommentsMigrationError(
-        `FALHA DE API NEON: Resposta incompleta ou inválida para endpoints do projeto '${projectId}'.`
+        `FALHA DE API NEON${scopePrefix}: Resposta incompleta ou inválida na localização do endpoint para o projeto '${projectId}'.`
       );
     }
 
     for (const ep of endpoints) {
       if (!ep || typeof ep !== "object") {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Registro de endpoint inválido retornado no projeto '${projectId}'.`
+          `FALHA DE API NEON${scopePrefix}: Registro de endpoint inválido retornado no projeto '${projectId}'.`
         );
       }
 
@@ -401,19 +433,19 @@ export async function resolveNeonEndpointIdentity(
 
       if (!epId || !epProjectId || !epBranchId) {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Campos obrigatórios ('endpoint_id', 'project_id', 'branch_id') ausentes ou vazios no endpoint do projeto '${projectId}'.`
+          `FALHA DE API NEON${scopePrefix}: Campos obrigatórios ('endpoint_id', 'project_id', 'branch_id') ausentes ou vazios no endpoint do projeto '${projectId}'.`
         );
       }
 
       if (epProjectId !== projectId) {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Endpoint '${epId}' associado ao projeto errado (esperado '${projectId}', recebido '${epProjectId}').`
+          `FALHA DE API NEON${scopePrefix}: Endpoint '${epId}' associado ao projeto errado (esperado '${projectId}', recebido '${epProjectId}').`
         );
       }
 
       if (allSeenEndpointIds.has(epId)) {
         throw new CommentsMigrationError(
-          `FALHA DE API NEON: Endpoint ID '${epId}' duplicado ou ambíguo entre múltiplos registros.`
+          `FALHA DE API NEON${scopePrefix}: Endpoint ID '${epId}' duplicado ou ambíguo entre múltiplos registros.`
         );
       }
       allSeenEndpointIds.add(epId);
@@ -430,7 +462,7 @@ export async function resolveNeonEndpointIdentity(
 
   if (!matchedEndpoint) {
     throw new CommentsMigrationError(
-      `FALHA DE API NEON: Endpoint ID '${cleanEndpointId}' não foi encontrado nos projetos acessíveis pela NEON_API_KEY.`
+      `FALHA DE API NEON${scopePrefix}: Localização do endpoint falhou — Endpoint ID '${cleanEndpointId}' não foi encontrado nos projetos acessíveis por ${apiKeyName} na organização configurada (${orgIdName}).`
     );
   }
 
@@ -459,6 +491,38 @@ async function inspectDatabaseIdentity(client) {
   };
 }
 
+function validateNeonCredentialsPair({ apiKey, orgId, targetLabel, apiKeyName, orgIdName, disallowedValues = [] }) {
+  if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO (${targetLabel}): Variável/Secret ${apiKeyName} ausente ou inválida na autenticação.`
+    );
+  }
+  const cleanApiKey = apiKey.trim();
+  if (/^postgres(?:ql)?:\/\//i.test(cleanApiKey) || disallowedValues.includes(cleanApiKey)) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO (${targetLabel}): ${apiKeyName} inválido na autenticação; não é permitido reutilizar connection strings.`
+    );
+  }
+
+  if (!orgId || typeof orgId !== "string" || !orgId.trim()) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO (${targetLabel}): Variável/Secret ${orgIdName} ausente ou inválida na definição da organização.`
+    );
+  }
+  const cleanOrgId = orgId.trim();
+  if (
+    cleanOrgId === cleanApiKey ||
+    /^postgres(?:ql)?:\/\//i.test(cleanOrgId) ||
+    disallowedValues.includes(cleanOrgId)
+  ) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO (${targetLabel}): ${orgIdName} inválido na definição da organização; não é permitido reutilizar connection strings ou API keys.`
+    );
+  }
+
+  return { cleanApiKey, cleanOrgId };
+}
+
 /**
  * 3. verifyDistinctDatabaseIdentities(): implementação integral da comparação CORE × COMMENTS.
  */
@@ -467,26 +531,67 @@ export async function verifyDistinctDatabaseIdentities({
   commentsConn,
   coreClient,
   commentsClient,
-  apiKey,
+  coreApiKey = process.env.NEON_API_KEY_CORE,
+  coreOrgId = process.env.NEON_ORG_ID_CORE,
+  commentsApiKey,
+  commentsOrgId,
+  apiKey = process.env.NEON_API_KEY,
   orgId = process.env.NEON_ORG_ID,
   fetchImpl = fetch,
   timeoutMs,
   maxPages,
 }) {
-  if (!orgId || typeof orgId !== "string" || !orgId.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
+  const effectiveCommentsApiKey = commentsApiKey !== undefined ? commentsApiKey : apiKey;
+  const effectiveCommentsOrgId = commentsOrgId !== undefined ? commentsOrgId : orgId;
+
+  const coreCreds = validateNeonCredentialsPair({
+    apiKey: coreApiKey,
+    orgId: coreOrgId,
+    targetLabel: "CORE",
+    apiKeyName: "NEON_API_KEY_CORE",
+    orgIdName: "NEON_ORG_ID_CORE",
+  });
+
+  const commentsCreds = validateNeonCredentialsPair({
+    apiKey: effectiveCommentsApiKey,
+    orgId: effectiveCommentsOrgId,
+    targetLabel: "COMMENTS",
+    apiKeyName: "NEON_API_KEY",
+    orgIdName: "NEON_ORG_ID",
+  });
+
+  if (coreCreds.cleanOrgId === commentsCreds.cleanApiKey) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO (CORE): NEON_ORG_ID_CORE inválido na definição da organização."
+    );
+  }
+  if (commentsCreds.cleanOrgId === coreCreds.cleanApiKey) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO (COMMENTS): NEON_ORG_ID inválido na definição da organização."
+    );
   }
 
-  const coreNeon = await resolveNeonEndpointIdentity(coreConn.endpointId, apiKey, fetchImpl, {
-    orgId,
+  const coreNeon = await resolveNeonEndpointIdentity(coreConn.endpointId, coreCreds.cleanApiKey, fetchImpl, {
+    orgId: coreCreds.cleanOrgId,
     timeoutMs,
     maxPages,
+    targetLabel: "CORE",
+    apiKeyName: "NEON_API_KEY_CORE",
+    orgIdName: "NEON_ORG_ID_CORE",
   });
-  const commentsNeon = await resolveNeonEndpointIdentity(commentsConn.endpointId, apiKey, fetchImpl, {
-    orgId,
-    timeoutMs,
-    maxPages,
-  });
+  const commentsNeon = await resolveNeonEndpointIdentity(
+    commentsConn.endpointId,
+    commentsCreds.cleanApiKey,
+    fetchImpl,
+    {
+      orgId: commentsCreds.cleanOrgId,
+      timeoutMs,
+      maxPages,
+      targetLabel: "COMMENTS",
+      apiKeyName: "NEON_API_KEY",
+      orgIdName: "NEON_ORG_ID",
+    }
+  );
 
   if (coreNeon.projectId === commentsNeon.projectId) {
     throw new CommentsMigrationError(
@@ -514,6 +619,8 @@ export async function verifyDistinctDatabaseIdentities({
 export async function runCommentsDataMigration({
   coreUrl = process.env.DATABASE_URL,
   commentsUrl = process.env.DATABASE_URL_COMMENTS,
+  coreNeonApiKey = process.env.NEON_API_KEY_CORE,
+  coreNeonOrgId = process.env.NEON_ORG_ID_CORE,
   neonApiKey = process.env.NEON_API_KEY,
   neonOrgId = process.env.NEON_ORG_ID,
   orgId,
@@ -529,40 +636,53 @@ export async function runCommentsDataMigration({
 
   log("[comments-data-migrate] Validando conexões e chaves de API Neon...");
 
-  // 1. Validar URLs e variáveis antes de criar pools ou consultar a API Neon
-  if (!neonApiKey || typeof neonApiKey !== "string" || !neonApiKey.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
-  }
-
-  const resolvedOrgId = orgId !== undefined ? orgId : neonOrgId;
-  if (!resolvedOrgId || typeof resolvedOrgId !== "string" || !resolvedOrgId.trim()) {
-    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_ORG_ID ausente ou inválida.");
-  }
-
+  // 1. Validar URLs e credenciais separadas (CORE e COMMENTS) antes de criar pools ou consultar a API Neon
   const validated = validateCommentsMigrationConnections({
     coreUrl,
     commentsUrl,
   });
 
-  const cleanOrgId = resolvedOrgId.trim();
-  if (
-    cleanOrgId === neonApiKey.trim() ||
-    cleanOrgId === validated.coreUrl ||
-    cleanOrgId === validated.commentsUrl ||
-    /^postgres(?:ql)?:\/\//i.test(cleanOrgId)
-  ) {
+  const resolvedCommentsOrgId = orgId !== undefined ? orgId : neonOrgId;
+  const disallowedShared = [validated.coreUrl, validated.commentsUrl];
+
+  const coreCreds = validateNeonCredentialsPair({
+    apiKey: coreNeonApiKey,
+    orgId: coreNeonOrgId,
+    targetLabel: "CORE",
+    apiKeyName: "NEON_API_KEY_CORE",
+    orgIdName: "NEON_ORG_ID_CORE",
+    disallowedValues: disallowedShared,
+  });
+
+  const commentsCreds = validateNeonCredentialsPair({
+    apiKey: neonApiKey,
+    orgId: resolvedCommentsOrgId,
+    targetLabel: "COMMENTS",
+    apiKeyName: "NEON_API_KEY",
+    orgIdName: "NEON_ORG_ID",
+    disallowedValues: disallowedShared,
+  });
+
+  if (coreCreds.cleanOrgId === commentsCreds.cleanApiKey) {
     throw new CommentsMigrationError(
-      "BLOQUEIO: NEON_ORG_ID inválido; não é permitido reutilizar DATABASE_URL ou NEON_API_KEY."
+      "BLOQUEIO (CORE): NEON_ORG_ID_CORE inválido na definição da organização."
+    );
+  }
+  if (commentsCreds.cleanOrgId === coreCreds.cleanApiKey) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO (COMMENTS): NEON_ORG_ID inválido na definição da organização."
     );
   }
 
   // 2. Consultar e validar as identidades CORE e COMMENTS pela API Neon antes de abrir transações PostgreSQL
-  // e exigir projetos Neon distintos
+  // e exigir projetos Neon distintos, sem cruzar credenciais ou usar fallback
   const { coreNeon, commentsNeon } = await verifyDistinctDatabaseIdentities({
     coreConn: validated.core,
     commentsConn: validated.comments,
-    apiKey: neonApiKey,
-    orgId: cleanOrgId,
+    coreApiKey: coreCreds.cleanApiKey,
+    coreOrgId: coreCreds.cleanOrgId,
+    commentsApiKey: commentsCreds.cleanApiKey,
+    commentsOrgId: commentsCreds.cleanOrgId,
     fetchImpl,
     timeoutMs,
     maxPages,
@@ -751,7 +871,14 @@ export async function runCommentsDataMigration({
     caughtErr = err;
     errorLog(
       "[comments-data-migrate] Falha na migração de dados:",
-      sanitizeErrorMessage(err, [neonApiKey, cleanOrgId, coreUrl, commentsUrl])
+      sanitizeErrorMessage(err, [
+        coreCreds.cleanApiKey,
+        coreCreds.cleanOrgId,
+        commentsCreds.cleanApiKey,
+        commentsCreds.cleanOrgId,
+        coreUrl,
+        commentsUrl,
+      ])
     );
   } finally {
     if (coreClient) {
@@ -833,6 +960,8 @@ if (isMainModule(import.meta.url)) {
       console.error(
         "[comments-data-migrate] Erro fatal:",
         sanitizeErrorMessage(err, [
+          process.env.NEON_API_KEY_CORE,
+          process.env.NEON_ORG_ID_CORE,
           process.env.NEON_API_KEY,
           process.env.NEON_ORG_ID,
           process.env.DATABASE_URL,

@@ -32,6 +32,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY_CORE: ${{ secrets.NEON_API_KEY_CORE }}
+          NEON_ORG_ID_CORE: ${{ secrets.NEON_ORG_ID_CORE }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
         shell: bash
@@ -43,6 +45,14 @@ jobs:
           fi
           if [[ -z "$DATABASE_URL_COMMENTS" ]]; then
             echo "::error::DATABASE_URL_COMMENTS secret is missing."
+            missing=1
+          fi
+          if [[ -z "$NEON_API_KEY_CORE" ]]; then
+            echo "::error::NEON_API_KEY_CORE secret is missing."
+            missing=1
+          fi
+          if [[ -z "$NEON_ORG_ID_CORE" ]]; then
+            echo "::error::NEON_ORG_ID_CORE secret is missing."
             missing=1
           fi
           if [[ -z "$NEON_API_KEY" ]]; then
@@ -63,6 +73,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY_CORE: ${{ secrets.NEON_API_KEY_CORE }}
+          NEON_ORG_ID_CORE: ${{ secrets.NEON_ORG_ID_CORE }}
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
         shell: bash

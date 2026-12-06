@@ -267,6 +267,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -308,6 +310,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -345,6 +349,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_invalid_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_invalid_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -420,6 +426,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       const result = await runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -537,6 +545,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       const result = await runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: false,
@@ -565,6 +575,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-shared-one.us-east-1.aws.neon.tech/db1",
         commentsUrl: "postgres://u:p@ep-shared-two.us-east-1.aws.neon.tech/db2",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -632,6 +644,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       const result = await runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: "org-test-123",
         neonApiKey: "neon_test_key",
         orgId: "org-test-123",
         dryRun: true,
@@ -763,10 +777,13 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       error: (...args) => loggedErrors.push(args.join(" ")),
     };
 
+    const coreSecretKey = "napi_super_secret_core_key_98765";
     await assert.rejects(
       runCommentsDataMigration({
         coreUrl: "postgres://admin:s3cr3tPass@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://admin:otherPass@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreSecretKey,
+        coreNeonOrgId: "org-core-secret-888",
         neonApiKey: secretKey,
         orgId: "org-secret-999",
         dryRun: true,
@@ -777,7 +794,9 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         assert.equal(err instanceof CommentsMigrationError, true);
         assert.equal(err.message.includes("listagem de projetos"), true);
         assert.equal(err.message.includes("Falha de rede"), true);
+        assert.equal(err.message.includes(coreSecretKey), false);
         assert.equal(err.message.includes(secretKey), false);
+        assert.equal(err.message.includes("org-core-secret-888"), false);
         assert.equal(err.message.includes("org-secret-999"), false);
         assert.equal(err.message.includes("s3cr3tPass"), false);
         assert.equal(err.message.includes("https://"), false);
@@ -787,7 +806,9 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
     );
 
     const joinedLogs = loggedErrors.join("\n");
+    assert.equal(joinedLogs.includes(coreSecretKey), false);
     assert.equal(joinedLogs.includes(secretKey), false);
+    assert.equal(joinedLogs.includes("org-core-secret-888"), false);
     assert.equal(joinedLogs.includes("org-secret-999"), false);
     assert.equal(joinedLogs.includes("s3cr3tPass"), false);
     assert.equal(joinedLogs.includes("otherPass"), false);
@@ -883,7 +904,11 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
 
     const corePg = new PGlite();
     const commentsPg = new PGlite();
+    const prevEnvCoreKey = process.env.NEON_API_KEY_CORE;
+    const prevEnvCoreOrgId = process.env.NEON_ORG_ID_CORE;
     const prevEnvOrgId = process.env.NEON_ORG_ID;
+    process.env.NEON_API_KEY_CORE = "neon_core_test_key";
+    process.env.NEON_ORG_ID_CORE = orgId;
     process.env.NEON_ORG_ID = orgId;
 
     try {
@@ -925,6 +950,16 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       // Garante que org_id não foi exposto nos logs
       assert.equal(logs.join("\n").includes(orgId), false);
     } finally {
+      if (prevEnvCoreKey === undefined) {
+        delete process.env.NEON_API_KEY_CORE;
+      } else {
+        process.env.NEON_API_KEY_CORE = prevEnvCoreKey;
+      }
+      if (prevEnvCoreOrgId === undefined) {
+        delete process.env.NEON_ORG_ID_CORE;
+      } else {
+        process.env.NEON_ORG_ID_CORE = prevEnvCoreOrgId;
+      }
       if (prevEnvOrgId === undefined) {
         delete process.env.NEON_ORG_ID;
       } else {
@@ -949,7 +984,11 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       throw new Error("Não deveria criar pool");
     };
 
+    const prevEnvCoreKey = process.env.NEON_API_KEY_CORE;
+    const prevEnvCoreOrgId = process.env.NEON_ORG_ID_CORE;
     const prevEnvOrgId = process.env.NEON_ORG_ID;
+    delete process.env.NEON_API_KEY_CORE;
+    delete process.env.NEON_ORG_ID_CORE;
     delete process.env.NEON_ORG_ID;
 
     try {
@@ -958,6 +997,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
           runCommentsDataMigration({
             coreUrl: "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
             commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+            coreNeonApiKey: "neon_core_test_key",
+            coreNeonOrgId: "org-core-valid-123",
             neonApiKey: "neon_test_key",
             orgId: badOrgId,
             dryRun: true,
@@ -972,6 +1013,7 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       // Não reutilizar DATABASE_URL, DATABASE_URL_COMMENTS ou NEON_API_KEY como org_id
       for (const reusedSecret of [
         "neon_test_key",
+        "neon_core_test_key",
         "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
         "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
       ]) {
@@ -979,6 +1021,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
           runCommentsDataMigration({
             coreUrl: "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db",
             commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+            coreNeonApiKey: "neon_core_test_key",
+            coreNeonOrgId: "org-core-valid-123",
             neonApiKey: "neon_test_key",
             orgId: reusedSecret,
             dryRun: true,
@@ -993,6 +1037,12 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       assert.equal(fetchCalls, 0);
       assert.equal(poolCalls, 0);
     } finally {
+      if (prevEnvCoreKey !== undefined) {
+        process.env.NEON_API_KEY_CORE = prevEnvCoreKey;
+      }
+      if (prevEnvCoreOrgId !== undefined) {
+        process.env.NEON_ORG_ID_CORE = prevEnvCoreOrgId;
+      }
       if (prevEnvOrgId !== undefined) {
         process.env.NEON_ORG_ID = prevEnvOrgId;
       }
@@ -1318,6 +1368,8 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
       const res = await runCommentsDataMigration({
         coreUrl: "postgres://u:p@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
         commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: "neon_core_test_key",
+        coreNeonOrgId: orgId,
         neonApiKey: "neon_test_key",
         orgId,
         dryRun: true,
@@ -1368,6 +1420,611 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
           err.message.includes("Estrutura de paginação inválida")
       );
       assert.equal(projectCalls, 1);
+    }
+  });
+
+  // Teste 28: CORE usa exclusivamente NEON_API_KEY_CORE e NEON_ORG_ID_CORE (via env e parâmetros)
+  it("28. CORE usa exclusivamente sua API Key e Organization ID sem vazar segredos", async () => {
+    const coreKey = "napi_core_exclusive_key_111";
+    const coreOrg = "org-core-exclusive-111";
+    const commentsKey = "napi_comments_exclusive_key_222";
+    const commentsOrg = "org-comments-exclusive-222";
+    const recordedCalls = [];
+
+    const fetchImpl = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      recordedCalls.push({ pathname: urlObj.pathname, orgId: urlObj.searchParams.get("org_id"), auth });
+
+      if (urlObj.pathname === "/api/v2/projects") {
+        if (auth === `Bearer ${coreKey}` && urlObj.searchParams.get("org_id") === coreOrg) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ projects: [{ id: "proj-core-only" }], pagination: null }),
+          };
+        }
+        if (auth === `Bearer ${commentsKey}` && urlObj.searchParams.get("org_id") === commentsOrg) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ projects: [{ id: "proj-comments-only" }], pagination: null }),
+          };
+        }
+        return { ok: false, status: 401 };
+      }
+
+      if (urlObj.pathname === "/api/v2/projects/proj-core-only/endpoints") {
+        assert.equal(auth, `Bearer ${coreKey}`);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-core-only", branch_id: "br-core" }],
+          }),
+        };
+      }
+
+      if (urlObj.pathname === "/api/v2/projects/proj-comments-only/endpoints") {
+        assert.equal(auth, `Bearer ${commentsKey}`);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-comments-xyz", project_id: "proj-comments-only", branch_id: "br-comments" }],
+          }),
+        };
+      }
+
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    const prevEnv = {
+      DATABASE_URL: process.env.DATABASE_URL,
+      DATABASE_URL_COMMENTS: process.env.DATABASE_URL_COMMENTS,
+      NEON_API_KEY_CORE: process.env.NEON_API_KEY_CORE,
+      NEON_ORG_ID_CORE: process.env.NEON_ORG_ID_CORE,
+      NEON_API_KEY: process.env.NEON_API_KEY,
+      NEON_ORG_ID: process.env.NEON_ORG_ID,
+    };
+    process.env.DATABASE_URL = "postgres://u:p@ep-core-abc.sa-east-1.aws.neon.tech/core_db";
+    process.env.DATABASE_URL_COMMENTS = "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db";
+    process.env.NEON_API_KEY_CORE = coreKey;
+    process.env.NEON_ORG_ID_CORE = coreOrg;
+    process.env.NEON_API_KEY = commentsKey;
+    process.env.NEON_ORG_ID = commentsOrg;
+
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const logs = [];
+      const res = await runCommentsDataMigration({
+        dryRun: true,
+        logger: { log: (...a) => logs.push(a.join(" ")), error: (...a) => logs.push(a.join(" ")) },
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl,
+      });
+
+      assert.equal(res.success, true);
+      const coreProjectCalls = recordedCalls.filter((c) => c.pathname === "/api/v2/projects" && c.auth === `Bearer ${coreKey}`);
+      const coreEndpointCalls = recordedCalls.filter((c) => c.pathname === "/api/v2/projects/proj-core-only/endpoints");
+      assert.equal(coreProjectCalls.length, 1);
+      assert.equal(coreProjectCalls[0].orgId, coreOrg);
+      assert.equal(coreEndpointCalls.length, 1);
+      assert.equal(coreEndpointCalls[0].auth, `Bearer ${coreKey}`);
+
+      const logOutput = logs.join("\n");
+      assert.equal(logOutput.includes(coreKey), false);
+      assert.equal(logOutput.includes(coreOrg), false);
+      assert.equal(logOutput.includes(commentsKey), false);
+      assert.equal(logOutput.includes(commentsOrg), false);
+    } finally {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 29: COMMENTS usa exclusivamente NEON_API_KEY e NEON_ORG_ID
+  it("29. COMMENTS usa exclusivamente sua API Key e Organization ID", async () => {
+    const coreKey = "napi_core_key_29";
+    const coreOrg = "org-core-29";
+    const commentsKey = "napi_comments_key_29";
+    const commentsOrg = "org-comments-29";
+    const recordedCalls = [];
+
+    const fetchImpl = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      recordedCalls.push({ pathname: urlObj.pathname, orgId: urlObj.searchParams.get("org_id"), auth });
+
+      if (urlObj.pathname === "/api/v2/projects") {
+        if (auth === `Bearer ${coreKey}` && urlObj.searchParams.get("org_id") === coreOrg) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ projects: [{ id: "proj-core-29" }], pagination: null }),
+          };
+        }
+        if (auth === `Bearer ${commentsKey}` && urlObj.searchParams.get("org_id") === commentsOrg) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ projects: [{ id: "proj-comments-29" }], pagination: null }),
+          };
+        }
+        return { ok: false, status: 403 };
+      }
+
+      if (urlObj.pathname === "/api/v2/projects/proj-core-29/endpoints") {
+        assert.equal(auth, `Bearer ${coreKey}`);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-29", project_id: "proj-core-29", branch_id: "br-core-29" }],
+          }),
+        };
+      }
+
+      if (urlObj.pathname === "/api/v2/projects/proj-comments-29/endpoints") {
+        assert.equal(auth, `Bearer ${commentsKey}`);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-red-bar-b6s3z80b", project_id: "proj-comments-29", branch_id: "br-comments-29" }],
+          }),
+        };
+      }
+
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const res = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-29.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-red-bar-b6s3z80b-pooler.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl,
+      });
+
+      assert.equal(res.success, true);
+      const commentsProjectCalls = recordedCalls.filter((c) => c.pathname === "/api/v2/projects" && c.auth === `Bearer ${commentsKey}`);
+      const commentsEndpointCalls = recordedCalls.filter((c) => c.pathname === "/api/v2/projects/proj-comments-29/endpoints");
+      assert.equal(commentsProjectCalls.length, 1);
+      assert.equal(commentsProjectCalls[0].orgId, commentsOrg);
+      assert.equal(commentsEndpointCalls.length, 1);
+      assert.equal(commentsEndpointCalls[0].auth, `Bearer ${commentsKey}`);
+      assert.equal(
+        recordedCalls.some((c) => c.pathname === "/api/v2/projects/proj-comments-29/endpoints" && c.auth === `Bearer ${coreKey}`),
+        false
+      );
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 30: Falha de autenticação de um projeto não provoca fallback para a chave do outro
+  it("30. Falha de autenticação ou ausência de chave de um projeto não provoca fallback para a chave do outro", async () => {
+    const coreKey = "napi_core_key_30";
+    const coreOrg = "org-core-30";
+    const commentsKey = "napi_comments_key_30";
+    const commentsOrg = "org-comments-30";
+
+    // 30a. CORE falha com HTTP 401 -> aborta imediatamente, sem tentar usar chave de COMMENTS
+    const callsWhenCoreFails = [];
+    const fetchCoreUnauthorized = async (rawUrl, init) => {
+      callsWhenCoreFails.push({ url: rawUrl, auth: init?.headers?.Authorization });
+      return { ok: false, status: 401 };
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-30.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-30.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl: fetchCoreUnauthorized,
+      }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("(CORE)") &&
+        err.message.includes("HTTP 401") &&
+        err.message.includes("NEON_API_KEY_CORE")
+    );
+    assert.equal(callsWhenCoreFails.length, 1);
+    assert.equal(callsWhenCoreFails[0].auth, `Bearer ${coreKey}`);
+
+    // 30b. COMMENTS falha com HTTP 403 -> aborta imediatamente, sem tentar usar chave de CORE
+    const callsWhenCommentsFails = [];
+    const fetchCommentsForbidden = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      callsWhenCommentsFails.push({ pathname: urlObj.pathname, auth });
+
+      if (auth === `Bearer ${coreKey}`) {
+        if (urlObj.pathname === "/api/v2/projects") {
+          return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-core-30" }], pagination: null }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-core-30", project_id: "proj-core-30", branch_id: "br-core" }] }),
+        };
+      }
+      return { ok: false, status: 403 };
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-30.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-30.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl: fetchCommentsForbidden,
+      }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("(COMMENTS)") &&
+        err.message.includes("HTTP 403") &&
+        err.message.includes("NEON_API_KEY")
+    );
+    const commentsAttempts = callsWhenCommentsFails.filter((c) => c.auth === `Bearer ${commentsKey}`);
+    assert.equal(commentsAttempts.length, 1);
+    assert.equal(
+      callsWhenCommentsFails.some((c) => c.pathname === "/api/v2/projects" && c.auth === `Bearer ${coreKey}` && callsWhenCommentsFails.indexOf(c) > 1),
+      false
+    );
+
+    // 30c. NEON_API_KEY_CORE ausente com NEON_API_KEY presente -> bloqueio sem fallback e sem HTTP
+    let httpCalls = 0;
+    const prevCoreKey = process.env.NEON_API_KEY_CORE;
+    const prevCoreOrg = process.env.NEON_ORG_ID_CORE;
+    delete process.env.NEON_API_KEY_CORE;
+    delete process.env.NEON_ORG_ID_CORE;
+    try {
+      await assert.rejects(
+        runCommentsDataMigration({
+          coreUrl: "postgres://u:p@ep-core-30.sa-east-1.aws.neon.tech/core_db",
+          commentsUrl: "postgres://u:p@ep-comments-30.sa-east-1.aws.neon.tech/comments_db",
+          coreNeonOrgId: coreOrg,
+          neonApiKey: commentsKey,
+          neonOrgId: commentsOrg,
+          dryRun: true,
+          logger: { log: () => {}, error: () => {} },
+          fetchImpl: async () => {
+            httpCalls += 1;
+            return { ok: false, status: 500 };
+          },
+        }),
+        (err) =>
+          err instanceof CommentsMigrationError &&
+          err.message.includes("(CORE)") &&
+          err.message.includes("NEON_API_KEY_CORE")
+      );
+      assert.equal(httpCalls, 0);
+    } finally {
+      if (prevCoreKey !== undefined) process.env.NEON_API_KEY_CORE = prevCoreKey;
+      if (prevCoreOrg !== undefined) process.env.NEON_ORG_ID_CORE = prevCoreOrg;
+    }
+  });
+
+  // Teste 31: Endpoint não encontrado identifica corretamente o projeto consultado (CORE vs COMMENTS)
+  it("31. Endpoint não encontrado identifica corretamente o projeto consultado", async () => {
+    const coreKey = "napi_core_key_31";
+    const coreOrg = "org-core-31";
+    const commentsKey = "napi_comments_key_31";
+    const commentsOrg = "org-comments-31";
+
+    const fetchMissingInComments = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      if (urlObj.pathname === "/api/v2/projects") {
+        if (auth === `Bearer ${coreKey}`) {
+          return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-core-31" }], pagination: null }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-other-31" }], pagination: null }) };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-core-31/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-core-31", project_id: "proj-core-31", branch_id: "br-1" }] }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ endpoints: [] }) };
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-31.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-red-bar-b6s3z80b.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl: fetchMissingInComments,
+      }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("(COMMENTS)") &&
+        err.message.includes("ep-red-bar-b6s3z80b") &&
+        err.message.includes("NEON_API_KEY") &&
+        err.message.includes("NEON_ORG_ID") &&
+        !err.message.includes(commentsKey) &&
+        !err.message.includes(commentsOrg)
+    );
+
+    const fetchMissingInCore = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-other-core" }], pagination: null }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ endpoints: [] }) };
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-missing.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-31.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl: fetchMissingInCore,
+      }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("(CORE)") &&
+        err.message.includes("ep-core-missing") &&
+        err.message.includes("NEON_API_KEY_CORE") &&
+        err.message.includes("NEON_ORG_ID_CORE") &&
+        !err.message.includes(coreKey) &&
+        !err.message.includes(coreOrg)
+    );
+  });
+
+  // Teste 32: Organizações diferentes são suportadas
+  it("32. Organizações diferentes são suportadas para CORE e COMMENTS", async () => {
+    const coreKey = "napi_core_org_a";
+    const coreOrg = "org-neon-alpha-100";
+    const commentsKey = "napi_comments_org_b";
+    const commentsOrg = "org-neon-beta-200";
+    const seenPairs = new Set();
+
+    const fetchImpl = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      if (urlObj.pathname === "/api/v2/projects") {
+        const orgParam = urlObj.searchParams.get("org_id");
+        seenPairs.add(`${auth}|${orgParam}`);
+        if (auth === `Bearer ${coreKey}` && orgParam === coreOrg) {
+          return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-alpha" }], pagination: null }) };
+        }
+        if (auth === `Bearer ${commentsKey}` && orgParam === commentsOrg) {
+          return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-beta" }], pagination: null }) };
+        }
+        return { ok: false, status: 400 };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-alpha/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-core-alpha", project_id: "proj-alpha", branch_id: "br-a" }] }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-beta/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-comments-beta", project_id: "proj-beta", branch_id: "br-b" }] }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const res = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-alpha-pooler.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-beta-pooler.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl,
+      });
+
+      assert.equal(res.success, true);
+      assert.equal(res.dryRun, true);
+      assert.deepEqual([...seenPairs].sort(), [
+        `Bearer ${commentsKey}|${commentsOrg}`,
+        `Bearer ${coreKey}|${coreOrg}`,
+      ]);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 33: CORE e COMMENTS não podem ser identificados como o mesmo banco
+  it("33. CORE e COMMENTS não podem ser identificados como o mesmo banco ou projeto", async () => {
+    const coreKey = "napi_core_key_33";
+    const coreOrg = "org-core-33";
+    const commentsKey = "napi_comments_key_33";
+    const commentsOrg = "org-comments-33";
+
+    const fetchSameProject = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-identical-999" }], pagination: null }) };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-identical-999/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [
+              { id: "ep-core-same", project_id: "proj-identical-999", branch_id: "br-1" },
+              { id: "ep-comments-same", project_id: "proj-identical-999", branch_id: "br-2" },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-same.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-same.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl: fetchSameProject,
+      }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE ISOLAMENTO EFETIVO")
+    );
+  });
+
+  // Teste 34: Dry-run continua estritamente somente leitura com credenciais separadas
+  it("34. Dry-run permanece estritamente somente leitura sem INSERT/UPDATE/DELETE", async () => {
+    const coreKey = "napi_core_ro_34";
+    const coreOrg = "org-core-ro-34";
+    const commentsKey = "napi_comments_ro_34";
+    const commentsOrg = "org-comments-ro-34";
+    const executedCoreQueries = [];
+    const executedCommentsQueries = [];
+
+    const fetchImpl = async (rawUrl, init) => {
+      const urlObj = new URL(rawUrl);
+      const auth = init?.headers?.Authorization;
+      if (urlObj.pathname === "/api/v2/projects") {
+        if (auth === `Bearer ${coreKey}`) {
+          return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-core-34" }], pagination: null }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ projects: [{ id: "proj-comments-34" }], pagination: null }) };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-core-34/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-core-34", project_id: "proj-core-34", branch_id: "br-1" }] }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-comments-34/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ endpoints: [{ id: "ep-comments-34", project_id: "proj-comments-34", branch_id: "br-2" }] }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+        INSERT INTO "comment" ("id") VALUES ('c-readonly-1');
+      `);
+      await commentsPg.exec(`CREATE TABLE "comment" ("id" text PRIMARY KEY);`);
+
+      const basePoolFactory = createMockPoolFactory(corePg, commentsPg);
+      const trackingPoolFactory = (url, role) => {
+        const pool = basePoolFactory(url, role);
+        return {
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: async (text, params) => {
+                if (role === "core") executedCoreQueries.push(text);
+                else executedCommentsQueries.push(text);
+                return client.query(text, params);
+              },
+              release: () => client.release(),
+            };
+          },
+          end: () => pool.end(),
+        };
+      };
+
+      const res = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-34.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-34.sa-east-1.aws.neon.tech/comments_db",
+        coreNeonApiKey: coreKey,
+        coreNeonOrgId: coreOrg,
+        neonApiKey: commentsKey,
+        neonOrgId: commentsOrg,
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory: trackingPoolFactory,
+        fetchImpl,
+      });
+
+      assert.equal(res.success, true);
+      assert.equal(res.dryRun, true);
+      assert.equal(res.stats.core.comments, 1);
+      assert.equal(executedCoreQueries.includes("BEGIN READ ONLY"), true);
+      assert.equal(executedCommentsQueries.some((q) => /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b/i.test(q)), false);
+      assert.equal(executedCoreQueries.some((q) => /\b(INSERT|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b/i.test(q)), false);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
     }
   });
 });
