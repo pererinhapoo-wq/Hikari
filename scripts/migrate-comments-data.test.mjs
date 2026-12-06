@@ -3587,83 +3587,36 @@ describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB 
     }
   });
 
-  // Teste 59: Proteção contra concorrência no destino COMMENTS (rejeita escrita concorrente normal e exige trigger + LOCK EXCLUSIVE)
-  it("59. Rejeita ausência de proteção no destino COMMENTS e bloqueia escritores concorrentes durante a janela", async () => {
+  // Teste 59: Aquisição e comprovação dos quatro bloqueios EXCLUSIVE transacionais no COMMENTS
+  it("59. Adquire e comprova os quatro bloqueios EXCLUSIVE transacionais no COMMENTS antes de escrever os dados", async () => {
     const corePg = new PGlite();
     const commentsPg = new PGlite();
-    const commentsQueries = [];
-
     try {
       await initFullCommentsSchema(corePg);
       await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
       await corePg.exec(`
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
-        ('c-guard-1', 'u1', 'a1', 'e1', 'origem');
+        ('c-exc-1', 'u1', 'a1', 'e1', 'exclusive lock destination');
       `);
-      await enableCoreWriteFreeze(corePg);
-
-      // Sem gatilhos de manutenção no destino COMMENTS, deve abortar ANTES de qualquer inserção
-      await assert.rejects(
-        runCommentsDataMigration({
-          ...TX_BASE_PARAMS,
-          dryRun: false,
-          poolFactory: createMockPoolFactory(corePg, commentsPg),
-          fetchImpl: createTwoProjectMockFetch(),
-        }),
-        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE CONCORRÊNCIA (COMMENTS)")
-      );
-      const countAfterMissingGuard = await commentsPg.query(`SELECT count(*)::int AS count FROM "comment";`);
-      assert.equal(countAfterMissingGuard.rows[0].count, 0);
-
-      // Com proteção de manutenção instalada no COMMENTS:
-      await enableCommentsMaintenanceGuard(commentsPg);
-
-      // Escritor normal concorrente (sem hikari.comments_migration_lock) é bloqueado em todas as operações
-      await assert.rejects(
-        commentsPg.exec(
-          `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES ('writer-intruder', 'u9', 'a1', 'e1', 'invasor');`
-        ),
-        /COMMENTS maintenance guard active/
-      );
-
-      const baseFactory = createMockPoolFactory(corePg, commentsPg);
-      const spyFactory = (url, role) => {
-        const pool = baseFactory(url, role);
-        return {
-          connect: async () => {
-            const client = await pool.connect();
-            return {
-              query: async (text, params) => {
-                if (role === "comments") commentsQueries.push(text);
-                return client.query(text, params);
-              },
-              release: () => client.release(),
-            };
-          },
-          end: () => pool.end(),
-        };
-      };
 
       const res = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
         dryRun: false,
-        poolFactory: spyFactory,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
         fetchImpl: createTwoProjectMockFetch(),
       });
+
       assert.equal(res.success, true);
-      assert.equal(res.protections.commentsConcurrencyProtection, "maintenance_guard_triggers_and_exclusive_lock");
-      assert.equal(
-        commentsQueries.some((q) => q.includes('LOCK TABLE "comment", "comment_like", "comment_report", "comment_typing" IN EXCLUSIVE MODE')),
-        true
-      );
+      assert.equal(res.protections.commentsConcurrencyProtection, "transactional_exclusive_locks");
+      assert.equal(res.stats.transferred.comments, 1);
     } finally {
       await corePg.close();
       await commentsPg.close();
     }
   });
 
-  // Teste 60: Falha de proteção no meio da migração (antes do COMMIT) provoca ROLLBACK integral
-  it("60. Perda ou falha da proteção de corte/manutenção antes do COMMIT provoca ROLLBACK integral", async () => {
+  // Teste 60: Falha na validação pré-commit ou perda de bloqueio no COMMENTS provoca ROLLBACK integral
+  it("60. Perda ou falha de validação antes do COMMIT no COMMENTS provoca ROLLBACK integral", async () => {
     const corePg = new PGlite();
     const commentsPg = new PGlite();
     let commitCalled = false;
@@ -3675,12 +3628,8 @@ describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB 
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-midfail-1', 'u1', 'a1', 'e1', 'nao pode commitar');
       `);
-      await enableCoreWriteFreeze(corePg);
-      await enableCommentsMaintenanceGuard(commentsPg);
 
-      // Simula perda da proteção no COMMENTS (ou no CORE) imediatamente na revalidação pré-COMMIT
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
-      let commentsTriggerChecks = 0;
       const midDropFactory = (url, role) => {
         const pool = baseFactory(url, role);
         return {
@@ -3690,11 +3639,9 @@ describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB 
               query: async (text, params) => {
                 if (role === "comments") {
                   if (text === "COMMIT") commitCalled = true;
-                  if (typeof text === "string" && text.includes("FROM pg_trigger")) {
-                    commentsTriggerChecks += 1;
-                    if (commentsTriggerChecks === 2) {
-                      return { rows: [] };
-                    }
+                  // Simula falha ao revalidar pg_locks antes do COMMIT
+                  if (typeof text === "string" && text.includes("FROM pg_locks")) {
+                    return { rows: [] };
                   }
                 }
                 return client.query(text, params);

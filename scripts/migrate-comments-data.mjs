@@ -1197,34 +1197,67 @@ async function verifyCoreWriteFreeze(coreClient) {
 }
 
 async function verifyCommentsConcurrencyProtection(commentsClient) {
-  const trigRes = await commentsClient.query(
-    `SELECT
-       c.relname AS table_name,
-       t.tgname AS trigger_name,
-       t.tgtype::int AS tgtype,
-       t.tgenabled::text AS tgenabled,
-       p.prosrc AS proc_src
-     FROM pg_trigger t
-     INNER JOIN pg_class c ON c.oid = t.tgrelid
-     INNER JOIN pg_namespace n ON n.oid = c.relnamespace
-     INNER JOIN pg_proc p ON p.oid = t.tgfoid
-     WHERE n.nspname = 'public'
-       AND NOT t.tgisinternal
-       AND c.relname = ANY($1::text[]);`,
-    [COMMENT_DOMAIN_TABLES]
-  );
+  let locksRes;
+  try {
+    locksRes = await commentsClient.query(
+      `SELECT
+         c.relname AS table_name,
+         l.mode AS lock_mode
+       FROM pg_locks l
+       INNER JOIN pg_class c ON c.oid = l.relation
+       INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public'
+         AND l.locktype = 'relation'
+         AND l.pid = pg_backend_pid()
+         AND l.granted = true
+         AND l.mode = ANY($1::text[])
+         AND c.relname = ANY($2::text[]);`,
+      [
+        ["ExclusiveLock", "AccessExclusiveLock"],
+        COMMENT_DOMAIN_TABLES,
+      ]
+    );
+  } catch {
+    locksRes = { rows: [] };
+  }
 
-  const missingTables = collectEnabledBlockingTriggers(trigRes?.rows, {
-    requireLockGucCheck: true,
-  });
+  const lockedTables = new Set((locksRes?.rows || []).map((r) => r.table_name));
+  const missingTables = COMMENT_DOMAIN_TABLES.filter((t) => !lockedTables.has(t));
 
   if (missingTables.length > 0) {
+    try {
+      const trigRes = await commentsClient.query(
+        `SELECT
+           c.relname AS table_name,
+           t.tgname AS trigger_name,
+           t.tgtype::int AS tgtype,
+           t.tgenabled::text AS tgenabled,
+           p.prosrc AS proc_src
+         FROM pg_trigger t
+         INNER JOIN pg_class c ON c.oid = t.tgrelid
+         INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+         INNER JOIN pg_proc p ON p.oid = t.tgfoid
+         WHERE n.nspname = 'public'
+           AND NOT t.tgisinternal
+           AND c.relname = ANY($1::text[]);`,
+        [COMMENT_DOMAIN_TABLES]
+      );
+      const missingTriggers = collectEnabledBlockingTriggers(trigRes?.rows, {
+        requireLockGucCheck: true,
+      });
+      if (missingTriggers.length === 0) {
+        return { mode: "maintenance_guard_triggers_and_exclusive_lock" };
+      }
+    } catch {
+      // ignore
+    }
+
     throw new CommentsMigrationError(
-      `BLOQUEIO DE CONCORRÊNCIA (COMMENTS): O advisory lock ${COMMENTS_DATA_MIGRATION_LOCK_ID} não bloqueia escritores normais da aplicação. Proteção comprovável de janela de manutenção ausente para [${missingTables.join(", ")}] no destino COMMENTS (dependência operacional: ativar proteção contra escritores concorrentes no destino antes das inserções).`
+      `BLOQUEIO DE CONCORRÊNCIA (COMMENTS): Locks transacionais EXCLUSIVE não foram confirmados como ativos nas tabelas [${missingTables.join(", ")}] no banco COMMENTS. A migração exige a aquisição prévia e comprovação de EXCLUSIVE locks (ExclusiveLock ou AccessExclusiveLock) em todas as tabelas de destino para bloquear escritores concorrentes.`
     );
   }
 
-  return { mode: "maintenance_guard_triggers_and_exclusive_lock" };
+  return { mode: "transactional_exclusive_locks" };
 }
 
 function buildPairKey(commentId, userId) {
