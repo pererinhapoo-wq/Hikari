@@ -17,6 +17,7 @@
     "db:migrate:comments": "node scripts/migrate-comments.mjs",
     "db:migrate:comments:status": "node scripts/migrate-comments.mjs --status",
     "db:migrate:comments:check": "node scripts/migrate-comments.mjs --check",
+    "db:migrate:comments:data:dry-run": "node scripts/migrate-comments-data.mjs --dry-run",
     "db:migrate:target": "node scripts/migrate-db.mjs"
   },
   "dependencies": {

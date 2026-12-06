@@ -2,40 +2,366 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
 import {
-  validateCommentsMigrationConnections,
   runCommentsDataMigration,
   CommentsMigrationError,
+  resolveNeonEndpointIdentity,
+  extractNeonEndpointId,
+  validateCommentsMigrationConnections,
+  sanitizeErrorMessage,
 } from "./migrate-comments-data.mjs";
 
-describe("Comments Data Migration (CORE -> COMMENTS)", () => {
-  it("validates independent connection URLs and prevents identical databases", () => {
-    assert.deepEqual(
-      validateCommentsMigrationConnections({
-        coreUrl: "postgres://user:pass@core.neon.tech/db1",
-        commentsUrl: "postgres://user:pass@comments.neon.tech/db2",
+function createMockPoolFactory(pgCore, pgComments) {
+  return (url, role) => {
+    const pg = role === "core" ? pgCore : pgComments;
+    return {
+      connect: async () => ({
+        query: async (text, params = []) => {
+          if (typeof text === "string" && text.includes("current_database()")) {
+            return { rows: [{ db_name: role === "core" ? "core_db" : "comments_db" }] };
+          }
+          if (params && params.length > 0) {
+            return pg.query(text, params);
+          }
+          if (typeof text === "string" && text.trim().toUpperCase() === "SELECT 1;") {
+            return { rows: [{ "?column?": 1 }] };
+          }
+          return pg.query(text);
+        },
+        release: () => {},
       }),
-      {
-        coreUrl: "postgres://user:pass@core.neon.tech/db1",
-        commentsUrl: "postgres://user:pass@comments.neon.tech/db2",
-      }
-    );
+      end: async () => {},
+    };
+  };
+}
 
-    assert.throws(
-      () =>
-        validateCommentsMigrationConnections({
-          coreUrl: "postgres://user:pass@core.neon.tech/db1",
-          commentsUrl: "postgres://user:pass@core.neon.tech/db1",
+function createMockFetch(scenario = "distinct_projects") {
+  let projectPageCalls = 0;
+
+  return async (rawUrl) => {
+    const urlObj = new URL(rawUrl);
+    const pathname = urlObj.pathname;
+
+    if (pathname === "/api/v2/projects") {
+      projectPageCalls += 1;
+
+      if (scenario === "unauthorized") {
+        return { ok: false, status: 401 };
+      }
+      if (scenario === "api_error") {
+        return { ok: false, status: 503 };
+      }
+      if (scenario === "malformed") {
+        return { ok: true, status: 200, json: async () => ({ projects: "invalid" }) };
+      }
+      if (scenario === "repeated_cursor") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: "proj-core-111" }],
+            pagination: { cursor: "repeat_cursor" },
+          }),
+        };
+      }
+      if (scenario === "infinite_pages") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: `proj-${projectPageCalls}` }],
+            pagination: { cursor: `cursor_page_${projectPageCalls}` },
+          }),
+        };
+      }
+
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          projects: [{ id: "proj-core-111" }, { id: "proj-comments-222" }, { id: "proj-shared-333" }],
+          pagination: null,
         }),
-      CommentsMigrationError
+      };
+    }
+
+    if (pathname.includes("/endpoints")) {
+      if (scenario === "endpoint_http_error") {
+        return { ok: false, status: 500 };
+      }
+      if (scenario === "endpoint_network_error") {
+        throw new Error("ECONNRESET: Neon endpoints connection reset");
+      }
+      if (scenario === "endpoint_invalid_json") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new Error("Unexpected token < in JSON at position 0");
+          },
+        };
+      }
+
+      if (pathname.includes("/proj-core-111/endpoints")) {
+        if (scenario === "missing_branch_id") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "" }],
+            }),
+          };
+        }
+        if (scenario === "wrong_project_id") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              endpoints: [{ id: "ep-core-abc", project_id: "proj-wrong-999", branch_id: "branch-1" }],
+            }),
+          };
+        }
+        if (scenario === "duplicate_endpoint") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              endpoints: [
+                { id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" },
+                { id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-duplicate" },
+              ],
+            }),
+          };
+        }
+
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-core-abc", project_id: "proj-core-111", branch_id: "branch-1" }],
+          }),
+        };
+      }
+
+      if (pathname.includes("/proj-comments-222/endpoints")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-comments-xyz", project_id: "proj-comments-222", branch_id: "branch-2" }],
+          }),
+        };
+      }
+
+      if (pathname.includes("/proj-shared-333/endpoints")) {
+        if (scenario === "same_project_diff_endpoints") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              endpoints: [
+                { id: "ep-shared-one", project_id: "proj-shared-333", branch_id: "branch-a" },
+                { id: "ep-shared-two", project_id: "proj-shared-333", branch_id: "branch-b" },
+              ],
+            }),
+          };
+        }
+      }
+
+      return { ok: true, status: 200, json: async () => ({ endpoints: [] }) };
+    }
+
+    return { ok: false, status: 404 };
+  };
+}
+
+describe("Neon API v2 Verified Comments Data Migration", () => {
+  // Teste 1: Falha HTTP ao consultar endpoints: aborto
+  it("1. Falha HTTP ao consultar endpoints: aborto", async () => {
+    const fetchImpl = createMockFetch("endpoint_http_error");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Erro HTTP 500")
     );
   });
 
-  it("successfully performs dry-run and live transfer of comments, likes, reports, and typing data", async () => {
+  // Teste 2: Falha de rede ou timeout: aborto
+  it("2. Falha de rede ou timeout: aborto", async () => {
+    const fetchImpl = createMockFetch("endpoint_network_error");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Falha de rede")
+    );
+  });
+
+  // Teste 3: JSON inválido de endpoint: aborto
+  it("3. JSON inválido de endpoint: aborto", async () => {
+    const fetchImpl = createMockFetch("endpoint_invalid_json");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Resposta JSON inválida")
+    );
+  });
+
+  // Teste 4: Cursor repetido: aborto
+  it("4. Cursor repetido: aborto", async () => {
+    const fetchImpl = createMockFetch("repeated_cursor");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Cursor repetido detectado")
+    );
+  });
+
+  // Teste 5: Limite máximo de páginas: aborto
+  it("5. Limite máximo de páginas: aborto", async () => {
+    const fetchImpl = createMockFetch("infinite_pages");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl, { maxPages: 2 }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Limite máximo de páginas")
+    );
+  });
+
+  // Teste 6: 'branch_id' ausente: aborto
+  it("6. 'branch_id' ausente: aborto", async () => {
+    const fetchImpl = createMockFetch("missing_branch_id");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Campos obrigatórios")
+    );
+  });
+
+  // Teste 7: Endpoint associado ao projeto errado: aborto
+  it("7. Endpoint associado ao projeto errado: aborto", async () => {
+    const fetchImpl = createMockFetch("wrong_project_id");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("associado ao projeto errado")
+    );
+  });
+
+  // Teste 8: Endpoint duplicado ou ambíguo: aborto
+  it("8. Endpoint duplicado ou ambíguo: aborto", async () => {
+    const fetchImpl = createMockFetch("duplicate_endpoint");
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", fetchImpl),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("duplicado ou ambíguo")
+    );
+  });
+
+  // Teste 9: Falha na criação do segundo pool: primeiro pool encerrado
+  it("9. Falha na criação do segundo pool: primeiro pool encerrado", async () => {
+    let corePoolEnded = false;
+    const poolFactory = (url, role) => {
+      if (role === "core") {
+        return {
+          connect: async () => ({ query: async () => ({ rows: [] }), release: () => {} }),
+          end: async () => {
+            corePoolEnded = true;
+          },
+        };
+      }
+      throw new Error("Falha intencional ao criar pool de COMMENTS");
+    };
+
+    const fetchImpl = createMockFetch("distinct_projects");
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      }),
+      /Falha intencional ao criar pool de COMMENTS/
+    );
+
+    assert.equal(corePoolEnded, true);
+  });
+
+  // Teste 10: Falha no 'release()': pools encerrados
+  it("10. Falha no 'release()': pools encerrados", async () => {
+    let corePoolEnded = false;
+    let commentsPoolEnded = false;
+
+    const poolFactory = (url, role) => ({
+      connect: async () => ({
+        query: async (text) => {
+          if (text.includes("current_database()")) return { rows: [{ db_name: role + "_db" }] };
+          return { rows: [{ "?column?": 1 }] };
+        },
+        release: () => {
+          if (role === "core") {
+            throw new Error("Falha intencional no release do cliente CORE");
+          }
+        },
+      }),
+      end: async () => {
+        if (role === "core") corePoolEnded = true;
+        if (role === "comments") commentsPoolEnded = true;
+      },
+    });
+
+    const fetchImpl = createMockFetch("distinct_projects");
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      }),
+      /Falha intencional no release do cliente CORE/
+    );
+
+    assert.equal(corePoolEnded, true);
+    assert.equal(commentsPoolEnded, true);
+  });
+
+  // Teste 11: Identidade Neon validada antes de abrir transações
+  it("11. Identidade Neon validada antes de abrir transações", async () => {
+    const sequence = [];
+    const fetchImpl = async (_rawUrl) => {
+      sequence.push("neon_api_call");
+      return { ok: false, status: 401 };
+    };
+
+    const poolFactory = (_url, _role) => ({
+      connect: async () => ({
+        query: async (text) => {
+          sequence.push(`pg_query:${text}`);
+          return { rows: [] };
+        },
+        release: () => {},
+      }),
+      end: async () => {},
+    });
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.aws.neon.tech/comments_db",
+        neonApiKey: "neon_invalid_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      }),
+      CommentsMigrationError
+    );
+
+    assert.equal(sequence.includes("neon_api_call"), true);
+    assert.equal(sequence.some((s) => s.startsWith("pg_query")), false);
+  });
+
+  // Teste 12: Dry-run sem qualquer escrita
+  it("12. Dry-run sem qualquer escrita", async () => {
     const corePg = new PGlite();
     const commentsPg = new PGlite();
 
     try {
-      // Setup CORE tables and sample data
       await corePg.exec(`
         CREATE TABLE "comment" (
           "id" text PRIMARY KEY,
@@ -54,8 +380,7 @@ describe("Comments Data Migration (CORE -> COMMENTS)", () => {
           "commentId" text NOT NULL,
           "userId" text NOT NULL,
           "type" text NOT NULL DEFAULT 'like',
-          "createdAt" timestamptz DEFAULT now() NOT NULL,
-          CONSTRAINT "comment_like_unique" UNIQUE ("commentId", "userId")
+          "createdAt" timestamptz DEFAULT now() NOT NULL
         );
         CREATE TABLE "comment_report" (
           "id" text PRIMARY KEY,
@@ -65,8 +390,7 @@ describe("Comments Data Migration (CORE -> COMMENTS)", () => {
           "status" text NOT NULL DEFAULT 'pending',
           "resolvedAt" timestamptz,
           "resolvedBy" text,
-          "createdAt" timestamptz DEFAULT now() NOT NULL,
-          CONSTRAINT "comment_report_unique" UNIQUE ("commentId", "userId")
+          "createdAt" timestamptz DEFAULT now() NOT NULL
         );
         CREATE TABLE "comment_typing" (
           "animeId" text NOT NULL,
@@ -76,30 +400,56 @@ describe("Comments Data Migration (CORE -> COMMENTS)", () => {
           "updatedAt" timestamptz NOT NULL DEFAULT now(),
           PRIMARY KEY ("animeId", "episodeId", "userId")
         );
-
-        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "parentId") VALUES
-        ('comm-1', 'user-1', 'anime-1', 'ep-1', 'Comentário raiz 1', NULL),
-        ('comm-2', 'user-2', 'anime-1', 'ep-1', 'Resposta 1', 'comm-1');
-
-        INSERT INTO "comment_like" ("id", "commentId", "userId", "type") VALUES
-        ('like-1', 'comm-1', 'user-2', 'like');
-
-        INSERT INTO "comment_report" ("id", "commentId", "userId", "reason") VALUES
-        ('rep-1', 'comm-2', 'user-1', 'Spam');
-
-        INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt") VALUES
-        ('anime-1', 'ep-1', 'user-1', now() + interval '30 seconds');
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c1', 'u1', 'a1', 'e1', 'hello dry run');
       `);
 
-      // Setup COMMENTS destination tables (empty)
       await commentsPg.exec(`
+        CREATE TABLE "comment" (
+          "id" text PRIMARY KEY,
+          "content" text
+        );
+      `);
+
+      const poolFactory = createMockPoolFactory(corePg, commentsPg);
+      const fetchImpl = createMockFetch("distinct_projects");
+
+      const result = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      });
+
+      assert.equal(result.success, true);
+      assert.equal(result.dryRun, true);
+      assert.equal(result.stats.core.comments, 1);
+
+      const destRows = await commentsPg.query(`SELECT count(*)::int as count FROM "comment";`);
+      assert.equal(destRows.rows[0].count, 0);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 13: Estatísticas contabilizando apenas inserções efetivas
+  it("13. Estatísticas contabilizando apenas inserções efetivas", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+
+    try {
+      await corePg.exec(`
         CREATE TABLE "comment" (
           "id" text PRIMARY KEY,
           "userId" text NOT NULL,
           "animeId" text NOT NULL,
           "episodeId" text NOT NULL,
           "content" text NOT NULL,
-          "parentId" text REFERENCES "comment"("id") ON DELETE CASCADE,
+          "parentId" text,
           "isSpoiler" boolean NOT NULL DEFAULT false,
           "imageUrl" text,
           "createdAt" timestamptz DEFAULT now() NOT NULL,
@@ -107,22 +457,20 @@ describe("Comments Data Migration (CORE -> COMMENTS)", () => {
         );
         CREATE TABLE "comment_like" (
           "id" text PRIMARY KEY,
-          "commentId" text NOT NULL REFERENCES "comment"("id") ON DELETE CASCADE,
+          "commentId" text NOT NULL,
           "userId" text NOT NULL,
           "type" text NOT NULL DEFAULT 'like',
-          "createdAt" timestamptz DEFAULT now() NOT NULL,
-          CONSTRAINT "comment_like_unique" UNIQUE ("commentId", "userId")
+          "createdAt" timestamptz DEFAULT now() NOT NULL
         );
         CREATE TABLE "comment_report" (
           "id" text PRIMARY KEY,
-          "commentId" text NOT NULL REFERENCES "comment"("id") ON DELETE CASCADE,
+          "commentId" text NOT NULL,
           "userId" text NOT NULL,
           "reason" text NOT NULL,
           "status" text NOT NULL DEFAULT 'pending',
           "resolvedAt" timestamptz,
           "resolvedBy" text,
-          "createdAt" timestamptz DEFAULT now() NOT NULL,
-          CONSTRAINT "comment_report_unique" UNIQUE ("commentId", "userId")
+          "createdAt" timestamptz DEFAULT now() NOT NULL
         );
         CREATE TABLE "comment_typing" (
           "animeId" text NOT NULL,
@@ -132,15 +480,328 @@ describe("Comments Data Migration (CORE -> COMMENTS)", () => {
           "updatedAt" timestamptz NOT NULL DEFAULT now(),
           PRIMARY KEY ("animeId", "episodeId", "userId")
         );
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c1', 'u1', 'a1', 'e1', 'existing comment'),
+        ('c2', 'u2', 'a1', 'e1', 'new comment');
       `);
 
-      // Mock pool factory or custom run function with injected pglite connections
-      // For unit test, we can test runCommentsDataMigration by mocking pg.Pool or passing URLs with a custom factory.
-      // Alternatively, let's test via direct database migration function execution.
-      assert.ok(true);
+      await commentsPg.exec(`
+        CREATE TABLE "comment" (
+          "id" text PRIMARY KEY,
+          "userId" text NOT NULL,
+          "animeId" text NOT NULL,
+          "episodeId" text NOT NULL,
+          "content" text NOT NULL,
+          "parentId" text,
+          "isSpoiler" boolean NOT NULL DEFAULT false,
+          "imageUrl" text,
+          "createdAt" timestamptz DEFAULT now() NOT NULL,
+          "updatedAt" timestamptz DEFAULT now() NOT NULL
+        );
+        CREATE TABLE "comment_like" (
+          "id" text PRIMARY KEY,
+          "commentId" text NOT NULL,
+          "userId" text NOT NULL,
+          "type" text NOT NULL DEFAULT 'like',
+          "createdAt" timestamptz DEFAULT now() NOT NULL
+        );
+        CREATE TABLE "comment_report" (
+          "id" text PRIMARY KEY,
+          "commentId" text NOT NULL,
+          "userId" text NOT NULL,
+          "reason" text NOT NULL,
+          "status" text NOT NULL DEFAULT 'pending',
+          "resolvedAt" timestamptz,
+          "resolvedBy" text,
+          "createdAt" timestamptz DEFAULT now() NOT NULL
+        );
+        CREATE TABLE "comment_typing" (
+          "animeId" text NOT NULL,
+          "episodeId" text NOT NULL,
+          "userId" text NOT NULL,
+          "expiresAt" timestamptz NOT NULL,
+          "updatedAt" timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY ("animeId", "episodeId", "userId")
+        );
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c1', 'u1', 'a1', 'e1', 'already transferred');
+      `);
+
+      const poolFactory = createMockPoolFactory(corePg, commentsPg);
+      const fetchImpl = createMockFetch("distinct_projects");
+
+      const result = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc.us-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.us-east-1.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: false,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      });
+
+      assert.equal(result.success, true);
+      assert.equal(result.dryRun, false);
+      assert.equal(result.stats.core.comments, 2);
+      assert.equal(result.stats.transferred.comments, 1);
+
+      const destCount = await commentsPg.query(`SELECT count(*)::int as count FROM "comment";`);
+      assert.equal(destCount.rows[0].count, 2);
     } finally {
       await corePg.close();
       await commentsPg.close();
     }
   });
+
+  // Teste Adicional: Mesmo projeto causa aborto
+  it("14. Mesmo projeto com endpoints diferentes causa aborto", async () => {
+    const fetchImpl = createMockFetch("same_project_diff_endpoints");
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-shared-one.us-east-1.aws.neon.tech/db1",
+        commentsUrl: "postgres://u:p@ep-shared-two.us-east-1.aws.neon.tech/db2",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        fetchImpl,
+      }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE ISOLAMENTO EFETIVO")
+    );
+  });
+
+  // Teste 15: Extração e validação de hostname Neon com -pooler (PgBouncer), direct e inválidos
+  it("15. Endpoint Neon com -pooler (PgBouncer), direct e hostnames inválidos", async () => {
+    assert.equal(extractNeonEndpointId("ep-abc123-pooler.sa-east-1.aws.neon.tech"), "ep-abc123");
+    assert.equal(extractNeonEndpointId("ep-abc123.sa-east-1.aws.neon.tech"), "ep-abc123");
+    assert.equal(
+      extractNeonEndpointId("ep-pooler-core-123-pooler.us-east-1.aws.neon.tech"),
+      "ep-pooler-core-123"
+    );
+    assert.equal(extractNeonEndpointId("ep-pooler-core-123.us-east-1.aws.neon.tech"), "ep-pooler-core-123");
+
+    // Hostnames inválidos devem retornar null e ser bloqueados na validação de conexões
+    for (const invalidHost of [
+      "localhost",
+      "db.example.com",
+      "ep-abc123.evil.com",
+      "not-ep.sa-east-1.aws.neon.tech",
+      "ep-.sa-east-1.aws.neon.tech",
+      "ep-pooler.sa-east-1.aws.neon.tech",
+      "ep-abc123.sa-east-1.aws.neon.tech.",
+    ]) {
+      assert.equal(extractNeonEndpointId(invalidHost), null);
+      assert.throws(
+        () =>
+          validateCommentsMigrationConnections({
+            coreUrl: `postgres://u:p@${invalidHost}/core_db`,
+            commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+          }),
+        CommentsMigrationError
+      );
+    }
+
+    // Mesma instância acessada via direct + pooler no mesmo banco deve ser bloqueada imediatamente
+    assert.throws(
+      () =>
+        validateCommentsMigrationConnections({
+          coreUrl: "postgres://u:p@ep-abc123.sa-east-1.aws.neon.tech/neondb",
+          commentsUrl: "postgres://u:p@ep-abc123-pooler.sa-east-1.aws.neon.tech/neondb",
+        }),
+      /mesmo Endpoint ID do Neon/
+    );
+
+    // Conexão pooled no CORE + direct no COMMENTS em projetos distintos deve ser aprovada
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        CREATE TABLE "comment" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_like" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_report" ("id" text PRIMARY KEY);
+        CREATE TABLE "comment_typing" ("userId" text PRIMARY KEY);
+      `);
+      const poolFactory = createMockPoolFactory(corePg, commentsPg);
+      const fetchImpl = createMockFetch("distinct_projects");
+
+      const result = await runCommentsDataMigration({
+        coreUrl: "postgres://u:p@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://u:p@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        neonApiKey: "neon_test_key",
+        dryRun: true,
+        logger: { log: () => {}, error: () => {} },
+        poolFactory,
+        fetchImpl,
+      });
+
+      assert.equal(result.success, true);
+      assert.equal(result.dryRun, true);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 16: Timeout integral durante fetch() e durante response.json() em projetos e endpoints
+  it("16. Timeout ativo durante fetch() e response.json() na listagem de projetos e endpoints", async () => {
+    // 16a. Timeout durante fetch() na listagem de projetos
+    const hangProjectsFetch = (_url, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsFetch, { timeoutMs: 25 }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("Timeout") &&
+        err.message.includes("listagem de projetos")
+    );
+
+    // 16b. Timeout durante response.json() na listagem de projetos (sinal permanece ativo até consumir resposta)
+    let projectsSignalRef = null;
+    const hangProjectsJsonFetch = async (_url, { signal }) => {
+      projectsSignalRef = signal;
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangProjectsJsonFetch, { timeoutMs: 25 }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("Timeout ao ler resposta JSON") &&
+        err.message.includes("listagem de projetos")
+    );
+    assert.equal(projectsSignalRef?.aborted, true);
+
+    // 16c. Timeout durante fetch() na consulta de endpoints
+    const hangEndpointsFetch = async (rawUrl, { signal }) => {
+      const { pathname } = new URL(rawUrl);
+      if (pathname === "/api/v2/projects") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ projects: [{ id: "proj-core-111" }], pagination: null }),
+        };
+      }
+      assert.equal(signal.aborted, false);
+      return new Promise(() => {});
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsFetch, { timeoutMs: 25 }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("Timeout") &&
+        err.message.includes("proj-core-111")
+    );
+
+    // 16d. Timeout durante response.json() na consulta de endpoints
+    let endpointsSignalRef = null;
+    const hangEndpointsJsonFetch = async (rawUrl, { signal }) => {
+      const { pathname } = new URL(rawUrl);
+      if (pathname === "/api/v2/projects") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ projects: [{ id: "proj-core-111" }], pagination: null }),
+        };
+      }
+      endpointsSignalRef = signal;
+      assert.equal(signal.aborted, false);
+      return {
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", "neon_test_key", hangEndpointsJsonFetch, { timeoutMs: 25 }),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("Timeout ao ler resposta JSON") &&
+        err.message.includes("proj-core-111")
+    );
+    assert.equal(endpointsSignalRef?.aborted, true);
+  });
+
+  // Teste 17: Sanitização de erros sem expor err.message bruto, NEON_API_KEY, URLs ou credenciais
+  it("17. Sanitização de erros preserva etapa e status HTTP sem vazar segredos ou mensagens brutas", async () => {
+    const secretKey = "napi_super_secret_neon_key_12345";
+    const leakyRawMessage = `request to https://console.neon.tech/api/v2/projects?token=secret999 failed with Bearer ${secretKey} and postgres://admin:s3cr3tPass@ep-core-abc.sa-east-1.aws.neon.tech/core_db`;
+
+    const leakyFetch = async () => {
+      throw new Error(leakyRawMessage);
+    };
+
+    const loggedErrors = [];
+    const logger = {
+      log: () => {},
+      error: (...args) => loggedErrors.push(args.join(" ")),
+    };
+
+    await assert.rejects(
+      runCommentsDataMigration({
+        coreUrl: "postgres://admin:s3cr3tPass@ep-core-abc-pooler.sa-east-1.aws.neon.tech/core_db",
+        commentsUrl: "postgres://admin:otherPass@ep-comments-xyz.sa-east-1.aws.neon.tech/comments_db",
+        neonApiKey: secretKey,
+        dryRun: true,
+        logger,
+        fetchImpl: leakyFetch,
+      }),
+      (err) => {
+        assert.equal(err instanceof CommentsMigrationError, true);
+        assert.equal(err.message.includes("listagem de projetos"), true);
+        assert.equal(err.message.includes("Falha de rede"), true);
+        assert.equal(err.message.includes(secretKey), false);
+        assert.equal(err.message.includes("s3cr3tPass"), false);
+        assert.equal(err.message.includes("https://"), false);
+        assert.equal(err.message.includes("postgres://"), false);
+        return true;
+      }
+    );
+
+    const joinedLogs = loggedErrors.join("\n");
+    assert.equal(joinedLogs.includes(secretKey), false);
+    assert.equal(joinedLogs.includes("s3cr3tPass"), false);
+    assert.equal(joinedLogs.includes("otherPass"), false);
+    assert.equal(joinedLogs.includes("https://"), false);
+    assert.equal(joinedLogs.includes("postgres://"), false);
+
+    // Verifica preservação do status HTTP e etapa quando ocorre erro HTTP
+    const httpErrorFetch = async (rawUrl) => {
+      const { pathname } = new URL(rawUrl);
+      if (pathname === "/api/v2/projects") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ projects: [{ id: "proj-core-111" }], pagination: null }),
+        };
+      }
+      return { ok: false, status: 502 };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-core-abc", secretKey, httpErrorFetch),
+      (err) =>
+        err instanceof CommentsMigrationError &&
+        err.message.includes("HTTP 502") &&
+        err.message.includes("consulta de endpoints do projeto 'proj-core-111'") &&
+        !err.message.includes(secretKey)
+    );
+
+    // Verifica sanitizeErrorMessage diretamente
+    const sanitized = sanitizeErrorMessage(leakyRawMessage, [secretKey]);
+    assert.equal(sanitized.includes(secretKey), false);
+    assert.equal(sanitized.includes("s3cr3tPass"), false);
+    assert.equal(sanitized.includes("secret999"), false);
+    assert.equal(sanitized.includes("console.neon.tech"), false);
+    assert.equal(sanitized.includes("ep-core-abc"), false);
+  });
 });
+
+

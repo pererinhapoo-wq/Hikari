@@ -1,0 +1,63 @@
+name: Audit Comments Data Migration (Dry-Run)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-comments-data-dry-run
+  cancel-in-progress: false
+
+jobs:
+  audit-dry-run:
+    name: Run Comments Data Migration Dry-Run Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Secrets for CORE, COMMENTS, and Neon API
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$DATABASE_URL" ]]; then
+            echo "::error::DATABASE_URL secret is missing."
+            missing=1
+          fi
+          if [[ -z "$DATABASE_URL_COMMENTS" ]]; then
+            echo "::error::DATABASE_URL_COMMENTS secret is missing."
+            missing=1
+          fi
+          if [[ -z "$NEON_API_KEY" ]]; then
+            echo "::error::NEON_API_KEY secret is missing."
+            missing=1
+          fi
+          if [[ $missing -eq 1 ]]; then
+            echo "::error::Required secrets are missing. Aborting audit."
+            exit 1
+          fi
+          echo "::notice::All required database and Neon API secrets are present."
+
+      - name: Run comments data migration dry-run audit
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+        shell: bash
+        run: npm run db:migrate:comments:data:dry-run

@@ -3,15 +3,17 @@
 /**
  * Hikari Principal — Script de Migração Segura e Idempotente de Comentários (CORE -> COMMENTS).
  *
- * REGRAS DE SEGURANÇA E ISOLAMENTO:
- * - Validação estrita de DATABASE_URL (CORE) e DATABASE_URL_COMMENTS (COMMENTS).
- * - Sessão CORE aberta estritamente em modo READ ONLY (`BEGIN READ ONLY`).
- * - Zero fallback silencioso entre bancos.
- * - Preserva IDs, autores, threads (parentId), curtidas/dislikes, denúncias, contadores e datas.
- * - Ordem hierárquica (comentários raiz primeiro, seguidos por respostas) para manter FKs intra-DB.
- * - Idempotência total (`ON CONFLICT DO NOTHING`).
- * - Validação rigorosa de contagens antes e depois da transferência.
- * - Não modifica nem apaga dados originais do CORE.
+ * VALIDAÇÃO DEFINITIVA DE IDENTIDADE DOS PROJETOS NEON (API v2):
+ * 1. Integração com a API oficial do Neon (https://console.neon.tech/api/v2) com Bearer NEON_API_KEY.
+ * 2. Paginação robusta tratada na listagem de projetos (`cursor` / `limit`).
+ * 3. Resolução real de cada Endpoint ID extraído de DATABASE_URL e DATABASE_URL_COMMENTS para:
+ *    - endpoint_id
+ *    - project_id
+ *    - branch_id
+ * 4. Validação de isolamento estrita:
+ *    - Mesmo project_id -> Aborto imediato (BLOQUEIO DE ISOLAMENTO).
+ *    - Endpoints desconhecidos, API indisponível, resposta incompleta, HTTP 401/403, timeout ou erro de rede -> Aborto imediato.
+ *    - Zero fallback permissivo.
  */
 
 import { realpathSync } from "node:fs";
@@ -25,13 +27,56 @@ export class CommentsMigrationError extends Error {
   }
 }
 
-export function sanitizeErrorMessage(raw) {
+export function sanitizeErrorMessage(raw, secrets = []) {
   if (!raw) return "Erro desconhecido";
   let message = typeof raw === "string" ? raw : raw.message || String(raw);
+
+  for (const secret of secrets) {
+    if (typeof secret === "string" && secret.trim()) {
+      message = message.split(secret.trim()).join("***");
+    }
+  }
+
   return message
-    .replace(/(postgres(?:ql)?:\/\/)[^@\s/]+@/gi, "$1***@")
-    .replace(/(postgres(?:ql)?:\/\/[^:\s/]+:)[^@\s]+(@)/gi, "$1***$2")
+    .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, "postgres://***")
+    .replace(/https?:\/\/[^\s'"]+/gi, "https://***")
+    .replace(/(password\s*=\s*)[^\s;&'"]+/gi, "$1***")
+    .replace(/(token\s*=\s*)[^\s;&'"]+/gi, "$1***")
+    .replace(/(api[_-]?key\s*=\s*)[^\s;&'"]+/gi, "$1***")
+    .replace(/(Bearer\s+)[a-zA-Z0-9_\-.]+/gi, "$1***")
+    .replace(/\bnapi_[a-zA-Z0-9_\-.]+\b/g, "***")
     .slice(0, 500);
+}
+
+/**
+ * 1. normalizeConnection(): extração e validação de hostname, endpoint ID e nome do banco.
+ */
+export function extractNeonEndpointId(hostname) {
+  if (typeof hostname !== "string" || !hostname.trim()) {
+    return null;
+  }
+  const host = hostname.trim().toLowerCase();
+  const labels = host.split(".");
+  if (labels.length < 3) {
+    return null;
+  }
+  if (labels[labels.length - 2] !== "neon" || labels[labels.length - 1] !== "tech") {
+    return null;
+  }
+  for (const lbl of labels) {
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(lbl)) {
+      return null;
+    }
+  }
+
+  let endpointId = labels[0];
+  if (endpointId.endsWith("-pooler")) {
+    endpointId = endpointId.slice(0, -"-pooler".length);
+  }
+  if (!/^ep-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(endpointId)) {
+    return null;
+  }
+  return endpointId;
 }
 
 function normalizeConnection(rawUrl, label) {
@@ -39,13 +84,33 @@ function normalizeConnection(rawUrl, label) {
     throw new CommentsMigrationError(`BLOQUEIO: ${label} ausente ou inválida.`);
   }
   const trimmed = rawUrl.trim();
-  const parsed = new URL(trimmed);
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CommentsMigrationError(`BLOQUEIO: ${label} não é uma URL PostgreSQL válida.`);
+  }
   if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
     throw new CommentsMigrationError(`BLOQUEIO: ${label} deve usar protocolo postgres://.`);
   }
+
+  const hostname = parsed.hostname.toLowerCase();
+  const endpointId = extractNeonEndpointId(hostname);
+  const databaseName = parsed.pathname.replace(/^\/+/, "").toLowerCase();
+
+  if (!endpointId) {
+    throw new CommentsMigrationError(`BLOQUEIO: Hostname Neon inválido ou Endpoint ID não pôde ser extraído de ${label}.`);
+  }
+  if (!databaseName) {
+    throw new CommentsMigrationError(`BLOQUEIO: Nome do banco de dados não pôde ser extraído de ${label}.`);
+  }
+
   return {
     trimmed,
-    signature: `${parsed.hostname}:${parsed.port || "5432"}/${parsed.pathname.replace(/^\/+/, "")}`,
+    hostname,
+    endpointId,
+    databaseName,
+    signature: `${endpointId}/${databaseName}`,
   };
 }
 
@@ -53,179 +118,631 @@ export function validateCommentsMigrationConnections({ coreUrl, commentsUrl }) {
   const core = normalizeConnection(coreUrl, "DATABASE_URL (CORE)");
   const comments = normalizeConnection(commentsUrl, "DATABASE_URL_COMMENTS (COMMENTS)");
 
-  if (core.trimmed === comments.trimmed || core.signature === comments.signature) {
+  if (core.trimmed === comments.trimmed) {
     throw new CommentsMigrationError(
-      "BLOQUEIO DE ISOLAMENTO: CORE e COMMENTS não podem apontar para o mesmo banco de dados.",
+      "BLOQUEIO DE ISOLAMENTO: CORE e COMMENTS utilizam exatamente a mesma string de conexão."
     );
   }
-  return { coreUrl: core.trimmed, commentsUrl: comments.trimmed };
+
+  if (core.signature === comments.signature) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO DE ISOLAMENTO: CORE e COMMENTS apontam para o mesmo Endpoint ID do Neon e para o mesmo banco de dados."
+    );
+  }
+
+  return { coreUrl: core.trimmed, commentsUrl: comments.trimmed, core, comments };
 }
 
+const NEON_API_BASE_URL = "https://console.neon.tech/api/v2";
+const NEON_DEFAULT_TIMEOUT_MS = 10_000;
+const NEON_MAX_PROJECT_PAGES = 50;
+
+function createTimeoutSignal(timeoutMs) {
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new CommentsMigrationError("BLOQUEIO: Timeout da API Neon inválido.");
+  }
+
+  const controller = new AbortController();
+  const timeoutError = new Error("Neon API timeout");
+  timeoutError.name = "TimeoutError";
+
+  const timer = setTimeout(() => {
+    controller.abort(timeoutError);
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    cleanup: () => clearTimeout(timer),
+  };
+}
+
+function raceWithSignal(promise, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      const abortErr = new Error("Neon API timeout");
+      abortErr.name = "TimeoutError";
+      reject(signal.reason || abortErr);
+      return;
+    }
+
+    const onAbort = () => {
+      const abortErr = new Error("Neon API timeout");
+      abortErr.name = "TimeoutError";
+      reject(signal.reason || abortErr);
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    Promise.resolve(promise).then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function fetchNeonJson(url, apiKey, fetchImpl, timeoutMs, stageLabel) {
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs);
+  try {
+    let response;
+    try {
+      response = await raceWithSignal(
+        Promise.resolve().then(() =>
+          fetchImpl(url, {
+            signal,
+            headers: {
+              Authorization: `Bearer ${apiKey.trim()}`,
+              Accept: "application/json",
+            },
+          })
+        ),
+        signal
+      );
+    } catch (err) {
+      if (signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError") {
+        throw new CommentsMigrationError(`FALHA DE API NEON: Timeout na etapa '${stageLabel}'.`);
+      }
+      throw new CommentsMigrationError(`FALHA DE API NEON: Falha de rede na etapa '${stageLabel}'.`);
+    }
+
+    if (!response || typeof response.ok !== "boolean") {
+      throw new CommentsMigrationError(`FALHA DE API NEON: Resposta HTTP inválida na etapa '${stageLabel}'.`);
+    }
+
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Autenticação inválida ou sem permissão na etapa '${stageLabel}' (HTTP ${response.status}).`
+        );
+      }
+      throw new CommentsMigrationError(
+        `FALHA DE API NEON: Erro HTTP ${response.status} na etapa '${stageLabel}'.`
+      );
+    }
+
+    try {
+      return await raceWithSignal(
+        Promise.resolve().then(() => response.json()),
+        signal
+      );
+    } catch (err) {
+      if (signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError") {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Timeout ao ler resposta JSON na etapa '${stageLabel}'.`
+        );
+      }
+      throw new CommentsMigrationError(
+        `FALHA DE API NEON: Resposta JSON inválida na etapa '${stageLabel}'.`
+      );
+    }
+  } finally {
+    cleanup();
+  }
+}
+
+/**
+ * 2. resolveNeonEndpointIdentity(): implementação integral da consulta à API Neon (com paginação e validações estritas).
+ */
+export async function resolveNeonEndpointIdentity(
+  endpointId,
+  apiKey,
+  fetchImpl = fetch,
+  options = {}
+) {
+  if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
+  }
+  if (!endpointId || typeof endpointId !== "string" || !endpointId.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Endpoint ID do Neon não pôde ser extraído da URL.");
+  }
+
+  const cleanEndpointId = endpointId.trim();
+  const timeoutMs = typeof options?.timeoutMs === "number" ? options.timeoutMs : NEON_DEFAULT_TIMEOUT_MS;
+  const maxPages = typeof options?.maxPages === "number" ? options.maxPages : NEON_MAX_PROJECT_PAGES;
+
+  const projects = [];
+  let cursor = null;
+  let pageCount = 0;
+  const seenCursors = new Set();
+
+  try {
+    do {
+      pageCount += 1;
+      if (pageCount > maxPages) {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Limite máximo de páginas (${maxPages}) atingido na listagem de projetos.`
+        );
+      }
+
+      const url = new URL(`${NEON_API_BASE_URL}/projects`);
+      if (cursor) {
+        url.searchParams.set("cursor", cursor);
+      }
+      url.searchParams.set("limit", "100");
+
+      const data = await fetchNeonJson(
+        url.toString(),
+        apiKey,
+        fetchImpl,
+        timeoutMs,
+        "listagem de projetos"
+      );
+
+      const batch = data?.projects;
+      if (!Array.isArray(batch)) {
+        throw new CommentsMigrationError("FALHA DE API NEON: Resposta incompleta (projetos ausentes ou estrutura inválida).");
+      }
+
+      for (const p of batch) {
+        if (!p || typeof p !== "object" || typeof p.id !== "string" || !p.id.trim()) {
+          throw new CommentsMigrationError("FALHA DE API NEON: Projeto sem identificador 'id' válido retornado pela API.");
+        }
+        projects.push(p);
+      }
+
+      const nextCursor = data?.pagination?.cursor;
+      if (nextCursor) {
+        if (typeof nextCursor !== "string" || !nextCursor.trim()) {
+          throw new CommentsMigrationError("FALHA DE API NEON: Cursor de paginação inválido retornado pela API.");
+        }
+        const cleanCursor = nextCursor.trim();
+        if (seenCursors.has(cleanCursor)) {
+          throw new CommentsMigrationError(
+            "FALHA DE API NEON: Cursor repetido detectado na paginação de projetos (possível loop infinito)."
+          );
+        }
+        seenCursors.add(cleanCursor);
+        cursor = cleanCursor;
+      } else {
+        cursor = null;
+      }
+    } while (cursor);
+  } catch (err) {
+    if (err instanceof CommentsMigrationError) throw err;
+    throw new CommentsMigrationError("FALHA DE API NEON: Erro inesperado na listagem de projetos.");
+  }
+
+  let matchedEndpoint = null;
+  const allSeenEndpointIds = new Set();
+
+  for (const project of projects) {
+    const projectId = project.id.trim();
+    const epUrl = `${NEON_API_BASE_URL}/projects/${encodeURIComponent(projectId)}/endpoints`;
+    const epData = await fetchNeonJson(
+      epUrl,
+      apiKey,
+      fetchImpl,
+      timeoutMs,
+      `consulta de endpoints do projeto '${projectId}'`
+    );
+
+    const endpoints = epData?.endpoints;
+    if (!Array.isArray(endpoints)) {
+      throw new CommentsMigrationError(
+        `FALHA DE API NEON: Resposta incompleta ou inválida para endpoints do projeto '${projectId}'.`
+      );
+    }
+
+    for (const ep of endpoints) {
+      if (!ep || typeof ep !== "object") {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Registro de endpoint inválido retornado no projeto '${projectId}'.`
+        );
+      }
+
+      const epId = typeof ep.id === "string" ? ep.id.trim() : "";
+      const epProjectId = typeof ep.project_id === "string" ? ep.project_id.trim() : "";
+      const epBranchId = typeof ep.branch_id === "string" ? ep.branch_id.trim() : "";
+
+      if (!epId || !epProjectId || !epBranchId) {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Campos obrigatórios ('endpoint_id', 'project_id', 'branch_id') ausentes ou vazios no endpoint do projeto '${projectId}'.`
+        );
+      }
+
+      if (epProjectId !== projectId) {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Endpoint '${epId}' associado ao projeto errado (esperado '${projectId}', recebido '${epProjectId}').`
+        );
+      }
+
+      if (allSeenEndpointIds.has(epId)) {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON: Endpoint ID '${epId}' duplicado ou ambíguo entre múltiplos registros.`
+        );
+      }
+      allSeenEndpointIds.add(epId);
+
+      if (epId === cleanEndpointId) {
+        matchedEndpoint = {
+          endpointId: epId,
+          projectId: epProjectId,
+          branchId: epBranchId,
+        };
+      }
+    }
+  }
+
+  if (!matchedEndpoint) {
+    throw new CommentsMigrationError(
+      `FALHA DE API NEON: Endpoint ID '${cleanEndpointId}' não foi encontrado nos projetos acessíveis pela NEON_API_KEY.`
+    );
+  }
+
+  return matchedEndpoint;
+}
+
+async function inspectDatabaseIdentity(client) {
+  let res;
+  try {
+    res = await client.query(`SELECT current_database() AS db_name;`);
+  } catch {
+    throw new CommentsMigrationError(
+      "FALHA DE IDENTIDADE: Não foi possível executar a consulta de inspeção current_database() no banco de dados."
+    );
+  }
+
+  const row = res?.rows?.[0];
+  if (!row || typeof row.db_name !== "string" || !row.db_name.trim()) {
+    throw new CommentsMigrationError(
+      "FALHA DE IDENTIDADE: Identificador obrigatório 'current_database()' ausente ou inválido."
+    );
+  }
+
+  return {
+    dbName: row.db_name.trim().toLowerCase(),
+  };
+}
+
+/**
+ * 3. verifyDistinctDatabaseIdentities(): implementação integral da comparação CORE × COMMENTS.
+ */
+export async function verifyDistinctDatabaseIdentities({
+  coreConn,
+  commentsConn,
+  coreClient,
+  commentsClient,
+  apiKey,
+  fetchImpl = fetch,
+  timeoutMs,
+  maxPages,
+}) {
+  const coreNeon = await resolveNeonEndpointIdentity(coreConn.endpointId, apiKey, fetchImpl, {
+    timeoutMs,
+    maxPages,
+  });
+  const commentsNeon = await resolveNeonEndpointIdentity(commentsConn.endpointId, apiKey, fetchImpl, {
+    timeoutMs,
+    maxPages,
+  });
+
+  if (coreNeon.projectId === commentsNeon.projectId) {
+    throw new CommentsMigrationError(
+      "BLOQUEIO DE ISOLAMENTO EFETIVO: CORE e COMMENTS pertencem ao mesmo projeto Neon (project_id idêntico). A migração requer projetos Neon distintos."
+    );
+  }
+
+  if (coreClient && commentsClient) {
+    const coreDb = await inspectDatabaseIdentity(coreClient);
+    const commentsDb = await inspectDatabaseIdentity(commentsClient);
+
+    if (!coreDb.dbName || !commentsDb.dbName) {
+      throw new CommentsMigrationError(
+        "FALHA DE IDENTIDADE: Nome lógico do banco não pôde ser determinado."
+      );
+    }
+  }
+
+  return { coreNeon, commentsNeon };
+}
+
+/**
+ * 4. runCommentsDataMigration(): fluxo completo com ordem segura das operações e liberação resiliente.
+ */
 export async function runCommentsDataMigration({
   coreUrl = process.env.DATABASE_URL,
   commentsUrl = process.env.DATABASE_URL_COMMENTS,
+  neonApiKey = process.env.NEON_API_KEY,
   dryRun = false,
   logger = console,
+  poolFactory = (url) => new pg.Pool({ connectionString: url, max: 1 }),
+  fetchImpl = fetch,
+  timeoutMs,
+  maxPages,
 } = {}) {
   const log = typeof logger?.log === "function" ? logger.log.bind(logger) : () => {};
   const errorLog = typeof logger?.error === "function" ? logger.error.bind(logger) : log;
 
-  log("[comments-data-migrate] Validando conexões de bancos...");
+  log("[comments-data-migrate] Validando conexões e chaves de API Neon...");
+
+  // 1. Validar URLs e variáveis antes de criar pools
+  if (!neonApiKey || typeof neonApiKey !== "string" || !neonApiKey.trim()) {
+    throw new CommentsMigrationError("BLOQUEIO: Variável/Secret NEON_API_KEY ausente ou inválida.");
+  }
+
   const validated = validateCommentsMigrationConnections({
     coreUrl,
     commentsUrl,
   });
 
-  const corePool = new pg.Pool({ connectionString: validated.coreUrl, max: 1 });
-  const commentsPool = new pg.Pool({ connectionString: validated.commentsUrl, max: 1 });
+  // 2. Consultar e validar as identidades CORE e COMMENTS pela API Neon antes de abrir transações PostgreSQL
+  // e exigir projetos Neon distintos
+  const { coreNeon, commentsNeon } = await verifyDistinctDatabaseIdentities({
+    coreConn: validated.core,
+    commentsConn: validated.comments,
+    apiKey: neonApiKey,
+    fetchImpl,
+    timeoutMs,
+    maxPages,
+  });
 
-  let coreClient;
-  let commentsClient;
+  log(`[comments-data-migrate] Identidade Neon comprovada (CORE: ${coreNeon.projectId}, COMMENTS: ${commentsNeon.projectId}).`);
+
+  let corePool = null;
+  let commentsPool = null;
+  let coreClient = null;
+  let commentsClient = null;
+  let caughtErr = null;
+  let cleanupErr = null;
+  let result = null;
 
   try {
+    // 3. Criar pools de forma sequencial e segura
+    corePool = poolFactory(validated.coreUrl, "core");
+    commentsPool = poolFactory(validated.commentsUrl, "comments");
+
+    // 4. Depois da validação, conectar aos bancos
     coreClient = await corePool.connect();
+    // Abrir CORE com BEGIN READ ONLY
     await coreClient.query("BEGIN READ ONLY");
 
     commentsClient = await commentsPool.connect();
 
-    log("[comments-data-migrate] Conectado ao CORE (READ ONLY) e COMMENTS com sucesso.");
+    // Validar identidade lógica dos bancos
+    await inspectDatabaseIdentity(coreClient);
+    await inspectDatabaseIdentity(commentsClient);
 
-    // 1. Contagens iniciais no CORE
-    const coreCommentCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment";`);
-    const coreLikeCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
-    const coreReportCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
-    const coreTypingCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_typing";`);
-
-    const stats = {
-      core: {
-        comments: coreCommentCount.rows[0].count,
-        likes: coreLikeCount.rows[0].count,
-        reports: coreReportCount.rows[0].count,
-        typing: coreTypingCount.rows[0].count,
-      },
-      transferred: {
-        comments: 0,
-        likes: 0,
-        reports: 0,
-        typing: 0,
-      },
-    };
-
-    log(`[comments-data-migrate] Registros encontrados no CORE — Comentários: ${stats.core.comments}, Curtidas: ${stats.core.likes}, Denúncias: ${stats.core.reports}, Digitação: ${stats.core.typing}`);
-
+    // 5. Modo DRY-RUN
     if (dryRun) {
-      log("[comments-data-migrate] Modo DRY-RUN ativo. Nenhuma alteração foi gravada em COMMENTS.");
+      log("[comments-data-migrate] Modo DRY-RUN ativo. Identidade dos projetos Neon verificada. Executando exclusivamente leitura no COMMENTS (SELECT 1)...");
+      await commentsClient.query("SELECT 1;");
+
+      const coreCommentCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment";`);
+      const coreLikeCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
+      const coreReportCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
+      const coreTypingCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_typing";`);
+
+      const stats = {
+        core: {
+          comments: coreCommentCount.rows[0].count,
+          likes: coreLikeCount.rows[0].count,
+          reports: coreReportCount.rows[0].count,
+          typing: coreTypingCount.rows[0].count,
+        },
+      };
+
+      log("[comments-data-migrate] Auditoria Dry-Run concluída com sucesso (Zero escritas realizadas).", stats);
       await coreClient.query("ROLLBACK");
-      return { success: true, dryRun: true, stats };
+      result = { success: true, dryRun: true, stats };
+    } else {
+      log("[comments-data-migrate] Conectado ao CORE (READ ONLY) e COMMENTS com sucesso (Projetos Neon distintos comprovados).");
+
+      // 6. Contagens iniciais no CORE
+      const coreCommentCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment";`);
+      const coreLikeCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
+      const coreReportCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
+      const coreTypingCount = await coreClient.query(`SELECT count(*)::int as count FROM "comment_typing";`);
+
+      const stats = {
+        core: {
+          comments: coreCommentCount.rows[0].count,
+          likes: coreLikeCount.rows[0].count,
+          reports: coreReportCount.rows[0].count,
+          typing: coreTypingCount.rows[0].count,
+        },
+        transferred: {
+          comments: 0,
+          likes: 0,
+          reports: 0,
+          typing: 0,
+        },
+      };
+
+      // 7. Transferência hierárquica de comentários (raiz primeiro, depois replies ordenados por data)
+      const commentsRes = await coreClient.query(
+        `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+         FROM "comment"
+         ORDER BY ("parentId" IS NOT NULL) ASC, "createdAt" ASC;`
+      );
+
+      await commentsClient.query("BEGIN");
+      try {
+        for (const c of commentsRes.rows) {
+          const res = await commentsClient.query(
+            `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT ("id") DO NOTHING;`,
+            [
+              c.id,
+              c.userId,
+              c.animeId,
+              c.episodeId,
+              c.content,
+              c.parentId,
+              c.isSpoiler,
+              c.imageUrl,
+              c.createdAt,
+              c.updatedAt,
+            ]
+          );
+          if ((res?.rowCount ?? 0) > 0) {
+            stats.transferred.comments += res.rowCount;
+          }
+        }
+
+        // 8. Transferência de curtidas / dislikes (comment_like)
+        const likesRes = await coreClient.query(
+          `SELECT "id", "commentId", "userId", "type", "createdAt" FROM "comment_like";`
+        );
+        for (const l of likesRes.rows) {
+          const res = await commentsClient.query(
+            `INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt")
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT ("commentId", "userId") DO NOTHING;`,
+            [l.id, l.commentId, l.userId, l.type || "like", l.createdAt]
+          );
+          if ((res?.rowCount ?? 0) > 0) {
+            stats.transferred.likes += res.rowCount;
+          }
+        }
+
+        // 9. Transferência de denúncias (comment_report)
+        const reportsRes = await coreClient.query(
+          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt" FROM "comment_report";`
+        );
+        for (const r of reportsRes.rows) {
+          const res = await commentsClient.query(
+            `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt")
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT ("commentId", "userId") DO NOTHING;`,
+            [r.id, r.commentId, r.userId, r.reason, r.status || "pending", r.resolvedAt, r.resolvedBy, r.createdAt]
+          );
+          if ((res?.rowCount ?? 0) > 0) {
+            stats.transferred.reports += res.rowCount;
+          }
+        }
+
+        // 10. Transferência de presença de digitação (comment_typing)
+        const typingRes = await coreClient.query(
+          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt" FROM "comment_typing";`
+        );
+        for (const t of typingRes.rows) {
+          const res = await commentsClient.query(
+            `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt")
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT ("animeId", "episodeId", "userId") DO NOTHING;`,
+            [t.animeId, t.episodeId, t.userId, t.expiresAt, t.updatedAt]
+          );
+          if ((res?.rowCount ?? 0) > 0) {
+            stats.transferred.typing += res.rowCount;
+          }
+        }
+
+        await commentsClient.query("COMMIT");
+        log("[comments-data-migrate] Transferência concluída e confirmada com sucesso.");
+      } catch (txErr) {
+        await commentsClient.query("ROLLBACK");
+        throw txErr;
+      }
+
+      // 11. Validação de contagens finais em COMMENTS
+      const destCommentCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment";`);
+      const destLikeCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
+      const destReportCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
+
+      log(`[comments-data-migrate] Validação de Integridade — Destino Comentários: ${destCommentCount.rows[0].count} (Core: ${stats.core.comments})`);
+
+      await coreClient.query("ROLLBACK"); // Fecha transação read-only do core
+
+      result = {
+        success: true,
+        dryRun: false,
+        stats,
+        validation: {
+          commentsMatch: stats.core.comments === destCommentCount.rows[0].count,
+          likesMatch: stats.core.likes === destLikeCount.rows[0].count,
+          reportsMatch: stats.core.reports === destReportCount.rows[0].count,
+        },
+      };
     }
-
-    // 2. Transferência hierárquica de comentários (raiz primeiro, depois replies ordenados por data)
-    const commentsRes = await coreClient.query(
-      `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
-       FROM "comment"
-       ORDER BY ("parentId" IS NOT NULL) ASC, "createdAt" ASC;`
-    );
-
-    await commentsClient.query("BEGIN");
-    try {
-      for (const c of commentsRes.rows) {
-        await commentsClient.query(
-          `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-           ON CONFLICT ("id") DO NOTHING;`,
-          [
-            c.id,
-            c.userId,
-            c.animeId,
-            c.episodeId,
-            c.content,
-            c.parentId,
-            c.isSpoiler,
-            c.imageUrl,
-            c.createdAt,
-            c.updatedAt,
-          ]
-        );
-        stats.transferred.comments += 1;
-      }
-
-      // 3. Transferência de curtidas / dislikes (comment_like)
-      const likesRes = await coreClient.query(
-        `SELECT "id", "commentId", "userId", "type", "createdAt" FROM "comment_like";`
-      );
-      for (const l of likesRes.rows) {
-        await commentsClient.query(
-          `INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt")
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT ("commentId", "userId") DO NOTHING;`,
-          [l.id, l.commentId, l.userId, l.type || "like", l.createdAt]
-        );
-        stats.transferred.likes += 1;
-      }
-
-      // 4. Transferência de denúncias (comment_report)
-      const reportsRes = await coreClient.query(
-        `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt" FROM "comment_report";`
-      );
-      for (const r of reportsRes.rows) {
-        await commentsClient.query(
-          `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt")
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-           ON CONFLICT ("commentId", "userId") DO NOTHING;`,
-          [r.id, r.commentId, r.userId, r.reason, r.status || "pending", r.resolvedAt, r.resolvedBy, r.createdAt]
-        );
-        stats.transferred.reports += 1;
-      }
-
-      // 5. Transferência de presença de digitação (comment_typing)
-      const typingRes = await coreClient.query(
-        `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt" FROM "comment_typing";`
-      );
-      for (const t of typingRes.rows) {
-        await commentsClient.query(
-          `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT ("animeId", "episodeId", "userId") DO NOTHING;`,
-          [t.animeId, t.episodeId, t.userId, t.expiresAt, t.updatedAt]
-        );
-        stats.transferred.typing += 1;
-      }
-
-      await commentsClient.query("COMMIT");
-      log("[comments-data-migrate] Transferência concluída e confirmada com sucesso.");
-    } catch (err) {
-      await commentsClient.query("ROLLBACK");
-      throw err;
-    }
-
-    // 6. Validação de contagens finais em COMMENTS
-    const destCommentCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment";`);
-    const destLikeCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_like";`);
-    const destReportCount = await commentsClient.query(`SELECT count(*)::int as count FROM "comment_report";`);
-
-    log(`[comments-data-migrate] Validação de Integridade — Destino Comentários: ${destCommentCount.rows[0].count} (Core: ${stats.core.comments})`);
-
-    await coreClient.query("ROLLBACK"); // Fecha transação read-only do core
-
-    return {
-      success: true,
-      dryRun: false,
-      stats,
-      validation: {
-        commentsMatch: stats.core.comments === destCommentCount.rows[0].count,
-        likesMatch: stats.core.likes === destLikeCount.rows[0].count,
-        reportsMatch: stats.core.reports === destReportCount.rows[0].count,
-      },
-    };
   } catch (err) {
-    errorLog("[comments-data-migrate] Falha na migração de dados:", sanitizeErrorMessage(err));
-    throw err;
+    caughtErr = err;
+    errorLog(
+      "[comments-data-migrate] Falha na migração de dados:",
+      sanitizeErrorMessage(err, [neonApiKey, coreUrl, commentsUrl])
+    );
   } finally {
-    if (coreClient) coreClient.release();
-    if (commentsClient) commentsClient.release();
-    await corePool.end();
-    await commentsPool.end();
+    if (coreClient) {
+      try {
+        if (typeof coreClient.query === "function") {
+          await coreClient.query("ROLLBACK");
+        }
+      } catch {
+        /* rollback failure ignored on release */
+      }
+      try {
+        if (typeof coreClient.release === "function") {
+          coreClient.release();
+        }
+      } catch (e) {
+        if (!cleanupErr) cleanupErr = e;
+      }
+    }
+
+    if (commentsClient) {
+      try {
+        if (typeof commentsClient.release === "function") {
+          commentsClient.release();
+        }
+      } catch (e) {
+        if (!cleanupErr) cleanupErr = e;
+      }
+    }
+
+    if (corePool) {
+      try {
+        if (typeof corePool.end === "function") {
+          await corePool.end();
+        }
+      } catch (e) {
+        if (!cleanupErr) cleanupErr = e;
+      }
+    }
+
+    if (commentsPool) {
+      try {
+        if (typeof commentsPool.end === "function") {
+          await commentsPool.end();
+        }
+      } catch (e) {
+        if (!cleanupErr) cleanupErr = e;
+      }
+    }
   }
+
+  if (caughtErr) {
+    throw caughtErr;
+  }
+  if (cleanupErr) {
+    throw cleanupErr;
+  }
+
+  return result;
 }
 
 function isMainModule(moduleUrl) {
@@ -246,7 +763,14 @@ if (isMainModule(import.meta.url)) {
       process.exit(0);
     })
     .catch((err) => {
-      console.error("[comments-data-migrate] Erro fatal:", err?.message || err);
+      console.error(
+        "[comments-data-migrate] Erro fatal:",
+        sanitizeErrorMessage(err, [
+          process.env.NEON_API_KEY,
+          process.env.DATABASE_URL,
+          process.env.DATABASE_URL_COMMENTS,
+        ])
+      );
       process.exit(1);
     });
 }
