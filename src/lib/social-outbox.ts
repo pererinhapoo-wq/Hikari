@@ -1,6 +1,7 @@
 import type { Sql } from "@/lib/db";
 import { getSql } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
+import { scheduleRedisBackgroundWrite } from "@/lib/redis";
 
 export type SocialOutboxEventType =
   | "new_follower"
@@ -263,24 +264,25 @@ export async function recordSocialOutboxEvent(
       "lockedAt"
   `;
 
-  if (inserted.length > 0) {
-    return inserted[0];
-  }
-
-  const existing = await findExistingSocialOutboxEventOrThrowConflict(tx, {
+  const event = inserted.length > 0 ? inserted[0] : (await findExistingSocialOutboxEventOrThrowConflict(tx, {
     eventType,
     actorId,
     targetUserId,
     dedupKey,
     payload,
-  });
-  if (!existing) {
+  }));
+
+  if (!event) {
     throw new Error(
       `Conflito de dedupKey "${dedupKey}" na social_outbox_events, porém o registro original não foi encontrado.`,
     );
   }
 
-  return existing;
+  scheduleRedisBackgroundWrite(
+    processSocialOutboxBatch(),
+    "processSocialOutboxBatch",
+  );
+  return event;
 }
 
 /**

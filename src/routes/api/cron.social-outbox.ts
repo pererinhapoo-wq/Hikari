@@ -50,7 +50,13 @@ export async function handleSocialOutboxCron(
 ): Promise<Response> {
   const verifySecret = deps?.verifyCronSecret ?? verifyCleanupCronSecret;
   if (!verifySecret(request)) {
-    return new Response("Unauthorized", { status: 401 });
+    return new Response("Unauthorized", {
+      status: 401,
+      headers: {
+        "Cache-Control": "no-store",
+        "CDN-Cache-Control": "no-store",
+      },
+    });
   }
 
   let outboxBatchLimit = 50;
@@ -173,11 +179,23 @@ export async function handleSocialOutboxCron(
             blockScanOffset,
           },
         },
-        { status: 200 },
+        {
+          status: 200,
+          headers: {
+            "Cache-Control": "no-store",
+            "CDN-Cache-Control": "no-store",
+          },
+        },
       );
     }
 
-    return Response.json(lockedExecution.value, { status: 200 });
+    return Response.json(lockedExecution.value, {
+      status: 200,
+      headers: {
+        "Cache-Control": "no-store",
+        "CDN-Cache-Control": "no-store",
+      },
+    });
   } catch (err) {
     const sanitizedError = sanitizeSocialErrorMessage(err);
     console.error(
@@ -190,7 +208,13 @@ export async function handleSocialOutboxCron(
         error: "Falha ao processar outbox social",
         detail: sanitizedError,
       },
-      { status: 500 },
+      {
+        status: 500,
+        headers: {
+          "Cache-Control": "no-store",
+          "CDN-Cache-Control": "no-store",
+        },
+      },
     );
   }
 }
