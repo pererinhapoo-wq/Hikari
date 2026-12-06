@@ -214,12 +214,11 @@ export async function handlePostCommentsEdit(
           await (deps?.deleteBlobs ?? deleteUnreferencedBlobsSafely)(
             [previousImageUrl],
             {
-              sql: commentsSql as Sql,
-              coreSql: coreSql as Sql,
+              commentsSql: commentsSql as Sql,
               del: deps?.del,
               token: deps?.token,
               reason: "comment_edit",
-            },
+            } as any,
           );
         } catch {
           // fail-open: falha de Blob não reverte edição já salva

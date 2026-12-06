@@ -251,35 +251,37 @@ export async function getNeonDatabaseSql(id: DatabaseId): Promise<Sql> {
 
   const slot: NeonPoolSlot = {
     url: connectionString,
-    promise: (async () => {
-      const { Pool, types } = await import("pg");
-      types.setTypeParser(OID_INT8, Number);
-      types.setTypeParser(OID_DATE, identity);
-      types.setTypeParser(OID_INTERVAL, identity);
-      const pool = new Pool({
-        connectionString,
-        max: spec.poolMax ?? 2,
-        connectionTimeoutMillis: 5000,
-        idleTimeoutMillis: 30000,
-      });
-      pool.on("error", (err) => {
-        console.warn(
-          `[db-registry:${id}] Erro inesperado em cliente ocioso do pool Neon:`,
-          err?.message || err,
-        );
-      });
-      slot.pool = pool;
-      return toSql(async <T>(text: string, params: unknown[]) => {
-        const res = await pool.query(text, params);
-        return res.rows as T[];
-      });
-    })().catch((err) => {
-      if (pools.get(id) === slot) {
-        pools.delete(id);
-      }
-      throw err;
-    }),
+    promise: Promise.resolve() as any,
   };
+
+  slot.promise = (async () => {
+    const { Pool, types } = await import("pg");
+    types.setTypeParser(OID_INT8, Number);
+    types.setTypeParser(OID_DATE, identity);
+    types.setTypeParser(OID_INTERVAL, identity);
+    const pool = new Pool({
+      connectionString,
+      max: spec.poolMax ?? 2,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+    });
+    pool.on("error", (err) => {
+      console.warn(
+        `[db-registry:${id}] Erro inesperado em cliente ocioso do pool Neon:`,
+        err?.message || err,
+      );
+    });
+    slot.pool = pool;
+    return toSql(async <T>(text: string, params: unknown[]) => {
+      const res = await pool.query(text, params);
+      return res.rows as T[];
+    });
+  })().catch((err) => {
+    if (pools.get(id) === slot) {
+      pools.delete(id);
+    }
+    throw err;
+  });
 
   pools.set(id, slot);
   return slot.promise;

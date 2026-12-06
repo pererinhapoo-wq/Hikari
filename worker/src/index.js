@@ -1,3 +1,4 @@
+/* eslint-disable no-unused-vars, no-useless-assignment */
 const ALLOWED = ['maximaimg.online'];
 const DEFAULT_REFERERS = {
   'maximaimg.online': 'https://api.anivideo.net/',

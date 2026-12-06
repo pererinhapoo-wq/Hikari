@@ -5,8 +5,8 @@ import { getSql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import {
   verifyAllDatabasesIntegrity,
-  type AllDatabasesIntegrityReport,
 } from "@/lib/db-registry";
+import type { AllDatabasesIntegrityReport } from "@/lib/db-types";
 
 export type HealthCheckScope = "all" | "core" | "external";
 
@@ -265,8 +265,8 @@ export async function collectCoreHealthDiagnostics(
   const tablesPromise = collectTableCountsWithDiagnostics(sql, commentsSqlOverride);
   const integrityPromise =
     commentsSqlOverride === undefined
-      ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: timestamp, databases: [] }))
-      : Promise.resolve({ ok: true, checkedAt: timestamp, databases: [] as AllDatabasesIntegrityReport["databases"] });
+      ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: timestamp, databases: {} }))
+      : Promise.resolve({ ok: true, checkedAt: timestamp, databases: {} as Record<string, any> });
 
   const [, , tables, integrity] = await Promise.all([
     dbCheckPromise,
