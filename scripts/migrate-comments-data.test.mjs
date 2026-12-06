@@ -3556,45 +3556,19 @@ describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB 
     }
   });
 
-  // Teste 58: Congelamento real de escritas no CORE (rejeita escritas concorrentes e não confia apenas em admin_settings)
-  it("58. Exige congelamento comprovável de escritas no CORE e rejeita escrita concorrente mesmo com maintenance_mode", async () => {
+  // Teste 58: Aquisição e comprovação dos quatro bloqueios SHARE transacionais no CORE
+  it("58. Adquire e comprova os quatro bloqueios SHARE transacionais no CORE antes de ler os dados", async () => {
     const corePg = new PGlite();
     const commentsPg = new PGlite();
     try {
       await initFullCommentsSchema(corePg);
       await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
-
-      // Mesmo com admin_settings.maintenance_mode = true, sem congelamento efetivo no banco a migração DEVE abortar
-      await corePg.exec(`
-        CREATE TABLE "admin_settings" ("key" text PRIMARY KEY, "maintenance_mode" boolean NOT NULL DEFAULT false);
-        INSERT INTO "admin_settings" ("key", "maintenance_mode") VALUES ('global', true);
-      `);
       await enableCommentsMaintenanceGuard(commentsPg);
 
-      await assert.rejects(
-        runCommentsDataMigration({
-          ...TX_BASE_PARAMS,
-          dryRun: false,
-          poolFactory: createMockPoolFactory(corePg, commentsPg),
-          fetchImpl: createTwoProjectMockFetch(),
-        }),
-        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE CORTE (CORE)")
-      );
-
-      // Com congelamento ativo no CORE, qualquer escrita concorrente nas 4 tabelas é rejeitada pelo PostgreSQL
-      await enableCoreWriteFreeze(corePg);
-      await assert.rejects(
-        corePg.exec(
-          `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES ('late-c', 'u9', 'a1', 'e1', 'escrita concorrente');`
-        ),
-        /CORE write freeze active/
-      );
-      await assert.rejects(
-        corePg.exec(
-          `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt") VALUES ('a1', 'e1', 'u9', now());`
-        ),
-        /CORE write freeze active/
-      );
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c-share-1', 'u1', 'a1', 'e1', 'share lock test');
+      `);
 
       const res = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
@@ -3602,9 +3576,11 @@ describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB 
         poolFactory: createMockPoolFactory(corePg, commentsPg),
         fetchImpl: createTwoProjectMockFetch(),
       });
+
       assert.equal(res.success, true);
-      assert.equal(res.protections.coreWriteFreeze, "freeze_triggers");
-      assert.equal(res.stats.core.comments, 0);
+      assert.equal(res.protections.coreWriteFreeze, "transactional_share_locks");
+      assert.equal(res.stats.core.comments, 1);
+      assert.equal(res.stats.transferred.comments, 1);
     } finally {
       await corePg.close();
       await commentsPg.close();

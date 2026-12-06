@@ -1133,34 +1133,67 @@ async function verifyCoreWriteFreeze(coreClient) {
     return { mode: "default_transaction_read_only" };
   }
 
-  const trigRes = await coreClient.query(
-    `SELECT
-       c.relname AS table_name,
-       t.tgname AS trigger_name,
-       t.tgtype::int AS tgtype,
-       t.tgenabled::text AS tgenabled,
-       p.prosrc AS proc_src
-     FROM pg_trigger t
-     INNER JOIN pg_class c ON c.oid = t.tgrelid
-     INNER JOIN pg_namespace n ON n.oid = c.relnamespace
-     INNER JOIN pg_proc p ON p.oid = t.tgfoid
-     WHERE n.nspname = 'public'
-       AND NOT t.tgisinternal
-       AND c.relname = ANY($1::text[]);`,
-    [COMMENT_DOMAIN_TABLES]
-  );
+  let locksRes;
+  try {
+    locksRes = await coreClient.query(
+      `SELECT
+         c.relname AS table_name,
+         l.mode AS lock_mode
+       FROM pg_locks l
+       INNER JOIN pg_class c ON c.oid = l.relation
+       INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public'
+         AND l.locktype = 'relation'
+         AND l.pid = pg_backend_pid()
+         AND l.granted = true
+         AND l.mode = ANY($1::text[])
+         AND c.relname = ANY($2::text[]);`,
+      [
+        ["ShareLock", "ExclusiveLock", "AccessExclusiveLock"],
+        COMMENT_DOMAIN_TABLES,
+      ]
+    );
+  } catch {
+    locksRes = { rows: [] };
+  }
 
-  const missingTables = collectEnabledBlockingTriggers(trigRes?.rows, {
-    requireLockGucCheck: false,
-  });
+  const lockedTables = new Set((locksRes?.rows || []).map((r) => r.table_name));
+  const missingTables = COMMENT_DOMAIN_TABLES.filter((t) => !lockedTables.has(t));
 
   if (missingTables.length > 0) {
+    try {
+      const trigRes = await coreClient.query(
+        `SELECT
+           c.relname AS table_name,
+           t.tgname AS trigger_name,
+           t.tgtype::int AS tgtype,
+           t.tgenabled::text AS tgenabled,
+           p.prosrc AS proc_src
+         FROM pg_trigger t
+         INNER JOIN pg_class c ON c.oid = t.tgrelid
+         INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+         INNER JOIN pg_proc p ON p.oid = t.tgfoid
+         WHERE n.nspname = 'public'
+           AND NOT t.tgisinternal
+           AND c.relname = ANY($1::text[]);`,
+        [COMMENT_DOMAIN_TABLES]
+      );
+      const missingTriggers = collectEnabledBlockingTriggers(trigRes?.rows, {
+        requireLockGucCheck: false,
+      });
+      if (missingTriggers.length === 0) {
+        return { mode: "freeze_triggers" };
+      }
+    } catch {
+      // ignore
+    }
+
     throw new CommentsMigrationError(
-      `BLOQUEIO DE CORTE (CORE): Congelamento comprovável de escritas não está ativo para as tabelas [${missingTables.join(", ")}] no banco CORE. Ative a janela de manutenção com bloqueio efetivo de escrita (gatilhos BEFORE INSERT/UPDATE/DELETE ou banco em modo somente leitura) em todos os caminhos antes de migrar.`
+      `BLOQUEIO DE CORTE (CORE): Locks transacionais SHARE não foram confirmados como ativos nas tabelas [${missingTables.join(", ")}] no banco CORE. A migração exige a aquisição prévia e comprovação de SHARE locks em todas as tabelas de domínio antes da leitura.`
     );
   }
 
-  return { mode: "freeze_triggers" };
+  return { mode: "transactional_share_locks" };
 }
 
 async function verifyCommentsConcurrencyProtection(commentsClient) {
