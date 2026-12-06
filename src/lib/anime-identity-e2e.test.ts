@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
-import { getSql } from "@/lib/db";
+import { PGlite } from "@electric-sql/pglite";
+import { getSql, type Sql } from "@/lib/db";
 import {
   findCanonicalCatalogAnime,
   getAllAliasIdsForCanonical,
@@ -357,11 +360,6 @@ describe("Hikari Anime Identity, Archival, Re-registration & Reference Reconcili
        VALUES ('ep-comm-old', 'comm-anime-old', 1, 1, 'Ep 1', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT ("id") DO NOTHING;`,
     );
-    await sql.query(
-      `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt")
-       VALUES ('c-1', 'user-test-1', 'comm-anime-old', 'ep-comm-old', 'Great anime!', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-       ON CONFLICT ("id") DO NOTHING;`,
-    );
     await executeAdminArchiveCatalogAnime("comm-anime-old");
     const newUpsert = await executeAdminUpsertCatalogAnime({ id: "comm-anime-1", title: "Comment Anime 2", format: "TV", year: 2020 });
     await sql.query(
@@ -371,12 +369,63 @@ describe("Hikari Anime Identity, Archival, Re-registration & Reference Reconcili
       [newUpsert.animeId],
     );
 
-    const ref = await reconcileAnimeIdentityReferences(sql, {
-      canonicalId: newUpsert.animeId,
-      oldIds: ["comm-anime-old"],
-      canonicalSnapshot: { title: "Comment Anime 2" },
-    });
-    assert.equal(ref.migratedComments, 1);
+    const commentsPg = new PGlite();
+    try {
+      const commentsDir = path.join(process.cwd(), "migrations", "comments");
+      for (const file of fs
+        .readdirSync(commentsDir)
+        .filter((f) => f.endsWith(".sql"))
+        .sort()) {
+        await commentsPg.exec(
+          fs.readFileSync(path.join(commentsDir, file), "utf8"),
+        );
+      }
+      const wrapComments = (exec: Pick<PGlite, "query">): Sql => {
+        const fn = (async <T = Record<string, unknown>>(
+          strings: TemplateStringsArray,
+          ...values: unknown[]
+        ): Promise<T[]> => {
+          let query = strings[0];
+          const params: unknown[] = [];
+          for (let i = 0; i < values.length; i++) {
+            params.push(values[i]);
+            query += `$${params.length}${strings[i + 1]}`;
+          }
+          const res = await exec.query<T>(query, params);
+          return res.rows;
+        }) as unknown as Sql;
+        fn.query = async <T = Record<string, unknown>>(
+          text: string,
+          params: unknown[] = [],
+        ): Promise<T[]> => {
+          const res = await exec.query<T>(text, params);
+          return res.rows;
+        };
+        return fn;
+      };
+      const commentsSql = wrapComments(commentsPg);
+
+      await commentsSql.query(
+        `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt")
+         VALUES ('c-1', 'user-test-1', 'comm-anime-old', 'ep-comm-old', 'Great anime!', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT ("id") DO NOTHING;`,
+      );
+
+      const ref = await reconcileAnimeIdentityReferences(sql, {
+        canonicalId: newUpsert.animeId,
+        oldIds: ["comm-anime-old"],
+        canonicalSnapshot: { title: "Comment Anime 2" },
+        commentsSql,
+      });
+      assert.equal(ref.migratedComments, 1);
+
+      const updatedComment = await commentsSql<{ animeId: string }>`
+        SELECT "animeId" FROM "comment" WHERE "id" = 'c-1'
+      `;
+      assert.equal(updatedComment[0]?.animeId, newUpsert.animeId);
+    } finally {
+      await commentsPg.close();
+    }
   });
 
   it("Scenario 10: Strict subbed vs dubbed separation even sharing anilistId", async () => {

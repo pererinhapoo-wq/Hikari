@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import {
   assertSameSiteRequest,
   CrossSiteRequestError,
@@ -34,9 +35,22 @@ export const Route = createFileRoute(
           const authError = await assertAdminResponse(request);
           if (authError) return authError;
 
-          const sql = await getSql();
+          const commentsSql = await getCommentsSql();
 
-          const result = await sql.query(
+          const result = await commentsSql.query<{
+            commentId: string;
+            animeId: string;
+            episodeId: string;
+            content: string;
+            parentId: string | null;
+            isSpoiler: boolean;
+            createdAt: string | Date;
+            updatedAt: string | Date;
+            userId: string;
+            reportCount: number;
+            firstReportedAt: string | Date;
+            reasons: unknown;
+          }>(
             `
               select
                 c."id" as "commentId",
@@ -47,33 +61,16 @@ export const Route = createFileRoute(
                 c."isSpoiler",
                 c."createdAt",
                 c."updatedAt",
-
-                u."id" as "userId",
-                coalesce(
-                  u."name",
-                  'Usuário'
-                ) as "userName",
-                u."email" as "userEmail",
-                u."image" as "userImage",
-
+                c."userId" as "userId",
                 count(cr."id")::int as "reportCount",
-
                 min(cr."createdAt") as "firstReportedAt",
-
                 array_agg(
                   distinct cr."reason"
                 ) as "reasons"
-
               from "comment_report" cr
-
               inner join "comment" c
                 on c."id" = cr."commentId"
-
-              left join "user" u
-                on u."id" = c."userId"
-
               where cr."status" = 'pending'
-
               group by
                 c."id",
                 c."animeId",
@@ -83,11 +80,7 @@ export const Route = createFileRoute(
                 c."isSpoiler",
                 c."createdAt",
                 c."updatedAt",
-                u."id",
-                u."name",
-                u."email",
-                u."image"
-
+                c."userId"
               order by
                 min(cr."createdAt") desc
             `,
@@ -97,58 +90,62 @@ export const Route = createFileRoute(
             ? result
             : (result as any)?.rows ?? [];
 
-          const reports = rows.map(
-            (row: any) => ({
+          const userIds = Array.from(
+            new Set(rows.map((r) => String(r.userId ?? "")).filter(Boolean)),
+          );
+          const userMap = new Map<
+            string,
+            { name: string; email: string | null; image: string | null }
+          >();
+
+          if (userIds.length > 0) {
+            const sql = await getSql();
+            const userRows = await sql.query<{
+              id: string;
+              name: string | null;
+              email: string | null;
+              image: string | null;
+            }>(
+              `SELECT "id", COALESCE(NULLIF(TRIM("name"), ''), 'Usuário') AS "name", "email", "image"
+               FROM "user"
+               WHERE "id" = ANY($1::text[]);`,
+              [userIds],
+            );
+            for (const u of userRows ?? []) {
+              userMap.set(String(u.id), {
+                name: u.name || "Usuário",
+                email: u.email ?? null,
+                image: u.image ?? null,
+              });
+            }
+          }
+
+          const reports = rows.map((row: any) => {
+            const user = userMap.get(String(row.userId));
+            return {
               commentId: row.commentId,
               animeId: row.animeId,
               episodeId: row.episodeId,
               content: row.content,
               parentId: row.parentId,
-              isSpoiler: Boolean(
-                row.isSpoiler,
-              ),
+              isSpoiler: Boolean(row.isSpoiler),
               createdAt: row.createdAt,
               updatedAt: row.updatedAt,
-
               userId: row.userId,
-              userName:
-                row.userName ||
-                "Usuário",
-              userEmail:
-                row.userEmail ?? null,
-              userImage:
-                row.userImage ?? null,
-
-              reportCount:
-                Number(
-                  row.reportCount ?? 0,
-                ) || 0,
-
-              firstReportedAt:
-                row.firstReportedAt,
-
-              reasons: Array.isArray(
-                row.reasons,
-              )
-                ? row.reasons.map(
-                    (reason: unknown) => ({
-                      value: String(
-                        reason,
-                      ),
-                      label:
-                        REPORT_REASON_LABELS[
-                          String(
-                            reason,
-                          )
-                        ] ??
-                        String(
-                          reason,
-                        ),
-                    }),
-                  )
+              userName: user?.name || "Usuário",
+              userEmail: user?.email ?? null,
+              userImage: user?.image ?? null,
+              reportCount: Number(row.reportCount ?? 0) || 0,
+              firstReportedAt: row.firstReportedAt,
+              reasons: Array.isArray(row.reasons)
+                ? row.reasons.map((reason: unknown) => ({
+                    value: String(reason),
+                    label:
+                      REPORT_REASON_LABELS[String(reason)] ?? String(reason),
+                  }))
                 : [],
-            }),
-          );
+            };
+          });
 
           return Response.json({
             reports,
@@ -181,10 +178,12 @@ export interface AdminCommentReportsPostDeps {
   assertSameSite?: () => void;
   verifyAdmin?: typeof verifyAdminRequest;
   getSql?: typeof getSql;
+  getCommentsSql?: typeof getCommentsSql;
   deleteCommentTree?: (
-    sql: Awaited<ReturnType<typeof getSql>>,
+    sql: Awaited<ReturnType<typeof getCommentsSql>>,
     commentId: string,
     options?: {
+      coreSql?: Awaited<ReturnType<typeof getSql>>;
       del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
       token?: string;
     },
@@ -247,9 +246,9 @@ export async function handlePostAdminCommentReports(
       );
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
+    const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
-    const commentResult = await sql.query(
+    const commentResult = await commentsSql.query(
       `
         select "id"
         from "comment"
@@ -271,7 +270,7 @@ export async function handlePostAdminCommentReports(
     }
 
     if (action === "resolve") {
-      await sql.query(
+      await commentsSql.query(
         `
           update "comment_report"
           set
@@ -291,8 +290,10 @@ export async function handlePostAdminCommentReports(
     }
 
     if (action === "delete") {
+      const coreSql = await (deps?.getSql ?? getSql)();
       if (deps?.deleteCommentTree) {
-        await deps.deleteCommentTree(sql, commentId, {
+        await deps.deleteCommentTree(commentsSql, commentId, {
+          coreSql,
           del: deps.del,
           token: deps.token,
         });
@@ -300,7 +301,8 @@ export async function handlePostAdminCommentReports(
         const { deleteCommentTreeAndCleanupBlobs } = await import(
           "@/lib/storage/blob-cleanup.server"
         );
-        await deleteCommentTreeAndCleanupBlobs(sql, commentId, {
+        await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
+          coreSql,
           del: deps?.del,
           token: deps?.token,
         });

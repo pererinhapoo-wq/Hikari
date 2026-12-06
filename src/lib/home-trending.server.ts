@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
+import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import {
   CALENDAR_TIMEZONE,
   getTodayRangeSaoPaulo,
@@ -1292,15 +1293,35 @@ export function resetHomeTrendingTestState(): void {
   calendarSignalsInFlight = null;
 }
 
-async function queryTrendingCatalogCandidatesFromNeon(): Promise<
-  TrendingCatalogAnimeCandidateRow[]
-> {
-  const sql = await getSql();
+async function queryTrendingCatalogCandidatesFromNeon(
+  sqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
+): Promise<TrendingCatalogAnimeCandidateRow[]> {
+  const sql = sqlOverride ?? (await getSql());
   const todayRange = getTodayRangeSaoPaulo();
   const todayWeekday = getWeekdaySaoPaulo(todayRange.todayKey);
   const weekStartSec = todayRange.startTimestamp - 86400;
   const weekEndSec = todayRange.endTimestamp + 6 * 86400;
   const currentSeason = currentAnimeSeason();
+
+  const recentCommentAnimeIds: string[] = await (async () => {
+    try {
+      const commentsSql =
+        commentsSqlOverride ??
+        (readCommentsDatabaseUrl() ? await getCommentsSql() : null);
+      if (!commentsSql) return [];
+      const rows = await commentsSql.query<{ animeId: string }>(
+        `SELECT DISTINCT c."animeId"
+         FROM "comment" c
+         WHERE c."createdAt" >= NOW() - INTERVAL '30 days';`,
+      );
+      return Array.from(
+        new Set((rows ?? []).map((r) => r.animeId).filter(Boolean)),
+      );
+    } catch {
+      return [];
+    }
+  })();
 
   const buildQuery = (includeVisibilityCols: boolean) =>
     `WITH ep_stats AS (
@@ -1356,9 +1377,7 @@ async function queryTrendingCatalogCandidatesFromNeon(): Promise<
        WHERE w."watchedAt" >= NOW() - INTERVAL '30 days'
          AND w."origin" = 'playback'
        UNION
-       SELECT DISTINCT c."animeId"
-       FROM "comment" c
-       WHERE c."createdAt" >= NOW() - INTERVAL '30 days'
+       SELECT UNNEST($9::text[]) AS "animeId"
      )
      SELECT
        a."id",
@@ -1470,6 +1489,7 @@ async function queryTrendingCatalogCandidatesFromNeon(): Promise<
     CALENDAR_TIMEZONE,
     currentSeason.season.toUpperCase(),
     currentSeason.year,
+    recentCommentAnimeIds,
   ];
 
   let rows: TrendingCatalogAnimeCandidateRow[];
@@ -1547,10 +1567,11 @@ function hydrateAudienceSignalsFromRedis(
 
 async function queryTrendingAudienceSignalsFromNeonWithStatus(
   sqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
 ): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
   try {
     const sql = sqlOverride ?? (await getSql());
-    const rows = await sql.query<TrendingUserAnimeSignalRow>(
+    const corePromise = sql.query<TrendingUserAnimeSignalRow>(
       `WITH raw_signals AS (
          SELECT
            w."userId",
@@ -1575,18 +1596,6 @@ async function queryTrendingAudienceSignalsFromNeonWithStatus(
          WHERE p."updatedAt" >= NOW() - INTERVAL '30 days'
            AND p."accumulatedTime" >= 60
          GROUP BY p."userId", p."animeId"
-
-         UNION ALL
-
-         SELECT
-           c."userId",
-           c."animeId",
-           NULL::timestamptz AS "playbackAt",
-           NULL::timestamptz AS "progressAt",
-           MAX(c."createdAt") AS "commentAt"
-         FROM "comment" c
-         WHERE c."createdAt" >= NOW() - INTERVAL '30 days'
-         GROUP BY c."userId", c."animeId"
        )
        SELECT
          "userId",
@@ -1598,7 +1607,59 @@ async function queryTrendingAudienceSignalsFromNeonWithStatus(
        GROUP BY "userId", "animeId";`,
     );
 
-    return { ok: true, signals: Array.isArray(rows) ? rows : [] };
+    const commentsPromise = (async (): Promise<TrendingUserAnimeSignalRow[]> => {
+      try {
+        const commentsSql =
+          commentsSqlOverride ??
+          (readCommentsDatabaseUrl() ? await getCommentsSql() : null);
+        if (!commentsSql) return [];
+        const rows = await commentsSql.query<{
+          userId: string;
+          animeId: string;
+          commentAt: Date | string | null;
+        }>(
+          `SELECT
+             c."userId",
+             c."animeId",
+             MAX(c."createdAt") AS "commentAt"
+           FROM "comment" c
+           WHERE c."createdAt" >= NOW() - INTERVAL '30 days'
+           GROUP BY c."userId", c."animeId";`,
+        );
+        return (rows ?? []).map((r) => ({
+          userId: r.userId,
+          animeId: r.animeId,
+          playbackAt: null,
+          progressAt: null,
+          commentAt: r.commentAt ?? null,
+        }));
+      } catch (commentErr) {
+        console.warn(
+          "[home-trending] Falha segura ao consultar sinais de comentário no COMMENTS DB:",
+          commentErr instanceof Error ? commentErr.message : commentErr,
+        );
+        return [];
+      }
+    })();
+
+    const [coreRows, commentRows] = await Promise.all([corePromise, commentsPromise]);
+
+    const merged = new Map<string, TrendingUserAnimeSignalRow>();
+    for (const row of coreRows ?? []) {
+      const key = `${row.userId}\u0000${row.animeId}`;
+      merged.set(key, { ...row });
+    }
+    for (const row of commentRows) {
+      const key = `${row.userId}\u0000${row.animeId}`;
+      const existing = merged.get(key);
+      if (existing) {
+        existing.commentAt = row.commentAt;
+      } else {
+        merged.set(key, { ...row });
+      }
+    }
+
+    return { ok: true, signals: Array.from(merged.values()) };
   } catch (err) {
     console.warn(
       "[home-trending] Falha segura ao consultar sinais de audiência no Neon:",
@@ -1619,12 +1680,17 @@ export async function getTrendingAudienceSignalsWithCache(
   options?: {
     redisOverride?: RedisEvalClient | null;
     neonSqlOverride?: Sql;
+    commentsSqlOverride?: Sql;
     queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
     nowMs?: number;
   },
 ): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
   const nowRealMs = Date.now();
-  const hasCustomOverride = Boolean(options?.queryAudienceSignalsOverride || options?.neonSqlOverride);
+  const hasCustomOverride = Boolean(
+    options?.queryAudienceSignalsOverride ||
+      options?.neonSqlOverride ||
+      options?.commentsSqlOverride,
+  );
 
   if (
     !hasCustomOverride &&
@@ -1670,6 +1736,7 @@ export async function getTrendingAudienceSignalsWithCache(
     } else {
       rawResult = await queryTrendingAudienceSignalsFromNeonWithStatus(
         options?.neonSqlOverride,
+        options?.commentsSqlOverride,
       );
     }
 
@@ -2146,6 +2213,7 @@ export interface GetHomeTrendingOptions {
   sourceOverride?: CatalogReadSource;
   tursoOptions?: TursoCatalogReadOptions;
   neonSqlOverride?: Sql;
+  commentsSqlOverride?: Sql;
   queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
   queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
 }
@@ -2300,6 +2368,7 @@ export async function getHomeTrendingPayloadWithDeps(
             getTrendingAudienceSignalsWithCache({
               redisOverride: options?.redisOverride,
               neonSqlOverride: options?.neonSqlOverride,
+              commentsSqlOverride: options?.commentsSqlOverride,
               queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
               nowMs,
             }),
@@ -2332,11 +2401,24 @@ export async function getHomeTrendingPayloadWithDeps(
             }
             usedTursoSchemaFallback = true;
             logTursoSchemaFallbackWarning("home_trending", tursoErr);
-            catalogRows = await deps.queryCatalog();
+            catalogRows =
+              deps === defaultHomeTrendingDeps &&
+              (options?.neonSqlOverride || options?.commentsSqlOverride)
+                ? await queryTrendingCatalogCandidatesFromNeon(
+                    options?.neonSqlOverride,
+                    options?.commentsSqlOverride,
+                  )
+                : await deps.queryCatalog();
           }
         } else if (isDefaultRuntimeDeps) {
           const [catRows, badgesRes, audienceRes] = await Promise.all([
-            deps.queryCatalog(),
+            deps === defaultHomeTrendingDeps &&
+            (options?.neonSqlOverride || options?.commentsSqlOverride)
+              ? queryTrendingCatalogCandidatesFromNeon(
+                  options?.neonSqlOverride,
+                  options?.commentsSqlOverride,
+                )
+              : deps.queryCatalog(),
             deps.queryBadges().catch(() => ({
               byId: new Map(),
               byAnilistId: new Map(),
@@ -2346,6 +2428,7 @@ export async function getHomeTrendingPayloadWithDeps(
             getTrendingAudienceSignalsWithCache({
               redisOverride: options?.redisOverride,
               neonSqlOverride: options?.neonSqlOverride,
+              commentsSqlOverride: options?.commentsSqlOverride,
               queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
               nowMs,
             }),

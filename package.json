@@ -11,7 +11,13 @@
     "lint": "eslint .",
     "db:migrate": "node scripts/migrate.mjs",
     "db:migrate:status": "node scripts/migrate.mjs --status",
-    "db:migrate:check": "node scripts/migrate.mjs --check"
+    "db:migrate:check": "node scripts/migrate.mjs --check",
+    "db:migrate:social": "node scripts/migrate-social.mjs",
+    "db:migrate:social:status": "node scripts/migrate-social.mjs --status",
+    "db:migrate:comments": "node scripts/migrate-comments.mjs",
+    "db:migrate:comments:status": "node scripts/migrate-comments.mjs --status",
+    "db:migrate:comments:check": "node scripts/migrate-comments.mjs --check",
+    "db:migrate:target": "node scripts/migrate-db.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

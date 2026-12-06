@@ -1,5 +1,6 @@
 import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
 import { getSql, type Sql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import {
   CATEGORY_POLICIES,
   IMAGE_CATEGORIES,
@@ -35,6 +36,7 @@ export type BlobListFn = (options?: {
 
 export interface BlobCleanupOptions {
   sql?: SqlExecutor;
+  commentsSql?: SqlExecutor | null;
   del?: BlobDeleteFn;
   token?: string;
   reason?: string;
@@ -85,6 +87,7 @@ export interface BlobOrphanAuditReport {
 
 export interface BlobAuditOptions {
   sql?: SqlExecutor;
+  commentsSql?: SqlExecutor | null;
   list?: BlobListFn;
   token?: string;
   prefix?: string;
@@ -249,14 +252,16 @@ function normalizeRows<T>(result: unknown): T[] {
 }
 
 /**
- * Consulta todas as tabelas persistentes do PostgreSQL que armazenam URLs de imagem
- * para identificar com segurança se alguma das URLs candidatas ainda está referenciada.
+ * Consulta todas as tabelas persistentes dos bancos CORE e COMMENTS que armazenam URLs
+ * de imagem para identificar com segurança se alguma URL candidata ainda está referenciada.
  *
- * FALHA FECHADA: se a consulta ao banco falhar, lança erro para impedir exclusão indevida.
+ * FALHA FECHADA: se a consulta em CORE ou COMMENTS falhar (ou DATABASE_URL_COMMENTS estiver
+ * ausente), lança erro para impedir exclusão indevida. Nunca faz fallback para o CORE.
  */
 export async function findActiveImageReferences(
   sql: SqlExecutor,
   candidateUrls: string[],
+  commentsSql?: SqlExecutor | null,
 ): Promise<Set<string>> {
   const uniqueUrls = Array.from(
     new Set(
@@ -270,7 +275,7 @@ export async function findActiveImageReferences(
     return new Set<string>();
   }
 
-  const queryResult = await sql.query<{ ref_url: string | null }>(
+  const corePromise = sql.query<{ ref_url: string | null }>(
     `
       SELECT DISTINCT ref_url
       FROM (
@@ -279,8 +284,6 @@ export async function findActiveImageReferences(
         SELECT btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" = ANY($1::text[])
         UNION ALL
         SELECT btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("imageUrl") AS ref_url FROM "comment" WHERE "imageUrl" = ANY($1::text[])
         UNION ALL
         SELECT btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" = ANY($1::text[])
         UNION ALL
@@ -301,8 +304,32 @@ export async function findActiveImageReferences(
     [uniqueUrls],
   );
 
+  const commentsPromise = (async () => {
+    if (commentsSql === null) {
+      return [] as Array<{ ref_url: string | null }>;
+    }
+    const resolvedCommentsSql = commentsSql ?? (await getCommentsSql());
+    const commentRes = await resolvedCommentsSql.query<{ ref_url: string | null }>(
+      `
+        SELECT DISTINCT btrim("imageUrl") AS ref_url
+        FROM "comment"
+        WHERE "imageUrl" = ANY($1::text[])
+          AND "imageUrl" IS NOT NULL
+          AND "imageUrl" <> '';
+      `,
+      [uniqueUrls],
+    );
+    return normalizeRows<{ ref_url: string | null }>(commentRes);
+  })();
+
+  const [queryResult, commentRows] = await Promise.all([corePromise, commentsPromise]);
+
   const referenced = new Set<string>();
   for (const row of normalizeRows<{ ref_url: string | null }>(queryResult)) {
+    const clean = normalizeCandidateUrl(row?.ref_url);
+    if (clean) referenced.add(clean);
+  }
+  for (const row of commentRows) {
     const clean = normalizeCandidateUrl(row?.ref_url);
     if (clean) referenced.add(clean);
   }
@@ -373,7 +400,7 @@ export async function deleteUnreferencedBlobsSafely(
   let referencedSet: Set<string>;
   try {
     const sql = options.sql ?? (await getSql());
-    referencedSet = await findActiveImageReferences(sql, managedUrls);
+    referencedSet = await findActiveImageReferences(sql, managedUrls, options.commentsSql);
   } catch (err) {
     const errMsg =
       err instanceof Error ? err.message : "Falha na consulta de referências no DB.";
@@ -501,22 +528,24 @@ export async function collectCommentTreeImageUrls(
 }
 
 /**
- * Exclui um comentário (e em cascata suas respostas) no PostgreSQL coletando antes
+ * Exclui um comentário (e em cascata suas respostas) no banco COMMENTS coletando antes
  * todas as URLs de imagem da árvore para limpeza segura pós-commit no Vercel Blob.
  */
 export async function deleteCommentTreeAndCleanupBlobs(
-  sql: SqlExecutor,
+  commentsSql: SqlExecutor,
   commentId: string,
-  options: Omit<BlobCleanupOptions, "sql"> = {},
+  options: Omit<BlobCleanupOptions, "sql" | "commentsSql"> & {
+    coreSql?: SqlExecutor;
+  } = {},
 ): Promise<{
   deletedCount: number;
   commentIds: string[];
   imageUrls: string[];
   cleanup: BlobCleanupResult;
 }> {
-  const { commentIds, imageUrls } = await collectCommentTreeImageUrls(sql, commentId);
+  const { commentIds, imageUrls } = await collectCommentTreeImageUrls(commentsSql, commentId);
 
-  const deleteRes = await sql.query<{ id: string }>(
+  const deleteRes = await commentsSql.query<{ id: string }>(
     `DELETE FROM "comment" WHERE "id" = $1 RETURNING "id";`,
     [commentId],
   );
@@ -527,7 +556,8 @@ export async function deleteCommentTreeAndCleanupBlobs(
   if (deletedRows.length > 0 && imageUrls.length > 0) {
     cleanup = await deleteUnreferencedBlobsSafely(imageUrls, {
       ...options,
-      sql,
+      sql: options.coreSql,
+      commentsSql,
       reason: options.reason ?? "comment_tree_delete",
     });
   } else {
@@ -655,54 +685,65 @@ export async function auditVercelBlobOrphans(
 
   try {
     const sql = options.sql ?? (await getSql());
-    const primaryRes = await sql.query<{ source: string; ref_url: string | null }>(`
-      SELECT 'user.image' AS source, btrim("image") AS ref_url FROM "user" WHERE "image" IS NOT NULL AND "image" <> ''
-      UNION ALL
-      SELECT 'profile.avatarUrl' AS source, btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" IS NOT NULL AND "avatarUrl" <> ''
-      UNION ALL
-      SELECT 'profile.bannerUrl' AS source, btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" IS NOT NULL AND "bannerUrl" <> ''
-      UNION ALL
-      SELECT 'comment.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "comment" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> ''
-      UNION ALL
-      SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.cover' ELSE 'catalog_anime(archived).cover' END AS source, btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" IS NOT NULL AND "cover" <> ''
-      UNION ALL
-      SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.banner' ELSE 'catalog_anime(archived).banner' END AS source, btrim("banner") AS ref_url FROM "catalog_anime" WHERE "banner" IS NOT NULL AND "banner" <> ''
-      UNION ALL
-      SELECT 'catalog_episode.thumbnail' AS source, btrim("thumbnail") AS ref_url FROM "catalog_episode" WHERE "thumbnail" IS NOT NULL AND "thumbnail" <> ''
-      UNION ALL
-      SELECT 'catalog_character.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_character" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> ''
-      UNION ALL
-      SELECT 'catalog_studio.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_studio" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
-      UNION ALL
-      SELECT 'catalog_company.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_company" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
-      UNION ALL
-      SELECT 'catalog_person.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_person" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
-    `);
+    const resolvedCommentsSql =
+      options.commentsSql !== undefined ? options.commentsSql : await getCommentsSql();
+
+    const [primaryRes, commentRes, snapshotRes] = await Promise.all([
+      sql.query<{ source: string; ref_url: string | null }>(`
+        SELECT 'user.image' AS source, btrim("image") AS ref_url FROM "user" WHERE "image" IS NOT NULL AND "image" <> ''
+        UNION ALL
+        SELECT 'profile.avatarUrl' AS source, btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" IS NOT NULL AND "avatarUrl" <> ''
+        UNION ALL
+        SELECT 'profile.bannerUrl' AS source, btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" IS NOT NULL AND "bannerUrl" <> ''
+        UNION ALL
+        SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.cover' ELSE 'catalog_anime(archived).cover' END AS source, btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" IS NOT NULL AND "cover" <> ''
+        UNION ALL
+        SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.banner' ELSE 'catalog_anime(archived).banner' END AS source, btrim("banner") AS ref_url FROM "catalog_anime" WHERE "banner" IS NOT NULL AND "banner" <> ''
+        UNION ALL
+        SELECT 'catalog_episode.thumbnail' AS source, btrim("thumbnail") AS ref_url FROM "catalog_episode" WHERE "thumbnail" IS NOT NULL AND "thumbnail" <> ''
+        UNION ALL
+        SELECT 'catalog_character.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_character" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> ''
+        UNION ALL
+        SELECT 'catalog_studio.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_studio" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
+        UNION ALL
+        SELECT 'catalog_company.logoUrl' AS source, btrim("logoUrl") AS ref_url FROM "catalog_company" WHERE "logoUrl" IS NOT NULL AND "logoUrl" <> ''
+        UNION ALL
+        SELECT 'catalog_person.imageUrl' AS source, btrim("imageUrl") AS ref_url FROM "catalog_person" WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
+      `),
+      resolvedCommentsSql
+        ? resolvedCommentsSql.query<{ source: string; ref_url: string | null }>(`
+            SELECT 'comment.imageUrl' AS source, btrim("imageUrl") AS ref_url
+            FROM "comment"
+            WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
+          `)
+        : Promise.resolve([] as Array<{ source: string; ref_url: string | null }>),
+      sql.query<{ source: string; ref_url: string | null }>(`
+        SELECT 'user_anime_tracking.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
+        FROM "user_anime_tracking" WHERE "animeSnapshot"->>'cover' IS NOT NULL
+        UNION ALL
+        SELECT 'user_anime_tracking.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
+        FROM "user_anime_tracking" WHERE "animeSnapshot"->>'banner' IS NOT NULL
+        UNION ALL
+        SELECT 'user_favorite.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
+        FROM "user_favorite" WHERE "animeSnapshot"->>'cover' IS NOT NULL
+        UNION ALL
+        SELECT 'user_favorite.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
+        FROM "user_favorite" WHERE "animeSnapshot"->>'banner' IS NOT NULL
+        UNION ALL
+        SELECT 'user_custom_list_item.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
+        FROM "user_custom_list_item" WHERE "animeSnapshot"->>'cover' IS NOT NULL
+        UNION ALL
+        SELECT 'user_custom_list_item.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
+        FROM "user_custom_list_item" WHERE "animeSnapshot"->>'banner' IS NOT NULL;
+      `),
+    ]);
 
     for (const row of normalizeRows<{ source: string; ref_url: string | null }>(primaryRes)) {
       addRefSource(canonicalRefs, row.ref_url, row.source);
     }
-
-    const snapshotRes = await sql.query<{ source: string; ref_url: string | null }>(`
-      SELECT 'user_anime_tracking.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-      FROM "user_anime_tracking" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-      UNION ALL
-      SELECT 'user_anime_tracking.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-      FROM "user_anime_tracking" WHERE "animeSnapshot"->>'banner' IS NOT NULL
-      UNION ALL
-      SELECT 'user_favorite.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-      FROM "user_favorite" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-      UNION ALL
-      SELECT 'user_favorite.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-      FROM "user_favorite" WHERE "animeSnapshot"->>'banner' IS NOT NULL
-      UNION ALL
-      SELECT 'user_custom_list_item.animeSnapshot.cover' AS source, btrim("animeSnapshot"->>'cover') AS ref_url
-      FROM "user_custom_list_item" WHERE "animeSnapshot"->>'cover' IS NOT NULL
-      UNION ALL
-      SELECT 'user_custom_list_item.animeSnapshot.banner' AS source, btrim("animeSnapshot"->>'banner') AS ref_url
-      FROM "user_custom_list_item" WHERE "animeSnapshot"->>'banner' IS NOT NULL;
-    `);
-
+    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(commentRes)) {
+      addRefSource(canonicalRefs, row.ref_url, row.source);
+    }
     for (const row of normalizeRows<{ source: string; ref_url: string | null }>(snapshotRes)) {
       addRefSource(snapshotRefs, row.ref_url, row.source);
     }

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { PGlite } from "@electric-sql/pglite";
 import { dbSource, getSql, type Sql } from "./db";
 import {
   fetchAdminCatalogSyncMetaFromDb,
@@ -172,8 +175,47 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     buildActiveBanKey(userIds[0]),
   ];
 
+  let commentsPg: PGlite | null = null;
+  let commentsSql: Sql;
+
   before(async () => {
     const sql = await getSql();
+    commentsPg = new PGlite();
+    const migrationsDir = path.join(process.cwd(), "migrations", "comments");
+    for (const file of fs
+      .readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort()) {
+      await commentsPg.exec(
+        fs.readFileSync(path.join(migrationsDir, file), "utf8"),
+      );
+    }
+    const wrapComments = (exec: Pick<PGlite, "query">): Sql => {
+      const fn = (async <T = Record<string, unknown>>(
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ): Promise<T[]> => {
+        let query = strings[0];
+        const params: unknown[] = [];
+        for (let i = 0; i < values.length; i++) {
+          params.push(values[i]);
+          query += `$${params.length}${strings[i + 1]}`;
+        }
+        const res = await exec.query<T>(query, params);
+        return res.rows;
+      }) as unknown as Sql;
+      fn.query = async <T = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = [],
+      ): Promise<T[]> => {
+        const res = await exec.query<T>(text, params);
+        return res.rows;
+      };
+      fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+        commentsPg!.transaction((tx) => cb(wrapComments(tx)));
+      return fn;
+    };
+    commentsSql = wrapComments(commentsPg);
 
     // Usuários e perfis
     await sql.query(
@@ -234,8 +276,8 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       [episodeIds[0], episodeIds[1], animeIds[0], animeIds[1]],
     );
 
-    // Comentários (raiz, resposta, spoiler, por anilistId numérico, kitsuId numérico e id string)
-    await sql.query(
+    // Comentários (raiz, resposta, spoiler, por anilistId numérico, kitsuId numérico e id string) no banco COMMENTS
+    await commentsSql.query(
       `INSERT INTO "comment"
         ("id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "createdAt", "updatedAt")
        VALUES
@@ -258,8 +300,8 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       ],
     );
 
-    // Curtidas / dislikes
-    await sql.query(
+    // Curtidas / dislikes no banco COMMENTS
+    await commentsSql.query(
       `INSERT INTO "comment_like" ("id", "commentId", "userId", "type")
        VALUES
          ($1, $4, $6, 'like'),
@@ -277,8 +319,8 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       ],
     );
 
-    // Denúncias (pendentes + resolvida)
-    await sql.query(
+    // Denúncias (pendentes + resolvida) no banco COMMENTS
+    await commentsSql.query(
       `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "createdAt")
        VALUES
          ($1, $4, $6, 'spoiler', 'pending', '2026-03-05T08:00:00Z'),
@@ -314,9 +356,15 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
 
   after(async () => {
     const sql = await getSql();
-    await sql.query(`DELETE FROM "comment_report" WHERE "commentId" = ANY($1::text[]);`, [commentIds]);
-    await sql.query(`DELETE FROM "comment_like" WHERE "commentId" = ANY($1::text[]);`, [commentIds]);
-    await sql.query(`DELETE FROM "comment" WHERE "id" = ANY($1::text[]);`, [commentIds]);
+    if (commentsSql) {
+      await commentsSql.query(`DELETE FROM "comment_report" WHERE "commentId" = ANY($1::text[]);`, [commentIds]);
+      await commentsSql.query(`DELETE FROM "comment_like" WHERE "commentId" = ANY($1::text[]);`, [commentIds]);
+      await commentsSql.query(`DELETE FROM "comment" WHERE "id" = ANY($1::text[]);`, [commentIds]);
+    }
+    if (commentsPg) {
+      await commentsPg.close();
+      commentsPg = null;
+    }
     await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = ANY($1::text[]);`, [episodeIds]);
     await sql.query(`DELETE FROM "catalog_season" WHERE "animeId" = ANY($1::text[]);`, [animeIds]);
     await sql.query(`DELETE FROM "catalog_anime" WHERE "id" = ANY($1::text[]);`, [animeIds]);
@@ -326,18 +374,23 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     invalidateAdminDashboardCache("all");
   });
 
-  it("A2.1 — fetchAdminSystemStatusFromDb elimina SELECT 1 e consolida contagens em 3 queries paralelas", async () => {
+  it("A2.1 — fetchAdminSystemStatusFromDb elimina SELECT 1 e consolida contagens em 3 queries paralelas no CORE + 1 no COMMENTS", async () => {
     const sql = await getSql();
     const { spySql, queries } = createSqlSpy(sql);
 
-    const status = await fetchAdminSystemStatusFromDb(spySql, dbSource);
+    const status = await fetchAdminSystemStatusFromDb(spySql, dbSource, commentsSql);
 
     assert.equal(status.connected, true);
     assert.equal(status.dbSource, dbSource);
     assert.equal(
       queries.length,
       3,
-      `Esperava exatamente 3 queries paralelas (counts + activeBans + maintenanceKeys), recebeu ${queries.length}`,
+      `Esperava exatamente 3 queries paralelas no CORE (counts + activeBans + maintenanceKeys), recebeu ${queries.length}`,
+    );
+    assert.equal(
+      queries.some((q) => /"comment"|"comment_report"/i.test(q.text)),
+      false,
+      "CORE não deve consultar tabelas de COMMENTS",
     );
     assert.equal(
       queries.some((q) => /SELECT\s+1\b/i.test(q.text)),
@@ -792,18 +845,23 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     const { spySql, queries, reset } = createSqlSpy(sql);
 
     // 1. Listagem padrão (all) sem busca
-    const allRes = await queryAdminCommentsFromDb(spySql, {
-      filter: "all",
-      search: "",
-      page: 1,
-      limit: 20,
-    });
+    const allRes = await queryAdminCommentsFromDb(
+      spySql,
+      {
+        filter: "all",
+        search: "",
+        page: 1,
+        limit: 20,
+      },
+      commentsSql,
+    );
 
-    assert.ok(queries.length <= 4, `Esperava <= 4 queries (bans + stats + paged + batch anime), recebeu ${queries.length}`);
+    assert.ok(queries.length <= 4, `Esperava <= 4 queries no CORE (bans + batch users + batch anime), recebeu ${queries.length}`);
     for (const q of queries) {
       assert.equal(/\bLATERAL\b/i.test(q.text), false, "SQL não deve conter LATERAL");
       assert.equal(/"anilistId"::text/i.test(q.text), false, "SQL não deve conter anilistId::text");
       assert.equal(/"kitsuId"::text/i.test(q.text), false, "SQL não deve conter kitsuId::text");
+      assert.equal(/"comment"|"comment_like"|"comment_report"/i.test(q.text), false, "CORE não deve consultar tabelas COMMENTS");
     }
 
     assert.ok(allRes.summary.totalComments >= 4);
@@ -834,11 +892,15 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
 
     // 2. Filtro pending_reports ordena por firstReportedAt DESC
     reset();
-    const reportedRes = await queryAdminCommentsFromDb(spySql, {
-      filter: "pending_reports",
-      page: 1,
-      limit: 15,
-    });
+    const reportedRes = await queryAdminCommentsFromDb(
+      spySql,
+      {
+        filter: "pending_reports",
+        page: 1,
+        limit: 15,
+      },
+      commentsSql,
+    );
     const idxC1 = reportedRes.comments.findIndex((c) => c.id === commentIds[0]);
     const idxC2 = reportedRes.comments.findIndex((c) => c.id === commentIds[1]);
     assert.ok(idxC1 !== -1 && idxC2 !== -1);
@@ -849,12 +911,16 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
 
     // 3. Busca pelo título do anime resolve animeIds em lote sem LATERAL
     reset();
-    const searchAnimeRes = await queryAdminCommentsFromDb(spySql, {
-      filter: "all",
-      search: "Frieren Beyond Journey",
-      page: 1,
-      limit: 15,
-    });
+    const searchAnimeRes = await queryAdminCommentsFromDb(
+      spySql,
+      {
+        filter: "all",
+        search: "Frieren Beyond Journey",
+        page: 1,
+        limit: 15,
+      },
+      commentsSql,
+    );
     assert.ok(searchAnimeRes.comments.some((c) => c.id === commentIds[1]));
     for (const q of queries) {
       assert.equal(/\bLATERAL\b/i.test(q.text), false);
@@ -863,12 +929,16 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
 
     // 4. Filtro spoilers + busca por nick do autor
     reset();
-    const spoilerRes = await queryAdminCommentsFromDb(spySql, {
-      filter: "spoilers",
-      search: "nick_beta",
-      page: 1,
-      limit: 15,
-    });
+    const spoilerRes = await queryAdminCommentsFromDb(
+      spySql,
+      {
+        filter: "spoilers",
+        search: "nick_beta",
+        page: 1,
+        limit: 15,
+      },
+      commentsSql,
+    );
     assert.equal(spoilerRes.comments.length, 1);
     assert.equal(spoilerRes.comments[0]?.id, commentIds[1]);
   });

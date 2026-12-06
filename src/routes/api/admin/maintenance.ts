@@ -3,6 +3,8 @@ import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
+import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import { verifyAllDatabasesIntegrity } from "@/lib/db-registry";
 import {
   loadAllSettingsFromDb,
   saveSettingsWithInvalidation,
@@ -63,17 +65,36 @@ export const MAINTENANCE_TABLE_NAMES = [
   "admin_settings",
 ] as const;
 
+const MAINTENANCE_CORE_TABLES = [
+  "catalog_anime",
+  "catalog_season",
+  "catalog_episode",
+  "catalog_airing_schedule",
+  "catalog_weekly_recurrence",
+  "user",
+  "profile",
+  "admin_settings",
+] as const;
+
+const MAINTENANCE_COMMENT_TABLES = [
+  "comment",
+  "comment_report",
+] as const;
+
 type SqlClient = Awaited<ReturnType<typeof getSql>>;
 
-async function collectMaintenanceTableStats(sql: SqlClient): Promise<{
-  tables: MaintenanceTableStat[];
-  hasTableError: boolean;
-}> {
-  const selectClauses = MAINTENANCE_TABLE_NAMES.map(
-    (name) => `(SELECT COUNT(*)::text FROM "${name}") AS "${name}"`,
-  ).join(", ");
+async function collectTableGroupStats(
+  client: SqlClient,
+  tableNames: readonly string[],
+): Promise<Map<string, MaintenanceTableStat>> {
+  const result = new Map<string, MaintenanceTableStat>();
+  if (tableNames.length === 0) return result;
 
-  const statMapPromise = sql
+  const selectClauses = tableNames
+    .map((name) => `(SELECT COUNT(*)::text FROM "${name}") AS "${name}"`)
+    .join(", ");
+
+  const statMapPromise = client
     .query<{
       relname: string;
       n_live_tup: string;
@@ -108,11 +129,11 @@ async function collectMaintenanceTableStats(sql: SqlClient): Promise<{
 
   const countsPromise = (async () => {
     try {
-      const [combined] = await sql.query<Record<string, string>>(
+      const [combined] = await client.query<Record<string, string>>(
         `SELECT ${selectClauses};`,
       );
       if (combined) {
-        return MAINTENANCE_TABLE_NAMES.map((name) => ({
+        return tableNames.map((name) => ({
           name,
           rowCount: parseInt(combined[name] || "0", 10),
           status: "ok" as const,
@@ -123,11 +144,10 @@ async function collectMaintenanceTableStats(sql: SqlClient): Promise<{
       console.error("[maintenance] Erro na contagem consolidada de tabelas:", batchErr);
     }
 
-    // Fallback por tabela apenas quando a query consolidada falha para diagnosticar exatamente qual falhou
     return Promise.all(
-      MAINTENANCE_TABLE_NAMES.map(async (name) => {
+      tableNames.map(async (name) => {
         try {
-          const [row] = await sql.query<{ count: string }>(
+          const [row] = await client.query<{ count: string }>(
             `SELECT COUNT(*)::text as count FROM "${name}";`,
           );
           return {
@@ -151,14 +171,9 @@ async function collectMaintenanceTableStats(sql: SqlClient): Promise<{
   })();
 
   const [statMap, countEntries] = await Promise.all([statMapPromise, countsPromise]);
-
-  let hasTableError = false;
-  const tables: MaintenanceTableStat[] = countEntries.map((entry) => {
-    if (entry.status === "error") {
-      hasTableError = true;
-    }
+  for (const entry of countEntries) {
     const st = statMap.get(entry.name);
-    return {
+    result.set(entry.name, {
       tableName: entry.name,
       rowCount: entry.rowCount,
       status: entry.status,
@@ -167,13 +182,74 @@ async function collectMaintenanceTableStats(sql: SqlClient): Promise<{
       deadTuples: st?.dead,
       lastVacuum: st?.lastVacuum || null,
       lastAnalyze: st?.lastAnalyze || null,
+    });
+  }
+  return result;
+}
+
+async function collectMaintenanceTableStats(
+  sql: SqlClient,
+  commentsSqlOverride?: SqlClient | null,
+): Promise<{
+  tables: MaintenanceTableStat[];
+  hasTableError: boolean;
+}> {
+  const corePromise = collectTableGroupStats(sql, MAINTENANCE_CORE_TABLES);
+  const commentsPromise = (async () => {
+    let resolvedCommentsSql: SqlClient | null = commentsSqlOverride ?? null;
+    let commentsError: string | undefined;
+
+    if (commentsSqlOverride === undefined) {
+      if (!readCommentsDatabaseUrl()) {
+        commentsError = "DATABASE_URL_COMMENTS não configurada (zero fallback para o CORE).";
+      } else {
+        try {
+          resolvedCommentsSql = await getCommentsSql();
+        } catch (err) {
+          commentsError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (!resolvedCommentsSql) {
+      const errorMap = new Map<string, MaintenanceTableStat>();
+      for (const name of MAINTENANCE_COMMENT_TABLES) {
+        errorMap.set(name, {
+          tableName: name,
+          rowCount: 0,
+          status: "error",
+          error: commentsError || "Banco COMMENTS indisponível.",
+        });
+      }
+      return errorMap;
+    }
+
+    return collectTableGroupStats(resolvedCommentsSql, MAINTENANCE_COMMENT_TABLES);
+  })();
+
+  const [coreMap, commentsMap] = await Promise.all([corePromise, commentsPromise]);
+
+  let hasTableError = false;
+  const tables: MaintenanceTableStat[] = MAINTENANCE_TABLE_NAMES.map((name) => {
+    const stat = coreMap.get(name) ?? commentsMap.get(name) ?? {
+      tableName: name,
+      rowCount: 0,
+      status: "error" as const,
+      error: "Tabela não verificada.",
     };
+    if (stat.status === "error") {
+      hasTableError = true;
+    }
+    return stat;
   });
 
   return { tables, hasTableError };
 }
 
-export async function collectMaintenanceDiagnostics(sql: SqlClient) {
+export async function collectMaintenanceDiagnostics(
+  sql: SqlClient,
+  commentsSqlOverride?: SqlClient | null,
+) {
   let pingLatencyMs = 0;
   let dbPingStatus = "online" as "online" | "offline";
   let dbError: string | undefined;
@@ -208,13 +284,18 @@ export async function collectMaintenanceDiagnostics(sql: SqlClient) {
       return { dbSizeBytes: 0, dbSizePretty: "Indisponível" };
     });
 
-  const tablesPromise = collectMaintenanceTableStats(sql);
+  const tablesPromise = collectMaintenanceTableStats(sql, commentsSqlOverride);
+  const integrityPromise =
+    commentsSqlOverride === undefined
+      ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: new Date().toISOString(), databases: [] }))
+      : Promise.resolve({ ok: true, checkedAt: new Date().toISOString(), databases: [] });
 
-  const [, settings, sizeInfo, tableResult] = await Promise.all([
+  const [, settings, sizeInfo, tableResult, integrity] = await Promise.all([
     pingPromise,
     settingsPromise,
     sizePromise,
     tablesPromise,
+    integrityPromise,
   ]);
 
   const status =
@@ -245,6 +326,7 @@ export async function collectMaintenanceDiagnostics(sql: SqlClient) {
       tables: tableResult.tables,
       ...(dbError ? { error: dbError } : {}),
     },
+    databases: integrity.databases,
   };
 }
 

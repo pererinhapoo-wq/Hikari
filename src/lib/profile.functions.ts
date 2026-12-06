@@ -29,6 +29,7 @@ import {
   assertTransactionalSocialOverride,
   readSocialDatabaseUrl,
 } from "@/lib/social-db";
+import { getCommentsSql } from "@/lib/comments-db";
 import {
   getBlockedUserIds,
   getMutualBlockedUserIds,
@@ -880,14 +881,30 @@ async function queryRefreshedProfileRow(
   }
 }
 
+async function getSafeUserCommentCount(
+  userId: string,
+  commentsSqlOverride?: Sql,
+): Promise<number> {
+  try {
+    const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+    const rows = await commentsSql<{ count: string }>`
+      select count(*)::text as count from "comment" where "userId" = ${userId}
+    `;
+    return Number(rows[0]?.count ?? "0") || 0;
+  } catch {
+    return 0;
+  }
+}
+
 export async function executeGetProfile(
   sql: Sql,
   userId: string,
   socialSqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
 ): Promise<UserProfile> {
-  const [initialRow, commentCountRows, blockedSet] = await Promise.all([
+  const [initialRow, commentCount, blockedSet] = await Promise.all([
     queryMainUserProfileRow(sql, userId),
-    sql<{ count: string }>`select count(*)::text as count from "comment" where "userId" = ${userId}`,
+    getSafeUserCommentCount(userId, commentsSqlOverride),
     getBlockedUserIds(sql, userId),
   ]);
 
@@ -938,7 +955,7 @@ export async function executeGetProfile(
     nick: row?.nick ?? "",
     bio: row?.bio ?? "",
     favorites: parseFavorites(row?.favorites),
-    commentCount: Number(commentCountRows[0]?.count ?? "0"),
+    commentCount,
     followersCount,
     followingCount,
     accountType: (row?.accountType === "private" ? "private" : "public") as AccountType,
@@ -1353,18 +1370,12 @@ export async function executeGetPublicProfile(
   );
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
 
-  const [coreMetaRows, blockedSet] = await Promise.all([
+  const [coreMetaRows, commentCount, blockedSet] = await Promise.all([
     sql<{
-      commentCount: string;
       viewerEmail: string | null;
       viewerRole: string | null;
     }>`
       select
-        case
-          when ${privacy.canViewComments}
-            then (select count(*)::text from "comment" where "userId" = ${row.userId})
-          else '0'
-        end as "commentCount",
         case
           when ${checkViewerAdmin}
             then (
@@ -1386,6 +1397,7 @@ export async function executeGetPublicProfile(
           else null
         end as "viewerRole"
     `,
+    privacy.canViewComments ? getSafeUserCommentCount(row.userId) : Promise.resolve(0),
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
   ]);
 
@@ -1433,7 +1445,7 @@ export async function executeGetPublicProfile(
   return buildPublicUserProfile({
     row,
     privacy,
-    commentCount: Number(meta?.commentCount ?? "0"),
+    commentCount,
     followersCount,
     followingCount,
     hasPendingRequest: !privacy.isBlocked && hasPendingRequest,
@@ -1506,18 +1518,12 @@ export async function executeGetPublicProfileBundle(
   let trackingStatsFailed = false;
   let favoritesFailed = false;
 
-  const [coreMetaRows, blockedSet, trackingStats, favoritesRes] = await Promise.all([
+  const [coreMetaRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
     sql<{
-      commentCount: string;
       viewerEmail: string | null;
       viewerRole: string | null;
     }>`
       select
-        case
-          when ${privacy.canViewComments}
-            then (select count(*)::text from "comment" where "userId" = ${row.userId})
-          else '0'
-        end as "commentCount",
         case
           when ${checkViewerAdmin}
             then (
@@ -1539,6 +1545,7 @@ export async function executeGetPublicProfileBundle(
           else null
         end as "viewerRole"
     `,
+    privacy.canViewComments ? getSafeUserCommentCount(row.userId) : Promise.resolve(0),
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
       ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
@@ -1950,15 +1957,17 @@ export async function executeGetComments(
   sql: Sql,
   targetUserId: string,
   viewerUserId: string | null,
-  isOwner: boolean,
+  _isOwner: boolean,
   page = 1,
   limit = 15,
+  commentsSqlOverride?: Sql,
 ): Promise<ProfileCommentsResponse> {
   const safePage = Math.max(1, page);
   const safeLimit = Math.max(1, Math.min(50, limit));
   const offset = (safePage - 1) * safeLimit;
+  const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
 
-  const selectQuery = `
+  const selectCommentsQuery = `
     SELECT
       c."id",
       c."animeId",
@@ -1970,15 +1979,11 @@ export async function executeGetComments(
       c."createdAt",
       c."updatedAt",
       c."userId",
-      COALESCE(u."name", 'Usuário') AS "userName",
-      u."image" AS "userImage",
-      ca."title" AS "catalogTitle",
-      COALESCE(ca."title", (uat."animeSnapshot"->>'title'), 'Anime indisponível') AS "animeTitle",
-      COALESCE(ca."cover", (uat."animeSnapshot"->>'cover'), NULL) AS "animeCover",
       (
         SELECT count(*)::int
         FROM "comment_like" cl
         WHERE cl."commentId" = c."id"
+          AND (cl."type" = 'like' OR cl."type" IS NULL)
       ) AS "likes",
       CASE
         WHEN $2::text IS NOT NULL THEN
@@ -1987,24 +1992,22 @@ export async function executeGetComments(
             FROM "comment_like" cl2
             WHERE cl2."commentId" = c."id"
               AND cl2."userId" = $2
+              AND (cl2."type" = 'like' OR cl2."type" IS NULL)
           )
         ELSE false
       END AS "liked"
     FROM "comment" c
-    LEFT JOIN "user" u ON u."id" = c."userId"
-    LEFT JOIN "catalog_anime" ca ON ca."id" = c."animeId" AND ca."archived_at" IS NULL
-    LEFT JOIN "user_anime_tracking" uat ON uat."userId" = c."userId" AND uat."animeId" = c."animeId"
     WHERE c."userId" = $1
     ORDER BY c."createdAt" DESC, c."id" DESC
     LIMIT $3 OFFSET $4
   `;
 
-  const [countRows, rows] = await Promise.all([
-    sql.query<{ total: number }>(
+  const [countRows, rawRows] = await Promise.all([
+    commentsSql.query<{ total: number }>(
       `SELECT count(*)::int as total FROM "comment" WHERE "userId" = $1`,
       [targetUserId],
     ),
-    sql.query<{
+    commentsSql.query<{
       id: string;
       animeId: string;
       episodeId: string;
@@ -2015,19 +2018,75 @@ export async function executeGetComments(
       createdAt: Date | string;
       updatedAt: Date | string;
       userId: string;
-      userName: string;
-      userImage: string | null;
-      catalogTitle: string | null;
-      animeTitle: string;
-      animeCover: string | null;
       likes: number;
       liked: boolean;
-    }>(selectQuery, [targetUserId, viewerUserId, safeLimit, offset]),
+    }>(selectCommentsQuery, [targetUserId, viewerUserId, safeLimit, offset]),
   ]);
 
-  const missingCommentAnimeIds = rows
-    .filter((r) => !r.catalogTitle)
-    .map((r) => r.animeId);
+  const distinctAnimeIds = Array.from(
+    new Set(rawRows.map((r) => r.animeId).filter(Boolean)),
+  );
+
+  const [authorRows, catalogRows, trackingRows] =
+    rawRows.length > 0
+      ? await Promise.all([
+          sql.query<{ id: string; name: string | null; image: string | null }>(
+            `SELECT u."id", COALESCE(u."name", 'Usuário') AS "name", u."image"
+             FROM "user" u
+             WHERE u."id" = $1
+             LIMIT 1;`,
+            [targetUserId],
+          ),
+          distinctAnimeIds.length > 0
+            ? sql.query<{ id: string; title: string; cover: string | null }>(
+                `SELECT "id", "title", "cover"
+                 FROM "catalog_anime"
+                 WHERE "id" = ANY($1::text[])
+                   AND "archived_at" IS NULL;`,
+                [distinctAnimeIds],
+              )
+            : Promise.resolve([] as Array<{ id: string; title: string; cover: string | null }>),
+          distinctAnimeIds.length > 0
+            ? sql.query<{
+                animeId: string;
+                snapshotTitle: string | null;
+                snapshotCover: string | null;
+              }>(
+                `SELECT
+                   "animeId",
+                   "animeSnapshot"->>'title' AS "snapshotTitle",
+                   "animeSnapshot"->>'cover' AS "snapshotCover"
+                 FROM "user_anime_tracking"
+                 WHERE "userId" = $1
+                   AND "animeId" = ANY($2::text[]);`,
+                [targetUserId, distinctAnimeIds],
+              )
+            : Promise.resolve(
+                [] as Array<{
+                  animeId: string;
+                  snapshotTitle: string | null;
+                  snapshotCover: string | null;
+                }>,
+              ),
+        ])
+      : [
+          [] as Array<{ id: string; name: string | null; image: string | null }>,
+          [] as Array<{ id: string; title: string; cover: string | null }>,
+          [] as Array<{
+            animeId: string;
+            snapshotTitle: string | null;
+            snapshotCover: string | null;
+          }>,
+        ];
+
+  const author = authorRows[0];
+  const userName = author?.name || "Usuário";
+  const userImage = author?.image || null;
+
+  const catalogById = new Map(catalogRows.map((c) => [c.id, c]));
+  const snapshotByAnimeId = new Map(trackingRows.map((t) => [t.animeId, t]));
+
+  const missingCommentAnimeIds = distinctAnimeIds.filter((id) => !catalogById.has(id));
   const commentMetaMap =
     missingCommentAnimeIds.length > 0
       ? await resolveCatalogMetadataMap(sql, missingCommentAnimeIds)
@@ -2036,21 +2095,18 @@ export async function executeGetComments(
   const total = Number(countRows[0]?.total || 0);
   const totalPages = Math.ceil(total / safeLimit) || 1;
 
-  const items: MyProfileComment[] = rows.map((comment) => {
-    const { catalogTitle: _catalogTitle, ...restComment } = comment;
-    const resolvedMeta = !comment.catalogTitle
-      ? commentMetaMap.get(comment.animeId)
-      : undefined;
+  const items: MyProfileComment[] = rawRows.map((comment) => {
+    const cat = catalogById.get(comment.animeId);
+    const snap = snapshotByAnimeId.get(comment.animeId);
+    const resolvedMeta = !cat ? commentMetaMap.get(comment.animeId) : undefined;
 
     let animeTitle =
-      comment.catalogTitle ||
+      cat?.title ||
       resolvedMeta?.title ||
-      (comment.animeTitle && comment.animeTitle !== "Anime indisponível"
-        ? comment.animeTitle
-        : "") ||
+      snap?.snapshotTitle ||
       "Anime indisponível";
-    let animeCover = comment.animeCover || resolvedMeta?.cover || null;
-    if (resolvedMeta?.cover && !comment.catalogTitle) {
+    let animeCover = cat?.cover || snap?.snapshotCover || null;
+    if (resolvedMeta?.cover && !cat) {
       animeCover = resolvedMeta.cover;
     }
 
@@ -2067,7 +2123,9 @@ export async function executeGetComments(
     }
 
     return {
-      ...restComment,
+      ...comment,
+      userName,
+      userImage,
       animeId: resolvedMeta?.isActive ? resolvedMeta.canonicalId : comment.animeId,
       createdAt:
         comment.createdAt instanceof Date
@@ -3235,12 +3293,8 @@ export const updateProfile =
         }
       }
 
-      const [commentRows, blockedSet] = await Promise.all([
-        sql<{ count: string }>`
-          select count(*)::text as count
-          from "comment"
-          where "userId" = ${context.userId}
-        `,
+      const [commentCount, blockedSet] = await Promise.all([
+        getSafeUserCommentCount(context.userId),
         getBlockedUserIds(sql, context.userId),
       ]);
 
@@ -3268,7 +3322,7 @@ export const updateProfile =
         nick: finalNick,
         bio: finalBio,
         favorites: finalFavorites,
-        commentCount: Number(commentRows[0]?.count ?? "0"),
+        commentCount,
         followersCount,
         followingCount,
         accountType: finalAccountType,

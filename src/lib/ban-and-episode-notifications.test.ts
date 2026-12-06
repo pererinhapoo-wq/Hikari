@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { dbSource, getSql } from "./db";
+import { PGlite } from "@electric-sql/pglite";
+import { dbSource, getSql, type Sql } from "./db";
 import {
   applyTemporaryUserBan,
   buildActiveBanKey,
@@ -16,6 +19,47 @@ import {
   executeMarkNotificationAsRead,
 } from "./notifications.functions";
 
+async function createIsolatedCommentsTestDb(): Promise<{
+  commentsPg: PGlite;
+  commentsSql: Sql;
+}> {
+  const commentsPg = new PGlite();
+  const dir = path.join(process.cwd(), "migrations", "comments");
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  for (const file of files) {
+    await commentsPg.exec(fs.readFileSync(path.join(dir, file), "utf8"));
+  }
+  const wrapExec = (exec: Pick<PGlite, "query">): Sql => {
+    const fn = (async <T = Record<string, unknown>>(
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ): Promise<T[]> => {
+      let query = strings[0];
+      const params: unknown[] = [];
+      for (let i = 0; i < values.length; i++) {
+        params.push(values[i]);
+        query += `$${params.length}${strings[i + 1]}`;
+      }
+      const res = await exec.query<T>(query, params);
+      return res.rows;
+    }) as unknown as Sql;
+    fn.query = async <T = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = [],
+    ): Promise<T[]> => {
+      const res = await exec.query<T>(text, params);
+      return res.rows;
+    };
+    fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+      commentsPg.transaction((tx) => cb(wrapExec(tx)));
+    return fn;
+  };
+  return { commentsPg, commentsSql: wrapExec(commentsPg) };
+}
+
 describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${dbSource})`, () => {
   const runId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const adminId = `notif-admin-${runId}`;
@@ -29,9 +73,14 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
   const epCrossAdminId = `notif-ep-cross-${runId}`;
   const commentId = `notif-cmt-${runId}`;
   const replyId = `notif-rep-${runId}`;
+  let commentsPg: PGlite | null = null;
+  let commentsSql: Sql;
 
   before(async () => {
     const sql = await getSql();
+    const isolated = await createIsolatedCommentsTestDb();
+    commentsPg = isolated.commentsPg;
+    commentsSql = isolated.commentsSql;
     const users = [
       { id: adminId, name: "Admin Notif 1", email: `admin1-${runId}@example.com`, nick: `admin1_${runId.slice(-5)}`, role: "admin" },
       { id: admin2Id, name: "Admin Notif 2", email: `admin2-${runId}@example.com`, nick: `admin2_${runId.slice(-5)}`, role: "admin" },
@@ -79,20 +128,20 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       );
     }
 
-    // Comentário e resposta para testar preservação das notificações sociais
-    await sql.query(
+    // Comentário e resposta no banco isolado COMMENTS
+    await commentsSql.query(
       `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt")
        VALUES ($1, $2, $3, $4, 'Comentário base de teste', CURRENT_TIMESTAMP)
        ON CONFLICT ("id") DO NOTHING;`,
       [commentId, userCId, animeId, epManualId],
     );
-    await sql.query(
+    await commentsSql.query(
       `INSERT INTO "comment" ("id", "userId", "parentId", "animeId", "episodeId", "content", "createdAt")
        VALUES ($1, $2, $3, $4, $5, 'Resposta de teste', CURRENT_TIMESTAMP)
        ON CONFLICT ("id") DO NOTHING;`,
       [replyId, userOtherId, commentId, animeId, epManualId],
     );
-    await sql.query(
+    await commentsSql.query(
       `INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt")
        VALUES ($1, $2, $3, 'like', CURRENT_TIMESTAMP)
        ON CONFLICT ("commentId", "userId") DO NOTHING;`,
@@ -111,8 +160,14 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       `DELETE FROM "admin_settings" WHERE "key" LIKE 'comment_ban_log:%' AND ("value" LIKE $1);`,
       [`%${runId}%`],
     );
-    await sql.query(`DELETE FROM "comment_like" WHERE "commentId" = $1;`, [commentId]);
-    await sql.query(`DELETE FROM "comment" WHERE "id" = ANY($1::text[]);`, [[replyId, commentId]]);
+    if (commentsSql) {
+      await commentsSql.query(`DELETE FROM "comment_like" WHERE "commentId" = $1;`, [commentId]);
+      await commentsSql.query(`DELETE FROM "comment" WHERE "id" = ANY($1::text[]);`, [[replyId, commentId]]);
+    }
+    if (commentsPg) {
+      await commentsPg.close();
+      commentsPg = null;
+    }
     await sql.query(`DELETE FROM "user_anime_tracking" WHERE "animeId" = $1;`, [animeId]);
     await sql.query(`DELETE FROM "catalog_episode" WHERE "animeId" = $1;`, [animeId]);
     await sql.query(`DELETE FROM "catalog_season" WHERE "animeId" = $1;`, [animeId]);
@@ -293,8 +348,8 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     const [b1, b2, n1, c1] = await Promise.all([
       getActiveUserBan(sql, userCId, Date.now()),
       getActiveUserBan(sql, userCId, Date.now()),
-      executeGetNotifications(sql, userCId),
-      executeGetUnreadNotificationCount(sql, userCId),
+      executeGetNotifications(sql, userCId, undefined, undefined, commentsSql),
+      executeGetUnreadNotificationCount(sql, userCId, commentsSql),
     ]);
 
     assert.equal(b1, null);
@@ -550,8 +605,18 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     });
     assert.equal(likeRes.success, true);
 
-    const listBefore = await executeGetNotifications(sql, userCId, { limit: 50 });
-    const countBefore = await executeGetUnreadNotificationCount(sql, userCId);
+    const listBefore = await executeGetNotifications(
+      sql,
+      userCId,
+      { limit: 50 },
+      undefined,
+      commentsSql,
+    );
+    const countBefore = await executeGetUnreadNotificationCount(
+      sql,
+      userCId,
+      commentsSql,
+    );
 
     assert.equal(listBefore.unreadCount, countBefore.unreadCount);
     assert.ok(listBefore.notifications.some((n) => n.type === "new_follower"));
@@ -568,7 +633,11 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
         followRes.notificationId,
       );
       assert.equal(marked.success, true);
-      const countAfter = await executeGetUnreadNotificationCount(sql, userCId);
+      const countAfter = await executeGetUnreadNotificationCount(
+        sql,
+        userCId,
+        commentsSql,
+      );
       assert.equal(countAfter.unreadCount, countBefore.unreadCount - 1);
     }
   });

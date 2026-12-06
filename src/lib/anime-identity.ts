@@ -2332,6 +2332,7 @@ export async function reconcileAnimeIdentityReferences(
     oldIds: string[];
     canonicalSnapshot?: Record<string, unknown> | null;
     episodeHistory?: EpisodeHistoryEntry[];
+    commentsSql?: Sql | null;
   },
 ): Promise<{
   migratedTrackingUsers: number;
@@ -3013,35 +3014,47 @@ export async function reconcileAnimeIdentityReferences(
     }
   }
 
-  // 7. Reconcile comment, comment_typing, and notification animeId (+ mapped episodeId where known)
-  const commentRows = await sql<{
-    id: string;
-    animeId: string;
-    episodeId: string;
-  }>`
-    SELECT "id", "animeId", "episodeId"
-    FROM "comment"
-    WHERE "animeId" = ANY(${allIds})
-  `;
+  // 7. Reconcile comment, comment_typing in COMMENTS DB, and notification in CORE DB
   let migratedComments = 0;
-  for (const c of commentRows) {
-    const mappedEp = mapEpisodeId(c.episodeId);
-    if (c.animeId !== canonicalId || mappedEp !== c.episodeId) {
-      await sql`
-        UPDATE "comment"
-        SET "animeId" = ${canonicalId},
-            "episodeId" = ${mappedEp}
-        WHERE "id" = ${c.id}
-      `;
-      migratedComments += 1;
-    }
-  }
+  const { getCommentsSql, readCommentsDatabaseUrl } = await import(
+    "@/lib/comments-db"
+  );
+  const resolvedCommentsSql =
+    params.commentsSql !== undefined
+      ? params.commentsSql
+      : readCommentsDatabaseUrl()
+        ? await getCommentsSql()
+        : null;
 
-  if (sourceIds.length > 0) {
-    await sql`
-      DELETE FROM "comment_typing"
-      WHERE "animeId" = ANY(${sourceIds})
+  if (resolvedCommentsSql) {
+    const commentRows = await resolvedCommentsSql<{
+      id: string;
+      animeId: string;
+      episodeId: string;
+    }>`
+      SELECT "id", "animeId", "episodeId"
+      FROM "comment"
+      WHERE "animeId" = ANY(${allIds})
     `;
+    for (const c of commentRows) {
+      const mappedEp = mapEpisodeId(c.episodeId);
+      if (c.animeId !== canonicalId || mappedEp !== c.episodeId) {
+        await resolvedCommentsSql`
+          UPDATE "comment"
+          SET "animeId" = ${canonicalId},
+              "episodeId" = ${mappedEp}
+          WHERE "id" = ${c.id}
+        `;
+        migratedComments += 1;
+      }
+    }
+
+    if (sourceIds.length > 0) {
+      await resolvedCommentsSql`
+        DELETE FROM "comment_typing"
+        WHERE "animeId" = ANY(${sourceIds})
+      `;
+    }
   }
 
   const notifRows = await sql<{
@@ -3321,6 +3334,7 @@ export async function reconcileEpisodeIdentityReferences(
     episodeId: string;
     seasonNumber: number;
     number: number;
+    commentsSql?: Sql | null;
   },
 ): Promise<{ remappedOldEpisodeIds: string[] }> {
   const animeId = params.animeId.trim();
@@ -3578,13 +3592,25 @@ export async function reconcileEpisodeIdentityReferences(
     }
   }
 
-  await sql`
-    UPDATE "comment"
-    SET "animeId" = ${animeId},
-        "episodeId" = ${episodeId}
-    WHERE "animeId" = ANY(${candidateAnimeIds})
-      AND "episodeId" = ANY(${matchingOldEpisodeIds})
-  `;
+  const { getCommentsSql, readCommentsDatabaseUrl } = await import(
+    "@/lib/comments-db"
+  );
+  const resolvedCommentsSql =
+    params.commentsSql !== undefined
+      ? params.commentsSql
+      : readCommentsDatabaseUrl()
+        ? await getCommentsSql()
+        : null;
+
+  if (resolvedCommentsSql) {
+    await resolvedCommentsSql`
+      UPDATE "comment"
+      SET "animeId" = ${animeId},
+          "episodeId" = ${episodeId}
+      WHERE "animeId" = ANY(${candidateAnimeIds})
+        AND "episodeId" = ANY(${matchingOldEpisodeIds})
+    `;
+  }
 
   await sql`
     UPDATE "notification"

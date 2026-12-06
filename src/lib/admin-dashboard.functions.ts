@@ -38,16 +38,18 @@ function parseSettingJson(raw: string): unknown {
 
 /**
  * Consulta consolidada do estado do sistema administrativo.
- * Reduz ping + 6 contagens + bans + configurações para apenas 3 consultas paralelas,
- * eliminando o round-trip inicial de SELECT 1 e evitando carregar todas as 20+ configurações.
+ * Mantém exatamente 3 consultas paralelas no CORE e 1 consulta paralela no banco COMMENTS separado.
  */
 export async function fetchAdminSystemStatusFromDb(
   sql: Sql,
   dbSource: string,
+  commentsSqlOverride?: Sql,
 ): Promise<AdminSystemStatus> {
   const { listActiveBansMap } = await import("@/lib/moderation-bans.server");
+  const { getCommentsSql } = await import("@/lib/comments-db");
+  const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
 
-  const [countsRows, activeBansMap, maintenanceRows] = await Promise.all([
+  const [countsRows, activeBansMap, maintenanceRows, commentCountsRows] = await Promise.all([
     sql.query<{
       animesCount: number;
       episodesCount: number;
@@ -55,8 +57,6 @@ export async function fetchAdminSystemStatusFromDb(
       seasonsCount: number;
       usersCount: number;
       adminsCount: number;
-      pendingReportsCount: number;
-      commentsCount: number;
     }>(`
       SELECT
         (SELECT count(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL) AS "animesCount",
@@ -64,9 +64,7 @@ export async function fetchAdminSystemStatusFromDb(
         ep."published" AS "publishedEpisodesCount",
         (SELECT count(*)::int FROM "catalog_season") AS "seasonsCount",
         usr."totalUsers" AS "usersCount",
-        usr."totalAdmins" AS "adminsCount",
-        (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
-        (SELECT count(*)::int FROM "comment") AS "commentsCount"
+        usr."totalAdmins" AS "adminsCount"
       FROM (
         SELECT
           count(*)::int AS "total",
@@ -86,9 +84,18 @@ export async function fetchAdminSystemStatusFromDb(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
       [[...MAINTENANCE_STATUS_KEYS]],
     ),
+    commentsSql.query<{
+      pendingReportsCount: number;
+      commentsCount: number;
+    }>(`
+      SELECT
+        (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
+        (SELECT count(*)::int FROM "comment") AS "commentsCount";
+    `),
   ]);
 
   const counts = countsRows[0];
+  const commentCounts = commentCountsRows[0];
   let maintenanceMode = false;
   let maintenanceAllowAdminBypass = true;
   let maintenanceMessage = "";
@@ -114,8 +121,8 @@ export async function fetchAdminSystemStatusFromDb(
     serverSeasonsCount: Number(counts?.seasonsCount || 0),
     serverUsersCount: Number(counts?.usersCount || 0),
     serverAdminsCount: Number(counts?.adminsCount || 0),
-    serverPendingReportsCount: Number(counts?.pendingReportsCount || 0),
-    serverCommentsCount: Number(counts?.commentsCount || 0),
+    serverPendingReportsCount: Number(commentCounts?.pendingReportsCount || 0),
+    serverCommentsCount: Number(commentCounts?.commentsCount || 0),
     serverActiveBansCount: activeBansMap.size,
     maintenanceMode,
     maintenanceAllowAdminBypass,
@@ -140,12 +147,16 @@ export const getAdminSystemStatus = createServerFn({
     }
 
     const { getSql, dbSource } = await import("@/lib/db");
+    const { getCommentsSql } = await import("@/lib/comments-db");
 
     let flightPromise: Promise<AdminSystemStatus> | null = null;
     const promise = (async (): Promise<AdminSystemStatus> => {
       try {
-        const sql = await getSql();
-        return await fetchAdminSystemStatusFromDb(sql, dbSource);
+        const [sql, commentsSql] = await Promise.all([
+          getSql(),
+          getCommentsSql(),
+        ]);
+        return await fetchAdminSystemStatusFromDb(sql, dbSource, commentsSql);
       } catch (err: unknown) {
         return {
           connected: false,

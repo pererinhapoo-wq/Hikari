@@ -1,7 +1,6 @@
 import type { Sql } from "@/lib/db";
 import { getSql } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
-import { scheduleRedisBackgroundWrite } from "@/lib/redis";
 
 export type SocialOutboxEventType =
   | "new_follower"
@@ -278,10 +277,6 @@ export async function recordSocialOutboxEvent(
     );
   }
 
-  scheduleRedisBackgroundWrite(
-    processSocialOutboxBatch(),
-    "processSocialOutboxBatch",
-  );
   return event;
 }
 

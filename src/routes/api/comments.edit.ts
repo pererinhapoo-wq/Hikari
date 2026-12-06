@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import {
@@ -19,6 +20,7 @@ import {
 export interface CommentsEditDeps {
   evaluateGate?: typeof evaluateAdaptiveGate;
   getSql?: typeof getSql;
+  getCommentsSql?: typeof getCommentsSql;
   resolveUser?: typeof resolveApiUser;
   isAdmin?: typeof isAuthorizedAdminAccount;
   getActiveBan?: typeof getActiveUserBan;
@@ -42,8 +44,8 @@ export async function handlePostCommentsEdit(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
-    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
+    const coreSql = await (deps?.getSql ?? getSql)();
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -81,8 +83,10 @@ export async function handlePostCommentsEdit(
       );
     }
 
-    // Busca o comentário no banco (incluindo imageUrl atual para eventual limpeza pós-commit)
-    const commentCheck = await sql.query(
+    const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
+
+    // Busca o comentário no COMMENTS DB (incluindo imageUrl atual para eventual limpeza pós-commit)
+    const commentCheck = await commentsSql.query(
       `
         select "id", "userId", "content", "imageUrl", "isSpoiler", "parentId", "animeId", "episodeId"
         from "comment"
@@ -118,7 +122,7 @@ export async function handlePostCommentsEdit(
     }
 
     if (!isAdmin) {
-      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(sql, apiUser.id);
+      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(coreSql, apiUser.id);
       if (activeBan) {
         return buildBannedCommentResponse(activeBan);
       }
@@ -172,7 +176,7 @@ export async function handlePostCommentsEdit(
         );
       }
 
-      const updateResult = await sql.query(
+      const updateResult = await commentsSql.query(
         `
           update "comment"
           set
@@ -203,7 +207,8 @@ export async function handlePostCommentsEdit(
           await (deps?.deleteBlobs ?? deleteUnreferencedBlobsSafely)(
             [previousImageUrl],
             {
-              sql: sql as Sql,
+              sql: commentsSql as Sql,
+              coreSql: coreSql as Sql,
               del: deps?.del,
               token: deps?.token,
               reason: "comment_edit",
@@ -235,9 +240,9 @@ export async function handlePostCommentsEdit(
 
     if (action === "delete") {
       await (deps?.deleteCommentTree ?? deleteCommentTreeAndCleanupBlobs)(
-        sql as Sql,
+        commentsSql as Sql,
         commentId,
-        { del: deps?.del, token: deps?.token },
+        { coreSql: coreSql as Sql, del: deps?.del, token: deps?.token },
       );
 
       void (deps?.bumpRoom ?? bumpRedisRoomVersion)(

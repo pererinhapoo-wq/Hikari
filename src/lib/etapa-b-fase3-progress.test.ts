@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { beforeEach, describe, it } from "node:test";
-import { getSql } from "@/lib/db";
+import { PGlite } from "@electric-sql/pglite";
+import { getSql, type Sql } from "@/lib/db";
 import {
   executeAdminArchiveCatalogAnime,
   executeAdminUpsertCatalogAnime,
@@ -223,7 +226,6 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
     await sql.query(`DELETE FROM "progress";`);
     await sql.query(`DELETE FROM "user_episode_progress";`);
     await sql.query(`DELETE FROM "user_watched_episode";`);
-    await sql.query(`DELETE FROM "comment";`);
     await sql.query(`DELETE FROM "catalog_episode";`);
     await sql.query(`DELETE FROM "catalog_season";`);
     await sql.query(`DELETE FROM "catalog_anime_id_alias";`);
@@ -687,19 +689,65 @@ describe("Etapa B / Fase 3 — Integridade de Episódios, Histórico e Progresso
       [aid, JSON.stringify([{ episodeId: "ep-old-22", seasonNumber: 1, number: 1 }])],
     );
     await sql.query(
-      `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt")
-       VALUES ('comm-1', 'u-1', $1, 'ep-old-22', 'Great episode!', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-       ON CONFLICT ("id") DO NOTHING;`,
-      [aid],
-    );
-    await sql.query(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title")
        VALUES ('ep-new-22', $1, 1, 1, 'New Ep');`,
       [aid],
     );
-    await reconcileEpisodeIdentityReferences(sql, { animeId: aid, episodeId: "ep-new-22", seasonNumber: 1, number: 1 });
-    const comm = await sql<{ episodeId: string }>`SELECT "episodeId" FROM "comment" WHERE "id" = 'comm-1'`;
-    assert.equal(comm[0].episodeId, "ep-new-22");
+
+    const commentsPg = new PGlite();
+    try {
+      const commentsDir = path.join(process.cwd(), "migrations", "comments");
+      for (const file of fs
+        .readdirSync(commentsDir)
+        .filter((f) => f.endsWith(".sql"))
+        .sort()) {
+        await commentsPg.exec(
+          fs.readFileSync(path.join(commentsDir, file), "utf8"),
+        );
+      }
+      const wrapComments = (exec: Pick<PGlite, "query">): Sql => {
+        const fn = (async <T = Record<string, unknown>>(
+          strings: TemplateStringsArray,
+          ...values: unknown[]
+        ): Promise<T[]> => {
+          let query = strings[0];
+          const params: unknown[] = [];
+          for (let i = 0; i < values.length; i++) {
+            params.push(values[i]);
+            query += `$${params.length}${strings[i + 1]}`;
+          }
+          const res = await exec.query<T>(query, params);
+          return res.rows;
+        }) as unknown as Sql;
+        fn.query = async <T = Record<string, unknown>>(
+          text: string,
+          params: unknown[] = [],
+        ): Promise<T[]> => {
+          const res = await exec.query<T>(text, params);
+          return res.rows;
+        };
+        return fn;
+      };
+      const commentsSql = wrapComments(commentsPg);
+
+      await commentsSql.query(
+        `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt")
+         VALUES ('comm-1', 'u-1', $1, 'ep-old-22', 'Great episode!', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         ON CONFLICT ("id") DO NOTHING;`,
+        [aid],
+      );
+      await reconcileEpisodeIdentityReferences(sql, {
+        animeId: aid,
+        episodeId: "ep-new-22",
+        seasonNumber: 1,
+        number: 1,
+        commentsSql,
+      });
+      const comm = await commentsSql<{ episodeId: string }>`SELECT "episodeId" FROM "comment" WHERE "id" = 'comm-1'`;
+      assert.equal(comm[0].episodeId, "ep-new-22");
+    } finally {
+      await commentsPg.close();
+    }
   });
 
   it("Test 23: Repeated drain requests remain 100% idempotent", async () => {

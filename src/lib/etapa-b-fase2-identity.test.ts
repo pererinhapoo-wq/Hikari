@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { dbSource, getSql } from "@/lib/db";
+import { PGlite } from "@electric-sql/pglite";
+import { dbSource, getSql, type Sql } from "@/lib/db";
 import {
   executeAdminArchiveCatalogAnime,
   executeAdminUpsertCatalogAnime,
@@ -47,10 +50,13 @@ describe("Etapa B / Fase 2 — Identidade em Favoritos e Criação de Episódios
     });
   }
 
-  async function postEpisode(body: Record<string, unknown>): Promise<Response> {
+  async function postEpisode(
+    body: Record<string, unknown>,
+    commentsSql?: Sql | null,
+  ): Promise<Response> {
     return handlePostCatalogEpisode(
       { request: makeEpisodeRequest(body) },
-      { assertSameSite: () => {} },
+      { assertSameSite: () => {}, commentsSql },
     );
   }
 
@@ -100,9 +106,6 @@ describe("Etapa B / Fase 2 — Identidade em Favoritos e Criação de Episódios
       [regularUserId, secondaryUserId, adminUserId],
     ]);
     await sql.query(`DELETE FROM "user_episode_progress" WHERE "userId" = ANY($1::text[]);`, [
-      [regularUserId, secondaryUserId, adminUserId],
-    ]);
-    await sql.query(`DELETE FROM "comment" WHERE "userId" = ANY($1::text[]);`, [
       [regularUserId, secondaryUserId, adminUserId],
     ]);
 
@@ -1106,46 +1109,90 @@ describe("Etapa B / Fase 2 — Identidade em Favoritos e Criação de Episódios
        VALUES ($1, $2, $3, 1, 320, 1440);`,
       [regularUserId, animeId, oldHistEpId],
     );
-    await sql.query(
-      `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content")
-       VALUES ($1, $2, $3, $4, 'Ótimo episódio!');`,
-      [commentId, regularUserId, animeId, oldHistEpId],
-    );
+    const commentsPg = new PGlite();
+    try {
+      const commentsDir = path.join(process.cwd(), "migrations", "comments");
+      for (const file of fs
+        .readdirSync(commentsDir)
+        .filter((f) => f.endsWith(".sql"))
+        .sort()) {
+        await commentsPg.exec(
+          fs.readFileSync(path.join(commentsDir, file), "utf8"),
+        );
+      }
+      const wrapComments = (exec: Pick<PGlite, "query">): Sql => {
+        const fn = (async <T = Record<string, unknown>>(
+          strings: TemplateStringsArray,
+          ...values: unknown[]
+        ): Promise<T[]> => {
+          let query = strings[0];
+          const params: unknown[] = [];
+          for (let i = 0; i < values.length; i++) {
+            params.push(values[i]);
+            query += `$${params.length}${strings[i + 1]}`;
+          }
+          const res = await exec.query<T>(query, params);
+          return res.rows;
+        }) as unknown as Sql;
+        fn.query = async <T = Record<string, unknown>>(
+          text: string,
+          params: unknown[] = [],
+        ): Promise<T[]> => {
+          const res = await exec.query<T>(text, params);
+          return res.rows;
+        };
+        fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+          commentsPg.transaction((tx) => cb(wrapComments(tx)));
+        return fn;
+      };
+      const commentsSql = wrapComments(commentsPg);
 
-    // Re-salva o mesmo slot S1E1 com outro episodeId -> deve preservar canonEpId e reconciliar referências
-    const r2 = await postEpisode({
-      id: incomingEpId,
-      animeId,
-      seasonNumber: 1,
-      number: 1,
-      title: "Ep 1 Atualizado",
-      audio: "sub",
-      videoUrl: "https://cdn.example.com/e18-upd.mp4",
-      published: true,
-    });
-    assert.equal(r2.status, 200);
-    const j2 = (await r2.json()) as { episodeId: string; canonicalId: string; reconciled: boolean };
-    assert.equal(j2.episodeId, canonEpId);
-    assert.equal(j2.canonicalId, canonEpId);
-    assert.equal(j2.reconciled, true);
+      await commentsSql.query(
+        `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content")
+         VALUES ($1, $2, $3, $4, 'Ótimo episódio!');`,
+        [commentId, regularUserId, animeId, oldHistEpId],
+      );
 
-    const watchedRows = await sql<{ episodeId: string }>`
-      SELECT "episodeId" FROM "user_watched_episode"
-      WHERE "userId" = ${regularUserId} AND "animeId" = ${animeId}
-    `;
-    assert.equal(watchedRows[0]?.episodeId, canonEpId);
+      // Re-salva o mesmo slot S1E1 com outro episodeId -> deve preservar canonEpId e reconciliar referências
+      const r2 = await postEpisode(
+        {
+          id: incomingEpId,
+          animeId,
+          seasonNumber: 1,
+          number: 1,
+          title: "Ep 1 Atualizado",
+          audio: "sub",
+          videoUrl: "https://cdn.example.com/e18-upd.mp4",
+          published: true,
+        },
+        commentsSql,
+      );
+      assert.equal(r2.status, 200);
+      const j2 = (await r2.json()) as { episodeId: string; canonicalId: string; reconciled: boolean };
+      assert.equal(j2.episodeId, canonEpId);
+      assert.equal(j2.canonicalId, canonEpId);
+      assert.equal(j2.reconciled, true);
 
-    const progRows = await sql<{ episodeId: string; currentTime: number }>`
-      SELECT "episodeId", "currentTime" FROM "user_episode_progress"
-      WHERE "userId" = ${regularUserId} AND "animeId" = ${animeId}
-    `;
-    assert.equal(progRows[0]?.episodeId, canonEpId);
-    assert.equal(progRows[0]?.currentTime, 320);
+      const watchedRows = await sql<{ episodeId: string }>`
+        SELECT "episodeId" FROM "user_watched_episode"
+        WHERE "userId" = ${regularUserId} AND "animeId" = ${animeId}
+      `;
+      assert.equal(watchedRows[0]?.episodeId, canonEpId);
 
-    const cmtRows = await sql<{ episodeId: string }>`
-      SELECT "episodeId" FROM "comment" WHERE "id" = ${commentId}
-    `;
-    assert.equal(cmtRows[0]?.episodeId, canonEpId);
+      const progRows = await sql<{ episodeId: string; currentTime: number }>`
+        SELECT "episodeId", "currentTime" FROM "user_episode_progress"
+        WHERE "userId" = ${regularUserId} AND "animeId" = ${animeId}
+      `;
+      assert.equal(progRows[0]?.episodeId, canonEpId);
+      assert.equal(progRows[0]?.currentTime, 320);
+
+      const cmtRows = await commentsSql<{ episodeId: string }>`
+        SELECT "episodeId" FROM "comment" WHERE "id" = ${commentId}
+      `;
+      assert.equal(cmtRows[0]?.episodeId, canonEpId);
+    } finally {
+      await commentsPg.close();
+    }
   });
 
   it("Teste 19 (Episódios): Concorrência salvando múltiplos episódios para o mesmo animeId/slot não duplica stubs nem episódios", async (t) => {

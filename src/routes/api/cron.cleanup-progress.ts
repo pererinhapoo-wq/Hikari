@@ -19,22 +19,50 @@ export function verifyCleanupCronSecret(request: Request): boolean {
   return false;
 }
 
+export interface CleanupProgressCronDeps {
+  getSql?: typeof getSql;
+  verifyCronSecret?: (request: Request) => boolean;
+}
+
 export const Route = createFileRoute("/api/cron/cleanup-progress")({
   server: {
     handlers: {
-      GET: async ({ request }) => handleCleanup(request),
-      POST: async ({ request }) => handleCleanup(request),
+      GET: async ({ request }) => handleCleanupProgressRequest(request),
+      POST: async ({ request }) => handleCleanupProgressRequest(request),
     },
   },
 });
 
-async function handleCleanup(request: Request): Promise<Response> {
-  if (!verifyCleanupCronSecret(request)) {
+export async function handleCleanupProgressRequest(
+  request: Request,
+  deps?: CleanupProgressCronDeps,
+): Promise<Response> {
+  const verifyFn = deps?.verifyCronSecret ?? verifyCleanupCronSecret;
+  if (!verifyFn(request)) {
     return new Response("Unauthorized", { status: 401 });
   }
 
   try {
-    const sql = await getSql();
+    const sql = await (deps?.getSql ?? getSql)();
+
+    // Sonda leve indexada (`progress_updated_at_idx`): se não houver nenhum registro
+    // com mais de 180 dias, evita varredura `DISTINCT ON` + `DELETE` completa na tabela.
+    const probe = await sql.query<{ hasExpired: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM "progress"
+         WHERE "updated_at" < NOW() - INTERVAL '180 days'
+         LIMIT 1
+       ) AS "hasExpired";`,
+    );
+
+    if (!probe[0]?.hasExpired) {
+      return Response.json({
+        success: true,
+        deleted: 0,
+        skippedHeavyScan: true,
+      });
+    }
 
     // Remove linhas com updated_at > 180 dias, mas nunca apaga a linha mais recente de um episódio em andamento
     const query = `
@@ -64,6 +92,7 @@ async function handleCleanup(request: Request): Promise<Response> {
     return Response.json({
       success: true,
       deleted: deleted.length,
+      skippedHeavyScan: false,
     });
   } catch (err) {
     console.error("[cron/cleanup-progress] Erro ao limpar progresso antigo:", err);

@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import {
   assertSameSiteRequest,
   CrossSiteRequestError,
@@ -78,11 +79,18 @@ interface ResolvedAnimeMeta {
   cover: string | null;
 }
 
+interface ResolvedAuthorMeta {
+  name: string;
+  nick: string | null;
+  email: string | null;
+  image: string | null;
+  role: string;
+}
+
 const MAX_PG_INT32 = 2147483647;
 
 /**
- * Resolve metadados de animes (título e capa) em lote fora das consultas de contagem/paginação,
- * sem joins LATERAL e sem casts ::text em anilistId/kitsuId.
+ * Resolve metadados de animes (título e capa) em lote no banco CORE.
  */
 async function resolveAnimeMetaBatch(
   sql: Sql,
@@ -165,11 +173,59 @@ async function resolveAnimeMetaBatch(
 }
 
 /**
- * Executa a consulta otimizada de comentários para a Moderação:
- * 1. Consolida as 6 subqueries de estatísticas em 2 agregações (1 varredura em comment, 1 em comment_report).
- * 2. Quando há busca textual, pré-resolve animes correspondentes fora da consulta de contagem.
- * 3. Elimina joins LATERAL e casts ::text em catalog_anime, paginando primeiro antes de agregar curtidas/respostas/denúncias.
- * 4. Resolve título/capa dos animes em lote apenas para os comentários da página atual.
+ * Resolve metadados dos autores em lote no banco CORE.
+ */
+async function resolveAuthorMetaBatch(
+  sql: Sql,
+  userIds: string[],
+): Promise<Map<string, ResolvedAuthorMeta>> {
+  const result = new Map<string, ResolvedAuthorMeta>();
+  const uniqueIds = Array.from(
+    new Set(userIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return result;
+
+  const rows = await sql.query<{
+    id: string;
+    name: string | null;
+    nick: string | null;
+    email: string | null;
+    image: string | null;
+    role: string | null;
+  }>(
+    `SELECT
+       u."id",
+       COALESCE(nullif(trim(u."name"), ''), nullif(trim(p."nick"), ''), 'Usuário') AS "name",
+       p."nick" AS "nick",
+       u."email" AS "email",
+       COALESCE(p."avatarUrl", u."image") AS "image",
+       COALESCE(p."role", 'user') AS "role"
+     FROM "user" u
+     LEFT JOIN "profile" p ON p."userId" = u."id"
+     WHERE u."id" = ANY($1::text[]);`,
+    [uniqueIds],
+  );
+
+  for (const row of rows ?? []) {
+    result.set(String(row.id), {
+      name: row.name ? String(row.name) : "Usuário",
+      nick: row.nick ? String(row.nick) : null,
+      email: row.email ? String(row.email) : null,
+      image: row.image ? String(row.image) : null,
+      role: row.role ? String(row.role) : "user",
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Executa a consulta otimizada de comentários para a Moderação usando banco COMMENTS separado
+ * e enriquecimento em lote de usuários/animes/bans a partir do banco CORE:
+ * 1. Consolida estatísticas em 1 query no banco COMMENTS.
+ * 2. Quando há busca textual, pré-resolve animes e usuários no banco CORE fora da query principal.
+ * 3. Pagina primeiro no banco COMMENTS antes de agregar curtidas/respostas/denúncias.
+ * 4. Resolve título/capa dos animes e dados dos autores em lote no CORE apenas para a página atual.
  */
 export async function queryAdminCommentsFromDb(
   sql: Sql,
@@ -181,7 +237,9 @@ export async function queryAdminCommentsFromDb(
     page?: number;
     limit?: number;
   },
+  commentsSqlOverride?: Sql,
 ): Promise<AdminCommentsQueryResult> {
+  const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
   const search = (options.search || "").trim().toLowerCase();
   const filter = (options.filter || "all").trim().toLowerCase();
   const animeIdFilter = (options.animeIdFilter || "").trim();
@@ -192,9 +250,9 @@ export async function queryAdminCommentsFromDb(
   const isReportedFilter =
     filter === "reported" || filter === "pending_reports";
 
-  const [activeBansMap, statsRows, matchedAnimeIds] = await Promise.all([
+  const [activeBansMap, statsRows, matchedAnimeIds, matchedUserIds] = await Promise.all([
     listActiveBansMap(sql),
-    sql.query<{
+    commentsSql.query<{
       total_comments: number;
       total_roots: number;
       total_replies: number;
@@ -253,6 +311,21 @@ export async function queryAdminCommentsFromDb(
             return Array.from(ids);
           })
       : Promise.resolve<string[]>([]),
+    search
+      ? sql
+          .query<{ id: string }>(
+            `SELECT u."id"
+             FROM "user" u
+             LEFT JOIN "profile" p ON p."userId" = u."id"
+             WHERE LOWER(COALESCE(u."name", '')) LIKE $1
+                OR LOWER(COALESCE(u."email", '')) LIKE $1
+                OR LOWER(COALESCE(p."nick", '')) LIKE $1;`,
+            [`%${search}%`],
+          )
+          .then((matches) =>
+            Array.from(new Set((matches ?? []).map((m) => m.id).filter(Boolean))),
+          )
+      : Promise.resolve<string[]>([]),
   ]);
 
   const statsRow = statsRows[0];
@@ -266,13 +339,14 @@ export async function queryAdminCommentsFromDb(
       `LOWER(c."content") LIKE $${pIdx}`,
       `LOWER(c."animeId") LIKE $${pIdx}`,
       `LOWER(c."episodeId") LIKE $${pIdx}`,
-      `LOWER(COALESCE(u."name", '')) LIKE $${pIdx}`,
-      `LOWER(COALESCE(u."email", '')) LIKE $${pIdx}`,
-      `LOWER(COALESCE(p."nick", '')) LIKE $${pIdx}`,
     ];
     if (matchedAnimeIds.length > 0) {
       params.push(matchedAnimeIds);
       searchBranches.push(`c."animeId" = ANY($${params.length}::text[])`);
+    }
+    if (matchedUserIds.length > 0) {
+      params.push(matchedUserIds);
+      searchBranches.push(`c."userId" = ANY($${params.length}::text[])`);
     }
     conditions.push(`(${searchBranches.join(" OR ")})`);
   }
@@ -301,11 +375,6 @@ export async function queryAdminCommentsFromDb(
   const listParams = [...params, limit, offset];
   const limitIdx = params.length + 1;
   const offsetIdx = params.length + 2;
-
-  const userSearchJoins = search
-    ? `LEFT JOIN "user" u ON u."id" = c."userId"
-       LEFT JOIN "profile" p ON p."userId" = c."userId"`
-    : "";
 
   const pendingRepCte = isReportedFilter
     ? `pending_rep AS (
@@ -337,7 +406,6 @@ export async function queryAdminCommentsFromDb(
          pr."firstReportedAt" AS "firstReportedAt"
        FROM "comment" c
        INNER JOIN pending_rep pr ON pr."commentId" = c."id"
-       ${userSearchJoins}
        ${whereClause}`
     : `SELECT
          c."id",
@@ -354,7 +422,6 @@ export async function queryAdminCommentsFromDb(
          NULL::text[] AS "reportReasons",
          NULL::timestamptz AS "firstReportedAt"
        FROM "comment" c
-       ${userSearchJoins}
        ${whereClause}`;
 
   const orderByPaged = isReportedFilter
@@ -365,7 +432,7 @@ export async function queryAdminCommentsFromDb(
     ? `ORDER BY pg."firstReportedAt" DESC NULLS LAST, pg."createdAt" DESC, pg."id" DESC`
     : `ORDER BY pg."createdAt" DESC, pg."id" DESC`;
 
-  const rows = await sql.query<{
+  const rows = await commentsSql.query<{
     total: number;
     id: string | null;
     animeId: string | null;
@@ -377,11 +444,6 @@ export async function queryAdminCommentsFromDb(
     createdAt: string | Date | null;
     updatedAt: string | Date | null;
     userId: string | null;
-    userName: string | null;
-    userNick: string | null;
-    userEmail: string | null;
-    userImage: string | null;
-    userRole: string | null;
     likesCount: number | null;
     dislikesCount: number | null;
     repliesCount: number | null;
@@ -444,11 +506,6 @@ export async function queryAdminCommentsFromDb(
        pg."createdAt",
        pg."updatedAt",
        pg."userId",
-       COALESCE(nullif(trim(u."name"), ''), nullif(trim(p."nick"), ''), 'Usuário') AS "userName",
-       p."nick" AS "userNick",
-       u."email" AS "userEmail",
-       COALESCE(p."avatarUrl", u."image") AS "userImage",
-       COALESCE(p."role", 'user') AS "userRole",
        COALESCE(la."likes", 0)::int AS "likesCount",
        COALESCE(la."dislikes", 0)::int AS "dislikesCount",
        COALESCE(ra."replies", 0)::int AS "repliesCount",
@@ -458,8 +515,6 @@ export async function queryAdminCommentsFromDb(
        COALESCE(pg."firstReportedAt", rep."firstReportedAt") AS "firstReportedAt"
      FROM counted cnt
      LEFT JOIN paged pg ON true
-     LEFT JOIN "user" u ON u."id" = pg."userId"
-     LEFT JOIN "profile" p ON p."userId" = pg."userId"
      LEFT JOIN like_agg la ON la."commentId" = pg."id"
      LEFT JOIN reply_agg ra ON ra."commentId" = pg."id"
      LEFT JOIN report_agg rep ON rep."commentId" = pg."id"
@@ -473,18 +528,25 @@ export async function queryAdminCommentsFromDb(
       Boolean(r.id && r.animeId && r.userId),
   );
 
-  const animeMetaMap =
+  const [animeMetaMap, authorMetaMap] =
     validRows.length > 0
-      ? await resolveAnimeMetaBatch(
-          sql,
-          validRows.map((r) => r.animeId),
-        )
-      : new Map<string, ResolvedAnimeMeta>();
+      ? await Promise.all([
+          resolveAnimeMetaBatch(
+            sql,
+            validRows.map((r) => r.animeId),
+          ),
+          resolveAuthorMetaBatch(
+            sql,
+            validRows.map((r) => r.userId),
+          ),
+        ])
+      : [new Map<string, ResolvedAnimeMeta>(), new Map<string, ResolvedAuthorMeta>()];
 
   const comments: AdminCommentItem[] = validRows.map((row) => {
+    const author = authorMetaMap.get(String(row.userId));
     const isSysAdmin = isSystemProtectedAdmin({
       userId: row.userId,
-      email: row.userEmail,
+      email: author?.email ?? null,
     });
     const rawReasons = Array.isArray(row.reportReasons)
       ? row.reportReasons
@@ -510,11 +572,11 @@ export async function queryAdminCommentsFromDb(
           ? row.updatedAt.toISOString()
           : new Date(row.updatedAt ?? 0).toISOString(),
       userId: String(row.userId),
-      userName: row.userName ? String(row.userName) : "Usuário",
-      userNick: row.userNick ? String(row.userNick) : null,
-      userEmail: row.userEmail ? String(row.userEmail) : null,
-      userImage: row.userImage ? String(row.userImage) : null,
-      userRole: row.userRole === "admin" || isSysAdmin ? "admin" : "user",
+      userName: author?.name ?? "Usuário",
+      userNick: author?.nick ?? null,
+      userEmail: author?.email ?? null,
+      userImage: author?.image ?? null,
+      userRole: author?.role === "admin" || isSysAdmin ? "admin" : "user",
       isSystemAdmin: isSysAdmin,
       likesCount: Number(row.likesCount) || 0,
       dislikesCount: Number(row.dislikesCount) || 0,
@@ -582,15 +644,22 @@ export const Route = createFileRoute("/api/admin/comments")({
             Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20),
           );
 
-          const sql = await getSql();
-          const result = await queryAdminCommentsFromDb(sql, {
-            search,
-            filter,
-            animeIdFilter,
-            userIdFilter,
-            page,
-            limit,
-          });
+          const [sql, commentsSql] = await Promise.all([
+            getSql(),
+            getCommentsSql(),
+          ]);
+          const result = await queryAdminCommentsFromDb(
+            sql,
+            {
+              search,
+              filter,
+              animeIdFilter,
+              userIdFilter,
+              page,
+              limit,
+            },
+            commentsSql,
+          );
 
           return Response.json(
             {
@@ -626,10 +695,12 @@ export interface AdminCommentsPostDeps {
   assertSameSite?: () => void;
   verifyAdmin?: typeof verifyAdminRequest;
   getSql?: typeof getSql;
+  getCommentsSql?: typeof getCommentsSql;
   deleteCommentTree?: (
-    sql: Awaited<ReturnType<typeof getSql>>,
+    sql: Awaited<ReturnType<typeof getCommentsSql>>,
     commentId: string,
     options?: {
+      coreSql?: Awaited<ReturnType<typeof getSql>>;
       del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
       token?: string;
     },
@@ -686,8 +757,8 @@ export async function handlePostAdminComments(
       );
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
-    const existing = await sql.query<{ id: string; isSpoiler: boolean }>(
+    const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
+    const existing = await commentsSql.query<{ id: string; isSpoiler: boolean }>(
       `SELECT "id", "isSpoiler" FROM "comment" WHERE "id" = $1 LIMIT 1;`,
       [commentId],
     );
@@ -700,8 +771,10 @@ export async function handlePostAdminComments(
     }
 
     if (action === "delete") {
+      const coreSql = await (deps?.getSql ?? getSql)();
       if (deps?.deleteCommentTree) {
-        await deps.deleteCommentTree(sql, commentId, {
+        await deps.deleteCommentTree(commentsSql, commentId, {
+          coreSql,
           del: deps.del,
           token: deps.token,
         });
@@ -709,7 +782,8 @@ export async function handlePostAdminComments(
         const { deleteCommentTreeAndCleanupBlobs } = await import(
           "@/lib/storage/blob-cleanup.server"
         );
-        await deleteCommentTreeAndCleanupBlobs(sql, commentId, {
+        await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
+          coreSql,
           del: deps?.del,
           token: deps?.token,
         });
@@ -723,7 +797,7 @@ export async function handlePostAdminComments(
     }
 
     if (action === "resolve_reports") {
-      await sql.query(
+      await commentsSql.query(
         `UPDATE "comment_report"
          SET
            "status" = 'resolved',
@@ -745,7 +819,7 @@ export async function handlePostAdminComments(
         ? body.isSpoiler
         : !existing[0].isSpoiler;
 
-    await sql.query(
+    await commentsSql.query(
       `UPDATE "comment"
        SET "isSpoiler" = $1, "updatedAt" = CURRENT_TIMESTAMP
        WHERE "id" = $2;`,

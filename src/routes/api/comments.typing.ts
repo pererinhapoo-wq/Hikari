@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   getTypingViewForViewer,
@@ -14,6 +15,7 @@ import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
+import { hasPlausibleHikariAuthCredential } from "@/lib/ssr-cache-policy";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -45,11 +47,14 @@ export const Route = createFileRoute("/api/comments/typing")({
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
-          const viewerUserId = apiUser?.id ?? null;
+          let viewerUserId: string | null = null;
+          if (hasPlausibleHikariAuthCredential(request.headers)) {
+            const coreSql = await getSql();
+            const apiUser = await resolveApiUser(request, coreSql);
+            viewerUserId = apiUser?.id ?? null;
+          }
 
-          const view = await getTypingViewForViewer(sql, {
+          const view = await getTypingViewForViewer(() => getCommentsSql(), {
             animeId: room.animeId,
             episodeId: room.episodeId,
             viewerUserId,
@@ -75,8 +80,8 @@ export const Route = createFileRoute("/api/comments/typing")({
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          const coreSql = await getSql();
+          const apiUser = await resolveApiUser(request, coreSql);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -85,7 +90,7 @@ export const Route = createFileRoute("/api/comments/typing")({
             );
           }
 
-          const activeBan = await getActiveUserBan(sql, apiUser.id);
+          const activeBan = await getActiveUserBan(coreSql, apiUser.id);
           if (activeBan) {
             return buildBannedCommentResponse(activeBan);
           }
@@ -109,7 +114,7 @@ export const Route = createFileRoute("/api/comments/typing")({
             );
           }
 
-          await setTypingStatus(sql, {
+          await setTypingStatus(() => getCommentsSql(), {
             animeId: room.animeId,
             episodeId: room.episodeId,
             userId: apiUser.id,

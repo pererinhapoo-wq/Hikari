@@ -2,6 +2,11 @@ import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
+import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import {
+  verifyAllDatabasesIntegrity,
+  type AllDatabasesIntegrityReport,
+} from "@/lib/db-registry";
 
 export type HealthCheckScope = "all" | "core" | "external";
 
@@ -19,6 +24,7 @@ export interface SystemHealthReport {
     sizePretty: string;
     error?: string;
   };
+  databases?: AllDatabasesIntegrityReport["databases"];
   tables: Array<{
     name: string;
     count: number;
@@ -50,16 +56,16 @@ export interface SystemHealthReport {
 }
 
 export const HEALTH_TABLE_DEFINITIONS = [
-  { name: "catalog_anime", desc: "Animes e títulos cadastrados" },
-  { name: "catalog_season", desc: "Temporadas cadastradas" },
-  { name: "catalog_episode", desc: "Episódios e players publicados" },
-  { name: "user", desc: "Contas de usuários registradas" },
-  { name: "profile", desc: "Perfis públicos e papéis administrativos" },
-  { name: "session", desc: "Sessões ativas no Better Auth" },
-  { name: "account", desc: "Contas de provedor de autenticação" },
-  { name: "comment", desc: "Comentários da comunidade" },
-  { name: "comment_report", desc: "Denúncias enviadas para moderação" },
-  { name: "admin_settings", desc: "Configurações persistidas do Hikari" },
+  { name: "catalog_anime", desc: "Animes e títulos cadastrados", database: "core" },
+  { name: "catalog_season", desc: "Temporadas cadastradas", database: "core" },
+  { name: "catalog_episode", desc: "Episódios e players publicados", database: "core" },
+  { name: "user", desc: "Contas de usuários registradas", database: "core" },
+  { name: "profile", desc: "Perfis públicos e papéis administrativos", database: "core" },
+  { name: "session", desc: "Sessões ativas no Better Auth", database: "core" },
+  { name: "account", desc: "Contas de provedor de autenticação", database: "core" },
+  { name: "comment", desc: "Comentários da comunidade", database: "comments" },
+  { name: "comment_report", desc: "Denúncias enviadas para moderação", database: "comments" },
+  { name: "admin_settings", desc: "Configurações persistidas do Hikari", database: "core" },
 ] as const;
 
 type SqlClient = Awaited<ReturnType<typeof getSql>>;
@@ -81,35 +87,40 @@ export function collectRuntimeSnapshot(): SystemHealthReport["runtime"] {
   };
 }
 
-export async function collectTableCountsWithDiagnostics(
-  sql: SqlClient,
-): Promise<SystemHealthReport["tables"]> {
-  const selectClauses = HEALTH_TABLE_DEFINITIONS.map(
-    (t) => `(SELECT COUNT(*)::text FROM "${t.name}") AS "${t.name}"`,
-  ).join(", ");
+async function collectCountsForTableGroup(
+  client: SqlClient,
+  defs: ReadonlyArray<(typeof HEALTH_TABLE_DEFINITIONS)[number]>,
+): Promise<Map<string, SystemHealthReport["tables"][number]>> {
+  const map = new Map<string, SystemHealthReport["tables"][number]>();
+  if (defs.length === 0) return map;
+
+  const selectClauses = defs
+    .map((t) => `(SELECT COUNT(*)::text FROM "${t.name}") AS "${t.name}"`)
+    .join(", ");
 
   try {
-    const [combinedRow] = await sql.query<Record<string, string>>(
+    const [combinedRow] = await client.query<Record<string, string>>(
       `SELECT ${selectClauses};`,
     );
-
     if (combinedRow) {
-      return HEALTH_TABLE_DEFINITIONS.map((t) => ({
-        name: t.name,
-        count: parseInt(combinedRow[t.name] || "0", 10),
-        description: t.desc,
-        status: "ok",
-      }));
+      for (const t of defs) {
+        map.set(t.name, {
+          name: t.name,
+          count: parseInt(combinedRow[t.name] || "0", 10),
+          description: t.desc,
+          status: "ok",
+        });
+      }
+      return map;
     }
   } catch (batchErr) {
     console.error("[health] Erro na contagem consolidada de tabelas:", batchErr);
   }
 
-  // Fallback por tabela apenas em caso de erro na query consolidada para isolar qual tabela falhou
-  return Promise.all(
-    HEALTH_TABLE_DEFINITIONS.map(async (t) => {
+  const perTable = await Promise.all(
+    defs.map(async (t) => {
       try {
-        const [r] = await sql.query<{ count: string }>(
+        const [r] = await client.query<{ count: string }>(
           `SELECT COUNT(*)::text as count FROM "${t.name}";`,
         );
         return {
@@ -131,11 +142,77 @@ export async function collectTableCountsWithDiagnostics(
       }
     }),
   );
+
+  for (const item of perTable) {
+    map.set(item.name, item);
+  }
+  return map;
 }
 
-export async function collectCoreHealthDiagnostics(sql: SqlClient): Promise<{
+export async function collectTableCountsWithDiagnostics(
+  sql: SqlClient,
+  commentsSqlOverride?: SqlClient | null,
+): Promise<SystemHealthReport["tables"]> {
+  const coreDefs = HEALTH_TABLE_DEFINITIONS.filter((t) => t.database === "core");
+  const commentDefs = HEALTH_TABLE_DEFINITIONS.filter((t) => t.database === "comments");
+
+  const corePromise = collectCountsForTableGroup(sql, coreDefs);
+
+  const commentsPromise = (async (): Promise<Map<string, SystemHealthReport["tables"][number]>> => {
+    let resolvedCommentsSql: SqlClient | null = commentsSqlOverride ?? null;
+    let commentsError: string | undefined;
+
+    if (commentsSqlOverride === undefined) {
+      if (!readCommentsDatabaseUrl()) {
+        commentsError = "DATABASE_URL_COMMENTS não configurada (zero fallback para o CORE).";
+      } else {
+        try {
+          resolvedCommentsSql = await getCommentsSql();
+        } catch (err) {
+          commentsError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (!resolvedCommentsSql) {
+      const errorMap = new Map<string, SystemHealthReport["tables"][number]>();
+      for (const t of commentDefs) {
+        errorMap.set(t.name, {
+          name: t.name,
+          count: 0,
+          description: t.desc,
+          status: "error",
+          error: commentsError || "Banco COMMENTS indisponível.",
+        });
+      }
+      return errorMap;
+    }
+
+    return collectCountsForTableGroup(resolvedCommentsSql, commentDefs);
+  })();
+
+  const [coreMap, commentsMap] = await Promise.all([corePromise, commentsPromise]);
+
+  return HEALTH_TABLE_DEFINITIONS.map((t) => {
+    const entry = coreMap.get(t.name) ?? commentsMap.get(t.name);
+    if (entry) return entry;
+    return {
+      name: t.name,
+      count: 0,
+      description: t.desc,
+      status: "error",
+      error: "Tabela não verificada.",
+    };
+  });
+}
+
+export async function collectCoreHealthDiagnostics(
+  sql: SqlClient,
+  commentsSqlOverride?: SqlClient | null,
+): Promise<{
   coreStatus: SystemHealthReport["coreStatus"];
   database: SystemHealthReport["database"];
+  databases: AllDatabasesIntegrityReport["databases"];
   tables: SystemHealthReport["tables"];
 }> {
   const timestamp = new Date().toISOString();
@@ -185,9 +262,18 @@ export async function collectCoreHealthDiagnostics(sql: SqlClient): Promise<{
       dbSizePretty = "Indisponível";
     });
 
-  const tablesPromise = collectTableCountsWithDiagnostics(sql);
+  const tablesPromise = collectTableCountsWithDiagnostics(sql, commentsSqlOverride);
+  const integrityPromise =
+    commentsSqlOverride === undefined
+      ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: timestamp, databases: [] }))
+      : Promise.resolve({ ok: true, checkedAt: timestamp, databases: [] as AllDatabasesIntegrityReport["databases"] });
 
-  const [, , tables] = await Promise.all([dbCheckPromise, dbSizePromise, tablesPromise]);
+  const [, , tables, integrity] = await Promise.all([
+    dbCheckPromise,
+    dbSizePromise,
+    tablesPromise,
+    integrityPromise,
+  ]);
   const failedTables = tables.filter((t) => t.status === "error");
 
   let coreStatus: SystemHealthReport["coreStatus"] = "healthy";
@@ -211,6 +297,7 @@ export async function collectCoreHealthDiagnostics(sql: SqlClient): Promise<{
       sizePretty: dbSizePretty,
       ...(dbError ? { error: dbError } : {}),
     },
+    databases: integrity.databases,
     tables,
   };
 }

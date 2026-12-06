@@ -59,6 +59,12 @@ export function computeTypingView(
   };
 }
 
+export type CommentsSqlOrLoader = Sql | (() => Promise<Sql>);
+
+async function resolveCommentsSql(sqlOrLoader: CommentsSqlOrLoader): Promise<Sql> {
+  return typeof sqlOrLoader === "function" ? await sqlOrLoader() : sqlOrLoader;
+}
+
 async function queryRoomTypers(
   sql: Sql,
   animeId: string,
@@ -129,7 +135,7 @@ async function queryRoomTypers(
 }
 
 export async function getTypingViewForViewer(
-  sql: Sql,
+  sqlOrLoader: CommentsSqlOrLoader,
   params: {
     animeId: string;
     episodeId: string;
@@ -141,19 +147,20 @@ export async function getTypingViewForViewer(
     return { isTyping: false, typingCount: 0, expiresInMs: 0 };
   }
 
-  // Tenta Redis primeiro (fail-open)
+  // Tenta Redis primeiro (fail-open) — evita abrir conexão no COMMENTS DB quando em cache
   const redisView = await getRedisTypingStatus(room.animeId, room.episodeId, params.viewerUserId);
   if (redisView !== null) {
     return redisView;
   }
 
-  // Fallback para Neon PostgreSQL
-  const typers = await queryRoomTypers(sql, room.animeId, room.episodeId);
+  // Fallback para Neon PostgreSQL (COMMENTS DB)
+  const commentsSql = await resolveCommentsSql(sqlOrLoader);
+  const typers = await queryRoomTypers(commentsSql, room.animeId, room.episodeId);
   return computeTypingView(typers, params.viewerUserId);
 }
 
 export async function setTypingStatus(
-  sql: Sql,
+  sqlOrLoader: CommentsSqlOrLoader,
   params: {
     animeId: string;
     episodeId: string;
@@ -168,7 +175,8 @@ export async function setTypingStatus(
   // Atualiza Redis em background/fail-open
   void setRedisTyping(room.animeId, room.episodeId, userId, active).catch(() => {});
 
-  // Atualiza Neon (fallback / fonte definitiva)
+  // Atualiza Neon (COMMENTS DB)
+  const sql = await resolveCommentsSql(sqlOrLoader);
   if (active) {
     await sql.query(
       `

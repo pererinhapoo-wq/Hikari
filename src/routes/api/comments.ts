@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isHikariAdmin } from "@/lib/auth/admin";
 import { executeCreateNotification } from "@/lib/notifications.functions";
@@ -19,10 +20,55 @@ import {
 } from "@/lib/security/adaptive-gate.server";
 import type { Sql } from "@/lib/db";
 
+async function fetchCoreCommentAuthors(
+  coreSql: Sql,
+  rawUserIds: string[],
+): Promise<Map<string, { userName: string; userImage: string | null; userNick: string | null }>> {
+  const uniqueIds = Array.from(
+    new Set(rawUserIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const map = new Map<
+    string,
+    { userName: string; userImage: string | null; userNick: string | null }
+  >();
+  if (uniqueIds.length === 0) {
+    return map;
+  }
+
+  const rawRows = await coreSql.query(
+    `
+      select
+        u."id" as "userId",
+        coalesce(p."nick", u."name", 'Usuário') as "userName",
+        u."image" as "userImage",
+        p."nick" as "userNick"
+      from "user" u
+      left join "profile" p on p."userId" = u."id"
+      where u."id" = any($1::text[])
+    `,
+    [uniqueIds],
+  );
+  const rows: any[] = Array.isArray(rawRows)
+    ? rawRows
+    : (rawRows as any)?.rows ?? [];
+
+  for (const row of rows) {
+    const uid = String(row?.userId || "").trim();
+    if (!uid) continue;
+    map.set(uid, {
+      userName: row?.userName ? String(row.userName) : "Usuário",
+      userImage: row?.userImage ? String(row.userImage) : null,
+      userNick: row?.userNick ? String(row.userNick) : null,
+    });
+  }
+  return map;
+}
+
 export async function handleGetComments(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getCommentsSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
   },
 ): Promise<Response> {
@@ -172,16 +218,17 @@ export async function handleGetComments(
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const sql = await (deps?.getSql ?? getSql)();
-          const apiUser = await resolveApiUser(request, sql);
+          const coreSql = await (deps?.getSql ?? getSql)();
+          const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
+          const apiUser = await resolveApiUser(request, coreSql);
           const currentUserId = apiUser?.id ?? null;
           const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
           const currentUserBan = currentUserId
-            ? await getActiveUserBan(sql, currentUserId).catch(() => null)
+            ? await getActiveUserBan(coreSql, currentUserId).catch(() => null)
             : null;
 
           const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
-            sql,
+            coreSql,
             animeId,
           );
           const candidateAnimeIds =
@@ -192,7 +239,7 @@ export async function handleGetComments(
 
           const resolvedEpisode = episodeId
             ? await resolveEquivalentEpisodeIdsFromDb(
-                sql,
+                coreSql,
                 candidateAnimeIds,
                 episodeId,
               )
@@ -204,7 +251,7 @@ export async function handleGetComments(
             ? new Set(candidateEpisodeIds)
             : null;
 
-          // 1. Contagens totais (todos os comentários vs comentários principais)
+          // 1. Contagens totais no COMMENTS DB
           const countParams: unknown[] = [candidateAnimeIds];
           let countSql = `
             select
@@ -218,7 +265,7 @@ export async function handleGetComments(
             countSql += ' and c."episodeId" = any($2::text[])';
             countParams.push(candidateEpisodeIds);
           }
-          const countRows: any[] = (await sql.query(countSql, countParams)) as any[];
+          const countRows: any[] = (await commentsSql.query(countSql, countParams)) as any[];
           const totalCount = Number(countRows[0]?.totalCount) || 0;
           const totalRoots = Number(countRows[0]?.totalRoots) || 0;
           const serverTime = countRows[0]?.serverTime
@@ -247,7 +294,7 @@ export async function handleGetComments(
               where "parentId" is null or "depth" > 500
               limit 1
             `;
-            const targetCheckRows: any[] = (await sql.query(targetChainSql, [targetCommentId])) as any[];
+            const targetCheckRows: any[] = (await commentsSql.query(targetChainSql, [targetCommentId])) as any[];
             const rootCandidate = targetCheckRows[0];
             if (rootCandidate && (Number(rootCandidate.depth) || 0) > 500) {
               return Response.json(
@@ -355,7 +402,7 @@ export async function handleGetComments(
             `;
           }
 
-          const rootResult: any[] = (await sql.query(rootSelectionSql, rootParams)) as any[];
+          const rootResult: any[] = (await commentsSql.query(rootSelectionSql, rootParams)) as any[];
           const hasMore = sortBy === "highlight" ? false : rootResult.length > limit;
           const pagedRoots =
             sortBy === "highlight"
@@ -483,9 +530,6 @@ export async function handleGetComments(
               th."updatedAtIso",
               th."userId",
               th."depth",
-              coalesce(p."nick", u."name", 'Usuário') as "userName",
-              u."image" as "userImage",
-              p."nick" as "userNick",
               coalesce(lc."likes", 0)::int as "likes",
               coalesce(lc."dislikes", 0)::int as "dislikes",
               case
@@ -503,8 +547,6 @@ export async function handleGetComments(
                 else null
               end as "userReaction"
             from thread_hierarchy th
-            left join "user" u on u."id" = th."userId"
-            left join "profile" p on p."userId" = th."userId"
             left join like_counts lc on lc."commentId" = th."id"
             left join "comment_like" my_cl
               on my_cl."commentId" = th."id"
@@ -513,7 +555,7 @@ export async function handleGetComments(
             order by th."root_order" asc, th."createdAt" asc
           `;
 
-          const rawRows = await sql.query(threadHierarchySql, [allRootIds, currentUserId]);
+          const rawRows = await commentsSql.query(threadHierarchySql, [allRootIds, currentUserId]);
           const rows: any[] = Array.isArray(rawRows)
             ? rawRows
             : (rawRows as any)?.rows ?? [];
@@ -537,37 +579,46 @@ export async function handleGetComments(
             );
           }
 
-          const comments = rows.map((row) => ({
-            id: String(row.id),
-            animeId: String(row.animeId),
-            episodeId: String(row.episodeId),
-            content: String(row.content ?? ""),
-            imageUrl: row.imageUrl ? String(row.imageUrl) : null,
-            parentId: row.parentId ? String(row.parentId) : null,
-            isSpoiler: Boolean(row.isSpoiler),
-            createdAt: row.createdAtIso
-              ? String(row.createdAtIso)
-              : row.createdAt instanceof Date
-                ? row.createdAt.toISOString()
-                : new Date(row.createdAt).toISOString(),
-            updatedAt: row.updatedAtIso
-              ? String(row.updatedAtIso)
-              : row.updatedAt instanceof Date
-                ? row.updatedAt.toISOString()
-                : new Date(row.updatedAt).toISOString(),
-            userId: String(row.userId),
-            userName: row.userName ? String(row.userName) : "Usuário",
-            userImage: row.userImage ? String(row.userImage) : null,
-            userNick: row.userNick ? String(row.userNick) : null,
-            likes: Number(row.likes) || 0,
-            dislikes: Number(row.dislikes) || 0,
-            liked: Boolean(row.liked),
-            disliked: Boolean(row.disliked),
-            userReaction:
-              row.userReaction === "like" || row.userReaction === "dislike"
-                ? row.userReaction
-                : null,
-          }));
+          const authorIds = rows
+            .map((row) => String(row?.userId || "").trim())
+            .filter(Boolean);
+          const authorsMap = await fetchCoreCommentAuthors(coreSql, authorIds);
+
+          const comments = rows.map((row) => {
+            const uid = String(row.userId);
+            const author = authorsMap.get(uid);
+            return {
+              id: String(row.id),
+              animeId: String(row.animeId),
+              episodeId: String(row.episodeId),
+              content: String(row.content ?? ""),
+              imageUrl: row.imageUrl ? String(row.imageUrl) : null,
+              parentId: row.parentId ? String(row.parentId) : null,
+              isSpoiler: Boolean(row.isSpoiler),
+              createdAt: row.createdAtIso
+                ? String(row.createdAtIso)
+                : row.createdAt instanceof Date
+                  ? row.createdAt.toISOString()
+                  : new Date(row.createdAt).toISOString(),
+              updatedAt: row.updatedAtIso
+                ? String(row.updatedAtIso)
+                : row.updatedAt instanceof Date
+                  ? row.updatedAt.toISOString()
+                  : new Date(row.updatedAt).toISOString(),
+              userId: uid,
+              userName: author?.userName ?? "Usuário",
+              userImage: author?.userImage ?? null,
+              userNick: author?.userNick ?? null,
+              likes: Number(row.likes) || 0,
+              dislikes: Number(row.dislikes) || 0,
+              liked: Boolean(row.liked),
+              disliked: Boolean(row.disliked),
+              userReaction:
+                row.userReaction === "like" || row.userReaction === "dislike"
+                  ? row.userReaction
+                  : null,
+            };
+          });
 
           return Response.json(
             {
@@ -625,14 +676,16 @@ export async function handleGetComments(
         }
 }
 
-export const Route = createFileRoute("/api/comments")({
-  server: {
-    handlers: {
-      GET: async ({ request }) => handleGetComments(request),
-
-      POST: async ({ request }) => {
+export async function handlePostComments(
+  request: Request,
+  deps?: {
+    getSql?: () => Promise<Sql>;
+    getCommentsSql?: () => Promise<Sql>;
+    evaluateGate?: typeof evaluateAdaptiveGate;
+  },
+): Promise<Response> {
         try {
-          const gate = await evaluateAdaptiveGate({
+          const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
             request,
             scope: "comments_write",
           });
@@ -640,8 +693,9 @@ export const Route = createFileRoute("/api/comments")({
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const sql = await getSql();
-          const apiUser = await resolveApiUser(request, sql);
+          const coreSql = await (deps?.getSql ?? getSql)();
+          const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
+          const apiUser = await resolveApiUser(request, coreSql);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -650,7 +704,7 @@ export const Route = createFileRoute("/api/comments")({
             );
           }
 
-          const activeBan = await getActiveUserBan(sql, apiUser.id);
+          const activeBan = await getActiveUserBan(coreSql, apiUser.id);
           if (activeBan) {
             return buildBannedCommentResponse(activeBan);
           }
@@ -716,7 +770,7 @@ export const Route = createFileRoute("/api/comments")({
           }
 
           const resolvedPostAnime = await resolveAnimeCandidateIdsFromDb(
-            sql,
+            coreSql,
             animeId,
           );
           const targetAnimeId = resolvedPostAnime.canonicalId || animeId;
@@ -730,7 +784,7 @@ export const Route = createFileRoute("/api/comments")({
             episodeId === "anime"
               ? { canonicalEpisodeId: "anime", candidateEpisodeIds: ["anime"] }
               : await resolveEquivalentEpisodeIdsFromDb(
-                  sql,
+                  coreSql,
                   postAnimeCandidates,
                   episodeId,
                 );
@@ -738,10 +792,10 @@ export const Route = createFileRoute("/api/comments")({
             resolvedPostEp.canonicalEpisodeId || episodeId;
           const postEpIdSet = new Set(resolvedPostEp.candidateEpisodeIds);
 
-          // Validação do comentário pai se for uma resposta
+          // Validação do comentário pai no COMMENTS DB se for uma resposta
           let parentAuthorId: string | null = null;
           if (parentId) {
-            const parentCheck = await sql.query(
+            const parentCheck = await commentsSql.query(
               `
                 select "id", "userId", "animeId", "episodeId"
                 from "comment"
@@ -778,9 +832,9 @@ export const Route = createFileRoute("/api/comments")({
 
             parentAuthorId = parent.userId ? String(parent.userId) : null;
 
-            // Bloqueio mútuo: impede resposta se houver bloqueio em qualquer direção
+            // Bloqueio mútuo (CORE DB): impede resposta se houver bloqueio em qualquer direção
             if (parentAuthorId && parentAuthorId !== apiUser.id) {
-              const blockCheck = await sql.query(
+              const blockCheck = await coreSql.query(
                 `
                   select 1 from "user_block"
                   where ("blockerId" = $1 and "blockedId" = $2)
@@ -807,7 +861,7 @@ export const Route = createFileRoute("/api/comments")({
 
           const commentId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
-          await sql.query(
+          await commentsSql.query(
             `
               insert into "comment" (
                 "id",
@@ -834,7 +888,7 @@ export const Route = createFileRoute("/api/comments")({
             ],
           );
 
-          await setTypingStatus(sql, {
+          await setTypingStatus(async () => commentsSql, {
             animeId: targetAnimeId,
             episodeId: targetEpisodeId,
             userId: apiUser.id,
@@ -843,8 +897,8 @@ export const Route = createFileRoute("/api/comments")({
 
           void bumpRedisRoomVersion(targetAnimeId, targetEpisodeId);
 
-          // Busca perfil para obter o nick
-          const profileCheck = await sql.query(
+          // Busca perfil no CORE DB para obter o nick
+          const profileCheck = await coreSql.query(
             `
               select p."nick"
               from "profile" p
@@ -862,11 +916,11 @@ export const Route = createFileRoute("/api/comments")({
 
           const resolvedAuthorName = userNick || apiUser.name || "Usuário";
 
-          // Gera notificação para o autor do comentário respondido (nunca auto-notificação)
+          // Gera notificação no CORE DB para o autor do comentário respondido (nunca auto-notificação)
           if (parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
-              await executeCreateNotification(sql, {
+              await executeCreateNotification(coreSql, {
                 userId: parentAuthorId,
                 actorId: apiUser.id,
                 type: "comment_reply",
@@ -896,7 +950,7 @@ export const Route = createFileRoute("/api/comments")({
 
             if (mentionedNicks.length > 0) {
               try {
-                const mentionedResult = await sql.query(
+                const mentionedResult = await coreSql.query(
                   `
                     select distinct p."userId"
                     from "profile" p
@@ -951,7 +1005,7 @@ export const Route = createFileRoute("/api/comments")({
                     paramIndex += 8;
                   }
 
-                  await sql.query(
+                  await coreSql.query(
                     `
                       insert into "notification" (
                         "id",
@@ -1021,7 +1075,13 @@ export const Route = createFileRoute("/api/comments")({
             { status: 500 },
           );
         }
-      },
+}
+
+export const Route = createFileRoute("/api/comments")({
+  server: {
+    handlers: {
+      GET: async ({ request }) => handleGetComments(request),
+      POST: async ({ request }) => handlePostComments(request),
     },
   },
 });

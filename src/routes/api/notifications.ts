@@ -10,6 +10,7 @@ import {
   executeDeleteAllNotifications,
   executeCreateNotification,
 } from "@/lib/notifications.functions";
+import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import type { Sql } from "@/lib/db";
 
 async function seedInitialDevNotifications(sql: Sql, targetUser: string) {
@@ -44,15 +45,21 @@ async function seedInitialDevNotifications(sql: Sql, targetUser: string) {
       });
     }
 
+    if (!readCommentsDatabaseUrl()) {
+      return;
+    }
+
+    const commentsSql = await getCommentsSql();
+
     // 2. Comment & Reply
     const commentId = `seed_cmt_${targetUser}_1`;
     const replyId = `seed_rep_${targetUser}_1`;
-    await sql`
+    await commentsSql`
       insert into "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt")
       values (${commentId}, ${targetUser}, 'solo-leveling', 'ep-1', 'A animação da transformação e os efeitos sonoros ficaram espetaculares!', current_timestamp)
       on conflict ("id") do nothing
     `;
-    await sql`
+    await commentsSql`
       insert into "comment" ("id", "userId", "parentId", "animeId", "episodeId", "content", "createdAt")
       values (${replyId}, ${actors[0].id}, ${commentId}, 'solo-leveling', 'ep-1', 'Concordo plenamente! A trilha sonora dessa cena também arrepiou.', current_timestamp)
       on conflict ("id") do nothing
@@ -69,13 +76,13 @@ async function seedInitialDevNotifications(sql: Sql, targetUser: string) {
 
     // 3. Likes on comment
     const commentId2 = `seed_cmt_${targetUser}_2`;
-    await sql`
+    await commentsSql`
       insert into "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt")
       values (${commentId2}, ${targetUser}, 'frieren', 'ep-4', 'Que obra de arte sensível e que direção de arte impecável.', current_timestamp)
       on conflict ("id") do nothing
     `;
     for (let i = 1; i <= 3; i++) {
-      await sql`
+      await commentsSql`
         insert into "comment_like" ("id", "commentId", "userId", "type", "createdAt")
         values (${`like_${i}_${commentId2}`}, ${commentId2}, ${actors[i].id}, 'like', current_timestamp)
         on conflict ("id") do nothing

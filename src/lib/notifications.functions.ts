@@ -3,6 +3,7 @@ import { z } from "zod";
 
 import { authMiddleware } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
+import { getCommentsSql } from "@/lib/comments-db";
 import { getSocialSql } from "@/lib/social-db";
 import {
   getBlockedUserIds,
@@ -455,12 +456,14 @@ async function reconcileUserBanOnNotificationRead(sql: Sql, userId: string): Pro
 
 /**
  * Consulta lista de notificações do usuário com suporte a paginação e isolamento.
+ * Isola consultas de `"comment"` e `"comment_like"` no banco COMMENTS sem joins entre bancos.
  */
 export async function executeGetNotifications(
   sql: Sql,
   userId: string,
   params?: GetNotificationsParams,
   socialSqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
 ): Promise<GetNotificationsResult> {
   await reconcileUserBanOnNotificationRead(sql, userId);
 
@@ -468,10 +471,15 @@ export async function executeGetNotifications(
   const offset = Math.max(0, Number(params?.offset ?? 0));
   const filter = params?.filter === "unread" ? "unread" : "all";
 
-  // Consulta otimizada com índices compostos, filtrando bloqueios mútuos e recursos válidos
-  const rows: RawNotificationRow[] = await sql<RawNotificationRow>`
-    with target_notifications as (
-      select n.*
+  // 1. Busca metadados leves das notificações no CORE (sem tocar em "comment" ou "comment_like")
+  const [candidateRows, unreadCandidateRows] = await Promise.all([
+    sql<{
+      id: string;
+      type: string;
+      read: boolean;
+      commentId: string | null;
+    }>`
+      select n."id", n."type", n."read", n."commentId"
       from "notification" n
       where n."userId" = ${userId}
         and (${filter} = 'all' or n."read" = false)
@@ -483,176 +491,318 @@ export async function executeGetNotifications(
                or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
           )
         )
-        and (
-          n."commentId" is null
-          or exists (
-            select 1 from "comment" c
-            where c."id" = n."commentId"
-          )
-        )
-        and (
-          n."type" <> 'comment_like'
-          or (
-            n."commentId" is not null
-            and exists (
-              select 1 from "comment_like" cl
-              where cl."commentId" = n."commentId"
-                and (cl."type" = 'like' or cl."type" is null)
-                and cl."userId" <> n."userId"
-            )
-          )
-        )
       order by n."createdAt" desc, n."id" desc
-      limit ${limit + 1}
-      offset ${offset}
+    `,
+    filter === "unread"
+      ? Promise.resolve<
+          Array<{ id: string; type: string; read: boolean; commentId: string | null }>
+        >([])
+      : sql<{
+          id: string;
+          type: string;
+          read: boolean;
+          commentId: string | null;
+        }>`
+          select n."id", n."type", n."read", n."commentId"
+          from "notification" n
+          where n."userId" = ${userId}
+            and n."read" = false
+            and (
+              n."actorId" is null
+              or not exists (
+                select 1 from "user_block" ub
+                where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
+                   or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
+              )
+            )
+          order by n."createdAt" desc, n."id" desc
+        `,
+  ]);
+
+  const allCheckedPool = filter === "unread" ? candidateRows : [...candidateRows, ...unreadCandidateRows];
+  const allReferencedCommentIds = Array.from(
+    new Set(
+      allCheckedPool
+        .map((r) => (r.commentId ? String(r.commentId) : ""))
+        .filter(Boolean),
     ),
-    like_counts as (
+  );
+  const allLikeCommentIds = Array.from(
+    new Set(
+      allCheckedPool
+        .filter((r) => r.type === "comment_like" && Boolean(r.commentId))
+        .map((r) => String(r.commentId)),
+    ),
+  );
+
+  let commentsSql: Sql | null = commentsSqlOverride ?? null;
+  const existingCommentIds = new Set<string>();
+  const commentLikesCountMap = new Map<string, number>();
+
+  if (allReferencedCommentIds.length > 0) {
+    commentsSql = commentsSql ?? (await getCommentsSql());
+    const [existingRows, likeCountRows] = await Promise.all([
+      commentsSql<{ id: string }>`
+        select c."id"
+        from "comment" c
+        where c."id" = any(${allReferencedCommentIds}::text[])
+      `,
+      allLikeCommentIds.length > 0
+        ? commentsSql<{ commentId: string; likesCount: number }>`
+            select
+              cl."commentId",
+              count(*)::int as "likesCount"
+            from "comment_like" cl
+            where (cl."type" = 'like' or cl."type" is null)
+              and cl."userId" <> ${userId}
+              and cl."commentId" = any(${allLikeCommentIds}::text[])
+            group by cl."commentId"
+          `
+        : Promise.resolve<Array<{ commentId: string; likesCount: number }>>([]),
+    ]);
+
+    for (const r of existingRows) {
+      if (r?.id) existingCommentIds.add(String(r.id));
+    }
+    for (const r of likeCountRows) {
+      if (r?.commentId) {
+        commentLikesCountMap.set(String(r.commentId), Number(r.likesCount ?? 0) || 0);
+      }
+    }
+  }
+
+  const isNotificationCandidateValid = (r: {
+    type: string;
+    commentId: string | null;
+  }): boolean => {
+    if (r.commentId && !existingCommentIds.has(String(r.commentId))) {
+      return false;
+    }
+    if (r.type === "comment_like") {
+      if (!r.commentId) return false;
+      return (commentLikesCountMap.get(String(r.commentId)) ?? 0) > 0;
+    }
+    return true;
+  };
+
+  const validCandidates = candidateRows.filter(isNotificationCandidateValid);
+  const validUnreadCandidates =
+    filter === "unread"
+      ? validCandidates
+      : unreadCandidateRows.filter(isNotificationCandidateValid);
+
+  const totalCount = validCandidates.length;
+  const unreadCount = validUnreadCandidates.length;
+  const slicedCandidates = validCandidates.slice(offset, offset + limit + 1);
+  const hasMore = slicedCandidates.length > limit;
+  const pageCandidates = hasMore ? slicedCandidates.slice(0, limit) : slicedCandidates;
+  const pageIds = pageCandidates.map((r) => String(r.id));
+
+  // 2. Busca detalhes das notificações e atores da página atual apenas no CORE
+  type CoreNotificationPageRow = {
+    id: string;
+    type: string;
+    message: string;
+    read: boolean;
+    createdAt: string;
+    actorId: string | null;
+    actorName: string | null;
+    actorNick: string | null;
+    actorImage: string | null;
+    commentId: string | null;
+    animeId: string | null;
+    episodeId: string | null;
+  };
+
+  const corePageRows: CoreNotificationPageRow[] =
+    pageIds.length > 0
+      ? await sql<CoreNotificationPageRow>`
+          select
+            n."id",
+            n."type",
+            n."message",
+            n."read",
+            to_char(n."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAt",
+            n."actorId",
+            case
+              when n."actorId" is not null then coalesce(
+                nullif(trim(p."displayName"), ''),
+                nullif(trim(p."nick"), ''),
+                nullif(trim(u."name"), ''),
+                'Usuário'
+              )
+              else null
+            end as "actorName",
+            p."nick" as "actorNick",
+            coalesce(p."avatarUrl", u."image") as "actorImage",
+            n."commentId",
+            nullif(trim(n."animeId"), '') as "animeId",
+            nullif(trim(n."episodeId"), '') as "episodeId"
+          from "notification" n
+          left join "user" u on u."id" = n."actorId"
+          left join "profile" p on p."userId" = n."actorId"
+          where n."id" = any(${pageIds}::text[])
+          order by n."createdAt" desc, n."id" desc
+        `
+      : [];
+
+  // 3. Hidrata comentários/respostas e curtidores da página atual no COMMENTS DB
+  const pageCommentIds = Array.from(
+    new Set(
+      corePageRows
+        .map((r) => (r.commentId ? String(r.commentId) : ""))
+        .filter(Boolean),
+    ),
+  );
+  const pageLikeCommentIds = Array.from(
+    new Set(
+      corePageRows
+        .filter((r) => r.type === "comment_like" && Boolean(r.commentId))
+        .map((r) => String(r.commentId)),
+    ),
+  );
+
+  type CommentPageMetaRow = {
+    id: string;
+    animeId: string | null;
+    episodeId: string | null;
+    content: string | null;
+    imageUrl: string | null;
+    isSpoiler: boolean | null;
+    parentId: string | null;
+    parentContent: string | null;
+    parentImageUrl: string | null;
+    parentIsSpoiler: boolean | null;
+    parentUserId: string | null;
+  };
+
+  const commentMetaById = new Map<string, CommentPageMetaRow>();
+  const likerIdsByCommentId = new Map<string, string[]>();
+  const coreUserLookupIds = new Set<string>();
+
+  if (pageCommentIds.length > 0) {
+    const resolvedCommentsSql = commentsSql ?? (await getCommentsSql());
+    const [commentRows, likeActorRows] = await Promise.all([
+      resolvedCommentsSql<CommentPageMetaRow>`
+        select
+          c."id",
+          nullif(trim(c."animeId"), '') as "animeId",
+          nullif(trim(c."episodeId"), '') as "episodeId",
+          c."content",
+          c."imageUrl",
+          coalesce(c."isSpoiler", false) as "isSpoiler",
+          c."parentId",
+          pc."content" as "parentContent",
+          pc."imageUrl" as "parentImageUrl",
+          coalesce(pc."isSpoiler", false) as "parentIsSpoiler",
+          pc."userId" as "parentUserId"
+        from "comment" c
+        left join "comment" pc on pc."id" = c."parentId"
+        where c."id" = any(${pageCommentIds}::text[])
+      `,
+      pageLikeCommentIds.length > 0
+        ? resolvedCommentsSql<{ commentId: string; userId: string }>`
+            select
+              cl."commentId",
+              cl."userId"
+            from "comment_like" cl
+            where cl."userId" <> ${userId}
+              and (cl."type" = 'like' or cl."type" is null)
+              and cl."commentId" = any(${pageLikeCommentIds}::text[])
+            order by cl."createdAt" desc
+          `
+        : Promise.resolve<Array<{ commentId: string; userId: string }>>([]),
+    ]);
+
+    for (const cRow of commentRows) {
+      commentMetaById.set(String(cRow.id), cRow);
+      if (cRow.parentUserId) {
+        coreUserLookupIds.add(String(cRow.parentUserId));
+      }
+    }
+
+    for (const lRow of likeActorRows) {
+      const cid = String(lRow.commentId);
+      const uid = String(lRow.userId);
+      const list = likerIdsByCommentId.get(cid) ?? [];
+      if (list.length < 5 && !list.includes(uid)) {
+        list.push(uid);
+        likerIdsByCommentId.set(cid, list);
+        coreUserLookupIds.add(uid);
+      }
+    }
+  }
+
+  // 4. Hidrata nomes/avatares de autores pai e curtidores em lote no CORE
+  const coreUserById = new Map<
+    string,
+    { id: string; name: string | null; nick: string | null; image: string | null }
+  >();
+  if (coreUserLookupIds.size > 0) {
+    const userRows = await sql<{
+      id: string;
+      name: string | null;
+      nick: string | null;
+      image: string | null;
+    }>`
       select
-        cl."commentId",
-        count(*)::int as "likesCount"
-      from "comment_like" cl
-      where (cl."type" = 'like' or cl."type" is null)
-        and cl."userId" <> ${userId}
-        and cl."commentId" in (
-          select distinct tn."commentId"
-          from target_notifications tn
-          where tn."type" = 'comment_like'
-            and tn."commentId" is not null
-        )
-      group by cl."commentId"
-    )
-    select
-      n."id",
-      n."type",
-      n."message",
-      n."read",
-      to_char(n."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAt",
-      n."actorId",
-      case
-        when n."actorId" is not null then coalesce(
+        u."id",
+        coalesce(
           nullif(trim(p."displayName"), ''),
           nullif(trim(p."nick"), ''),
           nullif(trim(u."name"), ''),
           'Usuário'
-        )
-        else null
-      end as "actorName",
-      p."nick" as "actorNick",
-      coalesce(p."avatarUrl", u."image") as "actorImage",
-      n."commentId",
-      coalesce(
-        nullif(trim(n."animeId"), ''),
-        nullif(trim(c."animeId"), '')
-      ) as "animeId",
-      coalesce(
-        nullif(trim(n."episodeId"), ''),
-        nullif(trim(c."episodeId"), '')
-      ) as "episodeId",
-      c."content" as "commentContent",
-      c."imageUrl" as "commentImageUrl",
-      coalesce(c."isSpoiler", false) as "commentIsSpoiler",
-      c."parentId" as "parentCommentId",
-      pc."content" as "parentCommentContent",
-      pc."imageUrl" as "parentCommentImageUrl",
-      coalesce(pc."isSpoiler", false) as "parentCommentIsSpoiler",
-      case
-        when pc."userId" is not null then coalesce(
-          nullif(trim(pp."displayName"), ''),
-          nullif(trim(pp."nick"), ''),
-          nullif(trim(pu."name"), ''),
-          'Usuário'
-        )
-        else null
-      end as "parentCommentAuthorName",
-      case
-        when n."type" = 'comment_like' and n."commentId" is not null then coalesce(lc."likesCount", 0)::int
-        else 0
-      end as "commentLikes"
-    from target_notifications n
-    left join like_counts lc on lc."commentId" = n."commentId"
-    left join "user" u on u."id" = n."actorId"
-    left join "profile" p on p."userId" = n."actorId"
-    left join "comment" c on c."id" = n."commentId"
-    left join "comment" pc on pc."id" = c."parentId"
-    left join "user" pu on pu."id" = pc."userId"
-    left join "profile" pp on pp."userId" = pc."userId"
-    order by n."createdAt" desc, n."id" desc
-  `;
+        ) as "name",
+        p."nick",
+        coalesce(p."avatarUrl", u."image") as "image"
+      from "user" u
+      left join "profile" p on p."userId" = u."id"
+      where u."id" = any(${Array.from(coreUserLookupIds)}::text[])
+    `;
+    for (const u of userRows) {
+      coreUserById.set(String(u.id), {
+        id: String(u.id),
+        name: u.name ? String(u.name) : null,
+        nick: u.nick ? String(u.nick) : null,
+        image: u.image ? String(u.image) : null,
+      });
+    }
+  }
 
-  const hasMore = rows.length > limit;
-  const items = hasMore ? rows.slice(0, limit) : rows;
-
-  // Unread count em query separada, sem carregar histórico completo
-  const unreadRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "notification" n
-    where n."userId" = ${userId}
-      and n."read" = false
-      and (
-        n."actorId" is null
-        or not exists (
-          select 1 from "user_block" ub
-          where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
-             or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
-        )
-      )
-      and (
-        n."commentId" is null
-        or exists (
-          select 1 from "comment" c
-          where c."id" = n."commentId"
-        )
-      )
-      and (
-        n."type" <> 'comment_like'
-        or (
-          n."commentId" is not null
-          and exists (
-            select 1 from "comment_like" cl
-            where cl."commentId" = n."commentId"
-              and (cl."type" = 'like' or cl."type" is null)
-              and cl."userId" <> n."userId"
-          )
-        )
-      )
-  `;
-  const unreadCount = Number(unreadRows[0]?.count ?? "0") || 0;
-
-  // Total count
-  const totalRows = await sql<{ count: string }>`
-    select count(*)::text as count
-    from "notification" n
-    where n."userId" = ${userId}
-      and (${filter} = 'all' or n."read" = false)
-      and (
-        n."actorId" is null
-        or not exists (
-          select 1 from "user_block" ub
-          where (ub."blockerId" = ${userId} and ub."blockedId" = n."actorId")
-             or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
-        )
-      )
-      and (
-        n."commentId" is null
-        or exists (
-          select 1 from "comment" c
-          where c."id" = n."commentId"
-        )
-      )
-      and (
-        n."type" <> 'comment_like'
-        or (
-          n."commentId" is not null
-          and exists (
-            select 1 from "comment_like" cl
-            where cl."commentId" = n."commentId"
-              and (cl."type" = 'like' or cl."type" is null)
-              and cl."userId" <> n."userId"
-          )
-        )
-      )
-  `;
-  const totalCount = Number(totalRows[0]?.count ?? "0") || 0;
+  const items: RawNotificationRow[] = corePageRows.map((n) => {
+    const cMeta = n.commentId ? commentMetaById.get(String(n.commentId)) : undefined;
+    const parentAuthor = cMeta?.parentUserId
+      ? coreUserById.get(String(cMeta.parentUserId))
+      : undefined;
+    return {
+      id: n.id,
+      type: n.type,
+      message: n.message,
+      read: n.read,
+      createdAt: n.createdAt,
+      actorId: n.actorId,
+      actorName: n.actorName,
+      actorNick: n.actorNick,
+      actorImage: n.actorImage,
+      commentId: n.commentId,
+      animeId: n.animeId || cMeta?.animeId || null,
+      episodeId: n.episodeId || cMeta?.episodeId || null,
+      commentContent: cMeta?.content ?? null,
+      commentImageUrl: cMeta?.imageUrl ?? null,
+      commentIsSpoiler: cMeta?.isSpoiler ?? null,
+      parentCommentId: cMeta?.parentId ?? null,
+      parentCommentContent: cMeta?.parentContent ?? null,
+      parentCommentImageUrl: cMeta?.parentImageUrl ?? null,
+      parentCommentIsSpoiler: cMeta?.parentIsSpoiler ?? null,
+      parentCommentAuthorName: cMeta?.parentUserId
+        ? parentAuthor?.name ?? "Usuário"
+        : null,
+      commentLikes:
+        n.type === "comment_like" && n.commentId
+          ? commentLikesCountMap.get(String(n.commentId)) ?? 0
+          : 0,
+    };
+  });
 
   // Verifica se o usuário atual já segue os atores das notificações
   const actorIds: string[] = Array.from(
@@ -683,61 +833,17 @@ export async function executeGetNotifications(
     }
   }
 
-  // Carrega avatares de likes
-  const likeCommentIds: string[] = Array.from(
-    new Set<string>(
-      items
-        .filter((r: RawNotificationRow) => r.type === "comment_like" && Boolean(r.commentId))
-        .map((r: RawNotificationRow) => String(r.commentId)),
-    ),
-  );
-
   const avatarsByCommentId = new Map<
     string,
     Array<{ id: string; name: string | null; nick: string | null; image: string | null }>
   >();
-
-  if (likeCommentIds.length > 0) {
-    const avatarRows = await sql<{
-      commentId: string;
-      id: string;
-      name: string | null;
-      nick: string | null;
-      image: string | null;
-    }>`
-      select
-        cl."commentId",
-        u."id",
-        coalesce(
-          nullif(trim(p."displayName"), ''),
-          nullif(trim(p."nick"), ''),
-          nullif(trim(u."name"), ''),
-          'Usuário'
-        ) as "name",
-        p."nick",
-        coalesce(p."avatarUrl", u."image") as "image"
-      from "comment_like" cl
-      inner join "user" u on u."id" = cl."userId"
-      left join "profile" p on p."userId" = u."id"
-      where cl."userId" <> ${userId}
-        and (cl."type" = 'like' or cl."type" is null)
-        and cl."commentId" = any(${likeCommentIds}::text[])
-      order by cl."createdAt" desc
-    `;
-
-    for (const row of avatarRows) {
-      const cid = String(row.commentId);
-      const list = avatarsByCommentId.get(cid) ?? [];
-      if (list.length < 5 && !list.some((item) => item.id === String(row.id))) {
-        list.push({
-          id: String(row.id),
-          name: row.name ? String(row.name) : null,
-          nick: row.nick ? String(row.nick) : null,
-          image: row.image ? String(row.image) : null,
-        });
-        avatarsByCommentId.set(cid, list);
-      }
-    }
+  for (const [cid, uids] of likerIdsByCommentId.entries()) {
+    avatarsByCommentId.set(
+      cid,
+      uids
+        .map((uid) => coreUserById.get(uid))
+        .filter((u): u is { id: string; name: string | null; nick: string | null; image: string | null } => Boolean(u)),
+    );
   }
 
   // Resolve metadados de anime
@@ -878,16 +984,21 @@ export async function executeGetNotifications(
 }
 
 /**
- * Consulta quantidade de notificações não lidas.
+ * Consulta quantidade de notificações não lidas sem cruzar bancos SQL.
  */
 export async function executeGetUnreadNotificationCount(
   sql: Sql,
   userId: string,
+  commentsSqlOverride?: Sql,
 ): Promise<{ unreadCount: number }> {
   await reconcileUserBanOnNotificationRead(sql, userId);
 
-  const rows = await sql<{ count: string }>`
-    select count(*)::text as count
+  const unreadCandidates = await sql<{
+    id: string;
+    type: string;
+    commentId: string | null;
+  }>`
+    select n."id", n."type", n."commentId"
     from "notification" n
     where n."userId" = ${userId}
       and n."read" = false
@@ -899,29 +1010,68 @@ export async function executeGetUnreadNotificationCount(
              or (ub."blockerId" = n."actorId" and ub."blockedId" = ${userId})
         )
       )
-      and (
-        n."commentId" is null
-        or exists (
-          select 1 from "comment" c
-          where c."id" = n."commentId"
-        )
-      )
-      and (
-        n."type" <> 'comment_like'
-        or (
-          n."commentId" is not null
-          and exists (
-            select 1 from "comment_like" cl
-            where cl."commentId" = n."commentId"
-              and (cl."type" = 'like' or cl."type" is null)
-              and cl."userId" <> n."userId"
-          )
-        )
-      )
   `;
-  return {
-    unreadCount: Number(rows[0]?.count ?? "0") || 0,
-  };
+
+  if (unreadCandidates.length === 0) {
+    return { unreadCount: 0 };
+  }
+
+  const commentIds = Array.from(
+    new Set(
+      unreadCandidates
+        .map((r) => (r.commentId ? String(r.commentId) : ""))
+        .filter(Boolean),
+    ),
+  );
+
+  if (commentIds.length === 0) {
+    return {
+      unreadCount: unreadCandidates.filter((r) => r.type !== "comment_like").length,
+    };
+  }
+
+  const likeCommentIds = Array.from(
+    new Set(
+      unreadCandidates
+        .filter((r) => r.type === "comment_like" && Boolean(r.commentId))
+        .map((r) => String(r.commentId)),
+    ),
+  );
+
+  const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  const [existingRows, activeLikeRows] = await Promise.all([
+    commentsSql<{ id: string }>`
+      select c."id"
+      from "comment" c
+      where c."id" = any(${commentIds}::text[])
+    `,
+    likeCommentIds.length > 0
+      ? commentsSql<{ commentId: string }>`
+          select distinct cl."commentId"
+          from "comment_like" cl
+          where cl."commentId" = any(${likeCommentIds}::text[])
+            and (cl."type" = 'like' or cl."type" is null)
+            and cl."userId" <> ${userId}
+        `
+      : Promise.resolve<Array<{ commentId: string }>>([]),
+  ]);
+
+  const existingSet = new Set(existingRows.map((r) => String(r.id)));
+  const activeLikeSet = new Set(activeLikeRows.map((r) => String(r.commentId)));
+
+  let unreadCount = 0;
+  for (const row of unreadCandidates) {
+    if (row.commentId && !existingSet.has(String(row.commentId))) continue;
+    if (
+      row.type === "comment_like" &&
+      (!row.commentId || !activeLikeSet.has(String(row.commentId)))
+    ) {
+      continue;
+    }
+    unreadCount += 1;
+  }
+
+  return { unreadCount };
 }
 
 /**

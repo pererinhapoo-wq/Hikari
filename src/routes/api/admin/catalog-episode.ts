@@ -149,7 +149,7 @@ function sanitizeVideoUrl(url?: string | null): string | null {
 
 export async function handlePostCatalogEpisode(
   { request }: { request: Request },
-  deps?: { assertSameSite?: () => void },
+  deps?: { assertSameSite?: () => void; commentsSql?: Sql | null },
 ): Promise<Response> {
   try {
     // 1. Validar same-site
@@ -727,6 +727,7 @@ export async function handlePostCatalogEpisode(
               canonicalId: canonicalAnimeId,
               oldIds: oldIdsToLink,
               episodeHistory: mergedAnimeHistory,
+              commentsSql: deps?.commentsSql,
             });
           }
         }
@@ -908,6 +909,7 @@ export async function handlePostCatalogEpisode(
         episodeId: effectiveId,
         seasonNumber: data.seasonNumber,
         number: data.number,
+        commentsSql: deps?.commentsSql,
       });
 
       const cacheAliasIds = [

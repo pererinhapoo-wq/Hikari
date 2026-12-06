@@ -323,11 +323,6 @@ async function createSql(
   const client = await (backend.source === "neon"
     ? createNeonSql(backend.databaseUrl!)
     : createPgliteSql());
-  import("./profile-provision.ts")
-    .then(({ provisionMissingProfiles }) => provisionMissingProfiles(client))
-    .catch((err) => {
-      console.error("[db] Background profile provisioning warning:", err);
-    });
   return client;
 }
 
