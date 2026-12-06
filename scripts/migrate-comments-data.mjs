@@ -1302,6 +1302,24 @@ export async function runCommentsDataMigration({
     // Abrir CORE com snapshot consistente REPEATABLE READ READ ONLY
     await coreClient.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
     await coreClient.query("SET LOCAL TIME ZONE 'UTC';");
+    await coreClient.query("SET LOCAL lock_timeout = '10s';");
+    await coreClient.query("SET LOCAL statement_timeout = '120s';");
+
+    try {
+      await coreClient.query(
+        `LOCK TABLE "comment", "comment_like", "comment_report", "comment_typing" IN SHARE MODE;`
+      );
+    } catch (lockErr) {
+      const code = lockErr?.code;
+      if (code === "55P03" || code === "40P01" || /lock timeout|deadlock/i.test(lockErr?.message || "")) {
+        throw new CommentsMigrationError(
+          `BLOQUEIO DE CORTE (CORE): Falha ou timeout ao adquirir SHARE locks nas tabelas CORE (SQLSTATE ${code || "TIMEOUT"}).`
+        );
+      }
+      throw new CommentsMigrationError(
+        `BLOQUEIO DE CORTE (CORE): Erro ao adquirir SHARE locks nas tabelas CORE: ${lockErr?.message || lockErr}`
+      );
+    }
 
     commentsClient = await commentsPool.connect();
 

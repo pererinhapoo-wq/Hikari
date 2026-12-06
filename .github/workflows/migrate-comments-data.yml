@@ -1,0 +1,87 @@
+name: Execute Comments Data Migration (CORE -> COMMENTS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_migration:
+        description: 'Confirme explicitamente a execução da migração real (true/false)'
+        required: true
+        type: boolean
+        default: false
+      confirmation_passphrase:
+        description: 'Digite exatamente: MIGRATE_COMMENTS_CORE_TO_COMMENTS'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-comments-data-live
+  cancel-in-progress: false
+
+jobs:
+  execute-migration:
+    name: Run Live Comments Data Migration (CORE -> COMMENTS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify Double Confirmation Inputs
+        env:
+          CONFIRM_MIGRATION: ${{ inputs.confirm_migration }}
+          CONFIRMATION_PASSPHRASE: ${{ inputs.confirmation_passphrase }}
+        shell: bash
+        run: |
+          if [[ "$CONFIRM_MIGRATION" != "true" ]]; then
+            echo "::error::Migration execution aborted: 'confirm_migration' must be true."
+            exit 1
+          fi
+          if [[ "$CONFIRMATION_PASSPHRASE" != "MIGRATE_COMMENTS_CORE_TO_COMMENTS" ]]; then
+            echo "::error::Migration execution aborted: 'confirmation_passphrase' is invalid."
+            exit 1
+          fi
+          echo "::notice::Double confirmation inputs verified successfully."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Secrets for CORE, COMMENTS, and Neon API v2 Isolation
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY_CORE: ${{ secrets.NEON_API_KEY_CORE }}
+          NEON_ORG_ID_CORE: ${{ secrets.NEON_ORG_ID_CORE }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$DATABASE_URL" ]]; then echo "::error::DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$DATABASE_URL_COMMENTS" ]]; then echo "::error::DATABASE_URL_COMMENTS secret is missing."; missing=1; fi
+          if [[ -z "$NEON_API_KEY_CORE" ]]; then echo "::error::NEON_API_KEY_CORE secret is missing."; missing=1; fi
+          if [[ -z "$NEON_ORG_ID_CORE" ]]; then echo "::error::NEON_ORG_ID_CORE secret is missing."; missing=1; fi
+          if [[ -z "$NEON_API_KEY" ]]; then echo "::error::NEON_API_KEY is missing."; missing=1; fi
+          if [[ -z "$NEON_ORG_ID" ]]; then echo "::error::NEON_ORG_ID is missing."; missing=1; fi
+          if [[ $missing -eq 1 ]]; then exit 1; fi
+          echo "::notice::All required secrets present."
+
+      - name: Run live comments data migration
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          NEON_API_KEY_CORE: ${{ secrets.NEON_API_KEY_CORE }}
+          NEON_ORG_ID_CORE: ${{ secrets.NEON_ORG_ID_CORE }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_ORG_ID: ${{ secrets.NEON_ORG_ID }}
+        shell: bash
+        run: npm run db:migrate:comments:data
