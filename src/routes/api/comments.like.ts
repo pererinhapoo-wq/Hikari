@@ -10,6 +10,11 @@ import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 
 async function resolveCoreActorDisplayName(
   coreSql: Sql,
@@ -173,6 +178,8 @@ export async function handlePostCommentLike(
         );
       }
     }
+
+    await assertCommentsWritesAllowed(coreSql);
 
     let userReaction: "like" | "dislike" | null = null;
 
@@ -455,6 +462,9 @@ export async function handlePostCommentLike(
       userReaction,
     });
   } catch (error) {
+    if (error instanceof CommentsMaintenanceBlockedError) {
+      return buildCommentsMaintenanceResponse(error);
+    }
     console.error("[api/comments/like] Erro ao registrar reação:", error);
     return Response.json(
       { error: "Não foi possível registrar a reação." },

@@ -10,6 +10,11 @@ import {
   verifyAdminRequest,
   AdminAuthError,
 } from "@/lib/auth/admin.server";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 
 type _ReportAction =
   | "resolve"
@@ -269,6 +274,9 @@ export async function handlePostAdminCommentReports(
       );
     }
 
+    const coreSql = await (deps?.getSql ?? getSql)();
+    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+
     if (action === "resolve") {
       await commentsSql.query(
         `
@@ -290,7 +298,6 @@ export async function handlePostAdminCommentReports(
     }
 
     if (action === "delete") {
-      const coreSql = await (deps?.getSql ?? getSql)();
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
           coreSql,
@@ -305,6 +312,7 @@ export async function handlePostAdminCommentReports(
           coreSql,
           del: deps?.del,
           token: deps?.token,
+          maintenancePermit,
         });
       }
 
@@ -319,6 +327,9 @@ export async function handlePostAdminCommentReports(
       { status: 400 },
     );
   } catch (error) {
+    if (error instanceof CommentsMaintenanceBlockedError) {
+      return buildCommentsMaintenanceResponse(error);
+    }
     if (error instanceof CrossSiteRequestError) {
       return Response.json({ error: error.message }, { status: error.status });
     }

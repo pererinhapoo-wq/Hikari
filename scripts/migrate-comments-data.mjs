@@ -101,7 +101,16 @@ function normalizeConnection(rawUrl, label) {
 
   const hostname = parsed.hostname.toLowerCase();
   const endpointId = extractNeonEndpointId(hostname);
-  const databaseName = parsed.pathname.replace(/^\/+/, "").toLowerCase();
+  const rawPath = parsed.pathname.replace(/^\/+/, "");
+  if (!rawPath || rawPath.includes("/")) {
+    throw new CommentsMigrationError(`BLOQUEIO: Nome do banco de dados inválido ou ausente em ${label}.`);
+  }
+  let databaseName;
+  try {
+    databaseName = decodeURIComponent(rawPath).trim().toLowerCase();
+  } catch {
+    throw new CommentsMigrationError(`BLOQUEIO: Nome do banco de dados inválido em ${label}.`);
+  }
 
   if (!endpointId) {
     throw new CommentsMigrationError(`BLOQUEIO: Hostname Neon inválido ou Endpoint ID não pôde ser extraído de ${label}.`);
@@ -141,6 +150,7 @@ export function validateCommentsMigrationConnections({ coreUrl, commentsUrl }) {
 const NEON_API_BASE_URL = "https://console.neon.tech/api/v2";
 const NEON_DEFAULT_TIMEOUT_MS = 10_000;
 const NEON_MAX_PROJECT_PAGES = 50;
+const NEON_PROJECTS_PAGE_LIMIT = 100;
 
 function createTimeoutSignal(timeoutMs) {
   if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
@@ -325,7 +335,7 @@ export async function resolveNeonEndpointIdentity(
       if (cursor) {
         url.searchParams.set("cursor", cursor);
       }
-      url.searchParams.set("limit", "100");
+      url.searchParams.set("limit", String(NEON_PROJECTS_PAGE_LIMIT));
 
       const data = await fetchNeonJson(
         url.toString(),
@@ -359,6 +369,13 @@ export async function resolveNeonEndpointIdentity(
         );
       }
 
+      const rawCursor = data.pagination?.cursor;
+      if (rawCursor !== undefined && rawCursor !== null && typeof rawCursor !== "string") {
+        throw new CommentsMigrationError(
+          `FALHA DE API NEON${scopePrefix}: Cursor de paginação inválido retornado na listagem de projetos.`
+        );
+      }
+
       if (batch.length === 0) {
         cursor = null;
         break;
@@ -373,26 +390,22 @@ export async function resolveNeonEndpointIdentity(
         projects.push(p);
       }
 
-      const nextCursor = data.pagination?.cursor;
-      if (nextCursor === undefined || nextCursor === null) {
-        cursor = null;
-      } else if (typeof nextCursor !== "string") {
-        throw new CommentsMigrationError(
-          `FALHA DE API NEON${scopePrefix}: Cursor de paginação inválido retornado na listagem de projetos.`
-        );
-      } else {
-        const cleanCursor = nextCursor.trim();
-        if (!cleanCursor) {
-          cursor = null;
-        } else {
-          if (seenCursors.has(cleanCursor)) {
-            throw new CommentsMigrationError(
-              `FALHA DE API NEON${scopePrefix}: Cursor repetido detectado na paginação de projetos (possível loop infinito).`
-            );
-          }
-          seenCursors.add(cleanCursor);
-          cursor = cleanCursor;
+      const cleanCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
+      if (!cleanCursor) {
+        if (batch.length >= NEON_PROJECTS_PAGE_LIMIT) {
+          throw new CommentsMigrationError(
+            `FALHA DE API NEON${scopePrefix}: Paginação incompleta ou ambígua — página com ${batch.length} projetos (limite ${NEON_PROJECTS_PAGE_LIMIT}) retornada sem cursor para continuar a listagem.`
+          );
         }
+        cursor = null;
+      } else {
+        if (seenCursors.has(cleanCursor)) {
+          throw new CommentsMigrationError(
+            `FALHA DE API NEON${scopePrefix}: Cursor repetido detectado na paginação de projetos (possível loop infinito).`
+          );
+        }
+        seenCursors.add(cleanCursor);
+        cursor = cleanCursor;
       }
     } while (cursor);
   } catch (err) {
@@ -471,25 +484,42 @@ export async function resolveNeonEndpointIdentity(
   return matchedEndpoint;
 }
 
-async function inspectDatabaseIdentity(client) {
+export async function inspectDatabaseIdentity(client, expectedDatabaseName, targetLabel = "BANCO") {
   let res;
   try {
     res = await client.query(`SELECT current_database() AS db_name;`);
   } catch {
     throw new CommentsMigrationError(
-      "FALHA DE IDENTIDADE: Não foi possível executar a consulta de inspeção current_database() no banco de dados."
+      `FALHA DE IDENTIDADE (${targetLabel}): Não foi possível executar a consulta de inspeção current_database() no banco de dados.`
     );
   }
 
   const row = res?.rows?.[0];
   if (!row || typeof row.db_name !== "string" || !row.db_name.trim()) {
     throw new CommentsMigrationError(
-      "FALHA DE IDENTIDADE: Identificador obrigatório 'current_database()' ausente ou inválido."
+      `FALHA DE IDENTIDADE (${targetLabel}): Identificador obrigatório 'current_database()' ausente ou inválido.`
+    );
+  }
+
+  const dbName = row.db_name.trim().toLowerCase();
+  const expected =
+    typeof expectedDatabaseName === "string" ? expectedDatabaseName.trim().toLowerCase() : "";
+
+  if (!expected) {
+    throw new CommentsMigrationError(
+      `FALHA DE IDENTIDADE (${targetLabel}): Nome lógico do banco esperado não pôde ser extraído da URL de conexão.`
+    );
+  }
+
+  if (dbName !== expected) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO DE IDENTIDADE (${targetLabel}): O banco conectado ('${dbName}') diverge do banco especificado na connection string ('${expected}').`
     );
   }
 
   return {
-    dbName: row.db_name.trim().toLowerCase(),
+    dbName,
+    expectedDatabaseName: expected,
   };
 }
 
@@ -602,8 +632,8 @@ export async function verifyDistinctDatabaseIdentities({
   }
 
   if (coreClient && commentsClient) {
-    const coreDb = await inspectDatabaseIdentity(coreClient);
-    const commentsDb = await inspectDatabaseIdentity(commentsClient);
+    const coreDb = await inspectDatabaseIdentity(coreClient, coreConn.databaseName, "CORE");
+    const commentsDb = await inspectDatabaseIdentity(commentsClient, commentsConn.databaseName, "COMMENTS");
 
     if (!coreDb.dbName || !commentsDb.dbName) {
       throw new CommentsMigrationError(
@@ -615,28 +645,175 @@ export async function verifyDistinctDatabaseIdentities({
   return { coreNeon, commentsNeon };
 }
 
+const OID_TIMESTAMP = 1114;
+const OID_TIMESTAMPTZ = 1184;
+const COMMENT_DOMAIN_TABLES = ["comment", "comment_like", "comment_report", "comment_typing"];
+
+function createTimestampPreservingPgTypes() {
+  return {
+    getTypeParser(oid, format = "text") {
+      if (format === "text" && (oid === OID_TIMESTAMP || oid === OID_TIMESTAMPTZ)) {
+        return (val) => val;
+      }
+      return pg.types.getTypeParser(oid, format);
+    },
+  };
+}
+
 function normalizeNullableString(value) {
   if (value === null || value === undefined) return null;
   return String(value);
 }
 
-function normalizeTimestampMs(value, fieldLabel) {
-  if (value === null || value === undefined) return null;
-  const ms = value instanceof Date ? value.getTime() : new Date(value).getTime();
-  if (Number.isNaN(ms)) {
+/**
+ * Política determinística de timestamps (precisão integral de microssegundos):
+ * - Valores PostgreSQL não são convertidos para Date em leitura, comparação ou transporte.
+ * - `timestamptz` é normalizado em UTC via `AT TIME ZONE 'UTC'` preservando os 6 dígitos fracionários (`US`).
+ * - `timestamp without time zone` no CORE é interpretado explicitamente segundo a política UTC (+00:00),
+ *   sem depender do timezone local do runner, do servidor ou do sistema operacional.
+ * - Qualquer string ambígua, inválida, fora do calendário ou sem fuso quando `naivePolicy === "reject"` aborta.
+ */
+export function parseTimestampToUtcMicros(value, fieldLabel, options = {}) {
+  const {
+    allowNull = false,
+    naivePolicy = "utc",
+    rejectDate = false,
+  } = options;
+
+  if (value === null || value === undefined) {
+    if (allowNull) return null;
     throw new CommentsMigrationError(
-      `FALHA DE INTEGRIDADE: Timestamp inválido encontrado no campo '${fieldLabel}'.`
+      `FALHA DE INTEGRIDADE: Timestamp obrigatório ausente no campo '${fieldLabel}'.`
     );
   }
-  return ms;
+
+  if (value instanceof Date) {
+    if (rejectDate) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Timestamp '${fieldLabel}' recebido como Date com possível perda de microssegundos.`
+      );
+    }
+    const ms = value.getTime();
+    if (!Number.isFinite(ms)) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Timestamp inválido encontrado no campo '${fieldLabel}'.`
+      );
+    }
+    return BigInt(ms) * 1000n;
+  }
+
+  if (typeof value !== "string") {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Tipo de timestamp inválido no campo '${fieldLabel}'.`
+    );
+  }
+
+  const trimmed = value.trim();
+  if (!trimmed) {
+    if (allowNull) return null;
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Timestamp vazio encontrado no campo '${fieldLabel}'.`
+    );
+  }
+
+  const match = trimmed.match(
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}(?::?\d{2}(?::?\d{2})?)?)?$/
+  );
+  if (!match) {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Formato de timestamp inválido ou ambíguo no campo '${fieldLabel}'.`
+    );
+  }
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const rawFrac = match[7] || "";
+  const tzPart = match[8] || "";
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Componentes de data/hora inválidos no campo '${fieldLabel}'.`
+    );
+  }
+
+  const probe = new Date(Date.UTC(year, month - 1, day, hour, minute, second, 0));
+  if (
+    Number.isNaN(probe.getTime()) ||
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() !== month - 1 ||
+    probe.getUTCDate() !== day ||
+    probe.getUTCHours() !== hour ||
+    probe.getUTCMinutes() !== minute ||
+    probe.getUTCSeconds() !== second
+  ) {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Data inexistente no campo '${fieldLabel}'.`
+    );
+  }
+
+  if (rawFrac.length > 6 && !/^0+$/.test(rawFrac.slice(6))) {
+    throw new CommentsMigrationError(
+      `FALHA DE INTEGRIDADE: Precisão sub-microssegundo não suportada sem perda no campo '${fieldLabel}'.`
+    );
+  }
+
+  const micros = BigInt(rawFrac.slice(0, 6).padEnd(6, "0"));
+
+  let offsetMicros = 0n;
+  if (!tzPart) {
+    if (naivePolicy === "reject") {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Timestamp sem fuso horário no campo '${fieldLabel}' não permite determinar o instante UTC com segurança.`
+      );
+    }
+    offsetMicros = 0n;
+  } else if (tzPart !== "Z" && tzPart !== "z") {
+    const tzSign = tzPart[0] === "-" ? -1n : 1n;
+    const tzDigits = tzPart.slice(1).replace(/:/g, "");
+    const tzHours = Number(tzDigits.slice(0, 2));
+    const tzMins = tzDigits.length >= 4 ? Number(tzDigits.slice(2, 4)) : 0;
+    const tzSecs = tzDigits.length === 6 ? Number(tzDigits.slice(4, 6)) : 0;
+    if (tzHours > 23 || tzMins > 59 || tzSecs > 59) {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE: Deslocamento de fuso horário inválido no campo '${fieldLabel}'.`
+      );
+    }
+    offsetMicros =
+      tzSign * (BigInt(tzHours) * 3600n + BigInt(tzMins) * 60n + BigInt(tzSecs)) * 1_000_000n;
+  }
+
+  const baseMs = BigInt(Date.UTC(year, month - 1, day, hour, minute, second, 0));
+  return baseMs * 1_000n + micros - offsetMicros;
+}
+
+export function formatUtcMicrosIso(epochMicros) {
+  if (epochMicros === null || epochMicros === undefined) return null;
+  const totalMs =
+    epochMicros >= 0n ? epochMicros / 1000n : (epochMicros - 999n) / 1000n;
+  const subMicros = Number(epochMicros - totalMs * 1000n);
+  const d = new Date(Number(totalMs));
+  if (Number.isNaN(d.getTime())) {
+    throw new CommentsMigrationError("FALHA DE INTEGRIDADE: Instante UTC fora do intervalo representável.");
+  }
+  const isoMs = d.toISOString();
+  const subStr = String(subMicros).padStart(3, "0");
+  return `${isoMs.slice(0, -1)}${subStr}Z`;
+}
+
+export function normalizeTimestampUtcIso(value, fieldLabel, options = {}) {
+  const micros = parseTimestampToUtcMicros(value, fieldLabel, options);
+  return micros === null ? null : formatUtcMicrosIso(micros);
 }
 
 function compareCommentsDeterministic(a, b) {
-  const timeA = normalizeTimestampMs(a?.createdAt, "comment.createdAt") ?? 0;
-  const timeB = normalizeTimestampMs(b?.createdAt, "comment.createdAt") ?? 0;
-  if (timeA !== timeB) {
-    return timeA - timeB;
-  }
+  const timeA = parseTimestampToUtcMicros(a?.createdAt, "comment.createdAt", { allowNull: true }) ?? 0n;
+  const timeB = parseTimestampToUtcMicros(b?.createdAt, "comment.createdAt", { allowNull: true }) ?? 0n;
+  if (timeA < timeB) return -1;
+  if (timeA > timeB) return 1;
   const idA = typeof a?.id === "string" ? a.id : "";
   const idB = typeof b?.id === "string" ? b.id : "";
   if (idA < idB) return -1;
@@ -725,7 +902,20 @@ export function sortCommentsTopologically(commentRows) {
   return ordered;
 }
 
-function areCommentsEquivalent(src, dest) {
+function getNaivePolicyForColumn(tableSchemaMap, tableName, colName) {
+  const dataType = tableSchemaMap?.get(`${tableName}.${colName}`);
+  if (dataType === "timestamp without time zone") {
+    return "utc";
+  }
+  return "reject";
+}
+
+function areCommentsEquivalent(src, dest, options = {}) {
+  const {
+    srcNaivePolicy = "utc",
+    destNaivePolicy = "reject",
+    rejectDate = true,
+  } = options;
   return (
     src.id === dest.id &&
     src.userId === dest.userId &&
@@ -735,49 +925,273 @@ function areCommentsEquivalent(src, dest) {
     normalizeNullableString(src.parentId) === normalizeNullableString(dest.parentId) &&
     Boolean(src.isSpoiler ?? false) === Boolean(dest.isSpoiler ?? false) &&
     normalizeNullableString(src.imageUrl) === normalizeNullableString(dest.imageUrl) &&
-    normalizeTimestampMs(src.createdAt, "comment.createdAt") ===
-      normalizeTimestampMs(dest.createdAt, "comment.createdAt") &&
-    normalizeTimestampMs(src.updatedAt, "comment.updatedAt") ===
-      normalizeTimestampMs(dest.updatedAt, "comment.updatedAt")
+    parseTimestampToUtcMicros(src.createdAt, "comment.createdAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.createdAt, "comment.createdAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      }) &&
+    parseTimestampToUtcMicros(src.updatedAt, "comment.updatedAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.updatedAt, "comment.updatedAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      })
   );
 }
 
-function areLikesEquivalent(src, dest) {
+function areLikesEquivalent(src, dest, options = {}) {
+  const {
+    srcNaivePolicy = "utc",
+    destNaivePolicy = "reject",
+    rejectDate = true,
+  } = options;
   return (
     src.id === dest.id &&
     src.commentId === dest.commentId &&
     src.userId === dest.userId &&
     (src.type ?? "like") === (dest.type ?? "like") &&
-    normalizeTimestampMs(src.createdAt, "comment_like.createdAt") ===
-      normalizeTimestampMs(dest.createdAt, "comment_like.createdAt")
+    parseTimestampToUtcMicros(src.createdAt, "comment_like.createdAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.createdAt, "comment_like.createdAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      })
   );
 }
 
-function areReportsEquivalent(src, dest) {
+function areReportsEquivalent(src, dest, options = {}) {
+  const {
+    srcNaivePolicy = "utc",
+    destNaivePolicy = "reject",
+    rejectDate = true,
+  } = options;
   return (
     src.id === dest.id &&
     src.commentId === dest.commentId &&
     src.userId === dest.userId &&
     src.reason === dest.reason &&
     (src.status ?? "pending") === (dest.status ?? "pending") &&
-    normalizeTimestampMs(src.resolvedAt, "comment_report.resolvedAt") ===
-      normalizeTimestampMs(dest.resolvedAt, "comment_report.resolvedAt") &&
+    parseTimestampToUtcMicros(src.resolvedAt, "comment_report.resolvedAt", {
+      allowNull: true,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.resolvedAt, "comment_report.resolvedAt", {
+        allowNull: true,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      }) &&
     normalizeNullableString(src.resolvedBy) === normalizeNullableString(dest.resolvedBy) &&
-    normalizeTimestampMs(src.createdAt, "comment_report.createdAt") ===
-      normalizeTimestampMs(dest.createdAt, "comment_report.createdAt")
+    parseTimestampToUtcMicros(src.createdAt, "comment_report.createdAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.createdAt, "comment_report.createdAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      })
   );
 }
 
-function areTypingEquivalent(src, dest) {
+function areTypingEquivalent(src, dest, options = {}) {
+  const {
+    srcNaivePolicy = "utc",
+    destNaivePolicy = "reject",
+    rejectDate = true,
+  } = options;
   return (
     src.animeId === dest.animeId &&
     src.episodeId === dest.episodeId &&
     src.userId === dest.userId &&
-    normalizeTimestampMs(src.expiresAt, "comment_typing.expiresAt") ===
-      normalizeTimestampMs(dest.expiresAt, "comment_typing.expiresAt") &&
-    normalizeTimestampMs(src.updatedAt, "comment_typing.updatedAt") ===
-      normalizeTimestampMs(dest.updatedAt, "comment_typing.updatedAt")
+    parseTimestampToUtcMicros(src.expiresAt, "comment_typing.expiresAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.expiresAt, "comment_typing.expiresAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      }) &&
+    parseTimestampToUtcMicros(src.updatedAt, "comment_typing.updatedAt", {
+      allowNull: false,
+      naivePolicy: srcNaivePolicy,
+      rejectDate,
+    }) ===
+      parseTimestampToUtcMicros(dest.updatedAt, "comment_typing.updatedAt", {
+        allowNull: false,
+        naivePolicy: destNaivePolicy,
+        rejectDate,
+      })
   );
+}
+
+async function inspectTableTimestampSchema(client, targetLabel) {
+  const expectedCols = [
+    ["comment", "createdAt"],
+    ["comment", "updatedAt"],
+    ["comment_like", "createdAt"],
+    ["comment_report", "resolvedAt"],
+    ["comment_report", "createdAt"],
+    ["comment_typing", "expiresAt"],
+    ["comment_typing", "updatedAt"],
+  ];
+  const res = await client.query(
+    `SELECT table_name, column_name, data_type, udt_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = ANY($1::text[])
+       AND column_name = ANY($2::text[]);`,
+    [COMMENT_DOMAIN_TABLES, ["createdAt", "updatedAt", "resolvedAt", "expiresAt"]]
+  );
+  const schemaMap = new Map();
+  for (const row of res?.rows || []) {
+    const key = `${row.table_name}.${row.column_name}`;
+    const dt = String(row.data_type || "").toLowerCase();
+    if (dt !== "timestamp with time zone" && dt !== "timestamp without time zone") {
+      throw new CommentsMigrationError(
+        `FALHA DE INTEGRIDADE DE SCHEMA (${targetLabel}): Tipo de coluna de timestamp não suportado em '${key}': '${dt || row.udt_name}'.`
+      );
+    }
+    schemaMap.set(key, dt);
+  }
+  if (schemaMap.size > 0) {
+    for (const [tbl, col] of expectedCols) {
+      if (!schemaMap.has(`${tbl}.${col}`)) {
+        throw new CommentsMigrationError(
+          `FALHA DE INTEGRIDADE DE SCHEMA (${targetLabel}): Coluna de timestamp obrigatória '${tbl}.${col}' ausente.`
+        );
+      }
+    }
+  }
+  return schemaMap;
+}
+
+function sqlUtcMicrosExpr(schemaMap, tableName, columnName) {
+  const dataType = schemaMap?.get(`${tableName}.${columnName}`);
+  if (dataType === "timestamp without time zone") {
+    return `to_char("${columnName}", 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "${columnName}"`;
+  }
+  return `to_char("${columnName}" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "${columnName}"`;
+}
+
+function collectEnabledBlockingTriggers(rows, { requireLockGucCheck = false } = {}) {
+  const coverageByTable = new Map(COMMENT_DOMAIN_TABLES.map((t) => [t, 0]));
+  for (const row of rows || []) {
+    const tableName = String(row.table_name || "");
+    if (!coverageByTable.has(tableName)) continue;
+    const enabled = String(row.tgenabled || "");
+    const tgtype = Number(row.tgtype || 0);
+    const procSrc = String(row.proc_src || "");
+    const isEnabled = enabled === "O" || enabled === "A";
+    const isBefore = (tgtype & 2) !== 0;
+    const raisesException = /\braise\s+exception\b/i.test(procSrc);
+    const hasMigrationLockCheck = procSrc.includes("hikari.comments_migration_lock");
+
+    if (!isEnabled || !isBefore || !raisesException) continue;
+    if (requireLockGucCheck && !hasMigrationLockCheck) continue;
+
+    coverageByTable.set(tableName, coverageByTable.get(tableName) | (tgtype & (4 | 8 | 16)));
+  }
+
+  const missingTables = [];
+  for (const [tableName, opsMask] of coverageByTable.entries()) {
+    // INSERT (4) | DELETE (8) | UPDATE (16) = 28
+    if ((opsMask & 28) !== 28) {
+      missingTables.push(tableName);
+    }
+  }
+  return missingTables;
+}
+
+async function verifyCoreWriteFreeze(coreClient) {
+  let readOnlyDefault;
+  try {
+    const roRes = await coreClient.query(`SHOW default_transaction_read_only;`);
+    const val = String(roRes?.rows?.[0]?.default_transaction_read_only || "").trim().toLowerCase();
+    readOnlyDefault = val === "on" || val === "true";
+  } catch {
+    readOnlyDefault = false;
+  }
+
+  if (readOnlyDefault) {
+    return { mode: "default_transaction_read_only" };
+  }
+
+  const trigRes = await coreClient.query(
+    `SELECT
+       c.relname AS table_name,
+       t.tgname AS trigger_name,
+       t.tgtype::int AS tgtype,
+       t.tgenabled::text AS tgenabled,
+       p.prosrc AS proc_src
+     FROM pg_trigger t
+     INNER JOIN pg_class c ON c.oid = t.tgrelid
+     INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+     INNER JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE n.nspname = 'public'
+       AND NOT t.tgisinternal
+       AND c.relname = ANY($1::text[]);`,
+    [COMMENT_DOMAIN_TABLES]
+  );
+
+  const missingTables = collectEnabledBlockingTriggers(trigRes?.rows, {
+    requireLockGucCheck: false,
+  });
+
+  if (missingTables.length > 0) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO DE CORTE (CORE): Congelamento comprovável de escritas não está ativo para as tabelas [${missingTables.join(", ")}] no banco CORE. Ative a janela de manutenção com bloqueio efetivo de escrita (gatilhos BEFORE INSERT/UPDATE/DELETE ou banco em modo somente leitura) em todos os caminhos antes de migrar.`
+    );
+  }
+
+  return { mode: "freeze_triggers" };
+}
+
+async function verifyCommentsConcurrencyProtection(commentsClient) {
+  const trigRes = await commentsClient.query(
+    `SELECT
+       c.relname AS table_name,
+       t.tgname AS trigger_name,
+       t.tgtype::int AS tgtype,
+       t.tgenabled::text AS tgenabled,
+       p.prosrc AS proc_src
+     FROM pg_trigger t
+     INNER JOIN pg_class c ON c.oid = t.tgrelid
+     INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+     INNER JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE n.nspname = 'public'
+       AND NOT t.tgisinternal
+       AND c.relname = ANY($1::text[]);`,
+    [COMMENT_DOMAIN_TABLES]
+  );
+
+  const missingTables = collectEnabledBlockingTriggers(trigRes?.rows, {
+    requireLockGucCheck: true,
+  });
+
+  if (missingTables.length > 0) {
+    throw new CommentsMigrationError(
+      `BLOQUEIO DE CONCORRÊNCIA (COMMENTS): O advisory lock ${COMMENTS_DATA_MIGRATION_LOCK_ID} não bloqueia escritores normais da aplicação. Proteção comprovável de janela de manutenção ausente para [${missingTables.join(", ")}] no destino COMMENTS (dependência operacional: ativar proteção contra escritores concorrentes no destino antes das inserções).`
+    );
+  }
+
+  return { mode: "maintenance_guard_triggers_and_exclusive_lock" };
 }
 
 function buildPairKey(commentId, userId) {
@@ -801,7 +1215,12 @@ export async function runCommentsDataMigration({
   orgId,
   dryRun = false,
   logger = console,
-  poolFactory = (url) => new pg.Pool({ connectionString: url, max: 1 }),
+  poolFactory = (url) =>
+    new pg.Pool({
+      connectionString: url,
+      max: 1,
+      types: createTimestampPreservingPgTypes(),
+    }),
   fetchImpl = fetch,
   timeoutMs,
   maxPages,
@@ -882,12 +1301,13 @@ export async function runCommentsDataMigration({
     coreClient = await corePool.connect();
     // Abrir CORE com snapshot consistente REPEATABLE READ READ ONLY
     await coreClient.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await coreClient.query("SET LOCAL TIME ZONE 'UTC';");
 
     commentsClient = await commentsPool.connect();
 
-    // Validar identidade lógica dos bancos
-    await inspectDatabaseIdentity(coreClient);
-    await inspectDatabaseIdentity(commentsClient);
+    // Validar identidade efetiva dos bancos comparando current_database() com o nome na URL
+    await inspectDatabaseIdentity(coreClient, validated.core.databaseName, "CORE");
+    await inspectDatabaseIdentity(commentsClient, validated.comments.databaseName, "COMMENTS");
 
     // 5. Modo DRY-RUN
     if (dryRun) {
@@ -914,39 +1334,95 @@ export async function runCommentsDataMigration({
     } else {
       log("[comments-data-migrate] Conectado ao CORE (REPEATABLE READ READ ONLY) e COMMENTS com sucesso (Projetos Neon distintos comprovados).");
 
-      // 6. Ler todo o snapshot consistente da origem (CORE) dentro da mesma transação REPEATABLE READ READ ONLY
+      // 6. Exigir comprovação de congelamento efetivo de escritas no CORE antes de ler os dados
+      const coreFreeze = await verifyCoreWriteFreeze(coreClient);
+      const coreTsSchema = await inspectTableTimestampSchema(coreClient, "CORE");
+
+      // Ler todo o snapshot consistente da origem (CORE) dentro da mesma transação REPEATABLE READ READ ONLY
       const commentsRes = await coreClient.query(
-        `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+        `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", ${sqlUtcMicrosExpr(coreTsSchema, "comment", "createdAt")}, ${sqlUtcMicrosExpr(coreTsSchema, "comment", "updatedAt")}
          FROM "comment";`
       );
       const likesRes = await coreClient.query(
-        `SELECT "id", "commentId", "userId", "type", "createdAt"
+        `SELECT "id", "commentId", "userId", "type", ${sqlUtcMicrosExpr(coreTsSchema, "comment_like", "createdAt")}
          FROM "comment_like"
          ORDER BY "createdAt" ASC, "id" ASC;`
       );
       const reportsRes = await coreClient.query(
-        `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+        `SELECT "id", "commentId", "userId", "reason", "status", ${sqlUtcMicrosExpr(coreTsSchema, "comment_report", "resolvedAt")}, "resolvedBy", ${sqlUtcMicrosExpr(coreTsSchema, "comment_report", "createdAt")}
          FROM "comment_report"
          ORDER BY "createdAt" ASC, "id" ASC;`
       );
       const typingRes = await coreClient.query(
-        `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+        `SELECT "animeId", "episodeId", "userId", ${sqlUtcMicrosExpr(coreTsSchema, "comment_typing", "expiresAt")}, ${sqlUtcMicrosExpr(coreTsSchema, "comment_typing", "updatedAt")}
          FROM "comment_typing"
          ORDER BY "animeId" ASC, "episodeId" ASC, "userId" ASC;`
       );
 
+      // Normalizar timestamps na origem com precisão integral de microssegundos (abortando em ambiguidade ou Date)
+      const normalizedCoreComments = commentsRes.rows.map((row) => ({
+        ...row,
+        createdAt: normalizeTimestampUtcIso(row.createdAt, "comment.createdAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment", "createdAt"),
+          rejectDate: true,
+        }),
+        updatedAt: normalizeTimestampUtcIso(row.updatedAt, "comment.updatedAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment", "updatedAt"),
+          rejectDate: true,
+        }),
+      }));
+
+      const normalizedCoreLikes = likesRes.rows.map((row) => ({
+        ...row,
+        createdAt: normalizeTimestampUtcIso(row.createdAt, "comment_like.createdAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment_like", "createdAt"),
+          rejectDate: true,
+        }),
+      }));
+
+      const normalizedCoreReports = reportsRes.rows.map((row) => ({
+        ...row,
+        resolvedAt: normalizeTimestampUtcIso(row.resolvedAt, "comment_report.resolvedAt", {
+          allowNull: true,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment_report", "resolvedAt"),
+          rejectDate: true,
+        }),
+        createdAt: normalizeTimestampUtcIso(row.createdAt, "comment_report.createdAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment_report", "createdAt"),
+          rejectDate: true,
+        }),
+      }));
+
+      const normalizedCoreTyping = typingRes.rows.map((row) => ({
+        ...row,
+        expiresAt: normalizeTimestampUtcIso(row.expiresAt, "comment_typing.expiresAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment_typing", "expiresAt"),
+          rejectDate: true,
+        }),
+        updatedAt: normalizeTimestampUtcIso(row.updatedAt, "comment_typing.updatedAt", {
+          allowNull: false,
+          naivePolicy: getNaivePolicyForColumn(coreTsSchema, "comment_typing", "updatedAt"),
+          rejectDate: true,
+        }),
+      }));
+
       // Ordenação topológica determinística e detecção de ciclos / pais inexistentes antes de escrever
-      const orderedComments = sortCommentsTopologically(commentsRes.rows);
+      const orderedComments = sortCommentsTopologically(normalizedCoreComments);
       const coreCommentsById = new Map(orderedComments.map((c) => [c.id, c]));
 
-      for (const l of likesRes.rows) {
+      for (const l of normalizedCoreLikes) {
         if (!coreCommentsById.has(l.commentId)) {
           throw new CommentsMigrationError(
             `FALHA DE INTEGRIDADE: Curtida '${l.id}' referencia comentário inexistente ('${l.commentId}') na origem.`
           );
         }
       }
-      for (const r of reportsRes.rows) {
+      for (const r of normalizedCoreReports) {
         if (!coreCommentsById.has(r.commentId)) {
           throw new CommentsMigrationError(
             `FALHA DE INTEGRIDADE: Denúncia '${r.id}' referencia comentário inexistente ('${r.commentId}') na origem.`
@@ -957,9 +1433,9 @@ export async function runCommentsDataMigration({
       const stats = {
         core: {
           comments: orderedComments.length,
-          likes: likesRes.rows.length,
-          reports: reportsRes.rows.length,
-          typing: typingRes.rows.length,
+          likes: normalizedCoreLikes.length,
+          reports: normalizedCoreReports.length,
+          typing: normalizedCoreTyping.length,
         },
         transferred: {
           comments: 0,
@@ -981,9 +1457,12 @@ export async function runCommentsDataMigration({
         },
       };
 
-      // 7. Abrir transação explícita no COMMENTS e adquirir advisory lock antes de qualquer escrita
+      // 7. Abrir transação explícita no COMMENTS, adquirir advisory lock + lock exclusivo de tabela + provar proteção contra escritores concorrentes
+      let commentsProtection = null;
       await commentsClient.query("BEGIN");
       try {
+        await commentsClient.query("SET LOCAL TIME ZONE 'UTC';");
+
         try {
           const lockRes = await commentsClient.query(
             `SELECT pg_advisory_xact_lock(${COMMENTS_DATA_MIGRATION_LOCK_ID});`
@@ -998,21 +1477,40 @@ export async function runCommentsDataMigration({
           );
         }
 
+        try {
+          await commentsClient.query(
+            `LOCK TABLE "comment", "comment_like", "comment_report", "comment_typing" IN EXCLUSIVE MODE;`
+          );
+        } catch (tableLockErr) {
+          if (tableLockErr instanceof CommentsMigrationError) throw tableLockErr;
+          throw new CommentsMigrationError(
+            "BLOQUEIO DE CONCORRÊNCIA (COMMENTS): Não foi possível adquirir LOCK TABLE IN EXCLUSIVE MODE nas tabelas de comentários."
+          );
+        }
+
+        commentsProtection = await verifyCommentsConcurrencyProtection(commentsClient);
+        await commentsClient.query(
+          `SELECT set_config('hikari.comments_migration_lock', $1, true);`,
+          [String(COMMENTS_DATA_MIGRATION_LOCK_ID)]
+        );
+
+        const commentsTsSchema = await inspectTableTimestampSchema(commentsClient, "COMMENTS");
+
         // Carregar estado atual do destino dentro da transação com lock exclusivo da migração
         const existingCommentsRes = await commentsClient.query(
-          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", ${sqlUtcMicrosExpr(commentsTsSchema, "comment", "createdAt")}, ${sqlUtcMicrosExpr(commentsTsSchema, "comment", "updatedAt")}
            FROM "comment";`
         );
         const existingLikesRes = await commentsClient.query(
-          `SELECT "id", "commentId", "userId", "type", "createdAt"
+          `SELECT "id", "commentId", "userId", "type", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_like", "createdAt")}
            FROM "comment_like";`
         );
         const existingReportsRes = await commentsClient.query(
-          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+          `SELECT "id", "commentId", "userId", "reason", "status", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_report", "resolvedAt")}, "resolvedBy", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_report", "createdAt")}
            FROM "comment_report";`
         );
         const existingTypingRes = await commentsClient.query(
-          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+          `SELECT "animeId", "episodeId", "userId", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_typing", "expiresAt")}, ${sqlUtcMicrosExpr(commentsTsSchema, "comment_typing", "updatedAt")}
            FROM "comment_typing";`
         );
 
@@ -1036,7 +1534,13 @@ export async function runCommentsDataMigration({
         for (const c of orderedComments) {
           const existing = destCommentsById.get(c.id);
           if (existing) {
-            if (!areCommentsEquivalent(c, existing)) {
+            if (
+              !areCommentsEquivalent(c, existing, {
+                srcNaivePolicy: "reject",
+                destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment", "createdAt"),
+                rejectDate: true,
+              })
+            ) {
               throw new CommentsMigrationError(
                 `CONFLITO SEMÂNTICO (comment): Registro '${c.id}' já existe no destino com conteúdo divergente.`
               );
@@ -1054,7 +1558,7 @@ export async function runCommentsDataMigration({
 
           const insertRes = await commentsClient.query(
             `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz);`,
             [
               c.id,
               c.userId,
@@ -1078,7 +1582,7 @@ export async function runCommentsDataMigration({
         }
 
         // 9. Inserção / validação semântica de comment_like (PK id + UNIQUE (commentId, userId))
-        for (const l of likesRes.rows) {
+        for (const l of normalizedCoreLikes) {
           const pairKey = buildPairKey(l.commentId, l.userId);
           const existingById = destLikesById.get(l.id);
           const existingByPair = destLikesByPair.get(pairKey);
@@ -1088,7 +1592,11 @@ export async function runCommentsDataMigration({
               !existingById ||
               !existingByPair ||
               existingById.id !== existingByPair.id ||
-              !areLikesEquivalent(l, existingById)
+              !areLikesEquivalent(l, existingById, {
+                srcNaivePolicy: "reject",
+                destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_like", "createdAt"),
+                rejectDate: true,
+              })
             ) {
               throw new CommentsMigrationError(
                 `CONFLITO SEMÂNTICO (comment_like): Conflito de chave ou conteúdo divergente para '${l.id}' (${l.commentId}, ${l.userId}).`
@@ -1106,7 +1614,7 @@ export async function runCommentsDataMigration({
 
           const insertRes = await commentsClient.query(
             `INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt")
-             VALUES ($1, $2, $3, $4, $5);`,
+             VALUES ($1, $2, $3, $4, $5::timestamptz);`,
             [l.id, l.commentId, l.userId, l.type ?? "like", l.createdAt]
           );
           if ((insertRes?.rowCount ?? 0) !== 1) {
@@ -1120,7 +1628,7 @@ export async function runCommentsDataMigration({
         }
 
         // 10. Inserção / validação semântica de comment_report (PK id + UNIQUE (commentId, userId))
-        for (const r of reportsRes.rows) {
+        for (const r of normalizedCoreReports) {
           const pairKey = buildPairKey(r.commentId, r.userId);
           const existingById = destReportsById.get(r.id);
           const existingByPair = destReportsByPair.get(pairKey);
@@ -1130,7 +1638,11 @@ export async function runCommentsDataMigration({
               !existingById ||
               !existingByPair ||
               existingById.id !== existingByPair.id ||
-              !areReportsEquivalent(r, existingById)
+              !areReportsEquivalent(r, existingById, {
+                srcNaivePolicy: "reject",
+                destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_report", "createdAt"),
+                rejectDate: true,
+              })
             ) {
               throw new CommentsMigrationError(
                 `CONFLITO SEMÂNTICO (comment_report): Conflito de chave ou conteúdo divergente para '${r.id}' (${r.commentId}, ${r.userId}).`
@@ -1148,7 +1660,7 @@ export async function runCommentsDataMigration({
 
           const insertRes = await commentsClient.query(
             `INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt")
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8);`,
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7, $8::timestamptz);`,
             [
               r.id,
               r.commentId,
@@ -1171,12 +1683,18 @@ export async function runCommentsDataMigration({
         }
 
         // 11. Inserção / validação semântica de comment_typing (PK (animeId, episodeId, userId))
-        for (const t of typingRes.rows) {
+        for (const t of normalizedCoreTyping) {
           const typingKey = buildTypingKey(t.animeId, t.episodeId, t.userId);
           const existing = destTypingByKey.get(typingKey);
 
           if (existing) {
-            if (!areTypingEquivalent(t, existing)) {
+            if (
+              !areTypingEquivalent(t, existing, {
+                srcNaivePolicy: "reject",
+                destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_typing", "expiresAt"),
+                rejectDate: true,
+              })
+            ) {
               throw new CommentsMigrationError(
                 `CONFLITO SEMÂNTICO (comment_typing): Presença já existe no destino com timestamps divergentes (${t.animeId}, ${t.episodeId}, ${t.userId}).`
               );
@@ -1187,7 +1705,7 @@ export async function runCommentsDataMigration({
 
           const insertRes = await commentsClient.query(
             `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt")
-             VALUES ($1, $2, $3, $4, $5);`,
+             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz);`,
             [t.animeId, t.episodeId, t.userId, t.expiresAt, t.updatedAt]
           );
           if ((insertRes?.rowCount ?? 0) !== 1) {
@@ -1199,21 +1717,21 @@ export async function runCommentsDataMigration({
           stats.transferred.typing += 1;
         }
 
-        // 12. Validação transacional integral ANTES do COMMIT (registro por registro e integridade referencial)
+        // 12. Validação transacional integral ANTES do COMMIT (registro por registro, microssegundos e integridade referencial)
         const verifyCommentsRes = await commentsClient.query(
-          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", "createdAt", "updatedAt"
+          `SELECT "id", "userId", "animeId", "episodeId", "content", "parentId", "isSpoiler", "imageUrl", ${sqlUtcMicrosExpr(commentsTsSchema, "comment", "createdAt")}, ${sqlUtcMicrosExpr(commentsTsSchema, "comment", "updatedAt")}
            FROM "comment";`
         );
         const verifyLikesRes = await commentsClient.query(
-          `SELECT "id", "commentId", "userId", "type", "createdAt"
+          `SELECT "id", "commentId", "userId", "type", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_like", "createdAt")}
            FROM "comment_like";`
         );
         const verifyReportsRes = await commentsClient.query(
-          `SELECT "id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt"
+          `SELECT "id", "commentId", "userId", "reason", "status", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_report", "resolvedAt")}, "resolvedBy", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_report", "createdAt")}
            FROM "comment_report";`
         );
         const verifyTypingRes = await commentsClient.query(
-          `SELECT "animeId", "episodeId", "userId", "expiresAt", "updatedAt"
+          `SELECT "animeId", "episodeId", "userId", ${sqlUtcMicrosExpr(commentsTsSchema, "comment_typing", "expiresAt")}, ${sqlUtcMicrosExpr(commentsTsSchema, "comment_typing", "updatedAt")}
            FROM "comment_typing";`
         );
 
@@ -1244,7 +1762,14 @@ export async function runCommentsDataMigration({
 
         for (const c of orderedComments) {
           const dest = verifiedCommentsById.get(c.id);
-          if (!dest || !areCommentsEquivalent(c, dest)) {
+          if (
+            !dest ||
+            !areCommentsEquivalent(c, dest, {
+              srcNaivePolicy: "reject",
+              destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment", "createdAt"),
+              rejectDate: true,
+            })
+          ) {
             throw new CommentsMigrationError(
               `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment): Comentário '${c.id}' ausente ou divergente no destino.`
             );
@@ -1260,14 +1785,18 @@ export async function runCommentsDataMigration({
           }
         }
 
-        for (const l of likesRes.rows) {
+        for (const l of normalizedCoreLikes) {
           const destById = verifiedLikesById.get(l.id);
           const destByPair = verifiedLikesByPair.get(buildPairKey(l.commentId, l.userId));
           if (
             !destById ||
             !destByPair ||
             destById.id !== destByPair.id ||
-            !areLikesEquivalent(l, destById)
+            !areLikesEquivalent(l, destById, {
+              srcNaivePolicy: "reject",
+              destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_like", "createdAt"),
+              rejectDate: true,
+            })
           ) {
             throw new CommentsMigrationError(
               `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_like): Curtida '${l.id}' ausente ou divergente no destino.`
@@ -1284,14 +1813,18 @@ export async function runCommentsDataMigration({
           }
         }
 
-        for (const r of reportsRes.rows) {
+        for (const r of normalizedCoreReports) {
           const destById = verifiedReportsById.get(r.id);
           const destByPair = verifiedReportsByPair.get(buildPairKey(r.commentId, r.userId));
           if (
             !destById ||
             !destByPair ||
             destById.id !== destByPair.id ||
-            !areReportsEquivalent(r, destById)
+            !areReportsEquivalent(r, destById, {
+              srcNaivePolicy: "reject",
+              destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_report", "createdAt"),
+              rejectDate: true,
+            })
           ) {
             throw new CommentsMigrationError(
               `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_report): Denúncia '${r.id}' ausente ou divergente no destino.`
@@ -1300,15 +1833,26 @@ export async function runCommentsDataMigration({
           stats.validated.reports += 1;
         }
 
-        for (const t of typingRes.rows) {
+        for (const t of normalizedCoreTyping) {
           const dest = verifiedTypingByKey.get(buildTypingKey(t.animeId, t.episodeId, t.userId));
-          if (!dest || !areTypingEquivalent(t, dest)) {
+          if (
+            !dest ||
+            !areTypingEquivalent(t, dest, {
+              srcNaivePolicy: "reject",
+              destNaivePolicy: getNaivePolicyForColumn(commentsTsSchema, "comment_typing", "expiresAt"),
+              rejectDate: true,
+            })
+          ) {
             throw new CommentsMigrationError(
               `FALHA DE VALIDAÇÃO PRÉ-COMMIT (comment_typing): Presença (${t.animeId}, ${t.episodeId}, ${t.userId}) ausente ou divergente no destino.`
             );
           }
           stats.validated.typing += 1;
         }
+
+        // Revalidar antes do COMMIT que as proteções de corte no CORE e concorrência no COMMENTS permaneceram ativas durante toda a janela
+        await verifyCoreWriteFreeze(coreClient);
+        commentsProtection = await verifyCommentsConcurrencyProtection(commentsClient);
 
         await commentsClient.query("COMMIT");
         log("[comments-data-migrate] Validação pré-commit e transferência confirmadas com sucesso.");
@@ -1331,6 +1875,11 @@ export async function runCommentsDataMigration({
         success: true,
         dryRun: false,
         stats,
+        protections: {
+          coreWriteFreeze: coreFreeze.mode,
+          commentsConcurrencyProtection: commentsProtection.mode,
+          advisoryLockId: COMMENTS_DATA_MIGRATION_LOCK_ID,
+        },
         validation: {
           commentsMatch: stats.validated.comments === stats.core.comments,
           likesMatch: stats.validated.likes === stats.core.likes,

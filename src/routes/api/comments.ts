@@ -18,6 +18,11 @@ import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 import type { Sql } from "@/lib/db";
 
 async function fetchCoreCommentAuthors(
@@ -682,6 +687,7 @@ export async function handlePostComments(
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
+    resolveUser?: typeof resolveApiUser;
   },
 ): Promise<Response> {
         try {
@@ -694,8 +700,10 @@ export async function handlePostComments(
           }
 
           const coreSql = await (deps?.getSql ?? getSql)();
-          const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
-          const apiUser = await resolveApiUser(request, coreSql);
+          const apiUser = await (deps?.resolveUser ?? resolveApiUser)(
+            request,
+            coreSql,
+          );
 
           if (!apiUser?.id) {
             return Response.json(
@@ -768,6 +776,9 @@ export async function handlePostComments(
               { status: 400 },
             );
           }
+
+          const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+          const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
           const resolvedPostAnime = await resolveAnimeCandidateIdsFromDb(
             coreSql,
@@ -893,6 +904,8 @@ export async function handlePostComments(
             episodeId: targetEpisodeId,
             userId: apiUser.id,
             active: false,
+            coreSql,
+            maintenancePermit,
           }).catch(() => {});
 
           void bumpRedisRoomVersion(targetAnimeId, targetEpisodeId);
@@ -1069,6 +1082,9 @@ export async function handlePostComments(
             { status: 201 },
           );
         } catch (error) {
+          if (error instanceof CommentsMaintenanceBlockedError) {
+            return buildCommentsMaintenanceResponse(error);
+          }
           console.error("[api/comments] Erro no POST:", error);
           return Response.json(
             { error: "Não foi possível publicar o comentário." },

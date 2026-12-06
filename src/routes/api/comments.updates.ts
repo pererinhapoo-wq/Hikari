@@ -164,6 +164,7 @@ export async function handleGetCommentUpdates(
             animeId,
             episodeId,
             viewerUserId: currentUserId,
+            coreSql: ensureCoreSql,
           })
         : null;
       const serverTime = new Date().toISOString();
@@ -210,6 +211,7 @@ export async function handleGetCommentUpdates(
             animeId,
             episodeId,
             viewerUserId: currentUserId,
+            coreSql: ensureCoreSql,
           })
         : Promise.resolve(null),
     ]);

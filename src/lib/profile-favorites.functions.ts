@@ -549,19 +549,14 @@ export async function assertCatalogEntityExists(
         rejectIncompatibleDirectArchived ? [] : reregResolution.mergedEpisodeHistory,
       );
 
-      let hasDuplicateOfIdCol = false;
-      try {
-        const colRows = await sql<{ column_name: string }>`
-          SELECT "column_name"
-          FROM "information_schema"."columns"
-          WHERE "table_name" = 'catalog_anime'
-            AND "column_name" = 'duplicate_of_id'
-          LIMIT 1
-        `;
-        hasDuplicateOfIdCol = colRows.length > 0;
-      } catch {
-        hasDuplicateOfIdCol = false;
-      }
+      const colRows = await sql<{ column_name: string }>`
+        SELECT "column_name"
+        FROM "information_schema"."columns"
+        WHERE "table_name" = 'catalog_anime'
+          AND "column_name" = 'duplicate_of_id'
+        LIMIT 1
+      `.catch(() => [] as Array<{ column_name: string }>);
+      const hasDuplicateOfIdCol = colRows.length > 0;
 
       const cleanDuplicateOfId =
         typeof snapIdent.duplicateOfId === "string" && snapIdent.duplicateOfId.trim()
@@ -704,42 +699,47 @@ export async function assertCatalogEntityExists(
         effectiveMatchedBy === "archived_reuse" ||
         effectiveMatchedBy === "tombstone_reuse"
       ) {
-        await sql`
-          DELETE FROM "catalog_anime_id_alias"
-          WHERE "old_id" = ${safeTargetId}
-        `;
-        const oldIdsToLink = Array.from(
-          new Set(
-            [
-              ...reregResolution.sourceOldIds,
-              !isVolatileCatalogId(cleanTargetId) && cleanTargetId !== safeTargetId
-                ? cleanTargetId
-                : "",
-            ].filter((v) => Boolean(v) && !isVolatileCatalogId(v) && v !== safeTargetId),
-          ),
-        );
-        for (const oldId of oldIdsToLink) {
-          await upsertAliasMapping(sql, {
-            oldId,
-            currentId: safeTargetId,
-            anilistId: resolvedAnilistId,
-            malId: resolvedMalId,
-            kitsuId: resolvedKitsuId,
-            titleNorm: normTitle,
-            format: snapshots?.anime?.format ?? null,
-            year: snapshots?.anime?.year ?? null,
-            isDubbed: Boolean(isDubbed),
-            episodeHistory: mergedHistory,
-            archivedAt: null,
-          });
+        if (!sql || typeof sql.transaction !== "function") {
+          throw new Error("Database driver does not support transactions required for atomic reconciliation.");
         }
-        if (oldIdsToLink.length > 0) {
-          await reconcileAnimeIdentityReferences(sql, {
-            canonicalId: safeTargetId,
-            oldIds: oldIdsToLink,
-            episodeHistory: mergedHistory,
-          });
-        }
+        await sql.transaction(async (tx) => {
+          await tx`
+            DELETE FROM "catalog_anime_id_alias"
+            WHERE "old_id" = ${safeTargetId}
+          `;
+          const oldIdsToLink = Array.from(
+            new Set(
+              [
+                ...reregResolution.sourceOldIds,
+                !isVolatileCatalogId(cleanTargetId) && cleanTargetId !== safeTargetId
+                  ? cleanTargetId
+                  : "",
+              ].filter((v) => Boolean(v) && !isVolatileCatalogId(v) && v !== safeTargetId),
+            ),
+          );
+          for (const oldId of oldIdsToLink) {
+            await upsertAliasMapping(tx, {
+              oldId,
+              currentId: safeTargetId,
+              anilistId: resolvedAnilistId,
+              malId: resolvedMalId,
+              kitsuId: resolvedKitsuId,
+              titleNorm: normTitle,
+              format: snapshots?.anime?.format ?? null,
+              year: snapshots?.anime?.year ?? null,
+              isDubbed: Boolean(isDubbed),
+              episodeHistory: mergedHistory,
+              archivedAt: null,
+            });
+          }
+          if (oldIdsToLink.length > 0) {
+            await reconcileAnimeIdentityReferences(tx, {
+              canonicalId: safeTargetId,
+              oldIds: oldIdsToLink,
+              episodeHistory: mergedHistory,
+            });
+          }
+        });
       }
 
       canonicalId = safeTargetId;
@@ -1201,7 +1201,7 @@ export async function executeAddProfileFavorite(
         message.includes("duplicate key") ||
         message.includes("já está nos seus favoritos")
       ) {
-        throw new Error("Esse item já está nos seus favoritos.");
+        throw new Error("Esse item já está nos seus favoritos.", { cause: err });
       }
       throw err;
     }

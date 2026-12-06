@@ -7,10 +7,63 @@ import {
   resolveNeonEndpointIdentity,
   extractNeonEndpointId,
   validateCommentsMigrationConnections,
+  inspectDatabaseIdentity,
+  parseTimestampToUtcMicros,
+  formatUtcMicrosIso,
+  normalizeTimestampUtcIso,
   sanitizeErrorMessage,
   sortCommentsTopologically,
   COMMENTS_DATA_MIGRATION_LOCK_ID,
 } from "./migrate-comments-data.mjs";
+
+async function enableCoreWriteFreeze(pgInstance, { tables = ["comment", "comment_like", "comment_report", "comment_typing"] } = {}) {
+  await pgInstance.exec(`
+    CREATE OR REPLACE FUNCTION hikari_comments_core_write_freeze()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      RAISE EXCEPTION 'CORE write freeze active on table %', TG_TABLE_NAME USING ERRCODE = '55000';
+    END;
+    $$;
+  `);
+
+  for (const tableName of tables) {
+    await pgInstance.exec(`
+      DROP TRIGGER IF EXISTS "hikari_core_freeze_${tableName}" ON "${tableName}";
+      CREATE TRIGGER "hikari_core_freeze_${tableName}"
+      BEFORE INSERT OR UPDATE OR DELETE ON "${tableName}"
+      FOR EACH STATEMENT
+      EXECUTE FUNCTION hikari_comments_core_write_freeze();
+    `);
+  }
+}
+
+async function enableCommentsMaintenanceGuard(pgInstance, { tables = ["comment", "comment_like", "comment_report", "comment_typing"] } = {}) {
+  await pgInstance.exec(`
+    CREATE OR REPLACE FUNCTION hikari_comments_dest_guard()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      IF COALESCE(current_setting('hikari.comments_migration_lock', true), '') <> '884192038473' THEN
+        RAISE EXCEPTION 'COMMENTS maintenance guard active on table %', TG_TABLE_NAME USING ERRCODE = '55000';
+      END IF;
+      RETURN NULL;
+    END;
+    $$;
+  `);
+
+  for (const tableName of tables) {
+    await pgInstance.exec(`
+      DROP TRIGGER IF EXISTS "hikari_dest_guard_${tableName}" ON "${tableName}";
+      CREATE TRIGGER "hikari_dest_guard_${tableName}"
+      BEFORE INSERT OR UPDATE OR DELETE ON "${tableName}"
+      FOR EACH STATEMENT
+      EXECUTE FUNCTION hikari_comments_dest_guard();
+    `);
+  }
+}
 
 function createMockPoolFactory(pgCore, pgComments) {
   return (url, role) => {
@@ -540,6 +593,9 @@ describe("Neon API v2 Verified Comments Data Migration", () => {
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
         ('c1', 'u1', 'a1', 'e1', 'existing comment', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
       `);
+
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const poolFactory = createMockPoolFactory(corePg, commentsPg);
       const fetchImpl = createMockFetch("distinct_projects");
@@ -2132,6 +2188,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
     try {
       await initFullCommentsSchema(corePg);
       await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       const spyFactory = (url, role) => {
@@ -2200,6 +2258,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         ('c-lvl2', 'u2', 'a1', 'e1', 'nivel 2', 'c-lvl1', '2026-01-01T00:00:03Z', '2026-01-01T00:00:03Z'),
         ('c-lvl1', 'u1', 'a1', 'e1', 'nivel 1', NULL, '2026-01-01T00:00:04Z', '2026-01-01T00:00:04Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const res = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
@@ -2241,6 +2301,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         ('root-ok', 'u1', 'a1', 'e1', 'ok', NULL),
         ('orphan-1', 'u2', 'a1', 'e1', 'broken', 'ghost-parent');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2290,6 +2352,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         ('c-a', 'u1', 'a1', 'e1', 'A', 'c-b'),
         ('c-b', 'u2', 'a1', 'e1', 'B', 'c-a');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2332,6 +2396,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
         ('dest-only', 'u9', 'a9', 'e9', 'preexistente valido', '2026-02-02T00:00:00.000Z', '2026-02-02T00:00:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const res = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
@@ -2369,6 +2435,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
         ('c-div', 'u1', 'a1', 'e1', 'conteudo COMMENTS diferente', '2026-02-01T10:00:00.000Z', '2026-02-01T10:00:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2411,6 +2479,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt") VALUES
         ('like-dest-other-id', 'c1', 'u2', 'dislike', '2026-02-01T10:05:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2450,6 +2520,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "createdAt") VALUES
         ('rep-1', 'c1', 'u3', 'spoiler', 'resolved', '2026-02-01T10:10:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2482,6 +2554,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
         ('a1', 'e1', 'u4', '2026-02-01T10:25:00.000Z', '2026-02-01T10:15:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2511,6 +2585,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-lock-1', 'u1', 'a1', 'e1', 'teste lock');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       const spyFactory = (url, role) => {
@@ -2569,6 +2645,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-nolock-1', 'u1', 'a1', 'e1', 'nao deve escrever');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       const lockFailFactory = (url, role) => {
@@ -2634,6 +2712,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
         ('a1', 'e1', 'u9', '2026-02-01T10:45:00.000Z', '2026-02-01T10:20:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       await assert.rejects(
         runCommentsDataMigration({
@@ -2669,6 +2749,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-pre-1', 'u1', 'a1', 'e1', 'ok');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       const spyFactory = (url, role) => {
@@ -2741,6 +2823,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
         ('a1', 'e1', 'u6', '2026-03-01T00:10:00.000Z', '2026-03-01T00:05:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const res = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
@@ -2786,6 +2870,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
         ('a1', 'e1', 'u4', '2026-03-01T00:10:00.000Z', '2026-03-01T00:04:00.000Z');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const run1 = await runCommentsDataMigration({
         ...TX_BASE_PARAMS,
@@ -2825,6 +2911,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-ro-1', 'u1', 'a1', 'e1', 'origem intacta');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       const spyFactory = (url, role) => {
@@ -2879,6 +2967,8 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
         INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
         ('c-int-1', 'u1', 'a1', 'e1', 'esperado');
       `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
 
       const baseFactory = createMockPoolFactory(corePg, commentsPg);
       let commentSelectCount = 0;
@@ -2937,6 +3027,17 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
           if (typeof text === "string" && text.includes("current_database()")) {
             return { rows: [{ db_name: `${role}_db` }] };
           }
+          if (typeof text === "string" && text.includes("pg_trigger")) {
+            return {
+              rows: ["comment", "comment_like", "comment_report", "comment_typing"].map((tableName) => ({
+                table_name: tableName,
+                trigger_name: `guard_${tableName}`,
+                tgtype: 2 | 4 | 8 | 16,
+                tgenabled: "O",
+                proc_src: "BEGIN RAISE EXCEPTION 'locked'; END;",
+              })),
+            };
+          }
           if (role === "core" && text.includes(`FROM "comment"`)) {
             throw new Error("falha simulada na leitura do CORE");
           }
@@ -2971,5 +3072,868 @@ describe("Transactional Integrity, Topological Sort, Advisory Lock & Idempotency
     assert.equal(events.includes("release:comments"), true);
     assert.equal(events.includes("end:core"), true);
     assert.equal(events.includes("end:comments"), true);
+  });
+});
+
+describe("Audit Blockers: Microseconds, Timezones, Freeze/Guard Provability, DB Identity & Pagination", () => {
+  // Teste 53: Timestamps diferindo apenas em microssegundos não são colapsados para ms e geram conflito quando divergentes
+  it("53. Timestamps diferindo apenas em microssegundos preservam precisão e detectam divergência", async () => {
+    const usA = "2026-05-01T12:34:56.123456Z";
+    const usB = "2026-05-01T12:34:56.123457Z";
+    const parsedA = parseTimestampToUtcMicros(usA, "t.a", { rejectDate: true });
+    const parsedB = parseTimestampToUtcMicros(usB, "t.b", { rejectDate: true });
+    assert.equal(parsedB - parsedA, 1n);
+    assert.equal(formatUtcMicrosIso(parsedA), usA);
+    assert.equal(formatUtcMicrosIso(parsedB), usB);
+
+    // Ordenação topológica distingue diferença de 1 microssegundo
+    const ordered = sortCommentsTopologically([
+      { id: "c-us-2", parentId: null, createdAt: usB },
+      { id: "c-us-1", parentId: null, createdAt: usA },
+    ]);
+    assert.deepEqual(
+      ordered.map((c) => c.id),
+      ["c-us-1", "c-us-2"]
+    );
+
+    // Integração PGlite: diferença de 1 microssegundo entre CORE e COMMENTS deve abortar como CONFLITO SEMÂNTICO
+    const scenarios = [
+      {
+        label: "comment",
+        seedCore: `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usA}', '${usA}');`,
+        seedDest: `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usB}', '${usA}');`,
+        expectedErr: "CONFLITO SEMÂNTICO (comment)",
+      },
+      {
+        label: "comment_like",
+        seedCore: `
+          INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usA}', '${usA}');
+          INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt") VALUES ('l-us', 'c-us', 'u2', 'like', '${usA}');
+        `,
+        seedDest: `
+          INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usA}', '${usA}');
+          INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt") VALUES ('l-us', 'c-us', 'u2', 'like', '${usB}');
+        `,
+        expectedErr: "CONFLITO SEMÂNTICO (comment_like)",
+      },
+      {
+        label: "comment_report",
+        seedCore: `
+          INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usA}', '${usA}');
+          INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt") VALUES ('r-us', 'c-us', 'u3', 'spam', 'resolved', '${usA}', 'mod1', '${usA}');
+        `,
+        seedDest: `
+          INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES ('c-us', 'u1', 'a1', 'e1', 'msg', '${usA}', '${usA}');
+          INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt") VALUES ('r-us', 'c-us', 'u3', 'spam', 'resolved', '${usB}', 'mod1', '${usA}');
+        `,
+        expectedErr: "CONFLITO SEMÂNTICO (comment_report)",
+      },
+      {
+        label: "comment_typing",
+        seedCore: `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES ('a1', 'e1', 'u4', '${usA}', '${usA}');`,
+        seedDest: `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES ('a1', 'e1', 'u4', '${usB}', '${usA}');`,
+        expectedErr: "CONFLITO SEMÂNTICO (comment_typing)",
+      },
+    ];
+
+    for (const sc of scenarios) {
+      const corePg = new PGlite();
+      const commentsPg = new PGlite();
+      try {
+        await initFullCommentsSchema(corePg);
+        await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+        await corePg.exec(sc.seedCore);
+        await commentsPg.exec(sc.seedDest);
+        await enableCoreWriteFreeze(corePg);
+        await enableCommentsMaintenanceGuard(commentsPg);
+
+        await assert.rejects(
+          runCommentsDataMigration({
+            ...TX_BASE_PARAMS,
+            dryRun: false,
+            poolFactory: createMockPoolFactory(corePg, commentsPg),
+            fetchImpl: createTwoProjectMockFetch(),
+          }),
+          (err) => err instanceof CommentsMigrationError && err.message.includes(sc.expectedErr),
+          `Deveria detectar divergência de 1 microssegundo em ${sc.label}`
+        );
+      } finally {
+        await corePg.close();
+        await commentsPg.close();
+      }
+    }
+  });
+
+  // Teste 54: Preservação integral de 6 dígitos fracionários após inserção/releitura e rejeição de Date
+  it("54. Preserva os 6 dígitos fracionários nas 4 tabelas após inserção e rejeita conversão para Date", async () => {
+    assert.throws(
+      () => parseTimestampToUtcMicros(new Date("2026-05-01T12:00:00.123Z"), "comment.createdAt", { rejectDate: true }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Date")
+    );
+
+    const ts1 = "2026-05-01T10:20:30.987654Z";
+    const ts2 = "2026-05-01T10:20:31.000001Z";
+    const ts3 = "2026-05-01T10:20:32.500009Z";
+    const ts4 = "2026-05-01T10:20:33.040506Z";
+    const ts5 = "2026-05-01T10:20:34.777888Z";
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
+        ('c-6d', 'u1', 'a1', 'e1', 'precisao total', '${ts1}', '${ts2}');
+        INSERT INTO "comment_like" ("id", "commentId", "userId", "type", "createdAt") VALUES
+        ('l-6d', 'c-6d', 'u2', 'like', '${ts2}');
+        INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt") VALUES
+        ('r-6d', 'c-6d', 'u3', 'spam', 'resolved', '${ts3}', 'mod-us', '${ts2}');
+        INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
+        ('a1', 'e1', 'u4', '${ts5}', '${ts4}');
+      `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const res = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res.success, true);
+
+      const rereadC = await commentsPg.query(
+        `SELECT to_char("createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
+                to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "updatedAt"
+         FROM "comment" WHERE "id" = 'c-6d';`
+      );
+      assert.equal(rereadC.rows[0].createdAt, ts1);
+      assert.equal(rereadC.rows[0].updatedAt, ts2);
+
+      const rereadL = await commentsPg.query(
+        `SELECT to_char("createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+         FROM "comment_like" WHERE "id" = 'l-6d';`
+      );
+      assert.equal(rereadL.rows[0].createdAt, ts2);
+
+      const rereadR = await commentsPg.query(
+        `SELECT to_char("resolvedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "resolvedAt",
+                to_char("createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+         FROM "comment_report" WHERE "id" = 'r-6d';`
+      );
+      assert.equal(rereadR.rows[0].resolvedAt, ts3);
+      assert.equal(rereadR.rows[0].createdAt, ts2);
+
+      const rereadT = await commentsPg.query(
+        `SELECT to_char("expiresAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "expiresAt",
+                to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "updatedAt"
+         FROM "comment_typing" WHERE "userId" = 'u4';`
+      );
+      assert.equal(rereadT.rows[0].expiresAt, ts5);
+      assert.equal(rereadT.rows[0].updatedAt, ts4);
+
+      // Segunda execução valida equivalência exata após releitura
+      const res2 = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res2.success, true);
+      assert.deepEqual(res2.stats.transferred, { comments: 0, likes: 0, reports: 0, typing: 0 });
+      assert.deepEqual(res2.stats.existing, { comments: 1, likes: 1, reports: 1, typing: 1 });
+
+      // Driver/pool devolvendo Date na leitura do CORE deve abortar antes de escrever
+      const baseFactory = createMockPoolFactory(corePg, commentsPg);
+      const dateInjectFactory = (url, role) => {
+        const pool = baseFactory(url, role);
+        return {
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: async (text, params) => {
+                const r = await client.query(text, params);
+                if (role === "core" && typeof text === "string" && text.includes('FROM "comment";')) {
+                  return {
+                    ...r,
+                    rows: r.rows.map((row) => ({ ...row, createdAt: new Date("2026-05-01T10:20:30.987Z") })),
+                  };
+                }
+                return r;
+              },
+              release: () => client.release(),
+            };
+          },
+          end: () => pool.end(),
+        };
+      };
+
+      const freshCommentsPg = new PGlite();
+      try {
+        await initFullCommentsSchema(freshCommentsPg, { withForeignKeys: true });
+        await enableCommentsMaintenanceGuard(freshCommentsPg);
+        const fBase = createMockPoolFactory(corePg, freshCommentsPg);
+        const fDateInject = (url, role) => (role === "core" ? dateInjectFactory(url, role) : fBase(url, role));
+
+        await assert.rejects(
+          runCommentsDataMigration({
+            ...TX_BASE_PARAMS,
+            dryRun: false,
+            poolFactory: fDateInject,
+            fetchImpl: createTwoProjectMockFetch(),
+          }),
+          (err) => err instanceof CommentsMigrationError && err.message.includes("Date")
+        );
+        const destCount = await freshCommentsPg.query(`SELECT count(*)::int AS count FROM "comment";`);
+        assert.equal(destCount.rows[0].count, 0);
+      } finally {
+        await freshCommentsPg.close();
+      }
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 55: Valores nulos, inválidos e ambíguos em timestamps
+  it("55. Aceita resolvedAt nulo e aborta antes de escrever em timestamps inválidos, nulos obrigatórios ou ambíguos", async () => {
+    assert.equal(normalizeTimestampUtcIso(null, "comment_report.resolvedAt", { allowNull: true }), null);
+    assert.throws(
+      () => normalizeTimestampUtcIso(null, "comment.createdAt", { allowNull: false }),
+      CommentsMigrationError
+    );
+    assert.throws(
+      () => normalizeTimestampUtcIso("2026-05-01 12:00:00.123456", "comment.createdAt", { naivePolicy: "reject" }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("sem fuso horário")
+    );
+    assert.throws(
+      () => normalizeTimestampUtcIso("2026-02-30T10:00:00Z", "comment.createdAt"),
+      CommentsMigrationError
+    );
+    assert.throws(
+      () => normalizeTimestampUtcIso("2026-05-01T10:00:00.1234567Z", "comment.createdAt"),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("sub-microssegundo")
+    );
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
+        ('c-null-ok', 'u1', 'a1', 'e1', 'com report pendente', '2026-05-02T00:00:00.111222Z', '2026-05-02T00:00:00.111222Z');
+        INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status", "resolvedAt", "resolvedBy", "createdAt") VALUES
+        ('r-null-ok', 'c-null-ok', 'u2', 'spam', 'pending', NULL, NULL, '2026-05-02T00:00:01.333444Z');
+      `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const res = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res.success, true);
+      const destRep = await commentsPg.query(`SELECT "resolvedAt" FROM "comment_report" WHERE "id" = 'r-null-ok';`);
+      assert.equal(destRep.rows[0].resolvedAt, null);
+
+      // Reexecução com resolvedAt NULL permanece equivalente
+      const res2 = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res2.success, true);
+      assert.equal(res2.stats.existing.reports, 1);
+
+      // Timestamp obrigatório ausente (null) vindo do CORE aborta antes de escrever no destino
+      const cleanCommentsPg = new PGlite();
+      try {
+        await initFullCommentsSchema(cleanCommentsPg, { withForeignKeys: true });
+        await enableCommentsMaintenanceGuard(cleanCommentsPg);
+        const baseFactory = createMockPoolFactory(corePg, cleanCommentsPg);
+        const nullCoreFactory = (url, role) => {
+          const pool = baseFactory(url, role);
+          return {
+            connect: async () => {
+              const client = await pool.connect();
+              return {
+                query: async (text, params) => {
+                  const r = await client.query(text, params);
+                  if (role === "core" && typeof text === "string" && text.includes('FROM "comment";')) {
+                    return { ...r, rows: r.rows.map((row) => ({ ...row, createdAt: null })) };
+                  }
+                  return r;
+                },
+                release: () => client.release(),
+              };
+            },
+            end: () => pool.end(),
+          };
+        };
+
+        await assert.rejects(
+          runCommentsDataMigration({
+            ...TX_BASE_PARAMS,
+            dryRun: false,
+            poolFactory: nullCoreFactory,
+            fetchImpl: createTwoProjectMockFetch(),
+          }),
+          (err) => err instanceof CommentsMigrationError && err.message.includes("Timestamp obrigatório ausente")
+        );
+        const destCount = await cleanCommentsPg.query(`SELECT count(*)::int AS count FROM "comment";`);
+        assert.equal(destCount.rows[0].count, 0);
+      } finally {
+        await cleanCommentsPg.close();
+      }
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 56: Fusos horários divergentes produzem interpretação determinística em UTC
+  it("56. Fusos horários divergentes entre runner, CORE e COMMENTS preservam instante UTC idêntico", async () => {
+    const instantSp = "2026-03-01 22:30:00.654321-03:00";
+    const instantTokyo = "2026-03-02 10:30:00.654321+09:00";
+    const expectedUtc = "2026-03-02T01:30:00.654321Z";
+
+    assert.equal(normalizeTimestampUtcIso(instantSp, "sp"), expectedUtc);
+    assert.equal(normalizeTimestampUtcIso(instantTokyo, "tokyo"), expectedUtc);
+
+    const prevTz = process.env.TZ;
+    process.env.TZ = "America/Los_Angeles";
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`SET TIME ZONE 'America/Sao_Paulo';`);
+      await commentsPg.exec(`SET TIME ZONE 'Asia/Tokyo';`);
+
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
+        ('c-tz', 'u1', 'a1', 'e1', 'fuso divergente', '${instantSp}', '${instantSp}');
+      `);
+      // Destino já tem o mesmo instante gravado em +09:00; idempotência deve reconhecer equivalência exata!
+      await commentsPg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
+        ('c-tz', 'u1', 'a1', 'e1', 'fuso divergente', '${instantTokyo}', '${instantTokyo}');
+      `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const res = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res.success, true);
+      assert.equal(res.stats.existing.comments, 1);
+      assert.equal(res.stats.transferred.comments, 0);
+
+      // Inserção nova sob sessões com fuso distinto (-03:00 vs +09:00 e TZ=-08:00) grava instante UTC exato
+      const commentsPgFresh = new PGlite();
+      try {
+        await commentsPgFresh.exec(`SET TIME ZONE 'Asia/Tokyo';`);
+        await initFullCommentsSchema(commentsPgFresh, { withForeignKeys: true });
+        await enableCommentsMaintenanceGuard(commentsPgFresh);
+
+        const resFresh = await runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: createMockPoolFactory(corePg, commentsPgFresh),
+          fetchImpl: createTwoProjectMockFetch(),
+        });
+        assert.equal(resFresh.success, true);
+        assert.equal(resFresh.stats.transferred.comments, 1);
+
+        const checkUtc = await commentsPgFresh.query(
+          `SELECT to_char("createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "utc" FROM "comment" WHERE "id" = 'c-tz';`
+        );
+        assert.equal(checkUtc.rows[0].utc, expectedUtc);
+      } finally {
+        await commentsPgFresh.close();
+      }
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 57: CORE com 'timestamp without time zone' convertido segundo política UTC explícita para 'timestamptz' no COMMENTS
+  it("57. Converte timestamp without time zone do CORE segundo política UTC determinística para timestamptz no COMMENTS", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await corePg.exec(`
+        SET TIME ZONE 'America/Sao_Paulo';
+        CREATE TABLE "comment" (
+          "id" text PRIMARY KEY,
+          "userId" text NOT NULL,
+          "animeId" text NOT NULL,
+          "episodeId" text NOT NULL,
+          "content" text NOT NULL,
+          "parentId" text,
+          "isSpoiler" boolean NOT NULL DEFAULT false,
+          "imageUrl" text,
+          "createdAt" timestamp NOT NULL,
+          "updatedAt" timestamp NOT NULL
+        );
+        CREATE TABLE "comment_like" (
+          "id" text PRIMARY KEY,
+          "commentId" text NOT NULL,
+          "userId" text NOT NULL,
+          "type" text NOT NULL DEFAULT 'like',
+          "createdAt" timestamp NOT NULL
+        );
+        CREATE TABLE "comment_report" (
+          "id" text PRIMARY KEY,
+          "commentId" text NOT NULL,
+          "userId" text NOT NULL,
+          "reason" text NOT NULL,
+          "status" text NOT NULL DEFAULT 'pending',
+          "resolvedAt" timestamp,
+          "resolvedBy" text,
+          "createdAt" timestamp NOT NULL
+        );
+        CREATE TABLE "comment_typing" (
+          "animeId" text NOT NULL,
+          "episodeId" text NOT NULL,
+          "userId" text NOT NULL,
+          "expiresAt" timestamp NOT NULL,
+          "updatedAt" timestamp NOT NULL,
+          PRIMARY KEY ("animeId", "episodeId", "userId")
+        );
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content", "createdAt", "updatedAt") VALUES
+        ('c-naive', 'u1', 'a1', 'e1', 'sem fuso no core', '2026-04-10 15:20:30.456789', '2026-04-10 15:20:31.654321');
+      `);
+      await commentsPg.exec(`SET TIME ZONE 'Asia/Tokyo';`);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const res1 = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res1.success, true);
+      assert.equal(res1.stats.transferred.comments, 1);
+
+      const stored = await commentsPg.query(
+        `SELECT to_char("createdAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
+                to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "updatedAt"
+         FROM "comment" WHERE "id" = 'c-naive';`
+      );
+      assert.equal(stored.rows[0].createdAt, "2026-04-10T15:20:30.456789Z");
+      assert.equal(stored.rows[0].updatedAt, "2026-04-10T15:20:31.654321Z");
+
+      // Reexecução confirma equivalência após inserção e releitura
+      const res2 = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res2.success, true);
+      assert.equal(res2.stats.existing.comments, 1);
+      assert.equal(res2.stats.transferred.comments, 0);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 58: Congelamento real de escritas no CORE (rejeita escritas concorrentes e não confia apenas em admin_settings)
+  it("58. Exige congelamento comprovável de escritas no CORE e rejeita escrita concorrente mesmo com maintenance_mode", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+
+      // Mesmo com admin_settings.maintenance_mode = true, sem congelamento efetivo no banco a migração DEVE abortar
+      await corePg.exec(`
+        CREATE TABLE "admin_settings" ("key" text PRIMARY KEY, "maintenance_mode" boolean NOT NULL DEFAULT false);
+        INSERT INTO "admin_settings" ("key", "maintenance_mode") VALUES ('global', true);
+      `);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: createMockPoolFactory(corePg, commentsPg),
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE CORTE (CORE)")
+      );
+
+      // Com congelamento ativo no CORE, qualquer escrita concorrente nas 4 tabelas é rejeitada pelo PostgreSQL
+      await enableCoreWriteFreeze(corePg);
+      await assert.rejects(
+        corePg.exec(
+          `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES ('late-c', 'u9', 'a1', 'e1', 'escrita concorrente');`
+        ),
+        /CORE write freeze active/
+      );
+      await assert.rejects(
+        corePg.exec(
+          `INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt") VALUES ('a1', 'e1', 'u9', now());`
+        ),
+        /CORE write freeze active/
+      );
+
+      const res = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: createMockPoolFactory(corePg, commentsPg),
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res.success, true);
+      assert.equal(res.protections.coreWriteFreeze, "freeze_triggers");
+      assert.equal(res.stats.core.comments, 0);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 59: Proteção contra concorrência no destino COMMENTS (rejeita escrita concorrente normal e exige trigger + LOCK EXCLUSIVE)
+  it("59. Rejeita ausência de proteção no destino COMMENTS e bloqueia escritores concorrentes durante a janela", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    const commentsQueries = [];
+
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c-guard-1', 'u1', 'a1', 'e1', 'origem');
+      `);
+      await enableCoreWriteFreeze(corePg);
+
+      // Sem gatilhos de manutenção no destino COMMENTS, deve abortar ANTES de qualquer inserção
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: createMockPoolFactory(corePg, commentsPg),
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE CONCORRÊNCIA (COMMENTS)")
+      );
+      const countAfterMissingGuard = await commentsPg.query(`SELECT count(*)::int AS count FROM "comment";`);
+      assert.equal(countAfterMissingGuard.rows[0].count, 0);
+
+      // Com proteção de manutenção instalada no COMMENTS:
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      // Escritor normal concorrente (sem hikari.comments_migration_lock) é bloqueado em todas as operações
+      await assert.rejects(
+        commentsPg.exec(
+          `INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES ('writer-intruder', 'u9', 'a1', 'e1', 'invasor');`
+        ),
+        /COMMENTS maintenance guard active/
+      );
+
+      const baseFactory = createMockPoolFactory(corePg, commentsPg);
+      const spyFactory = (url, role) => {
+        const pool = baseFactory(url, role);
+        return {
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: async (text, params) => {
+                if (role === "comments") commentsQueries.push(text);
+                return client.query(text, params);
+              },
+              release: () => client.release(),
+            };
+          },
+          end: () => pool.end(),
+        };
+      };
+
+      const res = await runCommentsDataMigration({
+        ...TX_BASE_PARAMS,
+        dryRun: false,
+        poolFactory: spyFactory,
+        fetchImpl: createTwoProjectMockFetch(),
+      });
+      assert.equal(res.success, true);
+      assert.equal(res.protections.commentsConcurrencyProtection, "maintenance_guard_triggers_and_exclusive_lock");
+      assert.equal(
+        commentsQueries.some((q) => q.includes('LOCK TABLE "comment", "comment_like", "comment_report", "comment_typing" IN EXCLUSIVE MODE')),
+        true
+      );
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 60: Falha de proteção no meio da migração (antes do COMMIT) provoca ROLLBACK integral
+  it("60. Perda ou falha da proteção de corte/manutenção antes do COMMIT provoca ROLLBACK integral", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    let commitCalled = false;
+
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c-midfail-1', 'u1', 'a1', 'e1', 'nao pode commitar');
+      `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      // Simula perda da proteção no COMMENTS (ou no CORE) imediatamente na revalidação pré-COMMIT
+      const baseFactory = createMockPoolFactory(corePg, commentsPg);
+      let commentsTriggerChecks = 0;
+      const midDropFactory = (url, role) => {
+        const pool = baseFactory(url, role);
+        return {
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: async (text, params) => {
+                if (role === "comments") {
+                  if (text === "COMMIT") commitCalled = true;
+                  if (typeof text === "string" && text.includes("FROM pg_trigger")) {
+                    commentsTriggerChecks += 1;
+                    if (commentsTriggerChecks === 2) {
+                      return { rows: [] };
+                    }
+                  }
+                }
+                return client.query(text, params);
+              },
+              release: () => client.release(),
+            };
+          },
+          end: () => pool.end(),
+        };
+      };
+
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: midDropFactory,
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE CONCORRÊNCIA (COMMENTS)")
+      );
+
+      assert.equal(commitCalled, false);
+      const destCount = await commentsPg.query(`SELECT count(*)::int AS count FROM "comment";`);
+      assert.equal(destCount.rows[0].count, 0);
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 61: Identidade efetiva do banco (current_database() vs nome da URL de conexão)
+  it("61. Divergência entre current_database() e connection string bloqueia em CORE e COMMENTS", async () => {
+    const mockWrongDbClient = { query: async () => ({ rows: [{ db_name: "outro_banco" }] }) };
+    await assert.rejects(
+      inspectDatabaseIdentity(mockWrongDbClient, "core_db", "CORE"),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE IDENTIDADE (CORE)")
+    );
+    const okIdentity = await inspectDatabaseIdentity(
+      { query: async () => ({ rows: [{ db_name: "Core_DB" }] }) },
+      "core_db",
+      "CORE"
+    );
+    assert.equal(okIdentity.dbName, "core_db");
+
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const mismatchFactory = (wrongRole, reportedDb) => (_url, role) => {
+        const pg = role === "core" ? corePg : commentsPg;
+        return {
+          connect: async () => ({
+            query: async (text, params = []) => {
+              if (typeof text === "string" && text.includes("current_database()")) {
+                return { rows: [{ db_name: role === wrongRole ? reportedDb : `${role}_db` }] };
+              }
+              if (params && params.length > 0) return pg.query(text, params);
+              return pg.query(text);
+            },
+            release: () => {},
+          }),
+          end: async () => {},
+        };
+      };
+
+      // Divergência no CORE aborta mesmo em dryRun: true
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: true,
+          poolFactory: mismatchFactory("core", "comments_db"),
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE IDENTIDADE (CORE)")
+      );
+
+      // Divergência no COMMENTS aborta em dryRun: false antes de qualquer leitura de dados ou escrita
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: mismatchFactory("comments", "core_db"),
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        (err) => err instanceof CommentsMigrationError && err.message.includes("BLOQUEIO DE IDENTIDADE (COMMENTS)")
+      );
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
+  });
+
+  // Teste 62: Paginação Neon com 100 projetos e cursor ausente/vazio aborta por paginação incompleta
+  it("62. Paginação Neon com 100 projetos e cursor ausente aborta; página final parcial conclui", async () => {
+    const orgId = "org-neon-page100";
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({ id: `proj-full-${i + 1}` }));
+
+    const missingCursorOn100Fetch = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ projects: fullPage, pagination: null }),
+        };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      resolveNeonEndpointIdentity("ep-target-100", "neon_test_key", missingCursorOn100Fetch, { orgId }),
+      (err) => err instanceof CommentsMigrationError && err.message.includes("Paginação incompleta ou ambígua")
+    );
+
+    // Página 1 com 100 projetos + cursor válido, seguida de página 2 com 2 projetos sem cursor -> sucesso
+    const validMultiPageFetch = async (rawUrl) => {
+      const urlObj = new URL(rawUrl);
+      if (urlObj.pathname === "/api/v2/projects") {
+        if (!urlObj.searchParams.get("cursor")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ projects: fullPage, pagination: { cursor: "page-2-tok" } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            projects: [{ id: "proj-page2-a" }, { id: "proj-page2-b" }],
+            pagination: null,
+          }),
+        };
+      }
+      if (urlObj.pathname === "/api/v2/projects/proj-page2-b/endpoints") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            endpoints: [{ id: "ep-target-100", project_id: "proj-page2-b", branch_id: "br-100" }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ endpoints: [] }) };
+    };
+
+    const found = await resolveNeonEndpointIdentity("ep-target-100", "neon_test_key", validMultiPageFetch, { orgId });
+    assert.deepEqual(found, {
+      endpointId: "ep-target-100",
+      projectId: "proj-page2-b",
+      branchId: "br-100",
+    });
+  });
+
+  // Teste 63: Rollback total quando ocorre erro de escrita na última tabela após inserções anteriores
+  it("63. Erro de escrita na última tabela reverte inserções anteriores via ROLLBACK integral", async () => {
+    const corePg = new PGlite();
+    const commentsPg = new PGlite();
+    try {
+      await initFullCommentsSchema(corePg);
+      await initFullCommentsSchema(commentsPg, { withForeignKeys: true });
+      await corePg.exec(`
+        INSERT INTO "comment" ("id", "userId", "animeId", "episodeId", "content") VALUES
+        ('c-rb-1', 'u1', 'a1', 'e1', 'deve reverter');
+        INSERT INTO "comment_like" ("id", "commentId", "userId", "type") VALUES
+        ('l-rb-1', 'c-rb-1', 'u2', 'like');
+        INSERT INTO "comment_report" ("id", "commentId", "userId", "reason", "status") VALUES
+        ('r-rb-1', 'c-rb-1', 'u3', 'spam', 'pending');
+        INSERT INTO "comment_typing" ("animeId", "episodeId", "userId", "expiresAt", "updatedAt") VALUES
+        ('a1', 'e1', 'u4', '2026-05-05T00:00:00.000001Z', '2026-05-05T00:00:00.000001Z');
+      `);
+      await enableCoreWriteFreeze(corePg);
+      await enableCommentsMaintenanceGuard(commentsPg);
+
+      const baseFactory = createMockPoolFactory(corePg, commentsPg);
+      const failOnTypingInsertFactory = (url, role) => {
+        const pool = baseFactory(url, role);
+        return {
+          connect: async () => {
+            const client = await pool.connect();
+            return {
+              query: async (text, params) => {
+                if (role === "comments" && typeof text === "string" && text.includes('INSERT INTO "comment_typing"')) {
+                  throw new Error("falha simulada ao inserir comment_typing");
+                }
+                return client.query(text, params);
+              },
+              release: () => client.release(),
+            };
+          },
+          end: () => pool.end(),
+        };
+      };
+
+      await assert.rejects(
+        runCommentsDataMigration({
+          ...TX_BASE_PARAMS,
+          dryRun: false,
+          poolFactory: failOnTypingInsertFactory,
+          fetchImpl: createTwoProjectMockFetch(),
+        }),
+        /falha simulada ao inserir comment_typing/
+      );
+
+      for (const tbl of ["comment", "comment_like", "comment_report", "comment_typing"]) {
+        const cRes = await commentsPg.query(`SELECT count(*)::int AS count FROM "${tbl}";`);
+        assert.equal(cRes.rows[0].count, 0, `Tabela ${tbl} deve ficar vazia após ROLLBACK`);
+      }
+    } finally {
+      await corePg.close();
+      await commentsPg.close();
+    }
   });
 });

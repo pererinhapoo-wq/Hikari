@@ -57,3 +57,86 @@ export function resolveMaintenanceViewMode(
 
   return "blocked";
 }
+
+export const COMMENTS_WRITE_PROTECTED_TABLES = [
+  "comment",
+  "comment_like",
+  "comment_report",
+  "comment_typing",
+] as const;
+
+export const COMMENTS_MAINTENANCE_ERROR_CODE = "COMMENTS_MAINTENANCE_ACTIVE";
+
+export const DEFAULT_COMMENTS_MAINTENANCE_MESSAGE =
+  "O sistema de comentários está em manutenção preventiva no momento. Escritas estão temporariamente bloqueadas; tente novamente em instantes.";
+
+export type CommentsMaintenanceReason =
+  | "ok"
+  | "maintenance_mode"
+  | "core_unavailable"
+  | "core_query_failed"
+  | "invalid_maintenance_value";
+
+export interface CommentsMaintenanceState {
+  active: boolean;
+  blocked: boolean;
+  failClosed: boolean;
+  message: string;
+  reason: CommentsMaintenanceReason;
+  checkedAt: number;
+}
+
+export class CommentsMaintenanceBlockedError extends Error {
+  readonly status = 503 as const;
+  readonly code = COMMENTS_MAINTENANCE_ERROR_CODE;
+  readonly failClosed: boolean;
+  readonly reason: CommentsMaintenanceReason;
+  readonly tables = COMMENTS_WRITE_PROTECTED_TABLES;
+
+  constructor(
+    message: string = DEFAULT_COMMENTS_MAINTENANCE_MESSAGE,
+    options?: {
+      failClosed?: boolean;
+      reason?: CommentsMaintenanceReason;
+    },
+  ) {
+    super(message);
+    this.name = "CommentsMaintenanceBlockedError";
+    this.failClosed = Boolean(options?.failClosed);
+    this.reason = options?.reason ?? "maintenance_mode";
+  }
+}
+
+export function buildCommentsMaintenanceResponse(
+  input?:
+    | CommentsMaintenanceBlockedError
+    | Pick<CommentsMaintenanceState, "message">
+    | string,
+): Response {
+  const rawMessage =
+    typeof input === "string"
+      ? input
+      : input && typeof input.message === "string"
+        ? input.message
+        : "";
+  const message = rawMessage.trim() || DEFAULT_COMMENTS_MAINTENANCE_MESSAGE;
+
+  return Response.json(
+    {
+      error: message,
+      message,
+      code: COMMENTS_MAINTENANCE_ERROR_CODE,
+      maintenance: true,
+      maintenanceActive: true,
+      readOnly: true,
+    },
+    {
+      status: 503,
+      headers: {
+        "Cache-Control": "private, no-cache, no-store, must-revalidate",
+        "Retry-After": "60",
+      },
+    },
+  );
+}
+

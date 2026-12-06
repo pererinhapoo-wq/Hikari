@@ -16,6 +16,11 @@ import {
   deleteCommentTreeAndCleanupBlobs,
   deleteUnreferencedBlobsSafely,
 } from "@/lib/storage/blob-cleanup.server";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 
 export interface CommentsEditDeps {
   evaluateGate?: typeof evaluateAdaptiveGate;
@@ -176,6 +181,8 @@ export async function handlePostCommentsEdit(
         );
       }
 
+      await assertCommentsWritesAllowed(coreSql);
+
       const updateResult = await commentsSql.query(
         `
           update "comment"
@@ -239,11 +246,25 @@ export async function handlePostCommentsEdit(
     }
 
     if (action === "delete") {
-      await (deps?.deleteCommentTree ?? deleteCommentTreeAndCleanupBlobs)(
-        commentsSql as Sql,
-        commentId,
-        { coreSql: coreSql as Sql, del: deps?.del, token: deps?.token },
-      );
+      const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+      if (deps?.deleteCommentTree) {
+        await deps.deleteCommentTree(
+          commentsSql as Sql,
+          commentId,
+          { coreSql: coreSql as Sql, del: deps.del, token: deps.token },
+        );
+      } else {
+        await deleteCommentTreeAndCleanupBlobs(
+          commentsSql as Sql,
+          commentId,
+          {
+            coreSql: coreSql as Sql,
+            del: deps?.del,
+            token: deps?.token,
+            maintenancePermit,
+          },
+        );
+      }
 
       void (deps?.bumpRoom ?? bumpRedisRoomVersion)(
         targetComment.animeId,
@@ -260,6 +281,9 @@ export async function handlePostCommentsEdit(
       { status: 400 },
     );
   } catch (error) {
+    if (error instanceof CommentsMaintenanceBlockedError) {
+      return buildCommentsMaintenanceResponse(error);
+    }
     console.error("[api/comments/edit] Erro ao editar/excluir comentário:", error);
     return Response.json(
       { error: "Não foi possível realizar esta ação no comentário." },

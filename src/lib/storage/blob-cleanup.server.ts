@@ -2,6 +2,10 @@ import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
+  assertCommentsWritesAllowed,
+  type CommentsMaintenancePermit,
+} from "@/lib/settings/comments-maintenance.server";
+import {
   CATEGORY_POLICIES,
   IMAGE_CATEGORIES,
   type ImageCategory,
@@ -536,6 +540,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   commentId: string,
   options: Omit<BlobCleanupOptions, "sql" | "commentsSql"> & {
     coreSql?: SqlExecutor;
+    maintenancePermit?: CommentsMaintenancePermit | null;
   } = {},
 ): Promise<{
   deletedCount: number;
@@ -543,6 +548,10 @@ export async function deleteCommentTreeAndCleanupBlobs(
   imageUrls: string[];
   cleanup: BlobCleanupResult;
 }> {
+  await assertCommentsWritesAllowed(options.coreSql ?? getSql, {
+    permit: options.maintenancePermit,
+  });
+
   const { commentIds, imageUrls } = await collectCommentTreeImageUrls(commentsSql, commentId);
 
   const deleteRes = await commentsSql.query<{ id: string }>(

@@ -11,9 +11,17 @@ import {
   executeCreateNotification,
 } from "@/lib/notifications.functions";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import { isCommentsWritesBlocked } from "@/lib/settings/comments-maintenance.server";
 import type { Sql } from "@/lib/db";
 
-async function seedInitialDevNotifications(sql: Sql, targetUser: string) {
+export async function seedInitialDevNotifications(
+  sql: Sql,
+  targetUser: string,
+  deps?: {
+    readCommentsUrl?: typeof readCommentsDatabaseUrl;
+    getCommentsSql?: typeof getCommentsSql;
+  },
+) {
   try {
     const actors = [
       { id: "actor_hinata", name: "Hinata Hyuga", nick: "hinata_h", avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150" },
@@ -45,11 +53,15 @@ async function seedInitialDevNotifications(sql: Sql, targetUser: string) {
       });
     }
 
-    if (!readCommentsDatabaseUrl()) {
+    if (!(deps?.readCommentsUrl ?? readCommentsDatabaseUrl)()) {
       return;
     }
 
-    const commentsSql = await getCommentsSql();
+    if (await isCommentsWritesBlocked(sql)) {
+      return;
+    }
+
+    const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
     // 2. Comment & Reply
     const commentId = `seed_cmt_${targetUser}_1`;

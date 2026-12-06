@@ -14,6 +14,11 @@ import {
   listActiveBansMap,
 } from "@/lib/moderation-bans.server";
 import type { ActiveUserBan } from "@/lib/moderation-ban-types";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 
 const REPORT_REASON_LABELS: Record<string, string> = {
   spam: "Spam",
@@ -770,8 +775,10 @@ export async function handlePostAdminComments(
       );
     }
 
+    const coreSql = await (deps?.getSql ?? getSql)();
+    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+
     if (action === "delete") {
-      const coreSql = await (deps?.getSql ?? getSql)();
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
           coreSql,
@@ -786,6 +793,7 @@ export async function handlePostAdminComments(
           coreSql,
           del: deps?.del,
           token: deps?.token,
+          maintenancePermit,
         });
       }
       void import("@/lib/home-trending.server")
@@ -833,6 +841,9 @@ export async function handlePostAdminComments(
       isSpoiler: nextSpoiler,
     });
   } catch (err) {
+    if (err instanceof CommentsMaintenanceBlockedError) {
+      return buildCommentsMaintenanceResponse(err);
+    }
     if (err instanceof CrossSiteRequestError) {
       return Response.json({ error: err.message }, { status: err.status });
     }

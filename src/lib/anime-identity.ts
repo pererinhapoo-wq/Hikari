@@ -3036,17 +3036,30 @@ export async function reconcileAnimeIdentityReferences(
       FROM "comment"
       WHERE "animeId" = ANY(${allIds})
     `;
-    for (const c of commentRows) {
-      const mappedEp = mapEpisodeId(c.episodeId);
-      if (c.animeId !== canonicalId || mappedEp !== c.episodeId) {
-        await resolvedCommentsSql`
-          UPDATE "comment"
-          SET "animeId" = ${canonicalId},
-              "episodeId" = ${mappedEp}
-          WHERE "id" = ${c.id}
-        `;
-        migratedComments += 1;
-      }
+    const commentsToUpdate = commentRows
+      .map((c) => ({
+        id: c.id,
+        animeId: c.animeId,
+        episodeId: c.episodeId,
+        mappedEp: mapEpisodeId(c.episodeId),
+      }))
+      .filter((c) => c.animeId !== canonicalId || c.mappedEp !== c.episodeId);
+
+    if (commentsToUpdate.length > 0 || sourceIds.length > 0) {
+      const { assertCommentsWritesAllowed } = await import(
+        "@/lib/settings/comments-maintenance.server"
+      );
+      await assertCommentsWritesAllowed(sql);
+    }
+
+    for (const c of commentsToUpdate) {
+      await resolvedCommentsSql`
+        UPDATE "comment"
+        SET "animeId" = ${canonicalId},
+            "episodeId" = ${c.mappedEp}
+        WHERE "id" = ${c.id}
+      `;
+      migratedComments += 1;
     }
 
     if (sourceIds.length > 0) {
@@ -3603,6 +3616,11 @@ export async function reconcileEpisodeIdentityReferences(
         : null;
 
   if (resolvedCommentsSql) {
+    const { assertCommentsWritesAllowed } = await import(
+      "@/lib/settings/comments-maintenance.server"
+    );
+    await assertCommentsWritesAllowed(sql);
+
     await resolvedCommentsSql`
       UPDATE "comment"
       SET "animeId" = ${animeId},

@@ -8,6 +8,11 @@ import {
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
 import { bumpRedisRoomVersion } from "@/lib/redis";
+import {
+  assertCommentsWritesAllowed,
+  buildCommentsMaintenanceResponse,
+  CommentsMaintenanceBlockedError,
+} from "@/lib/settings/comments-maintenance.server";
 
 const ALLOWED_REPORT_REASONS = new Set([
   "spam",
@@ -116,6 +121,8 @@ export async function handlePostCommentsModeration(
       const targetSpoilerState =
         typeof body?.isSpoiler === "boolean" ? body.isSpoiler : true;
 
+      await assertCommentsWritesAllowed(coreSql);
+
       // Altera o estado de spoiler do comentário (somente admin)
       await commentsSql.query(
         `
@@ -157,6 +164,8 @@ export async function handlePostCommentsModeration(
 
       const reportId = `cr-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
+      await assertCommentsWritesAllowed(coreSql);
+
       // Insere ou atualiza o registro na tabela "comment_report" no COMMENTS DB
       await commentsSql.query(
         `
@@ -188,6 +197,9 @@ export async function handlePostCommentsModeration(
       { status: 400 },
     );
   } catch (error) {
+    if (error instanceof CommentsMaintenanceBlockedError) {
+      return buildCommentsMaintenanceResponse(error);
+    }
     console.error("[api/comments/moderation] Erro ao moderar comentário:", error);
     return Response.json(
       { error: "Não foi possível realizar esta ação." },

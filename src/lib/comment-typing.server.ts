@@ -3,6 +3,12 @@ import {
   getRedisTypingStatus,
   setRedisTypingStatus as setRedisTyping,
 } from "@/lib/redis";
+import {
+  assertCommentsWritesAllowed,
+  isCommentsWritesBlocked,
+  type CommentsMaintenancePermit,
+  type CoreSqlOrLoader,
+} from "@/lib/settings/comments-maintenance.server";
 
 export const TYPING_TTL_MS = 4500;
 
@@ -62,13 +68,16 @@ export function computeTypingView(
 export type CommentsSqlOrLoader = Sql | (() => Promise<Sql>);
 
 async function resolveCommentsSql(sqlOrLoader: CommentsSqlOrLoader): Promise<Sql> {
-  return typeof sqlOrLoader === "function" ? await sqlOrLoader() : sqlOrLoader;
+  return typeof sqlOrLoader === "function" && !("query" in sqlOrLoader)
+    ? await sqlOrLoader()
+    : sqlOrLoader;
 }
 
 async function queryRoomTypers(
   sql: Sql,
   animeId: string,
   episodeId: string,
+  coreSqlOrLoader?: CoreSqlOrLoader,
 ): Promise<ActiveTyper[]> {
   const rawRows = await sql.query<{
     userId: string;
@@ -114,8 +123,8 @@ async function queryRoomTypers(
     }
   }
 
-  // Only issue a DELETE when expired records are actually present in the room
-  if (hasExpired) {
+  // Only issue a DELETE when expired records are present and COMMENTS writes are allowed
+  if (hasExpired && !(await isCommentsWritesBlocked(coreSqlOrLoader))) {
     await sql
       .query(
         `
@@ -140,6 +149,7 @@ export async function getTypingViewForViewer(
     animeId: string;
     episodeId: string;
     viewerUserId: string | null;
+    coreSql?: CoreSqlOrLoader;
   },
 ): Promise<TypingViewPayload> {
   const room = normalizeTypingRoom(params.animeId, params.episodeId);
@@ -155,7 +165,12 @@ export async function getTypingViewForViewer(
 
   // Fallback para Neon PostgreSQL (COMMENTS DB)
   const commentsSql = await resolveCommentsSql(sqlOrLoader);
-  const typers = await queryRoomTypers(commentsSql, room.animeId, room.episodeId);
+  const typers = await queryRoomTypers(
+    commentsSql,
+    room.animeId,
+    room.episodeId,
+    params.coreSql,
+  );
   return computeTypingView(typers, params.viewerUserId);
 }
 
@@ -166,11 +181,17 @@ export async function setTypingStatus(
     episodeId: string;
     userId: string;
     active: boolean;
+    coreSql?: CoreSqlOrLoader;
+    maintenancePermit?: CommentsMaintenancePermit | null;
   },
 ): Promise<void> {
   const { animeId, episodeId, userId, active } = params;
   const room = normalizeTypingRoom(animeId, episodeId);
   if (!room) return;
+
+  await assertCommentsWritesAllowed(params.coreSql, {
+    permit: params.maintenancePermit,
+  });
 
   // Atualiza Redis em background/fail-open
   void setRedisTyping(room.animeId, room.episodeId, userId, active).catch(() => {});
