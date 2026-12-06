@@ -1,0 +1,44 @@
+name: Migrate Comments Database
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-comments
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Run Comments Migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate DATABASE_URL_COMMENTS secret
+        env:
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          if [[ -z "$DATABASE_URL_COMMENTS" ]]; then
+            echo "::error::DATABASE_URL_COMMENTS secret is missing."
+            exit 1
+          fi
+
+      - name: Run comments database migrations
+        env:
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        run: npm run db:migrate:comments
