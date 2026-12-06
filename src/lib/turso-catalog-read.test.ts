@@ -55,9 +55,9 @@ import {
 import { listEpisodeSources, resolveEpisode } from "@/lib/sources";
 import {
   TursoError,
-  getTursoClient,
-  resetTursoClientForTests,
-} from "@/lib/turso";
+  getTursoCatalogClient,
+  resetTursoCatalogClientForTests,
+} from "@/lib/turso-catalog";
 import {
   assertTursoCatalogReadReady,
   assertTursoCatalogSchemaAndReady,
@@ -94,6 +94,8 @@ const openClients: Client[] = [];
 
 const ORIGINAL_ENV = {
   HIKARI_CATALOG_READ_SOURCE: process.env.HIKARI_CATALOG_READ_SOURCE,
+  TURSO_CATALOG_DATABASE_URL: process.env.TURSO_CATALOG_DATABASE_URL,
+  TURSO_CATALOG_AUTH_TOKEN: process.env.TURSO_CATALOG_AUTH_TOKEN,
   TURSO_DATABASE_URL: process.env.TURSO_DATABASE_URL,
   TURSO_AUTH_TOKEN: process.env.TURSO_AUTH_TOKEN,
   DATABASE_URL: process.env.DATABASE_URL,
@@ -102,6 +104,8 @@ const ORIGINAL_ENV = {
 function restoreEnv(): void {
   const keys = [
     "HIKARI_CATALOG_READ_SOURCE",
+    "TURSO_CATALOG_DATABASE_URL",
+    "TURSO_CATALOG_AUTH_TOKEN",
     "TURSO_DATABASE_URL",
     "TURSO_AUTH_TOKEN",
     "DATABASE_URL",
@@ -123,15 +127,15 @@ function createMemoryClient(): Client {
 }
 
 function installGlobalTursoMemoryClient(client: Client): void {
-  process.env.TURSO_DATABASE_URL = "https://unit-test.turso.io";
-  process.env.TURSO_AUTH_TOKEN = "unit-test-token-not-real";
-  const placeholder = getTursoClient();
-  assert.ok(placeholder, "Expected placeholder Turso singleton entry");
+  process.env.TURSO_CATALOG_DATABASE_URL = "https://unit-test.turso.io";
+  process.env.TURSO_CATALOG_AUTH_TOKEN = "unit-test-token-not-real";
+  const placeholder = getTursoCatalogClient();
+  assert.ok(placeholder, "Expected placeholder Turso catalog singleton entry");
   const ref = globalThis as unknown as {
-    __hikariTursoClientEntry__?: { fingerprint: string; client: Client };
+    __hikariTursoCatalogClientEntry__?: { fingerprint: string; client: Client };
   };
-  assert.ok(ref.__hikariTursoClientEntry__);
-  ref.__hikariTursoClientEntry__.client = client;
+  assert.ok(ref.__hikariTursoCatalogClientEntry__);
+  ref.__hikariTursoCatalogClientEntry__.client = client;
 }
 
 class MockRedis implements RedisEvalClient {
@@ -920,14 +924,14 @@ async function seedRichPublicCatalog(client: Client): Promise<void> {
 }
 
 beforeEach(() => {
-  resetTursoClientForTests();
+  resetTursoCatalogClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
 });
 
 afterEach(() => {
   restoreEnv();
-  resetTursoClientForTests();
+  resetTursoCatalogClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
   while (openClients.length > 0) {
@@ -964,8 +968,8 @@ test("1. Default HIKARI_CATALOG_READ_SOURCE remains 'neon' and disables Turso re
 });
 
 test("2. Missing credentials when Turso is active throws CONFIG_ERROR with zero Neon fallback", async () => {
-  delete process.env.TURSO_DATABASE_URL;
-  delete process.env.TURSO_AUTH_TOKEN;
+  delete process.env.TURSO_CATALOG_DATABASE_URL;
+  delete process.env.TURSO_CATALOG_AUTH_TOKEN;
 
   assert.throws(
     () =>

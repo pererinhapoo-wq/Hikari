@@ -1,9 +1,9 @@
 import type { Client, InStatement } from "@libsql/client/web";
 import {
-  executeTursoBatch,
-  executeTursoQuery,
-  type TursoEnvInput,
-} from "@/lib/turso";
+  executeTursoCatalogBatch,
+  executeTursoCatalogQuery,
+  type TursoCatalogEnvInput,
+} from "@/lib/turso-catalog";
 import {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CONTROL_TABLES,
@@ -224,7 +224,7 @@ const CREATE_MIGRATIONS_TABLE_SQL = `
 
 export interface TursoSchemaClientOptions {
   clientOverride?: Client | null;
-  envOverride?: TursoEnvInput;
+  envOverride?: TursoCatalogEnvInput;
   timeoutMs?: number;
 }
 
@@ -240,9 +240,9 @@ export async function ensureTursoCatalogSchema(
     timeoutMs: options?.timeoutMs,
   };
 
-  await executeTursoQuery(CREATE_MIGRATIONS_TABLE_SQL, [], queryOpts);
+  await executeTursoCatalogQuery(CREATE_MIGRATIONS_TABLE_SQL, [], queryOpts);
 
-  const existingRows = await executeTursoQuery(
+  const existingRows = await executeTursoCatalogQuery(
     `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
     [],
     queryOpts,
@@ -267,7 +267,7 @@ export async function ensureTursoCatalogSchema(
       },
     ];
 
-    await executeTursoBatch(statements, {
+    await executeTursoCatalogBatch(statements, {
       clientOverride: options?.clientOverride,
       envOverride: options?.envOverride,
       timeoutMs: options?.timeoutMs,
@@ -299,7 +299,7 @@ export async function inspectTursoCatalogSchema(
     timeoutMs: options?.timeoutMs,
   };
 
-  const masterRows = await executeTursoQuery(
+  const masterRows = await executeTursoCatalogQuery(
     `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
     [],
     queryOpts,
@@ -332,7 +332,7 @@ export async function inspectTursoCatalogSchema(
     appliedAt: string;
   }> = [];
   if (tableSet.has("_turso_migrations")) {
-    const migRows = await executeTursoQuery(
+    const migRows = await executeTursoCatalogQuery(
       `SELECT "version", "name", "applied_at" FROM "_turso_migrations" ORDER BY "version" ASC`,
       [],
       queryOpts,
@@ -370,7 +370,7 @@ export async function inspectTursoCatalogSchema(
 
   for (const table of TURSO_PUBLIC_CATALOG_TABLES) {
     if (!tableSet.has(table)) continue;
-    const countRes = await executeTursoQuery(
+    const countRes = await executeTursoCatalogQuery(
       `SELECT COUNT(*) AS total FROM "${table}"`,
       [],
       queryOpts,

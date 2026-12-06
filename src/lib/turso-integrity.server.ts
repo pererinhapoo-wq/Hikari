@@ -3,9 +3,9 @@ import type { Client } from "@libsql/client/web";
 import type { Sql } from "@/lib/db";
 import {
   TursoError,
-  executeTursoQuery,
-  type TursoEnvInput,
-} from "@/lib/turso";
+  executeTursoCatalogQuery,
+  type TursoCatalogEnvInput,
+} from "@/lib/turso-catalog";
 import type { TursoSyncEntity } from "@/lib/turso-sync.server";
 
 export type TursoIntegrityEntity = TursoSyncEntity;
@@ -28,7 +28,7 @@ export interface TursoIntegrityCompareOptions {
   allowNeonRead?: boolean;
   neonSql?: Sql;
   clientOverride?: Client | null;
-  envOverride?: TursoEnvInput;
+  envOverride?: TursoCatalogEnvInput;
   timeoutMs?: number;
   batchSize?: number;
   sampleLimit?: number;
@@ -705,7 +705,7 @@ export async function compareNeonAndTursoCatalogIntegrity(
        FROM "anime_alias"
        ORDER BY "anime_id" ASC, "alias_norm" ASC`,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
               "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
               "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
@@ -715,14 +715,14 @@ export async function compareNeonAndTursoCatalogIntegrity(
       [],
       tursoOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "animeId", "number", "title", "position", "createdAt"
        FROM "catalog_season"
        ORDER BY "animeId" ASC, "number" ASC`,
       [],
       tursoOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "id", "animeId", "seasonNumber", "number", "title", "thumbnail", "duration", "synopsis",
               "videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5",
               "hikari_player_episode_id", "audio", "opening_start_seconds", "opening_end_seconds",
@@ -733,7 +733,7 @@ export async function compareNeonAndTursoCatalogIntegrity(
       [],
       tursoOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "id", "episode_id", "provider", "external_id", "lang", "quality",
               "priority", "status", "fail_count", "last_checked_at", "name_path",
               "url_path", "img_url", "page_url", "direct_url", "resolved_at", "created_at"
@@ -742,7 +742,7 @@ export async function compareNeonAndTursoCatalogIntegrity(
       [],
       tursoOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id", "title_norm",
               "format", "year", "is_dubbed", "episode_history", "archived_at", "created_at", "updated_at"
        FROM "catalog_anime_id_alias"
@@ -750,7 +750,7 @@ export async function compareNeonAndTursoCatalogIntegrity(
       [],
       tursoOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "anime_id", "alias", "alias_norm"
        FROM "anime_alias"
        ORDER BY "anime_id" ASC, "alias_norm" ASC`,

@@ -1,12 +1,12 @@
 import type { Client } from "@libsql/client/web";
 import {
-  TursoError,
-  executeTursoQuery,
-  getTursoClient,
-  isTursoConfigured,
-  readTursoConfig,
-} from "./turso";
+  executeTursoCatalogQuery,
+  getTursoCatalogClient,
+  readTursoCatalogConfig,
+  sanitizeTursoCatalogErrorMessage,
+} from "./turso-catalog";
 import {
+  TursoError,
   getConfiguredCatalogReadSource,
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
@@ -22,10 +22,11 @@ export {
 
 export interface CatalogFeatureFlagEnv {
   HIKARI_CATALOG_READ_SOURCE?: string;
+  TURSO_CATALOG_SYNC_ENABLED?: string;
   HIKARI_CATALOG_WRITE_SYNC?: string;
   HIKARI_ENABLE_TURSO_SYNC?: string;
-  TURSO_DATABASE_URL?: string;
-  TURSO_AUTH_TOKEN?: string;
+  TURSO_CATALOG_DATABASE_URL?: string;
+  TURSO_CATALOG_AUTH_TOKEN?: string;
   [key: string]: string | undefined;
 }
 
@@ -135,6 +136,29 @@ export function isTursoCatalogReadEnabled(
   return getConfiguredCatalogReadSource(envOverride) === "turso";
 }
 
+const SYNC_TRUTHY_VALUES = new Set(["true", "1", "yes"]);
+const SYNC_FALSY_VALUES = new Set(["false", "0", "no"]);
+
+function parseSyncFlagValue(raw: string | undefined): boolean | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return null;
+  if (SYNC_TRUTHY_VALUES.has(normalized)) return true;
+  if (SYNC_FALSY_VALUES.has(normalized)) return false;
+  // Qualquer valor explícito não reconhecido falha fechado (desabilitado)
+  return false;
+}
+
+/**
+ * Determina se a sincronização/escrita Neon -> Turso está explicitamente habilitada.
+ *
+ * Precedência de variáveis:
+ * 1. `TURSO_CATALOG_SYNC_ENABLED` (variável principal)
+ * 2. `HIKARI_CATALOG_WRITE_SYNC` (alias legado de compatibilidade)
+ * 3. `HIKARI_ENABLE_TURSO_SYNC` (alias legado de compatibilidade)
+ *
+ * Nunca habilita sincronização implicitamente com base em `HIKARI_CATALOG_READ_SOURCE=turso`.
+ */
 export function isTursoCatalogSyncEnabled(
   envOverride?: CatalogFeatureFlagEnv,
 ): boolean {
@@ -142,22 +166,18 @@ export function isTursoCatalogSyncEnabled(
     return false;
   }
   const env = resolveEnv(envOverride);
-  const syncFlag = (
-    env.HIKARI_CATALOG_WRITE_SYNC ??
-    env.HIKARI_ENABLE_TURSO_SYNC ??
-    ""
-  )
-    .trim()
-    .toLowerCase();
-  if (syncFlag === "true" || syncFlag === "1" || syncFlag === "yes") {
-    return isTursoConfigured(envOverride);
+  const candidates = [
+    env.TURSO_CATALOG_SYNC_ENABLED,
+    env.HIKARI_CATALOG_WRITE_SYNC,
+    env.HIKARI_ENABLE_TURSO_SYNC,
+  ];
+  for (const raw of candidates) {
+    const parsed = parseSyncFlagValue(raw);
+    if (parsed !== null) {
+      return parsed;
+    }
   }
-  if (syncFlag === "false" || syncFlag === "0" || syncFlag === "no") {
-    return false;
-  }
-  return (
-    isTursoCatalogReadEnabled(envOverride) && isTursoConfigured(envOverride)
-  );
+  return false;
 }
 
 export function assertTursoCatalogReadReady(
@@ -173,9 +193,9 @@ export function assertTursoCatalogReadReady(
   if (source !== "turso") {
     return;
   }
-  const cfg = readTursoConfig(envOverride);
+  const cfg = readTursoCatalogConfig(envOverride);
   if (!cfg.configured) {
-    throw new TursoError(`Turso is not configured (${cfg.reason})`, {
+    throw new TursoError(`Turso catalog is not configured (${cfg.reason})`, {
       code: "CONFIG_ERROR",
       reason: cfg.reason,
       statusCode: 503,
@@ -195,7 +215,7 @@ export async function verifyTursoCatalogReadiness(options?: {
   const useCache = !bypass && !options?.clientOverride;
   const cfg = options?.clientOverride
     ? null
-    : readTursoConfig(options?.envOverride);
+    : readTursoCatalogConfig(options?.envOverride);
   const cacheKey = cfg?.hostHash ?? "default";
 
   if (
@@ -209,7 +229,7 @@ export async function verifyTursoCatalogReadiness(options?: {
 
   const client =
     options?.clientOverride ??
-    getTursoClient({ envOverride: options?.envOverride });
+    getTursoCatalogClient({ envOverride: options?.envOverride });
   if (!client) {
     return {
       ready: false,
@@ -224,13 +244,13 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode: "CONFIG_ERROR",
-      errorMessage: "Turso client not configured",
+      errorMessage: "Turso catalog client not configured",
       checkedAt: now,
     };
   }
 
   try {
-    const masterRes = await executeTursoQuery(
+    const masterRes = await executeTursoCatalogQuery(
       `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')`,
       [],
       {
@@ -263,7 +283,7 @@ export async function verifyTursoCatalogReadiness(options?: {
     let currentVersion = 0;
     if (existingTables.has("_turso_migrations")) {
       try {
-        const verRes = await executeTursoQuery(
+        const verRes = await executeTursoCatalogQuery(
           `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
           [],
           {
@@ -331,6 +351,10 @@ export async function verifyTursoCatalogReadiness(options?: {
 
     return result;
   } catch (err) {
+    const sanitized = sanitizeTursoCatalogErrorMessage(err, {
+      url: cfg?.url ?? options?.envOverride?.TURSO_CATALOG_DATABASE_URL,
+      authToken: cfg?.authToken ?? options?.envOverride?.TURSO_CATALOG_AUTH_TOKEN,
+    });
     return {
       ready: false,
       configured: true,
@@ -349,7 +373,7 @@ export async function verifyTursoCatalogReadiness(options?: {
             ? "timeout"
             : err.code
           : "QUERY_ERROR",
-      errorMessage: err instanceof Error ? err.message : String(err),
+      errorMessage: sanitized.errorMessage,
       checkedAt: now,
     };
   }

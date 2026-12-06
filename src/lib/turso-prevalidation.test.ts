@@ -13,6 +13,7 @@ import {
   pingTurso,
   resetTursoClientForTests,
 } from "@/lib/turso";
+import { resetTursoCatalogClientForTests } from "@/lib/turso-catalog";
 import {
   TURSO_CATALOG_MIGRATION_MANIFEST,
   TURSO_EXPECTED_CATALOG_INDEXES,
@@ -47,6 +48,8 @@ import { compareNeonAndTursoCatalogIntegrity } from "@/lib/turso-integrity.serve
 const openClients: Client[] = [];
 
 const ORIGINAL_ENV = {
+  TURSO_CATALOG_DATABASE_URL: process.env.TURSO_CATALOG_DATABASE_URL,
+  TURSO_CATALOG_AUTH_TOKEN: process.env.TURSO_CATALOG_AUTH_TOKEN,
   TURSO_DATABASE_URL: process.env.TURSO_DATABASE_URL,
   TURSO_AUTH_TOKEN: process.env.TURSO_AUTH_TOKEN,
   UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
@@ -74,6 +77,7 @@ function createMemoryClient(): Client {
 afterEach(() => {
   restoreEnv();
   resetTursoClientForTests();
+  resetTursoCatalogClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   while (openClients.length > 0) {
     const c = openClients.pop();

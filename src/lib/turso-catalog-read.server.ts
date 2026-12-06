@@ -67,10 +67,10 @@ import type {
 } from "@/lib/redis";
 import type { ResolvedEpisodeSource } from "@/lib/sources";
 import {
-  executeTursoQuery,
-  sanitizeTursoErrorMessage,
+  executeTursoCatalogQuery,
+  sanitizeTursoCatalogErrorMessage,
   TursoError,
-} from "@/lib/turso";
+} from "@/lib/turso-catalog";
 import {
   assertTursoCatalogSchemaAndReady,
   isTursoSchemaNotReadyError,
@@ -1238,7 +1238,7 @@ export async function queryTursoPublicVisibilityRows(
   const queryOpts = toQueryOpts(options);
 
   const [catalogRes, aliasRes] = await Promise.all([
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT
          "id",
          "anilistId",
@@ -1250,7 +1250,7 @@ export async function queryTursoPublicVisibilityRows(
       [],
       queryOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT
          "old_id" AS "oldId",
          "current_id" AS "currentId",
@@ -1350,7 +1350,7 @@ async function resolveTursoAliasChain(
     visited.add(cursor);
     visitedIds.push(cursor);
 
-    const aliasRes = await executeTursoQuery(
+    const aliasRes = await executeTursoCatalogQuery(
       `SELECT
          "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
          "title_norm", "format", "year", "is_dubbed",
@@ -1385,7 +1385,7 @@ async function resolveTursoAliasChain(
       break;
     }
 
-    const activeRes = await executeTursoQuery(
+    const activeRes = await executeTursoCatalogQuery(
       `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
        FROM "catalog_anime" a
        WHERE a."id" = ? AND a."archived_at" IS NULL
@@ -1429,7 +1429,7 @@ async function getTursoAllAliasIdsForCanonical(
     const batch = frontier.splice(0, frontier.length);
     for (const chunk of chunkArray(batch, SQLITE_IN_CHUNK_SIZE)) {
       const { sql, args } = buildInClause(`"current_id"`, chunk);
-      const res = await executeTursoQuery(
+      const res = await executeTursoCatalogQuery(
         `SELECT "old_id" FROM "catalog_anime_id_alias" WHERE ${sql}`,
         args,
         queryOpts,
@@ -1472,7 +1472,7 @@ export async function resolveTursoAnimeCandidateIds(
     id: string,
     onlyActive = true,
   ): Promise<RawTursoAnimeRow | null> => {
-    const res = await executeTursoQuery(
+    const res = await executeTursoCatalogQuery(
       `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
        FROM "catalog_anime" a
        WHERE a."id" = ? ${onlyActive ? `AND a."archived_at" IS NULL` : ""}
@@ -1590,7 +1590,7 @@ export async function resolveTursoAnimeCandidateIds(
       extArgs.push(meta.kitsuId);
     }
 
-    const extRes = await executeTursoQuery(
+    const extRes = await executeTursoCatalogQuery(
       `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
        FROM "catalog_anime" a
        WHERE a."archived_at" IS NULL
@@ -1642,7 +1642,7 @@ export async function resolveTursoAnimeCandidateIds(
       titleArgs.push(normTitle, normTitle);
     }
     if (titleConds.length > 0) {
-      const candRes = await executeTursoQuery(
+      const candRes = await executeTursoCatalogQuery(
         `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
          FROM "catalog_anime" a
          WHERE a."archived_at" IS NULL
@@ -1731,7 +1731,7 @@ async function computeEpisodeFlagsByAnimeIds(
 
   for (const chunk of chunkArray(animeIds, SQLITE_IN_CHUNK_SIZE)) {
     const { sql: inSql, args } = buildInClause(`e."animeId"`, chunk);
-    const epRes = await executeTursoQuery(
+    const epRes = await executeTursoCatalogQuery(
       `SELECT
          e."id",
          e."animeId",
@@ -1817,7 +1817,7 @@ export async function loadTursoCatalogIndexRows(
 ): Promise<DbCatalogAnimeRow[]> {
   await assertTursoCatalogReadAdapterReady(options);
   const queryOpts = toQueryOpts(options);
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
      FROM "catalog_anime" a
      WHERE a."archived_at" IS NULL
@@ -1966,12 +1966,12 @@ export async function listTursoPublicCatalogAnimes(
 
   const offset = (page - 1) * pageSize;
   const [countRes, res] = await Promise.all([
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `${visFilter.ctePrefix}SELECT COUNT(*) AS cnt FROM "catalog_anime" a WHERE ${whereClause}`,
       baseParams,
       queryOpts,
     ),
-    executeTursoQuery(listSql, [...baseParams, pageSize, offset], queryOpts),
+    executeTursoCatalogQuery(listSql, [...baseParams, pageSize, offset], queryOpts),
   ]);
 
   const rawTotalCount =
@@ -2024,7 +2024,7 @@ export async function listTursoPublicCatalogAnimes(
     lookaheadAttempts += 1;
     const missingCount = pageSize - pageRows.length;
     lastFetchLimit = missingCount;
-    const extraRes = await executeTursoQuery(
+    const extraRes = await executeTursoCatalogQuery(
       listSql,
       [...baseParams, missingCount, nextLookaheadOffset],
       queryOpts,
@@ -2116,7 +2116,7 @@ export async function buildTursoLocalAnimeById(
 
   const queryOpts = toQueryOpts(options);
   const [seasonRes, episodeRes] = await Promise.all([
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT "number", "title", "position"
        FROM "catalog_season"
        WHERE "animeId" = ?
@@ -2124,7 +2124,7 @@ export async function buildTursoLocalAnimeById(
       [canonicalId],
       queryOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT
          "id", "animeId", "seasonNumber", "number", "title", "thumbnail",
          "duration", "synopsis", "videoUrl", "videoUrl2",
@@ -2281,7 +2281,7 @@ export async function getTursoCatalogAnimeByExternalId(
     args.push(kitsu);
   }
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT a."id"
      FROM "catalog_anime" a
      WHERE a."archived_at" IS NULL
@@ -2348,7 +2348,7 @@ export async function getTursoAnimeSeasons(
   }
 
   const { sql: inSql, args } = buildInClause(`s."animeId"`, candidateIds);
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT s."animeId", s."number", s."title", s."position", s."createdAt"
      FROM "catalog_season" s
      INNER JOIN "catalog_anime" a ON a."id" = s."animeId"
@@ -2439,7 +2439,7 @@ export async function getTursoPublishedEpisodes(
     : `AND COALESCE(a."hidden", 0) = 0`;
 
   const [epRes, seasonRes] = await Promise.all([
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT
          e."id", e."animeId", e."seasonNumber", e."number", e."title", e."thumbnail",
          e."duration", e."synopsis", e."videoUrl", e."videoUrl2",
@@ -2469,7 +2469,7 @@ export async function getTursoPublishedEpisodes(
       epArgs,
       queryOpts,
     ),
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `SELECT s."animeId", s."number", s."title", s."position", s."createdAt"
        FROM "catalog_season" s
        INNER JOIN "catalog_anime" a ON a."id" = s."animeId"
@@ -2517,7 +2517,7 @@ export async function getTursoPublicCatalogEpisodes(
   const offset = clampInt(params?.offset, 0, 0, 1_000_000);
   const visCtx = await resolveTursoVisibilityContext(options);
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT
        e."id",
        e."animeId",
@@ -2741,7 +2741,7 @@ export async function getTursoPaginatedPublicEpisodes(
      LIMIT ? OFFSET ?`;
 
   const [countRes, res] = await Promise.all([
-    executeTursoQuery(
+    executeTursoCatalogQuery(
       `${visFilter.ctePrefix}SELECT COUNT(*) AS "totalCount"
        FROM "catalog_episode" e
        INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
@@ -2749,7 +2749,7 @@ export async function getTursoPaginatedPublicEpisodes(
       baseParams,
       queryOpts,
     ),
-    executeTursoQuery(listSql, [...baseParams, pageSize, offset], queryOpts),
+    executeTursoCatalogQuery(listSql, [...baseParams, pageSize, offset], queryOpts),
   ]);
 
   const rawTotalCount = Math.max(
@@ -2800,7 +2800,7 @@ export async function getTursoPaginatedPublicEpisodes(
     lookaheadAttempts += 1;
     const missingCount = pageSize - verifiedRows.length;
     lastFetchLimit = missingCount;
-    const extraRes = await executeTursoQuery(
+    const extraRes = await executeTursoCatalogQuery(
       listSql,
       [...baseParams, missingCount, nextLookaheadOffset],
       queryOpts,
@@ -2858,7 +2858,7 @@ export async function getTursoPublicCatalogAnimeOptions(
     'Anime'
   )`;
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `${visFilter.ctePrefix}SELECT
        a."id",
        a."anilistId",
@@ -2940,7 +2940,7 @@ export async function searchTursoCatalogAnimes(
   const likeRaw = `%${escapeSqlLike(query.trim())}%`;
   const likeNorm = `%${escapeSqlLike(clean)}%`;
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT DISTINCT ${TURSO_PUBLIC_ANIME_COLUMNS}
      FROM "catalog_anime" a
      LEFT JOIN "anime_alias" aa ON aa."anime_id" = a."id"
@@ -3110,7 +3110,7 @@ export async function getTursoHomeRecentlyAdded(
       canonicalRankedCte,
     ];
 
-    const res = await executeTursoQuery(
+    const res = await executeTursoCatalogQuery(
       `WITH ${allCtes.join(",\n")}
        SELECT
          "id", "title", "anilistId", "malId", "kitsuId",
@@ -3175,7 +3175,7 @@ export async function getTursoHomeRecentlyAdded(
       total: items.length,
     };
   } catch (err) {
-    const sanitized = sanitizeTursoErrorMessage(err);
+    const sanitized = sanitizeTursoCatalogErrorMessage(err);
     return {
       status: "error",
       items: [],
@@ -3352,7 +3352,7 @@ export async function getTursoHomePublicEpisodes(
       LIMIT ? OFFSET ?`;
 
     const queryOpts = toQueryOpts(options);
-    const res = await executeTursoQuery(
+    const res = await executeTursoCatalogQuery(
       homeSql,
       [...visFilter.cteArgs, limit, offset],
       queryOpts,
@@ -3443,7 +3443,7 @@ export async function getTursoHomePublicEpisodes(
       lookaheadAttempts += 1;
       const missingCount = limit - episodes.length;
       lastFetchLimit = missingCount;
-      const extraRes = await executeTursoQuery(
+      const extraRes = await executeTursoCatalogQuery(
         homeSql,
         [...visFilter.cteArgs, missingCount, nextLookaheadOffset],
         queryOpts,
@@ -3467,7 +3467,7 @@ export async function getTursoHomePublicEpisodes(
       total: finalEpisodes.length,
     };
   } catch (err: unknown) {
-    const sanitized = sanitizeTursoErrorMessage(err);
+    const sanitized = sanitizeTursoCatalogErrorMessage(err);
     return {
       status: "error",
       episodes: [],
@@ -3592,7 +3592,7 @@ async function queryTursoEpisodeSourcesInternal(
     args.push(normalizeSourceLang(filters.lang));
   }
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT
        es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
        es."priority", es."status", es."fail_count", es."last_checked_at",
@@ -3705,7 +3705,7 @@ export async function resolveTursoEpisodeSourceCandidate(
     conds.push(`UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`);
   }
 
-  const res = await executeTursoQuery(
+  const res = await executeTursoCatalogQuery(
     `SELECT
        a."id" AS "animeId",
        a."anilistId" AS "animeAnilistId",
@@ -3922,7 +3922,7 @@ async function resolveAliasTargetsInTurso(
     const nextFrontier: string[] = [];
     for (const chunk of chunkArray(batch, SQLITE_IN_CHUNK_SIZE)) {
       const { sql: inSql, args } = buildInClause(`"old_id"`, chunk);
-      const res = await executeTursoQuery(
+      const res = await executeTursoCatalogQuery(
         `SELECT "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id"
          FROM "catalog_anime_id_alias"
          WHERE ${inSql}`,
@@ -3973,7 +3973,7 @@ async function fetchTursoPublicAnimesMatchingTargets(
   const runChunkedLookup = async (colSql: string, values: readonly InValue[]) => {
     for (const chunk of chunkArray(values, SQLITE_IN_CHUNK_SIZE)) {
       const { sql: inSql, args } = buildInClause(colSql, chunk);
-      const res = await executeTursoQuery(
+      const res = await executeTursoCatalogQuery(
         `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
          FROM "catalog_anime" a
          WHERE a."archived_at" IS NULL
@@ -4071,7 +4071,7 @@ async function computePublicEpisodeSummariesForCandidates(
 
   for (const chunk of chunkArray(animeIds, SQLITE_IN_CHUNK_SIZE)) {
     const { sql: inSql, args } = buildInClause(`e."animeId"`, chunk);
-    const epRes = await executeTursoQuery(
+    const epRes = await executeTursoCatalogQuery(
       `SELECT
          e."id",
          e."animeId",
@@ -4288,7 +4288,7 @@ export async function getTursoHomeTrendingCatalogCandidates(
   const nowMs = params.nowMs ?? Date.now();
   const cutoff21dIso = new Date(nowMs - 21 * 24 * 60 * 60 * 1000).toISOString();
 
-  const baseRes = await executeTursoQuery(
+  const baseRes = await executeTursoCatalogQuery(
     `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
      FROM "catalog_anime" a
      WHERE a."archived_at" IS NULL

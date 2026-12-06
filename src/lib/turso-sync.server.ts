@@ -12,16 +12,16 @@ import {
   type AdminUserSession,
 } from "@/lib/auth/admin.server";
 import {
-  executeTursoBatch,
-  executeTursoQuery,
-  getTursoConfigStatus,
-  isTursoConfigured,
-  pingTurso,
-  sanitizeTursoErrorMessage,
+  executeTursoCatalogBatch,
+  executeTursoCatalogQuery,
+  getTursoCatalogConfigStatus,
+  isTursoCatalogConfigured,
+  pingTursoCatalog,
+  sanitizeTursoCatalogErrorMessage,
   type TursoConfigReason,
-  type TursoEnvInput,
-  type TursoPingResult,
-} from "@/lib/turso";
+  type TursoCatalogEnvInput,
+  type TursoCatalogPingResult,
+} from "@/lib/turso-catalog";
 import {
   TURSO_EXPECTED_CATALOG_INDEXES,
   getConfiguredCatalogReadSource,
@@ -243,7 +243,7 @@ export interface TursoCatalogDiagnostics {
   tursoConfigReason: TursoConfigReason;
   tursoConnected: boolean;
   tursoLatencyMs: number;
-  tursoStatus: TursoPingResult["status"];
+  tursoStatus: TursoCatalogPingResult["status"];
   schemaValid: boolean;
   schemaVersion: number;
   expectedSchemaVersion: number;
@@ -298,11 +298,11 @@ function createEmptyEntitiesMap(): Record<
 
 export function sanitizeSyncError(
   err: unknown,
-  env?: TursoEnvInput,
+  env?: TursoCatalogEnvInput,
 ): string {
-  const { errorMessage } = sanitizeTursoErrorMessage(err, {
-    url: env?.TURSO_DATABASE_URL,
-    authToken: env?.TURSO_AUTH_TOKEN,
+  const { errorMessage } = sanitizeTursoCatalogErrorMessage(err, {
+    url: env?.TURSO_CATALOG_DATABASE_URL,
+    authToken: env?.TURSO_CATALOG_AUTH_TOKEN,
   });
 
   const dbUrl =
@@ -559,9 +559,9 @@ function getReconcileDeleteStateKey(entity: TursoSyncEntity): string {
 
 async function readEntitySyncState(
   entity: string,
-  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput },
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput },
 ): Promise<TursoSyncStateRow | null> {
-  const rs = await executeTursoQuery(
+  const rs = await executeTursoCatalogQuery(
     `SELECT "entity", "cursor_ts", "cursor_id", "status", "last_run_started_at", "last_run_finished_at",
             "total_inserted", "total_updated", "total_skipped", "total_failed", "last_error", "updated_at"
      FROM "turso_sync_state"
@@ -898,7 +898,7 @@ interface SyncEntityBatchContext {
   batchSize: number;
   cursorTs: string | null;
   cursorId: string | null;
-  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput };
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput };
   fallbackIso: string;
 }
 
@@ -999,7 +999,7 @@ async function prepareEntityBatch(
 
     const normalized = rows.map((r) => normalizeCatalogAnimeRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "catalog_anime"
        WHERE "id" IN (${makePlaceholders(ids.length)})`,
@@ -1089,7 +1089,7 @@ async function prepareEntityBatch(
 
     const normalized = rows.map((r) => normalizeCatalogSeasonRow(r, fallbackIso));
     const animeIds = Array.from(new Set(normalized.map((r) => String(r.animeId))));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT "animeId", "number", "title", "position", "createdAt"
        FROM "catalog_season"
        WHERE "animeId" IN (${makePlaceholders(animeIds.length)})`,
@@ -1188,7 +1188,7 @@ async function prepareEntityBatch(
 
     const normalized = rows.map((r) => normalizeCatalogEpisodeRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "catalog_episode"
        WHERE "id" IN (${makePlaceholders(ids.length)})`,
@@ -1320,7 +1320,7 @@ async function prepareEntityBatch(
 
     const normalized = rows.map((r) => normalizeEpisodeSourceRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "episode_sources"
        WHERE "id" IN (${makePlaceholders(ids.length)})`,
@@ -1422,7 +1422,7 @@ async function prepareEntityBatch(
 
     const normalized = rows.map((r) => normalizeAnimeIdAliasRow(r, fallbackIso));
     const oldIds = normalized.map((r) => String(r.old_id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "catalog_anime_id_alias"
        WHERE "old_id" IN (${makePlaceholders(oldIds.length)})`,
@@ -1510,7 +1510,7 @@ async function prepareEntityBatch(
 
   const normalized = rows.map((r) => normalizeAnimeAliasRow(r));
   const animeIds = Array.from(new Set(normalized.map((r) => String(r.anime_id))));
-  const existingRes = await executeTursoQuery(
+  const existingRes = await executeTursoCatalogQuery(
     `SELECT "anime_id", "alias", "alias_norm"
      FROM "anime_alias"
      WHERE "anime_id" IN (${makePlaceholders(animeIds.length)})`,
@@ -1646,7 +1646,7 @@ async function prepareReconcileSweepBatch(params: {
   neonSql: Sql;
   batchSize: number;
   sweepCursor: string | null;
-  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput };
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput };
   fallbackIso: string;
 }): Promise<PreparedReconcileSweepBatch> {
   const { entity, neonSql, batchSize, sweepCursor, tursoOpts, fallbackIso } = params;
@@ -1682,7 +1682,7 @@ async function prepareReconcileSweepBatch(params: {
 
     const normalized = rows.map((r) => normalizeCatalogSeasonRow(r, fallbackIso));
     const animeIds = Array.from(new Set(normalized.map((r) => String(r.animeId))));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT "animeId", "number", "title", "position", "createdAt"
        FROM "catalog_season"
        WHERE "animeId" IN (${makePlaceholders(animeIds.length)})`,
@@ -1770,7 +1770,7 @@ async function prepareReconcileSweepBatch(params: {
 
     const normalized = rows.map((r) => normalizeEpisodeSourceRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "episode_sources"
        WHERE "id" IN (${makePlaceholders(ids.length)})`,
@@ -1845,7 +1845,7 @@ async function prepareReconcileSweepBatch(params: {
 
     const normalized = rows.map((r) => normalizeAnimeIdAliasRow(r, fallbackIso));
     const oldIds = normalized.map((r) => String(r.old_id));
-    const existingRes = await executeTursoQuery(
+    const existingRes = await executeTursoCatalogQuery(
       `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
        FROM "catalog_anime_id_alias"
        WHERE "old_id" IN (${makePlaceholders(oldIds.length)})`,
@@ -1919,7 +1919,7 @@ async function prepareReconcileSweepBatch(params: {
 
   const normalized = rows.map((r) => normalizeAnimeAliasRow(r));
   const animeIds = Array.from(new Set(normalized.map((r) => String(r.anime_id))));
-  const existingRes = await executeTursoQuery(
+  const existingRes = await executeTursoCatalogQuery(
     `SELECT "anime_id", "alias", "alias_norm"
      FROM "anime_alias"
      WHERE "anime_id" IN (${makePlaceholders(animeIds.length)})`,
@@ -2004,14 +2004,14 @@ async function prepareReconcileDeleteBatch(params: {
   neonSql: Sql;
   batchSize: number;
   deleteCursor: string | null;
-  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoEnvInput };
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput };
   fallbackIso: string;
 }): Promise<PreparedReconcileDeleteBatch> {
   const { entity, neonSql, batchSize, deleteCursor, tursoOpts, fallbackIso } = params;
 
   if (entity === "episode_sources") {
     const tursoRes = deleteCursor
-      ? await executeTursoQuery(
+      ? await executeTursoCatalogQuery(
           `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "episode_sources"
            WHERE "id" > ?
@@ -2020,7 +2020,7 @@ async function prepareReconcileDeleteBatch(params: {
           [deleteCursor, batchSize],
           tursoOpts,
         )
-      : await executeTursoQuery(
+      : await executeTursoCatalogQuery(
           `SELECT ${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "episode_sources"
            ORDER BY "id" ASC
@@ -2095,7 +2095,7 @@ async function prepareReconcileDeleteBatch(params: {
 
   if (entity === "catalog_episode") {
     const tursoRes = deleteCursor
-      ? await executeTursoQuery(
+      ? await executeTursoCatalogQuery(
           `SELECT ${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "catalog_episode"
            WHERE "id" > ?
@@ -2104,7 +2104,7 @@ async function prepareReconcileDeleteBatch(params: {
           [deleteCursor, batchSize],
           tursoOpts,
         )
-      : await executeTursoQuery(
+      : await executeTursoCatalogQuery(
           `SELECT ${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "catalog_episode"
            ORDER BY "id" ASC
@@ -2187,7 +2187,7 @@ async function prepareReconcileDeleteBatch(params: {
   if (entity === "catalog_season") {
     const cursor = decodeSeasonCursorId(deleteCursor);
     const tursoRes = cursor
-      ? await executeTursoQuery(
+      ? await executeTursoCatalogQuery(
           `SELECT "animeId", "number", "title", "position", "createdAt"
            FROM "catalog_season"
            WHERE ("animeId" > ?) OR ("animeId" = ? AND "number" > ?)
@@ -2196,7 +2196,7 @@ async function prepareReconcileDeleteBatch(params: {
           [cursor.animeId, cursor.animeId, cursor.number, batchSize],
           tursoOpts,
         )
-      : await executeTursoQuery(
+      : await executeTursoCatalogQuery(
           `SELECT "animeId", "number", "title", "position", "createdAt"
            FROM "catalog_season"
            ORDER BY "animeId" ASC, "number" ASC
@@ -2272,7 +2272,7 @@ async function prepareReconcileDeleteBatch(params: {
   if (entity === "anime_alias") {
     const cursor = decodeAnimeAliasCursorId(deleteCursor);
     const tursoRes = cursor
-      ? await executeTursoQuery(
+      ? await executeTursoCatalogQuery(
           `SELECT "anime_id", "alias", "alias_norm"
            FROM "anime_alias"
            WHERE ("anime_id" > ?) OR ("anime_id" = ? AND "alias_norm" > ?)
@@ -2281,7 +2281,7 @@ async function prepareReconcileDeleteBatch(params: {
           [cursor.animeId, cursor.animeId, cursor.aliasNorm, batchSize],
           tursoOpts,
         )
-      : await executeTursoQuery(
+      : await executeTursoCatalogQuery(
           `SELECT "anime_id", "alias", "alias_norm"
            FROM "anime_alias"
            ORDER BY "anime_id" ASC, "alias_norm" ASC
@@ -2356,7 +2356,7 @@ async function prepareReconcileDeleteBatch(params: {
 
   if (entity === "catalog_anime_id_alias") {
     const tursoRes = deleteCursor
-      ? await executeTursoQuery(
+      ? await executeTursoCatalogQuery(
           `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "catalog_anime_id_alias"
            WHERE "old_id" > ?
@@ -2365,7 +2365,7 @@ async function prepareReconcileDeleteBatch(params: {
           [deleteCursor, batchSize],
           tursoOpts,
         )
-      : await executeTursoQuery(
+      : await executeTursoCatalogQuery(
           `SELECT ${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
            FROM "catalog_anime_id_alias"
            ORDER BY "old_id" ASC
@@ -2438,7 +2438,7 @@ async function prepareReconcileDeleteBatch(params: {
 
   // catalog_anime (pai — remove dependentes residuais no Turso antes do DELETE para integridade referencial)
   const tursoRes = deleteCursor
-    ? await executeTursoQuery(
+    ? await executeTursoCatalogQuery(
         `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
          FROM "catalog_anime"
          WHERE "id" > ?
@@ -2447,7 +2447,7 @@ async function prepareReconcileDeleteBatch(params: {
         [deleteCursor, batchSize],
         tursoOpts,
       )
-    : await executeTursoQuery(
+    : await executeTursoCatalogQuery(
         `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
          FROM "catalog_anime"
          ORDER BY "id" ASC
@@ -2613,7 +2613,9 @@ export function isTransientSyncError(err: unknown): boolean {
 
 /**
  * Sincronizador incremental, idempotente, reconciliável e retomável (Neon -> Turso).
- * Permanece DESABILITADO por padrão (TURSO_CATALOG_SYNC_ENABLED !== "true"):
+ * Permanece DESABILITADO por padrão até ser explicitamente habilitado
+ * (`TURSO_CATALOG_SYNC_ENABLED`, ou aliases legados `HIKARI_CATALOG_WRITE_SYNC` /
+ * `HIKARI_ENABLE_TURSO_SYNC`, respeitando precedência):
  * retorna imediatamente com `blocked: true` e zero consultas ao Neon.
  */
 export async function syncCatalogNeonToTurso(
@@ -2652,7 +2654,7 @@ export async function syncCatalogNeonToTurso(
       conservativePresetApplied,
       entities: entitiesMap,
       errors: [
-        "Sincronização Neon -> Turso desabilitada nesta etapa (TURSO_CATALOG_SYNC_ENABLED !== 'true').",
+        "Sincronização Neon -> Turso desabilitada: defina TURSO_CATALOG_SYNC_ENABLED=true (precedência: TURSO_CATALOG_SYNC_ENABLED > HIKARI_CATALOG_WRITE_SYNC > HIKARI_ENABLE_TURSO_SYNC).",
       ],
       startedAt,
       finishedAt: new Date(now()).toISOString(),
@@ -2660,7 +2662,8 @@ export async function syncCatalogNeonToTurso(
   }
 
   const hasTursoClient =
-    Boolean(options?.clientOverride) || isTursoConfigured(options?.envOverride);
+    Boolean(options?.clientOverride) ||
+    isTursoCatalogConfigured(options?.envOverride);
   if (!hasTursoClient) {
     return {
       ok: false,
@@ -2955,7 +2958,7 @@ export async function syncCatalogNeonToTurso(
 
             if (candidateBatch.fetchedCount === 0) {
               const finishIso = new Date(now()).toISOString();
-              await executeTursoBatch(
+              await executeTursoCatalogBatch(
                 [
                   buildSyncStateUpsertStatement({
                     entity,
@@ -2994,7 +2997,7 @@ export async function syncCatalogNeonToTurso(
               nowIso: batchFinishIso,
             });
 
-            await executeTursoBatch(
+            await executeTursoCatalogBatch(
               [...candidateBatch.statements, stateStmt],
               tursoOpts,
             );
@@ -3051,7 +3054,7 @@ export async function syncCatalogNeonToTurso(
         if (!lockSession.lost) {
           const errIso = new Date(now()).toISOString();
           try {
-            await executeTursoBatch(
+            await executeTursoCatalogBatch(
               [
                 buildSyncStateUpsertStatement({
                   entity,
@@ -3109,7 +3112,7 @@ export async function syncCatalogNeonToTurso(
             return buildLockLostResult(entity);
           }
           const finishIso = new Date(now()).toISOString();
-          await executeTursoBatch(
+          await executeTursoCatalogBatch(
             [
               buildSyncStateUpsertStatement({
                 entity: sweepStateKey,
@@ -3227,7 +3230,7 @@ export async function syncCatalogNeonToTurso(
                     lastError: null,
                     nowIso: finishIso,
                   });
-                  await executeTursoBatch(
+                  await executeTursoCatalogBatch(
                     [...candidate.statements, stateStmt],
                     tursoOpts,
                   );
@@ -3276,7 +3279,7 @@ export async function syncCatalogNeonToTurso(
           if (!lockSession.lost) {
             const errIso = new Date(now()).toISOString();
             try {
-              await executeTursoBatch(
+              await executeTursoCatalogBatch(
                 [
                   buildSyncStateUpsertStatement({
                     entity: sweepStateKey,
@@ -3413,7 +3416,7 @@ export async function syncCatalogNeonToTurso(
                     lastError: null,
                     nowIso: finishIso,
                   });
-                  await executeTursoBatch(
+                  await executeTursoCatalogBatch(
                     [...candidate.statements, stateStmt],
                     tursoOpts,
                   );
@@ -3463,7 +3466,7 @@ export async function syncCatalogNeonToTurso(
           if (!lockSession.lost) {
             const errIso = new Date(now()).toISOString();
             try {
-              await executeTursoBatch(
+              await executeTursoCatalogBatch(
                 [
                   buildSyncStateUpsertStatement({
                     entity: deleteStateKey,
@@ -3785,7 +3788,7 @@ export async function getTursoCatalogDiagnostics(options?: {
 
   const configStatus = options?.clientOverride
     ? { configured: true, reason: "ok" as const }
-    : getTursoConfigStatus(env);
+    : getTursoCatalogConfigStatus(env);
 
   const upstashCoordination = await validateUpstashCoordination({
     redisClient: options?.redisClient,
@@ -3803,7 +3806,7 @@ export async function getTursoCatalogDiagnostics(options?: {
 
   let tursoConnected = false;
   let tursoLatencyMs = 0;
-  let tursoStatus: TursoPingResult["status"] = configStatus.configured
+  let tursoStatus: TursoCatalogPingResult["status"] = configStatus.configured
     ? "connection_error"
     : "unconfigured";
 
@@ -3829,7 +3832,7 @@ export async function getTursoCatalogDiagnostics(options?: {
   let syncStates: TursoSyncStateRow[] = [];
 
   if (configStatus.configured && !options?.skipPing) {
-    const ping = await pingTurso({
+    const ping = await pingTursoCatalog({
       clientOverride: options?.clientOverride,
       envOverride: env,
     });
@@ -3845,7 +3848,7 @@ export async function getTursoCatalogDiagnostics(options?: {
         };
         schemaInspection = await inspectTursoCatalogSchema(queryOpts);
         if (schemaInspection.existingTables.includes("turso_sync_state")) {
-          const statesRes = await executeTursoQuery(
+          const statesRes = await executeTursoCatalogQuery(
             `SELECT "entity", "cursor_ts", "cursor_id", "status", "last_run_started_at", "last_run_finished_at",
                     "total_inserted", "total_updated", "total_skipped", "total_failed", "last_error", "updated_at"
              FROM "turso_sync_state"
@@ -4255,7 +4258,7 @@ export function createTursoCatalogApiHandlers(deps?: TursoCatalogHandlerDeps) {
           blocked: true,
           reason: "sync_disabled",
           error:
-            "Sincronização Neon -> Turso está bloqueada por padrão na Etapa T1 (TURSO_CATALOG_SYNC_ENABLED !== 'true').",
+            "Sincronização Neon -> Turso está desabilitada: defina TURSO_CATALOG_SYNC_ENABLED=true (precedência: TURSO_CATALOG_SYNC_ENABLED > HIKARI_CATALOG_WRITE_SYNC > HIKARI_ENABLE_TURSO_SYNC).",
         },
         403,
       );

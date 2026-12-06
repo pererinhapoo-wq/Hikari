@@ -4,7 +4,7 @@ import { createClient } from "@libsql/client/node";
 import type { Client } from "@libsql/client/web";
 import type { Sql } from "@/lib/db";
 import { BLOCKED_ANILIST_IDS } from "@/lib/public-visibility";
-import { resetTursoClientForTests } from "@/lib/turso";
+import { resetTursoCatalogClientForTests } from "@/lib/turso-catalog";
 import {
   getConfiguredCatalogReadSource,
   isTursoCatalogReadEnabled,
@@ -36,7 +36,7 @@ function createMemoryClient(): Client {
 }
 
 afterEach(() => {
-  resetTursoClientForTests();
+  resetTursoCatalogClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   while (openClients.length > 0) {
     const c = openClients.pop();

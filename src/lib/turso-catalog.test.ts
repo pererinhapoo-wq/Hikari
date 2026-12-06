@@ -9,10 +9,10 @@ import { CrossSiteRequestError } from "./auth/isolation.server.ts";
 import type { Sql } from "./db.ts";
 import {
   TursoError,
-  executeTursoBatch,
-  executeTursoQuery,
-  resetTursoClientForTests,
-} from "./turso.ts";
+  executeTursoCatalogBatch,
+  executeTursoCatalogQuery,
+  resetTursoCatalogClientForTests,
+} from "./turso-catalog.ts";
 import {
   assertTursoCatalogReadReady,
   getConfiguredCatalogReadSource,
@@ -43,7 +43,7 @@ function createMemoryTursoClient(): Client {
 }
 
 afterEach(() => {
-  resetTursoClientForTests();
+  resetTursoCatalogClientForTests();
   while (openClients.length > 0) {
     const c = openClients.pop();
     try {
@@ -640,6 +640,199 @@ test("1. Feature flags keep Neon as read source and sync disabled by default wit
   );
 });
 
+test("1b. isTursoCatalogSyncEnabled enforces precedence (TURSO_CATALOG_SYNC_ENABLED > HIKARI_CATALOG_WRITE_SYNC > HIKARI_ENABLE_TURSO_SYNC), explicit false, and avoids implicit enablement", async () => {
+  // Missing / empty sync flags stay disabled even when Turso read mode + credentials are configured
+  const tursoReadEnv = {
+    HIKARI_CATALOG_READ_SOURCE: "turso",
+    TURSO_CATALOG_DATABASE_URL: "libsql://example-db.turso.io",
+    TURSO_CATALOG_AUTH_TOKEN: "token-placeholder",
+  };
+  assert.equal(isTursoCatalogSyncEnabled(tursoReadEnv), false);
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      ...tursoReadEnv,
+      TURSO_CATALOG_SYNC_ENABLED: "",
+      HIKARI_CATALOG_WRITE_SYNC: "   ",
+      HIKARI_ENABLE_TURSO_SYNC: undefined,
+    }),
+    false,
+  );
+
+  // Explicit false / 0 / no / unrecognized values block sync even when Turso read is enabled
+  for (const falsy of ["false", "FALSE", "0", "no", "disabled", "invalid"]) {
+    assert.equal(
+      isTursoCatalogSyncEnabled({
+        ...tursoReadEnv,
+        TURSO_CATALOG_SYNC_ENABLED: falsy,
+      }),
+      false,
+    );
+    assert.equal(
+      isTursoCatalogSyncEnabled({
+        ...tursoReadEnv,
+        HIKARI_CATALOG_WRITE_SYNC: falsy,
+      }),
+      false,
+    );
+    assert.equal(
+      isTursoCatalogSyncEnabled({
+        ...tursoReadEnv,
+        HIKARI_ENABLE_TURSO_SYNC: falsy,
+      }),
+      false,
+    );
+  }
+
+  // Truthy values on primary flag
+  for (const truthy of ["true", "TRUE", " 1 ", "Yes"]) {
+    assert.equal(
+      isTursoCatalogSyncEnabled({ TURSO_CATALOG_SYNC_ENABLED: truthy }),
+      true,
+    );
+  }
+
+  // Legacy aliases still work when higher-precedence variables are absent or empty
+  assert.equal(
+    isTursoCatalogSyncEnabled({ HIKARI_CATALOG_WRITE_SYNC: "true" }),
+    true,
+  );
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      TURSO_CATALOG_SYNC_ENABLED: "",
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+    }),
+    true,
+  );
+  assert.equal(
+    isTursoCatalogSyncEnabled({ HIKARI_ENABLE_TURSO_SYNC: "true" }),
+    true,
+  );
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      TURSO_CATALOG_SYNC_ENABLED: "",
+      HIKARI_CATALOG_WRITE_SYNC: "  ",
+      HIKARI_ENABLE_TURSO_SYNC: "1",
+    }),
+    true,
+  );
+
+  // Strict precedence: TURSO_CATALOG_SYNC_ENABLED overrides both legacy variables
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      ...tursoReadEnv,
+      TURSO_CATALOG_SYNC_ENABLED: "false",
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+      HIKARI_ENABLE_TURSO_SYNC: "true",
+    }),
+    false,
+  );
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      TURSO_CATALOG_SYNC_ENABLED: "true",
+      HIKARI_CATALOG_WRITE_SYNC: "false",
+      HIKARI_ENABLE_TURSO_SYNC: "false",
+    }),
+    true,
+  );
+
+  // Strict precedence: HIKARI_CATALOG_WRITE_SYNC overrides HIKARI_ENABLE_TURSO_SYNC when primary is absent
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      ...tursoReadEnv,
+      HIKARI_CATALOG_WRITE_SYNC: "false",
+      HIKARI_ENABLE_TURSO_SYNC: "true",
+    }),
+    false,
+  );
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+      HIKARI_ENABLE_TURSO_SYNC: "false",
+    }),
+    true,
+  );
+
+  // Unrecognized non-empty value on higher-precedence variable fails closed and blocks legacy fallback
+  assert.equal(
+    isTursoCatalogSyncEnabled({
+      TURSO_CATALOG_SYNC_ENABLED: "maybe",
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+      HIKARI_ENABLE_TURSO_SYNC: "true",
+    }),
+    false,
+  );
+
+  // Sync runner blocks when TURSO_CATALOG_SYNC_ENABLED="false" even with read=turso and legacy=true
+  const client = createMemoryTursoClient();
+  const dataset = createBaseDataset();
+  const { sql, getQueryCount } = createMockNeonSql(dataset);
+  const { redis } = createMockRedis();
+
+  const blockedRes = await syncCatalogNeonToTurso({
+    envOverride: {
+      ...tursoReadEnv,
+      TURSO_CATALOG_SYNC_ENABLED: "false",
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+      HIKARI_ENABLE_TURSO_SYNC: "true",
+    },
+    clientOverride: client,
+    neonSql: sql,
+    redisClient: redis,
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.blocked, true);
+  assert.equal(blockedRes.reason, "sync_disabled");
+  assert.equal(getQueryCount(), 0);
+  assert.match(blockedRes.errors[0] ?? "", /TURSO_CATALOG_SYNC_ENABLED/);
+
+  // Sync runner blocks with turso_unconfigured when flag is true but Turso credentials/client are absent
+  const unconfiguredRes = await syncCatalogNeonToTurso({
+    envOverride: {
+      TURSO_CATALOG_SYNC_ENABLED: "true",
+    },
+    neonSql: sql,
+    redisClient: redis,
+  });
+  assert.equal(unconfiguredRes.ok, false);
+  assert.equal(unconfiguredRes.blocked, true);
+  assert.equal(unconfiguredRes.reason, "turso_unconfigured");
+  assert.equal(getQueryCount(), 0);
+
+  // Sync runner proceeds when TURSO_CATALOG_SYNC_ENABLED="true" and clientOverride is provided
+  const enabledRes = await syncCatalogNeonToTurso({
+    envOverride: {
+      TURSO_CATALOG_SYNC_ENABLED: "true",
+    },
+    clientOverride: client,
+    neonSql: sql,
+    redisClient: redis,
+  });
+  assert.equal(enabledRes.ok, true);
+  assert.equal(enabledRes.blocked, false);
+
+  // Diagnostics accurately reflect syncEnabled under precedence
+  const diagDisabled = await getTursoCatalogDiagnostics({
+    envOverride: {
+      ...tursoReadEnv,
+      TURSO_CATALOG_SYNC_ENABLED: "false",
+      HIKARI_CATALOG_WRITE_SYNC: "true",
+    },
+    clientOverride: client,
+    redisClient: redis,
+  });
+  assert.equal(diagDisabled.readSource, "turso");
+  assert.equal(diagDisabled.syncEnabled, false);
+
+  const diagEnabled = await getTursoCatalogDiagnostics({
+    envOverride: {
+      TURSO_CATALOG_SYNC_ENABLED: "true",
+    },
+    clientOverride: client,
+    redisClient: redis,
+  });
+  assert.equal(diagEnabled.syncEnabled, true);
+});
+
 test("2. Versioned Turso schema applies idempotently and excludes private/auth tables and columns", async () => {
   const client = createMemoryTursoClient();
 
@@ -675,7 +868,7 @@ test("2. Versioned Turso schema applies idempotently and excludes private/auth t
   }
 
   // Verify authorId is NOT in catalog_episode and manual_fields is NOT in catalog_anime
-  const epCols = await executeTursoQuery(
+  const epCols = await executeTursoCatalogQuery(
     `PRAGMA table_info("catalog_episode")`,
     [],
     { clientOverride: client },
@@ -684,7 +877,7 @@ test("2. Versioned Turso schema applies idempotently and excludes private/auth t
     !epCols.rows.some((r) => (r as Record<string, unknown>).name === "authorId"),
   );
 
-  const animeCols = await executeTursoQuery(
+  const animeCols = await executeTursoCatalogQuery(
     `PRAGMA table_info("catalog_anime")`,
     [],
     { clientOverride: client },
@@ -786,14 +979,14 @@ test("4. Incremental sync performs idempotent upserts, skips unchanged rows, and
   assert.equal(deltaRun.inserted, 0);
   assert.equal(deltaRun.updated, 2);
 
-  const ep1Row = await executeTursoQuery(
+  const ep1Row = await executeTursoCatalogQuery(
     `SELECT "published" FROM "catalog_episode" WHERE "id" = 'ep-1'`,
     [],
     { clientOverride: client },
   );
   assert.equal(Number((ep1Row.rows[0] as Record<string, unknown>).published), 0);
 
-  const anime2Row = await executeTursoQuery(
+  const anime2Row = await executeTursoCatalogQuery(
     `SELECT "hidden", "archived_at" FROM "catalog_anime" WHERE "id" = 'anime-2'`,
     [],
     { clientOverride: client },
@@ -1067,8 +1260,8 @@ test("7. Protected admin route /api/admin/turso-catalog enforces auth, CSRF, inp
     getDiagnostics: () =>
       getTursoCatalogDiagnostics({
         envOverride: {
-          TURSO_DATABASE_URL: "libsql://secret-host.turso.io",
-          TURSO_AUTH_TOKEN: "super-secret-jwt-token",
+          TURSO_CATALOG_DATABASE_URL: "libsql://secret-host.turso.io",
+          TURSO_CATALOG_AUTH_TOKEN: "super-secret-jwt-token",
         },
         clientOverride: client,
         redisClient: redis,
@@ -1135,11 +1328,11 @@ test("7. Protected admin route /api/admin/turso-catalog enforces auth, CSRF, inp
   assert.equal(syncCalls, 0);
 });
 
-test("8. executeTursoBatch executes atomically and sanitizeSyncError redacts DB/Redis URLs", async () => {
+test("8. executeTursoCatalogBatch executes atomically and sanitizeSyncError redacts DB/Redis URLs", async () => {
   const client = createMemoryTursoClient();
   await ensureTursoCatalogSchema({ clientOverride: client });
 
-  await executeTursoBatch(
+  await executeTursoCatalogBatch(
     [
       {
         sql: `INSERT INTO "catalog_anime" ("id", "title") VALUES (?, ?)`,
@@ -1149,7 +1342,7 @@ test("8. executeTursoBatch executes atomically and sanitizeSyncError redacts DB/
     { clientOverride: client },
   );
 
-  const check = await executeTursoQuery(
+  const check = await executeTursoCatalogQuery(
     `SELECT "title" FROM "catalog_anime" WHERE "id" = ?`,
     ["batch-1"],
     { clientOverride: client },
@@ -1164,8 +1357,8 @@ test("8. executeTursoBatch executes atomically and sanitizeSyncError redacts DB/
       "postgres://user:pass@ep.neon.tech/db and libsql://db.turso.io token=abc123",
     ),
     {
-      TURSO_DATABASE_URL: "libsql://db.turso.io",
-      TURSO_AUTH_TOKEN: "abc123",
+      TURSO_CATALOG_DATABASE_URL: "libsql://db.turso.io",
+      TURSO_CATALOG_AUTH_TOKEN: "abc123",
     },
   );
   assert.ok(!sanitized.includes("ep.neon.tech"));
@@ -1173,7 +1366,7 @@ test("8. executeTursoBatch executes atomically and sanitizeSyncError redacts DB/
   assert.ok(!sanitized.includes("abc123"));
 });
 
-test("9. Isolation invariants hold for turso.ts and turso-schema.server.ts", () => {
+test("9. Isolation invariants hold for turso.ts, turso-catalog.ts, and turso-schema.server.ts", () => {
   const tursoSrc = readFileSync(
     join(process.cwd(), "src", "lib", "turso.ts"),
     "utf8",
@@ -1182,6 +1375,19 @@ test("9. Isolation invariants hold for turso.ts and turso-schema.server.ts", () 
   assert.ok(!tursoSrc.includes("@/lib/db"));
   assert.ok(!tursoSrc.includes("./db"));
   assert.ok(!/\bSUPABASE_DB_URL\b/.test(tursoSrc));
+  assert.ok(!/\bTURSO_CATALOG_DATABASE_URL\b/.test(tursoSrc));
+  assert.ok(!/\bTURSO_CATALOG_AUTH_TOKEN\b/.test(tursoSrc));
+
+  const catalogTursoSrc = readFileSync(
+    join(process.cwd(), "src", "lib", "turso-catalog.ts"),
+    "utf8",
+  );
+  assert.ok(!/\bDATABASE_URL\b/.test(catalogTursoSrc));
+  assert.ok(!catalogTursoSrc.includes("@/lib/db"));
+  assert.ok(!catalogTursoSrc.includes("./db"));
+  assert.ok(!/\bSUPABASE_DB_URL\b/.test(catalogTursoSrc));
+  assert.ok(!/\bTURSO_DATABASE_URL\b/.test(catalogTursoSrc));
+  assert.ok(!/\bTURSO_AUTH_TOKEN\b/.test(catalogTursoSrc));
 
   const schemaSrc = readFileSync(
     join(process.cwd(), "src", "lib", "turso-schema.server.ts"),
