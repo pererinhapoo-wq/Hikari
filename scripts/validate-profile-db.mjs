@@ -9,8 +9,77 @@
 
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { pendingMigrations } from "./migration-plan.mjs";
+
+const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
+const PROFILE_MIGRATIONS_DIR = join(SCRIPTS_DIR, "..", "migrations", "profile");
+
+export const EXPECTED_PROFILE_MIGRATION = "0001_profile_base.sql";
+
+export const EXPECTED_PRIVACY_COLUMNS = [
+  "privacyLists",
+  "privacyFavorites",
+  "privacyHistory",
+  "privacyComments",
+  "privacyFollowers",
+];
+
+export const FORBIDDEN_NON_PROFILE_TABLES = [
+  // Auth / CORE
+  "user",
+  "session",
+  "account",
+  "verification",
+  "profile_report",
+  "notification",
+  "progress",
+  "user_favorite",
+  "user_anime_tracking",
+  "user_custom_list",
+  "user_custom_list_item",
+  "user_episode_progress",
+  "user_watched_episode",
+  "user_block_generations",
+  "core_social_outbox_events",
+  "_migrations",
+  // Comments
+  "comment",
+  "comment_like",
+  "comment_report",
+  "comment_typing",
+  "_comments_migrations",
+  // Social
+  "user_follow",
+  "user_follow_request",
+  "user_block",
+  "social_epochs",
+  "social_operations",
+  "social_aggregate_versions",
+  "social_ledger_events",
+  "social_aggregate_manifests",
+  "social_checkpoints",
+  "social_block_fences",
+  "social_outbox_events",
+  "_social_migrations",
+  // Catalog
+  "catalog_anime",
+  "catalog_season",
+  "catalog_episode",
+  "catalog_character",
+  "catalog_studio",
+  "catalog_company",
+  "catalog_person",
+  "anime_character",
+  "character_voice_actor",
+  "anime_studio",
+  "anime_company",
+  "anime_staff",
+  "episode_sources",
+];
 
 export const EXPECTED_PROFILE_COLUMNS = [
   "userId",
@@ -103,10 +172,178 @@ export function readRequiredProfileDatabaseUrl(envObj = process.env) {
   return clean;
 }
 
+export async function readLocalProfileMigrationFiles(
+  migrationsDir = PROFILE_MIGRATIONS_DIR,
+) {
+  const entries = await readdir(migrationsDir, { withFileTypes: true });
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+export function verifyPreApplyProfileState({
+  identity,
+  metadata,
+  localMigrationFiles = [],
+  expectedDatabaseName = "neondb",
+  requireNeonHost = true,
+} = {}) {
+  const errors = [];
+
+  if (requireNeonHost && !identity?.isNeonHost) {
+    errors.push(
+      `Host "${identity?.hostname ?? "unknown"}" is not a Neon endpoint (*.neon.tech).`,
+    );
+  }
+  if (expectedDatabaseName && identity?.databaseName !== expectedDatabaseName) {
+    errors.push(
+      `Target database must be "${expectedDatabaseName}", got "${identity?.databaseName ?? "unknown"}".`,
+    );
+  }
+  if (metadata?.profileTableExists) {
+    errors.push('Table "profile" already exists in the target database.');
+  }
+  if ((metadata?.appliedMigrations?.length ?? 0) > 0) {
+    errors.push(
+      `"_profile_migrations" already has applied migrations: ${metadata.appliedMigrations.map((m) => m.name).join(", ")}.`,
+    );
+  }
+  if ((metadata?.forbiddenTablesFound?.length ?? 0) > 0) {
+    errors.push(
+      `Forbidden non-PROFILE tables detected: ${metadata.forbiddenTablesFound.join(", ")}.`,
+    );
+  }
+  if ((metadata?.unexpectedTables?.length ?? 0) > 0) {
+    errors.push(
+      `Unexpected tables detected before apply: ${metadata.unexpectedTables.join(", ")}.`,
+    );
+  }
+
+  const appliedNames = (metadata?.appliedMigrations ?? []).map((m) => m.name);
+  const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
+    (m) => m.name,
+  );
+  if (pending.length !== 1 || pending[0] !== EXPECTED_PROFILE_MIGRATION) {
+    errors.push(
+      `Expected "${EXPECTED_PROFILE_MIGRATION}" to be the sole pending migration, got [${pending.join(", ")}].`,
+    );
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Pre-apply validation failed: ${errors.join(" ")}`);
+  }
+
+  return {
+    ok: true,
+    pendingMigrations: pending,
+  };
+}
+
+export function verifyPostApplyProfileState({
+  identity,
+  metadata,
+  localMigrationFiles = [],
+  expectedDatabaseName = "neondb",
+  requireNeonHost = true,
+} = {}) {
+  const errors = [];
+
+  if (requireNeonHost && !identity?.isNeonHost) {
+    errors.push(
+      `Host "${identity?.hostname ?? "unknown"}" is not a Neon endpoint (*.neon.tech).`,
+    );
+  }
+  if (expectedDatabaseName && identity?.databaseName !== expectedDatabaseName) {
+    errors.push(
+      `Target database must be "${expectedDatabaseName}", got "${identity?.databaseName ?? "unknown"}".`,
+    );
+  }
+  if (!metadata?.migrationsTableExists) {
+    errors.push('Table "_profile_migrations" does not exist.');
+  }
+
+  const appliedNames = (metadata?.appliedMigrations ?? []).map((m) => m.name);
+  if (!appliedNames.includes(EXPECTED_PROFILE_MIGRATION)) {
+    errors.push(
+      `Migration "${EXPECTED_PROFILE_MIGRATION}" is not registered in "_profile_migrations".`,
+    );
+  }
+  const pending = pendingMigrations(localMigrationFiles, appliedNames).map(
+    (m) => m.name,
+  );
+  if (pending.length > 0) {
+    errors.push(`Pending migrations remain after apply: ${pending.join(", ")}.`);
+  }
+
+  if (!metadata?.profileTableExists) {
+    errors.push('Table "profile" does not exist after migration.');
+  }
+  if (metadata?.columnCount !== EXPECTED_PROFILE_COLUMNS.length) {
+    errors.push(
+      `Expected ${EXPECTED_PROFILE_COLUMNS.length} columns on "profile", found ${metadata?.columnCount ?? 0}.`,
+    );
+  }
+  if ((metadata?.missingExpectedColumns?.length ?? 0) > 0) {
+    errors.push(
+      `Missing expected columns: ${metadata.missingExpectedColumns.join(", ")}.`,
+    );
+  }
+  if (metadata?.hasForbiddenRoleColumn) {
+    errors.push('Forbidden column "role" found on "profile".');
+  }
+
+  const pk = metadata?.primaryKeyColumns ?? [];
+  if (pk.length !== 1 || pk[0] !== "userId") {
+    errors.push(`Expected primary key on ("userId"), got [${pk.join(", ")}].`);
+  }
+
+  if (!metadata?.nickUniqueIndexExists || !metadata?.nickUniqueIndexValid) {
+    errors.push(
+      'Partial unique index "profile_nick_unique_idx" on lower("nick") WHERE "nick" IS NOT NULL is missing or invalid.',
+    );
+  }
+  if (!metadata?.accountTypeCheckValid) {
+    errors.push('CHECK constraint for "accountType" (\'public\', \'private\') is missing or invalid.');
+  }
+  if ((metadata?.missingPrivacyChecks?.length ?? 0) > 0) {
+    errors.push(
+      `Missing or invalid privacy CHECK constraint(s): ${metadata.missingPrivacyChecks.join(", ")}.`,
+    );
+  }
+  if ((metadata?.foreignKeyCount ?? 0) > 0) {
+    errors.push(
+      `Unexpected foreign keys on "profile": ${(metadata.foreignKeys ?? []).map((fk) => `${fk.constraintName}->${fk.referencedTable}`).join(", ")}.`,
+    );
+  }
+  if ((metadata?.forbiddenTablesFound?.length ?? 0) > 0) {
+    errors.push(
+      `Forbidden auth/comments/social/catalog/CORE tables detected: ${metadata.forbiddenTablesFound.join(", ")}.`,
+    );
+  }
+  if ((metadata?.unexpectedTables?.length ?? 0) > 0) {
+    errors.push(
+      `Unexpected tables detected in public schema: ${metadata.unexpectedTables.join(", ")}.`,
+    );
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Post-apply validation failed: ${errors.join(" ")}`);
+  }
+
+  return {
+    ok: true,
+    appliedMigrations: appliedNames,
+  };
+}
+
 export async function runReadOnlyProfileValidation({
   envObj = process.env,
   databaseUrl,
   mode = "all",
+  migrationsDir = PROFILE_MIGRATIONS_DIR,
+  expectedDatabaseName = "neondb",
+  requireNeonHost = true,
   createPool,
   logger = console,
 } = {}) {
@@ -283,13 +520,38 @@ export async function runReadOnlyProfileValidation({
     );
     const hasForbiddenRoleColumn = columnNames.includes("role");
     const hasCoreTables = publicTables.some((t) =>
-      ["user", "session", "profile_report", "catalog_anime", "progress"].includes(t),
+      FORBIDDEN_NON_PROFILE_TABLES.includes(t),
+    );
+    const forbiddenTablesFound = publicTables.filter((t) =>
+      FORBIDDEN_NON_PROFILE_TABLES.includes(t),
+    );
+    const unexpectedTables = publicTables.filter(
+      (t) => t !== "profile" && t !== "_profile_migrations",
     );
     const nickUniqueIndex = indexes.find((idx) => idx.name === "profile_nick_unique_idx");
     const nickUniqueIndexValid = Boolean(
       nickUniqueIndex &&
         /unique index/i.test(nickUniqueIndex.definition) &&
-        /lower\(nick\)/i.test(nickUniqueIndex.definition),
+        /lower\((?:"?nick"?)\)/i.test(nickUniqueIndex.definition) &&
+        /where\s*\(?\s*"?nick"?\s+is\s+not\s+null\s*\)?/i.test(nickUniqueIndex.definition),
+    );
+
+    const accountTypeCheckValid = checkConstraints.some(
+      (chk) =>
+        /accountType/i.test(chk.clause) &&
+        /'public'/i.test(chk.clause) &&
+        /'private'/i.test(chk.clause) &&
+        !/'followers'/i.test(chk.clause),
+    );
+    const missingPrivacyChecks = EXPECTED_PRIVACY_COLUMNS.filter(
+      (col) =>
+        !checkConstraints.some(
+          (chk) =>
+            new RegExp(`"?${col}"?`, "i").test(chk.clause) &&
+            /'public'/i.test(chk.clause) &&
+            /'followers'/i.test(chk.clause) &&
+            /'private'/i.test(chk.clause),
+        ),
     );
 
     const metadata = {
@@ -302,11 +564,15 @@ export async function runReadOnlyProfileValidation({
       missingExpectedColumns: profileTableExists ? missingExpectedColumns : EXPECTED_PROFILE_COLUMNS,
       hasForbiddenRoleColumn,
       hasCoreTables,
+      forbiddenTablesFound,
+      unexpectedTables,
       primaryKeyColumns,
       foreignKeyCount: foreignKeys.length,
       foreignKeys,
       checkConstraintsCount: checkConstraints.length,
       checkConstraints,
+      accountTypeCheckValid,
+      missingPrivacyChecks,
       indexes,
       nickUniqueIndexExists: Boolean(nickUniqueIndex),
       nickUniqueIndexValid,
@@ -314,6 +580,34 @@ export async function runReadOnlyProfileValidation({
 
     logger.log("[profile-validate] Safe Neon PROFILE identity:", JSON.stringify(identity));
     logger.log("[profile-validate] Read-only metadata inspection:", JSON.stringify(metadata, null, 2));
+
+    if (mode === "pre-apply") {
+      const localMigrationFiles = await readLocalProfileMigrationFiles(migrationsDir);
+      const preCheck = verifyPreApplyProfileState({
+        identity,
+        metadata,
+        localMigrationFiles,
+        expectedDatabaseName,
+        requireNeonHost,
+      });
+      logger.log(
+        "[profile-validate] Pre-apply validation passed:",
+        JSON.stringify(preCheck),
+      );
+    } else if (mode === "post-apply") {
+      const localMigrationFiles = await readLocalProfileMigrationFiles(migrationsDir);
+      const postCheck = verifyPostApplyProfileState({
+        identity,
+        metadata,
+        localMigrationFiles,
+        expectedDatabaseName,
+        requireNeonHost,
+      });
+      logger.log(
+        "[profile-validate] Post-apply validation passed:",
+        JSON.stringify(postCheck),
+      );
+    }
 
     return {
       ok: true,
@@ -359,7 +653,11 @@ if (isMainModule(import.meta.url)) {
     ? "identity"
     : process.argv.includes("--metadata-only")
       ? "metadata"
-      : "all";
+      : process.argv.includes("--pre-apply-check")
+        ? "pre-apply"
+        : process.argv.includes("--post-apply-check")
+          ? "post-apply"
+          : "all";
 
   runReadOnlyProfileValidation({ mode: modeArg }).catch((err) => {
     console.error("[profile-validate] failed:", sanitizeConnectionError(err));

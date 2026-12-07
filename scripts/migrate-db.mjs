@@ -2,7 +2,7 @@
 
 /**
  * Parameterized multi-database migrator CLI:
- *   node scripts/migrate-db.mjs --target <core|social|comments|all> [--status|--check]
+ *   node scripts/migrate-db.mjs --target <core|social|comments|profile|all> [--apply|--status|--check]
  */
 
 import { realpathSync } from "node:fs";
@@ -12,7 +12,7 @@ import { runTargetMigrations } from "./migrate-runner.mjs";
 
 export function parseMigrateDbArgs(argv) {
   let target = null;
-  let mode = "apply";
+  let mode = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -25,9 +25,20 @@ export function parseMigrateDbArgs(argv) {
       i += 1;
     } else if (arg.startsWith("--target=")) {
       target = arg.slice("--target=".length).trim().toLowerCase();
+    } else if (arg === "--apply") {
+      if (mode !== null && mode !== "apply") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
+      mode = "apply";
     } else if (arg === "--status") {
+      if (mode !== null && mode !== "status") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
       mode = "status";
     } else if (arg === "--check") {
+      if (mode !== null && mode !== "check") {
+        throw new Error(`Cannot combine multiple mode flags: ${arg}`);
+      }
       mode = "check";
     } else {
       throw new Error(`Unknown argument: ${arg}`);
@@ -36,11 +47,11 @@ export function parseMigrateDbArgs(argv) {
 
   if (!target) {
     throw new Error(
-      "Argument --target <core|social|comments|all> is required.",
+      "Argument --target <core|social|comments|profile|all> is required.",
     );
   }
 
-  return { target, mode };
+  return { target, mode: mode ?? "apply" };
 }
 
 export async function runMigrateDbCli({

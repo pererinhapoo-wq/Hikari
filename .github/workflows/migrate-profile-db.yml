@@ -1,0 +1,86 @@
+name: Migrate PROFILE Database (Controlled Apply)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_profile_migration:
+        description: 'Digite exatamente APPLY_PROFILE_0001 para confirmar a aplicação da migration PROFILE'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-profile-db
+  cancel-in-progress: false
+
+jobs:
+  migrate-profile-db:
+    name: Controlled Apply Neon PROFILE (0001_profile_base.sql)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify manual confirmation
+        env:
+          CONFIRM_PROFILE_MIGRATION: ${{ inputs.confirm_profile_migration }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIRM_PROFILE_MIGRATION:-}" != "APPLY_PROFILE_0001" ]]; then
+            echo "::error::Execução recusada: 'confirm_profile_migration' deve ser exatamente 'APPLY_PROFILE_0001'."
+            exit 1
+          fi
+          echo "::notice::Confirmação manual verificada com sucesso."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate DATABASE_URL_PROFILE secret
+        env:
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${DATABASE_URL_PROFILE:-}" ]]; then
+            echo "::error::DATABASE_URL_PROFILE secret is missing. Aborting without fallback to CORE/SOCIAL/COMMENTS."
+            exit 1
+          fi
+          echo "::notice::DATABASE_URL_PROFILE secret is present (value masked)."
+
+      - name: Mandatory pre-apply validation (read-only)
+        env:
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/validate-profile-db.mjs --pre-apply-check
+          node scripts/migrate-db.mjs --target profile --status
+
+      - name: Apply PROFILE migration via existing migrator
+        env:
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/migrate-db.mjs --target profile --apply
+
+      - name: Mandatory post-apply validation
+        env:
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/migrate-db.mjs --target profile --status
+          node scripts/migrate-db.mjs --target profile --check
+          node scripts/validate-profile-db.mjs --post-apply-check
