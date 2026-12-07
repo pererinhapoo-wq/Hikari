@@ -1261,22 +1261,41 @@ test("9. Public search supports title_norm, search_blob, anime_alias.alias_norm 
 test("10. Public visibility excludes hidden, archived, CN, BLOCKED_ANILIST_IDS, and duplicate_of_id->CN", async () => {
   const client = createMemoryClient();
   await seedRichPublicCatalog(client);
-  console.log("SEEDED OK");
 
-  const visCtx = await getTursoPublicVisibilityContext({ clientOverride: client });
-  console.log("VIS CTX OK");
+  const visCtx = await getTursoPublicVisibilityContext({
+    clientOverride: client,
+  });
+  assert.ok(visCtx.blockedCatalogIds.has("anime-donghua"));
+  assert.ok(visCtx.blockedCatalogIds.has("anime-dup-of-cn"));
+  assert.ok(visCtx.blockedCatalogIds.has("anime-blocked-id"));
+  assert.ok(visCtx.blockedCatalogIds.has("alias-donghua-old"));
 
   const allEpList = await getTursoPublicCatalogEpisodes({}, { clientOverride: client });
-  console.log("ALL EP LIST OK", allEpList.episodes.length);
+  const animeIdsInPublicEps = new Set(allEpList.episodes.map((e) => e.animeId));
+  assert.deepEqual([...animeIdsInPublicEps].sort(), [
+    "anime-frieren",
+    "anime-solo-dub",
+  ]);
 
-  const optionsList = await getTursoPublicCatalogAnimeOptions({ clientOverride: client });
-  console.log("OPTIONS LIST OK", optionsList.length);
+  const optionsList = await getTursoPublicCatalogAnimeOptions({
+    clientOverride: client,
+  });
+  assert.deepEqual(
+    optionsList.map((o) => o.id).sort(),
+    ["anime-frieren", "anime-solo-dub"],
+  );
 
   const paginatedDirect = await getTursoPaginatedPublicEpisodes(
     { page: 1, pageSize: 250 },
     { clientOverride: client },
   );
-  console.log("PAGINATED DIRECT OK", paginatedDirect.episodes.length);
+  assert.equal(paginatedDirect.status, "success");
+  assert.equal(paginatedDirect.pageSize, TURSO_READ_MAX_PAGE_SIZE);
+  assert.ok(
+    paginatedDirect.episodes.every(
+      (ep) => ep.animeId === "anime-frieren" || ep.animeId === "anime-solo-dub",
+    ),
+  );
 });
 
 test("11. SQLite/libSQL values (0/1 ints, JSON strings, timestamps) normalize to expected TypeScript types", async () => {
