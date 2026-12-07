@@ -1,0 +1,88 @@
+name: Validate Turso Home Queries (Read-Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: 'Number of executions per query (pass 1 cold + warm repetitions)'
+        required: false
+        default: '3'
+        type: choice
+        options:
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+      episodes_limit:
+        description: 'Limit parameter for getTursoHomePublicEpisodes'
+        required: false
+        default: '10000'
+        type: string
+      season:
+        description: 'Optional season override (WINTER, SPRING, SUMMER, FALL)'
+        required: false
+        default: ''
+        type: string
+      year:
+        description: 'Optional year override (blank = current season year)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-turso-home-queries
+  cancel-in-progress: false
+
+jobs:
+  validate-read-only:
+    name: Validate 5 Home Queries on Turso Catalog (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required Secrets Presence
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$TURSO_CATALOG_DATABASE_URL" ]]; then
+            echo "::error::TURSO_CATALOG_DATABASE_URL secret is missing."
+            missing=1
+          fi
+          if [[ -z "$TURSO_CATALOG_AUTH_TOKEN" ]]; then
+            echo "::error::TURSO_CATALOG_AUTH_TOKEN secret is missing."
+            missing=1
+          fi
+          if [[ $missing -eq 1 ]]; then
+            exit 1
+          fi
+          echo "::notice::Required Turso Catalog secrets are present."
+
+      - name: Run Read-Only Home Query Benchmark on Turso
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_CATALOG_READ_SOURCE: neon
+          TURSO_CATALOG_SYNC_ENABLED: 'false'
+          VITE_AUTH_ENABLED: 'false'
+          TURSO_VALIDATE_RUNS: ${{ inputs.runs }}
+          TURSO_VALIDATE_EPISODES_LIMIT: ${{ inputs.episodes_limit }}
+          TURSO_VALIDATE_SEASON: ${{ inputs.season }}
+          TURSO_VALIDATE_YEAR: ${{ inputs.year }}
+        run: npx tsx scripts/validate-turso-home-queries.ts
