@@ -38,6 +38,15 @@ export const DATABASE_TARGETS = {
     advisoryLockId: "884192038473",
     logPrefix: "[comments-migrate]",
   },
+  profile: {
+    id: "profile",
+    label: "PROFILE",
+    envVar: "DATABASE_URL_PROFILE",
+    migrationsDir: join(ROOT_DIR, "migrations", "profile"),
+    migrationsTable: "_profile_migrations",
+    advisoryLockId: "884192038474",
+    logPrefix: "[profile-migrate]",
+  },
 };
 
 export function resolveDatabaseTarget(targetId, customTargets = {}) {

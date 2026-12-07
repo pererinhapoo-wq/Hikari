@@ -1,6 +1,6 @@
 import type { DbSource, Sql } from "./db";
 
-export type BuiltinDatabaseId = "core" | "social" | "comments";
+export type BuiltinDatabaseId = "core" | "social" | "comments" | "profile";
 export type DatabaseId = BuiltinDatabaseId | (string & {});
 
 export type BuiltinHikariModuleId =

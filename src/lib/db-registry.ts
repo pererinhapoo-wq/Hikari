@@ -91,10 +91,23 @@ export const COMMENTS_DATABASE_SPEC: DatabaseSpec = {
   poolMax: 2,
 };
 
+export const PROFILE_DATABASE_SPEC: DatabaseSpec = {
+  id: "profile",
+  label: "Hikari PROFILE",
+  envVar: "DATABASE_URL_PROFILE",
+  allowPgliteFallbackInDev: false,
+  migrationsDir: "migrations/profile",
+  migrationsTable: "_profile_migrations",
+  advisoryLockId: "884192038474",
+  requiredTables: ["profile"],
+  poolMax: 2,
+};
+
 const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
   core: CORE_DATABASE_SPEC,
   social: SOCIAL_DATABASE_SPEC,
   comments: COMMENTS_DATABASE_SPEC,
+  profile: PROFILE_DATABASE_SPEC,
 };
 
 const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {

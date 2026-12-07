@@ -76,8 +76,13 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
     assert.equal(DATABASE_TARGETS.comments.advisoryLockId, "884192038473");
     assert.equal(DATABASE_TARGETS.comments.migrationsTable, "_comments_migrations");
 
-    assert.equal(listDatabaseTargets().length, 3);
+    assert.equal(DATABASE_TARGETS.profile.envVar, "DATABASE_URL_PROFILE");
+    assert.equal(DATABASE_TARGETS.profile.advisoryLockId, "884192038474");
+    assert.equal(DATABASE_TARGETS.profile.migrationsTable, "_profile_migrations");
+
+    assert.equal(listDatabaseTargets().length, 4);
     assert.equal(resolveDatabaseTarget("COMMENTS").id, "comments");
+    assert.equal(resolveDatabaseTarget("PROFILE").id, "profile");
     assert.throws(() => resolveDatabaseTarget("analytics"), /Unknown database target/);
   });
 
@@ -290,6 +295,86 @@ describe("Centralized Multi-DB Targets & Parameterized Migrator", () => {
     } finally {
       await pg.close();
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies migrations/profile/0001_profile_base.sql cleanly in PGlite with idempotent status and check and zero fallback to DATABASE_URL", async () => {
+    const fakeEnv = {
+      DATABASE_URL: "postgres://core-user:secret@core.neon.tech/core",
+      DATABASE_URL_PROFILE: "",
+    };
+    await assert.rejects(
+      runTargetMigrations({
+        targetId: "profile",
+        mode: "apply",
+        envObj: fakeEnv,
+        logger: noopLogger(),
+      }),
+      /DATABASE_URL_PROFILE is required/,
+    );
+
+    const pg = new PGlite();
+    try {
+      const createPool = createPglitePoolFactory(pg);
+
+      await assert.rejects(
+        runTargetMigrations({
+          targetId: "profile",
+          databaseUrl: "postgres://u:p@profile.neon.tech/profile",
+          mode: "check",
+          createPool,
+          logger: noopLogger(),
+        }),
+        /schema out of date for PROFILE: 1 pending migration/,
+      );
+
+      const applyRes = await runTargetMigrations({
+        targetId: "profile",
+        databaseUrl: "postgres://u:p@profile.neon.tech/profile",
+        mode: "apply",
+        createPool,
+        logger: noopLogger(),
+      });
+      assert.equal(applyRes.appliedCount, 1);
+      assert.deepEqual(applyRes.pending, ["0001_profile_base.sql"]);
+
+      const statusRes = await runTargetMigrations({
+        targetId: "profile",
+        databaseUrl: "postgres://u:p@profile.neon.tech/profile",
+        mode: "status",
+        createPool,
+        logger: noopLogger(),
+      });
+      assert.deepEqual(statusRes.applied, ["0001_profile_base.sql"]);
+      assert.deepEqual(statusRes.pending, []);
+
+      const checkRes = await runTargetMigrations({
+        targetId: "profile",
+        databaseUrl: "postgres://u:p@profile.neon.tech/profile",
+        mode: "check",
+        createPool,
+        logger: noopLogger(),
+      });
+      assert.equal(checkRes.pending.length, 0);
+
+      const secondApply = await runTargetMigrations({
+        targetId: "profile",
+        databaseUrl: "postgres://u:p@profile.neon.tech/profile",
+        mode: "apply",
+        createPool,
+        logger: noopLogger(),
+      });
+      assert.equal(secondApply.appliedCount, 0);
+
+      const tables = await pg.query(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;`,
+      );
+      assert.deepEqual(
+        tables.rows.map((r) => r.table_name),
+        ["_profile_migrations", "profile"],
+      );
+    } finally {
+      await pg.close();
     }
   });
 });
