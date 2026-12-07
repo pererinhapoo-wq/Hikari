@@ -1819,6 +1819,45 @@ async function computeEpisodeFlagsByAnimeIds(
   const queryOpts = toQueryOpts(options);
   const animeIds = Array.from(animeById.keys());
 
+  if (!requirePlayable) {
+    const dubbedExpr = buildSqliteEpisodeDubbedExpr("e", "cs", "a");
+    const aggResults = await Promise.all(
+      chunkArray(animeIds, SQLITE_IN_CHUNK_SIZE).map(async (chunk) => {
+        const { sql: inSql, args } = buildInClause(`e."animeId"`, chunk);
+        return executeTursoCatalogQuery(
+          `SELECT
+             e."animeId" AS "animeId",
+             1 AS "hasEpisode",
+             MAX(${dubbedExpr}) AS "hasDubbedEpisode"
+           FROM "catalog_episode" e
+           INNER JOIN "catalog_anime" a
+             ON a."id" = e."animeId"
+           LEFT JOIN "catalog_season" cs
+             ON cs."animeId" = e."animeId"
+            AND cs."number" = e."seasonNumber"
+           WHERE e."published" = 1
+             AND ${inSql}
+           GROUP BY e."animeId"`,
+          args,
+          queryOpts,
+        );
+      }),
+    );
+
+    for (const epRes of aggResults) {
+      for (const raw of epRes.rows) {
+        const r = raw as Record<string, unknown>;
+        const animeId = toStringOrEmpty(r.animeId);
+        const entry = result.get(animeId);
+        if (!entry) continue;
+        entry.hasEpisode = toBool(r.hasEpisode);
+        entry.hasDubbedEpisode = toBool(r.hasDubbedEpisode);
+      }
+    }
+
+    return result;
+  }
+
   const chunkResults = await Promise.all(
     chunkArray(animeIds, SQLITE_IN_CHUNK_SIZE).map(async (chunk) => {
       const { sql: inSql, args } = buildInClause(`e."animeId"`, chunk);
@@ -1859,24 +1898,21 @@ async function computeEpisodeFlagsByAnimeIds(
   );
 
   for (const epRes of chunkResults) {
-
     for (const raw of epRes.rows) {
       const r = raw as Record<string, unknown>;
       const animeId = toStringOrEmpty(r.animeId);
       const entry = result.get(animeId);
       if (!entry) continue;
 
-      if (requirePlayable) {
-        const playable = hasAnyPlayableSlot({
-          videoUrl: toNullableString(r.videoUrl),
-          videoUrl2: toNullableString(r.videoUrl2),
-          videoUrl3: toNullableString(r.videoUrl3),
-          videoUrl4: toNullableString(r.videoUrl4),
-          videoUrl5: toNullableString(r.videoUrl5),
-          hikariPlayerEpisodeId: toNullableString(r.hikariPlayerEpisodeId),
-        });
-        if (!playable) continue;
-      }
+      const playable = hasAnyPlayableSlot({
+        videoUrl: toNullableString(r.videoUrl),
+        videoUrl2: toNullableString(r.videoUrl2),
+        videoUrl3: toNullableString(r.videoUrl3),
+        videoUrl4: toNullableString(r.videoUrl4),
+        videoUrl5: toNullableString(r.videoUrl5),
+        hikariPlayerEpisodeId: toNullableString(r.hikariPlayerEpisodeId),
+      });
+      if (!playable) continue;
 
       entry.hasEpisode = true;
       if (!entry.hasDubbedEpisode) {
@@ -2776,7 +2812,14 @@ export async function getTursoPaginatedPublicEpisodes(
 
   const whereClause = conds.join(" AND ");
   const baseParams = [...visFilter.cteArgs, ...args];
-  const offset = (page - 1) * pageSize;
+  const targetSkip = (page - 1) * pageSize;
+
+  const orderByClause = `ORDER BY CASE WHEN e."publishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+              e."publishedAt" DESC,
+              e."createdAt" DESC,
+              e."seasonNumber" DESC,
+              e."number" DESC,
+              e."id" DESC`;
 
   const listSql = `${visFilter.ctePrefix}SELECT
        e."id",
@@ -2830,32 +2873,23 @@ export async function getTursoPaginatedPublicEpisodes(
      INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
      LEFT JOIN "catalog_season" s ON s."animeId" = e."animeId" AND s."number" = e."seasonNumber"
      WHERE ${whereClause}
-     ORDER BY CASE WHEN e."publishedAt" IS NULL THEN 1 ELSE 0 END ASC,
-              e."publishedAt" DESC,
-              e."createdAt" DESC,
-              e."seasonNumber" DESC,
-              e."number" DESC,
-              e."id" DESC
+     ${orderByClause}
      LIMIT ? OFFSET ?`;
 
-  const [countRes, res] = await Promise.all([
-    executeTursoCatalogQuery(
-      `${visFilter.ctePrefix}SELECT COUNT(*) AS "totalCount"
-       FROM "catalog_episode" e
-       INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
-       WHERE ${whereClause}`,
-      baseParams,
-      queryOpts,
-    ),
-    executeTursoCatalogQuery(listSql, [...baseParams, pageSize, offset], queryOpts),
-  ]);
-
-  const rawTotalCount = Math.max(
-    0,
-    Number((countRes.rows[0] as Record<string, unknown>)?.totalCount ?? 0) || 0,
-  );
-
-  const isAllowedRow = (row: PublicEpisodeRow): boolean =>
+  const isAllowedRow = (row: {
+    animeId: string;
+    videoUrl?: string | null;
+    videoUrl2?: string | null;
+    videoUrl3?: string | null;
+    videoUrl4?: string | null;
+    videoUrl5?: string | null;
+    hikariPlayerEpisodeId?: string | null;
+    animeAnilistId?: number | null;
+    animeMalId?: number | null;
+    animeKitsuId?: number | null;
+    animeCountryOfOrigin?: string | null;
+    animeDuplicateOfId?: string | null;
+  }): boolean =>
     hasAnyPlayableSlot(row) &&
     !isPubliclyBlockedAnime(
       {
@@ -2869,6 +2903,92 @@ export async function getTursoPaginatedPublicEpisodes(
       },
       visCtx,
     );
+
+  let effectiveOffset = targetSkip;
+  let priorJsDroppedCount = 0;
+
+  if (targetSkip > 0 && targetSkip <= 500) {
+    const prefixSql = `${visFilter.ctePrefix}SELECT
+       e."animeId" AS "animeId",
+       e."videoUrl",
+       e."videoUrl2",
+       e."videoUrl3",
+       e."videoUrl4",
+       e."videoUrl5",
+       e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+       a."anilistId" AS "animeAnilistId",
+       a."malId" AS "animeMalId",
+       a."kitsuId" AS "animeKitsuId",
+       a."country_of_origin" AS "animeCountryOfOrigin",
+       a."duplicate_of_id" AS "animeDuplicateOfId"
+     FROM "catalog_episode" e
+     INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
+     WHERE ${whereClause}
+     ${orderByClause}
+     LIMIT ? OFFSET ?`;
+
+    let validSkipped = 0;
+    let scanOffset = 0;
+    let prefixAttempts = 0;
+    while (validSkipped < targetSkip && prefixAttempts < 10) {
+      prefixAttempts += 1;
+      const needed = targetSkip - validSkipped;
+      const prefixRes = await executeTursoCatalogQuery(
+        prefixSql,
+        [...baseParams, needed, scanOffset],
+        queryOpts,
+      );
+      const batch = prefixRes.rows as Array<Record<string, unknown>>;
+      if (batch.length === 0) break;
+      scanOffset += batch.length;
+      for (const r of batch) {
+        const candidate = {
+          animeId: toStringOrEmpty(r.animeId),
+          videoUrl: toNullableString(r.videoUrl),
+          videoUrl2: toNullableString(r.videoUrl2),
+          videoUrl3: toNullableString(r.videoUrl3),
+          videoUrl4: toNullableString(r.videoUrl4),
+          videoUrl5: toNullableString(r.videoUrl5),
+          hikariPlayerEpisodeId: toNullableString(r.hikariPlayerEpisodeId),
+          animeAnilistId: toNullableInt(r.animeAnilistId),
+          animeMalId: toNullableInt(r.animeMalId),
+          animeKitsuId: toNullableInt(r.animeKitsuId),
+          animeCountryOfOrigin: normalizeCountryOfOrigin(
+            toNullableString(r.animeCountryOfOrigin),
+          ),
+          animeDuplicateOfId: toNullableString(r.animeDuplicateOfId),
+        };
+        if (isAllowedRow(candidate)) {
+          validSkipped += 1;
+        } else {
+          priorJsDroppedCount += 1;
+        }
+      }
+      if (batch.length < needed) break;
+    }
+    effectiveOffset = scanOffset;
+  }
+
+  const [countRes, res] = await Promise.all([
+    executeTursoCatalogQuery(
+      `${visFilter.ctePrefix}SELECT COUNT(*) AS "totalCount"
+       FROM "catalog_episode" e
+       INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
+       WHERE ${whereClause}`,
+      baseParams,
+      queryOpts,
+    ),
+    executeTursoCatalogQuery(
+      listSql,
+      [...baseParams, pageSize, effectiveOffset],
+      queryOpts,
+    ),
+  ]);
+
+  const rawTotalCount = Math.max(
+    0,
+    Number((countRes.rows[0] as Record<string, unknown>)?.totalCount ?? 0) || 0,
+  );
 
   const initialMapped = (
     res.rows as unknown as RawTursoJoinedEpisodeRow[]
@@ -2885,7 +3005,7 @@ export async function getTursoPaginatedPublicEpisodes(
     }
   }
 
-  let nextLookaheadOffset = offset + initialMapped.length;
+  let nextLookaheadOffset = effectiveOffset + initialMapped.length;
   let lastBatchLength = initialMapped.length;
   let lastFetchLimit = pageSize;
   let lookaheadAttempts = 0;
@@ -2920,7 +3040,10 @@ export async function getTursoPaginatedPublicEpisodes(
   }
 
   const episodes = verifiedRows.slice(0, pageSize);
-  const totalCount = Math.max(0, rawTotalCount - jsDroppedCount);
+  const totalCount = Math.max(
+    0,
+    rawTotalCount - priorJsDroppedCount - jsDroppedCount,
+  );
   const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0;
 
   return {

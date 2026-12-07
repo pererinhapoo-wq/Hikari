@@ -360,8 +360,8 @@ test("5. Independent flags control read source and sync separately", async () =>
 test("6. LibSQL schema creation and catalog queries work on dedicated client with zero private tables/columns", async () => {
   const client = createMemoryClient();
   const ensureRes = await ensureTursoCatalogSchema({ clientOverride: client });
-  assert.deepEqual(ensureRes.appliedVersions, [1, 2]);
-  assert.equal(ensureRes.currentVersion, 2);
+  assert.deepEqual(ensureRes.appliedVersions, [1, 2, 3]);
+  assert.equal(ensureRes.currentVersion, 3);
 
   const inspection = await inspectTursoCatalogSchema({ clientOverride: client });
   assert.equal(inspection.schemaValid, true);

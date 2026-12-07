@@ -31,7 +31,7 @@ export interface CatalogFeatureFlagEnv {
 }
 
 export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
-export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 2;
+export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 3;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
   "catalog_anime",
@@ -94,6 +94,7 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
   [
     { version: 1, name: "0001_turso_public_catalog_core" },
     { version: 2, name: "0002_turso_public_catalog_indexes" },
+    { version: 3, name: "0003_turso_catalog_additional_indexes" },
   ];
 
 export interface TursoCatalogReadinessResult {
@@ -187,7 +188,7 @@ export function isTursoCatalogSyncEnabled(
 export function assertTursoCatalogReadReady(
   envOverride?: CatalogFeatureFlagEnv,
 ): void {
-  if (typeof window !== "undefined" && !envOverride) {
+  if (typeof window !== "undefined") {
     throw new TursoError("Turso catalog read is server-only", {
       code: "SERVER_ONLY",
       statusCode: 403,
@@ -215,6 +216,24 @@ export async function verifyTursoCatalogReadiness(options?: {
   forceCheck?: boolean;
 }): Promise<TursoCatalogReadinessResult> {
   const now = Date.now();
+  if (typeof window !== "undefined") {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      hasRequiredTables: false,
+      missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
+      missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+      errorCode: "SERVER_ONLY",
+      errorMessage: "Turso catalog read is server-only",
+      checkedAt: now,
+    };
+  }
   const bypass = Boolean(options?.bypassCache || options?.forceCheck);
   const useCache = !bypass && !options?.clientOverride;
   const cfg = options?.clientOverride

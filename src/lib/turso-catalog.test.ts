@@ -837,7 +837,7 @@ test("2. Versioned Turso schema applies idempotently and excludes private/auth t
   const client = createMemoryTursoClient();
 
   const first = await ensureTursoCatalogSchema({ clientOverride: client });
-  assert.deepEqual(first.appliedVersions, [1, 2]);
+  assert.deepEqual(first.appliedVersions, [1, 2, 3]);
   assert.equal(first.currentVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
   assert.equal(first.alreadyUpToDate, false);
 

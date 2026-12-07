@@ -68,6 +68,7 @@ import {
 } from "@/lib/turso-catalog-config";
 import {
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+  TURSO_CATALOG_MIGRATIONS,
   ensureTursoCatalogSchema,
 } from "@/lib/turso-schema.server";
 import {
@@ -1660,6 +1661,9 @@ function wrapClientWithQuerySpy(inner: Client): {
   reset: () => void;
 } {
   const queries: SpyQueryRecord[] = [];
+  const isInternalReadinessProbe = (sql: string): boolean =>
+    /\bFROM\s+"?sqlite_master"?\b/i.test(sql) ||
+    /\bFROM\s+"?_turso_migrations"?\b/i.test(sql);
   const client = {
     protocol: inner.protocol,
     closed: inner.closed,
@@ -1673,10 +1677,12 @@ function wrapClientWithQuerySpy(inner: Client): {
               args,
             )
           : await inner.execute(stmt as InStatement);
-      queries.push({
-        sql: sqlText,
-        rowCount: Array.isArray(res.rows) ? res.rows.length : 0,
-      });
+      if (!isInternalReadinessProbe(sqlText)) {
+        queries.push({
+          sql: sqlText,
+          rowCount: Array.isArray(res.rows) ? res.rows.length : 0,
+        });
+      }
       return res;
     },
     batch: inner.batch?.bind(inner),
@@ -1754,7 +1760,7 @@ test("19. Episode pagination runs in SQL (COUNT + LIMIT/OFFSET), avoids duplicat
   assert.equal(page1.episodes.length, 6);
   assert.equal(page1.totalCount, 15);
   assert.equal(page1.totalPages, 3);
-  assert.ok(!page1.episodes.some((e) => e.id === "ep-p-edge" || e.id === "ep-p-yt" || e.id === "ep-p-cn"));
+  assert.ok(!page1.episodes.some((e) => e.id === "ep-p-yt" || e.id === "ep-p-cn" || e.id === "ep-p-edge"));
 
   const sqlTexts = spy.queries.map((q) => q.sql);
   assert.ok(sqlTexts.some((s) => /SELECT COUNT\(\*\)/i.test(s)));
@@ -1771,7 +1777,11 @@ test("19. Episode pagination runs in SQL (COUNT + LIMIT/OFFSET), avoids duplicat
     { clientOverride: spy.client },
   );
   assert.equal(page2.episodes.length, 6);
+  assert.equal(page2.totalCount, 15);
+  assert.equal(page2.totalPages, 3);
   assert.equal(page3.episodes.length, 3);
+  assert.equal(page3.totalCount, 15);
+  assert.equal(page3.totalPages, 3);
 
   const collectedIds = [
     ...page1.episodes.map((e) => e.id),
@@ -1790,6 +1800,10 @@ test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed
   await rawClient.execute({
     sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
           VALUES ('anime-dublin', 'Dublin Chronicles', 77001, 0, 'JP', '[]')`,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('anime-dublin-old', 'Dublin Chronicles Mirror', NULL, 0, 'JP', '[]')`,
   });
   await rawClient.execute({
     sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
@@ -1818,12 +1832,6 @@ test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed
       ],
     });
   }
-
-  // Missing catalog_anime row for old alias? Insert it so INNER JOIN succeeds and alias grouping merges them!
-  await rawClient.execute({
-    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
-          VALUES ('anime-dublin-old', 'Dublin Chronicles Mirror', NULL, 0, 'JP', '[]')`,
-  });
 
   // anime-subway: ep 1 has valid dub source in episode_sources, ep 2 is plain sub -> separate dubbed vs sub groups
   await rawClient.execute({
@@ -1906,7 +1914,7 @@ test("21. Anime options query uses EXISTS on catalog_episode without JOIN row mu
     ["opt-alpha", "opt-zulu"],
   );
 
-  const mainQuery = spy.queries.find((q) => /FROM "catalog_anime"/i.test(q.sql));
+  const mainQuery = spy.queries.find((q) => /FROM "catalog_anime"\s+a\b/i.test(q.sql));
   assert.ok(mainQuery);
   assert.ok(/EXISTS\s*\(/i.test(mainQuery.sql));
   assert.ok(!/JOIN\s+"catalog_episode"/i.test(mainQuery.sql));
@@ -2127,7 +2135,7 @@ test("24. listTursoPublicCatalogAnimes keeps totalCount and totalPages coherent 
   for (const [id, title, ani, mal, kitsu, country, dupOf, pop] of seed) {
     await client.execute({
       sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "malId", "kitsuId", "hidden", "country_of_origin", "duplicate_of_id", "popularity", "genres")
-            VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, '[]')`,
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, '[]')`,
       args: [id, title, ani, mal, kitsu, country, dupOf, pop],
     });
   }
@@ -2456,7 +2464,7 @@ test("26. Optimized Home readers (recentlyAdded, trending, trendingByIds, hero) 
   );
 });
 
-test("27. Pre-registered Home indexes exist in Turso schema 0002 and avoid flattening/table scans", async () => {
+test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idempotently from v2 and avoids flattening/table scans", async () => {
   const rawClient = createMemoryClient();
   await ensureTursoCatalogSchema({ clientOverride: rawClient });
 
@@ -2481,6 +2489,33 @@ test("27. Pre-registered Home indexes exist in Turso schema 0002 and avoid flatt
   const planDetails = planRes.rows.map((r) => String((r as Record<string, unknown>).detail ?? "")).join(" | ");
   assert.match(planDetails, /catalog_episode_pub_anime_order_idx/i);
   assert.doesNotMatch(planDetails, /USE TEMP B-TREE FOR ORDER BY/i);
+
+  // Simulate an existing Turso DB that already had 0001 + 0002 applied -> applying schema must run ONLY 0003
+  const v2Client = createMemoryClient();
+  await v2Client.execute(
+    `CREATE TABLE "_turso_migrations" ("version" INTEGER PRIMARY KEY, "name" TEXT NOT NULL, "applied_at" TEXT NOT NULL)`,
+  );
+  for (const stmt of TURSO_CATALOG_MIGRATIONS[0]!.statements) {
+    await v2Client.execute(stmt);
+  }
+  for (const stmt of TURSO_CATALOG_MIGRATIONS[1]!.statements) {
+    await v2Client.execute(stmt);
+  }
+  await v2Client.execute({
+    sql: `INSERT INTO "_turso_migrations" ("version", "name", "applied_at") VALUES (1, ?, ?), (2, ?, ?)`,
+    args: [
+      TURSO_CATALOG_MIGRATIONS[0]!.name,
+      new Date().toISOString(),
+      TURSO_CATALOG_MIGRATIONS[1]!.name,
+      new Date().toISOString(),
+    ],
+  });
+  const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
+  assert.deepEqual(upgradeRes.appliedVersions, [3]);
+  assert.equal(upgradeRes.currentVersion, 3);
+  const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
+  assert.deepEqual(rerunRes.appliedVersions, []);
+  assert.equal(rerunRes.alreadyUpToDate, true);
 });
 
 
