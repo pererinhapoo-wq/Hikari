@@ -1,0 +1,27 @@
+name: Provision Turso Catalog
+
+on:
+  workflow_dispatch:
+
+jobs:
+  provision-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Turso Catalog Provisioning Schema
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+        run: |
+          npx tsx scripts/provision-turso-catalog.ts --apply-schema --confirm
