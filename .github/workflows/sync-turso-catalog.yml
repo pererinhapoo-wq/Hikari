@@ -1,0 +1,85 @@
+name: Sync Turso Catalog (Initial Full Sync)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_sync:
+        description: 'Confirme explicitamente a sincronização real (true/false)'
+        required: true
+        type: boolean
+        default: false
+      confirmation_passphrase:
+        description: 'Digite exatamente: SYNC_NEON_CORE_TO_TURSO_CATALOG'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-turso-catalog-live
+  cancel-in-progress: false
+
+jobs:
+  sync-catalog:
+    name: Execute Neon CORE -> Turso Catalog Sync & Integrity Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify Double Confirmation Inputs
+        env:
+          CONFIRM_SYNC: ${{ inputs.confirm_sync }}
+          CONFIRMATION_PASSPHRASE: ${{ inputs.confirmation_passphrase }}
+        shell: bash
+        run: |
+          if [[ "$CONFIRM_SYNC" != "true" ]]; then
+            echo "::error::Sync aborted: 'confirm_sync' must be true."
+            exit 1
+          fi
+          if [[ "$CONFIRMATION_PASSPHRASE" != "SYNC_NEON_CORE_TO_TURSO_CATALOG" ]]; then
+            echo "::error::Sync aborted: 'confirmation_passphrase' is invalid."
+            exit 1
+          fi
+          echo "::notice::Double confirmation verified."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required Secrets Presence
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$DATABASE_URL" ]]; then echo "::error::DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_CATALOG_DATABASE_URL" ]]; then echo "::error::TURSO_CATALOG_DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_CATALOG_AUTH_TOKEN" ]]; then echo "::error::TURSO_CATALOG_AUTH_TOKEN secret is missing."; missing=1; fi
+          if [[ -z "$UPSTASH_REDIS_REST_URL" ]]; then echo "::error::UPSTASH_REDIS_REST_URL secret is missing (required for distributed lock)."; missing=1; fi
+          if [[ -z "$UPSTASH_REDIS_REST_TOKEN" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN secret is missing (required for distributed lock)."; missing=1; fi
+          if [[ $missing -eq 1 ]]; then exit 1; fi
+          echo "::notice::All required secrets present."
+
+      - name: Execute Initial Full Sync & Mandatory Integrity Check
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          TURSO_CATALOG_SYNC_ENABLED: 'true'
+          HIKARI_CATALOG_READ_SOURCE: neon
+        run: npx tsx scripts/sync-turso-catalog.ts --execute --confirm

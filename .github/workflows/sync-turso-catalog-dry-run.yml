@@ -1,0 +1,64 @@
+name: Sync Turso Catalog (Dry-Run)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-turso-catalog-dry-run
+  cancel-in-progress: false
+
+jobs:
+  dry-run:
+    name: Dry-Run Audit (Neon CORE -> Turso Catalog)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required Secrets Presence
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$DATABASE_URL" ]]; then
+            echo "::error::DATABASE_URL (Neon CORE) secret is missing."
+            missing=1
+          fi
+          if [[ -z "$TURSO_CATALOG_DATABASE_URL" ]]; then
+            echo "::error::TURSO_CATALOG_DATABASE_URL secret is missing."
+            missing=1
+          fi
+          if [[ -z "$TURSO_CATALOG_AUTH_TOKEN" ]]; then
+            echo "::error::TURSO_CATALOG_AUTH_TOKEN secret is missing."
+            missing=1
+          fi
+          if [[ $missing -eq 1 ]]; then
+            exit 1
+          fi
+          echo "::notice::Required secrets (DATABASE_URL, TURSO_CATALOG_DATABASE_URL, TURSO_CATALOG_AUTH_TOKEN) are present."
+
+      - name: Run Neon CORE -> Turso Catalog Dry-Run
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          HIKARI_CATALOG_READ_SOURCE: neon
+        run: npx tsx scripts/sync-turso-catalog.ts --dry-run
