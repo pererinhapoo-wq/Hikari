@@ -1,0 +1,100 @@
+name: Backfill PROFILE Database (CORE -> PROFILE)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de execução (dry-run é somente leitura; apply transfere dentro de transação)'
+        required: true
+        type: choice
+        default: 'dry-run'
+        options:
+          - 'dry-run'
+          - 'apply'
+      confirm_backfill:
+        description: 'Digite exatamente BACKFILL_PROFILE para autorizar a execução'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backfill-profile-db
+  cancel-in-progress: false
+
+jobs:
+  backfill-profile:
+    name: Controlled Backfill CORE -> PROFILE
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify explicit confirmation
+        env:
+          CONFIRM_BACKFILL: ${{ inputs.confirm_backfill }}
+          EXECUTION_MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIRM_BACKFILL:-}" != "BACKFILL_PROFILE" ]]; then
+            echo "::error::Execução recusada: 'confirm_backfill' deve ser exatamente 'BACKFILL_PROFILE'."
+            exit 1
+          fi
+          if [[ "${EXECUTION_MODE:-}" != "dry-run" && "${EXECUTION_MODE:-}" != "apply" ]]; then
+            echo "::error::Execução recusada: 'mode' inválido."
+            exit 1
+          fi
+          echo "::notice::Confirmação explícita verificada para modo '${EXECUTION_MODE}'."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate CORE and PROFILE secrets
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [[ -z "${DATABASE_URL:-}" ]]; then
+            echo "::error::DATABASE_URL (CORE) secret is missing."
+            missing=1
+          fi
+          if [[ -z "${DATABASE_URL_PROFILE:-}" ]]; then
+            echo "::error::DATABASE_URL_PROFILE (PROFILE) secret is missing."
+            missing=1
+          fi
+          if [[ $missing -eq 1 ]]; then
+            exit 1
+          fi
+          echo "::notice::Secrets DATABASE_URL e DATABASE_URL_PROFILE presentes (valores mascarados)."
+
+      - name: Run read-only dry-run audit and pre-validation
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/backfill-profile.mjs --dry-run
+
+      - name: Execute transactional backfill (apply mode only)
+        if: inputs.mode == 'apply'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/backfill-profile.mjs --apply
