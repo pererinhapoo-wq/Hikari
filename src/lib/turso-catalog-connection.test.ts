@@ -311,9 +311,21 @@ test("4. Error and log sanitization redacts catalog URL, auth tokens, JWTs, Bear
   assert.ok(!pingFail.errorMessage?.includes("hikari-catalog-secret.turso.io"));
   assert.ok(!pingFail.errorMessage?.includes(secretToken));
 
-  assert.equal(resolveTursoCatalogTimeoutMs(undefined), 2500);
-  assert.equal(resolveTursoCatalogTimeoutMs(99999), 2500);
-  assert.equal(resolveTursoCatalogTimeoutMs(1200), 1200);
+  assert.equal(resolveTursoCatalogTimeoutMs(undefined), 10_000);
+  assert.equal(resolveTursoCatalogTimeoutMs(99_999), 30_000);
+  assert.equal(resolveTursoCatalogTimeoutMs(12_000), 12_000);
+  assert.equal(
+    resolveTursoCatalogTimeoutMs(undefined, { TURSO_CATALOG_TIMEOUT_MS: "15000" }),
+    15_000,
+  );
+  assert.equal(
+    resolveTursoCatalogTimeoutMs(undefined, { TURSO_CATALOG_TIMEOUT_MS: "99999" }),
+    30_000,
+  );
+  assert.equal(
+    resolveTursoCatalogTimeoutMs(undefined, { TURSO_CATALOG_TIMEOUT_MS: "invalid" }),
+    10_000,
+  );
 });
 
 test("5. Independent flags control read source and sync separately", async () => {

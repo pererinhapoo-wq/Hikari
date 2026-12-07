@@ -14,8 +14,8 @@ import {
 
 export { TursoError, type TursoConfigReason, type TursoErrorOptions };
 
-export const TURSO_CATALOG_DEFAULT_TIMEOUT_MS = 2500;
-export const TURSO_CATALOG_MAX_TIMEOUT_MS = 2500;
+export const TURSO_CATALOG_DEFAULT_TIMEOUT_MS = 10_000;
+export const TURSO_CATALOG_MAX_TIMEOUT_MS = 30_000;
 
 export type TursoCatalogEnvInput = Record<string, string | undefined>;
 
@@ -197,17 +197,40 @@ export function getTursoCatalogConfigStatus(
   };
 }
 
-export function resolveTursoCatalogTimeoutMs(timeoutMs?: number): number {
+export function resolveTursoCatalogTimeoutMs(
+  timeoutMs?: number,
+  envOverride?: TursoCatalogEnvInput,
+): number {
+  let resolved: number | undefined = timeoutMs;
   if (
-    typeof timeoutMs !== "number" ||
-    !Number.isFinite(timeoutMs) ||
-    timeoutMs <= 0
+    resolved === undefined ||
+    typeof resolved !== "number" ||
+    !Number.isFinite(resolved) ||
+    resolved <= 0
+  ) {
+    const env =
+      envOverride ?? (typeof process !== "undefined" ? process.env : {});
+    const rawEnvTimeout = env.TURSO_CATALOG_TIMEOUT_MS;
+    if (rawEnvTimeout !== undefined && rawEnvTimeout !== null) {
+      const parsedEnv = Number(rawEnvTimeout);
+      if (Number.isInteger(parsedEnv) && parsedEnv > 0) {
+        resolved = parsedEnv;
+      }
+    }
+  }
+
+  if (
+    resolved === undefined ||
+    typeof resolved !== "number" ||
+    !Number.isFinite(resolved) ||
+    resolved <= 0
   ) {
     return TURSO_CATALOG_DEFAULT_TIMEOUT_MS;
   }
+
   return Math.min(
     TURSO_CATALOG_MAX_TIMEOUT_MS,
-    Math.max(1, Math.floor(timeoutMs)),
+    Math.max(1, Math.floor(resolved)),
   );
 }
 
