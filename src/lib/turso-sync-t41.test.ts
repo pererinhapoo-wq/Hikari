@@ -1246,7 +1246,7 @@ test("T4.1 (13 & 14): Execução concorrente via Promise.all garante exclusão m
   assert.equal(secondRun.deleted, 0);
 });
 
-test("T4.1 (15): Preservação de flags padrão, episódios não publicados, visibilidade pública e schema intacto (8 tabelas / 26 índices)", async () => {
+test("T4.1 (15): Preservação de flags padrão, episódios não publicados, visibilidade pública e schema intacto (8 tabelas / 30 índices)", async () => {
   assert.equal(getConfiguredCatalogReadSource({}), "neon");
   assert.equal(isTursoCatalogReadEnabled({}), false);
   assert.equal(isTursoCatalogSyncEnabled({}), false);
@@ -1267,7 +1267,7 @@ test("T4.1 (15): Preservação de flags padrão, episódios não publicados, vis
   assert.equal(schema.schemaValid, true);
   assert.equal(schema.currentVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
   assert.equal(schema.existingTables.length, 8);
-  assert.equal(schema.existingIndexes.length, 26);
+  assert.equal(schema.existingIndexes.length, 30);
 
   // ep-b-draft nunca inserido; fontes de ocultos/arquivados/CN/blocklist não são expostas
   const draftCheck = await client.execute({

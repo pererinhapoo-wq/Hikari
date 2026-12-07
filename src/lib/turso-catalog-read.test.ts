@@ -77,8 +77,11 @@ import {
   buildTursoLocalAnimeById,
   getTursoAnimeSeasons,
   getTursoCatalogAnimeByExternalId,
+  getTursoHomeHeroCatalogCandidates,
   getTursoHomePublicEpisodes,
   getTursoHomeRecentlyAdded,
+  getTursoHomeTrendingCatalogCandidates,
+  getTursoHomeTrendingCatalogCandidatesByIds,
   getTursoPaginatedPublicEpisodes,
   getTursoPublicCatalogAnimeOptions,
   getTursoPublicCatalogEpisodes,
@@ -2247,4 +2250,237 @@ test("25. Synthetic isolated scale test confirms bounded SQL rows and query coun
   assert.ok(spy.queries.length <= 3);
   assert.ok(Math.max(...spy.queries.map((q) => q.rowCount)) <= 12);
 });
+
+test("26. Optimized Home readers (recentlyAdded, trending, trendingByIds, hero) preserve visibility, alias, playable, and dubbed rules", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+  const spy = wrapClientWithQuerySpy(rawClient);
+
+  const nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+  const recentIso = new Date(nowMs - 2 * 86400_000).toISOString();
+  const recent2Iso = new Date(nowMs - 3 * 86400_000).toISOString();
+  const olderIso = new Date(nowMs - 40 * 86400_000).toISOString();
+  const blockedAnilist = BLOCKED_ANILIST_IDS.values().next().value as number;
+
+  const insertAnime = async (
+    id: string,
+    opts: {
+      title?: string;
+      anilistId?: number | null;
+      malId?: number | null;
+      kitsuId?: number | null;
+      hidden?: number;
+      archivedAt?: string | null;
+      country?: string;
+      dupOf?: string | null;
+      year?: number;
+      season?: string;
+      genres?: string[];
+      popularity?: number;
+      score?: number;
+    } = {},
+  ) => {
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_anime" (
+        "id", "title", "anilistId", "malId", "kitsuId",
+        "hidden", "archived_at", "country_of_origin", "duplicate_of_id",
+        "year", "season", "genres", "popularity", "score", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00.000Z', ?)`,
+      args: [
+        id,
+        opts.title ?? id,
+        opts.anilistId ?? null,
+        opts.malId ?? null,
+        opts.kitsuId ?? null,
+        opts.hidden ?? 0,
+        opts.archivedAt ?? null,
+        opts.country ?? "JP",
+        opts.dupOf ?? null,
+        opts.year ?? 2026,
+        opts.season ?? "SPRING",
+        JSON.stringify(opts.genres ?? ["Action"]),
+        opts.popularity ?? 5000,
+        opts.score ?? 80,
+        recentIso,
+      ],
+    });
+  };
+
+  await insertAnime("anime-vis-ok", {
+    title: "Dublin Story",
+    anilistId: 91001,
+    malId: 92001,
+    kitsuId: 93001,
+  });
+  await insertAnime("anime-dub-src", {
+    title: "Dub Source Hero",
+    anilistId: 91002,
+  });
+  await insertAnime("anime-seasonal-no-ep", {
+    title: "Spring Seasonal Hit",
+    anilistId: 91003,
+    year: 2026,
+    season: "SPRING",
+    popularity: 9000,
+  });
+  await insertAnime("anime-cn-hidden", {
+    title: "CN Blocked",
+    anilistId: 91004,
+    country: "CN",
+  });
+  await insertAnime("anime-dup-cn", {
+    title: "Dup of CN",
+    anilistId: 91005,
+    dupOf: "anime-cn-hidden",
+  });
+  await insertAnime("anime-adult", {
+    title: "Adult Show",
+    anilistId: 91006,
+    genres: ["Hentai"],
+  });
+  await insertAnime("anime-blocked-ani", {
+    title: "Blocked Anilist Show",
+    anilistId: blockedAnilist,
+  });
+  await insertAnime("anime-alias-old", {
+    title: "Archived Old Alias",
+    archivedAt: "2026-01-10T00:00:00.000Z",
+  });
+  await insertAnime("anime-alias-target", {
+    title: "Active Alias Target",
+    anilistId: 91008,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
+          VALUES ('anime-alias-old', 'anime-alias-target', 91008)`,
+  });
+
+  // Playable + unpublished + unplayable episodes
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "audio", "published", "publishedAt", "createdAt")
+          VALUES
+            ('ep-vis-1', 'anime-vis-ok', 1, 1, 'Ep 1', 'https://cdn.example/vis-1.m3u8', NULL, 1, ?, ?),
+            ('ep-vis-draft', 'anime-vis-ok', 1, 2, 'Ep 2 Draft', 'https://cdn.example/vis-2.m3u8', NULL, 0, ?, ?),
+            ('ep-dub-1', 'anime-dub-src', 1, 1, 'Ep Dub 1', NULL, NULL, 1, ?, ?),
+            ('ep-alias-1', 'anime-alias-old', 1, 1, 'Ep Alias', 'https://cdn.example/alias.m3u8', 'sub', 1, ?, ?),
+            ('ep-cn-1', 'anime-cn-hidden', 1, 1, 'Ep CN', 'https://cdn.example/cn.m3u8', 'sub', 1, ?, ?),
+            ('ep-dup-cn-1', 'anime-dup-cn', 1, 1, 'Ep Dup CN', 'https://cdn.example/dup-cn.m3u8', 'sub', 1, ?, ?),
+            ('ep-old-unplay', 'anime-adult', 1, 1, 'Ep Adult', 'https://www.youtube.com/watch?v=123', 'sub', 1, ?, ?)`,
+    args: [
+      recentIso, recentIso,
+      recentIso, recentIso,
+      recent2Iso, recent2Iso,
+      olderIso, olderIso,
+      recentIso, recentIso,
+      recentIso, recentIso,
+      recentIso, recentIso,
+    ],
+  });
+  await rawClient.execute({
+    sql: `UPDATE "catalog_episode" SET "hikari_player_episode_id" = 'hp-dub-1' WHERE "id" = 'ep-dub-1'`,
+  });
+  await rawClient.execute({
+    sql: `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "priority", "status", "direct_url")
+          VALUES ('src-dub-hero', 'ep-dub-1', 'custom-hls', 'dub', 1, 'active', 'https://cdn.example/dub-1.m3u8')`,
+  });
+
+  const visCtx: VisibilityIndexContext = {
+    ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    blockedCatalogIds: new Set(["anime-cn-hidden"]),
+    blockedAnilistIds: new Set([blockedAnilist]),
+    countryByCatalogId: new Map([["anime-cn-hidden", "CN"]]),
+  };
+
+  // 1) Recently Added
+  spy.reset();
+  const recent = await getTursoHomeRecentlyAdded({ clientOverride: spy.client, visCtx });
+  assert.equal(recent.status, "success");
+  const recentIds = recent.items.map((i) => i.id);
+  assert.deepEqual(recentIds, ["anime-vis-ok", "anime-dub-src", "anime-alias-target"]);
+  assert.equal(recent.items[0].isDubbed, false, "Dublin must not trigger dub false-positive");
+  assert.equal(recent.items[1].isDubbed, true, "episode_sources lang=dub must mark item dubbed");
+  assert.ok(!recentIds.includes("anime-cn-hidden"));
+  assert.ok(!recentIds.includes("anime-dup-cn"));
+  assert.ok(!recentIds.includes("anime-blocked-ani"));
+  assert.ok(!recentIds.includes("anime-seasonal-no-ep"));
+
+  // 2) Trending base pool + extraTargetIds
+  spy.reset();
+  const trending = await getTursoHomeTrendingCatalogCandidates(
+    {
+      currentSeason: "SPRING",
+      currentYear: 2026,
+      nowMs,
+      extraTargetIds: ["anime-alias-old"],
+    },
+    { clientOverride: spy.client, visCtx },
+  );
+  const trendingById = new Map(trending.map((row) => [row.id, row]));
+  assert.ok(trendingById.has("anime-vis-ok"));
+  assert.ok(trendingById.has("anime-dub-src"));
+  assert.ok(trendingById.has("anime-seasonal-no-ep"));
+  assert.ok(trendingById.has("anime-alias-target"));
+  assert.ok(!trendingById.has("anime-cn-hidden"));
+  assert.ok(!trendingById.has("anime-dup-cn"));
+  assert.ok(!trendingById.has("anime-adult"));
+  assert.ok(!trendingById.has("anime-blocked-ani"));
+  assert.equal(trendingById.get("anime-vis-ok")?.publishedEpisodeCount, 1);
+  assert.equal(trendingById.get("anime-vis-ok")?.hasDubbedEpisode, false);
+  assert.equal(trendingById.get("anime-dub-src")?.hasDubbedEpisode, true);
+
+  // 3) Trending By IDs (external IDs + alias resolution)
+  spy.reset();
+  const trendingByIds = await getTursoHomeTrendingCatalogCandidatesByIds(
+    ["91001", "mal-92001", "kitsu-93001", "anime-alias-old", "anime-cn-hidden"],
+    { clientOverride: spy.client, visCtx },
+  );
+  assert.deepEqual(
+    trendingByIds.map((r) => r.id).sort(),
+    ["anime-alias-target", "anime-vis-ok"],
+  );
+
+  // 4) Hero candidates skip catalog_season and episode_sources queries
+  spy.reset();
+  const hero = await getTursoHomeHeroCatalogCandidates(
+    { targetIds: ["91001", "anime-dub-src", "anime-alias-old", "anime-dup-cn", "anime-adult"] },
+    { clientOverride: spy.client, visCtx },
+  );
+  assert.deepEqual(
+    hero.map((r) => r.id).sort(),
+    ["anime-alias-target", "anime-dub-src", "anime-vis-ok"],
+  );
+  assert.equal(
+    spy.queries.some((q) => /"episode_sources"|"catalog_season"/i.test(q.sql)),
+    false,
+    "Hero candidate summary query must skip episode_sources and catalog_season",
+  );
+});
+
+test("27. Pre-registered Home indexes exist in Turso schema 0002 and avoid flattening/table scans", async () => {
+  const rawClient = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: rawClient });
+
+  const idxRes = await rawClient.execute({
+    sql: `SELECT "name" FROM "sqlite_master" WHERE "type" = 'index' AND "name" IN (
+      'catalog_anime_year_upper_season_active_idx',
+      'catalog_episode_pub_anime_order_idx',
+      'catalog_episode_pub_jday_anime_idx',
+      'episode_sources_ep_lang_status_idx'
+    )`,
+  });
+  assert.equal(idxRes.rows.length, 4);
+
+  const planRes = await rawClient.execute({
+    sql: `EXPLAIN QUERY PLAN
+      SELECT e."id"
+      FROM "catalog_episode" e
+      WHERE e."published" = 1
+        AND e."animeId" IN ('a1', 'a2')
+      ORDER BY e."animeId" ASC, e."seasonNumber" ASC, e."number" ASC`,
+  });
+  const planDetails = planRes.rows.map((r) => String((r as Record<string, unknown>).detail ?? "")).join(" | ");
+  assert.match(planDetails, /catalog_episode_pub_anime_order_idx/i);
+  assert.doesNotMatch(planDetails, /USE TEMP B-TREE FOR ORDER BY/i);
+});
+
 
