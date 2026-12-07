@@ -1,0 +1,63 @@
+name: Validate PROFILE Database (Read-Only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-profile-db
+  cancel-in-progress: false
+
+jobs:
+  validate-profile-read-only:
+    name: Validate Neon PROFILE Database (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Neon PROFILE database (read-only)
+        env:
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. Verificar presença exclusiva de DATABASE_URL_PROFILE (sem fallback)
+          if [[ -z "${DATABASE_URL_PROFILE:-}" ]]; then
+            echo "::error::DATABASE_URL_PROFILE secret is missing. Aborting without fallback to CORE/SOCIAL/COMMENTS."
+            exit 1
+          fi
+          echo "::notice::DATABASE_URL_PROFILE secret is present (value masked)."
+
+          # 2. Confirmar identidade do projeto e banco Neon (somente leitura, sem expor credenciais)
+          node scripts/validate-profile-db.mjs --identity-only
+
+          # 3. Verificar status atual das migrations PROFILE (somente leitura)
+          node scripts/migrate-db.mjs --target profile --status
+
+          # 4. Verificar check de migrations PROFILE (somente leitura; pendente não impede auditoria de metadados)
+          set +e
+          node scripts/migrate-db.mjs --target profile --check
+          CHECK_EXIT=$?
+          set -e
+          if [[ $CHECK_EXIT -ne 0 ]]; then
+            echo "::warning::migrate-db --target profile --check exited with code ${CHECK_EXIT} (schema still unapplied or pending)."
+          else
+            echo "::notice::migrate-db --target profile --check passed with 0 pending migrations."
+          fi
+
+          # 5. Consultar metadados via information_schema e pg_indexes (somente leitura)
+          node scripts/validate-profile-db.mjs --metadata-only
