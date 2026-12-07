@@ -348,6 +348,26 @@ export async function loadCatalogIndex(options?: {
         }
       } else {
         rows = await queryNeonCatalogIndexRows();
+        // Disparar Shadow Read não bloqueante (fire-and-forget) se habilitado
+        void (async () => {
+          try {
+            const { isTursoCatalogShadowReadEnabled, runTursoShadowReadComparison } = await import(
+              "@/lib/turso-shadow.server"
+            );
+            if (isTursoCatalogShadowReadEnabled()) {
+              const { loadTursoCatalogIndexRows } = await import(
+                "@/lib/turso-catalog-read.server"
+              );
+              await runTursoShadowReadComparison({
+                entity: "catalog_index",
+                neonReader: async () => rows,
+                tursoReader: async () => loadTursoCatalogIndexRows(),
+              });
+            }
+          } catch (shadowErr) {
+            console.warn("[turso-shadow] catalog_index error ignored:", shadowErr);
+          }
+        })();
       }
 
       emitCacheDiagnostic({
@@ -1262,7 +1282,7 @@ export async function buildLocalAnimeFromDb(
         }))
       : [];
 
-    return {
+    const animeResult: Anime = {
       id: row.id,
       anilistId: row.anilistId ?? undefined,
       malId: row.malId ?? undefined,
@@ -1302,6 +1322,31 @@ export async function buildLocalAnimeFromDb(
       resolvedAliasIds: knownAliasIds,
       hasEpisode: episodeRows.length > 0,
     };
+
+    // Disparar Shadow Read não bloqueante (fire-and-forget) se habilitado e não for fallback Turso ativo
+    if (activeSource !== "turso") {
+      void (async () => {
+        try {
+          const { isTursoCatalogShadowReadEnabled, runTursoShadowReadComparison } = await import(
+            "@/lib/turso-shadow.server"
+          );
+          if (isTursoCatalogShadowReadEnabled()) {
+            const { buildTursoLocalAnimeById } = await import(
+              "@/lib/turso-catalog-read.server"
+            );
+            await runTursoShadowReadComparison({
+              entity: "catalog_anime_details",
+              neonReader: async () => animeResult,
+              tursoReader: async () => buildTursoLocalAnimeById(animeId, { includeBlocked: options?.includeBlocked }),
+            });
+          }
+        } catch (shadowErr) {
+          console.warn("[turso-shadow] catalog_anime_details error ignored:", shadowErr);
+        }
+      })();
+    }
+
+    return animeResult;
   } catch (err) {
     emitCacheDiagnostic({
       domain: "anime_detail",
