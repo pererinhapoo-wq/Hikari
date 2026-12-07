@@ -82,4 +82,5 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           TURSO_CATALOG_SYNC_ENABLED: 'true'
           HIKARI_CATALOG_READ_SOURCE: neon
+          VITE_AUTH_ENABLED: 'false'
         run: npx tsx scripts/sync-turso-catalog.ts --execute --confirm

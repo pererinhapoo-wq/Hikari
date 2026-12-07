@@ -2,15 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Client, InStatement, InValue } from "@libsql/client/web";
 import { getSql, type Sql } from "@/lib/db";
 import { getRedisClient, type RedisEvalClient } from "@/lib/redis";
-import {
-  assertSameSiteRequest,
-  CrossSiteRequestError,
-} from "@/lib/auth/isolation.server";
-import {
-  AdminAuthError,
-  verifyAdminRequest,
-  type AdminUserSession,
-} from "@/lib/auth/admin.server";
+import type { AdminUserSession } from "@/lib/auth/admin.server";
 import {
   executeTursoCatalogBatch,
   executeTursoCatalogQuery,
@@ -3945,6 +3937,15 @@ function getExpectedRequestHost(request: Request): string {
   }
 }
 
+function createCrossSiteRequestError(): Error & { status: 403 } {
+  const err = new Error("Forbidden: cross-site request blocked") as Error & {
+    status: 403;
+  };
+  err.name = "CrossSiteRequestError";
+  err.status = 403;
+  return err;
+}
+
 export function assertTursoCatalogOrigin(request: Request): void {
   const secFetchSite = request.headers
     .get("sec-fetch-site")
@@ -3956,7 +3957,7 @@ export function assertTursoCatalogOrigin(request: Request): void {
     secFetchSite !== "same-origin" &&
     secFetchSite !== "none"
   ) {
-    throw new CrossSiteRequestError();
+    throw createCrossSiteRequestError();
   }
 
   const expectedHost = getExpectedRequestHost(request);
@@ -3964,16 +3965,16 @@ export function assertTursoCatalogOrigin(request: Request): void {
 
   if (originHeader) {
     if (originHeader.toLowerCase() === "null") {
-      throw new CrossSiteRequestError();
+      throw createCrossSiteRequestError();
     }
     let parsedOrigin: URL;
     try {
       parsedOrigin = new URL(originHeader);
     } catch {
-      throw new CrossSiteRequestError();
+      throw createCrossSiteRequestError();
     }
     if (!expectedHost || parsedOrigin.host.toLowerCase() !== expectedHost) {
-      throw new CrossSiteRequestError();
+      throw createCrossSiteRequestError();
     }
     return;
   }
@@ -3984,10 +3985,10 @@ export function assertTursoCatalogOrigin(request: Request): void {
     try {
       parsedReferer = new URL(refererHeader);
     } catch {
-      throw new CrossSiteRequestError();
+      throw createCrossSiteRequestError();
     }
     if (!expectedHost || parsedReferer.host.toLowerCase() !== expectedHost) {
-      throw new CrossSiteRequestError();
+      throw createCrossSiteRequestError();
     }
   }
 }
@@ -4151,7 +4152,7 @@ function parseSafeSyncPostBody(rawText: string): {
 }
 
 export interface TursoCatalogHandlerDeps {
-  checkSameSite?: () => void;
+  checkSameSite?: () => void | Promise<void>;
   verifyAdmin?: (request: Request) => Promise<AdminUserSession>;
   getDiagnostics?: () => Promise<TursoCatalogDiagnostics>;
   runSync?: (options?: TursoSyncOptions) => Promise<TursoSyncRunResult>;
@@ -4159,8 +4160,20 @@ export interface TursoCatalogHandlerDeps {
 }
 
 export function createTursoCatalogApiHandlers(deps?: TursoCatalogHandlerDeps) {
-  const checkSameSite = deps?.checkSameSite ?? assertSameSiteRequest;
-  const verifyAdmin = deps?.verifyAdmin ?? ((req) => verifyAdminRequest(req));
+  const checkSameSite =
+    deps?.checkSameSite ??
+    (async () => {
+      const { assertSameSiteRequest } = await import(
+        "@/lib/auth/isolation.server"
+      );
+      assertSameSiteRequest();
+    });
+  const verifyAdmin =
+    deps?.verifyAdmin ??
+    (async (req: Request) => {
+      const { verifyAdminRequest } = await import("@/lib/auth/admin.server");
+      return verifyAdminRequest(req);
+    });
   const getDiagnostics =
     deps?.getDiagnostics ?? (() => getTursoCatalogDiagnostics());
   const runSync = deps?.runSync ?? ((opts) => syncCatalogNeonToTurso(opts));
@@ -4171,10 +4184,10 @@ export function createTursoCatalogApiHandlers(deps?: TursoCatalogHandlerDeps) {
     request: Request,
   ): Promise<{ admin: AdminUserSession } | { response: Response }> {
     try {
-      checkSameSite();
+      await checkSameSite();
       assertTursoCatalogOrigin(request);
     } catch (err) {
-      if (err instanceof CrossSiteRequestError) {
+      if (err instanceof Error && err.name === "CrossSiteRequestError") {
         return {
           response: jsonNoStore(
             { ok: false, error: "Origem cruzada não permitida." },
@@ -4194,9 +4207,17 @@ export function createTursoCatalogApiHandlers(deps?: TursoCatalogHandlerDeps) {
       const admin = await verifyAdmin(request);
       return { admin };
     } catch (err) {
-      if (err instanceof AdminAuthError) {
+      if (
+        err instanceof Error &&
+        err.name === "AdminAuthError" &&
+        "status" in err &&
+        typeof (err as { status?: unknown }).status === "number"
+      ) {
         return {
-          response: jsonNoStore({ ok: false, error: err.message }, err.status),
+          response: jsonNoStore(
+            { ok: false, error: err.message },
+            (err as { status: number }).status,
+          ),
         };
       }
       return {
