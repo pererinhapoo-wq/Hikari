@@ -58,7 +58,7 @@ export function ProfileEditModal({
   const [bio, setBio] = useState(initialBio);
   const [image, setImage] = useState<string | null>(initialImage);
   const [bannerUrl, setBannerUrl] = useState<string | null>(initialBannerUrl);
-  const [favoritesStr, setFavoritesStr] = useState(initialFavorites.join(", "));
+  const [favoritesStr, setFavoritesStr] = useState((initialFavorites || []).join(", "));
 
   // Modos de entrada por URL direta (opcional para quem prefere links)
   const [showAvatarUrlInput, setShowAvatarUrlInput] = useState(false);
@@ -843,7 +843,13 @@ export function ProfileEditModal({
             <button
               type="submit"
               form="profile-edit-form"
-              disabled={saving || !isDirty}
+              onClick={() => {
+                const form = document.getElementById("profile-edit-form") as HTMLFormElement;
+                if (form && typeof form.requestSubmit === "function") {
+                  form.requestSubmit();
+                }
+              }}
+              disabled={saving || !nick.trim()}
               className="inline-flex items-center gap-1.5 sm:gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-purple-600 px-3.5 sm:px-5 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-white shadow-[0_0_20px_rgba(168,85,247,0.35)] transition-all hover:brightness-110 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Save className="size-3.5 sm:size-4" />
