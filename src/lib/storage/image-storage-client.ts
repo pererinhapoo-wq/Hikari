@@ -65,7 +65,8 @@ export function isPersistentStorageUrl(url: string | null | undefined): boolean 
   return (
     trimmed.includes(".blob.vercel-storage.com") ||
     trimmed.includes("r2.cloudflarestorage.com") ||
-    trimmed.includes("amazonaws.com")
+    trimmed.includes("amazonaws.com") ||
+    trimmed.includes("imagekit.io")
   );
 }
 

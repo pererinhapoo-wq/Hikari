@@ -5,6 +5,7 @@ import { requireAdminUser } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import { getActiveUserBan } from "@/lib/moderation-bans.server";
 import { formatBanDateTime, isPermanentBan } from "@/lib/moderation-ban-types";
+import { uploadToImageKit } from "./imagekit.server";
 
 /**
  * HIKARI — Categorias Oficiais de Armazenamento de Imagens
@@ -59,14 +60,14 @@ export const CATEGORY_POLICIES: Record<ImageCategory, CategoryPolicy> = {
     description: "Miniaturas de episódios capturadas ou enviadas",
   },
   "profile-avatars": {
-    folder: "hikari/avatars",
+    folder: "hikari/profiles/avatars",
     maxSizeBytes: 3 * 1024 * 1024, // 3 MB
     allowedMimeTypes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
     requiresAdmin: false,
     description: "Fotos de perfil de usuários",
   },
   "profile-banners": {
-    folder: "hikari/profile-banners",
+    folder: "hikari/profiles/banners",
     maxSizeBytes: 5 * 1024 * 1024, // 5 MB
     allowedMimeTypes: ["image/jpeg", "image/png", "image/webp", "image/gif"],
     requiresAdmin: false,
@@ -288,7 +289,34 @@ export async function uploadImageToStorage(options: UploadOptions): Promise<Uplo
   // 1. Validar conteúdo, tamanho e magic bytes
   const { buffer, detectedMime, size } = await validateImageBuffer(file, category);
 
-  // 2. Resolver token do Vercel Blob
+  const policy = CATEGORY_POLICIES[category];
+  const normalizedFilename = filename || (file instanceof File ? file.name : undefined);
+  const { pathname, filename: safeFilename } = generateSafeStoragePath(category, normalizedFilename, actorId);
+
+  // Se for avatar ou banner de perfil, utilizar ImageKit
+  if (category === "profile-avatars" || category === "profile-banners") {
+    try {
+      const ikResult = await uploadToImageKit({
+        buffer,
+        fileName: safeFilename,
+        folder: policy.folder,
+      });
+
+      return {
+        url: ikResult.url,
+        pathname: ikResult.filePath,
+        contentType: detectedMime,
+        size,
+      };
+    } catch (err) {
+      console.error("[image-storage] Falha ao enviar para o ImageKit:", err);
+      throw new Error(
+        `Falha na persistência da imagem no ImageKit: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 2. Resolver token do Vercel Blob para as demais categorias
   const blobToken = options.token || process.env.BLOB_READ_WRITE_TOKEN?.trim();
   if (!blobToken) {
     throw new StorageConfigurationError(
@@ -297,11 +325,6 @@ export async function uploadImageToStorage(options: UploadOptions): Promise<Uplo
     );
   }
 
-  // 3. Gerar caminho único seguro
-  const normalizedFilename = filename || (file instanceof File ? file.name : undefined);
-  const { pathname } = generateSafeStoragePath(category, normalizedFilename, actorId);
-
-  // 4. Gravação física no Vercel Blob
   try {
     const blob = await put(pathname, buffer, {
       access: "public",

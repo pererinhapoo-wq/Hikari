@@ -45,6 +45,7 @@
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.15.0",
     "hls.js": "^1.7.4",
+    "imagekit": "^6.0.0",
     "jose": "^6.2.19",
     "kysely": "^0.29.9",
     "lucide-react": "^1.86.0",
