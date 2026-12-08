@@ -118,7 +118,7 @@ export function ProfileEditModal({
       setBio(initialBio || "");
       setImage(initialImage || null);
       setBannerUrl(initialBannerUrl || null);
-      setFavoritesStr(initialFavorites.join(", "));
+      setFavoritesStr((initialFavorites || []).join(", "));
       setError("");
       setSaving(false);
       setSaveSuccess(false);
@@ -157,7 +157,7 @@ export function ProfileEditModal({
     bio.trim() !== (initialBio || "").trim() ||
     image !== (initialImage || null) ||
     bannerUrl !== (initialBannerUrl || null) ||
-    favoritesStr.trim() !== initialFavorites.join(", ").trim();
+    favoritesStr.trim() !== (initialFavorites || []).join(", ").trim();
 
   // Tentativa segura de fechamento do modal
   const handleRequestClose = () => {
@@ -413,450 +413,444 @@ export function ProfileEditModal({
           </button>
         </div>
 
-        {/* 2. Conteúdo Rolável */}
-        <div className="relative flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-7 py-3 sm:py-5 pb-8 sm:pb-6 space-y-3.5 sm:space-y-6 overscroll-contain">
-          {/* Mensagens de Erro */}
-
-          {error && (
-            <div className="flex items-start gap-2 rounded-xl sm:rounded-2xl border border-rose-500/30 bg-rose-500/10 p-2.5 sm:p-3.5 text-xs text-rose-300 animate-in fade-in duration-200">
-              <AlertCircle className="size-4 shrink-0 mt-0.5 text-rose-400" />
-              <div className="flex-1">{error}</div>
-            </div>
-          )}
-
-          {/* PRÉ-VISUALIZAÇÃO AO VIVO DO CABEÇALHO */}
-          <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#090812] shadow-inner">
-            <div className="px-3 sm:px-3.5 py-1.5 sm:py-2 border-b border-white/[0.06] bg-white/[0.02] flex items-center justify-between text-[10px] sm:text-[11px] text-zinc-400">
-              <span className="font-semibold uppercase tracking-wider text-zinc-400">
-                Pré-visualização do Perfil
-              </span>
-              <span className="text-zinc-500 text-[10px] sm:text-[11px]">Tempo real</span>
-            </div>
-
-            {/* Banner Preview */}
-            <div className="relative h-20 sm:h-36 w-full overflow-hidden bg-gradient-to-r from-[#170e2e] via-[#20103b] to-[#0d0918]">
-              {bannerUrl ? (
-                <>
-                  <img
-                    src={bannerUrl}
-                    alt="Pré-visualização do Banner"
-                    className="size-full object-cover"
-                  />
-                  <div
-                    className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#090812] via-black/20 to-transparent"
-                    aria-hidden="true"
-                  />
-                </>
-              ) : (
-                <>
-                  <div className="pointer-events-none absolute -left-10 -top-10 size-40 rounded-full bg-violet-500/25 blur-[50px]" />
-                  <div className="pointer-events-none absolute right-8 top-0 size-48 rounded-full bg-purple-600/20 blur-[60px]" />
-                  <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_120%,rgba(168,85,247,0.15),transparent_70%)]" />
-                </>
-              )}
-
-              {/* Botão de Atalho Rápido para Trocar Banner Sobreposto */}
-              <button
-                type="button"
-                onClick={() => bannerInputRef.current?.click()}
-                disabled={saving || Boolean(imageProcessing)}
-                className="absolute right-2 top-2 sm:right-2.5 sm:top-2.5 z-10 inline-flex items-center gap-1 sm:gap-1.5 rounded-lg sm:rounded-xl border border-white/20 bg-black/60 px-2 py-0.5 sm:px-2.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-white backdrop-blur-md transition-all hover:bg-black/80 hover:border-violet-500/50"
-                title="Alterar imagem do banner"
-              >
-                <Camera className="size-3 text-violet-300" />
-                <span>{bannerUrl ? "Substituir Banner" : "Adicionar Banner"}</span>
-              </button>
-            </div>
-
-            {/* Avatar & Informações do Header Sobrepostos */}
-            <div className="relative px-3 sm:px-4 pb-3 sm:pb-4 pt-0">
-              <div className="flex items-end gap-2.5 sm:gap-3.5 -mt-7 sm:-mt-12">
-                {/* Avatar Preview */}
-                <div className="relative shrink-0">
-                  <div className="size-16 sm:size-24 overflow-hidden rounded-xl sm:rounded-2xl bg-gradient-to-br from-[#1c1830] to-[#0c0a17] p-1 shadow-[0_8px_25px_rgba(0,0,0,0.8)] ring-2 ring-[#090812]">
-                    <div className="relative size-full overflow-hidden rounded-[10px] sm:rounded-[13px] bg-[#141220]">
-                      {image ? (
-                        <img
-                          src={image}
-                          alt="Pré-visualização do Avatar"
-                          className="size-full object-cover"
-                        />
-                      ) : (
-                        <div className="flex size-full items-center justify-center font-display text-2xl sm:text-3xl font-bold text-violet-300 select-none">
-                          {initialLetter}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Botão de Atalho para Avatar */}
-                  <button
-                    type="button"
-                    onClick={() => avatarInputRef.current?.click()}
-                    disabled={saving || Boolean(imageProcessing)}
-                    className="absolute -bottom-1 -right-1 flex size-6 sm:size-7 items-center justify-center rounded-lg sm:rounded-xl border border-white/20 bg-violet-600 text-white shadow-lg transition-transform hover:scale-105 active:scale-95"
-                    title="Alterar foto de perfil"
-                  >
-                    <Camera className="size-3 sm:size-3.5" />
-                  </button>
-                </div>
-
-                {/* Nome e Handle */}
-                <div className="min-w-0 flex-1 pb-0.5 sm:pb-1">
-                  <div className="font-display text-sm sm:text-lg font-bold text-white truncate">
-                    {name.trim() || nick.trim() || "Seu Nome"}
-                  </div>
-                  <div className="text-[11px] sm:text-xs font-mono text-violet-300 truncate">
-                    @{nick.trim().toLowerCase().replace(/^@+/, "") || "username"}
-                  </div>
-                </div>
+        {/* 2. Formulário Unificado (Corpo Rolável + Rodapé com Botão de Submissão Nativo) */}
+        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
+          <div className="relative flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-7 py-3 sm:py-5 pb-8 sm:pb-6 space-y-3.5 sm:space-y-6 overscroll-contain">
+            {/* Mensagens de Erro */}
+            {error && (
+              <div className="flex items-start gap-2 rounded-xl sm:rounded-2xl border border-rose-500/30 bg-rose-500/10 p-2.5 sm:p-3.5 text-xs text-rose-300 animate-in fade-in duration-200">
+                <AlertCircle className="size-4 shrink-0 mt-0.5 text-rose-400" />
+                <div className="flex-1">{error}</div>
               </div>
+            )}
 
-              {/* Pré-visualização de Tags */}
-              {previewTags.length > 0 && (
-                <div className="mt-2 sm:mt-3 flex flex-wrap gap-1 sm:gap-1.5">
-                  {previewTags.map((tag, idx) => (
-                    <span
-                      key={idx}
-                      className="rounded-md border border-white/[0.06] bg-white/[0.04] px-1.5 sm:px-2 py-0.5 text-[9px] sm:text-[10px] font-medium text-zinc-300"
-                    >
-                      {tag}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* CONTROLES DE IMAGEM: AVATAR & BANNER */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
-            {/* Bloco Foto de Perfil */}
-            <div className="rounded-xl sm:rounded-2xl border border-white/[0.08] bg-white/[0.02] p-3 sm:p-4 space-y-2.5 sm:space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">
-                  Foto de Perfil (Avatar)
+            {/* PRÉ-VISUALIZAÇÃO AO VIVO DO CABEÇALHO */}
+            <div className="relative overflow-hidden rounded-xl sm:rounded-2xl border border-white/[0.08] bg-[#090812] shadow-inner">
+              <div className="px-3 sm:px-3.5 py-1.5 sm:py-2 border-b border-white/[0.06] bg-white/[0.02] flex items-center justify-between text-[10px] sm:text-[11px] text-zinc-400">
+                <span className="font-semibold uppercase tracking-wider text-zinc-400">
+                  Pré-visualização do Perfil
                 </span>
-                {image && (
-                  <span className="text-[10px] text-emerald-400 font-medium">
-                    Personalizada
-                  </span>
-                )}
+                <span className="text-zinc-500 text-[10px] sm:text-[11px]">Tempo real</span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                <button
-                  type="button"
-                  onClick={() => avatarInputRef.current?.click()}
-                  disabled={saving || Boolean(imageProcessing)}
-                  className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-violet-500/30 bg-violet-600/20 px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-violet-200 transition-all hover:bg-violet-600/30 active:scale-95 disabled:opacity-50"
-                >
-                  <Upload className="size-3.5" />
-                  <span>{image ? "Substituir foto" : "Selecionar foto"}</span>
-                </button>
-
-                {image && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      cleanupUnsavedSessionUrl(image);
-                      setImage(null);
-                    }}
-                    disabled={saving || Boolean(imageProcessing)}
-                    className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
-                    title="Remover foto e usar inicial padrão"
-                  >
-                    <Trash2 className="size-3.5" />
-                    <span>Remover</span>
-                  </button>
+              {/* Banner Preview */}
+              <div className="relative h-20 sm:h-36 w-full overflow-hidden bg-gradient-to-r from-[#170e2e] via-[#20103b] to-[#0d0918]">
+                {bannerUrl ? (
+                  <>
+                    <img
+                      src={bannerUrl}
+                      alt="Pré-visualização do Banner"
+                      className="size-full object-cover"
+                    />
+                    <div
+                      className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#090812] via-black/20 to-transparent"
+                      aria-hidden="true"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <div className="pointer-events-none absolute -left-10 -top-10 size-40 rounded-full bg-violet-500/25 blur-[50px]" />
+                    <div className="pointer-events-none absolute right-8 top-0 size-48 rounded-full bg-purple-600/20 blur-[60px]" />
+                    <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_120%,rgba(168,85,247,0.15),transparent_70%)]" />
+                  </>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => setShowAvatarUrlInput((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] sm:text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
-                >
-                  <Link2 className="size-3" />
-                  <span>Inserir link</span>
-                </button>
-              </div>
-
-              {/* Input por link URL direto */}
-              {showAvatarUrlInput && (
-                <div className="flex items-center gap-2 pt-1 animate-in fade-in duration-150">
-                  <input
-                    type="url"
-                    value={tempAvatarUrl}
-                    onChange={(e) => setTempAvatarUrl(e.target.value)}
-                    placeholder="https://exemplo.com/avatar.jpg"
-                    className="h-8 sm:h-9 flex-1 rounded-lg sm:rounded-xl border border-white/10 bg-white/[0.04] px-2.5 sm:px-3 text-xs text-white placeholder:text-zinc-600 outline-none focus:border-violet-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleApplyAvatarUrl}
-                    className="h-8 sm:h-9 rounded-lg sm:rounded-xl bg-violet-600 px-3 text-xs font-medium text-white hover:bg-violet-500"
-                  >
-                    OK
-                  </button>
-                </div>
-              )}
-
-              <p className="text-[10px] sm:text-[11px] text-zinc-500 leading-tight">
-                PNG, JPG, WebP ou GIF (máx. 5 MB). Otimizado automaticamente.
-              </p>
-
-              {/* Input oculto */}
-              <input
-                ref={avatarInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                onChange={handleAvatarFileChange}
-                className="hidden"
-                aria-label="Upload de foto de perfil"
-              />
-            </div>
-
-            {/* Bloco Banner do Perfil */}
-            <div className="rounded-xl sm:rounded-2xl border border-white/[0.08] bg-white/[0.02] p-3 sm:p-4 space-y-2.5 sm:space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">
-                  Banner do Perfil
-                </span>
-                {bannerUrl && (
-                  <span className="text-[10px] text-emerald-400 font-medium">
-                    Personalizado
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {/* Botão de Atalho Rápido para Trocar Banner Sobreposto */}
                 <button
                   type="button"
                   onClick={() => bannerInputRef.current?.click()}
                   disabled={saving || Boolean(imageProcessing)}
-                  className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-purple-500/30 bg-purple-600/20 px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-purple-200 transition-all hover:bg-purple-600/30 active:scale-95 disabled:opacity-50"
+                  className="absolute right-2 top-2 sm:right-2.5 sm:top-2.5 z-10 inline-flex items-center gap-1 sm:gap-1.5 rounded-lg sm:rounded-xl border border-white/20 bg-black/60 px-2 py-0.5 sm:px-2.5 sm:py-1 text-[10px] sm:text-[11px] font-medium text-white backdrop-blur-md transition-all hover:bg-black/80 hover:border-violet-500/50"
+                  title="Alterar imagem do banner"
                 >
-                  <ImageIcon className="size-3.5" />
-                  <span>{bannerUrl ? "Substituir banner" : "Selecionar banner"}</span>
-                </button>
-
-                {bannerUrl && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      cleanupUnsavedSessionUrl(bannerUrl);
-                      setBannerUrl(null);
-                    }}
-                    disabled={saving || Boolean(imageProcessing)}
-                    className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
-                    title="Remover banner e usar gradiente padrão"
-                  >
-                    <Trash2 className="size-3.5" />
-                    <span>Remover</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setShowBannerUrlInput((prev) => !prev)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] sm:text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
-                >
-                  <Link2 className="size-3" />
-                  <span>Inserir link</span>
+                  <Camera className="size-3 text-violet-300" />
+                  <span>{bannerUrl ? "Substituir Banner" : "Adicionar Banner"}</span>
                 </button>
               </div>
 
-              {/* Input por link URL direto */}
-              {showBannerUrlInput && (
-                <div className="flex items-center gap-2 pt-1 animate-in fade-in duration-150">
-                  <input
-                    type="url"
-                    value={tempBannerUrl}
-                    onChange={(e) => setTempBannerUrl(e.target.value)}
-                    placeholder="https://exemplo.com/banner.jpg"
-                    className="h-8 sm:h-9 flex-1 rounded-lg sm:rounded-xl border border-white/10 bg-white/[0.04] px-2.5 sm:px-3 text-xs text-white placeholder:text-zinc-600 outline-none focus:border-violet-500"
-                  />
+              {/* Avatar & Informações do Header Sobrepostos */}
+              <div className="relative px-3 sm:px-4 pb-3 sm:pb-4 pt-0">
+                <div className="flex items-end gap-2.5 sm:gap-3.5 -mt-7 sm:-mt-12">
+                  {/* Avatar Preview */}
+                  <div className="relative shrink-0">
+                    <div className="size-16 sm:size-24 overflow-hidden rounded-xl sm:rounded-2xl bg-gradient-to-br from-[#1c1830] to-[#0c0a17] p-1 shadow-[0_8px_25px_rgba(0,0,0,0.8)] ring-2 ring-[#090812]">
+                      <div className="relative size-full overflow-hidden rounded-[10px] sm:rounded-[13px] bg-[#141220]">
+                        {image ? (
+                          <img
+                            src={image}
+                            alt="Pré-visualização do Avatar"
+                            className="size-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex size-full items-center justify-center font-display text-2xl sm:text-3xl font-bold text-violet-300 select-none">
+                            {initialLetter}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Botão de Atalho para Avatar */}
+                    <button
+                      type="button"
+                      onClick={() => avatarInputRef.current?.click()}
+                      disabled={saving || Boolean(imageProcessing)}
+                      className="absolute -bottom-1 -right-1 flex size-6 sm:size-7 items-center justify-center rounded-lg sm:rounded-xl border border-white/20 bg-violet-600 text-white shadow-lg transition-transform hover:scale-105 active:scale-95"
+                      title="Alterar foto de perfil"
+                    >
+                      <Camera className="size-3 sm:size-3.5" />
+                    </button>
+                  </div>
+
+                  {/* Nome e Handle */}
+                  <div className="min-w-0 flex-1 pb-0.5 sm:pb-1">
+                    <div className="font-display text-sm sm:text-lg font-bold text-white truncate">
+                      {name.trim() || nick.trim() || "Seu Nome"}
+                    </div>
+                    <div className="text-[11px] sm:text-xs font-mono text-violet-300 truncate">
+                      @{nick.trim().toLowerCase().replace(/^@+/, "") || "username"}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Pré-visualização de Tags */}
+                {previewTags.length > 0 && (
+                  <div className="mt-2 sm:mt-3 flex flex-wrap gap-1 sm:gap-1.5">
+                    {previewTags.map((tag, idx) => (
+                      <span
+                        key={idx}
+                        className="rounded-md border border-white/[0.06] bg-white/[0.04] px-1.5 sm:px-2 py-0.5 text-[9px] sm:text-[10px] font-medium text-zinc-300"
+                      >
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* CONTROLES DE IMAGEM: AVATAR & BANNER */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+              {/* Bloco Foto de Perfil */}
+              <div className="rounded-xl sm:rounded-2xl border border-white/[0.08] bg-white/[0.02] p-3 sm:p-4 space-y-2.5 sm:space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-200">
+                    Foto de Perfil (Avatar)
+                  </span>
+                  {image && (
+                    <span className="text-[10px] text-emerald-400 font-medium">
+                      Personalizada
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                   <button
                     type="button"
-                    onClick={handleApplyBannerUrl}
-                    className="h-8 sm:h-9 rounded-lg sm:rounded-xl bg-violet-600 px-3 text-xs font-medium text-white hover:bg-violet-500"
+                    onClick={() => avatarInputRef.current?.click()}
+                    disabled={saving || Boolean(imageProcessing)}
+                    className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-violet-500/30 bg-violet-600/20 px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-violet-200 transition-all hover:bg-violet-600/30 active:scale-95 disabled:opacity-50"
                   >
-                    OK
+                    <Upload className="size-3.5" />
+                    <span>{image ? "Substituir foto" : "Selecionar foto"}</span>
+                  </button>
+
+                  {image && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cleanupUnsavedSessionUrl(image);
+                        setImage(null);
+                      }}
+                      disabled={saving || Boolean(imageProcessing)}
+                      className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
+                      title="Remover foto e usar inicial padrão"
+                    >
+                      <Trash2 className="size-3.5" />
+                      <span>Remover</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAvatarUrlInput((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] sm:text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                  >
+                    <Link2 className="size-3" />
+                    <span>Inserir link</span>
                   </button>
                 </div>
-              )}
 
-              <p className="text-[10px] sm:text-[11px] text-zinc-500 leading-tight">
-                Panorâmico (3:1). PNG, JPG ou WebP (máx. 5 MB).
-              </p>
+                {/* Input por link URL direto */}
+                {showAvatarUrlInput && (
+                  <div className="flex items-center gap-2 pt-1 animate-in fade-in duration-150">
+                    <input
+                      type="url"
+                      value={tempAvatarUrl}
+                      onChange={(e) => setTempAvatarUrl(e.target.value)}
+                      placeholder="https://exemplo.com/avatar.jpg"
+                      className="h-8 sm:h-9 flex-1 rounded-lg sm:rounded-xl border border-white/10 bg-white/[0.04] px-2.5 sm:px-3 text-xs text-white placeholder:text-zinc-600 outline-none focus:border-violet-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyAvatarUrl}
+                      className="h-8 sm:h-9 rounded-lg sm:rounded-xl bg-violet-600 px-3 text-xs font-medium text-white hover:bg-violet-500"
+                    >
+                      OK
+                    </button>
+                  </div>
+                )}
 
-              {/* Input oculto */}
-              <input
-                ref={bannerInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                onChange={handleBannerFileChange}
-                className="hidden"
-                aria-label="Upload de banner do perfil"
-              />
-            </div>
-          </div>
+                <p className="text-[10px] sm:text-[11px] text-zinc-500 leading-tight">
+                  PNG, JPG, WebP ou GIF (máx. 5 MB). Otimizado automaticamente.
+                </p>
 
-          {/* FORMULÁRIO DE TEXTO */}
-          <form id="profile-edit-form" onSubmit={handleSubmit} className="space-y-3 sm:space-y-4">
-            {/* Nome de Exibição */}
-            <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor={nameInputId} className="block text-xs font-semibold text-zinc-300">
-                  Nome de Exibição
-                </label>
-                <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
-                  {name.length}/50
-                </span>
-              </div>
-              <input
-                id={nameInputId}
-                type="text"
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setError("");
-                }}
-                maxLength={50}
-                placeholder="Ex: Elizabeth Liones, Luffy, Frieren"
-                className="mt-1 h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-3.5 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
-              />
-              <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
-                Como seu nome aparecerá para os outros membros nas discussões e no perfil.
-              </p>
-            </div>
-
-            {/* Username (@handle) */}
-            <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor={nickInputId} className="block text-xs font-semibold text-zinc-300">
-                  Nome de Usuário (@username)
-                </label>
-                <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
-                  {nick.replace(/^@+/, "").length}/30
-                </span>
-              </div>
-              <div className="relative mt-1">
-                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs sm:text-sm font-semibold text-violet-400">
-                  @
-                </span>
+                {/* Input oculto */}
                 <input
-                  id={nickInputId}
-                  type="text"
-                  value={nick.replace(/^@+/, "")}
-                  onChange={(e) => {
-                    setNick(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ""));
-                    setError("");
-                  }}
-                  maxLength={30}
-                  placeholder="seu_username"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  className="h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] pl-7 pr-3 sm:pl-8 sm:pr-4 text-xs sm:text-sm font-mono text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
+                  ref={avatarInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={handleAvatarFileChange}
+                  className="hidden"
+                  aria-label="Upload de foto de perfil"
                 />
               </div>
-              <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
-                Identificador exclusivo de 3 a 30 caracteres (letras, números ou _).
-              </p>
-            </div>
 
-            {/* Biografia */}
-            <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor={bioInputId} className="block text-xs font-semibold text-zinc-300">
-                  Biografia
-                </label>
-                <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
-                  {bio.length}/500
-                </span>
+              {/* Bloco Banner do Perfil */}
+              <div className="rounded-xl sm:rounded-2xl border border-white/[0.08] bg-white/[0.02] p-3 sm:p-4 space-y-2.5 sm:space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-200">
+                    Banner do Perfil
+                  </span>
+                  {bannerUrl && (
+                    <span className="text-[10px] text-emerald-400 font-medium">
+                      Personalizado
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <button
+                    type="button"
+                    onClick={() => bannerInputRef.current?.click()}
+                    disabled={saving || Boolean(imageProcessing)}
+                    className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-purple-500/30 bg-purple-600/20 px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-purple-200 transition-all hover:bg-purple-600/30 active:scale-95 disabled:opacity-50"
+                  >
+                    <ImageIcon className="size-3.5" />
+                    <span>{bannerUrl ? "Substituir banner" : "Selecionar banner"}</span>
+                  </button>
+
+                  {bannerUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cleanupUnsavedSessionUrl(bannerUrl);
+                        setBannerUrl(null);
+                      }}
+                      disabled={saving || Boolean(imageProcessing)}
+                      className="inline-flex items-center gap-1.5 rounded-lg sm:rounded-xl border border-rose-500/20 bg-rose-500/10 px-2 sm:px-2.5 py-1.5 sm:py-2 text-[11px] sm:text-xs font-medium text-rose-300 transition-all hover:bg-rose-500/20 active:scale-95 disabled:opacity-50"
+                      title="Remover banner e usar gradiente padrão"
+                    >
+                      <Trash2 className="size-3.5" />
+                      <span>Remover</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowBannerUrlInput((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] sm:text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                  >
+                    <Link2 className="size-3" />
+                    <span>Inserir link</span>
+                  </button>
+                </div>
+
+                {/* Input por link URL direto */}
+                {showBannerUrlInput && (
+                  <div className="flex items-center gap-2 pt-1 animate-in fade-in duration-150">
+                    <input
+                      type="url"
+                      value={tempBannerUrl}
+                      onChange={(e) => setTempBannerUrl(e.target.value)}
+                      placeholder="https://exemplo.com/banner.jpg"
+                      className="h-8 sm:h-9 flex-1 rounded-lg sm:rounded-xl border border-white/10 bg-white/[0.04] px-2.5 sm:px-3 text-xs text-white placeholder:text-zinc-600 outline-none focus:border-violet-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyBannerUrl}
+                      className="h-8 sm:h-9 rounded-lg sm:rounded-xl bg-violet-600 px-3 text-xs font-medium text-white hover:bg-violet-500"
+                    >
+                      OK
+                    </button>
+                  </div>
+                )}
+
+                <p className="text-[10px] sm:text-[11px] text-zinc-500 leading-tight">
+                  Panorâmico (3:1). PNG, JPG ou WebP (máx. 5 MB).
+                </p>
+
+                {/* Input oculto */}
+                <input
+                  ref={bannerInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  onChange={handleBannerFileChange}
+                  className="hidden"
+                  aria-label="Upload de banner do perfil"
+                />
               </div>
-              <textarea
-                id={bioInputId}
-                value={bio}
-                onChange={(e) => {
-                  setBio(e.target.value);
-                  setError("");
-                }}
-                maxLength={500}
-                rows={2}
-                placeholder="Fale um pouco sobre seus animes favoritos, gêneros que acompanha ou sua jornada no Hikari..."
-                className="mt-1 w-full resize-none rounded-xl border border-white/10 bg-white/[0.04] p-2.5 sm:p-3 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20 sm:rows-3"
-              />
             </div>
 
-            {/* Frase de Destaque / Tags Pessoais */}
-            <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor={tagsInputId} className="block text-xs font-semibold text-zinc-300">
-                  Frase de Destaque ou Tags de Interesses
-                </label>
-                <span className="inline-flex items-center gap-1 text-[10px] sm:text-[11px] text-violet-400">
-                  <Sparkles className="size-3" />
-                  <span>Destaques</span>
-                </span>
+            {/* FORMULÁRIO DE TEXTO */}
+            <div className="space-y-3 sm:space-y-4">
+              {/* Nome de Exibição */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor={nameInputId} className="block text-xs font-semibold text-zinc-300">
+                    Nome de Exibição
+                  </label>
+                  <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
+                    {name.length}/50
+                  </span>
+                </div>
+                <input
+                  id={nameInputId}
+                  type="text"
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    setError("");
+                  }}
+                  maxLength={50}
+                  placeholder="Ex: Elizabeth Liones, Luffy, Frieren"
+                  className="mt-1 h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-3.5 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
+                />
+                <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
+                  Como seu nome aparecerá para os outros membros nas discussões e no perfil.
+                </p>
               </div>
-              <input
-                id={tagsInputId}
-                type="text"
-                value={favoritesStr}
-                onChange={(e) => {
-                  setFavoritesStr(e.target.value);
-                  setError("");
-                }}
-                placeholder="Ex: Shounen, Frieren, Ficção Científica, Wit Studio"
-                className="mt-1 h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-3.5 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
-              />
-              <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
-                Separe os termos com vírgulas. Eles aparecem como insígnias no cabeçalho do seu perfil.
-              </p>
-            </div>
-          </form>
-        </div>
 
-        {/* 3. Rodapé Fixo com Botões de Ação */}
-        <div className="relative shrink-0 flex items-center justify-between px-3.5 sm:px-7 py-2.5 sm:py-4 border-t border-white/[0.08] bg-[#0d0c18] z-20 gap-2 shadow-[0_-8px_20px_rgba(0,0,0,0.5)]">
-          <div className="text-[11px] sm:text-xs text-zinc-500 truncate max-w-[130px] sm:max-w-none">
-            {isDirty ? (
-              <span className="text-amber-300/90 font-medium">
-                Alterações pendentes
-              </span>
-            ) : (
-              <span>Nenhuma alteração</span>
-            )}
+              {/* Username (@handle) */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor={nickInputId} className="block text-xs font-semibold text-zinc-300">
+                    Nome de Usuário (@username)
+                  </label>
+                  <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
+                    {nick.replace(/^@+/, "").length}/30
+                  </span>
+                </div>
+                <div className="relative mt-1">
+                  <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs sm:text-sm font-semibold text-violet-400">
+                    @
+                  </span>
+                  <input
+                    id={nickInputId}
+                    type="text"
+                    value={nick.replace(/^@+/, "")}
+                    onChange={(e) => {
+                      setNick(e.target.value.toLowerCase().replace(/[^a-z0-9_]/g, ""));
+                      setError("");
+                    }}
+                    maxLength={30}
+                    placeholder="seu_username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] pl-7 pr-3 sm:pl-8 sm:pr-4 text-xs sm:text-sm font-mono text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
+                  />
+                </div>
+                <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
+                  Identificador exclusivo de 3 a 30 caracteres (letras, números ou _).
+                </p>
+              </div>
+
+              {/* Biografia */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor={bioInputId} className="block text-xs font-semibold text-zinc-300">
+                    Biografia
+                  </label>
+                  <span className="text-[10px] sm:text-[11px] text-zinc-500 tabular-nums">
+                    {bio.length}/500
+                  </span>
+                </div>
+                <textarea
+                  id={bioInputId}
+                  value={bio}
+                  onChange={(e) => {
+                    setBio(e.target.value);
+                    setError("");
+                  }}
+                  maxLength={500}
+                  rows={2}
+                  placeholder="Fale um pouco sobre seus animes favoritos, gêneros que acompanha ou sua jornada no Hikari..."
+                  className="mt-1 w-full resize-none rounded-xl border border-white/10 bg-white/[0.04] p-2.5 sm:p-3 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20 sm:rows-3"
+                />
+              </div>
+
+              {/* Frase de Destaque / Tags Pessoais */}
+              <div>
+                <div className="flex items-center justify-between">
+                  <label htmlFor={tagsInputId} className="block text-xs font-semibold text-zinc-300">
+                    Frase de Destaque ou Tags de Interesses
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[10px] sm:text-[11px] text-violet-400">
+                    <Sparkles className="size-3" />
+                    <span>Destaques</span>
+                  </span>
+                </div>
+                <input
+                  id={tagsInputId}
+                  type="text"
+                  value={favoritesStr}
+                  onChange={(e) => {
+                    setFavoritesStr(e.target.value);
+                    setError("");
+                  }}
+                  placeholder="Ex: Shounen, Frieren, Ficção Científica, Wit Studio"
+                  className="mt-1 h-10 sm:h-11 w-full rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-3.5 text-xs sm:text-sm text-white outline-none transition-all placeholder:text-zinc-600 focus:border-violet-500/80 focus:bg-white/[0.06] focus:ring-2 focus:ring-violet-500/20"
+                />
+                <p className="mt-1 text-[10px] sm:text-[11px] text-zinc-500">
+                  Separe os termos com vírgulas. Eles aparecem como insígnias no cabeçalho do seu perfil.
+                </p>
+              </div>
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleRequestClose}
-              disabled={saving}
-              className="rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-zinc-300 transition-all hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
-            >
-              Cancelar
-            </button>
+          {/* Rodapé Fixo com Botões de Ação */}
+          <div className="relative shrink-0 flex items-center justify-between px-3.5 sm:px-7 py-2.5 sm:py-4 border-t border-white/[0.08] bg-[#0d0c18] z-20 gap-2 shadow-[0_-8px_20px_rgba(0,0,0,0.5)]">
+            <div className="text-[11px] sm:text-xs text-zinc-500 truncate max-w-[130px] sm:max-w-none">
+              {isDirty ? (
+                <span className="text-amber-300/90 font-medium">
+                  Alterações pendentes
+                </span>
+              ) : (
+                <span>Nenhuma alteração</span>
+              )}
+            </div>
 
-            <button
-              type="submit"
-              form="profile-edit-form"
-              onClick={() => {
-                const form = document.getElementById("profile-edit-form") as HTMLFormElement;
-                if (form && typeof form.requestSubmit === "function") {
-                  form.requestSubmit();
-                }
-              }}
-              disabled={saving || !nick.trim()}
-              className="inline-flex items-center gap-1.5 sm:gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-purple-600 px-3.5 sm:px-5 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-white shadow-[0_0_20px_rgba(168,85,247,0.35)] transition-all hover:brightness-110 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Save className="size-3.5 sm:size-4" />
-              <span>{saving ? "Salvando..." : "Salvar Alterações"}</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleRequestClose}
+                disabled={saving}
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-3 sm:px-4 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-zinc-300 transition-all hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+
+              <button
+                type="submit"
+                disabled={saving || !nick.trim()}
+                className="inline-flex items-center gap-1.5 sm:gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-purple-600 px-3.5 sm:px-5 py-2 sm:py-2.5 text-xs sm:text-sm font-semibold text-white shadow-[0_0_20px_rgba(168,85,247,0.35)] transition-all hover:brightness-110 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <Save className="size-3.5 sm:size-4" />
+                <span>{saving ? "Salvando..." : "Salvar Alterações"}</span>
+              </button>
+            </div>
           </div>
-        </div>
+        </form>
 
         {/* DIÁLOGO INTERNO DE CONFIRMAÇÃO DE DESCARTE (Evita perda silenciosa de dados) */}
         {confirmDiscardOpen && (
