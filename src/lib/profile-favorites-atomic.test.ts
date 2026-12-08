@@ -78,8 +78,10 @@ describe("Profile Favorites Strict Transaction and Atomicity Tests", () => {
         return res.rows;
       };
 
-      fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
-        pg.transaction((tx) => cb(wrapSql(tx)));
+      if (typeof pg.transaction === "function") {
+        fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+          pg.transaction((tx: any) => cb(wrapSql(tx)));
+      }
 
       return fn;
     };

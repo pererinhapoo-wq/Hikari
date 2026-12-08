@@ -2102,7 +2102,7 @@ function AnimePageContent({
 
     const applyCachedFavoriteState = (
       fav: { isFavorite: boolean; favFavoriteId: string | null },
-      entities?: Array<{ id: string; targetType: "anime" | "character" | "studio" | "person" | "company"; targetId: string; title?: string | null; nativeTitle?: string | null }>,
+      entities?: Array<{ id: string; targetType: "anime" | "character" | "studio" | "person" | "company"; targetId: string; title: string | null; nativeTitle?: string | null }>,
     ) => {
       if (Array.isArray(entities)) {
         setFavoriteEntities(buildFavoriteEntitiesMap(entities));

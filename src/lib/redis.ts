@@ -2803,7 +2803,7 @@ export async function invalidateRedisPublicCatalogAnimeOptions(
 
 const PUBLIC_SETTINGS_REDIS_KEY = "hikari:settings:public:v1";
 const PUBLIC_SETTINGS_GEN_KEY = "hikari:settings:public:gen:v1";
-const PUBLIC_SETTINGS_TTL_SEC = 300; // 5 minutos
+const PUBLIC_SETTINGS_TTL_SEC = 3600; // 1 hora
 
 function isValidPublicSettingsPayload(value: unknown): value is HikariPublicSettings {
   if (!value || typeof value !== "object") return false;
@@ -6026,9 +6026,9 @@ export async function invalidateRedisHomeTrending(
 // =============================================================================
 
 export const HOME_CATALOG_CANDIDATES_REDIS_TTL_SEC = 900; // 15 minutos
-export const HOME_TRENDING_AUDIENCE_SIGNALS_REDIS_TTL_SEC = 180; // 3 minutos
+export const HOME_TRENDING_AUDIENCE_SIGNALS_REDIS_TTL_SEC = 1800; // 30 minutos
 export const HOME_TRENDING_COMMENT_SIGNALS_REDIS_TTL_SEC = 3600; // 60 minutos
-export const HOME_CALENDAR_SIGNALS_REDIS_TTL_SEC = 300; // 5 minutos
+export const HOME_CALENDAR_SIGNALS_REDIS_TTL_SEC = 1800; // 30 minutos
 
 export interface PublicHeroEpisodeSourceCacheRow {
   number?: number | null;

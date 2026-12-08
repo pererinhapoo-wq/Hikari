@@ -23,6 +23,7 @@ import {
   buildCommentsMaintenanceResponse,
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
+import type { RedisEvalClient } from "@/lib/redis";
 
 const REPORT_REASON_LABELS: Record<string, string> = {
   spam: "Spam",
@@ -735,6 +736,7 @@ export interface AdminCommentsPostDeps {
   ) => Promise<unknown>;
   del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
   token?: string;
+  redisOverride?: RedisEvalClient | null;
 }
 
 export async function handlePostAdminComments(
@@ -820,9 +822,14 @@ export async function handlePostAdminComments(
         });
       }
       void import("@/lib/home-trending.server")
-        .then((m) =>
-          m.invalidateHomeTrendingAudienceSignalsCache({ skipDebounce: true }),
-        )
+        .then(async (m) => {
+          await m.invalidateHomeTrendingCommentSignalsCacheAsync(
+            deps?.redisOverride,
+          );
+          await m.invalidateHomeTrendingCacheAsync(deps?.redisOverride, {
+            skipCandidates: true,
+          });
+        })
         .catch(() => {});
       return Response.json({ ok: true, action: "delete", commentId });
     }

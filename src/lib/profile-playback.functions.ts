@@ -639,15 +639,6 @@ export async function executeHeartbeatEpisodeProgress(
   }
 
   const accTime = Number(result.accumulatedTime) || 0;
-  if (result.completed || (accTime >= 60 && accTime < 90)) {
-    void import("@/lib/home-trending.server")
-      .then((m) =>
-        m.invalidateHomeTrendingAudienceSignalsCache(
-          result.completed ? { skipDebounce: true } : undefined,
-        ),
-      )
-      .catch(() => {});
-  }
 
   return {
     success: true,
