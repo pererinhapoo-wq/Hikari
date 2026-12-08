@@ -112,7 +112,7 @@ const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
 
 const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   auth: "core",
-  profile: "core",
+  profile: "profile",
   blocks: "core",
   notifications: "core",
   catalog: "core",

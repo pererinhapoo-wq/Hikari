@@ -104,6 +104,19 @@ function wrapPGlite(
 async function setupDatabases() {
   const corePg = new PGlite();
   const socialPg = new PGlite();
+  const profilePg = new PGlite();
+
+  const profileMigration = fs.readFileSync(
+    path.join(process.cwd(), "migrations/profile/0001_profile_base.sql"),
+    "utf8",
+  );
+  await profilePg.exec(profileMigration);
+  await profilePg.exec(`
+    INSERT INTO "profile" ("userId", "nick", "displayName", "accountType", "allowFollowers") VALUES
+      ('user_alice', 'alice', 'Alice', 'public', true),
+      ('user_bob', 'bob', 'Bob', 'public', true),
+      ('user_private', 'priv', 'Private Owner', 'private', true);
+  `);
 
   await corePg.exec(`
     CREATE TABLE "user" (
@@ -196,8 +209,10 @@ async function setupDatabases() {
   return {
     corePg,
     socialPg,
+    profilePg,
     coreSql: wrapPGlite(corePg, corePg),
     socialSql: wrapPGlite(socialPg, socialPg),
+    profileSql: wrapPGlite(profilePg, profilePg),
     nonTxSocialSql: wrapPGlite(socialPg, socialPg, { omitTransaction: true }),
   };
 }
@@ -219,7 +234,7 @@ async function disableOutboxFailure(socialPg: PGlite) {
 
 test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações sociais via ROLLBACK", async (t) => {
   await t.test("1. socialFollowUser (público) reverte user_follow se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await enableOutboxFailure(socialPg);
 
     await assert.rejects(
@@ -229,6 +244,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
           targetUserId: "user_bob",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_outbox_failure/,
     );
@@ -241,7 +257,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("2. socialFollowUser (privado) reverte user_follow_request se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await enableOutboxFailure(socialPg);
 
     await assert.rejects(
@@ -251,6 +267,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
           targetUserId: "user_private",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_outbox_failure/,
     );
@@ -263,7 +280,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("3. socialUnfollowUser reverte DELETE em user_follow se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await socialSql`
       INSERT INTO "user_follow" ("followerId", "followingId")
       VALUES ('user_alice', 'user_bob')
@@ -289,7 +306,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("4. socialCancelFollowRequest reverte DELETE em user_follow_request se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
       VALUES ('user_alice', 'user_private', 'pending')
@@ -315,7 +332,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("5. socialAcceptFollowRequest reverte DELETE de request e INSERT de follow se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
       VALUES ('user_alice', 'user_private', 'pending')
@@ -329,6 +346,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
           requesterId: "user_alice",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_outbox_failure/,
     );
@@ -343,7 +361,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("6. socialRejectFollowRequest reverte DELETE em user_follow_request se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
       VALUES ('user_alice', 'user_private', 'pending')
@@ -369,7 +387,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
   });
 
   await t.test("7. socialRemoveFollower reverte DELETE em user_follow se outbox falhar", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await socialSql`
       INSERT INTO "user_follow" ("followerId", "followingId")
       VALUES ('user_alice', 'user_bob')
@@ -423,7 +441,7 @@ test("Etapa 1 — Atomicidade: falha na outbox reverte todas as 6 mutações soc
 
 test("Etapa 1 — executeBlockUser: saneamento transacional, outbox bidirecional, preservação de user_follow e propagação de erro", async (t) => {
   await t.test("1. Remove solicitações pendentes nas duas direções e grava eventos exatos na outbox", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialSql`
       INSERT INTO "user_follow" ("followerId", "followingId") VALUES
@@ -469,7 +487,7 @@ test("Etapa 1 — executeBlockUser: saneamento transacional, outbox bidirecional
   });
 
   await t.test("2. Não grava evento fantasma quando não há solicitação pendente (nem quando há apenas status rejected)", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
@@ -489,7 +507,7 @@ test("Etapa 1 — executeBlockUser: saneamento transacional, outbox bidirecional
   });
 
   await t.test("3. Falha na outbox durante bloqueio reverte remoção de user_follow_request e propaga erro sem catch silencioso", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status") VALUES
@@ -528,7 +546,7 @@ test("Etapa 1 — executeBlockUser: saneamento transacional, outbox bidirecional
 });
 
 test("Etapa 1 — socialSqlOverride exige .transaction() e impede caminho não transacional", async () => {
-  const { coreSql, nonTxSocialSql, socialSql } = await setupDatabases();
+  const { coreSql, nonTxSocialSql, socialSql, profileSql } = await setupDatabases();
 
   await socialSql`
     INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
@@ -542,6 +560,7 @@ test("Etapa 1 — socialSqlOverride exige .transaction() e impede caminho não t
         targetUserId: "user_bob",
         coreSqlOverride: coreSql,
         socialSqlOverride: nonTxSocialSql,
+        profileSqlOverride: profileSql,
       }),
     /\.transaction\(\)/,
   );
@@ -575,6 +594,7 @@ test("Etapa 1 — socialSqlOverride exige .transaction() e impede caminho não t
         requesterId: "user_alice",
         coreSqlOverride: coreSql,
         socialSqlOverride: nonTxSocialSql,
+        profileSqlOverride: profileSql,
       }),
     /\.transaction\(\)/,
   );
@@ -627,7 +647,7 @@ test("Etapa 1 — socialSqlOverride exige .transaction() e impede caminho não t
 });
 
 test("Etapa 1 — Conflito de dedupKey na outbox causa rollback da mutação e socialUnfollowUser evita eventos fantasma", async () => {
-  const { coreSql, socialSql } = await setupDatabases();
+  const { coreSql, socialSql, profileSql } = await setupDatabases();
 
   // Seed conflict key
   await recordSocialOutboxEvent(socialSql, {
@@ -673,6 +693,7 @@ test("Etapa 1 — Conflito de dedupKey na outbox causa rollback da mutação e s
     targetUserId: "user_private",
     coreSqlOverride: coreSql,
     socialSqlOverride: socialSql,
+    profileSqlOverride: profileSql,
   });
   await socialUnfollowUser({
     viewerId: "user_alice",
@@ -695,7 +716,7 @@ test("Etapa 1 — Conflito de dedupKey na outbox causa rollback da mutação e s
 
 test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_follower e 1 notificação", async (t) => {
   await t.test("1. Barreira determinística força 2 execuções simultâneas após socialIsFollowing = false", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     let isFollowingChecks = 0;
     let barrierDone = false;
@@ -735,12 +756,14 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
         targetUserId: "user_bob",
         coreSqlOverride: coreSql,
         socialSqlOverride: barrierSocialSql,
+        profileSqlOverride: profileSql,
       }),
       socialFollowUser({
         viewerId: "user_alice",
         targetUserId: "user_bob",
         coreSqlOverride: coreSql,
         socialSqlOverride: barrierSocialSql,
+        profileSqlOverride: profileSql,
       }),
     ]);
 
@@ -771,7 +794,7 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
   });
 
   await t.test("2. Promise.all direto em socialFollowUser mantém exatamente 1 vínculo e 1 evento", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await Promise.all([
       socialFollowUser({
@@ -779,12 +802,14 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
         targetUserId: "user_bob",
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
       }),
       socialFollowUser({
         viewerId: "user_alice",
         targetUserId: "user_bob",
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
       }),
     ]);
 
@@ -802,7 +827,7 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
   });
 
   await t.test("3. Se a primeira tentativa falhar na outbox, rollback libera nova tentativa com 1 único evento", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
     await enableOutboxFailure(socialPg);
 
     await assert.rejects(
@@ -812,6 +837,7 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
           targetUserId: "user_bob",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_outbox_failure/,
     );
@@ -824,6 +850,7 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
       targetUserId: "user_bob",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(retryRes.following, true);
     assert.equal((await socialSql`SELECT * FROM "user_follow"`).length, 1);
@@ -833,7 +860,7 @@ test("Etapa 1.1 — Concorrência em socialFollowUser emite no máximo 1 new_fol
 
 test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e evita sobrescrita/conflito silencioso", async (t) => {
   await t.test("1. Ciclo público follow -> unfollow -> follow com operationIds distintos não é bloqueado", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -841,6 +868,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "pub-follow-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialUnfollowUser({
       viewerId: "user_alice",
@@ -855,6 +883,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "pub-follow-2",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     const outbox = await socialSql<{ eventType: string; dedupKey: string }>`
@@ -879,7 +908,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
   });
 
   await t.test("2. Retry com mesmo operationId em follow_request é idempotente e não sobrescreve status/attempts/createdAt", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -887,6 +916,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "priv-req-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     const dedupKey = buildSocialOperationDedupKey({
@@ -920,6 +950,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "priv-req-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(retryRes.status, "requested");
 
@@ -944,7 +975,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
   });
 
   await t.test("3. Ciclos privados (request -> accept -> remove -> request -> reject -> request -> cancel -> block) funcionam com operationIds distintos", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -952,6 +983,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "cycle-1-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialAcceptFollowRequest({
       ownerId: "user_private",
@@ -959,6 +991,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "cycle-1-accept",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialRemoveFollower({
       ownerId: "user_private",
@@ -974,6 +1007,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "cycle-2-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialRejectFollowRequest({
       ownerId: "user_private",
@@ -989,6 +1023,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "cycle-3-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialCancelFollowRequest({
       viewerId: "user_alice",
@@ -1004,6 +1039,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
       operationId: "cycle-4-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     const blockCleanup = await socialClearFollowRequestsOnBlock({
       blockerId: "user_alice",
@@ -1036,7 +1072,7 @@ test("Etapa 1.1 — Deduplicação por operationId preserva ciclos legítimos e 
   });
 
   await t.test("4. Reuso incompatível de operationId dispara SocialOutboxConflictError e reverte mutação", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const conflictingKey = buildSocialOperationDedupKey({
       operation: "follow_private",
@@ -1096,7 +1132,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   };
 
   await t.test("Cenário A — Retry idempotente em toda a cadeia (HTTP, execute*, proteção contra replay tardio)", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
@@ -1110,6 +1146,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1127,6 +1164,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1159,6 +1197,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1174,6 +1213,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1185,12 +1225,12 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
     assert.equal((await socialSql`SELECT * FROM "user_follow"`).length, 0);
 
     // 3. Delayed retry do opFollow antigo não ressuscita follow após unfollow legítimo
-    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql, opFollow);
+    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql, opFollow, profileSql);
     assert.equal((await socialSql`SELECT * FROM "user_follow"`).length, 0);
 
     // 4. Novo follow legítimo + delayed retry do opUnfollow antigo não apaga o novo follow
     const opFollow2 = createSocialOperationId();
-    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql, opFollow2);
+    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql, opFollow2, profileSql);
     assert.equal((await socialSql`SELECT * FROM "user_follow"`).length, 1);
     await executeUnfollowUser(coreSql, "user_alice", "user_bob", socialSql, opUnfollow);
     assert.equal((await socialSql`SELECT * FROM "user_follow"`).length, 1);
@@ -1206,8 +1246,8 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
 
     // 5. Retries idempotentes em solicitações privadas (request, accept, reject, cancel, remove, block)
     const opPrivReq1 = "priv-req-retry-01";
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq1);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq1);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq1, profileSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq1, profileSql);
 
     const opAccept1 = "priv-accept-retry-01";
     const acc1 = await executeAcceptFollowRequest(
@@ -1216,6 +1256,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       "user_alice",
       socialSql,
       opAccept1,
+      profileSql,
     );
     const acc2 = await executeAcceptFollowRequest(
       coreSql,
@@ -1223,6 +1264,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       "user_alice",
       socialSql,
       opAccept1,
+      profileSql,
     );
     assert.equal(acc1.success, true);
     assert.equal(acc2.success, true);
@@ -1246,7 +1288,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
     assert.equal(rem2.removed, true);
 
     const opPrivReq2 = "priv-req-retry-02";
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq2);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq2, profileSql);
     const opReject1 = "priv-reject-retry-01";
     await executeRejectFollowRequest(
       coreSql,
@@ -1264,7 +1306,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
     );
 
     const opPrivReq3 = "priv-req-retry-03";
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq3);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq3, profileSql);
     const opCancel1 = "priv-cancel-retry-01";
     await executeCancelFollowRequest(
       coreSql,
@@ -1282,7 +1324,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
     );
 
     const opPrivReq4 = "priv-req-retry-04";
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq4);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, opPrivReq4, profileSql);
     const opBlock1 = "priv-block-retry-01";
     await executeBlockUser(coreSql, "user_alice", "user_private", socialSql, opBlock1);
     await executeBlockUser(coreSql, "user_alice", "user_private", socialSql, opBlock1);
@@ -1295,7 +1337,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário B — Transições legítimas X -> Y -> Z com novos operationIds", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     const opX = createSocialOperationId();
@@ -1310,6 +1352,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1322,6 +1365,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1334,6 +1378,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1356,10 +1401,10 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
     ]);
 
     // Ciclo block -> unblock -> re-block com operationIds distintos
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, "req-before-block-1");
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, "req-before-block-1", profileSql);
     await executeBlockUser(coreSql, "user_alice", "user_private", socialSql, "block-cycle-op-01");
     await executeUnblockUser(coreSql, "user_alice", "user_private");
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, "req-before-block-2");
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, "req-before-block-2", profileSql);
     await executeBlockUser(coreSql, "user_alice", "user_private", socialSql, "block-cycle-op-02");
 
     const blockEvents = await socialSql<{ dedupKey: string }>`
@@ -1375,7 +1420,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário C — Concorrência com mesmo operationId e conflito 409/rollback em reuso incompatível", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     const concurrentOp = createSocialOperationId();
@@ -1388,7 +1433,8 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -1400,7 +1446,8 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -1421,6 +1468,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1437,6 +1485,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1474,7 +1523,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário D — Identificadores inválidos são rejeitados antes de tocar os bancos e chaves válidas não são mutadas", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     const invalidInputs: unknown[] = [
@@ -1516,6 +1565,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
             "user_bob",
             socialSql,
             invalid as string,
+            profileSql,
           ),
         (err) => err instanceof SocialOperationIdValidationError,
       );
@@ -1542,7 +1592,8 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       );
@@ -1564,6 +1615,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1576,7 +1628,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário E — Isolamento entre usuários e identidade exclusivamente pela sessão", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const sharedClientOpId = "shared-client-op-01";
 
     // Spoof de actorId no body HTTP é ignorado; identidade vem de resolveUser (user_alice)
@@ -1593,6 +1645,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_alice" }) as any,
       },
@@ -1608,6 +1661,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_private" }) as any,
       },
@@ -1632,7 +1686,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário F — Compatibilidade integral com chamadores legados sem operationId / Idempotency-Key", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     // HTTP sem Idempotency-Key
@@ -1641,6 +1695,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -1650,14 +1705,14 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
 
     // Chamadores execute* com 3 ou 4 argumentos legados (sem operationId)
     await executeUnfollowUser(coreSql, "user_alice", "user_bob", socialSql);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, undefined, profileSql);
     await executeCancelFollowRequest(coreSql, "user_alice", "user_private", socialSql);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql);
-    await executeAcceptFollowRequest(coreSql, "user_private", "user_alice", socialSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, undefined, profileSql);
+    await executeAcceptFollowRequest(coreSql, "user_private", "user_alice", socialSql, undefined, profileSql);
     await executeRemoveFollower(coreSql, "user_private", "user_alice", socialSql);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, undefined, profileSql);
     await executeRejectFollowRequest(coreSql, "user_private", "user_alice", socialSql);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, undefined, profileSql);
     await executeBlockUser(coreSql, "user_alice", "user_private", socialSql);
 
     const outbox = await socialSql<{ dedupKey: string }>`
@@ -1670,7 +1725,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
   });
 
   await t.test("Cenário G — Propagação na fronteira HTTP e nos validadores de Server Function até outbox e notificações", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // 1. Fronteira Server Function (validator Zod + execute*) para solicitação privada e aceite
     const followPayload = followTargetSchema.parse({
@@ -1683,6 +1738,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       followPayload.targetUserId,
       socialSql,
       followPayload.operationId,
+      profileSql,
     );
 
     const acceptPayload = followRequestActionSchema.parse({
@@ -1695,6 +1751,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       acceptPayload.requesterId,
       socialSql,
       acceptPayload.operationId,
+      profileSql,
     );
 
     const removePayload = removeFollowerSchema.parse({
@@ -1719,6 +1776,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_alice" }) as any,
       },
@@ -1735,6 +1793,7 @@ test("Etapa 1.2 — Idempotência ponta a ponta, validação de contrato e isola
       "user_private",
       socialSql,
       "srvfn-follow-req-02",
+      profileSql,
     );
     await executeBlockUser(
       coreSql,
@@ -1779,7 +1838,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
   });
 
   await t.test("1. Todas as 8 operações gravam eventos exatos no ledger, versionam agregados e mantêm cadeia global íntegra", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // (1) follow_public: alice -> bob
     await socialFollowUser({
@@ -1788,6 +1847,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-follow-pub",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // (3) unfollow (from public follow): alice -> bob
@@ -1806,6 +1866,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-follow-priv-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // (4) cancel_request: alice -> private
@@ -1824,6 +1885,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-follow-priv-2",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialAcceptFollowRequest({
       ownerId: "user_private",
@@ -1831,6 +1893,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-accept-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // (7) remove_follower: private removes alice
@@ -1849,6 +1912,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-follow-priv-3",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialRejectFollowRequest({
       ownerId: "user_private",
@@ -1865,6 +1929,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-2cr-follow-priv-4",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await socialSql`
       INSERT INTO "user_follow_request" ("requesterId", "targetId", "status")
@@ -2012,7 +2077,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
   });
 
   await t.test("2. No-op não grava eventos fantasmas nem incrementa versão, mas grava social_operations para replay/409", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Unfollow sem vínculo prévio -> no-op
     const resNoOpUnfollow = await socialUnfollowUser({
@@ -2049,6 +2114,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_alice" }) as any,
       },
@@ -2062,6 +2128,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-initial-follow",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     const noopHttp1 = await executeProfileFollowHttpRequest(
       new Request("http://localhost/api/profile/follow", {
@@ -2075,6 +2142,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_alice" }) as any,
       },
@@ -2092,6 +2160,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: async () => ({ id: "user_alice" }) as any,
       },
@@ -2134,7 +2203,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
   });
 
   await t.test("3. Falha no ledger ou na outbox reverte TODAS as tabelas atomically sem deixar social_operations pendente ou órfã", async () => {
-    const { socialPg, coreSql, socialSql } = await setupDatabases();
+    const { socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialPg.exec(`
       CREATE OR REPLACE FUNCTION fail_ledger_insert_trigger()
@@ -2156,6 +2225,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
           operationId: "op-fail-ledger-1",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_ledger_failure/,
     );
@@ -2190,6 +2260,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
           operationId: "op-fail-outbox-2",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       /simulated_outbox_failure/,
     );
@@ -2203,7 +2274,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
   });
 
   await t.test("4. Outbox durável CORE -> SOCIAL: falha parcial, worker retry, reconciliação e proteção contra block -> unblock -> re-block tardio", async () => {
-    const { corePg, socialPg, coreSql, socialSql } = await setupDatabases();
+    const { corePg, socialPg, coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Cenário 4A: Falha parcial no bloqueio (CORE persiste bloqueio + outbox; SOCIAL falha temporariamente)
     await socialFollowUser({
@@ -2212,6 +2283,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-partial-req-1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await enableOutboxFailure(socialPg);
 
@@ -2279,6 +2351,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-after-unblock-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Inserir evento atrasado da geração antiga (gen 1) manualmente na fila CORE e despachar:
@@ -2326,6 +2399,7 @@ test("Etapa 2C-R — Integração completa das 8 operações no Social Ledger, d
       operationId: "op-diverge-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await coreSql`
       INSERT INTO "user_block" ("blockerId", "blockedId") VALUES ('user_alice', 'user_private')
@@ -2377,7 +2451,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   };
 
   await t.test("1. block -> unblock -> follow (nova solicitação) -> worker atrasado do block anterior NÃO remove nova solicitação", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Bloqueio gen 1 no CORE SEM despachar ainda (simulando worker lento/atrasado)
     const { event: gen1Outbox } = await recordCoreBlockWithOutboxInCoreTx(coreSql, {
@@ -2408,6 +2482,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-req-after-unblock",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(followRes.status, "requested");
     assert.equal(followRes.hasPendingRequest, true);
@@ -2428,7 +2503,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
     assert.equal(reqs.length, 1);
 
     // Mesmo sem socialSqlOverride no unblock (fallback puro via revalidação CORE), gen anterior não pode apagar nova solicitação
-    const { coreSql: core2, socialSql: social2 } = await setupDatabases();
+    const { coreSql: core2, socialSql: social2, profileSql: profile2 } = await setupDatabases();
     const { event: gen1NoOverride } = await recordCoreBlockWithOutboxInCoreTx(core2, {
       blockerId: "user_alice",
       targetId: "user_private",
@@ -2441,6 +2516,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-req-fallback-1",
       coreSqlOverride: core2,
       socialSqlOverride: social2,
+      profileSqlOverride: profile2,
     });
     const lateFallback = await dispatchCoreBlockOutboxEventById(gen1NoOverride.id, {
       coreSqlOverride: core2,
@@ -2454,7 +2530,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("2. block -> unblock -> follow_request -> re-block -> worker atrasado de G1 é descartado pela fence e G2 limpa no ledger", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const { event: g1Outbox } = await recordCoreBlockWithOutboxInCoreTx(coreSql, {
       blockerId: "user_alice",
@@ -2468,6 +2544,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-req-mid",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Tentativa tardia direta no SOCIAL com gen=1 (bypassando isCoreBlockOutboxEventStale) deve ser bloqueada pela social_block_fences
@@ -2528,7 +2605,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("3. Bloqueio concorrente durante socialFollowUser em andamento é bloqueado na revalidação CORE in-tx (403 + rollback)", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     let stageHits = 0;
     let blockCommittedDuringFollow = false;
@@ -2542,8 +2619,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       const rows = await coreSql<T>(strings, ...values);
       if (
         !blockCommittedDuringFollow &&
-        joined.includes('coalesce(p."displayName"') &&
-        joined.includes('WHERE u."id" =')
+        joined.includes('AS "otherId"') &&
+        joined.includes('FROM "user_block"')
       ) {
         stageHits += 1;
         blockCommittedDuringFollow = true;
@@ -2568,6 +2645,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
           operationId: "op-2e-follow-vs-block",
           coreSqlOverride: interleavedCoreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       (err: unknown) =>
         err instanceof SocialMutationError &&
@@ -2591,7 +2669,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("4. Bloqueio concorrente durante socialAcceptFollowRequest em andamento é bloqueado na revalidação CORE in-tx (403 + rollback)", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -2599,6 +2677,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-req-before-accept-race",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     let blockCommitted = false;
@@ -2610,8 +2689,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       const rows = await coreSql<T>(strings, ...values);
       if (
         !blockCommitted &&
-        joined.includes('coalesce(p."displayName"') &&
-        joined.includes('WHERE u."id" =')
+        joined.includes('SELECT "name"') &&
+        joined.includes('FROM "user"')
       ) {
         blockCommitted = true;
         await recordCoreBlockWithOutboxInCoreTx(coreSql, {
@@ -2633,6 +2712,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
           operationId: "op-2e-accept-vs-block",
           coreSqlOverride: interleavedCoreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         }),
       (err: unknown) =>
         err instanceof SocialMutationError &&
@@ -2648,7 +2728,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("5. Lease token impede worker atrasado/expirado de sobrescrever status/socialResult/retry após retomada de outro worker", async () => {
-    const { corePg, coreSql, socialSql } = await setupDatabases();
+    const { corePg, coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -2656,6 +2736,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-lease-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     const { event } = await recordCoreBlockWithOutboxInCoreTx(coreSql, {
@@ -2795,7 +2876,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("6. Reconciliador Caso A: outbox ausente com user_block_generations.active = true preserva geração sem incrementar e sem alterar user_block", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await socialFollowUser({
       viewerId: "user_alice",
@@ -2803,6 +2884,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-rec-a-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     const originalBlockCreatedAt = new Date("2024-01-01T00:00:00.000Z");
@@ -2861,7 +2943,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("7. Reconciliador Caso B: solicitação residual com outbox já processada limpa no SOCIAL sem incrementar geração e sem evento falso na core_social_outbox_events", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await executeBlockUser(
       coreSql,
@@ -2918,7 +3000,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("8. socialFollowUser não retorna falso 'already following' após unfollow concorrente antes do lock", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Estado inicial: Alice já segue Bob
     await socialFollowUser({
@@ -2927,6 +3009,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-precheck-seed",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Barreira: socialFollowUser executa o pre-check não autoritativo (`socialIsFollowing` = true),
@@ -2964,6 +3047,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-refollow-after-unfollow",
       coreSqlOverride: coreSql,
       socialSqlOverride: barrierSocialSql,
+      profileSqlOverride: profileSql,
     });
 
     assert.equal(unfollowedBetweenCheckAndLock, true);
@@ -2991,7 +3075,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("9. Retry de toggle HTTP com mesmo Idempotency-Key após mudança de estado preserva replay sem inverter direção nem retornar 409", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
     const toggleOpKey = "op-2e-toggle-retry-1";
 
@@ -3003,6 +3087,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3028,6 +3113,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3043,7 +3129,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("10. Reuso do mesmo Idempotency-Key no toggle HTTP para targetUserId distinto retorna 409 Conflict dentro da transação", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
     const sharedKey = "op-2e-cross-target-toggle";
 
@@ -3055,6 +3141,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3069,6 +3156,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3079,7 +3167,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("11. Toggle HTTP concorrente COM mesmo Idempotency-Key serializa e executa no máximo 1 mutação", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
     const opKey = "op-2e-http-concurrent-same-key";
 
@@ -3092,7 +3180,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -3104,7 +3193,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -3121,7 +3211,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("12. Toggle HTTP concorrente SEM Idempotency-Key serializa sob lock do agregado e alterna sem duplicidade", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     const [r1, r2] = await Promise.all([
@@ -3130,7 +3220,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -3139,7 +3230,8 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
         {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
-          evaluateGate: allowGate,
+          profileSqlOverride: profileSql,
+        evaluateGate: allowGate,
           resolveUser: resolveAlice,
         },
       ),
@@ -3164,7 +3256,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("13. Reuso de Idempotency-Key de operação no-op no toggle HTTP retorna replay para mesmo alvo e 409 para alvo distinto", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
     const resolveAlice = async () => ({ id: "user_alice" }) as any;
 
     // Seed: Alice já segue Bob
@@ -3174,6 +3266,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       operationId: "op-2e-seed-noop",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Executa follow explícito redundante -> grava social_operations noOp: true
@@ -3186,6 +3279,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3201,6 +3295,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3217,6 +3312,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
       {
         coreSqlOverride: coreSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
         evaluateGate: allowGate,
         resolveUser: resolveAlice,
       },
@@ -3234,7 +3330,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("14–15. Esquema carregado diretamente de migrations/0055_core_block_outbox.sql inclui coluna leaseToken e social_block_fences existe em 0003", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const coreCols = await coreSql<{ column_name: string }>`
       SELECT column_name
@@ -3302,7 +3398,7 @@ test("Etapa 2E — Concorrência CORE × SOCIAL, fences monotônicas, lease toke
   });
 
   await t.test("17. reconstructMissingCoreBlockOutboxInCoreTx mantém idempotência e integridade global quando outbox sumiu", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     await coreSql`INSERT INTO "user_block" ("blockerId", "blockedId") VALUES ('user_bob', 'user_alice')`;
     await coreSql`
@@ -3361,7 +3457,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   }
 
   await t.test("Teste A — accept_request × block: follow criado na janela é compensado no ledger/outbox e não reaparece após unblock", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // 1. Alice envia solicitação para user_private
     await socialFollowUser({
@@ -3370,6 +3466,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-a-req",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     await processSocialOutboxBatch({
       coreSqlOverride: coreSql,
@@ -3402,6 +3499,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-a-accept",
       coreSqlOverride: barrier.wrappedSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(barrier.getHits(), 1);
     assert.equal(acceptRes.success, true);
@@ -3466,7 +3564,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste B — follow_public × block: follow criado na janela é compensado, notificação limpa e não volta após unblock", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const preBlockSnapshot = await capturePreBlockFollowWatermark(
       socialSql,
@@ -3490,6 +3588,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-b-follow",
       coreSqlOverride: barrier.wrappedSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(barrier.getHits(), 1);
     assert.equal(followRes.following, true);
@@ -3536,12 +3635,12 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste C — Follow legítimo pré-existente (follow -> block -> reconciliador -> unblock) é preservado", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Follow público legítimo e follow privado aceito legitimamente antes de bloquear
-    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql);
-    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql);
-    await executeAcceptFollowRequest(coreSql, "user_private", "user_alice", socialSql);
+    await executeFollowUser(coreSql, "user_alice", "user_bob", socialSql, undefined, profileSql);
+    await executeFollowUser(coreSql, "user_alice", "user_private", socialSql, undefined, profileSql);
+    await executeAcceptFollowRequest(coreSql, "user_private", "user_alice", socialSql, undefined, profileSql);
 
     await executeBlockUser(coreSql, "user_alice", "user_bob", socialSql, "op-2g-c-blk-1");
     await executeBlockUser(coreSql, "user_private", "user_alice", socialSql, "op-2g-c-blk-2");
@@ -3572,7 +3671,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste D — block -> unblock -> novo follow -> worker atrasado e reconciliador preservam novo follow", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const preSnap = await capturePreBlockFollowWatermark(
       socialSql,
@@ -3596,6 +3695,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-d-follow-post-unblock",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     const lateDispatch = await dispatchCoreBlockOutboxEventById(g1Outbox.id, {
@@ -3624,7 +3724,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste E — block -> unblock -> follow -> re-block preserva follow pré-G2 e compensa apenas corrida em G2", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Ciclo 1: block G1 -> unblock -> follow público legítimo (observedGen = 1)
     await executeBlockUser(coreSql, "user_alice", "user_bob", socialSql, "op-2g-e-g1");
@@ -3636,6 +3736,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-e-legit-after-g1",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Re-block G2 sem corrida: preserva follow legítimo pós-G1
@@ -3677,6 +3778,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-e-bob-raced-follow",
       coreSqlOverride: barrierG3.wrappedSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(barrierG3.getHits(), 1);
 
@@ -3710,7 +3812,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste F — Idempotência de compensação e replay não emitem segundo follow_removed nem avançam versão", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const preSnap = await capturePreBlockFollowWatermark(
       socialSql,
@@ -3731,6 +3833,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-f-follow",
       coreSqlOverride: barrier.wrappedSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Primeira execução com operationId explícito compensa
@@ -3787,7 +3890,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste G — Unfollow concorrente antes da compensação evita evento duplicado e mantém aggregateVersion consistente", async () => {
-    const { coreSql, socialSql } = await setupDatabases();
+    const { coreSql, socialSql, profileSql } = await setupDatabases();
 
     const preSnap = await capturePreBlockFollowWatermark(
       socialSql,
@@ -3809,6 +3912,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
       operationId: "op-2g-g-follow",
       coreSqlOverride: barrier.wrappedSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Unfollow legítimo chega antes da compensação adquirir o lock
@@ -3863,7 +3967,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
   });
 
   await t.test("Teste H — cron.social-outbox e reconcileCoreBlockOutbox: auth, paginação, concorrência, falha sanitizada e Caso B", async () => {
-    const { corePg, coreSql, socialSql } = await setupDatabases();
+    const { corePg, coreSql, socialSql, profileSql } = await setupDatabases();
 
     // Seed usuários adicionais para validar paginação limitada > 3
     for (const idx of [1, 2, 3, 4]) {
@@ -3913,6 +4017,7 @@ test("Etapa 2G — Corrida Block × Follow (accept_request & follow_public), com
         operationId: "op-2g-h-raced-follow",
         coreSqlOverride: barrier.wrappedSql,
         socialSqlOverride: socialSql,
+        profileSqlOverride: profileSql,
       });
 
       // Criar mais 3 bloqueios adicionais (total = 4 bloqueios ativos) e marcar outbox do raced como

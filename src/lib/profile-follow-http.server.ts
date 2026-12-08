@@ -41,6 +41,7 @@ import { socialIsFollowing } from "@/lib/social-queries";
 export interface ProfileFollowHttpDeps {
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
+  profileSqlOverride?: Sql;
   evaluateGate?: typeof evaluateAdaptiveGate;
   resolveUser?: typeof resolveApiUser;
 }
@@ -358,6 +359,7 @@ export async function executeProfileFollowHttpRequest(
           operationId,
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: deps.profileSqlOverride,
           _socialTx: tx,
           _postCommitCollector: postCommit,
         });

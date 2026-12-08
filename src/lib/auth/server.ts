@@ -281,10 +281,10 @@ export const auth = betterAuth({
       create: {
         after: async (user) => {
           try {
-            const { getSql } = await import("../db");
+            const { getProfileSql } = await import("../profile-db");
             const { ensureUserProfile } = await import("../profile-provision");
-            const sql = await getSql();
-            await ensureUserProfile(sql, {
+            const profileSql = await getProfileSql();
+            await ensureUserProfile(profileSql, {
               id: user.id,
               name: user.name,
               image: user.image,

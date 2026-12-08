@@ -158,6 +158,7 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
         "@/lib/auth/gate-identity.server"
       );
       const { getSql } = await import("@/lib/db");
+      const { fetchProfileIdentityByUserId } = await import("@/lib/profile-db");
       const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
       const { scheduleRedisBackgroundWrite } = await import("@/lib/redis");
       const { evaluateAdaptiveGate } = await import(
@@ -179,14 +180,37 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
         },
         getSession: (headers) => auth.api.getSession({ headers }),
         loadProfile: async (userId) => {
-          const sql = await getSql();
-          const profileRows = await sql<RootSessionProfileRow>`
-            select "displayName", "nick", "avatarUrl", "role"
-            from "profile"
-            where "userId" = ${userId}
-            limit 1
-          `;
-          return profileRows[0] ?? null;
+          const [coreRoleResult, profileIdentityResult] = await Promise.allSettled([
+            (async () => {
+              const sql = await getSql();
+              const roleRows = await sql<{ role: string | null }>`
+                select "role"
+                from "profile"
+                where "userId" = ${userId}
+                limit 1
+              `;
+              return roleRows[0]?.role ?? null;
+            })(),
+            fetchProfileIdentityByUserId(userId),
+          ]);
+
+          const role =
+            coreRoleResult.status === "fulfilled" ? coreRoleResult.value : null;
+          const identity =
+            profileIdentityResult.status === "fulfilled"
+              ? profileIdentityResult.value
+              : null;
+
+          if (!identity && role === null) {
+            return null;
+          }
+
+          return {
+            displayName: identity?.displayName ?? null,
+            nick: identity?.nick ?? null,
+            avatarUrl: identity?.avatarUrl ?? null,
+            role,
+          };
         },
         isAuthorizedAdminAccount,
         markPrivate: markCurrentSsrResponsePrivate,

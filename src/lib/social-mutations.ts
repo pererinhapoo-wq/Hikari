@@ -6,6 +6,10 @@ import {
   withSocialTransaction,
 } from "@/lib/social-db";
 import {
+  fetchProfileIdentityByUserId,
+  fetchProfileMapByUserIds,
+} from "@/lib/profile-db";
+import {
   findExistingSocialOutboxEventOrThrowConflict,
   recordSocialOutboxEvent,
   dispatchSocialOutboxEventImmediately,
@@ -938,6 +942,7 @@ export async function socialFollowUser(params: {
   operationId?: string;
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
+  profileSqlOverride?: Sql;
   _socialTx?: Sql;
   _postCommitCollector?: SocialPostCommitEffects;
 }): Promise<FollowMutationResult> {
@@ -965,26 +970,30 @@ export async function socialFollowUser(params: {
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
-  // 1. Check target user existence and permissions in CORE
-  const targetRows = await coreSql<{
-    id: string;
-    accountType: string | null;
-    allowFollowers: boolean | null;
-  }>`
-    SELECT
-      u."id",
-      p."accountType",
-      p."allowFollowers"
-    FROM "user" u
-    LEFT JOIN "profile" p ON p."userId" = u."id"
-    WHERE u."id" = ${targetId}
-    LIMIT 1
-  `;
+  // 1. Check target user existence & actor base name in CORE + profile privacy/identity in PROFILE
+  const [targetUserRows, actorUserRows, profileMap] = await Promise.all([
+    coreSql<{ id: string }>`
+      SELECT "id"
+      FROM "user"
+      WHERE "id" = ${targetId}
+      LIMIT 1
+    `,
+    coreSql<{ name: string | null }>`
+      SELECT "name"
+      FROM "user"
+      WHERE "id" = ${viewerId}
+      LIMIT 1
+    `,
+    fetchProfileMapByUserIds([targetId, viewerId], params.profileSqlOverride),
+  ]);
 
-  const targetUser = targetRows[0];
+  const targetUser = targetUserRows[0];
   if (!targetUser) {
     throw new SocialNotFoundError("Usuário alvo não encontrado.");
   }
+
+  const targetProfile = profileMap.get(targetId);
+  const actorProfile = profileMap.get(viewerId);
 
   // 2. Check blocks in CORE
   const blockRows = await coreSql<{ count: string }>`
@@ -1001,8 +1010,8 @@ export async function socialFollowUser(params: {
     );
   }
 
-  // 3. Check allowFollowers in CORE
-  const allowFollowers = targetUser.allowFollowers ?? true;
+  // 3. Check allowFollowers in PROFILE
+  const allowFollowers = targetProfile?.allowFollowers ?? true;
   if (!allowFollowers) {
     throw new SocialForbiddenError(
       "Este usuário não está aceitando novos seguidores.",
@@ -1018,15 +1027,12 @@ export async function socialFollowUser(params: {
   }
   const targetBlockedSet = await getBlockedUserIds(coreSql, targetId);
 
-  const actorRow = await coreSql<{ name: string | null }>`
-    SELECT coalesce(p."displayName", p."nick", u."name", 'Usuário') AS name
-    FROM "user" u
-    LEFT JOIN "profile" p ON p."userId" = u."id"
-    WHERE u."id" = ${viewerId}
-    LIMIT 1
-  `;
-  const actorName = actorRow[0]?.name || "Usuário";
-  const isPrivate = targetUser.accountType === "private";
+  const actorName =
+    actorProfile?.displayName ||
+    actorProfile?.nick ||
+    actorUserRows[0]?.name ||
+    "Usuário";
+  const isPrivate = (targetProfile?.accountType ?? "public") === "private";
 
   const aggregateId = formatRelationshipAggregateId(viewerId, targetId);
   const ledgerOperationId = resolveLedgerOperationId(viewerId, operationId);
@@ -1294,7 +1300,7 @@ export async function socialFollowUser(params: {
         aggregateVersion,
         eventSeq: eventSeq++,
         payload: {
-          targetAccountType: targetUser.accountType ?? "public",
+          targetAccountType: targetProfile?.accountType ?? "public",
           observedBlockGenerations: {
             followerToTarget: observedGenerations.fwdGeneration,
             targetToFollower: observedGenerations.revGeneration,
@@ -1958,6 +1964,7 @@ export async function socialAcceptFollowRequest(params: {
   operationId?: string;
   coreSqlOverride?: Sql;
   socialSqlOverride?: Sql;
+  profileSqlOverride?: Sql;
 }): Promise<{
   success: boolean;
   message: string;
@@ -1998,14 +2005,20 @@ export async function socialAcceptFollowRequest(params: {
     );
   }
 
-  const ownerRow = await coreSql<{ name: string | null }>`
-    SELECT coalesce(p."displayName", p."nick", u."name", 'Usuário') AS name
-    FROM "user" u
-    LEFT JOIN "profile" p ON p."userId" = u."id"
-    WHERE u."id" = ${ownerId}
-    LIMIT 1
-  `;
-  const ownerName = ownerRow[0]?.name || "Usuário";
+  const [ownerUserRows, ownerProfile] = await Promise.all([
+    coreSql<{ name: string | null }>`
+      SELECT "name"
+      FROM "user"
+      WHERE "id" = ${ownerId}
+      LIMIT 1
+    `,
+    fetchProfileIdentityByUserId(ownerId, params.profileSqlOverride),
+  ]);
+  const ownerName =
+    ownerProfile?.displayName ||
+    ownerProfile?.nick ||
+    ownerUserRows[0]?.name ||
+    "Usuário";
 
   const ownerAggId = formatRelationshipAggregateId(ownerId, requesterId);
   const requesterAggId = formatRelationshipAggregateId(requesterId, ownerId);

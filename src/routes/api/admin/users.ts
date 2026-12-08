@@ -10,6 +10,7 @@ import {
 } from "@/lib/auth/admin-guard";
 import { isHikariAdmin } from "@/lib/auth/admin";
 import { getSql, type Sql } from "@/lib/db";
+import { fetchProfileMapByUserIds, resolveProfileSql } from "@/lib/profile-db";
 import { PERERINHA_USER_ID } from "@/lib/identity/pererinha";
 import {
   BlueVerifiedError,
@@ -67,7 +68,9 @@ export async function queryAdminUsersFromDb(
     callerAdminId?: string;
     envAdminIds?: string[];
   } = {},
+  profileSqlOverride?: Sql,
 ): Promise<AdminUsersQueryResult> {
+  const profileSql = await resolveProfileSql(profileSqlOverride);
   const search = (options.search || "").trim();
   const roleFilter = (options.roleFilter || "all").trim().toLowerCase();
   const page = Math.max(1, options.page ?? 1);
@@ -76,18 +79,58 @@ export async function queryAdminUsersFromDb(
   const callerAdminId = options.callerAdminId ?? "";
   const envAdminIds = options.envAdminIds ?? getEnvAdminUserIds();
 
+  const [matchedProfileIds, verifiedBlueRows] = await Promise.all([
+    search
+      ? profileSql
+          .query<{ userId: string }>(
+            `SELECT "userId"
+             FROM "profile"
+             WHERE "nick" ILIKE $1
+                OR "displayName" ILIKE $1;`,
+            [`%${search}%`],
+          )
+          .then((list) =>
+            Array.from(
+              new Set((list ?? []).map((item) => item.userId).filter(Boolean)),
+            ),
+          )
+      : Promise.resolve<string[]>([]),
+    profileSql
+      .query<{ userId: string }>(
+        `SELECT "userId"
+         FROM "profile"
+         WHERE COALESCE("verifiedBlue", false) = true;`,
+      )
+      .catch((err) => {
+        if (!isMissingVerifiedBlueColumnError(err)) throw err;
+        return [] as Array<{ userId: string }>;
+      }),
+  ]);
+
+  const verifiedBlueIds = Array.from(
+    new Set((verifiedBlueRows ?? []).map((row) => row.userId).filter(Boolean)),
+  );
+
   const conditions: string[] = [];
   const params: unknown[] = [];
 
   if (search) {
     params.push(`%${search}%`);
     const pIdx = params.length;
-    conditions.push(`(
-      u."name" ILIKE $${pIdx} OR
-      u."email" ILIKE $${pIdx} OR
-      p."nick" ILIKE $${pIdx} OR
-      p."displayName" ILIKE $${pIdx}
-    )`);
+    if (matchedProfileIds.length > 0) {
+      params.push(matchedProfileIds);
+      const idIdx = params.length;
+      conditions.push(`(
+        u."name" ILIKE $${pIdx} OR
+        u."email" ILIKE $${pIdx} OR
+        u."id" = ANY($${idIdx}::text[])
+      )`);
+    } else {
+      conditions.push(`(
+        u."name" ILIKE $${pIdx} OR
+        u."email" ILIKE $${pIdx}
+      )`);
+    }
   }
 
   if (roleFilter === "admin") {
@@ -105,129 +148,53 @@ export async function queryAdminUsersFromDb(
 
   const [activeBansMap, statsRows, rows] = await Promise.all([
     listActiveBansMap(sql),
-    sql
-      .query<{
-        total_users: string;
-        total_admins: string;
-        total_verified: string;
-      }>(
-        `SELECT
-           COUNT(u."id")::text as total_users,
-           COUNT(CASE WHEN p."role" = 'admin' THEN 1 END)::text as total_admins,
-           COUNT(CASE WHEN u."id" = $1 OR COALESCE(p."verifiedBlue", false) = true THEN 1 END)::text as total_verified
-         FROM "user" u
-         LEFT JOIN "profile" p ON p."userId" = u."id";`,
-        [PERERINHA_USER_ID],
-      )
-      .catch((err) => {
-        if (!isMissingVerifiedBlueColumnError(err)) throw err;
-        return sql.query<{
-          total_users: string;
-          total_admins: string;
-          total_verified: string;
-        }>(
-          `SELECT
-             COUNT(u."id")::text as total_users,
-             COUNT(CASE WHEN p."role" = 'admin' THEN 1 END)::text as total_admins,
-             COUNT(CASE WHEN u."id" = $1 THEN 1 END)::text as total_verified
-           FROM "user" u
-           LEFT JOIN "profile" p ON p."userId" = u."id";`,
-          [PERERINHA_USER_ID],
-        );
-      }),
-    sql
-      .query<{
-        id: string;
-        name: string;
-        email: string;
-        emailVerified: boolean;
-        image: string | null;
-        createdAt: string;
-        updatedAt: string;
-        nick: string | null;
-        displayName: string | null;
-        avatarUrl: string | null;
-        bannerUrl: string | null;
-        accountType: string | null;
-        role: string | null;
-        bio: string | null;
-        isVerified: boolean | null;
-        verifiedBlue: boolean | null;
-        total_filtered?: string;
-      }>(
-        `SELECT
-           u."id",
-           u."name",
-           u."email",
-           u."emailVerified",
-           u."image",
-           u."createdAt"::text as "createdAt",
-           u."updatedAt"::text as "updatedAt",
-           p."nick",
-           p."displayName",
-           p."avatarUrl",
-           p."bannerUrl",
-           COALESCE(p."accountType", 'public') as "accountType",
-           COALESCE(p."role", 'user') as "role",
-           p."bio",
-           COALESCE(p."isVerified", false) as "isVerified",
-           COALESCE(p."verifiedBlue", false) as "verifiedBlue"
-           ${hasFilters ? `, COUNT(*) OVER()::text as total_filtered` : ""}
-         FROM "user" u
-         LEFT JOIN "profile" p ON p."userId" = u."id"
-         ${whereClause}
-         ORDER BY u."createdAt" DESC
-         LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
-        queryParams,
-      )
-      .catch((err) => {
-        if (!isMissingVerifiedBlueColumnError(err)) throw err;
-        return sql.query<{
-          id: string;
-          name: string;
-          email: string;
-          emailVerified: boolean;
-          image: string | null;
-          createdAt: string;
-          updatedAt: string;
-          nick: string | null;
-          displayName: string | null;
-          avatarUrl: string | null;
-          bannerUrl: string | null;
-          accountType: string | null;
-          role: string | null;
-          bio: string | null;
-          isVerified: boolean | null;
-          verifiedBlue: boolean | null;
-          total_filtered?: string;
-        }>(
-          `SELECT
-             u."id",
-             u."name",
-             u."email",
-             u."emailVerified",
-             u."image",
-             u."createdAt"::text as "createdAt",
-             u."updatedAt"::text as "updatedAt",
-             p."nick",
-             p."displayName",
-             p."avatarUrl",
-             p."bannerUrl",
-             COALESCE(p."accountType", 'public') as "accountType",
-             COALESCE(p."role", 'user') as "role",
-             p."bio",
-             COALESCE(p."isVerified", false) as "isVerified",
-             false as "verifiedBlue"
-             ${hasFilters ? `, COUNT(*) OVER()::text as total_filtered` : ""}
-           FROM "user" u
-           LEFT JOIN "profile" p ON p."userId" = u."id"
-           ${whereClause}
-           ORDER BY u."createdAt" DESC
-           LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
-          queryParams,
-        );
-      }),
+    sql.query<{
+      total_users: string;
+      total_admins: string;
+      total_verified: string;
+    }>(
+      `SELECT
+         COUNT(u."id")::text as total_users,
+         COUNT(CASE WHEN p."role" = 'admin' THEN 1 END)::text as total_admins,
+         COUNT(CASE WHEN u."id" = $1 OR u."id" = ANY($2::text[]) THEN 1 END)::text as total_verified
+       FROM "user" u
+       LEFT JOIN "profile" p ON p."userId" = u."id";`,
+      [PERERINHA_USER_ID, verifiedBlueIds],
+    ),
+    sql.query<{
+      id: string;
+      name: string;
+      email: string;
+      emailVerified: boolean;
+      image: string | null;
+      createdAt: string;
+      updatedAt: string;
+      role: string | null;
+      total_filtered?: string;
+    }>(
+      `SELECT
+         u."id",
+         u."name",
+         u."email",
+         u."emailVerified",
+         u."image",
+         u."createdAt"::text as "createdAt",
+         u."updatedAt"::text as "updatedAt",
+         COALESCE(p."role", 'user') as "role"
+         ${hasFilters ? `, COUNT(*) OVER()::text as total_filtered` : ""}
+       FROM "user" u
+       LEFT JOIN "profile" p ON p."userId" = u."id"
+       ${whereClause}
+       ORDER BY u."createdAt" DESC
+       LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
+      queryParams,
+    ),
   ]);
+
+  const profileMap = await fetchProfileMapByUserIds(
+    rows.map((r) => r.id),
+    profileSql,
+  );
 
   const statsRow = statsRows[0];
   const totalUsers = parseInt(statsRow?.total_users || "0", 10);
@@ -259,6 +226,7 @@ export async function queryAdminUsersFromDb(
   const users: AdminUserListItem[] = rows.map((r) => {
     const isSysAdmin =
       envAdminIds.includes(r.id) || isHikariAdmin(r.email);
+    const prof = profileMap.get(r.id);
 
     return {
       id: r.id,
@@ -268,15 +236,15 @@ export async function queryAdminUsersFromDb(
       image: r.image,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
-      nick: r.nick,
-      displayName: r.displayName,
-      avatarUrl: r.avatarUrl,
-      bannerUrl: r.bannerUrl,
-      accountType: r.accountType || "public",
+      nick: prof?.nick ?? null,
+      displayName: prof?.displayName ?? null,
+      avatarUrl: prof?.avatarUrl ?? null,
+      bannerUrl: prof?.bannerUrl ?? null,
+      accountType: prof?.accountType || "public",
       role: (r.role === "admin" || isSysAdmin ? "admin" : "user") as "admin" | "user",
-      bio: r.bio,
-      isVerified: Boolean(r.isVerified),
-      verifiedBlue: Boolean(r.verifiedBlue),
+      bio: prof?.bio ?? null,
+      isVerified: Boolean(prof?.isVerified),
+      verifiedBlue: Boolean(prof?.verifiedBlue),
       isSystemAdmin: isSysAdmin,
       isCurrentAdmin: r.id === callerAdminId,
       activeBan: activeBansMap.get(r.id) ?? null,
@@ -314,7 +282,11 @@ const updateVerifiedBlueSchema = z.object({
 
 export async function handleAdminUsersPatch(
   request: Request,
-  deps?: { assertSameSite?: () => void },
+  deps?: {
+    assertSameSite?: () => void;
+    getSql?: () => Promise<Sql>;
+    getProfileSql?: () => Promise<Sql>;
+  },
 ): Promise<Response> {
   try {
     (deps?.assertSameSite ?? assertSameSiteRequest)();
@@ -340,7 +312,10 @@ export async function handleAdminUsersPatch(
         return Response.json({ error: msg }, { status: 400 });
       }
 
-      const sql = await getSql();
+      const sql = await (deps?.getSql ?? getSql)();
+      const profileSql = deps?.getProfileSql
+        ? await deps.getProfileSql()
+        : undefined;
       const result = await executeSetBlueVerified(
         sql,
         {
@@ -352,6 +327,7 @@ export async function handleAdminUsersPatch(
           targetUserId: parsedVerified.data.userId,
           enabled: parsedVerified.data.verifiedBlue,
         },
+        profileSql,
       );
 
       return Response.json({
@@ -379,7 +355,7 @@ export async function handleAdminUsersPatch(
       );
     }
 
-    const sql = await getSql();
+    const sql = await (deps?.getSql ?? getSql)();
 
     // 2. Consulta o usuário de destino
     const [targetUser] = await sql.query<{ id: string; email: string; name: string }>(

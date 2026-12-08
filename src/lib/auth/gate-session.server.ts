@@ -295,12 +295,12 @@ export function gateIdentitySessions() {
                 return;
               }
 
-              // Garantir perfil provisionado para o usuário da sessão gate
+              // Garantir perfil provisionado para o usuário da sessão gate no banco PROFILE
               try {
-                const { getSql } = await import("../db");
+                const { getProfileSql } = await import("../profile-db");
                 const { ensureUserProfile } = await import("../profile-provision");
-                const sql = await getSql();
-                await ensureUserProfile(sql, {
+                const profileSql = await getProfileSql();
+                await ensureUserProfile(profileSql, {
                   id: result.data.user.id,
                   name: result.data.user.name,
                   image: result.data.user.image,

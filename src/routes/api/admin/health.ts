@@ -3,6 +3,7 @@ import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolati
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import {
   verifyAllDatabasesIntegrity,
 } from "@/lib/db-registry";
@@ -60,7 +61,7 @@ export const HEALTH_TABLE_DEFINITIONS = [
   { name: "catalog_season", desc: "Temporadas cadastradas", database: "core" },
   { name: "catalog_episode", desc: "Episódios e players publicados", database: "core" },
   { name: "user", desc: "Contas de usuários registradas", database: "core" },
-  { name: "profile", desc: "Perfis públicos e papéis administrativos", database: "core" },
+  { name: "profile", desc: "Perfis públicos e privacidade (Banco PROFILE)", database: "profile" },
   { name: "session", desc: "Sessões ativas no Better Auth", database: "core" },
   { name: "account", desc: "Contas de provedor de autenticação", database: "core" },
   { name: "comment", desc: "Comentários da comunidade", database: "comments" },
@@ -152,9 +153,11 @@ async function collectCountsForTableGroup(
 export async function collectTableCountsWithDiagnostics(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
+  profileSqlOverride?: SqlClient | null,
 ): Promise<SystemHealthReport["tables"]> {
   const coreDefs = HEALTH_TABLE_DEFINITIONS.filter((t) => t.database === "core");
   const commentDefs = HEALTH_TABLE_DEFINITIONS.filter((t) => t.database === "comments");
+  const profileDefs = HEALTH_TABLE_DEFINITIONS.filter((t) => t.database === "profile");
 
   const corePromise = collectCountsForTableGroup(sql, coreDefs);
 
@@ -191,10 +194,47 @@ export async function collectTableCountsWithDiagnostics(
     return collectCountsForTableGroup(resolvedCommentsSql, commentDefs);
   })();
 
-  const [coreMap, commentsMap] = await Promise.all([corePromise, commentsPromise]);
+  const profilePromise = (async (): Promise<Map<string, SystemHealthReport["tables"][number]>> => {
+    let resolvedProfileSql: SqlClient | null = profileSqlOverride ?? null;
+    let profileError: string | undefined;
+
+    if (profileSqlOverride === undefined) {
+      if (!readProfileDatabaseUrl()) {
+        profileError = "DATABASE_URL_PROFILE não configurada (zero fallback para o CORE).";
+      } else {
+        try {
+          resolvedProfileSql = await getProfileSql();
+        } catch (err) {
+          profileError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (!resolvedProfileSql) {
+      const errorMap = new Map<string, SystemHealthReport["tables"][number]>();
+      for (const t of profileDefs) {
+        errorMap.set(t.name, {
+          name: t.name,
+          count: 0,
+          description: t.desc,
+          status: "error",
+          error: profileError || "Banco PROFILE indisponível.",
+        });
+      }
+      return errorMap;
+    }
+
+    return collectCountsForTableGroup(resolvedProfileSql, profileDefs);
+  })();
+
+  const [coreMap, commentsMap, profileMap] = await Promise.all([
+    corePromise,
+    commentsPromise,
+    profilePromise,
+  ]);
 
   return HEALTH_TABLE_DEFINITIONS.map((t) => {
-    const entry = coreMap.get(t.name) ?? commentsMap.get(t.name);
+    const entry = coreMap.get(t.name) ?? commentsMap.get(t.name) ?? profileMap.get(t.name);
     if (entry) return entry;
     return {
       name: t.name,
@@ -209,6 +249,7 @@ export async function collectTableCountsWithDiagnostics(
 export async function collectCoreHealthDiagnostics(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
+  profileSqlOverride?: SqlClient | null,
 ): Promise<{
   coreStatus: SystemHealthReport["coreStatus"];
   database: SystemHealthReport["database"];
@@ -262,9 +303,13 @@ export async function collectCoreHealthDiagnostics(
       dbSizePretty = "Indisponível";
     });
 
-  const tablesPromise = collectTableCountsWithDiagnostics(sql, commentsSqlOverride);
+  const tablesPromise = collectTableCountsWithDiagnostics(
+    sql,
+    commentsSqlOverride,
+    profileSqlOverride,
+  );
   const integrityPromise =
-    commentsSqlOverride === undefined
+    commentsSqlOverride === undefined && profileSqlOverride === undefined
       ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: timestamp, databases: {} }))
       : Promise.resolve({ ok: true, checkedAt: timestamp, databases: {} as Record<string, any> });
 

@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { fetchProfileMapByUserIds } from "@/lib/profile-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
 import { getRedisRoomSyncState, setRedisCacheSyncedAt } from "@/lib/redis";
@@ -17,6 +18,7 @@ const NO_STORE_HEADERS = {
 async function fetchCoreAuthorsByUserIds(
   coreSql: Sql,
   rawUserIds: string[],
+  profileSqlOverride?: Sql,
 ): Promise<Map<string, { userName: string; userImage: string | null; userNick: string | null }>> {
   const uniqueIds = Array.from(
     new Set(rawUserIds.map((id) => id.trim()).filter(Boolean)),
@@ -29,19 +31,20 @@ async function fetchCoreAuthorsByUserIds(
     return map;
   }
 
-  const rawRows = await coreSql.query(
-    `
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."name", 'Usuário') as "userName",
-        u."image" as "userImage",
-        p."nick" as "userNick"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = any($1::text[])
-    `,
-    [uniqueIds],
-  );
+  const [rawRows, profileMap] = await Promise.all([
+    coreSql.query(
+      `
+        select
+          u."id" as "userId",
+          u."name" as "userName",
+          u."image" as "userImage"
+        from "user" u
+        where u."id" = any($1::text[])
+      `,
+      [uniqueIds],
+    ),
+    fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
+  ]);
   const rows: any[] = Array.isArray(rawRows)
     ? rawRows
     : (rawRows as any)?.rows ?? [];
@@ -49,10 +52,14 @@ async function fetchCoreAuthorsByUserIds(
   for (const row of rows) {
     const uid = String(row?.userId || "").trim();
     if (!uid) continue;
+    const profile = profileMap.get(uid);
+    const userNick = profile?.nick ? String(profile.nick).trim() || null : null;
+    const coreName = row?.userName ? String(row.userName).trim() : "";
+    const coreImage = row?.userImage ? String(row.userImage) : null;
     map.set(uid, {
-      userName: row?.userName ? String(row.userName) : "Usuário",
-      userImage: row?.userImage ? String(row.userImage) : null,
-      userNick: row?.userNick ? String(row.userNick) : null,
+      userName: userNick || coreName || "Usuário",
+      userImage: profile?.avatarUrl || coreImage,
+      userNick,
     });
   }
   return map;
@@ -63,6 +70,7 @@ export async function handleGetCommentUpdates(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     getSyncState?: typeof getRedisRoomSyncState;
   },
@@ -355,7 +363,11 @@ export async function handleGetCommentUpdates(
       .filter(Boolean);
     const authorsMap =
       authorIds.length > 0
-        ? await fetchCoreAuthorsByUserIds(await ensureCoreSql(), authorIds)
+        ? await fetchCoreAuthorsByUserIds(
+            await ensureCoreSql(),
+            authorIds,
+            deps?.getProfileSql ? await deps.getProfileSql() : undefined,
+          )
         : new Map<string, { userName: string; userImage: string | null; userNick: string | null }>();
 
     const comments = commentRows.map((row) => {

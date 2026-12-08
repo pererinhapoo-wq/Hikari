@@ -1,6 +1,7 @@
 import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getProfileSql } from "@/lib/profile-db";
 import {
   assertCommentsWritesAllowed,
   type CommentsMaintenancePermit,
@@ -41,6 +42,7 @@ export type BlobListFn = (options?: {
 export interface BlobCleanupOptions {
   sql?: SqlExecutor;
   commentsSql?: SqlExecutor | null;
+  profileSql?: SqlExecutor | null;
   del?: BlobDeleteFn;
   token?: string;
   reason?: string;
@@ -92,6 +94,7 @@ export interface BlobOrphanAuditReport {
 export interface BlobAuditOptions {
   sql?: SqlExecutor;
   commentsSql?: SqlExecutor | null;
+  profileSql?: SqlExecutor | null;
   list?: BlobListFn;
   token?: string;
   prefix?: string;
@@ -256,16 +259,18 @@ function normalizeRows<T>(result: unknown): T[] {
 }
 
 /**
- * Consulta todas as tabelas persistentes dos bancos CORE e COMMENTS que armazenam URLs
+ * Consulta todas as tabelas persistentes dos bancos CORE, COMMENTS e PROFILE que armazenam URLs
  * de imagem para identificar com segurança se alguma URL candidata ainda está referenciada.
  *
- * FALHA FECHADA: se a consulta em CORE ou COMMENTS falhar (ou DATABASE_URL_COMMENTS estiver
- * ausente), lança erro para impedir exclusão indevida. Nunca faz fallback para o CORE.
+ * FALHA FECHADA: se a consulta em CORE, COMMENTS ou PROFILE falhar (ou DATABASE_URL_COMMENTS /
+ * DATABASE_URL_PROFILE estiverem ausentes), lança erro para impedir exclusão indevida.
+ * Nunca faz fallback para o CORE.
  */
 export async function findActiveImageReferences(
   sql: SqlExecutor,
   candidateUrls: string[],
   commentsSql?: SqlExecutor | null,
+  profileSql?: SqlExecutor | null,
 ): Promise<Set<string>> {
   const uniqueUrls = Array.from(
     new Set(
@@ -284,10 +289,6 @@ export async function findActiveImageReferences(
       SELECT DISTINCT ref_url
       FROM (
         SELECT btrim("image") AS ref_url FROM "user" WHERE "image" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" = ANY($1::text[])
-        UNION ALL
-        SELECT btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" = ANY($1::text[])
         UNION ALL
         SELECT btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" = ANY($1::text[])
         UNION ALL
@@ -326,7 +327,31 @@ export async function findActiveImageReferences(
     return normalizeRows<{ ref_url: string | null }>(commentRes);
   })();
 
-  const [queryResult, commentRows] = await Promise.all([corePromise, commentsPromise]);
+  const profilePromise = (async () => {
+    if (profileSql === null) {
+      return [] as Array<{ ref_url: string | null }>;
+    }
+    const resolvedProfileSql = profileSql ?? (await getProfileSql());
+    const profileRes = await resolvedProfileSql.query<{ ref_url: string | null }>(
+      `
+        SELECT DISTINCT ref_url
+        FROM (
+          SELECT btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" = ANY($1::text[])
+          UNION ALL
+          SELECT btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" = ANY($1::text[])
+        ) p_refs
+        WHERE ref_url IS NOT NULL AND ref_url <> '';
+      `,
+      [uniqueUrls],
+    );
+    return normalizeRows<{ ref_url: string | null }>(profileRes);
+  })();
+
+  const [queryResult, commentRows, profileRows] = await Promise.all([
+    corePromise,
+    commentsPromise,
+    profilePromise,
+  ]);
 
   const referenced = new Set<string>();
   for (const row of normalizeRows<{ ref_url: string | null }>(queryResult)) {
@@ -334,6 +359,10 @@ export async function findActiveImageReferences(
     if (clean) referenced.add(clean);
   }
   for (const row of commentRows) {
+    const clean = normalizeCandidateUrl(row?.ref_url);
+    if (clean) referenced.add(clean);
+  }
+  for (const row of profileRows) {
     const clean = normalizeCandidateUrl(row?.ref_url);
     if (clean) referenced.add(clean);
   }
@@ -404,7 +433,12 @@ export async function deleteUnreferencedBlobsSafely(
   let referencedSet: Set<string>;
   try {
     const sql = options.sql ?? (await getSql());
-    referencedSet = await findActiveImageReferences(sql, managedUrls, options.commentsSql);
+    referencedSet = await findActiveImageReferences(
+      sql,
+      managedUrls,
+      options.commentsSql,
+      options.profileSql,
+    );
   } catch (err) {
     const errMsg =
       err instanceof Error ? err.message : "Falha na consulta de referências no DB.";
@@ -540,6 +574,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   commentId: string,
   options: Omit<BlobCleanupOptions, "sql" | "commentsSql"> & {
     coreSql?: SqlExecutor;
+    profileSql?: SqlExecutor | null;
     maintenancePermit?: CommentsMaintenancePermit | null;
   } = {},
 ): Promise<{
@@ -567,6 +602,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
       ...options,
       sql: options.coreSql,
       commentsSql,
+      profileSql: options.profileSql,
       reason: options.reason ?? "comment_tree_delete",
     });
   } else {
@@ -696,14 +732,12 @@ export async function auditVercelBlobOrphans(
     const sql = options.sql ?? (await getSql());
     const resolvedCommentsSql =
       options.commentsSql !== undefined ? options.commentsSql : await getCommentsSql();
+    const resolvedProfileSql =
+      options.profileSql !== undefined ? options.profileSql : await getProfileSql();
 
-    const [primaryRes, commentRes, snapshotRes] = await Promise.all([
+    const [primaryRes, commentRes, profileRes, snapshotRes] = await Promise.all([
       sql.query<{ source: string; ref_url: string | null }>(`
         SELECT 'user.image' AS source, btrim("image") AS ref_url FROM "user" WHERE "image" IS NOT NULL AND "image" <> ''
-        UNION ALL
-        SELECT 'profile.avatarUrl' AS source, btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" IS NOT NULL AND "avatarUrl" <> ''
-        UNION ALL
-        SELECT 'profile.bannerUrl' AS source, btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" IS NOT NULL AND "bannerUrl" <> ''
         UNION ALL
         SELECT CASE WHEN "archived_at" IS NULL THEN 'catalog_anime.cover' ELSE 'catalog_anime(archived).cover' END AS source, btrim("cover") AS ref_url FROM "catalog_anime" WHERE "cover" IS NOT NULL AND "cover" <> ''
         UNION ALL
@@ -724,6 +758,13 @@ export async function auditVercelBlobOrphans(
             SELECT 'comment.imageUrl' AS source, btrim("imageUrl") AS ref_url
             FROM "comment"
             WHERE "imageUrl" IS NOT NULL AND "imageUrl" <> '';
+          `)
+        : Promise.resolve([] as Array<{ source: string; ref_url: string | null }>),
+      resolvedProfileSql
+        ? resolvedProfileSql.query<{ source: string; ref_url: string | null }>(`
+            SELECT 'profile.avatarUrl' AS source, btrim("avatarUrl") AS ref_url FROM "profile" WHERE "avatarUrl" IS NOT NULL AND "avatarUrl" <> ''
+            UNION ALL
+            SELECT 'profile.bannerUrl' AS source, btrim("bannerUrl") AS ref_url FROM "profile" WHERE "bannerUrl" IS NOT NULL AND "bannerUrl" <> '';
           `)
         : Promise.resolve([] as Array<{ source: string; ref_url: string | null }>),
       sql.query<{ source: string; ref_url: string | null }>(`
@@ -751,6 +792,9 @@ export async function auditVercelBlobOrphans(
       addRefSource(canonicalRefs, row.ref_url, row.source);
     }
     for (const row of normalizeRows<{ source: string; ref_url: string | null }>(commentRes)) {
+      addRefSource(canonicalRefs, row.ref_url, row.source);
+    }
+    for (const row of normalizeRows<{ source: string; ref_url: string | null }>(profileRes)) {
       addRefSource(canonicalRefs, row.ref_url, row.source);
     }
     for (const row of normalizeRows<{ source: string; ref_url: string | null }>(snapshotRes)) {

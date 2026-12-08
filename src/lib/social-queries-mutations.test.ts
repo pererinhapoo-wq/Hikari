@@ -60,6 +60,7 @@ function wrapPGlite(pg: PGlite): Sql {
 async function setupDatabases() {
   const corePg = new PGlite();
   const socialPg = new PGlite();
+  const profilePg = new PGlite();
 
   // Setup CORE schema
   await corePg.exec(`
@@ -132,16 +133,24 @@ async function setupDatabases() {
   await socialPg.exec(migration2);
   await socialPg.exec(migration3);
 
+  const profileBaseMigration = fs.readFileSync(
+    path.join(process.cwd(), "migrations/profile/0001_profile_base.sql"),
+    "utf8",
+  );
+  await profilePg.exec(profileBaseMigration);
+
   return {
     corePg,
     socialPg,
+    profilePg,
     coreSql: wrapPGlite(corePg),
     socialSql: wrapPGlite(socialPg),
+    profileSql: wrapPGlite(profilePg),
   };
 }
 
 test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
-  const { corePg, coreSql, socialSql } = await setupDatabases();
+  const { corePg, profilePg, coreSql, socialSql, profileSql } = await setupDatabases();
 
   // Seed Users in CORE
   await corePg.exec(`
@@ -151,14 +160,17 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       ('user_charlie', 'Charlie (Private)'),
       ('user_blocked', 'Bad Actor');
 
-    INSERT INTO "profile" ("id", "userId", "nick", "displayName", "accountType", "allowFollowers") VALUES
-      ('p_alice', 'user_alice', 'alice', 'Alice Wonderland', 'public', true),
-      ('p_bob', 'user_bob', 'bob', 'Bob Builder', 'public', true),
-      ('p_charlie', 'user_charlie', 'charlie', 'Charlie Secret', 'private', true),
-      ('p_blocked', 'user_blocked', 'blocked', 'Blocked User', 'public', true);
-
     INSERT INTO "user_block" ("blockerId", "blockedId") VALUES
       ('user_alice', 'user_blocked');
+  `);
+
+  // Seed Profiles in PROFILE
+  await profilePg.exec(`
+    INSERT INTO "profile" ("userId", "nick", "displayName", "accountType", "allowFollowers") VALUES
+      ('user_alice', 'alice', 'Alice Wonderland', 'public', true),
+      ('user_bob', 'bob', 'Bob Builder', 'public', true),
+      ('user_charlie', 'charlie', 'Charlie Secret', 'private', true),
+      ('user_blocked', 'blocked', 'Blocked User', 'public', true);
   `);
 
   await t.test("1. Public follow mutation creates user_follow and outbox event in SOCIAL", async () => {
@@ -167,6 +179,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       targetUserId: "user_alice",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     assert.equal(res.status, "following");
@@ -193,6 +206,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       targetUserId: "user_charlie",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     assert.equal(res.status, "requested");
@@ -221,6 +235,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
           targetUserId: "user_blocked",
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
+          profileSqlOverride: profileSql,
         });
       },
       { message: /bloqueio/ },
@@ -233,6 +248,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       requesterId: "user_alice",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     assert.equal(acceptRes.success, true);
 
@@ -250,6 +266,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       "user_bob",
       "user_alice",
       socialSql,
+      profileSql,
     );
     assert.equal(rel.isFollowing, true);
     assert.equal(rel.isFollowedBy, false);
@@ -262,6 +279,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       "user_alice",
       "user_blocked",
       socialSql,
+      profileSql,
     );
     assert.equal(relBlocked.isBlocked, true);
     assert.equal(relBlocked.isBlockedByMe, true);
@@ -291,6 +309,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       targetUserId: "user_charlie",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
 
     // Check received requests count
@@ -319,6 +338,7 @@ test("Marco 3 & 4: Social Queries and Mutations Integration", async (t) => {
       targetUserId: "user_charlie",
       coreSqlOverride: coreSql,
       socialSqlOverride: socialSql,
+      profileSqlOverride: profileSql,
     });
     const rejectRes = await socialRejectFollowRequest({
       ownerId: "user_charlie",

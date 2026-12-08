@@ -233,6 +233,8 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   let commentsSql: Sql;
   let commentQueries: string[];
   let resetCommentQueries: () => void;
+  let profilePg: PGlite;
+  let profileSql: Sql;
 
   before(async () => {
     const coreSql = await getSql();
@@ -253,6 +255,17 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     commentQueries = isolated.commentQueries;
     resetCommentQueries = isolated.resetCommentQueries;
 
+    const isolatedProfilePg = new PGlite();
+    await isolatedProfilePg.exec(
+      fs.readFileSync(
+        path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+        "utf8",
+      ),
+    );
+    const wrappedProfile = wrapPGliteWithSpy(isolatedProfilePg);
+    profilePg = isolatedProfilePg;
+    profileSql = wrappedProfile.sql;
+
     for (const u of [
       { id: userId, name: "Autor Manut", nick: `cm1_${runTag.slice(-5)}`, role: "user" },
       { id: otherUserId, name: "Leitor Manut", nick: `cm2_${runTag.slice(-5)}`, role: "user" },
@@ -270,6 +283,12 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
          VALUES ($1, $2, $3, $4, 'public')
          ON CONFLICT ("userId") DO NOTHING;`,
         [u.id, u.nick, u.name, u.role],
+      );
+      await profileSql.query(
+        `INSERT INTO "profile" ("userId", "nick", "displayName", "accountType")
+         VALUES ($1, $2, $3, 'public')
+         ON CONFLICT ("userId") DO NOTHING;`,
+        [u.id, u.nick, u.name],
       );
     }
 
@@ -371,6 +390,9 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     if (commentsPg) {
       await commentsPg.close();
     }
+    if (profilePg) {
+      await profilePg.close();
+    }
   });
 
   it("1. Manutenção desligada -> escritas normais em comentários, likes, moderação/denúncias e typing funcionam", async () => {
@@ -394,6 +416,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -436,6 +459,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -518,6 +542,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -625,6 +650,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
         {
           getSql: async () => spyCoreSql,
           getCommentsSql: async () => commentsSql,
+          getProfileSql: async () => profileSql,
           evaluateGate: async () => ALLOW_GATE,
         },
       );
@@ -766,6 +792,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -968,6 +995,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -984,6 +1012,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -993,6 +1022,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       coreSql,
       { animeIdFilter: animeId, page: 1, limit: 20 },
       commentsSql,
+      profileSql,
     );
     assert.ok(adminList.comments.length >= 1);
   });
@@ -1069,6 +1099,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -1091,6 +1122,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -1158,6 +1190,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -1181,6 +1214,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         getSql: async () => coreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );

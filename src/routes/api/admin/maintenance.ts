@@ -4,6 +4,7 @@ import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolati
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import { verifyAllDatabasesIntegrity } from "@/lib/db-registry";
 import {
   loadAllSettingsFromDb,
@@ -72,8 +73,11 @@ const MAINTENANCE_CORE_TABLES = [
   "catalog_airing_schedule",
   "catalog_weekly_recurrence",
   "user",
-  "profile",
   "admin_settings",
+] as const;
+
+const MAINTENANCE_PROFILE_TABLES = [
+  "profile",
 ] as const;
 
 const MAINTENANCE_COMMENT_TABLES = [
@@ -190,6 +194,7 @@ async function collectTableGroupStats(
 async function collectMaintenanceTableStats(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
+  profileSqlOverride?: SqlClient | null,
 ): Promise<{
   tables: MaintenanceTableStat[];
   hasTableError: boolean;
@@ -227,16 +232,55 @@ async function collectMaintenanceTableStats(
     return collectTableGroupStats(resolvedCommentsSql, MAINTENANCE_COMMENT_TABLES);
   })();
 
-  const [coreMap, commentsMap] = await Promise.all([corePromise, commentsPromise]);
+  const profilePromise = (async () => {
+    let resolvedProfileSql: SqlClient | null = profileSqlOverride ?? null;
+    let profileError: string | undefined;
+
+    if (profileSqlOverride === undefined) {
+      if (!readProfileDatabaseUrl()) {
+        profileError = "DATABASE_URL_PROFILE não configurada (zero fallback para o CORE).";
+      } else {
+        try {
+          resolvedProfileSql = await getProfileSql();
+        } catch (err) {
+          profileError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (!resolvedProfileSql) {
+      const errorMap = new Map<string, MaintenanceTableStat>();
+      for (const name of MAINTENANCE_PROFILE_TABLES) {
+        errorMap.set(name, {
+          tableName: name,
+          rowCount: 0,
+          status: "error",
+          error: profileError || "Banco PROFILE indisponível.",
+        });
+      }
+      return errorMap;
+    }
+
+    return collectTableGroupStats(resolvedProfileSql, MAINTENANCE_PROFILE_TABLES);
+  })();
+
+  const [coreMap, commentsMap, profileMap] = await Promise.all([
+    corePromise,
+    commentsPromise,
+    profilePromise,
+  ]);
 
   let hasTableError = false;
   const tables: MaintenanceTableStat[] = MAINTENANCE_TABLE_NAMES.map((name) => {
-    const stat = coreMap.get(name) ?? commentsMap.get(name) ?? {
-      tableName: name,
-      rowCount: 0,
-      status: "error" as const,
-      error: "Tabela não verificada.",
-    };
+    const stat =
+      coreMap.get(name) ??
+      commentsMap.get(name) ??
+      profileMap.get(name) ?? {
+        tableName: name,
+        rowCount: 0,
+        status: "error" as const,
+        error: "Tabela não verificada.",
+      };
     if (stat.status === "error") {
       hasTableError = true;
     }
@@ -249,6 +293,7 @@ async function collectMaintenanceTableStats(
 export async function collectMaintenanceDiagnostics(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
+  profileSqlOverride?: SqlClient | null,
 ) {
   let pingLatencyMs = 0;
   let dbPingStatus = "online" as "online" | "offline";
@@ -284,9 +329,13 @@ export async function collectMaintenanceDiagnostics(
       return { dbSizeBytes: 0, dbSizePretty: "Indisponível" };
     });
 
-  const tablesPromise = collectMaintenanceTableStats(sql, commentsSqlOverride);
+  const tablesPromise = collectMaintenanceTableStats(
+    sql,
+    commentsSqlOverride,
+    profileSqlOverride,
+  );
   const integrityPromise =
-    commentsSqlOverride === undefined
+    commentsSqlOverride === undefined && profileSqlOverride === undefined
       ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: new Date().toISOString(), databases: [] }))
       : Promise.resolve({ ok: true, checkedAt: new Date().toISOString(), databases: [] });
 

@@ -1,6 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import {
+  fetchProfileIdentityByUserId,
+  fetchProfileMapByUserIds,
+  fetchProfileUserIdsByNicks,
+} from "@/lib/profile-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isHikariAdmin } from "@/lib/auth/admin";
 import { executeCreateNotification } from "@/lib/notifications.functions";
@@ -28,6 +33,7 @@ import type { Sql } from "@/lib/db";
 async function fetchCoreCommentAuthors(
   coreSql: Sql,
   rawUserIds: string[],
+  profileSqlOverride?: Sql,
 ): Promise<Map<string, { userName: string; userImage: string | null; userNick: string | null }>> {
   const uniqueIds = Array.from(
     new Set(rawUserIds.map((id) => id.trim()).filter(Boolean)),
@@ -40,19 +46,20 @@ async function fetchCoreCommentAuthors(
     return map;
   }
 
-  const rawRows = await coreSql.query(
-    `
-      select
-        u."id" as "userId",
-        coalesce(p."nick", u."name", 'Usuário') as "userName",
-        u."image" as "userImage",
-        p."nick" as "userNick"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = any($1::text[])
-    `,
-    [uniqueIds],
-  );
+  const [rawRows, profileMap] = await Promise.all([
+    coreSql.query(
+      `
+        select
+          u."id" as "userId",
+          u."name" as "userName",
+          u."image" as "userImage"
+        from "user" u
+        where u."id" = any($1::text[])
+      `,
+      [uniqueIds],
+    ),
+    fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
+  ]);
   const rows: any[] = Array.isArray(rawRows)
     ? rawRows
     : (rawRows as any)?.rows ?? [];
@@ -60,10 +67,14 @@ async function fetchCoreCommentAuthors(
   for (const row of rows) {
     const uid = String(row?.userId || "").trim();
     if (!uid) continue;
+    const profile = profileMap.get(uid);
+    const userNick = profile?.nick ? String(profile.nick).trim() || null : null;
+    const coreName = row?.userName ? String(row.userName).trim() : "";
+    const coreImage = row?.userImage ? String(row.userImage) : null;
     map.set(uid, {
-      userName: row?.userName ? String(row.userName) : "Usuário",
-      userImage: row?.userImage ? String(row.userImage) : null,
-      userNick: row?.userNick ? String(row.userNick) : null,
+      userName: userNick || coreName || "Usuário",
+      userImage: profile?.avatarUrl || coreImage,
+      userNick,
     });
   }
   return map;
@@ -74,6 +85,7 @@ export async function handleGetComments(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
   },
 ): Promise<Response> {
@@ -587,7 +599,15 @@ export async function handleGetComments(
           const authorIds = rows
             .map((row) => String(row?.userId || "").trim())
             .filter(Boolean);
-          const authorsMap = await fetchCoreCommentAuthors(coreSql, authorIds);
+          const profileSql =
+            authorIds.length > 0 && deps?.getProfileSql
+              ? await deps.getProfileSql()
+              : undefined;
+          const authorsMap = await fetchCoreCommentAuthors(
+            coreSql,
+            authorIds,
+            profileSql,
+          );
 
           const comments = rows.map((row) => {
             const uid = String(row.userId);
@@ -686,6 +706,7 @@ export async function handlePostComments(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     resolveUser?: typeof resolveApiUser;
   },
@@ -910,22 +931,19 @@ export async function handlePostComments(
 
           void bumpRedisRoomVersion(targetAnimeId, targetEpisodeId);
 
-          // Busca perfil no CORE DB para obter o nick
-          const profileCheck = await coreSql.query(
-            `
-              select p."nick"
-              from "profile" p
-              where p."userId" = $1
-              limit 1
-            `,
-            [apiUser.id],
+          // Busca perfil no PROFILE DB para obter o nick e avatar
+          const profileSql = deps?.getProfileSql
+            ? await deps.getProfileSql()
+            : undefined;
+          const senderIdentity = await fetchProfileIdentityByUserId(
+            apiUser.id,
+            profileSql,
           );
-          const profileRows: any[] = Array.isArray(profileCheck)
-            ? profileCheck
-            : (profileCheck as any)?.rows ?? [];
-          const userNick = profileRows[0]?.nick
-            ? String(profileRows[0].nick).trim() || null
+          const userNick = senderIdentity?.nick
+            ? String(senderIdentity.nick).trim() || null
             : null;
+          const resolvedAuthorImage =
+            senderIdentity?.avatarUrl || apiUser.image || null;
 
           const resolvedAuthorName = userNick || apiUser.name || "Usuário";
 
@@ -963,34 +981,50 @@ export async function handlePostComments(
 
             if (mentionedNicks.length > 0) {
               try {
-                const mentionedResult = await coreSql.query(
-                  `
-                    select distinct p."userId"
-                    from "profile" p
-                    where lower(p."nick") = any($1::text[])
-                      and p."userId" <> $2
-                      and not exists (
-                        select 1 from "user_block" ub
-                        where (ub."blockerId" = p."userId" and ub."blockedId" = $2)
-                           or (ub."blockerId" = $2 and ub."blockedId" = p."userId")
-                      )
-                  `,
-                  [mentionedNicks, apiUser.id],
+                const mentionedMap = await fetchProfileUserIdsByNicks(
+                  mentionedNicks,
+                  profileSql,
                 );
-                const mentionedRows: any[] = Array.isArray(mentionedResult)
-                  ? mentionedResult
-                  : (mentionedResult as any)?.rows ?? [];
-
-                const targetUserIds = Array.from(
+                const candidateTargetIds = Array.from(
                   new Set<string>(
-                    mentionedRows
-                      .map((row: any) =>
-                        row?.userId ? String(row.userId).trim() : "",
-                      )
-                      .filter(
-                        (uid: string) => Boolean(uid) && uid !== apiUser.id,
-                      ),
+                    Array.from(mentionedMap.values()).filter(
+                      (uid: string) => Boolean(uid) && uid !== apiUser.id,
+                    ),
                   ),
+                );
+
+                let blockedIdSet = new Set<string>();
+                if (candidateTargetIds.length > 0) {
+                  const blockRes = await coreSql.query<{
+                    blockerId: string;
+                    blockedId: string;
+                  }>(
+                    `
+                      select "blockerId", "blockedId"
+                      from "user_block"
+                      where ("blockerId" = $1 and "blockedId" = any($2::text[]))
+                         or ("blockedId" = $1 and "blockerId" = any($2::text[]))
+                    `,
+                    [apiUser.id, candidateTargetIds],
+                  );
+                  const blockRows: Array<{
+                    blockerId?: string;
+                    blockedId?: string;
+                  }> = Array.isArray(blockRes)
+                    ? blockRes
+                    : (blockRes as any)?.rows ?? [];
+                  blockedIdSet = new Set(
+                    blockRows
+                      .flatMap((row) => [
+                        String(row?.blockerId || ""),
+                        String(row?.blockedId || ""),
+                      ])
+                      .filter((uid) => Boolean(uid) && uid !== apiUser.id),
+                  );
+                }
+
+                const targetUserIds = candidateTargetIds.filter(
+                  (uid) => !blockedIdSet.has(uid),
                 );
 
                 if (targetUserIds.length > 0) {
@@ -1062,7 +1096,7 @@ export async function handlePostComments(
             updatedAt: nowIso,
             userId: apiUser.id,
             userName: resolvedAuthorName,
-            userImage: apiUser.image ?? null,
+            userImage: resolvedAuthorImage,
             userNick,
             likes: 0,
             dislikes: 0,

@@ -11,6 +11,7 @@ import {
   executeCreateNotification,
 } from "@/lib/notifications.functions";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
+import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import { isCommentsWritesBlocked } from "@/lib/settings/comments-maintenance.server";
 import type { Sql } from "@/lib/db";
 
@@ -20,6 +21,8 @@ export async function seedInitialDevNotifications(
   deps?: {
     readCommentsUrl?: typeof readCommentsDatabaseUrl;
     getCommentsSql?: typeof getCommentsSql;
+    readProfileUrl?: typeof readProfileDatabaseUrl;
+    getProfileSql?: typeof getProfileSql;
   },
 ) {
   try {
@@ -30,17 +33,24 @@ export async function seedInitialDevNotifications(
       { id: "actor_sakura", name: "Sakura Haruno", nick: "sakura_h", avatar: "https://images.unsplash.com/photo-1517841905240-472988babdf9?w=150" },
     ];
 
+    const hasProfileDb = Boolean((deps?.readProfileUrl ?? readProfileDatabaseUrl)()) || Boolean(deps?.getProfileSql);
+    const profileSql = hasProfileDb
+      ? await (deps?.getProfileSql ?? getProfileSql)()
+      : null;
+
     for (const a of actors) {
       await sql`
         insert into "user" ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
         values (${a.id}, ${a.name}, ${a.id + "@test.com"}, true, ${a.avatar}, current_timestamp, current_timestamp)
         on conflict ("id") do update set "name" = ${a.name}, "image" = ${a.avatar}
       `;
-      await sql`
-        insert into "profile" ("userId", "nick", "displayName", "avatarUrl", "accountType")
-        values (${a.id}, ${a.nick}, ${a.name}, ${a.avatar}, 'public')
-        on conflict ("userId") do update set "displayName" = ${a.name}, "nick" = ${a.nick}, "avatarUrl" = ${a.avatar}
-      `;
+      if (profileSql) {
+        await profileSql`
+          insert into "profile" ("userId", "nick", "displayName", "avatarUrl", "accountType")
+          values (${a.id}, ${a.nick}, ${a.name}, ${a.avatar}, 'public')
+          on conflict ("userId") do update set "displayName" = ${a.name}, "nick" = ${a.nick}, "avatarUrl" = ${a.avatar}
+        `;
+      }
     }
 
     // 1. Grouped followers (4 followers)

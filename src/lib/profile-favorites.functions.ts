@@ -1936,6 +1936,7 @@ export async function executeGetPublicProfileFavorites(
   options?: {
     targetType?: FavoriteTargetType | null;
     privacy?: EvaluatedPrivacy;
+    profileSql?: Sql;
   },
 ): Promise<ProfileFavoritesResponse> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -1944,7 +1945,14 @@ export async function executeGetPublicProfileFavorites(
   let privacy = options?.privacy;
   if (!privacy) {
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    privacy = await evaluateUserPrivacy(sql, cleanTargetUserId, viewerId);
+    privacy = await evaluateUserPrivacy(
+      sql,
+      cleanTargetUserId,
+      viewerId,
+      undefined,
+      undefined,
+      options?.profileSql,
+    );
   }
 
   if (!privacy.canViewAccount || privacy.isBlocked || !privacy.canViewFavorites) {

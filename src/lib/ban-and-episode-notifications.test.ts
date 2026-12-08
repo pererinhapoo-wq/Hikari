@@ -75,12 +75,48 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
   const replyId = `notif-rep-${runId}`;
   let commentsPg: PGlite | null = null;
   let commentsSql: Sql;
+  let profilePg: PGlite | null = null;
+  let profileSql: Sql;
 
   before(async () => {
     const sql = await getSql();
     const isolated = await createIsolatedCommentsTestDb();
     commentsPg = isolated.commentsPg;
     commentsSql = isolated.commentsSql;
+
+    profilePg = new PGlite();
+    await profilePg.exec(
+      fs.readFileSync(
+        path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+        "utf8",
+      ),
+    );
+    const wrapProfileExec = (exec: Pick<PGlite, "query">): Sql => {
+      const fn = (async <T = Record<string, unknown>>(
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ): Promise<T[]> => {
+        let query = strings[0];
+        const params: unknown[] = [];
+        for (let i = 0; i < values.length; i++) {
+          params.push(values[i]);
+          query += `$${params.length}${strings[i + 1]}`;
+        }
+        const res = await exec.query<T>(query, params);
+        return res.rows;
+      }) as unknown as Sql;
+      fn.query = async <T = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = [],
+      ): Promise<T[]> => {
+        const res = await exec.query<T>(text, params);
+        return res.rows;
+      };
+      fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+        profilePg!.transaction((tx) => cb(wrapProfileExec(tx)));
+      return fn;
+    };
+    profileSql = wrapProfileExec(profilePg);
     const users = [
       { id: adminId, name: "Admin Notif 1", email: `admin1-${runId}@example.com`, nick: `admin1_${runId.slice(-5)}`, role: "admin" },
       { id: admin2Id, name: "Admin Notif 2", email: `admin2-${runId}@example.com`, nick: `admin2_${runId.slice(-5)}`, role: "admin" },
@@ -102,6 +138,12 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
          VALUES ($1, $2, $3, $4, 'public')
          ON CONFLICT ("userId") DO NOTHING;`,
         [u.id, u.nick, u.name, u.role],
+      );
+      await profileSql.query(
+        `INSERT INTO "profile" ("userId", "nick", "displayName", "accountType")
+         VALUES ($1, $2, $3, 'public')
+         ON CONFLICT ("userId") DO NOTHING;`,
+        [u.id, u.nick, u.name],
       );
     }
 
@@ -174,6 +216,10 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     await sql.query(`DELETE FROM "catalog_anime" WHERE "id" = $1;`, [animeId]);
     await sql.query(`DELETE FROM "profile" WHERE "userId" = ANY($1::text[]);`, [userIds]);
     await sql.query(`DELETE FROM "user" WHERE "id" = ANY($1::text[]);`, [userIds]);
+    if (profilePg) {
+      await profilePg.close();
+      profilePg = null;
+    }
   });
 
   it("1 & 3. Banimento temporário notifica apenas o usuário banido com motivo e duração/término", async () => {
@@ -187,7 +233,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       reason,
       actorId: adminId,
       nowMs: now,
-    });
+    }, profileSql);
 
     assert.equal(ban.isPermanent, false);
     assert.ok(ban.expiresAt !== null && ban.expiresAt > now);
@@ -234,7 +280,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       targetUserId: userAId,
       actorId: adminId,
       nowMs: now + 1000,
-    });
+    }, profileSql);
     assert.equal(revoked.ok, true);
 
     const afterRevoke = await getActiveUserBan(sql, userAId, now + 2000);
@@ -257,7 +303,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
           targetUserId: userAId,
           actorId: adminId,
           nowMs: now + 3000,
-        }),
+        }, profileSql),
       /não possui um banimento ativo/i,
     );
 
@@ -282,7 +328,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       reason: permReason,
       actorId: adminId,
       nowMs: now,
-    });
+    }, profileSql);
 
     assert.equal(permBan.isPermanent, true);
     assert.equal(permBan.expiresAt, null);
@@ -305,7 +351,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
     assert.ok(stillActive);
     assert.equal(stillActive.isPermanent, true);
 
-    await listBansAndHistory(sql, farFuture);
+    await listBansAndHistory(sql, farFuture, profileSql);
 
     const unbanRows = await sql.query<{ count: string }>(
       `SELECT count(*)::text AS count
@@ -320,7 +366,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       targetUserId: userBId,
       actorId: adminId,
       nowMs: now + 5000,
-    });
+    }, profileSql);
     const unbanAfterManual = await sql.query<{ count: string }>(
       `SELECT count(*)::text AS count
        FROM "notification"
@@ -341,14 +387,14 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       reason: "Teste de expiração automática",
       actorId: adminId,
       nowMs: pastBannedAt,
-    });
+    }, profileSql);
 
     // Dispara várias leituras concorrentes (getActiveUserBan + executeGetNotifications + executeGetUnreadNotificationCount)
     // para provar que a transição atômica + dedupKey geram EXATAMENTE 1 notificação de encerramento.
     const [b1, b2, n1, c1] = await Promise.all([
       getActiveUserBan(sql, userCId, Date.now()),
       getActiveUserBan(sql, userCId, Date.now()),
-      executeGetNotifications(sql, userCId, undefined, undefined, commentsSql),
+      executeGetNotifications(sql, userCId, undefined, undefined, commentsSql, profileSql),
       executeGetUnreadNotificationCount(sql, userCId, commentsSql),
     ]);
 
@@ -405,7 +451,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       reason: "Primeiro banimento ativo",
       actorId: adminId,
       nowMs: now,
-    });
+    }, profileSql);
 
     // Aplica banimento 2 antes de ban1 terminar (substituição mantendo usuário banido)
     const ban2 = await applyTemporaryUserBan(sql, {
@@ -414,7 +460,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       reason: "Extensão/segundo banimento ativo",
       actorId: adminId,
       nowMs: now + 5000,
-    });
+    }, profileSql);
 
     // Simula também um banimento secundário expirado sob chave distinta para garantir
     // que a verificação de outro banimento ativo impeça notificação de liberação.
@@ -439,7 +485,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       ],
     );
 
-    await listBansAndHistory(sql, now + 6000);
+    await listBansAndHistory(sql, now + 6000, profileSql);
 
     // Usuário A ainda possui ban2 ativo: NÃO deve receber notificação de ban_ended!
     const banEndedForBan1OrSec = await sql.query<{ count: string }>(
@@ -461,7 +507,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       targetUserId: userAId,
       actorId: adminId,
       nowMs: now + 7000,
-    });
+    }, profileSql);
     const ban2Ended = await sql.query<{ count: string }>(
       `SELECT count(*)::text AS count
        FROM "notification"
@@ -611,6 +657,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
       { limit: 50 },
       undefined,
       commentsSql,
+      profileSql,
     );
     const countBefore = await executeGetUnreadNotificationCount(
       sql,

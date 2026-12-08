@@ -879,6 +879,7 @@ export async function executeGetPublicAnimeTracking(
     animeId?: string;
     minimal?: boolean;
     privacy?: EvaluatedPrivacy;
+    profileSql?: Sql;
   },
 ): Promise<UserAnimeTrackingItem[]> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -889,7 +890,14 @@ export async function executeGetPublicAnimeTracking(
   let privacy = options?.privacy;
   if (!privacy) {
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    privacy = await evaluateUserPrivacy(sql, cleanTargetUserId, viewerId);
+    privacy = await evaluateUserPrivacy(
+      sql,
+      cleanTargetUserId,
+      viewerId,
+      undefined,
+      undefined,
+      options?.profileSql,
+    );
   }
 
   if (!privacy.canViewAccount) {
@@ -1019,6 +1027,7 @@ export async function executeGetPublicTrackingStatsSummary(
   viewerId: string | null,
   options?: {
     privacy?: EvaluatedPrivacy;
+    profileSql?: Sql;
   },
 ): Promise<AnimeTrackingStatsSummary> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -1029,7 +1038,14 @@ export async function executeGetPublicTrackingStatsSummary(
   let privacy = options?.privacy;
   if (!privacy) {
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    privacy = await evaluateUserPrivacy(sql, cleanTargetUserId, viewerId);
+    privacy = await evaluateUserPrivacy(
+      sql,
+      cleanTargetUserId,
+      viewerId,
+      undefined,
+      undefined,
+      options?.profileSql,
+    );
   }
 
   if (!privacy.canViewAccount) {
@@ -1092,6 +1108,7 @@ export async function executeGetPublicAnimeTrackingPaginated(
     page?: number;
     limit?: number;
     privacy?: EvaluatedPrivacy;
+    profileSql?: Sql;
   },
 ): Promise<PaginatedAnimeTrackingResponse> {
   const cleanTargetUserId = (targetUserId || "").trim();
@@ -1102,7 +1119,14 @@ export async function executeGetPublicAnimeTrackingPaginated(
   let privacy = options?.privacy;
   if (!privacy) {
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    privacy = await evaluateUserPrivacy(sql, cleanTargetUserId, viewerId);
+    privacy = await evaluateUserPrivacy(
+      sql,
+      cleanTargetUserId,
+      viewerId,
+      undefined,
+      undefined,
+      options?.profileSql,
+    );
   }
 
   if (!privacy.canViewAccount) {

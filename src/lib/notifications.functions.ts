@@ -464,6 +464,7 @@ export async function executeGetNotifications(
   params?: GetNotificationsParams,
   socialSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<GetNotificationsResult> {
   await reconcileUserBanOnNotificationRead(sql, userId);
 
@@ -598,7 +599,7 @@ export async function executeGetNotifications(
   const pageCandidates = hasMore ? slicedCandidates.slice(0, limit) : slicedCandidates;
   const pageIds = pageCandidates.map((r) => String(r.id));
 
-  // 2. Busca detalhes das notificações e atores da página atual apenas no CORE
+  // 2. Busca detalhes das notificações e nome/imagem base da conta no CORE
   type CoreNotificationPageRow = {
     id: string;
     type: string;
@@ -606,9 +607,8 @@ export async function executeGetNotifications(
     read: boolean;
     createdAt: string;
     actorId: string | null;
-    actorName: string | null;
-    actorNick: string | null;
-    actorImage: string | null;
+    userActorName: string | null;
+    userActorImage: string | null;
     commentId: string | null;
     animeId: string | null;
     episodeId: string | null;
@@ -624,23 +624,13 @@ export async function executeGetNotifications(
             n."read",
             to_char(n."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAt",
             n."actorId",
-            case
-              when n."actorId" is not null then coalesce(
-                nullif(trim(p."displayName"), ''),
-                nullif(trim(p."nick"), ''),
-                nullif(trim(u."name"), ''),
-                'Usuário'
-              )
-              else null
-            end as "actorName",
-            p."nick" as "actorNick",
-            coalesce(p."avatarUrl", u."image") as "actorImage",
+            u."name" as "userActorName",
+            u."image" as "userActorImage",
             n."commentId",
             nullif(trim(n."animeId"), '') as "animeId",
             nullif(trim(n."episodeId"), '') as "episodeId"
           from "notification" n
           left join "user" u on u."id" = n."actorId"
-          left join "profile" p on p."userId" = n."actorId"
           where n."id" = any(${pageIds}::text[])
           order by n."createdAt" desc, n."id" desc
         `
@@ -733,40 +723,48 @@ export async function executeGetNotifications(
     }
   }
 
-  // 4. Hidrata nomes/avatares de autores pai e curtidores em lote no CORE
+  // 4. Hidrata nomes/avatares de atores, autores pai e curtidores via CORE ("user") + PROFILE ("profile")
   const coreUserById = new Map<
     string,
     { id: string; name: string | null; nick: string | null; image: string | null }
   >();
-  if (coreUserLookupIds.size > 0) {
-    const userRows = await sql<{
-      id: string;
-      name: string | null;
-      nick: string | null;
-      image: string | null;
-    }>`
-      select
-        u."id",
-        coalesce(
-          nullif(trim(p."displayName"), ''),
-          nullif(trim(p."nick"), ''),
-          nullif(trim(u."name"), ''),
-          'Usuário'
-        ) as "name",
-        p."nick",
-        coalesce(p."avatarUrl", u."image") as "image"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = any(${Array.from(coreUserLookupIds)}::text[])
-    `;
-    for (const u of userRows) {
-      coreUserById.set(String(u.id), {
-        id: String(u.id),
-        name: u.name ? String(u.name) : null,
-        nick: u.nick ? String(u.nick) : null,
-        image: u.image ? String(u.image) : null,
-      });
-    }
+  const pageActorIds = corePageRows
+    .map((r) => r.actorId)
+    .filter((id): id is string => Boolean(id));
+  const allProfileLookupIds = Array.from(
+    new Set([...pageActorIds, ...Array.from(coreUserLookupIds)]),
+  );
+
+  const { fetchProfileMapByUserIds } = await import("@/lib/profile-db");
+  const [userRows, profileMap] = await Promise.all([
+    coreUserLookupIds.size > 0
+      ? sql<{
+          id: string;
+          name: string | null;
+          image: string | null;
+        }>`
+          select u."id", u."name", u."image"
+          from "user" u
+          where u."id" = any(${Array.from(coreUserLookupIds)}::text[])
+        `
+      : Promise.resolve<Array<{ id: string; name: string | null; image: string | null }>>([]),
+    fetchProfileMapByUserIds(allProfileLookupIds, profileSqlOverride),
+  ]);
+
+  for (const u of userRows) {
+    const uid = String(u.id);
+    const prof = profileMap.get(uid);
+    const resolvedName =
+      prof?.displayName?.trim() ||
+      prof?.nick?.trim() ||
+      (u.name ? String(u.name).trim() : "") ||
+      "Usuário";
+    coreUserById.set(uid, {
+      id: uid,
+      name: resolvedName,
+      nick: prof?.nick ?? null,
+      image: prof?.avatarUrl || (u.image ? String(u.image) : null),
+    });
   }
 
   const items: RawNotificationRow[] = corePageRows.map((n) => {
@@ -774,6 +772,17 @@ export async function executeGetNotifications(
     const parentAuthor = cMeta?.parentUserId
       ? coreUserById.get(String(cMeta.parentUserId))
       : undefined;
+    const actorProfile = n.actorId ? profileMap.get(n.actorId) : undefined;
+    const actorName = n.actorId
+      ? actorProfile?.displayName?.trim() ||
+        actorProfile?.nick?.trim() ||
+        n.userActorName?.trim() ||
+        "Usuário"
+      : null;
+    const actorNick = n.actorId ? actorProfile?.nick ?? null : null;
+    const actorImage = n.actorId
+      ? actorProfile?.avatarUrl || n.userActorImage || null
+      : null;
     return {
       id: n.id,
       type: n.type,
@@ -781,9 +790,9 @@ export async function executeGetNotifications(
       read: n.read,
       createdAt: n.createdAt,
       actorId: n.actorId,
-      actorName: n.actorName,
-      actorNick: n.actorNick,
-      actorImage: n.actorImage,
+      actorName,
+      actorNick,
+      actorImage,
       commentId: n.commentId,
       animeId: n.animeId || cMeta?.animeId || null,
       episodeId: n.episodeId || cMeta?.episodeId || null,

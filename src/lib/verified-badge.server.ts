@@ -3,6 +3,7 @@ import type { Sql } from "@/lib/db";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { ensureUserProfile } from "@/lib/profile-provision";
+import { resolveProfileSql } from "@/lib/profile-db";
 
 export const VERIFIED_BLUE_LOG_KEY_PREFIX = "verified_blue_log:";
 
@@ -152,6 +153,7 @@ export async function executeSetBlueVerified(
   sql: Sql,
   actor: { userId: string; email?: string | null; name?: string | null },
   rawInput: { targetUserId: string; enabled: boolean },
+  profileSqlOverride?: Sql,
 ): Promise<SetBlueVerifiedResult> {
   const parsedResult = setBlueVerifiedSchema.safeParse(rawInput);
   if (!parsedResult.success) {
@@ -216,8 +218,9 @@ export async function executeSetBlueVerified(
     throw new BlueVerifiedError("Usuário não encontrado.", 404);
   }
 
-  // 4. Garante que exista registro na tabela "profile" antes de consultar/atualizar
-  await ensureUserProfile(sql, {
+  // 4. Garante que exista registro na tabela "profile" do banco PROFILE antes de consultar/atualizar
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  await ensureUserProfile(profileSql, {
     id: targetUser.id,
     name: targetUser.name,
     image: targetUser.image,
@@ -229,7 +232,7 @@ export async function executeSetBlueVerified(
     displayName: string | null;
   }>;
   try {
-    currentRows = await sql.query<{
+    currentRows = await profileSql.query<{
       verifiedBlue: boolean;
       nick: string | null;
       displayName: string | null;
@@ -273,7 +276,7 @@ export async function executeSetBlueVerified(
 
   let updatedRows: Array<{ verifiedBlue: boolean }>;
   try {
-    updatedRows = await sql.query<{ verifiedBlue: boolean }>(
+    updatedRows = await profileSql.query<{ verifiedBlue: boolean }>(
       `UPDATE "profile"
        SET
          "verifiedBlue" = $1,

@@ -461,7 +461,7 @@ export async function executeGetPublicProfileLists(
   sql: Sql,
   targetUserId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
 ): Promise<ProfileListSummary[]> {
   const cleanTargetUserId = (targetUserId || "").trim();
   if (!cleanTargetUserId) throw new Error("Usuário não informado.");
@@ -469,7 +469,14 @@ export async function executeGetPublicProfileLists(
   let privacy = options?.privacy;
   if (!privacy) {
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    privacy = await evaluateUserPrivacy(sql, cleanTargetUserId, viewerId);
+    privacy = await evaluateUserPrivacy(
+      sql,
+      cleanTargetUserId,
+      viewerId,
+      undefined,
+      undefined,
+      options?.profileSql,
+    );
   }
   if (!privacy.canViewLists) {
     throw new Error("As listas deste perfil são privadas.");
@@ -509,9 +516,9 @@ export async function executeGetProfileListDetails(
   sql: Sql,
   listId: string,
   viewerId: string | null,
-  options?: { privacy?: EvaluatedPrivacy },
+  options?: { privacy?: EvaluatedPrivacy; profileSql?: Sql },
 ): Promise<ProfileListDetails> {
-  // 1. Consulta metadados da lista e dados do criador
+  // 1. Consulta metadados da lista e usuário base no CORE
   const listQuery = `
     SELECT
       ucl."id",
@@ -522,11 +529,9 @@ export async function executeGetProfileListDetails(
       ucl."createdAt",
       ucl."updatedAt",
       u."name" AS "ownerName",
-      u."image" AS "ownerImage",
-      p."nick" AS "ownerNick"
+      u."image" AS "ownerImage"
     FROM "user_custom_list" ucl
     LEFT JOIN "user" u ON u."id" = ucl."userId"
-    LEFT JOIN "profile" p ON p."userId" = ucl."userId"
     WHERE ucl."id" = $1
     LIMIT 1;
   `;
@@ -541,7 +546,6 @@ export async function executeGetProfileListDetails(
     updatedAt: string;
     ownerName: string | null;
     ownerImage: string | null;
-    ownerNick: string | null;
   }>(listQuery, [listId]);
 
   const listRow = listRows[0];
@@ -556,12 +560,24 @@ export async function executeGetProfileListDetails(
     throw new Error("Esta lista é privada.");
   }
 
-  // Validação estrita das configurações de privacidade do perfil do proprietário
-  let ownerPrivacy = options?.privacy;
-  if (!ownerPrivacy) {
-    const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
-    ownerPrivacy = await evaluateUserPrivacy(sql, listRow.userId, viewerId);
-  }
+  // Hidrata identidade visual do proprietário no PROFILE DB e valida privacidade em paralelo
+  const { fetchProfileIdentityByUserId } = await import("@/lib/profile-db");
+  const [ownerProfile, ownerPrivacy] = await Promise.all([
+    fetchProfileIdentityByUserId(listRow.userId, options?.profileSql),
+    options?.privacy
+      ? Promise.resolve(options.privacy)
+      : (async () => {
+          const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
+          return evaluateUserPrivacy(
+            sql,
+            listRow.userId,
+            viewerId,
+            undefined,
+            undefined,
+            options?.profileSql,
+          );
+        })(),
+  ]);
   if (!ownerPrivacy.canViewLists) {
     throw new Error("As listas deste perfil são privadas.");
   }
@@ -766,9 +782,9 @@ export async function executeGetProfileListDetails(
       updatedAt: String(listRow.updatedAt),
       itemCount: items.length,
       isOwner,
-      ownerNick: listRow.ownerNick ?? null,
-      ownerName: listRow.ownerName ?? "Usuário",
-      ownerImage: listRow.ownerImage ?? null,
+      ownerNick: ownerProfile?.nick ?? null,
+      ownerName: ownerProfile?.displayName || listRow.ownerName || "Usuário",
+      ownerImage: ownerProfile?.avatarUrl || listRow.ownerImage || null,
     },
     items,
   };

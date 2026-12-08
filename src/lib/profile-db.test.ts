@@ -84,8 +84,8 @@ describe("Etapa 1 — Banco PROFILE: Registry isolado, sem fallback para CORE e 
     assert.equal(COMMENTS_DATABASE_SPEC.envVar, "DATABASE_URL_COMMENTS");
     assert.equal(COMMENTS_DATABASE_SPEC.advisoryLockId, "884192038473");
 
-    // Etapa 1 não redireciona consultas/mutações do módulo profile ainda
-    assert.equal(getDatabaseIdForModule("profile"), "core");
+    // Etapa 5 redireciona o módulo profile para o banco PROFILE
+    assert.equal(getDatabaseIdForModule("profile"), "profile");
   });
 
   it("2. readProfileDatabaseUrl e readDatabaseEnvUrl('profile') não fazem fallback para CORE, SOCIAL ou COMMENTS", () => {

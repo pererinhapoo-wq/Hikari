@@ -2,6 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
+  fetchProfileMapByUserIds,
+  resolveProfileSql,
+} from "@/lib/profile-db";
+import {
   assertSameSiteRequest,
   CrossSiteRequestError,
 } from "@/lib/auth/isolation.server";
@@ -178,11 +182,12 @@ async function resolveAnimeMetaBatch(
 }
 
 /**
- * Resolve metadados dos autores em lote no banco CORE.
+ * Resolve metadados dos autores em lote no CORE (user + profile.role) e PROFILE (nick + avatarUrl).
  */
 async function resolveAuthorMetaBatch(
   sql: Sql,
   userIds: string[],
+  profileSqlOverride?: Sql,
 ): Promise<Map<string, ResolvedAuthorMeta>> {
   const result = new Map<string, ResolvedAuthorMeta>();
   const uniqueIds = Array.from(
@@ -190,33 +195,39 @@ async function resolveAuthorMetaBatch(
   );
   if (uniqueIds.length === 0) return result;
 
-  const rows = await sql.query<{
-    id: string;
-    name: string | null;
-    nick: string | null;
-    email: string | null;
-    image: string | null;
-    role: string | null;
-  }>(
-    `SELECT
-       u."id",
-       COALESCE(nullif(trim(u."name"), ''), nullif(trim(p."nick"), ''), 'Usuário') AS "name",
-       p."nick" AS "nick",
-       u."email" AS "email",
-       COALESCE(p."avatarUrl", u."image") AS "image",
-       COALESCE(p."role", 'user') AS "role"
-     FROM "user" u
-     LEFT JOIN "profile" p ON p."userId" = u."id"
-     WHERE u."id" = ANY($1::text[]);`,
-    [uniqueIds],
-  );
+  const [rows, profileMap] = await Promise.all([
+    sql.query<{
+      id: string;
+      name: string | null;
+      email: string | null;
+      image: string | null;
+      role: string | null;
+    }>(
+      `SELECT
+         u."id",
+         nullif(trim(u."name"), '') AS "name",
+         u."email" AS "email",
+         u."image" AS "image",
+         COALESCE(p."role", 'user') AS "role"
+       FROM "user" u
+       LEFT JOIN "profile" p ON p."userId" = u."id"
+       WHERE u."id" = ANY($1::text[]);`,
+      [uniqueIds],
+    ),
+    fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
+  ]);
 
   for (const row of rows ?? []) {
-    result.set(String(row.id), {
-      name: row.name ? String(row.name) : "Usuário",
-      nick: row.nick ? String(row.nick) : null,
+    const uid = String(row.id);
+    const profile = profileMap.get(uid);
+    const nick = profile?.nick ? String(profile.nick).trim() || null : null;
+    const coreName = row.name ? String(row.name).trim() : "";
+    const coreImage = row.image ? String(row.image) : null;
+    result.set(uid, {
+      name: coreName || nick || "Usuário",
+      nick,
       email: row.email ? String(row.email) : null,
-      image: row.image ? String(row.image) : null,
+      image: profile?.avatarUrl || coreImage,
       role: row.role ? String(row.role) : "user",
     });
   }
@@ -226,11 +237,11 @@ async function resolveAuthorMetaBatch(
 
 /**
  * Executa a consulta otimizada de comentários para a Moderação usando banco COMMENTS separado
- * e enriquecimento em lote de usuários/animes/bans a partir do banco CORE:
+ * e enriquecimento em lote de usuários/animes/bans a partir do banco CORE e PROFILE:
  * 1. Consolida estatísticas em 1 query no banco COMMENTS.
- * 2. Quando há busca textual, pré-resolve animes e usuários no banco CORE fora da query principal.
+ * 2. Quando há busca textual, pré-resolve animes no CORE e usuários no CORE + PROFILE fora da query principal.
  * 3. Pagina primeiro no banco COMMENTS antes de agregar curtidas/respostas/denúncias.
- * 4. Resolve título/capa dos animes e dados dos autores em lote no CORE apenas para a página atual.
+ * 4. Resolve título/capa dos animes e dados dos autores em lote no CORE + PROFILE apenas para a página atual.
  */
 export async function queryAdminCommentsFromDb(
   sql: Sql,
@@ -243,8 +254,10 @@ export async function queryAdminCommentsFromDb(
     limit?: number;
   },
   commentsSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<AdminCommentsQueryResult> {
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  const profileSql = await resolveProfileSql(profileSqlOverride);
   const search = (options.search || "").trim().toLowerCase();
   const filter = (options.filter || "all").trim().toLowerCase();
   const animeIdFilter = (options.animeIdFilter || "").trim();
@@ -317,19 +330,28 @@ export async function queryAdminCommentsFromDb(
           })
       : Promise.resolve<string[]>([]),
     search
-      ? sql
-          .query<{ id: string }>(
-            `SELECT u."id"
-             FROM "user" u
-             LEFT JOIN "profile" p ON p."userId" = u."id"
-             WHERE LOWER(COALESCE(u."name", '')) LIKE $1
-                OR LOWER(COALESCE(u."email", '')) LIKE $1
-                OR LOWER(COALESCE(p."nick", '')) LIKE $1;`,
+      ? Promise.all([
+          sql.query<{ id: string }>(
+            `SELECT "id"
+             FROM "user"
+             WHERE LOWER(COALESCE("name", '')) LIKE $1
+                OR LOWER(COALESCE("email", '')) LIKE $1;`,
             [`%${search}%`],
-          )
-          .then((matches) =>
-            Array.from(new Set((matches ?? []).map((m) => m.id).filter(Boolean))),
-          )
+          ),
+          profileSql.query<{ userId: string }>(
+            `SELECT "userId"
+             FROM "profile"
+             WHERE LOWER(COALESCE("nick", '')) LIKE $1;`,
+            [`%${search}%`],
+          ),
+        ]).then(([coreMatches, profileMatches]) =>
+          Array.from(
+            new Set([
+              ...(coreMatches ?? []).map((m) => m.id).filter(Boolean),
+              ...(profileMatches ?? []).map((m) => m.userId).filter(Boolean),
+            ]),
+          ),
+        )
       : Promise.resolve<string[]>([]),
   ]);
 
@@ -543,6 +565,7 @@ export async function queryAdminCommentsFromDb(
           resolveAuthorMetaBatch(
             sql,
             validRows.map((r) => r.userId),
+            profileSql,
           ),
         ])
       : [new Map<string, ResolvedAnimeMeta>(), new Map<string, ResolvedAuthorMeta>()];

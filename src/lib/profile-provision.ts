@@ -7,6 +7,7 @@ function getRandomHex(bytesCount: number): string {
   return Math.random().toString(16).slice(2, 2 + bytesCount * 2).padEnd(bytesCount * 2, "0");
 }
 import type { Sql } from "@/lib/db";
+import { resolveProfileSql } from "@/lib/profile-db";
 
 /**
  * Gera um nick inicial único, seguro contra colisões.
@@ -30,16 +31,16 @@ export function generateCandidateNick(name?: string | null): string {
 
 /**
  * Provisiona de forma segura e idempotente um registro na tabela "profile"
- * para um usuário, garantindo a existência de um nick inicial único.
+ * do banco PROFILE para um usuário, garantindo a existência de um nick inicial único.
  *
  * Tratamento rigoroso de concorrência e idempotência:
  * - Se o perfil já existir com nick, retorna o nick existente imediatamente.
  * - Se houver corrida na criação, 'ON CONFLICT ("userId") DO NOTHING' evita duplicações.
  * - Se houver colisão de nick no índice único parcial, realiza retentativas automáticas.
- * - Preserva os valores padrão de privacidade definidos na Migration 0020.
+ * - Preserva os valores padrão de privacidade definidos na Migration 0001 do PROFILE.
  */
 export async function ensureUserProfile(
-  sql: Sql,
+  profileSql: Sql,
   user: {
     id: string;
     name?: string | null;
@@ -50,8 +51,8 @@ export async function ensureUserProfile(
     throw new Error("ID do usuário é obrigatório para provisionamento de perfil.");
   }
 
-  // 1. Verificar se já existe perfil para este usuário
-  const existingRows = await sql<{
+  // 1. Verificar se já existe perfil para este usuário no banco PROFILE
+  const existingRows = await profileSql<{
     nick: string | null;
   }>`
     select "nick"
@@ -70,7 +71,7 @@ export async function ensureUserProfile(
     for (let attempt = 0; attempt < 5; attempt++) {
       const candidateNick = generateCandidateNick(user.name);
       try {
-        const updated = await sql<{ nick: string }>`
+        const updated = await profileSql<{ nick: string }>`
           update "profile"
           set "nick" = ${candidateNick},
               "updatedAt" = current_timestamp
@@ -82,7 +83,7 @@ export async function ensureUserProfile(
           return { nick: updated[0].nick, created: false };
         }
         // Outro processo concorrente já pode ter preenchido
-        const check = await sql<{ nick: string | null }>`
+        const check = await profileSql<{ nick: string | null }>`
           select "nick" from "profile" where "userId" = ${user.id} limit 1
         `;
         if (check[0]?.nick) {
@@ -101,7 +102,7 @@ export async function ensureUserProfile(
   for (let attempt = 0; attempt < 5; attempt++) {
     const candidateNick = generateCandidateNick(user.name);
     try {
-      const inserted = await sql<{ nick: string }>`
+      const inserted = await profileSql<{ nick: string }>`
         insert into "profile" (
           "userId",
           "nick",
@@ -137,7 +138,7 @@ export async function ensureUserProfile(
       }
 
       // Se retornou 0 linhas por conflito em ("userId"), recuperar o registro criado pelo processo concorrente
-      const existing = await sql<{ nick: string | null }>`
+      const existing = await profileSql<{ nick: string | null }>`
         select "nick" from "profile" where "userId" = ${user.id} limit 1
       `;
       if (existing[0]?.nick) {
@@ -153,7 +154,7 @@ export async function ensureUserProfile(
 
   // Fallback seguro caso atinja max tentativas de colisão (altamente improvável)
   const fallbackNick = `user_${Date.now().toString(36)}_${getRandomHex(2)}`.slice(0, 30);
-  await sql`
+  await profileSql`
     insert into "profile" (
       "userId",
       "nick",
@@ -183,7 +184,7 @@ export async function ensureUserProfile(
     on conflict ("userId") do nothing
   `;
 
-  const finalCheck = await sql<{ nick: string | null }>`
+  const finalCheck = await profileSql<{ nick: string | null }>`
     select "nick" from "profile" where "userId" = ${user.id} limit 1
   `;
   return { nick: finalCheck[0]?.nick || fallbackNick, created: true };
@@ -193,13 +194,16 @@ let hasProvisionedSuccessfully = false;
 let provisionInFlightPromise: Promise<number> | null = null;
 
 /**
- * Varre com segurança e provisiona contas da tabela "user" que ainda não possuam
- * registro na tabela "profile". Seguro e idempotente.
- * 
+ * Varre com segurança contas da tabela "user" (CORE) que ainda não possuam
+ * registro na tabela "profile" (PROFILE), provisionando-as sem JOIN entre bancos.
+ *
  * Protegido por Singleflight e execução única bem-sucedida por instância da Vercel
  * para evitar varreduras repetidas desnecessárias ao Neon.
  */
-export async function provisionMissingProfiles(sql: Sql): Promise<number> {
+export async function provisionMissingProfiles(
+  coreSql: Sql,
+  profileSqlOverride?: Sql,
+): Promise<number> {
   if (hasProvisionedSuccessfully) {
     return 0;
   }
@@ -210,20 +214,28 @@ export async function provisionMissingProfiles(sql: Sql): Promise<number> {
 
   provisionInFlightPromise = (async () => {
     try {
-      const unprovisioned = await sql<{
-        id: string;
-        name: string | null;
-        image: string | null;
-      }>`
-        select u."id", u."name", u."image"
-        from "user" u
-        left join "profile" p on p."userId" = u."id"
-        where p."userId" is null
-      `;
+      const profileSql = await resolveProfileSql(profileSqlOverride);
+      const [coreUsers, existingProfiles] = await Promise.all([
+        coreSql<{
+          id: string;
+          name: string | null;
+          image: string | null;
+        }>`
+          select "id", "name", "image"
+          from "user"
+        `,
+        profileSql<{ userId: string }>`
+          select "userId"
+          from "profile"
+        `,
+      ]);
+
+      const existingIds = new Set(existingProfiles.map((p) => p.userId));
+      const unprovisioned = coreUsers.filter((u) => !existingIds.has(u.id));
 
       let count = 0;
       for (const user of unprovisioned) {
-        await ensureUserProfile(sql, user);
+        await ensureUserProfile(profileSql, user);
         count++;
       }
 

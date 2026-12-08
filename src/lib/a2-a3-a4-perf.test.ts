@@ -177,6 +177,8 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
 
   let commentsPg: PGlite | null = null;
   let commentsSql: Sql;
+  let profilePg: PGlite | null = null;
+  let profileSql: Sql;
 
   before(async () => {
     const sql = await getSql();
@@ -217,6 +219,40 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     };
     commentsSql = wrapComments(commentsPg);
 
+    profilePg = new PGlite();
+    await profilePg.exec(
+      fs.readFileSync(
+        path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+        "utf8",
+      ),
+    );
+    const wrapProfile = (exec: Pick<PGlite, "query">): Sql => {
+      const fn = (async <T = Record<string, unknown>>(
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ): Promise<T[]> => {
+        let query = strings[0];
+        const params: unknown[] = [];
+        for (let i = 0; i < values.length; i++) {
+          params.push(values[i]);
+          query += `$${params.length}${strings[i + 1]}`;
+        }
+        const res = await exec.query<T>(query, params);
+        return res.rows;
+      }) as unknown as Sql;
+      fn.query = async <T = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = [],
+      ): Promise<T[]> => {
+        const res = await exec.query<T>(text, params);
+        return res.rows;
+      };
+      fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+        profilePg!.transaction((tx) => cb(wrapProfile(tx)));
+      return fn;
+    };
+    profileSql = wrapProfile(profilePg);
+
     // Usuários e perfis
     await sql.query(
       `INSERT INTO "user" ("id", "name", "email", "emailVerified", "image", "createdAt", "updatedAt")
@@ -241,6 +277,15 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
          ($1, 'nick_alpha', 'Alpha Reviewer', 'https://cdn.example.com/avatar-alpha.png', 'user', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
          ($2, 'nick_beta', 'Beta Reviewer', NULL, 'user', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
          ($3, 'nick_admin', 'Admin Reviewer', NULL, 'admin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("userId") DO NOTHING;`,
+      [userIds[0], userIds[1], userIds[2]],
+    );
+    await profileSql.query(
+      `INSERT INTO "profile" ("userId", "nick", "displayName", "avatarUrl", "createdAt", "updatedAt")
+       VALUES
+         ($1, 'nick_alpha', 'Alpha Reviewer', 'https://cdn.example.com/avatar-alpha.png', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+         ($2, 'nick_beta', 'Beta Reviewer', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+         ($3, 'nick_admin', 'Admin Reviewer', NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT ("userId") DO NOTHING;`,
       [userIds[0], userIds[1], userIds[2]],
     );
@@ -345,7 +390,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       reason: "Teste A4 banimento ativo",
       actorId: userIds[2],
       nowMs: Date.now(),
-    });
+    }, profileSql);
     await sql.query(
       `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
        VALUES ($1, '"ignored-value"', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -371,6 +416,10 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     await sql.query(`DELETE FROM "admin_settings" WHERE "key" = ANY($1::text[]) OR "key" LIKE 'comment_ban_log:%';`, [settingKeys]);
     await sql.query(`DELETE FROM "profile" WHERE "userId" = ANY($1::text[]);`, [userIds]);
     await sql.query(`DELETE FROM "user" WHERE "id" = ANY($1::text[]);`, [userIds]);
+    if (profilePg) {
+      await profilePg.close();
+      profilePg = null;
+    }
     invalidateAdminDashboardCache("all");
   });
 
@@ -759,7 +808,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       search: "",
       page: 1,
       limit: 24,
-    });
+    }, profileSql);
 
     assert.equal(
       queries.length,
@@ -807,7 +856,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       search: "",
       page: 1,
       limit: 10,
-    });
+    }, profileSql);
     assert.equal(queries.length, 2);
     assert.equal(thumbsRes.pagination.total, thumbsRes.stats.totalThumbnails);
     assert.ok(thumbsRes.images.every((i) => i.type === "thumbnail"));
@@ -819,7 +868,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       search: "",
       page: 999,
       limit: 24,
-    });
+    }, profileSql);
     assert.equal(queries.length, 1);
     assert.equal(outOfRangeRes.images.length, 0);
 
@@ -830,7 +879,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       search: "zoltraak",
       page: 1,
       limit: 24,
-    });
+    }, profileSql);
     assert.equal(queries.length, 2);
     assert.ok(
       queries[1]!.text.includes("COUNT(*) OVER()"),
@@ -854,6 +903,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
         limit: 20,
       },
       commentsSql,
+      profileSql,
     );
 
     assert.ok(queries.length <= 4, `Esperava <= 4 queries no CORE (bans + batch users + batch anime), recebeu ${queries.length}`);
@@ -900,6 +950,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
         limit: 15,
       },
       commentsSql,
+      profileSql,
     );
     const idxC1 = reportedRes.comments.findIndex((c) => c.id === commentIds[0]);
     const idxC2 = reportedRes.comments.findIndex((c) => c.id === commentIds[1]);
@@ -920,6 +971,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
         limit: 15,
       },
       commentsSql,
+      profileSql,
     );
     assert.ok(searchAnimeRes.comments.some((c) => c.id === commentIds[1]));
     for (const q of queries) {
@@ -938,6 +990,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
         limit: 15,
       },
       commentsSql,
+      profileSql,
     );
     assert.equal(spoilerRes.comments.length, 1);
     assert.equal(spoilerRes.comments[0]?.id, commentIds[1]);

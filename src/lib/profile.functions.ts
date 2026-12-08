@@ -31,6 +31,12 @@ import {
 } from "@/lib/social-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
+  fetchProfileByUserId,
+  fetchProfileMapByUserIds,
+  fetchProfilePrivacyByUserId,
+  resolveProfileSql,
+} from "@/lib/profile-db";
+import {
   getBlockedUserIds,
   getMutualBlockedUserIds,
   hydrateProfilesFromCore,
@@ -463,25 +469,13 @@ export async function evaluateUserPrivacy(
   viewerUserId: string | null,
   preloadedProfile?: PreloadedProfilePrivacyRow,
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<EvaluatedPrivacy> {
   const isOwner = Boolean(viewerUserId && viewerUserId === ownerUserId);
 
   let profile = preloadedProfile;
   if (!profile) {
-    const rows = await sql<PreloadedProfilePrivacyRow>`
-      select
-        "accountType",
-        "allowFollowers",
-        "privacyLists",
-        "privacyFavorites",
-        "privacyHistory",
-        "privacyComments",
-        "privacyFollowers"
-      from "profile"
-      where "userId" = ${ownerUserId}
-      limit 1
-    `;
-    profile = rows[0];
+    profile = await fetchProfilePrivacyByUserId(ownerUserId, profileSqlOverride);
   }
   const accountType: AccountType =
     profile?.accountType === "private" ? "private" : "public";
@@ -687,198 +681,86 @@ type ExecuteGetProfileRefreshedRow = {
 async function queryMainUserProfileRow(
   sql: Sql,
   userId: string,
+  profileSqlOverride?: Sql,
 ): Promise<ExecuteGetProfileMainRow | undefined> {
-  try {
-    const rows = await sql<ExecuteGetProfileMainRow>`
+  const [userRows, profile] = await Promise.all([
+    sql<{
+      userName: string | null;
+      email: string | null;
+      userImage: string | null;
+      userCreatedAt: string | Date | null;
+    }>`
       select
         u."name" as "userName",
         u."email",
         u."image" as "userImage",
-        u."createdAt" as "userCreatedAt",
-        p."nick",
-        p."bio",
-        p."favorites",
-        p."displayName",
-        p."avatarUrl",
-        p."bannerUrl",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers",
-        p."createdAt",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        coalesce(p."badgeH", false) as "badgeH",
-        coalesce(p."badgeAdmin", false) as "badgeAdmin",
-        coalesce(p."badgeNexus", false) as "badgeNexus"
+        u."createdAt" as "userCreatedAt"
       from "user" u
-      left join "profile" p on p."userId" = u."id"
       where u."id" = ${userId}
       limit 1
-    `;
-    return rows[0];
-  } catch (err) {
-    if (isMissingVerifiedBlueColumnError(err)) {
-      const rows = await sql<ExecuteGetProfileMainRow>`
-        select
-          u."name" as "userName",
-          u."email",
-          u."image" as "userImage",
-          u."createdAt" as "userCreatedAt",
-          p."nick",
-          p."bio",
-          p."favorites",
-          p."displayName",
-          p."avatarUrl",
-          p."bannerUrl",
-          p."accountType",
-          p."allowFollowers",
-          p."privacyLists",
-          p."privacyFavorites",
-          p."privacyHistory",
-          p."privacyComments",
-          p."privacyFollowers",
-          p."createdAt",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          coalesce(p."badgeH", false) as "badgeH",
-          coalesce(p."badgeAdmin", false) as "badgeAdmin",
-          coalesce(p."badgeNexus", false) as "badgeNexus"
-        from "user" u
-        left join "profile" p on p."userId" = u."id"
-        where u."id" = ${userId}
-        limit 1
-      `;
-      return rows[0];
-    }
-    if (!isMissingBadgeColumnError(err)) throw err;
-    logMissingBadgeColumnWarning("executeGetProfile:main");
-    const rows = await sql<ExecuteGetProfileMainRow>`
-      select
-        u."name" as "userName",
-        u."email",
-        u."image" as "userImage",
-        u."createdAt" as "userCreatedAt",
-        p."nick",
-        p."bio",
-        p."favorites",
-        p."displayName",
-        p."avatarUrl",
-        p."bannerUrl",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers",
-        p."createdAt",
-        coalesce(p."isVerified", false) as "isVerified",
-        false as "verifiedBlue",
-        false as "badgeH",
-        false as "badgeAdmin",
-        false as "badgeNexus"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${userId}
-      limit 1
-    `;
-    return rows[0];
+    `,
+    fetchProfileByUserId(userId, profileSqlOverride),
+  ]);
+
+  const user = userRows[0];
+  if (!user && !profile) {
+    return undefined;
   }
+
+  return {
+    userName: user?.userName ?? null,
+    email: user?.email ?? null,
+    userImage: user?.userImage ?? null,
+    userCreatedAt: user?.userCreatedAt ?? null,
+    nick: profile?.nick ?? null,
+    bio: profile?.bio ?? null,
+    favorites: profile?.favorites ?? null,
+    displayName: profile?.displayName ?? null,
+    avatarUrl: profile?.avatarUrl ?? null,
+    bannerUrl: profile?.bannerUrl ?? null,
+    accountType: profile?.accountType ?? "public",
+    allowFollowers: profile?.allowFollowers ?? true,
+    privacyLists: profile?.privacyLists ?? "public",
+    privacyFavorites: profile?.privacyFavorites ?? "public",
+    privacyHistory: profile?.privacyHistory ?? "public",
+    privacyComments: profile?.privacyComments ?? "public",
+    privacyFollowers: profile?.privacyFollowers ?? "public",
+    isVerified: Boolean(profile?.isVerified),
+    verifiedBlue: Boolean(profile?.verifiedBlue),
+    badgeH: Boolean(profile?.badgeH),
+    badgeAdmin: Boolean(profile?.badgeAdmin),
+    badgeNexus: Boolean(profile?.badgeNexus),
+    createdAt: profile?.createdAt ?? null,
+  };
 }
 
 async function queryRefreshedProfileRow(
-  sql: Sql,
+  profileSql: Sql,
   userId: string,
 ): Promise<ExecuteGetProfileRefreshedRow | undefined> {
-  try {
-    const rows = await sql<ExecuteGetProfileRefreshedRow>`
-      select
-        "nick",
-        "bio",
-        "favorites",
-        "displayName",
-        "avatarUrl",
-        "bannerUrl",
-        "accountType",
-        "allowFollowers",
-        "privacyLists",
-        "privacyFavorites",
-        "privacyHistory",
-        "privacyComments",
-        "privacyFollowers",
-        "createdAt",
-        coalesce("isVerified", false) as "isVerified",
-        coalesce("verifiedBlue", false) as "verifiedBlue",
-        coalesce("badgeH", false) as "badgeH",
-        coalesce("badgeAdmin", false) as "badgeAdmin",
-        coalesce("badgeNexus", false) as "badgeNexus"
-      from "profile"
-      where "userId" = ${userId}
-      limit 1
-    `;
-    return rows[0];
-  } catch (err) {
-    if (isMissingVerifiedBlueColumnError(err)) {
-      const rows = await sql<ExecuteGetProfileRefreshedRow>`
-        select
-          "nick",
-          "bio",
-          "favorites",
-          "displayName",
-          "avatarUrl",
-          "bannerUrl",
-          "accountType",
-          "allowFollowers",
-          "privacyLists",
-          "privacyFavorites",
-          "privacyHistory",
-          "privacyComments",
-          "privacyFollowers",
-          "createdAt",
-          coalesce("isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          coalesce("badgeH", false) as "badgeH",
-          coalesce("badgeAdmin", false) as "badgeAdmin",
-          coalesce("badgeNexus", false) as "badgeNexus"
-        from "profile"
-        where "userId" = ${userId}
-        limit 1
-      `;
-      return rows[0];
-    }
-    if (!isMissingBadgeColumnError(err)) throw err;
-    logMissingBadgeColumnWarning("executeGetProfile:refreshed");
-    const rows = await sql<ExecuteGetProfileRefreshedRow>`
-      select
-        "nick",
-        "bio",
-        "favorites",
-        "displayName",
-        "avatarUrl",
-        "bannerUrl",
-        "accountType",
-        "allowFollowers",
-        "privacyLists",
-        "privacyFavorites",
-        "privacyHistory",
-        "privacyComments",
-        "privacyFollowers",
-        "createdAt",
-        coalesce("isVerified", false) as "isVerified",
-        false as "verifiedBlue",
-        false as "badgeH",
-        false as "badgeAdmin",
-        false as "badgeNexus"
-      from "profile"
-      where "userId" = ${userId}
-      limit 1
-    `;
-    return rows[0];
-  }
+  const profile = await fetchProfileByUserId(userId, profileSql);
+  if (!profile) return undefined;
+  return {
+    nick: profile.nick,
+    bio: profile.bio,
+    favorites: profile.favorites,
+    displayName: profile.displayName,
+    avatarUrl: profile.avatarUrl,
+    bannerUrl: profile.bannerUrl,
+    accountType: profile.accountType,
+    allowFollowers: profile.allowFollowers,
+    privacyLists: profile.privacyLists,
+    privacyFavorites: profile.privacyFavorites,
+    privacyHistory: profile.privacyHistory,
+    privacyComments: profile.privacyComments,
+    privacyFollowers: profile.privacyFollowers,
+    isVerified: profile.isVerified,
+    verifiedBlue: profile.verifiedBlue,
+    badgeH: profile.badgeH,
+    badgeAdmin: profile.badgeAdmin,
+    badgeNexus: profile.badgeNexus,
+    createdAt: profile.createdAt ?? null,
+  };
 }
 
 async function getSafeUserCommentCount(
@@ -901,9 +783,11 @@ export async function executeGetProfile(
   userId: string,
   socialSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<UserProfile> {
+  const profileSql = await resolveProfileSql(profileSqlOverride);
   const [initialRow, commentCount, blockedSet] = await Promise.all([
-    queryMainUserProfileRow(sql, userId),
+    queryMainUserProfileRow(sql, userId, profileSql),
     getSafeUserCommentCount(userId, commentsSqlOverride),
     getBlockedUserIds(sql, userId),
   ]);
@@ -926,15 +810,15 @@ export async function executeGetProfile(
 
   let row = initialRow;
 
-  // Auto-provisionamento seguro e idempotente para contas existentes sem perfil ou sem nick
+  // Auto-provisionamento seguro e idempotente para contas existentes sem perfil ou sem nick no banco PROFILE
   if (!row?.nick) {
-    await ensureUserProfile(sql, {
+    await ensureUserProfile(profileSql, {
       id: userId,
       name: row?.userName,
       image: row?.userImage,
     });
 
-    const refreshed = await queryRefreshedProfileRow(sql, userId);
+    const refreshed = await queryRefreshedProfileRow(profileSql, userId);
     if (refreshed) {
       row = {
         userName: row?.userName ?? null,
@@ -1017,235 +901,263 @@ type PublicProfileLookupRow = {
   privacyFollowers: string | null;
 };
 
+function buildPublicProfileLookupRow(
+  user: {
+    id: string;
+    name: string | null;
+    image: string | null;
+    createdAt: string | Date | null;
+  },
+  profile: Awaited<ReturnType<typeof fetchProfileByUserId>> | undefined,
+): PublicProfileLookupRow {
+  const cleanAvatar = profile?.avatarUrl?.trim() || "";
+  const cleanUserImage = user.image?.trim() || "";
+  const cleanBanner = profile?.bannerUrl?.trim() || "";
+  return {
+    userId: user.id,
+    userName: user.name,
+    userImage: user.image,
+    name: profile?.displayName ?? user.name ?? null,
+    nick: profile?.nick ?? null,
+    bio: profile?.bio ?? null,
+    image: cleanAvatar || cleanUserImage || null,
+    bannerUrl: cleanBanner || null,
+    isVerified: Boolean(profile?.isVerified),
+    verifiedBlue: Boolean(profile?.verifiedBlue),
+    badgeH: Boolean(profile?.badgeH),
+    badgeAdmin: Boolean(profile?.badgeAdmin),
+    badgeNexus: Boolean(profile?.badgeNexus),
+    userCreatedAt: user.createdAt,
+    profileCreatedAt: profile?.createdAt ?? null,
+    accountType: profile?.accountType ?? "public",
+    allowFollowers: profile?.allowFollowers ?? true,
+    privacyLists: profile?.privacyLists ?? "public",
+    privacyFavorites: profile?.privacyFavorites ?? "public",
+    privacyHistory: profile?.privacyHistory ?? "public",
+    privacyComments: profile?.privacyComments ?? "public",
+    privacyFollowers: profile?.privacyFollowers ?? "public",
+  };
+}
+
 async function queryPublicProfileByNick(
   sql: Sql,
   nick: string,
+  profileSqlOverride?: Sql,
 ): Promise<PublicProfileLookupRow | undefined> {
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  let profileRow:
+    | {
+        userId: string;
+        nick: string | null;
+        bio: string | null;
+        favorites: string | null;
+        displayName: string | null;
+        avatarUrl: string | null;
+        bannerUrl: string | null;
+        accountType: string | null;
+        allowFollowers: boolean | null;
+        privacyLists: string | null;
+        privacyFavorites: string | null;
+        privacyHistory: string | null;
+        privacyComments: string | null;
+        privacyFollowers: string | null;
+        isVerified: boolean | null;
+        verifiedBlue: boolean | null;
+        badgeH: boolean | null;
+        badgeAdmin: boolean | null;
+        badgeNexus: boolean | null;
+        createdAt: string | Date | null;
+      }
+    | undefined;
+
   try {
-    const rows = await sql<PublicProfileLookupRow>`
+    const rows = await profileSql<NonNullable<typeof profileRow>>`
       select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        coalesce(p."badgeH", false) as "badgeH",
-        coalesce(p."badgeAdmin", false) as "badgeAdmin",
-        coalesce(p."badgeNexus", false) as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "profile" p
-      inner join "user" u on u."id" = p."userId"
-      where lower(p."nick") = ${nick}
+        "userId",
+        "nick",
+        "bio",
+        "favorites",
+        "displayName",
+        "avatarUrl",
+        "bannerUrl",
+        "accountType",
+        "allowFollowers",
+        "privacyLists",
+        "privacyFavorites",
+        "privacyHistory",
+        "privacyComments",
+        "privacyFollowers",
+        coalesce("isVerified", false) as "isVerified",
+        coalesce("verifiedBlue", false) as "verifiedBlue",
+        coalesce("badgeH", false) as "badgeH",
+        coalesce("badgeAdmin", false) as "badgeAdmin",
+        coalesce("badgeNexus", false) as "badgeNexus",
+        "createdAt"
+      from "profile"
+      where lower("nick") = ${nick}
       limit 1
     `;
-    return rows[0];
+    profileRow = rows[0];
   } catch (err) {
     if (isMissingVerifiedBlueColumnError(err)) {
-      const rows = await sql<PublicProfileLookupRow>`
+      const rows = await profileSql<NonNullable<typeof profileRow>>`
         select
-          u."id" as "userId",
-          u."name" as "userName",
-          u."image" as "userImage",
-          coalesce(p."displayName", u."name") as "name",
-          p."nick",
-          p."bio",
-          coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-          nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-          coalesce(p."isVerified", false) as "isVerified",
+          "userId",
+          "nick",
+          "bio",
+          "favorites",
+          "displayName",
+          "avatarUrl",
+          "bannerUrl",
+          "accountType",
+          "allowFollowers",
+          "privacyLists",
+          "privacyFavorites",
+          "privacyHistory",
+          "privacyComments",
+          "privacyFollowers",
+          coalesce("isVerified", false) as "isVerified",
           false as "verifiedBlue",
-          coalesce(p."badgeH", false) as "badgeH",
-          coalesce(p."badgeAdmin", false) as "badgeAdmin",
-          coalesce(p."badgeNexus", false) as "badgeNexus",
-          u."createdAt" as "userCreatedAt",
-          p."createdAt" as "profileCreatedAt",
-          p."accountType",
-          p."allowFollowers",
-          p."privacyLists",
-          p."privacyFavorites",
-          p."privacyHistory",
-          p."privacyComments",
-          p."privacyFollowers"
-        from "profile" p
-        inner join "user" u on u."id" = p."userId"
-        where lower(p."nick") = ${nick}
+          coalesce("badgeH", false) as "badgeH",
+          coalesce("badgeAdmin", false) as "badgeAdmin",
+          coalesce("badgeNexus", false) as "badgeNexus",
+          "createdAt"
+        from "profile"
+        where lower("nick") = ${nick}
         limit 1
       `;
-      return rows[0];
+      profileRow = rows[0];
+    } else if (isMissingBadgeColumnError(err)) {
+      logMissingBadgeColumnWarning("resolvePublicProfileRow:byNick");
+      const rows = await profileSql<NonNullable<typeof profileRow>>`
+        select
+          "userId",
+          "nick",
+          "bio",
+          "favorites",
+          "displayName",
+          "avatarUrl",
+          "bannerUrl",
+          "accountType",
+          "allowFollowers",
+          "privacyLists",
+          "privacyFavorites",
+          "privacyHistory",
+          "privacyComments",
+          "privacyFollowers",
+          coalesce("isVerified", false) as "isVerified",
+          false as "verifiedBlue",
+          false as "badgeH",
+          false as "badgeAdmin",
+          false as "badgeNexus",
+          "createdAt"
+        from "profile"
+        where lower("nick") = ${nick}
+        limit 1
+      `;
+      profileRow = rows[0];
+    } else {
+      throw err;
     }
-    if (!isMissingBadgeColumnError(err)) throw err;
-    logMissingBadgeColumnWarning("resolvePublicProfileRow:byNick");
-    const rows = await sql<PublicProfileLookupRow>`
-      select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        false as "verifiedBlue",
-        false as "badgeH",
-        false as "badgeAdmin",
-        false as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "profile" p
-      inner join "user" u on u."id" = p."userId"
-      where lower(p."nick") = ${nick}
-      limit 1
-    `;
-    return rows[0];
   }
+
+  if (!profileRow) {
+    return undefined;
+  }
+
+  const userRows = await sql<{
+    id: string;
+    name: string | null;
+    image: string | null;
+    createdAt: string | Date | null;
+  }>`
+    select "id", "name", "image", "createdAt"
+    from "user"
+    where "id" = ${profileRow.userId}
+    limit 1
+  `;
+  const user = userRows[0];
+  if (!user) {
+    return undefined;
+  }
+
+  return buildPublicProfileLookupRow(user, {
+    userId: profileRow.userId,
+    nick: profileRow.nick,
+    displayName: profileRow.displayName,
+    bio: profileRow.bio,
+    favorites: profileRow.favorites,
+    avatarUrl: profileRow.avatarUrl,
+    bannerUrl: profileRow.bannerUrl,
+    accountType: profileRow.accountType === "private" ? "private" : "public",
+    allowFollowers: profileRow.allowFollowers !== false,
+    privacyLists: (profileRow.privacyLists as SectionPrivacyLevel) || "public",
+    privacyFavorites: (profileRow.privacyFavorites as SectionPrivacyLevel) || "public",
+    privacyHistory: (profileRow.privacyHistory as SectionPrivacyLevel) || "public",
+    privacyComments: (profileRow.privacyComments as SectionPrivacyLevel) || "public",
+    privacyFollowers: (profileRow.privacyFollowers as SectionPrivacyLevel) || "public",
+    isVerified: Boolean(profileRow.isVerified),
+    verifiedBlue: Boolean(profileRow.verifiedBlue),
+    badgeH: Boolean(profileRow.badgeH),
+    badgeAdmin: Boolean(profileRow.badgeAdmin),
+    badgeNexus: Boolean(profileRow.badgeNexus),
+    createdAt: profileRow.createdAt,
+  });
 }
 
 async function queryPublicProfileByUserId(
   sql: Sql,
   targetUserId: string,
+  profileSqlOverride?: Sql,
 ): Promise<PublicProfileLookupRow | undefined> {
-  try {
-    const rows = await sql<PublicProfileLookupRow>`
-      select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        coalesce(p."verifiedBlue", false) as "verifiedBlue",
-        coalesce(p."badgeH", false) as "badgeH",
-        coalesce(p."badgeAdmin", false) as "badgeAdmin",
-        coalesce(p."badgeNexus", false) as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${targetUserId}
+  const [userRows, profile] = await Promise.all([
+    sql<{
+      id: string;
+      name: string | null;
+      image: string | null;
+      createdAt: string | Date | null;
+    }>`
+      select "id", "name", "image", "createdAt"
+      from "user"
+      where "id" = ${targetUserId}
       limit 1
-    `;
-    return rows[0];
-  } catch (err) {
-    if (isMissingVerifiedBlueColumnError(err)) {
-      const rows = await sql<PublicProfileLookupRow>`
-        select
-          u."id" as "userId",
-          u."name" as "userName",
-          u."image" as "userImage",
-          coalesce(p."displayName", u."name") as "name",
-          p."nick",
-          p."bio",
-          coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-          nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-          coalesce(p."isVerified", false) as "isVerified",
-          false as "verifiedBlue",
-          coalesce(p."badgeH", false) as "badgeH",
-          coalesce(p."badgeAdmin", false) as "badgeAdmin",
-          coalesce(p."badgeNexus", false) as "badgeNexus",
-          u."createdAt" as "userCreatedAt",
-          p."createdAt" as "profileCreatedAt",
-          p."accountType",
-          p."allowFollowers",
-          p."privacyLists",
-          p."privacyFavorites",
-          p."privacyHistory",
-          p."privacyComments",
-          p."privacyFollowers"
-        from "user" u
-        left join "profile" p on p."userId" = u."id"
-        where u."id" = ${targetUserId}
-        limit 1
-      `;
-      return rows[0];
-    }
-    if (!isMissingBadgeColumnError(err)) throw err;
-    logMissingBadgeColumnWarning("resolvePublicProfileRow:byUserId");
-    const rows = await sql<PublicProfileLookupRow>`
-      select
-        u."id" as "userId",
-        u."name" as "userName",
-        u."image" as "userImage",
-        coalesce(p."displayName", u."name") as "name",
-        p."nick",
-        p."bio",
-        coalesce(nullif(trim(p."avatarUrl"), ''), nullif(trim(u."image"), '')) as "image",
-        nullif(trim(p."bannerUrl"), '') as "bannerUrl",
-        coalesce(p."isVerified", false) as "isVerified",
-        false as "verifiedBlue",
-        false as "badgeH",
-        false as "badgeAdmin",
-        false as "badgeNexus",
-        u."createdAt" as "userCreatedAt",
-        p."createdAt" as "profileCreatedAt",
-        p."accountType",
-        p."allowFollowers",
-        p."privacyLists",
-        p."privacyFavorites",
-        p."privacyHistory",
-        p."privacyComments",
-        p."privacyFollowers"
-      from "user" u
-      left join "profile" p on p."userId" = u."id"
-      where u."id" = ${targetUserId}
-      limit 1
-    `;
-    return rows[0];
+    `,
+    fetchProfileByUserId(targetUserId, profileSqlOverride),
+  ]);
+
+  const user = userRows[0];
+  if (!user) {
+    return undefined;
   }
+
+  return buildPublicProfileLookupRow(user, profile);
 }
 
 async function resolvePublicProfileRow(
   sql: Sql,
   rawNick: unknown,
+  profileSqlOverride?: Sql,
 ): Promise<PublicProfileLookupRow> {
   const nick = normalizeNick(rawNick);
   if (!nick) {
     throw new Error("Nick não informado.");
   }
 
+  const profileSql = await resolveProfileSql(profileSqlOverride);
   const rawInput =
     typeof rawNick === "string" ? rawNick.trim().replace(/^@+/, "") : "";
 
-  // 1. Busca prioritária por nick utilizando diretamente o índice "profile_nick_unique_idx" em lower("nick")
-  let row = await queryPublicProfileByNick(sql, nick);
+  // 1. Busca prioritária por nick utilizando o índice "profile_nick_unique_idx" no banco PROFILE
+  let row = await queryPublicProfileByNick(sql, nick, profileSql);
 
-  // 2. Se não encontrado por nick, buscar por ID exato utilizando a chave primária de "user" (Index Scan direto)
+  // 2. Se não encontrado por nick, buscar por ID exato na tabela "user" (CORE) + PROFILE
   if (!row && rawInput) {
-    row = await queryPublicProfileByUserId(sql, rawInput);
+    row = await queryPublicProfileByUserId(sql, rawInput, profileSql);
   }
 
   // 3. Fallback adicional para IDs normalizados caso rawInput divirja
   if (!row && nick && nick !== rawInput) {
-    row = await queryPublicProfileByUserId(sql, nick);
+    row = await queryPublicProfileByUserId(sql, nick, profileSql);
   }
 
   if (!row) {
@@ -1253,7 +1165,7 @@ async function resolvePublicProfileRow(
   }
 
   if (!row.nick || row.nick === "usuario") {
-    const provisioned = await ensureUserProfile(sql, {
+    const provisioned = await ensureUserProfile(profileSql, {
       id: row.userId,
       name: row.userName || row.name,
       image: row.userImage || row.image,
@@ -1350,8 +1262,10 @@ export async function executeGetPublicProfile(
   rawNick: unknown,
   viewerUserId: string | null,
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
 ): Promise<PublicUserProfile> {
-  const row = await resolvePublicProfileRow(sql, rawNick);
+  const row = await resolvePublicProfileRow(sql, rawNick, profileSqlOverride);
 
   // Avaliação estrita de privacidade no servidor reutilizando os campos já carregados
   const privacy = await evaluateUserPrivacy(
@@ -1360,6 +1274,7 @@ export async function executeGetPublicProfile(
     viewerUserId,
     row,
     socialSqlOverride,
+    profileSqlOverride,
   );
 
   const checkPending = Boolean(
@@ -1397,7 +1312,9 @@ export async function executeGetPublicProfile(
           else null
         end as "viewerRole"
     `,
-    privacy.canViewComments ? getSafeUserCommentCount(row.userId) : Promise.resolve(0),
+    privacy.canViewComments
+      ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
+      : Promise.resolve(0),
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
   ]);
 
@@ -1478,14 +1395,17 @@ export async function executeGetPublicProfileBundle(
   rawNick: unknown,
   viewerUserId: string | null,
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
 ): Promise<PublicProfileBundle> {
-  const row = await resolvePublicProfileRow(sql, rawNick);
+  const row = await resolvePublicProfileRow(sql, rawNick, profileSqlOverride);
   const privacy = await evaluateUserPrivacy(
     sql,
     row.userId,
     viewerUserId,
     row,
     socialSqlOverride,
+    profileSqlOverride,
   );
 
   if (privacy.isOwner) {
@@ -1545,7 +1465,9 @@ export async function executeGetPublicProfileBundle(
           else null
         end as "viewerRole"
     `,
-    privacy.canViewComments ? getSafeUserCommentCount(row.userId) : Promise.resolve(0),
+    privacy.canViewComments
+      ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
+      : Promise.resolve(0),
     getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
       ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
@@ -1626,7 +1548,7 @@ export async function executeGetPublicProfileBundle(
     profile: buildPublicUserProfile({
       row,
       privacy,
-      commentCount: Number(meta?.commentCount ?? "0"),
+      commentCount: Number(bundleCommentCount ?? 0),
       followersCount,
       followingCount,
       hasPendingRequest: !privacy.isBlocked && hasPendingRequest,
@@ -1668,6 +1590,9 @@ export const getPublicProfileBundle = createServerFn({
 export async function executeGetAccountProfileBundle(
   sql: Sql,
   userId: string,
+  socialSqlOverride?: Sql,
+  commentsSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<AccountProfileBundle> {
   const cleanUserId = (userId || "").trim();
   if (!cleanUserId) {
@@ -1676,8 +1601,14 @@ export async function executeGetAccountProfileBundle(
 
   const [profileSettled, requestsSettled, trackingSettled, favoritesSettled] =
     await Promise.allSettled([
-      executeGetProfile(sql, cleanUserId),
-      executeGetReceivedFollowRequestsCount(sql, cleanUserId),
+      executeGetProfile(
+        sql,
+        cleanUserId,
+        socialSqlOverride,
+        commentsSqlOverride,
+        profileSqlOverride,
+      ),
+      executeGetReceivedFollowRequestsCount(sql, cleanUserId, socialSqlOverride),
       executeGetMyTrackingStatsSummary(sql, cleanUserId),
       executeGetMyProfileFavorites(sql, cleanUserId, {}),
     ]);
@@ -1759,6 +1690,7 @@ export async function executeGetProfileFollowers(
   currentUserId: string | null,
   options?: { page?: number; limit?: number },
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<PaginatedProfileUsers> {
   if (!currentUserId) {
     return {
@@ -1800,10 +1732,10 @@ export async function executeGetProfileFollowers(
 
   const followerIds = followerRows.map((r) => r.followerId);
 
-  // 3. CORE: Hidratar perfis cadastrais
+  // 3. CORE + PROFILE: Hidratar perfis cadastrais e identidade visual
   // 4. SOCIAL: Verificar se o usuário segue de volta ou possui solicitação
   const [profilesMap, followingSet, pendingReqSet] = await Promise.all([
-    hydrateProfilesFromCore(sql, followerIds),
+    hydrateProfilesFromCore(sql, followerIds, profileSqlOverride),
     socialFilterFollowingSet(socialSql, currentUserId, followerIds),
     socialFilterPendingRequestsSet(socialSql, currentUserId, followerIds),
   ]);
@@ -1859,6 +1791,7 @@ export async function executeGetProfileFollowing(
   currentUserId: string | null,
   options?: { page?: number; limit?: number },
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<PaginatedProfileUsers> {
   if (!currentUserId) {
     return {
@@ -1900,10 +1833,10 @@ export async function executeGetProfileFollowing(
 
   const followingIds = followingRows.map((r) => r.followingId);
 
-  // 3. CORE: Hidratar perfis cadastrais
+  // 3. CORE + PROFILE: Hidratar perfis cadastrais e identidade visual
   // 4. SOCIAL: Verificar se esses usuários seguem de volta o visitante
   const [profilesMap, followsViewerSet] = await Promise.all([
-    hydrateProfilesFromCore(sql, followingIds),
+    hydrateProfilesFromCore(sql, followingIds, profileSqlOverride),
     socialFilterFollowersSet(socialSql, currentUserId, followingIds),
   ]);
 
@@ -2717,6 +2650,7 @@ export async function executeGetPublicProfileFollowers(
   viewerUserId: string | null,
   options?: { page?: number; limit?: number },
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ) {
   const privacy = await evaluateUserPrivacy(
     sql,
@@ -2724,6 +2658,7 @@ export async function executeGetPublicProfileFollowers(
     viewerUserId,
     undefined,
     socialSqlOverride,
+    profileSqlOverride,
   );
   if (!privacy.canViewFollowers) {
     throw new Error("A lista de seguidores deste perfil é privada.");
@@ -2761,10 +2696,10 @@ export async function executeGetPublicProfileFollowers(
 
   const followerIds = followerRows.map((r) => r.followerId);
 
-  // 3. CORE: Hidratar perfis cadastrais
+  // 3. CORE + PROFILE: Hidratar perfis cadastrais
   // 4. SOCIAL: Relações com o visitante
   const [profilesMap, followingSet, pendingReqSet, followsViewerSet] = await Promise.all([
-    hydrateProfilesFromCore(sql, followerIds),
+    hydrateProfilesFromCore(sql, followerIds, profileSqlOverride),
     viewerUserId
       ? socialFilterFollowingSet(socialSql, viewerUserId, followerIds)
       : Promise.resolve(new Set<string>()),
@@ -2839,6 +2774,7 @@ export async function executeGetPublicProfileFollowing(
   viewerUserId: string | null,
   options?: { page?: number; limit?: number },
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ) {
   const privacy = await evaluateUserPrivacy(
     sql,
@@ -2846,6 +2782,7 @@ export async function executeGetPublicProfileFollowing(
     viewerUserId,
     undefined,
     socialSqlOverride,
+    profileSqlOverride,
   );
   if (!privacy.canViewFollowers) {
     throw new Error("A lista de seguidos deste perfil é privada.");
@@ -2883,11 +2820,11 @@ export async function executeGetPublicProfileFollowing(
 
   const followingIds = followingRows.map((r) => r.followingId);
 
-  // 3. CORE: Hidratar perfis
+  // 3. CORE + PROFILE: Hidratar perfis
   // 4. SOCIAL: Relações com o visitante e target
   const [profilesMap, followingSet, pendingReqSet, followsOpenProfileSet, followsViewerSet] =
     await Promise.all([
-      hydrateProfilesFromCore(sql, followingIds),
+      hydrateProfilesFromCore(sql, followingIds, profileSqlOverride),
       viewerUserId
         ? socialFilterFollowingSet(socialSql, viewerUserId, followingIds)
         : Promise.resolve(new Set<string>()),
@@ -2986,6 +2923,360 @@ export const updateProfileInputSchema = z.object({
 
 export type UpdateProfileInput = z.infer<typeof updateProfileInputSchema>;
 
+export async function executeUpdateProfile(
+  sql: Sql,
+  userId: string,
+  data: UpdateProfileInput,
+  options?: {
+    profileSqlOverride?: Sql;
+    socialSqlOverride?: Sql;
+    commentsSqlOverride?: Sql;
+  },
+): Promise<UserProfile> {
+  const profileSql = await resolveProfileSql(options?.profileSqlOverride);
+
+  // 1. Obter perfil (PROFILE) e usuário (CORE) existentes para preservar campos não modificados
+  const [profileRows, userRows] = await Promise.all([
+    profileSql<{
+      nick: string | null;
+      bio: string | null;
+      favorites: string | null;
+      displayName: string | null;
+      avatarUrl: string | null;
+      bannerUrl: string | null;
+      accountType: string | null;
+      allowFollowers: boolean | null;
+      privacyLists: string | null;
+      privacyFavorites: string | null;
+      privacyHistory: string | null;
+      privacyComments: string | null;
+      privacyFollowers: string | null;
+    }>`
+      select
+        "nick",
+        "bio",
+        "favorites",
+        "displayName",
+        "avatarUrl",
+        "bannerUrl",
+        "accountType",
+        "allowFollowers",
+        "privacyLists",
+        "privacyFavorites",
+        "privacyHistory",
+        "privacyComments",
+        "privacyFollowers"
+      from "profile"
+      where "userId" = ${userId}
+      limit 1
+    `,
+    sql<{
+      name: string | null;
+      email: string | null;
+      image: string | null;
+    }>`
+      select "name", "email", "image"
+      from "user"
+      where "id" = ${userId}
+      limit 1
+    `,
+  ]);
+
+  const existingProfile = profileRows[0];
+  const existingUser = userRows[0];
+
+  // 2. Resolver Name (Nome de exibição):
+  // Preserva se não informado ou se for string vazia; atualiza se válido
+  let finalName = existingProfile?.displayName || existingUser?.name || "";
+  if (typeof data.name === "string") {
+    const trimmed = data.name.trim();
+    if (trimmed.length > 0) {
+      finalName = trimmed.slice(0, 50);
+    }
+  }
+
+  // 3. Resolver Nick / Username:
+  let finalNick = existingProfile?.nick || "";
+  if (typeof data.nick === "string") {
+    const normalized = normalizeNick(data.nick);
+    if (normalized.length > 0) {
+      if (!isValidNick(normalized)) {
+        throw new Error(
+          "O Username deve ter entre 3 e 30 caracteres e usar apenas letras, números ou _.",
+        );
+      }
+
+      // Verificar se outro usuário já utiliza esse nick no banco PROFILE
+      const conflict = await profileSql<{ userId: string }>`
+        select "userId"
+        from "profile"
+        where lower("nick") = lower(${normalized})
+          and "userId" <> ${userId}
+        limit 1
+      `;
+
+      if (conflict.length > 0) {
+        throw new Error(
+          "Esse Username (@handle) já está em uso por outro usuário.",
+        );
+      }
+
+      finalNick = normalized;
+    }
+  }
+
+  if (!finalNick) {
+    throw new Error("O Username é obrigatório.");
+  }
+
+  // 4. Resolver Bio:
+  let finalBio = existingProfile?.bio || "";
+  if (data.bio !== undefined) {
+    finalBio =
+      typeof data.bio === "string" ? data.bio.trim().slice(0, 500) : "";
+  }
+
+  // 5. Resolver Favorites / Tags:
+  let finalFavorites = parseFavorites(existingProfile?.favorites);
+  if (data.favorites !== undefined && Array.isArray(data.favorites)) {
+    finalFavorites = data.favorites
+      .map((item) => String(item).trim().slice(0, 100))
+      .filter(Boolean)
+      .slice(0, 20);
+  }
+
+  // 6. Resolver Avatar (image):
+  const currentProfileAvatar =
+    typeof existingProfile?.avatarUrl === "string" &&
+    existingProfile.avatarUrl.trim() !== ""
+      ? existingProfile.avatarUrl.trim()
+      : null;
+  const currentUserAvatar =
+    typeof existingUser?.image === "string" &&
+    existingUser.image.trim() !== ""
+      ? existingUser.image.trim()
+      : null;
+  let finalAvatar: string | null =
+    currentProfileAvatar ?? currentUserAvatar ?? null;
+  if (data.image !== undefined) {
+    if (
+      data.image === null ||
+      (typeof data.image === "string" && data.image.trim() === "")
+    ) {
+      finalAvatar = null;
+    } else if (typeof data.image === "string") {
+      const trimmed = data.image.trim();
+      if (trimmed.startsWith("blob:")) {
+        throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
+      }
+      if (trimmed.startsWith("data:") && trimmed.length > 2048) {
+        throw new Error("Imagens em Base64 não podem ser gravadas diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+      }
+      finalAvatar = trimmed;
+    }
+  }
+
+  // 7. Resolver Banner (bannerUrl):
+  const currentProfileBanner =
+    typeof existingProfile?.bannerUrl === "string" &&
+    existingProfile.bannerUrl.trim() !== ""
+      ? existingProfile.bannerUrl.trim()
+      : null;
+  let finalBanner: string | null = currentProfileBanner;
+  if (data.bannerUrl !== undefined) {
+    if (
+      data.bannerUrl === null ||
+      (typeof data.bannerUrl === "string" && data.bannerUrl.trim() === "")
+    ) {
+      finalBanner = null;
+    } else if (typeof data.bannerUrl === "string") {
+      const trimmed = data.bannerUrl.trim();
+      if (trimmed.startsWith("blob:")) {
+        throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
+      }
+      if (trimmed.startsWith("data:") && trimmed.length > 2048) {
+        throw new Error("Banners em Base64 não podem ser gravados diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+      }
+      finalBanner = trimmed;
+    }
+  }
+
+  // 8. Resolver Configurações de Privacidade
+  let finalAccountType: AccountType =
+    existingProfile?.accountType === "private" ? "private" : "public";
+  if (data.accountType !== undefined) {
+    finalAccountType = data.accountType;
+  }
+
+  let finalAllowFollowers: boolean = existingProfile?.allowFollowers ?? true;
+  if (data.allowFollowers !== undefined) {
+    finalAllowFollowers = Boolean(data.allowFollowers);
+  }
+
+  let finalPrivacyLists: SectionPrivacyLevel =
+    (existingProfile?.privacyLists as SectionPrivacyLevel) || "public";
+  if (data.privacyLists !== undefined) {
+    finalPrivacyLists = data.privacyLists;
+  }
+
+  let finalPrivacyFavorites: SectionPrivacyLevel =
+    (existingProfile?.privacyFavorites as SectionPrivacyLevel) || "public";
+  if (data.privacyFavorites !== undefined) {
+    finalPrivacyFavorites = data.privacyFavorites;
+  }
+
+  let finalPrivacyHistory: SectionPrivacyLevel =
+    (existingProfile?.privacyHistory as SectionPrivacyLevel) || "public";
+  if (data.privacyHistory !== undefined) {
+    finalPrivacyHistory = data.privacyHistory;
+  }
+
+  let finalPrivacyComments: SectionPrivacyLevel =
+    (existingProfile?.privacyComments as SectionPrivacyLevel) || "public";
+  if (data.privacyComments !== undefined) {
+    finalPrivacyComments = data.privacyComments;
+  }
+
+  let finalPrivacyFollowers: SectionPrivacyLevel =
+    (existingProfile?.privacyFollowers as SectionPrivacyLevel) || "public";
+  if (data.privacyFollowers !== undefined) {
+    finalPrivacyFollowers = data.privacyFollowers;
+  }
+
+  // 9. Sincronizar na tabela "user" (CORE / Better Auth) para consistência no sistema
+  await sql`
+    update "user"
+    set
+      "name" = ${finalName || "Membro"},
+      "image" = ${finalAvatar},
+      "updatedAt" = CURRENT_TIMESTAMP
+    where "id" = ${userId}
+  `;
+
+  // 10. Salvar na tabela "profile" do banco PROFILE com upsert no userId autenticado
+  await profileSql`
+    insert into "profile" (
+      "userId",
+      "nick",
+      "bio",
+      "favorites",
+      "displayName",
+      "avatarUrl",
+      "bannerUrl",
+      "accountType",
+      "allowFollowers",
+      "privacyLists",
+      "privacyFavorites",
+      "privacyHistory",
+      "privacyComments",
+      "privacyFollowers"
+    )
+    values (
+      ${userId},
+      ${finalNick},
+      ${finalBio},
+      ${JSON.stringify(finalFavorites)},
+      ${finalName},
+      ${finalAvatar},
+      ${finalBanner},
+      ${finalAccountType},
+      ${finalAllowFollowers},
+      ${finalPrivacyLists},
+      ${finalPrivacyFavorites},
+      ${finalPrivacyHistory},
+      ${finalPrivacyComments},
+      ${finalPrivacyFollowers}
+    )
+    on conflict ("userId")
+    do update set
+      "nick" = excluded."nick",
+      "bio" = excluded."bio",
+      "favorites" = excluded."favorites",
+      "displayName" = excluded."displayName",
+      "avatarUrl" = excluded."avatarUrl",
+      "bannerUrl" = excluded."bannerUrl",
+      "accountType" = excluded."accountType",
+      "allowFollowers" = excluded."allowFollowers",
+      "privacyLists" = excluded."privacyLists",
+      "privacyFavorites" = excluded."privacyFavorites",
+      "privacyHistory" = excluded."privacyHistory",
+      "privacyComments" = excluded."privacyComments",
+      "privacyFollowers" = excluded."privacyFollowers",
+      "updatedAt" = CURRENT_TIMESTAMP
+  `;
+
+  const replacedMediaUrls = Array.from(
+    new Set(
+      [
+        currentProfileAvatar && currentProfileAvatar !== finalAvatar
+          ? currentProfileAvatar
+          : null,
+        currentUserAvatar && currentUserAvatar !== finalAvatar
+          ? currentUserAvatar
+          : null,
+        currentProfileBanner && currentProfileBanner !== finalBanner
+          ? currentProfileBanner
+          : null,
+      ].filter((u): u is string => Boolean(u)),
+    ),
+  );
+  if (replacedMediaUrls.length > 0) {
+    try {
+      const { deleteUnreferencedBlobsSafely } = await import(
+        "@/lib/storage/blob-cleanup.server"
+      );
+      await deleteUnreferencedBlobsSafely(replacedMediaUrls, {
+        sql,
+        profileSql,
+        reason: "profile_update",
+      });
+    } catch {
+      // fail-open: falha na limpeza do Blob nunca bloqueia o salvamento do perfil
+    }
+  }
+
+  const [commentCount, blockedSet] = await Promise.all([
+    getSafeUserCommentCount(userId, options?.commentsSqlOverride),
+    getBlockedUserIds(sql, userId),
+  ]);
+
+  let followersCount = 0;
+  let followingCount = 0;
+  try {
+    const socialSql = options?.socialSqlOverride ?? (await getSocialSql());
+    const blockedList = Array.from(blockedSet);
+    const [fCount, ingCount] = await Promise.all([
+      socialCountFollowers(socialSql, userId, blockedList),
+      socialCountFollowing(socialSql, userId, blockedList),
+    ]);
+    followersCount = fCount;
+    followingCount = ingCount;
+  } catch {
+    // Fail-open
+  }
+
+  return {
+    userId,
+    name: finalName,
+    email: existingUser?.email ?? "",
+    image: finalAvatar,
+    bannerUrl: finalBanner,
+    nick: finalNick,
+    bio: finalBio,
+    favorites: finalFavorites,
+    commentCount,
+    followersCount,
+    followingCount,
+    accountType: finalAccountType,
+    allowFollowers: finalAllowFollowers,
+    privacyLists: finalPrivacyLists,
+    privacyFavorites: finalPrivacyFavorites,
+    privacyHistory: finalPrivacyHistory,
+    privacyComments: finalPrivacyComments,
+    privacyFollowers: finalPrivacyFollowers,
+  } satisfies UserProfile;
+}
+
 export const updateProfile =
   createServerFn({
     method: "POST",
@@ -2994,345 +3285,7 @@ export const updateProfile =
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
     .handler(async ({ context, data }) => {
       const sql = await getSql();
-
-      // 1. Obter perfil e usuário existentes para preservar campos não modificados
-      const profileRows = await sql<{
-        nick: string | null;
-        bio: string | null;
-        favorites: string | null;
-        displayName: string | null;
-        avatarUrl: string | null;
-        bannerUrl: string | null;
-        accountType: string | null;
-        allowFollowers: boolean | null;
-        privacyLists: string | null;
-        privacyFavorites: string | null;
-        privacyHistory: string | null;
-        privacyComments: string | null;
-        privacyFollowers: string | null;
-      }>`
-        select
-          "nick",
-          "bio",
-          "favorites",
-          "displayName",
-          "avatarUrl",
-          "bannerUrl",
-          "accountType",
-          "allowFollowers",
-          "privacyLists",
-          "privacyFavorites",
-          "privacyHistory",
-          "privacyComments",
-          "privacyFollowers"
-        from "profile"
-        where "userId" = ${context.userId}
-        limit 1
-      `;
-
-      const userRows = await sql<{
-        name: string | null;
-        email: string | null;
-        image: string | null;
-      }>`
-        select "name", "email", "image"
-        from "user"
-        where "id" = ${context.userId}
-        limit 1
-      `;
-
-      const existingProfile = profileRows[0];
-      const existingUser = userRows[0];
-
-      // 2. Resolver Name (Nome de exibição):
-      // Preserva se não informado ou se for string vazia; atualiza se válido
-      let finalName = existingProfile?.displayName || existingUser?.name || "";
-      if (typeof data.name === "string") {
-        const trimmed = data.name.trim();
-        if (trimmed.length > 0) {
-          finalName = trimmed.slice(0, 50);
-        }
-      }
-
-      // 3. Resolver Nick / Username:
-      let finalNick = existingProfile?.nick || "";
-      if (typeof data.nick === "string") {
-        const normalized = normalizeNick(data.nick);
-        if (normalized.length > 0) {
-          if (!isValidNick(normalized)) {
-            throw new Error(
-              "O Username deve ter entre 3 e 30 caracteres e usar apenas letras, números ou _.",
-            );
-          }
-
-          // Verificar se outro usuário já utiliza esse nick
-          const conflict = await sql<{ userId: string }>`
-            select "userId"
-            from "profile"
-            where lower("nick") = lower(${normalized})
-              and "userId" <> ${context.userId}
-            limit 1
-          `;
-
-          if (conflict.length > 0) {
-            throw new Error(
-              "Esse Username (@handle) já está em uso por outro usuário.",
-            );
-          }
-
-          finalNick = normalized;
-        }
-      }
-
-      if (!finalNick) {
-        throw new Error("O Username é obrigatório.");
-      }
-
-      // 4. Resolver Bio:
-      let finalBio = existingProfile?.bio || "";
-      if (data.bio !== undefined) {
-        finalBio =
-          typeof data.bio === "string" ? data.bio.trim().slice(0, 500) : "";
-      }
-
-      // 5. Resolver Favorites / Tags:
-      let finalFavorites = parseFavorites(existingProfile?.favorites);
-      if (data.favorites !== undefined && Array.isArray(data.favorites)) {
-        finalFavorites = data.favorites
-          .map((item) => String(item).trim().slice(0, 100))
-          .filter(Boolean)
-          .slice(0, 20);
-      }
-
-      // 6. Resolver Avatar (image):
-      const currentProfileAvatar =
-        typeof existingProfile?.avatarUrl === "string" &&
-        existingProfile.avatarUrl.trim() !== ""
-          ? existingProfile.avatarUrl.trim()
-          : null;
-      const currentUserAvatar =
-        typeof existingUser?.image === "string" &&
-        existingUser.image.trim() !== ""
-          ? existingUser.image.trim()
-          : null;
-      let finalAvatar: string | null =
-        currentProfileAvatar ?? currentUserAvatar ?? null;
-      if (data.image !== undefined) {
-        if (
-          data.image === null ||
-          (typeof data.image === "string" && data.image.trim() === "")
-        ) {
-          finalAvatar = null;
-        } else if (typeof data.image === "string") {
-          const trimmed = data.image.trim();
-          if (trimmed.startsWith("blob:")) {
-            throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
-          }
-          if (trimmed.startsWith("data:") && trimmed.length > 2048) {
-            throw new Error("Imagens em Base64 não podem ser gravadas diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
-          }
-          finalAvatar = trimmed;
-        }
-      }
-
-      // 7. Resolver Banner (bannerUrl):
-      const currentProfileBanner =
-        typeof existingProfile?.bannerUrl === "string" &&
-        existingProfile.bannerUrl.trim() !== ""
-          ? existingProfile.bannerUrl.trim()
-          : null;
-      let finalBanner: string | null = currentProfileBanner;
-      if (data.bannerUrl !== undefined) {
-        if (
-          data.bannerUrl === null ||
-          (typeof data.bannerUrl === "string" && data.bannerUrl.trim() === "")
-        ) {
-          finalBanner = null;
-        } else if (typeof data.bannerUrl === "string") {
-          const trimmed = data.bannerUrl.trim();
-          if (trimmed.startsWith("blob:")) {
-            throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
-          }
-          if (trimmed.startsWith("data:") && trimmed.length > 2048) {
-            throw new Error("Banners em Base64 não podem ser gravados diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
-          }
-          finalBanner = trimmed;
-        }
-      }
-
-      // 8. Resolver Configurações de Privacidade da Migration 0020
-      let finalAccountType: AccountType =
-        existingProfile?.accountType === "private" ? "private" : "public";
-      if (data.accountType !== undefined) {
-        finalAccountType = data.accountType;
-      }
-
-      let finalAllowFollowers: boolean = existingProfile?.allowFollowers ?? true;
-      if (data.allowFollowers !== undefined) {
-        finalAllowFollowers = Boolean(data.allowFollowers);
-      }
-
-      let finalPrivacyLists: SectionPrivacyLevel =
-        (existingProfile?.privacyLists as SectionPrivacyLevel) || "public";
-      if (data.privacyLists !== undefined) {
-        finalPrivacyLists = data.privacyLists;
-      }
-
-      let finalPrivacyFavorites: SectionPrivacyLevel =
-        (existingProfile?.privacyFavorites as SectionPrivacyLevel) || "public";
-      if (data.privacyFavorites !== undefined) {
-        finalPrivacyFavorites = data.privacyFavorites;
-      }
-
-      let finalPrivacyHistory: SectionPrivacyLevel =
-        (existingProfile?.privacyHistory as SectionPrivacyLevel) || "public";
-      if (data.privacyHistory !== undefined) {
-        finalPrivacyHistory = data.privacyHistory;
-      }
-
-      let finalPrivacyComments: SectionPrivacyLevel =
-        (existingProfile?.privacyComments as SectionPrivacyLevel) || "public";
-      if (data.privacyComments !== undefined) {
-        finalPrivacyComments = data.privacyComments;
-      }
-
-      let finalPrivacyFollowers: SectionPrivacyLevel =
-        (existingProfile?.privacyFollowers as SectionPrivacyLevel) || "public";
-      if (data.privacyFollowers !== undefined) {
-        finalPrivacyFollowers = data.privacyFollowers;
-      }
-
-      // 9. Sincronizar na tabela "user" (Better Auth) para consistência no sistema
-      await sql`
-        update "user"
-        set
-          "name" = ${finalName || "Membro"},
-          "image" = ${finalAvatar},
-          "updatedAt" = CURRENT_TIMESTAMP
-        where "id" = ${context.userId}
-      `;
-
-      // 10. Salvar na tabela "profile" com upsert no userId autenticado
-      await sql`
-        insert into "profile" (
-          "userId",
-          "nick",
-          "bio",
-          "favorites",
-          "displayName",
-          "avatarUrl",
-          "bannerUrl",
-          "accountType",
-          "allowFollowers",
-          "privacyLists",
-          "privacyFavorites",
-          "privacyHistory",
-          "privacyComments",
-          "privacyFollowers"
-        )
-        values (
-          ${context.userId},
-          ${finalNick},
-          ${finalBio},
-          ${JSON.stringify(finalFavorites)},
-          ${finalName},
-          ${finalAvatar},
-          ${finalBanner},
-          ${finalAccountType},
-          ${finalAllowFollowers},
-          ${finalPrivacyLists},
-          ${finalPrivacyFavorites},
-          ${finalPrivacyHistory},
-          ${finalPrivacyComments},
-          ${finalPrivacyFollowers}
-        )
-        on conflict ("userId")
-        do update set
-          "nick" = excluded."nick",
-          "bio" = excluded."bio",
-          "favorites" = excluded."favorites",
-          "displayName" = excluded."displayName",
-          "avatarUrl" = excluded."avatarUrl",
-          "bannerUrl" = excluded."bannerUrl",
-          "accountType" = excluded."accountType",
-          "allowFollowers" = excluded."allowFollowers",
-          "privacyLists" = excluded."privacyLists",
-          "privacyFavorites" = excluded."privacyFavorites",
-          "privacyHistory" = excluded."privacyHistory",
-          "privacyComments" = excluded."privacyComments",
-          "privacyFollowers" = excluded."privacyFollowers",
-          "updatedAt" = CURRENT_TIMESTAMP
-      `;
-
-      const replacedMediaUrls = Array.from(
-        new Set(
-          [
-            currentProfileAvatar && currentProfileAvatar !== finalAvatar
-              ? currentProfileAvatar
-              : null,
-            currentUserAvatar && currentUserAvatar !== finalAvatar
-              ? currentUserAvatar
-              : null,
-            currentProfileBanner && currentProfileBanner !== finalBanner
-              ? currentProfileBanner
-              : null,
-          ].filter((u): u is string => Boolean(u)),
-        ),
-      );
-      if (replacedMediaUrls.length > 0) {
-        try {
-          const { deleteUnreferencedBlobsSafely } = await import(
-            "@/lib/storage/blob-cleanup.server"
-          );
-          await deleteUnreferencedBlobsSafely(replacedMediaUrls, {
-            sql,
-            reason: "profile_update",
-          });
-        } catch {
-          // fail-open: falha na limpeza do Blob nunca bloqueia o salvamento do perfil
-        }
-      }
-
-      const [commentCount, blockedSet] = await Promise.all([
-        getSafeUserCommentCount(context.userId),
-        getBlockedUserIds(sql, context.userId),
-      ]);
-
-      let followersCount = 0;
-      let followingCount = 0;
-      try {
-        const socialSql = await getSocialSql();
-        const blockedList = Array.from(blockedSet);
-        const [fCount, ingCount] = await Promise.all([
-          socialCountFollowers(socialSql, context.userId, blockedList),
-          socialCountFollowing(socialSql, context.userId, blockedList),
-        ]);
-        followersCount = fCount;
-        followingCount = ingCount;
-      } catch {
-        // Fail-open
-      }
-
-      return {
-        userId: context.userId,
-        name: finalName,
-        email: existingUser?.email ?? "",
-        image: finalAvatar,
-        bannerUrl: finalBanner,
-        nick: finalNick,
-        bio: finalBio,
-        favorites: finalFavorites,
-        commentCount,
-        followersCount,
-        followingCount,
-        accountType: finalAccountType,
-        allowFollowers: finalAllowFollowers,
-        privacyLists: finalPrivacyLists,
-        privacyFavorites: finalPrivacyFavorites,
-        privacyHistory: finalPrivacyHistory,
-        privacyComments: finalPrivacyComments,
-        privacyFollowers: finalPrivacyFollowers,
-      } satisfies UserProfile;
+      return executeUpdateProfile(sql, context.userId, data);
     });
 
 /* ============================================================ */
@@ -3358,6 +3311,7 @@ export async function executeFollowUser(
   targetId: string,
   socialSqlOverride?: Sql,
   operationId?: string,
+  profileSqlOverride?: Sql,
 ) {
   const validatedOperationId = validateSocialOperationId(
     operationId,
@@ -3369,6 +3323,7 @@ export async function executeFollowUser(
     operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
+    profileSqlOverride,
   });
 }
 
@@ -3418,6 +3373,7 @@ export async function executeAcceptFollowRequest(
   requesterId: string,
   socialSqlOverride?: Sql,
   operationId?: string,
+  profileSqlOverride?: Sql,
 ) {
   const validatedOperationId = validateSocialOperationId(
     operationId,
@@ -3429,6 +3385,7 @@ export async function executeAcceptFollowRequest(
     operationId: validatedOperationId,
     coreSqlOverride: sql,
     socialSqlOverride,
+    profileSqlOverride,
   });
 }
 
@@ -3458,32 +3415,27 @@ export async function executeGetUserRelationship(
   viewerId: string | null,
   targetId: string,
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<UserRelationship> {
   const isSelf = Boolean(viewerId && viewerId === targetId);
 
-  const targetRows = await sql<{
-    id: string;
-    accountType: string | null;
-    allowFollowers: boolean | null;
-  }>`
-    select
-      u."id",
-      p."accountType",
-      p."allowFollowers"
-    from "user" u
-    left join "profile" p on p."userId" = u."id"
-    where u."id" = ${targetId}
-    limit 1
-  `;
+  const [targetUserRows, targetPrivacy] = await Promise.all([
+    sql<{ id: string }>`
+      select "id"
+      from "user"
+      where "id" = ${targetId}
+      limit 1
+    `,
+    fetchProfilePrivacyByUserId(targetId, profileSqlOverride),
+  ]);
 
-  const targetUser = targetRows[0];
+  const targetUser = targetUserRows[0];
   if (!targetUser) {
     throw new Error("Usuário alvo não encontrado.");
   }
 
-  const targetAccountType: AccountType =
-    targetUser.accountType === "private" ? "private" : "public";
-  const targetAllowFollowers = targetUser.allowFollowers ?? true;
+  const targetAccountType: AccountType = targetPrivacy.accountType;
+  const targetAllowFollowers = targetPrivacy.allowFollowers;
 
   if (isSelf || !viewerId) {
     return {
@@ -3963,30 +3915,45 @@ export interface BlockedUserRow {
 export async function executeGetMyBlockedUsers(
   sql: Sql,
   userId: string,
+  profileSqlOverride?: Sql,
 ): Promise<BlockedUserItem[]> {
-  const rows = await sql<BlockedUserRow>`
+  const rows = await sql<{
+    userId: string;
+    userName: string | null;
+    userImage: string | null;
+    blockedAt: string;
+  }>`
     select
       b."blockedId" as "userId",
-      coalesce(p."nick", u."name", 'usuario') as "nick",
-      coalesce(p."displayName", u."name", 'Usuário') as "name",
-      coalesce(p."avatarUrl", u."image") as "image",
+      u."name" as "userName",
+      u."image" as "userImage",
       to_char(b."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "blockedAt"
     from "user_block" b
     inner join "user" u on u."id" = b."blockedId"
-    left join "profile" p on p."userId" = u."id"
     where b."blockerId" = ${userId}
     order by b."createdAt" desc
   `;
 
-  return rows.map((r: BlockedUserRow) => ({
-    id: r.userId,
-    userId: r.userId,
-    nick: r.nick ?? "usuario",
-    username: r.nick ?? "usuario",
-    name: r.name ?? "Usuário",
-    image: r.image,
-    blockedAt: r.blockedAt,
-  }));
+  const profileMap = await fetchProfileMapByUserIds(
+    rows.map((r) => r.userId),
+    profileSqlOverride,
+  );
+
+  return rows.map((r) => {
+    const prof = profileMap.get(r.userId);
+    const nick = prof?.nick ?? r.userName ?? "usuario";
+    const name = prof?.displayName ?? r.userName ?? "Usuário";
+    const image = prof?.avatarUrl ?? r.userImage ?? null;
+    return {
+      id: r.userId,
+      userId: r.userId,
+      nick,
+      username: nick,
+      name,
+      image,
+      blockedAt: r.blockedAt,
+    };
+  });
 }
 
 export async function executeGetUserBlockStatus(
@@ -4113,6 +4080,7 @@ export async function executeSearchUsers(
   viewerUserId: string | null,
   params: { query: string; page?: number; limit?: number },
   socialSqlOverride?: Sql,
+  profileSqlOverride?: Sql,
 ): Promise<SearchUserItem[]> {
   let cleanQuery = (params.query || "").trim();
   if (cleanQuery.startsWith("@")) {
@@ -4131,192 +4099,133 @@ export async function executeSearchUsers(
   // Escapar %, _ e \ para pesquisa literal com ILIKE
   const escapedQuery = cleanQuery.replace(/[\\%_]/g, "\\$&");
   const searchPattern = `%${escapedQuery}%`;
+  const cleanQueryLower = cleanQuery.toLowerCase();
+  const candidatePoolLimit = Math.max(200, (offset + limit) * 5);
 
-  const rows = viewerUserId
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+
+  // 1. Buscar candidatos por nick / displayName no banco PROFILE
+  const profileMatches = await profileSql<{ userId: string }>`
+    select "userId"
+    from "profile"
+    where "nick" ilike ${searchPattern} escape '\\'
+       or "displayName" ilike ${searchPattern} escape '\\'
+    order by
+      case when lower(trim("nick")) = ${cleanQueryLower} then 0 else 1 end asc,
+      lower(coalesce("nick", "userId")) asc
+    limit ${candidatePoolLimit}
+  `;
+  const profileMatchedIds = profileMatches.map((r) => r.userId).filter(Boolean);
+
+  // 2. Buscar usuários no CORE (por name/id OU presentes no resultado de PROFILE), excluindo bloqueios
+  const coreCandidates = viewerUserId
     ? await sql<{
         userId: string;
-        nick: string | null;
-        displayName: string | null;
-        avatarUrl: string | null;
-        accountType: string;
-        isOwner: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
+        userName: string | null;
+        userImage: string | null;
       }>`
         select
           u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
-          coalesce(p."avatarUrl", u."image") as "avatarUrl",
-          coalesce(p."accountType", 'public') as "accountType",
-          coalesce(p."isVerified", false) as "isVerified",
-          coalesce(p."verifiedBlue", false) as "verifiedBlue",
-          (u."id" = ${viewerUserId}) as "isOwner"
+          u."name" as "userName",
+          u."image" as "userImage"
         from "user" u
-        left join "profile" p on p."userId" = u."id"
         where (
-            p."nick" ilike ${searchPattern} escape '\\'
-            or p."displayName" ilike ${searchPattern} escape '\\'
-            or u."name" ilike ${searchPattern} escape '\\'
+            u."name" ilike ${searchPattern} escape '\\'
             or u."id" ilike ${searchPattern} escape '\\'
-            or lower(u."id") = lower(${cleanQuery})
+            or lower(u."id") = ${cleanQueryLower}
+            or (${profileMatchedIds.length > 0} and u."id" = any(${profileMatchedIds}::text[]))
           )
           and not exists (
             select 1 from "user_block" ub
             where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
                or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
           )
-        order by
-          case
-            when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
-            else 1
-          end asc,
-          lower(coalesce(p."nick", u."name", u."id")) asc,
-          u."id" asc
-        limit ${limit}
-        offset ${offset}
-      `.catch((err) => {
-        if (!isMissingVerifiedBlueColumnError(err)) throw err;
-        return sql<{
-          userId: string;
-          nick: string | null;
-          displayName: string | null;
-          avatarUrl: string | null;
-          accountType: string;
-          isOwner: boolean;
-          isVerified: boolean;
-          verifiedBlue: boolean;
-        }>`
-          select
-            u."id" as "userId",
-            coalesce(p."nick", u."id") as "nick",
-            coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
-            coalesce(p."avatarUrl", u."image") as "avatarUrl",
-            coalesce(p."accountType", 'public') as "accountType",
-            coalesce(p."isVerified", false) as "isVerified",
-            false as "verifiedBlue",
-            (u."id" = ${viewerUserId}) as "isOwner"
-          from "user" u
-          left join "profile" p on p."userId" = u."id"
-          where (
-              p."nick" ilike ${searchPattern} escape '\\'
-              or p."displayName" ilike ${searchPattern} escape '\\'
-              or u."name" ilike ${searchPattern} escape '\\'
-              or u."id" ilike ${searchPattern} escape '\\'
-              or lower(u."id") = lower(${cleanQuery})
-            )
-            and not exists (
-              select 1 from "user_block" ub
-              where (ub."blockerId" = ${viewerUserId} and ub."blockedId" = u."id")
-                 or (ub."blockerId" = u."id" and ub."blockedId" = ${viewerUserId})
-            )
-          order by
-            case
-              when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
-              else 1
-            end asc,
-            lower(coalesce(p."nick", u."name", u."id")) asc,
-            u."id" asc
-          limit ${limit}
-          offset ${offset}
-        `;
-      })
+      `
     : await sql<{
         userId: string;
-        nick: string | null;
-        displayName: string | null;
-        avatarUrl: string | null;
-        accountType: string;
-        isOwner: boolean;
-        isVerified: boolean;
-        verifiedBlue: boolean;
+        userName: string | null;
+        userImage: string | null;
       }>`
         select
           u."id" as "userId",
-          coalesce(p."nick", u."id") as "nick",
-          coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
-          coalesce(p."avatarUrl", u."image") as "avatarUrl",
-          coalesce(p."accountType", 'public') as "accountType",
-          coalesce(p."isVerified", false) as "isVerified",
-          coalesce(p."verifiedBlue", false) as "verifiedBlue",
-          false as "isOwner"
+          u."name" as "userName",
+          u."image" as "userImage"
         from "user" u
-        left join "profile" p on p."userId" = u."id"
         where (
-            p."nick" ilike ${searchPattern} escape '\\'
-            or p."displayName" ilike ${searchPattern} escape '\\'
-            or u."name" ilike ${searchPattern} escape '\\'
+            u."name" ilike ${searchPattern} escape '\\'
             or u."id" ilike ${searchPattern} escape '\\'
-            or lower(u."id") = lower(${cleanQuery})
+            or lower(u."id") = ${cleanQueryLower}
+            or (${profileMatchedIds.length > 0} and u."id" = any(${profileMatchedIds}::text[]))
           )
-        order by
-          case
-            when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
-            else 1
-          end asc,
-          lower(coalesce(p."nick", u."name", u."id")) asc,
-          u."id" asc
-        limit ${limit}
-        offset ${offset}
-      `.catch((err) => {
-        if (!isMissingVerifiedBlueColumnError(err)) throw err;
-        return sql<{
-          userId: string;
-          nick: string | null;
-          displayName: string | null;
-          avatarUrl: string | null;
-          accountType: string;
-          isOwner: boolean;
-          isVerified: boolean;
-          verifiedBlue: boolean;
-        }>`
-          select
-            u."id" as "userId",
-            coalesce(p."nick", u."id") as "nick",
-            coalesce(p."displayName", u."name", p."nick", 'Usuário') as "displayName",
-            coalesce(p."avatarUrl", u."image") as "avatarUrl",
-            coalesce(p."accountType", 'public') as "accountType",
-            coalesce(p."isVerified", false) as "isVerified",
-            false as "verifiedBlue",
-            false as "isOwner"
-          from "user" u
-          left join "profile" p on p."userId" = u."id"
-          where (
-              p."nick" ilike ${searchPattern} escape '\\'
-              or p."displayName" ilike ${searchPattern} escape '\\'
-              or u."name" ilike ${searchPattern} escape '\\'
-              or u."id" ilike ${searchPattern} escape '\\'
-              or lower(u."id") = lower(${cleanQuery})
-            )
-          order by
-            case
-              when lower(trim(p."nick")) = lower(${cleanQuery}) or lower(trim(u."id")) = lower(${cleanQuery}) then 0
-              else 1
-            end asc,
-            lower(coalesce(p."nick", u."name", u."id")) asc,
-            u."id" asc
-          limit ${limit}
-          offset ${offset}
-        `;
-      });
+      `;
+
+  if (coreCandidates.length === 0) {
+    return [];
+  }
+
+  // 3. Hidratar dados visuais/privacidade do PROFILE para todos os candidatos do CORE
+  const profileMap = await fetchProfileMapByUserIds(
+    coreCandidates.map((c) => c.userId),
+    profileSql,
+  );
+
+  // 4. Ordenar de forma idêntica à ordenação SQL original e paginar
+  const merged = coreCandidates.map((u) => {
+    const prof = profileMap.get(u.userId);
+    const nick = prof?.nick || u.userId;
+    const displayName = prof?.displayName || u.userName || prof?.nick || "Usuário";
+    const avatarUrl = prof?.avatarUrl || u.userImage || null;
+    const accountType: AccountType = prof?.accountType === "private" ? "private" : "public";
+    const exactMatchRank =
+      (prof?.nick && prof.nick.trim().toLowerCase() === cleanQueryLower) ||
+      u.userId.trim().toLowerCase() === cleanQueryLower
+        ? 0
+        : 1;
+    const sortKey = (prof?.nick || u.userName || u.userId).toLowerCase();
+
+    return {
+      userId: u.userId,
+      nick,
+      displayName,
+      avatarUrl,
+      accountType,
+      isOwner: Boolean(viewerUserId && u.userId === viewerUserId),
+      isVerified: Boolean(prof?.isVerified),
+      verifiedBlue: Boolean(prof?.verifiedBlue),
+      exactMatchRank,
+      sortKey,
+    };
+  });
+
+  merged.sort((a, b) => {
+    if (a.exactMatchRank !== b.exactMatchRank) {
+      return a.exactMatchRank - b.exactMatchRank;
+    }
+    if (a.sortKey !== b.sortKey) {
+      return a.sortKey < b.sortKey ? -1 : 1;
+    }
+    return a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0;
+  });
+
+  const paged = merged.slice(offset, offset + limit);
 
   let followingSet = new Set<string>();
-  if (viewerUserId && rows.length > 0) {
+  if (viewerUserId && paged.length > 0) {
     const socialSql = socialSqlOverride ?? (await getSocialSql());
-    const candidateIds = rows.map((r) => r.userId);
+    const candidateIds = paged.map((r) => r.userId);
     followingSet = await socialFilterFollowingSet(socialSql, viewerUserId, candidateIds);
   }
 
-  return rows.map((r) => ({
+  return paged.map((r) => ({
     userId: r.userId,
-    nick: r.nick || r.userId,
-    displayName: r.displayName || r.nick || "Usuário",
+    nick: r.nick,
+    displayName: r.displayName,
     avatarUrl: r.avatarUrl,
-    accountType: (r.accountType === "private" ? "private" : "public") as AccountType,
+    accountType: r.accountType,
     isFollowing: followingSet.has(r.userId),
-    isOwner: Boolean(r.isOwner),
-    isVerified: Boolean(r.isVerified),
-    verifiedBlue: Boolean(r.verifiedBlue),
+    isOwner: r.isOwner,
+    isVerified: r.isVerified,
+    verifiedBlue: r.verifiedBlue,
   }));
 }
 
@@ -4396,6 +4305,7 @@ export async function executeSetUserBadge(
     badge: ProfileBadgeType;
     enabled: boolean;
   },
+  profileSqlOverride?: Sql,
 ): Promise<SetUserBadgeResult> {
   const parsed = setUserBadgeSchema.parse(rawInput);
 
@@ -4436,7 +4346,8 @@ export async function executeSetUserBadge(
     throw new Error("Usuário alvo não encontrado.");
   }
 
-  await ensureUserProfile(sql, targetUser);
+  const profileSql = await resolveProfileSql(profileSqlOverride);
+  await ensureUserProfile(profileSql, targetUser);
 
   let updatedRows: Array<{
     badgeH: boolean;
@@ -4446,7 +4357,7 @@ export async function executeSetUserBadge(
 
   try {
     if (parsed.badge === "H") {
-      updatedRows = await sql<{
+      updatedRows = await profileSql<{
         badgeH: boolean;
         badgeAdmin: boolean;
         badgeNexus: boolean;
@@ -4462,7 +4373,7 @@ export async function executeSetUserBadge(
           coalesce("badgeNexus", false) as "badgeNexus"
       `;
     } else if (parsed.badge === "ADMIN") {
-      updatedRows = await sql<{
+      updatedRows = await profileSql<{
         badgeH: boolean;
         badgeAdmin: boolean;
         badgeNexus: boolean;
@@ -4478,7 +4389,7 @@ export async function executeSetUserBadge(
           coalesce("badgeNexus", false) as "badgeNexus"
       `;
     } else {
-      updatedRows = await sql<{
+      updatedRows = await profileSql<{
         badgeH: boolean;
         badgeAdmin: boolean;
         badgeNexus: boolean;

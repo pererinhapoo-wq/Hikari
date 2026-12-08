@@ -13,6 +13,10 @@ import {
   type EnrichedActiveUserBan,
 } from "@/lib/moderation-ban-types";
 import { executeCreateNotification } from "@/lib/notification-create.server";
+import {
+  fetchProfileIdentityByUserId,
+  fetchProfileMapByUserIds,
+} from "@/lib/profile-db";
 
 export const COMMENT_BAN_KEY_PREFIX = "comment_ban:";
 export const COMMENT_BAN_LOG_KEY_PREFIX = "comment_ban_log:";
@@ -493,6 +497,7 @@ export async function applyTemporaryUserBan(
     actorName?: string | null;
     nowMs?: number;
   },
+  profileSqlOverride?: Sql,
 ): Promise<ActiveUserBan> {
   const targetUserId = input.targetUserId.trim();
   if (!targetUserId) {
@@ -537,30 +542,32 @@ export async function applyTemporaryUserBan(
     );
   }
 
-  const targetRows = await sql.query<{
-    id: string;
-    name: string | null;
-    email: string | null;
-    nick: string | null;
-    role: string | null;
-  }>(
-    `SELECT
-       u."id",
-       u."name",
-       u."email",
-       p."nick",
-       COALESCE(p."role", 'user') as "role"
-     FROM "user" u
-     LEFT JOIN "profile" p ON p."userId" = u."id"
-     WHERE u."id" = $1
-     LIMIT 1;`,
-    [targetUserId],
-  );
+  const [targetRows, profileIdentity] = await Promise.all([
+    sql.query<{
+      id: string;
+      name: string | null;
+      email: string | null;
+      role: string | null;
+    }>(
+      `SELECT
+         u."id",
+         u."name",
+         u."email",
+         COALESCE(p."role", 'user') as "role"
+       FROM "user" u
+       LEFT JOIN "profile" p ON p."userId" = u."id"
+       WHERE u."id" = $1
+       LIMIT 1;`,
+      [targetUserId],
+    ),
+    fetchProfileIdentityByUserId(targetUserId, profileSqlOverride),
+  ]);
 
   const target = targetRows[0];
   if (!target) {
     throw new ModerationBanError("Usuário não encontrado.", 404);
   }
+  const targetNick = profileIdentity?.nick ?? null;
 
   if (isSystemProtectedAdmin({ userId: target.id, email: target.email })) {
     throw new ModerationBanError(
@@ -620,7 +627,7 @@ export async function applyTemporaryUserBan(
     action: "ban",
     userId: target.id,
     userName: target.name,
-    userNick: target.nick,
+    userNick: targetNick,
     userEmail: target.email,
     reason,
     durationPreset: resolvedDuration.preset,
@@ -661,6 +668,7 @@ export async function revokeUserBan(
     revokeReason?: string | null;
     nowMs?: number;
   },
+  profileSqlOverride?: Sql,
 ): Promise<{ ok: true; revokedBan: ActiveUserBan }> {
   const targetUserId = input.targetUserId.trim();
   if (!targetUserId) {
@@ -706,20 +714,22 @@ export async function revokeUserBan(
       );
     }
 
-    const userRows = await sql.query<{
-      id: string;
-      name: string | null;
-      email: string | null;
-      nick: string | null;
-    }>(
-      `SELECT u."id", u."name", u."email", p."nick"
-       FROM "user" u
-       LEFT JOIN "profile" p ON p."userId" = u."id"
-       WHERE u."id" = $1
-       LIMIT 1;`,
-      [targetUserId],
-    );
+    const [userRows, profileIdentity] = await Promise.all([
+      sql.query<{
+        id: string;
+        name: string | null;
+        email: string | null;
+      }>(
+        `SELECT u."id", u."name", u."email"
+         FROM "user" u
+         WHERE u."id" = $1
+         LIMIT 1;`,
+        [targetUserId],
+      ),
+      fetchProfileIdentityByUserId(targetUserId, profileSqlOverride),
+    ]);
     const target = userRows[0];
+    const targetNick = profileIdentity?.nick ?? null;
 
     await appendBanHistoryEntry(sql, {
       id: `log-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
@@ -727,7 +737,7 @@ export async function revokeUserBan(
       action: "unban",
       userId: targetUserId,
       userName: target?.name ?? null,
-      userNick: target?.nick ?? null,
+      userNick: targetNick,
       userEmail: target?.email ?? null,
       reason:
         input.revokeReason?.trim() ||
@@ -752,6 +762,7 @@ export async function revokeUserBan(
 export async function listBansAndHistory(
   sql: Sql,
   nowMs = Date.now(),
+  profileSqlOverride?: Sql,
 ): Promise<{
   activeBans: EnrichedActiveUserBan[];
   history: BanHistoryEntry[];
@@ -794,26 +805,29 @@ export async function listBansAndHistory(
 
   const ids = Array.from(userIdsSet);
   if (ids.length > 0) {
-    const userRows = await sql.query<{
-      id: string;
-      name: string | null;
-      email: string | null;
-      image: string | null;
-      nick: string | null;
-      avatarUrl: string | null;
-    }>(
-      `SELECT u."id", u."name", u."email", u."image", p."nick", p."avatarUrl"
-       FROM "user" u
-       LEFT JOIN "profile" p ON p."userId" = u."id"
-       WHERE u."id" = ANY($1::text[]);`,
-      [ids],
-    );
+    const [userRows, profileMap] = await Promise.all([
+      sql.query<{
+        id: string;
+        name: string | null;
+        email: string | null;
+        image: string | null;
+      }>(
+        `SELECT u."id", u."name", u."email", u."image"
+         FROM "user" u
+         WHERE u."id" = ANY($1::text[]);`,
+        [ids],
+      ),
+      fetchProfileMapByUserIds(ids, profileSqlOverride),
+    ]);
     for (const u of userRows ?? []) {
+      const profile = profileMap.get(u.id);
+      const nick = profile?.nick ?? null;
+      const avatarUrl = profile?.avatarUrl ?? null;
       userMetaMap.set(u.id, {
-        name: u.name || u.nick || "Usuário",
-        nick: u.nick ?? null,
+        name: u.name || nick || "Usuário",
+        nick,
         email: u.email ?? null,
-        image: u.avatarUrl || u.image || null,
+        image: avatarUrl || u.image || null,
       });
     }
   }

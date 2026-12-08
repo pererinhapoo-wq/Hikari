@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import {
+  fetchProfileIdentityByUserId,
+  fetchProfileMapByUserIds,
+} from "@/lib/profile-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   buildBannedCommentResponse,
@@ -20,25 +24,24 @@ async function resolveCoreActorDisplayName(
   coreSql: Sql,
   userId: string,
   fallbackName: string,
+  profileSqlOverride?: Sql,
 ): Promise<string> {
-  const res = await coreSql.query(
-    `
-      select
-        coalesce(
-          nullif(trim(p."nick"), ''),
-          nullif(trim(u."name"), ''),
-          $2
-        ) as "actorName"
-      from "user" u
-      left join "profile" p
-        on p."userId" = u."id"
-      where u."id" = $1
-      limit 1
-    `,
-    [userId, fallbackName],
-  );
+  const [res, profile] = await Promise.all([
+    coreSql.query(
+      `
+        select nullif(trim(u."name"), '') as "userName"
+        from "user" u
+        where u."id" = $1
+        limit 1
+      `,
+      [userId],
+    ),
+    fetchProfileIdentityByUserId(userId, profileSqlOverride),
+  ]);
   const rows: any[] = Array.isArray(res) ? res : (res as any)?.rows ?? [];
-  return String(rows[0]?.actorName || fallbackName);
+  const profileNick = profile?.nick ? String(profile.nick).trim() : "";
+  const coreName = rows[0]?.userName ? String(rows[0].userName).trim() : "";
+  return profileNick || coreName || fallbackName;
 }
 
 export async function handlePostCommentLike(
@@ -46,6 +49,7 @@ export async function handlePostCommentLike(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
   },
 ): Promise<Response> {
@@ -231,11 +235,15 @@ export async function handlePostCommentLike(
     // 4. Sincronização de notificação no CORE DB (apenas se o autor for outro usuário)
     if (commentAuthorId && commentAuthorId !== apiUser.id) {
       try {
+        const profileSql = deps?.getProfileSql
+          ? await deps.getProfileSql()
+          : undefined;
         if (userReaction === "like") {
           const actorName = await resolveCoreActorDisplayName(
             coreSql,
             apiUser.id,
             apiUser.name || "Usuário",
+            profileSql,
           );
           const likeMessage = `${actorName} curtiu seu comentário.`;
 
@@ -380,31 +388,29 @@ export async function handlePostCommentLike(
 
           let remainingLiker: { userId: string; actorName: string } | null = null;
           if (candidateUserIds.length > 0) {
-            const coreUsersRes = await coreSql.query(
-              `
-                select
-                  u."id" as "userId",
-                  coalesce(
-                    nullif(trim(p."nick"), ''),
-                    nullif(trim(u."name"), ''),
-                    'Usuário'
-                  ) as "actorName"
-                from "user" u
-                left join "profile" p
-                  on p."userId" = u."id"
-                where u."id" = any($1::text[])
-              `,
-              [candidateUserIds],
-            );
+            const [coreUsersRes, profileMap] = await Promise.all([
+              coreSql.query(
+                `
+                  select
+                    u."id" as "userId",
+                    nullif(trim(u."name"), '') as "userName"
+                  from "user" u
+                  where u."id" = any($1::text[])
+                `,
+                [candidateUserIds],
+              ),
+              fetchProfileMapByUserIds(candidateUserIds, profileSql),
+            ]);
             const coreUsersRows: any[] = Array.isArray(coreUsersRes)
               ? coreUsersRes
               : (coreUsersRes as any)?.rows ?? [];
             const nameById = new Map<string, string>();
             for (const row of coreUsersRows) {
               const uid = String(row?.userId || "").trim();
-              if (uid) {
-                nameById.set(uid, String(row?.actorName || "Usuário"));
-              }
+              if (!uid) continue;
+              const profileNick = profileMap.get(uid)?.nick?.trim() || "";
+              const coreName = row?.userName ? String(row.userName).trim() : "";
+              nameById.set(uid, profileNick || coreName || "Usuário");
             }
             for (const cid of candidateUserIds) {
               const actorName = nameById.get(cid);

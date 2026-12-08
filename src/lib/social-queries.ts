@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { fetchProfileMapByUserIds } from "@/lib/profile-db";
 
 export interface HydratedProfileData {
   userId: string;
@@ -50,77 +51,45 @@ export async function getMutualBlockedUserIds(
 }
 
 /**
- * Hydrate user profiles from CORE for a list of user IDs in a single query (Index Scan).
+ * Hydrate user profiles from CORE ("user") + PROFILE ("profile") without cross-DB JOINs.
  */
 export async function hydrateProfilesFromCore(
   coreSql: Sql,
   userIds: string[],
+  profileSqlOverride?: Sql,
 ): Promise<Map<string, HydratedProfileData>> {
   const map = new Map<string, HydratedProfileData>();
-  const cleanIds = Array.from(new Set(userIds.filter((id): id is string => Boolean(id) && id.trim().length > 0)));
+  const cleanIds = Array.from(
+    new Set(userIds.filter((id): id is string => Boolean(id) && id.trim().length > 0)),
+  );
   if (cleanIds.length === 0) return map;
 
-  try {
-    const rows = await coreSql<{
+  const [userRows, profileMap] = await Promise.all([
+    coreSql<{
       userId: string;
-      nick: string | null;
       name: string | null;
       image: string | null;
-      isVerified: boolean | null;
-      verifiedBlue: boolean | null;
     }>`
       SELECT
         u."id" AS "userId",
-        coalesce(p."nick", u."id") AS "nick",
-        coalesce(p."displayName", u."name", 'Usuário') AS "name",
-        coalesce(p."avatarUrl", u."image") AS "image",
-        coalesce(p."isVerified", false) AS "isVerified",
-        coalesce(p."verifiedBlue", false) AS "verifiedBlue"
+        u."name",
+        u."image"
       FROM "user" u
-      LEFT JOIN "profile" p ON p."userId" = u."id"
       WHERE u."id" = ANY(${cleanIds}::text[])
-    `;
+    `,
+    fetchProfileMapByUserIds(cleanIds, profileSqlOverride),
+  ]);
 
-    for (const r of rows) {
-      map.set(r.userId, {
-        userId: r.userId,
-        nick: r.nick || r.userId,
-        name: r.name || "Usuário",
-        image: r.image,
-        isVerified: Boolean(r.isVerified),
-        verifiedBlue: Boolean(r.verifiedBlue),
-      });
-    }
-  } catch {
-    // Fallback if verifiedBlue column does not exist
-    const rows = await coreSql<{
-      userId: string;
-      nick: string | null;
-      name: string | null;
-      image: string | null;
-      isVerified: boolean | null;
-    }>`
-      SELECT
-        u."id" AS "userId",
-        coalesce(p."nick", u."id") AS "nick",
-        coalesce(p."displayName", u."name", 'Usuário') AS "name",
-        coalesce(p."avatarUrl", u."image") AS "image",
-        coalesce(p."isVerified", false) AS "isVerified"
-      FROM "user" u
-      LEFT JOIN "profile" p ON p."userId" = u."id"
-      WHERE u."id" = ANY(${cleanIds}::text[])
-    `;
-
-    for (const r of rows) {
-      map.set(r.userId, {
-        userId: r.userId,
-        nick: r.nick || r.userId,
-        name: r.name || "Usuário",
-        image: r.image,
-        isVerified: Boolean(r.isVerified),
-        verifiedBlue: false,
-      });
-    }
+  for (const u of userRows) {
+    const prof = profileMap.get(u.userId);
+    map.set(u.userId, {
+      userId: u.userId,
+      nick: prof?.nick || u.userId,
+      name: prof?.displayName || u.name || "Usuário",
+      image: prof?.avatarUrl || u.image || null,
+      isVerified: Boolean(prof?.isVerified),
+      verifiedBlue: Boolean(prof?.verifiedBlue),
+    });
   }
 
   return map;

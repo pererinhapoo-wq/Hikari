@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { PGlite } from "@electric-sql/pglite";
 import { dbSource, getSql, type Sql } from "@/lib/db";
 import { upsertAliasMapping, wouldCreateAliasCycle } from "@/lib/anime-identity";
 import {
@@ -57,11 +60,42 @@ function createReadOnlyAuditSql(baseSql: Sql) {
   return { sql: proxy, writeQueries };
 }
 
+function wrapPGliteAsSql(pg: PGlite): Sql {
+  const wrapExec = (exec: Pick<PGlite, "query">): Sql => {
+    const fn = (async <T = Record<string, unknown>>(
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ): Promise<T[]> => {
+      let query = strings[0];
+      const params: unknown[] = [];
+      for (let i = 0; i < values.length; i += 1) {
+        params.push(values[i]);
+        query += `$${params.length}${strings[i + 1]}`;
+      }
+      const res = await exec.query<T>(query, params);
+      return res.rows;
+    }) as unknown as Sql;
+    fn.query = async <T = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = [],
+    ): Promise<T[]> => {
+      const res = await exec.query<T>(text, params);
+      return res.rows;
+    };
+    fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+      pg.transaction((tx) => cb(wrapExec(tx)));
+    return fn;
+  };
+  return wrapExec(pg);
+}
+
 describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (30 Testes Obrigatórios)", () => {
   const runTag = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   const userA = `user-a-b4-${runTag}`;
   const userB = `user-b-b4-${runTag}`;
   const userPrivate = `user-priv-b4-${runTag}`;
+  let profilePg: PGlite | null = null;
+  let profileSql: Sql;
 
   const createdAnimeIds = new Set<string>();
   const createdListIds = new Set<string>();
@@ -165,8 +199,16 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    await sql.query(
-      `INSERT INTO "profile" (
+    profilePg = new PGlite();
+    await profilePg.exec(
+      fs.readFileSync(
+        path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+        "utf8",
+      ),
+    );
+    profileSql = wrapPGliteAsSql(profilePg);
+
+    const profileSeedQuery = `INSERT INTO "profile" (
          "userId", "nick", "displayName", "accountType", "allowFollowers",
          "privacyLists", "privacyFavorites", "privacyHistory", "privacyComments", "privacyFollowers"
        )
@@ -174,16 +216,17 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
          ($1, $2, 'Alice B4', 'public', true, 'public', 'public', 'public', 'public', 'public'),
          ($3, $4, 'Bob B4', 'public', true, 'public', 'public', 'public', 'public', 'public'),
          ($5, $6, 'Private B4', 'private', false, 'private', 'private', 'private', 'private', 'private')
-       ON CONFLICT ("userId") DO NOTHING;`,
-      [
-        userA,
-        `alice_b4_${runTag}`,
-        userB,
-        `bob_b4_${runTag}`,
-        userPrivate,
-        `priv_b4_${runTag}`,
-      ],
-    );
+       ON CONFLICT ("userId") DO NOTHING;`;
+    const profileSeedParams = [
+      userA,
+      `alice_b4_${runTag}`,
+      userB,
+      `bob_b4_${runTag}`,
+      userPrivate,
+      `priv_b4_${runTag}`,
+    ];
+    await sql.query(profileSeedQuery, profileSeedParams);
+    await profileSql.query(profileSeedQuery, profileSeedParams);
   });
 
   after(async () => {
@@ -225,6 +268,10 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     }
     await sql.query(`DELETE FROM "profile" WHERE "userId" = ANY($1::text[]);`, [userIds]);
     await sql.query(`DELETE FROM "user" WHERE "id" = ANY($1::text[]);`, [userIds]);
+    if (profilePg) {
+      await profilePg.close();
+      profilePg = null;
+    }
   });
 
   // =========================================================================
@@ -277,7 +324,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 1);
     assert.equal(details.list.itemCount, 1);
     assert.equal(details.items[0].animeId, canonId);
@@ -319,7 +366,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       [list.id, h1, JSON.stringify({ title: "Dandadan Old", cover: "https://cdn.test/old.jpg" })],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 1);
     assert.equal(details.items[0].animeId, canonId);
     assert.equal(details.items[0].title, "Dandadan Final");
@@ -366,7 +413,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 1);
     assert.equal(details.list.itemCount, 1);
     assert.equal(details.items[0].animeId, canonId);
@@ -413,7 +460,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 2);
     assert.equal(details.list.itemCount, 2);
     assert.deepEqual(
@@ -457,7 +504,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 1);
     assert.equal(details.items[0].animeId, archId);
     assert.equal(details.items[0].title, "Snapshot Preservado");
@@ -500,7 +547,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 1);
     assert.equal(details.items[0].animeId, newId);
     assert.equal(details.items[0].title, "Chainsaw Man Recadastrado");
@@ -553,7 +600,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     );
 
     const myLists = await executeGetMyProfileLists(sql, userA);
-    const pubLists = await executeGetPublicProfileLists(sql, userA, userB);
+    const pubLists = await executeGetPublicProfileLists(sql, userA, userB, { profileSql });
 
     const myTarget = myLists.find((l) => l.id === list.id);
     const pubTarget = pubLists.find((l) => l.id === list.id);
@@ -601,7 +648,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       [list.id, hiddenId, orphanId, JSON.stringify({ title: "Snap Oculto" })],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 2);
     assert.equal(details.items[0].animeId, hiddenId);
     assert.equal(details.items[0].title, "Anime Oculto Ativo");
@@ -636,7 +683,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       [list.id, oldA, canonB, canonA],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(details.items.length, 2);
     assert.deepEqual(
       details.items.map((i) => i.animeId),
@@ -668,7 +715,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       [list.id, old1, canon2],
     );
 
-    const detailsBefore = await executeGetProfileListDetails(sql, list.id, userA);
+    const detailsBefore = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.deepEqual(
       detailsBefore.items.map((i) => i.animeId),
       [canon1, canon2],
@@ -680,7 +727,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     });
     assert.equal(reorderRes.success, true);
 
-    const detailsAfterReorder = await executeGetProfileListDetails(sql, list.id, userA);
+    const detailsAfterReorder = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.deepEqual(
       detailsAfterReorder.items.map((i) => i.animeId),
       [canon2, canon1],
@@ -692,7 +739,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     });
     assert.equal(removeRes.success, true);
 
-    const detailsAfterRemove = await executeGetProfileListDetails(sql, list.id, userA);
+    const detailsAfterRemove = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     assert.equal(detailsAfterRemove.items.length, 1);
     assert.equal(detailsAfterRemove.items[0].animeId, canon2);
   });
@@ -747,6 +794,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
 
     const pubFavs = await executeGetPublicProfileFavorites(sql, userA, userB, {
       targetType: "anime",
+      profileSql,
     });
     const pubFound = pubFavs.grouped.anime.find((x) => x.targetId === canonId);
     assert.ok(pubFound);
@@ -1095,7 +1143,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     );
 
     const myItems = await executeGetMyAnimeTracking(sql, userA);
-    const pubItems = await executeGetPublicAnimeTracking(sql, userA, userB);
+    const pubItems = await executeGetPublicAnimeTracking(sql, userA, userB, { profileSql });
 
     assert.equal(myItems.length, 1);
     assert.equal(pubItems.length, 1);
@@ -1140,7 +1188,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
 
     const p1 = await executeGetMyAnimeTrackingPaginated(sql, userA, { page: 1, limit: 2 });
     const p2 = await executeGetMyAnimeTrackingPaginated(sql, userA, { page: 2, limit: 2 });
-    const pubP1 = await executeGetPublicAnimeTrackingPaginated(sql, userA, userB, { page: 1, limit: 2 });
+    const pubP1 = await executeGetPublicAnimeTrackingPaginated(sql, userA, userB, { page: 1, limit: 2, profileSql });
 
     assert.equal(p1.total, 3);
     assert.equal(p1.totalPages, 2);
@@ -1216,7 +1264,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     );
 
     const myStats = await executeGetMyTrackingStatsSummary(sql, userA);
-    const pubStats = await executeGetPublicTrackingStatsSummary(sql, userA, userB);
+    const pubStats = await executeGetPublicTrackingStatsSummary(sql, userA, userB, { profileSql });
     const paged = await executeGetMyAnimeTrackingPaginated(sql, userA, { page: 1, limit: 24 });
 
     assert.equal(myStats.totalEntries, 2);
@@ -1261,6 +1309,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     });
     const byOldPublic = await executeGetPublicAnimeTracking(sql, userA, userB, {
       animeId: oldSub,
+      profileSql,
     });
 
     assert.equal(byCanonMinimal.length, 1);
@@ -1390,7 +1439,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       [userA, cyc1, JSON.stringify({ title: "Fallback Ciclo Track" })],
     );
 
-    const listDetails = await executeGetProfileListDetails(sql, list.id, userA);
+    const listDetails = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     const favs = await executeGetMyProfileFavorites(sql, userA, { targetType: "anime" });
     const tracking = await executeGetMyAnimeTracking(sql, userA);
 
@@ -1435,7 +1484,7 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
       ],
     );
 
-    const details = await executeGetProfileListDetails(sql, list.id, userA);
+    const details = await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     // ambCat1 e ambCat2 são ativos distintos; orphanA não deve escolher arbitrariamente entre eles
     assert.equal(details.items.length, 3);
     assert.deepEqual(
@@ -1474,17 +1523,17 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     );
 
     await executeGetMyProfileLists(sql, userA);
-    await executeGetPublicProfileLists(sql, userA, userB);
-    await executeGetProfileListDetails(sql, list.id, userA);
+    await executeGetPublicProfileLists(sql, userA, userB, { profileSql });
+    await executeGetProfileListDetails(sql, list.id, userA, { profileSql });
     await executeGetMyProfileFavorites(sql, userA);
-    await executeGetPublicProfileFavorites(sql, userA, userB);
+    await executeGetPublicProfileFavorites(sql, userA, userB, { profileSql });
     await executeGetMyAnimeTracking(sql, userA, { animeId: oldId });
-    await executeGetPublicAnimeTracking(sql, userA, userB, { animeId: oldId });
+    await executeGetPublicAnimeTracking(sql, userA, userB, { animeId: oldId, profileSql });
     await executeGetMyAnimeTrackingPaginated(sql, userA, { page: 1, limit: 10 });
-    await executeGetPublicAnimeTrackingPaginated(sql, userA, userB, { page: 1, limit: 10 });
+    await executeGetPublicAnimeTrackingPaginated(sql, userA, userB, { page: 1, limit: 10, profileSql });
     await executeGetAnimeTrackingByStatus(sql, userA, "completed");
     await executeGetMyTrackingStatsSummary(sql, userA);
-    await executeGetPublicTrackingStatsSummary(sql, userA, userB);
+    await executeGetPublicTrackingStatsSummary(sql, userA, userB, { profileSql });
 
     assert.equal(
       writeQueries.length,
@@ -1532,11 +1581,11 @@ describe("Etapa B / Fase 4 — Leituras, Aliases, Favoritos, Listas e Tracking (
     assert.deepEqual(favA.grouped.anime.map((f) => f.targetId), [animeA]);
     assert.deepEqual(favB.grouped.anime.map((f) => f.targetId), [animeB]);
 
-    await assert.rejects(() => executeGetPublicProfileLists(sql, userPrivate, userA));
-    await assert.rejects(() => executeGetProfileListDetails(sql, privList.id, userA));
-    await assert.rejects(() => executeGetPublicProfileFavorites(sql, userPrivate, userA));
-    await assert.rejects(() => executeGetPublicAnimeTracking(sql, userPrivate, userA));
-    await assert.rejects(() => executeGetPublicTrackingStatsSummary(sql, userPrivate, userA));
+    await assert.rejects(() => executeGetPublicProfileLists(sql, userPrivate, userA, { profileSql }));
+    await assert.rejects(() => executeGetProfileListDetails(sql, privList.id, userA, { profileSql }));
+    await assert.rejects(() => executeGetPublicProfileFavorites(sql, userPrivate, userA, { profileSql }));
+    await assert.rejects(() => executeGetPublicAnimeTracking(sql, userPrivate, userA, { profileSql }));
+    await assert.rejects(() => executeGetPublicTrackingStatsSummary(sql, userPrivate, userA, { profileSql }));
 
     await sql.query(`DELETE FROM "user_favorite" WHERE "id" = ANY($1::text[]);`, [[`fav-30a-${runTag}`, `fav-30b-${runTag}`]]);
     await sql.query(`DELETE FROM "user_anime_tracking" WHERE "userId" = ANY($1::text[]);`, [[userA, userB]]);

@@ -160,6 +160,20 @@ async function createIsolatedCommentsDatabase(): Promise<{
   };
 }
 
+async function createIsolatedProfileDatabase(): Promise<{
+  profilePg: PGlite;
+  profileSql: Sql;
+}> {
+  const profilePg = new PGlite();
+  const sqlText = fs.readFileSync(
+    path.join(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+    "utf8",
+  );
+  await profilePg.exec(sqlText);
+  const { sql } = wrapPGliteWithSpy(profilePg);
+  return { profilePg, profileSql: sql };
+}
+
 const ALLOW_GATE: AdaptiveGateResult = {
   status: "allow",
   reason: "ok",
@@ -182,6 +196,8 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
   let commentsPg: PGlite;
   let commentsSql: Sql;
   let resetCommentQueries: () => void;
+  let profilePg: PGlite;
+  let profileSql: Sql;
 
   before(async () => {
     const coreSql = await getSql();
@@ -194,6 +210,10 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     commentsPg = isolated.commentsPg;
     commentsSql = isolated.commentsSql;
     resetCommentQueries = isolated.resetCommentQueries;
+
+    const isolatedProfile = await createIsolatedProfileDatabase();
+    profilePg = isolatedProfile.profilePg;
+    profileSql = isolatedProfile.profileSql;
 
     for (const u of [
       { id: userId, name: "Autor Separação", nick: `sep1_${runTag.slice(-5)}`, role: "user" },
@@ -211,6 +231,12 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
          VALUES ($1, $2, $3, $4, 'public')
          ON CONFLICT ("userId") DO NOTHING;`,
         [u.id, u.nick, u.name, u.role],
+      );
+      await profileSql.query(
+        `INSERT INTO "profile" ("userId", "nick", "displayName", "accountType")
+         VALUES ($1, $2, $3, 'public')
+         ON CONFLICT ("userId") DO NOTHING;`,
+        [u.id, u.nick, u.name],
       );
     }
 
@@ -252,6 +278,9 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     if (commentsPg) {
       await commentsPg.close();
     }
+    if (profilePg) {
+      await profilePg.close();
+    }
     const coreSql = await getSql();
     await coreSql.query(`DELETE FROM "notification" WHERE "userId" = ANY($1::text[]);`, [
       [userId, otherUserId, adminUserId],
@@ -278,7 +307,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     assert.equal(COMMENTS_DATABASE_SPEC.allowPgliteFallbackInDev, false);
 
     assert.equal(getDatabaseIdForModule("auth"), "core");
-    assert.equal(getDatabaseIdForModule("profile"), "core");
+    assert.equal(getDatabaseIdForModule("profile"), "profile");
     assert.equal(getDatabaseIdForModule("blocks"), "core");
     assert.equal(getDatabaseIdForModule("notifications"), "core");
     assert.equal(getDatabaseIdForModule("social"), "social");
@@ -380,6 +409,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     const postRes = await handlePostComments(postReq, {
       getSql: async () => spyCoreSql,
       getCommentsSql: async () => commentsSql,
+      getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
     });
     assert.equal(postRes.status, 201);
@@ -403,6 +433,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     const getRes = await handleGetComments(getReq, {
       getSql: async () => spyCoreSql,
       getCommentsSql: async () => commentsSql,
+      getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
     });
     assert.equal(getRes.status, 200);
@@ -429,6 +460,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     const likeRes = await handlePostCommentLike(likeReq, {
       getSql: async () => spyCoreSql,
       getCommentsSql: async () => commentsSql,
+      getProfileSql: async () => profileSql,
       evaluateGate: async () => ALLOW_GATE,
     });
     assert.equal(likeRes.status, 200);
@@ -598,6 +630,7 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
       {
         getSql: async () => spyCoreSql,
         getCommentsSql: async () => commentsSql,
+        getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
       },
     );
@@ -629,27 +662,37 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     const { spyCoreSql, coreQueries } = wrapCoreSqlWithSpy(coreSql);
 
     const prevCommentsUrl = process.env.DATABASE_URL_COMMENTS;
+    const prevProfileUrl = process.env.DATABASE_URL_PROFILE;
     process.env.DATABASE_URL_COMMENTS = "";
+    process.env.DATABASE_URL_PROFILE = "";
     try {
-      const counts = await collectTableCountsWithDiagnostics(spyCoreSql, null);
+      const counts = await collectTableCountsWithDiagnostics(spyCoreSql, null, null);
       const commentRow = counts.find((c) => c.name === "comment");
       const reportRow = counts.find((c) => c.name === "comment_report");
+      const profileRow = counts.find((c) => c.name === "profile");
       const userRow = counts.find((c) => c.name === "user");
 
       assert.equal(userRow?.status, "ok");
       assert.equal(commentRow?.status, "error");
       assert.equal(reportRow?.status, "error");
+      assert.equal(profileRow?.status, "error");
       assert.ok(commentRow?.error);
+      assert.ok(profileRow?.error);
       assert.equal(
-        coreQueries.some((q) => /"comment"|"comment_report"/i.test(q)),
+        coreQueries.some((q) => /"comment"|"comment_report"|"profile"/i.test(q)),
         false,
-        "health.ts nunca deve consultar comment/comment_report no CORE",
+        "health.ts nunca deve consultar comment/comment_report/profile no CORE",
       );
     } finally {
       if (prevCommentsUrl === undefined) {
         delete process.env.DATABASE_URL_COMMENTS;
       } else {
         process.env.DATABASE_URL_COMMENTS = prevCommentsUrl;
+      }
+      if (prevProfileUrl === undefined) {
+        delete process.env.DATABASE_URL_PROFILE;
+      } else {
+        process.env.DATABASE_URL_PROFILE = prevProfileUrl;
       }
     }
   });

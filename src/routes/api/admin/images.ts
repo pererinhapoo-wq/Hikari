@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql, type Sql } from "@/lib/db";
+import { resolveProfileSql } from "@/lib/profile-db";
 
 export type ImageType = "cover" | "banner" | "thumbnail" | "avatar";
 
@@ -64,12 +65,50 @@ export async function queryAdminImagesFromDb(
     page: number;
     limit: number;
   },
+  profileSqlOverride?: Sql,
 ): Promise<AdminImagesQueryResult> {
+  const profileSql = await resolveProfileSql(profileSqlOverride);
   const typeParam = (options.typeParam || "all").trim().toLowerCase();
   const search = (options.search || "").trim().toLowerCase();
   const page = Math.max(1, options.page || 1);
   const limit = Math.min(96, Math.max(1, options.limit || 24));
   const offset = (page - 1) * limit;
+
+  const includeAvatars = typeParam === "all" || typeParam === "avatar";
+
+  const profileRows = await profileSql.query<{
+    userId: string;
+    avatarUrl: string | null;
+    displayName: string | null;
+    nick: string | null;
+  }>(
+    includeAvatars
+      ? `SELECT
+           "userId",
+           NULLIF(btrim("avatarUrl"), '') AS "avatarUrl",
+           NULLIF(btrim("displayName"), '') AS "displayName",
+           NULLIF(btrim("nick"), '') AS "nick"
+         FROM "profile"
+         WHERE NULLIF(btrim("avatarUrl"), '') IS NOT NULL
+            OR NULLIF(btrim("displayName"), '') IS NOT NULL
+            OR NULLIF(btrim("nick"), '') IS NOT NULL;`
+      : `SELECT
+           "userId",
+           NULLIF(btrim("avatarUrl"), '') AS "avatarUrl",
+           NULL::text AS "displayName",
+           NULL::text AS "nick"
+         FROM "profile"
+         WHERE NULLIF(btrim("avatarUrl"), '') IS NOT NULL;`,
+  );
+
+  const profileAvatarUserIds = Array.from(
+    new Set(
+      profileRows
+        .filter((row) => Boolean(row.avatarUrl))
+        .map((row) => row.userId)
+        .filter(Boolean),
+    ),
+  );
 
   // 1. Estatísticas globais de imagens
   const [statsRow] = await sql.query<{
@@ -77,14 +116,15 @@ export async function queryAdminImagesFromDb(
     banners_count: number;
     thumbnails_count: number;
     avatars_count: number;
-  }>(`
-    SELECT
-      (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "cover" IS NOT NULL AND "cover" != '') AS covers_count,
-      (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "banner" IS NOT NULL AND "banner" != '') AS banners_count,
-      (SELECT COUNT(*)::int FROM "catalog_episode" e INNER JOIN "catalog_anime" a ON a."id" = e."animeId" WHERE a."archived_at" IS NULL AND e."thumbnail" IS NOT NULL AND e."thumbnail" != '') AS thumbnails_count,
-      (SELECT COUNT(*)::int FROM "user" u LEFT JOIN "profile" p ON p."userId" = u."id"
-       WHERE (p."avatarUrl" IS NOT NULL AND p."avatarUrl" != '') OR (u."image" IS NOT NULL AND u."image" != '')) AS avatars_count;
-  `);
+  }>(
+    `SELECT
+       (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "cover" IS NOT NULL AND "cover" != '') AS covers_count,
+       (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "banner" IS NOT NULL AND "banner" != '') AS banners_count,
+       (SELECT COUNT(*)::int FROM "catalog_episode" e INNER JOIN "catalog_anime" a ON a."id" = e."animeId" WHERE a."archived_at" IS NULL AND e."thumbnail" IS NOT NULL AND e."thumbnail" != '') AS thumbnails_count,
+       (SELECT COUNT(*)::int FROM "user" u
+        WHERE (u."image" IS NOT NULL AND u."image" != '') OR u."id" = ANY($1::text[])) AS avatars_count;`,
+    [profileAvatarUserIds],
+  );
 
   const totalCovers = Number(statsRow?.covers_count || 0);
   const totalBanners = Number(statsRow?.banners_count || 0);
@@ -102,6 +142,7 @@ export async function queryAdminImagesFromDb(
 
   // 2. Montagem de query unificada mantendo "updatedAt" nativo (timestamptz)
   const queries: string[] = [];
+  const baseParams: unknown[] = [];
 
   if (typeParam === "all" || typeParam === "cover") {
     queries.push(`
@@ -149,7 +190,9 @@ export async function queryAdminImagesFromDb(
     `);
   }
 
-  if (typeParam === "all" || typeParam === "avatar") {
+  if (includeAvatars) {
+    baseParams.push(JSON.stringify(profileRows));
+    const profileParamIdx = baseParams.length;
     queries.push(`
       SELECT
         ('avatar_' || u."id") AS "id",
@@ -160,7 +203,12 @@ export async function queryAdminImagesFromDb(
         COALESCE(p."nick", u."email") AS "subTitle",
         u."updatedAt" AS "updatedAt"
       FROM "user" u
-      LEFT JOIN "profile" p ON p."userId" = u."id"
+      LEFT JOIN jsonb_to_recordset($${profileParamIdx}::jsonb) AS p(
+        "userId" text,
+        "avatarUrl" text,
+        "displayName" text,
+        "nick" text
+      ) ON p."userId" = u."id"
       WHERE (p."avatarUrl" IS NOT NULL AND p."avatarUrl" != '') OR (u."image" IS NOT NULL AND u."image" != '')
     `);
   }
@@ -189,6 +237,10 @@ export async function queryAdminImagesFromDb(
 
   if (search) {
     const searchLike = `%${search}%`;
+    const searchParams = [...baseParams, searchLike, limit, offset];
+    const searchIdx = baseParams.length + 1;
+    const limitIdx = baseParams.length + 2;
+    const offsetIdx = baseParams.length + 3;
     rows = await sql.query<{
       id: string;
       type: string;
@@ -202,9 +254,9 @@ export async function queryAdminImagesFromDb(
       `WITH filtered AS (
          SELECT *
          FROM (${combinedSql}) sub
-         WHERE LOWER(sub."entityTitle") LIKE $1
-            OR LOWER(COALESCE(sub."subTitle", '')) LIKE $1
-            OR LOWER(sub."url") LIKE $1
+         WHERE LOWER(sub."entityTitle") LIKE $${searchIdx}
+            OR LOWER(COALESCE(sub."subTitle", '')) LIKE $${searchIdx}
+            OR LOWER(sub."url") LIKE $${searchIdx}
        )
        SELECT
          "id",
@@ -217,8 +269,8 @@ export async function queryAdminImagesFromDb(
          COUNT(*) OVER()::int AS "totalCount"
        FROM filtered
        ORDER BY "updatedAt" DESC NULLS LAST, "id" ASC
-       LIMIT $2 OFFSET $3;`,
-      [searchLike, limit, offset],
+       LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
+      searchParams,
     );
 
     if (rows.length > 0) {
@@ -227,10 +279,10 @@ export async function queryAdminImagesFromDb(
       const [fallbackCount] = await sql.query<{ total: number }>(
         `SELECT COUNT(*)::int AS total
          FROM (${combinedSql}) sub
-         WHERE LOWER(sub."entityTitle") LIKE $1
-            OR LOWER(COALESCE(sub."subTitle", '')) LIKE $1
-            OR LOWER(sub."url") LIKE $1;`,
-        [searchLike],
+         WHERE LOWER(sub."entityTitle") LIKE $${searchIdx}
+            OR LOWER(COALESCE(sub."subTitle", '')) LIKE $${searchIdx}
+            OR LOWER(sub."url") LIKE $${searchIdx};`,
+        [...baseParams, searchLike],
       );
       totalFiltered = Number(fallbackCount?.total || 0);
     } else {
@@ -242,6 +294,10 @@ export async function queryAdminImagesFromDb(
     else if (typeParam === "thumbnail") totalFiltered = totalThumbnails;
     else if (typeParam === "avatar") totalFiltered = totalAvatars;
     else totalFiltered = totalAll;
+
+    const listParams = [...baseParams, limit, offset];
+    const limitIdx = baseParams.length + 1;
+    const offsetIdx = baseParams.length + 2;
 
     rows =
       totalFiltered === 0 || offset >= totalFiltered
@@ -265,8 +321,8 @@ export async function queryAdminImagesFromDb(
                sub."updatedAt"
              FROM (${combinedSql}) sub
              ORDER BY sub."updatedAt" DESC NULLS LAST, sub."id" ASC
-             LIMIT $1 OFFSET $2;`,
-            [limit, offset],
+             LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
+            listParams,
           );
   }
 

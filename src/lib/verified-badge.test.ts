@@ -11,6 +11,7 @@ import {
   createRouter,
 } from "@tanstack/react-router";
 
+import { PGlite } from "@electric-sql/pglite";
 import { getSql, type Sql } from "./db";
 import { resolveVerifiedPresentation, PERERINHA_USER_ID } from "./identity/pererinha";
 import {
@@ -39,6 +40,45 @@ import { VerifiedBadge } from "../components/ui/VerifiedBadge";
 import { UserBadges } from "../components/ui/UserBadges";
 import { ProfileIdentityHeader } from "../components/profile/ProfileIdentityHeader";
 import { ProfileConnectionsModal } from "../components/profile/ProfileConnectionsModal";
+
+function wrapPGliteAsSql(pg: PGlite): Sql {
+  const wrapExec = (exec: Pick<PGlite, "query">): Sql => {
+    const fn = (async <T = Record<string, unknown>>(
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ): Promise<T[]> => {
+      let query = strings[0];
+      const params: unknown[] = [];
+      for (let i = 0; i < values.length; i += 1) {
+        params.push(values[i]);
+        query += `$${params.length}${strings[i + 1]}`;
+      }
+      const res = await exec.query<T>(query, params);
+      return res.rows;
+    }) as unknown as Sql;
+    fn.query = async <T = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = [],
+    ): Promise<T[]> => {
+      const res = await exec.query<T>(text, params);
+      return res.rows;
+    };
+    fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+      pg.transaction((tx) => cb(wrapExec(tx)));
+    return fn;
+  };
+  return wrapExec(pg);
+}
+
+async function createIsolatedProfilePg(): Promise<{ pg: PGlite; sql: Sql }> {
+  const pg = new PGlite();
+  const migrationSql = fs.readFileSync(
+    path.resolve(process.cwd(), "migrations", "profile", "0001_profile_base.sql"),
+    "utf8",
+  );
+  await pg.exec(migrationSql);
+  return { pg, sql: wrapPGliteAsSql(pg) };
+}
 
 describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", () => {
   it("1. Pererinha receives exclusively the metallic amethyst purple presentation (#A855F7) strictly by pererinha_id", () => {
@@ -270,6 +310,8 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
 
   it("4, 5, 6, 7 & 8. Grants/revokes blue verified via authorized server operation with DB persistence, audit log, idempotency, strict permissions, Pererinha protection, and badge isolation", async () => {
     const sql = await getSql();
+    const isolatedProfile = await createIsolatedProfilePg();
+    const profileSql = isolatedProfile.sql;
     const adminId = "vb_test_admin_1";
     const targetId = "vb_test_target_1";
     const commonId = "vb_test_common_1";
@@ -304,6 +346,16 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'admin', true, false, false, false, false, 'public')
     `;
 
+    await profileSql`
+      insert into "profile" ("userId", "nick", "displayName", "isVerified", "verifiedBlue", "badgeH", "badgeAdmin", "badgeNexus", "accountType")
+      values
+        (${adminId}, 'vb_admin_user', 'Admin Verifier', false, false, false, false, false, 'public'),
+        (${targetId}, 'vb_target_user', 'Target User', false, false, false, false, false, 'public'),
+        (${commonId}, 'vb_common_user', 'Common With Visual Admin', false, false, false, true, false, 'public'),
+        (${followerId}, 'vb_follower_user', 'Follower User', false, false, false, false, false, 'public'),
+        (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', true, false, false, false, false, 'public')
+    `;
+
     await sql`
       insert into "user_follow" ("followerId", "followingId")
       values (${followerId}, ${targetId}), (${targetId}, ${followerId})
@@ -311,7 +363,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
 
     try {
       // Snapshot inicial do Pererinha oficial
-      const pererinhaBefore = await executeGetProfile(sql, PERERINHA_USER_ID);
+      const pererinhaBefore = await executeGetProfile(sql, PERERINHA_USER_ID, sql, undefined, profileSql);
       assert.equal(pererinhaBefore.verifiedBlue, false);
       assert.equal(pererinhaBefore.isVerified, true);
 
@@ -322,6 +374,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
             sql,
             { userId: commonId, email: "vb-common@hikari.test" },
             { targetUserId: targetId, enabled: true },
+            profileSql,
           ),
         (err: unknown) =>
           err instanceof BlueVerifiedError &&
@@ -336,6 +389,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
             sql,
             { userId: "dev-user", email: "dev@example.com" },
             { targetUserId: targetId, enabled: true },
+            profileSql,
           ),
         (err: unknown) => err instanceof BlueVerifiedError && err.status === 403,
       );
@@ -358,6 +412,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
             sql,
             { userId: adminId, email: "vb-admin@hikari.test" },
             { targetUserId: PERERINHA_USER_ID, enabled: true },
+            profileSql,
           ),
         (err: unknown) =>
           err instanceof BlueVerifiedError &&
@@ -370,6 +425,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
             sql,
             { userId: adminId, email: "vb-admin@hikari.test" },
             { targetUserId: PERERINHA_USER_ID, enabled: false },
+            profileSql,
           ),
         (err: unknown) => err instanceof BlueVerifiedError && err.status === 403,
       );
@@ -379,11 +435,13 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         { userId: adminId },
         { targetUserId: targetId, badge: "H", enabled: true },
+        profileSql,
       );
       await executeSetUserBadge(
         sql,
         { userId: adminId },
         { targetUserId: targetId, badge: "NEXUS", enabled: true },
+        profileSql,
       );
 
       // (4 & 5) Administrador autorizado concede selo azul ao usuário selecionado
@@ -391,6 +449,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         { userId: adminId, email: "vb-admin@hikari.test", name: "Admin Verifier" },
         { targetUserId: targetId, enabled: true },
+        profileSql,
       );
       assert.equal(grantRes.ok, true);
       assert.equal(grantRes.verifiedBlue, true);
@@ -401,13 +460,14 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         { userId: adminId, email: "vb-admin@hikari.test" },
         { targetUserId: targetId, enabled: true },
+        profileSql,
       );
       assert.equal(grantIdempotentRes.ok, true);
       assert.equal(grantIdempotentRes.verifiedBlue, true);
       assert.equal(grantIdempotentRes.changed, false);
 
       // Persistência nas consultas de perfil, busca, seguidores/seguindo e painel admin
-      const ownProfile = await executeGetProfile(sql, targetId);
+      const ownProfile = await executeGetProfile(sql, targetId, sql, undefined, profileSql);
       assert.equal(ownProfile.verifiedBlue, true);
       const roleRows = await sql<{ role: string }>`
         select "role" from "profile" where "userId" = ${targetId}
@@ -418,17 +478,33 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       assert.equal(ownProfile.badgeAdmin, false);
       assert.equal(ownProfile.badgeNexus, true);
 
-      const pubProfile = await executeGetPublicProfile(sql, "vb_target_user", null);
+      const pubProfile = await executeGetPublicProfile(
+        sql,
+        "vb_target_user",
+        null,
+        sql,
+        profileSql,
+      );
       assert.equal(pubProfile.verifiedBlue, true);
       assert.equal(pubProfile.badgeH, true);
       assert.equal(pubProfile.badgeNexus, true);
 
-      const pubBundle = await executeGetPublicProfileBundle(sql, "vb_target_user", null);
+      const pubBundle = await executeGetPublicProfileBundle(
+        sql,
+        "vb_target_user",
+        null,
+        sql,
+        profileSql,
+      );
       assert.equal(pubBundle.profile.verifiedBlue, true);
 
-      const searchResults = await executeSearchUsers(sql, null, {
-        query: "vb_target_user",
-      });
+      const searchResults = await executeSearchUsers(
+        sql,
+        null,
+        { query: "vb_target_user" },
+        sql,
+        profileSql,
+      );
       const searchedTarget = searchResults.find((u) => u.userId === targetId);
       assert.equal(searchedTarget?.verifiedBlue, true);
 
@@ -436,6 +512,9 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         followerId,
         null,
+        undefined,
+        sql,
+        profileSql,
       );
       assert.equal(
         followersOfFollower.find((f) => f.userId === targetId)?.verifiedBlue,
@@ -446,23 +525,36 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         followerId,
         null,
+        undefined,
+        sql,
+        profileSql,
       );
       assert.equal(
         followingOfFollower.find((f) => f.userId === targetId)?.verifiedBlue,
         true,
       );
 
-      const adminListAfterGrant = await queryAdminUsersFromDb(sql, {
-        search: "vb_target_user",
-        callerAdminId: adminId,
-      });
+      const adminListAfterGrant = await queryAdminUsersFromDb(
+        sql,
+        {
+          search: "vb_target_user",
+          callerAdminId: adminId,
+        },
+        profileSql,
+      );
       const targetRow = adminListAfterGrant.users.find((u) => u.id === targetId);
       assert.equal(targetRow?.verifiedBlue, true);
       const verifiedCountAfterGrant = adminListAfterGrant.stats.totalVerified;
       assert.ok(verifiedCountAfterGrant >= 2); // Pererinha + target
 
       // (8) Pererinha oficial permanece completamente intacto
-      const pererinhaAfterGrant = await executeGetProfile(sql, PERERINHA_USER_ID);
+      const pererinhaAfterGrant = await executeGetProfile(
+        sql,
+        PERERINHA_USER_ID,
+        sql,
+        undefined,
+        profileSql,
+      );
       assert.equal(pererinhaAfterGrant.verifiedBlue, false);
       assert.equal(pererinhaAfterGrant.isVerified, true);
       assert.equal(pererinhaAfterGrant.badgeH, pererinhaBefore.badgeH);
@@ -474,21 +566,26 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         sql,
         { userId: adminId, email: "vb-admin@hikari.test", name: "Admin Verifier" },
         { targetUserId: targetId, enabled: false },
+        profileSql,
       );
       assert.equal(revokeRes.ok, true);
       assert.equal(revokeRes.verifiedBlue, false);
       assert.equal(revokeRes.changed, true);
 
-      const ownProfileAfterRevoke = await executeGetProfile(sql, targetId);
+      const ownProfileAfterRevoke = await executeGetProfile(sql, targetId, sql, undefined, profileSql);
       assert.equal(ownProfileAfterRevoke.verifiedBlue, false);
       assert.equal(ownProfileAfterRevoke.badgeH, true);
       assert.equal(ownProfileAfterRevoke.badgeAdmin, false);
       assert.equal(ownProfileAfterRevoke.badgeNexus, true);
 
-      const adminListAfterRevoke = await queryAdminUsersFromDb(sql, {
-        search: "vb_target_user",
-        callerAdminId: adminId,
-      });
+      const adminListAfterRevoke = await queryAdminUsersFromDb(
+        sql,
+        {
+          search: "vb_target_user",
+          callerAdminId: adminId,
+        },
+        profileSql,
+      );
       assert.equal(adminListAfterRevoke.stats.totalVerified, verifiedCountAfterGrant - 1);
 
       // Auditoria gravou exatamente 1 grant e 1 revoke (sem duplicar no idempotente)
@@ -505,18 +602,31 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         false,
       );
 
-      // Fallback SQLSTATE 42703 caso verifiedBlue ainda não exista
-      const pre0054Sql = ((strings: TemplateStringsArray, ...values: unknown[]) =>
-        sql(strings, ...values)) as unknown as Sql;
-      pre0054Sql.query = (queryText: string, params?: unknown[]) => {
-        if (/p\."verifiedBlue"/i.test(queryText)) {
-          const err = new Error('column p."verifiedBlue" does not exist') as Error & {
+      // Fallback SQLSTATE 42703 caso verifiedBlue ainda não exista no PROFILE
+      const shouldRejectVerifiedBlue = (queryText: string) =>
+        !queryText.includes('false AS "verifiedBlue"') &&
+        !queryText.includes('false as "verifiedBlue"') &&
+        /"verifiedBlue"/i.test(queryText);
+      const pre0054ProfileSql = ((strings: TemplateStringsArray, ...values: unknown[]) => {
+        const queryText = strings.join(" ");
+        if (shouldRejectVerifiedBlue(queryText)) {
+          const err = new Error('column "verifiedBlue" does not exist') as Error & {
             code?: string;
           };
           err.code = "42703";
           return Promise.reject(err);
         }
-        return sql.query(queryText, params);
+        return profileSql(strings, ...values);
+      }) as unknown as Sql;
+      pre0054ProfileSql.query = (queryText: string, params?: unknown[]) => {
+        if (shouldRejectVerifiedBlue(queryText)) {
+          const err = new Error('column "verifiedBlue" does not exist') as Error & {
+            code?: string;
+          };
+          err.code = "42703";
+          return Promise.reject(err);
+        }
+        return profileSql.query(queryText, params);
       };
       assert.equal(
         isMissingVerifiedBlueColumnError(
@@ -526,18 +636,29 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
         ),
         true,
       );
-      const fallbackBundle = await executeGetAccountProfileBundle(pre0054Sql, targetId);
+      const fallbackBundle = await executeGetAccountProfileBundle(
+        sql,
+        targetId,
+        sql,
+        undefined,
+        pre0054ProfileSql,
+      );
       assert.equal(fallbackBundle.profile.verifiedBlue, false);
       assert.equal(fallbackBundle.profile.badgeH, true);
-      const fallbackAdminList = await queryAdminUsersFromDb(pre0054Sql, {
-        search: "vb_target_user",
-        callerAdminId: adminId,
-      });
+      const fallbackAdminList = await queryAdminUsersFromDb(
+        sql,
+        {
+          search: "vb_target_user",
+          callerAdminId: adminId,
+        },
+        pre0054ProfileSql,
+      );
       assert.equal(
         fallbackAdminList.users.find((u) => u.id === targetId)?.verifiedBlue,
         false,
       );
     } finally {
+      await isolatedProfile.pg.close();
       await sql`delete from "user_follow" where "followerId" in (${targetId}, ${followerId}) or "followingId" in (${targetId}, ${followerId})`;
       await sql`delete from "profile" where "userId" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
       await sql`delete from "user" where "id" in (${adminId}, ${targetId}, ${commonId}, ${followerId})`;
@@ -645,6 +766,8 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
 
   it("11. Enforces the complete 7-row priority matrix, DB persistence on reload, and single-badge invariant even when verifiedBlue=true on official pererinha", async () => {
     const sql = await getSql();
+    const isolatedProfile = await createIsolatedProfilePg();
+    const profileSql = isolatedProfile.sql;
     await sql`delete from "profile" where "userId" = 'pererinha_id'`;
     await sql`delete from "user" where "id" = 'pererinha_id'`;
     await sql`
@@ -657,7 +780,12 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       values (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'Criador do Hikari Animes.', 'public', true)
       on conflict ("userId") do nothing
     `;
-    const initialPererinhaRows = await sql<{
+    await profileSql`
+      insert into "profile" ("userId", "nick", "displayName", "bio", "accountType", "isVerified")
+      values (${PERERINHA_USER_ID}, 'pererinha', 'Matheus Pererinha', 'Criador do Hikari Animes.', 'public', true)
+      on conflict ("userId") do nothing
+    `;
+    const initialPererinhaRows = await profileSql<{
       verifiedBlue: boolean;
       nick: string | null;
       badgeH: boolean;
@@ -679,18 +807,42 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
     const pererinhaNick = initialPererinha.nick || "pererinha";
 
     try {
-      // Simula cenário em que profile."verifiedBlue" já esteja true para pererinha_id no banco
-      await sql`
+      // Simula cenário em que profile."verifiedBlue" já esteja true para pererinha_id no banco PROFILE
+      await profileSql`
         UPDATE "profile"
         SET "verifiedBlue" = true
         WHERE "userId" = ${PERERINHA_USER_ID}
       `;
 
       // Simula recarregamento completo dos loaders de /account e /profile/$nick
-      const accountProfileReload = await executeGetProfile(sql, PERERINHA_USER_ID);
-      const accountBundleReload = await executeGetAccountProfileBundle(sql, PERERINHA_USER_ID);
-      const publicProfileReload = await executeGetPublicProfile(sql, pererinhaNick, null);
-      const publicBundleReload = await executeGetPublicProfileBundle(sql, pererinhaNick, null);
+      const accountProfileReload = await executeGetProfile(
+        sql,
+        PERERINHA_USER_ID,
+        sql,
+        undefined,
+        profileSql,
+      );
+      const accountBundleReload = await executeGetAccountProfileBundle(
+        sql,
+        PERERINHA_USER_ID,
+        sql,
+        undefined,
+        profileSql,
+      );
+      const publicProfileReload = await executeGetPublicProfile(
+        sql,
+        pererinhaNick,
+        null,
+        sql,
+        profileSql,
+      );
+      const publicBundleReload = await executeGetPublicProfileBundle(
+        sql,
+        pererinhaNick,
+        null,
+        sql,
+        profileSql,
+      );
 
       assert.equal(accountProfileReload.userId, PERERINHA_USER_ID);
       assert.equal(accountProfileReload.verifiedBlue, true);
@@ -907,11 +1059,7 @@ describe("Hikari Verified Badge System (Exclusive Pererinha & Blue Verified)", (
       assert.match(publicRouteSource, /verifiedBlue=\{Boolean\(profile\.verifiedBlue\)\}/);
       assert.match(publicRouteSource, /userId=\{profile\.userId\}/);
     } finally {
-      await sql`
-        UPDATE "profile"
-        SET "verifiedBlue" = ${initialPererinha.verifiedBlue}
-        WHERE "userId" = ${PERERINHA_USER_ID}
-      `;
+      await isolatedProfile.pg.close();
     }
   });
 });
