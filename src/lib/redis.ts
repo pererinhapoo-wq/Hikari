@@ -296,6 +296,7 @@ export function getRedisClient(): Redis | null {
 }
 
 export type RedisCatalogReadSource = "neon" | "turso";
+export type RedisCatalogSearchMode = "legacy" | "fts5_hybrid";
 
 export function getActiveRedisCatalogSource(
   sourceOverride?: RedisCatalogReadSource,
@@ -308,6 +309,21 @@ export function getActiveRedisCatalogSource(
       ? process.env.HIKARI_CATALOG_READ_SOURCE
       : undefined;
   return raw?.trim().toLowerCase() === "turso" ? "turso" : "neon";
+}
+
+export function getActiveRedisCatalogSearchMode(
+  modeOverride?: RedisCatalogSearchMode,
+): RedisCatalogSearchMode {
+  if (modeOverride === "legacy" || modeOverride === "fts5_hybrid") {
+    return modeOverride;
+  }
+  const raw =
+    typeof process !== "undefined"
+      ? process.env.HIKARI_TURSO_SEARCH_MODE
+      : undefined;
+  return raw?.trim().toLowerCase() === "fts5_hybrid"
+    ? "fts5_hybrid"
+    : "legacy";
 }
 
 export function resolveCatalogScopedRedisKey(
@@ -896,6 +912,23 @@ function buildSearchRedisKey(normalizedQuery: string, limit: number): string {
   return `${SEARCH_REDIS_KEY_PREFIX}${encodeURIComponent(normalizedQuery)}:${safeLimit}`;
 }
 
+function buildScopedSearchRedisValueKey(
+  cleanQuery: string,
+  limit: number,
+  sourceScope?: RedisCatalogReadSource,
+  searchMode?: RedisCatalogSearchMode,
+): string {
+  const baseKey = `${buildSearchRedisKey(cleanQuery, limit)}:v2`;
+  if (getActiveRedisCatalogSource(sourceScope) === "turso") {
+    const effectiveMode = getActiveRedisCatalogSearchMode(searchMode);
+    return resolveCatalogScopedRedisKey(
+      `${baseKey}:mode:${effectiveMode}`,
+      sourceScope,
+    );
+  }
+  return resolveCatalogScopedRedisKey(baseKey, sourceScope);
+}
+
 function isValidLocalCatalogSearchPayload(value: unknown): value is SlimAnime[] {
   return (
     Array.isArray(value) &&
@@ -917,11 +950,16 @@ export async function getRedisCatalogSearchWithFence(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<SlimAnime[]>> {
   const clean = normalizeCatalogSearchQuery(query);
-  if (!clean || clean.length < 2 || clean.length > 100) {
+  if (!clean || Array.from(clean).length < 2 || clean.length > 100) {
     return { status: "unavailable", data: null, gens: null };
   }
   const scope = options?.sourceScope;
-  const valueKey = resolveCatalogScopedRedisKey(`${buildSearchRedisKey(clean, limit)}:v2`, scope);
+  const valueKey = buildScopedSearchRedisValueKey(
+    clean,
+    limit,
+    scope,
+    options?.searchMode,
+  );
   return getRedisConventionalEnvelopeWithFence<SlimAnime[]>(
     valueKey,
     [
@@ -945,11 +983,16 @@ export async function setRedisCatalogSearchWithFence(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
   const clean = normalizeCatalogSearchQuery(query);
-  if (!clean || clean.length < 2 || clean.length > 100 || !Array.isArray(items)) {
+  if (!clean || Array.from(clean).length < 2 || clean.length > 100 || !Array.isArray(items)) {
     return "skipped";
   }
   const scope = options?.sourceScope;
-  const valueKey = resolveCatalogScopedRedisKey(`${buildSearchRedisKey(clean, limit)}:v2`, scope);
+  const valueKey = buildScopedSearchRedisValueKey(
+    clean,
+    limit,
+    scope,
+    options?.searchMode,
+  );
   return setRedisConventionalEnvelopeWithFence<SlimAnime[]>(
     valueKey,
     [
@@ -8180,6 +8223,7 @@ export interface ConventionalRedisCallOptions {
   cooldownMs?: number;
   now?: () => number;
   sourceScope?: RedisCatalogReadSource;
+  searchMode?: RedisCatalogSearchMode;
 }
 
 function normalizeGenKeys(genKeys: string | string[]): string[] {

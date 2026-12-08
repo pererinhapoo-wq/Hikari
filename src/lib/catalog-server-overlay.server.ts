@@ -57,11 +57,14 @@ import {
   filterServerPublicAnimes,
   getServerPublicVisibilityContext,
 } from "@/lib/public-visibility-server";
+import type { Client } from "@libsql/client/web";
 import {
   getConfiguredCatalogReadSource,
+  getConfiguredTursoSearchMode,
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
   type CatalogReadSource,
+  type TursoSearchMode,
 } from "@/lib/turso-catalog-config";
 
 export interface DbCatalogAnimeRow {
@@ -1580,15 +1583,24 @@ export async function searchLocalCatalogAnime(
     includeBlocked?: boolean;
     redisOverride?: RedisEvalClient | null;
     visCtx?: VisibilityIndexContext;
+    searchModeOverride?: TursoSearchMode;
+    clientOverride?: Client | null;
   },
 ): Promise<SlimAnime[]> {
   const clean = normalizeCatalogSearchQuery(query);
-  if (!clean || clean.length < 2) return [];
+  if (!clean || Array.from(clean).length < 2) return [];
 
   const activeSource = getConfiguredCatalogReadSource();
+  const searchMode =
+    activeSource === "turso"
+      ? (options?.searchModeOverride ?? getConfiguredTursoSearchMode())
+      : undefined;
   const includeBlocked = Boolean(options?.includeBlocked);
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 12), 50);
-  const cacheKey = `${activeSource}:${clean}:${safeLimit}`;
+  const cacheKey =
+    activeSource === "turso"
+      ? `${activeSource}:${searchMode}:${clean}:${safeLimit}`
+      : `${activeSource}:${clean}:${safeLimit}`;
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
@@ -1636,12 +1648,13 @@ export async function searchLocalCatalogAnime(
                 () => EMPTY_PUBLIC_VISIBILITY_CONTEXT,
               ));
 
-      // 3. Consulta no Upstash Redis (com fencing multi-geração isolado por origem) apenas no modo público
+      // 3. Consulta no Upstash Redis (com fencing multi-geração isolado por origem e modo) apenas no modo público
       let redisRead: Awaited<ReturnType<typeof getRedisCatalogSearchWithFence>> | null = null;
       if (!includeBlocked) {
         redisRead = await getRedisCatalogSearchWithFence(clean, safeLimit, {
           redisOverride,
           sourceScope: activeSource,
+          ...(searchMode ? { searchMode } : {}),
         });
         if (
           redisRead.status === "hit" &&
@@ -1781,6 +1794,10 @@ export async function searchLocalCatalogAnime(
           results = await searchTursoCatalogAnimes(clean, safeLimit, {
             includeBlocked,
             ...(visCtx ? { visCtx } : {}),
+            ...(searchMode ? { searchModeOverride: searchMode } : {}),
+            ...(options?.clientOverride !== undefined
+              ? { clientOverride: options.clientOverride }
+              : {}),
           });
           emitCacheDiagnostic({
             domain: "catalog_search",
@@ -1790,7 +1807,7 @@ export async function searchLocalCatalogAnime(
             meta: { limit: safeLimit },
           });
         } catch (tursoErr) {
-          if (!isTursoSchemaNotReadyError(tursoErr)) {
+          if (searchMode === "fts5_hybrid" || !isTursoSchemaNotReadyError(tursoErr)) {
             throw tursoErr;
           }
           usedTursoSchemaFallback = true;
@@ -1818,6 +1835,7 @@ export async function searchLocalCatalogAnime(
             setRedisCatalogSearchWithFence(clean, safeLimit, results, redisRead.gens, {
               redisOverride,
               sourceScope: activeSource,
+              ...(searchMode ? { searchMode } : {}),
             }),
             "setRedisCatalogSearchWithFence",
           );

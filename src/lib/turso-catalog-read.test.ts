@@ -1090,19 +1090,46 @@ test("4. Missing required table causes Turso readiness check to fail explicitly"
 test("5. Incompatible _turso_migrations version fails readiness check", async () => {
   const client = createMemoryClient();
   await ensureTursoCatalogSchema({ clientOverride: client });
+
+  // Remover apenas v4 mantém schema v3: válido no modo legacy, incompatível no modo fts5_hybrid
   await client.execute(
     `DELETE FROM "_turso_migrations" WHERE "version" >= ?`,
     [LATEST_TURSO_CATALOG_SCHEMA_VERSION],
   );
 
-  const readiness = await verifyTursoCatalogReadiness({
+  const legacyV3Readiness = await verifyTursoCatalogReadiness({
     clientOverride: client,
     envOverride: { HIKARI_CATALOG_READ_SOURCE: "turso" },
   });
-  assert.equal(readiness.ready, false);
-  assert.equal(readiness.schemaValid, false);
-  assert.ok(readiness.currentVersion < LATEST_TURSO_CATALOG_SCHEMA_VERSION);
-  assert.equal(readiness.errorCode, "SCHEMA_NOT_READY");
+  assert.equal(legacyV3Readiness.ready, true);
+  assert.equal(legacyV3Readiness.schemaValid, true);
+  assert.equal(legacyV3Readiness.currentVersion, 3);
+
+  const hybridV3Readiness = await verifyTursoCatalogReadiness({
+    clientOverride: client,
+    envOverride: {
+      HIKARI_CATALOG_READ_SOURCE: "turso",
+      HIKARI_TURSO_SEARCH_MODE: "fts5_hybrid",
+    },
+  });
+  assert.equal(hybridV3Readiness.ready, false);
+  assert.equal(hybridV3Readiness.schemaValid, false);
+  assert.ok(hybridV3Readiness.currentVersion < LATEST_TURSO_CATALOG_SCHEMA_VERSION);
+  assert.equal(hybridV3Readiness.errorCode, "SCHEMA_NOT_READY");
+
+  // Remover v3 (deixando v2) reprova também no modo legacy
+  await client.execute(
+    `DELETE FROM "_turso_migrations" WHERE "version" >= ?`,
+    [3],
+  );
+  const legacyV2Readiness = await verifyTursoCatalogReadiness({
+    clientOverride: client,
+    envOverride: { HIKARI_CATALOG_READ_SOURCE: "turso" },
+  });
+  assert.equal(legacyV2Readiness.ready, false);
+  assert.equal(legacyV2Readiness.schemaValid, false);
+  assert.ok(legacyV2Readiness.currentVersion < 3);
+  assert.equal(legacyV2Readiness.errorCode, "SCHEMA_NOT_READY");
 });
 
 test("6. Public anime list applies deterministic ordering, max pageSize=100 cap, and visibility exclusions", async () => {
@@ -2511,8 +2538,8 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
     ],
   });
   const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
-  assert.deepEqual(upgradeRes.appliedVersions, [3]);
-  assert.equal(upgradeRes.currentVersion, 3);
+  assert.deepEqual(upgradeRes.appliedVersions, [3, 4]);
+  assert.equal(upgradeRes.currentVersion, 4);
   const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
   assert.deepEqual(rerunRes.appliedVersions, []);
   assert.equal(rerunRes.alreadyUpToDate, true);

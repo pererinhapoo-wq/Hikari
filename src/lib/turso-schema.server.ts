@@ -1,26 +1,74 @@
-import type { Client, InStatement } from "@libsql/client/web";
+import type { Client, InArgs, InStatement, ResultSet } from "@libsql/client/web";
 import {
   executeTursoCatalogBatch,
   executeTursoCatalogQuery,
   type TursoCatalogEnvInput,
 } from "@/lib/turso-catalog";
 import {
+  executeTursoStagingBatch,
+  executeTursoStagingQuery,
+} from "@/lib/turso-staging.server";
+import {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CONTROL_TABLES,
+  TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_CATALOG_INDEXES,
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_LEGACY_MIN_SCHEMA_VERSION,
+  TURSO_FTS5_MIN_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+  getConfiguredTursoSearchMode,
+  getRequiredTursoSchemaVersion,
+  resolveTursoConnectionProfile,
+  type TursoConnectionProfile,
   type TursoPendingMigrationInfo,
+  type TursoSearchMode,
 } from "@/lib/turso-catalog-config";
 
 export {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CONTROL_TABLES,
+  TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_CATALOG_INDEXES,
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_LEGACY_MIN_SCHEMA_VERSION,
+  TURSO_FTS5_MIN_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
 };
 
 export type TursoPublicCatalogTable =
   (typeof TURSO_PUBLIC_CATALOG_TABLES)[number];
+
+export const TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY =
+  "catalog_anime_fts_backfill";
+
+const FTS5_SHADOW_TABLE_PATTERN =
+  /^catalog_anime_fts_(?:data|idx|content|docsize|config)$/;
+
+const TURSO_FTS5_COMBINED_TEXT_EXPR = `trim(
+  COALESCE(a."search_blob", '') || char(10) ||
+  COALESCE(a."title_norm", '') || char(10) ||
+  COALESCE(a."title", '') || char(10) ||
+  COALESCE(a."titleRomaji", '') || char(10) ||
+  COALESCE(a."titleEnglish", '') || char(10) ||
+  COALESCE(a."titleNative", '') || char(10) ||
+  COALESCE((
+    SELECT group_concat(
+      COALESCE(aa."alias", '') || char(10) || COALESCE(aa."alias_norm", ''),
+      char(10)
+    )
+    FROM "anime_alias" aa
+    WHERE aa."anime_id" = a."id"
+  ), ''),
+  char(10) || ' '
+)`;
+
+function buildRebuildFtsForAnimeWhereSql(whereClauseSql: string): string {
+  return `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+    SELECT a."id", ${TURSO_FTS5_COMBINED_TEXT_EXPR}
+    FROM "catalog_anime" a
+    WHERE ${whereClauseSql};`;
+}
 
 export interface TursoSchemaMigration {
   version: number;
@@ -203,6 +251,52 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
       `CREATE INDEX IF NOT EXISTS "episode_sources_ep_lang_status_idx" ON "episode_sources" ("episode_id", "lang", "status")`,
     ],
   },
+  {
+    version: 4,
+    name: "0004_turso_catalog_search_fts5",
+    statements: [
+      `CREATE VIRTUAL TABLE IF NOT EXISTS "catalog_anime_fts" USING fts5(
+        "anime_id" UNINDEXED,
+        "combined_text",
+        tokenize = 'trigram remove_diacritics 1'
+      )`,
+      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ai"
+       AFTER INSERT ON "catalog_anime"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
+       END`,
+      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_au"
+       AFTER UPDATE ON "catalog_anime"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."id", NEW."id");
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
+       END`,
+      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ad"
+       AFTER DELETE ON "catalog_anime"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."id";
+       END`,
+      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ai"
+       AFTER INSERT ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."anime_id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."anime_id"')}
+       END`,
+      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_au"
+       AFTER UPDATE ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."anime_id", NEW."anime_id");
+         ${buildRebuildFtsForAnimeWhereSql('a."id" IN (OLD."anime_id", NEW."anime_id")')}
+       END`,
+      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ad"
+       AFTER DELETE ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."anime_id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = OLD."anime_id"')}
+       END`,
+    ],
+  },
 ] as const;
 
 export interface TursoSchemaEnsureResult {
@@ -213,14 +307,20 @@ export interface TursoSchemaEnsureResult {
 
 export interface TursoSchemaInspectionResult {
   schemaValid: boolean;
+  connectionProfile: TursoConnectionProfile;
+  searchMode: TursoSearchMode;
   currentVersion: number;
   expectedVersion: number;
+  latestVersion: number;
   appliedMigrations: Array<{ version: number; name: string; appliedAt: string }>;
   pendingMigrations: TursoPendingMigrationInfo[];
   existingTables: string[];
   missingTables: string[];
   existingIndexes: string[];
   missingIndexes: string[];
+  existingTriggers: string[];
+  missingSearchTables: string[];
+  missingTriggers: string[];
   counts: Record<TursoPublicCatalogTable, number>;
 }
 
@@ -235,24 +335,87 @@ const CREATE_MIGRATIONS_TABLE_SQL = `
 export interface TursoSchemaClientOptions {
   clientOverride?: Client | null;
   envOverride?: TursoCatalogEnvInput;
+  searchModeOverride?: TursoSearchMode;
+  connectionProfile?: TursoConnectionProfile;
   timeoutMs?: number;
 }
 
-/**
- * Aplica de forma idempotente e versionada todas as migrations do catálogo público no Turso.
- */
-export async function ensureTursoCatalogSchema(
+export interface TursoSchemaEnsureOptions extends TursoSchemaClientOptions {
+  maxVersion?: number;
+}
+
+type SchemaInternalQueryOptions = {
+  clientOverride?: Client | null;
+  envOverride?: TursoCatalogEnvInput;
+  connectionProfile: TursoConnectionProfile;
+  timeoutMs?: number;
+};
+
+function toSchemaQueryOpts(
   options?: TursoSchemaClientOptions,
-): Promise<TursoSchemaEnsureResult> {
-  const queryOpts = {
+): SchemaInternalQueryOptions {
+  return {
     clientOverride: options?.clientOverride,
     envOverride: options?.envOverride,
+    connectionProfile: resolveTursoConnectionProfile(options?.connectionProfile),
     timeoutMs: options?.timeoutMs,
   };
+}
 
-  await executeTursoCatalogQuery(CREATE_MIGRATIONS_TABLE_SQL, [], queryOpts);
+async function runSchemaQuery(
+  sql: string,
+  args: InArgs,
+  opts: SchemaInternalQueryOptions,
+): Promise<ResultSet> {
+  if (opts.connectionProfile === "staging") {
+    return executeTursoStagingQuery(sql, args, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
+      connectionProfile: "staging",
+    });
+  }
+  return executeTursoCatalogQuery(sql, args, {
+    clientOverride: opts.clientOverride,
+    envOverride: opts.envOverride,
+    timeoutMs: opts.timeoutMs,
+  });
+}
 
-  const existingRows = await executeTursoCatalogQuery(
+async function runSchemaBatch(
+  statements: ReadonlyArray<InStatement>,
+  opts: SchemaInternalQueryOptions,
+): Promise<ResultSet[]> {
+  if (opts.connectionProfile === "staging") {
+    return executeTursoStagingBatch(statements, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
+      connectionProfile: "staging",
+    });
+  }
+  return executeTursoCatalogBatch(statements, {
+    clientOverride: opts.clientOverride,
+    envOverride: opts.envOverride,
+    timeoutMs: opts.timeoutMs,
+  });
+}
+
+/**
+ * Aplica de forma idempotente e versionada as migrations do catálogo público no Turso.
+ */
+export async function ensureTursoCatalogSchema(
+  options?: TursoSchemaEnsureOptions,
+): Promise<TursoSchemaEnsureResult> {
+  const queryOpts = toSchemaQueryOpts(options);
+  const maxVersion =
+    typeof options?.maxVersion === "number" && Number.isFinite(options.maxVersion)
+      ? Math.max(1, Math.floor(options.maxVersion))
+      : LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+
+  await runSchemaQuery(CREATE_MIGRATIONS_TABLE_SQL, [], queryOpts);
+
+  const existingRows = await runSchemaQuery(
     `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
     [],
     queryOpts,
@@ -265,6 +428,9 @@ export async function ensureTursoCatalogSchema(
 
   const appliedVersions: number[] = [];
   for (const migration of TURSO_CATALOG_MIGRATIONS) {
+    if (migration.version > maxVersion) {
+      continue;
+    }
     if (appliedSet.has(migration.version)) {
       continue;
     }
@@ -277,11 +443,7 @@ export async function ensureTursoCatalogSchema(
       },
     ];
 
-    await executeTursoCatalogBatch(statements, {
-      clientOverride: options?.clientOverride,
-      envOverride: options?.envOverride,
-      timeoutMs: options?.timeoutMs,
-    });
+    await runSchemaBatch(statements, queryOpts);
     appliedVersions.push(migration.version);
     appliedSet.add(migration.version);
   }
@@ -303,29 +465,34 @@ export async function ensureTursoCatalogSchema(
 export async function inspectTursoCatalogSchema(
   options?: TursoSchemaClientOptions,
 ): Promise<TursoSchemaInspectionResult> {
-  const queryOpts = {
-    clientOverride: options?.clientOverride,
-    envOverride: options?.envOverride,
-    timeoutMs: options?.timeoutMs,
-  };
+  const queryOpts = toSchemaQueryOpts(options);
 
-  const masterRows = await executeTursoCatalogQuery(
-    `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
+  const masterRows = await runSchemaQuery(
+    `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index', 'trigger') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
     [],
     queryOpts,
   );
   const existingTables: string[] = [];
   const existingIndexes: string[] = [];
+  const existingTriggers: string[] = [];
+  const rawTableNames = new Set<string>();
   for (const r of masterRows.rows) {
     const rec = r as Record<string, unknown>;
     const kind = String(rec.type ?? "");
     const name = String(rec.name ?? "");
     if (!name) continue;
-    if (kind === "table") existingTables.push(name);
+    if (kind === "table") {
+      rawTableNames.add(name);
+      if (!FTS5_SHADOW_TABLE_PATTERN.test(name)) {
+        existingTables.push(name);
+      }
+    }
     if (kind === "index") existingIndexes.push(name);
+    if (kind === "trigger") existingTriggers.push(name);
   }
-  const tableSet = new Set(existingTables);
+  const tableSet = rawTableNames;
   const indexSet = new Set(existingIndexes);
+  const triggerSet = new Set(existingTriggers);
 
   const expectedAll = [
     ...TURSO_PUBLIC_CATALOG_TABLES,
@@ -335,6 +502,12 @@ export async function inspectTursoCatalogSchema(
   const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
     (name) => !indexSet.has(name),
   );
+  const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
+    (name) => !tableSet.has(name),
+  );
+  const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
+    (name) => !triggerSet.has(name),
+  );
 
   let appliedMigrations: Array<{
     version: number;
@@ -342,7 +515,7 @@ export async function inspectTursoCatalogSchema(
     appliedAt: string;
   }> = [];
   if (tableSet.has("_turso_migrations")) {
-    const migRows = await executeTursoCatalogQuery(
+    const migRows = await runSchemaQuery(
       `SELECT "version", "name", "applied_at" FROM "_turso_migrations" ORDER BY "version" ASC`,
       [],
       queryOpts,
@@ -380,7 +553,7 @@ export async function inspectTursoCatalogSchema(
 
   for (const table of TURSO_PUBLIC_CATALOG_TABLES) {
     if (!tableSet.has(table)) continue;
-    const countRes = await executeTursoCatalogQuery(
+    const countRes = await runSchemaQuery(
       `SELECT COUNT(*) AS total FROM "${table}"`,
       [],
       queryOpts,
@@ -390,22 +563,455 @@ export async function inspectTursoCatalogSchema(
     counts[table] = Number(totalVal ?? 0) || 0;
   }
 
+  const searchMode =
+    options?.searchModeOverride ??
+    getConfiguredTursoSearchMode(options?.envOverride);
+  const expectedVersion = getRequiredTursoSchemaVersion(searchMode);
+  const requiredPendingMigrations = pendingMigrations.filter(
+    (m) => m.version <= expectedVersion,
+  );
+  const ftsRequiredAndMissing =
+    searchMode === "fts5_hybrid" &&
+    (missingSearchTables.length > 0 || missingTriggers.length > 0);
+
   const schemaValid =
     missingTables.length === 0 &&
     missingIndexes.length === 0 &&
-    pendingMigrations.length === 0 &&
-    currentVersion >= LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+    requiredPendingMigrations.length === 0 &&
+    currentVersion >= expectedVersion &&
+    !ftsRequiredAndMissing;
 
   return {
     schemaValid,
+    connectionProfile: queryOpts.connectionProfile,
+    searchMode,
     currentVersion,
-    expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+    expectedVersion,
+    latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
     appliedMigrations,
     pendingMigrations,
     existingTables,
     missingTables,
     existingIndexes,
     missingIndexes,
+    existingTriggers,
+    missingSearchTables,
+    missingTriggers,
     counts,
+  };
+}
+
+export interface TursoSearchFts5IntegrityReport {
+  ok: boolean;
+  animeCount: number;
+  ftsCount: number;
+  distinctFtsAnimeCount: number;
+  duplicateCount: number;
+  missingCount: number;
+  orphanCount: number;
+  staleCount: number;
+  missingSampleIds: string[];
+  orphanSampleIds: string[];
+  staleSampleIds: string[];
+}
+
+export async function verifyTursoCatalogSearchFts5Integrity(
+  options?: TursoSchemaClientOptions,
+): Promise<TursoSearchFts5IntegrityReport> {
+  const queryOpts = toSchemaQueryOpts(options);
+
+  const [
+    animeCountRes,
+    ftsCountRes,
+    distinctRes,
+    missingCountRes,
+    orphanCountRes,
+    staleCountRes,
+    missingSampleRes,
+    orphanSampleRes,
+    staleSampleRes,
+  ] = await Promise.all([
+    runSchemaQuery(
+      `SELECT COUNT(*) AS total FROM "catalog_anime"`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT COUNT(*) AS total FROM "catalog_anime_fts"`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT COUNT(DISTINCT "anime_id") AS total FROM "catalog_anime_fts"`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT COUNT(*) AS total
+       FROM "catalog_anime" a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM "catalog_anime_fts" f WHERE f."anime_id" = a."id"
+       )`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT COUNT(*) AS total
+       FROM "catalog_anime_fts" f
+       WHERE NOT EXISTS (
+         SELECT 1 FROM "catalog_anime" a WHERE a."id" = f."anime_id"
+       )`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT COUNT(*) AS total
+       FROM "catalog_anime" a
+       INNER JOIN "catalog_anime_fts" f ON f."anime_id" = a."id"
+       WHERE f."combined_text" <> ${TURSO_FTS5_COMBINED_TEXT_EXPR}`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT a."id" AS id
+       FROM "catalog_anime" a
+       WHERE NOT EXISTS (
+         SELECT 1 FROM "catalog_anime_fts" f WHERE f."anime_id" = a."id"
+       )
+       ORDER BY a."id" ASC
+       LIMIT 20`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT f."anime_id" AS id
+       FROM "catalog_anime_fts" f
+       WHERE NOT EXISTS (
+         SELECT 1 FROM "catalog_anime" a WHERE a."id" = f."anime_id"
+       )
+       ORDER BY f."anime_id" ASC
+       LIMIT 20`,
+      [],
+      queryOpts,
+    ),
+    runSchemaQuery(
+      `SELECT a."id" AS id
+       FROM "catalog_anime" a
+       INNER JOIN "catalog_anime_fts" f ON f."anime_id" = a."id"
+       WHERE f."combined_text" <> ${TURSO_FTS5_COMBINED_TEXT_EXPR}
+       ORDER BY a."id" ASC
+       LIMIT 20`,
+      [],
+      queryOpts,
+    ),
+  ]);
+
+  const toCount = (res: Awaited<ReturnType<typeof executeTursoCatalogQuery>>) =>
+    Number((res.rows[0] as Record<string, unknown> | undefined)?.total ?? 0) || 0;
+  const toSampleIds = (res: Awaited<ReturnType<typeof executeTursoCatalogQuery>>) =>
+    res.rows.map((r) => String((r as Record<string, unknown>).id ?? "")).filter(Boolean);
+
+  const animeCount = toCount(animeCountRes);
+  const ftsCount = toCount(ftsCountRes);
+  const distinctFtsAnimeCount = toCount(distinctRes);
+  const duplicateCount = Math.max(0, ftsCount - distinctFtsAnimeCount);
+  const missingCount = toCount(missingCountRes);
+  const orphanCount = toCount(orphanCountRes);
+  const staleCount = toCount(staleCountRes);
+
+  const ok =
+    animeCount === ftsCount &&
+    duplicateCount === 0 &&
+    missingCount === 0 &&
+    orphanCount === 0 &&
+    staleCount === 0;
+
+  return {
+    ok,
+    animeCount,
+    ftsCount,
+    distinctFtsAnimeCount,
+    duplicateCount,
+    missingCount,
+    orphanCount,
+    staleCount,
+    missingSampleIds: toSampleIds(missingSampleRes),
+    orphanSampleIds: toSampleIds(orphanSampleRes),
+    staleSampleIds: toSampleIds(staleSampleRes),
+  };
+}
+
+export interface TursoSearchFts5BackfillOptions extends TursoSchemaClientOptions {
+  batchSize?: number;
+  maxBatches?: number;
+  resetCursor?: boolean;
+  cursorAnimeId?: string | null;
+  persistCursor?: boolean;
+  cleanupOrphans?: boolean;
+  onBatchCommitted?: (info: {
+    batchIndex: number;
+    processedIds: string[];
+    lastAnimeId: string;
+  }) => void | Promise<void>;
+}
+
+export interface TursoSearchFts5BackfillResult {
+  status: "completed" | "partial";
+  batchesProcessed: number;
+  processedAnimes: number;
+  deletedOrphans: number;
+  startCursorId: string | null;
+  nextCursorId: string | null;
+  resumedFromSavedCursor: boolean;
+  integrity: TursoSearchFts5IntegrityReport | null;
+}
+
+/**
+ * Executa backfill idempotente e retomável de `catalog_anime_fts` em lotes controlados,
+ * sem carregar o catálogo inteiro na memória.
+ */
+export async function backfillTursoCatalogSearchFts5(
+  options?: TursoSearchFts5BackfillOptions,
+): Promise<TursoSearchFts5BackfillResult> {
+  const queryOpts = toSchemaQueryOpts(options);
+
+  const batchSize =
+    typeof options?.batchSize === "number" && Number.isFinite(options.batchSize)
+      ? Math.min(Math.max(1, Math.floor(options.batchSize)), 500)
+      : 100;
+  const maxBatches =
+    typeof options?.maxBatches === "number" &&
+    Number.isFinite(options.maxBatches) &&
+    options.maxBatches > 0
+      ? Math.floor(options.maxBatches)
+      : Number.POSITIVE_INFINITY;
+  const persistCursor = options?.persistCursor !== false;
+  const cleanupOrphans = options?.cleanupOrphans !== false;
+
+  let startCursorId: string | null =
+    typeof options?.cursorAnimeId === "string" && options.cursorAnimeId.length > 0
+      ? options.cursorAnimeId
+      : null;
+  let resumedFromSavedCursor = false;
+
+  if (persistCursor && !options?.resetCursor && startCursorId === null) {
+    const stateRes = await runSchemaQuery(
+      `SELECT "cursor_id", "status"
+       FROM "turso_sync_state"
+       WHERE "entity" = ?`,
+      [TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY],
+      queryOpts,
+    );
+    const stateRow = stateRes.rows[0] as Record<string, unknown> | undefined;
+    if (
+      stateRow &&
+      String(stateRow.status ?? "") !== "completed" &&
+      typeof stateRow.cursor_id === "string" &&
+      stateRow.cursor_id.length > 0
+    ) {
+      startCursorId = stateRow.cursor_id;
+      resumedFromSavedCursor = true;
+    }
+  }
+
+  let cursorId = startCursorId;
+  let batchesProcessed = 0;
+  let processedAnimes = 0;
+  let deletedOrphans = 0;
+  let reachedEnd = false;
+  const runStartedAt = new Date().toISOString();
+
+  while (batchesProcessed < maxBatches) {
+    const idsRes = cursorId
+      ? await runSchemaQuery(
+          `SELECT "id"
+           FROM "catalog_anime"
+           WHERE "id" > ?
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [cursorId, batchSize],
+          queryOpts,
+        )
+      : await runSchemaQuery(
+          `SELECT "id"
+           FROM "catalog_anime"
+           ORDER BY "id" ASC
+           LIMIT ?`,
+          [batchSize],
+          queryOpts,
+        );
+
+    const ids = idsRes.rows
+      .map((r) => String((r as Record<string, unknown>).id ?? ""))
+      .filter(Boolean);
+
+    if (ids.length === 0) {
+      reachedEnd = true;
+      break;
+    }
+
+    const placeholders = ids.map(() => "?").join(", ");
+    const lastAnimeId = ids[ids.length - 1]!;
+    const batchNow = new Date().toISOString();
+
+    const batchStatements: InStatement[] = [
+      {
+        sql: `DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (${placeholders})`,
+        args: ids,
+      },
+      {
+        sql: `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+              SELECT a."id", ${TURSO_FTS5_COMBINED_TEXT_EXPR}
+              FROM "catalog_anime" a
+              WHERE a."id" IN (${placeholders})`,
+        args: ids,
+      },
+    ];
+
+    if (persistCursor) {
+      batchStatements.push({
+        sql: `INSERT INTO "turso_sync_state" (
+                "entity", "cursor_ts", "cursor_id", "status",
+                "last_run_started_at", "last_run_finished_at",
+                "total_inserted", "total_updated", "total_skipped", "total_failed",
+                "last_error", "updated_at"
+              ) VALUES (?, NULL, ?, 'partial', ?, NULL, ?, 0, 0, 0, NULL, ?)
+              ON CONFLICT ("entity") DO UPDATE SET
+                "cursor_id" = excluded."cursor_id",
+                "status" = 'partial',
+                "last_run_started_at" = COALESCE("turso_sync_state"."last_run_started_at", excluded."last_run_started_at"),
+                "last_error" = NULL,
+                "updated_at" = excluded."updated_at"`,
+        args: [
+          TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY,
+          lastAnimeId,
+          runStartedAt,
+          ids.length,
+          batchNow,
+        ],
+      });
+    }
+
+    await runSchemaBatch(batchStatements, queryOpts);
+
+    batchesProcessed += 1;
+    processedAnimes += ids.length;
+    cursorId = lastAnimeId;
+
+    if (options?.onBatchCommitted) {
+      await options.onBatchCommitted({
+        batchIndex: batchesProcessed,
+        processedIds: ids,
+        lastAnimeId,
+      });
+    }
+
+    if (ids.length < batchSize) {
+      reachedEnd = true;
+      break;
+    }
+  }
+
+  if (!reachedEnd && batchesProcessed >= maxBatches) {
+    // Verifica se já não existem mais registros após o cursor atual para reportar status exato
+    const probeRes = cursorId
+      ? await runSchemaQuery(
+          `SELECT 1 AS has_more FROM "catalog_anime" WHERE "id" > ? LIMIT 1`,
+          [cursorId],
+          queryOpts,
+        )
+      : await runSchemaQuery(
+          `SELECT 1 AS has_more FROM "catalog_anime" LIMIT 1`,
+          [],
+          queryOpts,
+        );
+    if (probeRes.rows.length === 0) {
+      reachedEnd = true;
+    }
+  }
+
+  if (!reachedEnd) {
+    return {
+      status: "partial",
+      batchesProcessed,
+      processedAnimes,
+      deletedOrphans: 0,
+      startCursorId,
+      nextCursorId: cursorId,
+      resumedFromSavedCursor,
+      integrity: null,
+    };
+  }
+
+  if (cleanupOrphans) {
+    while (true) {
+      const orphanRes = await runSchemaQuery(
+        `SELECT f."anime_id" AS id
+         FROM "catalog_anime_fts" f
+         WHERE NOT EXISTS (
+           SELECT 1 FROM "catalog_anime" a WHERE a."id" = f."anime_id"
+         )
+         LIMIT ?`,
+        [batchSize],
+        queryOpts,
+      );
+      const orphanIds = orphanRes.rows
+        .map((r) => String((r as Record<string, unknown>).id ?? ""))
+        .filter(Boolean);
+      if (orphanIds.length === 0) break;
+
+      const placeholders = orphanIds.map(() => "?").join(", ");
+      await runSchemaBatch(
+        [
+          {
+            sql: `DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (${placeholders})`,
+            args: orphanIds,
+          },
+        ],
+        queryOpts,
+      );
+      deletedOrphans += orphanIds.length;
+    }
+  }
+
+  const integrity = await verifyTursoCatalogSearchFts5Integrity(options);
+
+  if (persistCursor) {
+    const finishedAt = new Date().toISOString();
+    await runSchemaQuery(
+      `INSERT INTO "turso_sync_state" (
+         "entity", "cursor_ts", "cursor_id", "status",
+         "last_run_started_at", "last_run_finished_at",
+         "total_inserted", "total_updated", "total_skipped", "total_failed",
+         "last_error", "updated_at"
+       ) VALUES (?, NULL, NULL, 'completed', ?, ?, ?, 0, 0, 0, NULL, ?)
+       ON CONFLICT ("entity") DO UPDATE SET
+         "cursor_id" = NULL,
+         "status" = 'completed',
+         "last_run_finished_at" = excluded."last_run_finished_at",
+         "total_inserted" = ?,
+         "last_error" = NULL,
+         "updated_at" = excluded."updated_at"`,
+      [
+        TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY,
+        runStartedAt,
+        finishedAt,
+        integrity.ftsCount,
+        finishedAt,
+        integrity.ftsCount,
+      ],
+      queryOpts,
+    );
+  }
+
+  return {
+    status: "completed",
+    batchesProcessed,
+    processedAnimes,
+    deletedOrphans,
+    startCursorId,
+    nextCursorId: null,
+    resumedFromSavedCursor,
+    integrity,
   };
 }

@@ -1,4 +1,4 @@
-import type { Client, InValue } from "@libsql/client/web";
+import type { Client, InArgs, InValue, ResultSet } from "@libsql/client/web";
 import {
   ANITUBE22_PROVIDER,
   buildAnitube22PlayerUrlFromParts,
@@ -67,14 +67,19 @@ import type {
 } from "@/lib/redis";
 import type { ResolvedEpisodeSource } from "@/lib/sources";
 import {
-  executeTursoCatalogQuery,
+  executeTursoCatalogQuery as executeProductionTursoCatalogQuery,
   sanitizeTursoCatalogErrorMessage,
   TursoError,
 } from "@/lib/turso-catalog";
+import { executeTursoStagingQuery } from "@/lib/turso-staging.server";
 import {
   assertTursoCatalogSchemaAndReady,
+  getConfiguredTursoSearchMode,
   isTursoSchemaNotReadyError,
+  resolveTursoConnectionProfile,
   type CatalogFeatureFlagEnv,
+  type TursoConnectionProfile,
+  type TursoSearchMode,
 } from "@/lib/turso-catalog-config";
 import {
   normalizeAnimeRecentBadges,
@@ -97,6 +102,8 @@ export interface TursoCatalogReadOptions {
   bypassCache?: boolean;
   includeBlocked?: boolean;
   visCtx?: VisibilityIndexContext;
+  searchModeOverride?: TursoSearchMode;
+  connectionProfile?: TursoConnectionProfile;
 }
 
 export interface TursoPublicAnimeListInput {
@@ -331,7 +338,36 @@ function toQueryOpts(options?: TursoCatalogReadOptions) {
     clientOverride: options?.clientOverride,
     envOverride: options?.envOverride,
     timeoutMs: options?.timeoutMs,
+    connectionProfile: resolveTursoConnectionProfile(options?.connectionProfile),
   };
+}
+
+async function executeTursoCatalogQuery(
+  sql: string,
+  args: InArgs = [],
+  options?: {
+    envOverride?: CatalogFeatureFlagEnv;
+    clientOverride?: Client | null;
+    timeoutMs?: number;
+    connectionProfile?: TursoConnectionProfile;
+  },
+): Promise<ResultSet> {
+  const connectionProfile = resolveTursoConnectionProfile(
+    options?.connectionProfile,
+  );
+  if (connectionProfile === "staging") {
+    return executeTursoStagingQuery(sql, args, {
+      clientOverride: options?.clientOverride,
+      envOverride: options?.envOverride,
+      timeoutMs: options?.timeoutMs,
+      connectionProfile: "staging",
+    });
+  }
+  return executeProductionTursoCatalogQuery(sql, args, {
+    clientOverride: options?.clientOverride,
+    envOverride: options?.envOverride,
+    timeoutMs: options?.timeoutMs,
+  });
 }
 
 export async function assertTursoCatalogReadAdapterReady(
@@ -341,6 +377,8 @@ export async function assertTursoCatalogReadAdapterReady(
   await assertTursoCatalogSchemaAndReady({
     clientOverride: options?.clientOverride,
     envOverride: options?.envOverride,
+    searchModeOverride: options?.searchModeOverride,
+    connectionProfile: options?.connectionProfile,
     timeoutMs: options?.timeoutMs,
     bypassCache: options?.bypassCache,
     forceCheck: true,
@@ -3141,24 +3179,21 @@ export async function getTursoPublicCatalogAnimeOptions(
 }
 
 /**
- * Busca pública no Turso por `title_norm`, `search_blob`, títulos e `anime_alias.alias_norm`.
- * Parametrizada, determinística (`hasEpisode DESC, updatedAt DESC, id ASC`) e limitada a no máximo 50 itens.
+ * Envolve a consulta já normalizada em aspas duplas para impedir que operadores FTS5
+ * (`AND`, `OR`, `NOT`, `NEAR`, `*`, `:`, `-`, etc.) alterem a semântica da busca.
  */
-export async function searchTursoCatalogAnimes(
-  query: string,
-  limit = 12,
-  options?: TursoCatalogReadOptions,
-): Promise<SlimAnime[]> {
-  await assertTursoCatalogReadAdapterReady(options);
-  const clean = normalizeSearchText(query);
-  if (!clean || clean.length < 2) return [];
+export function quoteTursoFts5Phrase(cleanNormalizedQuery: string): string {
+  return `"${cleanNormalizedQuery.replace(/"/g, '""')}"`;
+}
 
-  const safeLimit = clampInt(limit, 12, 1, TURSO_READ_MAX_SEARCH_LIMIT);
-  const includeBlocked = Boolean(options?.includeBlocked);
-  const visCtx = await resolveTursoVisibilityContext(options);
-  const queryOpts = toQueryOpts(options);
-
-  const likeRaw = `%${escapeSqlLike(query.trim())}%`;
+async function queryTursoCatalogAnimesLegacyLike(
+  rawQuery: string,
+  clean: string,
+  safeLimit: number,
+  includeBlocked: boolean,
+  queryOpts: ReturnType<typeof toQueryOpts>,
+): Promise<RawTursoAnimeRow[]> {
+  const likeRaw = `%${escapeSqlLike(rawQuery.trim())}%`;
   const likeNorm = `%${escapeSqlLike(clean)}%`;
 
   const res = await executeTursoCatalogQuery(
@@ -3198,7 +3233,79 @@ export async function searchTursoCatalogAnimes(
     queryOpts,
   );
 
-  const candidateRows = res.rows as unknown as RawTursoAnimeRow[];
+  return res.rows as unknown as RawTursoAnimeRow[];
+}
+
+async function queryTursoCatalogAnimesFts5Trigram(
+  clean: string,
+  safeLimit: number,
+  includeBlocked: boolean,
+  queryOpts: ReturnType<typeof toQueryOpts>,
+): Promise<RawTursoAnimeRow[]> {
+  const matchPhrase = quoteTursoFts5Phrase(clean);
+
+  const res = await executeTursoCatalogQuery(
+    `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
+     FROM "catalog_anime_fts" f
+     INNER JOIN "catalog_anime" a ON a."id" = f."anime_id"
+     WHERE "catalog_anime_fts" MATCH ?
+       AND ${includeBlocked ? "" : `COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN' AND `}a."archived_at" IS NULL
+     ORDER BY (
+       CASE WHEN EXISTS (
+         SELECT 1 FROM "catalog_episode" e
+         WHERE e."animeId" = a."id" AND e."published" = 1
+       ) THEN 1 ELSE 0 END
+     ) DESC,
+     CASE WHEN a."updatedAt" IS NULL THEN 1 ELSE 0 END ASC,
+     a."updatedAt" DESC,
+     a."id" ASC
+     LIMIT ?`,
+    [matchPhrase, safeLimit * 2],
+    queryOpts,
+  );
+
+  return res.rows as unknown as RawTursoAnimeRow[];
+}
+
+/**
+ * Busca pública no Turso por `title_norm`, `search_blob`, títulos e `anime_alias.alias_norm`.
+ * Suporta modo `legacy` (padrão) e modo híbrido `fts5_hybrid` (FTS5 trigram >= 3 chars Unicode + LIKE legado em 2 chars).
+ * Parametrizada, determinística (`hasEpisode DESC, updatedAt DESC, id ASC`) e limitada a no máximo 50 itens.
+ */
+export async function searchTursoCatalogAnimes(
+  query: string,
+  limit = 12,
+  options?: TursoCatalogReadOptions,
+): Promise<SlimAnime[]> {
+  await assertTursoCatalogReadAdapterReady(options);
+  const clean = normalizeSearchText(query);
+  const unicodeCharCount = Array.from(clean).length;
+  if (!clean || unicodeCharCount < 2) return [];
+
+  const safeLimit = clampInt(limit, 12, 1, TURSO_READ_MAX_SEARCH_LIMIT);
+  const includeBlocked = Boolean(options?.includeBlocked);
+  const visCtx = await resolveTursoVisibilityContext(options);
+  const queryOpts = toQueryOpts(options);
+  const searchMode =
+    options?.searchModeOverride ??
+    getConfiguredTursoSearchMode(options?.envOverride);
+
+  const candidateRows =
+    searchMode === "fts5_hybrid" && unicodeCharCount >= 3
+      ? await queryTursoCatalogAnimesFts5Trigram(
+          clean,
+          safeLimit,
+          includeBlocked,
+          queryOpts,
+        )
+      : await queryTursoCatalogAnimesLegacyLike(
+          query,
+          clean,
+          safeLimit,
+          includeBlocked,
+          queryOpts,
+        );
+
   const flagsById = await computeEpisodeFlagsByAnimeIds(
     candidateRows,
     options,

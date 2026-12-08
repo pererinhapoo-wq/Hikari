@@ -6,22 +6,29 @@ import {
   sanitizeTursoCatalogErrorMessage,
 } from "./turso-catalog";
 import {
+  DEFAULT_TURSO_CONNECTION_PROFILE,
   TursoError,
   getConfiguredCatalogReadSource,
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
+  resolveTursoConnectionProfile,
   type CatalogReadSource,
+  type TursoConnectionProfile,
 } from "./turso-errors";
 
 export {
+  DEFAULT_TURSO_CONNECTION_PROFILE,
   getConfiguredCatalogReadSource,
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
+  resolveTursoConnectionProfile,
   type CatalogReadSource,
+  type TursoConnectionProfile,
 };
 
 export interface CatalogFeatureFlagEnv {
   HIKARI_CATALOG_READ_SOURCE?: string;
+  HIKARI_TURSO_SEARCH_MODE?: string;
   TURSO_CATALOG_SYNC_ENABLED?: string;
   HIKARI_CATALOG_WRITE_SYNC?: string;
   HIKARI_ENABLE_TURSO_SYNC?: string;
@@ -30,8 +37,12 @@ export interface CatalogFeatureFlagEnv {
   [key: string]: string | undefined;
 }
 
+export type TursoSearchMode = "legacy" | "fts5_hybrid";
+
 export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
-export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 3;
+export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
+export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
+export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 4;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
   "catalog_anime",
@@ -45,6 +56,19 @@ export const TURSO_PUBLIC_CATALOG_TABLES = [
 export const TURSO_CONTROL_TABLES = [
   "_turso_migrations",
   "turso_sync_state",
+] as const;
+
+export const TURSO_SEARCH_INDEX_TABLES = [
+  "catalog_anime_fts",
+] as const;
+
+export const TURSO_EXPECTED_SEARCH_TRIGGERS = [
+  "catalog_anime_fts_ai",
+  "catalog_anime_fts_au",
+  "catalog_anime_fts_ad",
+  "anime_alias_fts_ai",
+  "anime_alias_fts_au",
+  "anime_alias_fts_ad",
 ] as const;
 
 export const TURSO_EXPECTED_CATALOG_INDEXES = [
@@ -95,6 +119,7 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
     { version: 1, name: "0001_turso_public_catalog_core" },
     { version: 2, name: "0002_turso_public_catalog_indexes" },
     { version: 3, name: "0003_turso_catalog_additional_indexes" },
+    { version: 4, name: "0004_turso_catalog_search_fts5" },
   ];
 
 export interface TursoCatalogReadinessResult {
@@ -102,12 +127,18 @@ export interface TursoCatalogReadinessResult {
   configured: boolean;
   reachable: boolean;
   schemaValid: boolean;
+  connectionProfile: TursoConnectionProfile;
+  maskedHostname?: string | null;
+  searchMode: TursoSearchMode;
   schemaVersion: number;
   currentVersion: number;
   expectedVersion: number;
+  latestVersion: number;
   hasRequiredTables: boolean;
   missingTables: string[];
   missingIndexes: string[];
+  missingSearchTables: string[];
+  missingTriggers: string[];
   pendingMigrations: TursoPendingMigrationInfo[];
   errorCode?: string;
   errorMessage?: string;
@@ -120,8 +151,15 @@ let cachedReadiness: {
   expiresAt: number;
 } | null = null;
 
+let cachedStagingReadiness: {
+  key: string;
+  result: TursoCatalogReadinessResult;
+  expiresAt: number;
+} | null = null;
+
 export function resetTursoCatalogReadinessCacheForTests(): void {
   cachedReadiness = null;
+  cachedStagingReadiness = null;
 }
 
 function resolveEnv(envOverride?: CatalogFeatureFlagEnv): CatalogFeatureFlagEnv {
@@ -139,6 +177,34 @@ export function isTursoCatalogReadEnabled(
     return false;
   }
   return getConfiguredCatalogReadSource(envOverride) === "turso";
+}
+
+/**
+ * Resolve o modo de busca textual no Turso (`legacy` por padrão; `fts5_hybrid` apenas quando explícito).
+ */
+export function getConfiguredTursoSearchMode(
+  envOverride?: CatalogFeatureFlagEnv,
+): TursoSearchMode {
+  if (typeof window !== "undefined" && !envOverride) {
+    return "legacy";
+  }
+  const env = resolveEnv(envOverride);
+  const raw =
+    typeof env.HIKARI_TURSO_SEARCH_MODE === "string"
+      ? env.HIKARI_TURSO_SEARCH_MODE.trim().toLowerCase()
+      : "";
+  if (raw === "fts5_hybrid") {
+    return "fts5_hybrid";
+  }
+  return "legacy";
+}
+
+export function getRequiredTursoSchemaVersion(
+  searchMode: TursoSearchMode,
+): number {
+  return searchMode === "fts5_hybrid"
+    ? TURSO_FTS5_MIN_SCHEMA_VERSION
+    : TURSO_LEGACY_MIN_SCHEMA_VERSION;
 }
 
 const SYNC_TRUTHY_VALUES = new Set(["true", "1", "yes"]);
@@ -211,23 +277,37 @@ export function assertTursoCatalogReadReady(
 export async function verifyTursoCatalogReadiness(options?: {
   clientOverride?: Client | null;
   envOverride?: CatalogFeatureFlagEnv;
+  searchModeOverride?: TursoSearchMode;
+  connectionProfile?: TursoConnectionProfile;
   timeoutMs?: number;
   bypassCache?: boolean;
   forceCheck?: boolean;
 }): Promise<TursoCatalogReadinessResult> {
   const now = Date.now();
+  const connectionProfile = resolveTursoConnectionProfile(
+    options?.connectionProfile,
+  );
+  const searchMode =
+    options?.searchModeOverride ??
+    getConfiguredTursoSearchMode(options?.envOverride);
+  const expectedVersion = getRequiredTursoSchemaVersion(searchMode);
   if (typeof window !== "undefined") {
     return {
       ready: false,
       configured: false,
       reachable: false,
       schemaValid: false,
+      connectionProfile,
+      searchMode,
       schemaVersion: 0,
       currentVersion: 0,
-      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
       hasRequiredTables: false,
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode: "SERVER_ONLY",
       errorMessage: "Turso catalog read is server-only",
@@ -236,10 +316,221 @@ export async function verifyTursoCatalogReadiness(options?: {
   }
   const bypass = Boolean(options?.bypassCache || options?.forceCheck);
   const useCache = !bypass && !options?.clientOverride;
+
+  if (connectionProfile === "staging") {
+    const stagingMod = await import("./turso-staging.server");
+    const stagingCfg = options?.clientOverride
+      ? null
+      : stagingMod.readTursoStagingConfig(options?.envOverride);
+    const cacheKey = `staging:${stagingCfg?.hostHash ?? "default"}:${searchMode}`;
+
+    if (
+      useCache &&
+      cachedStagingReadiness &&
+      cachedStagingReadiness.key === cacheKey &&
+      cachedStagingReadiness.expiresAt > now
+    ) {
+      return cachedStagingReadiness.result;
+    }
+
+    const client =
+      options?.clientOverride ??
+      stagingMod.getTursoStagingClient({
+        envOverride: options?.envOverride,
+        connectionProfile: "staging",
+      });
+    if (!client) {
+      return {
+        ready: false,
+        configured: false,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "staging",
+        maskedHostname: stagingCfg?.maskedHostname ?? null,
+        searchMode,
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+        hasRequiredTables: false,
+        missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
+        missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+        missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+        missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+        pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+        errorCode: "STAGING_NOT_CONFIGURED",
+        errorMessage: `[turso:staging] Turso STAGING client not configured (${stagingCfg?.reason ?? "missing_both"}); fallback to production is disabled`,
+        checkedAt: now,
+      };
+    }
+
+    try {
+      const masterRes = await stagingMod.executeTursoStagingQuery(
+        `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
+        [],
+        {
+          clientOverride: client,
+          envOverride: options?.envOverride,
+          timeoutMs: options?.timeoutMs,
+          connectionProfile: "staging",
+        },
+      );
+
+      const existingTables = new Set<string>();
+      const existingIndexes = new Set<string>();
+      const existingTriggers = new Set<string>();
+      for (const r of masterRes.rows ?? []) {
+        const row = r as Record<string, unknown>;
+        const kind = String(row.type ?? "");
+        const name = String(row.name ?? "");
+        if (!name) continue;
+        if (kind === "table") existingTables.add(name);
+        if (kind === "index") existingIndexes.add(name);
+        if (kind === "trigger") existingTriggers.add(name);
+      }
+
+      const missingTables = TURSO_CATALOG_REQUIRED_TABLES.filter(
+        (t) => !existingTables.has(t),
+      );
+      const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
+        (idx) => !existingIndexes.has(idx),
+      );
+      const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
+        (t) => !existingTables.has(t),
+      );
+      const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
+        (trg) => !existingTriggers.has(trg),
+      );
+      const hasRequiredTables = missingTables.length === 0;
+
+      let appliedVersions = new Set<number>();
+      let currentVersion = 0;
+      if (existingTables.has("_turso_migrations")) {
+        try {
+          const verRes = await stagingMod.executeTursoStagingQuery(
+            `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+            [],
+            {
+              clientOverride: client,
+              envOverride: options?.envOverride,
+              timeoutMs: options?.timeoutMs,
+              connectionProfile: "staging",
+            },
+          );
+          for (const r of verRes.rows ?? []) {
+            const v = Number((r as Record<string, unknown>).version);
+            if (Number.isInteger(v) && v > 0) {
+              appliedVersions.add(v);
+              if (v > currentVersion) currentVersion = v;
+            }
+          }
+        } catch {
+          appliedVersions = new Set<number>();
+          currentVersion = 0;
+        }
+      }
+
+      const pendingMigrations = TURSO_CATALOG_MIGRATION_MANIFEST.filter(
+        (m) => !appliedVersions.has(m.version),
+      );
+      const requiredPendingMigrations = pendingMigrations.filter(
+        (m) => m.version <= expectedVersion,
+      );
+      const ftsRequiredAndMissing =
+        searchMode === "fts5_hybrid" &&
+        (missingSearchTables.length > 0 || missingTriggers.length > 0);
+
+      const schemaValid =
+        hasRequiredTables &&
+        missingIndexes.length === 0 &&
+        requiredPendingMigrations.length === 0 &&
+        currentVersion >= expectedVersion &&
+        !ftsRequiredAndMissing;
+
+      const result: TursoCatalogReadinessResult = {
+        ready: schemaValid,
+        configured: true,
+        reachable: true,
+        schemaValid,
+        connectionProfile: "staging",
+        maskedHostname: stagingCfg?.maskedHostname ?? null,
+        searchMode,
+        schemaVersion: currentVersion,
+        currentVersion,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+        hasRequiredTables,
+        missingTables,
+        missingIndexes,
+        missingSearchTables,
+        missingTriggers,
+        pendingMigrations,
+        ...(schemaValid
+          ? {}
+          : {
+              errorCode: "SCHEMA_NOT_READY",
+              errorMessage:
+                missingTables.length > 0
+                  ? `Missing tables: ${missingTables.join(", ")}`
+                  : missingIndexes.length > 0
+                    ? `Missing indexes: ${missingIndexes.join(", ")}`
+                    : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
+                      ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
+                      : searchMode === "fts5_hybrid" && missingTriggers.length > 0
+                        ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
+                        : `Schema version ${currentVersion} < ${expectedVersion}`,
+            }),
+        checkedAt: now,
+      };
+
+      if (useCache) {
+        cachedStagingReadiness = {
+          key: cacheKey,
+          result,
+          expiresAt: now + TURSO_CATALOG_READINESS_CACHE_TTL_MS,
+        };
+      }
+
+      return result;
+    } catch (err) {
+      const sanitized = stagingMod.sanitizeTursoStagingErrorMessage(err, {
+        url: stagingCfg?.url,
+        authToken: stagingCfg?.authToken,
+      });
+      return {
+        ready: false,
+        configured: true,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "staging",
+        maskedHostname: stagingCfg?.maskedHostname ?? null,
+        searchMode,
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+        hasRequiredTables: false,
+        missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
+        missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+        missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+        missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+        pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+        errorCode:
+          err instanceof TursoError
+            ? err.code === "TIMEOUT"
+              ? "timeout"
+              : err.code
+            : "QUERY_ERROR",
+        errorMessage: `[turso:staging] ${sanitized.errorMessage}`,
+        checkedAt: now,
+      };
+    }
+  }
+
   const cfg = options?.clientOverride
     ? null
     : readTursoCatalogConfig(options?.envOverride);
-  const cacheKey = cfg?.hostHash ?? "default";
+  const cacheKey = `production:${cfg?.hostHash ?? "default"}:${searchMode}`;
 
   if (
     useCache &&
@@ -259,12 +550,17 @@ export async function verifyTursoCatalogReadiness(options?: {
       configured: false,
       reachable: false,
       schemaValid: false,
+      connectionProfile: "production",
+      searchMode,
       schemaVersion: 0,
       currentVersion: 0,
-      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
       hasRequiredTables: false,
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode: "CONFIG_ERROR",
       errorMessage: "Turso catalog client not configured",
@@ -274,7 +570,7 @@ export async function verifyTursoCatalogReadiness(options?: {
 
   try {
     const masterRes = await executeTursoCatalogQuery(
-      `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')`,
+      `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
       [],
       {
         clientOverride: client,
@@ -285,6 +581,7 @@ export async function verifyTursoCatalogReadiness(options?: {
 
     const existingTables = new Set<string>();
     const existingIndexes = new Set<string>();
+    const existingTriggers = new Set<string>();
     for (const r of masterRes.rows ?? []) {
       const row = r as Record<string, unknown>;
       const kind = String(row.type ?? "");
@@ -292,6 +589,7 @@ export async function verifyTursoCatalogReadiness(options?: {
       if (!name) continue;
       if (kind === "table") existingTables.add(name);
       if (kind === "index") existingIndexes.add(name);
+      if (kind === "trigger") existingTriggers.add(name);
     }
 
     const missingTables = TURSO_CATALOG_REQUIRED_TABLES.filter(
@@ -299,6 +597,12 @@ export async function verifyTursoCatalogReadiness(options?: {
     );
     const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
       (idx) => !existingIndexes.has(idx),
+    );
+    const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
+      (t) => !existingTables.has(t),
+    );
+    const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
+      (trg) => !existingTriggers.has(trg),
     );
     const hasRequiredTables = missingTables.length === 0;
 
@@ -331,24 +635,36 @@ export async function verifyTursoCatalogReadiness(options?: {
     const pendingMigrations = TURSO_CATALOG_MIGRATION_MANIFEST.filter(
       (m) => !appliedVersions.has(m.version),
     );
+    const requiredPendingMigrations = pendingMigrations.filter(
+      (m) => m.version <= expectedVersion,
+    );
+    const ftsRequiredAndMissing =
+      searchMode === "fts5_hybrid" &&
+      (missingSearchTables.length > 0 || missingTriggers.length > 0);
 
     const schemaValid =
       hasRequiredTables &&
       missingIndexes.length === 0 &&
-      pendingMigrations.length === 0 &&
-      currentVersion >= LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+      requiredPendingMigrations.length === 0 &&
+      currentVersion >= expectedVersion &&
+      !ftsRequiredAndMissing;
 
     const result: TursoCatalogReadinessResult = {
       ready: schemaValid,
       configured: true,
       reachable: true,
       schemaValid,
+      connectionProfile: "production",
+      searchMode,
       schemaVersion: currentVersion,
       currentVersion,
-      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
       hasRequiredTables,
       missingTables,
       missingIndexes,
+      missingSearchTables,
+      missingTriggers,
       pendingMigrations,
       ...(schemaValid
         ? {}
@@ -359,7 +675,11 @@ export async function verifyTursoCatalogReadiness(options?: {
                 ? `Missing tables: ${missingTables.join(", ")}`
                 : missingIndexes.length > 0
                   ? `Missing indexes: ${missingIndexes.join(", ")}`
-                  : `Schema version ${currentVersion} < ${LATEST_TURSO_CATALOG_SCHEMA_VERSION}`,
+                  : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
+                    ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
+                    : searchMode === "fts5_hybrid" && missingTriggers.length > 0
+                      ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
+                      : `Schema version ${currentVersion} < ${expectedVersion}`,
           }),
       checkedAt: now,
     };
@@ -383,12 +703,17 @@ export async function verifyTursoCatalogReadiness(options?: {
       configured: true,
       reachable: false,
       schemaValid: false,
+      connectionProfile: "production",
+      searchMode,
       schemaVersion: 0,
       currentVersion: 0,
-      expectedVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
       hasRequiredTables: false,
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
+      missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode:
         err instanceof TursoError
@@ -409,6 +734,8 @@ export function assertTursoCatalogSchemaAndReady(
 export function assertTursoCatalogSchemaAndReady(options?: {
   clientOverride?: Client | null;
   envOverride?: CatalogFeatureFlagEnv;
+  searchModeOverride?: TursoSearchMode;
+  connectionProfile?: TursoConnectionProfile;
   timeoutMs?: number;
   bypassCache?: boolean;
   forceCheck?: boolean;
@@ -419,6 +746,8 @@ export function assertTursoCatalogSchemaAndReady(
     | {
         clientOverride?: Client | null;
         envOverride?: CatalogFeatureFlagEnv;
+        searchModeOverride?: TursoSearchMode;
+        connectionProfile?: TursoConnectionProfile;
         timeoutMs?: number;
         bypassCache?: boolean;
         forceCheck?: boolean;
@@ -439,6 +768,9 @@ export function assertTursoCatalogSchemaAndReady(
 
   const options = schemaVersionOrOptions;
   return (async () => {
+    const connectionProfile = resolveTursoConnectionProfile(
+      options?.connectionProfile,
+    );
     if (
       typeof window !== "undefined" &&
       !options?.envOverride &&
@@ -449,7 +781,7 @@ export function assertTursoCatalogSchemaAndReady(
         statusCode: 403,
       });
     }
-    if (!options?.clientOverride) {
+    if (!options?.clientOverride && connectionProfile === "production") {
       assertTursoCatalogReadReady(options?.envOverride);
     }
     const readiness = await verifyTursoCatalogReadiness(options);
@@ -457,7 +789,10 @@ export function assertTursoCatalogSchemaAndReady(
       throw new TursoError(
         readiness.errorMessage || "Turso catalog schema is not ready",
         {
-          code: "CONFIG_ERROR",
+          code:
+            readiness.errorCode === "STAGING_NOT_CONFIGURED"
+              ? "STAGING_NOT_CONFIGURED"
+              : "CONFIG_ERROR",
           detailCode: readiness.errorCode || "SCHEMA_NOT_READY",
           statusCode: 503,
         },

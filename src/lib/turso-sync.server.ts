@@ -17,6 +17,8 @@ import {
 import {
   TURSO_EXPECTED_CATALOG_INDEXES,
   getConfiguredCatalogReadSource,
+  getConfiguredTursoSearchMode,
+  getRequiredTursoSchemaVersion,
   isTursoCatalogReadEnabled,
   isTursoCatalogSyncEnabled,
   type CatalogFeatureFlagEnv,
@@ -2622,6 +2624,37 @@ export async function syncCatalogNeonToTurso(
   const startedAt = new Date(now()).toISOString();
   const entitiesMap = createEmptyEntitiesMap();
 
+  const requestedProfile = (
+    options as { connectionProfile?: string } | undefined
+  )?.connectionProfile;
+  if (requestedProfile === "staging") {
+    return {
+      ok: false,
+      blocked: true,
+      reason: "staging_profile_forbidden",
+      lockAcquired: false,
+      lockRenewals: 0,
+      lockLost: false,
+      batchesProcessed: 0,
+      inserted: 0,
+      updated: 0,
+      deleted: 0,
+      skipped: 0,
+      failed: 0,
+      reconcileBatchesProcessed: 0,
+      transientRetries: 0,
+      hasMorePending: false,
+      nextResumeEntity: null,
+      conservativePresetApplied,
+      entities: entitiesMap,
+      errors: [
+        "Sincronização normal Neon -> Turso não pode utilizar o perfil STAGING; apenas o catálogo de produção é permitido.",
+      ],
+      startedAt,
+      finishedAt: new Date(now()).toISOString(),
+    };
+  }
+
   const canBypassFlagForUnitTest =
     options?.allowExecutionForTest === true && Boolean(options?.neonSql);
 
@@ -2801,7 +2834,11 @@ export async function syncCatalogNeonToTurso(
   });
 
   try {
-    await ensureTursoCatalogSchema(tursoOpts);
+    const activeSearchMode = getConfiguredTursoSearchMode(options?.envOverride);
+    await ensureTursoCatalogSchema({
+      ...tursoOpts,
+      maxVersion: getRequiredTursoSchemaVersion(activeSearchMode),
+    });
     const neonSql = options?.neonSql ?? (await getSql());
 
     const batchSize = Math.max(
@@ -3802,16 +3839,23 @@ export async function getTursoCatalogDiagnostics(options?: {
     ? "connection_error"
     : "unconfigured";
 
+  const searchMode = getConfiguredTursoSearchMode(env);
   let schemaInspection: TursoSchemaInspectionResult = {
     schemaValid: false,
+    connectionProfile: "production",
+    searchMode,
     currentVersion: 0,
-    expectedVersion: 2,
+    expectedVersion: getRequiredTursoSchemaVersion(searchMode),
+    latestVersion: 4,
     appliedMigrations: [],
     pendingMigrations: [],
     existingTables: [],
     missingTables: [],
     existingIndexes: [],
     missingIndexes: [],
+    existingTriggers: [],
+    missingSearchTables: [],
+    missingTriggers: [],
     counts: {
       catalog_anime: 0,
       catalog_season: 0,

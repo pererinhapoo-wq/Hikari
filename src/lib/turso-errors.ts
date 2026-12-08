@@ -1,4 +1,7 @@
 export type CatalogReadSource = "neon" | "turso";
+export type TursoConnectionProfile = "production" | "staging";
+export const DEFAULT_TURSO_CONNECTION_PROFILE: TursoConnectionProfile =
+  "production";
 
 export type TursoConfigReason =
   | "ok"
@@ -43,6 +46,25 @@ export class TursoError extends Error {
     this.statusCode = opts.statusCode;
     this.detailCode = opts.detailCode;
   }
+}
+
+export function resolveTursoConnectionProfile(
+  profile?: TursoConnectionProfile,
+): TursoConnectionProfile {
+  if (profile === undefined) {
+    return DEFAULT_TURSO_CONNECTION_PROFILE;
+  }
+  if (profile === "production" || profile === "staging") {
+    return profile;
+  }
+  throw new TursoError(
+    `Invalid Turso connection profile "${String(profile)}": expected "production" or "staging"`,
+    {
+      code: "CONFIG_ERROR",
+      detailCode: "INVALID_CONNECTION_PROFILE",
+      statusCode: 400,
+    },
+  );
 }
 
 export function getConfiguredCatalogReadSource(

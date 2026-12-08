@@ -1265,8 +1265,17 @@ test("T4.1 (15): Preservação de flags padrão, episódios não publicados, vis
 
   const schema = await inspectTursoCatalogSchema({ clientOverride: client });
   assert.equal(schema.schemaValid, true);
-  assert.equal(schema.currentVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
+  assert.equal(schema.searchMode, "legacy");
+  assert.equal(schema.currentVersion, 3);
+  assert.equal(schema.expectedVersion, 3);
+  assert.equal(schema.latestVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
   assert.equal(schema.existingTables.length, 8);
+  assert.ok(!schema.existingTables.includes("catalog_anime_fts"));
+  assert.deepEqual(schema.missingSearchTables, ["catalog_anime_fts"]);
+  assert.equal(schema.missingTriggers.length, 6);
+  assert.deepEqual(schema.pendingMigrations, [
+    { version: 4, name: "0004_turso_catalog_search_fts5" },
+  ]);
   assert.equal(schema.existingIndexes.length, 30);
 
   // ep-b-draft nunca inserido; fontes de ocultos/arquivados/CN/blocklist não são expostas

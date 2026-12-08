@@ -973,6 +973,7 @@ test("2. Inspeção de schema detecta compatibilidade, índices ausentes e migra
   assert.deepEqual(v1Inspect.pendingMigrations, [
     { version: 2, name: "0002_turso_public_catalog_indexes" },
     { version: 3, name: "0003_turso_catalog_additional_indexes" },
+    { version: 4, name: "0004_turso_catalog_search_fts5" },
   ]);
   assert.equal(v1Inspect.missingTables.length, 0);
   assert.equal(
