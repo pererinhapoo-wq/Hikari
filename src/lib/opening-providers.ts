@@ -1,4 +1,4 @@
-import { getRedisClient } from "@/lib/redis";
+import { getRedisPublicClient } from "@/lib/redis";
 import {
   applyAniSkipRelationRules,
   fetchAniSkipRelationRules,
@@ -91,7 +91,7 @@ function resolveRedis(options?: { redis?: RedisLike | null }): RedisLike | null 
   if (options && "redis" in options) {
     return options.redis ?? null;
   }
-  return getRedisClient() as unknown as RedisLike | null;
+  return getRedisPublicClient() as unknown as RedisLike | null;
 }
 
 function isAbortOrTimeoutError(err: unknown): boolean {

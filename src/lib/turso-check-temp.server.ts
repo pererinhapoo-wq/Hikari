@@ -7,7 +7,7 @@ import {
   verifyAdminRequest,
   type AdminUserSession,
 } from "@/lib/auth/admin.server";
-import { getRedisClient } from "@/lib/redis";
+import { getRedisInternalClient } from "@/lib/redis";
 import {
   pingTurso,
   TURSO_MAX_TIMEOUT_MS,
@@ -201,7 +201,7 @@ async function rejectClientSuppliedInputs(request: Request): Promise<Response | 
 export async function checkTursoCheckRateLimit(
   adminId: string,
   nowMs = Date.now(),
-  redisClientOverride?: ReturnType<typeof getRedisClient>,
+  redisClientOverride?: ReturnType<typeof getRedisInternalClient>,
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
   const store = getInMemoryRateLimitStore();
   const prev = store.get(adminId);
@@ -228,7 +228,9 @@ export async function checkTursoCheckRateLimit(
   }
 
   const redis =
-    redisClientOverride !== undefined ? redisClientOverride : getRedisClient();
+    redisClientOverride !== undefined
+      ? redisClientOverride
+      : getRedisInternalClient();
 
   if (redis) {
     try {
@@ -343,7 +345,7 @@ export interface TursoCheckHandlerDeps {
   verifyAdmin?: (request: Request) => Promise<AdminUserSession>;
   runPing?: () => Promise<TursoPingResult>;
   now?: () => number;
-  redisClientOverride?: ReturnType<typeof getRedisClient>;
+  redisClientOverride?: ReturnType<typeof getRedisInternalClient>;
 }
 
 export function createTursoCheckPostHandler(deps?: TursoCheckHandlerDeps) {

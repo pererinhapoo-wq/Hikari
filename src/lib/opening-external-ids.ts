@@ -1,4 +1,4 @@
-import { getRedisClient } from "@/lib/redis";
+import { getRedisPublicClient } from "@/lib/redis";
 import {
   readOpeningRedisJson,
   writeOpeningRedisJson,
@@ -240,7 +240,7 @@ export async function resolveExternalAnimeIds(
   const redis =
     options && "redis" in options
       ? (options.redis ?? null)
-      : (getRedisClient() as unknown as RedisLike | null);
+      : (getRedisPublicClient() as unknown as RedisLike | null);
 
   const cached = await readOpeningRedisJson<ExternalAnimeIds>(redis, cacheKey);
   if (cached && typeof cached === "object" && "source" in cached) {

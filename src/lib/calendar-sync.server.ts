@@ -1,5 +1,5 @@
 import { dbSource, getSql, type DbSource, type Sql } from "@/lib/db";
-import { getRedisClient, invalidateRedisCalendar, type RedisEvalClient } from "@/lib/redis";
+import { getRedisPublicClient, invalidateRedisCalendar, type RedisEvalClient } from "@/lib/redis";
 import { invalidateLocalCalendarCaches } from "@/lib/calendar-schedule.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";
 
@@ -221,7 +221,7 @@ export async function runAdminCalendarSync(options?: {
 
     const result = await syncMod.runSync({
       pool: poolToUse,
-      redis: options?.redis !== undefined ? options.redis : getRedisClient(),
+      redis: options?.redis !== undefined ? options.redis : getRedisPublicClient(),
       mode,
       scheduleDaysForward,
       timeBudgetMs,

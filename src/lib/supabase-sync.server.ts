@@ -14,7 +14,11 @@ import {
   sanitizeSupabaseErrorMessage,
 } from "@/lib/supabase.server";
 import { ensureSupabaseCalendarSchema } from "@/lib/supabase-schema.server";
-import { getRedisClient } from "@/lib/redis";
+import {
+  getRedisInternalClient,
+  getRedisInternalConfigStatus,
+  sanitizeRedisErrorMessage,
+} from "@/lib/redis";
 
 export interface CalendarOrphanDiagnostics {
   mode: "diagnostic_only";
@@ -493,11 +497,14 @@ export async function mirrorCalendarToSupabase(options?: {
 
   const runner = (async (): Promise<CalendarMirrorResult> => {
     const errors: string[] = [];
-    const redis = options?.redisClient !== undefined ? options.redisClient : getRedisClient();
+    const redis =
+      options?.redisClient !== undefined
+        ? options.redisClient
+        : getRedisInternalClient();
     let redisLockAcquired = false;
     let lockToken = "";
 
-    // 1. Tenta adquirir lock distribuído no Upstash Redis
+    // 1. Tenta adquirir lock distribuído no Upstash Redis INTERNAL
     if (redis && typeof (redis as RedisLockLike).set === "function") {
       lockToken = `mirror-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
       try {
@@ -525,7 +532,7 @@ export async function mirrorCalendarToSupabase(options?: {
           scheduleSyncedCount: 0,
           recurrencesSyncedCount: 0,
           errors: [
-            `Falha ao adquirir lock distribuído no Redis: ${sanitizeSupabaseErrorMessage(err)}`,
+            `Falha ao adquirir lock distribuído no Redis INTERNAL: ${sanitizeRedisErrorMessage(err).errorMessage}`,
           ],
         };
       }
@@ -769,11 +776,8 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
 }): Promise<SupabaseCalendarDiagnostics> {
   const config = getSupabaseConfigStatus();
   const dbConfigured = typeof process !== "undefined" && Boolean(process.env.DATABASE_URL?.trim());
-  const redisConfigured = Boolean(
-    typeof process !== "undefined" &&
-      process.env.UPSTASH_REDIS_REST_URL?.trim() &&
-      process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
-  );
+  const internalRedisStatus = getRedisInternalConfigStatus();
+  const redisConfigured = internalRedisStatus.configured;
 
   const diagnostics: SupabaseCalendarDiagnostics = {
     databaseUrlConfigured: dbConfigured,
@@ -796,11 +800,17 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
     diagnostics.errors.push("SUPABASE_DB_URL não está configurada no runtime.");
   }
   if (!redisConfigured) {
-    diagnostics.errors.push("UPSTASH_REDIS_REST_URL ou UPSTASH_REDIS_REST_TOKEN não configuradas no runtime.");
+    diagnostics.errors.push(
+      internalRedisStatus.errorMessage ||
+        "Credenciais do Redis INTERNAL ausentes: configure UPSTASH_REDIS_REST_URL_INTERNAL e UPSTASH_REDIS_REST_TOKEN_INTERNAL.",
+    );
   }
 
-  // 1. Testa Upstash Redis e funcionamento do lock distribuído com liberação atômica
-  const redis = deps?.redisClient !== undefined ? deps.redisClient : getRedisClient();
+  // 1. Testa Upstash Redis INTERNAL e funcionamento do lock distribuído com liberação atômica
+  const redis =
+    deps?.redisClient !== undefined
+      ? deps.redisClient
+      : getRedisInternalClient({ silent: true });
   if (redis && typeof (redis as RedisLockLike).set === "function") {
     try {
       const probeKey = "hikari:lock:diag-probe";
@@ -823,11 +833,11 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
       } else {
         diagnostics.redisConnected = true;
         diagnostics.distributedLockWorking = false;
-        diagnostics.errors.push("Lock de teste do Redis já se encontra ativo por outra operação.");
+        diagnostics.errors.push("Lock de teste do Redis INTERNAL já se encontra ativo por outra operação.");
       }
     } catch (err) {
       diagnostics.errors.push(
-        `Falha ao conectar com Upstash Redis: ${sanitizeSupabaseErrorMessage(err)}`,
+        `Falha ao conectar com Upstash Redis INTERNAL: ${sanitizeRedisErrorMessage(err).errorMessage}`,
       );
     }
   }

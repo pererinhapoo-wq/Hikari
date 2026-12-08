@@ -1,4 +1,4 @@
-import { getRedisClient } from "@/lib/redis";
+import { getRedisPublicClient } from "@/lib/redis";
 
 export interface RedisLike {
   get<T = unknown>(key: string): Promise<T | null>;
@@ -236,7 +236,7 @@ function resolveRedisInstance(options?: AniSkipRequestOptions): RedisLike | null
   if (options && "redis" in options) {
     return options.redis ?? null;
   }
-  return getRedisClient() as unknown as RedisLike | null;
+  return getRedisPublicClient() as unknown as RedisLike | null;
 }
 
 function isAbortOrTimeoutError(err: unknown): boolean {

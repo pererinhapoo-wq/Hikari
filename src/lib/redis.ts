@@ -12,25 +12,287 @@ import type { HomeEpisodesResult } from "@/lib/home-episodes";
 import type { HikariPublicSettings } from "@/lib/settings/settings-types";
 import type { Anime, Episode, HomeCatalog, SearchResult, Season, SlimAnime } from "@/lib/types";
 
-const restUrl = typeof process !== "undefined" ? process.env.UPSTASH_REDIS_REST_URL?.trim() : undefined;
-const restToken = typeof process !== "undefined" ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim() : undefined;
+export type RedisClientRole = "public" | "internal";
 
-let redisClient: Redis | null = null;
+export interface RedisRoleConfigStatus {
+  role: RedisClientRole;
+  configured: boolean;
+  partial: boolean;
+  hasUrl: boolean;
+  hasToken: boolean;
+  urlEnvVar: "UPSTASH_REDIS_REST_URL" | "UPSTASH_REDIS_REST_URL_INTERNAL";
+  tokenEnvVar:
+    | "UPSTASH_REDIS_REST_TOKEN"
+    | "UPSTASH_REDIS_REST_TOKEN_INTERNAL";
+  missingVars: string[];
+  errorMessage?: string;
+}
 
-if (restUrl && restToken) {
-  try {
-    redisClient = new Redis({
-      url: restUrl,
-      token: restToken,
-    });
-  } catch (err) {
-    console.warn("[redis] Falha ao inicializar cliente Upstash Redis:", err instanceof Error ? err.message : err);
-    redisClient = null;
+export class InternalRedisUnavailableError extends Error {
+  readonly status: RedisRoleConfigStatus;
+
+  constructor(
+    message: string,
+    status: RedisRoleConfigStatus,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "InternalRedisUnavailableError";
+    this.status = status;
   }
 }
 
+interface CachedRoleRedisClient {
+  url: string;
+  token: string;
+  client: Redis;
+}
+
+const REDIS_ROLE_ENV_VARS = {
+  public: {
+    url: "UPSTASH_REDIS_REST_URL",
+    token: "UPSTASH_REDIS_REST_TOKEN",
+  },
+  internal: {
+    url: "UPSTASH_REDIS_REST_URL_INTERNAL",
+    token: "UPSTASH_REDIS_REST_TOKEN_INTERNAL",
+  },
+} as const;
+
+function readRoleEnvString(
+  key: string,
+  envOverride?: Record<string, string | undefined>,
+): string | undefined {
+  if (envOverride) {
+    const raw = envOverride[key]?.trim();
+    return raw || undefined;
+  }
+  if (typeof process === "undefined") return undefined;
+  const raw = process.env[key]?.trim();
+  return raw || undefined;
+}
+
+function resolveRedisCredentialsForRole(
+  role: RedisClientRole,
+  envOverride?: Record<string, string | undefined>,
+): {
+  status: RedisRoleConfigStatus;
+  url?: string;
+  token?: string;
+} {
+  const vars = REDIS_ROLE_ENV_VARS[role];
+  const url = readRoleEnvString(vars.url, envOverride);
+  const token = readRoleEnvString(vars.token, envOverride);
+  const hasUrl = Boolean(url);
+  const hasToken = Boolean(token);
+  const configured = hasUrl && hasToken;
+  const partial = hasUrl !== hasToken;
+  const missingVars: string[] = [];
+  if (!hasUrl) missingVars.push(vars.url);
+  if (!hasToken) missingVars.push(vars.token);
+
+  let errorMessage: string | undefined;
+  if (!configured) {
+    const roleLabel = role === "internal" ? "INTERNAL" : "PUBLIC";
+    const noFallbackNote =
+      role === "internal"
+        ? " Fallback para o Redis PUBLIC não é permitido."
+        : "";
+    errorMessage = partial
+      ? `Configuração parcial do Redis ${roleLabel}: variável ausente (${missingVars.join(", ")}).${noFallbackNote}`
+      : `Credenciais do Redis ${roleLabel} ausentes: configure ${missingVars.join(" e ")}.${noFallbackNote}`;
+  }
+
+  return {
+    status: {
+      role,
+      configured,
+      partial,
+      hasUrl,
+      hasToken,
+      urlEnvVar: vars.url,
+      tokenEnvVar: vars.token,
+      missingVars,
+      errorMessage,
+    },
+    url: configured ? url : undefined,
+    token: configured ? token : undefined,
+  };
+}
+
+const restUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.url);
+const restToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.token);
+const internalRestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.url);
+const internalRestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.token);
+
+let publicRoleClientEntry: CachedRoleRedisClient | null = null;
+let internalRoleClientEntry: CachedRoleRedisClient | null = null;
+let lastLoggedInternalConfigIssue: string | null = null;
+
+function createRoleRedisClientInstance(
+  role: RedisClientRole,
+  url: string,
+  token: string,
+): Redis | null {
+  try {
+    return new Redis({
+      url,
+      token,
+    });
+  } catch (err) {
+    const sanitized = sanitizeRedisErrorMessage(err);
+    console.warn(
+      `[redis:${role}] Falha ao inicializar cliente Upstash Redis:`,
+      sanitized.errorMessage,
+    );
+    return null;
+  }
+}
+
+function getOrCreateRoleRedisClient(
+  role: RedisClientRole,
+  options?: {
+    envOverride?: Record<string, string | undefined>;
+    silent?: boolean;
+  },
+): Redis | null {
+  if (typeof window !== "undefined") return null;
+  if (!options?.envOverride && typeof process === "undefined") return null;
+
+  const { status, url, token } = resolveRedisCredentialsForRole(
+    role,
+    options?.envOverride,
+  );
+
+  if (!status.configured || !url || !token) {
+    if (!options?.envOverride) {
+      if (role === "public") {
+        publicRoleClientEntry = null;
+      } else {
+        internalRoleClientEntry = null;
+      }
+    }
+
+    if (
+      role === "internal" &&
+      !options?.silent &&
+      status.errorMessage &&
+      lastLoggedInternalConfigIssue !== status.missingVars.join(",")
+    ) {
+      lastLoggedInternalConfigIssue = status.missingVars.join(",");
+      console.warn(`[redis:internal] ${status.errorMessage}`);
+    }
+    return null;
+  }
+
+  if (options?.envOverride) {
+    return createRoleRedisClientInstance(role, url, token);
+  }
+
+  if (role === "public") {
+    if (
+      publicRoleClientEntry &&
+      publicRoleClientEntry.url === url &&
+      publicRoleClientEntry.token === token
+    ) {
+      return publicRoleClientEntry.client;
+    }
+    const created = createRoleRedisClientInstance("public", url, token);
+    publicRoleClientEntry = created ? { url, token, client: created } : null;
+    return created;
+  }
+
+  lastLoggedInternalConfigIssue = null;
+  if (
+    internalRoleClientEntry &&
+    internalRoleClientEntry.url === url &&
+    internalRoleClientEntry.token === token
+  ) {
+    return internalRoleClientEntry.client;
+  }
+  const created = createRoleRedisClientInstance("internal", url, token);
+  internalRoleClientEntry = created ? { url, token, client: created } : null;
+  return created;
+}
+
+
+export function getRedisPublicConfigStatus(
+  envOverride?: Record<string, string | undefined>,
+): RedisRoleConfigStatus {
+  return resolveRedisCredentialsForRole("public", envOverride).status;
+}
+
+export function getRedisInternalConfigStatus(
+  envOverride?: Record<string, string | undefined>,
+): RedisRoleConfigStatus {
+  return resolveRedisCredentialsForRole("internal", envOverride).status;
+}
+
+export function getRedisRoleConfigStatus(
+  role: RedisClientRole,
+  envOverride?: Record<string, string | undefined>,
+): RedisRoleConfigStatus {
+  return resolveRedisCredentialsForRole(role, envOverride).status;
+}
+
+export function getRedisPublicClient(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Redis | null {
+  return getOrCreateRoleRedisClient("public", options);
+}
+
+export function getRedisInternalClient(options?: {
+  envOverride?: Record<string, string | undefined>;
+  silent?: boolean;
+}): Redis | null {
+  return getOrCreateRoleRedisClient("internal", options);
+}
+
+export function getRedisClientByRole(
+  role: RedisClientRole,
+  options?: {
+    envOverride?: Record<string, string | undefined>;
+    silent?: boolean;
+  },
+): Redis | null {
+  return getOrCreateRoleRedisClient(role, options);
+}
+
+export function requireRedisInternalClient(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Redis {
+  const { status } = resolveRedisCredentialsForRole(
+    "internal",
+    options?.envOverride,
+  );
+  if (!status.configured) {
+    throw new InternalRedisUnavailableError(
+      status.errorMessage ||
+        "Credenciais do Redis INTERNAL ausentes. Fallback para o Redis PUBLIC não é permitido.",
+      status,
+    );
+  }
+  const client = getRedisInternalClient({
+    envOverride: options?.envOverride,
+    silent: true,
+  });
+  if (!client) {
+    throw new InternalRedisUnavailableError(
+      "Falha ao inicializar o cliente Redis INTERNAL. Fallback para o Redis PUBLIC não é permitido.",
+      status,
+    );
+  }
+  return client;
+}
+
+export function resetRedisClientInstancesForTests(): void {
+  publicRoleClientEntry = null;
+  internalRoleClientEntry = null;
+  lastLoggedInternalConfigIssue = null;
+}
+
 export function getRedisClient(): Redis | null {
-  return redisClient;
+  return getRedisPublicClient();
 }
 
 export type RedisCatalogReadSource = "neon" | "turso";
@@ -83,13 +345,26 @@ function sanitizeRedisErrorMessage(err: unknown): {
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
       : undefined;
+  const liveInternalUrl =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
+      : undefined;
+  const liveInternalToken =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_INTERNAL?.trim()
+      : undefined;
 
-  for (const urlSecret of [restUrl, liveUrl]) {
+  for (const urlSecret of [restUrl, liveUrl, internalRestUrl, liveInternalUrl]) {
     if (urlSecret) {
       message = message.split(urlSecret).join("[REDACTED_URL]");
     }
   }
-  for (const tokenSecret of [restToken, liveToken]) {
+  for (const tokenSecret of [
+    restToken,
+    liveToken,
+    internalRestToken,
+    liveInternalToken,
+  ]) {
     if (tokenSecret) {
       message = message.split(tokenSecret).join("[REDACTED]");
     }
@@ -395,10 +670,11 @@ const BADGES_REDIS_KEY = "hikari:catalog:badges:v1";
 const BADGES_REDIS_TTL_SEC = 180; // 3 minutos (180 segundos)
 
 export async function getRedisCatalogBadges(): Promise<Array<{ key: string; value: string }> | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   try {
     const data = await withRedisTimeout(
-      redisClient.get<Array<{ key: string; value: string }>>(BADGES_REDIS_KEY),
+      client.get<Array<{ key: string; value: string }>>(BADGES_REDIS_KEY),
       "getRedisCatalogBadges",
     );
     if (Array.isArray(data)) {
@@ -412,10 +688,11 @@ export async function getRedisCatalogBadges(): Promise<Array<{ key: string; valu
 }
 
 export async function setRedisCatalogBadges(rows: Array<{ key: string; value: string }>): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !Array.isArray(rows)) return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !Array.isArray(rows)) return;
   try {
     await withRedisTimeout(
-      redisClient.set(BADGES_REDIS_KEY, rows, { ex: BADGES_REDIS_TTL_SEC }),
+      client.set(BADGES_REDIS_KEY, rows, { ex: BADGES_REDIS_TTL_SEC }),
       "setRedisCatalogBadges",
     );
   } catch (err) {
@@ -758,14 +1035,15 @@ export async function getRedisCatalogSearch(
     sourceScope,
   });
   if (fenced.status === "hit") return fenced.data;
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2 || clean.length > 100) return null;
 
   const key = resolveCatalogScopedRedisKey(buildSearchRedisKey(clean, limit), sourceScope);
   const genKey = resolveCatalogScopedRedisKey(SEARCH_REDIS_GEN_KEY, sourceScope);
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.get<string | number>(genKey);
     pipe.get<unknown>(key);
     const results = await withRedisTimeout(
@@ -789,7 +1067,8 @@ export async function setRedisCatalogSearch(
   items: SlimAnime[],
   sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !Array.isArray(items)) return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !Array.isArray(items)) return;
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || clean.length < 2 || clean.length > 100) return;
 
@@ -798,7 +1077,7 @@ export async function setRedisCatalogSearch(
     const curGen = await captureSearchGen(undefined, sourceScope);
     const payload = JSON.stringify({ v: 2, gen: curGen, items });
     await withRedisTimeout(
-      redisClient.set(key, payload, { ex: SEARCH_REDIS_TTL_SEC }),
+      client.set(key, payload, { ex: SEARCH_REDIS_TTL_SEC }),
       "setRedisCatalogSearch",
     );
   } catch (err) {
@@ -1318,13 +1597,14 @@ export async function getRedisAnimeDetail(
   id: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<Anime | null> {
-  if (!redisClient || typeof window !== "undefined" || !id) return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !id) return null;
   const cleanId = id.trim();
   if (!cleanId) return null;
   const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.get<string | number>(globalGenKey);
     pipe.get<unknown>(key);
     const results = await withRedisTimeout(
@@ -1454,7 +1734,8 @@ export async function updateRedisAnimeDetailAtomic(
   mergeDetail: (current: Anime) => Anime | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailUpdateResult> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") {
     return { status: "unavailable" };
   }
   const cleanId = id?.trim();
@@ -1468,7 +1749,7 @@ export async function updateRedisAnimeDetailAtomic(
 
   try {
     const readRes = await withRedisTimeout(
-      redisClient.eval<never[], unknown[]>(
+      client.eval<never[], unknown[]>(
         READ_RAW_AND_FENCE_SCRIPT,
         [key, globalGenKey, idGenKey],
         [],
@@ -1511,7 +1792,7 @@ export async function updateRedisAnimeDetailAtomic(
       }
 
       const casRes = await withRedisTimeout(
-        redisClient.eval<string[], unknown[]>(
+        client.eval<string[], unknown[]>(
           CAS_UPDATE_WITH_FENCE_SCRIPT,
           [key, globalGenKey, idGenKey],
           [expectedRaw, nextRaw, globalGen, idGen],
@@ -1692,9 +1973,10 @@ async function readHomeRedisEnvelope<T>(
   key: string,
   operation: string,
 ): Promise<T | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   const res = await withRedisTimeout(
-    redisClient.eval<never[], unknown>(GET_HOME_CACHE_SCRIPT, [key], []),
+    client.eval<never[], unknown>(GET_HOME_CACHE_SCRIPT, [key], []),
     operation,
   );
   const raw = extractPrefixedRaw(res);
@@ -1709,7 +1991,8 @@ async function writeHomeRedisEnvelope(
   data: unknown,
   operation: string,
 ): Promise<RedisHomeWriteStatus> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") {
     return "unavailable";
   }
   const safeTs =
@@ -1718,7 +2001,7 @@ async function writeHomeRedisEnvelope(
       : Date.now();
   const payload = encodeHomeEnvelope(safeTs, data);
   const res = await withRedisTimeout(
-    redisClient.eval<string[], unknown[]>(
+    client.eval<string[], unknown[]>(
       SET_NEWER_HOME_CACHE_SCRIPT,
       [key],
       [payload, String(safeTs), String(ttlSec)],
@@ -1782,7 +2065,7 @@ export async function getRedisHomeCatalogWithStatus(
   data: HomeCatalog | null;
   timedOut?: boolean;
 }> {
-  if (!redisClient || typeof window !== "undefined") {
+  if (!getRedisPublicClient() || typeof window !== "undefined") {
     return { status: "unavailable", data: null };
   }
   const cleanDay = todayKey?.trim();
@@ -1825,7 +2108,7 @@ export async function setRedisHomeCatalog(
   catalog: HomeCatalog,
   fetchedAt: number,
 ): Promise<RedisHomeWriteStatus> {
-  if (!redisClient || typeof window !== "undefined") return "unavailable";
+  if (!getRedisPublicClient() || typeof window !== "undefined") return "unavailable";
   const cleanDay = todayKey?.trim();
   if (!cleanDay || !isValidAniListHomeCatalog(catalog)) {
     return "skipped";
@@ -1852,7 +2135,7 @@ export async function setRedisHomeCatalog(
 export async function getRedisHomeTodayRaw<T extends HomeTodayRawEntryShape>(
   todayKey: string,
 ): Promise<T[] | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  if (!getRedisPublicClient() || typeof window !== "undefined") return null;
   const cleanDay = todayKey?.trim();
   if (!cleanDay) return null;
 
@@ -1879,7 +2162,7 @@ export async function setRedisHomeTodayRaw<T extends HomeTodayRawEntryShape>(
   entries: T[],
   fetchedAt: number,
 ): Promise<RedisHomeWriteStatus> {
-  if (!redisClient || typeof window !== "undefined") return "unavailable";
+  if (!getRedisPublicClient() || typeof window !== "undefined") return "unavailable";
   const cleanDay = todayKey?.trim();
   if (!cleanDay || !Array.isArray(entries) || entries.length === 0) {
     return "skipped";
@@ -1911,7 +2194,7 @@ export async function getRedisHomeSeason(
   year: number,
   season: string,
 ): Promise<SlimAnime[] | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  if (!getRedisPublicClient() || typeof window !== "undefined") return null;
   const cleanSeason = season?.trim().toUpperCase();
   if (!Number.isFinite(year) || year <= 0 || !cleanSeason) return null;
 
@@ -1937,7 +2220,7 @@ export async function setRedisHomeSeason(
   items: SlimAnime[],
   fetchedAt: number,
 ): Promise<RedisHomeWriteStatus> {
-  if (!redisClient || typeof window !== "undefined") return "unavailable";
+  if (!getRedisPublicClient() || typeof window !== "undefined") return "unavailable";
   const cleanSeason = season?.trim().toUpperCase();
   if (
     !Number.isFinite(year) ||
@@ -2982,13 +3265,14 @@ export async function getRedisEpisodeSource(
   episodeId: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<CachedEpisodeSourcePayload | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   const cleanId = episodeId?.trim();
   if (!cleanId) return null;
   const key = resolveCatalogScopedRedisKey(`${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   try {
     const data = await withRedisTimeout(
-      redisClient.get<CachedEpisodeSourcePayload>(key),
+      client.get<CachedEpisodeSourcePayload>(key),
       "getRedisEpisodeSource",
     );
     if (data && typeof data === "object") {
@@ -3010,7 +3294,8 @@ export async function setRedisEpisodeSource(
   ttlSec: number,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId || !payload) return;
   const key = resolveCatalogScopedRedisKey(`${EPISODE_SOURCE_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
@@ -3020,7 +3305,7 @@ export async function setRedisEpisodeSource(
   );
   try {
     await withRedisTimeout(
-      redisClient.set(key, payload, { ex: safeTtl }),
+      client.set(key, payload, { ex: safeTtl }),
       "setRedisEpisodeSource",
     );
   } catch (err) {
@@ -3035,7 +3320,8 @@ export async function invalidateRedisEpisodeSource(
   episodeId: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId) return;
 
@@ -3047,7 +3333,7 @@ export async function invalidateRedisEpisodeSource(
 
   try {
     await withRedisTimeout(
-      redisClient.eval<never[], unknown>(
+      client.eval<never[], unknown>(
         INVALIDATE_EPISODE_SOURCE_SCRIPT,
         [sourceKey, genKey],
         [],
@@ -3063,12 +3349,13 @@ export async function invalidateRedisEpisodeSource(
 }
 
 export async function getRedisSegMode(host: string): Promise<string | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   const clean = host?.trim().toLowerCase();
   if (!clean) return null;
   try {
     return await withRedisTimeout(
-      redisClient.get<string>(`segmode:${clean}`),
+      client.get<string>(`segmode:${clean}`),
       "getRedisSegMode",
     );
   } catch {
@@ -3081,12 +3368,13 @@ export async function setRedisSegMode(
   mode: string,
   ttl: number,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const clean = host?.trim().toLowerCase();
   if (!clean) return;
   try {
     await withRedisTimeout(
-      redisClient.set(`segmode:${clean}`, mode, { ex: ttl }),
+      client.set(`segmode:${clean}`, mode, { ex: ttl }),
       "setRedisSegMode",
     );
   } catch {
@@ -3097,12 +3385,13 @@ export async function setRedisSegMode(
 export async function getRedisPlaylistCache(
   url: string,
 ): Promise<string | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return null;
   const clean = url?.trim();
   if (!clean) return null;
   try {
     return await withRedisTimeout(
-      redisClient.get<string>(`p:${clean}`),
+      client.get<string>(`p:${clean}`),
       "getRedisPlaylistCache",
     );
   } catch {
@@ -3115,12 +3404,13 @@ export async function setRedisPlaylistCache(
   content: string,
   ttl: number,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const clean = url?.trim();
   if (!clean) return;
   try {
     await withRedisTimeout(
-      redisClient.set(`p:${clean}`, content, { ex: ttl }),
+      client.set(`p:${clean}`, content, { ex: ttl }),
       "setRedisPlaylistCache",
     );
   } catch {
@@ -3131,12 +3421,13 @@ export async function setRedisPlaylistCache(
 export async function getRedisCircuitBreaker(
   episodeId: string,
 ): Promise<number> {
-  if (!redisClient || typeof window !== "undefined") return 0;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return 0;
   const clean = episodeId?.trim();
   if (!clean) return 0;
   try {
     const val = await withRedisTimeout(
-      redisClient.get<number>(`cb:${clean}`),
+      client.get<number>(`cb:${clean}`),
       "getRedisCircuitBreaker",
     );
     return Number(val) || 0;
@@ -3149,17 +3440,18 @@ export async function incrementRedisCircuitBreaker(
   episodeId: string,
   ttl: number,
 ): Promise<number> {
-  if (!redisClient || typeof window !== "undefined") return 0;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return 0;
   const clean = episodeId?.trim();
   if (!clean) return 0;
   try {
     const count = await withRedisTimeout(
-      redisClient.incr(`cb:${clean}`),
+      client.incr(`cb:${clean}`),
       "incrementRedisCircuitBreaker.incr",
     );
     if (count === 1) {
       await withRedisTimeout(
-        redisClient.expire(`cb:${clean}`, ttl),
+        client.expire(`cb:${clean}`, ttl),
         "incrementRedisCircuitBreaker.expire",
       );
     }
@@ -3172,12 +3464,13 @@ export async function incrementRedisCircuitBreaker(
 export async function resetRedisCircuitBreaker(
   episodeId: string,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const clean = episodeId?.trim();
   if (!clean) return;
   try {
     await withRedisTimeout(
-      redisClient.del(`cb:${clean}`),
+      client.del(`cb:${clean}`),
       "resetRedisCircuitBreaker",
     );
   } catch {
@@ -3233,7 +3526,8 @@ export async function acquireEpisodeResolutionLock(
   token: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<{ acquired: boolean; generation: string }> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") {
     return { acquired: true, generation: "1" };
   }
   const cleanId = episodeId?.trim();
@@ -3244,7 +3538,7 @@ export async function acquireEpisodeResolutionLock(
 
   try {
     const res = await withRedisTimeout(
-      redisClient.eval<string[], unknown[]>(
+      client.eval<string[], unknown[]>(
         ACQUIRE_EPISODE_LOCK_SCRIPT,
         [lockKey, genKey],
         [token, String(EPISODE_LOCK_TTL_MS)],
@@ -3271,14 +3565,15 @@ export async function releaseEpisodeResolutionLock(
   token: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return;
   const cleanId = episodeId?.trim();
   if (!cleanId) return;
 
   const lockKey = resolveCatalogScopedRedisKey(`${EPISODE_LOCK_KEY_PREFIX}${cleanId}`, sourceScope);
   try {
     await withRedisTimeout(
-      redisClient.eval<string[], unknown[]>(
+      client.eval<string[], unknown[]>(
         RELEASE_EPISODE_LOCK_SCRIPT,
         [lockKey],
         [token],
@@ -3300,7 +3595,8 @@ export async function setRedisEpisodeSourceWithFence(
   generation: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<"updated" | "fenced" | "failed" | "unavailable"> {
-  if (!redisClient || typeof window !== "undefined") return "unavailable";
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return "unavailable";
   const cleanId = episodeId?.trim();
   if (!cleanId || !payload) return "failed";
 
@@ -3317,7 +3613,7 @@ export async function setRedisEpisodeSourceWithFence(
   try {
     const raw = JSON.stringify(payload);
     const res = await withRedisTimeout(
-      redisClient.eval<string[], unknown[]>(
+      client.eval<string[], unknown[]>(
         SET_EPISODE_SOURCE_WITH_FENCE_SCRIPT,
         [sourceKey, genKey],
         [raw, generation, String(safeTtl)],
@@ -4602,10 +4898,11 @@ const CALENDAR_REDIS_TTL_SEC = 1800; // 30 minutos
 const CALENDAR_TODAY_REDIS_TTL_SEC = 900; // 15 minutos
 
 export async function getRedisCalendarGen(): Promise<string> {
-  if (!redisClient || typeof window !== "undefined") return "0";
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined") return "0";
   try {
     const gen = await withRedisTimeout(
-      redisClient.get<string | number>(CALENDAR_GEN_KEY),
+      client.get<string | number>(CALENDAR_GEN_KEY),
       "getRedisCalendarGen",
     );
     return gen !== null && gen !== undefined ? String(gen) : "0";
@@ -4714,12 +5011,13 @@ export async function setRedisCalendarTodayWithFence<T = unknown>(
 }
 
 export async function getRedisCalendarSchedule<T = unknown>(weekKey: string): Promise<T | null> {
-  if (!redisClient || typeof window !== "undefined" || !weekKey) return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !weekKey) return null;
   const fenced = await getRedisCalendarScheduleWithFence<T>(weekKey);
   if (fenced.status === "hit") return fenced.data;
   const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}`;
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.get<string | number>(CALENDAR_GEN_KEY);
     pipe.get<{ gen: string; data: T } | string>(key);
     const results = await withRedisTimeout(
@@ -4736,13 +5034,14 @@ export async function getRedisCalendarSchedule<T = unknown>(weekKey: string): Pr
 }
 
 export async function setRedisCalendarSchedule<T = unknown>(weekKey: string, data: T): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !weekKey || data === undefined || data === null) return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !weekKey || data === undefined || data === null) return;
   const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}`;
   try {
     const curGen = await getRedisCalendarGen();
     const payload = JSON.stringify({ gen: curGen, data });
     await withRedisTimeout(
-      redisClient.set(key, payload, { ex: CALENDAR_REDIS_TTL_SEC }),
+      client.set(key, payload, { ex: CALENDAR_REDIS_TTL_SEC }),
       "setRedisCalendarSchedule",
     );
   } catch (err) {
@@ -4751,12 +5050,13 @@ export async function setRedisCalendarSchedule<T = unknown>(weekKey: string, dat
 }
 
 export async function getRedisCalendarToday<T = unknown>(dayKey: string): Promise<T | null> {
-  if (!redisClient || typeof window !== "undefined" || !dayKey) return null;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !dayKey) return null;
   const fenced = await getRedisCalendarTodayWithFence<T>(dayKey);
   if (fenced.status === "hit") return fenced.data;
   const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}`;
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.get<string | number>(CALENDAR_GEN_KEY);
     pipe.get<{ gen: string; data: T } | string>(key);
     const results = await withRedisTimeout(
@@ -4773,13 +5073,14 @@ export async function getRedisCalendarToday<T = unknown>(dayKey: string): Promis
 }
 
 export async function setRedisCalendarToday<T = unknown>(dayKey: string, data: T): Promise<void> {
-  if (!redisClient || typeof window !== "undefined" || !dayKey || data === undefined || data === null) return;
+  const client = getRedisPublicClient();
+  if (!client || typeof window !== "undefined" || !dayKey || data === undefined || data === null) return;
   const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}`;
   try {
     const curGen = await getRedisCalendarGen();
     const payload = JSON.stringify({ gen: curGen, data });
     await withRedisTimeout(
-      redisClient.set(key, payload, { ex: CALENDAR_TODAY_REDIS_TTL_SEC }),
+      client.set(key, payload, { ex: CALENDAR_TODAY_REDIS_TTL_SEC }),
       "setRedisCalendarToday",
     );
   } catch (err) {
@@ -4802,7 +5103,7 @@ export async function invalidateRedisCalendar(
 ): Promise<RedisInvalidationResult> {
   if (typeof window !== "undefined") return { ok: true, skipped: true };
   const client: CalendarRedisInvalidationClient | null =
-    redisOverride !== undefined ? redisOverride : redisClient;
+    redisOverride !== undefined ? redisOverride : getRedisPublicClient();
   if (!client) return { ok: true, skipped: true };
 
   try {
@@ -4913,14 +5214,17 @@ return {"inserted"}
 
 function resolveScopedRedisClient(
   override?: RedisEvalClient | null,
+  role: RedisClientRole = "public",
 ): RedisEvalClient | null {
   if (override !== undefined) {
     return override;
   }
-  if (!redisClient || typeof window !== "undefined") {
+  if (typeof window !== "undefined") {
     return null;
   }
-  return redisClient;
+  return role === "internal"
+    ? getRedisInternalClient()
+    : getRedisPublicClient();
 }
 
 function normalizeScopeText(value?: string | null): string {
@@ -6860,12 +7164,31 @@ const TYPING_REDIS_KEY_PREFIX = "hikari:comments:typing:v1:";
 const ROOM_VER_REDIS_KEY_PREFIX = "hikari:comments:roomver:v1:";
 const ROOM_TS_REDIS_KEY_PREFIX = "hikari:comments:roomts:v1:";
 
+export type CommentsInternalRedisLike = Pick<
+  Redis,
+  "pipeline" | "zrem" | "get" | "set" | "incr" | "expire" | "del" | "eval"
+>;
+
+function resolveCommentsInternalRedisClient(
+  override?: CommentsInternalRedisLike | null,
+): CommentsInternalRedisLike | null {
+  if (override !== undefined) {
+    return override;
+  }
+  if (typeof window !== "undefined") {
+    return null;
+  }
+  return getRedisInternalClient();
+}
+
 export async function getRedisTypingStatus(
   animeId: string,
   episodeId: string,
   viewerUserId: string | null,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<TypingViewPayload | null> {
-  if (!redisClient || typeof window !== "undefined") return null;
+  const client = resolveCommentsInternalRedisClient(options?.redisOverride);
+  if (!client || typeof window !== "undefined") return null;
   const cleanAnime = animeId?.trim();
   const cleanEp = (episodeId?.trim() || "anime");
   if (!cleanAnime) return null;
@@ -6873,7 +7196,7 @@ export async function getRedisTypingStatus(
   const now = Date.now();
 
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.zremrangebyscore(key, 0, now);
     pipe.zrange<Array<string | number>>(key, 0, -1, { withScores: true });
     const results = await withRedisTimeout(
@@ -6923,8 +7246,10 @@ export async function setRedisTypingStatus(
   episodeId: string,
   userId: string,
   active: boolean,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<boolean> {
-  if (!redisClient || typeof window !== "undefined") return false;
+  const client = resolveCommentsInternalRedisClient(options?.redisOverride);
+  if (!client || typeof window !== "undefined") return false;
   const cleanAnime = animeId?.trim();
   const cleanEp = (episodeId?.trim() || "anime");
   const cleanUser = userId?.trim();
@@ -6934,13 +7259,13 @@ export async function setRedisTypingStatus(
   try {
     if (active) {
       const expiresAt = Date.now() + 4500;
-      const pipe = redisClient.pipeline();
+      const pipe = client.pipeline();
       pipe.zadd(key, { score: expiresAt, member: cleanUser });
       pipe.expire(key, 60);
       await withRedisTimeout(pipe.exec(), "setRedisTypingStatus.add");
     } else {
       await withRedisTimeout(
-        redisClient.zrem(key, cleanUser),
+        client.zrem(key, cleanUser),
         "setRedisTypingStatus.rem",
       );
     }
@@ -6961,8 +7286,10 @@ export interface RoomSyncState {
 export async function bumpRedisRoomVersion(
   animeId: string,
   episodeId: string,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = resolveCommentsInternalRedisClient(options?.redisOverride);
+  if (!client || typeof window !== "undefined") return;
   const cleanAnime = animeId?.trim();
   const cleanEp = (episodeId?.trim() || "anime");
   if (!cleanAnime) return;
@@ -6972,7 +7299,7 @@ export async function bumpRedisRoomVersion(
   const now = Date.now();
 
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.set(tsKey, String(now), { ex: 3600 });
     pipe.incr(verKey);
     pipe.expire(verKey, 3600);
@@ -6987,8 +7314,10 @@ export async function bumpRedisRoomVersion(
 export async function getRedisRoomSyncState(
   animeId: string,
   episodeId: string,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<RoomSyncState> {
-  if (!redisClient || typeof window !== "undefined") {
+  const client = resolveCommentsInternalRedisClient(options?.redisOverride);
+  if (!client || typeof window !== "undefined") {
     return { roomts: null, cacheSyncedAt: null };
   }
   const cleanAnime = animeId?.trim();
@@ -7000,7 +7329,7 @@ export async function getRedisRoomSyncState(
   const syncKey = `${CACHE_SYNC_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
 
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.get<string | number>(tsKey);
     pipe.get<string | number>(syncKey);
     const results = await withRedisTimeout(
@@ -7025,15 +7354,17 @@ export async function setRedisCacheSyncedAt(
   animeId: string,
   episodeId: string,
   syncedAt: number,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<void> {
-  if (!redisClient || typeof window !== "undefined") return;
+  const client = resolveCommentsInternalRedisClient(options?.redisOverride);
+  if (!client || typeof window !== "undefined") return;
   const cleanAnime = animeId?.trim();
   const cleanEp = (episodeId?.trim() || "anime");
   if (!cleanAnime) return;
   const syncKey = `${CACHE_SYNC_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
 
   try {
-    const pipe = redisClient.pipeline();
+    const pipe = client.pipeline();
     pipe.set(syncKey, String(syncedAt), { ex: 3600 });
     scheduleRedisBackgroundWrite(pipe.exec(), "setRedisCacheSyncedAt");
   } catch (err) {
@@ -7044,24 +7375,30 @@ export async function setRedisCacheSyncedAt(
 export async function getRedisRoomLatestTs(
   animeId: string,
   episodeId: string,
+  options?: { redisOverride?: CommentsInternalRedisLike | null },
 ): Promise<number | null> {
-  const state = await getRedisRoomSyncState(animeId, episodeId);
+  const state = await getRedisRoomSyncState(animeId, episodeId, options);
   return state.roomts;
 }
 
-export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
-  if (typeof window !== "undefined" || !redisClient) {
+async function pingRedisClientHealthInternal(
+  client: Redis | null,
+  operation: string,
+  unconfiguredError?: string,
+): Promise<RedisHealthPingResult> {
+  if (typeof window !== "undefined" || !client) {
     return {
       configured: false,
       ok: false,
       status: "unconfigured",
       latencyMs: null,
+      ...(unconfiguredError ? { error: unconfiguredError } : {}),
     };
   }
 
   const start = performance.now();
   try {
-    const pong = await withRedisTimeout(redisClient.ping(), "pingRedisHealth");
+    const pong = await withRedisTimeout(client.ping(), operation);
     const latencyMs = Math.max(0, Math.round(performance.now() - start));
     if (typeof pong === "string" && pong.toUpperCase() === "PONG") {
       return {
@@ -7096,6 +7433,40 @@ export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
           : `${errorName}: ${errorMessage}`,
     };
   }
+}
+
+export async function pingRedisHealth(): Promise<RedisHealthPingResult> {
+  return pingRedisClientHealthInternal(
+    getRedisPublicClient(),
+    "pingRedisHealth",
+  );
+}
+
+export async function pingRedisPublicHealth(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Promise<RedisHealthPingResult> {
+  const status = getRedisPublicConfigStatus(options?.envOverride);
+  const client = getRedisPublicClient(options);
+  return pingRedisClientHealthInternal(
+    client,
+    "pingRedisPublicHealth",
+    status.configured ? undefined : status.errorMessage,
+  );
+}
+
+export async function pingRedisInternalHealth(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Promise<RedisHealthPingResult> {
+  const status = getRedisInternalConfigStatus(options?.envOverride);
+  const client = getRedisInternalClient({
+    envOverride: options?.envOverride,
+    silent: true,
+  });
+  return pingRedisClientHealthInternal(
+    client,
+    "pingRedisInternalHealth",
+    status.configured ? undefined : status.errorMessage,
+  );
 }
 
 // =============================================================================
@@ -7804,6 +8175,7 @@ export type ConventionalRedisWriteStatus =
 
 export interface ConventionalRedisCallOptions {
   redisOverride?: RedisEvalClient | null;
+  clientRole?: RedisClientRole;
   cooldownState?: ConventionalRedisCooldownState;
   cooldownMs?: number;
   now?: () => number;
@@ -7821,7 +8193,10 @@ export async function getRedisConventionalEnvelopeWithFence<T>(
   validator: (data: unknown) => data is T,
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<T>> {
-  const client = resolveScopedRedisClient(options?.redisOverride);
+  const client = resolveScopedRedisClient(
+    options?.redisOverride,
+    options?.clientRole ?? "public",
+  );
   if (!client) {
     return { status: "unavailable", data: null, gens: null };
   }
@@ -7906,7 +8281,10 @@ export async function setRedisConventionalEnvelopeWithFence<T>(
   validator: (value: unknown) => value is T,
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
-  const client = resolveScopedRedisClient(options?.redisOverride);
+  const client = resolveScopedRedisClient(
+    options?.redisOverride,
+    options?.clientRole ?? "public",
+  );
   if (!client) {
     return "unavailable";
   }
@@ -7974,7 +8352,10 @@ export async function acquireConventionalCacheLock(
   ttlSec = getConventionalLockTtlSec(),
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalLockAcquireResult> {
-  const client = resolveScopedRedisClient(options?.redisOverride);
+  const client = resolveScopedRedisClient(
+    options?.redisOverride,
+    options?.clientRole ?? "public",
+  );
   if (!client) {
     return { status: "unavailable", acquired: false, generations: [] };
   }
@@ -8026,7 +8407,10 @@ export async function releaseConventionalCacheLock(
   ownerToken: string,
   options?: ConventionalRedisCallOptions,
 ): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
-  const client = resolveScopedRedisClient(options?.redisOverride);
+  const client = resolveScopedRedisClient(
+    options?.redisOverride,
+    options?.clientRole ?? "public",
+  );
   if (!client) {
     return "unavailable";
   }
@@ -8264,8 +8648,39 @@ const SENSITIVE_KEY_VALUE_RE =
 function sanitizeDiagnosticText(raw?: string): string | undefined {
   if (!raw) return undefined;
   let cleaned = raw;
-  if (restUrl) cleaned = cleaned.split(restUrl).join("[REDACTED_URL]");
-  if (restToken) cleaned = cleaned.split(restToken).join("[REDACTED]");
+  const livePublicUrl =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL?.trim()
+      : undefined;
+  const livePublicToken =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+      : undefined;
+  const liveInternalUrl =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
+      : undefined;
+  const liveInternalToken =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_INTERNAL?.trim()
+      : undefined;
+
+  for (const urlSecret of [
+    restUrl,
+    livePublicUrl,
+    internalRestUrl,
+    liveInternalUrl,
+  ]) {
+    if (urlSecret) cleaned = cleaned.split(urlSecret).join("[REDACTED_URL]");
+  }
+  for (const tokenSecret of [
+    restToken,
+    livePublicToken,
+    internalRestToken,
+    liveInternalToken,
+  ]) {
+    if (tokenSecret) cleaned = cleaned.split(tokenSecret).join("[REDACTED]");
+  }
   return cleaned
     .replace(/https?:\/\/[^\s"']+/gi, "[REDACTED_URL]")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
@@ -9741,6 +10156,7 @@ export async function getRedisPublicCommentsListWithFence(
     isValidPublicCommentsListPayload,
     {
       ...options,
+      clientRole: "internal",
       cooldownState:
         options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
     },
@@ -9764,6 +10180,7 @@ export async function setRedisPublicCommentsListWithFence(
     isValidPublicCommentsListPayload,
     {
       ...options,
+      clientRole: "internal",
       cooldownState:
         options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
     },
@@ -9786,6 +10203,7 @@ export async function getRedisPublicCommentUpdatesWithFence(
       isValidPublicCommentUpdatesPayload(raw, params.includeComments),
     {
       ...options,
+      clientRole: "internal",
       cooldownState:
         options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
     },
@@ -9813,6 +10231,7 @@ export async function setRedisPublicCommentUpdatesWithFence(
       isValidPublicCommentUpdatesPayload(raw, params.includeComments),
     {
       ...options,
+      clientRole: "internal",
       cooldownState:
         options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
     },
