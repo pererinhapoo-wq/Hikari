@@ -157,7 +157,15 @@ exception
     null;
 end $$;
 
--- Seed default initial epoch if none exists
-insert into "social_epochs" ("epochId", "status", "startedAt", "anchorHash")
-values ('epoch-1', 'active', clock_timestamp(), '0000000000000000000000000000000000000000000000000000000000000000')
-on conflict ("epochId") do nothing;
+-- Seed default initial epoch if none exists (safeguarded against unique partial index conflicts)
+INSERT INTO "social_epochs"
+  ("epochId", "status", "startedAt", "anchorHash")
+SELECT
+  'epoch-1',
+  'active',
+  clock_timestamp(),
+  '0000000000000000000000000000000000000000000000000000000000000000'
+WHERE NOT EXISTS (
+  SELECT 1 FROM "social_epochs"
+)
+ON CONFLICT ("epochId") DO NOTHING;
