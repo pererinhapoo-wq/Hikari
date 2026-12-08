@@ -493,7 +493,13 @@ export function NotificationItemCard({
     const actionKey = `follow-back:${notification.actorId}`;
     const operationId = getOrCreatePendingOpId(actionKey);
 
+    const prevFollowing = isFollowing;
+    const prevRequested = isRequested;
+
+    // Atualização otimista imediata
+    setIsFollowing(true);
     setFollowLoading(true);
+
     try {
       const bearer = getBearerToken();
       const res = await fetchWithAdaptiveChallenge("/api/profile/follow", {
@@ -514,9 +520,11 @@ export function NotificationItemCard({
         clearPendingOpId(actionKey);
         const data = (await res.json().catch(() => ({}))) as { status?: string };
         if (data.status === "requested") {
+          setIsFollowing(false);
           setIsRequested(true);
         } else {
           setIsFollowing(true);
+          setIsRequested(false);
         }
         const viewerId = getKnownViewerId();
         invalidateAccountProfileCache(viewerId ?? undefined);
@@ -526,15 +534,21 @@ export function NotificationItemCard({
         invalidatePublicProfileCacheByUserId(notification.actorId);
         void invalidateRouterRoutes(["/account", "/profile/$nick"]);
         window.dispatchEvent(new CustomEvent("hikari:notifications-updated"));
-      } else if (
-        res.status >= 400 &&
-        res.status < 500 &&
-        res.status !== 408 &&
-        res.status !== 429
-      ) {
-        clearPendingOpId(actionKey);
+      } else {
+        setIsFollowing(prevFollowing);
+        setIsRequested(prevRequested);
+        if (
+          res.status >= 400 &&
+          res.status < 500 &&
+          res.status !== 408 &&
+          res.status !== 429
+        ) {
+          clearPendingOpId(actionKey);
+        }
       }
     } catch {
+      setIsFollowing(prevFollowing);
+      setIsRequested(prevRequested);
       // Falha transitória: mantém operationId em memória para eventual retentativa
     } finally {
       setFollowLoading(false);

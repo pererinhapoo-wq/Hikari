@@ -251,7 +251,8 @@ export async function findCallerSocialOperationsByOperationIdInTx(
   const rows = await tx<{ dedupKey: string }>`
     SELECT "dedupKey"
     FROM "social_outbox_events"
-    WHERE "dedupKey" LIKE ${pattern}
+    WHERE "actorId" = ${cleanCallerId}
+      AND "dedupKey" LIKE ${pattern}
   `;
 
   const matches: { parsed: ParsedSocialOperationDedupKey; dedupKey: string }[] =
@@ -331,26 +332,23 @@ async function readCurrentRelationshipStateInTx(
   followerId: string,
   followingId: string,
 ): Promise<{ isFollowing: boolean; hasPendingRequest: boolean }> {
-  const [followRows, requestRows] = await Promise.all([
-    tx<{ exists: boolean }>`
-      SELECT EXISTS (
+  const rows = await tx<{ isFollowing: boolean; hasPendingRequest: boolean }>`
+    SELECT
+      EXISTS (
         SELECT 1 FROM "user_follow"
         WHERE "followerId" = ${followerId} AND "followingId" = ${followingId}
-      ) AS "exists"
-    `,
-    tx<{ exists: boolean }>`
-      SELECT EXISTS (
+      ) AS "isFollowing",
+      EXISTS (
         SELECT 1 FROM "user_follow_request"
         WHERE "requesterId" = ${followerId}
           AND "targetId" = ${followingId}
           AND "status" = 'pending'
-      ) AS "exists"
-    `,
-  ]);
+      ) AS "hasPendingRequest"
+  `;
 
   return {
-    isFollowing: Boolean(followRows[0]?.exists),
-    hasPendingRequest: Boolean(requestRows[0]?.exists),
+    isFollowing: Boolean(rows[0]?.isFollowing),
+    hasPendingRequest: Boolean(rows[0]?.hasPendingRequest),
   };
 }
 
@@ -392,6 +390,46 @@ async function lockAndReadSocialBlockFencesInTx(
     { lastProcessedGeneration: number; active: boolean }
   >();
 
+  if (sorted.length === 0) return result;
+
+  if (sorted.length === 2) {
+    const [, p0] = sorted[0];
+    const [, p1] = sorted[1];
+    await tx`
+      INSERT INTO "social_block_fences" (
+        "blockerId",
+        "blockedId",
+        "lastProcessedGeneration",
+        "active",
+        "updatedAt"
+      )
+      VALUES
+        (${p0.blockerId}, ${p0.blockedId}, 0, false, clock_timestamp()),
+        (${p1.blockerId}, ${p1.blockedId}, 0, false, clock_timestamp())
+      ON CONFLICT ("blockerId", "blockedId") DO NOTHING
+    `;
+    const rows = await tx<{
+      blockerId: string;
+      blockedId: string;
+      lastProcessedGeneration: string | number;
+      active: boolean;
+    }>`
+      SELECT "blockerId", "blockedId", "lastProcessedGeneration", "active"
+      FROM "social_block_fences"
+      WHERE ("blockerId" = ${p0.blockerId} AND "blockedId" = ${p0.blockedId})
+         OR ("blockerId" = ${p1.blockerId} AND "blockedId" = ${p1.blockedId})
+      ORDER BY "blockerId", "blockedId"
+      FOR UPDATE
+    `;
+    for (const r of rows) {
+      result.set(fencePairKey(r.blockerId, r.blockedId), {
+        lastProcessedGeneration: Number(r.lastProcessedGeneration ?? 0),
+        active: Boolean(r.active),
+      });
+    }
+    return result;
+  }
+
   for (const [key, pair] of sorted) {
     await tx`
       INSERT INTO "social_block_fences" (
@@ -423,6 +461,65 @@ async function lockAndReadSocialBlockFencesInTx(
   return result;
 }
 
+async function readLiveCoreBlockStatesCombined(
+  coreSql: Sql,
+  userA: string,
+  userB: string,
+): Promise<{
+  fwd: { blockExists: boolean; generation: number | null; active: boolean };
+  rev: { blockExists: boolean; generation: number | null; active: boolean };
+}> {
+  const rows = await coreSql<{
+    blockerId: string;
+    blockedId: string;
+    blockExists: boolean;
+    generation: string | number | null;
+    active: boolean | null;
+  }>`
+    SELECT
+      p."blockerId",
+      p."blockedId",
+      EXISTS (
+        SELECT 1 FROM "user_block" b
+        WHERE b."blockerId" = p."blockerId" AND b."blockedId" = p."blockedId"
+      ) AS "blockExists",
+      (
+        SELECT g."generation" FROM "user_block_generations" g
+        WHERE g."blockerId" = p."blockerId" AND g."blockedId" = p."blockedId"
+        LIMIT 1
+      ) AS "generation",
+      (
+        SELECT g."active" FROM "user_block_generations" g
+        WHERE g."blockerId" = p."blockerId" AND g."blockedId" = p."blockedId"
+        LIMIT 1
+      ) AS "active"
+    FROM (
+      SELECT ${userA} AS "blockerId", ${userB} AS "blockedId"
+      UNION ALL
+      SELECT ${userB} AS "blockerId", ${userA} AS "blockedId"
+    ) p
+  `;
+
+  let fwd = { blockExists: false, generation: null as number | null, active: false };
+  let rev = { blockExists: false, generation: null as number | null, active: false };
+
+  for (const r of rows) {
+    const item = {
+      blockExists: Boolean(r.blockExists),
+      generation:
+        r.generation !== null && r.generation !== undefined ? Number(r.generation) : null,
+      active: Boolean(r.active),
+    };
+    if (r.blockerId === userA && r.blockedId === userB) {
+      fwd = item;
+    } else if (r.blockerId === userB && r.blockedId === userA) {
+      rev = item;
+    }
+  }
+
+  return { fwd, rev };
+}
+
 async function readLiveCoreBlockState(
   coreSql: Sql,
   blockerId: string,
@@ -432,27 +529,8 @@ async function readLiveCoreBlockState(
   generation: number | null;
   active: boolean;
 }> {
-  const [blockRows, genRows] = await Promise.all([
-    coreSql<{ exists: boolean }>`
-      SELECT EXISTS (
-        SELECT 1 FROM "user_block"
-        WHERE "blockerId" = ${blockerId} AND "blockedId" = ${blockedId}
-      ) AS "exists"
-    `,
-    coreSql<{ generation: string | number; active: boolean }>`
-      SELECT "generation", "active"
-      FROM "user_block_generations"
-      WHERE "blockerId" = ${blockerId} AND "blockedId" = ${blockedId}
-      LIMIT 1
-    `,
-  ]);
-
-  return {
-    blockExists: Boolean(blockRows[0]?.exists),
-    generation:
-      genRows[0] !== undefined ? Number(genRows[0].generation) : null,
-    active: Boolean(genRows[0]?.active),
-  };
+  const { fwd } = await readLiveCoreBlockStatesCombined(coreSql, blockerId, blockedId);
+  return fwd;
 }
 
 /**
@@ -475,10 +553,7 @@ async function assertNoLiveCoreBlockAndSyncFenceInTx(
   fenceMap: Map<string, { lastProcessedGeneration: number; active: boolean }>,
   errorMessage: string,
 ): Promise<{ fwdGeneration: number; revGeneration: number }> {
-  const [fwd, rev] = await Promise.all([
-    readLiveCoreBlockState(coreSql, userA, userB),
-    readLiveCoreBlockState(coreSql, userB, userA),
-  ]);
+  const { fwd, rev } = await readLiveCoreBlockStatesCombined(coreSql, userA, userB);
 
   if (fwd.blockExists || rev.blockExists) {
     throw new SocialForbiddenError(errorMessage, "BLOCKED_INTERACTION");
@@ -970,40 +1045,28 @@ export async function socialFollowUser(params: {
   const coreSql = params.coreSqlOverride ?? (await getSql());
   const socialSql = params.socialSqlOverride ?? (await getSocialSql());
 
-  // 1. Check target user existence & actor base name in CORE + profile privacy/identity in PROFILE
-  const [targetUserRows, actorUserRows, profileMap] = await Promise.all([
-    coreSql<{ id: string }>`
-      SELECT "id"
+  // 1. Fetch user existence, profile privacy/identity, and blocked user IDs concurrently in parallel
+  const [userRows, profileMap, targetBlockedSet] = await Promise.all([
+    coreSql<{ id: string; name: string | null }>`
+      SELECT "id", "name"
       FROM "user"
-      WHERE "id" = ${targetId}
-      LIMIT 1
-    `,
-    coreSql<{ name: string | null }>`
-      SELECT "name"
-      FROM "user"
-      WHERE "id" = ${viewerId}
-      LIMIT 1
+      WHERE "id" = ${targetId} OR "id" = ${viewerId}
     `,
     fetchProfileMapByUserIds([targetId, viewerId], params.profileSqlOverride),
+    getBlockedUserIds(coreSql, targetId),
   ]);
 
-  const targetUser = targetUserRows[0];
+  const targetUser = userRows.find((u) => u.id === targetId);
   if (!targetUser) {
     throw new SocialNotFoundError("Usuário alvo não encontrado.");
   }
 
   const targetProfile = profileMap.get(targetId);
   const actorProfile = profileMap.get(viewerId);
+  const actorUser = userRows.find((u) => u.id === viewerId);
 
-  // 2. Check blocks in CORE
-  const blockRows = await coreSql<{ count: string }>`
-    SELECT count(*)::text AS count
-    FROM "user_block"
-    WHERE ("blockerId" = ${viewerId} AND "blockedId" = ${targetId})
-       OR ("blockerId" = ${targetId} AND "blockedId" = ${viewerId})
-    LIMIT 1
-  `;
-  if (Number(blockRows[0]?.count ?? "0") > 0) {
+  // 2. Check blocks in CORE (targetBlockedSet contains all blocks involving targetId)
+  if (targetBlockedSet.has(viewerId)) {
     throw new SocialForbiddenError(
       "Não é possível interagir com este perfil devido a um bloqueio.",
       "BLOCKED_INTERACTION",
@@ -1019,18 +1082,10 @@ export async function socialFollowUser(params: {
     );
   }
 
-  // 4. Pre-check não autoritativo quando fora de transação HTTP (preserva compatibilidade
-  //    com barreira de concorrência em testes; a decisão real dentro da transação usa
-  //    estritamente `liveState.isFollowing` sob lock do agregado).
-  if (!params._socialTx) {
-    await socialIsFollowing(socialSql, viewerId, targetId);
-  }
-  const targetBlockedSet = await getBlockedUserIds(coreSql, targetId);
-
   const actorName =
     actorProfile?.displayName ||
     actorProfile?.nick ||
-    actorUserRows[0]?.name ||
+    actorUser?.name ||
     "Usuário";
   const isPrivate = (targetProfile?.accountType ?? "public") === "private";
 
@@ -1653,18 +1708,20 @@ export async function socialUnfollowUser(params: {
       });
     }
   } else if (!params._socialTx) {
+    let outboxDispatchedUnfollow = false;
     for (const outboxEventId of txResult.ids) {
       try {
         await dispatchSocialOutboxEventImmediately(outboxEventId, {
           coreSqlOverride: coreSql,
           socialSqlOverride: socialSql,
         });
+        outboxDispatchedUnfollow = true;
       } catch {
         // Non-fatal
       }
     }
 
-    if (!txResult.replayed) {
+    if (!txResult.replayed && !outboxDispatchedUnfollow) {
       try {
         await coreSql`
           DELETE FROM "notification"

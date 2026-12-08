@@ -962,8 +962,16 @@ export async function lockSocialAggregatesInTx(
   return versions;
 }
 
+let cachedActiveEpochId: { epochId: string; timestamp: number } | null = null;
+const EPOCH_CACHE_TTL_MS = 60_000;
+
+export function clearActiveSocialEpochCache(): void {
+  cachedActiveEpochId = null;
+}
+
 /**
  * Reserva a próxima versão monotônica para o agregado já bloqueado em transação.
+ * Executado atomicamente via upsert retornando currentVersion incrementado.
  */
 export async function reserveAggregateVersionInTx(
   tx: Sql,
@@ -975,38 +983,26 @@ export async function reserveAggregateVersionInTx(
     128,
   ).value;
 
-  await tx`
+  const rows = await tx<{ currentVersion: number }>`
     INSERT INTO "social_aggregate_versions" (
       "aggregateId",
       "currentVersion",
       "updatedAt"
     )
-    VALUES (${cleanAggId}, 0, clock_timestamp())
-    ON CONFLICT ("aggregateId") DO NOTHING
+    VALUES (${cleanAggId}, 1, clock_timestamp())
+    ON CONFLICT ("aggregateId") DO UPDATE
+    SET
+      "currentVersion" = "social_aggregate_versions"."currentVersion" + 1,
+      "updatedAt" = clock_timestamp()
+    RETURNING "currentVersion"
   `;
 
-  const locked = await tx<{ currentVersion: number }>`
-    SELECT "currentVersion"
-    FROM "social_aggregate_versions"
-    WHERE "aggregateId" = ${cleanAggId}
-    FOR UPDATE
-  `;
-
-  const currentVersion = Number(locked[0]?.currentVersion ?? 0);
-  if (currentVersion < 0 || currentVersion >= PG_INT32_MAX) {
+  const nextVersion = Number(rows[0]?.currentVersion ?? 0);
+  if (nextVersion <= 0 || nextVersion >= PG_INT32_MAX) {
     throw new SocialLedgerIntegrityError(
-      `Versão do agregado "${cleanAggId}" atingiu o limite máximo (${currentVersion}).`,
+      `Versão do agregado "${cleanAggId}" atingiu o limite máximo (${nextVersion}).`,
     );
   }
-
-  const nextVersion = currentVersion + 1;
-  await tx`
-    UPDATE "social_aggregate_versions"
-    SET
-      "currentVersion" = ${nextVersion},
-      "updatedAt" = clock_timestamp()
-    WHERE "aggregateId" = ${cleanAggId}
-  `;
 
   return nextVersion;
 }
@@ -1040,6 +1036,11 @@ export async function resolveActiveSocialEpochIdInTx(
     return rows[0].epochId;
   }
 
+  const now = Date.now();
+  if (cachedActiveEpochId && now - cachedActiveEpochId.timestamp < EPOCH_CACHE_TTL_MS) {
+    return cachedActiveEpochId.epochId;
+  }
+
   const activeRows = await tx<{ epochId: string }>`
     SELECT "epochId"
     FROM "social_epochs"
@@ -1051,6 +1052,7 @@ export async function resolveActiveSocialEpochIdInTx(
       "Nenhuma época ativa encontrada em social_epochs.",
     );
   }
+  cachedActiveEpochId = { epochId: activeRows[0].epochId, timestamp: now };
   return activeRows[0].epochId;
 }
 
@@ -1116,27 +1118,14 @@ export async function appendSocialLedgerEventInTx(
   );
   const payload = params.payload ?? {};
 
-  // Ensure aggregate lock & verify reserved version bound
-  const aggRows = await tx<{ currentVersion: number }>`
-    SELECT "currentVersion"
-    FROM "social_aggregate_versions"
-    WHERE "aggregateId" = ${aggregateId}
-    FOR UPDATE
-  `;
-  if (aggRows.length === 0) {
-    throw new SocialLedgerIntegrityError(
-      `Agregado "${aggregateId}" não inicializado em social_aggregate_versions antes do append.`,
-    );
-  }
-  const currentVersion = Number(aggRows[0].currentVersion);
-  if (aggregateVersion > currentVersion) {
-    throw new SocialLedgerIntegrityError(
-      `aggregateVersion (${aggregateVersion}) excede currentVersion (${currentVersion}) para "${aggregateId}".`,
-    );
-  }
-
-  // Read latest persisted event and manifest in lockstep
-  const [lastEventRows, manifestRows] = await Promise.all([
+  // Read aggregate version, latest persisted event and manifest in lockstep concurrently
+  const [aggRows, lastEventRows, manifestRows] = await Promise.all([
+    tx<{ currentVersion: number }>`
+      SELECT "currentVersion"
+      FROM "social_aggregate_versions"
+      WHERE "aggregateId" = ${aggregateId}
+      FOR UPDATE
+    `,
     tx<{
       aggregateVersion: number;
       eventSeq: number;
@@ -1159,6 +1148,18 @@ export async function appendSocialLedgerEventInTx(
       FOR UPDATE
     `,
   ]);
+
+  if (aggRows.length === 0) {
+    throw new SocialLedgerIntegrityError(
+      `Agregado "${aggregateId}" não inicializado em social_aggregate_versions antes do append.`,
+    );
+  }
+  const currentVersion = Number(aggRows[0].currentVersion);
+  if (aggregateVersion > currentVersion) {
+    throw new SocialLedgerIntegrityError(
+      `aggregateVersion (${aggregateVersion}) excede currentVersion (${currentVersion}) para "${aggregateId}".`,
+    );
+  }
 
   const lastEvent = lastEventRows[0];
   const manifest = manifestRows[0];
@@ -1210,54 +1211,6 @@ export async function appendSocialLedgerEventInTx(
     eventType,
   });
 
-  // Verify dedupKey collision integrity if already present
-  const existingDedup = await tx<{
-    operationId: string;
-    aggregateId: string;
-    aggregateVersion: number;
-    eventSeq: number;
-    eventType: string;
-    actorId: string;
-    targetUserId: string;
-    payload: unknown;
-  }>`
-    SELECT
-      "operationId",
-      "aggregateId",
-      "aggregateVersion",
-      "eventSeq",
-      "eventType",
-      "actorId",
-      "targetUserId",
-      "payload"
-    FROM "social_ledger_events"
-    WHERE "dedupKey" = ${dedupKey}
-    LIMIT 1
-  `;
-
-  if (existingDedup.length > 0) {
-    const row = existingDedup[0];
-    const sameIdentity =
-      row.operationId === operationId &&
-      row.aggregateId === aggregateId &&
-      Number(row.aggregateVersion) === aggregateVersion &&
-      Number(row.eventSeq) === eventSeq &&
-      row.eventType === eventType &&
-      row.actorId === actorId &&
-      row.targetUserId === targetUserId &&
-      canonicalJsonStringify(parseJsonObjectColumn(row.payload)) ===
-        canonicalJsonStringify(payload);
-
-    if (!sameIdentity) {
-      throw new SocialLedgerIntegrityError(
-        `Colisão de dedupKey "${dedupKey}" com campos distintos.`,
-      );
-    }
-    throw new SocialLedgerIntegrityError(
-      `Evento duplicado com mesmo dedupKey "${dedupKey}" não pode ser re-inserido.`,
-    );
-  }
-
   const recordedAtInput =
     params.recordedAt !== undefined ? params.recordedAt : new Date();
   const canonicalRecordedAt = canonicalizeRecordedAt(recordedAtInput);
@@ -1277,38 +1230,93 @@ export async function appendSocialLedgerEventInTx(
     previousHash: derivedPrevHash,
   });
 
-  const inserted = await tx<{ id: number }>`
-    INSERT INTO "social_ledger_events" (
-      "epochId",
-      "eventType",
-      "actorId",
-      "targetUserId",
-      "operationId",
-      "aggregateId",
-      "aggregateVersion",
-      "eventSeq",
-      "dedupKey",
-      "payload",
-      "previousHash",
-      "eventHash",
-      "recordedAt"
-    ) VALUES (
-      ${epochId},
-      ${eventType},
-      ${actorId},
-      ${targetUserId},
-      ${operationId},
-      ${aggregateId},
-      ${aggregateVersion},
-      ${eventSeq},
-      ${dedupKey},
-      ${canonicalJsonStringify(payload)}::jsonb,
-      ${derivedPrevHash},
-      ${eventHash},
-      ${canonicalRecordedAt}::timestamptz
-    )
-    RETURNING "id"
-  `;
+  let inserted: { id: number }[];
+  try {
+    inserted = await tx<{ id: number }>`
+      INSERT INTO "social_ledger_events" (
+        "epochId",
+        "eventType",
+        "actorId",
+        "targetUserId",
+        "operationId",
+        "aggregateId",
+        "aggregateVersion",
+        "eventSeq",
+        "dedupKey",
+        "payload",
+        "previousHash",
+        "eventHash",
+        "recordedAt"
+      ) VALUES (
+        ${epochId},
+        ${eventType},
+        ${actorId},
+        ${targetUserId},
+        ${operationId},
+        ${aggregateId},
+        ${aggregateVersion},
+        ${eventSeq},
+        ${dedupKey},
+        ${canonicalJsonStringify(payload)}::jsonb,
+        ${derivedPrevHash},
+        ${eventHash},
+        ${canonicalRecordedAt}::timestamptz
+      )
+      RETURNING "id"
+    `;
+  } catch (err: unknown) {
+    const isConflict =
+      (err && typeof err === "object" && (err as { code?: string }).code === "23505") ||
+      (err instanceof Error && /duplicate key|violates unique constraint|23505/i.test(err.message));
+    if (isConflict) {
+      const existingDedup = await tx<{
+        operationId: string;
+        aggregateId: string;
+        aggregateVersion: number;
+        eventSeq: number;
+        eventType: string;
+        actorId: string;
+        targetUserId: string;
+        payload: unknown;
+      }>`
+        SELECT
+          "operationId",
+          "aggregateId",
+          "aggregateVersion",
+          "eventSeq",
+          "eventType",
+          "actorId",
+          "targetUserId",
+          "payload"
+        FROM "social_ledger_events"
+        WHERE "dedupKey" = ${dedupKey}
+        LIMIT 1
+      `;
+      if (existingDedup.length > 0) {
+        const row = existingDedup[0];
+        const sameIdentity =
+          row.operationId === operationId &&
+          row.aggregateId === aggregateId &&
+          Number(row.aggregateVersion) === aggregateVersion &&
+          Number(row.eventSeq) === eventSeq &&
+          row.eventType === eventType &&
+          row.actorId === actorId &&
+          row.targetUserId === targetUserId &&
+          canonicalJsonStringify(parseJsonObjectColumn(row.payload)) ===
+            canonicalJsonStringify(payload);
+
+        if (!sameIdentity) {
+          throw new SocialLedgerIntegrityError(
+            `Colisão de dedupKey "${dedupKey}" com campos distintos.`,
+          );
+        }
+        throw new SocialLedgerIntegrityError(
+          `Evento duplicado com mesmo dedupKey "${dedupKey}" não pode ser re-inserido.`,
+        );
+      }
+    }
+    throw err;
+  }
 
   const upsertedManifest = await tx<{ aggregateId: string }>`
     INSERT INTO "social_aggregate_manifests" (

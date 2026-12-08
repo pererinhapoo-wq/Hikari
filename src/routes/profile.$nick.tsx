@@ -930,7 +930,15 @@ function PublicProfile() {
 
   const handleFollowToggle = useCallback(async () => {
     if (!profile || followLoading) return;
+    if (isBlockedByMe || isBlockedByTarget) {
+      toast.error("Não é possível interagir com este perfil devido a um bloqueio.");
+      return;
+    }
     setFollowLoading(true);
+
+    const prevFollowing = following;
+    const prevPending = hasPendingRequest;
+    const prevCount = followersCount;
 
     const actionKey = following
       ? `unfollow:${profile.userId}`
@@ -939,26 +947,48 @@ function PublicProfile() {
         : `follow:${profile.userId}`;
     const operationId = getOrCreatePendingOpId(actionKey);
 
+    // Atualização otimista imediata do estado visual
+    if (prevFollowing) {
+      setFollowing(false);
+      setFollowersCount((prev) => Math.max(0, prev - 1));
+    } else if (prevPending) {
+      setHasPendingRequest(false);
+    } else {
+      const isTargetPrivate = profile.accountType === "private";
+      if (isTargetPrivate) {
+        setHasPendingRequest(true);
+      } else {
+        setFollowing(true);
+        setFollowersCount((prev) => prev + 1);
+      }
+    }
+
     try {
-      if (following) {
-        await unfollowUserFn({
+      if (prevFollowing) {
+        const res = await unfollowUserFn({
           data: { targetUserId: profile.userId, operationId },
         });
         clearPendingOpId(actionKey);
         setFollowing(false);
-        setFollowersCount((prev) => Math.max(0, prev - 1));
+        setHasPendingRequest(false);
+        if (typeof res?.followersCount === "number") {
+          setFollowersCount(res.followersCount);
+        }
         hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
         invalidateAccountProfileCache(currentUser?.id);
         void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         toast.success(`Você deixou de seguir @${profile.nick}`);
-      } else if (hasPendingRequest) {
-        await cancelFollowRequestFn({
+      } else if (prevPending) {
+        const res = await cancelFollowRequestFn({
           data: { targetUserId: profile.userId, operationId },
         });
         clearPendingOpId(actionKey);
         setHasPendingRequest(false);
+        if (typeof res?.followersCount === "number") {
+          setFollowersCount(res.followersCount);
+        }
         hasInPageMutationRef.current = true;
         invalidatePublicProfileCache(profile.nick);
         invalidatePublicProfileCache(nick);
@@ -976,15 +1006,24 @@ function PublicProfile() {
         invalidateAccountProfileCache(currentUser?.id);
         void invalidateRouterRoutes(["/account"], { includeCommitted: false });
         if (res.status === "requested") {
+          setFollowing(false);
           setHasPendingRequest(true);
           toast.success("Solicitação enviada.");
         } else {
           setFollowing(true);
-          setFollowersCount((prev) => prev + 1);
+          setHasPendingRequest(false);
+          if (typeof res?.followersCount === "number") {
+            setFollowersCount(res.followersCount);
+          }
           toast.success(`Você começou a seguir @${profile.nick}`);
         }
       }
     } catch (err) {
+      // Reversão atômica em caso de falha
+      setFollowing(prevFollowing);
+      setHasPendingRequest(prevPending);
+      setFollowersCount(prevCount);
+
       if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }
@@ -1000,6 +1039,9 @@ function PublicProfile() {
     followLoading,
     following,
     hasPendingRequest,
+    followersCount,
+    isBlockedByMe,
+    isBlockedByTarget,
     getOrCreatePendingOpId,
     clearPendingOpId,
     unfollowUserFn,
@@ -1236,26 +1278,31 @@ function PublicProfile() {
   );
 
   const handleFollowBack = async (targetUserId: string) => {
+    const prevFollowers = followersList;
+    const prevFollowing = followingList;
+
+    // Atualização otimista imediata na lista
+    setFollowersList((prev) =>
+      prev.map((p) =>
+        p.userId === targetUserId
+          ? { ...p, isFollowing: true, hasPendingRequest: false }
+          : p,
+      ),
+    );
+    setFollowingList((prev) =>
+      prev.map((p) =>
+        p.userId === targetUserId
+          ? { ...p, isFollowing: true, hasPendingRequest: false }
+          : p,
+      ),
+    );
+
     const actionKey = `follow-back:${targetUserId}`;
     const operationId = getOrCreatePendingOpId(actionKey);
     try {
       const res = await followUserFn({ data: { targetUserId, operationId } });
       clearPendingOpId(actionKey);
       if (res.status === "following") {
-        setFollowersList((prev) =>
-          prev.map((p) =>
-            p.userId === targetUserId
-              ? { ...p, isFollowing: true, hasPendingRequest: false }
-              : p,
-          ),
-        );
-        setFollowingList((prev) =>
-          prev.map((p) =>
-            p.userId === targetUserId
-              ? { ...p, isFollowing: true, hasPendingRequest: false }
-              : p,
-          ),
-        );
         hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(currentUser?.id);
         invalidatePublicProfileCacheByUserId(targetUserId);
@@ -1264,12 +1311,12 @@ function PublicProfile() {
       } else if (res.status === "requested") {
         setFollowersList((prev) =>
           prev.map((p) =>
-            p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
+            p.userId === targetUserId ? { ...p, isFollowing: false, hasPendingRequest: true } : p,
           ),
         );
         setFollowingList((prev) =>
           prev.map((p) =>
-            p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
+            p.userId === targetUserId ? { ...p, isFollowing: false, hasPendingRequest: true } : p,
           ),
         );
         hasInPageMutationRef.current = true;
@@ -1279,6 +1326,9 @@ function PublicProfile() {
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
+      // Reversão em caso de erro
+      setFollowersList(prevFollowers);
+      setFollowingList(prevFollowing);
       if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }

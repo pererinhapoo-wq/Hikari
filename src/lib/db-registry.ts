@@ -71,7 +71,7 @@ export const SOCIAL_DATABASE_SPEC: DatabaseSpec = {
     "social_ledger",
     "social_ledger_checkpoints",
   ],
-  poolMax: 2,
+  poolMax: 10,
 };
 
 export const COMMENTS_DATABASE_SPEC: DatabaseSpec = {

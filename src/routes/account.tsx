@@ -1356,29 +1356,35 @@ function AccountProfile() {
   };
 
   const handleFollowBack = async (targetUserId: string) => {
+    const prevFollowers = followersList;
+    const prevFollowing = followingList;
+    const prevProfile = profile;
+
+    // Atualização otimista imediata
+    setFollowersList((prev) =>
+      prev.map((p) =>
+        p.userId === targetUserId
+          ? { ...p, isFollowing: true, hasPendingRequest: false }
+          : p,
+      ),
+    );
+    setFollowingList((prev) =>
+      prev.map((p) =>
+        p.userId === targetUserId
+          ? { ...p, isFollowing: true, hasPendingRequest: false }
+          : p,
+      ),
+    );
+    setProfile((prev) =>
+      prev ? { ...prev, followingCount: prev.followingCount + 1 } : prev,
+    );
+
     const actionKey = `follow-back:${targetUserId}`;
     const operationId = getOrCreatePendingOpId(actionKey);
     try {
       const res = await followUserFn({ data: { targetUserId, operationId } });
       clearPendingOpId(actionKey);
       if (res.status === "following") {
-        setFollowersList((prev) =>
-          prev.map((p) =>
-            p.userId === targetUserId
-              ? { ...p, isFollowing: true, hasPendingRequest: false }
-              : p,
-          ),
-        );
-        setFollowingList((prev) =>
-          prev.map((p) =>
-            p.userId === targetUserId
-              ? { ...p, isFollowing: true, hasPendingRequest: false }
-              : p,
-          ),
-        );
-        setProfile((prev) =>
-          prev ? { ...prev, followingCount: prev.followingCount + 1 } : prev,
-        );
         hasInPageMutationRef.current = true;
         invalidateAccountProfileCache(user?.id);
         void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
@@ -1386,19 +1392,23 @@ function AccountProfile() {
       } else if (res.status === "requested") {
         setFollowersList((prev) =>
           prev.map((p) =>
-            p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
+            p.userId === targetUserId ? { ...p, isFollowing: false, hasPendingRequest: true } : p,
           ),
         );
         setFollowingList((prev) =>
           prev.map((p) =>
-            p.userId === targetUserId ? { ...p, hasPendingRequest: true } : p,
+            p.userId === targetUserId ? { ...p, isFollowing: false, hasPendingRequest: true } : p,
           ),
         );
+        setProfile(prevProfile);
         hasInPageMutationRef.current = true;
         void invalidateRouterRoutes(["/profile/$nick"], { includeCommitted: false });
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
+      setFollowersList(prevFollowers);
+      setFollowingList(prevFollowing);
+      setProfile(prevProfile);
       if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }
