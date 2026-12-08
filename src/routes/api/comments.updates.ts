@@ -4,16 +4,46 @@ import { getCommentsSql } from "@/lib/comments-db";
 import { fetchProfileMapByUserIds } from "@/lib/profile-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
-import { getRedisRoomSyncState, setRedisCacheSyncedAt } from "@/lib/redis";
+import {
+  buildPublicCommentUpdatesRedisKey,
+  getRedisPublicCommentUpdatesWithFence,
+  getRedisRoomSyncState,
+  isValidPublicCommentUpdatesPayload,
+  setRedisCacheSyncedAt,
+  setRedisPublicCommentUpdatesWithFence,
+  type ConventionalRedisCooldownState,
+  type PublicCommentUpdatesCacheKeyParams,
+  type RedisEvalClient,
+} from "@/lib/redis";
 import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
-import { hasPlausibleHikariAuthCredential } from "@/lib/ssr-cache-policy";
+import {
+  hasPlausibleHikariAuthCredential,
+  hasPotentialAuthCredentials,
+} from "@/lib/ssr-cache-policy";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
 };
+
+const MAX_UPDATES_SINCE_LENGTH = 64;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const publicCommentUpdatesInFlight = new Map<
+  string,
+  Promise<Record<string, unknown>>
+>();
 
 async function fetchCoreAuthorsByUserIds(
   coreSql: Sql,
@@ -73,6 +103,18 @@ export async function handleGetCommentUpdates(
     getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     getSyncState?: typeof getRedisRoomSyncState;
+    getTyping?: typeof getTypingViewForViewer;
+    resolveUser?: (
+      request: Request,
+      sql?: Sql,
+    ) => Promise<{
+      id: string;
+      name: string;
+      email: string | null;
+      image: string | null;
+    } | null>;
+    redisOverride?: RedisEvalClient | null;
+    cooldownState?: ConventionalRedisCooldownState;
   },
 ): Promise<Response> {
   try {
@@ -84,14 +126,24 @@ export async function handleGetCommentUpdates(
     const includeComments = url.searchParams.get("includeComments") === "1";
     const includeTyping = url.searchParams.get("includeTyping") === "1";
 
-    if (!animeId || animeId.length > 100 || episodeId.length > 100) {
+    if (
+      !animeId ||
+      animeId.length > 100 ||
+      episodeId.length > 100 ||
+      hasControlCharacters(animeId) ||
+      hasControlCharacters(episodeId)
+    ) {
       return Response.json(
         { error: "Parâmetros 'animeId' e 'episodeId' inválidos." },
         { status: 400, headers: NO_STORE_HEADERS },
       );
     }
 
-    if (!rawSince) {
+    if (
+      !rawSince ||
+      rawSince.length > MAX_UPDATES_SINCE_LENGTH ||
+      hasControlCharacters(rawSince)
+    ) {
       return Response.json(
         { error: "O parâmetro 'since' é obrigatório." },
         { status: 400, headers: NO_STORE_HEADERS },
@@ -114,13 +166,16 @@ export async function handleGetCommentUpdates(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
+    const resolveTyping = deps?.getTyping ?? getTypingViewForViewer;
+
     // Verificar no Redis antes de abrir conexão ou consultar o Neon
     let shortCircuitEmpty = false;
     try {
-      const syncState = await (deps?.getSyncState ?? getRedisRoomSyncState)(
-        animeId,
-        episodeId,
-      );
+      const syncState = deps?.getSyncState
+        ? await deps.getSyncState(animeId, episodeId)
+        : deps?.redisOverride === null
+          ? { roomts: null, cacheSyncedAt: null }
+          : await getRedisRoomSyncState(animeId, episodeId);
       const now = Date.now();
       const MAX_CACHE_AGE_MS = 45000;
 
@@ -136,10 +191,34 @@ export async function handleGetCommentUpdates(
       // Fallback para Neon em caso de erro no Redis
     }
 
+    // Política fail-closed para cache compartilhado:
+    // Qualquer credencial potencial/plausível, fallback dev-user ou sessão ativa bloqueia leitura/escrita em cache público.
+    const hasPotentialAuth = hasPotentialAuthCredentials(request.headers);
     const hasAuthCredential = hasPlausibleHikariAuthCredential(request.headers);
+    const hasAnyAuthSignal = hasPotentialAuth || hasAuthCredential;
+    const isExplicitDevAuthBypass = process.env.VITE_AUTH_ENABLED === "false";
+
+    let preResolvedAnonymousVerified = false;
+    let preResolvedUser: {
+      id: string;
+      name: string;
+      email: string | null;
+      image: string | null;
+    } | null = null;
+
+    if (!hasAnyAuthSignal && !isExplicitDevAuthBypass) {
+      if (deps?.resolveUser) {
+        preResolvedUser = await deps.resolveUser(request).catch(() => null);
+        preResolvedAnonymousVerified = preResolvedUser === null;
+      } else {
+        preResolvedAnonymousVerified = true;
+      }
+    }
+
+    const canUsePublicCache = preResolvedAnonymousVerified;
 
     // Visitante anônimo sem typing não precisa abrir CORE nem COMMENTS no short-circuit
-    if (shortCircuitEmpty && !includeTyping && !hasAuthCredential) {
+    if (shortCircuitEmpty && !includeTyping && !hasAnyAuthSignal && canUsePublicCache) {
       return Response.json(
         {
           items: [],
@@ -159,16 +238,24 @@ export async function handleGetCommentUpdates(
       return coreSql;
     };
 
-    let currentUserId: string | null = null;
-    if (hasAuthCredential) {
+    let currentUserId: string | null = preResolvedUser?.id ?? null;
+    if (hasAuthCredential || (!canUsePublicCache && hasPotentialAuth)) {
       const sql = await ensureCoreSql();
-      const apiUser = await resolveApiUser(request, sql);
+      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
+      currentUserId = apiUser?.id ?? null;
+    } else if (!canUsePublicCache && deps?.resolveUser && !preResolvedUser) {
+      const sql = await ensureCoreSql();
+      const apiUser = await deps.resolveUser(request, sql);
+      currentUserId = apiUser?.id ?? null;
+    } else if (!canUsePublicCache && isExplicitDevAuthBypass) {
+      const sql = await ensureCoreSql();
+      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
       currentUserId = apiUser?.id ?? null;
     }
 
     if (shortCircuitEmpty) {
       const typing = includeTyping
-        ? await getTypingViewForViewer(loadCommentsSql, {
+        ? await resolveTyping(loadCommentsSql, {
             animeId,
             episodeId,
             viewerUserId: currentUserId,
@@ -186,233 +273,356 @@ export async function handleGetCommentUpdates(
       );
     }
 
-    const commentsSql = await loadCommentsSql();
+    // Cache Redis curto (15s) para payload público de atualizações (sem incluir estado individual nem typing congelado)
+    const cacheKeyParams: PublicCommentUpdatesCacheKeyParams = {
+      animeId,
+      episodeId,
+      since: rawSince,
+      includeComments,
+    };
 
-    // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
-    void setRedisCacheSyncedAt(animeId, episodeId, Date.now()).catch(() => {});
-
-    const [rawPollRows, typing] = await Promise.all([
-      commentsSql.query(
-        `
-          with server_now as (
-            select to_char(CURRENT_TIMESTAMP at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "serverTime"
-          )
-          select
-            sn."serverTime",
-            c."id",
-            c."parentId",
-            c."userId",
-            to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso"
-          from server_now sn
-          left join "comment" c
-            on c."animeId" = $1
-           and c."episodeId" = $2
-           and c."createdAt" >= $3::timestamptz
-           and ($4::text is null or c."userId" <> $4)
-          order by c."createdAt" asc nulls last, c."id" asc nulls last
-          limit 200
-        `,
-        [animeId, episodeId, rawSince, currentUserId],
-      ),
-      includeTyping
-        ? getTypingViewForViewer(async () => commentsSql, {
-            animeId,
-            episodeId,
-            viewerUserId: currentUserId,
-            coreSql: ensureCoreSql,
-          })
-        : Promise.resolve(null),
-    ]);
-
-    const pollRows: any[] = Array.isArray(rawPollRows)
-      ? rawPollRows
-      : (rawPollRows as any)?.rows ?? [];
-
-    const serverTime = pollRows[0]?.serverTime
-      ? String(pollRows[0].serverTime)
-      : new Date().toISOString();
-
-    const items = pollRows
-      .filter((row) => row?.id)
-      .map((row) => ({
-        id: String(row.id),
-        parentId: row.parentId ? String(row.parentId) : null,
-        userId: String(row.userId),
-        createdAt: row.createdAtIso ? String(row.createdAtIso) : serverTime,
-      }));
-
-    if (!includeComments) {
-      return Response.json(
+    let expectedCacheGens: string[] | null = null;
+    if (canUsePublicCache && currentUserId === null) {
+      const cached = await getRedisPublicCommentUpdatesWithFence(
+        cacheKeyParams,
         {
-          items,
-          serverTime,
-          ...(typing ? { typing } : {}),
+          redisOverride: deps?.redisOverride,
+          cooldownState: deps?.cooldownState,
         },
-        { headers: NO_STORE_HEADERS },
-      );
+      ).catch(() => null);
+
+      if (cached?.status === "hit") {
+        const typing = includeTyping
+          ? await resolveTyping(loadCommentsSql, {
+              animeId,
+              episodeId,
+              viewerUserId: null,
+              coreSql: ensureCoreSql,
+            })
+          : null;
+        return Response.json(
+          {
+            ...cached.data,
+            ...(typing ? { typing } : {}),
+          },
+          { headers: NO_STORE_HEADERS },
+        );
+      }
+      if (cached?.status === "miss") {
+        expectedCacheGens = cached.gens;
+      }
     }
 
-    const rawCountRows = await commentsSql.query(
-      `
-        select
-          count(*)::int as "totalCount",
-          count(*) filter (where c."parentId" is null)::int as "totalRoots"
-        from "comment" c
-        where c."animeId" = $1
-          and c."episodeId" = $2
-      `,
-      [animeId, episodeId],
-    );
+    const fetchUpdatesFromDb = async (
+      effectiveUserId: string | null,
+    ): Promise<{
+      payload: Record<string, unknown>;
+      typing: Awaited<ReturnType<typeof getTypingViewForViewer>> | null;
+    }> => {
+      const commentsSql = await loadCommentsSql();
 
-    const countRows: any[] = Array.isArray(rawCountRows)
-      ? rawCountRows
-      : (rawCountRows as any)?.rows ?? [];
-    const totalCount = Number(countRows[0]?.totalCount) || 0;
-    const totalRoots = Number(countRows[0]?.totalRoots) || 0;
+      // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
+      if (deps?.redisOverride !== null) {
+        void setRedisCacheSyncedAt(animeId, episodeId, Date.now()).catch(
+          () => {},
+        );
+      }
 
-    if (items.length === 0) {
-      return Response.json(
-        {
-          items: [],
-          comments: [],
+      const [rawPollRows, typing] = await Promise.all([
+        commentsSql.query(
+          `
+            with server_now as (
+              select to_char(CURRENT_TIMESTAMP at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "serverTime"
+            )
+            select
+              sn."serverTime",
+              c."id",
+              c."parentId",
+              c."userId",
+              to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso"
+            from server_now sn
+            left join "comment" c
+              on c."animeId" = $1
+             and c."episodeId" = $2
+             and c."createdAt" >= $3::timestamptz
+             and ($4::text is null or c."userId" <> $4)
+            order by c."createdAt" asc nulls last, c."id" asc nulls last
+            limit 200
+          `,
+          [animeId, episodeId, rawSince, effectiveUserId],
+        ),
+        includeTyping
+          ? resolveTyping(async () => commentsSql, {
+              animeId,
+              episodeId,
+              viewerUserId: effectiveUserId,
+              coreSql: ensureCoreSql,
+            })
+          : Promise.resolve(null),
+      ]);
+
+      const pollRows: any[] = Array.isArray(rawPollRows)
+        ? rawPollRows
+        : (rawPollRows as any)?.rows ?? [];
+
+      const serverTime = pollRows[0]?.serverTime
+        ? String(pollRows[0].serverTime)
+        : new Date().toISOString();
+
+      const items = pollRows
+        .filter((row) => row?.id)
+        .map((row) => ({
+          id: String(row.id),
+          parentId: row.parentId ? String(row.parentId) : null,
+          userId: String(row.userId),
+          createdAt: row.createdAtIso ? String(row.createdAtIso) : serverTime,
+        }));
+
+      if (!includeComments) {
+        return {
+          payload: {
+            items,
+            serverTime,
+          },
+          typing,
+        };
+      }
+
+      const rawCountRows = await commentsSql.query(
+        `
+          select
+            count(*)::int as "totalCount",
+            count(*) filter (where c."parentId" is null)::int as "totalRoots"
+          from "comment" c
+          where c."animeId" = $1
+            and c."episodeId" = $2
+        `,
+        [animeId, episodeId],
+      );
+
+      const countRows: any[] = Array.isArray(rawCountRows)
+        ? rawCountRows
+        : (rawCountRows as any)?.rows ?? [];
+      const totalCount = Number(countRows[0]?.totalCount) || 0;
+      const totalRoots = Number(countRows[0]?.totalRoots) || 0;
+
+      if (items.length === 0) {
+        return {
+          payload: {
+            items: [],
+            comments: [],
+            totalCount,
+            totalRoots,
+            serverTime,
+          },
+          typing,
+        };
+      }
+
+      const newIds = items.map((item) => item.id);
+      const rawCommentRows = await commentsSql.query(
+        `
+          with recursive needed_comments as (
+            select c."id", c."parentId", 1 as "depth", array[c."id"] as "path"
+            from "comment" c
+            where c."id" = any($1::text[])
+              and c."animeId" = $2
+              and c."episodeId" = $3
+            union all
+            select p."id", p."parentId", nc."depth" + 1 as "depth", nc."path" || p."id" as "path"
+            from "comment" p
+            inner join needed_comments nc on nc."parentId" = p."id"
+            where nc."parentId" is not null
+              and not (p."id" = any(nc."path"))
+              and nc."depth" <= 500
+          ),
+          unique_ids as (
+            select distinct "id" from needed_comments
+          ),
+          like_counts as (
+            select
+              cl."commentId",
+              count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
+              count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
+            from "comment_like" cl
+            inner join unique_ids ui on ui."id" = cl."commentId"
+            group by cl."commentId"
+          )
+          select
+            c."id",
+            c."animeId",
+            c."episodeId",
+            c."content",
+            c."imageUrl",
+            c."parentId",
+            c."isSpoiler",
+            c."createdAt",
+            to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+            c."updatedAt",
+            to_char(c."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
+            c."userId",
+            coalesce(lc."likes", 0)::int as "likes",
+            coalesce(lc."dislikes", 0)::int as "dislikes",
+            case
+              when $4::text is not null and (my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null)) then true
+              else false
+            end as "liked",
+            case
+              when $4::text is not null and my_cl."type" = 'dislike' then true
+              else false
+            end as "disliked",
+            case
+              when $4::text is null then null
+              when my_cl."type" = 'dislike' then 'dislike'
+              when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
+              else null
+            end as "userReaction"
+          from unique_ids ui
+          inner join "comment" c on c."id" = ui."id"
+          left join like_counts lc on lc."commentId" = c."id"
+          left join "comment_like" my_cl
+            on my_cl."commentId" = c."id"
+            and $4::text is not null
+            and my_cl."userId" = $4
+          order by c."createdAt" asc, c."id" asc
+        `,
+        [newIds, animeId, episodeId, effectiveUserId],
+      );
+
+      const commentRows: any[] = Array.isArray(rawCommentRows)
+        ? rawCommentRows
+        : (rawCommentRows as any)?.rows ?? [];
+
+      const authorIds = commentRows
+        .map((row) => String(row?.userId || "").trim())
+        .filter(Boolean);
+      const authorsMap =
+        authorIds.length > 0
+          ? await fetchCoreAuthorsByUserIds(
+              await ensureCoreSql(),
+              authorIds,
+              deps?.getProfileSql ? await deps.getProfileSql() : undefined,
+            )
+          : new Map<
+              string,
+              { userName: string; userImage: string | null; userNick: string | null }
+            >();
+
+      const comments = commentRows.map((row) => {
+        const uid = String(row.userId);
+        const author = authorsMap.get(uid);
+        return {
+          id: String(row.id),
+          animeId: String(row.animeId),
+          episodeId: String(row.episodeId),
+          content: String(row.content ?? ""),
+          imageUrl: row.imageUrl ? String(row.imageUrl) : null,
+          parentId: row.parentId ? String(row.parentId) : null,
+          isSpoiler: Boolean(row.isSpoiler),
+          createdAt: row.createdAtIso
+            ? String(row.createdAtIso)
+            : row.createdAt instanceof Date
+              ? row.createdAt.toISOString()
+              : new Date(row.createdAt).toISOString(),
+          updatedAt: row.updatedAtIso
+            ? String(row.updatedAtIso)
+            : row.updatedAt instanceof Date
+              ? row.updatedAt.toISOString()
+              : new Date(row.updatedAt).toISOString(),
+          userId: uid,
+          userName: author?.userName ?? "Usuário",
+          userImage: author?.userImage ?? null,
+          userNick: author?.userNick ?? null,
+          likes: Number(row.likes) || 0,
+          dislikes: Number(row.dislikes) || 0,
+          liked: Boolean(row.liked),
+          disliked: Boolean(row.disliked),
+          userReaction:
+            row.userReaction === "like" || row.userReaction === "dislike"
+              ? row.userReaction
+              : null,
+        };
+      });
+
+      return {
+        payload: {
+          items,
+          comments,
           totalCount,
           totalRoots,
           serverTime,
-          ...(typing ? { typing } : {}),
         },
-        { headers: NO_STORE_HEADERS },
-      );
+        typing,
+      };
+    };
+
+    const canUseInFlightCoalescing =
+      canUsePublicCache &&
+      currentUserId === null &&
+      !deps?.getSql &&
+      !deps?.getCommentsSql &&
+      !deps?.getProfileSql &&
+      !deps?.resolveUser &&
+      !deps?.getTyping &&
+      deps?.redisOverride === undefined;
+
+    let basePayload: Record<string, unknown>;
+    let typing: Awaited<ReturnType<typeof getTypingViewForViewer>> | null = null;
+
+    if (canUseInFlightCoalescing) {
+      const inFlightKey = buildPublicCommentUpdatesRedisKey(cacheKeyParams);
+      let inFlight = publicCommentUpdatesInFlight.get(inFlightKey);
+      if (!inFlight) {
+        inFlight = (async () => {
+          const out = await fetchUpdatesFromDb(null);
+          typing = out.typing;
+          return out.payload;
+        })();
+        publicCommentUpdatesInFlight.set(inFlightKey, inFlight);
+        try {
+          basePayload = await inFlight;
+        } finally {
+          if (publicCommentUpdatesInFlight.get(inFlightKey) === inFlight) {
+            publicCommentUpdatesInFlight.delete(inFlightKey);
+          }
+        }
+      } else {
+        basePayload = await inFlight;
+        if (includeTyping) {
+          typing = await resolveTyping(loadCommentsSql, {
+            animeId,
+            episodeId,
+            viewerUserId: null,
+            coreSql: ensureCoreSql,
+          });
+        }
+      }
+    } else {
+      const out = await fetchUpdatesFromDb(currentUserId);
+      basePayload = out.payload;
+      typing = out.typing;
     }
 
-    const newIds = items.map((item) => item.id);
-    const rawCommentRows = await commentsSql.query(
-      `
-        with recursive needed_comments as (
-          select c."id", c."parentId", 1 as "depth", array[c."id"] as "path"
-          from "comment" c
-          where c."id" = any($1::text[])
-            and c."animeId" = $2
-            and c."episodeId" = $3
-          union all
-          select p."id", p."parentId", nc."depth" + 1 as "depth", nc."path" || p."id" as "path"
-          from "comment" p
-          inner join needed_comments nc on nc."parentId" = p."id"
-          where nc."parentId" is not null
-            and not (p."id" = any(nc."path"))
-            and nc."depth" <= 500
-        ),
-        unique_ids as (
-          select distinct "id" from needed_comments
-        ),
-        like_counts as (
-          select
-            cl."commentId",
-            count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
-            count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
-          from "comment_like" cl
-          inner join unique_ids ui on ui."id" = cl."commentId"
-          group by cl."commentId"
-        )
-        select
-          c."id",
-          c."animeId",
-          c."episodeId",
-          c."content",
-          c."imageUrl",
-          c."parentId",
-          c."isSpoiler",
-          c."createdAt",
-          to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
-          c."updatedAt",
-          to_char(c."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
-          c."userId",
-          coalesce(lc."likes", 0)::int as "likes",
-          coalesce(lc."dislikes", 0)::int as "dislikes",
-          case
-            when $4::text is not null and (my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null)) then true
-            else false
-          end as "liked",
-          case
-            when $4::text is not null and my_cl."type" = 'dislike' then true
-            else false
-          end as "disliked",
-          case
-            when $4::text is null then null
-            when my_cl."type" = 'dislike' then 'dislike'
-            when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
-            else null
-          end as "userReaction"
-        from unique_ids ui
-        inner join "comment" c on c."id" = ui."id"
-        left join like_counts lc on lc."commentId" = c."id"
-        left join "comment_like" my_cl
-          on my_cl."commentId" = c."id"
-          and $4::text is not null
-          and my_cl."userId" = $4
-        order by c."createdAt" asc, c."id" asc
-      `,
-      [newIds, animeId, episodeId, currentUserId],
-    );
-
-    const commentRows: any[] = Array.isArray(rawCommentRows)
-      ? rawCommentRows
-      : (rawCommentRows as any)?.rows ?? [];
-
-    const authorIds = commentRows
-      .map((row) => String(row?.userId || "").trim())
-      .filter(Boolean);
-    const authorsMap =
-      authorIds.length > 0
-        ? await fetchCoreAuthorsByUserIds(
-            await ensureCoreSql(),
-            authorIds,
-            deps?.getProfileSql ? await deps.getProfileSql() : undefined,
-          )
-        : new Map<string, { userName: string; userImage: string | null; userNick: string | null }>();
-
-    const comments = commentRows.map((row) => {
-      const uid = String(row.userId);
-      const author = authorsMap.get(uid);
-      return {
-        id: String(row.id),
-        animeId: String(row.animeId),
-        episodeId: String(row.episodeId),
-        content: String(row.content ?? ""),
-        imageUrl: row.imageUrl ? String(row.imageUrl) : null,
-        parentId: row.parentId ? String(row.parentId) : null,
-        isSpoiler: Boolean(row.isSpoiler),
-        createdAt: row.createdAtIso
-          ? String(row.createdAtIso)
-          : row.createdAt instanceof Date
-            ? row.createdAt.toISOString()
-            : new Date(row.createdAt).toISOString(),
-        updatedAt: row.updatedAtIso
-          ? String(row.updatedAtIso)
-          : row.updatedAt instanceof Date
-            ? row.updatedAt.toISOString()
-            : new Date(row.updatedAt).toISOString(),
-        userId: uid,
-        userName: author?.userName ?? "Usuário",
-        userImage: author?.userImage ?? null,
-        userNick: author?.userNick ?? null,
-        likes: Number(row.likes) || 0,
-        dislikes: Number(row.dislikes) || 0,
-        liked: Boolean(row.liked),
-        disliked: Boolean(row.disliked),
-        userReaction:
-          row.userReaction === "like" || row.userReaction === "dislike"
-            ? row.userReaction
-            : null,
-      };
-    });
+    if (
+      canUsePublicCache &&
+      expectedCacheGens &&
+      currentUserId === null &&
+      isValidPublicCommentUpdatesPayload(basePayload, includeComments)
+    ) {
+      await setRedisPublicCommentUpdatesWithFence(
+        cacheKeyParams,
+        basePayload,
+        expectedCacheGens,
+        {
+          redisOverride: deps?.redisOverride,
+          cooldownState: deps?.cooldownState,
+        },
+      ).catch(() => "failed");
+    }
 
     return Response.json(
       {
-        items,
-        comments,
-        totalCount,
-        totalRoots,
-        serverTime,
+        ...basePayload,
         ...(typing ? { typing } : {}),
       },
       { headers: NO_STORE_HEADERS },

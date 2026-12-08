@@ -18,7 +18,20 @@ import {
   resolveAnimeCandidateIdsFromDb,
   resolveEquivalentEpisodeIdsFromDb,
 } from "@/lib/anime-identity";
-import { bumpRedisRoomVersion } from "@/lib/redis";
+import {
+  buildPublicCommentsListRedisKey,
+  bumpRedisRoomVersion,
+  getRedisPublicCommentsListWithFence,
+  isValidPublicCommentsListPayload,
+  setRedisPublicCommentsListWithFence,
+  type ConventionalRedisCooldownState,
+  type PublicCommentsListCacheKeyParams,
+  type RedisEvalClient,
+} from "@/lib/redis";
+import {
+  hasPlausibleHikariAuthCredential,
+  hasPotentialAuthCredentials,
+} from "@/lib/ssr-cache-policy";
 import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
@@ -29,6 +42,32 @@ import {
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
 import type { Sql } from "@/lib/db";
+
+const GET_COMMENTS_NO_STORE_HEADERS = {
+  "Cache-Control": "private, no-cache, no-store, must-revalidate",
+};
+
+const MAX_COMMENT_QUERY_ID_LENGTH = 200;
+const MAX_COMMENT_CURSOR_LENGTH = 2048;
+const MAX_CURSOR_TIMESTAMP_LENGTH = 64;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const publicCommentsListInFlight = new Map<
+  string,
+  Promise<
+    | { kind: "ok"; payload: Record<string, unknown> }
+    | { kind: "error"; status: number; error: string }
+  >
+>();
 
 async function fetchCoreCommentAuthors(
   coreSql: Sql,
@@ -87,618 +126,838 @@ export async function handleGetComments(
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
+    resolveUser?: (
+      request: Request,
+      sql?: Sql,
+    ) => Promise<{
+      id: string;
+      name: string;
+      email: string | null;
+      image: string | null;
+    } | null>;
+    redisOverride?: RedisEvalClient | null;
+    cooldownState?: ConventionalRedisCooldownState;
   },
 ): Promise<Response> {
-        try {
-          const url = new URL(request.url);
-          const animeId = url.searchParams.get("animeId")?.trim();
-          const rawEpisodeId = url.searchParams.get("episodeId")?.trim();
-          const rawCursor = url.searchParams.get("cursor")?.trim();
-          const rawLimit = url.searchParams.get("limit")?.trim();
-          const rawSortBy = url.searchParams.get("sortBy")?.trim().toLowerCase();
-          const targetCommentId = url.searchParams.get("targetCommentId")?.trim();
+  try {
+    const url = new URL(request.url);
+    const animeId = url.searchParams.get("animeId")?.trim();
+    const rawEpisodeId = url.searchParams.get("episodeId")?.trim();
+    const rawCursor = url.searchParams.get("cursor")?.trim();
+    const rawLimit = url.searchParams.get("limit")?.trim();
+    const rawSortBy = url.searchParams.get("sortBy")?.trim().toLowerCase();
+    const rawTargetCommentId = url.searchParams.get("targetCommentId")?.trim();
 
-          if (!animeId) {
-            return Response.json(
-              { error: "O parâmetro 'animeId' é obrigatório." },
-              {
-                status: 400,
-                headers: {
-                  "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                },
-              },
-            );
-          }
+    if (
+      !animeId ||
+      animeId.length > MAX_COMMENT_QUERY_ID_LENGTH ||
+      hasControlCharacters(animeId)
+    ) {
+      return Response.json(
+        { error: "O parâmetro 'animeId' é obrigatório e deve ser válido." },
+        {
+          status: 400,
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        },
+      );
+    }
 
-          const episodeId = rawEpisodeId || undefined;
+    if (
+      rawEpisodeId &&
+      (rawEpisodeId.length > MAX_COMMENT_QUERY_ID_LENGTH ||
+        hasControlCharacters(rawEpisodeId))
+    ) {
+      return Response.json(
+        { error: "O parâmetro 'episodeId' é inválido." },
+        {
+          status: 400,
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        },
+      );
+    }
 
-          // Validação controlada do limite (padrão 25, mínimo 1, máximo 50)
-          let limit = 25;
-          if (rawLimit) {
-            const parsed = parseInt(rawLimit, 10);
-            if (Number.isInteger(parsed) && parsed > 0) {
-              limit = Math.min(Math.max(1, parsed), 50);
-            }
-          }
+    if (
+      rawTargetCommentId &&
+      (rawTargetCommentId.length > MAX_COMMENT_QUERY_ID_LENGTH ||
+        hasControlCharacters(rawTargetCommentId))
+    ) {
+      return Response.json(
+        { error: "O parâmetro 'targetCommentId' é inválido." },
+        {
+          status: 400,
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        },
+      );
+    }
 
-          // Modalidades de ordenação permitidas
-          let sortBy: "recent" | "oldest" | "highlight" = "recent";
-          if (rawSortBy === "oldest" || rawSortBy === "highlight" || rawSortBy === "recent") {
-            sortBy = rawSortBy;
-          }
+    const episodeId = rawEpisodeId || undefined;
+    const targetCommentId = rawTargetCommentId || undefined;
 
-          // Validação e decodificação segura do cursor (Base64 URL-safe com precisão de microssegundos)
-          let parsedCursor: {
-            v: 1;
-            sortBy: "recent" | "oldest";
-            createdAt: string;
-            id: string;
-          } | null = null;
+    // Validação controlada do limite (padrão 25, mínimo 1, máximo 50)
+    let limit = 25;
+    if (rawLimit) {
+      const parsed = parseInt(rawLimit, 10);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        limit = Math.min(Math.max(1, parsed), 50);
+      }
+    }
 
-          if (rawCursor) {
-            if (sortBy === "highlight") {
-              return Response.json(
-                {
-                  error:
-                    "A ordenação por Destaque não suporta paginação por cursor sem persistência de snapshot de sessão. Utilize 'recent' ou 'oldest' para paginação determinística.",
-                },
-                {
-                  status: 400,
-                  headers: {
-                    "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                  },
-                },
-              );
-            }
+    // Modalidades de ordenação permitidas
+    let sortBy: "recent" | "oldest" | "highlight" = "recent";
+    if (
+      rawSortBy === "oldest" ||
+      rawSortBy === "highlight" ||
+      rawSortBy === "recent"
+    ) {
+      sortBy = rawSortBy;
+    }
 
-            try {
-              const jsonStr = Buffer.from(rawCursor, "base64url").toString("utf8");
-              const data = JSON.parse(jsonStr);
+    // Validação e decodificação segura do cursor (Base64 URL-safe com precisão de microssegundos)
+    let parsedCursor: {
+      v: 1;
+      sortBy: "recent" | "oldest";
+      createdAt: string;
+      id: string;
+    } | null = null;
 
-              if (data && typeof data === "object" && data.sortBy === "highlight") {
-                return Response.json(
-                  {
-                    error:
-                      "A ordenação por Destaque não suporta paginação por cursor sem persistência de snapshot de sessão. Utilize 'recent' ou 'oldest' para paginação determinística.",
-                  },
-                  {
-                    status: 400,
-                    headers: {
-                      "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                    },
-                  },
-                );
-              }
+    if (rawCursor) {
+      if (
+        rawCursor.length > MAX_COMMENT_CURSOR_LENGTH ||
+        hasControlCharacters(rawCursor)
+      ) {
+        return Response.json(
+          { error: "Cursor de paginação inválido ou excede o limite permitido." },
+          {
+            status: 400,
+            headers: GET_COMMENTS_NO_STORE_HEADERS,
+          },
+        );
+      }
 
-              if (
-                !data ||
-                typeof data !== "object" ||
-                data.v !== 1 ||
-                (data.sortBy !== "recent" && data.sortBy !== "oldest") ||
-                typeof data.createdAt !== "string" ||
-                !data.createdAt.trim() ||
-                typeof data.id !== "string" ||
-                !data.id.trim()
-              ) {
-                return Response.json(
-                  { error: "Cursor de paginação inválido ou corrompido." },
-                  {
-                    status: 400,
-                    headers: {
-                      "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                    },
-                  },
-                );
-              }
+      if (sortBy === "highlight") {
+        return Response.json(
+          {
+            error:
+              "A ordenação por Destaque não suporta paginação por cursor sem persistência de snapshot de sessão. Utilize 'recent' ou 'oldest' para paginação determinística.",
+          },
+          {
+            status: 400,
+            headers: GET_COMMENTS_NO_STORE_HEADERS,
+          },
+        );
+      }
 
-              // Valida formato do timestamp ISO UTC
-              const dateParsed = new Date(data.createdAt);
-              if (Number.isNaN(dateParsed.getTime())) {
-                return Response.json(
-                  { error: "Timestamp do cursor inválido." },
-                  {
-                    status: 400,
-                    headers: {
-                      "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                    },
-                  },
-                );
-              }
+      try {
+        const jsonStr = Buffer.from(rawCursor, "base64url").toString("utf8");
+        const data = JSON.parse(jsonStr);
 
-              parsedCursor = {
-                v: 1,
-                sortBy: data.sortBy,
-                createdAt: data.createdAt.trim(),
-                id: data.id.trim(),
-              };
-
-              // Se o cursor foi emitido para uma ordenação cronológica específica, o cursor prevalece para manter a consistência do lote
-              sortBy = parsedCursor.sortBy;
-            } catch {
-              return Response.json(
-                { error: "Cursor de paginação inválido ou formato Base64 corrompido." },
-                {
-                  status: 400,
-                  headers: {
-                    "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                  },
-                },
-              );
-            }
-          }
-
-          const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
-            request,
-            scope: "comments_read",
-          });
-          if (gate.status !== "allow") {
-            return buildAdaptiveGateErrorResponse(gate);
-          }
-
-          const coreSql = await (deps?.getSql ?? getSql)();
-          const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
-          const apiUser = await resolveApiUser(request, coreSql);
-          const currentUserId = apiUser?.id ?? null;
-          const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
-          const currentUserBan = currentUserId
-            ? await getActiveUserBan(coreSql, currentUserId).catch(() => null)
-            : null;
-
-          const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
-            coreSql,
-            animeId,
-          );
-          const candidateAnimeIds =
-            resolvedIdentity.candidateIds.length > 0
-              ? resolvedIdentity.candidateIds
-              : [animeId];
-          const candidateAnimeIdSet = new Set(candidateAnimeIds);
-
-          const resolvedEpisode = episodeId
-            ? await resolveEquivalentEpisodeIdsFromDb(
-                coreSql,
-                candidateAnimeIds,
-                episodeId,
-              )
-            : null;
-          const candidateEpisodeIds = resolvedEpisode
-            ? resolvedEpisode.candidateEpisodeIds
-            : null;
-          const candidateEpisodeIdSet = candidateEpisodeIds
-            ? new Set(candidateEpisodeIds)
-            : null;
-
-          // 1. Contagens totais no COMMENTS DB
-          const countParams: unknown[] = [candidateAnimeIds];
-          let countSql = `
-            select
-              count(*)::int as "totalCount",
-              count(*) filter (where c."parentId" is null)::int as "totalRoots",
-              to_char(CURRENT_TIMESTAMP at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "serverTime"
-            from "comment" c
-            where c."animeId" = any($1::text[])
-          `;
-          if (candidateEpisodeIds && candidateEpisodeIds.length > 0) {
-            countSql += ' and c."episodeId" = any($2::text[])';
-            countParams.push(candidateEpisodeIds);
-          }
-          const countRows: any[] = (await commentsSql.query(countSql, countParams)) as any[];
-          const totalCount = Number(countRows[0]?.totalCount) || 0;
-          const totalRoots = Number(countRows[0]?.totalRoots) || 0;
-          const serverTime = countRows[0]?.serverTime
-            ? String(countRows[0].serverTime)
-            : new Date().toISOString();
-
-          // 2. Localização antecipada de link direto / comentário alvo (targetCommentId)
-          let targetFound = false;
-          let resolvedTargetRootId: string | null = null;
-
-          if (targetCommentId) {
-            const targetChainSql = `
-              with recursive target_chain as (
-                select c."id", c."parentId", c."animeId", c."episodeId", 1 as "depth", array[c."id"] as "path"
-                from "comment" c
-                where c."id" = $1
-                union all
-                select p."id", p."parentId", p."animeId", p."episodeId", tc."depth" + 1 as "depth", tc."path" || p."id" as "path"
-                from "comment" p
-                inner join target_chain tc on tc."parentId" = p."id"
-                where tc."parentId" is not null and not (p."id" = any(tc."path"))
-                  and tc."depth" <= 500
-              )
-              select "id", "parentId", "animeId", "episodeId", "depth"
-              from target_chain
-              where "parentId" is null or "depth" > 500
-              limit 1
-            `;
-            const targetCheckRows: any[] = (await commentsSql.query(targetChainSql, [targetCommentId])) as any[];
-            const rootCandidate = targetCheckRows[0];
-            if (rootCandidate && (Number(rootCandidate.depth) || 0) > 500) {
-              return Response.json(
-                {
-                  error:
-                    "A cadeia de respostas do comentário alvo excedeu o limite máximo de segurança de 500 níveis. A operação foi interrompida.",
-                },
-                {
-                  status: 500,
-                  headers: {
-                    "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                  },
-                },
-              );
-            }
-            if (
-              rootCandidate &&
-              candidateAnimeIdSet.has(String(rootCandidate.animeId)) &&
-              (!candidateEpisodeIdSet ||
-                candidateEpisodeIdSet.has(String(rootCandidate.episodeId)))
-            ) {
-              targetFound = true;
-              resolvedTargetRootId = String(rootCandidate.id);
-            } else {
-              targetFound = false;
-            }
-          }
-
-          // 3. Seleção dos comentários principais (parentId IS NULL) aplicando o cursor
-          const rootParams: unknown[] = [candidateAnimeIds];
-          let paramIndex = 2;
-          let episodeFilterC = "";
-          let episodeFilterR = "";
-          if (candidateEpisodeIds && candidateEpisodeIds.length > 0) {
-            episodeFilterC = `and c."episodeId" = any($${paramIndex}::text[])`;
-            episodeFilterR = `and r."episodeId" = any($${paramIndex}::text[])`;
-            rootParams.push(candidateEpisodeIds);
-            paramIndex++;
-          }
-
-          let rootSelectionSql = "";
-          const fetchLimit = limit + 1;
-
-          if (sortBy === "highlight") {
-            // Lote inicial por Destaque calculado globalmente no banco (hasMore e nextCursor permanecem nulos para integridade)
-            rootSelectionSql = `
-              with like_counts_root as (
-                select
-                  cl."commentId",
-                  count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
-                  count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
-                from "comment_like" cl
-                inner join "comment" c on c."id" = cl."commentId"
-                where c."animeId" = any($1::text[]) ${episodeFilterC} and c."parentId" is null
-                group by cl."commentId"
-              ),
-              reply_counts_root as (
-                select
-                  r."parentId" as "rootId",
-                  count(*)::int as "repliesCount"
-                from "comment" r
-                where r."animeId" = any($1::text[]) ${episodeFilterR} and r."parentId" is not null
-                group by r."parentId"
-              )
-              select
-                c."id",
-                to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
-                c."createdAt",
-                (coalesce(lc."likes", 0) * 2 + coalesce(rc."repliesCount", 0) - coalesce(lc."dislikes", 0)) as "highlightScore"
-              from "comment" c
-              left join like_counts_root lc on lc."commentId" = c."id"
-              left join reply_counts_root rc on rc."rootId" = c."id"
-              where c."animeId" = any($1::text[])
-                ${episodeFilterC}
-                and c."parentId" is null
-              order by "highlightScore" desc, c."createdAt" desc, c."id" desc
-              limit ${limit}
-            `;
-          } else {
-            // Modos cronológicos determinísticos (recent / oldest) com cursor por tupla composta (createdAt, id)
-            const isOldest = (parsedCursor ? parsedCursor.sortBy : sortBy) === "oldest";
-            const orderDirection = isOldest ? "asc" : "desc";
-            const comparator = isOldest ? ">" : "<";
-
-            let cursorClause = "";
-            if (parsedCursor) {
-              cursorClause = `and (c."createdAt", c."id") ${comparator} ($${paramIndex}::timestamptz, $${paramIndex + 1})`;
-              rootParams.push(parsedCursor.createdAt);
-              rootParams.push(parsedCursor.id);
-              paramIndex += 2;
-            }
-
-            rootSelectionSql = `
-              select
-                c."id",
-                to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
-                c."createdAt"
-              from "comment" c
-              where c."animeId" = any($1::text[])
-                ${episodeFilterC}
-                and c."parentId" is null
-                ${cursorClause}
-              order by c."createdAt" ${orderDirection}, c."id" ${orderDirection}
-              limit ${fetchLimit}
-            `;
-          }
-
-          const rootResult: any[] = (await commentsSql.query(rootSelectionSql, rootParams)) as any[];
-          const hasMore = sortBy === "highlight" ? false : rootResult.length > limit;
-          const pagedRoots =
-            sortBy === "highlight"
-              ? rootResult.slice(0, limit)
-              : hasMore
-                ? rootResult.slice(0, limit)
-                : rootResult;
-
-          let nextCursor: string | null = null;
-          if (sortBy !== "highlight" && hasMore && pagedRoots.length > 0) {
-            const lastRoot = pagedRoots[pagedRoots.length - 1];
-            const effectiveSortBy: "recent" | "oldest" =
-              (parsedCursor ? parsedCursor.sortBy : sortBy) === "oldest" ? "oldest" : "recent";
-            const cursorPayload = {
-              v: 1,
-              sortBy: effectiveSortBy,
-              createdAt: String(lastRoot.createdAtIso),
-              id: String(lastRoot.id),
-            };
-            nextCursor = Buffer.from(JSON.stringify(cursorPayload)).toString("base64url");
-          }
-
-          // 4. Agrupamento dos IDs dos comentários-raiz a serem recuperados com suas respostas
-          const rootIdSet = new Set<string>(pagedRoots.map((r) => String(r.id)));
-
-          // Se targetCommentId foi localizado mas sua raiz não está no lote atual, adiciona a raiz para recuperar a thread completa
-          if (targetFound && resolvedTargetRootId && !rootIdSet.has(resolvedTargetRootId)) {
-            rootIdSet.add(resolvedTargetRootId);
-          }
-
-          const allRootIds = Array.from(rootIdSet);
-
-          // Se não há nenhum comentário-raiz selecionado, retorna lista vazia
-          if (allRootIds.length === 0) {
-            return Response.json(
-              {
-                comments: [],
-                nextCursor: null,
-                hasMore: false,
-                totalCount,
-                totalRoots,
-                targetFound,
-                currentUserId,
-                isAdmin,
-                currentUserBan,
-                serverTime,
-              },
-              {
-                headers: {
-                  "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                },
-              },
-            );
-          }
-
-          // 5. Recuperação recursiva de todas as respostas associadas aos comentários-raiz selecionados
-          const threadHierarchySql = `
-            with recursive root_ids as (
-              select r."id", r."ord"::int as "root_order"
-              from unnest($1::text[]) with ordinality as r("id", "ord")
-            ),
-            thread_hierarchy as (
-              select
-                c."id",
-                c."animeId",
-                c."episodeId",
-                c."content",
-                c."imageUrl",
-                c."parentId",
-                c."isSpoiler",
-                c."createdAt",
-                to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
-                c."updatedAt",
-                to_char(c."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
-                c."userId",
-                1 as "depth",
-                array[c."id"] as "path",
-                r."root_order" as "root_order"
-              from "comment" c
-              inner join root_ids r on r."id" = c."id"
-
-              union all
-
-              select
-                child."id",
-                child."animeId",
-                child."episodeId",
-                child."content",
-                child."imageUrl",
-                child."parentId",
-                child."isSpoiler",
-                child."createdAt",
-                to_char(child."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
-                child."updatedAt",
-                to_char(child."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
-                child."userId",
-                parent."depth" + 1 as "depth",
-                parent."path" || child."id" as "path",
-                parent."root_order" as "root_order"
-              from "comment" child
-              inner join thread_hierarchy parent on child."parentId" = parent."id"
-              where not (child."id" = any(parent."path"))
-                and parent."depth" <= 500
-            ),
-            like_counts as (
-              select
-                cl."commentId",
-                count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
-                count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
-              from "comment_like" cl
-              inner join thread_hierarchy th on th."id" = cl."commentId"
-              group by cl."commentId"
-            )
-            select
-              th."id",
-              th."animeId",
-              th."episodeId",
-              th."content",
-              th."imageUrl",
-              th."parentId",
-              th."isSpoiler",
-              th."createdAt",
-              th."createdAtIso",
-              th."updatedAt",
-              th."updatedAtIso",
-              th."userId",
-              th."depth",
-              coalesce(lc."likes", 0)::int as "likes",
-              coalesce(lc."dislikes", 0)::int as "dislikes",
-              case
-                when $2::text is not null and (my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null)) then true
-                else false
-              end as "liked",
-              case
-                when $2::text is not null and my_cl."type" = 'dislike' then true
-                else false
-              end as "disliked",
-              case
-                when $2::text is null then null
-                when my_cl."type" = 'dislike' then 'dislike'
-                when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
-                else null
-              end as "userReaction"
-            from thread_hierarchy th
-            left join like_counts lc on lc."commentId" = th."id"
-            left join "comment_like" my_cl
-              on my_cl."commentId" = th."id"
-              and $2::text is not null
-              and my_cl."userId" = $2
-            order by th."root_order" asc, th."createdAt" asc
-          `;
-
-          const rawRows = await commentsSql.query(threadHierarchySql, [allRootIds, currentUserId]);
-          const rows: any[] = Array.isArray(rawRows)
-            ? rawRows
-            : (rawRows as any)?.rows ?? [];
-
-          // Se a hierarquia ultrapassou o limite máximo de segurança (500 níveis),
-          // NUNCA descarta silenciosamente as respostas além do limite apresentando uma árvore
-          // incompleta como se estivesse completa. Retorna erro explícito 500 com diagnóstico.
-          const depthExceeded = rows.some((row) => (Number(row.depth) || 0) > 500);
-          if (depthExceeded) {
-            return Response.json(
-              {
-                error:
-                  "A hierarquia de respostas excedeu o limite máximo de segurança de 500 níveis. A operação foi interrompida para evitar consumo excessivo de recursos e nunca apresentar uma árvore incompleta como íntegra.",
-              },
-              {
-                status: 500,
-                headers: {
-                  "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                },
-              },
-            );
-          }
-
-          const authorIds = rows
-            .map((row) => String(row?.userId || "").trim())
-            .filter(Boolean);
-          const profileSql =
-            authorIds.length > 0 && deps?.getProfileSql
-              ? await deps.getProfileSql()
-              : undefined;
-          const authorsMap = await fetchCoreCommentAuthors(
-            coreSql,
-            authorIds,
-            profileSql,
-          );
-
-          const comments = rows.map((row) => {
-            const uid = String(row.userId);
-            const author = authorsMap.get(uid);
-            return {
-              id: String(row.id),
-              animeId: String(row.animeId),
-              episodeId: String(row.episodeId),
-              content: String(row.content ?? ""),
-              imageUrl: row.imageUrl ? String(row.imageUrl) : null,
-              parentId: row.parentId ? String(row.parentId) : null,
-              isSpoiler: Boolean(row.isSpoiler),
-              createdAt: row.createdAtIso
-                ? String(row.createdAtIso)
-                : row.createdAt instanceof Date
-                  ? row.createdAt.toISOString()
-                  : new Date(row.createdAt).toISOString(),
-              updatedAt: row.updatedAtIso
-                ? String(row.updatedAtIso)
-                : row.updatedAt instanceof Date
-                  ? row.updatedAt.toISOString()
-                  : new Date(row.updatedAt).toISOString(),
-              userId: uid,
-              userName: author?.userName ?? "Usuário",
-              userImage: author?.userImage ?? null,
-              userNick: author?.userNick ?? null,
-              likes: Number(row.likes) || 0,
-              dislikes: Number(row.dislikes) || 0,
-              liked: Boolean(row.liked),
-              disliked: Boolean(row.disliked),
-              userReaction:
-                row.userReaction === "like" || row.userReaction === "dislike"
-                  ? row.userReaction
-                  : null,
-            };
-          });
-
+        if (data && typeof data === "object" && data.sortBy === "highlight") {
           return Response.json(
             {
-              comments,
-              nextCursor,
-              hasMore,
-              totalCount,
-              totalRoots,
-              targetFound,
-              currentUserId,
-              isAdmin,
-              currentUserBan,
-              serverTime,
+              error:
+                "A ordenação por Destaque não suporta paginação por cursor sem persistência de snapshot de sessão. Utilize 'recent' ou 'oldest' para paginação determinística.",
             },
             {
-              headers: {
-                "Cache-Control": "private, no-cache, no-store, must-revalidate",
-              },
-            },
-          );
-        } catch (error: any) {
-          console.error("[api/comments] Erro no GET:", error);
-          const errorMsg = String(error?.message || error || "").toLowerCase();
-          const isTimeout =
-            errorMsg.includes("timeout") ||
-            errorMsg.includes("canceling statement") ||
-            errorMsg.includes("statement_timeout") ||
-            errorMsg.includes("query_canceled") ||
-            error?.code === "57014";
-
-          if (isTimeout) {
-            return Response.json(
-              {
-                error:
-                  "Tempo limite da consulta excedido ao recuperar a hierarquia de comentários. A discussão pode ser extensa demais para carregar em uma única operação.",
-              },
-              {
-                status: 504,
-                headers: {
-                  "Cache-Control": "private, no-cache, no-store, must-revalidate",
-                },
-              },
-            );
-          }
-
-          return Response.json(
-            { error: "Não foi possível carregar os comentários." },
-            {
-              status: 500,
-              headers: {
-                "Cache-Control": "private, no-cache, no-store, must-revalidate",
-              },
+              status: 400,
+              headers: GET_COMMENTS_NO_STORE_HEADERS,
             },
           );
         }
+
+        if (
+          !data ||
+          typeof data !== "object" ||
+          data.v !== 1 ||
+          (data.sortBy !== "recent" && data.sortBy !== "oldest") ||
+          typeof data.createdAt !== "string" ||
+          !data.createdAt.trim() ||
+          data.createdAt.trim().length > MAX_CURSOR_TIMESTAMP_LENGTH ||
+          hasControlCharacters(data.createdAt) ||
+          typeof data.id !== "string" ||
+          !data.id.trim() ||
+          data.id.trim().length > MAX_COMMENT_QUERY_ID_LENGTH ||
+          hasControlCharacters(data.id)
+        ) {
+          return Response.json(
+            { error: "Cursor de paginação inválido ou corrompido." },
+            {
+              status: 400,
+              headers: GET_COMMENTS_NO_STORE_HEADERS,
+            },
+          );
+        }
+
+        // Valida formato do timestamp ISO UTC
+        const dateParsed = new Date(data.createdAt);
+        if (Number.isNaN(dateParsed.getTime())) {
+          return Response.json(
+            { error: "Timestamp do cursor inválido." },
+            {
+              status: 400,
+              headers: GET_COMMENTS_NO_STORE_HEADERS,
+            },
+          );
+        }
+
+        parsedCursor = {
+          v: 1,
+          sortBy: data.sortBy,
+          createdAt: data.createdAt.trim(),
+          id: data.id.trim(),
+        };
+
+        // Se o cursor foi emitido para uma ordenação cronológica específica, o cursor prevalece para manter a consistência do lote
+        sortBy = parsedCursor.sortBy;
+      } catch {
+        return Response.json(
+          { error: "Cursor de paginação inválido ou formato Base64 corrompido." },
+          {
+            status: 400,
+            headers: GET_COMMENTS_NO_STORE_HEADERS,
+          },
+        );
+      }
+    }
+
+    const gate = await (deps?.evaluateGate ?? evaluateAdaptiveGate)({
+      request,
+      scope: "comments_read",
+    });
+    if (gate.status !== "allow") {
+      return buildAdaptiveGateErrorResponse(gate);
+    }
+
+    // Política fail-closed para cache público compartilhado:
+    // Qualquer sinal de credencial, fallback dev-user ou sessão ativa desativa leitura e escrita em cache compartilhado.
+    const hasAuthCredentials =
+      hasPotentialAuthCredentials(request.headers) ||
+      hasPlausibleHikariAuthCredential(request.headers);
+    const isExplicitDevAuthBypass = process.env.VITE_AUTH_ENABLED === "false";
+
+    let preResolvedAnonymousVerified = false;
+    let preResolvedUser: {
+      id: string;
+      name: string;
+      email: string | null;
+      image: string | null;
+    } | null = null;
+
+    if (!hasAuthCredentials && !isExplicitDevAuthBypass) {
+      if (deps?.resolveUser) {
+        preResolvedUser = await deps.resolveUser(request).catch(() => null);
+        preResolvedAnonymousVerified = preResolvedUser === null;
+      } else {
+        preResolvedAnonymousVerified = true;
+      }
+    }
+
+    const canUsePublicCache = preResolvedAnonymousVerified;
+    const cacheKeyParams: PublicCommentsListCacheKeyParams = {
+      animeId,
+      episodeId: episodeId ?? null,
+      limit,
+      sortBy,
+      cursor: parsedCursor,
+      targetCommentId: targetCommentId ?? null,
+    };
+
+    let expectedCacheGens: string[] | null = null;
+    if (canUsePublicCache) {
+      const cached = await getRedisPublicCommentsListWithFence(cacheKeyParams, {
+        redisOverride: deps?.redisOverride,
+        cooldownState: deps?.cooldownState,
+      }).catch(() => null);
+
+      if (cached?.status === "hit") {
+        return Response.json(cached.data, {
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        });
+      }
+      if (cached?.status === "miss") {
+        expectedCacheGens = cached.gens;
+      }
+    }
+
+    const executeDbQuery = async (): Promise<
+      | {
+          kind: "ok";
+          payload: Record<string, unknown>;
+          currentUserId: string | null;
+          isAdmin: boolean;
+          currentUserBan: unknown;
+        }
+      | { kind: "error"; status: number; error: string }
+    > => {
+      const coreSql = await (deps?.getSql ?? getSql)();
+      const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
+
+      let apiUser = preResolvedUser;
+      if (!canUsePublicCache) {
+        apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+      }
+
+      const currentUserId = apiUser?.id ?? null;
+      const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
+      const currentUserBan = currentUserId
+        ? await getActiveUserBan(coreSql, currentUserId).catch(() => null)
+        : null;
+
+      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
+        coreSql,
+        animeId,
+      );
+      const candidateAnimeIds =
+        resolvedIdentity.candidateIds.length > 0
+          ? resolvedIdentity.candidateIds
+          : [animeId];
+      const candidateAnimeIdSet = new Set(candidateAnimeIds);
+
+      const resolvedEpisode = episodeId
+        ? await resolveEquivalentEpisodeIdsFromDb(
+            coreSql,
+            candidateAnimeIds,
+            episodeId,
+          )
+        : null;
+      const candidateEpisodeIds = resolvedEpisode
+        ? resolvedEpisode.candidateEpisodeIds
+        : null;
+      const candidateEpisodeIdSet = candidateEpisodeIds
+        ? new Set(candidateEpisodeIds)
+        : null;
+
+      // 1. Contagens totais no COMMENTS DB
+      const countParams: unknown[] = [candidateAnimeIds];
+      let countSql = `
+        select
+          count(*)::int as "totalCount",
+          count(*) filter (where c."parentId" is null)::int as "totalRoots",
+          to_char(CURRENT_TIMESTAMP at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "serverTime"
+        from "comment" c
+        where c."animeId" = any($1::text[])
+      `;
+      if (candidateEpisodeIds && candidateEpisodeIds.length > 0) {
+        countSql += ' and c."episodeId" = any($2::text[])';
+        countParams.push(candidateEpisodeIds);
+      }
+      const countRows: any[] = (await commentsSql.query(
+        countSql,
+        countParams,
+      )) as any[];
+      const totalCount = Number(countRows[0]?.totalCount) || 0;
+      const totalRoots = Number(countRows[0]?.totalRoots) || 0;
+      const serverTime = countRows[0]?.serverTime
+        ? String(countRows[0].serverTime)
+        : new Date().toISOString();
+
+      // 2. Localização antecipada de link direto / comentário alvo (targetCommentId)
+      let targetFound = false;
+      let resolvedTargetRootId: string | null = null;
+
+      if (targetCommentId) {
+        const targetChainSql = `
+          with recursive target_chain as (
+            select c."id", c."parentId", c."animeId", c."episodeId", 1 as "depth", array[c."id"] as "path"
+            from "comment" c
+            where c."id" = $1
+            union all
+            select p."id", p."parentId", p."animeId", p."episodeId", tc."depth" + 1 as "depth", tc."path" || p."id" as "path"
+            from "comment" p
+            inner join target_chain tc on tc."parentId" = p."id"
+            where tc."parentId" is not null and not (p."id" = any(tc."path"))
+              and tc."depth" <= 500
+          )
+          select "id", "parentId", "animeId", "episodeId", "depth"
+          from target_chain
+          where "parentId" is null or "depth" > 500
+          limit 1
+        `;
+        const targetCheckRows: any[] = (await commentsSql.query(
+          targetChainSql,
+          [targetCommentId],
+        )) as any[];
+        const rootCandidate = targetCheckRows[0];
+        if (rootCandidate && (Number(rootCandidate.depth) || 0) > 500) {
+          return {
+            kind: "error",
+            status: 500,
+            error:
+              "A cadeia de respostas do comentário alvo excedeu o limite máximo de segurança de 500 níveis. A operação foi interrompida.",
+          };
+        }
+        if (
+          rootCandidate &&
+          candidateAnimeIdSet.has(String(rootCandidate.animeId)) &&
+          (!candidateEpisodeIdSet ||
+            candidateEpisodeIdSet.has(String(rootCandidate.episodeId)))
+        ) {
+          targetFound = true;
+          resolvedTargetRootId = String(rootCandidate.id);
+        } else {
+          targetFound = false;
+        }
+      }
+
+      // 3. Seleção dos comentários principais (parentId IS NULL) aplicando o cursor
+      const rootParams: unknown[] = [candidateAnimeIds];
+      let paramIndex = 2;
+      let episodeFilterC = "";
+      let episodeFilterR = "";
+      if (candidateEpisodeIds && candidateEpisodeIds.length > 0) {
+        episodeFilterC = `and c."episodeId" = any($${paramIndex}::text[])`;
+        episodeFilterR = `and r."episodeId" = any($${paramIndex}::text[])`;
+        rootParams.push(candidateEpisodeIds);
+        paramIndex++;
+      }
+
+      let rootSelectionSql: string;
+      const fetchLimit = limit + 1;
+
+      if (sortBy === "highlight") {
+        // Lote inicial por Destaque calculado globalmente no banco (hasMore e nextCursor permanecem nulos para integridade)
+        rootSelectionSql = `
+          with like_counts_root as (
+            select
+              cl."commentId",
+              count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
+              count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
+            from "comment_like" cl
+            inner join "comment" c on c."id" = cl."commentId"
+            where c."animeId" = any($1::text[]) ${episodeFilterC} and c."parentId" is null
+            group by cl."commentId"
+          ),
+          reply_counts_root as (
+            select
+              r."parentId" as "rootId",
+              count(*)::int as "repliesCount"
+            from "comment" r
+            where r."animeId" = any($1::text[]) ${episodeFilterR} and r."parentId" is not null
+            group by r."parentId"
+          )
+          select
+            c."id",
+            to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+            c."createdAt",
+            (coalesce(lc."likes", 0) * 2 + coalesce(rc."repliesCount", 0) - coalesce(lc."dislikes", 0)) as "highlightScore"
+          from "comment" c
+          left join like_counts_root lc on lc."commentId" = c."id"
+          left join reply_counts_root rc on rc."rootId" = c."id"
+          where c."animeId" = any($1::text[])
+            ${episodeFilterC}
+            and c."parentId" is null
+          order by "highlightScore" desc, c."createdAt" desc, c."id" desc
+          limit ${limit}
+        `;
+      } else {
+        // Modos cronológicos determinísticos (recent / oldest) com cursor por tupla composta (createdAt, id)
+        const isOldest =
+          (parsedCursor ? parsedCursor.sortBy : sortBy) === "oldest";
+        const orderDirection = isOldest ? "asc" : "desc";
+        const comparator = isOldest ? ">" : "<";
+
+        let cursorClause = "";
+        if (parsedCursor) {
+          cursorClause = `and (c."createdAt", c."id") ${comparator} ($${paramIndex}::timestamptz, $${paramIndex + 1})`;
+          rootParams.push(parsedCursor.createdAt);
+          rootParams.push(parsedCursor.id);
+        }
+
+        rootSelectionSql = `
+          select
+            c."id",
+            to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+            c."createdAt"
+          from "comment" c
+          where c."animeId" = any($1::text[])
+            ${episodeFilterC}
+            and c."parentId" is null
+            ${cursorClause}
+          order by c."createdAt" ${orderDirection}, c."id" ${orderDirection}
+          limit ${fetchLimit}
+        `;
+      }
+
+      const rootResult: any[] = (await commentsSql.query(
+        rootSelectionSql,
+        rootParams,
+      )) as any[];
+      const hasMore =
+        sortBy === "highlight" ? false : rootResult.length > limit;
+      const pagedRoots =
+        sortBy === "highlight"
+          ? rootResult.slice(0, limit)
+          : hasMore
+            ? rootResult.slice(0, limit)
+            : rootResult;
+
+      let nextCursor: string | null = null;
+      if (sortBy !== "highlight" && hasMore && pagedRoots.length > 0) {
+        const lastRoot = pagedRoots[pagedRoots.length - 1];
+        const effectiveSortBy: "recent" | "oldest" =
+          (parsedCursor ? parsedCursor.sortBy : sortBy) === "oldest"
+            ? "oldest"
+            : "recent";
+        const cursorPayload = {
+          v: 1,
+          sortBy: effectiveSortBy,
+          createdAt: String(lastRoot.createdAtIso),
+          id: String(lastRoot.id),
+        };
+        nextCursor = Buffer.from(JSON.stringify(cursorPayload)).toString(
+          "base64url",
+        );
+      }
+
+      // 4. Agrupamento dos IDs dos comentários-raiz a serem recuperados com suas respostas
+      const rootIdSet = new Set<string>(pagedRoots.map((r) => String(r.id)));
+
+      // Se targetCommentId foi localizado mas sua raiz não está no lote atual, adiciona a raiz para recuperar a thread completa
+      if (
+        targetFound &&
+        resolvedTargetRootId &&
+        !rootIdSet.has(resolvedTargetRootId)
+      ) {
+        rootIdSet.add(resolvedTargetRootId);
+      }
+
+      const allRootIds = Array.from(rootIdSet);
+
+      // Se não há nenhum comentário-raiz selecionado, retorna lista vazia (também elegível ao cache anônimo)
+      if (allRootIds.length === 0) {
+        return {
+          kind: "ok",
+          payload: {
+            comments: [],
+            nextCursor: null,
+            hasMore: false,
+            totalCount,
+            totalRoots,
+            targetFound,
+            currentUserId,
+            isAdmin,
+            currentUserBan,
+            serverTime,
+          },
+          currentUserId,
+          isAdmin,
+          currentUserBan,
+        };
+      }
+
+      // 5. Recuperação recursiva de todas as respostas associadas aos comentários-raiz selecionados
+      const threadHierarchySql = `
+        with recursive root_ids as (
+          select r."id", r."ord"::int as "root_order"
+          from unnest($1::text[]) with ordinality as r("id", "ord")
+        ),
+        thread_hierarchy as (
+          select
+            c."id",
+            c."animeId",
+            c."episodeId",
+            c."content",
+            c."imageUrl",
+            c."parentId",
+            c."isSpoiler",
+            c."createdAt",
+            to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+            c."updatedAt",
+            to_char(c."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
+            c."userId",
+            1 as "depth",
+            array[c."id"] as "path",
+            r."root_order" as "root_order"
+          from "comment" c
+          inner join root_ids r on r."id" = c."id"
+
+          union all
+
+          select
+            child."id",
+            child."animeId",
+            child."episodeId",
+            child."content",
+            child."imageUrl",
+            child."parentId",
+            child."isSpoiler",
+            child."createdAt",
+            to_char(child."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+            child."updatedAt",
+            to_char(child."updatedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "updatedAtIso",
+            child."userId",
+            parent."depth" + 1 as "depth",
+            parent."path" || child."id" as "path",
+            parent."root_order" as "root_order"
+          from "comment" child
+          inner join thread_hierarchy parent on child."parentId" = parent."id"
+          where not (child."id" = any(parent."path"))
+            and parent."depth" <= 500
+        ),
+        like_counts as (
+          select
+            cl."commentId",
+            count(*) filter (where cl."type" = 'like' or cl."type" is null)::int as "likes",
+            count(*) filter (where cl."type" = 'dislike')::int as "dislikes"
+          from "comment_like" cl
+          inner join thread_hierarchy th on th."id" = cl."commentId"
+          group by cl."commentId"
+        )
+        select
+          th."id",
+          th."animeId",
+          th."episodeId",
+          th."content",
+          th."imageUrl",
+          th."parentId",
+          th."isSpoiler",
+          th."createdAt",
+          th."createdAtIso",
+          th."updatedAt",
+          th."updatedAtIso",
+          th."userId",
+          th."depth",
+          coalesce(lc."likes", 0)::int as "likes",
+          coalesce(lc."dislikes", 0)::int as "dislikes",
+          case
+            when $2::text is not null and (my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null)) then true
+            else false
+          end as "liked",
+          case
+            when $2::text is not null and my_cl."type" = 'dislike' then true
+            else false
+          end as "disliked",
+          case
+            when $2::text is null then null
+            when my_cl."type" = 'dislike' then 'dislike'
+            when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
+            else null
+          end as "userReaction"
+        from thread_hierarchy th
+        left join like_counts lc on lc."commentId" = th."id"
+        left join "comment_like" my_cl
+          on my_cl."commentId" = th."id"
+          and $2::text is not null
+          and my_cl."userId" = $2
+        order by th."root_order" asc, th."createdAt" asc
+      `;
+
+      const rawRows = await commentsSql.query(threadHierarchySql, [
+        allRootIds,
+        currentUserId,
+      ]);
+      const rows: any[] = Array.isArray(rawRows)
+        ? rawRows
+        : (rawRows as any)?.rows ?? [];
+
+      // Se a hierarquia ultrapassou o limite máximo de segurança (500 níveis),
+      // NUNCA descarta silenciosamente as respostas além do limite apresentando uma árvore
+      // incompleta como se estivesse completa. Retorna erro explícito 500 com diagnóstico.
+      const depthExceeded = rows.some((row) => (Number(row.depth) || 0) > 500);
+      if (depthExceeded) {
+        return {
+          kind: "error",
+          status: 500,
+          error:
+            "A hierarquia de respostas excedeu o limite máximo de segurança de 500 níveis. A operação foi interrompida para evitar consumo excessivo de recursos e nunca apresentar uma árvore incompleta como íntegra.",
+        };
+      }
+
+      const authorIds = rows
+        .map((row) => String(row?.userId || "").trim())
+        .filter(Boolean);
+      const profileSql =
+        authorIds.length > 0 && deps?.getProfileSql
+          ? await deps.getProfileSql()
+          : undefined;
+      const authorsMap = await fetchCoreCommentAuthors(
+        coreSql,
+        authorIds,
+        profileSql,
+      );
+
+      const comments = rows.map((row) => {
+        const uid = String(row.userId);
+        const author = authorsMap.get(uid);
+        return {
+          id: String(row.id),
+          animeId: String(row.animeId),
+          episodeId: String(row.episodeId),
+          content: String(row.content ?? ""),
+          imageUrl: row.imageUrl ? String(row.imageUrl) : null,
+          parentId: row.parentId ? String(row.parentId) : null,
+          isSpoiler: Boolean(row.isSpoiler),
+          createdAt: row.createdAtIso
+            ? String(row.createdAtIso)
+            : row.createdAt instanceof Date
+              ? row.createdAt.toISOString()
+              : new Date(row.createdAt).toISOString(),
+          updatedAt: row.updatedAtIso
+            ? String(row.updatedAtIso)
+            : row.updatedAt instanceof Date
+              ? row.updatedAt.toISOString()
+              : new Date(row.updatedAt).toISOString(),
+          userId: uid,
+          userName: author?.userName ?? "Usuário",
+          userImage: author?.userImage ?? null,
+          userNick: author?.userNick ?? null,
+          likes: Number(row.likes) || 0,
+          dislikes: Number(row.dislikes) || 0,
+          liked: Boolean(row.liked),
+          disliked: Boolean(row.disliked),
+          userReaction:
+            row.userReaction === "like" || row.userReaction === "dislike"
+              ? row.userReaction
+              : null,
+        };
+      });
+
+      return {
+        kind: "ok",
+        payload: {
+          comments,
+          nextCursor,
+          hasMore,
+          totalCount,
+          totalRoots,
+          targetFound,
+          currentUserId,
+          isAdmin,
+          currentUserBan,
+          serverTime,
+        },
+        currentUserId,
+        isAdmin,
+        currentUserBan,
+      };
+    };
+
+    let result:
+      | {
+          kind: "ok";
+          payload: Record<string, unknown>;
+          currentUserId: string | null;
+          isAdmin: boolean;
+          currentUserBan: unknown;
+        }
+      | { kind: "error"; status: number; error: string };
+
+    const canUseInFlightCoalescing =
+      canUsePublicCache &&
+      !deps?.getSql &&
+      !deps?.getCommentsSql &&
+      !deps?.getProfileSql &&
+      !deps?.resolveUser &&
+      deps?.redisOverride === undefined;
+
+    if (canUseInFlightCoalescing) {
+      const inFlightKey = buildPublicCommentsListRedisKey(cacheKeyParams);
+      let inFlight = publicCommentsListInFlight.get(inFlightKey);
+      if (!inFlight) {
+        inFlight = (async () => {
+          const out = await executeDbQuery();
+          if (out.kind === "error") {
+            return out;
+          }
+          return { kind: "ok" as const, payload: out.payload };
+        })();
+        publicCommentsListInFlight.set(inFlightKey, inFlight);
+        try {
+          const coalesced = await inFlight;
+          result =
+            coalesced.kind === "error"
+              ? coalesced
+              : {
+                  kind: "ok",
+                  payload: coalesced.payload,
+                  currentUserId: null,
+                  isAdmin: false,
+                  currentUserBan: null,
+                };
+        } finally {
+          if (publicCommentsListInFlight.get(inFlightKey) === inFlight) {
+            publicCommentsListInFlight.delete(inFlightKey);
+          }
+        }
+      } else {
+        const coalesced = await inFlight;
+        result =
+          coalesced.kind === "error"
+            ? coalesced
+            : {
+                kind: "ok",
+                payload: coalesced.payload,
+                currentUserId: null,
+                isAdmin: false,
+                currentUserBan: null,
+              };
+      }
+    } else {
+      result = await executeDbQuery();
+    }
+
+    if (result.kind === "error") {
+      return Response.json(
+        { error: result.error },
+        {
+          status: result.status,
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        },
+      );
+    }
+
+    if (
+      canUsePublicCache &&
+      expectedCacheGens &&
+      result.currentUserId === null &&
+      !result.isAdmin &&
+      result.currentUserBan === null &&
+      isValidPublicCommentsListPayload(result.payload)
+    ) {
+      await setRedisPublicCommentsListWithFence(
+        cacheKeyParams,
+        result.payload,
+        expectedCacheGens,
+        {
+          redisOverride: deps?.redisOverride,
+          cooldownState: deps?.cooldownState,
+        },
+      ).catch(() => "failed");
+    }
+
+    return Response.json(result.payload, {
+      headers: GET_COMMENTS_NO_STORE_HEADERS,
+    });
+  } catch (error: any) {
+    console.error("[api/comments] Erro no GET:", error);
+    const errorMsg = String(error?.message || error || "").toLowerCase();
+    const isTimeout =
+      errorMsg.includes("timeout") ||
+      errorMsg.includes("canceling statement") ||
+      errorMsg.includes("statement_timeout") ||
+      errorMsg.includes("query_canceled") ||
+      error?.code === "57014";
+
+    if (isTimeout) {
+      return Response.json(
+        {
+          error:
+            "Tempo limite da consulta excedido ao recuperar a hierarquia de comentários. A discussão pode ser extensa demais para carregar em uma única operação.",
+        },
+        {
+          status: 504,
+          headers: GET_COMMENTS_NO_STORE_HEADERS,
+        },
+      );
+    }
+
+    return Response.json(
+      { error: "Não foi possível carregar os comentários." },
+      {
+        status: 500,
+        headers: GET_COMMENTS_NO_STORE_HEADERS,
+      },
+    );
+  }
 }
 
 export async function handlePostComments(

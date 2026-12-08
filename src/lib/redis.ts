@@ -6027,6 +6027,7 @@ export async function invalidateRedisHomeTrending(
 
 export const HOME_CATALOG_CANDIDATES_REDIS_TTL_SEC = 900; // 15 minutos
 export const HOME_TRENDING_AUDIENCE_SIGNALS_REDIS_TTL_SEC = 180; // 3 minutos
+export const HOME_TRENDING_COMMENT_SIGNALS_REDIS_TTL_SEC = 3600; // 60 minutos
 export const HOME_CALENDAR_SIGNALS_REDIS_TTL_SEC = 300; // 5 minutos
 
 export interface PublicHeroEpisodeSourceCacheRow {
@@ -6148,6 +6149,21 @@ export interface HomeTrendingAudienceSignalsPayload {
   signals: SanitizedTrendingAudienceSignal[];
 }
 
+export interface SanitizedTrendingCommentSignal {
+  /** Discriminador opaco não reversível (hash SHA-256 truncado) para contagem de usuários únicos */
+  u: string;
+  a: string;
+  c: number;
+}
+
+export interface HomeTrendingCommentSignalsPayload {
+  v: 1;
+  env: string;
+  generatedAt: number;
+  windowDays: number;
+  signals: SanitizedTrendingCommentSignal[];
+}
+
 export interface HomeCalendarSignalEntry {
   animeId: string;
   hasTodayAiringSchedule: boolean;
@@ -6221,6 +6237,21 @@ export function getHomeTrendingAudienceSignalsRedisKey(envName?: string): string
 export function getHomeTrendingAudienceSignalsGenKey(envName?: string): string {
   const env = envName || resolveTrendingEnvironmentName();
   return `hikari:${env}:home:trending:audience-signals:gen:v1`;
+}
+
+export function getHomeTrendingCommentSignalsRedisKey(envName?: string): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return `hikari:${env}:home:trending:comment-signals:v1`;
+}
+
+export function getHomeTrendingCommentSignalsGenKey(envName?: string): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return `hikari:${env}:home:trending:comment-signals:gen:v1`;
+}
+
+export function getHomeTrendingCommentSignalsLockKey(envName?: string): string {
+  const env = envName || resolveTrendingEnvironmentName();
+  return `hikari:${env}:home:trending:comment-signals:lock:v1`;
 }
 
 export function getHomeCalendarSignalsRedisKey(
@@ -6299,6 +6330,35 @@ function isValidHomeTrendingAudienceSignalsPayload(
         s.u.length > 0 &&
         typeof s.a === "string" &&
         s.a.length > 0,
+    )
+  );
+}
+
+function isValidHomeTrendingCommentSignalsPayload(
+  raw: unknown,
+  currentEnv: string,
+): raw is HomeTrendingCommentSignalsPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Partial<HomeTrendingCommentSignalsPayload>;
+  return (
+    c.v === 1 &&
+    c.env === currentEnv &&
+    typeof c.generatedAt === "number" &&
+    Number.isFinite(c.generatedAt) &&
+    typeof c.windowDays === "number" &&
+    c.windowDays > 0 &&
+    Array.isArray(c.signals) &&
+    c.signals.every(
+      (s) =>
+        Boolean(s) &&
+        typeof s === "object" &&
+        typeof s.u === "string" &&
+        s.u.length > 0 &&
+        typeof s.a === "string" &&
+        s.a.length > 0 &&
+        typeof s.c === "number" &&
+        Number.isFinite(s.c) &&
+        s.c > 0,
     )
   );
 }
@@ -6632,6 +6692,100 @@ export async function invalidateRedisHomeTrendingAudienceSignals(
     "invalidateRedisHomeTrendingAudienceSignals",
     redisOverride,
     [redisKey],
+  );
+}
+
+const homeTrendingCommentSignalsRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+
+export function resetHomeTrendingCommentSignalsRedisCooldown(): void {
+  resetConventionalRedisCooldown(homeTrendingCommentSignalsRedisCooldownState);
+}
+
+export async function getRedisHomeTrendingCommentSignalsWithFence(
+  redisOverride?: RedisEvalClient | null,
+) {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const redisKey = getHomeTrendingCommentSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingCommentSignalsGenKey(currentEnv);
+  return readFencedRedisPayload<HomeTrendingCommentSignalsPayload>(
+    redisKey,
+    genKey,
+    "getRedisHomeTrendingCommentSignalsWithFence",
+    (raw): raw is HomeTrendingCommentSignalsPayload =>
+      isValidHomeTrendingCommentSignalsPayload(raw, currentEnv),
+    redisOverride,
+  );
+}
+
+export async function setRedisHomeTrendingCommentSignals(
+  payload: HomeTrendingCommentSignalsPayload,
+  fence?: string | null,
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisScopedWriteStatus> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  if (
+    payload.env !== currentEnv ||
+    !isValidHomeTrendingCommentSignalsPayload(payload, currentEnv)
+  ) {
+    return "skipped";
+  }
+  const redisKey = getHomeTrendingCommentSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingCommentSignalsGenKey(currentEnv);
+  return writeFencedRedisPayload(
+    redisKey,
+    genKey,
+    payload,
+    HOME_TRENDING_COMMENT_SIGNALS_REDIS_TTL_SEC,
+    "setRedisHomeTrendingCommentSignals",
+    fence,
+    redisOverride,
+  );
+}
+
+export async function invalidateRedisHomeTrendingCommentSignals(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  const redisKey = getHomeTrendingCommentSignalsRedisKey(currentEnv);
+  const genKey = getHomeTrendingCommentSignalsGenKey(currentEnv);
+  return invalidateFencedRedisGen(
+    genKey,
+    "home_trending_comment_signals",
+    "invalidateRedisHomeTrendingCommentSignals",
+    redisOverride,
+    [redisKey],
+  );
+}
+
+export async function acquireHomeTrendingCommentSignalsLock(
+  ownerToken: string,
+  ttlSec = 30,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalLockAcquireResult> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  return acquireConventionalCacheLock(
+    getHomeTrendingCommentSignalsLockKey(currentEnv),
+    [getHomeTrendingCommentSignalsGenKey(currentEnv)],
+    ownerToken,
+    ttlSec,
+    {
+      cooldownState: homeTrendingCommentSignalsRedisCooldownState,
+      ...options,
+    },
+  );
+}
+
+export async function releaseHomeTrendingCommentSignalsLock(
+  ownerToken: string,
+  options?: ConventionalRedisCallOptions,
+): Promise<"released" | "not_owner" | "unavailable" | "failed"> {
+  const currentEnv = resolveTrendingEnvironmentName();
+  return releaseConventionalCacheLock(
+    getHomeTrendingCommentSignalsLockKey(currentEnv),
+    ownerToken,
+    options,
   );
 }
 
@@ -9224,6 +9378,447 @@ export async function releaseHomeCacheLock(
     return false;
   }
 }
+
+// =============================================================================
+// Public Comments & Comment Updates Redis Cache (Anonymous Only)
+// =============================================================================
+
+export const COMMENTS_PUBLIC_LIST_REDIS_TTL_SEC = 60;
+export const COMMENTS_PUBLIC_UPDATES_REDIS_TTL_SEC = 15;
+
+const COMMENTS_PUBLIC_LIST_REDIS_KEY_PREFIX = "hikari:comments:public:list:v1:";
+const COMMENTS_PUBLIC_UPDATES_REDIS_KEY_PREFIX = "hikari:comments:public:updates:v1:";
+
+const defaultCommentsPublicRedisCooldownState: ConventionalRedisCooldownState = {
+  cooldownUntil: 0,
+};
+
+export function createCommentsPublicRedisCooldownState(): ConventionalRedisCooldownState {
+  return { cooldownUntil: 0 };
+}
+
+export function resetCommentsPublicRedisCooldown(): void {
+  defaultCommentsPublicRedisCooldownState.cooldownUntil = 0;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  const hi = Math.floor(bitLen / 0x100000000);
+  const lo = bitLen >>> 0;
+  view.setUint32(paddedLen - 8, hi, false);
+  view.setUint32(paddedLen - 4, lo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+export interface PublicCommentItem {
+  id: string;
+  animeId: string;
+  episodeId: string;
+  content: string;
+  imageUrl: string | null;
+  parentId: string | null;
+  isSpoiler: boolean;
+  createdAt: string;
+  updatedAt: string;
+  userId: string;
+  userName: string;
+  userImage: string | null;
+  userNick: string | null;
+  likes: number;
+  dislikes: number;
+  liked: false;
+  disliked: false;
+  userReaction: null;
+}
+
+export interface PublicCommentsListPayload {
+  comments: PublicCommentItem[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  totalCount: number;
+  totalRoots: number;
+  targetFound: boolean;
+  currentUserId: null;
+  isAdmin: false;
+  currentUserBan: null;
+  serverTime: string;
+}
+
+export interface PublicCommentsListCacheKeyParams {
+  animeId: string;
+  episodeId: string | null;
+  limit: number;
+  sortBy: "recent" | "oldest" | "highlight";
+  cursor: {
+    v: 1;
+    sortBy: "recent" | "oldest";
+    createdAt: string;
+    id: string;
+  } | null;
+  targetCommentId: string | null;
+}
+
+export interface PublicCommentUpdateItem {
+  id: string;
+  parentId: string | null;
+  userId: string;
+  createdAt: string;
+}
+
+export interface PublicCommentUpdatesPayload {
+  items: PublicCommentUpdateItem[];
+  serverTime: string;
+  comments?: PublicCommentItem[];
+  totalCount?: number;
+  totalRoots?: number;
+}
+
+export interface PublicCommentUpdatesCacheKeyParams {
+  animeId: string;
+  episodeId: string;
+  since: string;
+  includeComments: boolean;
+}
+
+export function buildCommentsRoomVersionKey(
+  animeId: string,
+  episodeId?: string | null,
+): string {
+  const cleanAnime = animeId.trim();
+  const cleanEp = episodeId?.trim() || "anime";
+  return `${ROOM_VER_REDIS_KEY_PREFIX}${cleanAnime}:${cleanEp}`;
+}
+
+export function buildPublicCommentsListRedisKey(
+  params: PublicCommentsListCacheKeyParams,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const canonical = JSON.stringify([
+    params.animeId.trim(),
+    params.episodeId ? params.episodeId.trim() : null,
+    params.limit,
+    params.sortBy,
+    params.cursor
+      ? [
+          params.cursor.v,
+          params.cursor.sortBy,
+          params.cursor.createdAt.trim(),
+          params.cursor.id.trim(),
+        ]
+      : null,
+    params.targetCommentId ? params.targetCommentId.trim() : null,
+  ]);
+  return `${COMMENTS_PUBLIC_LIST_REDIS_KEY_PREFIX}${env}:${activeSource}:${sha256Hex(canonical)}`;
+}
+
+export function buildPublicCommentUpdatesRedisKey(
+  params: PublicCommentUpdatesCacheKeyParams,
+  sourceScope?: RedisCatalogReadSource,
+): string {
+  const env = resolveHeroEnvironmentName();
+  const activeSource = getActiveRedisCatalogSource(sourceScope);
+  const canonical = JSON.stringify([
+    params.animeId.trim(),
+    params.episodeId.trim() || "anime",
+    params.since.trim(),
+    Boolean(params.includeComments),
+  ]);
+  return `${COMMENTS_PUBLIC_UPDATES_REDIS_KEY_PREFIX}${env}:${activeSource}:${sha256Hex(canonical)}`;
+}
+
+export function isValidPublicCommentItem(raw: unknown): raw is PublicCommentItem {
+  if (!raw || typeof raw !== "object") return false;
+  const c = raw as Record<string, unknown>;
+  return (
+    typeof c.id === "string" &&
+    c.id.length > 0 &&
+    typeof c.animeId === "string" &&
+    c.animeId.length > 0 &&
+    typeof c.episodeId === "string" &&
+    c.episodeId.length > 0 &&
+    typeof c.content === "string" &&
+    (c.imageUrl === null || typeof c.imageUrl === "string") &&
+    (c.parentId === null || typeof c.parentId === "string") &&
+    typeof c.isSpoiler === "boolean" &&
+    typeof c.createdAt === "string" &&
+    c.createdAt.length > 0 &&
+    typeof c.updatedAt === "string" &&
+    c.updatedAt.length > 0 &&
+    typeof c.userId === "string" &&
+    c.userId.length > 0 &&
+    typeof c.userName === "string" &&
+    (c.userImage === null || typeof c.userImage === "string") &&
+    (c.userNick === null || typeof c.userNick === "string") &&
+    typeof c.likes === "number" &&
+    Number.isFinite(c.likes) &&
+    c.likes >= 0 &&
+    typeof c.dislikes === "number" &&
+    Number.isFinite(c.dislikes) &&
+    c.dislikes >= 0 &&
+    c.liked === false &&
+    c.disliked === false &&
+    c.userReaction === null
+  );
+}
+
+export function isValidPublicCommentsListPayload(
+  raw: unknown,
+): raw is PublicCommentsListPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const p = raw as Record<string, unknown>;
+  if (
+    p.currentUserId !== null ||
+    p.isAdmin !== false ||
+    p.currentUserBan !== null ||
+    typeof p.hasMore !== "boolean" ||
+    typeof p.targetFound !== "boolean" ||
+    typeof p.totalCount !== "number" ||
+    !Number.isInteger(p.totalCount) ||
+    p.totalCount < 0 ||
+    typeof p.totalRoots !== "number" ||
+    !Number.isInteger(p.totalRoots) ||
+    p.totalRoots < 0 ||
+    (p.nextCursor !== null &&
+      (typeof p.nextCursor !== "string" || p.nextCursor.length === 0)) ||
+    typeof p.serverTime !== "string" ||
+    p.serverTime.length === 0 ||
+    !Array.isArray(p.comments)
+  ) {
+    return false;
+  }
+  return p.comments.every((item) => isValidPublicCommentItem(item));
+}
+
+function isValidPublicCommentUpdateItem(
+  raw: unknown,
+): raw is PublicCommentUpdateItem {
+  if (!raw || typeof raw !== "object") return false;
+  const item = raw as Record<string, unknown>;
+  return (
+    typeof item.id === "string" &&
+    item.id.length > 0 &&
+    (item.parentId === null || typeof item.parentId === "string") &&
+    typeof item.userId === "string" &&
+    item.userId.length > 0 &&
+    typeof item.createdAt === "string" &&
+    item.createdAt.length > 0
+  );
+}
+
+export function isValidPublicCommentUpdatesPayload(
+  raw: unknown,
+  expectIncludeComments: boolean,
+): raw is PublicCommentUpdatesPayload {
+  if (!raw || typeof raw !== "object") return false;
+  const p = raw as Record<string, unknown>;
+  if (
+    "typing" in p ||
+    !Array.isArray(p.items) ||
+    typeof p.serverTime !== "string" ||
+    p.serverTime.length === 0 ||
+    !p.items.every((item) => isValidPublicCommentUpdateItem(item))
+  ) {
+    return false;
+  }
+
+  if (expectIncludeComments) {
+    if (
+      !Array.isArray(p.comments) ||
+      !p.comments.every((c) => isValidPublicCommentItem(c)) ||
+      typeof p.totalCount !== "number" ||
+      !Number.isInteger(p.totalCount) ||
+      p.totalCount < 0 ||
+      typeof p.totalRoots !== "number" ||
+      !Number.isInteger(p.totalRoots) ||
+      p.totalRoots < 0
+    ) {
+      return false;
+    }
+  } else if (
+    p.comments !== undefined ||
+    p.totalCount !== undefined ||
+    p.totalRoots !== undefined
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+export async function getRedisPublicCommentsListWithFence(
+  params: PublicCommentsListCacheKeyParams,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<PublicCommentsListPayload>> {
+  const valueKey = buildPublicCommentsListRedisKey(params, options?.sourceScope);
+  const genKey = buildCommentsRoomVersionKey(params.animeId, params.episodeId);
+  return getRedisConventionalEnvelopeWithFence<PublicCommentsListPayload>(
+    valueKey,
+    genKey,
+    isValidPublicCommentsListPayload,
+    {
+      ...options,
+      cooldownState:
+        options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
+    },
+  );
+}
+
+export async function setRedisPublicCommentsListWithFence(
+  params: PublicCommentsListCacheKeyParams,
+  payload: PublicCommentsListPayload,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  const valueKey = buildPublicCommentsListRedisKey(params, options?.sourceScope);
+  const genKey = buildCommentsRoomVersionKey(params.animeId, params.episodeId);
+  return setRedisConventionalEnvelopeWithFence<PublicCommentsListPayload>(
+    valueKey,
+    genKey,
+    payload,
+    COMMENTS_PUBLIC_LIST_REDIS_TTL_SEC,
+    expectedGens,
+    isValidPublicCommentsListPayload,
+    {
+      ...options,
+      cooldownState:
+        options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
+    },
+  );
+}
+
+export async function getRedisPublicCommentUpdatesWithFence(
+  params: PublicCommentUpdatesCacheKeyParams,
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisReadResult<PublicCommentUpdatesPayload>> {
+  const valueKey = buildPublicCommentUpdatesRedisKey(
+    params,
+    options?.sourceScope,
+  );
+  const genKey = buildCommentsRoomVersionKey(params.animeId, params.episodeId);
+  return getRedisConventionalEnvelopeWithFence<PublicCommentUpdatesPayload>(
+    valueKey,
+    genKey,
+    (raw): raw is PublicCommentUpdatesPayload =>
+      isValidPublicCommentUpdatesPayload(raw, params.includeComments),
+    {
+      ...options,
+      cooldownState:
+        options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
+    },
+  );
+}
+
+export async function setRedisPublicCommentUpdatesWithFence(
+  params: PublicCommentUpdatesCacheKeyParams,
+  payload: PublicCommentUpdatesPayload,
+  expectedGens: string[],
+  options?: ConventionalRedisCallOptions,
+): Promise<ConventionalRedisWriteStatus> {
+  const valueKey = buildPublicCommentUpdatesRedisKey(
+    params,
+    options?.sourceScope,
+  );
+  const genKey = buildCommentsRoomVersionKey(params.animeId, params.episodeId);
+  return setRedisConventionalEnvelopeWithFence<PublicCommentUpdatesPayload>(
+    valueKey,
+    genKey,
+    payload,
+    COMMENTS_PUBLIC_UPDATES_REDIS_TTL_SEC,
+    expectedGens,
+    (raw): raw is PublicCommentUpdatesPayload =>
+      isValidPublicCommentUpdatesPayload(raw, params.includeComments),
+    {
+      ...options,
+      cooldownState:
+        options?.cooldownState ?? defaultCommentsPublicRedisCooldownState,
+    },
+  );
+}
+
 
 
 

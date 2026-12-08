@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import {
@@ -15,16 +15,21 @@ import {
   hasEpisodePlayableSource,
 } from "@/lib/published-episodes";
 import {
+  acquireHomeTrendingCommentSignalsLock,
   emitCacheDiagnostic,
   getRedisHomeCalendarSignalsWithFence,
   getRedisHomeTrendingAudienceSignalsWithFence,
   getRedisHomeTrendingCatalogCandidatesWithFence,
+  getRedisHomeTrendingCommentSignalsWithFence,
   getRedisHomeTrendingWithFence,
   HOME_TRENDING_PAYLOAD_VERSION,
   invalidateRedisHomeCalendarSignals,
   invalidateRedisHomeTrending,
   invalidateRedisHomeTrendingAudienceSignals,
   invalidateRedisHomeTrendingCatalogCandidates,
+  invalidateRedisHomeTrendingCommentSignals,
+  releaseHomeTrendingCommentSignalsLock,
+  resetHomeTrendingCommentSignalsRedisCooldown,
   resolveRedisReadDiagnosticStatus,
   resolveTrendingEnvironmentName,
   scheduleRedisBackgroundWrite,
@@ -32,10 +37,12 @@ import {
   setRedisHomeTrending,
   setRedisHomeTrendingAudienceSignals,
   setRedisHomeTrendingCatalogCandidates,
+  setRedisHomeTrendingCommentSignals,
   type HomeCalendarSignalEntry,
   type HomeCalendarSignalsPayload,
   type HomeTrendingAudienceSignalsPayload,
   type HomeTrendingCatalogCandidatesPayload,
+  type HomeTrendingCommentSignalsPayload,
   type HomeTrendingPayload,
   type PublicTrendingCatalogCandidateCacheRow,
   type RedisEvalClient,
@@ -43,6 +50,7 @@ import {
   type RedisInvalidationResult,
   type RedisScopedWriteStatus,
   type SanitizedTrendingAudienceSignal,
+  type SanitizedTrendingCommentSignal,
 } from "@/lib/redis";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -999,6 +1007,7 @@ export function buildHomeTrendingPayload(
 }
 
 const AUDIENCE_SIGNALS_RAM_TTL_MS = 90 * 1000; // 90 segundos
+const COMMENT_SIGNALS_RAM_TTL_MS = 5 * 60 * 1000; // 5 minutos (L2 Redis TTL é 60 minutos)
 const AUDIENCE_INVALIDATE_DEBOUNCE_MS = 20 * 1000; // evita tempestade em heartbeats contínuos
 const CALENDAR_SIGNALS_RAM_TTL_MS = 2 * 60 * 1000; // 2 minutos
 
@@ -1007,6 +1016,26 @@ export interface ResolvedHomeCalendarSignals {
   dayKey: string;
   entries: HomeCalendarSignalEntry[];
   byAnimeId: Map<string, HomeCalendarSignalEntry>;
+}
+
+export interface ResolvedHomeTrendingCommentSignals {
+  ok: boolean;
+  status: "l1_hit" | "hit" | "miss" | "unavailable" | "failed";
+  signals: TrendingUserAnimeSignalRow[];
+  recentAnimeIds: string[];
+}
+
+export interface RefreshHomeTrendingCommentSignalsResult {
+  ok: boolean;
+  status:
+    | "refreshed"
+    | "reused_cache"
+    | "lock_busy"
+    | "redis_unavailable"
+    | "db_unavailable"
+    | "failed";
+  signals: TrendingUserAnimeSignalRow[];
+  recentAnimeIds: string[];
 }
 
 const ramTrendingPayloadBySource = new Map<
@@ -1037,6 +1066,17 @@ let audienceSignalsInFlight: Promise<{
 }> | null = null;
 let audienceSignalsEpoch = 0;
 let lastAudienceInvalidationAt = 0;
+
+let ramCommentSignals: {
+  signals: TrendingUserAnimeSignalRow[];
+  recentAnimeIds: string[];
+  timestamp: number;
+} | null = null;
+let commentSignalsReadInFlight: Promise<ResolvedHomeTrendingCommentSignals> | null =
+  null;
+let commentSignalsRefreshInFlight: Promise<RefreshHomeTrendingCommentSignalsResult> | null =
+  null;
+let commentSignalsEpoch = 0;
 
 let ramCalendarSignals: {
   dayKey: string;
@@ -1080,6 +1120,20 @@ export function invalidateHomeTrendingAudienceLocalCache(): void {
   audienceSignalsEpoch += 1;
   ramAudienceSignals = null;
   audienceSignalsInFlight = null;
+}
+
+export function invalidateHomeTrendingCommentSignalsLocalCache(): void {
+  commentSignalsEpoch += 1;
+  ramCommentSignals = null;
+  commentSignalsReadInFlight = null;
+  commentSignalsRefreshInFlight = null;
+}
+
+export async function invalidateHomeTrendingCommentSignalsCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  invalidateHomeTrendingCommentSignalsLocalCache();
+  return invalidateRedisHomeTrendingCommentSignals(redisOverride);
 }
 
 export function invalidateHomeTrendingAudienceSignalsCache(options?: {
@@ -1288,14 +1342,353 @@ export function resetHomeTrendingTestState(): void {
   ramAudienceSignals = null;
   audienceSignalsInFlight = null;
   lastAudienceInvalidationAt = 0;
+  commentSignalsEpoch = 0;
+  ramCommentSignals = null;
+  commentSignalsReadInFlight = null;
+  commentSignalsRefreshInFlight = null;
+  resetHomeTrendingCommentSignalsRedisCooldown();
   calendarSignalsEpoch = 0;
   ramCalendarSignals = null;
   calendarSignalsInFlight = null;
 }
 
+function sanitizeCommentSignalsForRedis(
+  rows: readonly TrendingUserAnimeSignalRow[],
+): SanitizedTrendingCommentSignal[] {
+  const dedup = new Map<string, SanitizedTrendingCommentSignal>();
+  for (const row of rows) {
+    const rawUser = typeof row?.userId === "string" ? row.userId.trim() : "";
+    const cleanAnime = typeof row?.animeId === "string" ? row.animeId.trim() : "";
+    if (!rawUser || !cleanAnime) continue;
+
+    const c = toTrendingTimestampMs(row.commentAt);
+    if (c <= 0) continue;
+
+    const u = hashAudienceUserDiscriminator(rawUser);
+    const key = `${u}\u0000${cleanAnime}`;
+    const prev = dedup.get(key);
+    if (prev) {
+      if (c > prev.c) prev.c = c;
+    } else {
+      dedup.set(key, { u, a: cleanAnime, c });
+    }
+  }
+  return Array.from(dedup.values());
+}
+
+function hydrateCommentSignalsFromRedis(
+  payload: HomeTrendingCommentSignalsPayload,
+): { signals: TrendingUserAnimeSignalRow[]; recentAnimeIds: string[] } {
+  const signals: TrendingUserAnimeSignalRow[] = [];
+  const animeIdSet = new Set<string>();
+  for (const sig of payload.signals) {
+    if (!sig || typeof sig.u !== "string" || typeof sig.a !== "string") continue;
+    const c = typeof sig.c === "number" && Number.isFinite(sig.c) && sig.c > 0 ? sig.c : 0;
+    if (c <= 0) continue;
+    const cleanAnime = sig.a.trim();
+    if (!cleanAnime) continue;
+    animeIdSet.add(cleanAnime);
+    signals.push({
+      userId: sig.u,
+      animeId: cleanAnime,
+      playbackAt: null,
+      progressAt: null,
+      commentAt: c,
+    });
+  }
+  return {
+    signals,
+    recentAnimeIds: Array.from(animeIdSet),
+  };
+}
+
+function mergeAudienceAndCommentSignals(
+  audienceSignals: readonly TrendingUserAnimeSignalRow[],
+  commentSignals: readonly TrendingUserAnimeSignalRow[],
+): TrendingUserAnimeSignalRow[] {
+  if (commentSignals.length === 0) {
+    return audienceSignals.slice();
+  }
+  const merged = new Map<string, TrendingUserAnimeSignalRow>();
+  for (const row of audienceSignals) {
+    const key = `${row.userId}\u0000${row.animeId}`;
+    merged.set(key, { ...row });
+  }
+  for (const row of commentSignals) {
+    const key = `${row.userId}\u0000${row.animeId}`;
+    const existing = merged.get(key);
+    if (existing) {
+      const existingMs = toTrendingTimestampMs(existing.commentAt);
+      const nextMs = toTrendingTimestampMs(row.commentAt);
+      if (nextMs > existingMs) {
+        existing.commentAt = row.commentAt;
+      }
+    } else {
+      merged.set(key, { ...row });
+    }
+  }
+  return Array.from(merged.values());
+}
+
+export async function getTrendingCommentSignalsFromCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+  skipRamCache?: boolean;
+}): Promise<ResolvedHomeTrendingCommentSignals> {
+  const useRamCache =
+    !options?.skipRamCache && options?.redisOverride === undefined;
+  const nowRealMs = Date.now();
+
+  if (
+    useRamCache &&
+    ramCommentSignals &&
+    nowRealMs - ramCommentSignals.timestamp < COMMENT_SIGNALS_RAM_TTL_MS
+  ) {
+    return {
+      ok: true,
+      status: "l1_hit",
+      signals: ramCommentSignals.signals,
+      recentAnimeIds: ramCommentSignals.recentAnimeIds,
+    };
+  }
+
+  if (useRamCache && commentSignalsReadInFlight) {
+    return commentSignalsReadInFlight;
+  }
+
+  const requestCommentEpoch = commentSignalsEpoch;
+
+  const runner = (async (): Promise<ResolvedHomeTrendingCommentSignals> => {
+    try {
+      const redisRead = await getRedisHomeTrendingCommentSignalsWithFence(
+        options?.redisOverride,
+      );
+      if (redisRead.status === "hit" && redisRead.payload) {
+        const hydrated = hydrateCommentSignalsFromRedis(redisRead.payload);
+        if (useRamCache && requestCommentEpoch === commentSignalsEpoch) {
+          ramCommentSignals = {
+            signals: hydrated.signals,
+            recentAnimeIds: hydrated.recentAnimeIds,
+            timestamp: Date.now(),
+          };
+        }
+        return {
+          ok: true,
+          status: "hit",
+          signals: hydrated.signals,
+          recentAnimeIds: hydrated.recentAnimeIds,
+        };
+      }
+      return {
+        ok: false,
+        status: redisRead.status === "miss" ? "miss" : redisRead.status,
+        signals: [],
+        recentAnimeIds: [],
+      };
+    } catch (err) {
+      console.warn(
+        "[home-trending] Falha segura ao ler cache independente de sinais de comentário:",
+        err instanceof Error ? err.message : err,
+      );
+      return {
+        ok: false,
+        status: "failed",
+        signals: [],
+        recentAnimeIds: [],
+      };
+    }
+  })();
+
+  if (!useRamCache) {
+    return runner;
+  }
+
+  commentSignalsReadInFlight = runner;
+  try {
+    return await runner;
+  } finally {
+    if (commentSignalsReadInFlight === runner) {
+      commentSignalsReadInFlight = null;
+    }
+  }
+}
+
+export async function refreshHomeTrendingCommentSignalsCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+  commentsSqlOverride?: Sql;
+  nowMs?: number;
+  force?: boolean;
+  lockTtlSec?: number;
+}): Promise<RefreshHomeTrendingCommentSignalsResult> {
+  const hasCustomOverride = Boolean(
+    options?.redisOverride !== undefined || options?.commentsSqlOverride,
+  );
+
+  if (!hasCustomOverride && commentSignalsRefreshInFlight) {
+    return commentSignalsRefreshInFlight;
+  }
+
+  const requestCommentEpoch = commentSignalsEpoch;
+
+  const runner = (async (): Promise<RefreshHomeTrendingCommentSignalsResult> => {
+    if (!options?.force) {
+      const cached = await getTrendingCommentSignalsFromCache({
+        redisOverride: options?.redisOverride,
+      });
+      if (cached.ok) {
+        return {
+          ok: true,
+          status: "reused_cache",
+          signals: cached.signals,
+          recentAnimeIds: cached.recentAnimeIds,
+        };
+      }
+    }
+
+    const ownerToken = randomUUID();
+    const lockRes = await acquireHomeTrendingCommentSignalsLock(
+      ownerToken,
+      options?.lockTtlSec ?? 30,
+      { redisOverride: options?.redisOverride },
+    );
+
+    if (lockRes.status === "unavailable") {
+      return {
+        ok: false,
+        status: "redis_unavailable",
+        signals: [],
+        recentAnimeIds: [],
+      };
+    }
+
+    if (lockRes.status === "busy" || lockRes.status === "cooldown") {
+      return {
+        ok: false,
+        status: "lock_busy",
+        signals: [],
+        recentAnimeIds: [],
+      };
+    }
+
+    if (!lockRes.acquired) {
+      return {
+        ok: false,
+        status: "failed",
+        signals: [],
+        recentAnimeIds: [],
+      };
+    }
+
+    try {
+      const commentsSql =
+        options?.commentsSqlOverride ??
+        (readCommentsDatabaseUrl() ? await getCommentsSql() : null);
+      if (!commentsSql) {
+        return {
+          ok: false,
+          status: "db_unavailable",
+          signals: [],
+          recentAnimeIds: [],
+        };
+      }
+
+      const rows = await commentsSql.query<{
+        userId: string;
+        animeId: string;
+        commentAt: Date | string | null;
+      }>(
+        `SELECT
+           c."userId",
+           c."animeId",
+           MAX(c."createdAt") AS "commentAt"
+         FROM "comment" c
+         WHERE c."createdAt" >= NOW() - INTERVAL '30 days'
+         GROUP BY c."userId", c."animeId";`,
+      );
+
+      const rawSignals: TrendingUserAnimeSignalRow[] = (rows ?? []).map((r) => ({
+        userId: r.userId,
+        animeId: r.animeId,
+        playbackAt: null,
+        progressAt: null,
+        commentAt: r.commentAt ?? null,
+      }));
+      const sanitized = sanitizeCommentSignalsForRedis(rawSignals);
+      const payload: HomeTrendingCommentSignalsPayload = {
+        v: 1,
+        env: resolveTrendingEnvironmentName(),
+        generatedAt: options?.nowMs ?? Date.now(),
+        windowDays: TRENDING_AUDIENCE_WINDOW_DAYS,
+        signals: sanitized,
+      };
+      const hydrated = hydrateCommentSignalsFromRedis(payload);
+
+      if (requestCommentEpoch === commentSignalsEpoch) {
+        const writeStatus = await setRedisHomeTrendingCommentSignals(
+          payload,
+          lockRes.generations[0] ?? "0",
+          options?.redisOverride,
+        );
+        if (writeStatus !== "inserted") {
+          return {
+            ok: false,
+            status: "failed",
+            signals: [],
+            recentAnimeIds: [],
+          };
+        }
+        if (options?.redisOverride === undefined) {
+          ramCommentSignals = {
+            signals: hydrated.signals,
+            recentAnimeIds: hydrated.recentAnimeIds,
+            timestamp: Date.now(),
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        status: "refreshed",
+        signals: hydrated.signals,
+        recentAnimeIds: hydrated.recentAnimeIds,
+      };
+    } catch (err) {
+      console.warn(
+        "[home-trending] Falha segura ao atualizar cache independente de sinais de comentário:",
+        err instanceof Error ? err.message : err,
+      );
+      return {
+        ok: false,
+        status: "failed",
+        signals: [],
+        recentAnimeIds: [],
+      };
+    } finally {
+      await releaseHomeTrendingCommentSignalsLock(ownerToken, {
+        redisOverride: options?.redisOverride,
+      });
+    }
+  })();
+
+  if (hasCustomOverride) {
+    return runner;
+  }
+
+  commentSignalsRefreshInFlight = runner;
+  try {
+    return await runner;
+  } finally {
+    if (commentSignalsRefreshInFlight === runner) {
+      commentSignalsRefreshInFlight = null;
+    }
+  }
+}
+
 async function queryTrendingCatalogCandidatesFromNeon(
   sqlOverride?: Sql,
-  commentsSqlOverride?: Sql,
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+    recentCommentAnimeIds?: readonly string[];
+  },
 ): Promise<TrendingCatalogAnimeCandidateRow[]> {
   const sql = sqlOverride ?? (await getSql());
   const todayRange = getTodayRangeSaoPaulo();
@@ -1304,24 +1697,15 @@ async function queryTrendingCatalogCandidatesFromNeon(
   const weekEndSec = todayRange.endTimestamp + 6 * 86400;
   const currentSeason = currentAnimeSeason();
 
-  const recentCommentAnimeIds: string[] = await (async () => {
-    try {
-      const commentsSql =
-        commentsSqlOverride ??
-        (readCommentsDatabaseUrl() ? await getCommentsSql() : null);
-      if (!commentsSql) return [];
-      const rows = await commentsSql.query<{ animeId: string }>(
-        `SELECT DISTINCT c."animeId"
-         FROM "comment" c
-         WHERE c."createdAt" >= NOW() - INTERVAL '30 days';`,
-      );
-      return Array.from(
-        new Set((rows ?? []).map((r) => r.animeId).filter(Boolean)),
-      );
-    } catch {
-      return [];
-    }
-  })();
+  const recentCommentAnimeIds: string[] = Array.isArray(
+    options?.recentCommentAnimeIds,
+  )
+    ? Array.from(new Set(options.recentCommentAnimeIds.filter(Boolean)))
+    : (
+        await getTrendingCommentSignalsFromCache({
+          redisOverride: options?.redisOverride,
+        })
+      ).recentAnimeIds;
 
   const buildQuery = (includeVisibilityCols: boolean) =>
     `WITH ep_stats AS (
@@ -1567,11 +1951,10 @@ function hydrateAudienceSignalsFromRedis(
 
 async function queryTrendingAudienceSignalsFromNeonWithStatus(
   sqlOverride?: Sql,
-  commentsSqlOverride?: Sql,
 ): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
   try {
     const sql = sqlOverride ?? (await getSql());
-    const corePromise = sql.query<TrendingUserAnimeSignalRow>(
+    const coreRows = await sql.query<TrendingUserAnimeSignalRow>(
       `WITH raw_signals AS (
          SELECT
            w."userId",
@@ -1607,59 +1990,7 @@ async function queryTrendingAudienceSignalsFromNeonWithStatus(
        GROUP BY "userId", "animeId";`,
     );
 
-    const commentsPromise = (async (): Promise<TrendingUserAnimeSignalRow[]> => {
-      try {
-        const commentsSql =
-          commentsSqlOverride ??
-          (readCommentsDatabaseUrl() ? await getCommentsSql() : null);
-        if (!commentsSql) return [];
-        const rows = await commentsSql.query<{
-          userId: string;
-          animeId: string;
-          commentAt: Date | string | null;
-        }>(
-          `SELECT
-             c."userId",
-             c."animeId",
-             MAX(c."createdAt") AS "commentAt"
-           FROM "comment" c
-           WHERE c."createdAt" >= NOW() - INTERVAL '30 days'
-           GROUP BY c."userId", c."animeId";`,
-        );
-        return (rows ?? []).map((r) => ({
-          userId: r.userId,
-          animeId: r.animeId,
-          playbackAt: null,
-          progressAt: null,
-          commentAt: r.commentAt ?? null,
-        }));
-      } catch (commentErr) {
-        console.warn(
-          "[home-trending] Falha segura ao consultar sinais de comentário no COMMENTS DB:",
-          commentErr instanceof Error ? commentErr.message : commentErr,
-        );
-        return [];
-      }
-    })();
-
-    const [coreRows, commentRows] = await Promise.all([corePromise, commentsPromise]);
-
-    const merged = new Map<string, TrendingUserAnimeSignalRow>();
-    for (const row of coreRows ?? []) {
-      const key = `${row.userId}\u0000${row.animeId}`;
-      merged.set(key, { ...row });
-    }
-    for (const row of commentRows) {
-      const key = `${row.userId}\u0000${row.animeId}`;
-      const existing = merged.get(key);
-      if (existing) {
-        existing.commentAt = row.commentAt;
-      } else {
-        merged.set(key, { ...row });
-      }
-    }
-
-    return { ok: true, signals: Array.from(merged.values()) };
+    return { ok: true, signals: Array.isArray(coreRows) ? coreRows : [] };
   } catch (err) {
     console.warn(
       "[home-trending] Falha segura ao consultar sinais de audiência no Neon:",
@@ -1683,8 +2014,15 @@ export async function getTrendingAudienceSignalsWithCache(
     commentsSqlOverride?: Sql;
     queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
     nowMs?: number;
+    commentSignalsOverride?: ResolvedHomeTrendingCommentSignals;
   },
 ): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
+  const commentSignalsPromise = options?.commentSignalsOverride
+    ? Promise.resolve(options.commentSignalsOverride)
+    : getTrendingCommentSignalsFromCache({
+        redisOverride: options?.redisOverride,
+      });
+
   const nowRealMs = Date.now();
   const hasCustomOverride = Boolean(
     options?.queryAudienceSignalsOverride ||
@@ -1692,112 +2030,133 @@ export async function getTrendingAudienceSignalsWithCache(
       options?.commentsSqlOverride,
   );
 
-  if (
-    !hasCustomOverride &&
-    ramAudienceSignals &&
-    nowRealMs - ramAudienceSignals.timestamp < AUDIENCE_SIGNALS_RAM_TTL_MS
-  ) {
-    return { ok: true, signals: ramAudienceSignals.signals };
-  }
-
-  if (!hasCustomOverride && audienceSignalsInFlight) {
-    return audienceSignalsInFlight;
-  }
-
-  const requestAudEpoch = audienceSignalsEpoch;
-
-  const runner = (async (): Promise<{
+  const resolveCoreAudienceSignals = async (): Promise<{
     ok: boolean;
     signals: TrendingUserAnimeSignalRow[];
   }> => {
-    const redisRead = await getRedisHomeTrendingAudienceSignalsWithFence(
-      options?.redisOverride,
-    );
-    if (redisRead.status === "hit" && redisRead.payload) {
-      const hydrated = hydrateAudienceSignalsFromRedis(redisRead.payload);
-      if (!hasCustomOverride && requestAudEpoch === audienceSignalsEpoch) {
-        ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
-      }
-      return { ok: true, signals: hydrated };
+    if (
+      !hasCustomOverride &&
+      ramAudienceSignals &&
+      nowRealMs - ramAudienceSignals.timestamp < AUDIENCE_SIGNALS_RAM_TTL_MS
+    ) {
+      return { ok: true, signals: ramAudienceSignals.signals };
     }
 
-    let rawResult: { ok: boolean; signals: TrendingUserAnimeSignalRow[] };
-    if (options?.queryAudienceSignalsOverride) {
-      try {
-        const overridden = await options.queryAudienceSignalsOverride();
-        rawResult = { ok: true, signals: Array.isArray(overridden) ? overridden : [] };
-      } catch (err) {
-        console.warn(
-          "[home-trending] Falha segura no provedor de sinais de audiência:",
-          err instanceof Error ? err.message : err,
-        );
-        rawResult = { ok: false, signals: [] };
-      }
-    } else {
-      rawResult = await queryTrendingAudienceSignalsFromNeonWithStatus(
-        options?.neonSqlOverride,
-        options?.commentsSqlOverride,
+    if (!hasCustomOverride && audienceSignalsInFlight) {
+      return audienceSignalsInFlight;
+    }
+
+    const requestAudEpoch = audienceSignalsEpoch;
+
+    const runner = (async (): Promise<{
+      ok: boolean;
+      signals: TrendingUserAnimeSignalRow[];
+    }> => {
+      const redisRead = await getRedisHomeTrendingAudienceSignalsWithFence(
+        options?.redisOverride,
       );
-    }
-
-    if (!rawResult.ok) {
-      // Nunca grava erro ou resultado degradado em cache RAM/Redis
-      return { ok: false, signals: [] };
-    }
-
-    const sanitized = sanitizeAudienceSignalsForRedis(rawResult.signals);
-    const hydrated: TrendingUserAnimeSignalRow[] = sanitized.map((sig) => ({
-      userId: sig.u,
-      animeId: sig.a,
-      playbackAt: sig.p ?? null,
-      progressAt: sig.g ?? null,
-      commentAt: sig.c ?? null,
-    }));
-
-    if (requestAudEpoch === audienceSignalsEpoch) {
-      if (!hasCustomOverride) {
-        ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
+      if (redisRead.status === "hit" && redisRead.payload) {
+        const hydrated = hydrateAudienceSignalsFromRedis(redisRead.payload);
+        if (!hasCustomOverride && requestAudEpoch === audienceSignalsEpoch) {
+          ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
+        }
+        return { ok: true, signals: hydrated };
       }
-      const activeFence =
-        redisRead.status === "miss"
-          ? redisRead.fence
-          : redisRead.status === "failed"
-            ? null
-            : redisRead.fence ?? undefined;
-      if (activeFence !== null && activeFence !== undefined) {
-        const payload: HomeTrendingAudienceSignalsPayload = {
-          v: 1,
-          env: resolveTrendingEnvironmentName(),
-          generatedAt: options?.nowMs ?? Date.now(),
-          windowDays: TRENDING_AUDIENCE_WINDOW_DAYS,
-          signals: sanitized,
-        };
-        scheduleRedisBackgroundWrite(
-          setRedisHomeTrendingAudienceSignals(
-            payload,
-            activeFence,
-            options?.redisOverride,
-          ),
-          "setRedisHomeTrendingAudienceSignals",
+
+      let rawResult: { ok: boolean; signals: TrendingUserAnimeSignalRow[] };
+      if (options?.queryAudienceSignalsOverride) {
+        try {
+          const overridden = await options.queryAudienceSignalsOverride();
+          rawResult = {
+            ok: true,
+            signals: Array.isArray(overridden) ? overridden : [],
+          };
+        } catch (err) {
+          console.warn(
+            "[home-trending] Falha segura no provedor de sinais de audiência:",
+            err instanceof Error ? err.message : err,
+          );
+          rawResult = { ok: false, signals: [] };
+        }
+      } else {
+        rawResult = await queryTrendingAudienceSignalsFromNeonWithStatus(
+          options?.neonSqlOverride,
         );
       }
+
+      if (!rawResult.ok) {
+        // Nunca grava erro ou resultado degradado em cache RAM/Redis
+        return { ok: false, signals: [] };
+      }
+
+      const sanitized = sanitizeAudienceSignalsForRedis(rawResult.signals);
+      const hydrated: TrendingUserAnimeSignalRow[] = sanitized.map((sig) => ({
+        userId: sig.u,
+        animeId: sig.a,
+        playbackAt: sig.p ?? null,
+        progressAt: sig.g ?? null,
+        commentAt: sig.c ?? null,
+      }));
+
+      if (requestAudEpoch === audienceSignalsEpoch) {
+        if (!hasCustomOverride) {
+          ramAudienceSignals = { signals: hydrated, timestamp: Date.now() };
+        }
+        const activeFence =
+          redisRead.status === "miss"
+            ? redisRead.fence
+            : redisRead.status === "failed"
+              ? null
+              : redisRead.fence ?? undefined;
+        if (activeFence !== null && activeFence !== undefined) {
+          const payload: HomeTrendingAudienceSignalsPayload = {
+            v: 1,
+            env: resolveTrendingEnvironmentName(),
+            generatedAt: options?.nowMs ?? Date.now(),
+            windowDays: TRENDING_AUDIENCE_WINDOW_DAYS,
+            signals: sanitized,
+          };
+          scheduleRedisBackgroundWrite(
+            setRedisHomeTrendingAudienceSignals(
+              payload,
+              activeFence,
+              options?.redisOverride,
+            ),
+            "setRedisHomeTrendingAudienceSignals",
+          );
+        }
+      }
+
+      return { ok: true, signals: hydrated };
+    })();
+
+    if (hasCustomOverride) {
+      return runner;
     }
 
-    return { ok: true, signals: hydrated };
-  })();
-
-  if (hasCustomOverride) {
-    return runner;
-  }
-
-  audienceSignalsInFlight = runner;
-  try {
-    return await runner;
-  } finally {
-    if (audienceSignalsInFlight === runner) {
-      audienceSignalsInFlight = null;
+    audienceSignalsInFlight = runner;
+    try {
+      return await runner;
+    } finally {
+      if (audienceSignalsInFlight === runner) {
+        audienceSignalsInFlight = null;
+      }
     }
+  };
+
+  const [coreRes, commentRes] = await Promise.all([
+    resolveCoreAudienceSignals(),
+    commentSignalsPromise,
+  ]);
+
+  if (!coreRes.ok) {
+    return { ok: false, signals: [] };
   }
+
+  return {
+    ok: true,
+    signals: mergeAudienceAndCommentSignals(coreRes.signals, commentRes.signals),
+  };
 }
 
 function buildCalendarByAnimeIdMap(
@@ -2359,6 +2718,9 @@ export async function getHomeTrendingPayloadWithDeps(
 
       try {
         if (isDefaultRuntimeDeps && activeSource === "turso") {
+          const commentRes = await getTrendingCommentSignalsFromCache({
+            redisOverride: options?.redisOverride,
+          });
           const [calendarRes, audienceRes, badgesRes] = await Promise.all([
             resolveHomeCalendarSignalsWithCache(nowMs, {
               redisOverride: options?.redisOverride,
@@ -2371,6 +2733,7 @@ export async function getHomeTrendingPayloadWithDeps(
               commentsSqlOverride: options?.commentsSqlOverride,
               queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
               nowMs,
+              commentSignalsOverride: commentRes,
             }),
             deps.queryBadges().catch(() => ({
               byId: new Map(),
@@ -2402,21 +2765,28 @@ export async function getHomeTrendingPayloadWithDeps(
             usedTursoSchemaFallback = true;
             logTursoSchemaFallbackWarning("home_trending", tursoErr);
             catalogRows =
-              deps === defaultHomeTrendingDeps &&
-              (options?.neonSqlOverride || options?.commentsSqlOverride)
+              deps.queryCatalog === defaultHomeTrendingDeps.queryCatalog
                 ? await queryTrendingCatalogCandidatesFromNeon(
                     options?.neonSqlOverride,
-                    options?.commentsSqlOverride,
+                    {
+                      redisOverride: options?.redisOverride,
+                      recentCommentAnimeIds: commentRes.recentAnimeIds,
+                    },
                   )
                 : await deps.queryCatalog();
           }
         } else if (isDefaultRuntimeDeps) {
+          const commentRes = await getTrendingCommentSignalsFromCache({
+            redisOverride: options?.redisOverride,
+          });
           const [catRows, badgesRes, audienceRes] = await Promise.all([
-            deps === defaultHomeTrendingDeps &&
-            (options?.neonSqlOverride || options?.commentsSqlOverride)
+            deps.queryCatalog === defaultHomeTrendingDeps.queryCatalog
               ? queryTrendingCatalogCandidatesFromNeon(
                   options?.neonSqlOverride,
-                  options?.commentsSqlOverride,
+                  {
+                    redisOverride: options?.redisOverride,
+                    recentCommentAnimeIds: commentRes.recentAnimeIds,
+                  },
                 )
               : deps.queryCatalog(),
             deps.queryBadges().catch(() => ({
@@ -2431,6 +2801,7 @@ export async function getHomeTrendingPayloadWithDeps(
               commentsSqlOverride: options?.commentsSqlOverride,
               queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
               nowMs,
+              commentSignalsOverride: commentRes,
             }),
           ]);
           if (!audienceRes.ok) {
