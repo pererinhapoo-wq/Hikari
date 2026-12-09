@@ -1,0 +1,76 @@
+name: Test Turso Staging FTS5 & Backfill (Fase 2.4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging_fts5_tests:
+        description: 'Confirme explicitamente a execução dos testes FTS5 em Staging (true/false)'
+        required: true
+        type: boolean
+        default: false
+      confirmation_passphrase:
+        description: 'Digite exatamente: CONFIRM_STAGING_FTS5_TESTS'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-turso-staging-fts5-live
+  cancel-in-progress: false
+
+jobs:
+  test-staging-fts5:
+    name: Execute Turso Staging FTS5 Functional Validation & Backfill Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify Double Confirmation Inputs
+        env:
+          CONFIRM_TESTS: ${{ inputs.confirm_staging_fts5_tests }}
+          CONFIRMATION_PASSPHRASE: ${{ inputs.confirmation_passphrase }}
+        shell: bash
+        run: |
+          if [[ "$CONFIRM_TESTS" != "true" ]]; then
+            echo "::error::Tests aborted: 'confirm_staging_fts5_tests' must be true."
+            exit 1
+          fi
+          if [[ "$CONFIRMATION_PASSPHRASE" != "CONFIRM_STAGING_FTS5_TESTS" ]]; then
+            echo "::error::Tests aborted: 'confirmation_passphrase' is invalid (expected CONFIRM_STAGING_FTS5_TESTS)."
+            exit 1
+          fi
+          echo "::notice::Double confirmation verified."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required Secrets Presence
+        env:
+          TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
+          TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$TURSO_DATABASE_URL_STAGING" ]]; then echo "::error::TURSO_DATABASE_URL_STAGING secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_AUTH_TOKEN_STAGING" ]]; then echo "::error::TURSO_AUTH_TOKEN_STAGING secret is missing."; missing=1; fi
+          if [[ $missing -eq 1 ]]; then exit 1; fi
+          echo "::notice::All required staging secrets present."
+
+      - name: Run Turso Staging FTS5 Functional Validation & Backfill Test Suite
+        env:
+          TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
+          TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          NODE_ENV: 'production'
+          VERCEL_ENV: 'preview'
+        run: npx tsx scripts/validate-turso-staging-fts5.ts
