@@ -2545,4 +2545,88 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
   assert.equal(rerunRes.alreadyUpToDate, true);
 });
 
+test("28. SQL visibility CTE prevents limit truncation when blocked/CN/duplicate_of_id->CN rows outrank public search matches", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
+  const blockedAnilist = BLOCKED_ANILIST_IDS.values().next().value as number;
+
+  // 1) Insere 12 registros bloqueados com updatedAt mais recente que os públicos (testa safeLimit = 5:
+  // sem SQL visibility CTE, LIMIT 5*2=10 devolveria 10 bloqueados e truncaria os 5 públicos para 0!)
+  await client.execute({
+    sql: `INSERT INTO "catalog_anime" (
+      "id", "title", "anilistId", "title_norm", "search_blob", "hidden", "country_of_origin", "genres", "updatedAt"
+    ) VALUES ('trunc-cn-base', 'Truncate Query CN Base', 99000, 'truncate query cn base', 'truncate query cn base', 0, 'CN', '[]', '2026-06-20T00:00:00.000Z')`,
+    args: [],
+  });
+
+  for (let i = 1; i <= 11; i += 1) {
+    const id = `trunc-blk-${String(i).padStart(2, "0")}`;
+    const isBlockedAni = i === 1;
+    const isDupCn = i === 2;
+    const isMalBlocked = i === 3;
+    const isKitsuBlocked = i === 4;
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" (
+        "id", "title", "anilistId", "malId", "kitsuId", "title_norm", "search_blob",
+        "hidden", "country_of_origin", "duplicate_of_id", "genres", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '[]', ?)`,
+      args: [
+        id,
+        `Truncate Query Blocked ${i}`,
+        isBlockedAni ? blockedAnilist : 99010 + i,
+        isMalBlocked ? 777001 : null,
+        isKitsuBlocked ? 666001 : null,
+        `truncate query blocked ${i}`,
+        `truncate query blocked ${i}`,
+        i > 4 ? "CN" : "JP",
+        isDupCn ? "trunc-cn-base" : null,
+        `2026-06-${String(20 - i).padStart(2, "0")}T12:00:00.000Z`,
+      ],
+    });
+  }
+
+  // 2) Insere 5 registros públicos com updatedAt mais antigo
+  const expectedPublicIds: string[] = [];
+  for (let i = 1; i <= 5; i += 1) {
+    const id = `trunc-pub-${String(i).padStart(2, "0")}`;
+    expectedPublicIds.push(id);
+    await client.execute({
+      sql: `INSERT INTO "catalog_anime" (
+        "id", "title", "anilistId", "title_norm", "search_blob", "hidden", "country_of_origin", "genres", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, 0, 'JP', '["Action"]', ?)`,
+      args: [
+        id,
+        `Truncate Query Public ${i}`,
+        99500 + i,
+        `truncate query public ${i}`,
+        `truncate query public ${i}`,
+        `2026-05-${String(10 - i).padStart(2, "0")}T12:00:00.000Z`,
+      ],
+    });
+  }
+
+  const visCtx: VisibilityIndexContext = {
+    ...EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    blockedCatalogIds: new Set(["trunc-cn-base"]),
+    blockedAnilistIds: new Set([blockedAnilist]),
+    blockedMalIds: new Set([777001]),
+    blockedKitsuIds: new Set([666001]),
+    countryByCatalogId: new Map([["trunc-cn-base", "CN"]]),
+  };
+
+  for (const mode of ["legacy", "fts5_hybrid"] as const) {
+    const found = await searchTursoCatalogAnimes("truncate query", 5, {
+      clientOverride: client,
+      searchModeOverride: mode,
+      visCtx,
+    });
+    assert.deepEqual(
+      found.map((item) => item.id),
+      expectedPublicIds,
+      `Expected full 5 public items without blocked-row truncation in mode=${mode}`,
+    );
+  }
+});
+
+
 

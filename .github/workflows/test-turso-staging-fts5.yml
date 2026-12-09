@@ -60,6 +60,7 @@ jobs:
         env:
           TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
           TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          TURSO_STAGING_EXPECTED_HOST: ${{ vars.TURSO_STAGING_EXPECTED_HOST != '' && vars.TURSO_STAGING_EXPECTED_HOST || secrets.TURSO_STAGING_EXPECTED_HOST }}
         shell: bash
         run: |
           missing=0
@@ -71,12 +72,17 @@ jobs:
             echo "::error::TURSO_AUTH_TOKEN_STAGING is missing."
             missing=1
           fi
+          if [[ -z "$TURSO_STAGING_EXPECTED_HOST" ]]; then
+            echo "::error::TURSO_STAGING_EXPECTED_HOST is missing."
+            missing=1
+          fi
           if [[ "$missing" -eq 1 ]]; then exit 1; fi
 
       - name: Run Staging FTS5 Validation
         env:
           TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
           TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          TURSO_STAGING_EXPECTED_HOST: ${{ vars.TURSO_STAGING_EXPECTED_HOST != '' && vars.TURSO_STAGING_EXPECTED_HOST || secrets.TURSO_STAGING_EXPECTED_HOST }}
           NODE_ENV: production
           VERCEL_ENV: preview
         run: npx tsx scripts/validate-turso-staging-fts5.ts

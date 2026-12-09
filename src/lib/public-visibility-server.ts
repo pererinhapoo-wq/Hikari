@@ -501,7 +501,7 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
   catalogRows: VisibilityDbCatalogRow[];
   aliasRows: VisibilityDbAliasRow[];
 }> {
-  let catalogRows: VisibilityDbCatalogRow[] = [];
+  let catalogRows: VisibilityDbCatalogRow[];
   try {
     catalogRows = await sql.query<VisibilityDbCatalogRow>(
       `SELECT
@@ -532,7 +532,7 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
     }
   }
 
-  let aliasRows: VisibilityDbAliasRow[] = [];
+  let aliasRows: VisibilityDbAliasRow[];
   try {
     aliasRows = await sql.query<VisibilityDbAliasRow>(
       `SELECT
@@ -556,6 +556,7 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
 export interface PublicVisibilityServerOptions {
   redisOverride?: RedisEvalClient | null;
   sourceOverride?: CatalogReadSource;
+  bypassCache?: boolean;
   queryRows?: () => Promise<{
     catalogRows: VisibilityDbCatalogRow[];
     aliasRows: VisibilityDbAliasRow[];
@@ -586,9 +587,11 @@ export async function getServerPublicVisibilityContext(
   }
 
   const activeSource = options?.sourceOverride ?? getConfiguredCatalogReadSource();
+  const bypassCache = Boolean(options?.bypassCache);
   const now = Date.now();
   const l1TtlMs = getPublicVisibilityL1TtlMs();
   if (
+    !bypassCache &&
     cachedVisibilityContext &&
     cachedVisibilityContext.source === activeSource &&
     now - cachedVisibilityContext.timestamp < l1TtlMs
@@ -600,7 +603,9 @@ export async function getServerPublicVisibilityContext(
     return cachedVisibilityContext.ctx;
   }
 
-  const existingInFlight = inFlightVisibilityBySource.get(activeSource);
+  const existingInFlight = !bypassCache
+    ? inFlightVisibilityBySource.get(activeSource)
+    : undefined;
   if (existingInFlight) {
     return existingInFlight;
   }
@@ -612,11 +617,13 @@ export async function getServerPublicVisibilityContext(
     const startMs = performance.now();
     try {
       // 1. Tenta Redis L2 compartilhado (isolado por origem) antes de consultar o banco
-      const l2Read = await getRedisPublicVisibilityWithFence({
-        redisOverride,
-        sourceScope: activeSource,
-      });
-      if (l2Read.status === "hit" && l2Read.data) {
+      const l2Read = bypassCache
+        ? null
+        : await getRedisPublicVisibilityWithFence({
+            redisOverride,
+            sourceScope: activeSource,
+          });
+      if (l2Read && l2Read.status === "hit" && l2Read.data) {
         const ctx = deserializeVisibilityContext(l2Read.data);
         if (requestEpoch === visibilityCacheEpoch) {
           cachedVisibilityContext = {
@@ -636,7 +643,7 @@ export async function getServerPublicVisibilityContext(
       emitCacheDiagnostic({
         domain: "visibility",
         event: "miss",
-        status: resolveRedisReadDiagnosticStatus(l2Read),
+        status: l2Read ? resolveRedisReadDiagnosticStatus(l2Read) : "bypass",
       });
 
       let usedTursoSchemaFallback = false;
@@ -690,7 +697,10 @@ export async function getServerPublicVisibilityContext(
         }
       };
 
-      // 2. Proteção distribuída contra stampede em miss de Redis
+      // 2. Proteção distribuída contra stampede em miss de Redis (apenas quando cache ativo)
+      if (bypassCache) {
+        return await loadFromDb();
+      }
       const ownerToken = createLockOwnerToken();
       const lock = await acquirePublicVisibilityLock(ownerToken, {
         redisOverride,
@@ -774,13 +784,13 @@ export async function getServerPublicVisibilityContext(
       }
 
       const ctx = await loadFromDb();
-      if (!usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
+      if (!bypassCache && !usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
         cachedVisibilityContext = {
           ctx,
           timestamp: Date.now(),
           source: activeSource,
         };
-        if (l2Read.status === "miss" && l2Read.gens) {
+        if (l2Read && l2Read.status === "miss" && l2Read.gens) {
           await setRedisPublicVisibilityWithFence(
             serializeVisibilityContext(ctx),
             l2Read.gens,
@@ -805,14 +815,16 @@ export async function getServerPublicVisibilityContext(
       );
       return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
     } finally {
-      if (inFlightVisibilityBySource.get(activeSource) === flightRef) {
+      if (!bypassCache && inFlightVisibilityBySource.get(activeSource) === flightRef) {
         inFlightVisibilityBySource.delete(activeSource);
       }
     }
   })();
 
-  flightRef = flight;
-  inFlightVisibilityBySource.set(activeSource, flight);
+  if (!bypassCache) {
+    flightRef = flight;
+    inFlightVisibilityBySource.set(activeSource, flight);
+  }
   return flight;
 }
 

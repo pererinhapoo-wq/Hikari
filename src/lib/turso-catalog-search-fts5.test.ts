@@ -42,6 +42,7 @@ import {
   searchTursoCatalogAnimes,
 } from "@/lib/turso-catalog-read.server";
 import {
+  TURSO_CATALOG_FTS_BACKFILL_LOCK_ENTITY,
   TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY,
   backfillTursoCatalogSearchFts5,
   ensureTursoCatalogSchema,
@@ -637,12 +638,12 @@ test("3. Triggers keep catalog_anime_fts synchronized across all INSERT/UPDATE/D
   assert.equal(integrity.ok, true);
   assert.equal(integrity.duplicateCount, 0);
 
-  let foundOld = await searchTursoCatalogAnimes("blob inicial", 10, {
+  const foundOld = await searchTursoCatalogAnimes("blob inicial", 10, {
     clientOverride: client,
     searchModeOverride: "fts5_hybrid",
   });
   assert.equal(foundOld.length, 0);
-  let foundNew = await searchTursoCatalogAnimes("blob alterado agora", 10, {
+  const foundNew = await searchTursoCatalogAnimes("blob alterado agora", 10, {
     clientOverride: client,
     searchModeOverride: "fts5_hybrid",
   });
@@ -868,22 +869,43 @@ test("4. Backfill is batched, idempotent, cleans orphans, and resumes cleanly af
   assert.equal(partial.nextCursorId, "anime-04");
   assert.equal(partial.processedAnimes, 2);
 
-  // Retoma até concluir os restantes (anime-05, anime-06, anime-07) + limpa os 2 órfãos
-  const resumedFinish = await backfillTursoCatalogSearchFts5({
+  // Retoma até concluir os restantes (anime-05, anime-06, anime-07):
+  // sem cleanupOrphans: true os 2 órfãos permanecem e reporta status = 'integrity_failed'
+  const resumedNoCleanup = await backfillTursoCatalogSearchFts5({
     clientOverride: client,
     batchSize: 2,
   });
-  assert.equal(resumedFinish.status, "completed");
-  assert.equal(resumedFinish.resumedFromSavedCursor, true);
-  assert.equal(resumedFinish.startCursorId, "anime-04");
-  assert.equal(resumedFinish.processedAnimes, 3);
-  assert.equal(resumedFinish.deletedOrphans, 2);
-  assert.equal(resumedFinish.integrity?.ok, true);
-  assert.equal(resumedFinish.integrity?.animeCount, 7);
-  assert.equal(resumedFinish.integrity?.ftsCount, 7);
-  assert.equal(resumedFinish.integrity?.duplicateCount, 0);
-  assert.equal(resumedFinish.integrity?.orphanCount, 0);
-  assert.equal(resumedFinish.integrity?.staleCount, 0);
+  assert.equal(resumedNoCleanup.status, "integrity_failed");
+  assert.equal(resumedNoCleanup.resumedFromSavedCursor, true);
+  assert.equal(resumedNoCleanup.startCursorId, "anime-04");
+  assert.equal(resumedNoCleanup.processedAnimes, 3);
+  assert.equal(resumedNoCleanup.deletedOrphans, 0);
+  assert.equal(resumedNoCleanup.integrity?.ok, false);
+  assert.equal(resumedNoCleanup.integrity?.orphanCount, 2);
+
+  const failedStateRes = await client.execute({
+    sql: `SELECT "status", "cursor_id" FROM "turso_sync_state" WHERE "entity" = ?`,
+    args: [TURSO_CATALOG_FTS_BACKFILL_STATE_ENTITY],
+  });
+  assert.equal((failedStateRes.rows[0] as Record<string, unknown>).status, "integrity_failed");
+  assert.equal((failedStateRes.rows[0] as Record<string, unknown>).cursor_id, null);
+
+  // Com cleanupOrphans: true explícito limpa os 2 órfãos e aprova integridade
+  const resumedWithCleanup = await backfillTursoCatalogSearchFts5({
+    clientOverride: client,
+    batchSize: 2,
+    resetCursor: true,
+    cleanupOrphans: true,
+  });
+  assert.equal(resumedWithCleanup.status, "completed");
+  assert.equal(resumedWithCleanup.processedAnimes, 7);
+  assert.equal(resumedWithCleanup.deletedOrphans, 2);
+  assert.equal(resumedWithCleanup.integrity?.ok, true);
+  assert.equal(resumedWithCleanup.integrity?.animeCount, 7);
+  assert.equal(resumedWithCleanup.integrity?.ftsCount, 7);
+  assert.equal(resumedWithCleanup.integrity?.duplicateCount, 0);
+  assert.equal(resumedWithCleanup.integrity?.orphanCount, 0);
+  assert.equal(resumedWithCleanup.integrity?.staleCount, 0);
 
   // Nova execução idempotente (resetCursor: true) preserva contagem exata 1:1
   const idempotent = await backfillTursoCatalogSearchFts5({
@@ -1730,4 +1752,263 @@ test("9. Phase 1.1: LEGACY works without backfill even on v4, and normal sync un
     0,
   );
 });
+
+test("10. FTS5 integrity detects internal FTS5 corruption, NULL combined_text stale rows, deterministic alias order, and WHEN update guard", async () => {
+  // 1) Ordem determinística de aliases em combined_text independente da ordem de inserção
+  const clientA = createMemoryClient();
+  const clientB = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: clientA });
+  await ensureTursoCatalogSchema({ clientOverride: clientB });
+
+  for (const c of [clientA, clientB]) {
+    await c.execute({
+      sql: `INSERT INTO "catalog_anime" (
+        "id", "title", "titleRomaji", "title_norm", "search_blob", "hidden", "country_of_origin", "genres"
+      ) VALUES ('det-1', 'Deterministic Show', 'Deterministic Show', 'deterministic show', 'deterministic show', 0, 'JP', '[]')`,
+      args: [],
+    });
+  }
+
+  // Insere em ordem inversa nos dois bancos
+  await clientA.execute({
+    sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES
+          ('det-1', 'Alpha Alias', 'alpha alias'),
+          ('det-1', 'Zulu Alias', 'zulu alias')`,
+    args: [],
+  });
+  await clientB.execute({
+    sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES
+          ('det-1', 'Zulu Alias', 'zulu alias'),
+          ('det-1', 'Alpha Alias', 'alpha alias')`,
+    args: [],
+  });
+
+  const textARes = await clientA.execute(
+    `SELECT "combined_text" FROM "catalog_anime_fts" WHERE "anime_id" = 'det-1'`,
+  );
+  const textBRes = await clientB.execute(
+    `SELECT "combined_text" FROM "catalog_anime_fts" WHERE "anime_id" = 'det-1'`,
+  );
+  assert.equal(
+    (textARes.rows[0] as Record<string, unknown>).combined_text,
+    (textBRes.rows[0] as Record<string, unknown>).combined_text,
+  );
+
+  // 2) WHEN guard em catalog_anime_fts_au não reescreve FTS quando apenas popularity muda,
+  //    mas atualiza (deletando e reinserindo com novo rowid > det-2) quando title_norm muda
+  await clientA.execute({
+    sql: `INSERT INTO "catalog_anime" (
+      "id", "title", "titleRomaji", "title_norm", "search_blob", "hidden", "country_of_origin", "genres"
+    ) VALUES ('det-2', 'Anchor Show', 'Anchor Show', 'anchor show', 'anchor show', 0, 'JP', '[]')`,
+    args: [],
+  });
+  const docsizeBeforeRes = await clientA.execute(
+    `SELECT d."id", hex(d."sz") AS szHex
+     FROM "catalog_anime_fts_docsize" d
+     INNER JOIN "catalog_anime_fts" f ON f."rowid" = d."id"
+     WHERE f."anime_id" = 'det-1'`,
+  );
+  const rowidBefore = Number((docsizeBeforeRes.rows[0] as Record<string, unknown>).id);
+  const szBefore = String((docsizeBeforeRes.rows[0] as Record<string, unknown>).szHex);
+
+  await clientA.execute({
+    sql: `UPDATE "catalog_anime" SET "popularity" = 9999 WHERE "id" = 'det-1'`,
+    args: [],
+  });
+  const docsizeAfterPopRes = await clientA.execute(
+    `SELECT d."id", hex(d."sz") AS szHex
+     FROM "catalog_anime_fts_docsize" d
+     INNER JOIN "catalog_anime_fts" f ON f."rowid" = d."id"
+     WHERE f."anime_id" = 'det-1'`,
+  );
+  assert.equal(
+    Number((docsizeAfterPopRes.rows[0] as Record<string, unknown>).id),
+    rowidBefore,
+    "Updating non-indexed column popularity must not rewrite catalog_anime_fts row",
+  );
+  assert.equal(
+    String((docsizeAfterPopRes.rows[0] as Record<string, unknown>).szHex),
+    szBefore,
+  );
+
+  await clientA.execute({
+    sql: `UPDATE "catalog_anime" SET "title" = 'Updated Det Show Extended', "title_norm" = 'updated det show extended' WHERE "id" = 'det-1'`,
+    args: [],
+  });
+  const docsizeAfterTitleRes = await clientA.execute(
+    `SELECT d."id", hex(d."sz") AS szHex
+     FROM "catalog_anime_fts_docsize" d
+     INNER JOIN "catalog_anime_fts" f ON f."rowid" = d."id"
+     WHERE f."anime_id" = 'det-1'`,
+  );
+  assert.ok(
+    Number((docsizeAfterTitleRes.rows[0] as Record<string, unknown>).id) > rowidBefore,
+    "Updating indexed title_norm must reindex catalog_anime_fts row with a new rowid",
+  );
+
+  // 3) Detecção NULL-safe (IS NOT) quando combined_text é NULL
+  await clientA.execute(`DELETE FROM "catalog_anime_fts" WHERE "anime_id" = 'det-1'`);
+  await clientA.execute({
+    sql: `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text") VALUES ('det-1', NULL)`,
+    args: [],
+  });
+  const nullStaleIntegrity = await verifyTursoCatalogSearchFts5Integrity({
+    clientOverride: clientA,
+  });
+  assert.equal(nullStaleIntegrity.ok, false);
+  assert.equal(nullStaleIntegrity.staleCount, 1);
+  assert.deepEqual(nullStaleIntegrity.staleSampleIds, ["det-1"]);
+
+  // Restaura via backfill e depois corrompe shadow table catalog_anime_fts_docsize
+  await backfillTursoCatalogSearchFts5({ clientOverride: clientA, resetCursor: true });
+  const healthy = await verifyTursoCatalogSearchFts5Integrity({ clientOverride: clientA });
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.internalIntegrityOk, true);
+
+  await clientA.execute(`DELETE FROM "catalog_anime_fts_docsize"`);
+  const corrupted = await verifyTursoCatalogSearchFts5Integrity({ clientOverride: clientA });
+  assert.equal(corrupted.ok, false);
+  assert.equal(corrupted.internalIntegrityOk, false);
+  assert.ok(corrupted.internalIntegrityError && corrupted.internalIntegrityError.length > 0);
+});
+
+test("11. backfillTursoCatalogSearchFts5 acquires lease lock, rejects concurrent backfill with 409, and releases lock on success or failure", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
+
+  await client.execute({
+    sql: `INSERT INTO "catalog_anime" (
+      "id", "title", "title_norm", "search_blob", "hidden", "country_of_origin", "genres"
+    ) VALUES ('lock-1', 'Lock Anime 1', 'lock anime 1', 'lock anime 1', 0, 'JP', '[]'),
+             ('lock-2', 'Lock Anime 2', 'lock anime 2', 'lock anime 2', 0, 'JP', '[]')`,
+    args: [],
+  });
+
+  let sawConcurrentRejection = false;
+  await backfillTursoCatalogSearchFts5({
+    clientOverride: client,
+    batchSize: 1,
+    resetCursor: true,
+    onBatchCommitted: async ({ batchIndex }) => {
+      if (batchIndex === 1) {
+        // Verifica lock ativo em turso_sync_state e rejeição concorrente com 409 BACKFILL_LOCKED
+        const lockRow = await client.execute({
+          sql: `SELECT "status", "cursor_ts" FROM "turso_sync_state" WHERE "entity" = ?`,
+          args: [TURSO_CATALOG_FTS_BACKFILL_LOCK_ENTITY],
+        });
+        assert.equal((lockRow.rows[0] as Record<string, unknown>).status, "locked");
+
+        await assert.rejects(
+          () =>
+            backfillTursoCatalogSearchFts5({
+              clientOverride: client,
+              batchSize: 1,
+            }),
+          (err: unknown) =>
+            err instanceof TursoError &&
+            err.code === "BACKFILL_LOCKED" &&
+            err.statusCode === 409,
+        );
+        sawConcurrentRejection = true;
+      }
+    },
+  });
+  assert.equal(sawConcurrentRejection, true);
+
+  // Após conclusão, lock volta a idle
+  const lockAfterOk = await client.execute({
+    sql: `SELECT "status", "cursor_id" FROM "turso_sync_state" WHERE "entity" = ?`,
+    args: [TURSO_CATALOG_FTS_BACKFILL_LOCK_ENTITY],
+  });
+  assert.equal((lockAfterOk.rows[0] as Record<string, unknown>).status, "idle");
+  assert.equal((lockAfterOk.rows[0] as Record<string, unknown>).cursor_id, null);
+
+  // Simula falha no meio e verifica que lock ainda é liberado no finally
+  await assert.rejects(
+    () =>
+      backfillTursoCatalogSearchFts5({
+        clientOverride: client,
+        batchSize: 1,
+        resetCursor: true,
+        onBatchCommitted: () => {
+          throw new Error("Simulated failure during backfill");
+        },
+      }),
+    /Simulated failure during backfill/,
+  );
+
+  const lockAfterFail = await client.execute({
+    sql: `SELECT "status", "cursor_id" FROM "turso_sync_state" WHERE "entity" = ?`,
+    args: [TURSO_CATALOG_FTS_BACKFILL_LOCK_ENTITY],
+  });
+  assert.equal((lockAfterFail.rows[0] as Record<string, unknown>).status, "idle");
+  assert.equal((lockAfterFail.rows[0] as Record<string, unknown>).cursor_id, null);
+});
+
+test("12. searchLocalCatalogAnime with bypassCache: true bypasses L1 RAM, singleflight, Redis L2, and visibility caches", async () => {
+  process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+  process.env.HIKARI_TURSO_SEARCH_MODE = "fts5_hybrid";
+
+  const inner = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: inner });
+  await inner.execute({
+    sql: `INSERT INTO "catalog_anime" (
+      "id", "title", "titleRomaji", "title_norm", "search_blob", "hidden", "country_of_origin", "genres", "updatedAt"
+    ) VALUES ('bypass-1', 'Bypass Mirage', 'Bypass Mirage', 'bypass mirage', 'bypass mirage', 0, 'JP', '["Action"]', '2026-04-01T00:00:00.000Z')`,
+    args: [],
+  });
+
+  const { client, executedSqls } = wrapCountingClient(inner);
+  installGlobalTursoMemoryClient(client);
+  const redis = new MockSearchRedis();
+
+  // Popula L1/L2 normalmente primeiro
+  const cachedWarm = await searchLocalCatalogAnime("bypass", 12, {
+    redisOverride: redis,
+    clientOverride: client,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(cachedWarm.map((a) => a.id), ["bypass-1"]);
+  const cachedKeyCount = redis.store.size;
+  assert.ok(cachedKeyCount >= 1);
+
+  // Limpa Redis para comprovar que bypassCache: true NÃO grava em Redis, NÃO lê L1/L2 e NÃO faz singleflight
+  redis.store.clear();
+  executedSqls.length = 0;
+
+  const [b1, b2] = await Promise.all([
+    searchLocalCatalogAnime("bypass", 12, {
+      bypassCache: true,
+      redisOverride: redis,
+      clientOverride: client,
+    }),
+    searchLocalCatalogAnime("bypass", 12, {
+      bypassCache: true,
+      redisOverride: redis,
+      clientOverride: client,
+    }),
+  ]);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(b1.map((a) => a.id), ["bypass-1"]);
+  assert.deepEqual(b2.map((a) => a.id), ["bypass-1"]);
+  assert.equal(redis.store.size, 0, "bypassCache: true must write 0 keys into Redis L2");
+
+  // Sem singleflight, as duas chamadas paralelas devem executar MATCH ? no Turso separadamente
+  const ftsMatches = executedSqls.filter((s) => s.includes(`"catalog_anime_fts" MATCH ?`));
+  assert.equal(ftsMatches.length, 2, "bypassCache: true must bypass L1/L2/singleflight every time");
+
+  // Chamada subsequente normal ainda usa o cache L1 previamente populado ou novo? Como bypassCache não altera L1,
+  // e já existia L1 de before, garante também que staging profile não mistura com produção
+  executedSqls.length = 0;
+  const stgRes = await searchLocalCatalogAnime("bypass", 12, {
+    connectionProfile: "staging",
+    clientOverride: client,
+    redisOverride: redis,
+  });
+  assert.deepEqual(stgRes.map((a) => a.id), ["bypass-1"]);
+  assert.equal(redis.store.size, 0, "staging profile must bypass Redis caches");
+  assert.ok(executedSqls.some((s) => s.includes(`"catalog_anime_fts" MATCH ?`)));
+});
+
 

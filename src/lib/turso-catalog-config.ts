@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Client } from "@libsql/client/web";
 import {
   executeTursoCatalogQuery,
@@ -322,7 +323,10 @@ export async function verifyTursoCatalogReadiness(options?: {
     const stagingCfg = options?.clientOverride
       ? null
       : stagingMod.readTursoStagingConfig(options?.envOverride);
-    const cacheKey = `staging:${stagingCfg?.hostHash ?? "default"}:${searchMode}`;
+    const stagingTokenHash = stagingCfg?.authToken
+      ? createHash("sha256").update(stagingCfg.authToken).digest("hex").slice(0, 12)
+      : "none";
+    const cacheKey = `staging:${stagingCfg?.hostHash ?? "default"}:${stagingTokenHash}:${searchMode}`;
 
     if (
       useCache &&
@@ -517,7 +521,7 @@ export async function verifyTursoCatalogReadiness(options?: {
         pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
         errorCode:
           err instanceof TursoError
-            ? err.code === "TIMEOUT"
+            ? err.code === "TIMEOUT" || err.code === "timeout"
               ? "timeout"
               : err.code
             : "QUERY_ERROR",
@@ -530,7 +534,10 @@ export async function verifyTursoCatalogReadiness(options?: {
   const cfg = options?.clientOverride
     ? null
     : readTursoCatalogConfig(options?.envOverride);
-  const cacheKey = `production:${cfg?.hostHash ?? "default"}:${searchMode}`;
+  const prodTokenHash = cfg?.authToken
+    ? createHash("sha256").update(cfg.authToken).digest("hex").slice(0, 12)
+    : "none";
+  const cacheKey = `production:${cfg?.hostHash ?? "default"}:${prodTokenHash}:${searchMode}`;
 
   if (
     useCache &&
@@ -717,7 +724,7 @@ export async function verifyTursoCatalogReadiness(options?: {
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode:
         err instanceof TursoError
-          ? err.code === "TIMEOUT"
+          ? err.code === "TIMEOUT" || err.code === "timeout"
             ? "timeout"
             : err.code
           : "QUERY_ERROR",

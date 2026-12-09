@@ -63,7 +63,9 @@ import {
   getConfiguredTursoSearchMode,
   isTursoSchemaNotReadyError,
   logTursoSchemaFallbackWarning,
+  resolveTursoConnectionProfile,
   type CatalogReadSource,
+  type TursoConnectionProfile,
   type TursoSearchMode,
 } from "@/lib/turso-catalog-config";
 
@@ -1581,21 +1583,31 @@ export async function searchLocalCatalogAnime(
   limit = 12,
   options?: {
     includeBlocked?: boolean;
+    bypassCache?: boolean;
     redisOverride?: RedisEvalClient | null;
     visCtx?: VisibilityIndexContext;
     searchModeOverride?: TursoSearchMode;
     clientOverride?: Client | null;
+    connectionProfile?: TursoConnectionProfile;
   },
 ): Promise<SlimAnime[]> {
   const clean = normalizeCatalogSearchQuery(query);
   if (!clean || Array.from(clean).length < 2) return [];
 
-  const activeSource = getConfiguredCatalogReadSource();
+  const connectionProfile = resolveTursoConnectionProfile(
+    options?.connectionProfile,
+  );
+  const isStagingProfile = connectionProfile === "staging";
+  const activeSource: CatalogReadSource = isStagingProfile
+    ? "turso"
+    : getConfiguredCatalogReadSource();
   const searchMode =
     activeSource === "turso"
       ? (options?.searchModeOverride ?? getConfiguredTursoSearchMode())
       : undefined;
   const includeBlocked = Boolean(options?.includeBlocked);
+  const bypassCache = Boolean(options?.bypassCache) || isStagingProfile;
+  const skipCaches = includeBlocked || bypassCache;
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 12), 50);
   const cacheKey =
     activeSource === "turso"
@@ -1604,7 +1616,7 @@ export async function searchLocalCatalogAnime(
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
-  if (!includeBlocked) {
+  if (!skipCaches) {
     // 1. Consulta primeiro a memória local (cache hit com epoch de visibilidade e origem válidos)
     const localEntry = localSearchCache.get(cacheKey);
     if (
@@ -1639,18 +1651,33 @@ export async function searchLocalCatalogAnime(
       const visCtx = includeBlocked
         ? null
         : options?.visCtx ??
-          (activeSource === "turso"
-            ? await getServerPublicVisibilityContext(undefined, {
-                redisOverride,
-                sourceOverride: activeSource,
-              })
-            : await getServerPublicVisibilityContext(undefined, { redisOverride }).catch(
-                () => EMPTY_PUBLIC_VISIBILITY_CONTEXT,
-              ));
+          (isStagingProfile
+            ? await (async () => {
+                const { getTursoPublicVisibilityContext } = await import(
+                  "@/lib/turso-catalog-read.server"
+                );
+                return getTursoPublicVisibilityContext({
+                  connectionProfile: "staging",
+                  bypassCache: true,
+                  ...(options?.clientOverride !== undefined
+                    ? { clientOverride: options.clientOverride }
+                    : {}),
+                });
+              })()
+            : activeSource === "turso"
+              ? await getServerPublicVisibilityContext(undefined, {
+                  redisOverride,
+                  sourceOverride: activeSource,
+                  ...(bypassCache ? { bypassCache: true } : {}),
+                })
+              : await getServerPublicVisibilityContext(undefined, {
+                  redisOverride,
+                  ...(bypassCache ? { bypassCache: true } : {}),
+                }).catch(() => EMPTY_PUBLIC_VISIBILITY_CONTEXT));
 
-      // 3. Consulta no Upstash Redis (com fencing multi-geração isolado por origem e modo) apenas no modo público
+      // 3. Consulta no Upstash Redis (com fencing multi-geração isolado por origem e modo) apenas quando cache ativo
       let redisRead: Awaited<ReturnType<typeof getRedisCatalogSearchWithFence>> | null = null;
-      if (!includeBlocked) {
+      if (!skipCaches) {
         redisRead = await getRedisCatalogSearchWithFence(clean, safeLimit, {
           redisOverride,
           sourceScope: activeSource,
@@ -1793,6 +1820,8 @@ export async function searchLocalCatalogAnime(
           );
           results = await searchTursoCatalogAnimes(clean, safeLimit, {
             includeBlocked,
+            ...(bypassCache ? { bypassCache: true } : {}),
+            ...(isStagingProfile ? { connectionProfile: "staging" } : {}),
             ...(visCtx ? { visCtx } : {}),
             ...(searchMode ? { searchModeOverride: searchMode } : {}),
             ...(options?.clientOverride !== undefined
@@ -1807,25 +1836,30 @@ export async function searchLocalCatalogAnime(
             meta: { limit: safeLimit },
           });
         } catch (tursoErr) {
-          if (searchMode === "fts5_hybrid" || !isTursoSchemaNotReadyError(tursoErr)) {
+          if (
+            isStagingProfile ||
+            searchMode === "fts5_hybrid" ||
+            !isTursoSchemaNotReadyError(tursoErr)
+          ) {
             throw tursoErr;
           }
           usedTursoSchemaFallback = true;
           logTursoSchemaFallbackWarning("catalog_search", tursoErr);
           results = await queryNeonSearch();
         }
-        if (includeBlocked) {
+        if (skipCaches) {
           return results;
         }
       } else {
         results = await queryNeonSearch();
-        if (includeBlocked) {
+        if (skipCaches) {
           return results;
         }
       }
 
       // 5. Salva no Redis com fencing (inclui [] como negative cache) e na memória local
       if (
+        !skipCaches &&
         !usedTursoSchemaFallback &&
         requestEpoch === localSearchCacheEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
@@ -1859,20 +1893,20 @@ export async function searchLocalCatalogAnime(
         throw err;
       }
       console.warn("[catalog-server-overlay] Erro na busca local otimizada de catalog_anime:", err);
-      if (includeBlocked) return [];
+      if (skipCaches) return [];
       const fallback = localSearchCache.get(cacheKey);
       if (fallback && fallback.visEpoch === getSharedPublicVisibilityEpoch()) {
         return fallback.data;
       }
       return [];
     } finally {
-      if (!includeBlocked && localSearchInFlightPromises.get(cacheKey) === flightPromiseRef) {
+      if (!skipCaches && localSearchInFlightPromises.get(cacheKey) === flightPromiseRef) {
         localSearchInFlightPromises.delete(cacheKey);
       }
     }
   })();
 
-  if (!includeBlocked) {
+  if (!skipCaches) {
     flightPromiseRef = flightPromise;
     localSearchInFlightPromises.set(cacheKey, flightPromise);
   }

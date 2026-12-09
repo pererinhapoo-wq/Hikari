@@ -14,10 +14,12 @@ import {
 
 export const TURSO_STAGING_DEFAULT_TIMEOUT_MS = 10_000;
 export const TURSO_STAGING_MAX_TIMEOUT_MS = 30_000;
+export const TURSO_STAGING_EXPECTED_HOST_ENV = "TURSO_STAGING_EXPECTED_HOST";
 
 export interface TursoStagingEnvInput {
   TURSO_DATABASE_URL_STAGING?: string;
   TURSO_AUTH_TOKEN_STAGING?: string;
+  TURSO_STAGING_EXPECTED_HOST?: string;
   TURSO_CATALOG_TIMEOUT_MS?: string;
   VERCEL_ENV?: string;
   NODE_ENV?: string;
@@ -46,6 +48,25 @@ export interface TursoStagingConfigStatus {
   vercelEnv: string | null;
 }
 
+export type TursoStagingHostValidationReason =
+  | "ok"
+  | "missing_url"
+  | "invalid_url"
+  | "unsupported_protocol"
+  | "missing_expected_host"
+  | "invalid_expected_host"
+  | "production_host_forbidden"
+  | "matches_production_env"
+  | "host_mismatch";
+
+export interface TursoStagingHostValidationResult {
+  ok: boolean;
+  reason: TursoStagingHostValidationReason;
+  actualHostnameMasked: string | null;
+  expectedHostnameMasked: string | null;
+  errorMessage?: string;
+}
+
 export type TursoStagingCreateClientFn = (config: {
   url: string;
   authToken: string;
@@ -59,33 +80,181 @@ export interface TursoStagingClientOptions {
   timeoutMs?: number;
 }
 
+function maskHostnameValue(rawHostname?: string | null): string | null {
+  if (typeof rawHostname !== "string") return null;
+  const hostname = rawHostname.trim();
+  if (!hostname) return null;
+  if (hostname.length <= 10) {
+    return `${hostname.slice(0, 2)}***`;
+  }
+  return `${hostname.slice(0, 4)}***${hostname.slice(-6)}`;
+}
+
 export function maskTursoHostname(rawUrl?: string | null): string | null {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
   try {
     const parsed = new URL(trimmed);
-    const hostname = parsed.hostname.trim();
-    if (!hostname) return null;
-    if (hostname.length <= 10) {
-      return `${hostname.slice(0, 2)}***`;
-    }
-    return `${hostname.slice(0, 4)}***${hostname.slice(-6)}`;
+    return maskHostnameValue(parsed.hostname);
   } catch {
     return null;
   }
 }
 
-export function sanitizeTursoStagingErrorMessage(
-  err: unknown,
-  secrets?: { url?: string; authToken?: string },
-): {
-  errorMessage: string;
-  status?: number;
-  code?: string;
-} {
-  let msg = err instanceof Error ? err.message : String(err ?? "Unknown error");
+const VALID_CONCRETE_HOSTNAME_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+const PRODUCTION_HOST_MARKER_REGEX = /(^|[.-])prod(?:uction)?([.-]|$)/i;
 
+/**
+ * Valida que a URL de STAGING usa protocolo seguro (`libsql:` ou `https:`) e corresponde
+ * exatamente ao hostname explícito configurado em `TURSO_STAGING_EXPECTED_HOST`.
+ * Rejeita qualquer fallback permissivo (includes/startsWith/wildcards), hostnames genéricos
+ * ou indícios/coincidências com bancos de produção.
+ */
+export function validateTursoStagingExpectedHost(
+  rawUrl?: string | null,
+  expectedHostInput?: string | null,
+  options?: {
+    forbiddenUrls?: ReadonlyArray<string | null | undefined>;
+  },
+): TursoStagingHostValidationResult {
+  const cleanUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!cleanUrl) {
+    return {
+      ok: false,
+      reason: "missing_url",
+      actualHostnameMasked: null,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: "TURSO_DATABASE_URL_STAGING is missing.",
+    };
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(cleanUrl);
+  } catch {
+    return {
+      ok: false,
+      reason: "invalid_url",
+      actualHostnameMasked: null,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: "TURSO_DATABASE_URL_STAGING is not a valid URL.",
+    };
+  }
+
+  const protocol = parsedUrl.protocol.toLowerCase();
+  if (protocol !== "libsql:" && protocol !== "https:") {
+    return {
+      ok: false,
+      reason: "unsupported_protocol",
+      actualHostnameMasked: maskTursoHostname(cleanUrl),
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: `Unsupported protocol "${protocol}" for staging URL; expected "libsql:" or "https:".`,
+    };
+  }
+
+  const actualHost = parsedUrl.hostname.trim().toLowerCase();
+  const actualMasked = maskHostnameValue(actualHost);
+  if (!actualHost || !VALID_CONCRETE_HOSTNAME_REGEX.test(actualHost)) {
+    return {
+      ok: false,
+      reason: "invalid_url",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: "TURSO_DATABASE_URL_STAGING hostname is invalid or incomplete.",
+    };
+  }
+
+  const rawExpected =
+    typeof expectedHostInput === "string" ? expectedHostInput.trim().toLowerCase() : "";
+  const expectedMasked = maskHostnameValue(rawExpected);
+  if (!rawExpected) {
+    return {
+      ok: false,
+      reason: "missing_expected_host",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: null,
+      errorMessage: `${TURSO_STAGING_EXPECTED_HOST_ENV} is required for exact staging host verification.`,
+    };
+  }
+
+  if (
+    rawExpected.includes("://") ||
+    rawExpected.includes("/") ||
+    rawExpected.includes("?") ||
+    rawExpected.includes("#") ||
+    rawExpected.includes("@") ||
+    rawExpected.includes(":") ||
+    rawExpected.includes("*") ||
+    /\s/.test(rawExpected) ||
+    !VALID_CONCRETE_HOSTNAME_REGEX.test(rawExpected)
+  ) {
+    return {
+      ok: false,
+      reason: "invalid_expected_host",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: expectedMasked,
+      errorMessage: `${TURSO_STAGING_EXPECTED_HOST_ENV} must be a concrete hostname (without scheme, path, port, or wildcards).`,
+    };
+  }
+
+  if (
+    PRODUCTION_HOST_MARKER_REGEX.test(actualHost) ||
+    PRODUCTION_HOST_MARKER_REGEX.test(rawExpected)
+  ) {
+    return {
+      ok: false,
+      reason: "production_host_forbidden",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: expectedMasked,
+      errorMessage: `Staging host validation rejected production-like hostname (${actualMasked ?? "unknown"}).`,
+    };
+  }
+
+  for (const forbiddenUrl of options?.forbiddenUrls ?? []) {
+    const cleanForbidden =
+      typeof forbiddenUrl === "string" ? forbiddenUrl.trim() : "";
+    if (!cleanForbidden) continue;
+    try {
+      const forbiddenHost = new URL(cleanForbidden).hostname.trim().toLowerCase();
+      if (forbiddenHost && (forbiddenHost === actualHost || forbiddenHost === rawExpected)) {
+        return {
+          ok: false,
+          reason: "matches_production_env",
+          actualHostnameMasked: actualMasked,
+          expectedHostnameMasked: expectedMasked,
+          errorMessage: `Staging host (${actualMasked ?? "unknown"}) matches a configured non-staging database host; aborted.`,
+        };
+      }
+    } catch {
+      // ignore invalid unrelated env URL
+    }
+  }
+
+  if (actualHost !== rawExpected) {
+    return {
+      ok: false,
+      reason: "host_mismatch",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: expectedMasked,
+      errorMessage: `Staging hostname (${actualMasked ?? "unknown"}) does not exactly match ${TURSO_STAGING_EXPECTED_HOST_ENV} (${expectedMasked ?? "unknown"}).`,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: "ok",
+    actualHostnameMasked: actualMasked,
+    expectedHostnameMasked: expectedMasked,
+  };
+}
+
+function collectExtraSecretStrings(
+  err: unknown,
+  secrets?: { url?: string; authToken?: string; expectedHost?: string },
+): string[] {
+  const values: string[] = [];
   const envUrl =
     typeof process !== "undefined"
       ? process.env.TURSO_DATABASE_URL_STAGING?.trim()
@@ -94,59 +263,97 @@ export function sanitizeTursoStagingErrorMessage(
     typeof process !== "undefined"
       ? process.env.TURSO_AUTH_TOKEN_STAGING?.trim()
       : undefined;
+  const envExpectedHost =
+    typeof process !== "undefined"
+      ? process.env.TURSO_STAGING_EXPECTED_HOST?.trim()
+      : undefined;
 
   for (const token of [secrets?.authToken?.trim(), envToken]) {
-    if (token) {
-      msg = msg.split(token).join("[REDACTED]");
-    }
+    if (token) values.push(token);
   }
-
+  for (const host of [secrets?.expectedHost?.trim(), envExpectedHost]) {
+    if (host) values.push(host);
+  }
   for (const rawUrl of [secrets?.url?.trim(), envUrl]) {
     if (!rawUrl) continue;
-    msg = msg.split(rawUrl).join("[REDACTED]");
+    values.push(rawUrl);
     try {
       const parsed = new URL(rawUrl);
-      if (parsed.host) {
-        msg = msg.split(parsed.host).join("[REDACTED]");
-      }
+      if (parsed.host) values.push(parsed.host);
+      if (parsed.hostname) values.push(parsed.hostname);
     } catch {
       // ignore invalid URL
     }
   }
+  // Remove duplicates and redact longer strings first to avoid partial leftovers
+  return Array.from(new Set(values)).sort((a, b) => b.length - a.length);
+}
 
-  msg = msg.replace(/\b(?:libsql|https?|wss?):\/\/[^\s"'`]+/gi, "[REDACTED]");
+function redactSensitiveText(text: string, secretStrings: readonly string[]): string {
+  let msg = text;
+  for (const s of secretStrings) {
+    if (s) {
+      msg = msg.split(s).join("[REDACTED]");
+    }
+  }
+  msg = msg.replace(/\b(?:libsql|https?|wss?):\/\/[^\s"'`<>)]+/gi, "[REDACTED]");
   msg = msg.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]");
   msg = msg.replace(
     /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
     "[REDACTED]",
   );
   msg = msg.replace(
-    /(token|authToken|auth|password|secret)=([^\s&"'`]+)/gi,
+    /(token|authToken|auth|password|secret|apiKey)=([^\s&"'`]+)/gi,
     "$1=[REDACTED]",
   );
   msg = msg.replace(
     /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     "[REDACTED]",
   );
+  return msg;
+}
 
-  const obj =
-    err && typeof err === "object"
-      ? (err as {
-          code?: unknown;
-          status?: unknown;
-          statusCode?: unknown;
-          cause?: { status?: unknown };
-        })
-      : null;
-  const code = typeof obj?.code === "string" ? obj.code : undefined;
-  const status =
-    typeof obj?.status === "number"
-      ? obj.status
-      : typeof obj?.statusCode === "number"
-        ? obj.statusCode
-        : typeof obj?.cause?.status === "number"
-          ? obj.cause.status
-          : undefined;
+export function sanitizeTursoStagingErrorMessage(
+  err: unknown,
+  secrets?: { url?: string; authToken?: string; expectedHost?: string },
+): {
+  errorMessage: string;
+  status?: number;
+  code?: string;
+} {
+  const secretStrings = collectExtraSecretStrings(err, secrets);
+  const baseMessage = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  let msg = redactSensitiveText(baseMessage, secretStrings);
+
+  // Extract metadata walking through error/cause chain safely
+  let code: string | undefined;
+  let status: number | undefined;
+  let cur: unknown = err;
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 5 && cur && typeof cur === "object" && !seen.has(cur); depth += 1) {
+    seen.add(cur);
+    const obj = cur as {
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (code === undefined && typeof obj.code === "string" && obj.code.trim()) {
+      code = obj.code;
+    }
+    if (status === undefined) {
+      if (typeof obj.status === "number") status = obj.status;
+      else if (typeof obj.statusCode === "number") status = obj.statusCode;
+    }
+    if (depth > 0 && typeof obj.message === "string" && obj.message.trim()) {
+      const sanitizedCause = redactSensitiveText(obj.message, secretStrings);
+      if (sanitizedCause && !msg.includes(sanitizedCause)) {
+        msg = `${msg} (cause: ${sanitizedCause})`;
+      }
+    }
+    cur = obj.cause;
+  }
 
   return {
     errorMessage: msg,
@@ -175,7 +382,7 @@ function assertStagingProfileRequested(
  * - TURSO_DATABASE_URL_STAGING
  * - TURSO_AUTH_TOKEN_STAGING
  *
- * Nunca realiza fallback silencioso nem automático para variáveis de produção.
+ * Exige transporte seguro (`libsql:` ou `https:`) e nunca realiza fallback para produção.
  */
 export function readTursoStagingConfig(
   envOverride?: TursoStagingEnvInput,
@@ -237,13 +444,24 @@ export function readTursoStagingConfig(
   }
 
   const protocol = parsed.protocol.toLowerCase();
-  if (protocol !== "libsql:" && protocol !== "https:" && protocol !== "http:") {
+  if (protocol !== "libsql:" && protocol !== "https:") {
     return {
       configured: false,
       connectionProfile: "staging",
       reason: "unsupported_protocol",
       protocol,
       maskedHostname: maskTursoHostname(rawUrl),
+    };
+  }
+
+  const hostname = parsed.hostname.trim();
+  if (!hostname) {
+    return {
+      configured: false,
+      connectionProfile: "staging",
+      reason: "invalid_url",
+      protocol,
+      maskedHostname: null,
     };
   }
 
@@ -343,16 +561,19 @@ function getGlobalTursoStagingStore(): {
   };
 }
 
+function safeCloseClient(client: Client | undefined | null): void {
+  if (!client || typeof client.close !== "function") return;
+  try {
+    client.close();
+  } catch {
+    // ignore close errors during rotation/reset
+  }
+}
+
 export function resetTursoStagingClientForTests(): void {
   const store = getGlobalTursoStagingStore();
   const entry = store.__hikariTursoStagingClientEntry__;
-  if (entry?.client && typeof entry.client.close === "function") {
-    try {
-      entry.client.close();
-    } catch {
-      // ignore close errors in tests
-    }
-  }
+  safeCloseClient(entry?.client);
   delete store.__hikariTursoStagingClientEntry__;
 }
 
@@ -380,15 +601,21 @@ export function getTursoStagingClient(
     ? `https://${cfg.url.slice("libsql://".length)}`
     : cfg.url;
 
-  const fingerprint = `staging::${normalizedUrl}::${cfg.hostHash ?? ""}`;
+  const tokenHash = createHash("sha256")
+    .update(cfg.authToken)
+    .digest("hex")
+    .slice(0, 16);
+  const fingerprint = `staging::${normalizedUrl}::${cfg.hostHash ?? ""}::${tokenHash}`;
   const store = getGlobalTursoStagingStore();
+  const existing = store.__hikariTursoStagingClientEntry__;
   if (
     !options?.envOverride &&
     !options?.createClientOverride &&
-    store.__hikariTursoStagingClientEntry__ &&
-    store.__hikariTursoStagingClientEntry__.fingerprint === fingerprint
+    existing &&
+    existing.fingerprint === fingerprint &&
+    existing.client.closed !== true
   ) {
-    return store.__hikariTursoStagingClientEntry__.client;
+    return existing.client;
   }
 
   const createFn = options?.createClientOverride ?? createClient;
@@ -398,6 +625,9 @@ export function getTursoStagingClient(
   });
 
   if (!options?.envOverride && !options?.createClientOverride) {
+    if (existing && existing.client !== client) {
+      safeCloseClient(existing.client);
+    }
     store.__hikariTursoStagingClientEntry__ = { fingerprint, client };
   }
 
@@ -466,19 +696,27 @@ function isUnauthorizedError(
   );
 }
 
+/**
+ * Impõe limite de espera no cliente via `Promise.race`.
+ * Limitação do transporte `@libsql/client/web` (Hrana sobre HTTP): não há `AbortSignal` por
+ * requisição nem cancelamento remoto no servidor; após timeout, escritas em voo podem ter sido
+ * aplicadas remotamente e o chamador deve tratar falhas de escrita como potencialmente parciais.
+ */
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           reject(
             new TursoError(
-              `[turso:staging] Operation timed out after ${timeoutMs}ms`,
+              `[turso:staging] Operation timed out after ${timeoutMs}ms (remote HTTP execution may still complete)`,
               {
                 code: "timeout",
                 statusCode: 504,
@@ -491,6 +729,9 @@ async function withTimeout<T>(
   } finally {
     if (timer !== undefined) {
       clearTimeout(timer);
+    }
+    if (timedOut) {
+      void promise.catch(() => {});
     }
   }
 }

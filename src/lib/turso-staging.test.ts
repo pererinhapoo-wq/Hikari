@@ -35,6 +35,7 @@ import {
   requireTursoStagingClient,
   resetTursoStagingClientForTests,
   sanitizeTursoStagingErrorMessage,
+  validateTursoStagingExpectedHost,
 } from "@/lib/turso-staging.server";
 import { syncCatalogNeonToTurso } from "@/lib/turso-sync.server";
 
@@ -51,6 +52,7 @@ const ORIGINAL_ENV = {
   TURSO_AUTH_TOKEN: process.env.TURSO_AUTH_TOKEN,
   TURSO_DATABASE_URL_STAGING: process.env.TURSO_DATABASE_URL_STAGING,
   TURSO_AUTH_TOKEN_STAGING: process.env.TURSO_AUTH_TOKEN_STAGING,
+  TURSO_STAGING_EXPECTED_HOST: process.env.TURSO_STAGING_EXPECTED_HOST,
 };
 
 function restoreEnv(): void {
@@ -629,3 +631,171 @@ test("11. Proteção server-only: bloqueia exposição ao frontend quando window
     }
   }
 });
+
+test("12. validateTursoStagingExpectedHost exige correspondência exata e bloqueia wildcards, prefixos, prod e matches_production_env", () => {
+  const exactOk = validateTursoStagingExpectedHost(
+    "libsql://hikari-staging-org.turso.io",
+    "hikari-staging-org.turso.io",
+  );
+  assert.equal(exactOk.ok, true);
+  assert.equal(exactOk.reason, "ok");
+
+  assert.equal(
+    validateTursoStagingExpectedHost("", "hikari-staging-org.turso.io").reason,
+    "missing_url",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost("not-url", "hikari-staging-org.turso.io").reason,
+    "invalid_url",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "http://hikari-staging-org.turso.io",
+      "hikari-staging-org.turso.io",
+    ).reason,
+    "unsupported_protocol",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost("libsql://hikari-staging-org.turso.io", "").reason,
+    "missing_expected_host",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-staging-org.turso.io",
+      "*.turso.io",
+    ).reason,
+    "invalid_expected_host",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-staging-org.turso.io",
+      "https://hikari-staging-org.turso.io",
+    ).reason,
+    "invalid_expected_host",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-staging-org.turso.io",
+      "staging",
+    ).reason,
+    "invalid_expected_host",
+  );
+
+  // Substrings / prefixos parecidos NÃO podem passar
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-staging-org-2.turso.io",
+      "hikari-staging-org.turso.io",
+    ).reason,
+    "host_mismatch",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://staging.turso.io",
+      "hikari-staging-org.turso.io",
+    ).reason,
+    "host_mismatch",
+  );
+
+  // Marcadores de produção são sempre rejeitados
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-prod-replica.turso.io",
+      "hikari-prod-replica.turso.io",
+    ).reason,
+    "production_host_forbidden",
+  );
+  assert.equal(
+    validateTursoStagingExpectedHost(
+      "libsql://hikari-staging-org.turso.io",
+      "hikari-production.turso.io",
+    ).reason,
+    "production_host_forbidden",
+  );
+
+  // Coincidência com URL de produção configurada é rejeitada
+  const sameAsProd = validateTursoStagingExpectedHost(
+    "libsql://hikari-shared-db.turso.io",
+    "hikari-shared-db.turso.io",
+    { forbiddenUrls: ["https://hikari-shared-db.turso.io"] },
+  );
+  assert.equal(sameAsProd.ok, false);
+  assert.equal(sameAsProd.reason, "matches_production_env");
+});
+
+test("13. Rotação de token STAGING cria novo cliente via hash SHA-256, fecha o anterior e rejeita http:", () => {
+  assert.equal(
+    readTursoStagingConfig({
+      TURSO_DATABASE_URL_STAGING: "http://hikari-staging-insecure.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "tok",
+    }).reason,
+    "unsupported_protocol",
+  );
+
+  process.env.TURSO_DATABASE_URL_STAGING = "libsql://hikari-staging-rot.turso.io";
+  process.env.TURSO_AUTH_TOKEN_STAGING = "token-secret-alpha-1";
+
+  const c1 = getTursoStagingClient({ connectionProfile: "staging" });
+  assert.ok(c1);
+
+  const globalRef = globalThis as unknown as {
+    __hikariTursoStagingClientEntry__?: { fingerprint: string; client: Client };
+  };
+  const fp1 = globalRef.__hikariTursoStagingClientEntry__?.fingerprint;
+  assert.ok(fp1);
+
+  let closedCount = 0;
+  const origClose = c1.close.bind(c1);
+  c1.close = () => {
+    closedCount += 1;
+    origClose();
+  };
+
+  // Mesmo token + URL -> reutiliza cache
+  const c1Again = getTursoStagingClient({ connectionProfile: "staging" });
+  assert.equal(c1Again, c1);
+  assert.equal(closedCount, 0);
+
+  // Troca token -> rotaciona, gera novo fingerprint e chama close() no antigo
+  process.env.TURSO_AUTH_TOKEN_STAGING = "token-secret-beta-2";
+  const c2 = getTursoStagingClient({ connectionProfile: "staging" });
+  assert.ok(c2);
+  assert.notEqual(c2, c1);
+  assert.equal(closedCount, 1);
+
+  const fp2 = globalRef.__hikariTursoStagingClientEntry__?.fingerprint;
+  assert.ok(fp2);
+  assert.notEqual(fp2, fp1);
+  assert.ok(!fp2.includes("token-secret-beta-2"));
+});
+
+test("14. sanitizeTursoStagingErrorMessage redige URLs, tokens e expectedHost em cadeias .cause aninhadas", () => {
+  const url = "libsql://hikari-staging-secret.aws-us-east-1.turso.io";
+  const expectedHost = "hikari-staging-secret.aws-us-east-1.turso.io";
+  const token = "eyJhbGciOiJFZERTQSJ9.payloadsecret.sigsecret";
+
+  const rootErr = new Error(
+    `fetch failed for ${url} auth=${token} expected=${expectedHost}`,
+  );
+  const midErr = Object.assign(
+    new Error(`upstream rejected Bearer ${token}`),
+    { cause: rootErr, statusCode: 401 },
+  );
+  const topErr = Object.assign(
+    new Error(`Hrana error at ${expectedHost}`),
+    { cause: midErr, code: "HRANA_AUTH" },
+  );
+
+  const sanitized = sanitizeTursoStagingErrorMessage(topErr, {
+    url,
+    authToken: token,
+    expectedHost,
+  });
+  assert.equal(sanitized.status, 401);
+  assert.equal(sanitized.code, "HRANA_AUTH");
+  assert.ok(!sanitized.errorMessage.includes(url));
+  assert.ok(!sanitized.errorMessage.includes(expectedHost));
+  assert.ok(!sanitized.errorMessage.includes(token));
+  assert.ok(sanitized.errorMessage.includes("[REDACTED]"));
+});
+

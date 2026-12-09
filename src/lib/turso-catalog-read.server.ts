@@ -1433,7 +1433,11 @@ async function resolveTursoVisibilityContext(
   if (options?.visCtx) {
     return options.visCtx;
   }
+  const connectionProfile = resolveTursoConnectionProfile(
+    options?.connectionProfile,
+  );
   if (
+    connectionProfile !== "staging" &&
     !options?.clientOverride &&
     !options?.envOverride &&
     !options?.bypassCache
@@ -3191,16 +3195,25 @@ async function queryTursoCatalogAnimesLegacyLike(
   clean: string,
   safeLimit: number,
   includeBlocked: boolean,
+  visFilter: ReturnType<typeof buildTursoVisibilitySqlFilter> | null,
   queryOpts: ReturnType<typeof toQueryOpts>,
 ): Promise<RawTursoAnimeRow[]> {
   const likeRaw = `%${escapeSqlLike(rawQuery.trim())}%`;
   const likeNorm = `%${escapeSqlLike(clean)}%`;
+  const ctePrefix = !includeBlocked && visFilter ? visFilter.ctePrefix : "";
+  const cteArgs = !includeBlocked && visFilter ? visFilter.cteArgs : [];
+  const visConditions =
+    !includeBlocked && visFilter && visFilter.animeConditions.length > 0
+      ? `COALESCE(a."hidden", 0) = 0 AND ${visFilter.animeConditions.join(" AND ")} AND `
+      : !includeBlocked
+        ? `COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN' AND `
+        : "";
 
   const res = await executeTursoCatalogQuery(
-    `SELECT DISTINCT ${TURSO_PUBLIC_ANIME_COLUMNS}
+    `${ctePrefix}SELECT DISTINCT ${TURSO_PUBLIC_ANIME_COLUMNS}
      FROM "catalog_anime" a
      LEFT JOIN "anime_alias" aa ON aa."anime_id" = a."id"
-     WHERE ${includeBlocked ? "" : `COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN' AND `}a."archived_at" IS NULL
+     WHERE ${visConditions}a."archived_at" IS NULL
        AND (
          LOWER(COALESCE(a."search_blob", '')) LIKE ? ESCAPE '\\'
          OR LOWER(COALESCE(a."title_norm", '')) LIKE ? ESCAPE '\\'
@@ -3221,6 +3234,7 @@ async function queryTursoCatalogAnimesLegacyLike(
      a."id" ASC
      LIMIT ?`,
     [
+      ...cteArgs,
       likeNorm,
       likeNorm,
       likeRaw,
@@ -3240,16 +3254,25 @@ async function queryTursoCatalogAnimesFts5Trigram(
   clean: string,
   safeLimit: number,
   includeBlocked: boolean,
+  visFilter: ReturnType<typeof buildTursoVisibilitySqlFilter> | null,
   queryOpts: ReturnType<typeof toQueryOpts>,
 ): Promise<RawTursoAnimeRow[]> {
   const matchPhrase = quoteTursoFts5Phrase(clean);
+  const ctePrefix = !includeBlocked && visFilter ? visFilter.ctePrefix : "";
+  const cteArgs = !includeBlocked && visFilter ? visFilter.cteArgs : [];
+  const visConditions =
+    !includeBlocked && visFilter && visFilter.animeConditions.length > 0
+      ? ` AND COALESCE(a."hidden", 0) = 0 AND ${visFilter.animeConditions.join(" AND ")}`
+      : !includeBlocked
+        ? ` AND COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`
+        : "";
 
   const res = await executeTursoCatalogQuery(
-    `SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
+    `${ctePrefix}SELECT ${TURSO_PUBLIC_ANIME_COLUMNS}
      FROM "catalog_anime_fts" f
      INNER JOIN "catalog_anime" a ON a."id" = f."anime_id"
-     WHERE "catalog_anime_fts" MATCH ?
-       AND ${includeBlocked ? "" : `COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN' AND `}a."archived_at" IS NULL
+     WHERE "catalog_anime_fts" MATCH ?${visConditions}
+       AND a."archived_at" IS NULL
      ORDER BY (
        CASE WHEN EXISTS (
          SELECT 1 FROM "catalog_episode" e
@@ -3260,7 +3283,7 @@ async function queryTursoCatalogAnimesFts5Trigram(
      a."updatedAt" DESC,
      a."id" ASC
      LIMIT ?`,
-    [matchPhrase, safeLimit * 2],
+    [...cteArgs, matchPhrase, safeLimit * 2],
     queryOpts,
   );
 
@@ -3285,6 +3308,13 @@ export async function searchTursoCatalogAnimes(
   const safeLimit = clampInt(limit, 12, 1, TURSO_READ_MAX_SEARCH_LIMIT);
   const includeBlocked = Boolean(options?.includeBlocked);
   const visCtx = await resolveTursoVisibilityContext(options);
+  const visFilter = includeBlocked
+    ? null
+    : buildTursoVisibilitySqlFilter(visCtx, {
+        animeAlias: "a",
+        includeOriginCol: true,
+        checkDuplicateTarget: true,
+      });
   const queryOpts = toQueryOpts(options);
   const searchMode =
     options?.searchModeOverride ??
@@ -3296,6 +3326,7 @@ export async function searchTursoCatalogAnimes(
           clean,
           safeLimit,
           includeBlocked,
+          visFilter,
           queryOpts,
         )
       : await queryTursoCatalogAnimesLegacyLike(
@@ -3303,6 +3334,7 @@ export async function searchTursoCatalogAnimes(
           clean,
           safeLimit,
           includeBlocked,
+          visFilter,
           queryOpts,
         );
 

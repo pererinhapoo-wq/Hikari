@@ -3,6 +3,7 @@ import {
   pingTursoStaging,
   maskTursoHostname,
   sanitizeTursoStagingErrorMessage,
+  validateTursoStagingExpectedHost,
 } from "../src/lib/turso-staging.server";
 import { inspectTursoCatalogSchema } from "../src/lib/turso-schema.server";
 import { verifyTursoCatalogReadiness } from "../src/lib/turso-catalog-config";
@@ -44,28 +45,41 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  // Validação de hostname estrito correspondente ao staging (exigindo indicação de staging ou hikari-staging)
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(urlEnv);
-  } catch {
-    console.error("::error::TURSO_DATABASE_URL_STAGING is not a valid URL.");
-    process.exit(1);
-  }
-
-  const hostname = parsedUrl.hostname.toLowerCase();
-  const isStagingHostname =
-    hostname.includes("staging") ||
-    hostname.includes("hikari-staging") ||
-    hostname.includes("stg") ||
-    hostname.includes("dev") ||
-    hostname.includes("preview");
-
-  if (!isStagingHostname) {
-    console.error(
-      `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) não parece corresponder a um banco de staging conhecido (esperado 'staging', 'hikari-staging', 'stg', etc.). Abortado por segurança.`,
-    );
-    process.exit(1);
+  const expectedHostEnv = process.env.TURSO_STAGING_EXPECTED_HOST?.trim() ?? "";
+  if (expectedHostEnv) {
+    const hostCheck = validateTursoStagingExpectedHost(urlEnv, expectedHostEnv, {
+      forbiddenUrls: [
+        process.env.TURSO_CATALOG_DATABASE_URL,
+        process.env.TURSO_DATABASE_URL,
+      ],
+    });
+    if (!hostCheck.ok) {
+      console.error(
+        `::error::Staging host verification failed (${hostCheck.reason}): ${hostCheck.errorMessage ?? "mismatch"}`,
+      );
+      process.exit(1);
+    }
+  } else {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(urlEnv);
+    } catch {
+      console.error("::error::TURSO_DATABASE_URL_STAGING is not a valid URL.");
+      process.exit(1);
+    }
+    const hostname = parsedUrl.hostname.toLowerCase();
+    if (/(^|[.-])prod(?:uction)?([.-]|$)/i.test(hostname)) {
+      console.error(
+        `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) contém marcador de produção. Abortado por segurança.`,
+      );
+      process.exit(1);
+    }
+    if (!hostname.includes("hikari-staging")) {
+      console.error(
+        `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) não corresponde ao banco hikari-staging e TURSO_STAGING_EXPECTED_HOST não foi definido. Abortado por segurança.`,
+      );
+      process.exit(1);
+    }
   }
 
   const masked = maskTursoHostname(urlEnv);
@@ -106,7 +120,7 @@ async function main(): Promise<void> {
   });
 
   console.log("[turso-staging-validator] Readiness LEGACY...");
-  const readiness = verifyTursoCatalogReadiness({
+  const readiness = await verifyTursoCatalogReadiness({
     connectionProfile: "staging",
     searchModeOverride: "legacy",
     bypassCache: true,
