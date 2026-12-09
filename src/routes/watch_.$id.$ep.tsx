@@ -692,13 +692,13 @@ function WatchPage() {
         {/* NAVEGAÇÃO DOS EPISÓDIOS                           */}
         {/* ================================================== */}
 
-        <div className="mt-3.5 flex items-center justify-between gap-1.5 sm:gap-3 rounded-2xl border border-white/10 bg-[#131317] sm:bg-[#131317]/80 p-2 sm:p-2.5 backdrop-blur-none sm:backdrop-blur-md">
+        <div className="mt-3.5 flex items-center justify-between gap-2 sm:gap-4 rounded-2xl sm:rounded-3xl border border-[#a855f7]/25 bg-gradient-to-r from-[#141022] via-[#110f1c] to-[#141022] sm:bg-[#141022]/90 p-2.5 sm:p-3 backdrop-blur-none sm:backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.4)]">
           {prev ? (
             <Button
               asChild
               variant="outline"
               size="sm"
-              className="flex-1 min-w-0 rounded-xl border-white/10 bg-white/[0.03] px-2 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white/90 hover:bg-white/[0.08] hover:text-white hover:border-[#a855f7]/40 active:scale-95 transition-all"
+              className="flex-1 min-w-0 rounded-xl border-white/10 bg-white/[0.04] px-2.5 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white/90 hover:bg-white/[0.09] hover:text-white hover:border-[#a855f7]/40 active:scale-95 transition-all shadow-sm"
             >
               <Link
                 to="/watch/$id/$ep"
@@ -706,7 +706,7 @@ function WatchPage() {
                 params={{ id: anime.id, ep: `ep-${prev.number}` }}
                 onClick={triggerMonetagSmartLinkOnNavigationClick}
               >
-                <ChevronLeft className="size-4 mr-1 shrink-0 text-white/70" />
+                <ChevronLeft className="size-4 mr-1.5 shrink-0 text-[#c084fc]" />
                 <span className="truncate">Episódio anterior</span>
               </Link>
             </Button>
@@ -716,9 +716,9 @@ function WatchPage() {
               variant="outline"
               size="sm"
               disabled
-              className="flex-1 min-w-0 rounded-xl border-white/5 bg-white/[0.01] px-2 sm:px-4 py-2 text-xs sm:text-sm text-white/30 cursor-not-allowed"
+              className="flex-1 min-w-0 rounded-xl border-white/5 bg-white/[0.01] px-2.5 sm:px-4 py-2 text-xs sm:text-sm text-white/30 cursor-not-allowed"
             >
-              <ChevronLeft className="size-4 mr-1 shrink-0" />
+              <ChevronLeft className="size-4 mr-1.5 shrink-0" />
               <span className="truncate">Episódio anterior</span>
             </Button>
           )}
@@ -727,7 +727,7 @@ function WatchPage() {
             asChild
             variant="outline"
             size="sm"
-            className="shrink-0 w-10 sm:w-12 h-9 sm:h-10 rounded-xl border-[#a855f7]/40 bg-[#a855f7]/15 p-0 flex items-center justify-center text-lg sm:text-xl font-bold text-[#c084fc] hover:bg-[#a855f7]/25 hover:border-[#a855f7]/60 active:scale-95 transition-all sm:shadow-[0_0_15px_rgba(168,85,247,0.15)]"
+            className="shrink-0 w-10 sm:w-12 h-9 sm:h-10 rounded-full sm:rounded-2xl border-[#a855f7]/50 bg-[#a855f7]/20 p-0 flex items-center justify-center text-lg sm:text-xl font-bold text-[#d8b4fe] hover:bg-[#a855f7]/30 hover:border-[#a855f7]/80 active:scale-95 transition-all shadow-[0_0_15px_rgba(168,85,247,0.25)]"
           >
             <Link
               to="/anime/$id"
@@ -745,7 +745,7 @@ function WatchPage() {
             <Button
               asChild
               size="sm"
-              className="flex-1 min-w-0 rounded-xl border border-transparent bg-white/10 px-2 sm:px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#a855f7] hover:shadow-[0_0_20px_rgba(168,85,247,0.3)] active:scale-95 transition-all"
+              className="flex-1 min-w-0 rounded-xl border border-purple-400/40 bg-gradient-to-r from-[#8b5cf6] to-[#a855f7] px-2.5 sm:px-4 py-2 text-xs sm:text-sm font-semibold text-white hover:brightness-110 hover:shadow-[0_0_20px_rgba(168,85,247,0.5)] active:scale-95 transition-all shadow-[0_0_15px_rgba(168,85,247,0.3)]"
             >
               <Link
                 to="/watch/$id/$ep"
@@ -754,7 +754,7 @@ function WatchPage() {
                 onClick={triggerMonetagSmartLinkOnNavigationClick}
               >
                 <span className="truncate">Próximo episódio</span>
-                <ChevronRight className="size-4 ml-1 shrink-0 text-white/70" />
+                <ChevronRight className="size-4 ml-1.5 shrink-0 text-white" />
               </Link>
             </Button>
           ) : (
@@ -762,10 +762,10 @@ function WatchPage() {
               type="button"
               size="sm"
               disabled
-              className="flex-1 min-w-0 rounded-xl border-white/5 bg-white/[0.01] px-2 sm:px-4 py-2 text-xs sm:text-sm text-white/30 cursor-not-allowed"
+              className="flex-1 min-w-0 rounded-xl border-white/5 bg-white/[0.01] px-2.5 sm:px-4 py-2 text-xs sm:text-sm text-white/30 cursor-not-allowed"
             >
               <span className="truncate">Próximo episódio</span>
-              <ChevronRight className="size-4 ml-1 shrink-0" />
+              <ChevronRight className="size-4 ml-1.5 shrink-0" />
             </Button>
           )}
         </div>
