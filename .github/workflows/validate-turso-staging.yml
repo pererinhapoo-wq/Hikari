@@ -26,5 +26,6 @@ jobs:
         env:
           TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
           TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          TURSO_STAGING_EXPECTED_HOST: ${{ vars.TURSO_STAGING_EXPECTED_HOST != '' && vars.TURSO_STAGING_EXPECTED_HOST || secrets.TURSO_STAGING_EXPECTED_HOST }}
         run: |
           npx tsx scripts/validate-turso-staging.ts

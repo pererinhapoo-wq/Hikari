@@ -4,10 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Client, InArgs, InStatement, ResultSet } from "@libsql/client/web";
-import {
-  invalidateLocalCatalogSearchCache,
-  searchLocalCatalogAnime,
-} from "../src/lib/catalog-server-overlay.server";
+import { searchLocalCatalogAnime } from "../src/lib/catalog-server-overlay.server";
 import { BLOCKED_ANILIST_IDS } from "../src/lib/public-visibility";
 import {
   TURSO_EXPECTED_SEARCH_TRIGGERS,
@@ -79,6 +76,8 @@ export interface TursoStagingFts5CleanupReport {
     catalog_episode: number;
     catalog_anime_fts: number;
   };
+  timeoutOccurred?: boolean;
+  warnings?: string[];
   errors: string[];
 }
 
@@ -110,6 +109,7 @@ export interface RunTursoStagingFts5ValidationOptions {
   envOverride?: TursoStagingEnvInput;
   clientOverride?: Client | null;
   timeoutMs?: number;
+  timeoutSettleMs?: number;
   runTagOverride?: string;
   logger?: {
     log?: (msg: string) => void;
@@ -275,7 +275,14 @@ function writeGitHubStepSummary(report: TursoStagingFts5ValidationReport): void 
     lines.push("", `### Error`, "", `\`${report.errorMessage}\``);
   }
 
-  appendFileSync(summaryPath, `${lines.join("\n")}\n`, "utf8");
+  try {
+    appendFileSync(summaryPath, `${lines.join("\n")}\n`, "utf8");
+  } catch (err) {
+    console.warn(
+      "[turso:staging:fts5] Failed to write GITHUB_STEP_SUMMARY:",
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 }
 
 export async function runTursoStagingFts5Validation(
@@ -301,9 +308,11 @@ export async function runTursoStagingFts5Validation(
     else console.error(clean);
   };
 
+  const rawOverrideTag = options?.runTagOverride?.trim();
   const runTag =
-    options?.runTagOverride?.trim() ||
+    rawOverrideTag ||
     `fts5_test_${Date.now()}_${randomBytes(4).toString("hex")}`;
+  const isSafeRunTag = /^fts5_test_[a-z0-9_]{4,80}$/.test(runTag);
 
   const emptyCleanup: TursoStagingFts5CleanupReport = {
     attempted: false,
@@ -321,7 +330,7 @@ export async function runTursoStagingFts5Validation(
     errors: [],
   };
 
-  // 1. Strict configuration & exact hostname guard BEFORE any DB connection or write
+  // 1. Strict configuration, runTag & exact hostname guard BEFORE any DB connection or write
   const cfg = readTursoStagingConfig(env);
   const hostValidation = validateTursoStagingExpectedHost(
     cfg.url,
@@ -334,10 +343,12 @@ export async function runTursoStagingFts5Validation(
     },
   );
 
-  if (!cfg.configured || !hostValidation.ok) {
-    const message = !cfg.configured
-      ? `[turso:staging:fts5] Staging config invalid (${cfg.reason}). Production fallback disabled.`
-      : `[turso:staging:fts5] Host verification rejected (${hostValidation.reason}): ${hostValidation.errorMessage ?? "mismatch"}`;
+  if (!isSafeRunTag || !cfg.configured || !hostValidation.ok) {
+    const message = !isSafeRunTag
+      ? `[turso:staging:fts5] Invalid runTag "${runTag}". Expected pattern /^fts5_test_[a-z0-9_]{4,80}$/. Aborted before DB connection.`
+      : !cfg.configured
+        ? `[turso:staging:fts5] Staging config invalid (${cfg.reason}). Production fallback disabled.`
+        : `[turso:staging:fts5] Host verification rejected (${hostValidation.reason}): ${hostValidation.errorMessage ?? "mismatch"}`;
     const safeMsg = sanitizeText(message, secrets);
     logErr(safeMsg);
     const report: TursoStagingFts5ValidationReport = {
@@ -431,6 +442,10 @@ export async function runTursoStagingFts5Validation(
 
   const missingSearchTables = schema.missingSearchTables;
   const missingTriggers = schema.missingTriggers;
+  const invalidSearchTables = schema.invalidSearchTables ?? [];
+  const invalidTriggers = schema.invalidTriggers ?? [];
+  const readinessInvalidTables = hybridReadiness.invalidSearchTables ?? [];
+  const readinessInvalidTriggers = hybridReadiness.invalidTriggers ?? [];
   const allTriggersPresent = TURSO_EXPECTED_SEARCH_TRIGGERS.every((t) =>
     schema.existingTriggers.includes(t),
   );
@@ -443,11 +458,15 @@ export async function runTursoStagingFts5Validation(
     schema.currentVersion < 4 ||
     !allSearchTablesPresent ||
     !allTriggersPresent ||
+    invalidSearchTables.length > 0 ||
+    invalidTriggers.length > 0 ||
+    readinessInvalidTables.length > 0 ||
+    readinessInvalidTriggers.length > 0 ||
     !hybridReadiness.ready ||
     !legacyReadiness.ready
   ) {
     const safeMsg = sanitizeText(
-      `[turso:staging:fts5] Schema or readiness invalid (v=${schema.currentVersion}, schemaValid=${String(schema.schemaValid)}, hybridReady=${String(hybridReadiness.ready)}, legacyReady=${String(legacyReadiness.ready)}, missingSearchTables=${missingSearchTables.join(",")}, missingTriggers=${missingTriggers.join(",")})`,
+      `[turso:staging:fts5] Schema or readiness invalid (v=${schema.currentVersion}, schemaValid=${String(schema.schemaValid)}, hybridReady=${String(hybridReadiness.ready)}, legacyReady=${String(legacyReadiness.ready)}, missingSearchTables=${missingSearchTables.join(",")}, invalidSearchTables=${invalidSearchTables.join(",")}, missingTriggers=${missingTriggers.join(",")}, invalidTriggers=${invalidTriggers.join(",")})`,
       secrets,
     );
     logErr(safeMsg);
@@ -616,6 +635,25 @@ export async function runTursoStagingFts5Validation(
     trackedAliasMap.set(`${animeId}\u0000${aliasNorm}`, { animeId, aliasNorm });
   };
 
+  let writeTimeoutOccurred = false;
+
+  async function executeTrackedWrite(
+    sql: string,
+    args: InArgs = [],
+  ): Promise<ResultSet> {
+    try {
+      return await executeTursoStagingQuery(sql, args, queryOpts);
+    } catch (err) {
+      if (
+        err instanceof TursoError &&
+        (err.code === "timeout" || err.code === "TIMEOUT")
+      ) {
+        writeTimeoutOccurred = true;
+      }
+      throw err;
+    }
+  }
+
   async function insertAnimeTracked(row: {
     id: string;
     title: string;
@@ -633,7 +671,7 @@ export async function runTursoStagingFts5Validation(
     updatedAt?: string | null;
   }): Promise<void> {
     registerAnimeId(row.id);
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `INSERT INTO "catalog_anime" (
         "id", "title", "anilistId", "titleRomaji", "titleEnglish", "titleNative",
         "title_norm", "search_blob", "hidden", "archived_at",
@@ -655,7 +693,6 @@ export async function runTursoStagingFts5Validation(
         row.popularity ?? null,
         row.updatedAt ?? "2026-03-01T10:00:00.000Z",
       ],
-      queryOpts,
     );
   }
 
@@ -666,10 +703,9 @@ export async function runTursoStagingFts5Validation(
   ): Promise<void> {
     registerAnimeId(animeId);
     registerAliasPair(animeId, aliasNorm);
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES (?, ?, ?)`,
       [animeId, alias, aliasNorm],
-      queryOpts,
     );
   }
 
@@ -680,12 +716,11 @@ export async function runTursoStagingFts5Validation(
     registerAliasPair(from.animeId, from.aliasNorm);
     registerAliasPair(to.animeId, to.aliasNorm);
     registerAnimeId(to.animeId);
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `UPDATE "anime_alias"
        SET "anime_id" = ?, "alias" = ?, "alias_norm" = ?
        WHERE "anime_id" = ? AND "alias_norm" = ?`,
       [to.animeId, to.alias, to.aliasNorm, from.animeId, from.aliasNorm],
-      queryOpts,
     );
   }
 
@@ -700,7 +735,7 @@ export async function runTursoStagingFts5Validation(
   }): Promise<void> {
     registerAnimeId(ep.animeId);
     registerEpisodeId(ep.id);
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `INSERT INTO "catalog_episode" (
         "id", "animeId", "seasonNumber", "number", "title", "audio", "published"
       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -713,7 +748,6 @@ export async function runTursoStagingFts5Validation(
         ep.audio ?? "sub",
         ep.published ?? 1,
       ],
-      queryOpts,
     );
   }
 
@@ -754,21 +788,84 @@ export async function runTursoStagingFts5Validation(
       catalog_episode: 0,
       catalog_anime_fts: 0,
     },
+    warnings: [],
     errors: [],
   };
 
   const runResilientCleanup = async (): Promise<void> => {
     cleanup.attempted = true;
+    cleanup.timeoutOccurred = writeTimeoutOccurred;
+    cleanup.warnings = cleanup.warnings ?? [];
     const animeIds = Array.from(trackedAnimeIdSet);
     const episodeIds = Array.from(trackedEpisodeIdSet);
     const aliasRecords = Array.from(trackedAliasMap.values());
 
-    // 1. Delete anime_alias: individual tracked pairs, tracked animeIds, and runTag pattern
-    for (const rec of aliasRecords) {
+    if (writeTimeoutOccurred) {
+      const settleMs =
+        options?.timeoutSettleMs ?? (options?.clientOverride ? 0 : 1_500);
+      cleanup.warnings.push(
+        `Write timeout detected; late remote Hrana HTTP writes may settle after client timeout (settleMs=${settleMs}, multiPass=2).`,
+      );
+      if (settleMs > 0) {
+        await new Promise((resolveTimer) => setTimeout(resolveTimer, settleMs));
+      }
+    }
+
+    const totalPasses = writeTimeoutOccurred ? 2 : 1;
+
+    for (let pass = 1; pass <= totalPasses; pass += 1) {
+      if (pass > 1) {
+        cleanup.errors.length = 0;
+        cleanup.ok = true;
+      }
+
+      // 1. Delete anime_alias: individual tracked pairs, tracked animeIds, and runTag pattern
+      for (const rec of aliasRecords) {
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
+            [rec.animeId, rec.aliasNorm],
+            queryOpts,
+          );
+          cleanup.deletedAliases += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `alias(${rec.animeId}/${rec.aliasNorm}): ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
+      }
+
+      for (const chunk of chunkItems(animeIds, 100)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "anime_alias" WHERE "anime_id" IN (${placeholders})`,
+            chunk,
+            queryOpts,
+          );
+          cleanup.deletedAliases += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `alias_chunk: ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
+      }
+
       try {
         const res = await executeTursoStagingQuery(
-          `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
-          [rec.animeId, rec.aliasNorm],
+          `DELETE FROM "anime_alias"
+           WHERE "anime_id" LIKE ? ESCAPE '\\'
+              OR "alias" LIKE ? ESCAPE '\\'
+              OR "alias_norm" LIKE ? ESCAPE '\\'`,
+          [runTagPattern, runTagPattern, runTagPattern],
           queryOpts,
         );
         cleanup.deletedAliases += res.rowsAffected ?? 0;
@@ -776,80 +873,59 @@ export async function runTursoStagingFts5Validation(
         cleanup.ok = false;
         cleanup.errors.push(
           sanitizeText(
-            `alias(${rec.animeId}/${rec.aliasNorm}): ${err instanceof Error ? err.message : String(err)}`,
+            `alias_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
           ),
         );
       }
-    }
 
-    for (const chunk of chunkItems(animeIds, 100)) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      try {
-        const res = await executeTursoStagingQuery(
-          `DELETE FROM "anime_alias" WHERE "anime_id" IN (${placeholders})`,
-          chunk,
-          queryOpts,
-        );
-        cleanup.deletedAliases += res.rowsAffected ?? 0;
-      } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
-          sanitizeText(
-            `alias_chunk: ${err instanceof Error ? err.message : String(err)}`,
-            secrets,
-          ),
-        );
+      // 2. Delete catalog_episode: tracked episodeIds, tracked animeIds, and runTag pattern
+      for (const chunk of chunkItems(episodeIds, 100)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "catalog_episode" WHERE "id" IN (${placeholders})`,
+            chunk,
+            queryOpts,
+          );
+          cleanup.deletedEpisodes += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `episode_chunk: ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
       }
-    }
 
-    try {
-      const res = await executeTursoStagingQuery(
-        `DELETE FROM "anime_alias"
-         WHERE "anime_id" LIKE ? ESCAPE '\\'
-            OR "alias" LIKE ? ESCAPE '\\'
-            OR "alias_norm" LIKE ? ESCAPE '\\'`,
-        [runTagPattern, runTagPattern, runTagPattern],
-        queryOpts,
-      );
-      cleanup.deletedAliases += res.rowsAffected ?? 0;
-    } catch (err) {
-      cleanup.ok = false;
-      cleanup.errors.push(
-        sanitizeText(
-          `alias_runTag: ${err instanceof Error ? err.message : String(err)}`,
-          secrets,
-        ),
-      );
-    }
-
-    // 2. Delete catalog_episode: tracked episodeIds, tracked animeIds, and runTag pattern
-    for (const chunk of chunkItems(episodeIds, 100)) {
-      const placeholders = chunk.map(() => "?").join(", ");
-      try {
-        const res = await executeTursoStagingQuery(
-          `DELETE FROM "catalog_episode" WHERE "id" IN (${placeholders})`,
-          chunk,
-          queryOpts,
-        );
-        cleanup.deletedEpisodes += res.rowsAffected ?? 0;
-      } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
-          sanitizeText(
-            `episode_chunk: ${err instanceof Error ? err.message : String(err)}`,
-            secrets,
-          ),
-        );
+      for (const chunk of chunkItems(animeIds, 100)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "catalog_episode" WHERE "animeId" IN (${placeholders})`,
+            chunk,
+            queryOpts,
+          );
+          cleanup.deletedEpisodes += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `episode_anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
       }
-    }
 
-    for (const chunk of chunkItems(animeIds, 100)) {
-      const placeholders = chunk.map(() => "?").join(", ");
       try {
         const res = await executeTursoStagingQuery(
-          `DELETE FROM "catalog_episode" WHERE "animeId" IN (${placeholders})`,
-          chunk,
+          `DELETE FROM "catalog_episode"
+           WHERE "id" LIKE ? ESCAPE '\\'
+              OR "animeId" LIKE ? ESCAPE '\\'`,
+          [runTagPattern, runTagPattern],
           queryOpts,
         );
         cleanup.deletedEpisodes += res.rowsAffected ?? 0;
@@ -857,39 +933,40 @@ export async function runTursoStagingFts5Validation(
         cleanup.ok = false;
         cleanup.errors.push(
           sanitizeText(
-            `episode_anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
+            `episode_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
           ),
         );
       }
-    }
 
-    try {
-      const res = await executeTursoStagingQuery(
-        `DELETE FROM "catalog_episode"
-         WHERE "id" LIKE ? ESCAPE '\\'
-            OR "animeId" LIKE ? ESCAPE '\\'`,
-        [runTagPattern, runTagPattern],
-        queryOpts,
-      );
-      cleanup.deletedEpisodes += res.rowsAffected ?? 0;
-    } catch (err) {
-      cleanup.ok = false;
-      cleanup.errors.push(
-        sanitizeText(
-          `episode_runTag: ${err instanceof Error ? err.message : String(err)}`,
-          secrets,
-        ),
-      );
-    }
+      // 3. Delete catalog_anime: tracked animeIds + runTag pattern
+      for (const chunk of chunkItems(animeIds, 100)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "catalog_anime" WHERE "id" IN (${placeholders})`,
+            chunk,
+            queryOpts,
+          );
+          cleanup.deletedAnimes += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
+      }
 
-    // 3. Delete catalog_anime: tracked animeIds + runTag pattern
-    for (const chunk of chunkItems(animeIds, 100)) {
-      const placeholders = chunk.map(() => "?").join(", ");
       try {
         const res = await executeTursoStagingQuery(
-          `DELETE FROM "catalog_anime" WHERE "id" IN (${placeholders})`,
-          chunk,
+          `DELETE FROM "catalog_anime"
+           WHERE "id" LIKE ? ESCAPE '\\'
+              OR "title" LIKE ? ESCAPE '\\'
+              OR "search_blob" LIKE ? ESCAPE '\\'`,
+          [runTagPattern, runTagPattern, runTagPattern],
           queryOpts,
         );
         cleanup.deletedAnimes += res.rowsAffected ?? 0;
@@ -897,40 +974,39 @@ export async function runTursoStagingFts5Validation(
         cleanup.ok = false;
         cleanup.errors.push(
           sanitizeText(
-            `anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
+            `anime_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
           ),
         );
       }
-    }
 
-    try {
-      const res = await executeTursoStagingQuery(
-        `DELETE FROM "catalog_anime"
-         WHERE "id" LIKE ? ESCAPE '\\'
-            OR "title" LIKE ? ESCAPE '\\'
-            OR "search_blob" LIKE ? ESCAPE '\\'`,
-        [runTagPattern, runTagPattern, runTagPattern],
-        queryOpts,
-      );
-      cleanup.deletedAnimes += res.rowsAffected ?? 0;
-    } catch (err) {
-      cleanup.ok = false;
-      cleanup.errors.push(
-        sanitizeText(
-          `anime_runTag: ${err instanceof Error ? err.message : String(err)}`,
-          secrets,
-        ),
-      );
-    }
+      // 4. Sweep any remaining/partial catalog_anime_fts rows for tracked IDs or runTag
+      for (const chunk of chunkItems(animeIds, 100)) {
+        const placeholders = chunk.map(() => "?").join(", ");
+        try {
+          const res = await executeTursoStagingQuery(
+            `DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (${placeholders})`,
+            chunk,
+            queryOpts,
+          );
+          cleanup.deletedFtsRows += res.rowsAffected ?? 0;
+        } catch (err) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            sanitizeText(
+              `fts_chunk: ${err instanceof Error ? err.message : String(err)}`,
+              secrets,
+            ),
+          );
+        }
+      }
 
-    // 4. Sweep any remaining/partial catalog_anime_fts rows for tracked IDs or runTag
-    for (const chunk of chunkItems(animeIds, 100)) {
-      const placeholders = chunk.map(() => "?").join(", ");
       try {
         const res = await executeTursoStagingQuery(
-          `DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (${placeholders})`,
-          chunk,
+          `DELETE FROM "catalog_anime_fts"
+           WHERE "anime_id" LIKE ? ESCAPE '\\'
+              OR "combined_text" LIKE ? ESCAPE '\\'`,
+          [runTagPattern, runTagPattern],
           queryOpts,
         );
         cleanup.deletedFtsRows += res.rowsAffected ?? 0;
@@ -938,81 +1014,62 @@ export async function runTursoStagingFts5Validation(
         cleanup.ok = false;
         cleanup.errors.push(
           sanitizeText(
-            `fts_chunk: ${err instanceof Error ? err.message : String(err)}`,
+            `fts_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
           ),
         );
       }
-    }
 
-    try {
-      const res = await executeTursoStagingQuery(
-        `DELETE FROM "catalog_anime_fts"
-         WHERE "anime_id" LIKE ? ESCAPE '\\'
-            OR "combined_text" LIKE ? ESCAPE '\\'`,
-        [runTagPattern, runTagPattern],
-        queryOpts,
-      );
-      cleanup.deletedFtsRows += res.rowsAffected ?? 0;
-    } catch (err) {
-      cleanup.ok = false;
-      cleanup.errors.push(
-        sanitizeText(
-          `fts_runTag: ${err instanceof Error ? err.message : String(err)}`,
-          secrets,
-        ),
-      );
-    }
-
-    // 5. Verify zero synthetic residuals across all 4 tables
-    try {
-      const [remAnime, remAlias, remEp, remFts] = await Promise.all([
-        executeTursoStagingQuery(
-          `SELECT COUNT(*) AS total FROM "catalog_anime" WHERE "id" LIKE ? ESCAPE '\\' OR "title" LIKE ? ESCAPE '\\' OR "search_blob" LIKE ? ESCAPE '\\'`,
-          [runTagPattern, runTagPattern, runTagPattern],
-          queryOpts,
-        ),
-        executeTursoStagingQuery(
-          `SELECT COUNT(*) AS total FROM "anime_alias" WHERE "anime_id" LIKE ? ESCAPE '\\' OR "alias" LIKE ? ESCAPE '\\' OR "alias_norm" LIKE ? ESCAPE '\\'`,
-          [runTagPattern, runTagPattern, runTagPattern],
-          queryOpts,
-        ),
-        executeTursoStagingQuery(
-          `SELECT COUNT(*) AS total FROM "catalog_episode" WHERE "id" LIKE ? ESCAPE '\\' OR "animeId" LIKE ? ESCAPE '\\'`,
-          [runTagPattern, runTagPattern],
-          queryOpts,
-        ),
-        executeTursoStagingQuery(
-          `SELECT COUNT(*) AS total FROM "catalog_anime_fts" WHERE "anime_id" LIKE ? ESCAPE '\\' OR "combined_text" LIKE ? ESCAPE '\\'`,
-          [runTagPattern, runTagPattern],
-          queryOpts,
-        ),
-      ]);
-      cleanup.residualCounts = {
-        catalog_anime: toCount(remAnime),
-        anime_alias: toCount(remAlias),
-        catalog_episode: toCount(remEp),
-        catalog_anime_fts: toCount(remFts),
-      };
-      const totalResiduals =
-        cleanup.residualCounts.catalog_anime +
-        cleanup.residualCounts.anime_alias +
-        cleanup.residualCounts.catalog_episode +
-        cleanup.residualCounts.catalog_anime_fts;
-      if (totalResiduals > 0) {
+      // 5. Verify zero synthetic residuals across all 4 tables
+      try {
+        const [remAnime, remAlias, remEp, remFts] = await Promise.all([
+          executeTursoStagingQuery(
+            `SELECT COUNT(*) AS total FROM "catalog_anime" WHERE "id" LIKE ? ESCAPE '\\' OR "title" LIKE ? ESCAPE '\\' OR "search_blob" LIKE ? ESCAPE '\\'`,
+            [runTagPattern, runTagPattern, runTagPattern],
+            queryOpts,
+          ),
+          executeTursoStagingQuery(
+            `SELECT COUNT(*) AS total FROM "anime_alias" WHERE "anime_id" LIKE ? ESCAPE '\\' OR "alias" LIKE ? ESCAPE '\\' OR "alias_norm" LIKE ? ESCAPE '\\'`,
+            [runTagPattern, runTagPattern, runTagPattern],
+            queryOpts,
+          ),
+          executeTursoStagingQuery(
+            `SELECT COUNT(*) AS total FROM "catalog_episode" WHERE "id" LIKE ? ESCAPE '\\' OR "animeId" LIKE ? ESCAPE '\\'`,
+            [runTagPattern, runTagPattern],
+            queryOpts,
+          ),
+          executeTursoStagingQuery(
+            `SELECT COUNT(*) AS total FROM "catalog_anime_fts" WHERE "anime_id" LIKE ? ESCAPE '\\' OR "combined_text" LIKE ? ESCAPE '\\'`,
+            [runTagPattern, runTagPattern],
+            queryOpts,
+          ),
+        ]);
+        cleanup.residualCounts = {
+          catalog_anime: toCount(remAnime),
+          anime_alias: toCount(remAlias),
+          catalog_episode: toCount(remEp),
+          catalog_anime_fts: toCount(remFts),
+        };
+        const totalResiduals =
+          cleanup.residualCounts.catalog_anime +
+          cleanup.residualCounts.anime_alias +
+          cleanup.residualCounts.catalog_episode +
+          cleanup.residualCounts.catalog_anime_fts;
+        if (totalResiduals > 0) {
+          cleanup.ok = false;
+          cleanup.errors.push(
+            `Residual synthetic rows still present: ${JSON.stringify(cleanup.residualCounts)}`,
+          );
+        }
+      } catch (err) {
         cleanup.ok = false;
         cleanup.errors.push(
-          `Residual synthetic rows still present: ${JSON.stringify(cleanup.residualCounts)}`,
+          sanitizeText(
+            `residual_check: ${err instanceof Error ? err.message : String(err)}`,
+            secrets,
+          ),
         );
       }
-    } catch (err) {
-      cleanup.ok = false;
-      cleanup.errors.push(
-        sanitizeText(
-          `residual_check: ${err instanceof Error ? err.message : String(err)}`,
-          secrets,
-        ),
-      );
     }
   };
 
@@ -1044,12 +1101,24 @@ export async function runTursoStagingFts5Validation(
       }
     }
 
-    const supplExactProbe = await executeTursoStagingQuery(
-      `SELECT COUNT(*) AS total FROM "catalog_anime" WHERE "titleNative" LIKE '%𠮷野家%' OR "search_blob" LIKE '%𠮷野家%'`,
+    const supplMatches = await searchTursoCatalogAnimes("𠮷野家", 5, {
+      ...queryOpts,
+      searchModeOverride: "legacy",
+      bypassCache: true,
+    });
+    const supplAliasProbe = await executeTursoStagingQuery(
+      `SELECT COUNT(*) AS total FROM "catalog_anime"
+       WHERE "title" LIKE '%𠮷野家%'
+          OR "titleRomaji" LIKE '%𠮷野家%'
+          OR "titleEnglish" LIKE '%𠮷野家%'
+          OR "titleNative" LIKE '%𠮷野家%'
+          OR "title_norm" LIKE '%𠮷野家%'
+          OR "search_blob" LIKE '%𠮷野家%'`,
       [],
       queryOpts,
     );
-    const canTestBareThreeCharSuppl = toCount(supplExactProbe) === 0;
+    const canTestBareThreeCharSuppl =
+      supplMatches.length === 0 && toCount(supplAliasProbe) === 0;
 
     // =========================================================================
     // 7. Trigger Suite: all 6 triggers + WHEN guard + FTS5 combined_text + scoped idempotency
@@ -1083,10 +1152,9 @@ export async function runTursoStagingFts5Validation(
 
     // 7.2 catalog_anime_fts_au (first non-indexed update via WHEN guard, then indexed update)
     const beforeNonIndexedText = mainFts[0].combinedText;
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `UPDATE "catalog_anime" SET "popularity" = ? WHERE "id" = ?`,
       [999, mainId],
-      queryOpts,
     );
     mainFts = await inspectFtsRowsForAnime(mainId);
     assertCondition(
@@ -1095,7 +1163,7 @@ export async function runTursoStagingFts5Validation(
       `catalog_anime_fts_au WHEN guard failed on non-indexed column update`,
     );
 
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `UPDATE "catalog_anime"
        SET "title" = ?,
            "titleRomaji" = ?,
@@ -1113,7 +1181,6 @@ export async function runTursoStagingFts5Validation(
         `re:zero [${runTag}] steins;gate ${runTag} 進撃の巨人_${runTag} frieren leveling ${runTag}${cleanTwoCharToken ? ` ${cleanTwoCharToken}` : ""}`,
         mainId,
       ],
-      queryOpts,
     );
     mainFts = await inspectFtsRowsForAnime(mainId);
     assertCondition(
@@ -1198,10 +1265,9 @@ export async function runTursoStagingFts5Validation(
     triggersVerified.push("anime_alias_fts_au");
 
     // 7.5 anime_alias_fts_ad
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
       [mainId, aliasAlfaNorm],
-      queryOpts,
     );
     mainFts = await inspectFtsRowsForAnime(mainId);
     assertCondition(
@@ -1231,15 +1297,13 @@ export async function runTursoStagingFts5Validation(
       "trigger_failed",
       `Temp anime ${tempDelId} missing in FTS before delete test`,
     );
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `DELETE FROM "catalog_anime" WHERE "id" = ?`,
       [tempDelId],
-      queryOpts,
     );
-    await executeTursoStagingQuery(
+    await executeTrackedWrite(
       `DELETE FROM "anime_alias" WHERE "anime_id" = ?`,
       [tempDelId],
-      queryOpts,
     );
     const tempAfterDel = await inspectFtsRowsForAnime(tempDelId);
     assertCondition(
@@ -1252,12 +1316,11 @@ export async function runTursoStagingFts5Validation(
     // 7.7 Scoped synthetic FTS5 idempotency verification (NO global backfill, NO turso_sync_state reset!)
     const preIdempText = (await inspectFtsRowsForAnime(mainId))[0]?.combinedText ?? "";
     for (let pass = 0; pass < 2; pass += 1) {
-      await executeTursoStagingQuery(
+      await executeTrackedWrite(
         `DELETE FROM "catalog_anime_fts" WHERE "anime_id" = ?`,
         [mainId],
-        queryOpts,
       );
-      await executeTursoStagingQuery(
+      await executeTrackedWrite(
         `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
          SELECT a."id", trim(
            COALESCE(a."search_blob", '') || char(10) ||
@@ -1280,7 +1343,6 @@ export async function runTursoStagingFts5Validation(
          FROM "catalog_anime" a
          WHERE a."id" = ?`,
         [mainId],
-        queryOpts,
       );
     }
     const postIdempRows = await inspectFtsRowsForAnime(mainId);
@@ -1700,7 +1762,7 @@ export async function runTursoStagingFts5Validation(
     edgeChecksPassed.push("fts5_injection_hardening");
 
     // 10.6 Real bypassCache verification across searchLocalCatalogAnime (L1 / L2 / visibility)
-    invalidateLocalCatalogSearchCache();
+    // Sem chamar invalidateLocalCatalogSearchCache (zero efeito colateral em Redis de produção)
     executedSqls.length = 0;
     const overlayRes1 = await searchLocalCatalogAnime(
       `Steins;Gate ${runTag}`,

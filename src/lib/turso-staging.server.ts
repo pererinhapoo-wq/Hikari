@@ -325,19 +325,29 @@ export function sanitizeTursoStagingErrorMessage(
   const baseMessage = err instanceof Error ? err.message : String(err ?? "Unknown error");
   let msg = redactSensitiveText(baseMessage, secretStrings);
 
-  // Extract metadata walking through error/cause chain safely
+  // Extract metadata walking through error/.cause and AggregateError.errors safely
   let code: string | undefined;
   let status: number | undefined;
-  let cur: unknown = err;
   const seen = new Set<unknown>();
-  for (let depth = 0; depth < 5 && cur && typeof cur === "object" && !seen.has(cur); depth += 1) {
+  const queue: Array<{
+    item: unknown;
+    depth: number;
+    label: "root" | "cause" | "error";
+  }> = [{ item: err, depth: 0, label: "root" }];
+
+  while (queue.length > 0 && seen.size < 16) {
+    const current = queue.shift()!;
+    const cur = current.item;
+    if (!cur || typeof cur !== "object" || seen.has(cur)) continue;
     seen.add(cur);
+
     const obj = cur as {
       code?: unknown;
       status?: unknown;
       statusCode?: unknown;
       message?: unknown;
       cause?: unknown;
+      errors?: unknown;
     };
     if (code === undefined && typeof obj.code === "string" && obj.code.trim()) {
       code = obj.code;
@@ -346,13 +356,33 @@ export function sanitizeTursoStagingErrorMessage(
       if (typeof obj.status === "number") status = obj.status;
       else if (typeof obj.statusCode === "number") status = obj.statusCode;
     }
-    if (depth > 0 && typeof obj.message === "string" && obj.message.trim()) {
-      const sanitizedCause = redactSensitiveText(obj.message, secretStrings);
-      if (sanitizedCause && !msg.includes(sanitizedCause)) {
-        msg = `${msg} (cause: ${sanitizedCause})`;
+    if (current.depth > 0 && typeof obj.message === "string" && obj.message.trim()) {
+      const sanitizedNested = redactSensitiveText(obj.message, secretStrings);
+      if (sanitizedNested && !msg.includes(sanitizedNested)) {
+        msg = `${msg} (${current.label}: ${sanitizedNested})`;
       }
     }
-    cur = obj.cause;
+    if (current.depth < 5) {
+      if (obj.cause && typeof obj.cause === "object") {
+        queue.push({ item: obj.cause, depth: current.depth + 1, label: "cause" });
+      }
+      if (Array.isArray(obj.errors)) {
+        for (const innerErr of obj.errors.slice(0, 6)) {
+          if (innerErr && typeof innerErr === "object") {
+            queue.push({
+              item: innerErr,
+              depth: current.depth + 1,
+              label: "error",
+            });
+          } else if (typeof innerErr === "string" && innerErr.trim()) {
+            const sanitizedStr = redactSensitiveText(innerErr, secretStrings);
+            if (sanitizedStr && !msg.includes(sanitizedStr)) {
+              msg = `${msg} (error: ${sanitizedStr})`;
+            }
+          }
+        }
+      }
+    }
   }
 
   return {

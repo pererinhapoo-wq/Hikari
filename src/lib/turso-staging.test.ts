@@ -797,5 +797,21 @@ test("14. sanitizeTursoStagingErrorMessage redige URLs, tokens e expectedHost em
   assert.ok(!sanitized.errorMessage.includes(expectedHost));
   assert.ok(!sanitized.errorMessage.includes(token));
   assert.ok(sanitized.errorMessage.includes("[REDACTED]"));
-});
 
+  const aggErr = new AggregateError(
+    [
+      new Error(`connect ETIMEDOUT ${url} token=${token}`),
+      new Error(`fallback host ${expectedHost} failed`),
+    ],
+    `All endpoints failed for ${url}`,
+  );
+  const sanitizedAgg = sanitizeTursoStagingErrorMessage(aggErr, {
+    url,
+    authToken: token,
+    expectedHost,
+  });
+  assert.ok(!sanitizedAgg.errorMessage.includes(url));
+  assert.ok(!sanitizedAgg.errorMessage.includes(expectedHost));
+  assert.ok(!sanitizedAgg.errorMessage.includes(token));
+  assert.ok(sanitizedAgg.errorMessage.includes("[REDACTED]"));
+});

@@ -72,6 +72,127 @@ export const TURSO_EXPECTED_SEARCH_TRIGGERS = [
   "anime_alias_fts_ad",
 ] as const;
 
+export type TursoSearchTriggerName =
+  (typeof TURSO_EXPECTED_SEARCH_TRIGGERS)[number];
+
+export const TURSO_FTS5_COMBINED_TEXT_EXPR = `trim(
+  COALESCE(a."search_blob", '') || char(10) ||
+  COALESCE(a."title_norm", '') || char(10) ||
+  COALESCE(a."title", '') || char(10) ||
+  COALESCE(a."titleRomaji", '') || char(10) ||
+  COALESCE(a."titleEnglish", '') || char(10) ||
+  COALESCE(a."titleNative", '') || char(10) ||
+  COALESCE((
+    SELECT group_concat(_aa_ord."pair", char(10))
+    FROM (
+      SELECT COALESCE(aa."alias", '') || char(10) || COALESCE(aa."alias_norm", '') AS "pair"
+      FROM "anime_alias" aa
+      WHERE aa."anime_id" = a."id"
+      ORDER BY aa."alias_norm" ASC, aa."alias" ASC
+    ) AS _aa_ord
+  ), ''),
+  char(10) || ' '
+)`;
+
+export function buildRebuildFtsForAnimeWhereSql(whereClauseSql: string): string {
+  return `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+    SELECT a."id", ${TURSO_FTS5_COMBINED_TEXT_EXPR}
+    FROM "catalog_anime" a
+    WHERE ${whereClauseSql};`;
+}
+
+export const TURSO_EXPECTED_FTS5_TABLE_SQL = `CREATE VIRTUAL TABLE IF NOT EXISTS "catalog_anime_fts" USING fts5(
+        "anime_id" UNINDEXED,
+        "combined_text",
+        tokenize = 'trigram remove_diacritics 1'
+      )`;
+
+export const TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS: Record<
+  TursoSearchTriggerName,
+  string
+> = {
+  catalog_anime_fts_ai: `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ai"
+       AFTER INSERT ON "catalog_anime"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
+       END`,
+  catalog_anime_fts_au: `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_au"
+       AFTER UPDATE ON "catalog_anime"
+       WHEN OLD."id" IS NOT NEW."id"
+         OR OLD."search_blob" IS NOT NEW."search_blob"
+         OR OLD."title_norm" IS NOT NEW."title_norm"
+         OR OLD."title" IS NOT NEW."title"
+         OR OLD."titleRomaji" IS NOT NEW."titleRomaji"
+         OR OLD."titleEnglish" IS NOT NEW."titleEnglish"
+         OR OLD."titleNative" IS NOT NEW."titleNative"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."id", NEW."id");
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
+       END`,
+  catalog_anime_fts_ad: `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ad"
+       AFTER DELETE ON "catalog_anime"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."id";
+       END`,
+  anime_alias_fts_ai: `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ai"
+       AFTER INSERT ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."anime_id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."anime_id"')}
+       END`,
+  anime_alias_fts_au: `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_au"
+       AFTER UPDATE ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."anime_id", NEW."anime_id");
+         ${buildRebuildFtsForAnimeWhereSql('a."id" IN (OLD."anime_id", NEW."anime_id")')}
+       END`,
+  anime_alias_fts_ad: `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ad"
+       AFTER DELETE ON "anime_alias"
+       BEGIN
+         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."anime_id";
+         ${buildRebuildFtsForAnimeWhereSql('a."id" = OLD."anime_id"')}
+       END`,
+};
+
+export function normalizeSqliteObjectSql(sql: string): string {
+  return sql
+    .trim()
+    .replace(/;+\s*$/g, "")
+    .replace(
+      /^CREATE\s+(VIRTUAL\s+TABLE|TRIGGER)\s+IF\s+NOT\s+EXISTS\b/i,
+      "CREATE $1",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const NORMALIZED_EXPECTED_FTS5_TABLE_SQL = normalizeSqliteObjectSql(
+  TURSO_EXPECTED_FTS5_TABLE_SQL,
+);
+
+const NORMALIZED_EXPECTED_TRIGGER_SQL: Record<TursoSearchTriggerName, string> =
+  {
+    catalog_anime_fts_ai: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ai,
+    ),
+    catalog_anime_fts_au: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_au,
+    ),
+    catalog_anime_fts_ad: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ad,
+    ),
+    anime_alias_fts_ai: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ai,
+    ),
+    anime_alias_fts_au: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_au,
+    ),
+    anime_alias_fts_ad: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
+    ),
+  };
+
 export const TURSO_EXPECTED_CATALOG_INDEXES = [
   "catalog_anime_anilist_idx",
   "catalog_anime_mal_idx",
@@ -139,7 +260,9 @@ export interface TursoCatalogReadinessResult {
   missingTables: string[];
   missingIndexes: string[];
   missingSearchTables: string[];
+  invalidSearchTables: string[];
   missingTriggers: string[];
+  invalidTriggers: string[];
   pendingMigrations: TursoPendingMigrationInfo[];
   errorCode?: string;
   errorMessage?: string;
@@ -308,7 +431,9 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
       missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      invalidSearchTables: [],
       missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+      invalidTriggers: [],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode: "SERVER_ONLY",
       errorMessage: "Turso catalog read is server-only",
@@ -360,7 +485,9 @@ export async function verifyTursoCatalogReadiness(options?: {
         missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
         missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
         missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+        invalidSearchTables: [],
         missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+        invalidTriggers: [],
         pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
         errorCode: "STAGING_NOT_CONFIGURED",
         errorMessage: `[turso:staging] Turso STAGING client not configured (${stagingCfg?.reason ?? "missing_both"}); fallback to production is disabled`,
@@ -370,7 +497,7 @@ export async function verifyTursoCatalogReadiness(options?: {
 
     try {
       const masterRes = await stagingMod.executeTursoStagingQuery(
-        `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
+        `SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
         [],
         {
           clientOverride: client,
@@ -381,16 +508,25 @@ export async function verifyTursoCatalogReadiness(options?: {
       );
 
       const existingTables = new Set<string>();
+      const existingTableSql = new Map<string, string>();
       const existingIndexes = new Set<string>();
       const existingTriggers = new Set<string>();
+      const existingTriggerSql = new Map<string, string>();
       for (const r of masterRes.rows ?? []) {
         const row = r as Record<string, unknown>;
         const kind = String(row.type ?? "");
         const name = String(row.name ?? "");
+        const rawSql = typeof row.sql === "string" ? row.sql : "";
         if (!name) continue;
-        if (kind === "table") existingTables.add(name);
+        if (kind === "table") {
+          existingTables.add(name);
+          if (rawSql) existingTableSql.set(name, rawSql);
+        }
         if (kind === "index") existingIndexes.add(name);
-        if (kind === "trigger") existingTriggers.add(name);
+        if (kind === "trigger") {
+          existingTriggers.add(name);
+          if (rawSql) existingTriggerSql.set(name, rawSql);
+        }
       }
 
       const missingTables = TURSO_CATALOG_REQUIRED_TABLES.filter(
@@ -402,9 +538,25 @@ export async function verifyTursoCatalogReadiness(options?: {
       const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
         (t) => !existingTables.has(t),
       );
+      const invalidSearchTables = TURSO_SEARCH_INDEX_TABLES.filter((t) => {
+        if (!existingTables.has(t)) return false;
+        const actualSql = existingTableSql.get(t) ?? "";
+        return (
+          normalizeSqliteObjectSql(actualSql) !==
+          NORMALIZED_EXPECTED_FTS5_TABLE_SQL
+        );
+      });
       const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
         (trg) => !existingTriggers.has(trg),
       );
+      const invalidTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((trg) => {
+        if (!existingTriggers.has(trg)) return false;
+        const actualSql = existingTriggerSql.get(trg) ?? "";
+        return (
+          normalizeSqliteObjectSql(actualSql) !==
+          NORMALIZED_EXPECTED_TRIGGER_SQL[trg]
+        );
+      });
       const hasRequiredTables = missingTables.length === 0;
 
       let appliedVersions = new Set<number>();
@@ -440,16 +592,19 @@ export async function verifyTursoCatalogReadiness(options?: {
       const requiredPendingMigrations = pendingMigrations.filter(
         (m) => m.version <= expectedVersion,
       );
-      const ftsRequiredAndMissing =
+      const ftsRequiredAndInvalid =
         searchMode === "fts5_hybrid" &&
-        (missingSearchTables.length > 0 || missingTriggers.length > 0);
+        (missingSearchTables.length > 0 ||
+          invalidSearchTables.length > 0 ||
+          missingTriggers.length > 0 ||
+          invalidTriggers.length > 0);
 
       const schemaValid =
         hasRequiredTables &&
         missingIndexes.length === 0 &&
         requiredPendingMigrations.length === 0 &&
         currentVersion >= expectedVersion &&
-        !ftsRequiredAndMissing;
+        !ftsRequiredAndInvalid;
 
       const result: TursoCatalogReadinessResult = {
         ready: schemaValid,
@@ -467,7 +622,9 @@ export async function verifyTursoCatalogReadiness(options?: {
         missingTables,
         missingIndexes,
         missingSearchTables,
+        invalidSearchTables,
         missingTriggers,
+        invalidTriggers,
         pendingMigrations,
         ...(schemaValid
           ? {}
@@ -480,9 +637,13 @@ export async function verifyTursoCatalogReadiness(options?: {
                     ? `Missing indexes: ${missingIndexes.join(", ")}`
                     : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
                       ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
-                      : searchMode === "fts5_hybrid" && missingTriggers.length > 0
-                        ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
-                        : `Schema version ${currentVersion} < ${expectedVersion}`,
+                      : searchMode === "fts5_hybrid" && invalidSearchTables.length > 0
+                        ? `Invalid search FTS table definitions (fts5_hybrid requires canonical v4 schema): ${invalidSearchTables.join(", ")}`
+                        : searchMode === "fts5_hybrid" && missingTriggers.length > 0
+                          ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
+                          : searchMode === "fts5_hybrid" && invalidTriggers.length > 0
+                            ? `Invalid search trigger definitions (fts5_hybrid requires canonical v4 triggers): ${invalidTriggers.join(", ")}`
+                            : `Schema version ${currentVersion} < ${expectedVersion}`,
             }),
         checkedAt: now,
       };
@@ -517,7 +678,9 @@ export async function verifyTursoCatalogReadiness(options?: {
         missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
         missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
         missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+        invalidSearchTables: [],
         missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+        invalidTriggers: [],
         pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
         errorCode:
           err instanceof TursoError
@@ -567,7 +730,9 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
       missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      invalidSearchTables: [],
       missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+      invalidTriggers: [],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode: "CONFIG_ERROR",
       errorMessage: "Turso catalog client not configured",
@@ -577,7 +742,7 @@ export async function verifyTursoCatalogReadiness(options?: {
 
   try {
     const masterRes = await executeTursoCatalogQuery(
-      `SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
+      `SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
       [],
       {
         clientOverride: client,
@@ -587,16 +752,25 @@ export async function verifyTursoCatalogReadiness(options?: {
     );
 
     const existingTables = new Set<string>();
+    const existingTableSql = new Map<string, string>();
     const existingIndexes = new Set<string>();
     const existingTriggers = new Set<string>();
+    const existingTriggerSql = new Map<string, string>();
     for (const r of masterRes.rows ?? []) {
       const row = r as Record<string, unknown>;
       const kind = String(row.type ?? "");
       const name = String(row.name ?? "");
+      const rawSql = typeof row.sql === "string" ? row.sql : "";
       if (!name) continue;
-      if (kind === "table") existingTables.add(name);
+      if (kind === "table") {
+        existingTables.add(name);
+        if (rawSql) existingTableSql.set(name, rawSql);
+      }
       if (kind === "index") existingIndexes.add(name);
-      if (kind === "trigger") existingTriggers.add(name);
+      if (kind === "trigger") {
+        existingTriggers.add(name);
+        if (rawSql) existingTriggerSql.set(name, rawSql);
+      }
     }
 
     const missingTables = TURSO_CATALOG_REQUIRED_TABLES.filter(
@@ -608,9 +782,25 @@ export async function verifyTursoCatalogReadiness(options?: {
     const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
       (t) => !existingTables.has(t),
     );
+    const invalidSearchTables = TURSO_SEARCH_INDEX_TABLES.filter((t) => {
+      if (!existingTables.has(t)) return false;
+      const actualSql = existingTableSql.get(t) ?? "";
+      return (
+        normalizeSqliteObjectSql(actualSql) !==
+        NORMALIZED_EXPECTED_FTS5_TABLE_SQL
+      );
+    });
     const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
       (trg) => !existingTriggers.has(trg),
     );
+    const invalidTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((trg) => {
+      if (!existingTriggers.has(trg)) return false;
+      const actualSql = existingTriggerSql.get(trg) ?? "";
+      return (
+        normalizeSqliteObjectSql(actualSql) !==
+        NORMALIZED_EXPECTED_TRIGGER_SQL[trg]
+      );
+    });
     const hasRequiredTables = missingTables.length === 0;
 
     let appliedVersions = new Set<number>();
@@ -645,16 +835,19 @@ export async function verifyTursoCatalogReadiness(options?: {
     const requiredPendingMigrations = pendingMigrations.filter(
       (m) => m.version <= expectedVersion,
     );
-    const ftsRequiredAndMissing =
+    const ftsRequiredAndInvalid =
       searchMode === "fts5_hybrid" &&
-      (missingSearchTables.length > 0 || missingTriggers.length > 0);
+      (missingSearchTables.length > 0 ||
+        invalidSearchTables.length > 0 ||
+        missingTriggers.length > 0 ||
+        invalidTriggers.length > 0);
 
     const schemaValid =
       hasRequiredTables &&
       missingIndexes.length === 0 &&
       requiredPendingMigrations.length === 0 &&
       currentVersion >= expectedVersion &&
-      !ftsRequiredAndMissing;
+      !ftsRequiredAndInvalid;
 
     const result: TursoCatalogReadinessResult = {
       ready: schemaValid,
@@ -671,7 +864,9 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingTables,
       missingIndexes,
       missingSearchTables,
+      invalidSearchTables,
       missingTriggers,
+      invalidTriggers,
       pendingMigrations,
       ...(schemaValid
         ? {}
@@ -684,9 +879,13 @@ export async function verifyTursoCatalogReadiness(options?: {
                   ? `Missing indexes: ${missingIndexes.join(", ")}`
                   : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
                     ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
-                    : searchMode === "fts5_hybrid" && missingTriggers.length > 0
-                      ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
-                      : `Schema version ${currentVersion} < ${expectedVersion}`,
+                    : searchMode === "fts5_hybrid" && invalidSearchTables.length > 0
+                      ? `Invalid search FTS table definitions (fts5_hybrid requires canonical v4 schema): ${invalidSearchTables.join(", ")}`
+                      : searchMode === "fts5_hybrid" && missingTriggers.length > 0
+                        ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
+                        : searchMode === "fts5_hybrid" && invalidTriggers.length > 0
+                          ? `Invalid search trigger definitions (fts5_hybrid requires canonical v4 triggers): ${invalidTriggers.join(", ")}`
+                          : `Schema version ${currentVersion} < ${expectedVersion}`,
           }),
       checkedAt: now,
     };
@@ -720,7 +919,9 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingTables: [...TURSO_CATALOG_REQUIRED_TABLES],
       missingIndexes: [...TURSO_EXPECTED_CATALOG_INDEXES],
       missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+      invalidSearchTables: [],
       missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+      invalidTriggers: [],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
       errorCode:
         err instanceof TursoError

@@ -2011,4 +2011,54 @@ test("12. searchLocalCatalogAnime with bypassCache: true bypasses L1 RAM, single
   assert.ok(executedSqls.some((s) => s.includes(`"catalog_anime_fts" MATCH ?`)));
 });
 
+test("13. inspectTursoCatalogSchema and verifyTursoCatalogReadiness validate trigger & FTS5 SQL definitions (not just names)", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
 
+  // Schema íntegro deve passar sem invalidTriggers/invalidSearchTables
+  const cleanInspect = await inspectTursoCatalogSchema({
+    clientOverride: client,
+    searchModeOverride: "fts5_hybrid",
+  });
+  assert.equal(cleanInspect.schemaValid, true);
+  assert.deepEqual(cleanInspect.invalidTriggers, []);
+  assert.deepEqual(cleanInspect.invalidSearchTables, []);
+
+  // Substitui catalog_anime_fts_au mantendo o mesmo nome, mas removendo o WHEN guard
+  await client.execute(`DROP TRIGGER "catalog_anime_fts_au"`);
+  await client.execute(`
+    CREATE TRIGGER "catalog_anime_fts_au"
+    AFTER UPDATE ON "catalog_anime"
+    BEGIN
+      DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."id";
+    END
+  `);
+
+  const tamperedInspect = await inspectTursoCatalogSchema({
+    clientOverride: client,
+    searchModeOverride: "fts5_hybrid",
+  });
+  assert.equal(tamperedInspect.schemaValid, false);
+  assert.deepEqual(tamperedInspect.missingTriggers, []);
+  assert.deepEqual(tamperedInspect.invalidTriggers, ["catalog_anime_fts_au"]);
+
+  const tamperedReadiness = await verifyTursoCatalogReadiness({
+    clientOverride: client,
+    searchModeOverride: "fts5_hybrid",
+    bypassCache: true,
+  });
+  assert.equal(tamperedReadiness.ready, false);
+  assert.equal(tamperedReadiness.schemaValid, false);
+  assert.equal(tamperedReadiness.errorCode, "SCHEMA_NOT_READY");
+  assert.deepEqual(tamperedReadiness.missingTriggers, []);
+  assert.deepEqual(tamperedReadiness.invalidTriggers, ["catalog_anime_fts_au"]);
+
+  // Modo LEGACY continua operacional para leitura mesmo com trigger FTS5 adulterado
+  const legacyReadiness = await verifyTursoCatalogReadiness({
+    clientOverride: client,
+    searchModeOverride: "legacy",
+    bypassCache: true,
+  });
+  assert.equal(legacyReadiness.ready, true);
+  assert.deepEqual(legacyReadiness.invalidTriggers, ["catalog_anime_fts_au"]);
+});

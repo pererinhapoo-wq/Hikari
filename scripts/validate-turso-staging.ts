@@ -1,135 +1,211 @@
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Client } from "@libsql/client/web";
 import {
+  verifyTursoCatalogReadiness,
+  type TursoCatalogReadinessResult,
+} from "../src/lib/turso-catalog-config";
+import {
+  inspectTursoCatalogSchema,
+  type TursoSchemaInspectionResult,
+} from "../src/lib/turso-schema.server";
+import {
+  TURSO_STAGING_EXPECTED_HOST_ENV,
   getTursoStagingConfigStatus,
-  pingTursoStaging,
   maskTursoHostname,
+  pingTursoStaging,
+  readTursoStagingConfig,
   sanitizeTursoStagingErrorMessage,
   validateTursoStagingExpectedHost,
+  type TursoStagingEnvInput,
+  type TursoStagingHostValidationResult,
 } from "../src/lib/turso-staging.server";
-import { inspectTursoCatalogSchema } from "../src/lib/turso-schema.server";
-import { verifyTursoCatalogReadiness } from "../src/lib/turso-catalog-config";
 
-function sanitizeLog(text: string): string {
-  const url = process.env.TURSO_DATABASE_URL_STAGING?.trim() ?? "";
-  const token = process.env.TURSO_AUTH_TOKEN_STAGING?.trim() ?? "";
-  let sanitized = text;
-  if (token) {
-    sanitized = sanitized.split(token).join("[REDACTED_TOKEN]");
-  }
-  if (url) {
-    sanitized = sanitized.split(url).join("[REDACTED_URL]");
-    try {
-      const parsed = new URL(url);
-      if (parsed.host) {
-        sanitized = sanitized.split(parsed.host).join("[REDACTED_HOST]");
-      }
-    } catch {
-      // ignore
-    }
-  }
-  const sanitizedObj = sanitizeTursoStagingErrorMessage(sanitized, { url, authToken: token });
-  return sanitizedObj.errorMessage;
+export type TursoStagingDiagnosticOutcome =
+  | "success"
+  | "config_invalid"
+  | "connection_failed"
+  | "schema_invalid";
+
+export interface TursoStagingDiagnosticOptions {
+  envOverride?: TursoStagingEnvInput;
+  clientOverride?: Client | null;
+  timeoutMs?: number;
+  logger?: {
+    log?: (msg: string) => void;
+    error?: (msg: string) => void;
+  };
 }
 
-async function main(): Promise<void> {
-  console.log("=======================================================");
-  console.log("[turso-staging-validator] Iniciando Diagnóstico STAGING");
-  console.log("=======================================================");
+export interface TursoStagingDiagnosticReport {
+  ok: boolean;
+  outcome: TursoStagingDiagnosticOutcome;
+  validatedAt: string;
+  connectionProfile: "staging";
+  maskedHostname: string | null;
+  hostValidation: TursoStagingHostValidationResult;
+  selectOneOk: boolean;
+  schemaVersion?: number;
+  expectedVersion?: number;
+  schemaValid?: boolean;
+  counts?: TursoSchemaInspectionResult["counts"];
+  tablesFound?: string[];
+  indexesCount?: number;
+  triggersCount?: number;
+  missingSearchTables?: string[];
+  invalidSearchTables?: string[];
+  missingTriggers?: string[];
+  invalidTriggers?: string[];
+  appliedMigrations?: Array<{ version: number; name: string; appliedAt: string }>;
+  readinessReady?: boolean;
+  readinessErrorCode?: string | null;
+  errorMessage?: string;
+}
 
-  const urlEnv = process.env.TURSO_DATABASE_URL_STAGING?.trim() ?? "";
-  const tokenEnv = process.env.TURSO_AUTH_TOKEN_STAGING?.trim() ?? "";
+function sanitizeText(
+  text: unknown,
+  env: TursoStagingEnvInput,
+): string {
+  const secrets = {
+    url: env.TURSO_DATABASE_URL_STAGING?.trim(),
+    authToken: env.TURSO_AUTH_TOKEN_STAGING?.trim(),
+    expectedHost: env[TURSO_STAGING_EXPECTED_HOST_ENV]?.trim(),
+  };
+  return sanitizeTursoStagingErrorMessage(text, secrets).errorMessage;
+}
 
-  if (!urlEnv || !tokenEnv) {
-    console.error(
-      "::error::TURSO_DATABASE_URL_STAGING and/or TURSO_AUTH_TOKEN_STAGING GitHub secrets are missing.",
-    );
-    process.exit(1);
-  }
+export async function runTursoStagingDiagnostic(
+  options?: TursoStagingDiagnosticOptions,
+): Promise<TursoStagingDiagnosticReport> {
+  const env: TursoStagingEnvInput =
+    options?.envOverride ??
+    (typeof process !== "undefined" ? (process.env as TursoStagingEnvInput) : {});
 
-  const expectedHostEnv = process.env.TURSO_STAGING_EXPECTED_HOST?.trim() ?? "";
-  if (expectedHostEnv) {
-    const hostCheck = validateTursoStagingExpectedHost(urlEnv, expectedHostEnv, {
+  const log = (msg: string) => {
+    const clean = sanitizeText(msg, env);
+    if (options?.logger?.log) options.logger.log(clean);
+    else console.log(clean);
+  };
+  const logErr = (msg: string) => {
+    const clean = sanitizeText(msg, env);
+    if (options?.logger?.error) options.logger.error(clean);
+    else console.error(clean);
+  };
+
+  log("=======================================================");
+  log("[turso-staging-validator] Iniciando Diagnóstico STAGING");
+  log("=======================================================");
+
+  const urlEnv = env.TURSO_DATABASE_URL_STAGING?.trim() ?? "";
+  const tokenEnv = env.TURSO_AUTH_TOKEN_STAGING?.trim() ?? "";
+  const expectedHostEnv = env[TURSO_STAGING_EXPECTED_HOST_ENV]?.trim() ?? "";
+
+  const hostValidation = validateTursoStagingExpectedHost(
+    urlEnv,
+    expectedHostEnv,
+    {
       forbiddenUrls: [
-        process.env.TURSO_CATALOG_DATABASE_URL,
-        process.env.TURSO_DATABASE_URL,
+        env.TURSO_CATALOG_DATABASE_URL,
+        env.TURSO_DATABASE_URL,
       ],
-    });
-    if (!hostCheck.ok) {
-      console.error(
-        `::error::Staging host verification failed (${hostCheck.reason}): ${hostCheck.errorMessage ?? "mismatch"}`,
-      );
-      process.exit(1);
-    }
-  } else {
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(urlEnv);
-    } catch {
-      console.error("::error::TURSO_DATABASE_URL_STAGING is not a valid URL.");
-      process.exit(1);
-    }
-    const hostname = parsedUrl.hostname.toLowerCase();
-    if (/(^|[.-])prod(?:uction)?([.-]|$)/i.test(hostname)) {
-      console.error(
-        `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) contém marcador de produção. Abortado por segurança.`,
-      );
-      process.exit(1);
-    }
-    if (!hostname.includes("hikari-staging")) {
-      console.error(
-        `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) não corresponde ao banco hikari-staging e TURSO_STAGING_EXPECTED_HOST não foi definido. Abortado por segurança.`,
-      );
-      process.exit(1);
-    }
+    },
+  );
+  const cfg = readTursoStagingConfig(env);
+  const status = getTursoStagingConfigStatus(env);
+  const masked = maskTursoHostname(urlEnv);
+
+  if (!urlEnv || !tokenEnv || !cfg.configured || !status.configured || !hostValidation.ok) {
+    const message =
+      !urlEnv || !tokenEnv
+        ? "::error::TURSO_DATABASE_URL_STAGING and/or TURSO_AUTH_TOKEN_STAGING are missing."
+        : !hostValidation.ok
+          ? `::error::Staging host verification failed (${hostValidation.reason}): ${hostValidation.errorMessage ?? "mismatch"}`
+          : `::error::Staging configuration error: reason=${status.reason}`;
+    const safeMsg = sanitizeText(message, env);
+    logErr(safeMsg);
+    return {
+      ok: false,
+      outcome: "config_invalid",
+      validatedAt: new Date().toISOString(),
+      connectionProfile: "staging",
+      maskedHostname: masked,
+      hostValidation,
+      selectOneOk: false,
+      errorMessage: safeMsg,
+    };
   }
 
-  const masked = maskTursoHostname(urlEnv);
-  console.log(`[turso-staging-validator] Hostname mascarado: ${masked}`);
-  console.log("[turso-staging-validator] Verificando status da configuração...");
-
-  const status = getTursoStagingConfigStatus();
-  console.log(
-    "[turso-staging-validator] Config status:",
+  log(`[turso-staging-validator] Hostname mascarado: ${masked ?? "unknown"}`);
+  log("[turso-staging-validator] Config status:");
+  log(
     JSON.stringify({
       configured: status.configured,
       connectionProfile: status.connectionProfile,
       reason: status.reason,
       maskedHostname: status.maskedHostname,
+      expectedHostVerified: hostValidation.ok,
     }),
   );
 
-  if (!status.configured) {
-    console.error(`::error::Staging configuration error: reason=${status.reason}`);
-    process.exit(1);
-  }
-
-  console.log("[turso-staging-validator] Executando ping e SELECT 1...");
-  const ping = await pingTursoStaging({ connectionProfile: "staging" });
-  console.log("[turso-staging-validator] Ping result:", JSON.stringify(ping));
+  log("[turso-staging-validator] Executando ping e SELECT 1...");
+  const ping = await pingTursoStaging({
+    connectionProfile: "staging",
+    envOverride: env,
+    clientOverride: options?.clientOverride,
+    timeoutMs: options?.timeoutMs,
+  });
+  log(`[turso-staging-validator] Ping result: ${JSON.stringify(ping)}`);
 
   if (!ping.ok || ping.selectResult !== 1) {
-    console.error(`::error::SELECT 1 failed or invalid result: ${ping.errorMessage ?? "unknown"}`);
-    process.exit(1);
+    const safeMsg = sanitizeText(
+      `::error::SELECT 1 failed or invalid result: ${ping.errorMessage ?? "unknown"}`,
+      env,
+    );
+    logErr(safeMsg);
+    return {
+      ok: false,
+      outcome: "connection_failed",
+      validatedAt: new Date().toISOString(),
+      connectionProfile: "staging",
+      maskedHostname: masked,
+      hostValidation,
+      selectOneOk: false,
+      errorMessage: safeMsg,
+    };
   }
 
-  console.log("[turso-staging-validator] Conexão STAGING e SELECT 1 aprovados com sucesso!");
+  log("[turso-staging-validator] Conexão STAGING e SELECT 1 aprovados com sucesso!");
+  log("[turso-staging-validator] Executando inspeção de schema (somente leitura)...");
 
-  console.log("[turso-staging-validator] Executando inspeção de schema (somente leitura)...");
-  const schema = await inspectTursoCatalogSchema({
+  const schema: TursoSchemaInspectionResult = await inspectTursoCatalogSchema({
     connectionProfile: "staging",
     searchModeOverride: "legacy",
+    envOverride: env,
+    clientOverride: options?.clientOverride,
+    timeoutMs: options?.timeoutMs,
   });
 
-  console.log("[turso-staging-validator] Readiness LEGACY...");
-  const readiness = await verifyTursoCatalogReadiness({
-    connectionProfile: "staging",
-    searchModeOverride: "legacy",
-    bypassCache: true,
-  });
+  log("[turso-staging-validator] Readiness LEGACY...");
+  const readiness: TursoCatalogReadinessResult =
+    await verifyTursoCatalogReadiness({
+      connectionProfile: "staging",
+      searchModeOverride: "legacy",
+      envOverride: env,
+      clientOverride: options?.clientOverride,
+      timeoutMs: options?.timeoutMs,
+      bypassCache: true,
+    });
 
-  const report = {
+  const outcome: TursoStagingDiagnosticOutcome =
+    schema.schemaValid && readiness.ready ? "success" : "schema_invalid";
+
+  const report: TursoStagingDiagnosticReport = {
+    ok: outcome === "success",
+    outcome,
     validatedAt: new Date().toISOString(),
     connectionProfile: "staging",
     maskedHostname: masked,
+    hostValidation,
     selectOneOk: ping.ok,
     schemaVersion: schema.currentVersion,
     expectedVersion: schema.expectedVersion,
@@ -139,7 +215,9 @@ async function main(): Promise<void> {
     indexesCount: schema.existingIndexes.length,
     triggersCount: schema.existingTriggers.length,
     missingSearchTables: schema.missingSearchTables,
+    invalidSearchTables: schema.invalidSearchTables ?? [],
     missingTriggers: schema.missingTriggers,
+    invalidTriggers: schema.invalidTriggers ?? [],
     appliedMigrations: schema.appliedMigrations.map((m) => ({
       version: m.version,
       name: m.name,
@@ -147,18 +225,49 @@ async function main(): Promise<void> {
     })),
     readinessReady: readiness.ready,
     readinessErrorCode: readiness.errorCode ?? null,
+    ...(outcome !== "success"
+      ? {
+          errorMessage: sanitizeText(
+            readiness.errorMessage ?? "Staging LEGACY schema is not ready",
+            env,
+          ),
+        }
+      : {}),
   };
 
-  console.log("=======================================================");
-  console.log("[turso-staging-validator] RELATÓRIO DE DIAGNÓSTICO STAGING");
-  console.log("=======================================================");
-  console.log(sanitizeLog(JSON.stringify(report, null, 2)));
-  console.log("=======================================================");
-  console.log("[turso-staging-validator] Nenhuma operação de escrita, migration ou backfill foi executada.");
+  log("=======================================================");
+  log("[turso-staging-validator] RELATÓRIO DE DIAGNÓSTICO STAGING");
+  log("=======================================================");
+  log(JSON.stringify(report, null, 2));
+  log("=======================================================");
+  log(
+    "[turso-staging-validator] Nenhuma operação de escrita, migration ou backfill foi executada.",
+  );
+
+  return report;
 }
 
-main().catch((err) => {
-  const msg = err instanceof Error ? err.message : String(err);
-  console.error("[turso-staging-validator] Erro fatal:", sanitizeLog(msg));
-  process.exit(1);
-});
+async function main(): Promise<void> {
+  const report = await runTursoStagingDiagnostic();
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
+}
+
+const isEntrypoint =
+  typeof process !== "undefined" &&
+  Array.isArray(process.argv) &&
+  Boolean(process.argv[1]) &&
+  pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    const env =
+      typeof process !== "undefined" ? (process.env as TursoStagingEnvInput) : {};
+    console.error(
+      "[turso-staging-validator] Erro fatal:",
+      sanitizeText(err, env),
+    );
+    process.exitCode = 1;
+  });
+}

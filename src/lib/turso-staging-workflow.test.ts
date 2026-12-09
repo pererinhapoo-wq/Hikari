@@ -21,6 +21,7 @@ import {
   compareBidirectionalParity,
   runTursoStagingFts5Validation,
 } from "../../scripts/validate-turso-staging-fts5";
+import { runTursoStagingDiagnostic } from "../../scripts/validate-turso-staging";
 import type { SlimAnime } from "@/lib/types";
 
 const openClients: Client[] = [];
@@ -371,3 +372,225 @@ test("9. compareBidirectionalParity reprova IDs ausentes, IDs extras, ordem dive
   void a3;
 });
 
+test("10. validate-turso-staging.ts exige TURSO_STAGING_EXPECTED_HOST sem fallback permissivo e aborta antes de qualquer SQL", async () => {
+  const wfSrc = readFileSync(
+    join(process.cwd(), ".github", "workflows", "validate-turso-staging.yml"),
+    "utf8",
+  );
+  assert.match(wfSrc, /TURSO_STAGING_EXPECTED_HOST/);
+
+  const diagSrc = readFileSync(
+    join(process.cwd(), "scripts", "validate-turso-staging.ts"),
+    "utf8",
+  );
+  assert.ok(!diagSrc.includes('.includes("hikari-staging")'));
+
+  const inner = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: inner, maxVersion: 3 });
+  const { client, executedSqls } = wrapSpyClient(inner);
+
+  const noopLogger = { log: () => {}, error: () => {} };
+
+  // 1) TURSO_STAGING_EXPECTED_HOST ausente -> aborta com 0 SQLs
+  const missingHost = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(missingHost.ok, false);
+  assert.equal(missingHost.outcome, "config_invalid");
+  assert.equal(missingHost.hostValidation.reason, "missing_expected_host");
+  assert.equal(executedSqls.length, 0);
+
+  // 2) Hostname parcial -> aborta com 0 SQLs
+  const partialHost = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(partialHost.ok, false);
+  assert.equal(partialHost.outcome, "config_invalid");
+  assert.equal(partialHost.hostValidation.reason, "invalid_expected_host");
+  assert.equal(executedSqls.length, 0);
+
+  // 3) Hostname divergente -> aborta com 0 SQLs
+  const mismatchHost = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-other.turso.io",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(mismatchHost.ok, false);
+  assert.equal(mismatchHost.outcome, "config_invalid");
+  assert.equal(mismatchHost.hostValidation.reason, "host_mismatch");
+  assert.equal(executedSqls.length, 0);
+
+  // 4) Protocolo inválido (http:, postgres:) -> aborta com 0 SQLs
+  for (const badUrl of [
+    "http://hikari-staging-org.turso.io",
+    "postgres://hikari-staging-org.turso.io",
+  ]) {
+    const badProto = await runTursoStagingDiagnostic({
+      clientOverride: client,
+      envOverride: {
+        TURSO_DATABASE_URL_STAGING: badUrl,
+        TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+        TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+      },
+      logger: noopLogger,
+    });
+    assert.equal(badProto.ok, false);
+    assert.equal(badProto.outcome, "config_invalid");
+    assert.equal(badProto.hostValidation.reason, "unsupported_protocol");
+    assert.equal(executedSqls.length, 0);
+  }
+
+  // 5) URL de produção (marcador e igual à env de produção) -> aborta com 0 SQLs
+  const prodMarker = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-prod-main.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-prod-main.turso.io",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(prodMarker.ok, false);
+  assert.equal(prodMarker.outcome, "config_invalid");
+  assert.equal(prodMarker.hostValidation.reason, "production_host_forbidden");
+  assert.equal(executedSqls.length, 0);
+
+  const sameAsProd = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+      TURSO_CATALOG_DATABASE_URL: "https://hikari-staging-org.turso.io",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(sameAsProd.ok, false);
+  assert.equal(sameAsProd.outcome, "config_invalid");
+  assert.equal(sameAsProd.hostValidation.reason, "matches_production_env");
+  assert.equal(executedSqls.length, 0);
+
+  // 6) Happy path -> executa diagnóstico read-only LEGACY v3 com sucesso
+  const happy = await runTursoStagingDiagnostic({
+    clientOverride: client,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+      TURSO_CATALOG_DATABASE_URL: "https://hikari-prod-org.turso.io",
+    },
+    logger: noopLogger,
+  });
+  assert.equal(happy.ok, true);
+  assert.equal(happy.outcome, "success");
+  assert.equal(happy.selectOneOk, true);
+  assert.equal(happy.schemaValid, true);
+  assert.equal(happy.readinessReady, true);
+});
+
+test("11. runTursoStagingFts5Validation rejeita runTag inseguro, trigger SQL corrompido e executa cleanup pós-timeout sem mascarar falha", async () => {
+  const inner = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: inner });
+
+  // 1) runTag inseguro aborta antes de qualquer query SQL
+  const { client: spyClean, executedSqls } = wrapSpyClient(inner);
+  const badTagReport = await runTursoStagingFts5Validation({
+    clientOverride: spyClean,
+    runTagOverride: "%",
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+  assert.equal(badTagReport.ok, false);
+  assert.equal(badTagReport.outcome, "config_invalid");
+  assert.equal(executedSqls.length, 0);
+
+  // 2) Timeout durante escrita simulando commit remoto tardio (Hrana HTTP) aciona settle + multi-pass cleanup e preserva ok=false
+  let insertIntercepted = false;
+  const delayedTimeoutClient: Client = {
+    protocol: "file",
+    closed: false,
+    execute: async (stmt: InStatement): Promise<ResultSet> => {
+      const sql = typeof stmt === "string" ? stmt : stmt.sql;
+      if (
+        !insertIntercepted &&
+        sql.includes(`INSERT INTO "catalog_anime"`) &&
+        sql.includes("VALUES")
+      ) {
+        insertIntercepted = true;
+        return await new Promise<ResultSet>((resolve) => {
+          setTimeout(() => {
+            void inner.execute(stmt).then(resolve);
+          }, 40);
+        });
+      }
+      return inner.execute(stmt);
+    },
+    batch: async (stmts: InStatement[]) => inner.batch(stmts),
+    close: () => inner.close(),
+  } as unknown as Client;
+
+  const timeoutReport = await runTursoStagingFts5Validation({
+    clientOverride: delayedTimeoutClient,
+    runTagOverride: "fts5_test_timeout_late",
+    timeoutMs: 15,
+    timeoutSettleMs: 80,
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+  assert.equal(timeoutReport.ok, false);
+  assert.equal(timeoutReport.cleanup.attempted, true);
+  assert.equal(timeoutReport.cleanup.timeoutOccurred, true);
+  assert.equal(timeoutReport.cleanup.ok, true);
+  assert.deepEqual(timeoutReport.cleanup.residualCounts, {
+    catalog_anime: 0,
+    anime_alias: 0,
+    catalog_episode: 0,
+    catalog_anime_fts: 0,
+  });
+
+  // 3) Trigger com definição SQL corrompida reprova em schema_invalid antes de qualquer escrita
+  await inner.execute(`DROP TRIGGER "anime_alias_fts_ad"`);
+  await inner.execute(`
+    CREATE TRIGGER "anime_alias_fts_ad"
+    AFTER DELETE ON "anime_alias"
+    BEGIN
+      DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."anime_id";
+    END
+  `);
+  const invalidTriggerReport = await runTursoStagingFts5Validation({
+    clientOverride: inner,
+    runTagOverride: "fts5_test_bad_trig",
+    envOverride: {
+      TURSO_DATABASE_URL_STAGING: "libsql://hikari-staging-org.turso.io",
+      TURSO_AUTH_TOKEN_STAGING: "stg-tok",
+      TURSO_STAGING_EXPECTED_HOST: "hikari-staging-org.turso.io",
+    },
+    logger: { log: () => {}, error: () => {} },
+  });
+  assert.equal(invalidTriggerReport.ok, false);
+  assert.equal(invalidTriggerReport.outcome, "schema_invalid");
+  assert.equal(invalidTriggerReport.cleanup.attempted, false);
+});

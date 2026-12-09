@@ -16,15 +16,20 @@ import {
   TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_CATALOG_INDEXES,
   TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_EXPECTED_FTS5_TABLE_SQL,
+  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
+  TURSO_FTS5_COMBINED_TEXT_EXPR,
   TURSO_LEGACY_MIN_SCHEMA_VERSION,
   TURSO_FTS5_MIN_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
   getConfiguredTursoSearchMode,
   getRequiredTursoSchemaVersion,
+  normalizeSqliteObjectSql,
   resolveTursoConnectionProfile,
   type TursoConnectionProfile,
   type TursoPendingMigrationInfo,
   type TursoSearchMode,
+  type TursoSearchTriggerName,
 } from "@/lib/turso-catalog-config";
 
 export {
@@ -50,31 +55,31 @@ const TURSO_FTS_BACKFILL_DEFAULT_LEASE_MS = 120_000;
 const FTS5_SHADOW_TABLE_PATTERN =
   /^catalog_anime_fts_(?:data|idx|content|docsize|config)$/;
 
-const TURSO_FTS5_COMBINED_TEXT_EXPR = `trim(
-  COALESCE(a."search_blob", '') || char(10) ||
-  COALESCE(a."title_norm", '') || char(10) ||
-  COALESCE(a."title", '') || char(10) ||
-  COALESCE(a."titleRomaji", '') || char(10) ||
-  COALESCE(a."titleEnglish", '') || char(10) ||
-  COALESCE(a."titleNative", '') || char(10) ||
-  COALESCE((
-    SELECT group_concat(_aa_ord."pair", char(10))
-    FROM (
-      SELECT COALESCE(aa."alias", '') || char(10) || COALESCE(aa."alias_norm", '') AS "pair"
-      FROM "anime_alias" aa
-      WHERE aa."anime_id" = a."id"
-      ORDER BY aa."alias_norm" ASC, aa."alias" ASC
-    ) AS _aa_ord
-  ), ''),
-  char(10) || ' '
-)`;
+const NORMALIZED_EXPECTED_FTS5_TABLE_SQL = normalizeSqliteObjectSql(
+  TURSO_EXPECTED_FTS5_TABLE_SQL,
+);
 
-function buildRebuildFtsForAnimeWhereSql(whereClauseSql: string): string {
-  return `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
-    SELECT a."id", ${TURSO_FTS5_COMBINED_TEXT_EXPR}
-    FROM "catalog_anime" a
-    WHERE ${whereClauseSql};`;
-}
+const NORMALIZED_EXPECTED_TRIGGER_SQL: Record<TursoSearchTriggerName, string> =
+  {
+    catalog_anime_fts_ai: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ai,
+    ),
+    catalog_anime_fts_au: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_au,
+    ),
+    catalog_anime_fts_ad: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ad,
+    ),
+    anime_alias_fts_ai: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ai,
+    ),
+    anime_alias_fts_au: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_au,
+    ),
+    anime_alias_fts_ad: normalizeSqliteObjectSql(
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
+    ),
+  };
 
 export interface TursoSchemaMigration {
   version: number;
@@ -261,53 +266,13 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
     version: 4,
     name: "0004_turso_catalog_search_fts5",
     statements: [
-      `CREATE VIRTUAL TABLE IF NOT EXISTS "catalog_anime_fts" USING fts5(
-        "anime_id" UNINDEXED,
-        "combined_text",
-        tokenize = 'trigram remove_diacritics 1'
-      )`,
-      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ai"
-       AFTER INSERT ON "catalog_anime"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."id";
-         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
-       END`,
-      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_au"
-       AFTER UPDATE ON "catalog_anime"
-       WHEN OLD."id" IS NOT NEW."id"
-         OR OLD."search_blob" IS NOT NEW."search_blob"
-         OR OLD."title_norm" IS NOT NEW."title_norm"
-         OR OLD."title" IS NOT NEW."title"
-         OR OLD."titleRomaji" IS NOT NEW."titleRomaji"
-         OR OLD."titleEnglish" IS NOT NEW."titleEnglish"
-         OR OLD."titleNative" IS NOT NEW."titleNative"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."id", NEW."id");
-         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."id"')}
-       END`,
-      `CREATE TRIGGER IF NOT EXISTS "catalog_anime_fts_ad"
-       AFTER DELETE ON "catalog_anime"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."id";
-       END`,
-      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ai"
-       AFTER INSERT ON "anime_alias"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = NEW."anime_id";
-         ${buildRebuildFtsForAnimeWhereSql('a."id" = NEW."anime_id"')}
-       END`,
-      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_au"
-       AFTER UPDATE ON "anime_alias"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" IN (OLD."anime_id", NEW."anime_id");
-         ${buildRebuildFtsForAnimeWhereSql('a."id" IN (OLD."anime_id", NEW."anime_id")')}
-       END`,
-      `CREATE TRIGGER IF NOT EXISTS "anime_alias_fts_ad"
-       AFTER DELETE ON "anime_alias"
-       BEGIN
-         DELETE FROM "catalog_anime_fts" WHERE "anime_id" = OLD."anime_id";
-         ${buildRebuildFtsForAnimeWhereSql('a."id" = OLD."anime_id"')}
-       END`,
+      TURSO_EXPECTED_FTS5_TABLE_SQL,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ai,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_au,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ad,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ai,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_au,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
     ],
   },
 ] as const;
@@ -333,7 +298,9 @@ export interface TursoSchemaInspectionResult {
   missingIndexes: string[];
   existingTriggers: string[];
   missingSearchTables: string[];
+  invalidSearchTables?: string[];
   missingTriggers: string[];
+  invalidTriggers?: string[];
   counts: Record<TursoPublicCatalogTable, number>;
 }
 
@@ -481,7 +448,7 @@ export async function inspectTursoCatalogSchema(
   const queryOpts = toSchemaQueryOpts(options);
 
   const masterRows = await runSchemaQuery(
-    `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index', 'trigger') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
+    `SELECT "type", "name", "sql" FROM "sqlite_master" WHERE "type" IN ('table', 'index', 'trigger') AND "name" NOT LIKE 'sqlite_%' ORDER BY "name" ASC`,
     [],
     queryOpts,
   );
@@ -489,19 +456,26 @@ export async function inspectTursoCatalogSchema(
   const existingIndexes: string[] = [];
   const existingTriggers: string[] = [];
   const rawTableNames = new Set<string>();
+  const existingTableSql = new Map<string, string>();
+  const existingTriggerSql = new Map<string, string>();
   for (const r of masterRows.rows) {
     const rec = r as Record<string, unknown>;
     const kind = String(rec.type ?? "");
     const name = String(rec.name ?? "");
+    const rawSql = typeof rec.sql === "string" ? rec.sql : "";
     if (!name) continue;
     if (kind === "table") {
       rawTableNames.add(name);
+      if (rawSql) existingTableSql.set(name, rawSql);
       if (!FTS5_SHADOW_TABLE_PATTERN.test(name)) {
         existingTables.push(name);
       }
     }
     if (kind === "index") existingIndexes.push(name);
-    if (kind === "trigger") existingTriggers.push(name);
+    if (kind === "trigger") {
+      existingTriggers.push(name);
+      if (rawSql) existingTriggerSql.set(name, rawSql);
+    }
   }
   const tableSet = rawTableNames;
   const indexSet = new Set(existingIndexes);
@@ -518,9 +492,24 @@ export async function inspectTursoCatalogSchema(
   const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
     (name) => !tableSet.has(name),
   );
+  const invalidSearchTables = TURSO_SEARCH_INDEX_TABLES.filter((name) => {
+    if (!tableSet.has(name)) return false;
+    const actualSql = existingTableSql.get(name) ?? "";
+    return (
+      normalizeSqliteObjectSql(actualSql) !== NORMALIZED_EXPECTED_FTS5_TABLE_SQL
+    );
+  });
   const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
     (name) => !triggerSet.has(name),
   );
+  const invalidTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
+    if (!triggerSet.has(name)) return false;
+    const actualSql = existingTriggerSql.get(name) ?? "";
+    return (
+      normalizeSqliteObjectSql(actualSql) !==
+      NORMALIZED_EXPECTED_TRIGGER_SQL[name]
+    );
+  });
 
   let appliedMigrations: Array<{
     version: number;
@@ -583,16 +572,19 @@ export async function inspectTursoCatalogSchema(
   const requiredPendingMigrations = pendingMigrations.filter(
     (m) => m.version <= expectedVersion,
   );
-  const ftsRequiredAndMissing =
+  const ftsRequiredAndInvalid =
     searchMode === "fts5_hybrid" &&
-    (missingSearchTables.length > 0 || missingTriggers.length > 0);
+    (missingSearchTables.length > 0 ||
+      invalidSearchTables.length > 0 ||
+      missingTriggers.length > 0 ||
+      invalidTriggers.length > 0);
 
   const schemaValid =
     missingTables.length === 0 &&
     missingIndexes.length === 0 &&
     requiredPendingMigrations.length === 0 &&
     currentVersion >= expectedVersion &&
-    !ftsRequiredAndMissing;
+    !ftsRequiredAndInvalid;
 
   return {
     schemaValid,
@@ -609,7 +601,9 @@ export async function inspectTursoCatalogSchema(
     missingIndexes,
     existingTriggers,
     missingSearchTables,
+    invalidSearchTables,
     missingTriggers,
+    invalidTriggers,
     counts,
   };
 }
