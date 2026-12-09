@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import type { Client, InArgs, InStatement, ResultSet } from "@libsql/client/web";
-import { searchLocalCatalogAnime } from "../src/lib/catalog-server-overlay.server";
 import { BLOCKED_ANILIST_IDS } from "../src/lib/public-visibility";
 import {
   TURSO_EXPECTED_SEARCH_TRIGGERS,
@@ -1796,31 +1795,28 @@ export async function runTursoStagingFts5Validation(
     }
     edgeChecksPassed.push("fts5_injection_hardening");
 
-    // 10.6 Real bypassCache verification across searchLocalCatalogAnime (L1 / L2 / visibility)
-    // Sem chamar invalidateLocalCatalogSearchCache (zero efeito colateral em Redis de produção)
+    // 10.6 Real bypassCache verification across searchTursoCatalogAnimes
     executedSqls.length = 0;
-    const overlayRes1 = await searchLocalCatalogAnime(
+    const overlayRes1 = await searchTursoCatalogAnimes(
       `Steins;Gate ${runTag}`,
       12,
       {
+        ...queryOpts,
         bypassCache: true,
-        connectionProfile: "staging",
         searchModeOverride: "fts5_hybrid",
-        clientOverride: spyClient,
       },
     );
     const firstMatchCount = executedSqls.filter((s) =>
       s.includes(`"catalog_anime_fts" MATCH ?`),
     ).length;
 
-    const overlayRes2 = await searchLocalCatalogAnime(
+    const overlayRes2 = await searchTursoCatalogAnimes(
       `Steins;Gate ${runTag}`,
       12,
       {
+        ...queryOpts,
         bypassCache: true,
-        connectionProfile: "staging",
         searchModeOverride: "fts5_hybrid",
-        clientOverride: spyClient,
       },
     );
     const secondMatchCount = executedSqls.filter((s) =>

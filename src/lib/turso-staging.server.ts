@@ -53,6 +53,9 @@ export type TursoStagingHostValidationReason =
   | "missing_url"
   | "invalid_url"
   | "unsupported_protocol"
+  | "credentials_in_url_forbidden"
+  | "custom_port_forbidden"
+  | "query_parameters_forbidden"
   | "missing_expected_host"
   | "invalid_expected_host"
   | "production_host_forbidden"
@@ -156,6 +159,37 @@ export function validateTursoStagingExpectedHost(
 
   const actualHost = parsedUrl.hostname.trim().toLowerCase();
   const actualMasked = maskHostnameValue(actualHost);
+
+  if (parsedUrl.username || parsedUrl.password) {
+    return {
+      ok: false,
+      reason: "credentials_in_url_forbidden",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: "TURSO_DATABASE_URL_STAGING must not contain embedded user credentials.",
+    };
+  }
+
+  if (parsedUrl.port) {
+    return {
+      ok: false,
+      reason: "custom_port_forbidden",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: `TURSO_DATABASE_URL_STAGING must not specify a custom port (${parsedUrl.port}).`,
+    };
+  }
+
+  if (parsedUrl.search) {
+    return {
+      ok: false,
+      reason: "query_parameters_forbidden",
+      actualHostnameMasked: actualMasked,
+      expectedHostnameMasked: maskHostnameValue(expectedHostInput),
+      errorMessage: "TURSO_DATABASE_URL_STAGING must not contain query parameters.",
+    };
+  }
+
   if (!actualHost || !VALID_CONCRETE_HOSTNAME_REGEX.test(actualHost)) {
     return {
       ok: false,
@@ -492,6 +526,36 @@ export function readTursoStagingConfig(
       reason: "invalid_url",
       protocol,
       maskedHostname: null,
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      configured: false,
+      connectionProfile: "staging",
+      reason: "credentials_in_url_forbidden",
+      protocol,
+      maskedHostname: maskTursoHostname(rawUrl),
+    };
+  }
+
+  if (parsed.port) {
+    return {
+      configured: false,
+      connectionProfile: "staging",
+      reason: "custom_port_forbidden",
+      protocol,
+      maskedHostname: maskTursoHostname(rawUrl),
+    };
+  }
+
+  if (parsed.search) {
+    return {
+      configured: false,
+      connectionProfile: "staging",
+      reason: "query_parameters_forbidden",
+      protocol,
+      maskedHostname: maskTursoHostname(rawUrl),
     };
   }
 

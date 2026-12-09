@@ -33,13 +33,11 @@ import type {
 } from "@/lib/catalog-server-overlay.server";
 import { buildHikariPlayerEpisodeUrl } from "@/lib/hikari-player";
 import type { HomeEpisodeRow, HomeEpisodesResult } from "@/lib/home-episodes";
-import {
-  MAX_HOME_RECENTLY_ADDED_ITEMS,
-  type HomeRecentlyAddedResult,
-} from "@/lib/home-recently-added.server";
+import type { HomeRecentlyAddedResult } from "@/lib/home-recently-added.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import {
   BLOCKED_ANILIST_IDS,
+  buildServerVisibilityContextFromRows,
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
   isConfirmedDonghuaOrigin,
@@ -47,14 +45,11 @@ import {
   isPubliclyBlockedId,
   normalizeCountryOfOrigin,
   parseVisibilityIdentifier,
-  type VisibilityIndexContext,
-} from "@/lib/public-visibility";
-import {
-  buildServerVisibilityContextFromRows,
-  getServerPublicVisibilityContext,
   type VisibilityDbAliasRow,
   type VisibilityDbCatalogRow,
-} from "@/lib/public-visibility-server";
+  type VisibilityIndexContext,
+} from "@/lib/public-visibility";
+
 import {
   isHikariPlayableUrl,
   isPublishedEpisodeDubbed,
@@ -89,6 +84,7 @@ import {
   type SlimAnime,
 } from "@/lib/types";
 
+export const MAX_HOME_RECENTLY_ADDED_ITEMS = 18;
 export const TURSO_READ_DEFAULT_PAGE_SIZE = 24;
 export const TURSO_READ_MAX_PAGE_SIZE = 100;
 export const TURSO_READ_MAX_SEARCH_LIMIT = 50;
@@ -1442,6 +1438,9 @@ async function resolveTursoVisibilityContext(
     !options?.envOverride &&
     !options?.bypassCache
   ) {
+    const { getServerPublicVisibilityContext } = await import(
+      "@/lib/public-visibility-server"
+    );
     return getServerPublicVisibilityContext(undefined, {
       sourceOverride: "turso",
     });

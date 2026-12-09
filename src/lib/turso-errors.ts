@@ -10,6 +10,9 @@ export type TursoConfigReason =
   | "missing_token"
   | "invalid_url"
   | "unsupported_protocol"
+  | "credentials_in_url_forbidden"
+  | "custom_port_forbidden"
+  | "query_parameters_forbidden"
   | "browser_env";
 
 export interface TursoErrorOptions {
