@@ -263,7 +263,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
           aria-label="Opções do perfil"
           style={coords ? { top: `${coords.top}px`, right: `${coords.right}px` } : undefined}
           className={cn(
-            "fixed w-60 sm:w-64 origin-top-right overflow-hidden rounded-2xl border border-purple-500/25 bg-[#0b0914]/98 p-2 shadow-[0_20px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl z-50 font-sans touch-none",
+            "fixed w-52 sm:w-60 origin-top-right overflow-hidden rounded-2xl border border-purple-500/25 bg-[#0b0914]/98 p-1.5 sm:p-2 shadow-[0_20px_60px_rgba(0,0,0,0.85)] backdrop-blur-2xl z-50 font-sans touch-none",
             "motion-safe:transition-[opacity,transform] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none motion-reduce:transform-none",
             dropdown.visible
               ? "opacity-100 translate-y-0 scale-100"
@@ -278,39 +278,39 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
           />
 
           {/* Cabeçalho do Card com Identificação do Usuário */}
-          <div className="mb-2 flex items-center gap-3 border-b border-white/[0.08] px-3 py-2.5 bg-white/[0.02] rounded-xl">
+          <div className="mb-1.5 flex items-center gap-2.5 border-b border-white/[0.08] px-2.5 py-2 bg-white/[0.02] rounded-xl">
             {avatarSrc ? (
               <img
                 src={avatarSrc}
                 alt=""
                 referrerPolicy="no-referrer"
                 onError={() => setImgError(true)}
-                className="size-9 shrink-0 rounded-full object-cover ring-2 ring-purple-500/40 shadow-md"
+                className="size-8 shrink-0 rounded-full object-cover ring-2 ring-purple-500/40 shadow-md"
               />
             ) : (
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#261b45] to-[#120f24] text-xs font-bold text-[#c084fc] ring-2 ring-purple-500/40 shadow-inner">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#261b45] to-[#120f24] text-xs font-bold text-[#c084fc] ring-2 ring-purple-500/40 shadow-inner">
                 {initial}
               </div>
             )}
             <div className="min-w-0 flex-1">
               {isPererinhaUser(user.id) ? (
                 <div className="flex items-center min-w-0">
-                  <PererinhaIdentity size="md" animated className="max-w-full" />
+                  <PererinhaIdentity size="sm" animated className="max-w-full" />
                 </div>
               ) : (
-                <p className="truncate text-[13px] font-bold leading-tight tracking-tight text-white">
+                <p className="truncate text-xs sm:text-[13px] font-bold leading-tight tracking-tight text-white">
                   {displayName}
                 </p>
               )}
               {user.primaryEmail && (
-                <p className="mt-0.5 truncate text-[11px] leading-snug text-purple-300/80 font-medium">
+                <p className="mt-0.5 truncate text-[10px] sm:text-[11px] leading-snug text-purple-300/80 font-medium">
                   {user.primaryEmail}
                 </p>
               )}
             </div>
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-0.5 sm:space-y-1">
             {/* 1. Meu Perfil */}
             <Link
               to="/account"
@@ -318,15 +318,15 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
               role="menuitem"
               onClick={() => setOpen(false)}
               className={cn(
-                "group flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium",
+                "group flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs sm:text-[13px] font-medium",
                 "motion-safe:transition-[background-color,color,transform,box-shadow] motion-safe:duration-150 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none",
                 isProfileActive
                   ? "bg-purple-500/20 text-purple-100 font-semibold ring-1 ring-purple-400/35 shadow-[0_0_12px_rgba(168,85,247,0.2)]"
                   : "text-zinc-200 hover:bg-white/[0.08] hover:text-white",
               )}
             >
-              <div className="flex size-7 items-center justify-center rounded-lg bg-purple-500/15 text-purple-300 group-hover:bg-purple-500/25 group-hover:text-purple-200 transition-colors">
-                <User className="size-4" />
+              <div className="flex size-6 sm:size-7 items-center justify-center rounded-lg bg-purple-500/15 text-purple-300 group-hover:bg-purple-500/25 group-hover:text-purple-200 transition-colors">
+                <User className="size-3.5 sm:size-4" />
               </div>
               <span className="truncate">Meu Perfil</span>
             </Link>
@@ -339,20 +339,20 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
                 role="menuitem"
                 onClick={() => setOpen(false)}
                 className={cn(
-                  "group flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium text-amber-300/90",
+                  "group flex items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs sm:text-[13px] font-medium text-amber-300/90",
                   "hover:bg-amber-500/12 hover:text-amber-200",
                   "motion-safe:transition-[background-color,color,transform] motion-safe:duration-150 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none",
                 )}
               >
-                <div className="flex size-7 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400 group-hover:bg-amber-500/25 group-hover:text-amber-300 transition-colors">
-                  <ShieldCheck className="size-4" />
+                <div className="flex size-6 sm:size-7 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400 group-hover:bg-amber-500/25 group-hover:text-amber-300 transition-colors">
+                  <ShieldCheck className="size-3.5 sm:size-4" />
                 </div>
                 <span className="truncate">Painel Admin</span>
               </Link>
             )}
 
             {/* Separador sutil */}
-            <div aria-hidden="true" className="my-1.5 h-px bg-white/[0.07]" />
+            <div aria-hidden="true" className="my-1 h-px bg-white/[0.07]" />
 
             {/* 3. Sair (Logout) */}
             <button
@@ -361,16 +361,16 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
               onClick={() => void handleLogout()}
               disabled={isLoggingOut}
               className={cn(
-                "group flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs sm:text-[13px] font-medium text-rose-300/90",
+                "group flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-xs sm:text-[13px] font-medium text-rose-300/90",
                 "hover:bg-rose-500/12 hover:text-rose-200 cursor-pointer disabled:opacity-50",
                 "motion-safe:transition-[background-color,color,transform] motion-safe:duration-150 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] motion-safe:active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none",
               )}
             >
-              <div className="flex size-7 items-center justify-center rounded-lg bg-rose-500/15 text-rose-400 group-hover:bg-rose-500/25 group-hover:text-rose-300 transition-colors">
+              <div className="flex size-6 sm:size-7 items-center justify-center rounded-lg bg-rose-500/15 text-rose-400 group-hover:bg-rose-500/25 group-hover:text-rose-300 transition-colors">
                 {isLoggingOut ? (
-                  <Loader2 className="size-4 animate-spin text-rose-400" />
+                  <Loader2 className="size-3.5 sm:size-4 animate-spin text-rose-400" />
                 ) : (
-                  <LogOut className="size-4" />
+                  <LogOut className="size-3.5 sm:size-4" />
                 )}
               </div>
               <span className="truncate">Sair</span>
