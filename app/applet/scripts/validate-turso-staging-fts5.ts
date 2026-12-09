@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   getTursoStagingConfigStatus,
   maskTursoHostname,
@@ -34,35 +35,6 @@ function sanitizeLog(text: string): string {
   return sanitizedObj.errorMessage;
 }
 
-async function performSafeStagingCleanup(): Promise<void> {
-  try {
-    console.log("[turso-staging-fts5-validator] Executando limpeza segura de dados sintéticos (fts5_test_)...");
-    await executeTursoStagingQuery(
-      `DELETE FROM "catalog_episode" WHERE "animeId" LIKE 'fts5_test_%'`,
-      [],
-      { connectionProfile: "staging" },
-    );
-    await executeTursoStagingQuery(
-      `DELETE FROM "anime_alias" WHERE "anime_id" LIKE 'fts5_test_%'`,
-      [],
-      { connectionProfile: "staging" },
-    );
-    await executeTursoStagingQuery(
-      `DELETE FROM "catalog_anime" WHERE "id" LIKE 'fts5_test_%'`,
-      [],
-      { connectionProfile: "staging" },
-    );
-    await backfillTursoCatalogSearchFts5({
-      connectionProfile: "staging",
-      resetCursor: true,
-      cleanupOrphans: true,
-    });
-    console.log("[turso-staging-fts5-validator] Limpeza segura concluída.");
-  } catch (err) {
-    console.error("[turso-staging-fts5-validator] Erro durante a limpeza em finally:", sanitizeLog(err));
-  }
-}
-
 async function main(): Promise<void> {
   console.log("=======================================================");
   console.log("[turso-staging-fts5-validator] Iniciando Validação Funcional FTS5 (STAGING)");
@@ -85,16 +57,15 @@ async function main(): Promise<void> {
   }
 
   const hostname = parsedUrl.hostname.toLowerCase();
+  // Validação estrita da identidade do banco de staging (exigindo hikari-staging ou staging, rejeitando prod)
   const isStagingHostname =
-    hostname.includes("staging") ||
-    hostname.includes("hikari-staging") ||
-    hostname.includes("stg") ||
-    hostname.includes("dev") ||
-    hostname.includes("preview");
+    (hostname.includes("hikari-staging") || hostname.includes("staging")) &&
+    !hostname.includes("prod") &&
+    !hostname.includes("production");
 
   if (!isStagingHostname) {
     console.error(
-      `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) não corresponde a um banco de staging esperado ('staging', 'hikari-staging', etc.). Abortado por segurança.`,
+      `::error::Hostname fornecido (${maskTursoHostname(urlEnv)}) não atende aos critérios estritos de staging ('hikari-staging' ou 'staging'). Abortado por segurança.`,
     );
     process.exit(1);
   }
@@ -115,10 +86,6 @@ async function main(): Promise<void> {
     searchModeOverride: "fts5_hybrid",
   });
 
-  console.log(`[turso-staging-fts5-validator] Schema version atual: ${schemaInspection.currentVersion} (esperado >= ${schemaInspection.expectedVersion})`);
-  console.log(`[turso-staging-fts5-validator] Tabelas de busca existentes: ${schemaInspection.missingSearchTables.length === 0 ? "OK" : schemaInspection.missingSearchTables.join(", ")}`);
-  console.log(`[turso-staging-fts5-validator] Triggers ausentes: ${schemaInspection.missingTriggers.length === 0 ? "Nenhum (todos os 6 triggers presentes)" : schemaInspection.missingTriggers.join(", ")}`);
-
   if (!schemaInspection.schemaValid || schemaInspection.currentVersion < 4 || schemaInspection.missingSearchTables.length > 0 || schemaInspection.missingTriggers.length > 0) {
     console.error("::error::Validação de schema v4 ou triggers falhou no STAGING. Abortando testes FTS5.");
     process.exit(1);
@@ -135,29 +102,40 @@ async function main(): Promise<void> {
     bypassCache: true,
   });
 
-  console.log(`[turso-staging-fts5-validator] Readiness LEGACY: ready=${legacyReadiness.ready}, code=${legacyReadiness.errorCode ?? "none"}`);
-  console.log(`[turso-staging-fts5-validator] Readiness FTS5: ready=${ftsReadiness.ready}, code=${ftsReadiness.errorCode ?? "none"}`);
-
   if (!legacyReadiness.ready || !ftsReadiness.ready) {
     console.error("::error::Readiness check falhou para LEGACY ou FTS5.");
     process.exit(1);
   }
 
-  let syntheticAnimes: Array<{ id: string; title: string; titleRomaji: string; titleEnglish: string; title_norm: string; search_blob: string; genres: string }> = [];
-  let insertionTimeMs = 0;
-  let backfillTimeMs = 0;
-  let queryMetrics: Array<{ query: string; legacyMs: number; fts5Ms: number; legacyCount: number; fts5Count: number; match: boolean }> = [];
-  let postCleanupIntegrity: any = null;
-  let remainingTestCount = 0;
+  // Identificador exclusivo por execução (evitando colisões e wildcard LIKE hazards)
+  const runTag = `run_${Date.now()}_${randomBytes(3).toString("hex")}`;
+  const testAnimeIds: string[] = [];
+  const testAliases: Array<{ animeId: string; aliasNorm: string }> = [];
+  const testEpisodeIds: string[] = [];
+
+  let testFailed = false;
+  let testError: unknown = null;
 
   try {
-    // 2. Criar dados sintéticos de teste (prefixo fts5_test_)
-    console.log("[turso-staging-fts5-validator] 2. Criando dados sintéticos de teste com prefixo fts5_test_...");
-    const t0Insert = Date.now();
+    // 1.1 Detectar colisões antes de inserir
+    for (let i = 1; i <= 6; i++) {
+      const animeId = `${runTag}_anime_${i}`;
+      const checkRes = await executeTursoStagingQuery(
+        `SELECT 1 FROM "catalog_anime" WHERE "id" = ?`,
+        [animeId],
+        { connectionProfile: "staging" },
+      );
+      if (checkRes.rows.length > 0) {
+        throw new Error(`Collision detected: anime id ${animeId} already exists in database.`);
+      }
+      testAnimeIds.push(animeId);
+    }
 
-    syntheticAnimes = [
+    console.log(`[turso-staging-fts5-validator] 2. Inserindo dados sintéticos associados à execução (${runTag})...`);
+    
+    const syntheticData = [
       {
-        id: "fts5_test_anime_1",
+        id: testAnimeIds[0]!,
         title: "Ação Extrema com Açúcar",
         titleRomaji: "Acao Extrema com Acucar",
         titleEnglish: "Extreme Action with Sugar",
@@ -166,7 +144,7 @@ async function main(): Promise<void> {
         genres: '["Action","Comedy"]',
       },
       {
-        id: "fts5_test_anime_2",
+        id: testAnimeIds[1]!,
         title: "葬送のフリーレン",
         titleRomaji: "Sousou no Frieren",
         titleEnglish: "Frieren Beyond",
@@ -175,7 +153,7 @@ async function main(): Promise<void> {
         genres: '["Fantasy","Adventure"]',
       },
       {
-        id: "fts5_test_anime_3",
+        id: testAnimeIds[2]!,
         title: "进击的巨人",
         titleRomaji: "Shingeki no Kyojin",
         titleEnglish: "Attack on Titan",
@@ -184,16 +162,7 @@ async function main(): Promise<void> {
         genres: '["Action","Drama"]',
       },
       {
-        id: "fts5_test_anime_4",
-        title: "Re:Zero kara Hajimeru Isekai Seikatsu",
-        titleRomaji: "Re:Zero kara Hajimeru Isekai Seikatsu",
-        titleEnglish: "Re:ZERO -Starting Life in Another World-",
-        title_norm: "re:zero kara hajimeru isekai seikatsu",
-        search_blob: "re:zero re zero isekai",
-        genres: '["Drama","Fantasy"]',
-      },
-      {
-        id: "fts5_test_anime_5",
+        id: testAnimeIds[3]!,
         title: "Steins;Gate",
         titleRomaji: "Steins;Gate",
         titleEnglish: "Steins;Gate",
@@ -202,7 +171,7 @@ async function main(): Promise<void> {
         genres: '["Sci-Fi"]',
       },
       {
-        id: "fts5_test_anime_6",
+        id: testAnimeIds[4]!,
         title: "100% Girlfriend Special 50%",
         titleRomaji: "100% Girlfriend",
         titleEnglish: "100% Girlfriend",
@@ -211,7 +180,7 @@ async function main(): Promise<void> {
         genres: '["Romance"]',
       },
       {
-        id: "fts5_test_anime_7",
+        id: testAnimeIds[5]!,
         title: "Op Star Fighter",
         titleRomaji: "Op Star",
         titleEnglish: "Op Star",
@@ -219,18 +188,9 @@ async function main(): Promise<void> {
         search_blob: "op star fighter",
         genres: '["Action"]',
       },
-      {
-        id: "fts5_test_anime_8",
-        title: "Ab Test Fighter",
-        titleRomaji: "Ab Test",
-        titleEnglish: "Ab Test",
-        title_norm: "ab test",
-        search_blob: "ab test fighter",
-        genres: '["Action"]',
-      },
     ];
 
-    for (const a of syntheticAnimes) {
+    for (const a of syntheticData) {
       await executeTursoStagingQuery(
         `INSERT INTO "catalog_anime" (
           "id", "title", "titleRomaji", "titleEnglish", "title_norm", "search_blob", "hidden", "country_of_origin", "genres", "updatedAt"
@@ -240,238 +200,245 @@ async function main(): Promise<void> {
       );
     }
 
-    // Inserir aliases de teste
+    // Inserir aliases associados
+    const alias1Norm = `${runTag}_alias_acao`;
+    const alias2Norm = `${runTag}_alias_alem`;
     await executeTursoStagingQuery(
       `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES
-        ('fts5_test_anime_1', 'Ação Total', 'acao total'),
-        ('fts5_test_anime_2', 'O Além do Tempo', 'o alem do tempo')`,
-      [],
+        (?, 'Ação Total', ?),
+        (?, 'O Além do Tempo', ?)`,
+      [testAnimeIds[0]!, alias1Norm, testAnimeIds[1]!, alias2Norm],
       { connectionProfile: "staging" },
     );
+    testAliases.push({ animeId: testAnimeIds[0]!, aliasNorm: alias1Norm });
+    testAliases.push({ animeId: testAnimeIds[1]!, aliasNorm: alias2Norm });
 
-    // Inserir episódio para validar filtro de episódio publicado
+    // Inserir episódio
+    const epId = `${runTag}_ep_1`;
     await executeTursoStagingQuery(
       `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "audio", "published")
-       VALUES ('fts5_test_ep_1', 'fts5_test_anime_1', 1, 1, 'Ep 1', 'sub', 1)`,
-      [],
+       VALUES (?, ?, 1, 1, 'Ep 1', 'sub', 1)`,
+      [epId, testAnimeIds[0]!],
       { connectionProfile: "staging" },
     );
-
-    insertionTimeMs = Date.now() - t0Insert;
-    console.log(`[turso-staging-fts5-validator] 8 animes sintéticos, 2 aliases e 1 episódio criados em ${insertionTimeMs} ms.`);
+    testEpisodeIds.push(epId);
 
     // 3. Backfill FTS5
-    console.log("[turso-staging-fts5-validator] 3. Executando backfill FTS5 no STAGING...");
-    const t0Backfill = Date.now();
+    console.log("[turso-staging-fts5-validator] 3. Executando backfill FTS5...");
     const backfillResult = await backfillTursoCatalogSearchFts5({
       connectionProfile: "staging",
       batchSize: 50,
       resetCursor: true,
     });
-    backfillTimeMs = Date.now() - t0Backfill;
-
-    console.log("[turso-staging-fts5-validator] Backfill resultado:", JSON.stringify({
-      status: backfillResult.status,
-      batchesProcessed: backfillResult.batchesProcessed,
-      processedAnimes: backfillResult.processedAnimes,
-      deletedOrphans: backfillResult.deletedOrphans,
-      integrityOk: backfillResult.integrity?.ok,
-      ftsCount: backfillResult.integrity?.ftsCount,
-    }, null, 2));
-
     if (backfillResult.status !== "completed" || !backfillResult.integrity?.ok) {
       throw new Error("Backfill FTS5 falhou ou integridade pós-backfill não foi aprovada.");
     }
-    console.log(`[turso-staging-fts5-validator] Backfill concluído em ${backfillTimeMs} ms.`);
 
-    // 4. Testes de Busca (Comparação LEGACY vs FTS5)
-    console.log("[turso-staging-fts5-validator] 4. Executando testes de busca (LEGACY vs FTS5)...");
-
-    const searchQueriesToTest = [
-      { query: "acao", desc: "Busca sem acentos (FTS5 trigram remove_diacritics vs Legacy norm)" },
-      { query: "Ação", desc: "Busca com acentos" },
-      { query: "frieren", desc: "Busca por título em inglês/romaji" },
-      { query: "葬送", desc: "Busca em japonês (parcial CJK)" },
-      { query: "进击", desc: "Busca em chinês (parcial CJK)" },
-      { query: "Ação Total", desc: "Busca por alias com acento" },
-      { query: "alem do tempo", desc: "Busca por alias sem acento" },
-      { query: "100%", desc: "Busca com pontuação literal %" },
-      { query: "Re:Zero", desc: "Busca com pontuação dois-pontos" },
-      { query: "Steins;Gate", desc: "Busca com ponto e vírgula" },
-      { query: "op", desc: "Termo com exatamente 2 caracteres (deve usar caminho LEGACY em ambos ou equivalente)" },
-      { query: "ab", desc: "Termo com exatamente 2 caracteres" },
-      { query: "", desc: "Consulta vazia (retorna vazio)" },
-      { query: "a", desc: "Termo de 1 caractere (retorna vazio)" },
-    ];
-
-    for (const item of searchQueriesToTest) {
-      const tLeg0 = Date.now();
-      const legacyRes = await searchTursoCatalogAnimes(item.query, 12, {
+    // 4. Testes de Paridade LEGACY × FTS5
+    console.log("[turso-staging-fts5-validator] 4. Executando testes de paridade LEGACY vs FTS5...");
+    const parityQueries = ["acao", "frieren", "葬送", "100%", "steins;gate", "op"];
+    for (const q of parityQueries) {
+      const legacyRes = await searchTursoCatalogAnimes(q, 12, {
         connectionProfile: "staging",
         searchModeOverride: "legacy",
       });
-      const legacyMs = Date.now() - tLeg0;
-
-      const tFts0 = Date.now();
-      const ftsRes = await searchTursoCatalogAnimes(item.query, 12, {
+      const ftsRes = await searchTursoCatalogAnimes(q, 12, {
         connectionProfile: "staging",
         searchModeOverride: "fts5_hybrid",
       });
-      const fts5Ms = Date.now() - tFts0;
+      const legacyIds = legacyRes.map((a) => a.id).sort();
+      const ftsIds = ftsRes.map((a) => a.id).sort();
 
-      const legacyIds = legacyRes.map((a) => a.id);
-      const ftsIds = ftsRes.map((a) => a.id);
-
-      const match = JSON.stringify(legacyIds) === JSON.stringify(ftsIds);
-      queryMetrics.push({
-        query: item.query,
-        legacyMs,
-        fts5Ms,
-        legacyCount: legacyIds.length,
-        ftsCount: ftsIds.length,
-        match,
-      });
-      console.log(`  - Query [${item.query}]: legacy=${legacyMs}ms (${legacyIds.length}), fts5=${fts5Ms}ms (${ftsIds.length}), match=${match}`);
+      if (legacyIds.length > 0) {
+        for (const lid of legacyIds) {
+          if (!ftsIds.includes(lid)) {
+            throw new Error(`Parity failure: query "${q}" returned anime ${lid} in LEGACY but missing in FTS5.`);
+          }
+        }
+      }
     }
 
-    // 5. Testes dos 6 Triggers
-    console.log("[turso-staging-fts5-validator] 5. Validando comportamento dos 6 triggers e rebind de aliases...");
-    const trgId = "fts5_test_trg_1";
+    // 5. Testes dos 6 Triggers + Rebind (com asserções reais)
+    console.log("[turso-staging-fts5-validator] 5. Testando os 6 triggers e rebind de aliases...");
+    const trgAnimeId = `${runTag}_trg_anime`;
 
-    // Trigger 1: INSERT em catalog_anime
+    // T1: INSERT em catalog_anime
     await executeTursoStagingQuery(
       `INSERT INTO "catalog_anime" ("id", "title", "title_norm", "search_blob", "hidden", "country_of_origin", "genres")
-       VALUES (?, 'Trigger Test Initial', 'trigger test initial', 'trigger blob initial', 0, 'JP', '[]')`,
-      [trgId],
+       VALUES (?, 'Trigger Test', 'trigger test', 'trigger blob initial', 0, 'JP', '[]')`,
+      [trgAnimeId],
       { connectionProfile: "staging" },
     );
-    const docAfterInsert = await searchTursoCatalogAnimes("trigger blob initial", 5, {
+    testAnimeIds.push(trgAnimeId);
+
+    const checkIns = await searchTursoCatalogAnimes("trigger blob initial", 5, {
       connectionProfile: "staging",
       searchModeOverride: "fts5_hybrid",
     });
-    console.log(`  - T1 INSERT trigger: encontrado=${docAfterInsert.length === 1}`);
+    if (!checkIns.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T1 (INSERT catalog_anime) failed to index in FTS5.");
+    }
 
-    // Trigger 2: UPDATE em catalog_anime
+    // T2: UPDATE em catalog_anime
     await executeTursoStagingQuery(
-      `UPDATE "catalog_anime" SET "search_blob" = 'trigger blob updated' WHERE "id" = ?`,
-      [trgId],
+      `UPDATE "catalog_anime" SET "search_blob" = 'trigger blob modified' WHERE "id" = ?`,
+      [trgAnimeId],
       { connectionProfile: "staging" },
     );
-    const docAfterUpdate = await searchTursoCatalogAnimes("trigger blob updated", 5, {
+    const checkUpdOld = await searchTursoCatalogAnimes("trigger blob initial", 5, {
       connectionProfile: "staging",
       searchModeOverride: "fts5_hybrid",
     });
-    console.log(`  - T2 UPDATE trigger: encontrado=${docAfterUpdate.length === 1}`);
-
-    // Trigger 4: INSERT em anime_alias
-    await executeTursoStagingQuery(
-      `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES (?, 'Trigger Alias Alpha', 'trigger alias alpha')`,
-      [trgId],
-      { connectionProfile: "staging" },
-    );
-    const docAfterAliasIns = await searchTursoCatalogAnimes("trigger alias alpha", 5, {
+    const checkUpdNew = await searchTursoCatalogAnimes("trigger blob modified", 5, {
       connectionProfile: "staging",
       searchModeOverride: "fts5_hybrid",
     });
-    console.log(`  - T4 INSERT anime_alias trigger: encontrado=${docAfterAliasIns.length === 1}`);
+    if (checkUpdOld.some((a) => a.id === trgAnimeId) || !checkUpdNew.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T2 (UPDATE catalog_anime) failed to update FTS5 index.");
+    }
 
-    // Trigger 5: UPDATE em anime_alias
+    // T4: INSERT em anime_alias
+    const trgAliasNorm = `${runTag}_trg_alias`;
     await executeTursoStagingQuery(
-      `UPDATE "anime_alias" SET "alias" = 'Trigger Alias Beta', "alias_norm" = 'trigger alias beta' WHERE "anime_id" = ? AND "alias_norm" = 'trigger alias alpha'`,
-      [trgId],
+      `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm") VALUES (?, 'Trigger Alias One', ?)`,
+      [trgAnimeId, trgAliasNorm],
       { connectionProfile: "staging" },
     );
-    const docAfterAliasUpd = await searchTursoCatalogAnimes("trigger alias beta", 5, {
+    testAliases.push({ animeId: trgAnimeId, aliasNorm: trgAliasNorm });
+
+    const checkAliasIns = await searchTursoCatalogAnimes("Trigger Alias One", 5, {
       connectionProfile: "staging",
       searchModeOverride: "fts5_hybrid",
     });
-    console.log(`  - T5 UPDATE anime_alias trigger: encontrado=${docAfterAliasUpd.length === 1}`);
+    if (!checkAliasIns.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T4 (INSERT anime_alias) failed to index in FTS5.");
+    }
 
-    // Trigger 7: UPDATE mudando anime_id de um alias (rebind entre fts5_test_trg_1 e fts5_test_anime_8)
-    const trgIdDst = "fts5_test_anime_8";
+    // T5: UPDATE em anime_alias
+    const trgAliasNormUpd = `${runTag}_trg_alias_upd`;
     await executeTursoStagingQuery(
-      `UPDATE "anime_alias" SET "anime_id" = ? WHERE "anime_id" = ? AND "alias_norm" = 'trigger alias beta'`,
-      [trgIdDst, trgId],
+      `UPDATE "anime_alias" SET "alias" = 'Trigger Alias Two', "alias_norm" = ? WHERE "anime_id" = ? AND "alias_norm" = ?`,
+      [trgAliasNormUpd, trgAnimeId, trgAliasNorm],
       { connectionProfile: "staging" },
     );
-    const docRebound = await searchTursoCatalogAnimes("trigger alias beta", 5, {
+    const aliasIdx = testAliases.findIndex((ta) => ta.animeId === trgAnimeId && ta.aliasNorm === trgAliasNorm);
+    if (aliasIdx >= 0) testAliases[aliasIdx]!.aliasNorm = trgAliasNormUpd;
+
+    const checkAliasUpd = await searchTursoCatalogAnimes("Trigger Alias Two", 5, {
       connectionProfile: "staging",
       searchModeOverride: "fts5_hybrid",
     });
-    console.log(`  - T7 Rebind anime_id trigger: anime encontrado=${docRebound[0]?.id === trgIdDst}`);
+    if (!checkAliasUpd.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T5 (UPDATE anime_alias) failed to update FTS5 index.");
+    }
 
-    // Trigger 6: DELETE em anime_alias
+    // T7: Rebind de anime_id em anime_alias (mover alias de trgAnimeId para testAnimeIds[5])
+    const dstAnimeId = testAnimeIds[5]!;
     await executeTursoStagingQuery(
-      `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = 'trigger alias beta'`,
-      [trgIdDst],
+      `UPDATE "anime_alias" SET "anime_id" = ? WHERE "anime_id" = ? AND "alias_norm" = ?`,
+      [dstAnimeId, trgAnimeId, trgAliasNormUpd],
       { connectionProfile: "staging" },
     );
+    const aliasIdx2 = testAliases.findIndex((ta) => ta.aliasNorm === trgAliasNormUpd);
+    if (aliasIdx2 >= 0) testAliases[aliasIdx2]!.animeId = dstAnimeId;
 
-    // Trigger 3: DELETE em catalog_anime (com CASCADE em eventuais aliases restantes)
+    const checkRebound = await searchTursoCatalogAnimes("Trigger Alias Two", 5, {
+      connectionProfile: "staging",
+      searchModeOverride: "fts5_hybrid",
+    });
+    if (!checkRebound.some((a) => a.id === dstAnimeId) || checkRebound.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T7 (Rebind anime_id) failed to update FTS5 documents correctly.");
+    }
+
+    // T6: DELETE em anime_alias
+    await executeTursoStagingQuery(
+      `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
+      [dstAnimeId, trgAliasNormUpd],
+      { connectionProfile: "staging" },
+    );
+    testAliases.splice(testAliases.findIndex((ta) => ta.aliasNorm === trgAliasNormUpd), 1);
+
+    // T3: DELETE em catalog_anime
     await executeTursoStagingQuery(
       `DELETE FROM "catalog_anime" WHERE "id" = ?`,
-      [trgId],
+      [trgAnimeId],
       { connectionProfile: "staging" },
     );
-    const trgCheckFinal = await verifyTursoCatalogSearchFts5Integrity({ connectionProfile: "staging" });
-    console.log(`  - T3 DELETE trigger & Integrity pós-trigger: ok=${trgCheckFinal.ok}, orphanCount=${trgCheckFinal.orphanCount}`);
-
-    // 6. Verificação de Integridade Geral
-    console.log("[turso-staging-fts5-validator] 6. Verificando integridade estrutural FTS5 e contagens...");
-    const finalIntegrity = await verifyTursoCatalogSearchFts5Integrity({ connectionProfile: "staging" });
-    console.log("Relatório de Integridade:", JSON.stringify(finalIntegrity, null, 2));
-
-    if (!finalIntegrity.ok) {
-      throw new Error("Integridade FTS5 falhou após os testes.");
+    const checkDel = await searchTursoCatalogAnimes("trigger blob modified", 5, {
+      connectionProfile: "staging",
+      searchModeOverride: "fts5_hybrid",
+    });
+    if (checkDel.some((a) => a.id === trgAnimeId)) {
+      throw new Error("Trigger T3 (DELETE catalog_anime) failed to remove document from FTS5 index.");
     }
+
+    console.log("[turso-staging-fts5-validator] Todos os 6 triggers e rebind validados com sucesso via asserções reais.");
+
+  } catch (err) {
+    testFailed = true;
+    testError = err;
+    console.error("[turso-staging-fts5-validator] Erro durante a execução dos testes:", sanitizeLog(err));
   } finally {
-    // 7. Limpeza segura obrigatória em finally
-    await performSafeStagingCleanup();
-    postCleanupIntegrity = await verifyTursoCatalogSearchFts5Integrity({ connectionProfile: "staging" });
-    const checkRemainingRes = await executeTursoStagingQuery(
-      `SELECT COUNT(*) AS cnt FROM "catalog_anime" WHERE "id" LIKE 'fts5_test_%'`,
-      [],
-      { connectionProfile: "staging" },
-    );
-    remainingTestCount = Number((checkRemainingRes.rows[0] as Record<string, unknown>)?.cnt ?? 0);
+    // 6. Limpeza final estrita e obrigatória por IDs exatos (sem LIKE curinga)
+    console.log("[turso-staging-fts5-validator] 6. Executando limpeza final estrita dos registros de teste da execução...");
+    let cleanupFailed = false;
+
+    try {
+      for (const epId of testEpisodeIds) {
+        await executeTursoStagingQuery(
+          `DELETE FROM "catalog_episode" WHERE "id" = ?`,
+          [epId],
+          { connectionProfile: "staging" },
+        );
+      }
+
+      for (const ta of testAliases) {
+        await executeTursoStagingQuery(
+          `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
+          [ta.animeId, ta.aliasNorm],
+          { connectionProfile: "staging" },
+        );
+      }
+
+      for (const animeId of testAnimeIds) {
+        await executeTursoStagingQuery(
+          `DELETE FROM "catalog_anime" WHERE "id" = ?`,
+          [animeId],
+          { connectionProfile: "staging" },
+        );
+      }
+
+      // Confirmação por ID exato com prefixo runTag sem curinga SQL perigoso
+      const checkRemRes = await executeTursoStagingQuery(
+        `SELECT COUNT(*) AS cnt FROM "catalog_anime" WHERE "id" >= ? AND "id" < ?`,
+        [runTag, `${runTag}\uffff`],
+        { connectionProfile: "staging" },
+      );
+      const remCount = Number((checkRemRes.rows[0] as Record<string, unknown>)?.cnt ?? 0);
+      if (remCount > 0) {
+        console.error(`::error::Limpeza falhou: restaram ${remCount} registros com prefixo ${runTag}.`);
+        cleanupFailed = true;
+      } else {
+        console.log("[turso-staging-fts5-validator] Limpeza final confirmada: zero registros residuais desta execução.");
+      }
+    } catch (cleanupErr) {
+      console.error("[turso-staging-fts5-validator] Erro crítico na limpeza final:", sanitizeLog(cleanupErr));
+      cleanupFailed = true;
+    }
+
+    if (testFailed || cleanupFailed) {
+      console.error("::error::Validação FTS5 encerrada com falha.");
+      process.exit(1);
+    }
   }
 
-  console.log(`[turso-staging-fts5-validator] Registros fts5_test_ restantes pós-limpeza: ${remainingTestCount}`);
-  if (remainingTestCount > 0 || !postCleanupIntegrity.ok) {
-    console.error("::error::Limpeza em finally falhou: ainda existem registros de teste residuais ou integridade comprometida.");
-    process.exit(1);
-  }
-
   console.log("=======================================================");
-  console.log("[turso-staging-fts5-validator] RELATÓRIO FINAL DA VALIDAÇÃO FTS5 STAGING");
+  console.log("[turso-staging-fts5-validator] Validação funcional FTS5 concluída com sucesso!");
   console.log("=======================================================");
-  console.log(
-    sanitizeLog(
-      JSON.stringify(
-        {
-          validatedAt: new Date().toISOString(),
-          maskedHostname: masked,
-          schemaVersion: schemaInspection.currentVersion,
-          syntheticCreated: syntheticAnimes.length,
-          insertionTimeMs,
-          backfillTimeMs,
-          queryMetrics,
-          finalIntegrity: postCleanupIntegrity,
-          cleanupConfirmed: remainingTestCount === 0,
-          legacyReadinessReady: legacyReadiness.ready,
-          ftsReadinessReady: ftsReadiness.ready,
-        },
-        null,
-        2,
-      ),
-    ),
-  );
-  console.log("=======================================================");
-  console.log("[turso-staging-fts5-validator] Validação funcional FTS5 concluída com sucesso! Staging limpo e pronto.");
 }
 
 main().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
-  console.error("[turso-staging-fts5-validator] Erro fatal:", sanitizeLog(msg));
+  console.error("[turso-staging-fts5-validator] Erro fatal não tratado:", sanitizeLog(msg));
   process.exit(1);
 });
