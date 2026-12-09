@@ -42,7 +42,6 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
-import { upload } from "@vercel/blob/client";
 import { Button } from "@/components/ui/button";
 import { signOut, getBearerToken } from "@/lib/auth/client";
 import {
@@ -1164,43 +1163,143 @@ export function EpisodeCommentsSection({
   /* UPLOAD DA IMAGEM                                       */
   /* ====================================================== */
 
-  const uploadCommentImage =
-    async (
-      file: File,
-    ): Promise<string> => {
-      if (
-        typeof window ===
-        "undefined"
-      ) {
-        throw new Error(
-          "Navegador necessário.",
-        );
+  const cleanupOrphanCommentImage = useCallback(
+    async (asset: { fileId: string | null; url: string }) => {
+      if (!asset.fileId) return;
+      try {
+        const bearer = getBearerToken();
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        };
+        if (bearer) {
+          headers["Authorization"] = `Bearer ${bearer}`;
+        }
+
+        await fetch("/api/upload-comment-image", {
+          method: "DELETE",
+          credentials: "include",
+          headers,
+          body: JSON.stringify({
+            fileId: asset.fileId,
+            url: asset.url,
+          }),
+          keepalive: true,
+        });
+      } catch {
+        // Fail-open: falha na limpeza nunca interrompe o tratamento de erro do envio
       }
+    },
+    [],
+  );
 
-      const cleanActor =
-        (effectiveUserId || "anon")
-          .replace(/[^a-zA-Z0-9_-]/g, "")
-          .slice(0, 64) || "anon";
-      const safeName =
-        (file.name || "image")
-          .replace(/[^a-zA-Z0-9._-]/g, "-")
-          .slice(0, 80) || "image";
-      const pathname = `hikari/comments/${cleanActor}-${Date.now()}-${safeName}`;
+  const uploadCommentImage = async (
+    file: File,
+  ): Promise<{ url: string; fileId: string | null }> => {
+    if (typeof window === "undefined") {
+      throw new Error("Navegador necessário.");
+    }
 
-      const blob =
-        await upload(
-          pathname,
-          file,
-          {
-            access: "public",
-            handleUploadUrl:
-              "/api/upload-comment-image",
-            multipart: true,
-          },
-        );
+    const lowerName = (file.name || "").toLowerCase();
+    const mimeType =
+      file.type ||
+      (lowerName.endsWith(".gif")
+        ? "image/gif"
+        : lowerName.endsWith(".png")
+          ? "image/png"
+          : lowerName.endsWith(".webp")
+            ? "image/webp"
+            : lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")
+              ? "image/jpeg"
+              : "");
 
-      return blob.url;
+    const bearer = getBearerToken();
+    const authHeaders: Record<string, string> = {
+      "Content-Type": "application/json",
     };
+    if (bearer) {
+      authHeaders["Authorization"] = `Bearer ${bearer}`;
+    }
+
+    const authResponse = await fetch("/api/upload-comment-image", {
+      method: "POST",
+      credentials: "include",
+      headers: authHeaders,
+      body: JSON.stringify({
+        filename: file.name || "comment-image.jpg",
+        mimeType,
+        sizeBytes: file.size,
+      }),
+    });
+
+    let authData: {
+      error?: string;
+      authVersion?: string;
+      uploadUrl?: string;
+      token?: string;
+      checks?: string;
+      folder?: string;
+      fileName?: string;
+      useUniqueFileName?: string;
+    } = {};
+
+    try {
+      authData = await authResponse.json();
+    } catch {
+      authData = {};
+    }
+
+    if (!authResponse.ok) {
+      throw new Error(
+        authData?.error ||
+          `Não foi possível autorizar o envio da imagem (${authResponse.status}).`,
+      );
+    }
+
+    if (!authData.uploadUrl || !authData.token || !authData.fileName) {
+      throw new Error(
+        "Resposta de autorização de upload do ImageKit incompleta.",
+      );
+    }
+
+    const formData = new FormData();
+    formData.append("file", file, authData.fileName);
+    formData.append("fileName", authData.fileName);
+    formData.append("folder", authData.folder || "/hikari/comments");
+    formData.append("useUniqueFileName", authData.useUniqueFileName || "true");
+    if (authData.checks) {
+      formData.append("checks", authData.checks);
+    }
+    formData.append("token", authData.token);
+
+    const uploadResponse = await fetch(authData.uploadUrl, {
+      method: "POST",
+      body: formData,
+    });
+
+    let uploadData: {
+      url?: string;
+      fileId?: string;
+      message?: string;
+    } = {};
+
+    try {
+      uploadData = await uploadResponse.json();
+    } catch {
+      uploadData = {};
+    }
+
+    if (!uploadResponse.ok || !uploadData.url) {
+      throw new Error(
+        uploadData?.message ||
+          "Não foi possível concluir o envio da imagem para o ImageKit.",
+      );
+    }
+
+    return {
+      url: uploadData.url,
+      fileId: typeof uploadData.fileId === "string" ? uploadData.fileId : null,
+    };
+  };
 
   /* ====================================================== */
   /* GIF                                                      */
@@ -1927,6 +2026,8 @@ export function EpisodeCommentsSection({
       }
 
       let uploadedBlobUrl: string | null = null;
+      let uploadedCommentAsset: { fileId: string | null; url: string } | null =
+        null;
 
       try {
         setSending(true);
@@ -1940,11 +2041,11 @@ export function EpisodeCommentsSection({
         if (commentImage) {
           setImageUploading(true);
 
-          imageUrl =
-            await uploadCommentImage(
-              commentImage,
-            );
-          if (isManagedVercelBlobUrlClient(imageUrl)) {
+          const uploaded = await uploadCommentImage(commentImage);
+          imageUrl = uploaded.url;
+          if (uploaded.fileId) {
+            uploadedCommentAsset = uploaded;
+          } else if (isManagedVercelBlobUrlClient(imageUrl)) {
             uploadedBlobUrl = imageUrl;
           }
         } else if (selectedGifUrl) {
@@ -2014,7 +2115,9 @@ export function EpisodeCommentsSection({
         setSelectedGifUrl(null);
       } catch (err) {
         console.error(err);
-        if (uploadedBlobUrl) {
+        if (uploadedCommentAsset) {
+          void cleanupOrphanCommentImage(uploadedCommentAsset);
+        } else if (uploadedBlobUrl) {
           void cleanupAbandonedUploads([uploadedBlobUrl]);
         }
 

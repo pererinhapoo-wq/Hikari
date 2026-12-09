@@ -36,6 +36,7 @@ import {
   buildAdaptiveGateErrorResponse,
   evaluateAdaptiveGate,
 } from "@/lib/security/adaptive-gate.server";
+import { isAllowedCommentImageUrl } from "@/lib/storage/imagekit-comments.server";
 import {
   assertCommentsWritesAllowed,
   buildCommentsMaintenanceResponse,
@@ -968,6 +969,7 @@ export async function handlePostComments(
     getProfileSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     resolveUser?: typeof resolveApiUser;
+    isAllowedImageUrl?: (url: string) => boolean;
   },
 ): Promise<Response> {
         try {
@@ -1053,6 +1055,16 @@ export async function handlePostComments(
           if (rawContent.length > 5000) {
             return Response.json(
               { error: "O comentário excede o limite de 5.000 caracteres." },
+              { status: 400 },
+            );
+          }
+
+          if (
+            imageUrl &&
+            !(deps?.isAllowedImageUrl ?? isAllowedCommentImageUrl)(imageUrl)
+          ) {
+            return Response.json(
+              { error: "A URL da mídia informada não é permitida nos comentários." },
               { status: 400 },
             );
           }
