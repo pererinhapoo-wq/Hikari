@@ -425,7 +425,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   role="menu"
                   aria-label="Opções do perfil"
                   data-profile-actions-menu="true"
-                  className="absolute right-0 top-full mt-2 w-[min(21rem,calc(100vw-2.75rem))] sm:w-[21rem] max-w-[calc(100vw-2.75rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
+                  className="absolute right-0 top-full mt-2 w-[min(17rem,calc(100vw-2.75rem))] sm:w-[21rem] max-w-[calc(100vw-2.75rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
                 >
                   <div className="px-2.5 sm:px-3 py-1.5 border-b border-white/[0.08] mb-1.5">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
