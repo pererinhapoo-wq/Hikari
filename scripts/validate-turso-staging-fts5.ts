@@ -30,6 +30,7 @@ import {
   requireTursoStagingClient,
   sanitizeTursoStagingErrorMessage,
   validateTursoStagingExpectedHost,
+  type TursoStagingCreateClientFn,
   type TursoStagingEnvInput,
   type TursoStagingHostValidationResult,
 } from "../src/lib/turso-staging.server";
@@ -65,6 +66,7 @@ export interface TursoStagingFts5ParityComparison {
 
 export interface TursoStagingFts5CleanupReport {
   attempted: boolean;
+  attempts?: number;
   ok: boolean;
   deletedAliases: number;
   deletedEpisodes: number;
@@ -108,8 +110,10 @@ export type ValidationStageHook =
 export interface RunTursoStagingFts5ValidationOptions {
   envOverride?: TursoStagingEnvInput;
   clientOverride?: Client | null;
+  createClientOverride?: TursoStagingCreateClientFn;
   timeoutMs?: number;
   timeoutSettleMs?: number;
+  cleanupRetryDelayMs?: number;
   runTagOverride?: string;
   logger?: {
     log?: (msg: string) => void;
@@ -132,7 +136,10 @@ function sanitizeText(input: unknown, secrets: SecretContext): string {
   return sanitizeTursoStagingErrorMessage(input, secrets).errorMessage;
 }
 
-function createSpyClient(baseClient: Client): {
+function createSpyClient(
+  baseClient: Client,
+  options?: { allowClose?: boolean },
+): {
   client: Client;
   executedSqls: string[];
 } {
@@ -165,7 +172,9 @@ function createSpyClient(baseClient: Client): {
       );
     },
     close(): void {
-      baseClient.close();
+      if (options?.allowClose) {
+        baseClient.close();
+      }
     },
     reconnect(): void {
       if (typeof baseClient.reconnect === "function") {
@@ -316,6 +325,7 @@ export async function runTursoStagingFts5Validation(
 
   const emptyCleanup: TursoStagingFts5CleanupReport = {
     attempted: false,
+    attempts: 0,
     ok: true,
     deletedAliases: 0,
     deletedEpisodes: 0,
@@ -376,14 +386,19 @@ export async function runTursoStagingFts5Validation(
     `[turso:staging:fts5] Starting runTag=${runTag} host=${cfg.maskedHostname ?? "unknown"} expectedHostVerified=true`,
   );
 
-  const baseClient =
-    options?.clientOverride ??
-    requireTursoStagingClient({
-      envOverride: env,
-      connectionProfile: "staging",
-      timeoutMs: options?.timeoutMs,
-    });
-  const { client: spyClient, executedSqls } = createSpyClient(baseClient);
+  const hasClientOverride = Boolean(options?.clientOverride);
+  const ownedClient = hasClientOverride
+    ? null
+    : requireTursoStagingClient({
+        envOverride: env,
+        createClientOverride: options?.createClientOverride,
+        connectionProfile: "staging",
+        timeoutMs: options?.timeoutMs,
+      });
+  const baseClient = options?.clientOverride ?? ownedClient!;
+  const { client: spyClient, executedSqls } = createSpyClient(baseClient, {
+    allowClose: false,
+  });
 
   const queryOpts = {
     clientOverride: spyClient,
@@ -391,6 +406,8 @@ export async function runTursoStagingFts5Validation(
     connectionProfile: "staging" as const,
     timeoutMs: options?.timeoutMs,
   };
+
+  try {
 
   // 2. Connectivity & Ping
   const ping = await pingTursoStaging(queryOpts);
@@ -777,6 +794,7 @@ export async function runTursoStagingFts5Validation(
 
   const cleanup: TursoStagingFts5CleanupReport = {
     attempted: false,
+    attempts: 0,
     ok: true,
     deletedAliases: 0,
     deletedEpisodes: 0,
@@ -811,13 +829,13 @@ export async function runTursoStagingFts5Validation(
       }
     }
 
-    const totalPasses = writeTimeoutOccurred ? 2 : 1;
+    const retryDelayMs =
+      options?.cleanupRetryDelayMs ?? (options?.clientOverride ? 0 : 250);
 
-    for (let pass = 1; pass <= totalPasses; pass += 1) {
-      if (pass > 1) {
-        cleanup.errors.length = 0;
-        cleanup.ok = true;
-      }
+    for (let pass = 1; pass <= 2; pass += 1) {
+      cleanup.attempts = pass;
+      let passOk = true;
+      const passErrors: string[] = [];
 
       // 1. Delete anime_alias: individual tracked pairs, tracked animeIds, and runTag pattern
       for (const rec of aliasRecords) {
@@ -829,8 +847,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedAliases += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `alias(${rec.animeId}/${rec.aliasNorm}): ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -849,8 +867,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedAliases += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `alias_chunk: ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -870,8 +888,8 @@ export async function runTursoStagingFts5Validation(
         );
         cleanup.deletedAliases += res.rowsAffected ?? 0;
       } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
+        passOk = false;
+        passErrors.push(
           sanitizeText(
             `alias_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
@@ -890,8 +908,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedEpisodes += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `episode_chunk: ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -910,8 +928,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedEpisodes += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `episode_anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -930,8 +948,8 @@ export async function runTursoStagingFts5Validation(
         );
         cleanup.deletedEpisodes += res.rowsAffected ?? 0;
       } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
+        passOk = false;
+        passErrors.push(
           sanitizeText(
             `episode_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
@@ -950,8 +968,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedAnimes += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `anime_chunk: ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -971,8 +989,8 @@ export async function runTursoStagingFts5Validation(
         );
         cleanup.deletedAnimes += res.rowsAffected ?? 0;
       } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
+        passOk = false;
+        passErrors.push(
           sanitizeText(
             `anime_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
@@ -991,8 +1009,8 @@ export async function runTursoStagingFts5Validation(
           );
           cleanup.deletedFtsRows += res.rowsAffected ?? 0;
         } catch (err) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             sanitizeText(
               `fts_chunk: ${err instanceof Error ? err.message : String(err)}`,
               secrets,
@@ -1011,8 +1029,8 @@ export async function runTursoStagingFts5Validation(
         );
         cleanup.deletedFtsRows += res.rowsAffected ?? 0;
       } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
+        passOk = false;
+        passErrors.push(
           sanitizeText(
             `fts_runTag: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
@@ -1056,19 +1074,36 @@ export async function runTursoStagingFts5Validation(
           cleanup.residualCounts.catalog_episode +
           cleanup.residualCounts.catalog_anime_fts;
         if (totalResiduals > 0) {
-          cleanup.ok = false;
-          cleanup.errors.push(
+          passOk = false;
+          passErrors.push(
             `Residual synthetic rows still present: ${JSON.stringify(cleanup.residualCounts)}`,
           );
         }
       } catch (err) {
-        cleanup.ok = false;
-        cleanup.errors.push(
+        passOk = false;
+        passErrors.push(
           sanitizeText(
             `residual_check: ${err instanceof Error ? err.message : String(err)}`,
             secrets,
           ),
         );
+      }
+
+      cleanup.ok = passOk;
+      cleanup.errors = passErrors;
+
+      const shouldRetryCleanup = pass === 1 && (writeTimeoutOccurred || !passOk);
+      if (!shouldRetryCleanup) {
+        break;
+      }
+
+      if (!passOk) {
+        cleanup.warnings.push(
+          `Cleanup pass 1 failed (${passErrors.length} error(s)); retrying selective cleanup pass 2.`,
+        );
+        if (!writeTimeoutOccurred && retryDelayMs > 0) {
+          await new Promise((resolveTimer) => setTimeout(resolveTimer, retryDelayMs));
+        }
       }
     }
   };
@@ -1891,6 +1926,23 @@ export async function runTursoStagingFts5Validation(
 
   writeGitHubStepSummary(report);
   return report;
+  } finally {
+    if (ownedClient && typeof ownedClient.close === "function") {
+      try {
+        ownedClient.close();
+      } catch (closeErr) {
+        try {
+          logErr(
+            `[turso:staging:fts5] Ignoring error while closing staging client: ${
+              closeErr instanceof Error ? closeErr.message : String(closeErr)
+            }`,
+          );
+        } catch {
+          // ignore logger failure while closing
+        }
+      }
+    }
+  }
 }
 
 async function main(): Promise<void> {
