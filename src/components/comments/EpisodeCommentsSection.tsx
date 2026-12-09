@@ -1208,11 +1208,11 @@ export function EpisodeCommentsSection({
 
   const searchGifs = useCallback(
     async (query: string, force = false) => {
-      const apiKey = import.meta.env.VITE_GIPHY_API_KEY;
+      const apiKey = import.meta.env.VITE_KLIPY_API_KEY?.trim();
 
       if (!apiKey) {
         setGifError(
-          "Configure VITE_GIPHY_API_KEY no Vercel para usar a busca de GIFs.",
+          "Configure VITE_KLIPY_API_KEY no Vercel para usar a busca de GIFs.",
         );
         setGifResults([]);
         return;
@@ -1244,15 +1244,15 @@ export function EpisodeCommentsSection({
         setGifLoading(true);
         setGifError("");
 
+        const encodedKey = encodeURIComponent(apiKey);
         const endpoint = trimmed
-          ? "https://api.giphy.com/v1/gifs/search"
-          : "https://api.giphy.com/v1/gifs/trending";
+          ? `https://api.klipy.com/api/v1/${encodedKey}/gifs/search`
+          : `https://api.klipy.com/api/v1/${encodedKey}/gifs/trending`;
 
         const params = new URLSearchParams({
-          api_key: apiKey,
-          limit: "24",
-          rating: "pg-13",
-          lang: "pt",
+          per_page: "24",
+          content_filter: "medium",
+          locale: "br",
         });
 
         if (trimmed) {
@@ -1272,54 +1272,65 @@ export function EpisodeCommentsSection({
           return;
         }
 
-        if (!response.ok) {
-          throw new Error(data?.message || "Não foi possível buscar GIFs.");
+        if (!response.ok || data?.result === false) {
+          throw new Error(
+            data?.message || data?.error || "Não foi possível buscar GIFs.",
+          );
         }
 
-        const results = Array.isArray(data?.data)
-          ? data.data
-              .map((gif: any) => {
-                const images = gif?.images;
+        const rawList = Array.isArray(data?.data?.data)
+          ? data.data.data
+          : Array.isArray(data?.data)
+            ? data.data
+            : Array.isArray(data)
+              ? data
+              : [];
 
-                const url =
-                  images?.downsized?.url ||
-                  images?.downsized_medium?.url ||
-                  images?.fixed_width?.url ||
-                  images?.original?.url;
+        const results = rawList
+          .map((gif: any) => {
+            if (gif?.type === "ad") return null;
+            const mediaBag = gif?.file ?? gif?.files ?? gif?.formats;
 
-                const preview =
-                  images?.fixed_width?.url ||
-                  images?.fixed_height?.url ||
-                  images?.fixed_width_small?.url ||
-                  images?.downsized?.url ||
-                  images?.original?.url;
+            const url =
+              mediaBag?.md?.gif?.url ||
+              mediaBag?.hd?.gif?.url ||
+              mediaBag?.sm?.gif?.url ||
+              mediaBag?.md?.webp?.url ||
+              mediaBag?.hd?.webp?.url ||
+              gif?.url;
 
-                if (
-                  typeof gif?.id !== "string" ||
-                  typeof url !== "string" ||
-                  typeof preview !== "string"
-                ) {
-                  return null;
-                }
+            const preview =
+              mediaBag?.sm?.gif?.url ||
+              mediaBag?.xs?.gif?.url ||
+              mediaBag?.md?.gif?.url ||
+              mediaBag?.sm?.webp?.url ||
+              mediaBag?.preview?.url ||
+              url;
 
-                return {
-                  id: gif.id,
-                  url,
-                  preview,
-                  title: typeof gif?.title === "string" ? gif.title : "GIF",
-                };
-              })
-              .filter(
-                (
-                  gif: any,
-                ): gif is {
-                  id: string;
-                  url: string;
-                  preview: string;
-                  title: string;
-                } => Boolean(gif),
-              )
-          : [];
+            const id = String(gif?.id ?? gif?.slug ?? "");
+            const title = typeof gif?.title === "string" ? gif.title : "GIF";
+
+            if (!id || typeof url !== "string" || typeof preview !== "string") {
+              return null;
+            }
+
+            return {
+              id,
+              url,
+              preview,
+              title,
+            };
+          })
+          .filter(
+            (
+              gif: any,
+            ): gif is {
+              id: string;
+              url: string;
+              preview: string;
+              title: string;
+            } => Boolean(gif),
+          );
 
         if (gifCacheRef.current.size >= 30) {
           const oldestKey = gifCacheRef.current.keys().next().value;
@@ -1337,13 +1348,15 @@ export function EpisodeCommentsSection({
         ) {
           return;
         }
-        console.error("ERRO AO BUSCAR GIFS:", err);
+        const safeErrMsg =
+          err instanceof Error
+            ? err.message.split(apiKey).join("[REDACTED]")
+            : "Não foi possível buscar GIFs.";
+        console.error("ERRO AO BUSCAR GIFS KLIPY:", safeErrMsg);
 
         if (gifRequestIdRef.current === requestId) {
           setGifResults([]);
-          setGifError(
-            err instanceof Error ? err.message : "Não foi possível buscar GIFs.",
-          );
+          setGifError(safeErrMsg);
         }
       } finally {
         if (gifRequestIdRef.current === requestId) {
@@ -3177,7 +3190,7 @@ export function EpisodeCommentsSection({
                           onChange={(event) =>
                             setGifSearch(event.target.value)
                           }
-                          placeholder="Buscar GIF..."
+                          placeholder="Search KLIPY"
                           className="min-h-11 w-full rounded-lg border border-white/5 bg-bg pl-10 pr-3 text-sm text-fg outline-none placeholder:text-subtle focus:border-white/15"
                         />
                       </div>
@@ -3220,7 +3233,7 @@ export function EpisodeCommentsSection({
                     )}
 
                     <p className="mt-3 text-center text-[10px] text-subtle">
-                      Powered by GIPHY
+                      Powered by KLIPY
                     </p>
                   </div>
                 </div>
@@ -4919,7 +4932,9 @@ function CommentCard({
                         alt={isMediaSpoilerHidden ? "" : "Imagem anexada"}
                         loading={
                           comment.imageUrl.toLowerCase().includes(".gif") ||
-                          comment.imageUrl.toLowerCase().includes("giphy.com")
+                          comment.imageUrl.toLowerCase().includes("giphy.com") ||
+                          comment.imageUrl.toLowerCase().includes("klipy.com") ||
+                          comment.imageUrl.toLowerCase().includes("static.klipy.com")
                             ? "eager"
                             : "lazy"
                         }
