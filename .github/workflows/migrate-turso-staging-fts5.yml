@@ -1,0 +1,87 @@
+name: Migrate Turso Staging FTS5 Trigger Repair (Migration v5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging_migration_0005:
+        description: 'Confirme explicitamente a execução da migration v5 de reparo FTS5 em Staging'
+        required: true
+        type: boolean
+        default: false
+      confirmation_passphrase:
+        description: 'Digite exatamente: CONFIRM_STAGING_MIGRATION_0005'
+        required: true
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: migrate-turso-staging-fts5-live
+  cancel-in-progress: false
+
+jobs:
+  migrate-staging-fts5:
+    name: Execute Turso Staging FTS5 Migration v5 & Trigger Repair
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify Double Confirmation Inputs
+        env:
+          CONFIRM_MIGRATION: ${{ inputs.confirm_staging_migration_0005 }}
+          CONFIRMATION_PASSPHRASE: ${{ inputs.confirmation_passphrase }}
+        shell: bash
+        run: |
+          if [[ "$CONFIRM_MIGRATION" != "true" ]]; then
+            echo "::error::Migration aborted: confirmation checkbox must be true."
+            exit 1
+          fi
+          if [[ "$CONFIRMATION_PASSPHRASE" != "CONFIRM_STAGING_MIGRATION_0005" ]]; then
+            echo "::error::Invalid confirmation passphrase."
+            exit 1
+          fi
+          echo "::notice::Double confirmation verified."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required Staging Secrets & Expected Host
+        env:
+          TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
+          TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          TURSO_STAGING_EXPECTED_HOST: ${{ vars.TURSO_STAGING_EXPECTED_HOST != '' && vars.TURSO_STAGING_EXPECTED_HOST || secrets.TURSO_STAGING_EXPECTED_HOST }}
+        shell: bash
+        run: |
+          missing=0
+          if [[ -z "$TURSO_DATABASE_URL_STAGING" ]]; then
+            echo "::error::TURSO_DATABASE_URL_STAGING is missing."
+            missing=1
+          fi
+          if [[ -z "$TURSO_AUTH_TOKEN_STAGING" ]]; then
+            echo "::error::TURSO_AUTH_TOKEN_STAGING is missing."
+            missing=1
+          fi
+          if [[ -z "$TURSO_STAGING_EXPECTED_HOST" ]]; then
+            echo "::error::TURSO_STAGING_EXPECTED_HOST is missing."
+            missing=1
+          fi
+          if [[ "$missing" -eq 1 ]]; then exit 1; fi
+
+      - name: Run Staging Migration v5 & Trigger Repair
+        env:
+          TURSO_DATABASE_URL_STAGING: ${{ secrets.TURSO_DATABASE_URL_STAGING }}
+          TURSO_AUTH_TOKEN_STAGING: ${{ secrets.TURSO_AUTH_TOKEN_STAGING }}
+          TURSO_STAGING_EXPECTED_HOST: ${{ vars.TURSO_STAGING_EXPECTED_HOST != '' && vars.TURSO_STAGING_EXPECTED_HOST || secrets.TURSO_STAGING_EXPECTED_HOST }}
+          NODE_ENV: production
+          VERCEL_ENV: preview
+        run: npx tsx scripts/migrate-turso-staging-fts5.ts --confirm

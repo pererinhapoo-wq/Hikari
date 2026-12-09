@@ -275,6 +275,28 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
       TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
     ],
   },
+  {
+    version: 5,
+    name: "0005_turso_catalog_fts5_trigger_repair",
+    statements: [
+      `DROP TRIGGER IF EXISTS "catalog_anime_fts_ai"`,
+      `DROP TRIGGER IF EXISTS "catalog_anime_fts_au"`,
+      `DROP TRIGGER IF EXISTS "catalog_anime_fts_ad"`,
+      `DROP TRIGGER IF EXISTS "anime_alias_fts_ai"`,
+      `DROP TRIGGER IF EXISTS "anime_alias_fts_au"`,
+      `DROP TRIGGER IF EXISTS "anime_alias_fts_ad"`,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ai,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_au,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.catalog_anime_fts_ad,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ai,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_au,
+      TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
+      `DELETE FROM "catalog_anime_fts"`,
+      `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+       SELECT a."id", ${TURSO_FTS5_COMBINED_TEXT_EXPR}
+       FROM "catalog_anime" a`,
+    ],
+  },
 ] as const;
 
 export interface TursoSchemaEnsureResult {
