@@ -3206,7 +3206,7 @@ export function EpisodeCommentsSection({
             {gifModal.mounted && (
               <div
                 className={cn(
-                  "fixed inset-0 z-[110] flex items-end justify-center bg-black/80 p-3 sm:items-center sm:p-5 transition-opacity duration-150 ease-out motion-reduce:transition-none overscroll-contain",
+                  "fixed inset-0 z-[110] flex items-end justify-center bg-black/80 backdrop-blur-sm p-0 sm:items-center sm:p-6 transition-opacity duration-150 ease-out motion-reduce:transition-none overscroll-contain",
                   gifModal.visible ? "opacity-100" : "opacity-0",
                   gifModal.closing && "pointer-events-none",
                 )}
@@ -3221,110 +3221,161 @@ export function EpisodeCommentsSection({
                   aria-modal="true"
                   aria-labelledby="gif-dialog-title"
                   className={cn(
-                    "flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#17171a] shadow-2xl transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none motion-reduce:transform-none",
+                    "flex h-[88dvh] sm:h-[min(760px,84vh)] w-full max-w-4xl flex-col overflow-hidden rounded-t-[18px] sm:rounded-[16px] border border-white/[0.09] bg-[#0c0d10] font-sans text-[#f4f4f5] shadow-[0_24px_80px_rgba(0,0,0,0.75)] transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none motion-reduce:transform-none",
                     gifModal.visible
                       ? "opacity-100 [transform:translateY(0)_scale(1)]"
-                      : "opacity-0 [transform:translateY(6px)_scale(0.97)]",
+                      : "opacity-0 [transform:translateY(8px)_scale(0.98)]",
                   )}
                 >
-                  <div className="flex items-center gap-3 border-b border-white/10 p-4">
+                  <div
+                    aria-hidden="true"
+                    className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-white/15 sm:hidden"
+                  />
+
+                  <div className="flex items-center justify-between gap-4 border-b border-white/[0.08] px-4 py-3.5 sm:px-6 sm:py-4">
                     <div className="min-w-0 flex-1">
                       <h3
                         id="gif-dialog-title"
-                        className="font-display text-xl"
+                        className="text-base font-semibold tracking-tight text-[#f4f4f5] sm:text-lg"
                       >
-                        Escolher GIF
+                        Selecionar GIF
                       </h3>
-                      <p className="mt-1 text-xs text-subtle">
-                        Busque um GIF para anexar ao comentário.
+                      <p className="mt-0.5 truncate text-xs text-[#9ca3af]">
+                        Pesquise na KLIPY ou envie um GIF da sua galeria.
                       </p>
                     </div>
 
                     <button
                       type="button"
                       onClick={closeGifPicker}
-                      className="flex size-9 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-elevated hover:text-fg"
+                      className="flex size-11 shrink-0 items-center justify-center rounded-[10px] border border-white/[0.08] bg-[#14161b] text-[#a1a1aa] transition-colors hover:border-white/20 hover:bg-[#1c1f26] hover:text-[#f4f4f5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
                       aria-label="Fechar GIFs"
                     >
-                      <X className="size-5" />
+                      <X className="size-4" />
                     </button>
                   </div>
 
-                  <div className="border-b border-white/10 p-4">
+                  <div className="border-b border-white/[0.08] bg-[#101217] px-4 py-3 sm:px-6 sm:py-3.5">
                     <input
-                     ref={gifGalleryInputRef}
-                     type="file"
-                     accept="image/gif,.gif"
-                     onChange={handleSelectGifFromGallery}
-                     className="hidden"
-                   />
+                      ref={gifGalleryInputRef}
+                      type="file"
+                      accept="image/gif,.gif"
+                      onChange={handleSelectGifFromGallery}
+                      className="hidden"
+                    />
 
-                   <button
-                     type="button"
-                     onClick={() =>
-                       gifGalleryInputRef.current?.click()
-                     }
-                     disabled={
-                       sending ||
-                       imageUploading
-                     }
-                     className="mb-3 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg border border-white/10 bg-bg px-4 text-sm font-medium text-muted transition-colors hover:border-white/20 hover:bg-elevated hover:text-fg disabled:cursor-not-allowed disabled:opacity-50"
-                   >
-                     <ImageIcon className="size-4" />
-                     Escolher GIF da galeria
-                   </button>
-
-                   <form
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        if (gifDebounceRef.current !== null) {
-                          window.clearTimeout(gifDebounceRef.current);
-                          gifDebounceRef.current = null;
-                        }
-                        void searchGifs(gifSearch);
-                      }}
-                      className="flex gap-2"
-                    >
-                      <div className="relative min-w-0 flex-1">
-                        <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-subtle" />
-                        <input
-                          ref={gifSearchInputRef}
-                          value={gifSearch}
-                          onChange={(event) =>
-                            setGifSearch(event.target.value)
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+                      <form
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          if (gifDebounceRef.current !== null) {
+                            window.clearTimeout(gifDebounceRef.current);
+                            gifDebounceRef.current = null;
                           }
-                          placeholder="Search KLIPY"
-                          className="min-h-11 w-full rounded-lg border border-white/5 bg-bg pl-10 pr-3 text-sm text-fg outline-none placeholder:text-subtle focus:border-white/15"
-                        />
-                      </div>
-
-                      <Button
-                        type="submit"
-                        size="sm"
-                        disabled={gifLoading}
-                        className="min-h-11 shrink-0"
+                          void searchGifs(gifSearch);
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2"
                       >
-                        {gifLoading ? "Buscando..." : "Buscar"}
-                      </Button>
-                    </form>
+                        <div className="relative min-w-0 flex-1">
+                          <Search className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-[#71717a]" />
+                          <input
+                            ref={gifSearchInputRef}
+                            value={gifSearch}
+                            onChange={(event) =>
+                              setGifSearch(event.target.value)
+                            }
+                            placeholder="Search KLIPY"
+                            className="h-11 w-full rounded-[10px] border border-white/[0.09] bg-[#161920] pl-10 pr-9 text-sm text-[#f4f4f5] outline-none placeholder:text-[#71717a] transition-colors focus:border-white/30 focus:bg-[#1a1e26]"
+                          />
+                          {gifSearch.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGifSearch("");
+                                gifSearchInputRef.current?.focus();
+                              }}
+                              aria-label="Limpar pesquisa"
+                              className="absolute right-1.5 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-[7px] text-[#71717a] transition-colors hover:bg-white/[0.06] hover:text-[#f4f4f5]"
+                            >
+                              <X className="size-3.5" />
+                            </button>
+                          )}
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={gifLoading}
+                          className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-[10px] bg-[#f4f4f5] px-4 text-sm font-semibold text-[#0b0d10] transition-[background-color,transform,opacity] duration-150 hover:bg-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 whitespace-nowrap"
+                        >
+                          {gifLoading ? (
+                            <>
+                              <Loader2 className="size-3.5 animate-spin" />
+                              <span>Buscando...</span>
+                            </>
+                          ) : (
+                            "Buscar"
+                          )}
+                        </button>
+                      </form>
+
+                      <button
+                        type="button"
+                        onClick={() => gifGalleryInputRef.current?.click()}
+                        disabled={sending || imageUploading}
+                        className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-[10px] border border-white/[0.1] bg-[#161920] px-4 text-sm font-medium text-[#e4e4e7] transition-colors hover:border-white/25 hover:bg-[#1e222b] hover:text-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 whitespace-nowrap"
+                      >
+                        <ImageIcon className="size-4 shrink-0 text-[#a1a1aa]" />
+                        <span>Escolher GIF da galeria</span>
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                  <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3 sm:px-6 sm:py-4">
                     {gifError && (
-                      <div className="rounded-lg border border-white/5 bg-surface p-4 text-sm text-red-400">
-                        {gifError}
+                      <div className="flex flex-col gap-3 rounded-[12px] border border-red-400/20 bg-red-950/25 p-4 text-sm text-red-200 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-2.5">
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-red-400" />
+                          <span>{gifError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void searchGifs(gifSearch, true)}
+                          disabled={gifLoading}
+                          className="inline-flex h-10 shrink-0 items-center justify-center rounded-[8px] border border-red-300/25 bg-red-500/10 px-3.5 text-xs font-semibold text-red-100 transition-colors hover:bg-red-500/20 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          Tentar novamente
+                        </button>
                       </div>
                     )}
 
                     {!gifError && gifLoading && gifResults.length === 0 && (
-                      <div className="py-10 text-center text-sm text-muted">
-                        Buscando GIFs...
+                      <div aria-live="polite" className="space-y-3">
+                        <div className="flex items-center gap-2 text-xs text-[#9ca3af]">
+                          <Loader2 className="size-3.5 animate-spin text-[#d4d4d8]" />
+                          <span>Buscando GIFs...</span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4 sm:gap-2 md:grid-cols-5">
+                          {Array.from({ length: 15 }).map((_, index) => (
+                            <div
+                              key={index}
+                              className="aspect-square rounded-[8px] border border-white/[0.04] bg-[#161920] animate-pulse"
+                            />
+                          ))}
+                        </div>
                       </div>
                     )}
 
                     {!gifError && !gifLoading && gifResults.length === 0 && (
-                      <div className="py-10 text-center text-sm text-muted">
-                        Nenhum GIF encontrado.
+                      <div className="flex min-h-[240px] flex-col items-center justify-center px-4 py-10 text-center">
+                        <div className="mb-3 flex size-11 items-center justify-center rounded-[10px] border border-white/[0.08] bg-[#14161b] text-[#9ca3af]">
+                          <Search className="size-4" />
+                        </div>
+                        <p className="text-sm font-medium text-[#f4f4f5]">
+                          Nenhum GIF encontrado.
+                        </p>
+                        <p className="mt-1 max-w-xs text-xs text-[#9ca3af]">
+                          Tente outro termo na busca ou envie um GIF direto da sua galeria.
+                        </p>
                       </div>
                     )}
 
@@ -3334,10 +3385,17 @@ export function EpisodeCommentsSection({
                         onSelect={handleSelectGif}
                       />
                     )}
+                  </div>
 
-                    <p className="mt-3 text-center text-[10px] text-subtle">
-                      Powered by KLIPY
-                    </p>
+                  <div className="flex items-center justify-between gap-3 border-t border-white/[0.08] bg-[#0c0d10] px-4 py-2.5 text-[11px] text-[#71717a] sm:px-6">
+                    <span className="tabular-nums">
+                      {gifResults.length > 0
+                        ? `${gifResults.length} resultados`
+                        : gifSearch.trim()
+                          ? "Busca KLIPY"
+                          : "Em alta na KLIPY"}
+                    </span>
+                    <span>Powered by KLIPY</span>
                   </div>
                 </div>
               </div>
@@ -5270,13 +5328,13 @@ const EpisodeGifPickerGrid = memo(function EpisodeGifPickerGrid({
   onSelect: (url: string) => void;
 }) {
   return (
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+    <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4 sm:gap-2 md:grid-cols-5">
       {results.map((gif) => (
         <button
           key={gif.id}
           type="button"
           onClick={() => onSelect(gif.url)}
-          className="aspect-square overflow-hidden rounded-lg border border-white/5 bg-bg transition-colors hover:border-white/25 focus:outline-none focus:ring-2 focus:ring-white/20 cursor-pointer"
+          className="group relative aspect-square overflow-hidden rounded-[8px] border border-white/[0.06] bg-[#14161b] transition-[transform,border-color] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] hover:border-white/40 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 cursor-pointer"
           title={gif.title || "GIF"}
         >
           <img
