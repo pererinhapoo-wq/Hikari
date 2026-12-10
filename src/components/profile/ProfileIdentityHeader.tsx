@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Check,
@@ -18,6 +18,67 @@ import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { PererinhaIdentity, PERERINHA_WORDMARK_LINE_CLASSES } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
+
+function getOptimizedProfileImageUrl(
+  url: string | null | undefined,
+  type: "banner" | "avatar",
+): string {
+  if (!url || typeof url !== "string") return "";
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.endsWith(".gif") ||
+    lower.includes(".gif?") ||
+    lower.includes(".gif/") ||
+    lower.includes("format=gif")
+  ) {
+    return trimmed;
+  }
+
+  if (
+    trimmed.includes(".blob.vercel-storage.com") ||
+    trimmed.includes("r2.cloudflarestorage.com") ||
+    trimmed.includes("amazonaws.com") ||
+    (!trimmed.includes("imagekit.io") && !trimmed.includes("ik.imagekit.io"))
+  ) {
+    return trimmed;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host.includes("imagekit.io") ||
+      host === "ik.imagekit.io" ||
+      host.endsWith(".imagekit.io")
+    ) {
+      const path = parsed.pathname;
+      if (path.includes("/tr:")) {
+        return trimmed;
+      }
+
+      const targetW = type === "banner" ? 1200 : 288;
+      const targetH = type === "banner" ? undefined : 288;
+      const trString = targetH
+        ? `w-${targetW},h-${targetH},q-85,fo-auto`
+        : `w-${targetW},q-80,fo-auto`;
+
+      const parts = path.split("/").filter(Boolean);
+      if (parts.length >= 2) {
+        const endpoint = parts[0];
+        const restPath = parts.slice(1).join("/");
+        parsed.pathname = `/${endpoint}/tr:${trString}/${restPath}`;
+        return parsed.toString();
+      }
+    }
+  } catch {
+    // Fallback
+  }
+
+  return trimmed;
+}
 
 export type ManageableBadge = "H" | "ADMIN" | "NEXUS" | "verifiedBlue";
 
@@ -150,17 +211,9 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
     };
   }, [moreMenuOpen]);
 
-  const manageableBadges: Array<{
-    key: ManageableBadge;
-    active: boolean;
-    icon: React.ReactNode;
-    grantLabel: string;
-    revokeLabel: string;
-    accentClass: string;
-    borderAnimClass?: string;
-  }> = [
+  const manageableBadges = useMemo(() => [
     {
-      key: "H",
+      key: "H" as const,
       active: badgeH,
       icon: (
         <img
@@ -178,7 +231,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       borderAnimClass: badgeH ? "hikari-animated-border-h" : undefined,
     },
     {
-      key: "ADMIN",
+      key: "ADMIN" as const,
       active: badgeAdmin,
       icon: (
         <img
@@ -195,7 +248,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       accentClass: "text-sky-300",
     },
     {
-      key: "NEXUS",
+      key: "NEXUS" as const,
       active: badgeNexus,
       icon: (
         <img
@@ -231,7 +284,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
             accentClass: "text-sky-400",
           },
         ]),
-  ];
+  ], [badgeH, badgeAdmin, badgeNexus, verifiedBlue, userId, isPererinhaIdentity]);
 
   return (
     <header
@@ -246,7 +299,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
           <>
             <img
               ref={bannerImgRef}
-              src={bannerUrl}
+              src={getOptimizedProfileImageUrl(bannerUrl, "banner")}
               alt="Banner do perfil"
               decoding="async"
               fetchPriority="high"
@@ -363,7 +416,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
             >
               {image ? (
                 <img
-                  src={image}
+                  src={getOptimizedProfileImageUrl(image, "avatar")}
                   alt={name || nick || "Foto de perfil"}
                   decoding="async"
                   referrerPolicy="no-referrer"
@@ -425,7 +478,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   role="menu"
                   aria-label="Opções do perfil"
                   data-profile-actions-menu="true"
-                  className="absolute right-0 top-full mt-2 w-[min(17rem,calc(100vw-2.75rem))] sm:w-[21rem] max-w-[calc(100vw-2.75rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-40 animate-in fade-in zoom-in-95 duration-150"
+                  className="absolute right-0 top-full mt-2 w-[min(17rem,calc(100vw-2.75rem))] sm:w-[21rem] max-w-[calc(100vw-2.75rem)] origin-top-right overflow-hidden rounded-2xl border border-white/10 bg-[#12101e]/98 p-2 shadow-[0_14px_40px_rgba(0,0,0,0.8)] backdrop-blur-md z-40 animate-in fade-in zoom-in-95 duration-150"
                 >
                   <div className="px-2.5 sm:px-3 py-1.5 border-b border-white/[0.08] mb-1.5">
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">

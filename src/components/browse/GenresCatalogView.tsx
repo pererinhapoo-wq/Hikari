@@ -122,7 +122,7 @@ export function GenresCatalogView({
                     )}
                   />
 
-                  <span className="relative z-10 block w-full font-section text-[15.5px] font-semibold leading-snug tracking-tight text-fg sm:text-[17.5px]">
+                  <span className="relative z-10 block w-full font-sans text-[15.5px] font-medium tracking-wide text-fg sm:text-[17.5px]">
                     {label}
                   </span>
                 </button>
