@@ -3103,10 +3103,18 @@ export async function executeUpdateProfile(
       if (trimmed.startsWith("blob:")) {
         throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
       }
+      const isUnchangedLegacyBanner =
+        currentProfileBanner !== null && trimmed === currentProfileBanner;
+
       if (trimmed.startsWith("data:") && trimmed.length > 2048) {
-        throw new Error("Banners em Base64 não podem ser gravados diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+        if (!isUnchangedLegacyBanner) {
+          throw new Error("Banners em Base64 não podem ser gravados diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+        }
+        // Preserva o banner legado inalterado sem bloquear a atualização de outros campos
+        finalBanner = currentProfileBanner;
+      } else {
+        finalBanner = trimmed;
       }
-      finalBanner = trimmed;
     }
   }
 

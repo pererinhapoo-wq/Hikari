@@ -377,18 +377,57 @@ export function ProfileEditModal({
         }
       }
 
+      let finalBannerUrl = bannerUrl;
+
+      // Detectar quando "bannerUrl" contém uma Data URL Base64 herdada e não modificada ("bannerUrl === initialBannerUrl")
+      const isLegacyBase64Banner =
+        Boolean(bannerUrl) &&
+        typeof bannerUrl === "string" &&
+        bannerUrl.trim().startsWith("data:") &&
+        bannerUrl === initialBannerUrl;
+
+      if (isLegacyBase64Banner && bannerUrl) {
+        try {
+          setImageProcessing("banner");
+          const blob = await convertDataUrlToBlob(bannerUrl);
+          const permanentUrl = await uploadImageFile(
+            blob,
+            "profile-banners",
+            "banner.webp",
+          );
+
+          if (isManagedVercelBlobUrlClient(permanentUrl)) {
+            sessionUploadedUrlsRef.current.add(permanentUrl);
+          }
+
+          finalBannerUrl = permanentUrl;
+          setBannerUrl(permanentUrl);
+        } catch (uploadErr) {
+          setError(
+            uploadErr instanceof Error
+              ? `Falha no upload do banner: ${uploadErr.message}`
+              : "Não foi possível enviar o banner herdado para o armazenamento permanente.",
+          );
+          setSaving(false);
+          setImageProcessing(null);
+          return;
+        } finally {
+          setImageProcessing(null);
+        }
+      }
+
       await onSave({
         name: cleanName,
         nick: cleanNick,
         bio: bio.trim(),
         image: finalAvatarUrl,
-        bannerUrl,
+        bannerUrl: finalBannerUrl,
         favorites: cleanFavorites,
       });
 
       savedSuccessfullyRef.current = true;
       if (finalAvatarUrl) sessionUploadedUrlsRef.current.delete(finalAvatarUrl.trim());
-      if (bannerUrl) sessionUploadedUrlsRef.current.delete(bannerUrl.trim());
+      if (finalBannerUrl) sessionUploadedUrlsRef.current.delete(finalBannerUrl.trim());
       flushAllAbandonedSessionUploads({ keepalive: true });
 
       triggerProfileSaveNotification(
