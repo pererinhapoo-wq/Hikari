@@ -145,7 +145,7 @@ export const EpisodeCard = memo(function EpisodeCard({
         onClick={triggerMonetagSmartLinkOnNavigationClick}
         className={cn(
           "block group select-none touch-manipulation [-webkit-tap-highlight-color:transparent] focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/80 rounded-lg sm:rounded-xl",
-          "motion-safe:transition-[transform,opacity] motion-safe:duration-150 motion-safe:active:scale-[0.98] motion-safe:active:opacity-85 motion-reduce:transition-none motion-reduce:transform-none",
+          "motion-safe:transition-opacity motion-safe:duration-150 motion-safe:active:opacity-85 motion-reduce:transition-none",
         )}
       >
         {/* Contêiner da Imagem Horizontal (Proporção 16:9 de Vídeo) */}

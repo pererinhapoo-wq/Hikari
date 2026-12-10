@@ -736,6 +736,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
               to="/watch/$id/$ep"
               params={{ id: anime.id, ep: watchEpParam }}
               preload={false}
+              resetScroll={true}
               onFocus={() =>
                 triggerRoutePreload(`watch:${anime.id}:${watchEpParam}`, () =>
                   router.preloadRoute({
@@ -769,6 +770,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
             to="/anime/$id"
             params={{ id: anime.id }}
             preload={false}
+            resetScroll={true}
             onFocus={() =>
               triggerRoutePreload(`anime:${anime.id}`, () =>
                 router.preloadRoute({

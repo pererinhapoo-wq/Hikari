@@ -24,7 +24,12 @@ import {
   X,
 } from "lucide-react";
 import { Logo } from "@/components/logo";
+import { GlobalNavigationTransitionOverlay } from "@/components/GlobalNavigationTransition";
 import { GlobalNoticeBanner } from "@/components/GlobalNoticeBanner";
+import {
+  navigationTransitionController,
+  useNavigationTransitionState,
+} from "@/lib/navigation-transition";
 import { resolveMaintenanceViewMode } from "@/lib/settings/maintenance-guard";
 import { usePublicSettings } from "@/lib/settings/use-public-settings";
 import { ProfileSaveNotification } from "@/components/profile/ProfileSaveNotification";
@@ -706,16 +711,21 @@ const VisitorDropdownMenu = memo(function VisitorDropdownMenu({
 });
 
 export function Shell() {
-  const { pathname, resolvedPathname } =
+  const { pathname, resolvedPathname, routerStatus } =
     useRouterState({
       select: (s) => ({
         pathname: s.location.pathname,
         resolvedPathname: s.resolvedLocation?.pathname ?? s.location.pathname,
+        routerStatus: s.status,
       }),
     });
 
+  const navTransition = useNavigationTransitionState();
+  useEffect(() => {
+    navigationTransitionController.handleRouterStatusChange(routerStatus);
+  }, [routerStatus]);
   const currentSeasonInfo = currentAnimeSeason();
-  const isOnSeasonRoute = pathname.startsWith("/browse/season");
+  const isOnSeasonRoute = resolvedPathname.startsWith("/browse/season");
 
   const { user, isPending: authPending } =
     useCurrentUserState();
@@ -805,7 +815,7 @@ export function Shell() {
       }
       setShellUiReady(false);
     };
-  }, [pathname, authPending]);
+  }, [resolvedPathname, authPending]);
 
   const notificationsRef = useRef<NotificationItem[]>([]);
   notificationsRef.current = notifications;
@@ -895,12 +905,12 @@ export function Shell() {
 
   const { settings } = usePublicSettings();
 
-  const cinema = pathname.startsWith("/watch");
+  const cinema = resolvedPathname.startsWith("/watch");
 
   const isBannerPage =
-    pathname === "/" || pathname.startsWith("/anime/");
+    resolvedPathname === "/" || resolvedPathname.startsWith("/anime/");
 
-  const isHomePage = pathname === "/" && resolvedPathname === "/";
+  const isHomePage = resolvedPathname === "/";
 
   /* =========================================================
      NOTIFICAÇÕES
@@ -1626,36 +1636,57 @@ export function Shell() {
     : Boolean(adminAccess.isAuthenticated && adminAccess.isAdmin);
 
   const maintenanceViewMode = resolveMaintenanceViewMode({
-    pathname,
+    pathname: resolvedPathname,
     maintenanceActive: settings.maintenance.active,
     allowAdminBypass: settings.maintenance.allow_admin_bypass,
     isServerVerifiedAdmin,
     isCheckingAdmin,
   });
 
+  const renderNavigationShell = (content: React.ReactNode) => {
+    const stageClassName =
+      navTransition.phase === "idle"
+        ? undefined
+        : navTransition.phase === "exiting" || navTransition.phase === "covering"
+          ? "hikari-nav-stage hikari-nav-stage--hidden"
+          : "hikari-nav-stage hikari-nav-stage--visible";
+
+    return (
+      <>
+        <div
+          data-hikari-nav-stage={navTransition.phase}
+          className={stageClassName}
+        >
+          {content}
+        </div>
+        <GlobalNavigationTransitionOverlay phase={navTransition.phase} />
+      </>
+    );
+  };
+
   if (maintenanceViewMode === "admin_route") {
-    return <Outlet />;
+    return renderNavigationShell(<Outlet />);
   }
 
   if (maintenanceViewMode === "login_isolated") {
-    return (
+    return renderNavigationShell(
       <div className="min-h-dvh bg-bg text-fg">
         <Outlet />
-      </div>
+      </div>,
     );
   }
 
   if (maintenanceViewMode === "checking_admin") {
-    return (
+    return renderNavigationShell(
       <div
         className="flex min-h-dvh items-center justify-center bg-[#08070d] text-fg"
         aria-busy="true"
-      />
+      />,
     );
   }
 
   if (maintenanceViewMode === "blocked") {
-    return (
+    return renderNavigationShell(
       <div className="flex min-h-dvh flex-col items-center justify-center bg-[#08070d] px-4 py-12 text-center text-fg selection:bg-purple-600/30 selection:text-white">
         <div className="mx-auto max-w-lg space-y-6 rounded-3xl border border-rose-500/35 bg-gradient-to-b from-rose-950/30 to-[#0e0c17] p-8 shadow-2xl backdrop-blur-xl">
           <div className="mx-auto grid size-16 place-items-center rounded-2xl border border-rose-500/40 bg-rose-500/15 text-rose-400 shadow-lg shadow-rose-500/10">
@@ -1675,15 +1706,15 @@ export function Shell() {
             </p>
           </div>
         </div>
-      </div>
+      </div>,
     );
   }
 
   if (cinema) {
-    return <Outlet />;
+    return renderNavigationShell(<Outlet />);
   }
 
-  return (
+  return renderNavigationShell(
     <div className="flex min-h-dvh flex-col bg-bg text-fg">
       <GlobalNoticeBanner />
 
@@ -1694,7 +1725,7 @@ export function Shell() {
           - Ao rolar para cima: reaparece o cabeçalho inteiro com fundo translúcido
       ========================================================== */}
       <ShellHeaderWrapper
-        pathname={pathname}
+        pathname={resolvedPathname}
         isBannerPage={isBannerPage}
         keepVisible={
           searchOpen ||
@@ -1721,7 +1752,7 @@ export function Shell() {
 
             {/* LINKS DE NAVEGAÇÃO DESKTOP */}
             <ShellDesktopNav
-              pathname={pathname}
+              pathname={resolvedPathname}
               calendarEnabled={settings.modules.calendar}
             />
           </div>
@@ -1736,7 +1767,7 @@ export function Shell() {
           {/* AÇÕES DA DIREITA */}
           <div className="flex shrink-0 items-center gap-1 min-[380px]:gap-1.5 sm:gap-2">
             {/* BUSCA — escondida na área de Notícias */}
-            {!pathname.startsWith("/news") && (
+            {!resolvedPathname.startsWith("/news") && (
               <button
                 type="button"
                 onClick={() => {
@@ -2043,7 +2074,7 @@ export function Shell() {
                       "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",
                       "motion-safe:transition-[background-color,border-color,color,box-shadow,transform] motion-safe:duration-150 motion-reduce:transition-none active:scale-[0.98]",
                       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
-                      pathname === "/"
+                      resolvedPathname === "/"
                         ? "border-purple-400/30 bg-gradient-to-r from-purple-500/18 via-purple-500/10 to-transparent font-semibold text-purple-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_18px_rgba(168,85,247,0.12)] active:bg-purple-500/25"
                         : "border-transparent font-medium text-zinc-300 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.045] [@media(hover:hover)_and_(pointer:fine)]:hover:text-white active:bg-white/10 active:text-white",
                     )}
@@ -2052,7 +2083,7 @@ export function Shell() {
                       className={cn(
                         "flex size-9 shrink-0 items-center justify-center rounded-lg border",
                         "motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none",
-                        pathname === "/"
+                        resolvedPathname === "/"
                           ? "border-purple-400/35 bg-purple-500/25 text-purple-200 shadow-[0_0_14px_rgba(168,85,247,0.22)]"
                           : "border-white/[0.06] bg-white/[0.035] text-zinc-400 [@media(hover:hover)_and_(pointer:fine)]:group-hover:border-purple-500/25 [@media(hover:hover)_and_(pointer:fine)]:group-hover:bg-purple-500/15 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200",
                       )}
@@ -2073,7 +2104,7 @@ export function Shell() {
                         "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",
                         "motion-safe:transition-[background-color,border-color,color,box-shadow,transform] motion-safe:duration-150 motion-reduce:transition-none active:scale-[0.98]",
                         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
-                        pathname.startsWith("/calendar")
+                        resolvedPathname.startsWith("/calendar")
                           ? "border-purple-400/30 bg-gradient-to-r from-purple-500/18 via-purple-500/10 to-transparent font-semibold text-purple-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_18px_rgba(168,85,247,0.12)] active:bg-purple-500/25"
                           : "border-transparent font-medium text-zinc-300 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.045] [@media(hover:hover)_and_(pointer:fine)]:hover:text-white active:bg-white/10 active:text-white",
                       )}
@@ -2082,7 +2113,7 @@ export function Shell() {
                         className={cn(
                           "flex size-9 shrink-0 items-center justify-center rounded-lg border",
                           "motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none",
-                          pathname.startsWith("/calendar")
+                          resolvedPathname.startsWith("/calendar")
                             ? "border-purple-400/35 bg-purple-500/25 text-purple-200 shadow-[0_0_14px_rgba(168,85,247,0.22)]"
                             : "border-white/[0.06] bg-white/[0.035] text-zinc-400 [@media(hover:hover)_and_(pointer:fine)]:group-hover:border-purple-500/25 [@media(hover:hover)_and_(pointer:fine)]:group-hover:bg-purple-500/15 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200",
                         )}
@@ -2108,7 +2139,7 @@ export function Shell() {
                           "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",
                           "motion-safe:transition-[background-color,border-color,color,box-shadow,transform] motion-safe:duration-150 motion-reduce:transition-none active:scale-[0.98]",
                           "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
-                          pathname.startsWith("/admin")
+                          resolvedPathname.startsWith("/admin")
                             ? "border-purple-400/30 bg-gradient-to-r from-purple-500/18 via-purple-500/10 to-transparent font-semibold text-purple-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_18px_rgba(168,85,247,0.12)] active:bg-purple-500/25"
                             : "border-transparent font-medium text-zinc-300 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.045] [@media(hover:hover)_and_(pointer:fine)]:hover:text-white active:bg-white/10 active:text-white",
                         )}
@@ -2117,7 +2148,7 @@ export function Shell() {
                           className={cn(
                             "flex size-9 shrink-0 items-center justify-center rounded-lg border",
                             "motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none",
-                            pathname.startsWith("/admin")
+                            resolvedPathname.startsWith("/admin")
                               ? "border-purple-400/35 bg-purple-500/25 text-purple-200 shadow-[0_0_14px_rgba(168,85,247,0.22)]"
                               : "border-white/[0.06] bg-white/[0.035] text-zinc-400 [@media(hover:hover)_and_(pointer:fine)]:group-hover:border-purple-500/25 [@media(hover:hover)_and_(pointer:fine)]:group-hover:bg-purple-500/15 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200",
                           )}
@@ -2174,7 +2205,7 @@ export function Shell() {
                       "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",
                       "motion-safe:transition-[background-color,border-color,color,box-shadow,transform] motion-safe:duration-150 motion-reduce:transition-none active:scale-[0.98]",
                       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
-                      pathname.startsWith("/browse/genres")
+                      resolvedPathname.startsWith("/browse/genres")
                         ? "border-purple-400/30 bg-gradient-to-r from-purple-500/18 via-purple-500/10 to-transparent font-semibold text-purple-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_18px_rgba(168,85,247,0.12)] active:bg-purple-500/25"
                         : "border-transparent font-medium text-zinc-300 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.045] [@media(hover:hover)_and_(pointer:fine)]:hover:text-white active:bg-white/10 active:text-white",
                     )}
@@ -2183,7 +2214,7 @@ export function Shell() {
                       className={cn(
                         "flex size-9 shrink-0 items-center justify-center rounded-lg border",
                         "motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none",
-                        pathname.startsWith("/browse/genres")
+                        resolvedPathname.startsWith("/browse/genres")
                           ? "border-purple-400/35 bg-purple-500/25 text-purple-200 shadow-[0_0_14px_rgba(168,85,247,0.22)]"
                           : "border-white/[0.06] bg-white/[0.035] text-zinc-400 [@media(hover:hover)_and_(pointer:fine)]:group-hover:border-purple-500/25 [@media(hover:hover)_and_(pointer:fine)]:group-hover:bg-purple-500/15 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200",
                       )}
@@ -2203,7 +2234,7 @@ export function Shell() {
                       "group relative flex w-full min-h-[46px] items-center gap-3.5 rounded-xl border px-3 py-2.5 text-[15px] tracking-[-0.01em]",
                       "motion-safe:transition-[background-color,border-color,color,box-shadow,transform] motion-safe:duration-150 motion-reduce:transition-none active:scale-[0.98]",
                       "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
-                      pathname.startsWith("/feedback")
+                      resolvedPathname.startsWith("/feedback")
                         ? "border-purple-400/30 bg-gradient-to-r from-purple-500/18 via-purple-500/10 to-transparent font-semibold text-purple-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_4px_18px_rgba(168,85,247,0.12)] active:bg-purple-500/25"
                         : "border-transparent font-medium text-zinc-300 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/20 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-white/[0.045] [@media(hover:hover)_and_(pointer:fine)]:hover:text-white active:bg-white/10 active:text-white",
                     )}
@@ -2212,7 +2243,7 @@ export function Shell() {
                       className={cn(
                         "flex size-9 shrink-0 items-center justify-center rounded-lg border",
                         "motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none",
-                        pathname.startsWith("/feedback")
+                        resolvedPathname.startsWith("/feedback")
                           ? "border-purple-400/35 bg-purple-500/25 text-purple-200 shadow-[0_0_14px_rgba(168,85,247,0.22)]"
                           : "border-white/[0.06] bg-white/[0.035] text-zinc-400 [@media(hover:hover)_and_(pointer:fine)]:group-hover:border-purple-500/25 [@media(hover:hover)_and_(pointer:fine)]:group-hover:bg-purple-500/15 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-200",
                       )}
@@ -2295,6 +2326,6 @@ export function Shell() {
         <LazyAdaptiveChallengeModal />
       </Suspense>
 
-    </div>
+    </div>,
   );
 }

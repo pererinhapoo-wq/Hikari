@@ -1519,7 +1519,6 @@ function AnimePageContent({
       : (activeExtraCredits?.studios ?? []);
 
   const [synopsisExpanded, setSynopsisExpanded] = useState(false);
-  const [isWatchPressing, setIsWatchPressing] = useState(false);
 
   const getMyAnimeTrackingFn = useServerFn(getMyAnimeTracking);
   const upsertAnimeTrackingFn = useServerFn(upsertAnimeTracking);
@@ -3821,19 +3820,12 @@ function AnimePageContent({
                       id: anime.id,
                       ep: `ep-${continueTarget?.number || 1}`,
                     }}
+                    resetScroll={true}
                     className={cn(
-                      "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-purple-500 px-5 sm:px-6 text-sm sm:text-base font-semibold text-white shadow-[0_4px_20px_rgba(168,85,247,0.35)] transition-[color,background-color,border-color,box-shadow,filter,transform] duration-250 ease-out select-none touch-manipulation [-webkit-tap-highlight-color:transparent] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
+                      "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-purple-500 px-5 sm:px-6 text-sm sm:text-base font-semibold text-white shadow-[0_4px_20px_rgba(168,85,247,0.35)] transition-[color,background-color,border-color,box-shadow,filter] duration-200 ease-out select-none touch-manipulation [-webkit-tap-highlight-color:transparent] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
                       "[@media(hover:hover)_and_(pointer:fine)]:hover:from-purple-500 [@media(hover:hover)_and_(pointer:fine)]:hover:to-purple-400 [@media(hover:hover)_and_(pointer:fine)]:hover:shadow-[0_4px_26px_rgba(168,85,247,0.5)] [@media(hover:hover)_and_(pointer:fine)]:hover:brightness-110",
-                      "[@media(hover:hover)_and_(pointer:fine)]:motion-safe:hover:scale-[1.02] [@media(hover:hover)_and_(pointer:fine)]:motion-safe:active:scale-[0.96]",
-                      "active:brightness-125 active:shadow-[0_0_28px_rgba(168,85,247,0.65)]",
-                      isWatchPressing && "[@media(hover:hover)_and_(pointer:fine)]:motion-safe:scale-[0.96] brightness-125 shadow-[0_0_28px_rgba(168,85,247,0.65)]"
+                      "active:brightness-120 active:shadow-[0_0_28px_rgba(168,85,247,0.65)] motion-reduce:transition-none",
                     )}
-                    onClick={() => {
-                      setIsWatchPressing(true);
-                      setTimeout(() => {
-                        setIsWatchPressing(false);
-                      }, 250);
-                    }}
                   >
                     <Play className="size-4 fill-current pointer-events-none transition-transform duration-250 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105" />
                     <span id="hikari-watch-btn-text" suppressHydrationWarning>
@@ -5074,20 +5066,20 @@ const EpisodeGridItem = memo(function EpisodeGridItem({
           ep: `ep-${ep.number}`,
         }}
         preload="intent"
+        resetScroll={true}
         onClick={() => {
           onSelect(ep.id);
         }}
         className={cn(
           "group relative flex gap-3 rounded-xl border p-2.5 select-none touch-manipulation [-webkit-tap-highlight-color:transparent] [contain:layout_paint_style] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/80",
-          "motion-safe:transition-[border-color,background-color,box-shadow] [@media(hover:hover)_and_(pointer:fine)]:motion-safe:transition-[transform,border-color,background-color,box-shadow] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none motion-reduce:transform-none",
-          "[@media(hover:hover)_and_(pointer:fine)]:motion-safe:hover:-translate-y-0.5",
-          "[@media(hover:hover)_and_(pointer:fine)]:motion-safe:active:scale-[0.982] active:border-purple-400/85 active:bg-[#1c1435]/95 active:ring-1 active:ring-purple-400/45 active:shadow-[0_0_24px_rgba(168,85,247,0.38)]",
+          "motion-safe:transition-[border-color,background-color,box-shadow] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+          "active:border-purple-400/85 active:bg-[#1c1435]/95 active:ring-1 active:ring-purple-400/45 active:shadow-[0_0_24px_rgba(168,85,247,0.38)]",
           watched
             ? "border-purple-500/30 bg-[#141026]/90 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#1a1530] [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/50"
             : "border-purple-500/15 bg-[#0f0d18]/90 [@media(hover:hover)_and_(pointer:fine)]:hover:border-purple-500/40 [@media(hover:hover)_and_(pointer:fine)]:hover:bg-[#161326]",
           "shadow-[0_2px_12px_rgba(0,0,0,0.3)] [@media(hover:hover)_and_(pointer:fine)]:hover:shadow-[0_4px_20px_rgba(168,85,247,0.15)]",
           isSelecting &&
-            "!border-purple-400/85 !bg-[#1c1435]/95 ring-1 ring-purple-400/45 !shadow-[0_0_24px_rgba(168,85,247,0.4)] [@media(hover:hover)_and_(pointer:fine)]:motion-safe:animate-[episodeTapPulse_220ms_cubic-bezier(0.22,1,0.36,1)] motion-reduce:animate-none",
+            "!border-purple-400/85 !bg-[#1c1435]/95 ring-1 ring-purple-400/45 !shadow-[0_0_24px_rgba(168,85,247,0.4)]",
         )}
       >
         {/* Realce luminoso violeta ao selecionar */}
