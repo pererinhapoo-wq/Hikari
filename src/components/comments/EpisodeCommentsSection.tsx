@@ -616,6 +616,91 @@ export function EpisodeCommentsSection({
   const gifDebounceRef = useRef<number | null>(null);
 
   /* ====================================================== */
+  /* IMAGEM E GIF DAS RESPOSTAS                             */
+  /* ====================================================== */
+
+  const [replyCommentImage, setReplyCommentImage] =
+    useState<File | null>(null);
+
+  const [replyCommentImagePreview, setReplyCommentImagePreview] =
+    useState<string | null>(null);
+
+  const [replyImageUploading, setReplyImageUploading] =
+    useState(false);
+
+  const replyImageInputRef =
+    useRef<HTMLInputElement | null>(null);
+
+  const [replySelectedGifUrl, setReplySelectedGifUrl] =
+    useState<string | null>(null);
+
+  const [replyError, setReplyError] =
+    useState("");
+
+  const [gifPickerTarget, setGifPickerTarget] =
+    useState<"root" | "reply">("root");
+
+  const clearReplyImageState = useCallback(() => {
+    setReplyCommentImage(null);
+    setReplyCommentImagePreview(null);
+  }, []);
+
+  useEffect(() => {
+    if (!replyCommentImagePreview) return;
+    return () => {
+      URL.revokeObjectURL(replyCommentImagePreview);
+    };
+  }, [replyCommentImagePreview]);
+
+  const handleSelectReplyImage = (
+    event: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    if (
+      ![
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+      ].includes(file.type)
+    ) {
+      setReplyError("Escolha uma imagem JPG, PNG, WebP ou GIF.");
+      event.target.value = "";
+      return;
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+      setReplyError("A imagem pode ter no máximo 10 MB.");
+      event.target.value = "";
+      return;
+    }
+
+    setReplyError("");
+    setError("");
+    setReplySelectedGifUrl(null);
+    const previewUrl = URL.createObjectURL(file);
+    setReplyCommentImage(file);
+    setReplyCommentImagePreview(previewUrl);
+    event.target.value = "";
+  };
+
+  const handleRemoveReplyImage = () => {
+    setReplyError("");
+    clearReplyImageState();
+  };
+
+  const handleRemoveReplyGif = () => {
+    setReplyError("");
+    setReplySelectedGifUrl(null);
+  };
+
+  const handleTriggerReplyImageSelect = useCallback(() => {
+    replyImageInputRef.current?.click();
+  }, []);
+
+  /* ====================================================== */
   /* USUÁRIO ATUAL & SESSÃO                                  */
   /* ====================================================== */
 
@@ -1547,17 +1632,23 @@ export function EpisodeCommentsSection({
 
   const handleSelectGif = useCallback(
     (url: string) => {
-      setSelectedGifUrl(url);
-      setCommentImage(null);
-      setCommentImagePreview(null);
+      if (gifPickerTarget === "reply") {
+        setReplyError("");
+        setReplySelectedGifUrl(url);
+        clearReplyImageState();
+      } else {
+        setSelectedGifUrl(url);
+        setCommentImage(null);
+        setCommentImagePreview(null);
 
-      if (imageInputRef.current) {
-        imageInputRef.current.value = "";
+        if (imageInputRef.current) {
+          imageInputRef.current.value = "";
+        }
       }
 
       closeGifPicker();
     },
-    [closeGifPicker],
+    [gifPickerTarget, clearReplyImageState, closeGifPicker],
   );
 
   const handleSelectGifFromGallery = (
@@ -1570,13 +1661,17 @@ export function EpisodeCommentsSection({
       return;
     }
 
+    const isReplyTarget = gifPickerTarget === "reply";
+
     if (
       file.type !== "image/gif" &&
       !file.name.toLowerCase().endsWith(".gif")
     ) {
-      setError(
-        "Escolha um arquivo GIF.",
-      );
+      if (isReplyTarget) {
+        setReplyError("Escolha um arquivo GIF.");
+      } else {
+        setError("Escolha um arquivo GIF.");
+      }
 
       event.target.value = "";
 
@@ -1587,18 +1682,31 @@ export function EpisodeCommentsSection({
       file.size >
       10 * 1024 * 1024
     ) {
-      setError(
-        "O GIF pode ter no máximo 10 MB.",
-      );
+      if (isReplyTarget) {
+        setReplyError("O GIF pode ter no máximo 10 MB.");
+      } else {
+        setError("O GIF pode ter no máximo 10 MB.");
+      }
 
       event.target.value = "";
 
       return;
     }
 
-    setError("");
-    setSelectedGifUrl(null);
-    setCommentImage(file);
+    if (isReplyTarget) {
+      setReplyError("");
+      setError("");
+      setReplySelectedGifUrl(null);
+      const previewUrl = URL.createObjectURL(file);
+      setReplyCommentImage(file);
+      setReplyCommentImagePreview(previewUrl);
+      event.target.value = "";
+    } else {
+      setError("");
+      setSelectedGifUrl(null);
+      setCommentImage(file);
+    }
+
     closeGifPicker();
   };
 
@@ -2149,18 +2257,45 @@ export function EpisodeCommentsSection({
       }
 
       if (
-        !value ||
+        (!value &&
+          !replyCommentImage &&
+          !replySelectedGifUrl) ||
         !animeId ||
         !episodeId ||
-        replySending
+        replySending ||
+        replyImageUploading
       ) {
         return;
       }
 
+      let uploadedBlobUrl: string | null = null;
+      let uploadedCommentAsset: { fileId: string | null; url: string } | null =
+        null;
+
       try {
         setReplySending(true);
+        setReplyError("");
         setError("");
         stopTypingNow();
+
+        let imageUrl:
+          | string
+          | null = null;
+
+        if (replyCommentImage) {
+          setReplyImageUploading(true);
+
+          const uploaded = await uploadCommentImage(replyCommentImage);
+          imageUrl = uploaded.url;
+          if (uploaded.fileId) {
+            uploadedCommentAsset = uploaded;
+          } else if (isManagedVercelBlobUrlClient(imageUrl)) {
+            uploadedBlobUrl = imageUrl;
+          }
+        } else if (replySelectedGifUrl) {
+          imageUrl =
+            replySelectedGifUrl;
+        }
 
         const bearer = getBearerToken();
         const headers: Record<string, string> = {
@@ -2180,6 +2315,7 @@ export function EpisodeCommentsSection({
                 animeId,
                 episodeId,
                 content: value,
+                imageUrl,
                 parentId,
                 isSpoiler:
                   replyIsSpoiler,
@@ -2221,17 +2357,27 @@ export function EpisodeCommentsSection({
 
         setReplyText("");
         setReplyIsSpoiler(false);
+        setReplyError("");
+        clearReplyImageState();
+        setReplySelectedGifUrl(null);
         setReplyingId(null);
       } catch (err) {
         console.error(err);
+        if (uploadedCommentAsset) {
+          void cleanupOrphanCommentImage(uploadedCommentAsset);
+        } else if (uploadedBlobUrl) {
+          void cleanupAbandonedUploads([uploadedBlobUrl]);
+        }
 
-        setError(
+        const errMessage =
           err instanceof Error
             ? err.message
-            : "Não foi possível publicar a resposta.",
-        );
+            : "Não foi possível publicar a resposta.";
+        setReplyError(errMessage);
+        setError(errMessage);
       } finally {
         setReplySending(false);
+        setReplyImageUploading(false);
       }
     };
 
@@ -3321,7 +3467,11 @@ export function EpisodeCommentsSection({
                       <button
                         type="button"
                         onClick={() => gifGalleryInputRef.current?.click()}
-                        disabled={sending || imageUploading}
+                        disabled={
+                          gifPickerTarget === "reply"
+                            ? replySending || replyImageUploading
+                            : sending || imageUploading
+                        }
                         className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-[10px] border border-white/[0.1] bg-[#161920] px-4 text-sm font-medium text-[#e4e4e7] transition-colors hover:border-white/25 hover:bg-[#1e222b] hover:text-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 whitespace-nowrap"
                       >
                         <ImageIcon className="size-4 shrink-0 text-[#a1a1aa]" />
@@ -3478,6 +3628,18 @@ export function EpisodeCommentsSection({
                   className="hidden"
                 />
 
+                <input
+                  ref={
+                    replyImageInputRef
+                  }
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  onChange={
+                    handleSelectReplyImage
+                  }
+                  className="hidden"
+                />
+
                 {/* Botão Imagem */}
                 <button
                   type="button"
@@ -3500,6 +3662,7 @@ export function EpisodeCommentsSection({
                 <button
                   type="button"
                   onClick={() => {
+                    setGifPickerTarget("root");
                     openGifPicker();
                   }}
                   disabled={
@@ -3745,6 +3908,17 @@ export function EpisodeCommentsSection({
                                 replyText={replyText}
                                 replyIsSpoiler={replyIsSpoiler}
                                 replySending={replySending}
+                                replyCommentImagePreview={replyCommentImagePreview}
+                                replySelectedGifUrl={replySelectedGifUrl}
+                                replyImageUploading={replyImageUploading}
+                                replyError={replyError}
+                                onTriggerReplyImageSelect={handleTriggerReplyImageSelect}
+                                onRemoveReplyImage={handleRemoveReplyImage}
+                                onRemoveReplyGif={handleRemoveReplyGif}
+                                onOpenReplyGif={() => {
+                                  setGifPickerTarget("reply");
+                                  openGifPicker();
+                                }}
                                 formatDate={formatCommentDate}
                                 nowMs={relativeNowMs}
                                 onReaction={handleReaction}
@@ -3762,12 +3936,18 @@ export function EpisodeCommentsSection({
                                   setReplyingId(reply.id);
                                   setReplyText("");
                                   setReplyIsSpoiler(false);
+                                  setReplyError("");
+                                  clearReplyImageState();
+                                  setReplySelectedGifUrl(null);
                                 }}
                                 onCancelReply={() => {
                                   stopTypingNow();
                                   setReplyingId(null);
                                   setReplyText("");
                                   setReplyIsSpoiler(false);
+                                  setReplyError("");
+                                  clearReplyImageState();
+                                  setReplySelectedGifUrl(null);
                                   setMenuOpenId(null);
                                 }}
                                 onSendReply={() => {
@@ -3837,6 +4017,31 @@ export function EpisodeCommentsSection({
                         replySending={
                           replySending
                         }
+                        replyCommentImagePreview={
+                          replyCommentImagePreview
+                        }
+                        replySelectedGifUrl={
+                          replySelectedGifUrl
+                        }
+                        replyImageUploading={
+                          replyImageUploading
+                        }
+                        replyError={
+                          replyError
+                        }
+                        onTriggerReplyImageSelect={
+                          handleTriggerReplyImageSelect
+                        }
+                        onRemoveReplyImage={
+                          handleRemoveReplyImage
+                        }
+                        onRemoveReplyGif={
+                          handleRemoveReplyGif
+                        }
+                        onOpenReplyGif={() => {
+                          setGifPickerTarget("reply");
+                          openGifPicker();
+                        }}
                         formatDate={
                           formatCommentDate
                         }
@@ -3862,12 +4067,18 @@ export function EpisodeCommentsSection({
                           setReplyingId(comment.id);
                           setReplyText("");
                           setReplyIsSpoiler(false);
+                          setReplyError("");
+                          clearReplyImageState();
+                          setReplySelectedGifUrl(null);
                         }}
                         onCancelReply={() => {
                           stopTypingNow();
                           setReplyingId(null);
                           setReplyText("");
                           setReplyIsSpoiler(false);
+                          setReplyError("");
+                          clearReplyImageState();
+                          setReplySelectedGifUrl(null);
                           setMenuOpenId(null);
                         }}
                         onSendReply={() => {
@@ -4690,6 +4901,14 @@ function CommentCard({
   replyText,
   replyIsSpoiler,
   replySending,
+  replyCommentImagePreview,
+  replySelectedGifUrl,
+  replyImageUploading,
+  replyError,
+  onTriggerReplyImageSelect,
+  onRemoveReplyImage,
+  onRemoveReplyGif,
+  onOpenReplyGif,
   formatDate,
   nowMs,
   onReaction,
@@ -4724,6 +4943,14 @@ function CommentCard({
   replyText: string;
   replyIsSpoiler: boolean;
   replySending: boolean;
+  replyCommentImagePreview: string | null;
+  replySelectedGifUrl: string | null;
+  replyImageUploading: boolean;
+  replyError: string;
+  onTriggerReplyImageSelect: () => void;
+  onRemoveReplyImage: () => void;
+  onRemoveReplyGif: () => void;
+  onOpenReplyGif: () => void;
   formatDate?: (value: string) => { date: string; time: string };
   nowMs?: number;
   onReaction: (id: string, reaction: "like" | "dislike") => void;
@@ -5248,18 +5475,89 @@ function CommentCard({
                 className="w-full resize-none rounded-lg border border-white/10 bg-[#0b0914] px-3 py-2 text-xs sm:text-sm text-fg outline-none placeholder:text-white/35 focus:border-[#a855f7]/45 transition-colors"
               />
 
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-white/60 hover:text-white select-none">
-                  <input
-                    type="checkbox"
-                    checked={replyIsSpoiler}
-                    onChange={(event) =>
-                      onReplySpoilerChange(event.target.checked)
-                    }
-                    className="size-3.5 rounded border-white/20 bg-[#0c0c10] text-[#a855f7] accent-[#a855f7]"
+              {replyCommentImagePreview && (
+                <div className="relative mt-2.5 flex min-h-14 min-w-14 w-fit max-w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-bg">
+                  <MemoizedCommentMediaImg
+                    src={replyCommentImagePreview}
+                    alt="Prévia da imagem da resposta"
+                    loading="eager"
+                    className="max-h-48 max-w-full object-contain"
                   />
-                  <span>Spoiler</span>
-                </label>
+                  <button
+                    type="button"
+                    onClick={onRemoveReplyImage}
+                    disabled={replySending || replyImageUploading}
+                    aria-label="Remover imagem"
+                    title="Remover imagem"
+                    className="absolute right-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/75 text-white backdrop-blur-sm transition-colors hover:bg-black disabled:opacity-50 cursor-pointer"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {replySelectedGifUrl && (
+                <div className="relative mt-2.5 flex min-h-14 min-w-14 w-fit max-w-full items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-bg">
+                  <MemoizedCommentMediaImg
+                    src={replySelectedGifUrl}
+                    alt="GIF selecionado"
+                    loading="eager"
+                    className="max-h-48 max-w-full object-contain"
+                  />
+                  <button
+                    type="button"
+                    onClick={onRemoveReplyGif}
+                    disabled={replySending || replyImageUploading}
+                    aria-label="Remover GIF"
+                    title="Remover GIF"
+                    className="absolute right-2 top-2 flex size-7 items-center justify-center rounded-full bg-black/75 text-white backdrop-blur-sm transition-colors hover:bg-black disabled:opacity-50 cursor-pointer"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={onTriggerReplyImageSelect}
+                    disabled={replySending || replyImageUploading}
+                    aria-label="Adicionar imagem"
+                    title="Adicionar imagem"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-white/10 bg-[#16161b] px-2 text-[11px] font-medium text-white/80 transition-all hover:border-[#a855f7]/40 hover:bg-[#a855f7]/10 hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <ImageIcon className="size-3 text-[#c084fc]" />
+                    <span>Imagem</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onOpenReplyGif}
+                    disabled={replySending || replyImageUploading}
+                    aria-label="Adicionar GIF"
+                    title="Adicionar GIF"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-white/10 bg-[#16161b] px-1.5 text-[11px] font-medium text-white/80 transition-all hover:border-[#a855f7]/40 hover:bg-[#a855f7]/10 hover:text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="rounded bg-[#a855f7]/20 border border-[#a855f7]/35 px-1 py-0.5 text-[9px] font-black tracking-wider text-[#c084fc]">
+                      GIF
+                    </span>
+                  </button>
+
+                  <div className="h-3 w-px bg-white/10 mx-0.5" />
+
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-white/60 hover:text-white select-none">
+                    <input
+                      type="checkbox"
+                      checked={replyIsSpoiler}
+                      onChange={(event) =>
+                        onReplySpoilerChange(event.target.checked)
+                      }
+                      className="size-3 rounded border-white/20 bg-[#0c0c10] text-[#a855f7] accent-[#a855f7]"
+                    />
+                    <span>Spoiler</span>
+                  </label>
+                </div>
 
                 <div className="flex items-center gap-2">
                   <Button
@@ -5267,8 +5565,8 @@ function CommentCard({
                     size="sm"
                     variant="outline"
                     onClick={onCancelReply}
-                    disabled={replySending}
-                    className="h-7 px-2.5 text-xs rounded-lg border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white"
+                    disabled={replySending || replyImageUploading}
+                    className="h-7 px-2.5 text-xs rounded-lg border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white cursor-pointer"
                   >
                     Cancelar
                   </Button>
@@ -5277,14 +5575,35 @@ function CommentCard({
                     type="button"
                     size="sm"
                     onClick={onSendReply}
-                    disabled={!replyText.trim() || replySending}
-                    className="h-7 px-3 text-xs font-semibold rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white shadow-[0_0_10px_rgba(168,85,247,0.25)] motion-reduce:transition-none motion-reduce:transform-none inline-flex items-center gap-1"
+                    disabled={
+                      (!replyText.trim() &&
+                        !replyCommentImagePreview &&
+                        !replySelectedGifUrl) ||
+                      replySending ||
+                      replyImageUploading
+                    }
+                    className="h-7 px-3 text-xs font-semibold rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white shadow-[0_0_10px_rgba(168,85,247,0.25)] motion-reduce:transition-none motion-reduce:transform-none inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
                   >
-                    <Send className="size-3 shrink-0" />
-                    <span>{replySending ? "Enviando..." : "Responder"}</span>
+                    {replyImageUploading || replySending ? (
+                      <>
+                        <Loader2 className="size-3 shrink-0 animate-spin" />
+                        <span>Enviando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="size-3 shrink-0" />
+                        <span>Responder</span>
+                      </>
+                    )}
                   </Button>
                 </div>
               </div>
+
+              {replyError && (
+                <p className="mt-2 text-xs text-red-400">
+                  {replyError}
+                </p>
+              )}
             </div>
           )}
         </div>
