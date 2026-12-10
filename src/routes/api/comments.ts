@@ -24,6 +24,8 @@ import {
   getRedisPublicCommentsListWithFence,
   isValidPublicCommentsListPayload,
   setRedisPublicCommentsListWithFence,
+  getRedisInternalClient,
+  getRedisInternalConfigStatus,
   type ConventionalRedisCooldownState,
   type PublicCommentsListCacheKeyParams,
   type RedisEvalClient,
@@ -961,6 +963,91 @@ export async function handleGetComments(
   }
 }
 
+const COMMENTS_RATE_LIMIT_SCRIPT = `
+local cooldown_key = KEYS[1]
+local window_key = KEYS[2]
+local cooldown_sec = tonumber(ARGV[1])
+local window_sec = tonumber(ARGV[2])
+local max_posts = tonumber(ARGV[3])
+
+local cooldown_ttl = redis.call("TTL", cooldown_key)
+if cooldown_ttl and cooldown_ttl > 0 then
+  return {1, cooldown_ttl}
+end
+
+local current_count = tonumber(redis.call("GET", window_key) or "0")
+if current_count >= max_posts then
+  local window_ttl = redis.call("TTL", window_key)
+  if not window_ttl or window_ttl < 0 then
+    window_ttl = window_sec
+  end
+  return {2, window_ttl}
+end
+
+redis.call("SET", cooldown_key, "1", "EX", cooldown_sec)
+local new_count = redis.call("INCR", window_key)
+if new_count == 1 then
+  redis.call("EXPIRE", window_key, window_sec)
+else
+  local ttl = redis.call("TTL", window_key)
+  if not ttl or ttl < 0 then
+    redis.call("EXPIRE", window_key, window_sec)
+  end
+end
+
+return {0, 0}
+`;
+
+async function checkCommentRateLimit(
+  userId: string,
+  deps?: any,
+): Promise<{ allowed: boolean; status?: number; retryAfter?: number }> {
+  const configStatus = getRedisInternalConfigStatus();
+  if (!configStatus.configured) {
+    if (configStatus.errorMessage && configStatus.errorMessage.length > 0) {
+      console.error("[api/comments] Erro de configuração do Redis INTERNAL:", configStatus.errorMessage);
+      throw new Error(`Configuração inválida do Redis INTERNAL: ${configStatus.errorMessage}`);
+    }
+    return { allowed: true };
+  }
+
+  const client = (deps?.getRedisClient ?? getRedisInternalClient)({ silent: true });
+  if (!client) {
+    return { allowed: true };
+  }
+
+  const cooldownKey = `comment:cooldown:${userId}`;
+  const windowKey = `comment:window:${userId}`;
+
+  try {
+    const raw = await client.eval<[string, string], [string, string, string], number[]>(
+      COMMENTS_RATE_LIMIT_SCRIPT,
+      2,
+      cooldownKey,
+      windowKey,
+      "3",
+      "60",
+      "10",
+    );
+
+    const arr = Array.isArray(raw) ? raw : [0, 0];
+    const status = Number(arr[0]) || 0;
+    const ttl = Math.max(1, Number(arr[1]) || 3);
+
+    if (status === 1) {
+      return { allowed: false, status: 1, retryAfter: ttl };
+    } else if (status === 2) {
+      return { allowed: false, status: 2, retryAfter: ttl };
+    }
+
+    return { allowed: true };
+  } catch (err) {
+    const errMessage = err instanceof Error ? err.message : String(err);
+    console.warn("[api/comments] Aviso de falha operacional no Redis para rate limit (fail-open):", errMessage);
+    return { allowed: true };
+  }
+}
+
 export async function handlePostComments(
   request: Request,
   deps?: {
@@ -970,6 +1057,7 @@ export async function handlePostComments(
     evaluateGate?: typeof evaluateAdaptiveGate;
     resolveUser?: typeof resolveApiUser;
     isAllowedImageUrl?: (url: string) => boolean;
+    getRedisClient?: typeof getRedisInternalClient;
   },
 ): Promise<Response> {
         try {
@@ -997,6 +1085,25 @@ export async function handlePostComments(
           const activeBan = await getActiveUserBan(coreSql, apiUser.id);
           if (activeBan) {
             return buildBannedCommentResponse(activeBan);
+          }
+
+          const rateLimitCheck = await checkCommentRateLimit(apiUser.id, deps);
+          if (!rateLimitCheck.allowed) {
+            const retryAfter = rateLimitCheck.retryAfter ?? 3;
+            const message =
+              rateLimitCheck.status === 1
+                ? `Por favor, aguarde ${retryAfter} segundos antes de publicar novamente.`
+                : "Você atingiu o limite de publicações por minuto. Tente novamente em instantes.";
+            return Response.json(
+              { error: message },
+              {
+                status: 429,
+                headers: {
+                  ...GET_COMMENTS_NO_STORE_HEADERS,
+                  "Retry-After": String(retryAfter),
+                },
+              },
+            );
           }
 
           let body: any;

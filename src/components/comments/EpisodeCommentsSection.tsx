@@ -514,6 +514,37 @@ export function EpisodeCommentsSection({
   const [revealedCommentIds, setRevealedCommentIds] =
     useState<Record<string, boolean>>({});
 
+  const [collapsedCommentIds, setCollapsedCommentIds] = useState<Set<string>>(() => new Set());
+  const [collapsedReplyIds, setCollapsedReplyIds] = useState<Set<string>>(() => new Set());
+  const [collapsedThreadIds, setCollapsedThreadIds] = useState<Set<string>>(() => new Set());
+
+  const toggleCommentCollapse = useCallback((id: string) => {
+    setCollapsedCommentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleReplyCollapse = useCallback((id: string) => {
+    setCollapsedReplyIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const toggleThreadCollapse = useCallback((id: string) => {
+    setCollapsedThreadIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
   const revealedTimerRef =
     useRef<number | null>(null);
 
@@ -3862,17 +3893,43 @@ export function EpisodeCommentsSection({
                     const childReplies = repliesFor(parentComment.id);
                     if (childReplies.length === 0) return null;
 
+                    const isThreadCollapsed = collapsedThreadIds.has(parentComment.id);
+
                     return (
-                      <div
-                        className={cn(
-                          "mt-2 border-l border-[#a855f7]/25 hover:border-[#a855f7]/45 space-y-2.5 transition-colors",
-                          depth === 1
-                            ? "ml-3.5 sm:ml-4 pl-2.5 sm:pl-3.5"
-                            : depth <= 3
-                              ? "ml-3 sm:ml-3.5 pl-2.5 sm:pl-3"
-                              : "ml-1.5 sm:ml-2.5 pl-2 sm:pl-2.5",
+                      <div className={cn(depth === 1 ? "mt-2" : "mt-2")}>
+                        {depth === 1 && (
+                          <div
+                            className={cn(
+                              "flex items-center gap-1.5 px-0.5",
+                              !isThreadCollapsed && "mb-1.5",
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleThreadCollapse(parentComment.id)}
+                              aria-label={isThreadCollapsed ? "Expandir respostas" : "Recolher respostas"}
+                              title={isThreadCollapsed ? "Expandir" : "Recolher"}
+                              className="inline-flex size-7 items-center justify-center rounded-lg border border-[#a855f7]/25 bg-[#151221] text-xs font-semibold text-white/60 hover:text-white hover:bg-[#a855f7]/20 active:scale-95 touch-manipulation cursor-pointer transition-colors"
+                            >
+                              {isThreadCollapsed ? "+" : "−"}
+                            </button>
+                          </div>
                         )}
-                      >
+                        <div
+                          className={cn(
+                            "transition-all duration-150",
+                            isThreadCollapsed
+                              ? "invisible h-0 overflow-hidden opacity-0 pointer-events-none select-none m-0 p-0 border-0"
+                              : cn(
+                                  "border-l border-[#a855f7]/25 hover:border-[#a855f7]/45 space-y-2.5",
+                                  depth === 1
+                                    ? "ml-3.5 sm:ml-4 pl-2.5 sm:pl-3.5"
+                                    : depth <= 3
+                                      ? "ml-3 sm:ml-3.5 pl-2.5 sm:pl-3"
+                                      : "ml-1.5 sm:ml-2.5 pl-2 sm:pl-2.5",
+                                ),
+                          )}
+                        >
                         {childReplies.map((reply) => {
                           const isReplyAuthor = Boolean(
                             effectiveUserId &&
@@ -3897,6 +3954,8 @@ export function EpisodeCommentsSection({
                             <div key={reply.id}>
                               <CommentCard
                                 comment={reply}
+                                isCollapsed={collapsedReplyIds.has(reply.id)}
+                                onToggleCollapse={() => toggleReplyCollapse(reply.id)}
                                 replyToName={replyRecipient}
                                 replyToUserId={replyToUserId}
                                 isPendingReaction={Boolean(
@@ -3982,8 +4041,9 @@ export function EpisodeCommentsSection({
                           );
                         })}
                       </div>
-                    );
-                  };
+                    </div>
+                  );
+                };
 
                   return (
                     <div
@@ -3997,6 +4057,8 @@ export function EpisodeCommentsSection({
                         comment={
                           comment
                         }
+                        isCollapsed={collapsedCommentIds.has(comment.id)}
+                        onToggleCollapse={() => toggleCommentCollapse(comment.id)}
                         replyToName={
                           undefined
                         }
@@ -4832,35 +4894,35 @@ function SpoilerText({ content }: { content: string }) {
       | React.MouseEvent<HTMLSpanElement>
       | React.KeyboardEvent<HTMLSpanElement>,
   ) => {
-    if (revealed) return;
     event.stopPropagation();
-    setRevealed(true);
+    setRevealed((prev) => !prev);
   };
 
   return (
     <span
-      role={revealed ? undefined : "button"}
-      tabIndex={revealed ? undefined : 0}
-      aria-expanded={revealed ? undefined : false}
+      role="button"
+      tabIndex={0}
+      aria-expanded={revealed}
       aria-label={
-        revealed ? undefined : "Trecho com spoiler oculto. Toque para revelar"
-      }
-      title={revealed ? undefined : "Spoiler — toque para revelar"}
-      onClick={revealed ? undefined : handleReveal}
-      onKeyDown={
         revealed
-          ? undefined
-          : (event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                handleReveal(event);
-              }
-            }
+          ? "Trecho com spoiler revelado. Toque para ocultar"
+          : "Trecho com spoiler oculto. Toque para revelar"
       }
+      title={
+        revealed
+          ? "Spoiler — toque para ocultar"
+          : "Spoiler — toque para revelar"
+      }
+      onClick={handleReveal}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          handleReveal(event);
+        }
+      }}
       className={cn(
         "inline rounded-[5px] [overflow-wrap:anywhere] [-webkit-tap-highlight-color:transparent]",
-        !revealed &&
-          "group/spoiler cursor-pointer touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
+        "group/spoiler cursor-pointer touch-manipulation select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc]",
       )}
     >
       <span aria-hidden={revealed ? undefined : true}>
@@ -4931,6 +4993,8 @@ function CommentCard({
   onRequireLogin: _onRequireLogin,
   showMedia = true,
   isNew = false,
+  isCollapsed = false,
+  onToggleCollapse,
 }: {
   comment: Comment;
   replyCount?: number;
@@ -4973,6 +5037,8 @@ function CommentCard({
   onRequireLogin?: () => void;
   showMedia?: boolean;
   isNew?: boolean;
+  isCollapsed?: boolean;
+  onToggleCollapse?: () => void;
 }) {
   const isReplying = replyingId === comment.id;
   const cardMenu = usePresence(menuOpen, 130);
@@ -4981,6 +5047,12 @@ function CommentCard({
   const isMediaSpoilerHidden = Boolean(
     comment.isSpoiler && !mediaSpoilerRevealed,
   );
+  const isEdited = useMemo(() => {
+    if (!comment.updatedAt || !comment.createdAt) return false;
+    const createdMs = new Date(comment.createdAt).getTime();
+    const updatedMs = new Date(comment.updatedAt).getTime();
+    return !isNaN(createdMs) && !isNaN(updatedMs) && updatedMs > createdMs;
+  }, [comment.createdAt, comment.updatedAt]);
   const parsedCreatedDate = parseCommentDate(comment.createdAt);
   const relativeTime = formatRelativeCommentTime(
     comment.createdAt,
@@ -4998,10 +5070,6 @@ function CommentCard({
     () => parseCommentSpoilers(comment.content, comment.isSpoiler),
     [comment.content, comment.isSpoiler],
   );
-
-  useEffect(() => {
-    setMediaSpoilerRevealed(false);
-  }, [comment.id, comment.isSpoiler, comment.imageUrl]);
 
   return (
     <article
@@ -5127,7 +5195,7 @@ function CommentCard({
               </div>
 
               {relativeTime && (
-                <p className="mt-0.5 text-[11px] leading-tight text-white/50 tabular-nums">
+                <p className="mt-0.5 text-[11px] leading-tight text-white/50 tabular-nums flex items-center gap-1.5">
                   <time
                     dateTime={
                       parsedCreatedDate
@@ -5138,29 +5206,49 @@ function CommentCard({
                   >
                     {relativeTime}
                   </time>
+                  {isEdited && (
+                    <span className="text-[10px] text-white/40 font-normal">
+                      Editado
+                    </span>
+                  )}
                 </p>
               )}
             </div>
 
-            {/* Menu de opções no topo direito */}
-            <div className="relative shrink-0 -mt-0.5 -mr-1 sm:mr-0">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleMenu();
-                }}
-                disabled={moderating}
-                aria-label="Opções do comentário"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                className={cn(
-                  "flex size-8 items-center justify-center rounded-lg text-white/45 hover:text-white hover:bg-white/[0.08] active:bg-[#a855f7]/15 active:text-[#e9d5ff] touch-manipulation [-webkit-tap-highlight-color:transparent] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#a855f7] motion-reduce:transition-none motion-reduce:transform-none disabled:opacity-50 cursor-pointer",
-                  menuOpen && "bg-[#a855f7]/15 text-[#e9d5ff]",
-                )}
-              >
-                <MoreVertical className="size-4" />
-              </button>
+            {/* Controles do topo direito (Recolher e Menu) */}
+            <div className="flex items-center gap-1 shrink-0 -mt-0.5 -mr-1 sm:mr-0">
+              {onToggleCollapse && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleCollapse();
+                  }}
+                  aria-label={isCollapsed ? "Expandir comentário" : "Recolher comentário"}
+                  title={isCollapsed ? "Expandir" : "Recolher"}
+                  className="flex size-8 sm:size-9 items-center justify-center rounded-lg text-white/45 hover:text-white hover:bg-white/[0.08] active:bg-[#a855f7]/15 active:text-[#e9d5ff] touch-manipulation [-webkit-tap-highlight-color:transparent] transition-colors cursor-pointer text-xs font-semibold"
+                >
+                  {isCollapsed ? "+" : "−"}
+                </button>
+              )}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleMenu();
+                  }}
+                  disabled={moderating}
+                  aria-label="Opções do comentário"
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  className={cn(
+                    "flex size-8 items-center justify-center rounded-lg text-white/45 hover:text-white hover:bg-white/[0.08] active:bg-[#a855f7]/15 active:text-[#e9d5ff] touch-manipulation [-webkit-tap-highlight-color:transparent] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#a855f7] motion-reduce:transition-none motion-reduce:transform-none disabled:opacity-50 cursor-pointer",
+                    menuOpen && "bg-[#a855f7]/15 text-[#e9d5ff]",
+                  )}
+                >
+                  <MoreVertical className="size-4" />
+                </button>
 
               {cardMenu.mounted && (
                 <>
@@ -5251,6 +5339,7 @@ function CommentCard({
                   </div>
                 </>
               )}
+              </div>
             </div>
           </div>
 
@@ -5258,7 +5347,14 @@ function CommentCard({
           {/* CONTEÚDO (LOGO ABAIXO DO CABEÇALHO) COM SPOILER     */}
           {/* =================================================== */}
 
-          <div className="mt-1 text-xs sm:text-sm text-zinc-100/90 leading-[1.55] [overflow-wrap:anywhere]">
+          <div
+            className={cn(
+              "text-xs sm:text-sm text-zinc-100/90 leading-[1.55] [overflow-wrap:anywhere] transition-all duration-150",
+              isCollapsed
+                ? "invisible h-0 overflow-hidden opacity-0 pointer-events-none select-none m-0 p-0 border-0"
+                : "visible h-auto opacity-100 mt-1",
+            )}
+          >
             {textSegments.length > 0 && (
               <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-zinc-100/90">
                 {textSegments.map((segment, idx) =>
@@ -5298,6 +5394,12 @@ function CommentCard({
                         ? "border-[#a855f7]/30 bg-[#140d22]"
                         : "border-white/10 bg-[#0a0a0e]",
                     )}
+                    onClick={(e) => {
+                      if (!isMediaSpoilerHidden) {
+                        e.stopPropagation();
+                        setMediaSpoilerRevealed(false);
+                      }
+                    }}
                   >
                     <a
                       href={comment.imageUrl}
@@ -5336,17 +5438,25 @@ function CommentCard({
                     {comment.isSpoiler && (
                       <button
                         type="button"
-                        tabIndex={isMediaSpoilerHidden ? 0 : -1}
-                        aria-hidden={!isMediaSpoilerHidden ? true : undefined}
+                        tabIndex={0}
                         onClick={(e) => {
                           e.stopPropagation();
-                          setMediaSpoilerRevealed(true);
+                          setMediaSpoilerRevealed((prev) => !prev);
                         }}
-                        aria-label="Imagem com spoiler oculto. Toque para revelar"
+                        aria-label={
+                          isMediaSpoilerHidden
+                            ? "Imagem com spoiler oculto. Toque para revelar"
+                            : "Imagem com spoiler revelado. Toque para ocultar"
+                        }
+                        title={
+                          isMediaSpoilerHidden
+                            ? "Spoiler — toque para revelar"
+                            : "Spoiler — toque para ocultar"
+                        }
                         className={cn(
                           "group/imgspoiler absolute inset-0 flex items-center justify-center bg-[#26143d]/65 hover:bg-[#311a4f]/60 active:bg-[#3a1f5e]/65 active:!transform-none transition-[opacity,background-color] duration-150 ease-out motion-reduce:transition-none touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#c084fc] [-webkit-tap-highlight-color:transparent]",
                           isMediaSpoilerHidden
-                            ? "opacity-100 cursor-pointer"
+                            ? "opacity-100 cursor-pointer pointer-events-auto"
                             : "opacity-0 pointer-events-none",
                         )}
                       >
