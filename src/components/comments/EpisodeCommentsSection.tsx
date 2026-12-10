@@ -5515,8 +5515,8 @@ function CommentCard({
                 </div>
               )}
 
-              <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 min-w-0">
+              <div className="mt-2.5 pt-2.5 border-t border-white/[0.06] flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     onClick={onTriggerReplyImageSelect}
@@ -5557,14 +5557,14 @@ function CommentCard({
                   </label>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center justify-end gap-2">
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
                     onClick={onCancelReply}
                     disabled={replySending || replyImageUploading}
-                    className="h-7 px-2.5 text-xs rounded-lg border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                    className="h-8 px-3 text-xs font-medium rounded-lg border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white cursor-pointer disabled:opacity-40"
                   >
                     Cancelar
                   </Button>
@@ -5580,16 +5580,16 @@ function CommentCard({
                       replySending ||
                       replyImageUploading
                     }
-                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-[8px] bg-[#f4f4f5] px-3.5 text-xs font-semibold text-[#101217] shadow-sm transition-[background-color,transform,opacity] duration-150 hover:bg-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-[#f4f4f5] disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 focus-visible:ring-offset-2 focus-visible:ring-offset-[#120f1d] motion-reduce:transition-none motion-reduce:transform-none cursor-pointer"
+                    className="group relative inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-purple-500/35 bg-gradient-to-b from-[#1b1532] to-[#130f24] px-3.5 text-xs font-semibold text-zinc-100 shadow-[0_2px_8px_rgba(0,0,0,0.5)] transition-all duration-200 hover:border-purple-400/70 hover:from-[#241c44] hover:to-[#1a1433] hover:text-white hover:shadow-[0_0_16px_rgba(168,85,247,0.3)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-purple-500/35 disabled:hover:from-[#1b1532] disabled:hover:to-[#130f24] disabled:hover:shadow-none select-none cursor-pointer"
                   >
                     {replyImageUploading || replySending ? (
                       <>
-                        <Loader2 className="size-3.5 shrink-0 animate-spin text-[#101217]" />
+                        <Loader2 className="size-3.5 shrink-0 animate-spin text-purple-400" />
                         <span>Enviando...</span>
                       </>
                     ) : (
                       <>
-                        <Send className="size-3.5 shrink-0 text-[#101217]" />
+                        <Send className="size-3.5 shrink-0 text-purple-400 transition-transform duration-200 group-hover:scale-110 group-hover:text-purple-300" />
                         <span>Responder</span>
                       </>
                     )}
