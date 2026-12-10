@@ -584,14 +584,70 @@ export async function handleGetComments(
         rootSelectionSql,
         rootParams,
       )) as any[];
+
+      // Verificar comentário fixado para este episódio (comment_pinned)
+      const pinnedCheck = await commentsSql.query(
+        `
+          select "commentId", to_char("pinnedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "pinnedAtIso"
+          from "comment_pinned"
+          where "animeId" = any($1::text[])
+            ${candidateEpisodeIds && candidateEpisodeIds.length > 0 ? 'and "episodeId" = any($2::text[])' : ''}
+          limit 1
+        `,
+        candidateEpisodeIds && candidateEpisodeIds.length > 0 ? [candidateAnimeIds, candidateEpisodeIds] : [candidateAnimeIds],
+      );
+      const pinnedRows: any[] = Array.isArray(pinnedCheck) ? pinnedCheck : (pinnedCheck as any)?.rows ?? [];
+      const pinnedCommentId = pinnedRows[0]?.commentId ? String(pinnedRows[0].commentId) : null;
+
+      let processedRoots = [...rootResult];
+      if (pinnedCommentId) {
+        if (!parsedCursor) {
+          // Primeira página: garante que o comentário fixado esteja no topo (index 0)
+          const existingIdx = processedRoots.findIndex((r) => String(r.id) === pinnedCommentId);
+          let pinnedRootObj: any = null;
+          if (existingIdx >= 0) {
+            pinnedRootObj = processedRoots.splice(existingIdx, 1)[0];
+          } else {
+            // Busca o comentário fixado diretamente se não estiver no lote
+            const pinnedFetch = await commentsSql.query(
+              `
+                select
+                  c."id",
+                  to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso",
+                  c."createdAt"
+                from "comment" c
+                where c."id" = $1
+                  and c."animeId" = any($2::text[])
+                  ${candidateEpisodeIds && candidateEpisodeIds.length > 0 ? 'and c."episodeId" = any($3::text[])' : ''}
+                  and c."parentId" is null
+                limit 1
+              `,
+              candidateEpisodeIds && candidateEpisodeIds.length > 0
+                ? [pinnedCommentId, candidateAnimeIds, candidateEpisodeIds]
+                : [pinnedCommentId, candidateAnimeIds],
+            );
+            const pFetchRows: any[] = Array.isArray(pinnedFetch) ? pinnedFetch : (pinnedFetch as any)?.rows ?? [];
+            if (pFetchRows.length > 0) {
+              pinnedRootObj = pFetchRows[0];
+            }
+          }
+          if (pinnedRootObj) {
+            processedRoots.unshift(pinnedRootObj);
+          }
+        } else {
+          // Páginas posteriores: remove o comentário fixado se ele aparecer para evitar duplicação
+          processedRoots = processedRoots.filter((r) => String(r.id) !== pinnedCommentId);
+        }
+      }
+
       const hasMore =
-        sortBy === "highlight" ? false : rootResult.length > limit;
+        sortBy === "highlight" ? false : processedRoots.length > limit;
       const pagedRoots =
         sortBy === "highlight"
-          ? rootResult.slice(0, limit)
+          ? processedRoots.slice(0, limit)
           : hasMore
-            ? rootResult.slice(0, limit)
-            : rootResult;
+            ? processedRoots.slice(0, limit)
+            : processedRoots;
 
       let nextCursor: string | null = null;
       if (sortBy !== "highlight" && hasMore && pagedRoots.length > 0) {
@@ -734,9 +790,18 @@ export async function handleGetComments(
             when my_cl."type" = 'dislike' then 'dislike'
             when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
             else null
-          end as "userReaction"
+          end as "userReaction",
+          case
+            when cp."commentId" is not null then true
+            else false
+          end as "isPinned",
+          to_char(cp."pinnedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "pinnedAtIso"
         from thread_hierarchy th
         left join like_counts lc on lc."commentId" = th."id"
+        left join "comment_pinned" cp
+          on cp."animeId" = th."animeId"
+          and cp."episodeId" = th."episodeId"
+          and cp."commentId" = th."id"
         left join "comment_like" my_cl
           on my_cl."commentId" = th."id"
           and $2::text is not null
@@ -789,6 +854,8 @@ export async function handleGetComments(
           imageUrl: row.imageUrl ? String(row.imageUrl) : null,
           parentId: row.parentId ? String(row.parentId) : null,
           isSpoiler: Boolean(row.isSpoiler),
+          isPinned: Boolean(row.isPinned),
+          pinnedAt: row.pinnedAtIso ? String(row.pinnedAtIso) : null,
           createdAt: row.createdAtIso
             ? String(row.createdAtIso)
             : row.createdAt instanceof Date

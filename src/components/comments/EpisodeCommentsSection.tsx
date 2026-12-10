@@ -33,6 +33,7 @@ import {
   MessageCircle,
   MessageSquare,
   MoreVertical,
+  Pin,
   Search,
   Send,
   ThumbsDown,
@@ -88,6 +89,8 @@ export type Comment = {
   imageUrl: string | null;
   parentId: string | null;
   isSpoiler: boolean;
+  isPinned?: boolean;
+  pinnedAt?: string | null;
   createdAt: string;
   updatedAt: string;
   userId: string;
@@ -2825,15 +2828,17 @@ export function EpisodeCommentsSection({
       action:
         | "spoiler"
         | "report"
-        | "spam",
+        | "spam"
+        | "pin"
+        | "unpin",
       reason?: ReportReason,
     ) => {
       if (moderatingId) {
         return;
       }
 
-      if (action === "spoiler" && !isAdmin) {
-        setError("Apenas o administrador do Hikari pode marcar comentários como spoiler.");
+      if ((action === "spoiler" || action === "pin" || action === "unpin") && !isAdmin) {
+        setError("Apenas administradores do Hikari podem realizar esta ação.");
         return;
       }
 
@@ -2905,6 +2910,32 @@ export function EpisodeCommentsSection({
           showModerationSuccess(
             "Comentário marcado como spoiler.",
           );
+        }
+
+        if (action === "pin") {
+          setComments((current) =>
+            current.map((comment) => {
+              if (comment.id === commentId) {
+                return { ...comment, isPinned: true };
+              }
+              if (!comment.parentId && comment.isPinned) {
+                return { ...comment, isPinned: false };
+              }
+              return comment;
+            }),
+          );
+          showModerationSuccess("Comentário fixado no topo.");
+        }
+
+        if (action === "unpin") {
+          setComments((current) =>
+            current.map((comment) =>
+              comment.id === commentId
+                ? { ...comment, isPinned: false }
+                : comment,
+            ),
+          );
+          showModerationSuccess("Comentário desafixado.");
         }
 
         if (
@@ -3031,27 +3062,43 @@ export function EpisodeCommentsSection({
 
   const displayedRootComments = useMemo(() => {
     const rootMap = new Map<string, Comment>();
+    let pinnedComment: Comment | null = null;
+
     for (const comment of comments) {
       if (!comment.parentId) {
-        rootMap.set(comment.id, comment);
+        if (comment.isPinned) {
+          pinnedComment = comment;
+        } else {
+          rootMap.set(comment.id, comment);
+        }
       }
     }
 
     const result: Comment[] = [];
     const seen = new Set<string>();
 
+    if (pinnedComment) {
+      result.push(pinnedComment);
+      seen.add(pinnedComment.id);
+    }
+
     for (const id of rootOrder) {
       const c = rootMap.get(id);
-      if (c) {
+      if (c && !seen.has(id)) {
         result.push(c);
         seen.add(id);
       }
     }
 
-    // Se houver algum comentário novo não presente em rootOrder, insere no topo
+    // Se houver algum comentário novo não presente em rootOrder, insere no topo (abaixo do fixado)
     for (const [id, c] of rootMap.entries()) {
       if (!seen.has(id)) {
-        result.unshift(c);
+        if (pinnedComment) {
+          result.splice(1, 0, c);
+        } else {
+          result.unshift(c);
+        }
+        seen.add(id);
       }
     }
 
@@ -4161,6 +4208,7 @@ export function EpisodeCommentsSection({
                         canEdit={canEdit}
                         canReport={canReport}
                         isAdmin={isAdmin}
+                        onPinToggle={() => void handleModeration(comment.id, comment.isPinned ? "unpin" : "pin")}
                         highlighted={highlightedCommentId === comment.id}
                         onRequireLogin={() => setLoginOpen(true)}
                         showMedia={showMedia}
@@ -4995,6 +5043,7 @@ function CommentCard({
   isNew = false,
   isCollapsed = false,
   onToggleCollapse,
+  onPinToggle,
 }: {
   comment: Comment;
   replyCount?: number;
@@ -5039,6 +5088,7 @@ function CommentCard({
   isNew?: boolean;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
+  onPinToggle?: () => void;
 }) {
   const isReplying = replyingId === comment.id;
   const cardMenu = usePresence(menuOpen, 130);
@@ -5192,6 +5242,13 @@ function CommentCard({
                     )}
                   </span>
                 )}
+
+                {comment.isPinned && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#a855f7]/35 bg-[#a855f7]/15 px-2 py-0.5 text-[11px] font-semibold text-[#c084fc] shadow-[0_0_10px_rgba(168,85,247,0.25)] shrink-0 ml-1">
+                    <Pin className="size-3 text-[#c084fc]" />
+                    <span>Fixado</span>
+                  </span>
+                )}
               </div>
 
               {relativeTime && (
@@ -5301,6 +5358,22 @@ function CommentCard({
                           <span>Excluir comentário</span>
                         </button>
                       </>
+                    )}
+
+                    {isAdmin && !comment.parentId && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onToggleMenu();
+                          onPinToggle?.();
+                        }}
+                        disabled={moderating}
+                        className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-purple-300 hover:bg-[#a855f7]/15 hover:text-white active:bg-[#a855f7]/25 active:![transform:scale(0.985)] touch-manipulation motion-reduce:transition-none motion-reduce:transform-none disabled:opacity-50 cursor-pointer"
+                      >
+                        <Pin className="size-3.5 shrink-0 text-[#c084fc]" />
+                        <span>{comment.isPinned ? "Desafixar comentário" : "Fixar comentário no topo"}</span>
+                      </button>
                     )}
 
                     {isAdmin && (

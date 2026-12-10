@@ -501,10 +501,19 @@ export async function handleGetCommentUpdates(
               when my_cl."type" = 'dislike' then 'dislike'
               when my_cl."type" = 'like' or (my_cl."type" is null and my_cl."id" is not null) then 'like'
               else null
-            end as "userReaction"
+            end as "userReaction",
+            case
+              when cp."commentId" is not null then true
+              else false
+            end as "isPinned",
+            to_char(cp."pinnedAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "pinnedAtIso"
           from unique_ids ui
           inner join "comment" c on c."id" = ui."id"
           left join like_counts lc on lc."commentId" = c."id"
+          left join "comment_pinned" cp
+            on cp."animeId" = c."animeId"
+            and cp."episodeId" = c."episodeId"
+            and cp."commentId" = c."id"
           left join "comment_like" my_cl
             on my_cl."commentId" = c."id"
             and $4::text is not null
@@ -544,6 +553,8 @@ export async function handleGetCommentUpdates(
           imageUrl: row.imageUrl ? String(row.imageUrl) : null,
           parentId: row.parentId ? String(row.parentId) : null,
           isSpoiler: Boolean(row.isSpoiler),
+          isPinned: Boolean(row.isPinned),
+          pinnedAt: row.pinnedAtIso ? String(row.pinnedAtIso) : null,
           createdAt: row.createdAtIso
             ? String(row.createdAtIso)
             : row.createdAt instanceof Date

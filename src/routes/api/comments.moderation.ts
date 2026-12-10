@@ -13,6 +13,10 @@ import {
   buildCommentsMaintenanceResponse,
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
+import {
+  resolveAnimeCandidateIdsFromDb,
+  resolveEquivalentEpisodeIdsFromDb,
+} from "@/lib/anime-identity";
 
 const ALLOWED_REPORT_REASONS = new Set([
   "spam",
@@ -74,7 +78,13 @@ export async function handlePostCommentsModeration(
       );
     }
 
-    if (action !== "spoiler" && action !== "spam" && action !== "report") {
+    if (
+      action !== "spoiler" &&
+      action !== "spam" &&
+      action !== "report" &&
+      action !== "pin" &&
+      action !== "unpin"
+    ) {
       return Response.json(
         { error: "Ação de moderação inválida." },
         { status: 400 },
@@ -83,10 +93,9 @@ export async function handlePostCommentsModeration(
 
     const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
-    // Verifica se o comentário existe no COMMENTS DB
     const commentCheck = await commentsSql.query(
       `
-        select "id", "userId", "isSpoiler", "animeId", "episodeId"
+        select "id", "userId", "isSpoiler", "animeId", "episodeId", "parentId"
         from "comment"
         where "id" = $1
         limit 1
@@ -107,6 +116,88 @@ export async function handlePostCommentsModeration(
 
     const targetComment = commentRows[0];
 
+    if (action === "pin" || action === "unpin") {
+      if (!isAdmin) {
+        return Response.json(
+          { error: "Apenas administradores autorizados podem fixar ou desafixar comentários." },
+          { status: 403 },
+        );
+      }
+
+      if (action === "pin" && targetComment.parentId !== null) {
+        return Response.json(
+          { error: "Apenas comentários principais (sem respostas) podem ser fixados." },
+          { status: 400 },
+        );
+      }
+
+      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(coreSql, targetComment.animeId);
+      const candidateAnimeIds = resolvedIdentity.candidateIds.length > 0 ? resolvedIdentity.candidateIds : [targetComment.animeId];
+      const canonicalAnimeId = resolvedIdentity.canonicalId || targetComment.animeId;
+
+      const resolvedEpisode = await resolveEquivalentEpisodeIdsFromDb(coreSql, candidateAnimeIds, targetComment.episodeId);
+      const canonicalEpisodeId = resolvedEpisode.canonicalEpisodeId || targetComment.episodeId;
+
+      await assertCommentsWritesAllowed(coreSql);
+
+      if (action === "pin") {
+        const prevPinned = await commentsSql.query(
+          `select "commentId" from "comment_pinned" where "animeId" = $1 and "episodeId" = $2`,
+          [canonicalAnimeId, canonicalEpisodeId]
+        );
+        const prevRows = Array.isArray(prevPinned) ? prevPinned : (prevPinned as any)?.rows ?? [];
+        const prevCommentId = prevRows[0]?.commentId;
+
+        await commentsSql.query(
+          `
+            insert into "comment_pinned" ("animeId", "episodeId", "commentId", "pinnedBy", "pinnedAt")
+            values ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+            on conflict ("animeId", "episodeId")
+            do update set
+              "commentId" = excluded."commentId",
+              "pinnedBy" = excluded."pinnedBy",
+              "pinnedAt" = CURRENT_TIMESTAMP
+          `,
+          [canonicalAnimeId, canonicalEpisodeId, commentId, apiUser.id]
+        );
+
+        const idsToUpdate = [commentId];
+        if (prevCommentId && prevCommentId !== commentId) {
+          idsToUpdate.push(prevCommentId);
+        }
+        await commentsSql.query(
+          `update "comment" set "updatedAt" = CURRENT_TIMESTAMP where "id" = any($1::text[])`,
+          [idsToUpdate]
+        );
+
+        void bumpRedisRoomVersion(canonicalAnimeId, canonicalEpisodeId);
+
+        return Response.json({
+          success: true,
+          action: "pin",
+          commentId,
+        });
+      } else {
+        await commentsSql.query(
+          `delete from "comment_pinned" where "animeId" = $1 and "episodeId" = $2 and "commentId" = $3`,
+          [canonicalAnimeId, canonicalEpisodeId, commentId]
+        );
+
+        await commentsSql.query(
+          `update "comment" set "updatedAt" = CURRENT_TIMESTAMP where "id" = $1`,
+          [commentId]
+        );
+
+        void bumpRedisRoomVersion(canonicalAnimeId, canonicalEpisodeId);
+
+        return Response.json({
+          success: true,
+          action: "unpin",
+          commentId,
+        });
+      }
+    }
+
     if (action === "spoiler") {
       if (!isAdmin) {
         return Response.json(
@@ -123,7 +214,6 @@ export async function handlePostCommentsModeration(
 
       await assertCommentsWritesAllowed(coreSql);
 
-      // Altera o estado de spoiler do comentário (somente admin)
       await commentsSql.query(
         `
           update "comment"
@@ -166,7 +256,6 @@ export async function handlePostCommentsModeration(
 
       await assertCommentsWritesAllowed(coreSql);
 
-      // Insere ou atualiza o registro na tabela "comment_report" no COMMENTS DB
       await commentsSql.query(
         `
           insert into "comment_report" (
