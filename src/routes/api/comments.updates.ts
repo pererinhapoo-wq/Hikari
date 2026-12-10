@@ -23,6 +23,10 @@ import {
   hasPlausibleHikariAuthCredential,
   hasPotentialAuthCredentials,
 } from "@/lib/ssr-cache-policy";
+import {
+  resolveAnimeCandidateIdsFromDb,
+  resolveEquivalentEpisodeIdsFromDb,
+} from "@/lib/anime-identity";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -320,6 +324,27 @@ export async function handleGetCommentUpdates(
       typing: Awaited<ReturnType<typeof getTypingViewForViewer>> | null;
     }> => {
       const commentsSql = await loadCommentsSql();
+      const coreSql = await ensureCoreSql();
+
+      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
+        coreSql,
+        animeId,
+      );
+      const candidateAnimeIds =
+        resolvedIdentity.candidateIds.length > 0
+          ? resolvedIdentity.candidateIds
+          : [animeId];
+
+      const resolvedEpisode = episodeId
+        ? await resolveEquivalentEpisodeIdsFromDb(
+            coreSql,
+            candidateAnimeIds,
+            episodeId,
+          )
+        : null;
+      const candidateEpisodeIds = resolvedEpisode
+        ? resolvedEpisode.candidateEpisodeIds
+        : [episodeId];
 
       // Leitura bem-sucedida do Neon (reconciliação segura): atualiza cacheSyncedAt no Redis
       if (deps?.redisOverride !== null) {
@@ -342,14 +367,14 @@ export async function handleGetCommentUpdates(
               to_char(c."createdAt" at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as "createdAtIso"
             from server_now sn
             left join "comment" c
-              on c."animeId" = $1
-             and c."episodeId" = $2
+              on c."animeId" = any($1::text[])
+             and c."episodeId" = any($2::text[])
              and c."createdAt" >= $3::timestamptz
              and ($4::text is null or c."userId" <> $4)
             order by c."createdAt" asc nulls last, c."id" asc nulls last
             limit 200
           `,
-          [animeId, episodeId, rawSince, effectiveUserId],
+          [candidateAnimeIds, candidateEpisodeIds, rawSince, effectiveUserId],
         ),
         includeTyping
           ? resolveTyping(async () => commentsSql, {
@@ -394,10 +419,10 @@ export async function handleGetCommentUpdates(
             count(*)::int as "totalCount",
             count(*) filter (where c."parentId" is null)::int as "totalRoots"
           from "comment" c
-          where c."animeId" = $1
-            and c."episodeId" = $2
+          where c."animeId" = any($1::text[])
+            and c."episodeId" = any($2::text[])
         `,
-        [animeId, episodeId],
+        [candidateAnimeIds, candidateEpisodeIds],
       );
 
       const countRows: any[] = Array.isArray(rawCountRows)
@@ -426,8 +451,8 @@ export async function handleGetCommentUpdates(
             select c."id", c."parentId", 1 as "depth", array[c."id"] as "path"
             from "comment" c
             where c."id" = any($1::text[])
-              and c."animeId" = $2
-              and c."episodeId" = $3
+              and c."animeId" = any($2::text[])
+              and c."episodeId" = any($3::text[])
             union all
             select p."id", p."parentId", nc."depth" + 1 as "depth", nc."path" || p."id" as "path"
             from "comment" p
@@ -486,7 +511,7 @@ export async function handleGetCommentUpdates(
             and my_cl."userId" = $4
           order by c."createdAt" asc, c."id" asc
         `,
-        [newIds, animeId, episodeId, effectiveUserId],
+        [newIds, candidateAnimeIds, candidateEpisodeIds, effectiveUserId],
       );
 
       const commentRows: any[] = Array.isArray(rawCommentRows)
