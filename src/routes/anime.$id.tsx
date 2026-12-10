@@ -85,6 +85,7 @@ const DeferredAnimeComments = lazy(
 import { SectionReveal } from "@/components/section-reveal";
 import { useScrollLock } from "@/lib/scroll-lock";
 import { anilistImage, getSmallImageFallback } from "@/lib/image-utils";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
   buildCleanCanonical,
   buildTVSeriesJsonLd,
@@ -6378,22 +6379,6 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
   const navigate = useNavigate();
   const [expandedEntity, setExpandedEntity] = useState<SelectedEntityTarget | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
-  const [resolveStudioLogo, setResolveStudioLogo] = useState<
-    ((name: string) => string | undefined) | null
-  >(null);
-
-  useEffect(() => {
-    if (!studios?.length) return;
-    let cancelled = false;
-    void import("@/lib/studio-logos").then((mod) => {
-      if (!cancelled) {
-        setResolveStudioLogo(() => mod.getStudioLogo);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [studios]);
 
   const validStaff = useMemo(() => {
     const map = new Map<string, { id?: number; name: string; roles: Set<string>; image?: string }>();
@@ -6429,10 +6414,13 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
     const seen = new Set<string>();
     const out: {
       id: string;
+      anilistId?: number | null;
       name: string;
       role: string;
       isStudio: boolean;
       image?: string;
+      fallbackSrc?: string;
+      isOfficialHosted?: boolean;
     }[] = [];
 
     for (const rawName of studios ?? []) {
@@ -6441,16 +6429,20 @@ const DirecaoEquipeSection = memo(function DirecaoEquipeSection({
       const key = name.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
+      const resolved = resolveStudioProfileImage({ name });
       out.push({
         id: name,
+        anilistId: resolved.anilistId,
         name,
         role: "Estúdio de animação",
         isStudio: true,
-        image: resolveStudioLogo ? resolveStudioLogo(name) : undefined,
+        image: resolved.src,
+        fallbackSrc: resolved.fallbackSrc,
+        isOfficialHosted: resolved.isOfficialHosted,
       });
     }
     return out;
-  }, [studios, resolveStudioLogo]);
+  }, [studios]);
 
   const allItems = useMemo(() => {
     return [...studioItems, ...validStaff];
@@ -6585,19 +6577,25 @@ const StaffCard = memo(function StaffCard({
 }: {
   item: {
     id?: number | string;
+    anilistId?: number | null;
     name: string;
     role: string;
     image?: string;
+    fallbackSrc?: string;
     isStudio?: boolean;
+    isOfficialHosted?: boolean;
   };
   loadImage: boolean;
   isSelected?: boolean;
   onSelect?: (item: {
     id?: number | string;
+    anilistId?: number | null;
     name: string;
     role: string;
     image?: string;
+    fallbackSrc?: string;
     isStudio?: boolean;
+    isOfficialHosted?: boolean;
   }) => void;
 }) {
   const { canFavoriteEntities, isEntityFavorited, toggleEntityFavorite } =
@@ -6620,18 +6618,17 @@ const StaffCard = memo(function StaffCard({
   const handleToggleFav = useCallback(async () => {
     if (!canFavoriteEntities) return;
     if (isStudio) {
-      let logoUrl = item.image;
-      if (!logoUrl) {
-        const { getStudioLogo } = await import("@/lib/studio-logos");
-        logoUrl = getStudioLogo(item.name);
-      }
+      const resolved = resolveStudioProfileImage({
+        id: item.anilistId ?? targetId,
+        name: item.name,
+      });
       await toggleEntityFavorite({
         targetType: "studio",
         targetId,
         name: item.name,
         studioSnapshot: {
           name: item.name,
-          logoUrl: logoUrl ?? null,
+          logoUrl: resolved.isOfficialHosted ? resolved.src : null,
           description: "Estúdio de animação",
         },
       });
@@ -6647,7 +6644,17 @@ const StaffCard = memo(function StaffCard({
         },
       });
     }
-  }, [canFavoriteEntities, isStudio, item.image, item.name, item.role, roleText, targetId, toggleEntityFavorite]);
+  }, [
+    canFavoriteEntities,
+    isStudio,
+    item.anilistId,
+    item.image,
+    item.name,
+    item.role,
+    roleText,
+    targetId,
+    toggleEntityFavorite,
+  ]);
 
   const itemAriaLabel = isFav
     ? `Remover ${item.name} dos favoritos`
@@ -6671,21 +6678,32 @@ const StaffCard = memo(function StaffCard({
           "border-purple-500/80 ring-2 ring-purple-500/90 shadow-[0_0_20px_rgba(168,85,247,0.35)] bg-[#141026]",
       )}
     >
-      {/* Imagem retangular (logo real para estúdio, retrato real para profissional ou fundo chapado) */}
+      {/* Imagem retangular (perfil oficial quadrado para estúdio quando disponível, retrato para profissional) */}
       <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
         {isStudio ? (
-          <div className="relative flex size-full items-center justify-center p-2.5 sm:p-3 bg-[#0d0c16]">
+          <div
+            className={cn(
+              "relative flex size-full items-center justify-center bg-[#0d0c16]",
+              item.isOfficialHosted ? "p-2 sm:p-2.5" : "p-2.5 sm:p-3",
+            )}
+          >
             <HikariImage
-              src={anilistImage(item.image, 160)}
+              src={item.image}
+              fallbackSrc={item.fallbackSrc}
               width={160}
-              height={213}
+              height={item.isOfficialHosted ? 160 : 213}
               loading="lazy"
               decoding="async"
               fetchPriority="low"
               defer={Boolean(item.image && !loadImage)}
               alt={item.name}
               fallbackClassName="bg-[#0d0c16]"
-              className="max-h-full max-w-full object-contain [@media(hover:hover)]:group-hover:scale-105"
+              className={cn(
+                "max-h-full max-w-full [@media(hover:hover)]:group-hover:scale-105",
+                item.isOfficialHosted
+                  ? "aspect-square w-full rounded-lg object-cover"
+                  : "object-contain",
+              )}
             />
           </div>
         ) : (

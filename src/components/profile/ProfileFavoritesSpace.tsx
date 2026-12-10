@@ -17,6 +17,7 @@ import {
 import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import { cn } from "@/lib/utils";
 import { validateProfileTabParam } from "@/lib/profile-search";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import type {
   FavoriteTargetType,
@@ -79,9 +80,17 @@ const FavoriteGridCard = React.memo(function FavoriteGridCard({
 }: FavoriteGridCardProps) {
   const cfg = CATEGORY_CONFIG[item.targetType] || CATEGORY_CONFIG.anime;
   const isAnime = item.targetType === "anime";
-  const isStudio = item.targetType === "studio" || item.targetType === "company";
+  const isStudioEntity = item.targetType === "studio";
+  const isStudio = isStudioEntity || item.targetType === "company";
   const isClickableEntity = isStudio || item.targetType === "person";
   const targetLink = isAnime ? `/anime/${item.targetId}` : undefined;
+  const resolvedStudio = isStudioEntity
+    ? resolveStudioProfileImage({
+        id: item.targetId,
+        name: item.title,
+        dbLogoUrl: item.image,
+      })
+    : null;
 
   const handleClick = useCallback(() => {
     onEntityClick(item);
@@ -110,16 +119,19 @@ const FavoriteGridCard = React.memo(function FavoriteGridCard({
         justify-center
       ">
         <ProfileAnimeImage
-          src={item.image}
+          src={resolvedStudio ? resolvedStudio.src : item.image}
+          fallbackSrc={resolvedStudio?.fallbackSrc}
           alt=""
           loading="lazy"
           decoding="async"
           fallbackClassName="bg-[#0d0c16]"
           className={cn(
-            "size-full motion-reduce:transform-none",
+            "motion-reduce:transform-none",
             !isAnime && isStudio
-              ? "object-contain p-4 scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
-              : "object-cover object-center scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] group-active:scale-[0.96]",
+              ? resolvedStudio?.isOfficialHosted
+                ? "aspect-square w-full max-w-[85%] rounded-lg object-cover scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+                : "size-full object-contain p-4 scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+              : "size-full object-cover object-center scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] group-active:scale-[0.96]",
           )}
         />
 

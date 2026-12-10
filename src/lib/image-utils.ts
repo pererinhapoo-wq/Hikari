@@ -144,9 +144,24 @@ export function optimizeImageUrl(
     }
   }
 
-  const cloud = typeof process !== "undefined" && process.env?.VITE_CLOUDINARY_CLOU_NAME
-    ? process.env.VITE_CLOUDINARY_CLOU_NAME.trim()
-    : "";
+  if (rawClean.includes("imagekit.io/")) {
+    return rawClean;
+  }
+
+  const viteCloud =
+    typeof import.meta !== "undefined" &&
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ? (import.meta as unknown as { env?: Record<string, string | undefined> }).env!
+          .VITE_CLOUDINARY_CLOUD_NAME ||
+        (import.meta as unknown as { env?: Record<string, string | undefined> }).env!
+          .VITE_CLOUDINARY_CLOU_NAME
+      : undefined;
+  const procCloud =
+    typeof process !== "undefined" && process.env
+      ? process.env.VITE_CLOUDINARY_CLOUD_NAME ||
+        process.env.VITE_CLOUDINARY_CLOU_NAME
+      : undefined;
+  const cloud = (viteCloud || procCloud || "").trim();
 
   if (cloud && (rawClean.startsWith("https://") || rawClean.startsWith("http://"))) {
     const hStr = physicalHeight ? `,h_${physicalHeight}` : "";

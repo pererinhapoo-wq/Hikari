@@ -23,7 +23,7 @@ import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import { HikariImage } from "@/components/ui/hikari-image";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
 import { validateProfileTabParam } from "@/lib/profile-search";
-import { getStudioLogo } from "@/lib/studio-logos";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import type { ProfileFavoriteItem, ProfileFavoritesGrouped } from "@/types/favorite";
@@ -633,8 +633,14 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
   isOwner?: boolean;
 }) {
   const isStudio = item.targetType === "studio";
-  const studioFallbackLogo = isStudio ? getStudioLogo(item.title) : null;
-  const primaryImage = item.image || studioFallbackLogo;
+  const resolvedStudio = isStudio
+    ? resolveStudioProfileImage({
+        id: item.targetId,
+        name: item.title,
+        dbLogoUrl: item.image,
+      })
+    : null;
+  const primaryImage = resolvedStudio ? resolvedStudio.src : item.image;
 
   // Subtítulo limpo para o card: oculta termos redundantes
   const cardSubtitle = useMemo(() => {
@@ -655,15 +661,16 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
     onCardClick(item);
   }, [onCardClick, item]);
 
-  const coverAttrs = primaryImage
-    ? getResponsiveCoverAttrs(primaryImage, "card-md")
-    : null;
-  const resolvedFallback =
-    studioFallbackLogo ||
-    (coverAttrs
+  const coverAttrs =
+    !isStudio && primaryImage
+      ? getResponsiveCoverAttrs(primaryImage, "card-md")
+      : null;
+  const resolvedFallback = resolvedStudio
+    ? resolvedStudio.fallbackSrc
+    : coverAttrs
       ? (coverAttrs.fallbackSrc ??
           (coverAttrs.src !== primaryImage ? primaryImage : undefined))
-      : undefined);
+      : undefined;
 
   return (
     <button
@@ -695,7 +702,7 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
         justify-center
       ">
         <HikariImage
-          src={coverAttrs ? coverAttrs.src : null}
+          src={resolvedStudio ? resolvedStudio.src : coverAttrs ? coverAttrs.src : null}
           sizes={
             coverAttrs
               ? "(min-width: 1024px) 162px, (min-width: 768px) 150px, (min-width: 640px) 138px, (min-width: 380px) 122px, 108px"
@@ -710,10 +717,12 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
           fetchPriority={coverAttrs?.fetchPriority ?? "low"}
           fallbackClassName="bg-[#0d0c16]"
           className={cn(
-            "size-full motion-reduce:transform-none",
-            isStudio
-              ? "object-contain p-4 [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
-              : "object-cover object-center [@media(hover:hover)_and_(pointer:fine)]:scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] [@media(hover:hover)_and_(pointer:fine)]:group-active:scale-[0.96]",
+            "motion-reduce:transform-none",
+            resolvedStudio
+              ? resolvedStudio.isOfficialHosted
+                ? "aspect-square w-full max-w-[85%] rounded-lg object-cover [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+                : "size-full object-contain p-4 [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+              : "size-full object-cover object-center [@media(hover:hover)_and_(pointer:fine)]:scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] [@media(hover:hover)_and_(pointer:fine)]:group-active:scale-[0.96]",
           )}
         />
 
@@ -790,18 +799,24 @@ function EntityDetailModal({
   const isStudio = entity.targetType === "studio";
   const isAnime = entity.targetType === "anime";
 
-  const displayImage = isStudio
-    ? (entity.image || getStudioLogo(entity.title))
-    : entity.image;
-  const displayCoverAttrs = displayImage
-    ? getResponsiveCoverAttrs(displayImage, "card-md")
+  const resolvedStudio = isStudio
+    ? resolveStudioProfileImage({
+        id: entity.targetId,
+        name: entity.title,
+        dbLogoUrl: entity.image,
+      })
     : null;
-  const modalFallback =
-    (isStudio ? getStudioLogo(entity.title) : undefined) ||
-    (displayCoverAttrs
+  const displayImage = resolvedStudio ? resolvedStudio.src : entity.image;
+  const displayCoverAttrs =
+    !isStudio && displayImage
+      ? getResponsiveCoverAttrs(displayImage, "card-md")
+      : null;
+  const modalFallback = resolvedStudio
+    ? resolvedStudio.fallbackSrc
+    : displayCoverAttrs
       ? (displayCoverAttrs.fallbackSrc ??
           (displayCoverAttrs.src !== displayImage ? displayImage : undefined))
-      : undefined);
+      : undefined;
 
   // Filtragem de textos e descrições redundantes conforme solicitado pelo usuário
   const cleanDescription = !isRedundantInfo(entity.description)
@@ -841,7 +856,13 @@ function EntityDetailModal({
               />
             ) : (
               <HikariImage
-                src={displayCoverAttrs ? displayCoverAttrs.src : null}
+                src={
+                  resolvedStudio
+                    ? resolvedStudio.src
+                    : displayCoverAttrs
+                      ? displayCoverAttrs.src
+                      : null
+                }
                 sizes={displayCoverAttrs ? "(min-width: 640px) 144px, 112px" : undefined}
                 fallbackSrc={modalFallback}
                 width={144}
@@ -851,8 +872,11 @@ function EntityDetailModal({
                 decoding="async"
                 fallbackClassName="bg-[#151224]"
                 className={cn(
-                  "size-full",
-                  isStudio ? "object-contain p-2.5" : "object-cover object-top",
+                  resolvedStudio
+                    ? resolvedStudio.isOfficialHosted
+                      ? "aspect-square w-full max-w-[85%] rounded-lg object-cover"
+                      : "size-full object-contain p-2.5"
+                    : "size-full object-cover object-top",
                 )}
               />
             )}

@@ -1,7 +1,16 @@
+import {
+  buildStudioImageKitUrl,
+  isImageKitStudioUrl,
+  isPermanentStudioImageUrl,
+  normalizeStudioIdentifier,
+  resolveStudioEntry,
+  type StudioAuthorizationStatus,
+} from "@/lib/studio-registry";
+
 /**
- * Logotipos e imagens oficiais dos principais estúdios de animação japoneses.
- * Implementados como vetores SVG otimizados e autocontidos para garantir
- * carregamento instantâneo, compatibilidade total com navegadores e ausência de erros de rede HTTP (400/403).
+ * Logotipos vetoriais de fallback e resolvedor unificado de imagens oficiais dos estúdios.
+ * Prioriza imagens hospedadas no ImageKit (`hikari/studios/{anilistId}.webp`) quando
+ * devidamente autorizadas e configuradas, mantendo fallback SVG local sem erros de rede.
  */
 
 function svgUri(svg: string): string {
@@ -487,31 +496,182 @@ export function generateDynamicStudioLogo(name: string): string {
   `);
 }
 
-/**
- * Retorna o URI de imagem oficial do logotipo do estúdio, se houver correspondência verificada,
- * ou gera um logotipo vetorial autêntico garantindo que nenhuma imagem falhe.
- */
-export function getStudioLogo(studioName: string): string {
+function getLocalVectorMatch(studioName: string): {
+  uri: string;
+  isPredefinedVector: boolean;
+} {
   if (!studioName || typeof studioName !== "string") {
-    return generateDynamicStudioLogo("Estúdio");
+    return {
+      uri: generateDynamicStudioLogo("Estúdio"),
+      isPredefinedVector: false,
+    };
   }
 
   const raw = studioName.trim().toLowerCase();
   if (STUDIO_VECTORS[raw]) {
-    return STUDIO_VECTORS[raw];
+    return { uri: STUDIO_VECTORS[raw], isPredefinedVector: true };
   }
 
   const cleaned = cleanStudioName(raw);
   if (STUDIO_VECTORS[cleaned]) {
-    return STUDIO_VECTORS[cleaned];
+    return { uri: STUDIO_VECTORS[cleaned], isPredefinedVector: true };
   }
 
-  // Tenta encontrar por correspondência parcial limpa
-  for (const [key, uri] of Object.entries(STUDIO_VECTORS)) {
-    if (cleaned.includes(key) || key.includes(cleaned)) {
-      return uri;
+  const entry = resolveStudioEntry(studioName);
+  if (entry) {
+    const candidates = [entry.canonicalName, ...entry.aliases];
+    for (const candidate of candidates) {
+      const cRaw = candidate.trim().toLowerCase();
+      if (STUDIO_VECTORS[cRaw]) {
+        return { uri: STUDIO_VECTORS[cRaw], isPredefinedVector: true };
+      }
+      const cCleaned = cleanStudioName(cRaw);
+      if (STUDIO_VECTORS[cCleaned]) {
+        return { uri: STUDIO_VECTORS[cCleaned], isPredefinedVector: true };
+      }
+      const cNorm = normalizeStudioIdentifier(cRaw);
+      if (STUDIO_VECTORS[cNorm]) {
+        return { uri: STUDIO_VECTORS[cNorm], isPredefinedVector: true };
+      }
     }
   }
 
-  return generateDynamicStudioLogo(studioName);
+  return {
+    uri: generateDynamicStudioLogo(studioName),
+    isPredefinedVector: false,
+  };
+}
+
+/**
+ * Retorna o URI vetorial local de fallback do estúdio (nunca retorna undefined),
+ * preservando correspondência exata/por alias sem falsos positivos por substring.
+ */
+export function getStudioLogo(studioName: string): string {
+  return getLocalVectorMatch(studioName).uri;
+}
+
+export interface ResolveStudioProfileImageInput {
+  id?: string | number | null;
+  name?: string | null;
+  dbLogoUrl?: string | null;
+  imageKitEndpoint?: string | null;
+  cacheVersion?: string | number | null;
+  size?: number;
+  registryOverride?: Partial<
+    Record<
+      number,
+      {
+        hasOfficialAsset?: boolean;
+        authorizationStatus?: StudioAuthorizationStatus;
+        cacheVersion?: string | number;
+      }
+    >
+  >;
+}
+
+export type StudioImageSourceKind =
+  | "imagekit"
+  | "db_permanent"
+  | "local_vector"
+  | "dynamic_svg";
+
+export interface ResolvedStudioProfileImage {
+  src: string;
+  fallbackSrc: string;
+  anilistId: number | null;
+  canonicalName: string;
+  imageKitPath: string | null;
+  isOfficialHosted: boolean;
+  sourceKind: StudioImageSourceKind;
+}
+
+/**
+ * Resolvedor único de imagem oficial de perfil de estúdio utilizado em
+ * Detalhes do Anime, Favoritos do Perfil e Expansão de Obras do Estúdio.
+ *
+ * Prioridade:
+ * 1. Ativo oficial autorizado no ImageKit (`hikari/studios/{anilistId}.webp`) quando configurado
+ * 2. URL permanente já cadastrada no banco (ImageKit / HTTP(S) não-Data-URI, não-capa de anime)
+ * 3. Fallback vetorial local (`STUDIO_VECTORS` -> `generateDynamicStudioLogo`)
+ */
+export function resolveStudioProfileImage(
+  input?: ResolveStudioProfileImageInput,
+): ResolvedStudioProfileImage {
+  const rawName = typeof input?.name === "string" ? input.name.trim() : "";
+  const rawId =
+    input?.id !== null && input?.id !== undefined ? String(input.id).trim() : "";
+
+  const entry =
+    resolveStudioEntry(input?.id, rawName) ?? resolveStudioEntry(rawName);
+
+  const canonicalName = entry?.canonicalName || rawName || rawId || "Estúdio";
+  const localMatch = getLocalVectorMatch(
+    entry?.canonicalName ?? (rawName || rawId || "Estúdio"),
+  );
+
+  if (entry) {
+    const override = input?.registryOverride?.[entry.anilistId];
+    const hasAsset = override?.hasOfficialAsset ?? entry.hasOfficialAsset;
+    const authStatus =
+      override?.authorizationStatus ?? entry.source.authorizationStatus;
+    const effectiveVersion =
+      input?.cacheVersion ?? override?.cacheVersion ?? entry.cacheVersion;
+
+    if (hasAsset && authStatus === "authorized") {
+      const ikUrl = buildStudioImageKitUrl(
+        entry.anilistId,
+        input?.imageKitEndpoint,
+        {
+          version: effectiveVersion,
+          size: input?.size,
+        },
+      );
+      if (ikUrl) {
+        return {
+          src: ikUrl,
+          fallbackSrc: localMatch.uri,
+          anilistId: entry.anilistId,
+          canonicalName,
+          imageKitPath: entry.imageKitPath,
+          isOfficialHosted: true,
+          sourceKind: "imagekit",
+        };
+      }
+    }
+  }
+
+  const dbLogo = typeof input?.dbLogoUrl === "string" ? input.dbLogoUrl.trim() : "";
+  if (isImageKitStudioUrl(dbLogo) && isPermanentStudioImageUrl(dbLogo)) {
+    return {
+      src: dbLogo,
+      fallbackSrc: localMatch.uri,
+      anilistId: entry?.anilistId ?? null,
+      canonicalName,
+      imageKitPath: entry?.imageKitPath ?? null,
+      isOfficialHosted: true,
+      sourceKind: "imagekit",
+    };
+  }
+
+  if (isPermanentStudioImageUrl(dbLogo)) {
+    return {
+      src: dbLogo,
+      fallbackSrc: localMatch.uri,
+      anilistId: entry?.anilistId ?? null,
+      canonicalName,
+      imageKitPath: entry?.imageKitPath ?? null,
+      isOfficialHosted: false,
+      sourceKind: "db_permanent",
+    };
+  }
+
+  return {
+    src: localMatch.uri,
+    fallbackSrc: localMatch.uri,
+    anilistId: entry?.anilistId ?? null,
+    canonicalName,
+    imageKitPath: entry?.imageKitPath ?? null,
+    isOfficialHosted: false,
+    sourceKind: localMatch.isPredefinedVector ? "local_vector" : "dynamic_svg",
+  };
 }

@@ -24,6 +24,7 @@ import {
   createEmptyTrackingStatsSummary,
 } from "@/types/profile-tracking";
 import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
   getSocialSql,
   assertTransactionalSocialOverride,
@@ -2535,6 +2536,12 @@ export async function executeGetUserActivities(
         resourceTitle = resolvedMeta.title || resourceTitle;
         resourceCover = resolvedMeta.cover || resourceCover;
       }
+    } else if (r.resourceType === "studio") {
+      resourceCover = resolveStudioProfileImage({
+        id: resourceId,
+        name: resourceTitle,
+        dbLogoUrl: resourceCover,
+      }).src;
     }
 
     if (

@@ -10,7 +10,7 @@ import {
 } from "@/lib/entity-works";
 import { ProfileAnimeImage } from "@/components/profile/ProfileAnimeImage";
 import { HikariImage } from "@/components/ui/hikari-image";
-import { getStudioLogo } from "@/lib/studio-logos";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import { cn } from "@/lib/utils";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 
@@ -33,6 +33,7 @@ export interface SelectedEntityTarget {
 
 interface EntityHeaderProps {
   type: "studio" | "dublador" | "staff" | "person";
+  entityId?: string | number | null;
   name: string;
   image?: string | null;
   count?: number;
@@ -44,6 +45,7 @@ interface EntityHeaderProps {
 
 export const EntityHeader = memo(function EntityHeader({
   type,
+  entityId,
   name,
   image,
   count,
@@ -61,8 +63,14 @@ export const EntityHeader = memo(function EntityHeader({
       ? "Dublagens"
       : "Trabalhos";
 
-  // Para Studios: usar exclusivamente logo oficial de getStudioLogo (nunca capa de anime)
-  const studioLogo = isStudio ? getStudioLogo(name) : null;
+  // Para Studios: usar o resolvedor unificado (ImageKit oficial -> fallback vetorial local)
+  const resolvedStudio = isStudio
+    ? resolveStudioProfileImage({
+        id: entityId,
+        name,
+        dbLogoUrl: image,
+      })
+    : null;
 
   return (
     <header className="relative flex items-center justify-between gap-3 sm:gap-4 border-b border-white/[0.08] pb-3.5 sm:pb-4">
@@ -80,19 +88,24 @@ export const EntityHeader = memo(function EntityHeader({
             "relative shrink-0 overflow-hidden shadow-md flex items-center justify-center transition-transform",
             onClear && "group-hover:scale-105",
             isStudio
-              ? "h-11 w-16 sm:h-12 sm:w-20 md:h-13 md:w-24 rounded-xl bg-[#0c0a16] border border-indigo-500/30 p-1"
+              ? resolvedStudio?.isOfficialHosted
+                ? "size-11 sm:size-12 md:size-13 rounded-xl bg-[#0c0a16] border border-indigo-500/30 p-0.5"
+                : "h-11 w-16 sm:h-12 sm:w-20 md:h-13 md:w-24 rounded-xl bg-[#0c0a16] border border-indigo-500/30 p-1"
               : "size-11 sm:size-12 md:size-13 rounded-full bg-[#130f24] border border-purple-500/30",
           )}
         >
           <HikariImage
-            src={isStudio ? studioLogo : image}
+            src={resolvedStudio ? resolvedStudio.src : image}
+            fallbackSrc={resolvedStudio?.fallbackSrc}
             alt={isStudio ? `Logo oficial de ${name}` : `Fotografia de ${name}`}
             loading="eager"
             decoding="async"
             fallbackClassName={isStudio ? "bg-[#0c0a16]" : "bg-[#130f24]"}
             className={
               isStudio
-                ? "size-full object-contain"
+                ? resolvedStudio?.isOfficialHosted
+                  ? "size-full rounded-[10px] object-cover"
+                  : "size-full object-contain"
                 : "size-full object-cover object-top"
             }
           />
@@ -507,6 +520,7 @@ export const EntityWorksExpansion = memo(function EntityWorksExpansion({
 
       <EntityHeader
         type={entity.type}
+        entityId={entity.id}
         name={entity.name}
         image={data?.image || entity.image}
         count={totalWorksCount}
@@ -830,6 +844,7 @@ export const ProfileStudioWorksView = memo(function ProfileStudioWorksView({
       <div className="relative mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-6">
         <EntityHeader
           type="studio"
+          entityId={studioId ?? studioName}
           name={studioName}
           count={works.length}
           loading={loading}
@@ -926,6 +941,7 @@ export const StudioProductionsView = memo(function StudioProductionsView({
       <div className="relative mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 space-y-6">
         <EntityHeader
           type="studio"
+          entityId={studioName}
           name={studioName}
           count={works.length}
           loading={loading}

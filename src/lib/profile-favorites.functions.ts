@@ -2,7 +2,11 @@ import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
 import { getSql, withTransaction, type Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
-import { getStudioLogo } from "@/lib/studio-logos";
+import { resolveStudioProfileImage } from "@/lib/studio-logos";
+import {
+  isPermanentStudioImageUrl,
+  resolveStudioEntry,
+} from "@/lib/studio-registry";
 import {
   areFormatsCompatible,
   areYearsCompatible,
@@ -788,15 +792,39 @@ export async function assertCatalogEntityExists(
     }
     case "studio": {
       const nameToUse = snapshots?.studio?.name?.trim() || targetId;
-      let rows = await sql<{ id: string }>`
-        SELECT "id" FROM "catalog_studio"
+      const studioEntry =
+        resolveStudioEntry(targetId, nameToUse) ?? resolveStudioEntry(nameToUse);
+      const canonicalNameToUse = studioEntry?.canonicalName || nameToUse;
+      const matchNames = studioEntry
+        ? Array.from(
+            new Set(
+              [nameToUse, studioEntry.canonicalName, ...studioEntry.aliases]
+                .map((name) => name.trim().toLowerCase())
+                .filter(Boolean),
+            ),
+          )
+        : [nameToUse.toLowerCase()];
+
+      let rows = await sql<{ id: string; logoUrl: string | null }>`
+        SELECT "id", "logoUrl" FROM "catalog_studio"
         WHERE "id" = ${targetId}
-          OR LOWER("name") = LOWER(${nameToUse})
+          OR LOWER(TRIM("name")) = ANY(${matchNames})
         ORDER BY CASE WHEN "id" = ${targetId} THEN 1 ELSE 2 END ASC, "createdAt" ASC
         LIMIT 1
       `;
+
+      const resolvedOfficial = resolveStudioProfileImage({
+        id: targetId,
+        name: canonicalNameToUse,
+        dbLogoUrl: snapshots?.studio?.logoUrl ?? null,
+      });
+      const permanentLogoToUse = resolvedOfficial.isOfficialHosted
+        ? resolvedOfficial.src
+        : isPermanentStudioImageUrl(snapshots?.studio?.logoUrl)
+          ? snapshots!.studio!.logoUrl!.trim()
+          : null;
+
       if (rows.length === 0) {
-        const logoToUse = snapshots?.studio?.logoUrl ?? getStudioLogo(nameToUse);
         await sql.query(
           `INSERT INTO "catalog_studio" (
             "id", "name", "logoUrl", "establishedYear", "description",
@@ -804,20 +832,42 @@ export async function assertCatalogEntityExists(
           )
           VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
           ON CONFLICT ("name") DO UPDATE SET
-            "logoUrl" = COALESCE(EXCLUDED."logoUrl", "catalog_studio"."logoUrl"),
+            "logoUrl" = CASE
+              WHEN "catalog_studio"."logoUrl" IS NOT NULL
+                AND BTRIM("catalog_studio"."logoUrl") <> ''
+                AND LOWER(BTRIM("catalog_studio"."logoUrl")) NOT LIKE 'data:%'
+                AND LOWER(BTRIM("catalog_studio"."logoUrl")) NOT LIKE 'blob:%'
+                THEN "catalog_studio"."logoUrl"
+              ELSE COALESCE(EXCLUDED."logoUrl", "catalog_studio"."logoUrl")
+            END,
             "updatedAt" = CURRENT_TIMESTAMP`,
           [
             targetId,
-            nameToUse,
-            logoToUse,
+            canonicalNameToUse,
+            permanentLogoToUse,
             snapshots?.studio?.establishedYear ?? null,
             snapshots?.studio?.description ?? null,
           ],
         );
-        rows = await sql<{ id: string }>`
-          SELECT "id" FROM "catalog_studio" WHERE "id" = ${targetId} OR LOWER("name") = LOWER(${nameToUse}) LIMIT 1
+        rows = await sql<{ id: string; logoUrl: string | null }>`
+          SELECT "id", "logoUrl" FROM "catalog_studio"
+          WHERE "id" = ${targetId}
+            OR LOWER(TRIM("name")) = ANY(${matchNames})
+          ORDER BY CASE WHEN "id" = ${targetId} THEN 1 ELSE 2 END ASC, "createdAt" ASC
+          LIMIT 1
         `;
+      } else if (
+        permanentLogoToUse &&
+        !isPermanentStudioImageUrl(rows[0].logoUrl)
+      ) {
+        await sql.query(
+          `UPDATE "catalog_studio"
+           SET "logoUrl" = $1, "updatedAt" = CURRENT_TIMESTAMP
+           WHERE "id" = $2`,
+          [permanentLogoToUse, rows[0].id],
+        );
       }
+
       if (rows.length > 0) {
         canonicalId = rows[0].id;
         exists = true;
@@ -1865,7 +1915,13 @@ async function resolveProfileFavoritesForUser(
 
     const title = row.title && row.title !== "Sem título" ? row.title : "Sem título";
     const image =
-      row.image || (row.targetType === "studio" ? getStudioLogo(title) : null);
+      row.targetType === "studio"
+        ? resolveStudioProfileImage({
+            id: row.targetId,
+            name: title,
+            dbLogoUrl: row.image,
+          }).src
+        : row.image;
 
     nonAnimeItems.push({
       id: row.id,
