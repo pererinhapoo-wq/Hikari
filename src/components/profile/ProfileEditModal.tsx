@@ -284,6 +284,25 @@ export function ProfileEditModal({
     setError("");
   };
 
+  // Converte Data URL Base64 para Blob de forma segura no navegador
+  const convertDataUrlToBlob = async (dataUrl: string): Promise<Blob> => {
+    try {
+      const res = await fetch(dataUrl);
+      return await res.blob();
+    } catch {
+      const parts = dataUrl.split(",");
+      const match = parts[0].match(/:(.*?);/);
+      const mime = match ? match[1] : "image/webp";
+      const binary = atob(parts[1] || "");
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new Blob([bytes], { type: mime });
+    }
+  };
+
   // Submissão do formulário com validações
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -319,17 +338,56 @@ export function ProfileEditModal({
       setSaving(true);
       setError("");
 
+      let finalAvatarUrl = image;
+
+      // Detectar quando "image" contém uma Data URL Base64 herdada e não modificada ("image === initialImage")
+      const isLegacyBase64Avatar =
+        Boolean(image) &&
+        typeof image === "string" &&
+        image.trim().startsWith("data:") &&
+        image === initialImage;
+
+      if (isLegacyBase64Avatar && image) {
+        try {
+          setImageProcessing("avatar");
+          const blob = await convertDataUrlToBlob(image);
+          const permanentUrl = await uploadImageFile(
+            blob,
+            "profile-avatars",
+            "avatar.webp",
+          );
+
+          if (isManagedVercelBlobUrlClient(permanentUrl)) {
+            sessionUploadedUrlsRef.current.add(permanentUrl);
+          }
+
+          finalAvatarUrl = permanentUrl;
+          setImage(permanentUrl);
+        } catch (uploadErr) {
+          setError(
+            uploadErr instanceof Error
+              ? `Falha no upload do avatar: ${uploadErr.message}`
+              : "Não foi possível enviar a foto de perfil herdada para o armazenamento permanente.",
+          );
+          setSaving(false);
+          setImageProcessing(null);
+          return;
+        } finally {
+          setImageProcessing(null);
+        }
+      }
+
       await onSave({
         name: cleanName,
         nick: cleanNick,
         bio: bio.trim(),
-        image,
+        image: finalAvatarUrl,
         bannerUrl,
         favorites: cleanFavorites,
       });
 
       savedSuccessfullyRef.current = true;
-      if (image) sessionUploadedUrlsRef.current.delete(image.trim());
+      if (finalAvatarUrl) sessionUploadedUrlsRef.current.delete(finalAvatarUrl.trim());
       if (bannerUrl) sessionUploadedUrlsRef.current.delete(bannerUrl.trim());
       flushAllAbandonedSessionUploads({ keepalive: true });
 

@@ -3069,10 +3069,19 @@ export async function executeUpdateProfile(
       if (trimmed.startsWith("blob:")) {
         throw new Error("URLs temporárias 'blob:' não podem ser persistidas. Utilize o upload permanente.");
       }
+      const isUnchangedLegacyAvatar =
+        (currentProfileAvatar !== null && trimmed === currentProfileAvatar) ||
+        (currentUserAvatar !== null && trimmed === currentUserAvatar);
+
       if (trimmed.startsWith("data:") && trimmed.length > 2048) {
-        throw new Error("Imagens em Base64 não podem ser gravadas diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+        if (!isUnchangedLegacyAvatar) {
+          throw new Error("Imagens em Base64 não podem ser gravadas diretamente no banco de dados. Utilize o upload para obter uma URL persistente.");
+        }
+        // Preserva o avatar legado inalterado sem bloquear a atualização de outros campos
+        finalAvatar = currentProfileAvatar ?? currentUserAvatar ?? null;
+      } else {
+        finalAvatar = trimmed;
       }
-      finalAvatar = trimmed;
     }
   }
 
