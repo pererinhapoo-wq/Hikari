@@ -802,7 +802,6 @@ export function EpisodeCommentsSection({
     remoteTypingCount,
     notifyTypingInput,
     stopTypingNow,
-    applyTypingPayload,
   } = useCommentTyping({
     animeId,
     episodeId,
@@ -810,7 +809,7 @@ export function EpisodeCommentsSection({
     sessionReady: !sessionLoading,
     containerRef: commentsSectionRef,
     enabled: settings.modules.comments,
-    externalPolling: true,
+    externalPolling: false,
   });
 
   const handleApplyNewComments = useCallback(
@@ -900,9 +899,8 @@ export function EpisodeCommentsSection({
     ownCommentIdsRef,
     containerRef: commentsSectionRef,
     enabled: settings.modules.comments,
-    includeTyping: true,
+    includeTyping: false,
     onApplyNewComments: handleApplyNewComments,
-    onTypingUpdate: applyTypingPayload,
   });
 
   /* ====================================================== */
@@ -5582,16 +5580,16 @@ function CommentCard({
                       replySending ||
                       replyImageUploading
                     }
-                    className="h-7 px-3 text-xs font-semibold rounded-lg bg-[#a855f7] hover:bg-[#9333ea] text-white shadow-[0_0_10px_rgba(168,85,247,0.25)] motion-reduce:transition-none motion-reduce:transform-none inline-flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-[8px] bg-[#f4f4f5] px-3.5 text-xs font-semibold text-[#101217] shadow-sm transition-[background-color,transform,opacity] duration-150 hover:bg-white active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-[#f4f4f5] disabled:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 focus-visible:ring-offset-2 focus-visible:ring-offset-[#120f1d] motion-reduce:transition-none motion-reduce:transform-none cursor-pointer"
                   >
                     {replyImageUploading || replySending ? (
                       <>
-                        <Loader2 className="size-3 shrink-0 animate-spin" />
+                        <Loader2 className="size-3.5 shrink-0 animate-spin text-[#101217]" />
                         <span>Enviando...</span>
                       </>
                     ) : (
                       <>
-                        <Send className="size-3 shrink-0" />
+                        <Send className="size-3.5 shrink-0 text-[#101217]" />
                         <span>Responder</span>
                       </>
                     )}
