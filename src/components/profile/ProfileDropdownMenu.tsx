@@ -247,7 +247,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
             alt={displayName}
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
-            className="size-full rounded-full object-cover motion-safe:transition-transform motion-safe:duration-300 [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105 motion-reduce:transition-none motion-reduce:transform-none"
+            className="size-full rounded-full object-cover object-center motion-safe:transition-transform motion-safe:duration-300 [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105 motion-reduce:transition-none motion-reduce:transform-none"
           />
         ) : (
           <div className="flex size-full items-center justify-center rounded-full bg-gradient-to-br from-[#261b45] to-[#120f24] text-xs sm:text-sm font-bold text-[#c084fc] shadow-inner ring-1 ring-purple-400/30">
@@ -285,7 +285,7 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
                 alt=""
                 referrerPolicy="no-referrer"
                 onError={() => setImgError(true)}
-                className="size-8 shrink-0 rounded-full object-cover ring-2 ring-purple-500/40 shadow-md"
+                className="size-8 shrink-0 rounded-full object-cover object-center ring-2 ring-purple-500/40 shadow-md"
               />
             ) : (
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#261b45] to-[#120f24] text-xs font-bold text-[#c084fc] ring-2 ring-purple-500/40 shadow-inner">

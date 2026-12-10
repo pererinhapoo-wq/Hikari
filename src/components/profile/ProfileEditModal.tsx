@@ -576,7 +576,7 @@ export function ProfileEditModal({
                           <img
                             src={image}
                             alt="Pré-visualização do Avatar"
-                            className="size-full object-cover"
+                            className="size-full object-cover object-center"
                           />
                         ) : (
                           <div className="flex size-full items-center justify-center font-display text-2xl sm:text-3xl font-bold text-violet-300 select-none">

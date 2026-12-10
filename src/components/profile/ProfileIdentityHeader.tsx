@@ -62,7 +62,7 @@ function getOptimizedProfileImageUrl(
       const targetW = type === "banner" ? 1200 : 288;
       const targetH = type === "banner" ? undefined : 288;
       const trString = targetH
-        ? `w-${targetW},h-${targetH},q-85,fo-auto`
+        ? `w-${targetW},h-${targetH},q-85,fo-center`
         : `w-${targetW},q-80,fo-auto`;
 
       const parts = path.split("/").filter(Boolean);
@@ -420,7 +420,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
                   alt={name || nick || "Foto de perfil"}
                   decoding="async"
                   referrerPolicy="no-referrer"
-                  className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-105"
+                  className="h-full w-full object-cover object-center transition-transform duration-500 group-hover:scale-105"
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-purple-800 to-indigo-900 text-3xl sm:text-4xl font-bold text-white select-none">
