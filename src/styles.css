@@ -1735,10 +1735,10 @@ button, a, [role="button"] {
   contain: layout paint style;
   z-index: 2;
   mix-blend-mode: screen;
-  -webkit-mask-image: url("/assets/hikari-logo-final-transparent.webp");
+  -webkit-mask-image: url("https://ik.imagekit.io/hikari/hikari/static/hikari-logo-final-transparent.webp");
   -webkit-mask-size: 100% 100%;
   -webkit-mask-repeat: no-repeat;
-  mask-image: url("/assets/hikari-logo-final-transparent.webp");
+  mask-image: url("https://ik.imagekit.io/hikari/hikari/static/hikari-logo-final-transparent.webp");
   mask-size: 100% 100%;
   mask-repeat: no-repeat;
 }
@@ -2313,8 +2313,8 @@ button, a, [role="button"] {
 }
 
 .hikari-badge-sheen-h {
-  -webkit-mask-image: url("/assets/badges/h-emblem.webp");
-  mask-image: url("/assets/badges/h-emblem.webp");
+  -webkit-mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/h-emblem.webp");
+  mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/h-emblem.webp");
 }
 
 .hikari-badge-sheen-h::before {
@@ -2330,8 +2330,8 @@ button, a, [role="button"] {
 }
 
 .hikari-badge-sheen-admin {
-  -webkit-mask-image: url("/assets/badges/admin-diamond.webp");
-  mask-image: url("/assets/badges/admin-diamond.webp");
+  -webkit-mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/admin-diamond.webp");
+  mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/admin-diamond.webp");
 }
 
 .hikari-badge-sheen-admin::before {
@@ -2348,8 +2348,8 @@ button, a, [role="button"] {
 }
 
 .hikari-badge-sheen-nexus {
-  -webkit-mask-image: url("/assets/badges/nexus-emblem.webp");
-  mask-image: url("/assets/badges/nexus-emblem.webp");
+  -webkit-mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/nexus-emblem.webp");
+  mask-image: url("https://ik.imagekit.io/hikari/hikari/static/badges/nexus-emblem.webp");
 }
 
 .hikari-badge-sheen-nexus::before {

@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useRef } from "react";
 import { Link, useRouter } from "@tanstack/react-router";
 import { cn } from "@/lib/utils";
+import { getStaticAssetUrl } from "@/lib/static-imagekit";
 
 export interface LogoProps {
   className?: string;
@@ -105,11 +106,11 @@ export const Logo = memo(function Logo({
       <div className="hikari-wordmark-aura" aria-hidden="true" />
       <picture className="relative z-[1] block size-full">
         <source
-          srcSet="/assets/hikari-logo-final-transparent.webp"
+          srcSet={getStaticAssetUrl("hikari-logo-final-transparent.webp")}
           type="image/webp"
         />
         <img
-          src="/assets/hikari-logo-final-transparent.png"
+          src={getStaticAssetUrl("hikari-logo-final-transparent.png")}
           alt="HIKARI"
           width={640}
           height={360}

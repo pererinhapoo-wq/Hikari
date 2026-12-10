@@ -11,6 +11,7 @@ import { AuthProvider } from "@/lib/auth/provider";
 import type { AppUser } from "@/lib/auth/use-current-user";
 import { getPublicSettings } from "@/lib/settings/settings.functions";
 import { PublicSettingsProvider } from "@/lib/settings/use-public-settings";
+import { getStaticAssetUrl } from "@/lib/static-imagekit";
 
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 
@@ -140,7 +141,7 @@ function RootDocument() {
           rel="preload"
           as="image"
           type="image/webp"
-          href="/assets/hikari-logo-final-transparent.webp"
+          href={getStaticAssetUrl("hikari-logo-final-transparent.webp")}
           fetchPriority="high"
         />
         <link rel="preconnect" href="https://s4.anilist.co" />

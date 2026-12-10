@@ -1,4 +1,5 @@
 import type { SlimAnime } from "@/lib/types";
+import { getAnimeLogoUrl } from "@/lib/static-imagekit";
 
 export interface AnimeLogoConfig {
   src: string;
@@ -802,14 +803,19 @@ const LOGO_DEFINITIONS: Record<
 function toAnimeLogoConfig(
   def: (typeof LOGO_DEFINITIONS)[string],
 ): AnimeLogoConfig {
+  const src = getAnimeLogoUrl(def.src);
+  let webpSrcSet = def.webpSrcSet;
+  if (webpSrcSet) {
+    webpSrcSet = webpSrcSet.replace(/\/assets\/anime-logos\/([^\s,]+)/g, (_, filename) => getAnimeLogoUrl(filename));
+  }
   return {
-    src: def.src,
+    src,
     alt: def.alt,
     sizeClasses: def.sizeClasses,
     aspectRatioHint: def.aspectRatioHint,
     width: def.width,
     height: def.height,
-    webpSrcSet: def.webpSrcSet,
+    webpSrcSet,
     sizes: def.sizes,
   };
 }

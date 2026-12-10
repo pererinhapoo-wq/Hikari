@@ -18,6 +18,7 @@ import { isPererinhaUser } from "@/lib/identity/pererinha";
 import { PererinhaIdentity, PERERINHA_WORDMARK_LINE_CLASSES } from "@/components/ui/PererinhaIdentity";
 import { UserBadges } from "@/components/ui/UserBadges";
 import { VerifiedBadge } from "@/components/ui/VerifiedBadge";
+import { getBadgeUrl } from "@/lib/static-imagekit";
 
 function getOptimizedProfileImageUrl(
   url: string | null | undefined,
@@ -217,7 +218,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       active: badgeH,
       icon: (
         <img
-          src="/assets/badges/h-emblem.webp"
+          src={getBadgeUrl("h-emblem.webp")}
           alt=""
           width={18}
           height={18}
@@ -235,7 +236,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       active: badgeAdmin,
       icon: (
         <img
-          src="/assets/badges/admin-diamond.webp"
+          src={getBadgeUrl("admin-diamond.webp")}
           alt=""
           width={18}
           height={18}
@@ -252,7 +253,7 @@ export const ProfileIdentityHeader = memo(function ProfileIdentityHeader({
       active: badgeNexus,
       icon: (
         <img
-          src="/assets/badges/nexus-emblem.webp"
+          src={getBadgeUrl("nexus-emblem.webp")}
           alt=""
           width={18}
           height={18}
