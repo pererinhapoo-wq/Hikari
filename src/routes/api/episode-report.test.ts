@@ -234,7 +234,8 @@ describe("Episode Report validation & API flow", () => {
 
     assert.equal(res.status, 201);
     assert.equal(resolveUserCalled, false);
-    assert.equal(sql.queryCount, 1);
+    // 2 consultas: 1 para o diagnóstico temporário da conexão + 1 consulta atômica de inserção
+    assert.equal(sql.queryCount, 2);
 
     const payload = (await res.json()) as {
       ok: boolean;
