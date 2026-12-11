@@ -74,6 +74,7 @@ export const animeAdminPostSchema = z.object({
   badgesExplicitlyEdited: z.boolean().optional(),
   countryOfOrigin: z.string().max(16).optional().nullable(),
   duplicateOfId: z.string().max(128).optional().nullable(),
+  showInRecent: z.boolean().optional().nullable(),
   seasons: z.array(seasonItemSchema).optional().nullable(),
 });
 
@@ -368,26 +369,30 @@ export async function executeAdminUpsertCatalogAnime(
         ? data.duplicateOfId.trim()
         : null;
 
-    let hasCountryOfOriginCol = true;
-    let hasDuplicateOfIdCol = true;
+    let hasCountryOfOriginCol: boolean;
+    let hasDuplicateOfIdCol: boolean;
+    let hasShowInRecentCol: boolean;
     try {
       const colCheck = await tx.query<{ column_name: string }>(
         `SELECT "column_name"
          FROM "information_schema"."columns"
          WHERE "table_name" = 'catalog_anime'
-           AND "column_name" IN ('country_of_origin', 'duplicate_of_id');`,
+           AND "column_name" IN ('country_of_origin', 'duplicate_of_id', 'show_in_recent');`,
       );
       if (colCheck.length > 0) {
         const presentCols = new Set(colCheck.map((r) => r.column_name));
         hasCountryOfOriginCol = presentCols.has("country_of_origin");
         hasDuplicateOfIdCol = presentCols.has("duplicate_of_id");
+        hasShowInRecentCol = presentCols.has("show_in_recent");
       } else {
         hasCountryOfOriginCol = false;
         hasDuplicateOfIdCol = false;
+        hasShowInRecentCol = false;
       }
     } catch {
       hasCountryOfOriginCol = false;
       hasDuplicateOfIdCol = false;
+      hasShowInRecentCol = false;
     }
 
     const visibilityInsertCols: string[] = [];
@@ -438,6 +443,14 @@ export async function executeAdminUpsertCatalogAnime(
       visibilityInsertVals.push(`$${upsertParams.length}`);
       visibilityUpdates.push(
         `"duplicate_of_id" = COALESCE(NULLIF(EXCLUDED."duplicate_of_id", ''), "catalog_anime"."duplicate_of_id")`,
+      );
+    }
+    if (hasShowInRecentCol) {
+      upsertParams.push(data.showInRecent ?? true);
+      visibilityInsertCols.push(`"show_in_recent"`);
+      visibilityInsertVals.push(`$${upsertParams.length}`);
+      visibilityUpdates.push(
+        `"show_in_recent" = COALESCE(EXCLUDED."show_in_recent", "catalog_anime"."show_in_recent")`,
       );
     }
 

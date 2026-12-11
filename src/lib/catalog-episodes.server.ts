@@ -144,8 +144,10 @@ function invalidateServerCatalogEpisodesRam(ids: string[]): void {
   }
   const targetSet = new Set(ids);
   for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
+    const rawEntryKeyId = entryKey.replace(/^(?:neon|turso):/, "");
     if (
       targetSet.has(entryKey) ||
+      targetSet.has(rawEntryKeyId) ||
       targetSet.has(entry.animeId) ||
       entry.candidateIds.some((cid) => targetSet.has(cid))
     ) {
@@ -226,15 +228,16 @@ export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)
         .map((id) => id.trim()),
     ),
   );
-  const activeSource = getActiveRedisCatalogSource();
   invalidateCatalogEpisodesLocalCache(...ids);
   if (ids.length > 0) {
     for (const id of ids) {
-      void invalidateRedisCatalogEpisodes(id, undefined, activeSource).catch(() => {});
+      void invalidateRedisCatalogEpisodes(id, undefined, "neon").catch(() => {});
+      void invalidateRedisCatalogEpisodes(id, undefined, "turso").catch(() => {});
     }
     void invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }).catch(() => {});
   } else {
-    void invalidateRedisCatalogEpisodes(undefined, undefined, activeSource).catch(() => {});
+    void invalidateRedisCatalogEpisodes(undefined, undefined, "neon").catch(() => {});
+    void invalidateRedisCatalogEpisodes(undefined, undefined, "turso").catch(() => {});
     void invalidateRedisAnimeJikanEpisodes().catch(() => {});
   }
 }
@@ -249,15 +252,18 @@ export async function invalidateCatalogEpisodesCacheAsync(
         .map((id) => id.trim()),
     ),
   );
-  const activeSource = getActiveRedisCatalogSource();
   invalidateCatalogEpisodesLocalCache(...ids);
   const results = ids.length > 0
     ? await Promise.allSettled([
-        ...ids.map(async (id) => invalidateRedisCatalogEpisodes(id, undefined, activeSource)),
+        ...ids.flatMap((id) => [
+          invalidateRedisCatalogEpisodes(id, undefined, "neon"),
+          invalidateRedisCatalogEpisodes(id, undefined, "turso"),
+        ]),
         invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }),
       ])
     : await Promise.allSettled([
-        invalidateRedisCatalogEpisodes(undefined, undefined, activeSource),
+        invalidateRedisCatalogEpisodes(undefined, undefined, "neon"),
+        invalidateRedisCatalogEpisodes(undefined, undefined, "turso"),
         invalidateRedisAnimeJikanEpisodes(),
       ]);
 
@@ -281,21 +287,26 @@ export function invalidatePublicCatalogEpisodesCache(
 ): void {
   const activeSource = sourceScope ?? getActiveRedisCatalogSource();
   invalidatePublicCatalogEpisodesLocalCache();
-  void invalidateRedisPublicCatalogEpisodes(redisOverride, activeSource).catch(() => {});
-  void invalidateRedisPublicPaginatedEpisodes(redisOverride, activeSource).catch(() => {});
-  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, activeSource).catch(() => {});
+  void invalidateRedisPublicCatalogEpisodes(redisOverride, "neon").catch(() => {});
+  void invalidateRedisPublicCatalogEpisodes(redisOverride, "turso").catch(() => {});
+  void invalidateRedisPublicPaginatedEpisodes(redisOverride, "neon").catch(() => {});
+  void invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso").catch(() => {});
+  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, "neon").catch(() => {});
+  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso").catch(() => {});
 }
 
 export async function invalidatePublicCatalogEpisodesCacheAsync(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
   invalidatePublicCatalogEpisodesLocalCache();
   const results = await Promise.allSettled([
-    invalidateRedisPublicCatalogEpisodes(redisOverride, activeSource),
-    invalidateRedisPublicPaginatedEpisodes(redisOverride, activeSource),
-    invalidateRedisPublicCatalogAnimeOptions(redisOverride, activeSource),
+    invalidateRedisPublicCatalogEpisodes(redisOverride, "neon"),
+    invalidateRedisPublicCatalogEpisodes(redisOverride, "turso"),
+    invalidateRedisPublicPaginatedEpisodes(redisOverride, "neon"),
+    invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso"),
+    invalidateRedisPublicCatalogAnimeOptions(redisOverride, "neon"),
+    invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso"),
   ]);
   const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok));
   if (failed.length > 0) {

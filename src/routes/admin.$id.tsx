@@ -283,6 +283,7 @@ function emptyLocal(): LocalAnime {
     year: new Date().getFullYear(),
     trailerId: null,
     hidden: false,
+    showInRecent: true,
     seasons: [
       {
         id: `s-${crypto.randomUUID()}`,

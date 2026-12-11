@@ -181,6 +181,7 @@ export interface SlimAnime {
   bannerExplicitlyEdited?: boolean;
   badgesExplicitlyEdited?: boolean;
   hidden?: boolean;
+  showInRecent?: boolean;
 }
 
 export interface Anime extends SlimAnime {

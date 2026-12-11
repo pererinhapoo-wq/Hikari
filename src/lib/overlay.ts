@@ -737,6 +737,7 @@ export interface CatalogAnimeSavePayload {
   year: number | null;
   trailerId: string | null;
   hidden: boolean;
+  showInRecent?: boolean | null;
   anilistId?: number;
   malId?: number;
   kitsuId?: number;
@@ -779,6 +780,7 @@ export function buildAdminCatalogAnimeSavePayload(
     year: effectiveAnime.year,
     trailerId: effectiveAnime.trailerId,
     hidden: effectiveAnime.hidden,
+    showInRecent: effectiveAnime.showInRecent ?? true,
     anilistId: effectiveAnime.anilistId,
     malId: effectiveAnime.malId,
     kitsuId: effectiveAnime.kitsuId,
@@ -787,6 +789,9 @@ export function buildAdminCatalogAnimeSavePayload(
       : {}),
     ...(effectiveAnime.duplicateOfId !== undefined
       ? { duplicateOfId: effectiveAnime.duplicateOfId ?? null }
+      : {}),
+    ...(effectiveAnime.showInRecent !== undefined
+      ? { showInRecent: effectiveAnime.showInRecent }
       : {}),
     ...(shouldSendBadges
       ? { recentBadges: normalizeAnimeRecentBadges(effectiveAnime.recentBadges) }

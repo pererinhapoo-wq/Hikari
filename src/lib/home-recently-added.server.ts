@@ -242,7 +242,7 @@ export async function queryHomeRecentlyAddedFromDb(
       new Set([...BLOCKED_ANILIST_IDS, ...visCtx.blockedAnilistIds]),
     );
 
-    const runQuery = async (includeVisibilityCols: boolean) => {
+    const runQuery = async (includeVisibilityCols: boolean, includeShowInRecent: boolean) => {
       const params: unknown[] = [sqlFetchLimit];
       const visConds: string[] = [];
 
@@ -325,6 +325,7 @@ export async function queryHomeRecentlyAddedFromDb(
              AND ${PLAYABLE_EPISODE_SQL_CONDITION}
              AND a."archived_at" IS NULL
              AND COALESCE(a."hidden", false) = false
+             ${includeShowInRecent ? 'AND COALESCE(a."show_in_recent", true) = true' : ''}
              ${visSql}
          ),
          grouped_by_anime AS (
@@ -433,10 +434,14 @@ export async function queryHomeRecentlyAddedFromDb(
 
     let rows: HomeRecentlyAddedDbRow[];
     try {
-      rows = await runQuery(true);
+      rows = await runQuery(true, true);
     } catch (err: unknown) {
       if ((err as { code?: string } | null)?.code === "42703") {
-        rows = await runQuery(false);
+        try {
+          rows = await runQuery(true, false);
+        } catch {
+          rows = await runQuery(false, false);
+        }
       } else {
         throw err;
       }

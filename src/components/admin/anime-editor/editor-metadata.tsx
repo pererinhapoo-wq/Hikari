@@ -468,6 +468,37 @@ export function EditorMetadata({
                 </div>
               </label>
             </div>
+
+            {/* Recém-adicionados */}
+            <div className="pt-1 sm:col-span-2 lg:col-span-3">
+              <label className="flex cursor-pointer items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[var(--studio-panel-alt)] p-3.5 transition-colors hover:border-white/15">
+                <input
+                  type="checkbox"
+                  checked={form.showInRecent ?? true}
+                  onChange={(e) => onChange("showInRecent", e.target.checked)}
+                  className="size-4.5 rounded border-white/20 bg-black accent-violet-600"
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-[var(--color-fg)]">
+                      Exibir em Recém-adicionados
+                    </span>
+                    <span
+                      className={
+                        form.showInRecent !== false
+                          ? "studio-mono text-[10px] font-semibold text-emerald-400"
+                          : "studio-mono text-[10px] font-semibold text-amber-300"
+                      }
+                    >
+                      {form.showInRecent !== false ? "Visível na Home (Recém-adicionados)" : "Oculto de Recém-adicionados"}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[var(--color-muted)]">
+                    Quando desativado, o anime é ocultado exclusivamente da categoria "Recém-adicionados" na página inicial, mantendo-se publicado e acessível nas demais áreas.
+                  </p>
+                </div>
+              </label>
+            </div>
           </div>
         </section>
       </div>

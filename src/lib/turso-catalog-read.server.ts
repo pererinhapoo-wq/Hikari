@@ -3391,7 +3391,7 @@ export async function getTursoHomeRecentlyAdded(
         ? `AND ${visFilter.episodeAndAliasConditions.join(" AND ")}`
         : "";
 
-    const publicAnimesCte = `public_animes AS MATERIALIZED (
+    const buildPublicAnimesCte = (includeShowInRecent: boolean) => `public_animes AS MATERIALIZED (
       SELECT
         a."id",
         a."title",
@@ -3415,6 +3415,7 @@ export async function getTursoHomeRecentlyAdded(
        AND dup_a."id" = TRIM(a."duplicate_of_id")
       WHERE a."archived_at" IS NULL
         AND COALESCE(a."hidden", 0) = 0
+        ${includeShowInRecent ? 'AND COALESCE(a."show_in_recent", 1) = 1' : ''}
         AND (dup_a."id" IS NULL OR (dup_a."archived_at" IS NULL AND COALESCE(dup_a."hidden", 0) = 0))
         ${animeVisSql}
     )`;
@@ -3516,35 +3517,70 @@ export async function getTursoHomeRecentlyAdded(
       LIMIT ?
     )`;
 
-    const allCtes = [
-      ...visFilter.cteClauses,
-      publicAnimesCte,
-      resolvedEpisodesCte,
-      groupedByAnimeCte,
-      canonicalRankedCte,
-      selectedAnimesCte,
-    ];
-
-    const res = await executeTursoCatalogQuery(
-      `WITH ${allCtes.join(",\n")}
-       SELECT
-         ${TURSO_PUBLIC_ANIME_COLUMNS},
-         sel."lastPublishedAt",
-         sel."hasDubbedEpisode",
-         sel."hasDirectEpisode"
-       FROM selected_animes sel
-       INNER JOIN "catalog_anime" a
-         ON a."id" = sel."animeRowId"
-       ORDER BY CASE WHEN sel."lastPublishedAt" IS NULL OR TRIM(sel."lastPublishedAt") = '' THEN 1 ELSE 0 END ASC,
-                sel."lastPublishedAt" DESC,
-                CASE WHEN a."updatedAt" IS NULL OR TRIM(a."updatedAt") = '' THEN 1 ELSE 0 END ASC,
-                a."updatedAt" DESC,
-                a."id" ASC`,
-      [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
-      queryOpts,
-    );
-
-    const rawRows = res.rows as unknown as RawTursoAnimeRow[];
+    let rawRows: RawTursoAnimeRow[];
+    try {
+      const publicAnimesCte = buildPublicAnimesCte(true);
+      const allCtes = [
+        ...visFilter.cteClauses,
+        publicAnimesCte,
+        resolvedEpisodesCte,
+        groupedByAnimeCte,
+        canonicalRankedCte,
+        selectedAnimesCte,
+      ];
+      const res = await executeTursoCatalogQuery(
+        `WITH ${allCtes.join(",\n")}
+         SELECT
+           ${TURSO_PUBLIC_ANIME_COLUMNS},
+           sel."lastPublishedAt",
+           sel."hasDubbedEpisode",
+           sel."hasDirectEpisode"
+         FROM selected_animes sel
+         INNER JOIN "catalog_anime" a
+           ON a."id" = sel."animeRowId"
+         ORDER BY CASE WHEN sel."lastPublishedAt" IS NULL OR TRIM(sel."lastPublishedAt") = '' THEN 1 ELSE 0 END ASC,
+                  sel."lastPublishedAt" DESC,
+                  CASE WHEN a."updatedAt" IS NULL OR TRIM(a."updatedAt") = '' THEN 1 ELSE 0 END ASC,
+                  a."updatedAt" DESC,
+                  a."id" ASC`,
+        [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
+        queryOpts,
+      );
+      rawRows = res.rows as unknown as RawTursoAnimeRow[];
+    } catch (err: unknown) {
+      if (String(err).includes("no such column") || String(err).includes("show_in_recent")) {
+        const publicAnimesCte = buildPublicAnimesCte(false);
+        const allCtes = [
+          ...visFilter.cteClauses,
+          publicAnimesCte,
+          resolvedEpisodesCte,
+          groupedByAnimeCte,
+          canonicalRankedCte,
+          selectedAnimesCte,
+        ];
+        const res = await executeTursoCatalogQuery(
+          `WITH ${allCtes.join(",\n")}
+           SELECT
+             ${TURSO_PUBLIC_ANIME_COLUMNS},
+             sel."lastPublishedAt",
+             sel."hasDubbedEpisode",
+             sel."hasDirectEpisode"
+           FROM selected_animes sel
+           INNER JOIN "catalog_anime" a
+             ON a."id" = sel."animeRowId"
+           ORDER BY CASE WHEN sel."lastPublishedAt" IS NULL OR TRIM(sel."lastPublishedAt") = '' THEN 1 ELSE 0 END ASC,
+                    sel."lastPublishedAt" DESC,
+                    CASE WHEN a."updatedAt" IS NULL OR TRIM(a."updatedAt") = '' THEN 1 ELSE 0 END ASC,
+                    a."updatedAt" DESC,
+                    a."id" ASC`,
+          [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
+          queryOpts,
+        );
+        rawRows = res.rows as unknown as RawTursoAnimeRow[];
+      } else {
+        throw err;
+      }
+    }
     const flagsById = await computeEpisodeFlagsByAnimeIds(rawRows, options, true);
 
     const mapped: SlimAnime[] = [];

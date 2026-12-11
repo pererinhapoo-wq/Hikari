@@ -58,6 +58,7 @@ import {
 } from "@/lib/anime-identity";
 import { dispatchEpisodePublishedNotifications } from "@/lib/notifications.functions";
 import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
+import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
 
 export async function cleanupReplacedEpisodeThumbnail(
   sql: Sql,
@@ -1115,8 +1116,29 @@ export async function handlePostCatalogEpisode(
       }
     }
 
+    const allInvalidationAliases = Array.from(
+      new Set(
+        [
+          canonicalAnimeId,
+          data.animeId?.trim(),
+          existingRow?.animeId,
+          effectiveId,
+          ...candidateAnimeIds,
+          ...cacheAliasIds,
+          matchedAnime?.anilistId ? String(matchedAnime.anilistId) : undefined,
+          matchedAnime?.anilistId ? `anilist-${matchedAnime.anilistId}` : undefined,
+          matchedAnime?.malId ? `mal-${matchedAnime.malId}` : undefined,
+          matchedAnime?.malId ? String(matchedAnime.malId) : undefined,
+          matchedAnime?.kitsuId ? `kitsu-${matchedAnime.kitsuId}` : undefined,
+          matchedAnime?.kitsuId ? String(matchedAnime.kitsuId) : undefined,
+        ]
+          .filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
+          .map((id) => id.trim()),
+      ),
+    );
+
     // Invalida cache em memória e Redis do anime (todos os aliases), catálogo e Home
-    const epRes = await invalidateCatalogEpisodesCacheAsync(...cacheAliasIds);
+    const epRes = await invalidateCatalogEpisodesCacheAsync(...allInvalidationAliases);
     const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
       skipHeroAndTrending: true,
     });
@@ -1129,7 +1151,7 @@ export async function handlePostCatalogEpisode(
         anilistId: matchedAnime?.anilistId,
         malId: matchedAnime?.malId,
         kitsuId: matchedAnime?.kitsuId,
-        extraIds: candidateAnimeIds,
+        extraIds: allInvalidationAliases,
       },
     );
     const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
@@ -1138,6 +1160,12 @@ export async function handlePostCatalogEpisode(
       { domain: "home_recently_added", result: recentRes },
       { domain: "sitemap", result: sitemapRes },
     ]);
+
+    if (isTursoCatalogSyncEnabled()) {
+      void import("@/lib/turso-sync.server")
+        .then((m) => m.syncCatalogNeonToTurso().catch(() => {}))
+        .catch(() => {});
+    }
 
     // Limpeza pós-commit da miniatura anterior caso tenha sido substituída ou removida
     await cleanupReplacedEpisodeThumbnail(
