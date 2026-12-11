@@ -130,7 +130,7 @@ const FavoriteGridCard = React.memo(function FavoriteGridCard({
             !isAnime && isStudio
               ? resolvedStudio?.isOfficialHosted
                 ? "aspect-square w-full max-w-[85%] rounded-lg object-cover scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
-                : "size-full object-contain p-4 scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+                : "size-full object-contain p-2.5 scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
               : "size-full object-cover object-center scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] group-active:scale-[0.96]",
           )}
         />
@@ -141,15 +141,10 @@ const FavoriteGridCard = React.memo(function FavoriteGridCard({
           className="pointer-events-none absolute inset-0 rounded-none shadow-[0_0_20px_rgba(168,85,247,0.35)] opacity-0 transition-opacity duration-200 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 group-active:opacity-100"
         />
 
-        {/* Indicador de favorito discreto (sem backdrop-blur pesado) */}
-        <div className="absolute top-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-none bg-[#0c0a18]/90 border border-rose-500/30 text-rose-500 shadow-sm transition-transform duration-200 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105">
-          <Heart className="size-3 fill-rose-500 text-rose-500" />
-        </div>
-
         {/* Indicador discreto de nota sobreposto à imagem do anime */}
         {isAnime && typeof item.userScore === "number" && item.userScore > 0 && (
           <div
-            className="absolute top-1.5 left-1.5 z-10 flex items-center gap-1 rounded bg-[#0b0914]/90 border border-purple-500/35 px-1.5 py-0.5 text-[10px] font-bold text-purple-200 backdrop-blur-md shadow-sm select-none"
+            className="absolute top-1 left-1 z-10 flex items-center gap-0.5 rounded bg-[#0b0914]/90 border border-purple-500/35 px-1 py-0.5 text-[9.5px] font-bold text-purple-200 backdrop-blur-md shadow-sm select-none"
             title={`Nota pessoal: ${item.userScore}/10`}
           >
             <Star className="size-2.5 text-[#c084fc] fill-[#c084fc]/50" />
@@ -161,15 +156,15 @@ const FavoriteGridCard = React.memo(function FavoriteGridCard({
       </div>
 
       {/* Informações estritamente FORA do pôster */}
-      <div className="mt-2 flex flex-col px-0.5 min-w-0">
+      <div className="mt-1.5 flex flex-col px-0.5 min-w-0">
         <h4
-          className="truncate text-xs sm:text-sm font-medium text-zinc-100 transition-colors duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 group-active:text-purple-200"
+          className="truncate text-[11px] sm:text-xs font-medium leading-tight text-zinc-100 transition-colors duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 group-active:text-purple-200"
           title={item.title}
         >
           {item.title}
         </h4>
 
-        <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] sm:text-xs text-zinc-400 truncate">
+        <div className="mt-0.5 flex items-center gap-1 text-[10px] sm:text-[11px] leading-tight text-zinc-400 truncate">
           <span className="font-medium shrink-0 text-purple-400">
             {cfg.singular}
           </span>
@@ -401,11 +396,11 @@ export const ProfileFavoritesSpace = React.memo(function ProfileFavoritesSpace({
       </div>
 
       {loading ? (
-        <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
-          {Array.from({ length: 12 }).map((_, idx) => (
+        <div className="grid grid-cols-4 gap-1.5 min-[380px]:gap-2 sm:grid-cols-5 sm:gap-2.5 md:grid-cols-6 md:gap-3 lg:grid-cols-7 xl:grid-cols-8">
+          {Array.from({ length: 16 }).map((_, idx) => (
             <div key={idx} className="min-w-0">
               <div className="aspect-[2/3] w-full rounded-none bg-[#141224] animate-pulse border border-white/5" />
-              <div className="mt-2 h-3.5 w-3/4 rounded-none bg-white/5 animate-pulse" />
+              <div className="mt-1.5 h-3 w-3/4 rounded-none bg-white/5 animate-pulse" />
               <div className="mt-1 h-2.5 w-1/2 rounded-none bg-white/5 animate-pulse" />
             </div>
           ))}
@@ -437,7 +432,7 @@ export const ProfileFavoritesSpace = React.memo(function ProfileFavoritesSpace({
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+          <div className="grid grid-cols-4 gap-1.5 min-[380px]:gap-2 sm:grid-cols-5 sm:gap-2.5 md:grid-cols-6 md:gap-3 lg:grid-cols-7 xl:grid-cols-8">
             {paginatedItems.map((item) => (
               <FavoriteGridCard
                 key={item.id}

@@ -743,9 +743,6 @@ export function Shell() {
     useHikariStore.getState().setCurrentUserId(nextUserId);
   }, [authPending, user?.id]);
 
-  const [menuOpen, setMenuOpen] =
-    useState(false);
-
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [visitorMenuOpen, setVisitorMenuOpen] = useState(false);
 
@@ -787,7 +784,6 @@ export function Shell() {
 
   const notificationsPanel =
     useNotificationPanelPresence(notificationsOpen, 170);
-  const drawerPanel = useDrawerPresence(menuOpen, 200);
   const notificationsPresentationReady = useNotificationsPresentationReady();
 
   useIsomorphicLayoutEffect(() => {
@@ -838,28 +834,10 @@ export function Shell() {
   const notificationsSentinelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    setMenuOpen(false);
     setNotificationsOpen(false);
     setSearchOpen(false);
     setLoginModalOpen(false);
   }, [pathname]);
-
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setMenuOpen(false);
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [menuOpen]);
 
   useEffect(() => {
     if (!notificationsOpen) {
@@ -877,11 +855,6 @@ export function Shell() {
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [notificationsOpen]);
-
-  /* =========================================================
-     TRAVA ROLAGEM DO FUNDO AO ABRIR O MENU LATERAL
-  ========================================================== */
-  useScrollLock(menuOpen);
 
 
 
@@ -1621,6 +1594,7 @@ export function Shell() {
     hasRealUser && typeof user?.isAdmin === "boolean";
   const hasClientBearerPending =
     mounted && !user && authPending && Boolean(getBearerToken());
+  const showAuthPendingSkeleton = hasClientBearerPending;
 
   const isCheckingAdmin =
     hasClientBearerPending ||
@@ -1731,26 +1705,14 @@ export function Shell() {
           searchOpen ||
           notificationsOpen ||
           notificationsPanel.mounted ||
-          menuOpen ||
           profileMenuOpen ||
           visitorMenuOpen
         }
       >
         <div className="relative mx-auto flex h-16 max-w-6xl items-center justify-between gap-1.5 min-[380px]:gap-3 px-3 min-[380px]:px-4 sm:h-[78px] md:h-[84px] lg:h-[90px] sm:px-6">
 
-          {/* LADO ESQUERDO: Menu Mobile + Navegação Desktop */}
-          <div className="flex min-w-0 shrink-0 items-center gap-1.5 min-[380px]:gap-3">
-            {/* BOTÃO MENU (visível em telas menores que md) */}
-            <button
-              type="button"
-              onClick={() => setMenuOpen(true)}
-              className="flex size-9 min-[380px]:size-10 shrink-0 items-center justify-center rounded-xl text-fg [@media(hover:hover)_and_(pointer:fine)]:hover:bg-elevated/70 transition-colors motion-reduce:transition-none md:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a855f7]"
-              aria-label="Abrir menu de navegação"
-            >
-              <Menu className="size-5" />
-            </button>
-
-            {/* LINKS DE NAVEGAÇÃO DESKTOP */}
+          {/* LADO ESQUERDO: Sem menu e sem botão */}
+          <div className="flex min-w-0 shrink-0 items-center">
             <ShellDesktopNav
               pathname={resolvedPathname}
               calendarEnabled={settings.modules.calendar}
@@ -1835,14 +1797,14 @@ export function Shell() {
                   </span>
                 )}
               </button>
-            ) : authPending ? (
+            ) : showAuthPendingSkeleton ? (
               <div className="flex size-9 sm:size-10 shrink-0 items-center justify-center rounded-full bg-white/[0.04] ring-1 ring-purple-500/30 animate-pulse" aria-hidden="true" />
             ) : null}
 
-            {/* PERFIL (QUANDO AUTENTICADO), PLACEHOLDER (QUANDO PENDENTE) OU BOTÃO DE CONTA (QUANDO VISITANTE) */}
+            {/* PERFIL (QUANDO AUTENTICADO), PLACEHOLDER (APENAS BEARER CLIENT-SIDE PENDENTE) OU BOTÃO DE CONTA (QUANDO VISITANTE) */}
             {user ? (
-              <ProfileDropdownMenu user={user} onOpenChange={setProfileMenuOpen} />
-            ) : authPending ? (
+              <ProfileDropdownMenu key={user.id} user={user} onOpenChange={setProfileMenuOpen} />
+            ) : showAuthPendingSkeleton ? (
               <div className="flex size-9 sm:size-10 shrink-0 items-center justify-center rounded-full bg-white/[0.04] ring-1 ring-purple-500/30 animate-pulse" aria-hidden="true" />
             ) : (
               <VisitorDropdownMenu onOpenLogin={handleOpenLogin} onOpenChange={setVisitorMenuOpen} />

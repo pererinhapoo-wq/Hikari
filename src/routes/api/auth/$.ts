@@ -1,4 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { getSignedOutSetCookieHeader } from "@/lib/auth/auth-markers";
+import { GATE_SESSION_MARKER_COOKIE } from "@/lib/auth/gate-session-marker";
 import { auth } from "@/lib/auth/server";
 import {
   clearAuthFailureSignal,
@@ -11,6 +13,77 @@ import {
   issueTrustToken,
 } from "@/lib/security/trust-cookie.server";
 import type { RedisEvalClient } from "@/lib/redis";
+
+function isHttpsRequest(request: Request): boolean {
+  const proto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  if (proto) return proto.toLowerCase() === "https";
+  return request.url.startsWith("https://");
+}
+
+function appendExtraAuthCookieClears(
+  request: Request,
+  headers: Headers,
+): void {
+  const cookieHeader = request.headers.get("cookie") ?? "";
+  if (!cookieHeader) return;
+  const candidateNames = new Set<string>([GATE_SESSION_MARKER_COOKIE]);
+  for (const pair of cookieHeader.split(";")) {
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const rawName = pair.slice(0, eqIdx).trim();
+    const lower = rawName.toLowerCase();
+    if (
+      lower === "__host-grok_gate_session" ||
+      lower.startsWith("__host-grok-auth.session_data.") ||
+      lower.startsWith("better-auth.session_data.") ||
+      lower === "__host-grok-auth.account_data"
+    ) {
+      candidateNames.add(rawName);
+    }
+  }
+  const existingSetCookies = headers.getSetCookie?.().join("\n") ?? "";
+  for (const name of candidateNames) {
+    if (existingSetCookies.includes(`${name}=`)) continue;
+    const isHttpOnly = name !== GATE_SESSION_MARKER_COOKIE;
+    headers.append(
+      "Set-Cookie",
+      `${name}=; Path=/; ${isHttpOnly ? "HttpOnly; " : ""}Secure; SameSite=Lax; Max-Age=0`,
+    );
+  }
+}
+
+function decorateSignOutResponse(request: Request, response: Response): Response {
+  const nextHeaders = new Headers(response.headers);
+  nextHeaders.set("Cache-Control", "private, no-cache, no-store, must-revalidate");
+  nextHeaders.set("CDN-Cache-Control", "private, no-store");
+  nextHeaders.set("Pragma", "no-cache");
+  appendExtraAuthCookieClears(request, nextHeaders);
+  nextHeaders.append(
+    "Set-Cookie",
+    getSignedOutSetCookieHeader(true, isHttpsRequest(request)),
+  );
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: nextHeaders,
+  });
+}
+
+function clearSignedOutCookieOnResponse(
+  request: Request,
+  response: Response,
+): Response {
+  const nextHeaders = new Headers(response.headers);
+  nextHeaders.append(
+    "Set-Cookie",
+    getSignedOutSetCookieHeader(false, isHttpsRequest(request)),
+  );
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: nextHeaders,
+  });
+}
 
 const PROTECTED_EMAIL_AUTH_PATHS = new Set([
   "/api/auth/sign-in/email",
@@ -46,7 +119,18 @@ export async function handleAuthPostRequest(
   const authHandler = deps?.handler ?? ((req: Request) => auth.handler(req));
 
   if (!PROTECTED_EMAIL_AUTH_PATHS.has(pathname)) {
-    return authHandler(request);
+    const response = await authHandler(request);
+    if (pathname === "/api/auth/sign-out" && response.ok) {
+      return decorateSignOutResponse(request, response);
+    }
+    if (
+      response.status < 400 &&
+      (pathname.startsWith("/api/auth/sign-in/") ||
+        pathname.startsWith("/api/auth/sign-up/"))
+    ) {
+      return clearSignedOutCookieOnResponse(request, response);
+    }
+    return response;
   }
 
   const gate = await evaluateAdaptiveGate({
@@ -141,27 +225,44 @@ export async function handleAuthPostRequest(
       userAgent: request.headers.get("user-agent"),
       secretOverride: deps?.secretOverride,
     });
+    const nextHeaders = new Headers(response.headers);
     if (issued) {
-      const nextHeaders = new Headers(response.headers);
       nextHeaders.append(
         "Set-Cookie",
         buildTrustSetCookieHeader(issued.token, issued.maxAgeSec),
       );
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: nextHeaders,
-      });
     }
+    nextHeaders.append(
+      "Set-Cookie",
+      getSignedOutSetCookieHeader(false, isHttpsRequest(request)),
+    );
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: nextHeaders,
+    });
   }
 
+  return response;
+}
+
+export async function handleAuthGetRequest(request: Request): Promise<Response> {
+  const response = await auth.handler(request);
+  const pathname = new URL(request.url).pathname;
+  if (
+    response.status < 400 &&
+    (pathname.startsWith("/api/auth/callback/") ||
+      pathname.startsWith("/api/auth/oauth2/callback/"))
+  ) {
+    return clearSignedOutCookieOnResponse(request, response);
+  }
   return response;
 }
 
 export const Route = createFileRoute("/api/auth/$")({
   server: {
     handlers: {
-      GET: ({ request }) => auth.handler(request),
+      GET: ({ request }) => handleAuthGetRequest(request),
       POST: ({ request }) => handleAuthPostRequest(request),
     },
   },

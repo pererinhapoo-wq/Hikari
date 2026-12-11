@@ -1,6 +1,16 @@
 import { genericOAuthClient } from "better-auth/client/plugins";
 import { createAuthClient } from "better-auth/react";
-import { runPreSignInSignOut, runSignOut } from "../../../scripts/sign-out-plan.mjs";
+import {
+  PREVIEW_SIGN_OUT_TIMEOUT_MS,
+  runPreSignInSignOut,
+  runSignOut,
+  settleWithin,
+} from "../../../scripts/sign-out-plan.mjs";
+import {
+  clearSignedOutClientMarker,
+  markSignedOutClientMarker,
+  notifyAuthMarkerChange,
+} from "./auth-markers";
 import { invalidateAllProfileCaches } from "@/lib/profile-client-cache";
 import {
   clearAllRouterCache,
@@ -107,16 +117,27 @@ type PopupMessage = { source: "grok-auth-popup"; token: string | null; error?: s
  * Either way it clears any existing local session FIRST so switching providers
  * actually switches identity.
  */
+export function clearClientSessionAtom(): void {
+  try {
+    const current = authClient.$store.atoms.session.get();
+    authClient.$store.atoms.session.set({
+      ...current,
+      data: null,
+      error: null,
+      isPending: false,
+      isRefetching: false,
+    });
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function signIn(
   providerId: string,
   opts: { callbackURL?: string; errorCallbackURL?: string } = {},
 ): Promise<void> {
   if (typeof window !== "undefined") {
-    try {
-      window.sessionStorage.removeItem("hikari_signed_out");
-    } catch {
-      /* ignore */
-    }
+    clearSignedOutClientMarker();
     invalidateAllProfileCaches();
   }
   const callbackURL = opts.callbackURL ?? "/";
@@ -261,29 +282,50 @@ function waitForPopupToken(popup: Window): Promise<string | null> {
  */
 let isSigningOut = false;
 
+function clearAllClientAuthState(): void {
+  setBearerToken(null);
+  clearClientSessionAtom();
+  if (typeof window !== "undefined") {
+    markSignedOutClientMarker();
+    try {
+      useHikariStore.getState().setCurrentUserId(null);
+    } catch {
+      // ignore
+    }
+  }
+  invalidateAllProfileCaches();
+  clearAllRouterCache();
+  notifyAuthMarkerChange();
+}
+
 export async function signOut(redirectTo = "/"): Promise<void> {
   if (isSigningOut) return;
   isSigningOut = true;
 
   try {
     if (!authEnabled) {
+      clearAllClientAuthState();
       if (typeof window !== "undefined") {
-        try {
-          window.sessionStorage.setItem("hikari_signed_out", "true");
-          useHikariStore.getState().setCurrentUserId(null);
-        } catch {
-          /* ignore */
-        }
-        invalidateAllProfileCaches();
-        clearAllRouterCache();
         window.location.href = redirectTo;
       }
       return;
     }
 
+    const hadBearer = Boolean(getBearerToken());
+
+    // Em live preview, sessões por e-mail/senha usam cookie além de Bearer.
+    // Mantemos runSignOut compatível com sign-out-plan.mjs e, se não houver Bearer,
+    // enviamos signOut best-effort com timeout curto para revogar cookie no servidor.
+    if (inLivePreview() && !hadBearer) {
+      await settleWithin(
+        () => authClient.signOut(),
+        PREVIEW_SIGN_OUT_TIMEOUT_MS,
+      );
+    }
+
     await runSignOut({
       livePreview: inLivePreview(),
-      hasBearer: Boolean(getBearerToken()),
+      hasBearer: hadBearer,
       // Better Auth resolves with `{ error }` instead of rejecting, so surface a
       // failed response as a rejection for the sequence to act on.
       requestSignOut: async () => {
@@ -291,21 +333,7 @@ export async function signOut(redirectTo = "/"): Promise<void> {
         if (error) throw new Error(error.message ?? "Sign-out failed");
       },
       clearToken: () => {
-        setBearerToken(null);
-        if (typeof window !== "undefined") {
-          try {
-            window.sessionStorage.setItem("hikari_signed_out", "true");
-          } catch {
-            /* ignore */
-          }
-          try {
-            useHikariStore.getState().setCurrentUserId(null);
-          } catch {
-            // ignore
-          }
-        }
-        invalidateAllProfileCaches();
-        clearAllRouterCache();
+        clearAllClientAuthState();
       },
       redirect: () => {
         if (typeof window !== "undefined") {

@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { authClient, authEnabled, signIn } from "@/lib/auth/client";
+import { clearSignedOutClientMarker } from "@/lib/auth/auth-markers";
 import { TurnstileWidget } from "@/components/auth/TurnstileWidget";
 import {
   getTurnstileSiteKey,
@@ -272,11 +273,7 @@ export function LoginMenu({
     setFeedback({ type: "success", text: successText });
 
     if (typeof window !== "undefined") {
-      try {
-        window.sessionStorage.removeItem("hikari_signed_out");
-      } catch {
-        /* ignore */
-      }
+      clearSignedOutClientMarker();
     }
 
     try {
@@ -322,11 +319,7 @@ export function LoginMenu({
 
     if (!authEnabled) {
       if (typeof window !== "undefined") {
-        try {
-          window.sessionStorage.removeItem("hikari_signed_out");
-        } catch {
-          /* ignore */
-        }
+        clearSignedOutClientMarker();
         window.location.href = callbackURL;
       }
       return;

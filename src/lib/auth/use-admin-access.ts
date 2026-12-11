@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
 import { getCurrentAdminAccess } from "./admin-access.functions";
+import {
+  hasSignedOutClientMarker,
+  subscribeAuthMarkerChange,
+} from "./auth-markers";
 import { getBearerToken } from "./client";
 import { useCurrentUserState, type AppUser } from "./use-current-user";
 
@@ -18,6 +22,19 @@ type CachedAdminAccess = {
 
 const clientAdminCache = new Map<string, CachedAdminAccess>();
 const inFlightChecks = new Map<string, Promise<CachedAdminAccess>>();
+
+export function clearClientAdminAccessCache(): void {
+  clientAdminCache.clear();
+  inFlightChecks.clear();
+}
+
+if (typeof window !== "undefined") {
+  subscribeAuthMarkerChange(() => {
+    if (hasSignedOutClientMarker()) {
+      clearClientAdminAccessCache();
+    }
+  });
+}
 
 function buildSessionCacheKey(userId: string): string {
   const token = typeof window !== "undefined" ? getBearerToken() : null;

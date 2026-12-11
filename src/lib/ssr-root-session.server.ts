@@ -1,4 +1,5 @@
 import type { AppUser } from "@/lib/auth/use-current-user";
+import { hasSignedOutCookieInHeader } from "@/lib/auth/auth-markers";
 import {
   hasPlausibleHikariAuthCredential,
   hasPotentialAuthCredentials,
@@ -50,6 +51,11 @@ export async function resolveRootSessionUserWithDeps(
   try {
     const request = deps.getRequest();
     if (!request) {
+      deps.markPrivate();
+      return null;
+    }
+
+    if (hasSignedOutCookieInHeader(request.headers.get("cookie"))) {
       deps.markPrivate();
       return null;
     }

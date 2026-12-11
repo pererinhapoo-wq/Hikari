@@ -216,8 +216,8 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
   }
 
   return (
-    <div className="space-y-10 sm:space-y-12">
-      {/* 1. Favoritos — Animes: Grade com 3 animes por linha inclusive em mobile */}
+    <div className="space-y-8 sm:space-y-10">
+      {/* 1. Favoritos — Animes: Grade compacta com 4 animes por linha no mobile */}
       <FavoritesAnimeGridSection
         title="Favoritos — Animes"
         items={animes}
@@ -226,7 +226,6 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
         onCardClick={handleAnimeClick}
         accentColor="violet"
         icon={Film}
-        isOwner={isOwner}
       />
 
       {/* 2. Favoritos — Personagens */}
@@ -238,7 +237,6 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
         onCardClick={handleCharacterClick}
         accentColor="purple"
         icon={Users}
-        isOwner={isOwner}
       />
 
       {/* 3. Favoritos — Dubladores */}
@@ -250,7 +248,6 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
         onCardClick={handleDubladorClick}
         accentColor="pink"
         icon={Mic}
-        isOwner={isOwner}
       />
 
       {/* 4. Favoritos — Studios */}
@@ -262,7 +259,6 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
         onCardClick={handleStudioClick}
         accentColor="indigo"
         icon={Building2}
-        isOwner={isOwner}
       />
 
       {/* 5. Favoritos — People */}
@@ -274,7 +270,6 @@ export const ProfileOverviewFavorites = React.memo(function ProfileOverviewFavor
         onCardClick={handlePeopleClick}
         accentColor="sky"
         icon={User}
-        isOwner={isOwner}
       />
 
       {/* Modal de Detalhes da Entidade Favoritada (para Personagens) */}
@@ -304,7 +299,6 @@ const FavoritesAnimeGridSection = React.memo(function FavoritesAnimeGridSection(
   onCardClick,
   accentColor = "violet",
   icon: Icon,
-  isOwner = true,
 }: {
   title: string;
   items: ProfileFavoriteItem[];
@@ -313,7 +307,6 @@ const FavoritesAnimeGridSection = React.memo(function FavoritesAnimeGridSection(
   onCardClick: (item: ProfileFavoriteItem) => void;
   accentColor?: "violet" | "purple" | "pink" | "indigo" | "sky";
   icon: typeof Film;
-  isOwner?: boolean;
 }) {
   const colorClasses = {
     violet: "bg-violet-500",
@@ -324,9 +317,9 @@ const FavoritesAnimeGridSection = React.memo(function FavoritesAnimeGridSection(
   }[accentColor];
 
   return (
-    <section aria-label={title} className="space-y-3.5 sm:space-y-4">
+    <section aria-label={title} className="space-y-3 sm:space-y-3.5">
       {/* Cabeçalho da categoria: sem setas, sem números decorativos, sem emojis */}
-      <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
+      <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
         <div className="flex items-center gap-2.5">
           <span className={cn("h-5 w-1 rounded-full", colorClasses)} />
           <Icon className="size-4 text-zinc-400" />
@@ -336,15 +329,14 @@ const FavoritesAnimeGridSection = React.memo(function FavoritesAnimeGridSection(
         </div>
       </div>
 
-      {/* Grade de 3 animes por linha inclusive no layout mobile */}
+      {/* Grade compacta com 4 animes por linha no mobile e até 8 no desktop */}
       {items.length > 0 ? (
-        <div className="grid grid-cols-3 gap-2 min-[360px]:gap-2.5 sm:gap-3.5 md:gap-4 lg:grid-cols-5 xl:grid-cols-6">
+        <div className="grid grid-cols-4 gap-1.5 min-[380px]:gap-2 sm:grid-cols-5 sm:gap-2.5 md:grid-cols-6 md:gap-3 lg:grid-cols-7 xl:grid-cols-8">
           {items.map((item) => (
             <FavoriteAnimeGridCard
               key={item.id}
               item={item}
               onCardClick={onCardClick}
-              isOwner={isOwner}
             />
           ))}
         </div>
@@ -365,11 +357,9 @@ const FavoritesAnimeGridSection = React.memo(function FavoritesAnimeGridSection(
 const FavoriteAnimeGridCard = React.memo(function FavoriteAnimeGridCard({
   item,
   onCardClick,
-  isOwner = true,
 }: {
   item: ProfileFavoriteItem;
   onCardClick: (item: ProfileFavoriteItem) => void;
-  isOwner?: boolean;
 }) {
   const cardSubtitle = useMemo(() => {
     if (!item.subtitle) return item.nativeTitle || null;
@@ -423,12 +413,12 @@ const FavoriteAnimeGridCard = React.memo(function FavoriteAnimeGridCard({
           src={coverAttrs ? coverAttrs.src : null}
           sizes={
             coverAttrs
-              ? "(min-width: 1280px) 184px, (min-width: 1024px) 220px, (min-width: 640px) 31vw, 31vw"
+              ? "(min-width: 1280px) 132px, (min-width: 1024px) 136px, (min-width: 768px) 115px, (min-width: 640px) 112px, 23vw"
               : undefined
           }
           fallbackSrc={coverFallbackSrc}
-          width={180}
-          height={270}
+          width={132}
+          height={198}
           alt=""
           loading="lazy"
           decoding="async"
@@ -450,25 +440,18 @@ const FavoriteAnimeGridCard = React.memo(function FavoriteAnimeGridCard({
           aria-hidden="true"
           className="hidden [@media(hover:hover)_and_(pointer:fine)]:block pointer-events-none absolute inset-0 rounded-none shadow-[0_0_20px_rgba(168,85,247,0.35)] opacity-0 transition-opacity duration-200 ease-out group-hover:opacity-100 group-active:opacity-100"
         />
-
-        {/* Indicador sutil de favorito no topo direito (exibido apenas para o proprietário) */}
-        {isOwner && (
-          <div className="absolute top-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-none bg-[#0c0a18]/90 border border-rose-500/30 text-rose-500 shadow-sm [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:duration-200 [@media(hover:hover)_and_(pointer:fine)]:ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105">
-            <Heart className="size-3 fill-rose-500 text-rose-500" />
-          </div>
-        )}
       </div>
 
       {/* Informações estritamente FORA do pôster */}
-      <div className="mt-2 flex flex-col px-0.5 min-w-0">
+      <div className="mt-1.5 flex flex-col px-0.5 min-w-0">
         <h4
-          className="truncate text-xs sm:text-sm font-medium text-zinc-100 [@media(hover:hover)_and_(pointer:fine)]:transition-colors [@media(hover:hover)_and_(pointer:fine)]:duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 [@media(hover:hover)_and_(pointer:fine)]:group-active:text-purple-200"
+          className="truncate text-[11px] sm:text-xs font-medium leading-tight text-zinc-100 [@media(hover:hover)_and_(pointer:fine)]:transition-colors [@media(hover:hover)_and_(pointer:fine)]:duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 [@media(hover:hover)_and_(pointer:fine)]:group-active:text-purple-200"
           title={item.title}
         >
           {item.title}
         </h4>
         {cardSubtitle && (
-          <p className="mt-0.5 truncate text-[10.5px] sm:text-xs text-zinc-400">
+          <p className="mt-0.5 truncate text-[10px] sm:text-[11px] leading-tight text-zinc-400">
             {cardSubtitle}
           </p>
         )}
@@ -490,7 +473,6 @@ const FavoritesCarouselSection = React.memo(function FavoritesCarouselSection({
   selectedItemTitle,
   accentColor = "purple",
   icon: Icon,
-  isOwner = true,
 }: {
   title: string;
   items: ProfileFavoriteItem[];
@@ -500,7 +482,6 @@ const FavoritesCarouselSection = React.memo(function FavoritesCarouselSection({
   selectedItemTitle?: string | null;
   accentColor?: "violet" | "purple" | "pink" | "indigo" | "sky";
   icon: typeof Film;
-  isOwner?: boolean;
 }) {
   const railRef = useRef<HTMLDivElement>(null);
   const isDownRef = useRef(false);
@@ -573,10 +554,10 @@ const FavoritesCarouselSection = React.memo(function FavoritesCarouselSection({
   return (
     <section
       aria-label={title}
-      className="space-y-3.5 sm:space-y-4 [content-visibility:auto] [contain-intrinsic-size:auto_280px]"
+      className="space-y-3 sm:space-y-3.5 [content-visibility:auto] [contain-intrinsic-size:auto_220px]"
     >
       {/* Cabeçalho da categoria: sem setas, sem números decorativos, sem emojis */}
-      <div className="flex items-center justify-between border-b border-white/[0.06] pb-3">
+      <div className="flex items-center justify-between border-b border-white/[0.06] pb-2.5">
         <div className="flex items-center gap-2.5">
           <span className={cn("h-5 w-1 rounded-full", colorClasses)} />
           <Icon className="size-4 text-zinc-400" />
@@ -595,7 +576,7 @@ const FavoritesCarouselSection = React.memo(function FavoritesCarouselSection({
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseLeave}
           onClickCapture={handleClickCapture}
-          className="rail -mx-4 flex gap-2.5 sm:gap-3.5 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-2 pt-1 select-none cursor-grab touch-pan-y"
+          className="rail -mx-4 flex gap-2 sm:gap-2.5 md:gap-3 overflow-x-auto px-4 sm:-mx-6 sm:px-6 pb-1.5 pt-0.5 select-none cursor-grab touch-pan-y"
         >
           {items.map((item) => (
             <FavoriteCarouselCard
@@ -603,7 +584,6 @@ const FavoritesCarouselSection = React.memo(function FavoritesCarouselSection({
               item={item}
               isSelected={selectedItemTitle === item.title}
               onCardClick={onCardClick}
-              isOwner={isOwner}
             />
           ))}
         </div>
@@ -625,12 +605,10 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
   item,
   onCardClick,
   isSelected,
-  isOwner = true,
 }: {
   item: ProfileFavoriteItem;
   onCardClick: (item: ProfileFavoriteItem) => void;
   isSelected?: boolean;
-  isOwner?: boolean;
 }) {
   const isStudio = item.targetType === "studio";
   const resolvedStudio = isStudio
@@ -677,7 +655,7 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
       type="button"
       onClick={handleClick}
       className={cn(
-        "group relative flex w-[108px] min-[380px]:w-[122px] sm:w-[138px] md:w-[150px] lg:w-[162px] shrink-0 flex-col min-w-0 text-left outline-none cursor-pointer select-none [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:duration-100 [@media(hover:hover)_and_(pointer:fine)]:ease-out [@media(hover:hover)_and_(pointer:fine)]:active:scale-[0.98]",
+        "group relative flex w-[80px] min-[380px]:w-[88px] sm:w-[102px] md:w-[112px] lg:w-[122px] shrink-0 flex-col min-w-0 text-left outline-none cursor-pointer select-none [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:duration-100 [@media(hover:hover)_and_(pointer:fine)]:ease-out [@media(hover:hover)_and_(pointer:fine)]:active:scale-[0.98]",
         isSelected && "ring-2 ring-purple-500",
       )}
     >
@@ -705,12 +683,12 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
           src={resolvedStudio ? resolvedStudio.src : coverAttrs ? coverAttrs.src : null}
           sizes={
             coverAttrs
-              ? "(min-width: 1024px) 162px, (min-width: 768px) 150px, (min-width: 640px) 138px, (min-width: 380px) 122px, 108px"
+              ? "(min-width: 1024px) 122px, (min-width: 768px) 112px, (min-width: 640px) 102px, (min-width: 380px) 88px, 80px"
               : undefined
           }
           fallbackSrc={resolvedFallback}
-          width={162}
-          height={243}
+          width={122}
+          height={183}
           alt=""
           loading="lazy"
           decoding="async"
@@ -721,7 +699,7 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
             resolvedStudio
               ? resolvedStudio.isOfficialHosted
                 ? "aspect-square w-full max-w-[85%] rounded-lg object-cover [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
-                : "size-full object-contain p-4 [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
+                : "size-full object-contain p-2.5 [@media(hover:hover)_and_(pointer:fine)]:scale-[0.94] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.97]"
               : "size-full object-cover object-center [@media(hover:hover)_and_(pointer:fine)]:scale-[0.95] [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-[0.98] [@media(hover:hover)_and_(pointer:fine)]:group-active:scale-[0.96]",
           )}
         />
@@ -731,25 +709,18 @@ const FavoriteCarouselCard = React.memo(function FavoriteCarouselCard({
           aria-hidden="true"
           className="hidden [@media(hover:hover)_and_(pointer:fine)]:block pointer-events-none absolute inset-0 rounded-none shadow-[0_0_20px_rgba(168,85,247,0.35)] opacity-0 transition-opacity duration-200 ease-out group-hover:opacity-100 group-active:opacity-100"
         />
-
-        {/* Indicador sutil de favorito no topo direito (exibido apenas para o proprietário) */}
-        {isOwner && (
-          <div className="absolute top-1.5 right-1.5 flex size-5.5 items-center justify-center rounded-none bg-[#0c0a18]/90 border border-rose-500/30 text-rose-500 shadow-sm [@media(hover:hover)_and_(pointer:fine)]:transition-transform [@media(hover:hover)_and_(pointer:fine)]:duration-200 [@media(hover:hover)_and_(pointer:fine)]:ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105">
-            <Heart className="size-3 fill-rose-500 text-rose-500" />
-          </div>
-        )}
       </div>
 
       {/* Informações estritamente FORA do pôster: Título e Subtítulo */}
-      <div className="mt-2 flex flex-col px-0.5 min-w-0">
+      <div className="mt-1.5 flex flex-col px-0.5 min-w-0">
         <h4
-          className="truncate text-xs sm:text-sm font-medium text-zinc-100 [@media(hover:hover)_and_(pointer:fine)]:transition-colors [@media(hover:hover)_and_(pointer:fine)]:duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 [@media(hover:hover)_and_(pointer:fine)]:group-active:text-purple-200"
+          className="truncate text-[11px] sm:text-xs font-medium leading-tight text-zinc-100 [@media(hover:hover)_and_(pointer:fine)]:transition-colors [@media(hover:hover)_and_(pointer:fine)]:duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 [@media(hover:hover)_and_(pointer:fine)]:group-active:text-purple-200"
           title={item.title}
         >
           {item.title}
         </h4>
         {cardSubtitle && (
-          <p className="mt-0.5 truncate text-[10.5px] sm:text-xs text-zinc-400">
+          <p className="mt-0.5 truncate text-[10px] sm:text-[11px] leading-tight text-zinc-400">
             {cardSubtitle}
           </p>
         )}

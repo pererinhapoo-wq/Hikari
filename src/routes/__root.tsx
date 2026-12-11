@@ -23,12 +23,18 @@ import {
 
 import appCss from "../styles.css?url";
 
-const fetchRootSessionUser = createServerFn({ method: "GET" }).handler(
-  async (): Promise<AppUser | null> => {
-    const { resolveCurrentRootSessionUser } = await import(
-      "@/lib/ssr-root-session.server"
-    );
-    return resolveCurrentRootSessionUser();
+const fetchRootSessionState = createServerFn({ method: "GET" }).handler(
+  async (): Promise<{ sessionUser: AppUser | null; isSignedOut: boolean }> => {
+    const [{ resolveCurrentRootSessionUser }, { getRequestHeaders }, { hasSignedOutCookieInHeader }] =
+      await Promise.all([
+        import("@/lib/ssr-root-session.server"),
+        import("@tanstack/react-start/server"),
+        import("@/lib/auth/auth-markers"),
+      ]);
+    const headers = getRequestHeaders();
+    const isSignedOut = hasSignedOutCookieInHeader(headers.get("cookie"));
+    const sessionUser = isSignedOut ? null : await resolveCurrentRootSessionUser();
+    return { sessionUser, isSignedOut };
   },
 );
 
@@ -59,15 +65,16 @@ export const Route = createRootRoute({
   shouldReload: false,
   loader: async () => {
     let rootSessionFailed = false;
-    const [sessionUser, publicSettings] = await Promise.all([
-      fetchRootSessionUser().catch(() => {
+    const [sessionState, publicSettings] = await Promise.all([
+      fetchRootSessionState().catch(() => {
         rootSessionFailed = true;
-        return null;
+        return { sessionUser: null, isSignedOut: false };
       }),
       getPublicSettings(),
     ]);
+    const { sessionUser, isSignedOut } = sessionState;
     if (typeof window === "undefined") {
-      if (rootSessionFailed || sessionUser !== null) {
+      if (rootSessionFailed || sessionUser !== null || isSignedOut) {
         await markSsrPrivateOnServer();
       } else {
         await markSsrRootAnonymousOnServer();
@@ -75,6 +82,7 @@ export const Route = createRootRoute({
     }
     return {
       sessionUser,
+      isSignedOut,
       publicSettings,
     };
   },
@@ -197,7 +205,10 @@ function RootDocument() {
       <body style={{ backgroundColor: "inherit", color: "inherit" }}>
         <PreviewHostBridge />
 
-        <AuthProvider initialSessionUser={loaderData?.sessionUser ?? null}>
+        <AuthProvider
+          initialSessionUser={loaderData?.sessionUser ?? null}
+          initialSignedOut={loaderData?.isSignedOut ?? false}
+        >
           <PublicSettingsProvider initialSettings={loaderData?.publicSettings ?? null}>
             <Shell />
           </PublicSettingsProvider>

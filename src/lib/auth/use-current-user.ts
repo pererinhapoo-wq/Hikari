@@ -1,4 +1,9 @@
 import { createContext, useContext, useSyncExternalStore } from "react";
+import {
+  PREVIEW_ADMIN_EMAIL_STORAGE_KEY,
+  hasSignedOutClientMarker,
+  subscribeAuthMarkerChange,
+} from "./auth-markers";
 import { authClient, authEnabled } from "./client";
 import { getCachedProfileMeta } from "@/lib/profile-client-cache";
 
@@ -22,18 +27,16 @@ export type AppUser = {
  */
 export const InitialSessionUserContext = createContext<AppUser | null>(null);
 
-const subscribeToNothing = () => () => {};
-const getSignedOutSnapshot = (): boolean => {
-  try {
-    return window.sessionStorage.getItem("hikari_signed_out") === "true";
-  } catch {
-    return false;
-  }
-};
-const getSignedOutServerSnapshot = (): boolean => false;
+/**
+ * SSR-synced signed-out marker context so SSR and client hydration agree when
+ * the user recently signed out and reloaded the page.
+ */
+export const InitialSignedOutContext = createContext<boolean>(false);
+
+const getSignedOutSnapshot = (): boolean => hasSignedOutClientMarker();
 const getAdminEmailSnapshot = (): string | null => {
   try {
-    return window.sessionStorage.getItem("hikari_preview_admin_email");
+    return window.sessionStorage.getItem(PREVIEW_ADMIN_EMAIL_STORAGE_KEY);
   } catch {
     return null;
   }
@@ -66,17 +69,18 @@ export type CurrentUserState = {
 
 export function useCurrentUserState(): CurrentUserState {
   const initialSessionUser = useContext(InitialSessionUserContext);
+  const initialSignedOut = useContext(InitialSignedOutContext);
 
   const isSignedOut = useSyncExternalStore(
-    subscribeToNothing,
+    subscribeAuthMarkerChange,
     getSignedOutSnapshot,
-    getSignedOutServerSnapshot,
+    () => initialSignedOut,
   );
 
   if (!authEnabled) {
     // eslint-disable-next-line react-hooks/rules-of-hooks -- authEnabled is constant for the app's lifetime
     const adminEmailOverride = useSyncExternalStore(
-      subscribeToNothing,
+      subscribeAuthMarkerChange,
       getAdminEmailSnapshot,
       getAdminEmailServerSnapshot,
     );

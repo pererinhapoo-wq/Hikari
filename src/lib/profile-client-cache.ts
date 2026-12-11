@@ -300,12 +300,22 @@ export function invalidateAllProfileCaches(): void {
   if (!isBrowser()) return;
   publicProfileBundleCache.clear();
   accountProfileBundleCache.clear();
-  if (knownViewerId) {
-    try {
-      sessionStorage.removeItem(`hikari:profile-meta:${knownViewerId}`);
-    } catch {
-      // ignore
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < sessionStorage.length; i += 1) {
+      const key = sessionStorage.key(i);
+      if (key && key.startsWith("hikari:profile-meta:")) {
+        keysToRemove.push(key);
+      }
     }
+    if (knownViewerId) {
+      keysToRemove.push(`hikari:profile-meta:${knownViewerId}`);
+    }
+    for (const key of keysToRemove) {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // ignore
   }
   clearPersistedAccountEmail();
   profileMetaCache.clear();

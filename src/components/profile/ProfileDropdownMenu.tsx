@@ -104,8 +104,13 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
 
     const cachedMeta = getCachedProfileMeta(user.id);
     if (cachedMeta) {
-      if (cachedMeta.image !== undefined) setCustomAvatar(cachedMeta.image);
-      if (cachedMeta.nick) setCustomNick(cachedMeta.nick);
+      setCustomAvatar(cachedMeta.image ?? null);
+      setCustomNick(cachedMeta.nick ?? null);
+      setImgError(false);
+    } else {
+      setCustomAvatar(user.profileImageUrl ?? null);
+      setCustomNick(user.profileNick ?? null);
+      setImgError(false);
     }
 
     const hasSsrMeta = Boolean(user.profileNick);
