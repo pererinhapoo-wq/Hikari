@@ -9,7 +9,16 @@ import {
   youtubeIdFrom,
 } from "@/lib/utils";
 
-import { seasonLabel } from "@/lib/labels";
+import { seasonLabel, genreLabel } from "@/lib/labels";
+import {
+  DEFAULT_GENRE_LIST,
+  getCuratedGenreEntries,
+  resolveCuratedGenresCatalog,
+  type CuratedGenreMediaRow,
+  type GenreCatalogItem,
+} from "@/lib/genre-catalog-curated";
+
+export type { GenreCatalogItem };
 
 import {
   displayTitle,
@@ -9501,21 +9510,64 @@ export const fetchGenres = createServerFn({
     {
       shouldCache: (genres) =>
         genres.length > 0,
-      fallback: () => [
-        "Action",
-        "Adventure",
-        "Comedy",
-        "Drama",
-        "Fantasy",
-        "Horror",
-        "Mystery",
-        "Romance",
-        "Sci-Fi",
-        "Slice of Life",
-        "Sports",
-        "Supernatural",
-        "Thriller",
-      ],
+      fallback: () => [...DEFAULT_GENRE_LIST],
+    },
+  );
+});
+
+async function fetchCuratedAnimeBatchFromAniList(
+  ids: number[],
+): Promise<CuratedGenreMediaRow[]> {
+  if (ids.length === 0) return [];
+  const res = await anilistGraphQL<{
+    Page?: {
+      media?: CuratedGenreMediaRow[] | null;
+    } | null;
+  }>(
+    `
+    query CuratedGenreMedia($ids: [Int]) {
+      Page(perPage: 50) {
+        media(id_in: $ids, type: ANIME) {
+          id
+          genres
+          bannerImage
+          coverImage {
+            extraLarge
+            large
+          }
+        }
+      }
+    }
+    `,
+    { ids },
+  );
+  return res.Page?.media ?? [];
+}
+
+export const fetchGenresCatalog = createServerFn({
+  method: "GET",
+}).handler(async () => {
+  const key = "genres:catalog:v4";
+
+  return withCache<GenreCatalogItem[]>(
+    key,
+    async () => {
+      const genres = await fetchGenres();
+      return resolveCuratedGenresCatalog(
+        genres,
+        fetchCuratedAnimeBatchFromAniList,
+      );
+    },
+    {
+      shouldCache: (items) => items.length > 0,
+      fallback: () =>
+        DEFAULT_GENRE_LIST.map((genre) => ({
+          genre,
+          label: genreLabel(genre),
+          covers: getCuratedGenreEntries(genre).map(
+            (entry) => entry.fallbackImage,
+          ),
+        })),
     },
   );
 });

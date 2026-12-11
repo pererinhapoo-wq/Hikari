@@ -28,6 +28,8 @@ import {
 import {
   fetchBrowse,
   fetchGenres,
+  fetchGenresCatalog,
+  type GenreCatalogItem,
 } from "@/lib/api";
 
 import {
@@ -247,14 +249,18 @@ export const Route = createFileRoute(
         );
 
       if (!genre) {
-        const genres =
-          await fetchGenres();
+        const [genres, genresCatalog] = await Promise.all([
+          fetchGenres(),
+          fetchGenresCatalog(),
+        ]);
 
         return {
           section:
             "genres" as const,
 
           genres,
+
+          genresCatalog,
 
           result: null,
 
@@ -292,6 +298,9 @@ export const Route = createFileRoute(
 
         genres:
           [] as string[],
+
+        genresCatalog:
+          [] as GenreCatalogItem[],
 
         result,
 
@@ -371,6 +380,9 @@ export const Route = createFileRoute(
 
       genres:
         [] as string[],
+
+      genresCatalog:
+        [] as GenreCatalogItem[],
 
       genre:
         undefined,
@@ -462,9 +474,9 @@ function BrowsePage() {
     year,
     page,
     genres,
+    genresCatalog,
     genre,
-  } =
-    Route.useLoaderData();
+  } = Route.useLoaderData();
 
   const locals =
     useHikariStore(
@@ -480,7 +492,9 @@ function BrowsePage() {
   const lastLoaderPageRef = useRef(page);
   const lastLoaderResultRef = useRef(result);
   const activeQueryKeyRef = useRef(currentQueryKey);
-  activeQueryKeyRef.current = currentQueryKey;
+  useEffect(() => {
+    activeQueryKeyRef.current = currentQueryKey;
+  }, [currentQueryKey]);
   const isLoadingMoreRef = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
@@ -590,6 +604,7 @@ function BrowsePage() {
   ) {
     return (
       <GenresCatalogView
+        genresCatalog={genresCatalog}
         genres={genres}
         onSelectGenre={(item) => {
           void navigate({
