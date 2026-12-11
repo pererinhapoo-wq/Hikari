@@ -1,6 +1,5 @@
 import { memo } from "react";
 import { cn } from "@/lib/utils";
-import { getBadgeUrl } from "@/lib/static-imagekit";
 
 export interface UserBadgesProps {
   badgeH?: boolean;
@@ -30,7 +29,7 @@ export const UserBadges = memo(function UserBadges({
           data-badge="h"
         >
           <img
-            src={getBadgeUrl("h-emblem.webp")}
+            src="/assets/badges/h-emblem.webp"
             alt="H — Reconhecimento Hikari"
             width={24}
             height={24}
@@ -53,7 +52,7 @@ export const UserBadges = memo(function UserBadges({
           data-badge="admin"
         >
           <img
-            src={getBadgeUrl("admin-diamond.webp")}
+            src="/assets/badges/admin-diamond.webp"
             alt="ADMIN — Diamante azul"
             width={24}
             height={24}
@@ -76,7 +75,7 @@ export const UserBadges = memo(function UserBadges({
           data-badge="nexus"
         >
           <img
-            src={getBadgeUrl("nexus-emblem.webp")}
+            src="/assets/badges/nexus-emblem.webp"
             alt="HIKARI NEXUS — Reconhecimento especial"
             width={24}
             height={24}
