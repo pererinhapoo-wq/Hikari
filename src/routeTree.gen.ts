@@ -51,6 +51,7 @@ import { Route as AdminTursoCheckRouteImport } from './routes/admin.turso-check'
 import { Route as AdminUsersRouteImport } from './routes/admin.users'
 import { Route as AnimeIdRouteImport } from './routes/anime.$id'
 import { Route as ApiCommentsRouteImport } from './routes/api/comments'
+import { Route as ApiEpisodeReportRouteImport } from './routes/api/episode-report'
 import { Route as ApiEpisodeSourcesRouteImport } from './routes/api/episode-sources'
 import { Route as ApiHlsRouteImport } from './routes/api/hls'
 import { Route as ApiNotificationsRouteImport } from './routes/api/notifications'
@@ -309,6 +310,11 @@ const AnimeIdRoute = AnimeIdRouteImport.update({
 const ApiCommentsRoute = ApiCommentsRouteImport.update({
   id: '/api/comments',
   path: '/api/comments',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiEpisodeReportRoute = ApiEpisodeReportRouteImport.update({
+  id: '/api/episode-report',
+  path: '/api/episode-report',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiEpisodeSourcesRoute = ApiEpisodeSourcesRouteImport.update({
@@ -605,6 +611,7 @@ export interface FileRoutesByFullPath {
   '/admin/users': typeof AdminUsersRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
+  '/api/episode-report': typeof ApiEpisodeReportRoute
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
   '/api/hls': typeof ApiHlsRoute
   '/api/notifications': typeof ApiNotificationsRoute
@@ -697,6 +704,7 @@ export interface FileRoutesByTo {
   '/admin/users': typeof AdminUsersRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
+  '/api/episode-report': typeof ApiEpisodeReportRoute
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
   '/api/hls': typeof ApiHlsRoute
   '/api/notifications': typeof ApiNotificationsRoute
@@ -791,6 +799,7 @@ export interface FileRoutesById {
   '/admin/users': typeof AdminUsersRoute
   '/anime/$id': typeof AnimeIdRoute
   '/api/comments': typeof ApiCommentsRouteWithChildren
+  '/api/episode-report': typeof ApiEpisodeReportRoute
   '/api/episode-sources': typeof ApiEpisodeSourcesRoute
   '/api/hls': typeof ApiHlsRoute
   '/api/notifications': typeof ApiNotificationsRoute
@@ -886,6 +895,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/anime/$id'
     | '/api/comments'
+    | '/api/episode-report'
     | '/api/episode-sources'
     | '/api/hls'
     | '/api/notifications'
@@ -978,6 +988,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/anime/$id'
     | '/api/comments'
+    | '/api/episode-report'
     | '/api/episode-sources'
     | '/api/hls'
     | '/api/notifications'
@@ -1071,6 +1082,7 @@ export interface FileRouteTypes {
     | '/admin/users'
     | '/anime/$id'
     | '/api/comments'
+    | '/api/episode-report'
     | '/api/episode-sources'
     | '/api/hls'
     | '/api/notifications'
@@ -1151,6 +1163,7 @@ export interface RootRouteChildren {
   TermosRoute: typeof TermosRoute
   AnimeIdRoute: typeof AnimeIdRoute
   ApiCommentsRoute: typeof ApiCommentsRouteWithChildren
+  ApiEpisodeReportRoute: typeof ApiEpisodeReportRoute
   ApiEpisodeSourcesRoute: typeof ApiEpisodeSourcesRoute
   ApiHlsRoute: typeof ApiHlsRoute
   ApiNotificationsRoute: typeof ApiNotificationsRoute
@@ -1491,6 +1504,13 @@ declare module '@tanstack/react-router' {
       path: '/api/comments'
       fullPath: '/api/comments'
       preLoaderRoute: typeof ApiCommentsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/episode-report': {
+      id: '/api/episode-report'
+      path: '/api/episode-report'
+      fullPath: '/api/episode-report'
+      preLoaderRoute: typeof ApiEpisodeReportRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/episode-sources': {
@@ -1925,6 +1945,7 @@ const rootRouteChildren: RootRouteChildren = {
   TermosRoute: TermosRoute,
   AnimeIdRoute: AnimeIdRoute,
   ApiCommentsRoute: ApiCommentsRouteWithChildren,
+  ApiEpisodeReportRoute: ApiEpisodeReportRoute,
   ApiEpisodeSourcesRoute: ApiEpisodeSourcesRoute,
   ApiHlsRoute: ApiHlsRoute,
   ApiNotificationsRoute: ApiNotificationsRoute,

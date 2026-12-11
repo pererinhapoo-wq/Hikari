@@ -3,14 +3,17 @@ import { createServerFn } from "@tanstack/react-start";
 import {
   AlertCircle,
   Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
   Sparkles,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { getResponsiveCoverAttrs } from "@/lib/image-utils";
 import {
   getDayKeySaoPaulo,
   getWeekInfoSaoPaulo,
+  type WeekDayInfo,
 } from "@/lib/calendar-timezone";
 import { HikariImage } from "@/components/ui/hikari-image";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
@@ -22,6 +25,8 @@ import {
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
+import { AnimeCard } from "@/components/anime-card";
+import type { SlimAnime } from "@/lib/types";
 
 /* =========================================================
    TIPOS DE DADOS DO CALENDÁRIO
@@ -211,117 +216,145 @@ export const Route = createFileRoute("/calendar")({
 });
 
 /* =========================================================
-   COMPONENTE DO CARD DE ANIME NO CALENDÁRIO (ALINHAMENTO UNIFORME)
+   COMPONENTE DO TOPO: MOSAICO CINEMATOGRÁFICO DA TEMPORADA
 ========================================================= */
 
-function CalendarAnimeCard({ item }: { item: AiringScheduleItem }) {
-  const title =
-    item.media.title.english?.trim() ||
-    item.media.title.romaji?.trim() ||
-    item.media.title.native?.trim() ||
-    "Anime";
-
-  const cover =
-    item.media.coverImage?.large ||
-    item.media.coverImage?.medium ||
-    item.media.coverImage?.extraLarge ||
-    "";
-  const coverVariant = "card-md";
-  const coverAttrs = getResponsiveCoverAttrs(cover, coverVariant);
-  const targetAnimeParam =
-    item.media.id > 0
-      ? String(item.media.id)
-      : item.media.animeId || String(item.media.id);
-  const isDub = useMemo(
-    () =>
-      isAnimeDubbed({
-        id: item.media.animeId || String(item.media.id),
-        titles: item.media.title,
-        hasEpisode: item.media.hasEpisode,
-        isDubbed: item.media.isDubbed,
-      }),
-    [item.media],
-  );
+function SeasonMosaicBanner({ items }: { items: AiringScheduleItem[] }) {
+  const uniqueAnimeMap = new Map<string, AiringScheduleItem>();
+  for (const item of items) {
+    const canonicalId = item.media.animeId || String(item.media.id);
+    const cover =
+      item.media.coverImage?.large ||
+      item.media.coverImage?.medium ||
+      item.media.coverImage?.extraLarge;
+    if (canonicalId && cover && !uniqueAnimeMap.has(canonicalId)) {
+      uniqueAnimeMap.set(canonicalId, item);
+    }
+  }
+  const mosaicItems = Array.from(uniqueAnimeMap.values()).slice(0, 10);
+  if (mosaicItems.length === 0) return null;
 
   return (
-    <Link
-      to="/anime/$id"
-      params={{ id: targetAnimeParam }}
-      onClick={triggerMonetagSmartLinkOnNavigationClick}
-      className="group relative flex flex-col h-full w-full overflow-hidden rounded-xl border border-purple-500/18 bg-[#0d0c16] p-1.5 transition-all duration-200 hover:border-purple-400/50 hover:bg-[#141022] hover:shadow-[0_8px_24px_rgba(168,85,247,0.2)] active:scale-[0.98] motion-reduce:transition-none motion-reduce:transform-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400/50"
-    >
-      {/* Imagem de Capa */}
-      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-[#08070d] shrink-0">
-        <HikariImage
-          src={cover ? coverAttrs.src : null}
-          srcSet={cover ? coverAttrs.srcSet : undefined}
-          sizes="(min-width: 1024px) 165px, (min-width: 768px) 150px, 130px"
-          fallbackSrc={coverAttrs.fallbackSrc}
-          alt={title}
-          width={140}
-          height={210}
-          fallbackClassName="bg-[#08070d]"
-          className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
-          loading="lazy"
-          decoding="async"
-        />
+    <header className="relative overflow-hidden rounded-3xl border border-purple-500/25 bg-gradient-to-r from-[#141022] via-[#0d0c16] to-[#090812] p-6 sm:p-8 shadow-[0_20px_50px_rgba(0,0,0,0.7)] backdrop-blur-xl">
+      <div className="absolute -right-12 -top-12 size-64 rounded-full bg-purple-500/10 blur-3xl pointer-events-none" />
+      <div className="absolute -left-12 -bottom-12 size-64 rounded-full bg-indigo-500/10 blur-3xl pointer-events-none" />
 
-        {/* Selo DUB */}
-        {isDub && (
-          <div className="absolute top-1 left-1 flex items-center z-10 select-none pointer-events-none">
-            <span
-              data-badge="dub"
-              className="inline-flex items-center justify-center h-4 px-1 rounded bg-emerald-600/95 border border-emerald-300/40 font-outfit text-[8px] font-bold tracking-wider text-white shadow-sm leading-none uppercase"
-            >
-              DUB
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Informações do Anime */}
-      <div className="flex min-w-0 flex-1 flex-col justify-between pt-1.5">
-        <div className="min-w-0 space-y-1">
-          {/* Badge de Episódio com altura fixa */}
-          <div className="flex items-center min-h-[18px]">
-            {typeof item.episode === "number" && item.episode > 0 && (
-              <span className="inline-flex items-center rounded border border-purple-500/30 bg-purple-500/20 px-1.5 py-0.5 font-inter text-[9px] font-semibold text-purple-300 shrink-0 leading-none">
-                Ep. {item.episode}
-              </span>
-            )}
-          </div>
-
-          {/* Título com altura fixa para exatamente duas linhas */}
-          <div className="h-[2.5rem] flex items-start overflow-hidden">
-            <h3
-              className="line-clamp-2 font-outfit text-xs font-semibold text-fg leading-snug transition-colors group-hover:text-purple-300 break-words text-left w-full"
-              title={title}
-            >
-              {title}
-            </h3>
+      <div className="relative z-10 flex flex-col gap-6">
+        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 rounded-xl border border-purple-500/35 bg-purple-500/15 px-3 py-1 font-outfit text-xs font-semibold text-purple-300 shadow-sm backdrop-blur-md">
+              <CalendarIcon className="size-3.5 text-purple-400" />
+              <span>Programação Oficial Hikari</span>
+            </div>
+            <h1 className="font-outfit text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-fg">
+              Agenda de Animes
+            </h1>
+            <p className="font-inter text-xs sm:text-sm text-muted">
+              Acompanhe a agenda semanal de episódios com destaques da temporada atual.
+            </p>
           </div>
         </div>
 
-        {/* Gêneros com região inferior fixa */}
-        <div className="mt-1 border-t border-white/5 pt-1 font-inter text-[9px] text-muted truncate h-[18px] flex items-center text-left">
-          {item.media.genres && item.media.genres.length > 0
-            ? item.media.genres.slice(0, 2).join(" • ")
-            : item.media.format || "Anime"}
+        {/* Mosaico Horizontal Cinemático com gradientes nas bordas */}
+        <div className="relative w-full overflow-hidden rounded-2xl border border-white/10 bg-[#08070d]/80 p-3 sm:p-4 shadow-inner">
+          <div className="absolute inset-y-0 left-0 w-12 bg-gradient-to-r from-[#0d0c16] to-transparent z-10 pointer-events-none" />
+          <div className="absolute inset-y-0 right-0 w-12 bg-gradient-to-l from-[#0d0c16] to-transparent z-10 pointer-events-none" />
+
+          <div className="flex gap-2.5 sm:gap-3.5 overflow-x-auto no-scrollbar py-1 px-2">
+            {mosaicItems.map((item, index) => {
+              const title =
+                item.media.title.english ||
+                item.media.title.romaji ||
+                "Anime";
+              const cover =
+                item.media.coverImage?.large ||
+                item.media.coverImage?.medium ||
+                item.media.coverImage?.extraLarge ||
+                "";
+              const targetId = item.media.animeId || String(item.media.id);
+              return (
+                <Link
+                  key={`${targetId}-${index}`}
+                  to="/anime/$id"
+                  params={{ id: targetId }}
+                  onClick={triggerMonetagSmartLinkOnNavigationClick}
+                  className="group relative flex flex-col w-[90px] sm:w-[110px] md:w-[125px] aspect-[2/3] shrink-0 overflow-hidden rounded-xl border border-purple-500/20 bg-[#08070d] shadow-md transition-transform duration-300 hover:scale-105 hover:border-purple-400/60"
+                >
+                  <HikariImage
+                    src={cover}
+                    alt={title}
+                    width={120}
+                    height={180}
+                    className="size-full object-cover transition-transform duration-500 group-hover:scale-110"
+                    loading="lazy"
+                    decoding="async"
+                  />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-80 group-hover:opacity-90 transition-opacity" />
+                  <div className="absolute inset-x-0 bottom-0 p-1.5 text-center">
+                    <span className="line-clamp-1 font-outfit text-[10px] font-medium text-white/90 group-hover:text-purple-300">
+                      {title}
+                    </span>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
         </div>
       </div>
-    </Link>
+    </header>
   );
 }
 
 /* =========================================================
-   COMPONENTE DO CARROSSEL INDEPENDENTE POR DIA
+   INDICADOR LATERAL DOS DIAS (LINHA VERTICAL COM PULSAÇÃO)
+========================================================= */
+
+function SideDayIndicatorRail({ days }: { days: WeekDayInfo[] }) {
+  return (
+    <aside aria-label="Indicador dos dias da semana" className="hidden lg:flex flex-col shrink-0 w-28 pr-4 sticky top-24 self-start">
+      <div className="flex flex-col gap-3 rounded-2xl border border-purple-500/20 bg-[#0d0c16]/80 p-3.5 backdrop-blur-md shadow-lg">
+        <span className="font-outfit text-[10px] font-bold uppercase tracking-wider text-purple-300 text-center pb-2 border-b border-white/10">
+          Semana
+        </span>
+        <div className="relative flex flex-col gap-2">
+          {/* Linha vertical discreta */}
+          <div className="absolute left-[7px] top-2 bottom-2 w-0.5 bg-purple-500/15 pointer-events-none" />
+
+          {days.map((day) => (
+            <div
+              key={day.dateKey}
+              className={`relative flex items-center justify-between px-2.5 py-2 rounded-xl transition-colors ${
+                day.isToday
+                  ? "bg-purple-500/15 border border-purple-500/40 text-fg shadow-sm"
+                  : "text-muted hover:text-fg"
+              }`}
+            >
+              <span className="font-outfit text-xs font-bold tracking-wider">
+                {day.shortName.toUpperCase()}
+              </span>
+              <div className="flex items-center justify-center size-3 relative z-10">
+                {day.isToday && (
+                  <span className="absolute size-3 rounded-full bg-emerald-500 animate-ping opacity-75" />
+                )}
+                <span className={`size-2 rounded-full ${day.isToday ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)]" : "bg-white/20"}`} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+/* =========================================================
+   COMPONENTE DO CARROSSEL INDEPENDENTE POR DIA (USANDO AnimeCard)
 ========================================================= */
 
 function DayCarouselSection({
   day,
   items,
 }: {
-  day: { dateKey: string; cleanName: string; fullDateStr: string; isToday: boolean };
+  day: WeekDayInfo;
   items: AiringScheduleItem[];
 }) {
   const railRef = useRef<HTMLDivElement>(null);
@@ -371,8 +404,8 @@ function DayCarouselSection({
   };
 
   return (
-    <section className="space-y-2.5">
-      <div className="flex items-center justify-between border-b border-purple-500/20 pb-2 px-0.5">
+    <section className="space-y-3">
+      <div className="flex items-center justify-between border-b border-purple-500/20 pb-2.5 px-0.5">
         <div className="flex items-center gap-2.5 flex-wrap">
           <div className="flex items-center gap-2">
             <h2 className="font-outfit text-base sm:text-lg font-bold text-fg capitalize tracking-tight">
@@ -383,8 +416,8 @@ function DayCarouselSection({
             </span>
           </div>
           {day.isToday && (
-            <span className="font-outfit inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-purple-600 to-indigo-600 px-3 py-0.5 text-[10px] font-extrabold text-white uppercase tracking-wider leading-none shadow-md shadow-purple-500/30 animate-pulse">
-              <Sparkles className="size-3 text-purple-200" />
+            <span className="font-outfit inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-600 to-teal-600 px-3 py-0.5 text-[10px] font-extrabold text-white uppercase tracking-wider leading-none shadow-md shadow-emerald-500/30 animate-pulse">
+              <span className="size-2 rounded-full bg-white animate-ping" />
               Hoje
             </span>
           )}
@@ -406,34 +439,52 @@ function DayCarouselSection({
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
           onClickCapture={handleClickCapture}
-          className="rail -mx-4 px-4 sm:-mx-6 sm:px-6 gap-2.5 sm:gap-3.5 md:gap-4 py-2 overscroll-x-contain select-none cursor-grab touch-pan-y"
+          className="rail -mx-4 px-4 sm:-mx-6 sm:px-6 gap-3 sm:gap-4 py-2 overscroll-x-contain select-none cursor-grab touch-pan-y"
         >
-          {items.map((item) => (
-            <div key={item.id} className="w-[130px] sm:w-[150px] md:w-[165px] shrink-0 flex">
-              <CalendarAnimeCard item={item} />
-            </div>
-          ))}
+          {items.map((item) => {
+            const slimAnime: SlimAnime = {
+              id: item.media.animeId || String(item.media.id),
+              anilistId: item.media.id > 0 ? item.media.id : undefined,
+              titles: {
+                romaji: item.media.title.romaji || "",
+                english: item.media.title.english || "",
+                native: item.media.title.native || "",
+              },
+              cover:
+                item.media.coverImage?.large ||
+                item.media.coverImage?.medium ||
+                item.media.coverImage?.extraLarge ||
+                "",
+              banner: item.media.bannerImage || "",
+              synopsis: "",
+              score: null,
+              genres: item.media.genres || [],
+              format: item.media.format || "ANIME",
+              status: item.media.status || "RELEASING",
+              episodesCount: null,
+              season: null,
+              year: null,
+              trailerId: null,
+              hasEpisode: item.media.hasEpisode,
+              isDubbed: item.media.isDubbed,
+              todayEpisode: {
+                number: item.episode,
+                airingAt: item.airingAt,
+              },
+            };
+
+            return (
+              <div key={item.id} className="shrink-0">
+                <AnimeCard anime={slimAnime} size="md" showBookmark={true} />
+              </div>
+            );
+          })}
           <div className="w-1 shrink-0 -ml-1 sm:w-2 sm:-ml-2 pointer-events-none" aria-hidden="true" />
         </div>
       )}
     </section>
   );
 }
-
-/* =========================================================
-   CLIENT-SIDE WEEK CACHE & PREFETCH CONFIG
-========================================================= */
-
-const CLIENT_WEEK_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL
-const MAX_CACHED_WEEKS = 30;
-
-interface CachedWeekEntry {
-  schedules: AiringScheduleItem[];
-  timestamp: number;
-}
-
-const clientWeekCache = new Map<number, CachedWeekEntry>();
-const prefetchingWeeks = new Set<number>();
 
 /* =========================================================
    COMPONENTE PRINCIPAL DO CALENDÁRIO
@@ -444,61 +495,13 @@ function CalendarPage() {
   const navigate = Route.useNavigate();
   const loaderData = Route.useLoaderData();
 
-  const initialSchedules = useMemo(
+  const schedules = useMemo(
     () => loaderData?.schedules ?? [],
     [loaderData?.schedules],
   );
   const initialLoaderError = Boolean(loaderData?.loaderError);
   const weekOffset = loaderData?.weekOffset ?? 0;
   const targetDateKey = loaderData?.targetDateKey ?? getDayKeySaoPaulo(new Date());
-
-  // Store in client-side cache and manage size
-  useEffect(() => {
-    if (initialSchedules.length > 0) {
-      if (clientWeekCache.size >= MAX_CACHED_WEEKS) {
-        const oldestKey = clientWeekCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          clientWeekCache.delete(oldestKey);
-        }
-      }
-      clientWeekCache.set(weekOffset, {
-        schedules: initialSchedules,
-        timestamp: Date.now(),
-      });
-    }
-  }, [weekOffset, initialSchedules]);
-
-  // Background prefetch adjacent weeks (weekOffset - 1 and weekOffset + 1)
-  useEffect(() => {
-    const adjacentOffsets = [weekOffset - 1, weekOffset + 1];
-    for (const adj of adjacentOffsets) {
-      const cached = clientWeekCache.get(adj);
-      const isFresh = cached && Date.now() - cached.timestamp <= CLIENT_WEEK_CACHE_TTL_MS;
-      if (!isFresh && !prefetchingWeeks.has(adj)) {
-        prefetchingWeeks.add(adj);
-        const adjWeekInfo = getWeekInfoSaoPaulo(adj);
-        fetchWeeklyScheduleFn({
-          data: {
-            start: adjWeekInfo.startTimestamp,
-            end: adjWeekInfo.endTimestamp,
-            weekKey: adjWeekInfo.weekKey,
-          },
-        })
-          .then((res) => {
-            if (Array.isArray(res) && res.length > 0) {
-              clientWeekCache.set(adj, {
-                schedules: res,
-                timestamp: Date.now(),
-              });
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            prefetchingWeeks.delete(adj);
-          });
-      }
-    }
-  }, [weekOffset]);
 
   useEffect(() => {
     if (!search.date) {
@@ -511,37 +514,11 @@ function CalendarPage() {
 
   const weekInfo = useMemo(() => getWeekInfoSaoPaulo(weekOffset), [weekOffset]);
 
-  // Resolve active schedules instantly from client cache if available and fresh
-  const activeSchedules = useMemo(() => {
-    const cached = clientWeekCache.get(weekOffset);
-    if (cached && Date.now() - cached.timestamp <= CLIENT_WEEK_CACHE_TTL_MS) {
-      return cached.schedules;
-    }
-    return initialSchedules;
-  }, [weekOffset, initialSchedules]);
-
-  const [schedules, setSchedules] = useState<AiringScheduleItem[]>(activeSchedules);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(
-    initialLoaderError ? "Não foi possível carregar os lançamentos da semana." : null,
-  );
-
-  useEffect(() => {
-    setSchedules(activeSchedules);
-    setLoading(false);
-    setError(
-      initialLoaderError
-        ? "Não foi possível carregar os lançamentos da semana."
-        : null,
-    );
-  }, [activeSchedules, initialLoaderError, weekOffset]);
-
   const lastNavigationRef = useRef<number>(0);
 
   const handleWeekChange = (deltaWeeks: number) => {
     const now = Date.now();
     if (now - lastNavigationRef.current < 120) {
-      // Debounce rapid clicks to prevent thrashing
       return;
     }
     lastNavigationRef.current = now;
@@ -616,84 +593,59 @@ function CalendarPage() {
 
   return (
     <div className="space-y-8 pb-16 font-sans">
-      {/* Cabeçalho Premium com identidade visual exclusiva */}
-      <header className="relative overflow-hidden rounded-3xl border border-purple-500/25 bg-gradient-to-r from-[#141022] via-[#0d0c16] to-[#090812] p-6 sm:p-8 shadow-[0_20px_50px_rgba(0,0,0,0.7)] backdrop-blur-xl">
-        <div className="absolute -right-12 -top-12 size-64 rounded-full bg-purple-500/10 blur-3xl pointer-events-none" />
-        <div className="absolute -left-12 -bottom-12 size-64 rounded-full bg-indigo-500/10 blur-3xl pointer-events-none" />
-        
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center md:justify-between gap-5">
-          <div className="space-y-2">
-            <div className="inline-flex items-center gap-2 rounded-xl border border-purple-500/35 bg-purple-500/15 px-3 py-1 font-outfit text-xs font-semibold text-purple-300 shadow-sm backdrop-blur-md">
-              <CalendarIcon className="size-3.5 text-purple-400" />
-              <span>Programação Oficial Hikari</span>
-            </div>
-            <h1 className="font-outfit text-2xl sm:text-3xl md:text-4xl font-extrabold tracking-tight text-fg">
-              Calendário de Lançamentos
-            </h1>
-            <p className="font-inter text-xs sm:text-sm text-muted">
-              Acompanhe a agenda semanal de episódios atualizada em tempo real.
-            </p>
-          </div>
+      {/* Topo com Mosaico Cinemático de Animes da Temporada */}
+      <SeasonMosaicBanner items={visibleSchedules} />
 
-          <div className="flex items-center gap-2 self-start md:self-auto bg-[#08070d]/70 border border-purple-500/20 rounded-2xl p-1.5 backdrop-blur-md shadow-inner">
-            <button
-              type="button"
-              onClick={() => handleWeekChange(-1)}
-              className="font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
-            >
-              Semana Anterior
-            </button>
-            {weekOffset !== 0 && (
-              <button
-                type="button"
-                onClick={handleToday}
-                className="font-outfit px-3 py-2 rounded-xl bg-purple-500 text-white hover:bg-purple-600 text-xs font-semibold transition-colors shadow-md shadow-purple-500/25"
-              >
-                Hoje
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => handleWeekChange(1)}
-              className="font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
-            >
-              Próxima Semana
-            </button>
-          </div>
+      {/* Controles de Navegação entre Semanas */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 px-1">
+        <div className="flex items-center gap-2 text-xs text-muted">
+          <span className="font-inter font-medium">
+            Período: <strong className="font-outfit text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
+          </span>
+          <span className="text-white/20">•</span>
+          <span className="font-inter tabular-nums text-purple-300 font-medium">
+            {initialLoaderError ? "Erro ao carregar" : `${totalWeekEpisodes} lançamentos programados`}
+          </span>
         </div>
-      </header>
 
-      {/* Período e Resumo */}
-      <div className="flex items-center justify-between px-1 text-xs text-muted">
-        <span className="font-inter font-medium">
-          Período: <strong className="font-outfit text-fg font-semibold">Semana de {weekInfo.weekRangeLabel}</strong>
-        </span>
-        <span className="font-inter tabular-nums text-purple-300 font-medium">
-          {loading ? "Carregando..." : `${totalWeekEpisodes} lançamentos programados`}
-        </span>
+        <div className="flex items-center gap-2 bg-[#08070d]/70 border border-purple-500/20 rounded-2xl p-1.5 backdrop-blur-md shadow-inner self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={() => handleWeekChange(-1)}
+            className="inline-flex items-center gap-1.5 font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
+            title="Semana anterior"
+          >
+            <ChevronLeft className="size-4" />
+            <span>Anterior</span>
+          </button>
+          {weekOffset !== 0 && (
+            <button
+              type="button"
+              onClick={handleToday}
+              className="inline-flex items-center gap-1.5 font-outfit px-3 py-2 rounded-xl bg-purple-500 text-white hover:bg-purple-600 text-xs font-semibold transition-colors shadow-md shadow-purple-500/25"
+              title="Ir para hoje"
+            >
+              <CalendarIcon className="size-3.5" />
+              <span>Hoje</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => handleWeekChange(1)}
+            className="inline-flex items-center gap-1.5 font-outfit px-3 py-2 rounded-xl bg-white/5 hover:bg-purple-500/20 hover:text-purple-200 text-xs font-semibold text-muted transition-colors"
+            title="Próxima semana"
+          >
+            <span>Próxima</span>
+            <ChevronRight className="size-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Estados */}
-      {loading && (
-        <div className="space-y-6">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <div key={i} className="space-y-3">
-              <div className="h-6 w-48 animate-pulse rounded bg-white/10" />
-              <div className="flex gap-3 overflow-hidden">
-                {Array.from({ length: 4 }).map((_, j) => (
-                  <div key={j} className="w-[150px] shrink-0 h-60 animate-pulse rounded-xl bg-white/10" />
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {!loading && error && (
+      {initialLoaderError && (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-red-500/30 bg-red-500/10 p-8 text-center">
           <AlertCircle className="size-10 text-red-400" />
           <p className="mt-3 font-outfit text-base font-semibold text-red-200">
-            {error}
+            Não foi possível carregar os lançamentos da semana.
           </p>
           <button
             type="button"
@@ -708,18 +660,24 @@ function CalendarPage() {
         </div>
       )}
 
-      {!loading && !error && (
-        <div className="space-y-8">
-          {weekInfo.days.map((day) => {
-            const dayEpisodes = episodesByDay.get(day.dateKey) || [];
-            return (
-              <DayCarouselSection
-                key={day.dateKey}
-                day={day}
-                items={dayEpisodes}
-              />
-            );
-          })}
+      {!initialLoaderError && (
+        <div className="flex gap-8 items-start">
+          {/* Rail lateral esquerda de indicação dos dias */}
+          <SideDayIndicatorRail days={weekInfo.days} />
+
+          {/* Conteúdo principal dos carrosséis por dia */}
+          <div className="flex-1 min-w-0 space-y-8">
+            {weekInfo.days.map((day) => {
+              const dayEpisodes = episodesByDay.get(day.dateKey) || [];
+              return (
+                <DayCarouselSection
+                  key={day.dateKey}
+                  day={day}
+                  items={dayEpisodes}
+                />
+              );
+            })}
+          </div>
         </div>
       )}
     </div>
