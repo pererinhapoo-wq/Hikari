@@ -312,7 +312,11 @@ export async function handlePostEpisodeReport(
       );
     }
 
-    console.error("[api/episode-report] Erro ao registrar relato:", err);
+    console.error("[api/episode-report] Erro técnico ao registrar relato:", {
+      message: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+      error: err,
+    });
     return Response.json(
       {
         ok: false,
