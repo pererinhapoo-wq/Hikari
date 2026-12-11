@@ -26,6 +26,7 @@ import { clearAllRouterCache, invalidateAllPrivateAndAuthRouterState } from "@/l
 import { setKnownViewerId, invalidateAllProfileCaches } from "@/lib/profile-client-cache";
 import { useHikariStore } from "@/lib/store";
 import { cn } from "@/lib/utils";
+import { AuthCollageBackground } from "@/components/auth/AuthCollageBackground";
 
 export type AuthMenuMode = "login" | "register" | "forgot";
 
@@ -610,19 +611,22 @@ export function LoginMenu({
       aria-labelledby={`${baseId}-title`}
       className={cn(
         "relative w-full max-w-[432px] overflow-hidden rounded-2xl sm:rounded-3xl",
-        "border border-[#a855f7]/22 bg-[#0d0b16]/[0.98] text-[#f4f4f1]",
-        "shadow-[0_28px_80px_-16px_rgba(0,0,0,0.92),0_0_0_1px_rgba(255,255,255,0.03)_inset]",
+        "border border-[#a855f7]/28 bg-[#090711] text-[#f4f4f1]",
+        "shadow-[0_28px_80px_-16px_rgba(0,0,0,0.92),0_0_0_1px_rgba(255,255,255,0.04)_inset]",
         "backdrop-blur-2xl p-4 sm:p-6",
       )}
     >
+      {/* Fundo fixo com colagem de capas de animes + sobreposição escura roxa Hikari */}
+      <AuthCollageBackground />
+
       {/* Aura obsidiana & ametista sutil no topo */}
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-0 top-0 h-40 bg-[radial-gradient(ellipse_80%_70%_at_50%_0%,rgba(168,85,247,0.16),transparent_75%)]"
+        className="pointer-events-none absolute inset-x-0 top-0 z-[1] h-40 bg-[radial-gradient(ellipse_80%_70%_at_50%_0%,rgba(168,85,247,0.18),transparent_75%)]"
       />
       <div
         aria-hidden="true"
-        className="pointer-events-none absolute inset-x-6 top-0 h-px bg-gradient-to-r from-transparent via-[#c084fc]/70 to-transparent"
+        className="pointer-events-none absolute inset-x-6 top-0 z-[1] h-px bg-gradient-to-r from-transparent via-[#c084fc]/70 to-transparent"
       />
 
       {/* Botão fechar (apenas quando callback é fornecido) */}

@@ -96,6 +96,9 @@ let loginMenuModulePromise: Promise<
 function prefetchLoginMenu() {
   if (!loginMenuModulePromise) {
     loginMenuModulePromise = import("@/components/LoginMenu");
+    void import("@/lib/auth/auth-collage").then((mod) => {
+      mod.warmAuthCollageImages();
+    });
   }
   return loginMenuModulePromise;
 }
@@ -745,6 +748,8 @@ export function Shell() {
 
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [visitorMenuOpen, setVisitorMenuOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const drawerPanel = useDrawerPresence(menuOpen, 200);
 
   const [loginModalOpen, setLoginModalOpen] =
     useState(false);
@@ -837,6 +842,7 @@ export function Shell() {
     setNotificationsOpen(false);
     setSearchOpen(false);
     setLoginModalOpen(false);
+    setMenuOpen(false);
   }, [pathname]);
 
   useEffect(() => {
@@ -1705,14 +1711,24 @@ export function Shell() {
           searchOpen ||
           notificationsOpen ||
           notificationsPanel.mounted ||
+          drawerPanel.mounted ||
           profileMenuOpen ||
           visitorMenuOpen
         }
       >
         <div className="relative mx-auto flex h-16 max-w-6xl items-center justify-between gap-1.5 min-[380px]:gap-3 px-3 min-[380px]:px-4 sm:h-[78px] md:h-[84px] lg:h-[90px] sm:px-6">
 
-          {/* LADO ESQUERDO: Sem menu e sem botão */}
-          <div className="flex min-w-0 shrink-0 items-center">
+          {/* LADO ESQUERDO: Menu e navegação */}
+          <div className="flex min-w-0 shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMenuOpen(true)}
+              className="flex md:hidden size-9 sm:size-10 shrink-0 items-center justify-center rounded-full bg-white/[0.04] ring-1 ring-purple-500/30 text-zinc-300 hover:text-white transition-colors"
+              aria-label="Abrir menu de navegação"
+              aria-expanded={menuOpen}
+            >
+              <Menu className="size-4.5 text-purple-300" />
+            </button>
             <ShellDesktopNav
               pathname={resolvedPathname}
               calendarEnabled={settings.modules.calendar}
