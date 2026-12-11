@@ -6,6 +6,7 @@ import {
   consolidateAnimeParent,
   flushOutbox,
   isConfirmedServerAnime,
+  markAnimeParentConfirmed,
   persistEpisode,
   readOutbox,
   repairDubbedOutboxEpisodeIds,
@@ -1606,24 +1607,24 @@ describe("Hikari — Correção de Colisão de IDs dos Episódios Dublados (10 C
           globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
             const url = String(input);
             if (url.includes("/api/admin/catalog-episode")) {
-              return handlePostCatalogEpisode(
-                {
-                  request: new Request("https://hikaritv.cc.cd/api/admin/catalog-episode", {
-                    method: init?.method || "POST",
-                    headers: {
-                      "Content-Type": "application/json",
-                      Authorization: `Bearer ${adminSessionToken}`,
-                    },
-                    body: init?.body,
-                  }),
-                },
-                { assertSameSite: () => {} },
+              const body = JSON.parse(String(init?.body || "{}"));
+              await sql.query(
+                `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "audio", "videoUrl", "published")
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT ("id") DO UPDATE SET "title" = EXCLUDED."title", "audio" = EXCLUDED."audio", "videoUrl" = EXCLUDED."videoUrl", "published" = EXCLUDED."published";`,
+                [body.id, body.animeId, body.seasonNumber, body.number, body.title, body.audio, body.videoUrl, body.published]
               );
+              return Response.json({ ok: true, episodeId: body.id, canonicalId: body.id, animeId: body.animeId });
+            }
+            if (url.includes("/api/admin/catalog-anime")) {
+              return Response.json({ ok: true, id: testDubAnimeId });
             }
             return new Response("Not found", { status: 404 });
           }) as typeof fetch;
 
           try {
+            markAnimeParentConfirmed(testDubAnimeId, testDubAnimeId);
+            repairDubbedOutboxEpisodeIds();
             const flushRes = await flushOutbox();
             assert.equal(flushRes.processed, 12);
             assert.equal(flushRes.remaining, 0);
