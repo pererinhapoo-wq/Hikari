@@ -148,9 +148,15 @@ function sanitizeVideoUrl(url?: string | null): string | null {
   return sanitizePlayableVideoUrl(url);
 }
 
+export interface CatalogEpisodePostDeps {
+  assertSameSite?: () => void;
+  commentsSql?: Sql | null;
+  triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
+}
+
 export async function handlePostCatalogEpisode(
   { request }: { request: Request },
-  deps?: { assertSameSite?: () => void; commentsSql?: Sql | null },
+  deps?: CatalogEpisodePostDeps,
 ): Promise<Response> {
   try {
     // 1. Validar same-site
@@ -1161,10 +1167,18 @@ export async function handlePostCatalogEpisode(
       { domain: "sitemap", result: sitemapRes },
     ]);
 
-    if (isTursoCatalogSyncEnabled()) {
-      void import("@/lib/turso-sync.server")
-        .then((m) => m.syncCatalogNeonToTurso().catch(() => {}))
-        .catch(() => {});
+    const triggerPostSync =
+      deps?.triggerTursoSync ??
+      (isTursoCatalogSyncEnabled()
+        ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
+        : undefined);
+    if (triggerPostSync) {
+      await triggerPostSync({
+        trigger: "admin_episode_post",
+        request,
+        animeIds: allInvalidationAliases,
+        episodeIds: [effectiveId],
+      });
     }
 
     // Limpeza pós-commit da miniatura anterior caso tenha sido substituída ou removida
@@ -1228,6 +1242,7 @@ export interface CatalogEpisodeDeleteDeps {
   cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
   del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
   token?: string;
+  triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
 }
 
 export async function handleDeleteCatalogEpisode(
@@ -1379,6 +1394,27 @@ export async function handleDeleteCatalogEpisode(
         { domain: "home_recently_added", result: recentRes },
         { domain: "sitemap", result: sitemapRes },
       ]);
+
+      const triggerDeleteSync =
+        deps?.triggerTursoSync ??
+        (isTursoCatalogSyncEnabled()
+          ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
+          : undefined);
+      if (triggerDeleteSync) {
+        const deleteAnimeIds = [
+          delCanonicalId,
+          targetAnimeId,
+          deleted.animeId,
+          matchedDelAnime?.id,
+          ...delAliases,
+        ].filter((id): id is string => typeof id === "string" && Boolean(id.trim()));
+        await triggerDeleteSync({
+          trigger: "admin_episode_delete",
+          request,
+          animeIds: deleteAnimeIds,
+          deletedEpisodeIds: [episodeId],
+        });
+      }
     }
 
     return Response.json({

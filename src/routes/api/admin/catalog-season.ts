@@ -12,6 +12,7 @@ import {
   mergeEpisodeHistory,
   parseEpisodeHistoryArray,
 } from "@/lib/anime-identity";
+import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
 
 async function resolveSeasonInvalidationAliases(
   sql: Awaited<ReturnType<typeof getSql>>,
@@ -46,90 +47,114 @@ const seasonPostSchema = z.object({
   position: z.number().int().min(0).optional().nullable(),
 });
 
+export interface CatalogSeasonPostDeps {
+  assertSameSite?: () => void;
+  requireAdmin?: typeof requireAdminUser;
+  getSql?: typeof getSql;
+  triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
+}
+
+export async function handlePostCatalogSeason(
+  { request }: { request: Request },
+  deps?: CatalogSeasonPostDeps,
+): Promise<Response> {
+  try {
+    (deps?.assertSameSite ?? assertSameSiteRequest)();
+    const adminId = await (deps?.requireAdmin ?? requireAdminUser)(request);
+
+    let rawBody: unknown;
+    try {
+      rawBody = await request.json();
+    } catch {
+      return Response.json({ error: "JSON inválido." }, { status: 400 });
+    }
+
+    const parsed = seasonPostSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstError = parsed.error.issues[0]?.message || "Dados inválidos.";
+      return Response.json({ error: firstError, details: parsed.error.issues }, { status: 400 });
+    }
+
+    const { animeId, seasonNumber, title, position } = parsed.data;
+    const sql = await (deps?.getSql ?? getSql)();
+    const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
+    const targetAnimeId = lookup.canonicalId ?? animeId;
+
+    const seasonTitle = title?.trim() || `Temporada ${seasonNumber}`;
+    const seasonPos = position ?? seasonNumber - 1;
+
+    await sql.query(
+      `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+       ON CONFLICT ("animeId", "number") DO UPDATE
+       SET
+         "title" = COALESCE(EXCLUDED."title", "catalog_season"."title"),
+         "position" = EXCLUDED."position";`,
+      [targetAnimeId, seasonNumber, seasonTitle, seasonPos],
+    );
+
+    const invalidationAliases = await resolveSeasonInvalidationAliases(sql, targetAnimeId);
+    const epRes = await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
+    const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
+    const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+    const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+    const {
+      invalidateSelectiveCatalogCachesAsync,
+      mergeCacheInvalidationReports,
+    } = await import("@/lib/api");
+    const sitemapRes = await invalidateSitemapCacheAsync();
+    const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
+      "episodes",
+      targetAnimeId,
+      { extraIds: invalidationAliases },
+    );
+    const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+      { domain: "catalog_episodes", result: epRes },
+      { domain: "home_episodes", result: homeEpRes },
+      { domain: "home_recently_added", result: recentRes },
+      { domain: "sitemap", result: sitemapRes },
+    ]);
+
+    const triggerSync =
+      deps?.triggerTursoSync ??
+      (isTursoCatalogSyncEnabled()
+        ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
+        : undefined);
+    if (triggerSync) {
+      await triggerSync({
+        trigger: "admin_season_post",
+        request,
+        animeIds: [targetAnimeId, ...invalidationAliases],
+      });
+    }
+
+    return Response.json({
+      ok: true,
+      animeId: targetAnimeId,
+      seasonNumber,
+      cacheInvalidation,
+      adminId,
+    });
+  } catch (err) {
+    if (err instanceof CrossSiteRequestError) {
+      return Response.json({ error: "Origem cruzada não permitida." }, { status: err.status });
+    }
+    if (err instanceof AdminGuardError) {
+      return Response.json({ error: err.message }, { status: err.status });
+    }
+
+    console.error("[api/admin/catalog-season] Erro ao salvar temporada:", err);
+    return Response.json(
+      { error: "Erro interno ao salvar temporada.", details: String(err) },
+      { status: 500 },
+    );
+  }
+}
+
 export const Route = createFileRoute("/api/admin/catalog-season")({
   server: {
     handlers: {
-      POST: async ({ request }) => {
-        try {
-          assertSameSiteRequest();
-          const adminId = await requireAdminUser(request);
-
-          let rawBody: unknown;
-          try {
-            rawBody = await request.json();
-          } catch {
-            return Response.json({ error: "JSON inválido." }, { status: 400 });
-          }
-
-          const parsed = seasonPostSchema.safeParse(rawBody);
-          if (!parsed.success) {
-            const firstError = parsed.error.issues[0]?.message || "Dados inválidos.";
-            return Response.json({ error: firstError, details: parsed.error.issues }, { status: 400 });
-          }
-
-          const { animeId, seasonNumber, title, position } = parsed.data;
-          const sql = await getSql();
-          const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
-          const targetAnimeId = lookup.canonicalId ?? animeId;
-
-          const seasonTitle = title?.trim() || `Temporada ${seasonNumber}`;
-          const seasonPos = position ?? seasonNumber - 1;
-
-          await sql.query(
-            `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
-             VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
-             ON CONFLICT ("animeId", "number") DO UPDATE
-             SET
-               "title" = COALESCE(EXCLUDED."title", "catalog_season"."title"),
-               "position" = EXCLUDED."position";`,
-            [targetAnimeId, seasonNumber, seasonTitle, seasonPos],
-          );
-
-          const invalidationAliases = await resolveSeasonInvalidationAliases(sql, targetAnimeId);
-          const epRes = await invalidateCatalogEpisodesCacheAsync(animeId, ...invalidationAliases);
-          const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
-          const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
-          const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
-          const {
-            invalidateSelectiveCatalogCachesAsync,
-            mergeCacheInvalidationReports,
-          } = await import("@/lib/api");
-          const sitemapRes = await invalidateSitemapCacheAsync();
-          const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
-            "episodes",
-            targetAnimeId,
-            { extraIds: invalidationAliases },
-          );
-          const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
-            { domain: "catalog_episodes", result: epRes },
-            { domain: "home_episodes", result: homeEpRes },
-            { domain: "home_recently_added", result: recentRes },
-            { domain: "sitemap", result: sitemapRes },
-          ]);
-
-          return Response.json({
-            ok: true,
-            animeId: targetAnimeId,
-            seasonNumber,
-            cacheInvalidation,
-            adminId,
-          });
-        } catch (err) {
-          if (err instanceof CrossSiteRequestError) {
-            return Response.json({ error: "Origem cruzada não permitida." }, { status: err.status });
-          }
-          if (err instanceof AdminGuardError) {
-            return Response.json({ error: err.message }, { status: err.status });
-          }
-
-          console.error("[api/admin/catalog-season] Erro ao salvar temporada:", err);
-          return Response.json(
-            { error: "Erro interno ao salvar temporada.", details: String(err) },
-            { status: 500 },
-          );
-        }
-      },
-
+      POST: ({ request }) => handlePostCatalogSeason({ request }),
       DELETE: ({ request }) => handleDeleteCatalogSeason({ request }),
     },
   },
@@ -151,6 +176,7 @@ export interface CatalogSeasonDeleteDeps {
   ) => Promise<unknown>;
   del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
   token?: string;
+  triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
 }
 
 export async function handleDeleteCatalogSeason(
@@ -323,6 +349,26 @@ export async function handleDeleteCatalogSeason(
       { domain: "home_recently_added", result: recentRes },
       { domain: "sitemap", result: sitemapRes },
     ]);
+
+    if (seasonResult.length > 0 || episodeResult.length > 0) {
+      const triggerSync =
+        deps?.triggerTursoSync ??
+        (isTursoCatalogSyncEnabled()
+          ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
+          : undefined);
+      if (triggerSync) {
+        await triggerSync({
+          trigger: "admin_season_delete",
+          request,
+          animeIds: invalidationAliases,
+          deletedEpisodeIds: deletedEpIds,
+          deletedSeasonRefs:
+            seasonResult.length > 0
+              ? [{ animeId: targetAnimeId, seasonNumber }]
+              : undefined,
+        });
+      }
+    }
 
     return Response.json({
       ok: true,

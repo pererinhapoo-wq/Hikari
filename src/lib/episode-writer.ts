@@ -731,6 +731,30 @@ export interface ReconcileEpisodeMetadata {
   published?: boolean;
   publishedAt?: string | null;
   createdAt?: string | null;
+  thumbnail?: string | null;
+}
+
+function normalizeReconcileThumbnail(
+  raw: string | null | undefined,
+): { hasUpdate: boolean; value: string | null } {
+  if (raw === undefined) {
+    return { hasUpdate: false, value: null };
+  }
+  if (raw === null) {
+    return { hasUpdate: true, value: null };
+  }
+  if (typeof raw !== "string") {
+    return { hasUpdate: false, value: null };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { hasUpdate: true, value: null };
+  }
+  const sanitized = sanitizeEpisodeThumbnailUrl(trimmed);
+  if (!sanitized) {
+    return { hasUpdate: false, value: null };
+  }
+  return { hasUpdate: true, value: sanitized };
 }
 
 export function reconcileLocalEpisode(
@@ -743,37 +767,99 @@ export function reconcileLocalEpisode(
   const cleanOldId = oldId?.trim() || "";
   const cleanCanonicalId = canonicalId?.trim() || cleanOldId;
   const idChanged = Boolean(cleanOldId && cleanCanonicalId && cleanOldId !== cleanCanonicalId);
+  const thumbPatch = normalizeReconcileThumbnail(metadata?.thumbnail);
   const hasMetadata = Boolean(
     metadata &&
       (metadata.published !== undefined ||
         metadata.publishedAt !== undefined ||
-        metadata.createdAt !== undefined),
+        metadata.createdAt !== undefined ||
+        thumbPatch.hasUpdate),
   );
   if (!cleanOldId || (!idChanged && !hasMetadata)) return;
 
-  // 1. Atualizar referências locais no Outbox quando o ID canônico muda
-  if (idChanged) {
+  // 1. Atualizar referências locais e miniatura canônica no Outbox sem criar duplicatas
+  if (idChanged || thumbPatch.hasUpdate) {
     const ops = readOutbox();
     let opsChanged = false;
-    const updatedOps = ops.map((op) => {
-      if (op.animeId === animeId && op.episodeId === cleanOldId) {
-        opsChanged = true;
-        return {
-          ...op,
-          episodeId: cleanCanonicalId,
-          payload: op.payload
-            ? {
-                ...op.payload,
-                id: cleanCanonicalId,
-              }
-            : undefined,
-        };
+    const mappedOps = ops.map((op) => {
+      const matchesTarget =
+        op.animeId === animeId &&
+        (op.episodeId === cleanOldId || op.episodeId === cleanCanonicalId);
+      if (!matchesTarget) {
+        return op;
       }
-      return op;
+
+      const nextEpisodeId =
+        idChanged && op.episodeId === cleanOldId ? cleanCanonicalId : op.episodeId;
+      let nextPayload = op.payload;
+      let opModified = nextEpisodeId !== op.episodeId;
+
+      if (op.payload) {
+        let payloadUpdated = op.payload;
+        if (idChanged && op.payload.id !== nextEpisodeId) {
+          payloadUpdated = {
+            ...payloadUpdated,
+            id: nextEpisodeId,
+          };
+          opModified = true;
+        }
+        if (thumbPatch.hasUpdate && op.type === "upsert") {
+          const shouldSetReplaceThumb =
+            thumbPatch.value === null &&
+            Boolean(payloadUpdated.thumbnail) &&
+            payloadUpdated.replaceThumbnail !== true;
+          if (
+            payloadUpdated.thumbnail !== thumbPatch.value ||
+            shouldSetReplaceThumb
+          ) {
+            payloadUpdated = {
+              ...payloadUpdated,
+              thumbnail: thumbPatch.value,
+              ...(shouldSetReplaceThumb ? { replaceThumbnail: true } : {}),
+            };
+            opModified = true;
+          }
+        }
+        nextPayload = payloadUpdated;
+      }
+
+      if (!opModified) {
+        return op;
+      }
+      opsChanged = true;
+      return {
+        ...op,
+        episodeId: nextEpisodeId,
+        payload: nextPayload,
+      };
     });
 
+    let finalOps = mappedOps;
+    if (idChanged) {
+      const seenTargetIndices = new Map<string, number>();
+      const deduped: OutboxOperation[] = [];
+      for (const op of mappedOps) {
+        if (op.animeId === animeId && op.episodeId === cleanCanonicalId) {
+          const key = `${op.animeId}\u0000${op.episodeId}`;
+          const prevIdx = seenTargetIndices.get(key);
+          if (prevIdx !== undefined) {
+            const prev = deduped[prevIdx];
+            const keepCurrent = op.createdAt >= prev.createdAt;
+            if (keepCurrent) {
+              deduped[prevIdx] = op;
+            }
+            opsChanged = true;
+            continue;
+          }
+          seenTargetIndices.set(key, deduped.length);
+        }
+        deduped.push(op);
+      }
+      finalOps = deduped;
+    }
+
     if (opsChanged) {
-      writeOutbox(updatedOps);
+      writeOutbox(finalOps);
     }
   }
 
@@ -789,41 +875,82 @@ export function reconcileLocalEpisode(
 
         const updatedSeasons = anime.seasons.map((season) => {
           if (season.number !== seasonNumber) return season;
+          const mappedEpisodes = season.episodes.map((ep) => {
+            if (ep.id !== cleanOldId && ep.id !== cleanCanonicalId) {
+              return ep;
+            }
+            const nextId = idChanged && ep.id === cleanOldId ? cleanCanonicalId : ep.id;
+            const nextPublished =
+              metadata?.published !== undefined ? metadata.published : ep.published;
+            const nextPublishedAt =
+              metadata?.published === false && metadata?.publishedAt === undefined
+                ? null
+                : metadata?.publishedAt !== undefined
+                  ? metadata.publishedAt
+                  : ep.publishedAt;
+            const nextCreatedAt =
+              metadata?.createdAt !== undefined ? metadata.createdAt : ep.createdAt;
+            const nextThumbnail = thumbPatch.hasUpdate
+              ? thumbPatch.value === null
+                ? undefined
+                : thumbPatch.value
+              : ep.thumbnail;
+
+            if (
+              nextId !== ep.id ||
+              nextPublished !== ep.published ||
+              nextPublishedAt !== ep.publishedAt ||
+              nextCreatedAt !== ep.createdAt ||
+              nextThumbnail !== ep.thumbnail
+            ) {
+              epChanged = true;
+              const nextEp: Episode = {
+                ...ep,
+                id: nextId,
+                ...(nextPublished !== undefined ? { published: nextPublished } : {}),
+                ...(nextPublishedAt !== undefined ? { publishedAt: nextPublishedAt } : {}),
+                ...(nextCreatedAt !== undefined ? { createdAt: nextCreatedAt } : {}),
+              };
+              if (thumbPatch.hasUpdate) {
+                nextEp.thumbnail = nextThumbnail;
+              }
+              return nextEp;
+            }
+            return ep;
+          });
+
+          if (!idChanged) {
+            return {
+              ...season,
+              episodes: mappedEpisodes,
+            };
+          }
+
+          const dedupedEpisodes: Episode[] = [];
+          const seenCanonicalIdx = new Map<string, number>();
+          for (const ep of mappedEpisodes) {
+            if (ep.id === cleanCanonicalId) {
+              const existingIdx = seenCanonicalIdx.get(ep.id);
+              if (existingIdx !== undefined) {
+                const prev = dedupedEpisodes[existingIdx];
+                dedupedEpisodes[existingIdx] = {
+                  ...prev,
+                  ...ep,
+                  thumbnail: thumbPatch.hasUpdate
+                    ? ep.thumbnail
+                    : ep.thumbnail ?? prev.thumbnail,
+                };
+                epChanged = true;
+                continue;
+              }
+              seenCanonicalIdx.set(ep.id, dedupedEpisodes.length);
+            }
+            dedupedEpisodes.push(ep);
+          }
+
           return {
             ...season,
-            episodes: season.episodes.map((ep) => {
-              if (ep.id !== cleanOldId && ep.id !== cleanCanonicalId) {
-                return ep;
-              }
-              const nextId = idChanged && ep.id === cleanOldId ? cleanCanonicalId : ep.id;
-              const nextPublished =
-                metadata?.published !== undefined ? metadata.published : ep.published;
-              const nextPublishedAt =
-                metadata?.published === false && metadata?.publishedAt === undefined
-                  ? null
-                  : metadata?.publishedAt !== undefined
-                    ? metadata.publishedAt
-                    : ep.publishedAt;
-              const nextCreatedAt =
-                metadata?.createdAt !== undefined ? metadata.createdAt : ep.createdAt;
-
-              if (
-                nextId !== ep.id ||
-                nextPublished !== ep.published ||
-                nextPublishedAt !== ep.publishedAt ||
-                nextCreatedAt !== ep.createdAt
-              ) {
-                epChanged = true;
-                return {
-                  ...ep,
-                  id: nextId,
-                  ...(nextPublished !== undefined ? { published: nextPublished } : {}),
-                  ...(nextPublishedAt !== undefined ? { publishedAt: nextPublishedAt } : {}),
-                  ...(nextCreatedAt !== undefined ? { createdAt: nextCreatedAt } : {}),
-                };
-              }
-              return ep;
-            }),
+            episodes: dedupedEpisodes,
           };
         });
 
@@ -1748,11 +1875,33 @@ export async function flushOutbox(options?: {
           if (json?.createdAt !== undefined) {
             metadata.createdAt = json.createdAt ?? null;
           }
+          if (json?.thumbnail !== undefined) {
+            if (json.thumbnail === null) {
+              metadata.thumbnail = null;
+            } else if (typeof json.thumbnail === "string") {
+              const trimmedThumb = json.thumbnail.trim();
+              if (!trimmedThumb) {
+                metadata.thumbnail = null;
+              } else {
+                const sanitizedThumb = sanitizeEpisodeThumbnailUrl(trimmedThumb);
+                if (sanitizedThumb) {
+                  metadata.thumbnail = sanitizedThumb;
+                }
+              }
+            }
+          } else if (
+            op.type === "upsert" &&
+            op.payload?.replaceThumbnail === true &&
+            op.payload?.thumbnail === null
+          ) {
+            metadata.thumbnail = null;
+          }
           if (
             canonicalId !== op.episodeId ||
             metadata.published !== undefined ||
             metadata.publishedAt !== undefined ||
-            metadata.createdAt !== undefined
+            metadata.createdAt !== undefined ||
+            metadata.thumbnail !== undefined
           ) {
             reconcileLocalEpisode(
               op.animeId,
@@ -2237,10 +2386,14 @@ export async function persistEpisode(
           canonicalId = j.episodeId || j.canonicalId;
         }
         if (j?.thumbnail !== undefined) {
-          serverThumbnail =
-            j.thumbnail === null
-              ? null
-              : sanitizeEpisodeThumbnailUrl(String(j.thumbnail));
+          if (j.thumbnail === null) {
+            serverThumbnail = null;
+          } else if (typeof j.thumbnail === "string") {
+            const trimmedThumb = j.thumbnail.trim();
+            serverThumbnail = trimmedThumb
+              ? (sanitizeEpisodeThumbnailUrl(trimmedThumb) ?? undefined)
+              : null;
+          }
         }
         if (typeof j?.published === "boolean") {
           serverPublished = j.published;
@@ -2272,8 +2425,17 @@ export async function persistEpisode(
         // ignore
       }
 
+      const effectiveServerThumbnail =
+        serverThumbnail !== undefined
+          ? serverThumbnail
+          : shouldReplaceThumbnail && basePayload.thumbnail === null
+            ? null
+            : undefined;
+
       const reconciledMetadata: ReconcileEpisodeMetadata | undefined =
-        serverPublishedAt !== undefined || serverCreatedAt !== undefined
+        serverPublishedAt !== undefined ||
+        serverCreatedAt !== undefined ||
+        effectiveServerThumbnail !== undefined
           ? {
               published: serverPublished,
               ...(serverPublishedAt !== undefined
@@ -2281,6 +2443,9 @@ export async function persistEpisode(
                 : {}),
               ...(serverCreatedAt !== undefined
                 ? { createdAt: serverCreatedAt }
+                : {}),
+              ...(effectiveServerThumbnail !== undefined
+                ? { thumbnail: effectiveServerThumbnail }
                 : {}),
             }
           : undefined;

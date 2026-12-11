@@ -1091,10 +1091,10 @@ test("5. Incompatible _turso_migrations version fails readiness check", async ()
   const client = createMemoryClient();
   await ensureTursoCatalogSchema({ clientOverride: client });
 
-  // Remover apenas v4 mantém schema v3: válido no modo legacy, incompatível no modo fts5_hybrid
+  // Remover >= v4 mantém schema v3: válido no modo legacy, incompatível no modo fts5_hybrid
   await client.execute(
     `DELETE FROM "_turso_migrations" WHERE "version" >= ?`,
-    [LATEST_TURSO_CATALOG_SCHEMA_VERSION],
+    [4],
   );
 
   const legacyV3Readiness = await verifyTursoCatalogReadiness({
@@ -2538,8 +2538,8 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
     ],
   });
   const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
-  assert.deepEqual(upgradeRes.appliedVersions, [3, 4]);
-  assert.equal(upgradeRes.currentVersion, 4);
+  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5]);
+  assert.equal(upgradeRes.currentVersion, 5);
   const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
   assert.deepEqual(rerunRes.appliedVersions, []);
   assert.equal(rerunRes.alreadyUpToDate, true);

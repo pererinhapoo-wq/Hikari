@@ -55,11 +55,23 @@ const inFlightVisibilityBySource = new Map<
 let visibilityCacheEpoch = 0;
 const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string[]>>();
 
-export function invalidatePublicVisibilityCache(): void {
+export function invalidatePublicVisibilityCache(options?: {
+  sourceScope?: CatalogReadSource;
+}): void {
   visibilityCacheEpoch += 1;
-  bumpSharedPublicVisibilityEpoch();
-  cachedVisibilityContext = null;
-  inFlightVisibilityBySource.clear();
+  if (!options?.sourceScope) {
+    bumpSharedPublicVisibilityEpoch();
+    cachedVisibilityContext = null;
+    inFlightVisibilityBySource.clear();
+  } else {
+    if (getConfiguredCatalogReadSource() === options.sourceScope) {
+      bumpSharedPublicVisibilityEpoch();
+    }
+    if (cachedVisibilityContext?.source === options.sourceScope) {
+      cachedVisibilityContext = null;
+    }
+    inFlightVisibilityBySource.delete(options.sourceScope);
+  }
   emitCacheDiagnostic({
     domain: "visibility",
     event: "invalidation",
@@ -71,7 +83,7 @@ export async function invalidatePublicVisibilityCacheAsync(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: CatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  invalidatePublicVisibilityCache();
+  invalidatePublicVisibilityCache(sourceScope ? { sourceScope } : undefined);
   const activeSource = sourceScope ?? getConfiguredCatalogReadSource();
   return invalidateRedisPublicVisibility(redisOverride, activeSource);
 }

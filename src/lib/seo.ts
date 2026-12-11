@@ -228,16 +228,23 @@ export function invalidateSitemapCache(): void {
 
 export async function invalidateSitemapCacheAsync(
   redisOverride?: import("@/lib/redis").RedisEvalClient | null,
+  sourceScope?: import("@/lib/redis").RedisCatalogReadSource,
 ): Promise<import("@/lib/redis").RedisInvalidationResult> {
-  invalidateSitemapCache();
   if (typeof window !== "undefined") {
+    invalidateSitemapCache();
     return { ok: true, skipped: true };
   }
   try {
     const mod = "@/lib/redis";
-    const { invalidateRedisSitemap } = await import(/* @vite-ignore */ mod);
-    return await invalidateRedisSitemap(redisOverride);
+    const { invalidateRedisSitemap, getActiveRedisCatalogSource } = await import(
+      /* @vite-ignore */ mod
+    );
+    if (!sourceScope || getActiveRedisCatalogSource() === sourceScope) {
+      invalidateSitemapCache();
+    }
+    return await invalidateRedisSitemap(redisOverride, sourceScope);
   } catch (err) {
+    invalidateSitemapCache();
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }

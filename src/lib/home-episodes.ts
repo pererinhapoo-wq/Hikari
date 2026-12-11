@@ -97,8 +97,20 @@ const clientHomeEpisodesCache = new Map<string, HomeEpisodesCacheEntry>();
 const clientHomeEpisodesInFlight = new Map<string, Promise<HomeEpisodesResult>>();
 let homePublicEpisodesCacheEpoch = 0;
 
-export function invalidateHomePublicEpisodesLocalCache(): void {
+export function invalidateHomePublicEpisodesLocalCache(options?: {
+  sourceScope?: RedisCatalogReadSource;
+}): void {
   homePublicEpisodesCacheEpoch += 1;
+  if (options?.sourceScope) {
+    const prefix = `${options.sourceScope}:`;
+    for (const k of clientHomeEpisodesCache.keys()) {
+      if (k.startsWith(prefix)) clientHomeEpisodesCache.delete(k);
+    }
+    for (const k of clientHomeEpisodesInFlight.keys()) {
+      if (k.startsWith(prefix)) clientHomeEpisodesInFlight.delete(k);
+    }
+    return;
+  }
   clientHomeEpisodesCache.clear();
   clientHomeEpisodesInFlight.clear();
 }
@@ -107,14 +119,23 @@ export function invalidateHomePublicEpisodesCache(
   sourceScope?: RedisCatalogReadSource,
 ): void {
   const activeSource = sourceScope ?? getActiveRedisCatalogSource();
-  invalidateHomePublicEpisodesLocalCache();
+  invalidateHomePublicEpisodesLocalCache(
+    sourceScope ? { sourceScope } : undefined,
+  );
   void invalidateRedisHomePublicEpisodes(undefined, activeSource).catch(() => {});
-  invalidatePublicCatalogEpisodesCache(undefined, activeSource);
+  invalidatePublicCatalogEpisodesCache(undefined, sourceScope);
   import("@/lib/home-hero.server")
-    .then((m) => m.invalidateHomeHeroCache())
+    .then((m) =>
+      m.invalidateHomeHeroCache(sourceScope ? { sourceScope } : undefined),
+    )
     .catch(() => {});
   import("@/lib/home-trending.server")
-    .then((m) => m.invalidateHomeTrendingCache({ skipHero: true }))
+    .then((m) =>
+      m.invalidateHomeTrendingCache({
+        skipHero: true,
+        ...(sourceScope ? { sourceScope } : {}),
+      }),
+    )
     .catch(() => {});
 }
 
@@ -124,26 +145,42 @@ export async function invalidateHomePublicEpisodesCacheAsync(options?: {
   sourceScope?: RedisCatalogReadSource;
 }): Promise<RedisInvalidationResult> {
   const activeSource = options?.sourceScope ?? getActiveRedisCatalogSource();
-  invalidateHomePublicEpisodesLocalCache();
+  invalidateHomePublicEpisodesLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
 
-  const [homeRes] = await Promise.all([
+  const settled = await Promise.allSettled([
     invalidateRedisHomePublicEpisodes(options?.redisOverride, activeSource),
-    invalidatePublicCatalogEpisodesCacheAsync(options?.redisOverride, activeSource),
+    invalidatePublicCatalogEpisodesCacheAsync(
+      options?.redisOverride,
+      options?.sourceScope,
+    ),
     ...(options?.skipHeroAndTrending
       ? []
       : [
           import("@/lib/home-hero.server").then((m) =>
-            m.invalidateHomeHeroCacheAsync(options?.redisOverride),
+            m.invalidateHomeHeroCacheAsync(options?.redisOverride, {
+              sourceScope: options?.sourceScope,
+            }),
           ),
           import("@/lib/home-trending.server").then((m) =>
             m.invalidateHomeTrendingCacheAsync(options?.redisOverride, {
               skipHero: true,
+              sourceScope: options?.sourceScope,
             }),
           ),
         ]),
   ]);
 
-  return homeRes;
+  const errors: string[] = [];
+  for (const r of settled) {
+    if (r.status === "rejected") {
+      errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+    } else if (r.value && !r.value.ok) {
+      errors.push(r.value.error || "Falha ao invalidar home_episodes");
+    }
+  }
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
 }
 
 function filterHomeEpisodeRows(

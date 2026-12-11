@@ -32,6 +32,8 @@ import {
 } from "@/lib/turso-schema.server";
 
 export const TURSO_SYNC_LOCK_KEY = "hikari:lock:turso-catalog-sync:v1";
+export const TURSO_SYNC_PENDING_RECOVERY_KEY = "hikari:turso:sync:pending-recovery:v1";
+export const TURSO_SYNC_PENDING_RECOVERY_TTL_SECONDS = 86_400;
 export const TURSO_SYNC_LOCK_TTL_SECONDS = 60;
 export const TURSO_SYNC_DEFAULT_BATCH_SIZE = 100;
 export const TURSO_SYNC_MAX_BATCH_SIZE = 500;
@@ -136,7 +138,37 @@ export type TursoSyncBlockReason =
   | "turso_unconfigured"
   | "redis_lock_unavailable"
   | "lock_already_held"
-  | "lock_lost";
+  | "lock_lost"
+  | "staging_profile_forbidden";
+
+export interface TursoSyncCacheInvalidationReport {
+  ok: boolean;
+  skipped?: boolean;
+  sourceScope: "turso";
+  animeIdsInvalidated: string[];
+  failedDomains: string[];
+  errors: string[];
+}
+
+export interface TursoSyncDeleteHints {
+  episodeIds?: string[];
+  seasonRefs?: Array<{ animeId: string; seasonNumber: number }>;
+  animeIds?: string[];
+}
+
+export interface TursoSyncPendingRecoveryState {
+  pending: true;
+  trigger: string;
+  reason: string;
+  animeIds: string[];
+  episodeIds: string[];
+  deletedEpisodeIds: string[];
+  deletedSeasonRefs?: Array<{ animeId: string; seasonNumber: number }>;
+  failedDomains?: string[];
+  errors: string[];
+  recordedAt: string;
+  attempts: number;
+}
 
 export interface TursoSyncRunResult {
   ok: boolean;
@@ -157,6 +189,8 @@ export interface TursoSyncRunResult {
   pauseRecommendedMs?: number;
   nextResumeEntity?: TursoSyncEntity | null;
   conservativePresetApplied?: boolean;
+  changedAnimeIds?: string[];
+  cacheInvalidation?: TursoSyncCacheInvalidationReport;
   entities: Record<TursoSyncEntity, TursoSyncEntityReport>;
   errors: string[];
   startedAt: string;
@@ -183,6 +217,7 @@ export interface TursoSyncOptions {
   neonSql?: Sql;
   redisClient?: TursoSyncRedisLike | null;
   cacheInvalidationRedisOverride?: RedisEvalClient | null;
+  deleteHints?: TursoSyncDeleteHints;
   now?: () => number;
   /**
    * Exclusivo para testes automatizados com mocks em memória (nunca exposto via HTTP).
@@ -318,8 +353,252 @@ export function sanitizeSyncError(
   }
 
   return cleaned
+    .replace(/(?:postgres(?:ql)?|redis|rediss|libsql|https?):\/\/[^\s"'`]+@[^\s"'`]+/gi, "[REDACTED_URL]")
     .replace(/(?:postgres(?:ql)?|redis|rediss):\/\/[^\s"'`]+/gi, "[REDACTED_URL]")
     .slice(0, 240);
+}
+
+function sanitizeLogValue(
+  value: unknown,
+  env?: TursoCatalogEnvInput,
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") {
+    return sanitizeSyncError(value, env);
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 25).map((item) => sanitizeLogValue(item, env));
+  }
+  if (value instanceof Error) {
+    return sanitizeSyncError(value, env);
+  }
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lowerKey = k.toLowerCase();
+      if (
+        lowerKey.includes("token") ||
+        lowerKey.includes("secret") ||
+        lowerKey.includes("password") ||
+        lowerKey.includes("authorization") ||
+        lowerKey.includes("databaseurl") ||
+        lowerKey.includes("database_url")
+      ) {
+        out[k] = "[REDACTED]";
+      } else {
+        out[k] = sanitizeLogValue(v, env);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+
+export function emitTursoSyncLog(
+  level: "info" | "warn" | "error",
+  event: string,
+  payload: Record<string, unknown>,
+  env?: TursoCatalogEnvInput,
+): void {
+  try {
+    const entry = {
+      service: "turso-sync",
+      level,
+      event,
+      timestamp: new Date().toISOString(),
+      ...(sanitizeLogValue(payload, env) as Record<string, unknown>),
+    };
+    const serialized = JSON.stringify(entry);
+    if (level === "error") {
+      console.error(serialized);
+    } else if (level === "warn") {
+      console.warn(serialized);
+    } else {
+      console.info(serialized);
+    }
+  } catch {
+    // Nunca quebra fluxo principal por erro de log
+  }
+}
+
+function appendUniqueLimitedStrings(
+  existing: string[] | undefined,
+  incoming: Array<string | undefined | null> | undefined,
+  max = 200,
+): string[] {
+  const out = new Set<string>(
+    (existing ?? []).map((v) => v.trim()).filter(Boolean),
+  );
+  for (const raw of incoming ?? []) {
+    if (typeof raw !== "string") continue;
+    const clean = raw.trim();
+    if (!clean) continue;
+    out.add(clean);
+    if (out.size >= max) break;
+  }
+  return Array.from(out);
+}
+
+function mergeSeasonRefsLimited(
+  existing: Array<{ animeId: string; seasonNumber: number }> | undefined,
+  incoming: Array<{ animeId: string; seasonNumber: number }> | undefined,
+  max = 100,
+): Array<{ animeId: string; seasonNumber: number }> {
+  const map = new Map<string, { animeId: string; seasonNumber: number }>();
+  for (const item of [...(existing ?? []), ...(incoming ?? [])]) {
+    if (!item?.animeId || !Number.isFinite(item.seasonNumber)) continue;
+    const cleanId = item.animeId.trim();
+    const num = Math.trunc(item.seasonNumber);
+    if (!cleanId || num < 1) continue;
+    map.set(`${cleanId}\u0000${num}`, { animeId: cleanId, seasonNumber: num });
+    if (map.size >= max) break;
+  }
+  return Array.from(map.values());
+}
+
+export async function readTursoSyncPendingRecovery(
+  redis?: TursoSyncRedisLike | null,
+): Promise<TursoSyncPendingRecoveryState | null> {
+  const client = resolveSyncRedisClient(redis);
+  if (!client) return null;
+  try {
+    const raw = await client.get(TURSO_SYNC_PENDING_RECOVERY_KEY);
+    if (!raw) return null;
+    const parsed =
+      typeof raw === "string"
+        ? (JSON.parse(raw) as Partial<TursoSyncPendingRecoveryState>)
+        : (raw as Partial<TursoSyncPendingRecoveryState>);
+    if (!parsed || parsed.pending !== true) return null;
+    return {
+      pending: true,
+      trigger: typeof parsed.trigger === "string" ? parsed.trigger : "unknown",
+      reason: typeof parsed.reason === "string" ? parsed.reason : "unknown",
+      animeIds: Array.isArray(parsed.animeIds)
+        ? parsed.animeIds.filter((v): v is string => typeof v === "string")
+        : [],
+      episodeIds: Array.isArray(parsed.episodeIds)
+        ? parsed.episodeIds.filter((v): v is string => typeof v === "string")
+        : [],
+      deletedEpisodeIds: Array.isArray(parsed.deletedEpisodeIds)
+        ? parsed.deletedEpisodeIds.filter((v): v is string => typeof v === "string")
+        : [],
+      ...(Array.isArray(parsed.deletedSeasonRefs) && parsed.deletedSeasonRefs.length > 0
+        ? { deletedSeasonRefs: parsed.deletedSeasonRefs }
+        : {}),
+      ...(Array.isArray(parsed.failedDomains) && parsed.failedDomains.length > 0
+        ? { failedDomains: parsed.failedDomains.filter((v): v is string => typeof v === "string") }
+        : {}),
+      errors: Array.isArray(parsed.errors)
+        ? parsed.errors.filter((v): v is string => typeof v === "string").slice(0, 10)
+        : [],
+      recordedAt:
+        typeof parsed.recordedAt === "string" && parsed.recordedAt
+          ? parsed.recordedAt
+          : new Date().toISOString(),
+      attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function markTursoSyncPendingRecovery(
+  redis: TursoSyncRedisLike | null | undefined,
+  params: {
+    trigger: string;
+    reason: string;
+    animeIds?: Array<string | undefined | null>;
+    episodeIds?: Array<string | undefined | null>;
+    deletedEpisodeIds?: Array<string | undefined | null>;
+    deletedSeasonRefs?: Array<{ animeId: string; seasonNumber: number }>;
+    failedDomains?: string[];
+    errors?: string[];
+    incrementAttempts?: boolean;
+    nowIso?: string;
+    envOverride?: TursoCatalogEnvInput;
+  },
+): Promise<TursoSyncPendingRecoveryState | null> {
+  const client = resolveSyncRedisClient(redis);
+  if (!client) return null;
+  try {
+    const existing = await readTursoSyncPendingRecovery(client);
+    const mergedSeasonRefs = mergeSeasonRefsLimited(
+      existing?.deletedSeasonRefs,
+      params.deletedSeasonRefs,
+    );
+    const mergedFailedDomains = appendUniqueLimitedStrings(
+      existing?.failedDomains,
+      params.failedDomains,
+      50,
+    );
+    const sanitizedErrors = (params.errors ?? [])
+      .map((e) => sanitizeSyncError(e, params.envOverride))
+      .filter(Boolean);
+    const nextState: TursoSyncPendingRecoveryState = {
+      pending: true,
+      trigger: params.trigger || existing?.trigger || "unknown",
+      reason: params.reason || existing?.reason || "unknown",
+      animeIds: appendUniqueLimitedStrings(existing?.animeIds, params.animeIds),
+      episodeIds: appendUniqueLimitedStrings(existing?.episodeIds, params.episodeIds),
+      deletedEpisodeIds: appendUniqueLimitedStrings(
+        existing?.deletedEpisodeIds,
+        params.deletedEpisodeIds,
+      ),
+      ...(mergedSeasonRefs.length > 0 ? { deletedSeasonRefs: mergedSeasonRefs } : {}),
+      ...(mergedFailedDomains.length > 0 ? { failedDomains: mergedFailedDomains } : {}),
+      errors: appendUniqueLimitedStrings(existing?.errors, sanitizedErrors, 10),
+      recordedAt: params.nowIso ?? new Date().toISOString(),
+      attempts: (existing?.attempts ?? 0) + (params.incrementAttempts ? 1 : 0),
+    };
+    await client.set(
+      TURSO_SYNC_PENDING_RECOVERY_KEY,
+      JSON.stringify(nextState),
+      { ex: TURSO_SYNC_PENDING_RECOVERY_TTL_SECONDS },
+    );
+    return nextState;
+  } catch (err) {
+    emitTursoSyncLog(
+      "warn",
+      "pending_recovery_mark_failed",
+      {
+        trigger: params.trigger,
+        reason: params.reason,
+        error: sanitizeSyncError(err, params.envOverride),
+      },
+      params.envOverride,
+    );
+    return null;
+  }
+}
+
+export async function clearTursoSyncPendingRecoveryIfUnchanged(
+  redis: TursoSyncRedisLike | null | undefined,
+  runStartedAtIso: string,
+): Promise<boolean> {
+  const client = resolveSyncRedisClient(redis);
+  if (!client) return false;
+  try {
+    const existing = await readTursoSyncPendingRecovery(client);
+    if (!existing) return true;
+    const markerMs = Date.parse(existing.recordedAt);
+    const runStartMs = Date.parse(runStartedAtIso);
+    if (
+      Number.isFinite(markerMs) &&
+      Number.isFinite(runStartMs) &&
+      markerMs > runStartMs
+    ) {
+      // Outro disparo foi enfileirado/marcado depois que esta execução começou;
+      // preserva o marcador para que a próxima execução/recuperação sincronize a mutação mais nova.
+      return false;
+    }
+    await client.del(TURSO_SYNC_PENDING_RECOVERY_KEY);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizeIsoTimestamp(value: unknown): string | null {
@@ -904,6 +1183,9 @@ interface PreparedEntityBatch {
   inserted: number;
   updated: number;
   skipped: number;
+  changedAnimeIds?: string[];
+  animeDomainChanged?: boolean;
+  episodeDomainChanged?: boolean;
 }
 
 function decodeSeasonCursorId(
@@ -1010,6 +1292,7 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1025,6 +1308,7 @@ async function prepareEntityBatch(
       } else {
         inserted += 1;
       }
+      batchAnimeIds.add(String(item.id));
       statements.push({
         sql: `INSERT INTO "catalog_anime" (${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
               VALUES (${makePlaceholders(CATALOG_ANIME_COMPARE_FIELDS.length)})
@@ -1045,6 +1329,9 @@ async function prepareEntityBatch(
       inserted,
       updated,
       skipped,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: statements.length > 0,
+      episodeDomainChanged: false,
     };
   }
 
@@ -1100,6 +1387,7 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1116,6 +1404,7 @@ async function prepareEntityBatch(
       } else {
         inserted += 1;
       }
+      batchAnimeIds.add(String(item.animeId));
       statements.push({
         sql: `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
               VALUES (?, ?, ?, ?, ?)
@@ -1138,6 +1427,9 @@ async function prepareEntityBatch(
       inserted,
       updated,
       skipped,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -1199,6 +1491,7 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1224,6 +1517,7 @@ async function prepareEntityBatch(
       } else {
         inserted += 1;
       }
+      batchAnimeIds.add(String(item.animeId));
 
       statements.push({
         sql: `INSERT INTO "catalog_episode" (${CATALOG_EPISODE_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
@@ -1245,6 +1539,9 @@ async function prepareEntityBatch(
       inserted,
       updated,
       skipped,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -1255,6 +1552,7 @@ async function prepareEntityBatch(
             `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                     es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
                     es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                    ce."animeId" AS "__anime_id",
                     GREATEST(
                       es."created_at",
                       COALESCE(es."last_checked_at", es."created_at"),
@@ -1286,6 +1584,7 @@ async function prepareEntityBatch(
             `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                     es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
                     es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                    ce."animeId" AS "__anime_id",
                     GREATEST(
                       es."created_at",
                       COALESCE(es."last_checked_at", es."created_at"),
@@ -1312,6 +1611,13 @@ async function prepareEntityBatch(
       };
     }
 
+    const rowAnimeById = new Map<string, string>();
+    for (const r of rows) {
+      const aid = normalizeNullableString(r.__anime_id);
+      if (aid && r.id !== undefined && r.id !== null) {
+        rowAnimeById.set(String(r.id), aid);
+      }
+    }
     const normalized = rows.map((r) => normalizeEpisodeSourceRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
     const existingRes = await executeTursoCatalogQuery(
@@ -1331,6 +1637,8 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
+    const unresolvedEpisodeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1346,6 +1654,12 @@ async function prepareEntityBatch(
       } else {
         inserted += 1;
       }
+      const mappedAnime = rowAnimeById.get(String(item.id));
+      if (mappedAnime) {
+        batchAnimeIds.add(mappedAnime);
+      } else if (item.episode_id) {
+        unresolvedEpisodeIds.add(String(item.episode_id));
+      }
       statements.push({
         sql: `INSERT INTO "episode_sources" (${EPISODE_SOURCES_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
               VALUES (${makePlaceholders(EPISODE_SOURCES_COMPARE_FIELDS.length)})
@@ -1355,6 +1669,19 @@ async function prepareEntityBatch(
                 .join(", ")}`,
         args: EPISODE_SOURCES_COMPARE_FIELDS.map((c) => item[c] ?? null),
       });
+    }
+
+    if (unresolvedEpisodeIds.size > 0) {
+      const epIds = Array.from(unresolvedEpisodeIds);
+      const tursoEpRes = await executeTursoCatalogQuery(
+        `SELECT "id", "animeId" FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(epIds.length)})`,
+        epIds,
+        tursoOpts,
+      );
+      for (const epRow of tursoEpRes.rows) {
+        const aid = normalizeNullableString((epRow as Record<string, unknown>).animeId);
+        if (aid) batchAnimeIds.add(aid);
+      }
     }
 
     const lastRaw = rows[rows.length - 1]!;
@@ -1378,6 +1705,9 @@ async function prepareEntityBatch(
       inserted,
       updated,
       skipped,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -1433,6 +1763,7 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1447,6 +1778,10 @@ async function prepareEntityBatch(
         updated += 1;
       } else {
         inserted += 1;
+      }
+      batchAnimeIds.add(String(item.old_id));
+      if (typeof item.current_id === "string" && item.current_id.trim()) {
+        batchAnimeIds.add(item.current_id.trim());
       }
       statements.push({
         sql: `INSERT INTO "catalog_anime_id_alias" (${ANIME_ID_ALIAS_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
@@ -1468,6 +1803,9 @@ async function prepareEntityBatch(
       inserted,
       updated,
       skipped,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: statements.length > 0,
+      episodeDomainChanged: false,
     };
   }
 
@@ -1518,6 +1856,7 @@ async function prepareEntityBatch(
   }
 
   const statements: InStatement[] = [];
+  const batchAnimeIds = new Set<string>();
   let inserted = 0;
   let updated = 0;
   let skipped = 0;
@@ -1534,6 +1873,7 @@ async function prepareEntityBatch(
     } else {
       inserted += 1;
     }
+    batchAnimeIds.add(String(item.anime_id));
     statements.push({
       sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
             VALUES (?, ?, ?)
@@ -1555,6 +1895,9 @@ async function prepareEntityBatch(
     inserted,
     updated,
     skipped,
+    changedAnimeIds: Array.from(batchAnimeIds),
+    animeDomainChanged: statements.length > 0,
+    episodeDomainChanged: false,
   };
 }
 
@@ -1564,6 +1907,9 @@ interface PreparedReconcileSweepBatch {
   statements: InStatement[];
   inserted: number;
   updated: number;
+  changedAnimeIds?: string[];
+  animeDomainChanged?: boolean;
+  episodeDomainChanged?: boolean;
 }
 
 function buildCatalogAnimeUpsertStatement(item: Record<string, InValue>): InStatement {
@@ -1693,6 +2039,7 @@ async function prepareReconcileSweepBatch(params: {
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
 
@@ -1707,6 +2054,7 @@ async function prepareReconcileSweepBatch(params: {
       } else {
         inserted += 1;
       }
+      batchAnimeIds.add(String(item.animeId));
       statements.push(buildCatalogSeasonUpsertStatement(item));
     }
 
@@ -1723,6 +2071,9 @@ async function prepareReconcileSweepBatch(params: {
       statements,
       inserted,
       updated,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -1731,7 +2082,8 @@ async function prepareReconcileSweepBatch(params: {
       ? await neonSql.query<Record<string, unknown>>(
           `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                   es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
-                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                  ce."animeId" AS "__anime_id"
            FROM "episode_sources" es
            INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
            WHERE ce."published" = true
@@ -1743,7 +2095,8 @@ async function prepareReconcileSweepBatch(params: {
       : await neonSql.query<Record<string, unknown>>(
           `SELECT es."id", es."episode_id", es."provider", es."external_id", es."lang", es."quality",
                   es."priority", es."status", es."fail_count", es."last_checked_at", es."name_path",
-                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at"
+                  es."url_path", es."img_url", es."page_url", es."direct_url", es."resolved_at", es."created_at",
+                  ce."animeId" AS "__anime_id"
            FROM "episode_sources" es
            INNER JOIN "catalog_episode" ce ON ce."id" = es."episode_id"
            WHERE ce."published" = true
@@ -1762,6 +2115,13 @@ async function prepareReconcileSweepBatch(params: {
       };
     }
 
+    const rowAnimeById = new Map<string, string>();
+    for (const r of rows) {
+      const aid = normalizeNullableString(r.__anime_id);
+      if (aid && r.id !== undefined && r.id !== null) {
+        rowAnimeById.set(String(r.id), aid);
+      }
+    }
     const normalized = rows.map((r) => normalizeEpisodeSourceRow(r, fallbackIso));
     const ids = normalized.map((r) => String(r.id));
     const existingRes = await executeTursoCatalogQuery(
@@ -1781,6 +2141,8 @@ async function prepareReconcileSweepBatch(params: {
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
+    const unresolvedEpisodeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
 
@@ -1794,7 +2156,26 @@ async function prepareReconcileSweepBatch(params: {
       } else {
         inserted += 1;
       }
+      const mappedAnime = rowAnimeById.get(String(item.id));
+      if (mappedAnime) {
+        batchAnimeIds.add(mappedAnime);
+      } else if (item.episode_id) {
+        unresolvedEpisodeIds.add(String(item.episode_id));
+      }
       statements.push(buildEpisodeSourceUpsertStatement(item));
+    }
+
+    if (unresolvedEpisodeIds.size > 0) {
+      const epIds = Array.from(unresolvedEpisodeIds);
+      const tursoEpRes = await executeTursoCatalogQuery(
+        `SELECT "id", "animeId" FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(epIds.length)})`,
+        epIds,
+        tursoOpts,
+      );
+      for (const epRow of tursoEpRes.rows) {
+        const aid = normalizeNullableString((epRow as Record<string, unknown>).animeId);
+        if (aid) batchAnimeIds.add(aid);
+      }
     }
 
     const last = normalized[normalized.length - 1]!;
@@ -1804,6 +2185,9 @@ async function prepareReconcileSweepBatch(params: {
       statements,
       inserted,
       updated,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -1856,6 +2240,7 @@ async function prepareReconcileSweepBatch(params: {
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
 
@@ -1869,6 +2254,10 @@ async function prepareReconcileSweepBatch(params: {
       } else {
         inserted += 1;
       }
+      batchAnimeIds.add(String(item.old_id));
+      if (typeof item.current_id === "string" && item.current_id.trim()) {
+        batchAnimeIds.add(item.current_id.trim());
+      }
       statements.push(buildAnimeIdAliasUpsertStatement(item));
     }
 
@@ -1879,6 +2268,9 @@ async function prepareReconcileSweepBatch(params: {
       statements,
       inserted,
       updated,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: statements.length > 0,
+      episodeDomainChanged: false,
     };
   }
 
@@ -1927,6 +2319,7 @@ async function prepareReconcileSweepBatch(params: {
   }
 
   const statements: InStatement[] = [];
+  const batchAnimeIds = new Set<string>();
   let inserted = 0;
   let updated = 0;
 
@@ -1941,6 +2334,7 @@ async function prepareReconcileSweepBatch(params: {
     } else {
       inserted += 1;
     }
+    batchAnimeIds.add(String(item.anime_id));
     statements.push(buildAnimeAliasUpsertStatement(item));
   }
 
@@ -1957,6 +2351,9 @@ async function prepareReconcileSweepBatch(params: {
     statements,
     inserted,
     updated,
+    changedAnimeIds: Array.from(batchAnimeIds),
+    animeDomainChanged: statements.length > 0,
+    episodeDomainChanged: false,
   };
 }
 
@@ -1966,6 +2363,9 @@ interface PreparedReconcileDeleteBatch {
   statements: InStatement[];
   updated: number;
   deleted: number;
+  changedAnimeIds?: string[];
+  animeDomainChanged?: boolean;
+  episodeDomainChanged?: boolean;
 }
 
 function assertValidNeonVerificationRows(
@@ -2055,6 +2455,7 @@ async function prepareReconcileDeleteBatch(params: {
 
     const missingIds: string[] = [];
     const statements: InStatement[] = [];
+    const mutatedEpisodeIds = new Set<string>();
     let updated = 0;
 
     for (const tursoItem of tursoRows) {
@@ -2062,11 +2463,27 @@ async function prepareReconcileDeleteBatch(params: {
       const neonItem = neonMap.get(id);
       if (!neonItem) {
         missingIds.push(id);
+        if (tursoItem.episode_id) mutatedEpisodeIds.add(String(tursoItem.episode_id));
         continue;
       }
       if (!recordsEqual(neonItem, tursoItem, EPISODE_SOURCES_COMPARE_FIELDS)) {
         updated += 1;
+        if (neonItem.episode_id) mutatedEpisodeIds.add(String(neonItem.episode_id));
         statements.push(buildEpisodeSourceUpsertStatement(neonItem));
+      }
+    }
+
+    const batchAnimeIds = new Set<string>();
+    if (mutatedEpisodeIds.size > 0) {
+      const epIds = Array.from(mutatedEpisodeIds);
+      const tursoEpRes = await executeTursoCatalogQuery(
+        `SELECT "id", "animeId" FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(epIds.length)})`,
+        epIds,
+        tursoOpts,
+      );
+      for (const epRow of tursoEpRes.rows) {
+        const aid = normalizeNullableString((epRow as Record<string, unknown>).animeId);
+        if (aid) batchAnimeIds.add(aid);
       }
     }
 
@@ -2084,6 +2501,9 @@ async function prepareReconcileDeleteBatch(params: {
       statements,
       updated,
       deleted: missingIds.length,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -2140,6 +2560,7 @@ async function prepareReconcileDeleteBatch(params: {
 
     const missingIds: string[] = [];
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let updated = 0;
 
     for (const tursoItem of tursoRows) {
@@ -2147,10 +2568,12 @@ async function prepareReconcileDeleteBatch(params: {
       const neonItem = neonMap.get(id);
       if (!neonItem) {
         missingIds.push(id);
+        if (tursoItem.animeId) batchAnimeIds.add(String(tursoItem.animeId));
         continue;
       }
       if (!recordsEqual(neonItem, tursoItem, CATALOG_EPISODE_COMPARE_FIELDS)) {
         updated += 1;
+        if (neonItem.animeId) batchAnimeIds.add(String(neonItem.animeId));
         statements.push(buildCatalogEpisodeUpsertStatement(neonItem));
       }
     }
@@ -2175,6 +2598,9 @@ async function prepareReconcileDeleteBatch(params: {
       statements,
       updated,
       deleted: missingIds.length,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -2227,6 +2653,7 @@ async function prepareReconcileDeleteBatch(params: {
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let updated = 0;
     let deleted = 0;
 
@@ -2235,6 +2662,7 @@ async function prepareReconcileDeleteBatch(params: {
       const neonItem = neonMap.get(key);
       if (!neonItem) {
         deleted += 1;
+        batchAnimeIds.add(String(tursoItem.animeId));
         statements.push({
           sql: `DELETE FROM "catalog_season" WHERE "animeId" = ? AND "number" = ?`,
           args: [tursoItem.animeId, tursoItem.number],
@@ -2243,6 +2671,7 @@ async function prepareReconcileDeleteBatch(params: {
       }
       if (!recordsEqual(neonItem, tursoItem, CATALOG_SEASON_COMPARE_FIELDS)) {
         updated += 1;
+        batchAnimeIds.add(String(neonItem.animeId));
         statements.push(buildCatalogSeasonUpsertStatement(neonItem));
       }
     }
@@ -2260,6 +2689,9 @@ async function prepareReconcileDeleteBatch(params: {
       statements,
       updated,
       deleted,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: false,
+      episodeDomainChanged: statements.length > 0,
     };
   }
 
@@ -2312,6 +2744,7 @@ async function prepareReconcileDeleteBatch(params: {
     }
 
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let updated = 0;
     let deleted = 0;
 
@@ -2320,6 +2753,7 @@ async function prepareReconcileDeleteBatch(params: {
       const neonItem = neonMap.get(key);
       if (!neonItem) {
         deleted += 1;
+        batchAnimeIds.add(String(tursoItem.anime_id));
         statements.push({
           sql: `DELETE FROM "anime_alias" WHERE "anime_id" = ? AND "alias_norm" = ?`,
           args: [tursoItem.anime_id, tursoItem.alias_norm],
@@ -2328,6 +2762,7 @@ async function prepareReconcileDeleteBatch(params: {
       }
       if (!recordsEqual(neonItem, tursoItem, ANIME_ALIAS_COMPARE_FIELDS)) {
         updated += 1;
+        batchAnimeIds.add(String(neonItem.anime_id));
         statements.push(buildAnimeAliasUpsertStatement(neonItem));
       }
     }
@@ -2345,6 +2780,9 @@ async function prepareReconcileDeleteBatch(params: {
       statements,
       updated,
       deleted,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: statements.length > 0,
+      episodeDomainChanged: false,
     };
   }
 
@@ -2398,6 +2836,7 @@ async function prepareReconcileDeleteBatch(params: {
 
     const missingOldIds: string[] = [];
     const statements: InStatement[] = [];
+    const batchAnimeIds = new Set<string>();
     let updated = 0;
 
     for (const tursoItem of tursoRows) {
@@ -2405,10 +2844,18 @@ async function prepareReconcileDeleteBatch(params: {
       const neonItem = neonMap.get(oldId);
       if (!neonItem) {
         missingOldIds.push(oldId);
+        batchAnimeIds.add(oldId);
+        if (typeof tursoItem.current_id === "string" && tursoItem.current_id.trim()) {
+          batchAnimeIds.add(tursoItem.current_id.trim());
+        }
         continue;
       }
       if (!recordsEqual(neonItem, tursoItem, ANIME_ID_ALIAS_COMPARE_FIELDS)) {
         updated += 1;
+        batchAnimeIds.add(oldId);
+        if (typeof neonItem.current_id === "string" && neonItem.current_id.trim()) {
+          batchAnimeIds.add(neonItem.current_id.trim());
+        }
         statements.push(buildAnimeIdAliasUpsertStatement(neonItem));
       }
     }
@@ -2427,6 +2874,9 @@ async function prepareReconcileDeleteBatch(params: {
       statements,
       updated,
       deleted: missingOldIds.length,
+      changedAnimeIds: Array.from(batchAnimeIds),
+      animeDomainChanged: statements.length > 0,
+      episodeDomainChanged: false,
     };
   }
 
@@ -2482,6 +2932,7 @@ async function prepareReconcileDeleteBatch(params: {
 
   const missingIds: string[] = [];
   const statements: InStatement[] = [];
+  const batchAnimeIds = new Set<string>();
   let updated = 0;
 
   for (const tursoItem of tursoRows) {
@@ -2489,10 +2940,12 @@ async function prepareReconcileDeleteBatch(params: {
     const neonItem = neonMap.get(id);
     if (!neonItem) {
       missingIds.push(id);
+      batchAnimeIds.add(id);
       continue;
     }
     if (!recordsEqual(neonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
       updated += 1;
+      batchAnimeIds.add(id);
       statements.push(buildCatalogAnimeUpsertStatement(neonItem));
     }
   }
@@ -2530,6 +2983,9 @@ async function prepareReconcileDeleteBatch(params: {
     statements,
     updated,
     deleted: missingIds.length,
+    changedAnimeIds: Array.from(batchAnimeIds),
+    animeDomainChanged: statements.length > 0,
+    episodeDomainChanged: missingIds.length > 0,
   };
 }
 
@@ -2603,6 +3059,525 @@ export function isTransientSyncError(err: unknown): boolean {
     lower.includes("temporarily unavailable") ||
     lower.includes("hrana")
   );
+}
+
+async function applyTursoPreWriteFenceForBatch(params: {
+  animeIds: string[];
+  animeDomainChanged: boolean;
+  episodeDomainChanged: boolean;
+  allowExecutionForTest?: boolean;
+  cacheInvalidationRedisOverride?: RedisEvalClient | null;
+  envOverride?: TursoCatalogEnvInput;
+}): Promise<void> {
+  const uniqueAnimeIds = Array.from(
+    new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  try {
+    const [catalogEpisodesMod, homeEpMod, recentMod, trendingMod, heroMod] =
+      await Promise.all([
+        import("@/lib/catalog-episodes"),
+        import("@/lib/home-episodes"),
+        import("@/lib/home-recently-added.server"),
+        import("@/lib/home-trending.server"),
+        import("@/lib/home-hero.server"),
+      ]);
+    catalogEpisodesMod.invalidateCatalogEpisodesLocalCacheForScope(
+      "turso",
+      ...uniqueAnimeIds,
+    );
+    catalogEpisodesMod.invalidatePublicCatalogEpisodesLocalCacheForScope("turso");
+    homeEpMod.invalidateHomePublicEpisodesLocalCache({ sourceScope: "turso" });
+    recentMod.invalidateHomeRecentlyAddedLocalCache({ sourceScope: "turso" });
+    trendingMod.invalidateHomeTrendingLocalCache({ sourceScope: "turso" });
+    heroMod.invalidateHomeHeroLocalCache({ sourceScope: "turso" });
+
+    if (params.animeDomainChanged) {
+      const [overlayMod, visMod, seoMod] = await Promise.all([
+        import("@/lib/catalog-server-overlay.server"),
+        import("@/lib/public-visibility-server"),
+        import("@/lib/seo"),
+      ]);
+      overlayMod.invalidateCatalogIndex({ sourceScope: "turso" });
+      visMod.invalidatePublicVisibilityCache({ sourceScope: "turso" });
+      seoMod.invalidateSitemapCache();
+    }
+
+    if (!params.allowExecutionForTest || params.cacheInvalidationRedisOverride) {
+      const redisOverride = params.cacheInvalidationRedisOverride;
+      const {
+        invalidateRedisCatalogEpisodes,
+        invalidateRedisPublicCatalogEpisodes,
+        invalidateRedisHomePublicEpisodes,
+        invalidateRedisHomeRecentlyAdded,
+        invalidateRedisHomeTrending,
+        invalidateRedisHeroBannerPool,
+        invalidateRedisPublicPaginatedEpisodes,
+        invalidateRedisPublicCatalogAnimeOptions,
+        invalidateRedisAnimeDetail,
+        invalidateRedisCatalogIndex,
+        invalidateRedisBrowse,
+        invalidateRedisPublicSearch,
+        invalidateRedisPublicVisibility,
+        invalidateRedisSitemap,
+      } = await import("@/lib/redis");
+
+      const fenceTasks: Promise<unknown>[] = [];
+      for (const animeId of uniqueAnimeIds) {
+        fenceTasks.push(
+          invalidateRedisCatalogEpisodes(animeId, redisOverride, "turso"),
+        );
+      }
+      if (params.episodeDomainChanged || uniqueAnimeIds.length > 0) {
+        fenceTasks.push(
+          invalidateRedisPublicCatalogEpisodes(redisOverride, "turso"),
+          invalidateRedisHomePublicEpisodes(redisOverride, "turso"),
+          invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
+          invalidateRedisHomeTrending(redisOverride, "turso"),
+          invalidateRedisHeroBannerPool(redisOverride, "turso"),
+          invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso"),
+          invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso"),
+        );
+      }
+      if (params.animeDomainChanged) {
+        if (uniqueAnimeIds.length > 0) {
+          fenceTasks.push(
+            invalidateRedisAnimeDetail(
+              uniqueAnimeIds[0],
+              { extraIds: uniqueAnimeIds.slice(1) },
+              redisOverride,
+              "turso",
+            ),
+          );
+        }
+        fenceTasks.push(
+          invalidateRedisCatalogIndex(redisOverride, "turso"),
+          invalidateRedisBrowse(redisOverride, "turso"),
+          invalidateRedisPublicSearch(redisOverride, "turso"),
+          invalidateRedisPublicVisibility(redisOverride, "turso"),
+          invalidateRedisSitemap(redisOverride, "turso"),
+        );
+      }
+      await Promise.allSettled(fenceTasks);
+    }
+  } catch (err) {
+    emitTursoSyncLog(
+      "warn",
+      "turso_pre_write_fence_error",
+      {
+        error: sanitizeSyncError(err, params.envOverride),
+        animeCount: uniqueAnimeIds.length,
+      },
+      params.envOverride,
+    );
+  }
+}
+
+export async function invalidateTursoCachesForSync(params: {
+  animeIds: string[];
+  animeDomainChanged: boolean;
+  episodeDomainChanged: boolean;
+  deletedCount?: number;
+  allowExecutionForTest?: boolean;
+  cacheInvalidationRedisOverride?: RedisEvalClient | null;
+  envOverride?: TursoCatalogEnvInput;
+}): Promise<TursoSyncCacheInvalidationReport> {
+  const uniqueAnimeIds = Array.from(
+    new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const failedDomains: string[] = [];
+  const errors: string[] = [];
+  const shouldRunRedis =
+    !params.allowExecutionForTest ||
+    Boolean(params.cacheInvalidationRedisOverride);
+  const redisOverride = params.cacheInvalidationRedisOverride;
+  const includeAnimeDomains =
+    params.animeDomainChanged || (params.deletedCount ?? 0) > 0;
+
+  type ScopedTask = {
+    domain: string;
+    run: () => Promise<{ ok?: boolean; error?: string } | unknown>;
+  };
+  const tasks: ScopedTask[] = [];
+
+  if (uniqueAnimeIds.length > 0) {
+    tasks.push({
+      domain: "catalog:episodes",
+      run: async () => {
+        const mod = await import("@/lib/catalog-episodes.server");
+        if (!shouldRunRedis) {
+          const epMod = await import("@/lib/catalog-episodes");
+          epMod.invalidateCatalogEpisodesLocalCacheForScope(
+            "turso",
+            ...uniqueAnimeIds,
+          );
+          return { ok: true, skipped: true };
+        }
+        return mod.invalidateCatalogEpisodesCacheScopedAsync({
+          animeIds: uniqueAnimeIds,
+          sourceScope: "turso",
+          redisOverride,
+          skipJikan: true,
+        });
+      },
+    });
+  }
+
+  tasks.push(
+    {
+      domain: "home_trending",
+      run: async () => {
+        const m = await import("@/lib/home-trending.server");
+        m.invalidateHomeTrendingLocalCache({ sourceScope: "turso" });
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        return m.invalidateHomeTrendingCacheAsync(redisOverride, {
+          sourceScope: "turso",
+        });
+      },
+    },
+    {
+      domain: "hero_banner",
+      run: async () => {
+        const heroMod = await import("@/lib/home-hero.server");
+        heroMod.invalidateHomeHeroLocalCache({ sourceScope: "turso" });
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        return heroMod.invalidateHomeHeroCacheAsync(redisOverride, {
+          sourceScope: "turso",
+        });
+      },
+    },
+    {
+      domain: "home_recently_added",
+      run: async () => {
+        const recentMod = await import("@/lib/home-recently-added.server");
+        recentMod.invalidateHomeRecentlyAddedLocalCache({
+          sourceScope: "turso",
+        });
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        return recentMod.invalidateHomeRecentlyAddedCacheAsync({
+          redisOverride,
+          sourceScope: "turso",
+        });
+      },
+    },
+    {
+      domain: "home_episodes",
+      run: async () => {
+        const epMod = await import("@/lib/home-episodes");
+        epMod.invalidateHomePublicEpisodesLocalCache({
+          sourceScope: "turso",
+        });
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        return epMod.invalidateHomePublicEpisodesCacheAsync({
+          skipHeroAndTrending: true,
+          redisOverride,
+          sourceScope: "turso",
+        });
+      },
+    },
+    {
+      domain: "public_catalog_episodes",
+      run: async () => {
+        const mod = await import("@/lib/catalog-episodes.server");
+        const epMod = await import("@/lib/catalog-episodes");
+        epMod.invalidatePublicCatalogEpisodesLocalCacheForScope("turso");
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        return mod.invalidatePublicCatalogEpisodesCacheAsync(
+          redisOverride,
+          "turso",
+        );
+      },
+    },
+    {
+      domain: "paginated_episodes",
+      run: async () => {
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        const { invalidateRedisPublicPaginatedEpisodes } = await import(
+          "@/lib/redis"
+        );
+        return invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso");
+      },
+    },
+    {
+      domain: "public_catalog_anime_options",
+      run: async () => {
+        if (!shouldRunRedis) return { ok: true, skipped: true };
+        const { invalidateRedisPublicCatalogAnimeOptions } = await import(
+          "@/lib/redis"
+        );
+        return invalidateRedisPublicCatalogAnimeOptions(
+          redisOverride,
+          "turso",
+        );
+      },
+    },
+  );
+
+  if (includeAnimeDomains) {
+    if (uniqueAnimeIds.length > 0) {
+      tasks.push({
+        domain: "anime_detail",
+        run: async () => {
+          if (!shouldRunRedis) return { ok: true, skipped: true };
+          const { invalidateRedisAnimeDetail } = await import("@/lib/redis");
+          return invalidateRedisAnimeDetail(
+            uniqueAnimeIds[0],
+            { extraIds: uniqueAnimeIds.slice(1) },
+            redisOverride,
+            "turso",
+          );
+        },
+      });
+    }
+    tasks.push(
+      {
+        domain: "catalog_index",
+        run: async () => {
+          const overlayMod = await import(
+            "@/lib/catalog-server-overlay.server"
+          );
+          if (!shouldRunRedis) {
+            overlayMod.invalidateCatalogIndex({ sourceScope: "turso" });
+            return { ok: true, skipped: true };
+          }
+          return overlayMod.invalidateCatalogIndexAsync(
+            redisOverride,
+            "turso",
+          );
+        },
+      },
+      {
+        domain: "browse",
+        run: async () => {
+          if (!shouldRunRedis) return { ok: true, skipped: true };
+          const { invalidateRedisBrowse } = await import("@/lib/redis");
+          return invalidateRedisBrowse(redisOverride, "turso");
+        },
+      },
+      {
+        domain: "public_search",
+        run: async () => {
+          if (!shouldRunRedis) return { ok: true, skipped: true };
+          const { invalidateRedisPublicSearch } = await import("@/lib/redis");
+          return invalidateRedisPublicSearch(redisOverride, "turso");
+        },
+      },
+      {
+        domain: "public_visibility",
+        run: async () => {
+          const visMod = await import("@/lib/public-visibility-server");
+          if (!shouldRunRedis) {
+            visMod.invalidatePublicVisibilityCache({ sourceScope: "turso" });
+            return { ok: true, skipped: true };
+          }
+          return visMod.invalidatePublicVisibilityCacheAsync(
+            redisOverride,
+            "turso",
+          );
+        },
+      },
+      {
+        domain: "sitemap",
+        run: async () => {
+          const seoMod = await import("@/lib/seo");
+          if (!shouldRunRedis) {
+            seoMod.invalidateSitemapCache();
+            return { ok: true, skipped: true };
+          }
+          return seoMod.invalidateSitemapCacheAsync(redisOverride, "turso");
+        },
+      },
+    );
+  }
+
+  await Promise.all(
+    tasks.map(async (task) => {
+      try {
+        const res = await task.run();
+        if (
+          res &&
+          typeof res === "object" &&
+          "ok" in res &&
+          (res as { ok: boolean }).ok === false
+        ) {
+          const errMsg = sanitizeSyncError(
+            (res as { error?: string }).error ||
+              `Invalidation failed for ${task.domain}`,
+            params.envOverride,
+          );
+          failedDomains.push(task.domain);
+          errors.push(`[${task.domain}] ${errMsg}`);
+        }
+      } catch (err) {
+        const errMsg = sanitizeSyncError(err, params.envOverride);
+        failedDomains.push(task.domain);
+        errors.push(`[${task.domain}] ${errMsg}`);
+      }
+    }),
+  );
+
+  const report: TursoSyncCacheInvalidationReport = {
+    ok: failedDomains.length === 0,
+    ...(shouldRunRedis ? {} : { skipped: true }),
+    sourceScope: "turso",
+    animeIdsInvalidated: uniqueAnimeIds,
+    failedDomains,
+    errors,
+  };
+
+  if (!report.ok) {
+    emitTursoSyncLog(
+      "error",
+      "turso_sync_cache_invalidation_failed",
+      {
+        sourceScope: "turso",
+        failedDomains,
+        errors,
+        animeIdsCount: uniqueAnimeIds.length,
+      },
+      params.envOverride,
+    );
+  }
+
+  return report;
+}
+
+interface PreparedTargetedDeleteHintsBatch {
+  statements: InStatement[];
+  deleted: number;
+  changedAnimeIds: string[];
+  animeDomainChanged: boolean;
+  episodeDomainChanged: boolean;
+}
+
+async function prepareTargetedDeleteHintsBatch(params: {
+  deleteHints: TursoSyncDeleteHints;
+  neonSql: Sql;
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput };
+}): Promise<PreparedTargetedDeleteHintsBatch> {
+  const { deleteHints, neonSql, tursoOpts } = params;
+  const statements: InStatement[] = [];
+  const changedAnimeIds = new Set<string>(
+    (deleteHints.animeIds ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  let deleted = 0;
+  let animeDomainChanged = false;
+  let episodeDomainChanged = false;
+
+  const episodeIds = Array.from(
+    new Set((deleteHints.episodeIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  if (episodeIds.length > 0) {
+    const tursoEpRes = await executeTursoCatalogQuery(
+      `SELECT "id", "animeId" FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(episodeIds.length)})`,
+      episodeIds,
+      tursoOpts,
+    );
+    const presentIds = tursoEpRes.rows
+      .map((r) => String((r as Record<string, unknown>).id ?? ""))
+      .filter(Boolean);
+    for (const r of tursoEpRes.rows) {
+      const aid = normalizeNullableString((r as Record<string, unknown>).animeId);
+      if (aid) changedAnimeIds.add(aid);
+    }
+    if (presentIds.length > 0) {
+      const rawNeon = await neonSql.query<Record<string, unknown>>(
+        `SELECT "id" FROM "catalog_episode" WHERE "id" = ANY($1::text[])`,
+        [presentIds],
+      );
+      const neonRows = assertValidNeonVerificationRows(
+        rawNeon,
+        "catalog_episode",
+        "id",
+      );
+      const neonSet = new Set(neonRows.map((r) => String(r.id)));
+      const missingIds = presentIds.filter((id) => !neonSet.has(id));
+      if (missingIds.length > 0) {
+        deleted += missingIds.length;
+        episodeDomainChanged = true;
+        statements.push(
+          {
+            sql: `DELETE FROM "episode_sources" WHERE "episode_id" IN (${makePlaceholders(missingIds.length)})`,
+            args: missingIds,
+          },
+          {
+            sql: `DELETE FROM "catalog_episode" WHERE "id" IN (${makePlaceholders(missingIds.length)})`,
+            args: missingIds,
+          },
+        );
+      }
+    }
+  }
+
+  const seasonRefs = mergeSeasonRefsLimited(undefined, deleteHints.seasonRefs);
+  if (seasonRefs.length > 0) {
+    const seasonAnimeIds = Array.from(new Set(seasonRefs.map((s) => s.animeId)));
+    const tursoSeasonRes = await executeTursoCatalogQuery(
+      `SELECT "animeId", "number" FROM "catalog_season" WHERE "animeId" IN (${makePlaceholders(seasonAnimeIds.length)})`,
+      seasonAnimeIds,
+      tursoOpts,
+    );
+    const refKeys = new Set(
+      seasonRefs.map((s) => `${s.animeId}\u0000${s.seasonNumber}`),
+    );
+    const presentSeasons = tursoSeasonRes.rows
+      .map((r) => ({
+        animeId: String((r as Record<string, unknown>).animeId ?? ""),
+        number: normalizeRequiredInteger(
+          (r as Record<string, unknown>).number,
+          0,
+        ),
+      }))
+      .filter(
+        (s) => s.animeId && s.number >= 1 && refKeys.has(`${s.animeId}\u0000${s.number}`),
+      );
+
+    if (presentSeasons.length > 0) {
+      const rawNeonSeasons = await neonSql.query<Record<string, unknown>>(
+        `SELECT "animeId", "number" FROM "catalog_season" WHERE "animeId" = ANY($1::text[])`,
+        [seasonAnimeIds],
+      );
+      const neonSeasonRows = assertValidNeonVerificationRows(
+        rawNeonSeasons,
+        "catalog_season",
+        "animeId",
+      );
+      const neonSeasonKeys = new Set(
+        neonSeasonRows.map(
+          (r) =>
+            `${String(r.animeId)}\u0000${normalizeRequiredInteger(r.number, 0)}`,
+        ),
+      );
+      for (const s of presentSeasons) {
+        if (!neonSeasonKeys.has(`${s.animeId}\u0000${s.number}`)) {
+          deleted += 1;
+          episodeDomainChanged = true;
+          changedAnimeIds.add(s.animeId);
+          statements.push(
+            {
+              sql: `DELETE FROM "episode_sources" WHERE "episode_id" IN (SELECT "id" FROM "catalog_episode" WHERE "animeId" = ? AND "seasonNumber" = ?)`,
+              args: [s.animeId, s.number],
+            },
+            {
+              sql: `DELETE FROM "catalog_episode" WHERE "animeId" = ? AND "seasonNumber" = ?`,
+              args: [s.animeId, s.number],
+            },
+            {
+              sql: `DELETE FROM "catalog_season" WHERE "animeId" = ? AND "number" = ?`,
+              args: [s.animeId, s.number],
+            },
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    statements,
+    deleted,
+    changedAnimeIds: Array.from(changedAnimeIds),
+    animeDomainChanged,
+    episodeDomainChanged,
+  };
 }
 
 /**
@@ -2879,6 +3854,27 @@ export async function syncCatalogNeonToTurso(
 
     let totalBatchesThisRun = 0;
     const fullScannedInPhase1 = new Set<TursoSyncEntity>();
+    const changedAnimeIds = new Set<string>(
+      (options?.deleteHints?.animeIds ?? [])
+        .map((id) => id.trim())
+        .filter(Boolean),
+    );
+    let animeDomainChanged = false;
+    let episodeDomainChanged = false;
+    let cacheInvalidationReport: TursoSyncCacheInvalidationReport | undefined;
+
+    const recordChangedBatch = (meta: {
+      changedAnimeIds?: string[];
+      animeDomainChanged?: boolean;
+      episodeDomainChanged?: boolean;
+    }) => {
+      for (const id of meta.changedAnimeIds ?? []) {
+        const clean = id.trim();
+        if (clean) changedAnimeIds.add(clean);
+      }
+      if (meta.animeDomainChanged) animeDomainChanged = true;
+      if (meta.episodeDomainChanged) episodeDomainChanged = true;
+    };
 
     const executeBatchWithLockAndRetry = async <T>(
       entity: TursoSyncEntity,
@@ -3026,12 +4022,28 @@ export async function syncCatalogNeonToTurso(
               nowIso: batchFinishIso,
             });
 
+            if (candidateBatch.statements.length > 0) {
+              await applyTursoPreWriteFenceForBatch({
+                animeIds: candidateBatch.changedAnimeIds ?? [],
+                animeDomainChanged: Boolean(candidateBatch.animeDomainChanged),
+                episodeDomainChanged: Boolean(candidateBatch.episodeDomainChanged),
+                allowExecutionForTest: options?.allowExecutionForTest,
+                cacheInvalidationRedisOverride:
+                  options?.cacheInvalidationRedisOverride,
+                envOverride: options?.envOverride,
+              });
+            }
+
             await executeTursoCatalogBatch(
               [...candidateBatch.statements, stateStmt],
               tursoOpts,
             );
             return candidateBatch;
           });
+
+          if (prepared.statements.length > 0) {
+            recordChangedBatch(prepared);
+          }
 
           if (prepared.fetchedCount === 0) {
             entityReport.status = "completed";
@@ -3245,6 +4257,19 @@ export async function syncCatalogNeonToTurso(
                   Boolean(options?.resetCursor);
 
                 if (shouldPersistState) {
+                  if (candidate.statements.length > 0) {
+                    await applyTursoPreWriteFenceForBatch({
+                      animeIds: candidate.changedAnimeIds ?? [],
+                      animeDomainChanged: Boolean(candidate.animeDomainChanged),
+                      episodeDomainChanged: Boolean(
+                        candidate.episodeDomainChanged,
+                      ),
+                      allowExecutionForTest: options?.allowExecutionForTest,
+                      cacheInvalidationRedisOverride:
+                        options?.cacheInvalidationRedisOverride,
+                      envOverride: options?.envOverride,
+                    });
+                  }
                   const stateStmt = buildSyncStateUpsertStatement({
                     entity: sweepStateKey,
                     cursorTs: reachedEnd ? finishIso : existingSweepState?.cursorTs ?? null,
@@ -3267,6 +4292,10 @@ export async function syncCatalogNeonToTurso(
                 return candidate;
               },
             );
+
+            if (preparedSweep.statements.length > 0) {
+              recordChangedBatch(preparedSweep);
+            }
 
             sweepCursor = preparedSweep.nextSweepCursor;
             entityReport.reconcileCursor = sweepCursor;
@@ -3429,6 +4458,19 @@ export async function syncCatalogNeonToTurso(
                   Boolean(options?.resetCursor);
 
                 if (shouldPersistState) {
+                  if (candidate.statements.length > 0) {
+                    await applyTursoPreWriteFenceForBatch({
+                      animeIds: candidate.changedAnimeIds ?? [],
+                      animeDomainChanged: Boolean(candidate.animeDomainChanged),
+                      episodeDomainChanged: Boolean(
+                        candidate.episodeDomainChanged,
+                      ),
+                      allowExecutionForTest: options?.allowExecutionForTest,
+                      cacheInvalidationRedisOverride:
+                        options?.cacheInvalidationRedisOverride,
+                      envOverride: options?.envOverride,
+                    });
+                  }
                   const stateStmt = buildSyncStateUpsertStatement({
                     entity: deleteStateKey,
                     cursorTs: reachedEnd
@@ -3453,6 +4495,10 @@ export async function syncCatalogNeonToTurso(
                 return candidate;
               },
             );
+
+            if (preparedDelete.statements.length > 0) {
+              recordChangedBatch(preparedDelete);
+            }
 
             deleteCursor = preparedDelete.nextDeleteCursor;
             entityReport.deleteCursor = deleteCursor;
@@ -3523,49 +4569,101 @@ export async function syncCatalogNeonToTurso(
       }
     }
 
+    // =========================================================================
+    // FASE 3B: Exclusões direcionadas por hints (episódio/temporada recém-removidos)
+    // =========================================================================
+    if (
+      failed === 0 &&
+      !budgetExhausted &&
+      ((options?.deleteHints?.episodeIds?.length ?? 0) > 0 ||
+        (options?.deleteHints?.seasonRefs?.length ?? 0) > 0)
+    ) {
+      const lockAlive = await ensureLockAliveOrRenew(
+        redis,
+        lockSession,
+        now(),
+      );
+      if (!lockAlive) {
+        errors.push(
+          "Lock distribuído expirado ou perdido antes da reconciliação direcionada de exclusões.",
+        );
+        return buildLockLostResult("catalog_episode");
+      }
+
+      const targeted = await executeBatchWithLockAndRetry(
+        "catalog_episode",
+        async () => {
+          const candidate = await prepareTargetedDeleteHintsBatch({
+            deleteHints: options!.deleteHints!,
+            neonSql,
+            tursoOpts,
+          });
+          if (candidate.statements.length === 0) {
+            return candidate;
+          }
+          const lockBeforeWrite = await ensureLockAliveOrRenew(
+            redis,
+            lockSession,
+            now(),
+            { verifyOwnership: true },
+          );
+          if (!lockBeforeWrite) {
+            throw new SyncLockLostAbortError(
+              "Lock distribuído perdido antes de gravar exclusões direcionadas no Turso.",
+            );
+          }
+          await applyTursoPreWriteFenceForBatch({
+            animeIds: candidate.changedAnimeIds,
+            animeDomainChanged: candidate.animeDomainChanged,
+            episodeDomainChanged: candidate.episodeDomainChanged,
+            allowExecutionForTest: options?.allowExecutionForTest,
+            cacheInvalidationRedisOverride:
+              options?.cacheInvalidationRedisOverride,
+            envOverride: options?.envOverride,
+          });
+          await executeTursoCatalogBatch(candidate.statements, tursoOpts);
+          return candidate;
+        },
+      );
+
+      if (targeted.deleted > 0) {
+        deleted += targeted.deleted;
+        entitiesMap.catalog_episode.deleted += targeted.deleted;
+        recordChangedBatch(targeted);
+      }
+    }
+
     const hasMorePending =
       budgetExhausted || hasMoreReconcilePending || failed > 0;
+    const changedAnimeIdsList = Array.from(changedAnimeIds);
 
     if (inserted + updated + deleted > 0 && failed === 0) {
-      await Promise.allSettled([
-        import("@/lib/home-trending.server").then(async (m) => {
-          m.invalidateHomeTrendingLocalCache({ sourceScope: "turso" });
-          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
-            await m.invalidateHomeTrendingCacheAsync(
-              options?.cacheInvalidationRedisOverride,
-              { sourceScope: "turso" },
-            );
-          }
-        }),
-        import("@/lib/home-hero.server").then(async (heroMod) => {
-          heroMod.invalidateHomeHeroLocalCache({ sourceScope: "turso" });
-          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
-            await heroMod.invalidateHomeHeroCacheAsync(
-              options?.cacheInvalidationRedisOverride,
-              { sourceScope: "turso" },
-            );
-          }
-        }),
-        import("@/lib/home-recently-added.server").then(async (recentMod) => {
-          recentMod.invalidateHomeRecentlyAddedLocalCache();
-          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
-            await recentMod.invalidateHomeRecentlyAddedCacheAsync({
-              redisOverride: options?.cacheInvalidationRedisOverride,
-              sourceScope: "turso",
-            });
-          }
-        }),
-        import("@/lib/home-episodes").then(async (epMod) => {
-          epMod.invalidateHomePublicEpisodesLocalCache();
-          if (!options?.allowExecutionForTest || options?.cacheInvalidationRedisOverride) {
-            await epMod.invalidateHomePublicEpisodesCacheAsync({
-              skipHeroAndTrending: true,
-              redisOverride: options?.cacheInvalidationRedisOverride,
-              sourceScope: "turso",
-            });
-          }
-        }),
-      ]);
+      cacheInvalidationReport = await invalidateTursoCachesForSync({
+        animeIds: changedAnimeIdsList,
+        animeDomainChanged,
+        episodeDomainChanged,
+        deletedCount: deleted,
+        allowExecutionForTest: options?.allowExecutionForTest,
+        cacheInvalidationRedisOverride:
+          options?.cacheInvalidationRedisOverride,
+        envOverride: options?.envOverride,
+      });
+
+      if (
+        !cacheInvalidationReport.ok &&
+        (!options?.allowExecutionForTest ||
+          Boolean(options?.cacheInvalidationRedisOverride))
+      ) {
+        await markTursoSyncPendingRecovery(redis, {
+          trigger: "post_sync_cache_invalidation",
+          reason: "cache_invalidation_failed",
+          animeIds: changedAnimeIdsList,
+          failedDomains: cacheInvalidationReport.failedDomains,
+          errors: cacheInvalidationReport.errors,
+          nowIso: new Date(now()).toISOString(),
+          envOverride: options?.envOverride,
+        });
+      }
     }
 
     return {
@@ -3592,14 +4690,37 @@ export async function syncCatalogNeonToTurso(
         : {}),
       nextResumeEntity,
       conservativePresetApplied,
+      ...(changedAnimeIdsList.length > 0
+        ? { changedAnimeIds: changedAnimeIdsList }
+        : {}),
+      ...(cacheInvalidationReport
+        ? { cacheInvalidation: cacheInvalidationReport }
+        : {}),
       entities: entitiesMap,
       errors,
       startedAt,
       finishedAt: new Date(now()).toISOString(),
     };
   } catch (err) {
+    if (err instanceof SyncLockLostAbortError) {
+      errors.push(err.message);
+      return buildLockLostResult("catalog_episode");
+    }
     const sanitized = sanitizeSyncError(err, options?.envOverride);
     errors.push(sanitized);
+    emitTursoSyncLog(
+      "error",
+      "turso_sync_execution_failed",
+      {
+        error: sanitized,
+        batchesProcessed,
+        inserted,
+        updated,
+        deleted,
+        failed: Math.max(failed, 1),
+      },
+      options?.envOverride,
+    );
     return {
       ok: false,
       blocked: false,
@@ -3625,6 +4746,636 @@ export async function syncCatalogNeonToTurso(
   } finally {
     await releaseTursoSyncLock(redis, lockSession);
   }
+}
+
+const TANSTACK_SYNC_EVENT_STORAGE_KEY = Symbol.for(
+  "tanstack-start:event-storage",
+);
+
+type SyncWaitUntilFn = (promise: Promise<unknown>) => void;
+
+interface RuntimeRequestWithSyncWaitUntil {
+  waitUntil?: SyncWaitUntilFn;
+  runtime?: {
+    vercel?: {
+      context?: {
+        waitUntil?: SyncWaitUntilFn;
+      };
+    };
+  };
+}
+
+function resolveRequestWaitUntil(
+  explicitRequest?: Request,
+  explicitWaitUntil?: SyncWaitUntilFn,
+): SyncWaitUntilFn | undefined {
+  if (typeof explicitWaitUntil === "function") {
+    return explicitWaitUntil;
+  }
+  try {
+    const directReq = explicitRequest as unknown as
+      | RuntimeRequestWithSyncWaitUntil
+      | undefined;
+    if (typeof directReq?.runtime?.vercel?.context?.waitUntil === "function") {
+      return directReq.runtime.vercel.context.waitUntil.bind(
+        directReq.runtime.vercel.context,
+      );
+    }
+    if (typeof directReq?.waitUntil === "function") {
+      return directReq.waitUntil.bind(directReq);
+    }
+    const storage = (
+      globalThis as Record<
+        symbol,
+        | {
+            getStore?: () =>
+              | { request?: RuntimeRequestWithSyncWaitUntil }
+              | undefined;
+          }
+        | undefined
+      >
+    )[TANSTACK_SYNC_EVENT_STORAGE_KEY];
+    const storedReq = storage?.getStore?.()?.request;
+    if (typeof storedReq?.runtime?.vercel?.context?.waitUntil === "function") {
+      return storedReq.runtime.vercel.context.waitUntil.bind(
+        storedReq.runtime.vercel.context,
+      );
+    }
+    if (typeof storedReq?.waitUntil === "function") {
+      return storedReq.waitUntil.bind(storedReq);
+    }
+  } catch {
+    // ignore runtime context inspection failures
+  }
+  return undefined;
+}
+
+export interface TriggerReliableTursoSyncParams {
+  trigger: string;
+  request?: Request;
+  waitUntil?: SyncWaitUntilFn;
+  animeIds?: Array<string | undefined | null>;
+  episodeIds?: Array<string | undefined | null>;
+  deletedEpisodeIds?: Array<string | undefined | null>;
+  deletedSeasonRefs?: Array<{ animeId: string; seasonNumber: number }>;
+  syncOptions?: TursoSyncOptions;
+  runSync?: (opts?: TursoSyncOptions) => Promise<TursoSyncRunResult>;
+  noWaitUntilTimeoutMs?: number;
+}
+
+export interface TriggerReliableTursoSyncResult {
+  triggered: boolean;
+  skipped?: boolean;
+  mode: "disabled" | "waitUntil" | "awaited" | "timeout_recovery";
+  reason?: string;
+  result?: TursoSyncRunResult;
+  recoveryPending?: boolean;
+  pendingPromise?: Promise<TursoSyncRunResult>;
+}
+
+export async function triggerReliableTursoCatalogSync(
+  params: TriggerReliableTursoSyncParams,
+): Promise<TriggerReliableTursoSyncResult> {
+  const canBypassFlag =
+    params.syncOptions?.allowExecutionForTest === true &&
+    Boolean(params.syncOptions?.neonSql);
+  const enabled =
+    canBypassFlag ||
+    Boolean(params.runSync) ||
+    isTursoCatalogSyncEnabled(params.syncOptions?.envOverride);
+
+  if (!enabled) {
+    return {
+      triggered: false,
+      skipped: true,
+      mode: "disabled",
+      reason: "sync_disabled",
+    };
+  }
+
+  const animeIds = appendUniqueLimitedStrings(undefined, params.animeIds);
+  const episodeIds = appendUniqueLimitedStrings(undefined, params.episodeIds);
+  const deletedEpisodeIds = appendUniqueLimitedStrings(
+    undefined,
+    params.deletedEpisodeIds,
+  );
+  const deletedSeasonRefs = mergeSeasonRefsLimited(
+    undefined,
+    params.deletedSeasonRefs,
+  );
+
+  const redis = resolveSyncRedisClient(params.syncOptions?.redisClient);
+  const deleteHints: TursoSyncDeleteHints | undefined =
+    deletedEpisodeIds.length > 0 ||
+    deletedSeasonRefs.length > 0 ||
+    animeIds.length > 0
+      ? {
+          ...(animeIds.length > 0 ? { animeIds } : {}),
+          ...(deletedEpisodeIds.length > 0 ? { episodeIds: deletedEpisodeIds } : {}),
+          ...(deletedSeasonRefs.length > 0
+            ? { seasonRefs: deletedSeasonRefs }
+            : {}),
+        }
+      : params.syncOptions?.deleteHints;
+
+  const effectiveSyncOptions: TursoSyncOptions = {
+    ...params.syncOptions,
+    ...(deletedEpisodeIds.length > 0 || deletedSeasonRefs.length > 0
+      ? { reconcileDeletes: params.syncOptions?.reconcileDeletes ?? true }
+      : {}),
+    ...(deleteHints ? { deleteHints } : {}),
+  };
+
+  const executeAndInspect = async (): Promise<TursoSyncRunResult> => {
+    const syncRunner = params.runSync ?? syncCatalogNeonToTurso;
+    const nowIso = new Date().toISOString();
+    try {
+      const result = await syncRunner(effectiveSyncOptions);
+
+      if (result.blocked) {
+        const blockReason = result.reason ?? "blocked";
+        emitTursoSyncLog(
+          blockReason === "lock_already_held" ? "warn" : "error",
+          "turso_sync_trigger_blocked",
+          {
+            trigger: params.trigger,
+            ok: false,
+            blocked: true,
+            reason: blockReason,
+            animeIds,
+            episodeIds,
+            deletedEpisodeIds,
+            errors: result.errors,
+          },
+          params.syncOptions?.envOverride,
+        );
+        await markTursoSyncPendingRecovery(redis, {
+          trigger: params.trigger,
+          reason: blockReason,
+          animeIds,
+          episodeIds,
+          deletedEpisodeIds,
+          deletedSeasonRefs,
+          errors: result.errors,
+          nowIso: new Date().toISOString(),
+          envOverride: params.syncOptions?.envOverride,
+        });
+        return result;
+      }
+
+      if (
+        !result.ok ||
+        result.hasMorePending ||
+        result.cacheInvalidation?.ok === false
+      ) {
+        const failureReason = !result.ok
+          ? result.reason ?? "sync_failed"
+          : result.cacheInvalidation?.ok === false
+            ? "cache_invalidation_failed"
+            : "partial_sync";
+        emitTursoSyncLog(
+          !result.ok || result.cacheInvalidation?.ok === false
+            ? "error"
+            : "warn",
+          "turso_sync_trigger_incomplete",
+          {
+            trigger: params.trigger,
+            ok: result.ok,
+            blocked: result.blocked,
+            reason: failureReason,
+            hasMorePending: Boolean(result.hasMorePending),
+            failed: result.failed,
+            failedDomains: result.cacheInvalidation?.failedDomains ?? [],
+            errors: result.errors,
+            animeIds,
+          },
+          params.syncOptions?.envOverride,
+        );
+        await markTursoSyncPendingRecovery(redis, {
+          trigger: params.trigger,
+          reason: failureReason,
+          animeIds: [...animeIds, ...(result.changedAnimeIds ?? [])],
+          episodeIds,
+          deletedEpisodeIds,
+          deletedSeasonRefs,
+          failedDomains: result.cacheInvalidation?.failedDomains,
+          errors: [
+            ...result.errors,
+            ...(result.cacheInvalidation?.errors ?? []),
+          ],
+          nowIso: new Date().toISOString(),
+          envOverride: params.syncOptions?.envOverride,
+        });
+        return result;
+      }
+
+      await clearTursoSyncPendingRecoveryIfUnchanged(
+        redis,
+        result.startedAt || nowIso,
+      );
+      emitTursoSyncLog(
+        "info",
+        "turso_sync_trigger_completed",
+        {
+          trigger: params.trigger,
+          ok: true,
+          blocked: false,
+          inserted: result.inserted,
+          updated: result.updated,
+          deleted: result.deleted,
+          changedAnimeIds: result.changedAnimeIds ?? animeIds,
+        },
+        params.syncOptions?.envOverride,
+      );
+      return result;
+    } catch (err) {
+      const sanitizedErr = sanitizeSyncError(
+        err,
+        params.syncOptions?.envOverride,
+      );
+      emitTursoSyncLog(
+        "error",
+        "turso_sync_trigger_exception",
+        {
+          trigger: params.trigger,
+          ok: false,
+          blocked: false,
+          reason: "unexpected_exception",
+          error: sanitizedErr,
+          animeIds,
+        },
+        params.syncOptions?.envOverride,
+      );
+      await markTursoSyncPendingRecovery(redis, {
+        trigger: params.trigger,
+        reason: "unexpected_exception",
+        animeIds,
+        episodeIds,
+        deletedEpisodeIds,
+        deletedSeasonRefs,
+        errors: [sanitizedErr],
+        nowIso: new Date().toISOString(),
+        envOverride: params.syncOptions?.envOverride,
+      });
+      return {
+        ok: false,
+        blocked: false,
+        lockAcquired: false,
+        lockRenewals: 0,
+        lockLost: false,
+        batchesProcessed: 0,
+        inserted: 0,
+        updated: 0,
+        deleted: 0,
+        skipped: 0,
+        failed: 1,
+        hasMorePending: true,
+        entities: createEmptyEntitiesMap(),
+        errors: [sanitizedErr],
+        startedAt: nowIso,
+        finishedAt: new Date().toISOString(),
+      };
+    }
+  };
+
+  const waitUntilFn = resolveRequestWaitUntil(params.request, params.waitUntil);
+  if (waitUntilFn) {
+    const taskPromise = executeAndInspect();
+    try {
+      waitUntilFn(taskPromise.then(() => undefined));
+      return {
+        triggered: true,
+        mode: "waitUntil",
+        pendingPromise: taskPromise,
+      };
+    } catch (waitErr) {
+      emitTursoSyncLog(
+        "warn",
+        "turso_sync_wait_until_registration_failed",
+        {
+          trigger: params.trigger,
+          error: sanitizeSyncError(waitErr, params.syncOptions?.envOverride),
+        },
+        params.syncOptions?.envOverride,
+      );
+      // Continua para execução delimitada com fallback durável
+    }
+  }
+
+  const timeoutMs = Math.max(
+    50,
+    Math.min(params.noWaitUntilTimeoutMs ?? 3_000, 15_000),
+  );
+  const taskPromise = executeAndInspect();
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  const outcome = await Promise.race([
+    taskPromise.then((res) => ({ kind: "settled" as const, res })),
+    new Promise<{ kind: "timeout" }>((resolve) => {
+      timerId = setTimeout(() => {
+        timedOut = true;
+        resolve({ kind: "timeout" });
+      }, timeoutMs);
+    }),
+  ]);
+
+  if (timerId !== undefined) {
+    clearTimeout(timerId);
+  }
+
+  if (!timedOut && outcome.kind === "settled") {
+    return {
+      triggered: true,
+      mode: "awaited",
+      reason: outcome.res.reason,
+      result: outcome.res,
+      recoveryPending:
+        outcome.res.blocked ||
+        !outcome.res.ok ||
+        Boolean(outcome.res.hasMorePending) ||
+        outcome.res.cacheInvalidation?.ok === false,
+    };
+  }
+
+  emitTursoSyncLog(
+    "warn",
+    "turso_sync_trigger_bounded_timeout",
+    {
+      trigger: params.trigger,
+      timeoutMs,
+      animeIds,
+      deletedEpisodeIds,
+    },
+    params.syncOptions?.envOverride,
+  );
+  await markTursoSyncPendingRecovery(redis, {
+    trigger: params.trigger,
+    reason: "sync_bounded_timeout",
+    animeIds,
+    episodeIds,
+    deletedEpisodeIds,
+    deletedSeasonRefs,
+    nowIso: new Date().toISOString(),
+    envOverride: params.syncOptions?.envOverride,
+  });
+  void taskPromise.catch(() => {});
+
+  return {
+    triggered: true,
+    mode: "timeout_recovery",
+    reason: "sync_bounded_timeout",
+    recoveryPending: true,
+    pendingPromise: taskPromise,
+  };
+}
+
+export interface TursoCatalogRecoveryOptions {
+  force?: boolean;
+  syncOptions?: TursoSyncOptions;
+  runSync?: (opts?: TursoSyncOptions) => Promise<TursoSyncRunResult>;
+}
+
+export interface TursoCatalogRecoveryResult {
+  ok: boolean;
+  triggered: boolean;
+  blocked?: boolean;
+  reason: string;
+  neonQueried: boolean;
+  pendingMarkerFound: boolean;
+  incompleteEntities?: string[];
+  result?: TursoSyncRunResult;
+}
+
+export async function runTursoCatalogRecoverySync(
+  options?: TursoCatalogRecoveryOptions,
+): Promise<TursoCatalogRecoveryResult> {
+  const canBypassFlag =
+    options?.syncOptions?.allowExecutionForTest === true &&
+    Boolean(options?.syncOptions?.neonSql);
+  const enabled =
+    canBypassFlag ||
+    Boolean(options?.runSync) ||
+    isTursoCatalogSyncEnabled(options?.syncOptions?.envOverride);
+
+  if (!enabled) {
+    return {
+      ok: true,
+      triggered: false,
+      reason: "sync_disabled",
+      neonQueried: false,
+      pendingMarkerFound: false,
+    };
+  }
+
+  const hasTursoClient =
+    Boolean(options?.syncOptions?.clientOverride) ||
+    isTursoCatalogConfigured(options?.syncOptions?.envOverride);
+  if (!hasTursoClient) {
+    return {
+      ok: false,
+      triggered: false,
+      reason: "turso_unconfigured",
+      neonQueried: false,
+      pendingMarkerFound: false,
+    };
+  }
+
+  const redis = resolveSyncRedisClient(options?.syncOptions?.redisClient);
+  const pendingMarker = await readTursoSyncPendingRecovery(redis);
+
+  const incompleteEntities: string[] = [];
+  try {
+    const stateRes = await executeTursoCatalogQuery(
+      `SELECT "entity", "status", "cursor_id" FROM "turso_sync_state"`,
+      [],
+      {
+        clientOverride: options?.syncOptions?.clientOverride,
+        envOverride: options?.syncOptions?.envOverride,
+      },
+    );
+    for (const row of stateRes.rows) {
+      const r = row as Record<string, unknown>;
+      const entity = String(r.entity ?? "");
+      const status = String(r.status ?? "");
+      const cursorId = normalizeNullableString(r.cursor_id);
+      if (
+        status === "failed" ||
+        status === "running" ||
+        status === "partial" ||
+        status === "aborted_lock_lost" ||
+        ((entity.startsWith("reconcile:") ||
+          entity.startsWith("reconcile_delete:")) &&
+          cursorId !== null)
+      ) {
+        incompleteEntities.push(entity);
+      }
+    }
+  } catch {
+    // Tabela ainda não inicializada ou erro transitório; não aborta verificação via marcador Redis
+  }
+
+  if (!options?.force && !pendingMarker && incompleteEntities.length === 0) {
+    return {
+      ok: true,
+      triggered: false,
+      reason: "idle",
+      neonQueried: false,
+      pendingMarkerFound: false,
+    };
+  }
+
+  const deleteHints: TursoSyncDeleteHints | undefined =
+    pendingMarker &&
+    (pendingMarker.deletedEpisodeIds.length > 0 ||
+      (pendingMarker.deletedSeasonRefs?.length ?? 0) > 0 ||
+      pendingMarker.animeIds.length > 0)
+      ? {
+          ...(pendingMarker.animeIds.length > 0
+            ? { animeIds: pendingMarker.animeIds }
+            : {}),
+          ...(pendingMarker.deletedEpisodeIds.length > 0
+            ? { episodeIds: pendingMarker.deletedEpisodeIds }
+            : {}),
+          ...(pendingMarker.deletedSeasonRefs?.length
+            ? { seasonRefs: pendingMarker.deletedSeasonRefs }
+            : {}),
+        }
+      : options?.syncOptions?.deleteHints;
+
+  const recoverySyncOpts: TursoSyncOptions = {
+    maxBatches: 100,
+    maxDurationMs: 25_000,
+    reconcileMaxBatchesPerEntity: 10,
+    ...options?.syncOptions,
+    ...(deleteHints ? { deleteHints } : {}),
+  };
+
+  const syncRunner = options?.runSync ?? syncCatalogNeonToTurso;
+  const result = await syncRunner(recoverySyncOpts);
+
+  if (result.blocked) {
+    const blockReason = result.reason ?? "blocked";
+    emitTursoSyncLog(
+      blockReason === "lock_already_held" ? "warn" : "error",
+      "turso_sync_recovery_blocked",
+      {
+        reason: blockReason,
+        pendingMarkerReason: pendingMarker?.reason,
+        incompleteEntities,
+      },
+      options?.syncOptions?.envOverride,
+    );
+    return {
+      ok: false,
+      triggered: true,
+      blocked: true,
+      reason: blockReason,
+      neonQueried: false,
+      pendingMarkerFound: Boolean(pendingMarker),
+      incompleteEntities,
+      result,
+    };
+  }
+
+  // Se a falha anterior foi somente na invalidação de cache pós-sync e não houve
+  // novas mudanças no banco nesta passada de recuperação, reexecutar invalidação escopada.
+  let finalResult = result;
+  if (
+    result.ok &&
+    !result.hasMorePending &&
+    pendingMarker?.reason === "cache_invalidation_failed" &&
+    !result.cacheInvalidation
+  ) {
+    const retryInvalidation = await invalidateTursoCachesForSync({
+      animeIds: pendingMarker.animeIds,
+      animeDomainChanged: true,
+      episodeDomainChanged: true,
+      allowExecutionForTest: options?.syncOptions?.allowExecutionForTest,
+      cacheInvalidationRedisOverride:
+        options?.syncOptions?.cacheInvalidationRedisOverride,
+      envOverride: options?.syncOptions?.envOverride,
+    });
+    finalResult = {
+      ...result,
+      cacheInvalidation: retryInvalidation,
+    };
+  }
+
+  if (
+    !finalResult.ok ||
+    finalResult.hasMorePending ||
+    finalResult.cacheInvalidation?.ok === false
+  ) {
+    const reason = !finalResult.ok
+      ? finalResult.reason ?? "recovery_failed"
+      : finalResult.cacheInvalidation?.ok === false
+        ? "cache_invalidation_failed"
+        : "recovery_partial";
+    await markTursoSyncPendingRecovery(redis, {
+      trigger: "automatic_recovery",
+      reason,
+      animeIds: [
+        ...(pendingMarker?.animeIds ?? []),
+        ...(finalResult.changedAnimeIds ?? []),
+      ],
+      episodeIds: pendingMarker?.episodeIds,
+      deletedEpisodeIds: pendingMarker?.deletedEpisodeIds,
+      deletedSeasonRefs: pendingMarker?.deletedSeasonRefs,
+      failedDomains: finalResult.cacheInvalidation?.failedDomains,
+      errors: [
+        ...finalResult.errors,
+        ...(finalResult.cacheInvalidation?.errors ?? []),
+      ],
+      incrementAttempts: true,
+      nowIso: new Date().toISOString(),
+      envOverride: options?.syncOptions?.envOverride,
+    });
+    emitTursoSyncLog(
+      finalResult.cacheInvalidation?.ok === false || !finalResult.ok
+        ? "error"
+        : "warn",
+      "turso_sync_recovery_incomplete",
+      {
+        reason,
+        hasMorePending: Boolean(finalResult.hasMorePending),
+        incompleteEntities,
+        errors: finalResult.errors,
+      },
+      options?.syncOptions?.envOverride,
+    );
+    return {
+      ok: false,
+      triggered: true,
+      reason,
+      neonQueried: true,
+      pendingMarkerFound: Boolean(pendingMarker),
+      incompleteEntities,
+      result: finalResult,
+    };
+  }
+
+  await clearTursoSyncPendingRecoveryIfUnchanged(redis, finalResult.startedAt);
+  emitTursoSyncLog(
+    "info",
+    "turso_sync_recovery_completed",
+    {
+      inserted: finalResult.inserted,
+      updated: finalResult.updated,
+      deleted: finalResult.deleted,
+      changedAnimeIds: finalResult.changedAnimeIds ?? [],
+    },
+    options?.syncOptions?.envOverride,
+  );
+  return {
+    ok: true,
+    triggered: true,
+    reason: "recovered",
+    neonQueried: true,
+    pendingMarkerFound: Boolean(pendingMarker),
+    incompleteEntities,
+    result: finalResult,
+  };
 }
 
 /**

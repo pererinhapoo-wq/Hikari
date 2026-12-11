@@ -96,8 +96,15 @@ export function resetHomeRecentlyAddedTestState(): void {
   homeRecentlyAddedInFlightBySource.clear();
 }
 
-export function invalidateHomeRecentlyAddedLocalCache(): void {
+export function invalidateHomeRecentlyAddedLocalCache(options?: {
+  sourceScope?: CatalogReadSource;
+}): void {
   homeRecentlyAddedCacheEpoch += 1;
+  if (options?.sourceScope) {
+    cachedHomeRecentlyAddedResultBySource.delete(options.sourceScope);
+    homeRecentlyAddedInFlightBySource.delete(options.sourceScope);
+    return;
+  }
   cachedHomeRecentlyAddedResultBySource.clear();
   homeRecentlyAddedInFlightBySource.clear();
 }
@@ -107,7 +114,9 @@ export function invalidateHomeRecentlyAddedCache(options?: {
   sourceScope?: CatalogReadSource;
 }): void {
   const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
-  invalidateHomeRecentlyAddedLocalCache();
+  invalidateHomeRecentlyAddedLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
   scheduleRedisBackgroundWrite(
     invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource),
     "invalidateRedisHomeRecentlyAdded",
@@ -119,7 +128,9 @@ export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
   sourceScope?: CatalogReadSource;
 }): Promise<RedisInvalidationResult> {
   const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
-  invalidateHomeRecentlyAddedLocalCache();
+  invalidateHomeRecentlyAddedLocalCache(
+    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
+  );
   return invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource);
 }
 

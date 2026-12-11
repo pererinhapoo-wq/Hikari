@@ -1,6 +1,8 @@
-name: Sync Turso Catalog (Initial Full Sync)
+name: Sync Turso Catalog
 
 on:
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       confirm_sync:
@@ -22,8 +24,83 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  recover-sync:
+    name: Recover Pending or Interrupted Turso Catalog Sync
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger Scheduled Recovery Endpoint
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::CRON_SECRET secret is missing or empty."
+            exit 1
+          fi
+
+          HTTP_CODE_FILE=$(mktemp)
+          RESP_BODY_FILE=$(mktemp)
+          trap 'rm -f "${HTTP_CODE_FILE:-}" "${RESP_BODY_FILE:-}"' EXIT
+
+          curl_exit=0
+          curl \
+            --silent \
+            --show-error \
+            --connect-timeout 10 \
+            --max-time 60 \
+            --output "$RESP_BODY_FILE" \
+            --write-out "%{http_code}" \
+            --request POST \
+            --header "Authorization: Bearer ${CRON_SECRET}" \
+            "https://hikaritv.cc.cd/api/cron/sync-turso-catalog" > "$HTTP_CODE_FILE" || curl_exit=$?
+
+          if [ "$curl_exit" -ne 0 ]; then
+            echo "::error::Curl failed with exit code $curl_exit."
+            exit "$curl_exit"
+          fi
+
+          http_code=$(cat "$HTTP_CODE_FILE")
+          echo "HTTP Status: $http_code"
+
+          python3 - "$RESP_BODY_FILE" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+              raw = f.read().strip()
+
+          if not raw:
+              print("Empty response body.")
+              sys.exit(0)
+
+          try:
+              data = json.loads(raw)
+          except Exception:
+              print("Non-JSON response received.")
+              sys.exit(0)
+
+          if isinstance(data, dict):
+              safe_keys = ("ok", "triggered", "blocked", "reason", "neonQueried", "pendingMarkerFound")
+              summary = {k: data.get(k) for k in safe_keys if k in data}
+              print("Recovery summary:", json.dumps(summary, ensure_ascii=False))
+          PY
+
+          if [ "$http_code" != "200" ] && [ "$http_code" != "409" ]; then
+            echo "::error::Unexpected HTTP status $http_code from recovery endpoint."
+            exit 1
+          fi
+
+          if [ "$http_code" = "409" ]; then
+            echo "::notice::Distributed sync lock held by another worker; next scheduled run will retry if pending."
+          fi
+
   sync-catalog:
     name: Execute Neon CORE -> Turso Catalog Sync & Integrity Check
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

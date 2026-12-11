@@ -1069,13 +1069,11 @@ async function checkCommentRateLimit(
   userId: string,
   deps?: any,
 ): Promise<{ allowed: boolean; status?: number; retryAfter?: number }> {
-  const configStatus = getRedisInternalConfigStatus();
-  if (!configStatus.configured) {
-    if (configStatus.errorMessage && configStatus.errorMessage.length > 0) {
-      console.error("[api/comments] Erro de configuração do Redis INTERNAL:", configStatus.errorMessage);
-      throw new Error(`Configuração inválida do Redis INTERNAL: ${configStatus.errorMessage}`);
+  if (!deps?.getRedisClient) {
+    const configStatus = getRedisInternalConfigStatus();
+    if (!configStatus.configured) {
+      return { allowed: true };
     }
-    return { allowed: true };
   }
 
   const client = (deps?.getRedisClient ?? getRedisInternalClient)({ silent: true });
@@ -1087,14 +1085,10 @@ async function checkCommentRateLimit(
   const windowKey = `comment:window:${userId}`;
 
   try {
-    const raw = await client.eval<[string, string], [string, string, string], number[]>(
+    const raw = await (client as any).eval(
       COMMENTS_RATE_LIMIT_SCRIPT,
-      2,
-      cooldownKey,
-      windowKey,
-      "3",
-      "60",
-      "10",
+      [cooldownKey, windowKey],
+      ["3", "60", "10"],
     );
 
     const arr = Array.isArray(raw) ? raw : [0, 0];

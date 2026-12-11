@@ -178,13 +178,23 @@ function buildCatalogIndexFromRows(rows: DbCatalogAnimeRow[]): CatalogIndex {
   return { byId, byAnilistId, byMalId, byKitsuId };
 }
 
-export function invalidateCatalogIndex(): void {
-  const activeSource = getConfiguredCatalogReadSource();
+export function invalidateCatalogIndex(options?: {
+  sourceScope?: CatalogReadSource;
+}): void {
+  const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
   catalogIndexCacheEpoch += 1;
-  cachedCatalogIndex = null;
-  catalogIndexInFlightBySource.clear();
+  if (!options?.sourceScope || cachedCatalogIndex?.source === options.sourceScope) {
+    cachedCatalogIndex = null;
+  }
+  if (options?.sourceScope) {
+    catalogIndexInFlightBySource.delete(options.sourceScope);
+  } else {
+    catalogIndexInFlightBySource.clear();
+  }
   void invalidateRedisCatalogIndex(undefined, activeSource).catch(() => {});
-  invalidateLocalCatalogSearchCache();
+  if (!options?.sourceScope || getConfiguredCatalogReadSource() === options.sourceScope) {
+    invalidateLocalCatalogSearchCache();
+  }
 }
 
 export async function invalidateCatalogIndexAsync(
@@ -193,9 +203,17 @@ export async function invalidateCatalogIndexAsync(
 ): Promise<RedisInvalidationResult> {
   const activeSource = sourceScope ?? getConfiguredCatalogReadSource();
   catalogIndexCacheEpoch += 1;
-  cachedCatalogIndex = null;
-  catalogIndexInFlightBySource.clear();
-  invalidateLocalCatalogSearchCache();
+  if (!sourceScope || cachedCatalogIndex?.source === sourceScope) {
+    cachedCatalogIndex = null;
+  }
+  if (sourceScope) {
+    catalogIndexInFlightBySource.delete(sourceScope);
+  } else {
+    catalogIndexInFlightBySource.clear();
+  }
+  if (!sourceScope || getConfiguredCatalogReadSource() === sourceScope) {
+    invalidateLocalCatalogSearchCache();
+  }
   return invalidateRedisCatalogIndex(redisOverride, activeSource);
 }
 

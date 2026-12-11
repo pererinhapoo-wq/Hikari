@@ -207,12 +207,21 @@ interface CacheEntry {
 const clientCatalogEpisodesCache = new Map<string, CacheEntry>();
 const clientInFlightPromises = new Map<string, Promise<CatalogEpisodesResult>>();
 
-const serverCatalogInvalidators = new Set<(ids: string[]) => void>();
-const serverPublicInvalidators = new Set<() => void>();
+import type { RedisCatalogReadSource } from "@/lib/redis";
+
+const serverCatalogInvalidators = new Set<
+  (ids: string[], sourceScope?: RedisCatalogReadSource) => void
+>();
+const serverPublicInvalidators = new Set<
+  (sourceScope?: RedisCatalogReadSource) => void
+>();
 
 export function registerServerCatalogEpisodesInvalidators(handlers: {
-  onCatalogLocalInvalidate?: (ids: string[]) => void;
-  onPublicLocalInvalidate?: () => void;
+  onCatalogLocalInvalidate?: (
+    ids: string[],
+    sourceScope?: RedisCatalogReadSource,
+  ) => void;
+  onPublicLocalInvalidate?: (sourceScope?: RedisCatalogReadSource) => void;
 }): void {
   if (handlers.onCatalogLocalInvalidate) {
     serverCatalogInvalidators.add(handlers.onCatalogLocalInvalidate);
@@ -222,7 +231,10 @@ export function registerServerCatalogEpisodesInvalidators(handlers: {
   }
 }
 
-export function invalidateCatalogEpisodesLocalCache(...animeIds: (string | undefined)[]): void {
+export function invalidateCatalogEpisodesLocalCacheForScope(
+  sourceScope: RedisCatalogReadSource | undefined,
+  ...animeIds: (string | undefined)[]
+): void {
   const ids = Array.from(
     new Set(
       animeIds
@@ -231,23 +243,35 @@ export function invalidateCatalogEpisodesLocalCache(...animeIds: (string | undef
     ),
   );
   for (const invalidateServer of serverCatalogInvalidators) {
-    invalidateServer(ids);
+    invalidateServer(ids, sourceScope);
   }
-  if (ids.length > 0) {
-    for (const id of ids) {
-      clientCatalogEpisodesCache.delete(id);
-      clientInFlightPromises.delete(id);
+  if (!sourceScope) {
+    if (ids.length > 0) {
+      for (const id of ids) {
+        clientCatalogEpisodesCache.delete(id);
+        clientInFlightPromises.delete(id);
+      }
+    } else {
+      clientCatalogEpisodesCache.clear();
+      clientInFlightPromises.clear();
     }
-  } else {
-    clientCatalogEpisodesCache.clear();
-    clientInFlightPromises.clear();
+  }
+}
+
+export function invalidateCatalogEpisodesLocalCache(...animeIds: (string | undefined)[]): void {
+  invalidateCatalogEpisodesLocalCacheForScope(undefined, ...animeIds);
+}
+
+export function invalidatePublicCatalogEpisodesLocalCacheForScope(
+  sourceScope?: RedisCatalogReadSource,
+): void {
+  for (const invalidateServer of serverPublicInvalidators) {
+    invalidateServer(sourceScope);
   }
 }
 
 export function invalidatePublicCatalogEpisodesLocalCache(): void {
-  for (const invalidateServer of serverPublicInvalidators) {
-    invalidateServer();
-  }
+  invalidatePublicCatalogEpisodesLocalCacheForScope(undefined);
 }
 
 /**

@@ -1275,6 +1275,7 @@ test("T4.1 (15): Preservação de flags padrão, episódios não publicados, vis
   assert.equal(schema.missingTriggers.length, 6);
   assert.deepEqual(schema.pendingMigrations, [
     { version: 4, name: "0004_turso_catalog_search_fts5" },
+    { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
   ]);
   assert.equal(schema.existingIndexes.length, 30);
 

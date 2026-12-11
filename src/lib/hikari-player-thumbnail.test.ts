@@ -22,7 +22,15 @@ import {
   type EpisodeThumbnailOrigin,
   type HikariPlayerThumbStatusEntry,
 } from "./hikari-player-thumbnail";
-import { persistEpisode } from "./episode-writer";
+import {
+  clearAnimeParentConsolidationCache,
+  flushOutbox,
+  markAnimeParentConfirmed,
+  persistEpisode,
+  readOutbox,
+  writeOutbox,
+} from "./episode-writer";
+import { type LocalAnime, useHikariStore } from "./store";
 import {
   isValidImagePreviewUrl,
   shouldRunAutoThumbnailProbe,
@@ -60,7 +68,7 @@ describe("hikari-player-api.server — consulta privada servidor-servidor", () =
 
     assert.equal(
       capturedUrl,
-      "https://hikari-player-2.vercel.app/api/internal/episodes/ep_valid_01",
+      `${TEST_BASE_URL}/api/internal/episodes/ep_valid_01`,
     );
     assert.equal(capturedAuth, `Bearer ${TEST_SECRET_TOKEN}`);
     assert.deepEqual(result, {
@@ -1200,5 +1208,156 @@ describe("campo Imagem do episódio (URL) — detecção segura de ID vs URL e p
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("18. flushOutbox propaga thumbnail fallback do Hikari Player retornada pelo servidor para o Zustand sem duplicar episódios", async () => {
+    const storageData = new Map<string, string>();
+    const memoryStorage: Storage = {
+      get length() {
+        return storageData.size;
+      },
+      clear() {
+        storageData.clear();
+      },
+      getItem(key: string) {
+        return storageData.has(key) ? storageData.get(key)! : null;
+      },
+      key(index: number) {
+        return Array.from(storageData.keys())[index] ?? null;
+      },
+      removeItem(key: string) {
+        storageData.delete(key);
+      },
+      setItem(key: string, value: string) {
+        storageData.set(key, String(value));
+      },
+    };
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevFetch = globalThis.fetch;
+    const prevAnimes = useHikariStore.getState().animes;
+    const prevHydrated = useHikariStore.getState().hydrated;
+    const animeId = "anime-outbox-hikari-thumb";
+    const localEpId = "local-ep-fallback-1";
+    const canonicalEpId = "ep-canonical-fallback-1";
+    const fallbackThumbUrl =
+      "https://cdn.hikariplayer.test/posters/fallback-from-flush.jpg";
+
+    (globalThis as { window: unknown }).window = { localStorage: memoryStorage };
+    clearAnimeParentConsolidationCache();
+    markAnimeParentConfirmed(animeId);
+
+    useHikariStore.setState({
+      hydrated: true,
+      animes: [
+        {
+          id: animeId,
+          titleRomaji: "Anime Outbox Fallback",
+          titleEnglish: "Anime Outbox Fallback",
+          titleNative: "Anime Outbox Fallback",
+          cover: "https://cdn.example.com/cover.jpg",
+          banner: "https://cdn.example.com/banner.jpg",
+          synopsis: "Synopsis",
+          score: null,
+          format: "TV",
+          status: "FINISHED",
+          episodesCount: 1,
+          season: null,
+          year: null,
+          trailerId: null,
+          hidden: false,
+          updatedAt: Date.now(),
+          genres: [],
+          seasons: [
+            {
+              id: `s-${animeId}-1`,
+              number: 1,
+              title: "Temporada 1",
+              episodes: [
+                {
+                  id: localEpId,
+                  number: 1,
+                  title: "Episódio 1",
+                  thumbnail: undefined,
+                  hikariPlayerEpisodeId: "hp_outbox_1",
+                  published: false,
+                },
+              ],
+            },
+          ],
+        } as unknown as LocalAnime,
+      ],
+    });
+
+    writeOutbox([
+      {
+        id: "outbox-thumb-fallback-1",
+        type: "upsert",
+        animeId,
+        episodeId: localEpId,
+        seasonNumber: 1,
+        episodeNumber: 1,
+        payload: {
+          id: localEpId,
+          animeId,
+          seasonNumber: 1,
+          number: 1,
+          title: "Episódio 1",
+          thumbnail: null,
+          hikariPlayerEpisodeId: "hp_outbox_1",
+          published: true,
+          replaceSources: true,
+          replaceThumbnail: false,
+        },
+        createdAt: Date.now(),
+        attempts: 0,
+        status: "pending",
+      },
+    ]);
+
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("/api/admin/catalog-episode")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            episodeId: canonicalEpId,
+            canonicalId: canonicalEpId,
+            thumbnail: fallbackThumbUrl,
+            published: true,
+            publishedAt: "2026-06-01T12:00:00.000Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch during flushOutbox test: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      const result = await flushOutbox();
+      assert.equal(result.processed, 1);
+      assert.equal(result.remaining, 0);
+      assert.equal(readOutbox().length, 0);
+
+      const updatedAnime = useHikariStore
+        .getState()
+        .animes.find((a) => a.id === animeId);
+      assert.ok(updatedAnime);
+      const episodes = updatedAnime.seasons[0]?.episodes ?? [];
+      assert.equal(episodes.length, 1);
+      assert.equal(episodes[0]?.id, canonicalEpId);
+      assert.equal(episodes[0]?.thumbnail, fallbackThumbUrl);
+      assert.equal(episodes[0]?.published, true);
+    } finally {
+      globalThis.fetch = prevFetch;
+      clearAnimeParentConsolidationCache();
+      useHikariStore.setState({ animes: prevAnimes, hydrated: prevHydrated });
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window: unknown }).window = prevWindow;
+      }
+    }
+  });
 });
+
 

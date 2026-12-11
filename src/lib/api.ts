@@ -80,6 +80,7 @@ import {
   invalidateRedisCalendar,
   invalidateRedisHeroBannerPool,
   invalidateRedisHomeCalendarSignals,
+  invalidateRedisNewsCalendar,
   invalidateRedisHomeHeroCatalogCandidates,
   invalidateRedisHomeTrending,
   invalidateRedisHomeTrendingCatalogCandidates,

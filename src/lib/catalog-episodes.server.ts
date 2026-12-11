@@ -40,7 +40,9 @@ import {
 } from "@/lib/turso-errors";
 import {
   invalidateCatalogEpisodesLocalCache,
+  invalidateCatalogEpisodesLocalCacheForScope,
   invalidatePublicCatalogEpisodesLocalCache,
+  invalidatePublicCatalogEpisodesLocalCacheForScope,
   parsePublicEpisodeSearchQuery,
   registerServerCatalogEpisodesInvalidators,
   buildResolvedSeasons,
@@ -134,16 +136,37 @@ function setServerCatalogEpisodesRamCache(
   });
 }
 
-function invalidateServerCatalogEpisodesRam(ids: string[]): void {
+function invalidateServerCatalogEpisodesRam(
+  ids: string[],
+  sourceScope?: RedisCatalogReadSource,
+): void {
   serverCatalogEpisodesCacheEpoch += 1;
   if (ids.length === 0) {
+    if (sourceScope) {
+      for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
+        if (entry.source === sourceScope) {
+          serverCatalogEpisodesCache.delete(entryKey);
+        }
+      }
+      const prefix = `${sourceScope}:`;
+      for (const flightKey of serverCatalogEpisodesInFlight.keys()) {
+        if (flightKey.startsWith(prefix)) {
+          serverCatalogEpisodesInFlight.delete(flightKey);
+        }
+      }
+      return;
+    }
     serverCatalogEpisodesCache.clear();
     serverCatalogEpisodesInFlight.clear();
     notifyJikanEpisodesRamInvalidation([]);
     return;
   }
   const targetSet = new Set(ids);
+  const scopePrefix = sourceScope ? `${sourceScope}:` : null;
   for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
+    if (sourceScope && entry.source !== sourceScope) {
+      continue;
+    }
     const rawEntryKeyId = entryKey.replace(/^(?:neon|turso):/, "");
     if (
       targetSet.has(entryKey) ||
@@ -155,12 +178,17 @@ function invalidateServerCatalogEpisodesRam(ids: string[]): void {
     }
   }
   for (const flightKey of serverCatalogEpisodesInFlight.keys()) {
+    if (scopePrefix && !flightKey.startsWith(scopePrefix)) {
+      continue;
+    }
     const rawId = flightKey.replace(/^(?:neon|turso):/, "");
     if (targetSet.has(flightKey) || targetSet.has(rawId)) {
       serverCatalogEpisodesInFlight.delete(flightKey);
     }
   }
-  notifyJikanEpisodesRamInvalidation(ids);
+  if (!sourceScope) {
+    notifyJikanEpisodesRamInvalidation(ids);
+  }
 }
 
 const PUBLIC_CATALOG_EPISODES_CACHE_TTL_MS = 180 * 1000; // 180 segundos
@@ -203,14 +231,36 @@ const publicCatalogAnimeOptionsInFlightBySource = new Map<
 >();
 let publicCatalogAnimeOptionsCacheEpoch = 0;
 
-function invalidateServerPublicCatalogEpisodesRam(): void {
+function invalidateServerPublicCatalogEpisodesRam(
+  sourceScope?: RedisCatalogReadSource,
+): void {
   publicCatalogEpisodesCacheEpoch += 1;
+  paginatedEpisodesCacheEpoch += 1;
+  publicCatalogAnimeOptionsCacheEpoch += 1;
+
+  if (sourceScope) {
+    const prefix = `${sourceScope}:`;
+    for (const k of publicCatalogEpisodesCache.keys()) {
+      if (k.startsWith(prefix)) publicCatalogEpisodesCache.delete(k);
+    }
+    for (const k of publicCatalogEpisodesInFlight.keys()) {
+      if (k.startsWith(prefix)) publicCatalogEpisodesInFlight.delete(k);
+    }
+    for (const k of serverPaginatedEpisodesCache.keys()) {
+      if (k.startsWith(prefix)) serverPaginatedEpisodesCache.delete(k);
+    }
+    for (const k of serverPaginatedEpisodesInFlight.keys()) {
+      if (k.startsWith(prefix)) serverPaginatedEpisodesInFlight.delete(k);
+    }
+    cachedPublicCatalogAnimeOptionsBySource.delete(sourceScope);
+    publicCatalogAnimeOptionsInFlightBySource.delete(sourceScope);
+    return;
+  }
+
   publicCatalogEpisodesCache.clear();
   publicCatalogEpisodesInFlight.clear();
-  paginatedEpisodesCacheEpoch += 1;
   serverPaginatedEpisodesCache.clear();
   serverPaginatedEpisodesInFlight.clear();
-  publicCatalogAnimeOptionsCacheEpoch += 1;
   cachedPublicCatalogAnimeOptionsBySource.clear();
   publicCatalogAnimeOptionsInFlightBySource.clear();
 }
@@ -242,37 +292,60 @@ export function invalidateCatalogEpisodesCache(...animeIds: (string | undefined)
   }
 }
 
-export async function invalidateCatalogEpisodesCacheAsync(
-  ...animeIds: (string | undefined)[]
-): Promise<RedisInvalidationResult> {
+export async function invalidateCatalogEpisodesCacheScopedAsync(options: {
+  animeIds?: Array<string | undefined | null>;
+  sourceScope?: RedisCatalogReadSource;
+  redisOverride?: RedisEvalClient | null;
+  skipJikan?: boolean;
+}): Promise<RedisInvalidationResult> {
   const ids = Array.from(
     new Set(
-      animeIds
+      (options.animeIds ?? [])
         .filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
         .map((id) => id.trim()),
     ),
   );
-  invalidateCatalogEpisodesLocalCache(...ids);
-  const results = ids.length > 0
-    ? await Promise.allSettled([
-        ...ids.flatMap((id) => [
-          invalidateRedisCatalogEpisodes(id, undefined, "neon"),
-          invalidateRedisCatalogEpisodes(id, undefined, "turso"),
-        ]),
-        invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }),
-      ])
-    : await Promise.allSettled([
-        invalidateRedisCatalogEpisodes(undefined, undefined, "neon"),
-        invalidateRedisCatalogEpisodes(undefined, undefined, "turso"),
-        invalidateRedisAnimeJikanEpisodes(),
-      ]);
+  const targetSources: RedisCatalogReadSource[] = options.sourceScope
+    ? [options.sourceScope]
+    : ["neon", "turso"];
 
+  invalidateCatalogEpisodesLocalCacheForScope(options.sourceScope, ...ids);
+
+  const ops: Promise<unknown>[] = [];
+  if (ids.length > 0) {
+    for (const id of ids) {
+      for (const src of targetSources) {
+        ops.push(invalidateRedisCatalogEpisodes(id, options.redisOverride, src));
+      }
+    }
+    if (!options.skipJikan && !options.sourceScope) {
+      ops.push(
+        invalidateRedisAnimeJikanEpisodes(ids[0], { extraIds: ids.slice(1) }, options.redisOverride),
+      );
+    }
+  } else {
+    for (const src of targetSources) {
+      ops.push(invalidateRedisCatalogEpisodes(undefined, options.redisOverride, src));
+    }
+    if (!options.skipJikan && !options.sourceScope) {
+      ops.push(invalidateRedisAnimeJikanEpisodes(undefined, undefined, options.redisOverride));
+    }
+  }
+
+  const results = await Promise.allSettled(ops);
   const errors: string[] = [];
   for (const res of results) {
     if (res.status === "rejected") {
       errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
-    } else if (res.value && typeof res.value === "object" && "ok" in res.value && !res.value.ok) {
-      errors.push(res.value.error || "Falha na invalidação Redis de episódios");
+    } else if (
+      res.value &&
+      typeof res.value === "object" &&
+      "ok" in res.value &&
+      !(res.value as { ok: boolean }).ok
+    ) {
+      errors.push(
+        (res.value as { error?: string }).error || "Falha na invalidação Redis de episódios",
+      );
     }
   }
   if (errors.length > 0) {
@@ -281,34 +354,47 @@ export async function invalidateCatalogEpisodesCacheAsync(
   return { ok: true };
 }
 
+export async function invalidateCatalogEpisodesCacheAsync(
+  ...animeIds: (string | undefined)[]
+): Promise<RedisInvalidationResult> {
+  return invalidateCatalogEpisodesCacheScopedAsync({ animeIds });
+}
+
 export function invalidatePublicCatalogEpisodesCache(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): void {
-  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
-  invalidatePublicCatalogEpisodesLocalCache();
-  void invalidateRedisPublicCatalogEpisodes(redisOverride, "neon").catch(() => {});
-  void invalidateRedisPublicCatalogEpisodes(redisOverride, "turso").catch(() => {});
-  void invalidateRedisPublicPaginatedEpisodes(redisOverride, "neon").catch(() => {});
-  void invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso").catch(() => {});
-  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, "neon").catch(() => {});
-  void invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso").catch(() => {});
+  const targetSources: RedisCatalogReadSource[] = sourceScope
+    ? [sourceScope]
+    : ["neon", "turso"];
+  invalidatePublicCatalogEpisodesLocalCacheForScope(sourceScope);
+  for (const src of targetSources) {
+    void invalidateRedisPublicCatalogEpisodes(redisOverride, src).catch(() => {});
+    void invalidateRedisPublicPaginatedEpisodes(redisOverride, src).catch(() => {});
+    void invalidateRedisPublicCatalogAnimeOptions(redisOverride, src).catch(() => {});
+  }
 }
 
 export async function invalidatePublicCatalogEpisodesCacheAsync(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  invalidatePublicCatalogEpisodesLocalCache();
-  const results = await Promise.allSettled([
-    invalidateRedisPublicCatalogEpisodes(redisOverride, "neon"),
-    invalidateRedisPublicCatalogEpisodes(redisOverride, "turso"),
-    invalidateRedisPublicPaginatedEpisodes(redisOverride, "neon"),
-    invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso"),
-    invalidateRedisPublicCatalogAnimeOptions(redisOverride, "neon"),
-    invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso"),
-  ]);
-  const failed = results.filter((r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok));
+  const targetSources: RedisCatalogReadSource[] = sourceScope
+    ? [sourceScope]
+    : ["neon", "turso"];
+  invalidatePublicCatalogEpisodesLocalCacheForScope(sourceScope);
+  const ops: Promise<RedisInvalidationResult>[] = [];
+  for (const src of targetSources) {
+    ops.push(
+      invalidateRedisPublicCatalogEpisodes(redisOverride, src),
+      invalidateRedisPublicPaginatedEpisodes(redisOverride, src),
+      invalidateRedisPublicCatalogAnimeOptions(redisOverride, src),
+    );
+  }
+  const results = await Promise.allSettled(ops);
+  const failed = results.filter(
+    (r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok),
+  );
   if (failed.length > 0) {
     return { ok: false, error: `${failed.length} invalidation domain(s) failed` };
   }
