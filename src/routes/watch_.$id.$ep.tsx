@@ -18,7 +18,7 @@ import {
 } from "react";
 
 import { Button } from "@/components/ui/button";
-import { Logo } from "@/components/logo";
+import { WatchHeader } from "@/components/player/WatchHeader";
 import { SectionReveal } from "@/components/section-reveal";
 import { ElizabethHikariPlayerBanner } from "@/components/player/ElizabethHikariPlayerBanner";
 
@@ -546,9 +546,7 @@ function WatchPage() {
 
     return (
       <div className="flex min-h-svh flex-col bg-bg text-fg">
-        <header className="flex h-14 sm:h-16 items-center px-4 sm:px-6 border-b border-white/[0.06] bg-bg sm:bg-bg/80 backdrop-blur-none sm:backdrop-blur-md sticky top-0 z-40">
-          <Logo />
-        </header>
+        <WatchHeader />
 
         <main className="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-4 py-24 text-center">
           <div className="max-w-md">
@@ -601,15 +599,17 @@ function WatchPage() {
     <div className="flex min-h-svh flex-col bg-bg text-fg">
 
       {/* ================================================== */}
-      {/* CABEÇALHO */}
+      {/* CABEÇALHO DA PÁGINA DE EPISÓDIOS                   */}
+      {/* - Logo Elizabeth centralizado matematicamente      */}
+      {/* - Lado direito: busca, notificações e perfil       */}
+      {/* - Lado esquerdo: vazio, sem menu                   */}
+      {/* - Transparente sobreposto ao banner                */}
       {/* ================================================== */}
 
-      <header className="flex h-14 sm:h-16 items-center px-4 sm:px-6 border-b border-white/[0.06] bg-bg sm:bg-bg/80 backdrop-blur-none sm:backdrop-blur-md sticky top-0 z-40">
-        <Logo />
-      </header>
+      <WatchHeader />
 
       <main
-        className="mx-auto w-full max-w-6xl flex-1 px-3 pb-12 sm:px-5"
+        className="mx-auto w-full max-w-6xl flex-1 px-3 pb-12 sm:px-5 -mt-16 sm:-mt-[78px] md:-mt-[84px] lg:-mt-[90px]"
         data-hikari-player-episode-id={hikariPlayerEpisodeId ?? undefined}
         data-hikari-player-url={hikariPlayerEpisodeUrl ?? undefined}
       >
