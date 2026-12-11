@@ -45,7 +45,12 @@ import {
   cn,
   currentAnimeSeason,
 } from "@/lib/utils";
-import { isScrollLocked, useDropdownScrollLock, useScrollLock } from "@/lib/scroll-lock";
+import {
+  getNavigationScrollLockPhase,
+  isScrollLocked,
+  useDropdownScrollLock,
+  useScrollLock,
+} from "@/lib/scroll-lock";
 import {
   setShellUiReady,
   useNotificationsPresentationReady,
@@ -228,8 +233,8 @@ const ShellHeaderWrapper = memo(function ShellHeaderWrapper({
   const showHeaderRef = useRef(true);
   const isScrollingRef = useRef(false);
 
-  // Mantém o cabeçalho imediatamente visível ao navegar para qualquer página
-  useEffect(() => {
+  // Mantém o cabeçalho imediatamente visível e alinhado antes da pintura ao navegar
+  useIsomorphicLayoutEffect(() => {
     const nextScrolled = window.scrollY > (isBannerPage ? 70 : 20);
     showHeaderRef.current = true;
     isScrolledRef.current = nextScrolled;
@@ -274,8 +279,18 @@ const ShellHeaderWrapper = memo(function ShellHeaderWrapper({
 
     const evaluateScroll = () => {
       rafId = null;
-      if (isScrollLocked()) {
-        if (keepVisible && !showHeaderRef.current) {
+      const navPhase = getNavigationScrollLockPhase();
+      if (navPhase === "covering") {
+        // Durante a cortina opaca, sincroniza o estado do cabeçalho com o ScrollRestoration
+        const settledY = window.scrollY;
+        const nextScrolled = settledY > (isBannerPage ? 70 : 20);
+        commitHeaderDataset(nextScrolled, true);
+        lastScrollY = settledY;
+        return;
+      }
+
+      if (navPhase !== "idle" || isScrollLocked()) {
+        if (keepVisible && !showHeaderRef.current && navPhase === "idle") {
           commitHeaderDataset(isScrolledRef.current, true);
         }
         return;
@@ -1624,6 +1639,7 @@ export function Shell() {
   });
 
   const renderNavigationShell = (content: React.ReactNode) => {
+    const isTransitionActive = navTransition.phase !== "idle";
     const stageClassName =
       navTransition.phase === "idle"
         ? undefined
@@ -1636,6 +1652,7 @@ export function Shell() {
         <div
           data-hikari-nav-stage={navTransition.phase}
           className={stageClassName}
+          inert={isTransitionActive}
         >
           {content}
         </div>

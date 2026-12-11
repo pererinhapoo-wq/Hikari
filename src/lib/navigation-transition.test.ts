@@ -11,6 +11,10 @@ import {
   type NavigationTransitionScheduler,
   type RouterLikeForTransition,
 } from "./navigation-transition";
+import {
+  getNavigationScrollLockPhase,
+  isNavigationScrollLocked,
+} from "./scroll-lock";
 
 function createFakeScheduler() {
   let nowMs = 0;
@@ -343,9 +347,58 @@ test("failsafe timeout guarantees recovery even if router events stall completel
   assert.equal(controller.getSnapshot().phase, "idle");
 });
 
+test("synchronizes navigation scroll lock phase cleanly across rapid transitions", async () => {
+  const { scheduler, advanceBy } = createFakeScheduler();
+  const controller = createNavigationTransitionController({
+    exitFadeMs: 120,
+    coverHoldMs: 55,
+    revealFadeMs: 200,
+    scheduler,
+    prefersReducedMotion: () => false,
+  });
+
+  assert.equal(getNavigationScrollLockPhase(), "idle");
+  assert.equal(isNavigationScrollLocked(), false);
+
+  controller.handleBeforeNavigate({
+    fromLocation: { pathname: "/" },
+    toLocation: { pathname: "/calendar" },
+    pathChanged: true,
+  });
+  assert.equal(getNavigationScrollLockPhase(), "exiting");
+  assert.equal(isNavigationScrollLocked(), true);
+
+  // Rapid consecutive click before exiting finishes
+  await advanceBy(40);
+  controller.handleBeforeNavigate({
+    fromLocation: { pathname: "/calendar" },
+    toLocation: { pathname: "/browse/season" },
+    pathChanged: true,
+  });
+  assert.equal(getNavigationScrollLockPhase(), "exiting");
+  assert.equal(isNavigationScrollLocked(), true);
+
+  await advanceBy(80);
+  assert.equal(getNavigationScrollLockPhase(), "covering");
+  assert.equal(isNavigationScrollLocked(), true);
+
+  controller.handleRendered();
+  await advanceBy(75);
+  assert.equal(getNavigationScrollLockPhase(), "revealing");
+  assert.equal(isNavigationScrollLocked(), true);
+
+  await advanceBy(205);
+  assert.equal(getNavigationScrollLockPhase(), "idle");
+  assert.equal(isNavigationScrollLocked(), false);
+});
+
 test("structural regression guards for Assistir layout stability and global transition wiring", () => {
   const styles = fs.readFileSync(path.resolve("src/styles.css"), "utf8");
   const shell = fs.readFileSync(path.resolve("src/components/shell.tsx"), "utf8");
+  const overlay = fs.readFileSync(
+    path.resolve("src/components/GlobalNavigationTransition.tsx"),
+    "utf8",
+  );
   const hero = fs.readFileSync(path.resolve("src/components/hero.tsx"), "utf8");
   const episodeCard = fs.readFileSync(
     path.resolve("src/components/episode-card.tsx"),
@@ -359,9 +412,17 @@ test("structural regression guards for Assistir layout stability and global tran
 
   assert.match(styles, /overflow-x:\s*clip;/);
   assert.match(styles, /\.hikari-nav-curtain/);
+  assert.match(styles, /\.hikari-nav-top-loader-bar/);
+  assert.match(styles, /@keyframes hikariNavTopLoaderSlide/);
+  assert.match(styles, /html\[data-hikari-nav-active="true"\]\s+header\[data-r6="1"\]/);
   assert.match(styles, /prefers-reduced-motion:\s*reduce/);
 
   assert.match(routerFile, /attachNavigationTransition\(router\)/);
+
+  assert.match(overlay, /hikari-nav-top-loader/);
+  assert.match(overlay, /hikari-nav-top-loader-bar/);
+  assert.match(overlay, /isActive\s*\?\s*"pointer-events-auto"\s*:\s*"pointer-events-none"/);
+  assert.doesNotMatch(overlay, /<svg|<span|<p>/);
 
   assert.match(shell, /const cinema = resolvedPathname\.startsWith\("\/watch"\)/);
   assert.match(
@@ -369,6 +430,8 @@ test("structural regression guards for Assistir layout stability and global tran
     /const isBannerPage =\s*resolvedPathname === "\/" \|\| resolvedPathname\.startsWith\("\/anime\/"\)/,
   );
   assert.match(shell, /GlobalNavigationTransitionOverlay/);
+  assert.match(shell, /inert=\{isTransitionActive\}/);
+  assert.match(shell, /getNavigationScrollLockPhase\(\)/);
 
   assert.match(hero, /to="\/watch\/\$id\/\$ep"[\s\S]*?resetScroll=\{true\}/);
   assert.match(

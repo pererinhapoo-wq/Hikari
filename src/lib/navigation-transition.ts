@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { syncNavigationScrollLock } from "./scroll-lock";
 
 export type NavigationTransitionPhase =
   | "idle"
@@ -155,6 +156,20 @@ export function createNavigationTransitionController(
 
   const coverWaiters = new Set<() => void>();
 
+  const syncNavigationDomState = (phase: NavigationTransitionPhase) => {
+    if (typeof document !== "undefined") {
+      const docEl = document.documentElement;
+      if (phase === "idle") {
+        delete docEl.dataset.hikariNavActive;
+        delete docEl.dataset.hikariNavPhase;
+      } else {
+        docEl.dataset.hikariNavActive = "true";
+        docEl.dataset.hikariNavPhase = phase;
+      }
+    }
+    syncNavigationScrollLock(phase);
+  };
+
   const emit = () => {
     for (const listener of listeners) {
       listener();
@@ -169,7 +184,11 @@ export function createNavigationTransitionController(
     ) {
       return;
     }
+    const phaseChanged = snapshot.phase !== next.phase;
     snapshot = next;
+    if (phaseChanged) {
+      syncNavigationDomState(next.phase);
+    }
     emit();
   };
 
