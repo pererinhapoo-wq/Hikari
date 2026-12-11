@@ -20,6 +20,10 @@ import {
   markSsrPrivateOnServer,
   markSsrRootAnonymousOnServer,
 } from "@/lib/ssr-cache-bridge";
+import {
+  ensureVisitorTrustVerified,
+  recheckVisitorTrustIfExpired,
+} from "@/lib/security/adaptive-challenge-client";
 
 import appCss from "../styles.css?url";
 
@@ -130,6 +134,22 @@ export const Route = createRootRoute({
 
 function RootDocument() {
   const loaderData = Route.useLoaderData();
+
+  useEffect(() => {
+    void ensureVisitorTrustVerified();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void recheckVisitorTrustIfExpired();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
   return (
     <html
       lang="pt-BR"

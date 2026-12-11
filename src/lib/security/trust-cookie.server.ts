@@ -8,8 +8,8 @@ export const TRUST_COOKIE_NAME = "__Host-hikari_trust";
 export const TRUST_COOKIE_VERSION = 1 as const;
 export const TRUST_COOKIE_DEFAULT_KEY_ID = "k1";
 export const TRUST_COOKIE_INITIAL_TTL_SEC = 7 * 24 * 60 * 60; // 7 dias
-export const TRUST_COOKIE_RENEWAL_MIN_AGE_SEC = 48 * 60 * 60; // só renova após 48h de emissão
-export const TRUST_COOKIE_MAX_LIFETIME_SEC = 30 * 24 * 60 * 60; // teto absoluto de 30 dias sem novo Turnstile
+export const TRUST_COOKIE_RENEWAL_MIN_AGE_SEC = 48 * 60 * 60; // mantido apenas por compatibilidade de exportação; renovação silenciosa desativada
+export const TRUST_COOKIE_MAX_LIFETIME_SEC = TRUST_COOKIE_INITIAL_TTL_SEC; // teto absoluto de exatos 7 dias sem novo Turnstile
 export const TRUST_COOKIE_MIN_SECRET_LENGTH = 16;
 
 const MAX_TRUST_COOKIE_TOKEN_CHARS = 1024;
@@ -254,10 +254,11 @@ export function issueTrustToken(params?: {
 
   const nowSec = Math.floor(params?.nowSec ?? Date.now() / 1000);
   const ciat = Math.floor(params?.challengeIssuedAtSec ?? nowSec);
-  const ttlSec = Math.max(
+  const requestedTtlSec = Math.max(
     60,
     Math.floor(params?.ttlSec ?? TRUST_COOKIE_INITIAL_TTL_SEC),
   );
+  const ttlSec = Math.min(requestedTtlSec, TRUST_COOKIE_INITIAL_TTL_SEC);
   const maxAllowedExp = ciat + TRUST_COOKIE_MAX_LIFETIME_SEC;
   const exp = Math.min(nowSec + ttlSec, maxAllowedExp);
   const effectiveMaxAge = exp - nowSec;
@@ -420,18 +421,19 @@ export function verifyTrustToken(
   }
 
   const nowSec = Math.floor(options?.nowSec ?? Date.now() / 1000);
-  if (nowSec >= payload.exp || payload.exp <= payload.iat) {
+  if (payload.iat < payload.ciat) {
+    return { status: "malformed", payload, rawToken: token };
+  }
+
+  const maxAllowedExp = payload.ciat + TRUST_COOKIE_MAX_LIFETIME_SEC;
+  const effectiveExp = Math.min(payload.exp, maxAllowedExp);
+  if (nowSec >= effectiveExp || payload.exp <= payload.iat) {
     return { status: "expired", payload, rawToken: token };
   }
 
-  if (nowSec >= payload.ciat + TRUST_COOKIE_MAX_LIFETIME_SEC) {
-    return { status: "expired", payload, rawToken: token };
-  }
-
-  const ageSec = nowSec - payload.iat;
-  const remainingAbsoluteSec = payload.ciat + TRUST_COOKIE_MAX_LIFETIME_SEC - nowSec;
-  const shouldRenew =
-    ageSec >= TRUST_COOKIE_RENEWAL_MIN_AGE_SEC && remainingAbsoluteSec > 60;
+  // Política estrita de 7 dias: renovação silenciosa não pode estender a validade
+  // sem que o visitante conclua um novo desafio Turnstile após os 7 dias.
+  const shouldRenew = false;
 
   const uaMismatch = evaluateUaConsistency(
     payload.uah,
@@ -460,24 +462,12 @@ export function verifyTrustCookieFromRequest(
 }
 
 export function renewTrustToken(
-  verified: Extract<TrustCookieVerificationResult, { status: "valid" }>,
-  options?: TrustCookieOptions & { userAgent?: string | null },
+  _verified: Extract<TrustCookieVerificationResult, { status: "valid" }>,
+  _options?: TrustCookieOptions & { userAgent?: string | null },
 ): { token: string; payload: TrustCookiePayload; maxAgeSec: number } | null {
-  const nowSec = Math.floor(options?.nowSec ?? Date.now() / 1000);
-  const remainingAbs =
-    verified.payload.ciat + TRUST_COOKIE_MAX_LIFETIME_SEC - nowSec;
-  if (remainingAbs <= 60) {
-    return null;
-  }
-
-  return issueTrustToken({
-    ...options,
-    nowSec,
-    challengeIssuedAtSec: verified.payload.ciat,
-    jti: verified.payload.jti,
-    userAgent: options?.userAgent,
-    ttlSec: Math.min(TRUST_COOKIE_INITIAL_TTL_SEC, remainingAbs),
-  });
+  // Renovação silenciosa desativada pela política de validade estrita de 7 dias:
+  // após 7 dias da aprovação original (`ciat`), um novo desafio Turnstile é obrigatório.
+  return null;
 }
 
 export function buildTrustSetCookieHeader(

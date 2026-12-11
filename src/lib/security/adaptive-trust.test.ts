@@ -23,6 +23,9 @@ import {
 } from "./adaptive-gate.server";
 import { verifyTurnstileToken } from "@/lib/auth/turnstile.server";
 import { handleTrustVerifyPost } from "@/routes/api/trust.verify";
+import { handleTrustStatusGet } from "@/routes/api/trust.status";
+import { verifySearchCrawlerRequest } from "./crawler-verify.server";
+import { evaluateVisitorTrustStatus } from "./visitor-gate.server";
 import { handleAuthPostRequest } from "@/routes/api/auth/$";
 import { handleGetComments } from "@/routes/api/comments";
 import { handleGetCommentUpdates } from "@/routes/api/comments.updates";
@@ -38,8 +41,14 @@ import { resolveRootSessionUserWithDeps } from "@/lib/ssr-root-session.server";
 import type { RedisEvalClient } from "@/lib/redis";
 import type { Sql } from "@/lib/db";
 import {
+  ensureVisitorTrustVerified,
   extractAdaptiveChallengeFromError,
+  getAdaptiveChallengeState,
+  getVisitorTrustClientState,
   isAdaptiveChallengeCode,
+  recheckVisitorTrustIfExpired,
+  resetVisitorGateClientStateForTests,
+  settleAdaptiveTrustChallenge,
 } from "./adaptive-challenge-client";
 
 const TEST_TRUST_SECRET = "hikari-test-trust-secret-key-0123456789abcdef";
@@ -267,7 +276,10 @@ describe("Proteção Adaptativa e Navegadores Confiáveis — Hikari Principal",
       assert.equal(stepUpDecision?.trustStatus, "tampered");
     });
 
-    it("4. Detecta cookie expirado (7d TTL e teto absoluto 30d) e renova somente após 48h", () => {
+    it("4. Expira estritamente em 7 dias sem estender validade por renovação silenciosa", () => {
+      assert.equal(TRUST_COOKIE_INITIAL_TTL_SEC, 7 * 24 * 60 * 60);
+      assert.equal(TRUST_COOKIE_MAX_LIFETIME_SEC, TRUST_COOKIE_INITIAL_TTL_SEC);
+
       const t0 = 1_760_000_000;
       const issued = issueTrustToken({
         userAgent: BROWSER_UA,
@@ -275,8 +287,9 @@ describe("Proteção Adaptativa e Navegadores Confiáveis — Hikari Principal",
         secretOverride: TEST_TRUST_SECRET,
       });
       assert.ok(issued);
+      assert.equal(issued.maxAgeSec, 7 * 24 * 60 * 60);
 
-      // Antes de 48h: válido, sem renovação
+      // Durante os 7 dias (incluindo após 48h): válido e sem renovação silenciosa
       const before48h = verifyTrustToken(issued.token, {
         nowSec: t0 + TRUST_COOKIE_RENEWAL_MIN_AGE_SEC - 10,
         userAgent: BROWSER_UA,
@@ -285,7 +298,6 @@ describe("Proteção Adaptativa e Navegadores Confiáveis — Hikari Principal",
       assert.equal(before48h.status, "valid");
       if (before48h.status === "valid") assert.equal(before48h.shouldRenew, false);
 
-      // Após 48h: válido e elegível para renovação controlada
       const after48h = verifyTrustToken(issued.token, {
         nowSec: t0 + TRUST_COOKIE_RENEWAL_MIN_AGE_SEC + 60,
         userAgent: BROWSER_UA,
@@ -293,37 +305,47 @@ describe("Proteção Adaptativa e Navegadores Confiáveis — Hikari Principal",
       });
       assert.equal(after48h.status, "valid");
       if (after48h.status === "valid") {
-        assert.equal(after48h.shouldRenew, true);
+        assert.equal(after48h.shouldRenew, false);
         const renewed = renewTrustToken(after48h, {
           nowSec: t0 + TRUST_COOKIE_RENEWAL_MIN_AGE_SEC + 60,
           userAgent: BROWSER_UA,
           secretOverride: TEST_TRUST_SECRET,
         });
-        assert.ok(renewed);
-        assert.equal(renewed.payload.ciat, t0);
-        assert.equal(renewed.payload.jti, issued.payload.jti);
+        assert.equal(renewed, null);
       }
 
-      // Após 7 dias sem renovar: expirado
-      const expired7d = verifyTrustToken(issued.token, {
-        nowSec: t0 + TRUST_COOKIE_INITIAL_TTL_SEC + 1,
+      // Mesmo a 1 segundo de completar 7 dias ainda é válido
+      const rightBefore7d = verifyTrustToken(issued.token, {
+        nowSec: t0 + 7 * 24 * 60 * 60 - 1,
+        userAgent: BROWSER_UA,
         secretOverride: TEST_TRUST_SECRET,
       });
-      assert.equal(expired7d.status, "expired");
+      assert.equal(rightBefore7d.status, "valid");
 
-      // Mesmo renovado próximo do dia 30, ao atingir 30 dias absolutos expira
-      const near30d = issueTrustToken({
+      // Exatamente aos 7 dias após a aprovação: expirado e exige novo Turnstile
+      const expiredAt7d = verifyTrustToken(issued.token, {
+        nowSec: t0 + 7 * 24 * 60 * 60,
+        userAgent: BROWSER_UA,
+        secretOverride: TEST_TRUST_SECRET,
+      });
+      assert.equal(expiredAt7d.status, "expired");
+
+      // Mesmo que um token tente carregar exp > ciat + 7d, o teto estrito de 7 dias bloqueia
+      const forgedLongExp = issueTrustToken({
         userAgent: BROWSER_UA,
         challengeIssuedAtSec: t0,
-        nowSec: t0 + TRUST_COOKIE_MAX_LIFETIME_SEC - 120,
+        nowSec: t0 + 6 * 24 * 60 * 60,
+        ttlSec: 30 * 24 * 60 * 60,
         secretOverride: TEST_TRUST_SECRET,
       });
-      assert.ok(near30d);
-      const expired30d = verifyTrustToken(near30d.token, {
-        nowSec: t0 + TRUST_COOKIE_MAX_LIFETIME_SEC + 1,
+      assert.ok(forgedLongExp);
+      assert.equal(forgedLongExp.payload.exp, t0 + 7 * 24 * 60 * 60);
+      const expiredHard7d = verifyTrustToken(forgedLongExp.token, {
+        nowSec: t0 + 7 * 24 * 60 * 60,
+        userAgent: BROWSER_UA,
         secretOverride: TEST_TRUST_SECRET,
       });
-      assert.equal(expired30d.status, "expired");
+      assert.equal(expiredHard7d.status, "expired");
     });
 
     it("5. Cookie ausente retorna untrusted sem bloquear primeira visita normal", async () => {
@@ -1078,6 +1100,446 @@ describe("Proteção Adaptativa e Navegadores Confiáveis — Hikari Principal",
         code: "CHALLENGE_REQUIRED",
         message: "Confirme para continuar.",
       });
+    });
+  });
+
+  describe("Grupo 7 — Proteção global de visitantes por 7 dias, SEO e Fluxo Root", () => {
+    it("35. Primeira visita sem cookie exige gate; após Turnstile válido libera por 7 dias sem login", async () => {
+      const t0 = 1_760_000_000;
+      const firstVisitRes = await handleTrustStatusGet(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            "User-Agent": BROWSER_UA,
+            "x-vercel-forwarded-for": "198.51.100.200",
+          },
+        }),
+        {
+          nowSec: t0,
+          secretOverride: TEST_TRUST_SECRET,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+
+      assert.equal(firstVisitRes.status, 200);
+      assert.match(
+        (firstVisitRes.headers.get("cache-control") ?? "").toLowerCase(),
+        /private.*no-store/,
+      );
+      const firstBody = (await firstVisitRes.json()) as {
+        gateRequired: boolean;
+        trusted: boolean;
+        status: string;
+      };
+      assert.equal(firstBody.gateRequired, true);
+      assert.equal(firstBody.trusted, false);
+      assert.equal(firstBody.status, "missing");
+
+      const redis = new FakeSecurityRedis();
+      const verifyRes = await handleTrustVerifyPost(
+        new Request("https://hikaritv.cc.cd/api/trust/verify", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://hikaritv.cc.cd",
+            "Sec-Fetch-Site": "same-origin",
+            "User-Agent": BROWSER_UA,
+            "x-vercel-forwarded-for": "198.51.100.200",
+          },
+          body: JSON.stringify({ token: "valid-visitor-token", action: "trust_challenge" }),
+        }),
+        {
+          secretOverride: TEST_TRUST_SECRET,
+          evaluateGateFn: (input) =>
+            evaluateAdaptiveGate({ ...input, redisOverride: redis }),
+          verifyTurnstileFn: async () => ({
+            ok: true,
+            code: "OK",
+            action: "trust_challenge",
+            hostname: "hikaritv.cc.cd",
+          }),
+        },
+      );
+      assert.equal(verifyRes.status, 200);
+      const verifyJson = (await verifyRes.json()) as {
+        ok: boolean;
+        trustIssued: boolean;
+        expiresInSec?: number;
+      };
+      assert.equal(verifyJson.ok, true);
+      assert.equal(verifyJson.trustIssued, true);
+      assert.equal(verifyJson.expiresInSec, 7 * 24 * 60 * 60);
+
+      const setCookie = verifyRes.headers.get("set-cookie") ?? "";
+      const tokenVal = extractCookieValue(setCookie.split(";")[0], TRUST_COOKIE_NAME);
+      assert.ok(tokenVal);
+
+      // Retorno durante os 7 dias (dia 5) sem login: liberado sem desafio
+      const nowAfter5Days = Math.floor(Date.now() / 1000) + 5 * 24 * 60 * 60;
+      const returnStatus = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            Cookie: `${TRUST_COOKIE_NAME}=${encodeURIComponent(tokenVal)}`,
+            "User-Agent": BROWSER_UA,
+          },
+        }),
+        {
+          nowSec: nowAfter5Days,
+          secretOverride: TEST_TRUST_SECRET,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(returnStatus.gateRequired, false);
+      assert.equal(returnStatus.trusted, true);
+      assert.equal(returnStatus.status, "trusted");
+
+      // Cookies apagados: volta a exigir verificação
+      const clearedCookieStatus = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: { "User-Agent": BROWSER_UA },
+        }),
+        {
+          nowSec: nowAfter5Days,
+          secretOverride: TEST_TRUST_SECRET,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(clearedCookieStatus.gateRequired, true);
+      assert.equal(clearedCookieStatus.status, "missing");
+
+      // Outro navegador (sem cookie ou com motor incompatível): exige verificação
+      const otherBrowserStatus = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            Cookie: `${TRUST_COOKIE_NAME}=${encodeURIComponent(tokenVal)}`,
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
+          },
+        }),
+        {
+          nowSec: nowAfter5Days,
+          secretOverride: TEST_TRUST_SECRET,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(otherBrowserStatus.gateRequired, true);
+      assert.equal(otherBrowserStatus.status, "ua_mismatch");
+    });
+
+    it("36. Rejeita cookie adulterado ou expirado após 7 dias e preserva rotação de chaves", async () => {
+      const t0 = 1_760_000_000;
+      const oldKeyring: TrustCookieKeyring = {
+        activeKid: "k0",
+        keys: { k0: TEST_OLD_SECRET },
+      };
+      const rotatedKeyring: TrustCookieKeyring = {
+        activeKid: "k1",
+        keys: { k1: TEST_TRUST_SECRET, k0: TEST_OLD_SECRET },
+      };
+
+      const oldIssued = issueTrustToken({
+        userAgent: BROWSER_UA,
+        nowSec: t0,
+        keyringOverride: oldKeyring,
+      });
+      assert.ok(oldIssued);
+
+      // Com chave rotacionada dentro de 7 dias: ainda aceito
+      const rotatedValid = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            Cookie: `${TRUST_COOKIE_NAME}=${encodeURIComponent(oldIssued.token)}`,
+            "User-Agent": BROWSER_UA,
+          },
+        }),
+        {
+          nowSec: t0 + 3 * 24 * 60 * 60,
+          keyringOverride: rotatedKeyring,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(rotatedValid.gateRequired, false);
+      assert.equal(rotatedValid.status, "trusted");
+
+      // Após exatos 7 dias: expirado e gateRequired=true
+      const after7Days = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            Cookie: `${TRUST_COOKIE_NAME}=${encodeURIComponent(oldIssued.token)}`,
+            "User-Agent": BROWSER_UA,
+          },
+        }),
+        {
+          nowSec: t0 + 7 * 24 * 60 * 60 + 1,
+          keyringOverride: rotatedKeyring,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(after7Days.gateRequired, true);
+      assert.equal(after7Days.trusted, false);
+      assert.equal(after7Days.status, "expired");
+
+      // Cookie adulterado: status="tampered" e gateRequired=true
+      const parts = oldIssued.token.split(".");
+      const tampered = `${parts[0]}.${parts[1]}.tampered_sig_value`;
+      const tamperedRes = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: {
+            Cookie: `${TRUST_COOKIE_NAME}=${encodeURIComponent(tampered)}`,
+            "User-Agent": BROWSER_UA,
+          },
+        }),
+        {
+          nowSec: t0 + 60,
+          keyringOverride: rotatedKeyring,
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: true,
+          turnstileSiteKeyConfiguredOverride: true,
+        },
+      );
+      assert.equal(tamperedRes.gateRequired, true);
+      assert.equal(tamperedRes.status, "tampered");
+    });
+
+    it("37. Libera Googlebot e Bingbot verificados via FCrDNS e bloqueia User-Agent falsificado", async () => {
+      const googleIp = "66.249.66.1";
+      const googleReq = new Request("https://hikaritv.cc.cd/api/trust/status", {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+          "x-vercel-forwarded-for": googleIp,
+        },
+      });
+
+      const verifiedGoogle = await evaluateVisitorTrustStatus(googleReq, {
+        secretOverride: TEST_TRUST_SECRET,
+        isProductionOverride: true,
+        turnstileSecretConfiguredOverride: true,
+        turnstileSiteKeyConfiguredOverride: true,
+        dnsDeps: {
+          reverse: async (ip) =>
+            ip === googleIp ? ["crawl-66-249-66-1.googlebot.com"] : [],
+          lookup: async (host) =>
+            host === "crawl-66-249-66-1.googlebot.com"
+              ? [{ address: googleIp }]
+              : [],
+        },
+      });
+      assert.equal(verifiedGoogle.gateRequired, false);
+      assert.equal(verifiedGoogle.crawlerVerified, true);
+      assert.equal(verifiedGoogle.crawler, "googlebot");
+      assert.equal(verifiedGoogle.status, "crawler_verified");
+
+      const bingIp = "157.55.39.10";
+      const bingReq = new Request("https://hikaritv.cc.cd/api/trust/status", {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+          "x-vercel-forwarded-for": bingIp,
+        },
+      });
+      const verifiedBing = await evaluateVisitorTrustStatus(bingReq, {
+        secretOverride: TEST_TRUST_SECRET,
+        isProductionOverride: true,
+        turnstileSecretConfiguredOverride: true,
+        turnstileSiteKeyConfiguredOverride: true,
+        dnsDeps: {
+          reverse: async (ip) =>
+            ip === bingIp ? ["msnbot-157-55-39-10.search.msn.com"] : [],
+          lookup: async (host) =>
+            host === "msnbot-157-55-39-10.search.msn.com"
+              ? [{ address: bingIp }]
+              : [],
+        },
+      });
+      assert.equal(verifiedBing.gateRequired, false);
+      assert.equal(verifiedBing.crawlerVerified, true);
+      assert.equal(verifiedBing.crawler, "bingbot");
+
+      // Spoofing: UA de Googlebot vindo de IP residencial/VPS que não confirma DNS direto/reverso
+      const spoofedReq = new Request("https://hikaritv.cc.cd/api/trust/status", {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+          "x-vercel-forwarded-for": "203.0.113.77",
+        },
+      });
+      const spoofCheck = await verifySearchCrawlerRequest(spoofedReq, {
+        reverse: async () => ["evil.example.com"],
+        lookup: async () => [{ address: "203.0.113.77" }],
+      });
+      assert.equal(spoofCheck.verified, false);
+      assert.equal(spoofCheck.reason, "reverse_dns_mismatch");
+
+      const spoofStatus = await evaluateVisitorTrustStatus(spoofedReq, {
+        secretOverride: TEST_TRUST_SECRET,
+        isProductionOverride: true,
+        turnstileSecretConfiguredOverride: true,
+        turnstileSiteKeyConfiguredOverride: true,
+        dnsDeps: {
+          reverse: async () => ["crawl-66-249-66-1.googlebot.com"],
+          lookup: async () => [{ address: "66.249.66.1" }], // IP não bate com 203.0.113.77!
+        },
+      });
+      assert.equal(spoofStatus.gateRequired, true);
+      assert.equal(spoofStatus.crawlerVerified, false);
+      assert.equal(spoofStatus.status, "missing");
+    });
+
+    it("38. Preserva renderização SSR com Open Graph e protege ambiente sem chaves sem travar dev", async () => {
+      // Simula crawler Open Graph (WhatsApp / Discord / Twitterbot) batendo no SSR de anime/home:
+      // middleware mantém Cache-Control público, sem Set-Cookie e sem redirecionar para CAPTCHA
+      const htmlWithOg =
+        '<!doctype html><html><head><meta property="og:title" content="Hikari" /></head><body><main>Catálogo</main></body></html>';
+      const finalSsr = (await cacheControlMiddleware(
+        {
+          url: new URL("https://hikaritv.cc.cd/anime/123"),
+          req: {
+            method: "GET",
+            headers: new Headers({
+              Accept: "text/html",
+              "User-Agent": "WhatsApp/2.23.20 A",
+            }),
+          },
+        },
+        async () =>
+          new Response(htmlWithOg, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              [HIKARI_SSR_ANON_ROOT_HEADER]: "1",
+              [HIKARI_SSR_ANON_ANIME_HEADER]: "1",
+            },
+          }),
+      )) as Response;
+      assert.equal(finalSsr.status, 200);
+      assert.equal(finalSsr.headers.get("set-cookie"), null);
+      assert.match(finalSsr.headers.get("cache-control") ?? "", /s-maxage=/);
+      assert.equal((finalSsr.headers.get("vary") ?? "").toLowerCase().includes("cookie"), false);
+
+      // Em dev local sem chaves Turnstile/secret configuradas: gate não trava preview
+      const devUnconfigured = await evaluateVisitorTrustStatus(
+        new Request("http://localhost:3000/api/trust/status"),
+        {
+          secretOverride: "",
+          isProductionOverride: false,
+          turnstileSecretConfiguredOverride: false,
+          turnstileSiteKeyConfiguredOverride: false,
+        },
+      );
+      assert.equal(devUnconfigured.gateRequired, false);
+      assert.equal(devUnconfigured.status, "unconfigured");
+
+      // Em produção sem chaves: fail-closed ("misconfigured"), mas crawlers DNS verificados seguem indexando
+      const prodMisconfigured = await evaluateVisitorTrustStatus(
+        new Request("https://hikaritv.cc.cd/api/trust/status", {
+          headers: { "User-Agent": BROWSER_UA },
+        }),
+        {
+          secretOverride: "",
+          isProductionOverride: true,
+          turnstileSecretConfiguredOverride: false,
+          turnstileSiteKeyConfiguredOverride: false,
+        },
+      );
+      assert.equal(prodMisconfigured.gateRequired, true);
+      assert.equal(prodMisconfigured.status, "misconfigured");
+    });
+
+    it("39. Máquina de estados client não permite fechar gate bloqueante sem aprovação do servidor nem entra em loop", async () => {
+      resetVisitorGateClientStateForTests();
+      let fetchCalls = 0;
+      const mockFetchGate: typeof fetch = async () => {
+        fetchCalls += 1;
+        return Response.json({
+          gateRequired: true,
+          trusted: false,
+          crawlerVerified: false,
+          status: "missing",
+        });
+      };
+
+      const checkPromise = ensureVisitorTrustVerified({
+        fetchFn: mockFetchGate,
+        isBrowserOverride: true,
+      });
+
+      // Chamada concorrente compartilha o mesmo single-flight
+      const secondPromise = ensureVisitorTrustVerified({
+        fetchFn: mockFetchGate,
+        isBrowserOverride: true,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(fetchCalls, 1);
+
+      const openState = getAdaptiveChallengeState();
+      assert.equal(openState.open, true);
+      assert.equal(openState.blocking, true);
+      assert.equal(openState.code, "VISITOR_GATE_REQUIRED");
+
+      // Tentativa de fechar sem aprovação (ex: Escape / clique fora) é ignorada
+      settleAdaptiveTrustChallenge(false);
+      assert.equal(getAdaptiveChallengeState().open, true);
+      assert.equal(getVisitorTrustClientState().status, "required");
+
+      // Aprovação após /api/trust/verify emitir cookie libera o estado imediatamente sem reload
+      settleAdaptiveTrustChallenge(true, { expiresInSec: 7 * 24 * 60 * 60 });
+      const [r1, r2] = await Promise.all([checkPromise, secondPromise]);
+      assert.equal(r1, true);
+      assert.equal(r2, true);
+      assert.equal(getAdaptiveChallengeState().open, false);
+      assert.equal(getVisitorTrustClientState().status, "trusted");
+
+      // Durante os 7 dias não refaz fetch
+      const nowTrusted = Math.floor(Date.now() / 1000);
+      const cachedResult = await ensureVisitorTrustVerified({
+        fetchFn: mockFetchGate,
+        nowSec: nowTrusted + 60,
+        isBrowserOverride: true,
+      });
+      assert.equal(cachedResult, true);
+      assert.equal(fetchCalls, 1);
+      assert.equal(
+        recheckVisitorTrustIfExpired({
+          nowSec: nowTrusted + 60,
+          fetchFn: mockFetchGate,
+          isBrowserOverride: true,
+        }),
+        null,
+      );
+
+      // Após expirar os 7 dias, recheckVisitorTrustIfExpired revalida no servidor
+      const expiredRecheck = recheckVisitorTrustIfExpired({
+        nowSec: nowTrusted + 7 * 24 * 60 * 60 + 5,
+        fetchFn: async () =>
+          Response.json({
+            gateRequired: true,
+            trusted: false,
+            crawlerVerified: false,
+            status: "expired",
+          }),
+        isBrowserOverride: true,
+      });
+      assert.ok(expiredRecheck);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(getAdaptiveChallengeState().open, true);
+      assert.equal(getAdaptiveChallengeState().blocking, true);
+      settleAdaptiveTrustChallenge(true, { expiresInSec: 7 * 24 * 60 * 60 });
+      assert.equal(await expiredRecheck, true);
+
+      resetVisitorGateClientStateForTests();
     });
   });
 });

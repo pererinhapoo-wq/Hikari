@@ -14,6 +14,7 @@ export interface AdminSystemStatus {
   serverUsersCount?: number;
   serverAdminsCount?: number;
   serverPendingReportsCount?: number;
+  serverPendingEpisodeReportsCount?: number;
   serverCommentsCount?: number;
   serverActiveBansCount?: number;
   maintenanceMode?: boolean;
@@ -38,7 +39,7 @@ function parseSettingJson(raw: string): unknown {
 
 /**
  * Consulta consolidada do estado do sistema administrativo.
- * Mantém exatamente 3 consultas paralelas no CORE e 1 consulta paralela no banco COMMENTS separado.
+ * Mantém exatamente consultas paralelas no CORE e COMMENTS.
  */
 export async function fetchAdminSystemStatusFromDb(
   sql: Sql,
@@ -49,7 +50,7 @@ export async function fetchAdminSystemStatusFromDb(
   const { getCommentsSql } = await import("@/lib/comments-db");
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
 
-  const [countsRows, activeBansMap, maintenanceRows, commentCountsRows] = await Promise.all([
+  const [countsRows, activeBansMap, maintenanceRows, commentCountsRows, episodeReportCountsRows] = await Promise.all([
     sql.query<{
       animesCount: number;
       episodesCount: number;
@@ -92,10 +93,16 @@ export async function fetchAdminSystemStatusFromDb(
         (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
         (SELECT count(*)::int FROM "comment") AS "commentsCount";
     `),
+    sql.query<{ pendingEpisodeReportsCount: number }>(`
+      SELECT count(*)::int AS "pendingEpisodeReportsCount"
+      FROM "episode_report"
+      WHERE "status" = 'pending';
+    `),
   ]);
 
   const counts = countsRows[0];
   const commentCounts = commentCountsRows[0];
+  const episodeReportCounts = episodeReportCountsRows[0];
   let maintenanceMode = false;
   let maintenanceAllowAdminBypass = true;
   let maintenanceMessage = "";
@@ -122,6 +129,7 @@ export async function fetchAdminSystemStatusFromDb(
     serverUsersCount: Number(counts?.usersCount || 0),
     serverAdminsCount: Number(counts?.adminsCount || 0),
     serverPendingReportsCount: Number(commentCounts?.pendingReportsCount || 0),
+    serverPendingEpisodeReportsCount: Number(episodeReportCounts?.pendingEpisodeReportsCount || 0),
     serverCommentsCount: Number(commentCounts?.commentsCount || 0),
     serverActiveBansCount: activeBansMap.size,
     maintenanceMode,

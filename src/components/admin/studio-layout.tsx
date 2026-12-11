@@ -7,6 +7,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Bug,
   CalendarClock,
   CheckCircle2,
   Clock,
@@ -86,6 +87,7 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
   const [quickJumpQuery, setQuickJumpQuery] = useState("");
   const [outboxOps, setOutboxOps] = useState<OutboxOperation[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [pendingEpisodeReportsCount, setPendingEpisodeReportsCount] = useState(0);
 
   useScrollLock(mobileDrawerOpen || quickJumpOpen);
 
@@ -98,6 +100,21 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
   useEffect(() => {
     return subscribeOutbox(setOutboxOps);
   }, []);
+
+  useEffect(() => {
+    const fetchReportsCount = async () => {
+      try {
+        const { getPendingEpisodeReportsCount } = await import(
+          "@/lib/episode-reports-admin.functions"
+        );
+        const count = await getPendingEpisodeReportsCount();
+        setPendingEpisodeReportsCount(count);
+      } catch {
+        // silent fail-open
+      }
+    };
+    void fetchReportsCount();
+  }, [pathname]);
 
   useEffect(() => {
     setMobileDrawerOpen(false);
@@ -225,6 +242,19 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
             statusTone: "cobalt",
           },
           {
+            id: "reports",
+            label: "Relatos de problemas",
+            description: "Gerenciar relatos de problemas em episódios",
+            icon: Bug,
+            to: "/admin/reports",
+            keywords: "relatos problemas episodios bugs reportes",
+            statusTag:
+              pendingEpisodeReportsCount > 0
+                ? `${pendingEpisodeReportsCount} pendente`
+                : undefined,
+            statusTone: pendingEpisodeReportsCount > 0 ? "amber" : "default",
+          },
+          {
             id: "users",
             label: "Usuários & Acessos",
             description: "Contas, cargos admin e suspensões",
@@ -335,6 +365,7 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
     pathname.startsWith("/admin/") &&
     pathname !== "/admin/new" &&
     pathname !== "/admin/moderation" &&
+    pathname !== "/admin/reports" &&
     pathname !== "/admin/hikari-ai" &&
     pathname !== "/admin/quick-update" &&
     pathname !== "/admin/settings" &&
@@ -391,6 +422,12 @@ export function HikariStudioLayout({ children }: StudioLayoutProps) {
       return {
         section: "Comunidade & Moderação",
         current: "Comentários & Moderação",
+      };
+    }
+    if (pathname.startsWith("/admin/reports")) {
+      return {
+        section: "Comunidade & Moderação",
+        current: "Relatos de problemas",
       };
     }
     if (pathname.startsWith("/admin/hikari-ai")) {

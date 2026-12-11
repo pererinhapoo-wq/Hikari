@@ -68,6 +68,11 @@ import {
   subscribeNotificationsSummary,
 } from "@/lib/notifications-client-sync";
 import {
+  getAdaptiveChallengeState,
+  recheckVisitorTrustIfExpired,
+  subscribeAdaptiveChallenge,
+} from "@/lib/security/adaptive-challenge-client";
+import {
   lazy,
   memo,
   Suspense,
@@ -884,8 +889,33 @@ export function Shell() {
   ========================================================== */
 
   const [searchOpen, setSearchOpen] = useState(false);
+  const [visitorGateBlocking, setVisitorGateBlocking] = useState(() => {
+    const initial = getAdaptiveChallengeState();
+    return Boolean(initial.open && initial.blocking);
+  });
 
   useEffect(() => {
+    return subscribeAdaptiveChallenge((nextState) => {
+      const nextBlocking = Boolean(nextState.open && nextState.blocking);
+      setVisitorGateBlocking(nextBlocking);
+      if (nextBlocking) {
+        setSearchOpen(false);
+        setLoginModalOpen(false);
+        setNotificationsOpen(false);
+        setMenuOpen(false);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    void recheckVisitorTrustIfExpired();
+  }, [resolvedPathname]);
+
+  useEffect(() => {
+    if (visitorGateBlocking) {
+      return;
+    }
+
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -895,7 +925,7 @@ export function Shell() {
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, []);
+  }, [visitorGateBlocking]);
 
   const { settings } = usePublicSettings();
 
@@ -1651,12 +1681,25 @@ export function Shell() {
       <>
         <div
           data-hikari-nav-stage={navTransition.phase}
+          data-visitor-gate-blocked={visitorGateBlocking ? "true" : undefined}
           className={stageClassName}
-          inert={isTransitionActive}
+          inert={isTransitionActive || visitorGateBlocking}
         >
           {content}
         </div>
         <GlobalNavigationTransitionOverlay phase={navTransition.phase} />
+        <Suspense
+          fallback={
+            visitorGateBlocking ? (
+              <div
+                aria-hidden="true"
+                className="fixed inset-0 z-[130] bg-[#08070d]/95 backdrop-blur-md"
+              />
+            ) : null
+          }
+        >
+          <LazyAdaptiveChallengeModal />
+        </Suspense>
       </>
     );
   };
@@ -2313,13 +2356,6 @@ export function Shell() {
           NOTIFICAÇÃO MODERNA DE SALVAMENTO DO PERFIL (CANTO SUPERIOR)
       ========================================================== */}
       <ProfileSaveNotification />
-
-      {/* =========================================================
-          MODAL DE VERIFICAÇÃO ADAPTATIVA SOB DEMANDA (TURNSTILE)
-      ========================================================== */}
-      <Suspense fallback={null}>
-        <LazyAdaptiveChallengeModal />
-      </Suspense>
 
     </div>,
   );
