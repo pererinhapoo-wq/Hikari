@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   EyeOff,
+  Flag,
   HeartHandshake,
   RotateCcw,
   ShieldAlert,
@@ -21,6 +22,7 @@ import { Button } from "@/components/ui/button";
 import { WatchHeader } from "@/components/player/WatchHeader";
 import { SectionReveal } from "@/components/section-reveal";
 import { ElizabethHikariPlayerBanner } from "@/components/player/ElizabethHikariPlayerBanner";
+import { EpisodeReportModal } from "@/components/player/EpisodeReportModal";
 
 const EpisodeCommentsSection = lazy(() =>
   import("@/components/comments/EpisodeCommentsSection").then((mod) => ({
@@ -384,6 +386,7 @@ function WatchPage() {
     isRouteBlocked ? "" : catalogEpisodes ? episodeCatalogId : null,
   );
   const [isRetrying, setIsRetrying] = useState(false);
+  const [isReportModalOpen, setIsReportModalOpen] = useState(false);
 
   useEffect(() => {
     if (!episodeCatalogId || isRouteBlocked) {
@@ -769,6 +772,28 @@ function WatchPage() {
             </Button>
           )}
         </div>
+
+        <div className="mt-2.5 flex items-center justify-end">
+          <button
+            type="button"
+            onClick={() => setIsReportModalOpen(true)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[#a855f7]/30 bg-[#141022]/85 px-3 text-xs font-medium text-[#d8b4fe] transition-colors hover:border-[#a855f7]/60 hover:bg-[#a855f7]/15 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c084fc] cursor-pointer"
+          >
+            <Flag className="size-3.5 shrink-0 text-[#c084fc]" aria-hidden="true" />
+            <span>Reportar problema</span>
+          </button>
+        </div>
+
+        <EpisodeReportModal
+          open={isReportModalOpen}
+          onOpenChange={setIsReportModalOpen}
+          animeId={anime.id}
+          internalAnimeId={anime.serverCatalogId ?? null}
+          animeTitle={title}
+          episodeId={current?.id ?? null}
+          episodeNumber={current?.number ?? targetEpNum}
+          hikariPlayerEpisodeId={hikariPlayerEpisodeId}
+        />
 
         {/* ================================================== */}
         {/* AVISO ANTES DOS COMENTÁRIOS                        */}

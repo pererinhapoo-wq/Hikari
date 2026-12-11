@@ -1878,7 +1878,7 @@ export function EpisodeCommentsSection({
           animeId,
           episodeId,
           sortBy: targetSort,
-          limit: "25",
+          limit: "15",
         });
 
         if (cursor) {
@@ -2002,6 +2002,28 @@ export function EpisodeCommentsSection({
     }
     void fetchComments(sortBy, nextCursor);
   }, [loadingMore, hasMore, nextCursor, sortBy, fetchComments]);
+
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!hasMore || loadingMore || !nextCursor) return;
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && hasMore && !loadingMore && nextCursor) {
+          handleLoadMore();
+        }
+      },
+      { rootMargin: "300px" },
+    );
+
+    observer.observe(sentinel);
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasMore, loadingMore, nextCursor, handleLoadMore]);
 
   /* ====================================================== */
   /* IR PARA O COMENTÁRIO DA NOTIFICAÇÃO                    */
@@ -4228,55 +4250,38 @@ export function EpisodeCommentsSection({
 
           </div>
 
-          {/* Controles de Paginação Progressiva (Carregar Mais) */}
-          {hasMore && (
-            <div className="mt-5 flex flex-col items-center justify-center gap-2 pb-2">
-              {loadMoreError && (
-                <div className="mb-1 flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-950/40 px-3 py-1.5 text-xs text-red-200">
-                  <span>{loadMoreError}</span>
-                  <button
-                    type="button"
-                    onClick={() => setLoadMoreError(null)}
-                    className="text-red-300 hover:text-white cursor-pointer"
-                    aria-label="Fechar erro"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </div>
-              )}
+          {/* Indicador de Carregamento Progressivo Automático */}
+          <div ref={loadMoreSentinelRef} className="mt-6 flex flex-col items-center justify-center gap-2 pb-6">
+            {loadMoreError && (
+              <div className="mb-2 flex items-center gap-2 rounded-xl border border-red-500/30 bg-red-950/40 px-3 py-1.5 text-xs text-red-200">
+                <span>{loadMoreError}</span>
+                <button
+                  type="button"
+                  onClick={() => setLoadMoreError(null)}
+                  className="text-red-300 hover:text-white cursor-pointer"
+                  aria-label="Fechar erro"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            )}
 
-              <button
-                type="button"
-                onClick={handleLoadMore}
-                disabled={loadingMore}
-                className="inline-flex items-center gap-2 rounded-xl border border-purple-500/30 bg-purple-950/35 hover:bg-purple-950/60 hover:border-purple-500/50 active:scale-95 px-4 py-2 text-xs sm:text-sm font-medium text-purple-200 shadow-sm transition-all cursor-pointer disabled:opacity-60 select-none"
+            {loadingMore && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="py-3 px-4 flex items-center justify-center gap-2 text-center"
               >
-                {loadingMore ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin text-purple-400" />
-                    <span>Carregando mais comentários...</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronDown className="size-3.5 text-purple-400" />
-                    <span>Carregar mais comentários</span>
-                  </>
-                )}
-              </button>
-
-              {totalRoots !== null && totalRoots > displayedRootComments.length && (
-                <span className="text-[11px] text-white/40">
-                  Exibindo {displayedRootComments.length} de {totalRoots} comentários principais
-                </span>
-              )}
-            </div>
-          )}
-
-          {!hasMore && totalRoots !== null && totalRoots > 25 && displayedRootComments.length >= totalRoots && (
-            <p className="mt-4 text-center text-xs text-white/30 pb-2">
-              Todos os comentários foram carregados.
-            </p>
-          )}
+                <div
+                  className="size-5 rounded-full border-2 border-[#a855f7]/25 border-t-[#c084fc] animate-spin shadow-[0_0_12px_rgba(168,85,247,0.45)] shrink-0"
+                  aria-hidden="true"
+                />
+                <p className="text-sm font-medium tracking-wide text-purple-200/90 select-none">
+                  Carregando mais comentários...
+                </p>
+              </div>
+            )}
+          </div>
 
         </div>
 

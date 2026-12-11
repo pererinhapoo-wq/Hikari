@@ -21,7 +21,8 @@ export type AdaptiveGateScope =
   | "media_proxy"
   | "auth_attempt"
   | "fake_credentials"
-  | "trust_verify";
+  | "trust_verify"
+  | "episode_report";
 
 export type AdaptiveGateActionStatus = "allow" | "step_up" | "rate_limited";
 
@@ -114,6 +115,14 @@ export const ADAPTIVE_GATE_POLICIES: Record<
     untrustedHardLimitAt: 15,
     trustedLimitAt: 15,
     safetyIpLimitAt: 30,
+    failOpenOnRedisOutage: false,
+  },
+  episode_report: {
+    windowSec: 60,
+    untrustedStepUpAt: 8,
+    untrustedHardLimitAt: 16,
+    trustedLimitAt: 24,
+    safetyIpLimitAt: 60,
     failOpenOnRedisOutage: false,
   },
 };

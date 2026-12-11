@@ -196,8 +196,8 @@ export async function handleGetComments(
     const episodeId = rawEpisodeId || undefined;
     const targetCommentId = rawTargetCommentId || undefined;
 
-    // Validação controlada do limite (padrão 25, mínimo 1, máximo 50)
-    let limit = 25;
+    // Validação controlada do limite (padrão 15, mínimo 1, máximo 50)
+    let limit = 15;
     if (rawLimit) {
       const parsed = parseInt(rawLimit, 10);
       if (Number.isInteger(parsed) && parsed > 0) {
