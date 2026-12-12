@@ -116,9 +116,9 @@ export function RecentEpisodesSection({
     return getRecentEpisodesSection(animes);
   }, [liveServerResult, effectiveServerResult, initialEpisodes, animes]);
 
-  // Exibe no máximo 18 episódios selecionados para a vitrine
+  // Exibe no máximo 10 episódios selecionados para a vitrine
   const recentEpisodes = useMemo(
-    () => displayEpisodes.slice(0, 18),
+    () => displayEpisodes.slice(0, 10),
     [displayEpisodes],
   );
   const relativeNowMs = useRelativeEpisodesNow(recentEpisodes);

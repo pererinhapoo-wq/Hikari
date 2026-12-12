@@ -448,7 +448,7 @@ function Home() {
       }
     }
     merged.sort((a, b) => b.publishedAt - a.publishedAt);
-    return merged.slice(0, 18);
+    return merged.slice(0, 10);
   }, [data.publicRecentEpisodes, locals, visCtx]);
 
   return (
