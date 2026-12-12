@@ -1879,7 +1879,7 @@ export function Shell() {
 
             {/* PERFIL (QUANDO AUTENTICADO), PLACEHOLDER (APENAS BEARER CLIENT-SIDE PENDENTE) OU BOTÃO DE CONTA (QUANDO VISITANTE) */}
             {user ? (
-              <ProfileDropdownMenu key={user.id} user={user} onOpenChange={setProfileMenuOpen} />
+              <ProfileDropdownMenu user={user} onOpenChange={setProfileMenuOpen} />
             ) : showAuthPendingSkeleton ? (
               <div className="flex size-9 sm:size-10 shrink-0 items-center justify-center rounded-full bg-white/[0.04] ring-1 ring-purple-500/30 animate-pulse" aria-hidden="true" />
             ) : (

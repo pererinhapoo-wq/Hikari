@@ -487,7 +487,6 @@ export const WatchHeader = memo(function WatchHeader() {
             {/* 3. PERFIL (AUTENTICADO, PENDENTE OU VISITANTE) */}
             {user ? (
               <ProfileDropdownMenu
-                key={user.id}
                 user={user}
                 onOpenChange={setProfileMenuOpen}
               />
