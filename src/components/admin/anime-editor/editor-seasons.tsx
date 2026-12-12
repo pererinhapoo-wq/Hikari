@@ -1849,117 +1849,138 @@ const EpisodeCard = memo(function EpisodeCard({
           />
         )}
 
-        {/* Players 1, 2 e 3 com Upload B2 */}
-        {PLAYER_SLOTS_1_TO_3.map(({ key, label }) => {
-          const rawVal = ep[key] ?? "";
-          const slotError = getSlotValidationError(rawVal);
-          const isLegacySlot = isLegacyAnitube22Ref(rawVal);
-
-          return (
-            <Field
-              key={key}
-              label={
-                <span className="inline-flex items-center gap-1.5">
-                  <span>{label} — URL do vídeo</span>
-                  {isLegacySlot && (
-                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
-                      incompleto
-                    </span>
-                  )}
+        {/* Seção Recolhível: Players / URLs dos vídeos (Inicia recolhida por padrão) */}
+        <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
+          <details className="group rounded-xl border border-white/10 bg-[var(--studio-panel)]/40 overflow-hidden">
+            <summary className="flex cursor-pointer items-center justify-between p-3.5 text-xs font-semibold text-[var(--color-fg)] select-none hover:bg-white/[0.03] transition-colors">
+              <span className="flex items-center gap-2">
+                <span>Players / URLs dos vídeos</span>
+                <span className="studio-mono text-[10px] text-[var(--color-subtle)] font-normal">
+                  ([
+                    {[ep.videoUrl, ep.videoUrl2, ep.videoUrl3, ep.videoUrl4, ep.videoUrl5].filter(Boolean).length} / 5 configurados
+                  ])
                 </span>
-              }
-              className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-4"
-            >
-              <div className="flex min-w-0 w-full max-w-full gap-2">
+              </span>
+              <span className="text-[var(--color-subtle)] transition-transform duration-200 group-open:rotate-180">
+                ▼
+              </span>
+            </summary>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 p-3.5 border-t border-white/[0.06]">
+              {/* Players 1, 2 e 3 com Upload B2 */}
+              {PLAYER_SLOTS_1_TO_3.map(({ key, label }) => {
+                const rawVal = ep[key] ?? "";
+                const slotError = getSlotValidationError(rawVal);
+                const isLegacySlot = isLegacyAnitube22Ref(rawVal);
+
+                return (
+                  <Field
+                    key={key}
+                    label={
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>{label} — URL do vídeo</span>
+                        {isLegacySlot && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                            incompleto
+                          </span>
+                        )}
+                      </span>
+                    }
+                    className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-4"
+                  >
+                    <div className="flex min-w-0 w-full max-w-full gap-2">
+                      <Input
+                        value={rawVal}
+                        onChange={(e) => handleVideoUrlChange(key, e.target.value)}
+                        onBlur={(e) => handleSlotBlur(key, e.target.value)}
+                        onPaste={(e) => handleSlotPaste(key, e)}
+                        placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
+                        className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
+                      />
+
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-10 shrink-0 border-white/10 bg-[var(--studio-panel)] text-xs"
+                        disabled={uploadingSlot === key}
+                        onClick={() => onUploadVideoToB2(seasonId, ep, key)}
+                      >
+                        {uploadingSlot === key ? "Abrindo…" : "Enviar"}
+                      </Button>
+                    </div>
+                    {slotError && (
+                      <p className="mt-1 text-[11px] text-rose-400">{slotError}</p>
+                    )}
+                  </Field>
+                );
+              })}
+
+              {/* Player 4 */}
+              <Field
+                label={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Player 4 — URL do vídeo</span>
+                    {isLegacySlot4 && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                        incompleto
+                      </span>
+                    )}
+                  </span>
+                }
+                className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
+              >
+                <div className="flex min-w-0 w-full max-w-full gap-2">
+                  <Input
+                    value={rawVal4}
+                    onChange={(e) => handleVideoUrlChange("videoUrl4", e.target.value)}
+                    onBlur={(e) => handleSlotBlur("videoUrl4", e.target.value)}
+                    onPaste={(e) => handleSlotPaste("videoUrl4", e)}
+                    placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
+                    className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-10 shrink-0 border-white/10 text-xs"
+                    disabled
+                  >
+                    Enviar
+                  </Button>
+                </div>
+                {slotError4 && (
+                  <p className="mt-1 text-[11px] text-rose-400">{slotError4}</p>
+                )}
+              </Field>
+
+              {/* Player 5 */}
+              <Field
+                label={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Player 5 — URL do vídeo</span>
+                    {isLegacySlot5 && (
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
+                        incompleto
+                      </span>
+                    )}
+                  </span>
+                }
+                className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
+              >
                 <Input
-                  value={rawVal}
-                  onChange={(e) => handleVideoUrlChange(key, e.target.value)}
-                  onBlur={(e) => handleSlotBlur(key, e.target.value)}
-                  onPaste={(e) => handleSlotPaste(key, e)}
-                  placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
-                  className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
+                  value={rawVal5}
+                  onChange={(e) => handleVideoUrlChange("videoUrl5", e.target.value)}
+                  onBlur={(e) => handleSlotBlur("videoUrl5", e.target.value)}
+                  onPaste={(e) => handleSlotPaste("videoUrl5", e)}
+                  placeholder="URL completa do playerricas.php ou URL direta (HLS / MP4)"
+                  className="studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
                 />
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="h-10 shrink-0 border-white/10 bg-[var(--studio-panel)] text-xs"
-                  disabled={uploadingSlot === key}
-                  onClick={() => onUploadVideoToB2(seasonId, ep, key)}
-                >
-                  {uploadingSlot === key ? "Abrindo…" : "Enviar"}
-                </Button>
-              </div>
-              {slotError && (
-                <p className="mt-1 text-[11px] text-rose-400">{slotError}</p>
-              )}
-            </Field>
-          );
-        })}
-
-        {/* Player 4 */}
-        <Field
-          label={
-            <span className="inline-flex items-center gap-1.5">
-              <span>Player 4 — URL do vídeo</span>
-              {isLegacySlot4 && (
-                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
-                  incompleto
-                </span>
-              )}
-            </span>
-          }
-          className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
-        >
-          <div className="flex min-w-0 w-full max-w-full gap-2">
-            <Input
-              value={rawVal4}
-              onChange={(e) => handleVideoUrlChange("videoUrl4", e.target.value)}
-              onBlur={(e) => handleSlotBlur("videoUrl4", e.target.value)}
-              onPaste={(e) => handleSlotPaste("videoUrl4", e)}
-              placeholder="URL completa do playerricas.php ou URL direta (MP4 / HLS)"
-              className="studio-mono h-10 w-full min-w-0 flex-1 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              className="h-10 shrink-0 border-white/10 text-xs"
-              disabled
-            >
-              Enviar
-            </Button>
-          </div>
-          {slotError4 && (
-            <p className="mt-1 text-[11px] text-rose-400">{slotError4}</p>
-          )}
-        </Field>
-
-        {/* Player 5 */}
-        <Field
-          label={
-            <span className="inline-flex items-center gap-1.5">
-              <span>Player 5 — URL do vídeo</span>
-              {isLegacySlot5 && (
-                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-300">
-                  incompleto
-                </span>
-              )}
-            </span>
-          }
-          className="col-span-1 min-w-0 w-full max-w-full box-border sm:col-span-6 lg:col-span-6"
-        >
-          <Input
-            value={rawVal5}
-            onChange={(e) => handleVideoUrlChange("videoUrl5", e.target.value)}
-            onBlur={(e) => handleSlotBlur("videoUrl5", e.target.value)}
-            onPaste={(e) => handleSlotPaste("videoUrl5", e)}
-            placeholder="URL completa do playerricas.php ou URL direta (HLS / MP4)"
-            className="studio-mono h-10 w-full min-w-0 max-w-full box-border border-white/10 bg-[var(--studio-panel)] text-xs"
-          />
-          {slotError5 && (
-            <p className="mt-1 text-[11px] text-rose-400">{slotError5}</p>
-          )}
-        </Field>
+                {slotError5 && (
+                  <p className="mt-1 text-[11px] text-rose-400">{slotError5}</p>
+                )}
+              </Field>
+            </div>
+          </details>
+        </div>
 
         {/* Associação opcional com o Hikari Player separado */}
         <div className="col-span-1 min-w-0 w-full max-w-full sm:col-span-12">
