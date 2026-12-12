@@ -852,13 +852,35 @@ textarea:focus {
 
 .episode-card-cv {
   content-visibility: auto;
-  contain-intrinsic-size: auto 140px;
+  contain-intrinsic-size: auto calc(28.125vw + 28px);
   contain: layout paint;
+}
+
+@media (min-width: 640px) {
+  .episode-card-cv {
+    contain-intrinsic-size: auto calc(28.125vw + 28.5px);
+  }
 }
 
 @media (min-width: 768px) {
   .episode-card-cv {
-    contain-intrinsic-size: auto 352px;
+    contain-intrinsic-size: auto calc(28.125vw + 27.5px);
+  }
+}
+
+@media (min-width: 1152px) {
+  .episode-card-cv {
+    contain-intrinsic-size: auto 351px;
+  }
+}
+
+li.episode-card-cv {
+  contain-intrinsic-size: auto 102px;
+}
+
+@media (min-width: 640px) {
+  li.episode-card-cv {
+    contain-intrinsic-size: auto 110px;
   }
 }
 

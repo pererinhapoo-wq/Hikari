@@ -46,6 +46,7 @@ import { Route as AdminImagesRouteImport } from './routes/admin.images'
 import { Route as AdminMaintenanceRouteImport } from './routes/admin.maintenance'
 import { Route as AdminModerationRouteImport } from './routes/admin.moderation'
 import { Route as AdminQuickUpdateRouteImport } from './routes/admin.quick-update'
+import { Route as AdminReportsRouteImport } from './routes/admin.reports'
 import { Route as AdminSettingsRouteImport } from './routes/admin.settings'
 import { Route as AdminTursoCheckRouteImport } from './routes/admin.turso-check'
 import { Route as AdminUsersRouteImport } from './routes/admin.users'
@@ -94,10 +95,12 @@ import { Route as ApiCommentsUpdatesRouteImport } from './routes/api/comments.up
 import { Route as ApiCronCleanupProgressRouteImport } from './routes/api/cron.cleanup-progress'
 import { Route as ApiCronDrainProgressRouteImport } from './routes/api/cron.drain-progress'
 import { Route as ApiCronSocialOutboxRouteImport } from './routes/api/cron.social-outbox'
+import { Route as ApiCronSyncTursoCatalogRouteImport } from './routes/api/cron.sync-turso-catalog'
 import { Route as ApiPlaybackHeartbeatRouteImport } from './routes/api/playback.heartbeat'
 import { Route as ApiProfileFollowRouteImport } from './routes/api/profile.follow'
 import { Route as ApiProfileReportRouteImport } from './routes/api/profile.report'
 import { Route as ApiStorageCleanupAbandonedRouteImport } from './routes/api/storage/cleanup-abandoned'
+import { Route as ApiTrustStatusRouteImport } from './routes/api/trust.status'
 import { Route as ApiTrustVerifyRouteImport } from './routes/api/trust.verify'
 import { Route as WatchIdEpRouteImport } from './routes/watch_.$id.$ep'
 import { Route as ApiAdminHikariPlayerEpisodeIdRouteImport } from './routes/api/admin/hikari-player-episode.$id'
@@ -285,6 +288,11 @@ const AdminModerationRoute = AdminModerationRouteImport.update({
 const AdminQuickUpdateRoute = AdminQuickUpdateRouteImport.update({
   id: '/quick-update',
   path: '/quick-update',
+  getParentRoute: () => AdminRoute,
+} as any)
+const AdminReportsRoute = AdminReportsRouteImport.update({
+  id: '/reports',
+  path: '/reports',
   getParentRoute: () => AdminRoute,
 } as any)
 const AdminSettingsRoute = AdminSettingsRouteImport.update({
@@ -531,6 +539,11 @@ const ApiCronSocialOutboxRoute = ApiCronSocialOutboxRouteImport.update({
   path: '/api/cron/social-outbox',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiCronSyncTursoCatalogRoute = ApiCronSyncTursoCatalogRouteImport.update({
+  id: '/api/cron/sync-turso-catalog',
+  path: '/api/cron/sync-turso-catalog',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiPlaybackHeartbeatRoute = ApiPlaybackHeartbeatRouteImport.update({
   id: '/api/playback/heartbeat',
   path: '/api/playback/heartbeat',
@@ -552,6 +565,11 @@ const ApiStorageCleanupAbandonedRoute =
     path: '/api/storage/cleanup-abandoned',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiTrustStatusRoute = ApiTrustStatusRouteImport.update({
+  id: '/api/trust/status',
+  path: '/api/trust/status',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiTrustVerifyRoute = ApiTrustVerifyRouteImport.update({
   id: '/api/trust/verify',
   path: '/api/trust/verify',
@@ -606,6 +624,7 @@ export interface FileRoutesByFullPath {
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
+  '/admin/reports': typeof AdminReportsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
@@ -655,10 +674,12 @@ export interface FileRoutesByFullPath {
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
   '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
+  '/api/cron/sync-turso-catalog': typeof ApiCronSyncTursoCatalogRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
   '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
+  '/api/trust/status': typeof ApiTrustStatusRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -699,6 +720,7 @@ export interface FileRoutesByTo {
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
+  '/admin/reports': typeof AdminReportsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
@@ -748,10 +770,12 @@ export interface FileRoutesByTo {
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
   '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
+  '/api/cron/sync-turso-catalog': typeof ApiCronSyncTursoCatalogRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
   '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
+  '/api/trust/status': typeof ApiTrustStatusRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -794,6 +818,7 @@ export interface FileRoutesById {
   '/admin/maintenance': typeof AdminMaintenanceRoute
   '/admin/moderation': typeof AdminModerationRoute
   '/admin/quick-update': typeof AdminQuickUpdateRoute
+  '/admin/reports': typeof AdminReportsRoute
   '/admin/settings': typeof AdminSettingsRoute
   '/admin/turso-check': typeof AdminTursoCheckRoute
   '/admin/users': typeof AdminUsersRoute
@@ -843,10 +868,12 @@ export interface FileRoutesById {
   '/api/cron/cleanup-progress': typeof ApiCronCleanupProgressRoute
   '/api/cron/drain-progress': typeof ApiCronDrainProgressRoute
   '/api/cron/social-outbox': typeof ApiCronSocialOutboxRoute
+  '/api/cron/sync-turso-catalog': typeof ApiCronSyncTursoCatalogRoute
   '/api/playback/heartbeat': typeof ApiPlaybackHeartbeatRoute
   '/api/profile/follow': typeof ApiProfileFollowRoute
   '/api/profile/report': typeof ApiProfileReportRoute
   '/api/storage/cleanup-abandoned': typeof ApiStorageCleanupAbandonedRoute
+  '/api/trust/status': typeof ApiTrustStatusRoute
   '/api/trust/verify': typeof ApiTrustVerifyRoute
   '/watch_/$id/$ep': typeof WatchIdEpRoute
   '/api/admin/hikari-player-episode/$id': typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -890,6 +917,7 @@ export interface FileRouteTypes {
     | '/admin/maintenance'
     | '/admin/moderation'
     | '/admin/quick-update'
+    | '/admin/reports'
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
@@ -939,10 +967,12 @@ export interface FileRouteTypes {
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
     | '/api/cron/social-outbox'
+    | '/api/cron/sync-turso-catalog'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
     | '/api/storage/cleanup-abandoned'
+    | '/api/trust/status'
     | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -983,6 +1013,7 @@ export interface FileRouteTypes {
     | '/admin/maintenance'
     | '/admin/moderation'
     | '/admin/quick-update'
+    | '/admin/reports'
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
@@ -1032,10 +1063,12 @@ export interface FileRouteTypes {
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
     | '/api/cron/social-outbox'
+    | '/api/cron/sync-turso-catalog'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
     | '/api/storage/cleanup-abandoned'
+    | '/api/trust/status'
     | '/api/trust/verify'
     | '/watch/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -1077,6 +1110,7 @@ export interface FileRouteTypes {
     | '/admin/maintenance'
     | '/admin/moderation'
     | '/admin/quick-update'
+    | '/admin/reports'
     | '/admin/settings'
     | '/admin/turso-check'
     | '/admin/users'
@@ -1126,10 +1160,12 @@ export interface FileRouteTypes {
     | '/api/cron/cleanup-progress'
     | '/api/cron/drain-progress'
     | '/api/cron/social-outbox'
+    | '/api/cron/sync-turso-catalog'
     | '/api/playback/heartbeat'
     | '/api/profile/follow'
     | '/api/profile/report'
     | '/api/storage/cleanup-abandoned'
+    | '/api/trust/status'
     | '/api/trust/verify'
     | '/watch_/$id/$ep'
     | '/api/admin/hikari-player-episode/$id'
@@ -1201,10 +1237,12 @@ export interface RootRouteChildren {
   ApiCronCleanupProgressRoute: typeof ApiCronCleanupProgressRoute
   ApiCronDrainProgressRoute: typeof ApiCronDrainProgressRoute
   ApiCronSocialOutboxRoute: typeof ApiCronSocialOutboxRoute
+  ApiCronSyncTursoCatalogRoute: typeof ApiCronSyncTursoCatalogRoute
   ApiPlaybackHeartbeatRoute: typeof ApiPlaybackHeartbeatRoute
   ApiProfileFollowRoute: typeof ApiProfileFollowRoute
   ApiProfileReportRoute: typeof ApiProfileReportRoute
   ApiStorageCleanupAbandonedRoute: typeof ApiStorageCleanupAbandonedRoute
+  ApiTrustStatusRoute: typeof ApiTrustStatusRoute
   ApiTrustVerifyRoute: typeof ApiTrustVerifyRoute
   WatchIdEpRoute: typeof WatchIdEpRoute
   ApiAdminHikariPlayerEpisodeIdRoute: typeof ApiAdminHikariPlayerEpisodeIdRoute
@@ -1469,6 +1507,13 @@ declare module '@tanstack/react-router' {
       path: '/quick-update'
       fullPath: '/admin/quick-update'
       preLoaderRoute: typeof AdminQuickUpdateRouteImport
+      parentRoute: typeof AdminRoute
+    }
+    '/admin/reports': {
+      id: '/admin/reports'
+      path: '/reports'
+      fullPath: '/admin/reports'
+      preLoaderRoute: typeof AdminReportsRouteImport
       parentRoute: typeof AdminRoute
     }
     '/admin/settings': {
@@ -1807,6 +1852,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCronSocialOutboxRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/cron/sync-turso-catalog': {
+      id: '/api/cron/sync-turso-catalog'
+      path: '/api/cron/sync-turso-catalog'
+      fullPath: '/api/cron/sync-turso-catalog'
+      preLoaderRoute: typeof ApiCronSyncTursoCatalogRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/playback/heartbeat': {
       id: '/api/playback/heartbeat'
       path: '/api/playback/heartbeat'
@@ -1833,6 +1885,13 @@ declare module '@tanstack/react-router' {
       path: '/api/storage/cleanup-abandoned'
       fullPath: '/api/storage/cleanup-abandoned'
       preLoaderRoute: typeof ApiStorageCleanupAbandonedRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trust/status': {
+      id: '/api/trust/status'
+      path: '/api/trust/status'
+      fullPath: '/api/trust/status'
+      preLoaderRoute: typeof ApiTrustStatusRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/trust/verify': {
@@ -1871,6 +1930,7 @@ interface AdminRouteChildren {
   AdminMaintenanceRoute: typeof AdminMaintenanceRoute
   AdminModerationRoute: typeof AdminModerationRoute
   AdminQuickUpdateRoute: typeof AdminQuickUpdateRoute
+  AdminReportsRoute: typeof AdminReportsRoute
   AdminSettingsRoute: typeof AdminSettingsRoute
   AdminTursoCheckRoute: typeof AdminTursoCheckRoute
   AdminUsersRoute: typeof AdminUsersRoute
@@ -1889,6 +1949,7 @@ const AdminRouteChildren: AdminRouteChildren = {
   AdminMaintenanceRoute: AdminMaintenanceRoute,
   AdminModerationRoute: AdminModerationRoute,
   AdminQuickUpdateRoute: AdminQuickUpdateRoute,
+  AdminReportsRoute: AdminReportsRoute,
   AdminSettingsRoute: AdminSettingsRoute,
   AdminTursoCheckRoute: AdminTursoCheckRoute,
   AdminUsersRoute: AdminUsersRoute,
@@ -1983,10 +2044,12 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCronCleanupProgressRoute: ApiCronCleanupProgressRoute,
   ApiCronDrainProgressRoute: ApiCronDrainProgressRoute,
   ApiCronSocialOutboxRoute: ApiCronSocialOutboxRoute,
+  ApiCronSyncTursoCatalogRoute: ApiCronSyncTursoCatalogRoute,
   ApiPlaybackHeartbeatRoute: ApiPlaybackHeartbeatRoute,
   ApiProfileFollowRoute: ApiProfileFollowRoute,
   ApiProfileReportRoute: ApiProfileReportRoute,
   ApiStorageCleanupAbandonedRoute: ApiStorageCleanupAbandonedRoute,
+  ApiTrustStatusRoute: ApiTrustStatusRoute,
   ApiTrustVerifyRoute: ApiTrustVerifyRoute,
   WatchIdEpRoute: WatchIdEpRoute,
   ApiAdminHikariPlayerEpisodeIdRoute: ApiAdminHikariPlayerEpisodeIdRoute,

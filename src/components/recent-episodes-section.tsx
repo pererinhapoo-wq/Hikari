@@ -132,7 +132,7 @@ export function RecentEpisodesSection({
   }
 
   return (
-    <section className="space-y-3 sm:space-y-4 [content-visibility:auto] [contain-intrinsic-size:auto_600px]">
+    <section className="space-y-3 sm:space-y-4">
       {/* Cabeçalho da Seção com Botão Ver todos alinhado à direita */}
       <div className="flex items-center justify-between gap-3 px-0.5">
         <div className="min-w-0 flex-1">
