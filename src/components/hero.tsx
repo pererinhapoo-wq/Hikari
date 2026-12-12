@@ -613,9 +613,9 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
         className="relative z-20 w-full max-w-2xl mx-auto px-4 pt-28 pb-8 sm:px-6 sm:pb-10 flex flex-col items-center text-center space-y-3 sm:space-y-3.5"
       >
         {/* Título Principal: Logotipo Oficial ou Fallback Tipográfico */}
-        <div className="w-full max-w-xl flex flex-col items-center justify-center min-h-[50px] sm:min-h-[64px] md:min-h-[76px]">
+        <div className="w-full max-w-xl flex flex-col items-center justify-center h-16 sm:h-20 md:h-24 lg:h-[104px] shrink-0">
           {logoConfig && !logoFailed ? (
-            <div className="flex items-center justify-center w-full px-2">
+            <div className="flex items-center justify-center w-full h-full px-2">
               <h1 className="sr-only">{preferredTitle}</h1>
               <picture className="contents">
                 {logoConfig.webpSrcSet ? (
@@ -635,7 +635,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
                   decoding="async"
                   fetchPriority={priority ? "high" : "low"}
                   onError={() => setFailedLogoAnimeId(anime.id)}
-                  className={`object-contain select-none pointer-events-none drop-shadow-[0_4px_16px_rgba(0,0,0,0.85)] filter ${logoConfig.sizeClasses}`.replace(/\s+/g, " ").trim()}
+                  className={`object-contain max-h-full select-none pointer-events-none drop-shadow-[0_4px_16px_rgba(0,0,0,0.85)] filter ${logoConfig.sizeClasses}`.replace(/\s+/g, " ").trim()}
                 />
               </picture>
             </div>
@@ -650,9 +650,9 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
         </div>
 
         {/* Linha de Metadados: Nota com estrela dourada · Total Temporadas · Lançamento · Episódios */}
-        <div className="flex flex-wrap items-center justify-center gap-x-2.5 sm:gap-x-3 gap-y-1 text-xs sm:text-[13px] font-semibold text-zinc-100 [text-shadow:0_2px_6px_rgba(0,0,0,0.95)]">
+        <div className="flex flex-wrap items-center justify-center gap-x-2.5 sm:gap-x-3 gap-y-1 min-h-5 leading-5 text-xs sm:text-[13px] font-semibold text-zinc-100 [text-shadow:0_2px_6px_rgba(0,0,0,0.95)]">
           {scoreValue && (
-            <span className="inline-flex items-center gap-1 font-extrabold tracking-tight text-amber-400 [text-shadow:0_2px_8px_rgba(245,158,11,0.4)]">
+            <span className="inline-flex items-center gap-1 leading-5 font-extrabold tracking-tight text-amber-400 [text-shadow:0_2px_8px_rgba(245,158,11,0.4)]">
               <span className="text-sm sm:text-base leading-none text-amber-400 [text-shadow:0_1px_3px_rgba(245,158,11,0.6)]">★</span>
               <span className="tabular-nums text-xs sm:text-[13.5px] leading-none font-extrabold text-amber-300">{scoreValue}</span>
             </span>
@@ -663,7 +663,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
           )}
 
           {seasonsSpan && (
-            <span className="font-bold text-white tracking-wide text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{seasonsSpan}</span>
+            <span className="font-bold text-white leading-5 tracking-wide text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{seasonsSpan}</span>
           )}
 
           {seasonsSpan && (seasonValue || episodesValue) && (
@@ -671,7 +671,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
           )}
 
           {seasonValue && (
-            <span className="font-semibold text-zinc-100 tracking-normal text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{seasonValue}</span>
+            <span className="font-semibold text-zinc-100 leading-5 tracking-normal text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{seasonValue}</span>
           )}
 
           {seasonValue && episodesValue && (
@@ -679,15 +679,15 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
           )}
 
           {episodesValue && (
-            <span className="font-semibold text-zinc-200 tracking-normal text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{episodesValue}</span>
+            <span className="font-semibold text-zinc-200 leading-5 tracking-normal text-xs sm:text-[13px] [text-shadow:0_1px_3px_rgba(0,0,0,0.9)]">{episodesValue}</span>
           )}
         </div>
 
         {/* Status da Transmissão */}
         {statusText && (
-          <div className="flex items-center justify-center pt-0.5">
+          <div className="flex items-center justify-center min-h-[26px] sm:min-h-[28px] pt-0.5">
             <span
-              className="hero-glass-capsule--status inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/40 px-3 py-1 text-[10.5px] sm:text-[11.5px] font-extrabold tracking-wider uppercase text-zinc-900"
+              className="hero-glass-capsule--status inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/40 px-3 py-1 text-[10.5px] sm:text-[11.5px] leading-4 font-extrabold tracking-wider uppercase text-zinc-900"
             >
               {isAiring && (
                 <span
@@ -712,11 +712,11 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
 
         {/* Gêneros / Categorias: Vidro fosco translúcido esbranquiçado com desfoque e texto escuro */}
         {Array.isArray(anime.genres) && anime.genres.length > 0 && (
-          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5 max-w-lg">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 min-h-[22px] sm:min-h-[24px] pt-0.5 max-w-lg">
             {anime.genres.slice(0, 4).map((genre) => (
               <span
                 key={genre}
-                className="hero-genre-capsule inline-flex items-center rounded-full border border-white/30 bg-white/40 px-2.5 py-0.5 text-[9.5px] sm:text-[10.5px] font-bold uppercase tracking-wider text-zinc-900"
+                className="hero-genre-capsule inline-flex items-center rounded-full border border-white/30 bg-white/40 px-2.5 py-0.5 text-[9.5px] sm:text-[10.5px] leading-4 font-bold uppercase tracking-wider text-zinc-900"
               >
                 <span>{genreLabel(genre)}</span>
               </span>
@@ -728,7 +728,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onTouchStart={(e) => e.stopPropagation()}
-          className="mt-2.5 flex items-center justify-center gap-2.5 sm:gap-3 w-auto pt-0.5"
+          className="mt-2.5 flex items-center justify-center gap-2.5 sm:gap-3 min-h-9 sm:min-h-10 w-auto pt-0.5"
         >
           {/* Botão Assistir: Inspirado na referência com acabamento vibrante e identidade Hikari */}
           {hasEpisodeAvailable && (

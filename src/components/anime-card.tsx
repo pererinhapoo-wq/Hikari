@@ -171,7 +171,7 @@ export const AnimeCard = memo(function AnimeCard({
           <h3
             title={title}
             className={cn(
-              "truncate text-xs sm:text-sm font-medium text-zinc-100 transition-colors group-active:text-purple-200",
+              "truncate text-xs sm:text-sm leading-4 sm:leading-5 font-medium text-zinc-100 transition-colors group-active:text-purple-200",
               optimizedHover
                 ? "duration-150 [@media(hover:hover)_and_(pointer:fine)]:group-hover:text-purple-300 motion-reduce:transition-none"
                 : "group-hover:text-purple-300",
@@ -181,7 +181,7 @@ export const AnimeCard = memo(function AnimeCard({
           </h3>
 
           {/* Gênero e ano abaixo do título, em tamanho menor (sem notas nem estrelas) */}
-          <div className="mt-0.5 text-[10.5px] sm:text-xs text-zinc-400 truncate">
+          <div className="mt-0.5 min-h-4 leading-4 text-[10.5px] sm:text-xs text-zinc-400 truncate">
             {anime.todayEpisode?.number ? (
               <>
                 <span className="font-semibold text-purple-400">
@@ -252,10 +252,12 @@ export function AnimeCardSkeleton({
         : "w-[6.6rem] sm:w-[7.85rem] md:w-[8.85rem] lg:w-[9.35rem]";
 
   return (
-    <div className={cn("shrink-0", width)}>
+    <div className={cn("flex flex-col min-w-0 shrink-0", width)}>
       <div className="aspect-[2/3] w-full rounded-none bg-[#141224] animate-pulse border border-white/5" />
-      <div className="mt-2 h-3.5 w-3/4 rounded-none bg-white/5 animate-pulse" />
-      <div className="mt-1 h-2.5 w-1/2 rounded-none bg-white/5 animate-pulse" />
+      <div className="mt-2 flex flex-col px-0.5">
+        <div className="h-4 sm:h-5 w-3/4 rounded-none bg-white/5 animate-pulse" />
+        <div className="mt-0.5 h-4 w-1/2 rounded-none bg-white/5 animate-pulse" />
+      </div>
     </div>
   );
 }

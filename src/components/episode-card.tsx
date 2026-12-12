@@ -243,13 +243,13 @@ export const EpisodeCard = memo(function EpisodeCard({
         <div className="mt-1.5 sm:mt-2 px-0.5">
           <h4
             title={episode.animeTitle}
-            className="flex items-center gap-1.5 min-w-0 text-xs sm:text-[13px] md:text-sm font-semibold text-sky-400 transition-colors motion-reduce:transition-none [@media(hover:hover)]:group-hover:text-sky-300 group-active:text-sky-200"
+            className="flex items-center gap-1.5 min-w-0 text-xs sm:text-[13px] md:text-sm leading-4 sm:leading-5 font-semibold text-sky-400 transition-colors motion-reduce:transition-none [@media(hover:hover)]:group-hover:text-sky-300 group-active:text-sky-200"
           >
             <span className="truncate">{episode.animeTitle}</span>
           </h4>
 
-          <div className="mt-0.5 flex items-baseline justify-between gap-1.5 sm:gap-2 min-w-0">
-            <p className="min-w-0 truncate text-[11px] sm:text-xs font-medium text-zinc-400">
+          <div className="mt-0.5 min-h-4 leading-4 flex items-baseline justify-between gap-1.5 sm:gap-2 min-w-0">
+            <p className="min-w-0 truncate text-[11px] sm:text-xs leading-4 font-medium text-zinc-400">
               <span className="whitespace-nowrap">
                 Episódio {episode.episodeNumber}
               </span>
@@ -259,7 +259,7 @@ export const EpisodeCard = memo(function EpisodeCard({
                 data-testid="episode-relative-time"
                 suppressHydrationWarning
                 style={{ color: "#FFFFFF" }}
-                className="min-w-0 text-[10.5px] sm:text-[11px] font-normal truncate text-right shrink-0"
+                className="min-w-0 text-[10.5px] sm:text-[11px] leading-4 font-normal truncate text-right shrink-0"
               >
                 {relativePublishedLabel}
               </span>
@@ -270,3 +270,15 @@ export const EpisodeCard = memo(function EpisodeCard({
     </article>
   );
 });
+
+export function EpisodeCardSkeleton() {
+  return (
+    <div className="w-full episode-card-cv">
+      <div className="relative aspect-video w-full overflow-hidden rounded-lg sm:rounded-xl bg-[#0f0d1a] border border-purple-500/15 animate-pulse" />
+      <div className="mt-1.5 sm:mt-2 px-0.5">
+        <div className="h-4 sm:h-5 w-3/4 rounded bg-purple-950/40 animate-pulse" />
+        <div className="mt-0.5 h-4 w-1/3 rounded bg-purple-950/30 animate-pulse" />
+      </div>
+    </div>
+  );
+}

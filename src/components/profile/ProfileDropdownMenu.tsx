@@ -250,6 +250,9 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
           <img
             src={avatarSrc}
             alt={displayName}
+            width={40}
+            height={40}
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
             className="size-full rounded-full object-cover object-center motion-safe:transition-transform motion-safe:duration-300 [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105 motion-reduce:transition-none motion-reduce:transform-none"
@@ -288,6 +291,9 @@ export function ProfileDropdownMenu({ user, onOpenChange }: ProfileDropdownMenuP
               <img
                 src={avatarSrc}
                 alt=""
+                width={32}
+                height={32}
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setImgError(true)}
                 className="size-8 shrink-0 rounded-full object-cover object-center ring-2 ring-purple-500/40 shadow-md"

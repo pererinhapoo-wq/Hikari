@@ -8,7 +8,7 @@ import {
 } from "@/lib/published-episodes";
 import { getHomePublicEpisodes } from "@/lib/home-episodes.functions";
 import type { PublicEpisodesResult } from "@/lib/catalog-episodes";
-import { EpisodeCard } from "@/components/episode-card";
+import { EpisodeCard, EpisodeCardSkeleton } from "@/components/episode-card";
 import { useRelativeEpisodesNow } from "@/lib/relative-published-time";
 import {
   buildClientVisibilityContext,
@@ -17,18 +17,6 @@ import {
 } from "@/lib/public-visibility";
 
 const FOCUS_REFRESH_THROTTLE_MS = 180_000;
-
-function EpisodeCardSkeleton() {
-  return (
-    <div className="w-full">
-      <div className="relative aspect-video w-full overflow-hidden rounded-lg sm:rounded-xl bg-[#0f0d1a] border border-purple-500/15 animate-pulse" />
-      <div className="mt-1.5 sm:mt-2.5 px-0.5 space-y-1 sm:space-y-1.5">
-        <div className="h-3 sm:h-3.5 w-3/4 rounded bg-purple-950/40 animate-pulse" />
-        <div className="h-2.5 sm:h-3 w-1/3 rounded bg-purple-950/30 animate-pulse" />
-      </div>
-    </div>
-  );
-}
 
 export function RecentEpisodesSection({
   serverResult,

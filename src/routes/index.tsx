@@ -254,10 +254,10 @@ export const Route = createFileRoute("/")({
 
 export function HomePending() {
   return (
-    <div className="space-y-6 pt-1 sm:space-y-8">
-      <div className="-mx-4 h-56 animate-pulse rounded-2xl border border-purple-500/10 bg-elevated/70 sm:-mx-6 sm:h-72 md:mx-0 md:h-[480px] lg:h-[520px]" />
+    <div className="space-y-8 pb-12 sm:space-y-11 md:space-y-14">
+      <div className="-mx-4 min-h-[561px] animate-pulse border-b border-purple-500/10 bg-elevated/70 sm:-mx-6 sm:min-h-[621px] md:mx-0 md:min-h-[562px] md:rounded-3xl md:border lg:min-h-[602px]" />
 
-      <div className="rail -mx-4 gap-3 px-4 sm:-mx-6 sm:gap-3.5 sm:px-6 md:gap-4">
+      <div className="rail -mx-4 gap-2.5 px-4 py-2 sm:-mx-6 sm:gap-3.5 sm:px-6 md:gap-4">
         {Array.from({ length: 8 }, (_, i) => (
           <AnimeCardSkeleton key={i} />
         ))}

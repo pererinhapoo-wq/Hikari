@@ -852,8 +852,14 @@ textarea:focus {
 
 .episode-card-cv {
   content-visibility: auto;
-  contain-intrinsic-size: 160px;
+  contain-intrinsic-size: auto 140px;
   contain: layout paint;
+}
+
+@media (min-width: 768px) {
+  .episode-card-cv {
+    contain-intrinsic-size: auto 352px;
+  }
 }
 
 .profile-tracking-card-cv {
