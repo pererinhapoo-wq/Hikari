@@ -306,7 +306,7 @@ export function ensureVisitorTrustVerified(options?: {
           ? "Sua verificação de 7 dias expirou. Conclua a verificação abaixo para liberar o acesso por mais 7 dias."
           : data.status === "tampered" || data.status === "ua_mismatch"
             ? "Não foi possível validar sua sessão de segurança anterior. Conclua a verificação abaixo para continuar."
-            : "Antes de acessar o HIKARI, confirme abaixo que você é uma pessoa real. A liberação vale por 7 dias neste navegador.";
+            : "Antes de acessar o HIKARI, confirme abaixo que você é uma pessoa real.";
 
       visitorTrustState = { status: "required", expiresAtSec: null };
       return await requestAdaptiveTrustChallenge({

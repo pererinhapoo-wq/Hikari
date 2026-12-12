@@ -139,9 +139,9 @@ export function useCurrentUserState(): CurrentUserState {
     };
   }
 
-  // Enquanto o useSession() ainda está validando no cliente, preserva o usuário
-  // já verificado via cookie no SSR para evitar flash de "Entrar" ou sumir o avatar.
-  if (isPending && initialSessionUser) {
+  // Enquanto o useSession() ainda está validando no cliente (isPending ou data ainda não carregou),
+  // preserva o usuário já verificado via cookie no SSR para evitar flash de "Entrar" ou sumir o avatar.
+  if (initialSessionUser && (isPending || data === undefined || data === null)) {
     return {
       user: initialSessionUser,
       isPending: false,

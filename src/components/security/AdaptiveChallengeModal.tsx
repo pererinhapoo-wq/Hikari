@@ -149,7 +149,7 @@ export function AdaptiveChallengeModal() {
   const descriptionText =
     challengeState.reason ||
     (isBlockingGate
-      ? "Antes de acessar o HIKARI, confirme abaixo que você é uma pessoa real. A liberação vale por 7 dias neste navegador."
+      ? "Antes de acessar o HIKARI, confirme abaixo que você é uma pessoa real."
       : "Conclua a verificação abaixo para confirmar que você é uma pessoa real e evitar novos desafios nesta sessão.");
 
   return (
