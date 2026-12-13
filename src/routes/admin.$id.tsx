@@ -35,6 +35,7 @@ import {
   buildAdminCatalogAnimeSavePayload,
   resolveAdminAnimeWithRemote,
   resolveAdminDisplayMedia,
+  resolveInitialAdminDirtyMedia,
   resolveSavedMediaFromServer,
 } from "@/lib/overlay";
 import {
@@ -125,6 +126,7 @@ import {
   publishFilledEpisodesInSeason,
   type BulkPublishSeasonEpisodesResult,
 } from "@/lib/editor-episodes-window";
+import { invalidateClientAnimeCaches } from "@/lib/api";
 import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 
 const MemoEditorHeader = memo(EditorHeader);
@@ -1507,6 +1509,11 @@ function AdminEditor() {
         ...emptyLocal(),
         id: id !== "new" ? id : `local-${crypto.randomUUID()}`,
       };
+    dirtyMediaRef.current = resolveInitialAdminDirtyMedia({
+      base,
+      storedMatch,
+      remote,
+    });
 
     if (id !== "new" && serverEpisodes && serverEpisodes.episodes.length > 0) {
       const currentOps = typeof window !== "undefined" ? readOutbox() : [];
@@ -2402,6 +2409,17 @@ function AdminEditor() {
         effectiveAnime.malId ? `mal-${effectiveAnime.malId}` : undefined,
         effectiveAnime.kitsuId ? `kitsu-${effectiveAnime.kitsuId}` : undefined,
       );
+      if (metadataSavedOnServer || episodesConfirmedOnServer) {
+        invalidateClientAnimeCaches([
+          effectiveAnime.id,
+          currentForm.id,
+          currentRouteId,
+          effectiveAnime.serverCatalogId,
+          effectiveAnime.anilistId ? String(effectiveAnime.anilistId) : undefined,
+          effectiveAnime.malId ? `mal-${effectiveAnime.malId}` : undefined,
+          effectiveAnime.kitsuId ? `kitsu-${effectiveAnime.kitsuId}` : undefined,
+        ]);
+      }
     } catch (err) {
       allEpisodesSynced = false;
       console.warn("[admin] Erro ao sincronizar episódios:", err);

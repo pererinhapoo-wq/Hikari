@@ -102,7 +102,9 @@ export function warmAnimeBannerOnClient(
   const baseBanner =
     adminBanner && localRecord?.banner?.trim()
       ? localRecord.banner.trim()
-      : (merged.banner?.trim() || null);
+      : adminBanner && remote?.resolvedMobileBanner?.source === "admin"
+        ? (remote.resolvedMobileBanner.url?.trim() || merged.banner?.trim() || null)
+        : (merged.banner?.trim() || null);
 
   const isMobile = window.matchMedia(MOBILE_BANNER_MEDIA_QUERY).matches;
   if (adminBanner || !isMobile) {
@@ -115,7 +117,7 @@ export function warmAnimeBannerOnClient(
     return;
   }
 
-  const seasonInput = buildWarmupSeasonBannerInput(merged.id, merged, false);
+  const seasonInput = buildWarmupSeasonBannerInput(merged.id, merged, adminBanner);
   const sync = resolveSeasonMobileBannerSync(seasonInput);
   if (sync) {
     warmBannerImage(sync.url ?? baseBanner);

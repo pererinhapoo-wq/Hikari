@@ -2404,6 +2404,8 @@ export async function buildTursoLocalAnimeById(
     ),
   });
 
+  const cleanLocalBanner = slim.banner?.trim() || "";
+
   return {
     ...slim,
     studios: [],
@@ -2419,6 +2421,16 @@ export async function buildTursoLocalAnimeById(
       candidateLookup.resolvedFromAliasId ??
       (cleanId !== canonicalId ? cleanId : undefined),
     resolvedAliasIds: candidateLookup.candidateIds,
+    ...(cleanLocalBanner
+      ? {
+          resolvedMobileBanner: {
+            url: cleanLocalBanner,
+            isAlternative: false,
+            source: "admin" as const,
+            initialObjectPosition: "50% 24%",
+          },
+        }
+      : {}),
   };
 }
 

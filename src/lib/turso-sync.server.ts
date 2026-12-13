@@ -1184,6 +1184,7 @@ interface PreparedEntityBatch {
   updated: number;
   skipped: number;
   changedAnimeIds?: string[];
+  detailExtraIds?: string[];
   animeDomainChanged?: boolean;
   episodeDomainChanged?: boolean;
 }
@@ -1293,6 +1294,7 @@ async function prepareEntityBatch(
 
     const statements: InStatement[] = [];
     const batchAnimeIds = new Set<string>();
+    const batchDetailExtraIds = new Set<string>();
     let inserted = 0;
     let updated = 0;
     let skipped = 0;
@@ -1309,6 +1311,24 @@ async function prepareEntityBatch(
         inserted += 1;
       }
       batchAnimeIds.add(String(item.id));
+      for (const sourceRow of [item, prev]) {
+        if (!sourceRow) continue;
+        const aniId =
+          typeof sourceRow.anilistId === "number" && sourceRow.anilistId > 0
+            ? sourceRow.anilistId
+            : null;
+        const malId =
+          typeof sourceRow.malId === "number" && sourceRow.malId > 0
+            ? sourceRow.malId
+            : null;
+        const kitsuId =
+          typeof sourceRow.kitsuId === "number" && sourceRow.kitsuId > 0
+            ? sourceRow.kitsuId
+            : null;
+        if (aniId !== null) batchDetailExtraIds.add(String(aniId));
+        if (malId !== null) batchDetailExtraIds.add(`mal-${malId}`);
+        if (kitsuId !== null) batchDetailExtraIds.add(`kitsu-${kitsuId}`);
+      }
       statements.push({
         sql: `INSERT INTO "catalog_anime" (${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
               VALUES (${makePlaceholders(CATALOG_ANIME_COMPARE_FIELDS.length)})
@@ -1330,6 +1350,7 @@ async function prepareEntityBatch(
       updated,
       skipped,
       changedAnimeIds: Array.from(batchAnimeIds),
+      detailExtraIds: Array.from(batchDetailExtraIds),
       animeDomainChanged: statements.length > 0,
       episodeDomainChanged: false,
     };
@@ -1908,6 +1929,7 @@ interface PreparedReconcileSweepBatch {
   inserted: number;
   updated: number;
   changedAnimeIds?: string[];
+  detailExtraIds?: string[];
   animeDomainChanged?: boolean;
   episodeDomainChanged?: boolean;
 }
@@ -2364,6 +2386,7 @@ interface PreparedReconcileDeleteBatch {
   updated: number;
   deleted: number;
   changedAnimeIds?: string[];
+  detailExtraIds?: string[];
   animeDomainChanged?: boolean;
   episodeDomainChanged?: boolean;
 }
@@ -2933,19 +2956,35 @@ async function prepareReconcileDeleteBatch(params: {
   const missingIds: string[] = [];
   const statements: InStatement[] = [];
   const batchAnimeIds = new Set<string>();
+  const batchDetailExtraIds = new Set<string>();
   let updated = 0;
 
   for (const tursoItem of tursoRows) {
     const id = String(tursoItem.id);
     const neonItem = neonMap.get(id);
+    const collectAliases = (row?: Record<string, InValue>) => {
+      if (!row) return;
+      const aniId =
+        typeof row.anilistId === "number" && row.anilistId > 0 ? row.anilistId : null;
+      const malId =
+        typeof row.malId === "number" && row.malId > 0 ? row.malId : null;
+      const kitsuId =
+        typeof row.kitsuId === "number" && row.kitsuId > 0 ? row.kitsuId : null;
+      if (aniId !== null) batchDetailExtraIds.add(String(aniId));
+      if (malId !== null) batchDetailExtraIds.add(`mal-${malId}`);
+      if (kitsuId !== null) batchDetailExtraIds.add(`kitsu-${kitsuId}`);
+    };
     if (!neonItem) {
       missingIds.push(id);
       batchAnimeIds.add(id);
+      collectAliases(tursoItem);
       continue;
     }
     if (!recordsEqual(neonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
       updated += 1;
       batchAnimeIds.add(id);
+      collectAliases(tursoItem);
+      collectAliases(neonItem);
       statements.push(buildCatalogAnimeUpsertStatement(neonItem));
     }
   }
@@ -2984,6 +3023,7 @@ async function prepareReconcileDeleteBatch(params: {
     updated,
     deleted: missingIds.length,
     changedAnimeIds: Array.from(batchAnimeIds),
+    detailExtraIds: Array.from(batchDetailExtraIds),
     animeDomainChanged: statements.length > 0,
     episodeDomainChanged: missingIds.length > 0,
   };
@@ -3063,6 +3103,7 @@ export function isTransientSyncError(err: unknown): boolean {
 
 async function applyTursoPreWriteFenceForBatch(params: {
   animeIds: string[];
+  detailExtraIds?: string[];
   animeDomainChanged: boolean;
   episodeDomainChanged: boolean;
   allowExecutionForTest?: boolean;
@@ -3071,6 +3112,13 @@ async function applyTursoPreWriteFenceForBatch(params: {
 }): Promise<void> {
   const uniqueAnimeIds = Array.from(
     new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const uniqueDetailIds = Array.from(
+    new Set(
+      [...uniqueAnimeIds, ...(params.detailExtraIds ?? []).map((id) => id.trim())].filter(
+        Boolean,
+      ),
+    ),
   );
   try {
     const [catalogEpisodesMod, homeEpMod, recentMod, trendingMod, heroMod] =
@@ -3139,11 +3187,11 @@ async function applyTursoPreWriteFenceForBatch(params: {
         );
       }
       if (params.animeDomainChanged) {
-        if (uniqueAnimeIds.length > 0) {
+        if (uniqueDetailIds.length > 0) {
           fenceTasks.push(
             invalidateRedisAnimeDetail(
-              uniqueAnimeIds[0],
-              { extraIds: uniqueAnimeIds.slice(1) },
+              uniqueDetailIds[0],
+              { extraIds: uniqueDetailIds.slice(1) },
               redisOverride,
               "turso",
             ),
@@ -3174,6 +3222,7 @@ async function applyTursoPreWriteFenceForBatch(params: {
 
 export async function invalidateTursoCachesForSync(params: {
   animeIds: string[];
+  detailExtraIds?: string[];
   animeDomainChanged: boolean;
   episodeDomainChanged: boolean;
   deletedCount?: number;
@@ -3183,6 +3232,13 @@ export async function invalidateTursoCachesForSync(params: {
 }): Promise<TursoSyncCacheInvalidationReport> {
   const uniqueAnimeIds = Array.from(
     new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  const uniqueDetailIds = Array.from(
+    new Set(
+      [...uniqueAnimeIds, ...(params.detailExtraIds ?? []).map((id) => id.trim())].filter(
+        Boolean,
+      ),
+    ),
   );
   const failedDomains: string[] = [];
   const errors: string[] = [];
@@ -3313,15 +3369,15 @@ export async function invalidateTursoCachesForSync(params: {
   );
 
   if (includeAnimeDomains) {
-    if (uniqueAnimeIds.length > 0) {
+    if (uniqueDetailIds.length > 0) {
       tasks.push({
         domain: "anime_detail",
         run: async () => {
           if (!shouldRunRedis) return { ok: true, skipped: true };
           const { invalidateRedisAnimeDetail } = await import("@/lib/redis");
           return invalidateRedisAnimeDetail(
-            uniqueAnimeIds[0],
-            { extraIds: uniqueAnimeIds.slice(1) },
+            uniqueDetailIds[0],
+            { extraIds: uniqueDetailIds.slice(1) },
             redisOverride,
             "turso",
           );
@@ -3859,18 +3915,24 @@ export async function syncCatalogNeonToTurso(
         .map((id) => id.trim())
         .filter(Boolean),
     );
+    const changedDetailExtraIds = new Set<string>();
     let animeDomainChanged = false;
     let episodeDomainChanged = false;
     let cacheInvalidationReport: TursoSyncCacheInvalidationReport | undefined;
 
     const recordChangedBatch = (meta: {
       changedAnimeIds?: string[];
+      detailExtraIds?: string[];
       animeDomainChanged?: boolean;
       episodeDomainChanged?: boolean;
     }) => {
       for (const id of meta.changedAnimeIds ?? []) {
         const clean = id.trim();
         if (clean) changedAnimeIds.add(clean);
+      }
+      for (const extraId of meta.detailExtraIds ?? []) {
+        const clean = extraId.trim();
+        if (clean) changedDetailExtraIds.add(clean);
       }
       if (meta.animeDomainChanged) animeDomainChanged = true;
       if (meta.episodeDomainChanged) episodeDomainChanged = true;
@@ -4025,6 +4087,7 @@ export async function syncCatalogNeonToTurso(
             if (candidateBatch.statements.length > 0) {
               await applyTursoPreWriteFenceForBatch({
                 animeIds: candidateBatch.changedAnimeIds ?? [],
+                detailExtraIds: candidateBatch.detailExtraIds ?? [],
                 animeDomainChanged: Boolean(candidateBatch.animeDomainChanged),
                 episodeDomainChanged: Boolean(candidateBatch.episodeDomainChanged),
                 allowExecutionForTest: options?.allowExecutionForTest,
@@ -4260,6 +4323,7 @@ export async function syncCatalogNeonToTurso(
                   if (candidate.statements.length > 0) {
                     await applyTursoPreWriteFenceForBatch({
                       animeIds: candidate.changedAnimeIds ?? [],
+                      detailExtraIds: candidate.detailExtraIds ?? [],
                       animeDomainChanged: Boolean(candidate.animeDomainChanged),
                       episodeDomainChanged: Boolean(
                         candidate.episodeDomainChanged,
@@ -4461,6 +4525,7 @@ export async function syncCatalogNeonToTurso(
                   if (candidate.statements.length > 0) {
                     await applyTursoPreWriteFenceForBatch({
                       animeIds: candidate.changedAnimeIds ?? [],
+                      detailExtraIds: candidate.detailExtraIds ?? [],
                       animeDomainChanged: Boolean(candidate.animeDomainChanged),
                       episodeDomainChanged: Boolean(
                         candidate.episodeDomainChanged,
@@ -4636,10 +4701,12 @@ export async function syncCatalogNeonToTurso(
     const hasMorePending =
       budgetExhausted || hasMoreReconcilePending || failed > 0;
     const changedAnimeIdsList = Array.from(changedAnimeIds);
+    const changedDetailExtraIdsList = Array.from(changedDetailExtraIds);
 
     if (inserted + updated + deleted > 0 && failed === 0) {
       cacheInvalidationReport = await invalidateTursoCachesForSync({
         animeIds: changedAnimeIdsList,
+        detailExtraIds: changedDetailExtraIdsList,
         animeDomainChanged,
         episodeDomainChanged,
         deletedCount: deleted,

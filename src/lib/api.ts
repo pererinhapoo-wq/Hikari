@@ -36,6 +36,7 @@ import {
 } from "@/lib/types";
 
 import {
+  clearSeasonBannerCache,
   resolveSeasonMobileBanner,
   resolveSeasonMobileBannerSync,
   type SeasonBannerInput,
@@ -942,6 +943,70 @@ async function applyLocalServerCatalogInvalidationAsync(
   return targetIds;
 }
 
+export function invalidateClientAnimeCaches(
+  animeIds?: Array<string | null | undefined>,
+): void {
+  const cleanIds = Array.from(
+    new Set(
+      (animeIds ?? [])
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+
+  const detailCache = domainCaches.get("detail");
+  if (detailCache) {
+    if (cleanIds.length === 0) {
+      detailCache.clear();
+    } else {
+      for (const id of cleanIds) {
+        detailCache.delete(`detail:v7:${id}`);
+      }
+    }
+  }
+
+  for (const flightKey of Array.from(inFlight.keys())) {
+    if (
+      cleanIds.length === 0
+        ? flightKey.startsWith("detail:")
+        : cleanIds.some((id) => flightKey === `detail:v7:${id}`)
+    ) {
+      inFlight.delete(flightKey);
+    }
+  }
+
+  clearSeasonBannerCache();
+
+  if (typeof window !== "undefined") {
+    const tokenSet = new Set<string>();
+    for (const id of cleanIds) {
+      tokenSet.add(id);
+      const bare = id.replace(/^(anilist|mal|kitsu)-/, "").trim();
+      if (bare) tokenSet.add(bare);
+    }
+    const tokens = Array.from(tokenSet);
+
+    try {
+      for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
+        const key = window.sessionStorage.key(i);
+        if (!key || !key.startsWith("hikari:season-banner:")) continue;
+        if (
+          tokens.length === 0 ||
+          tokens.some(
+            (token) =>
+              key.startsWith(`hikari:season-banner:v7:${token}:`) ||
+              key.includes(`:${token}:`),
+          )
+        ) {
+          window.sessionStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // ignore sessionStorage access errors
+    }
+  }
+}
+
 export function invalidateServerCatalogCaches(
   animeId?: string | null,
   externalIds?: {
@@ -1188,16 +1253,51 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
     );
   } else {
+    const runDualScope = async (
+      fn: (
+        scope: "neon" | "turso",
+      ) => Promise<RedisInvalidationResult | unknown>,
+    ) => {
+      const [rNeon, rTurso] = await Promise.all([fn("neon"), fn("turso")]);
+      if (rNeon && typeof rNeon === "object" && "ok" in rNeon && !(rNeon as { ok: boolean }).ok) {
+        return rNeon;
+      }
+      return rTurso;
+    };
+
     tasks.push(
-      { domain: "anime_detail", execute: () => invalidateRedisAnimeDetail(animeId, externalIds, redisOverride) },
+      {
+        domain: "anime_detail",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisAnimeDetail(animeId, externalIds, redisOverride, s),
+          ),
+      },
       { domain: "anime_credits", execute: () => invalidateRedisAnimeCredits(animeId, externalIds, redisOverride) },
       { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
       { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
       { domain: "home_calendar_signals", execute: () => invalidateRedisHomeCalendarSignals(redisOverride) },
-      { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride) },
-      { domain: "catalog_search", execute: () => invalidateRedisCatalogSearch(undefined, redisOverride) },
-      { domain: "browse", execute: () => invalidateRedisBrowse(redisOverride) },
-      { domain: "public_search", execute: () => invalidateRedisPublicSearch(redisOverride) },
+      {
+        domain: "catalog_index",
+        execute: () =>
+          runDualScope((s) => invalidateRedisCatalogIndex(redisOverride, s)),
+      },
+      {
+        domain: "catalog_search",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisCatalogSearch(undefined, redisOverride, s),
+          ),
+      },
+      {
+        domain: "browse",
+        execute: () => runDualScope((s) => invalidateRedisBrowse(redisOverride, s)),
+      },
+      {
+        domain: "public_search",
+        execute: () =>
+          runDualScope((s) => invalidateRedisPublicSearch(redisOverride, s)),
+      },
       {
         domain: "hero_banner",
         execute: async () => {
@@ -1222,8 +1322,20 @@ export async function invalidateSelectiveCatalogCachesAsync(
           return results.find((r) => !r.ok) ?? results[0];
         },
       },
-      { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride) },
-      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride) },
+      {
+        domain: "catalog_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicCatalogEpisodes(redisOverride, s),
+          ),
+      },
+      {
+        domain: "home_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisHomePublicEpisodes(redisOverride, s),
+          ),
+      },
       {
         domain: "home_recently_added",
         execute: async () => {
@@ -1234,10 +1346,30 @@ export async function invalidateSelectiveCatalogCachesAsync(
           return !rNeon.ok ? rNeon : rTurso;
         },
       },
-      { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride) },
-      { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride) },
-      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
-      { domain: "public_visibility", execute: () => invalidateRedisPublicVisibility(redisOverride) },
+      {
+        domain: "paginated_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicPaginatedEpisodes(redisOverride, s),
+          ),
+      },
+      {
+        domain: "public_catalog_anime_options",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicCatalogAnimeOptions(redisOverride, s),
+          ),
+      },
+      {
+        domain: "sitemap",
+        execute: () =>
+          runDualScope((s) => invalidateRedisSitemap(redisOverride, s)),
+      },
+      {
+        domain: "public_visibility",
+        execute: () =>
+          runDualScope((s) => invalidateRedisPublicVisibility(redisOverride, s)),
+      },
     );
   }
 
@@ -8270,13 +8402,17 @@ export async function executeFetchAnimeDetail(
   }
 
   const key = `detail:v7:${id}`;
+  const serverDetailL1Options: WithCacheOptions<Anime | null> | undefined =
+    typeof window === "undefined"
+      ? { freshTtl: 15 * 1000, swrWindow: 0 }
+      : undefined;
 
   if (
     id.startsWith("local-") ||
     (!/^\d+$/.test(id) && !id.startsWith("kitsu-") && !id.startsWith("mal-"))
   ) {
     if (!allowBlocked) {
-      const localHit = inspectCache<Anime | null>(key);
+      const localHit = inspectCache<Anime | null>(key, serverDetailL1Options);
       if (localHit.status === "fresh" && localHit.data) {
         emitCacheDiagnostic({
           domain: "anime_detail",
@@ -8388,9 +8524,9 @@ export async function executeFetchAnimeDetail(
     }
   }
 
-  // 1. Verifica cache local em memória apenas para o site público (preserva TTL de 30m e janela SWR)
+  // 1. Verifica cache local em memória apenas para o site público (no servidor usa janela curta sem SWR para checar fences Redis entre instâncias)
   if (!allowBlocked) {
-    const localHit = inspectCache<Anime | null>(key);
+    const localHit = inspectCache<Anime | null>(key, serverDetailL1Options);
     if (localHit.status === "fresh" && localHit.data) {
       emitCacheDiagnostic({
         domain: "anime_detail",
@@ -9330,6 +9466,7 @@ export async function executeFetchAnimeDetail(
       return finalDetail;
     },
     {
+      ...serverDetailL1Options,
       shouldCache: (detail, stale) => {
         if (flightState.fenced) return false;
         if (!isValidAnimeDetail(detail)) return false;

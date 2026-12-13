@@ -18,6 +18,7 @@ import {
   isCustomImageUrl,
   normalizeAnimeRecentBadges,
   normalizeEpisodeAudio,
+  normalizeImageUrl,
   type Anime,
   type HomeCatalog,
   type Season,
@@ -1305,6 +1306,9 @@ export async function buildLocalAnimeFromDb(
         }))
       : [];
 
+    const cleanLocalCover = stripCatalogImageVersion(row.cover);
+    const cleanLocalBanner = stripCatalogImageVersion(row.banner);
+
     const animeResult: Anime = {
       id: row.id,
       anilistId: row.anilistId ?? undefined,
@@ -1315,8 +1319,8 @@ export async function buildLocalAnimeFromDb(
         english: row.titleEnglish?.trim() || "",
         native: row.titleNative?.trim() || "",
       },
-      cover: stripCatalogImageVersion(row.cover),
-      banner: stripCatalogImageVersion(row.banner),
+      cover: cleanLocalCover,
+      banner: cleanLocalBanner,
       synopsis: row.synopsis?.trim() || "",
       score: row.score ?? null,
       genres: Array.isArray(row.genres) ? row.genres : [],
@@ -1344,6 +1348,16 @@ export async function buildLocalAnimeFromDb(
       resolvedFromAliasId: resolvedFromAliasId ?? (animeId !== row.id ? animeId : undefined),
       resolvedAliasIds: knownAliasIds,
       hasEpisode: episodeRows.length > 0,
+      ...(cleanLocalBanner
+        ? {
+            resolvedMobileBanner: {
+              url: cleanLocalBanner,
+              isAlternative: false,
+              source: "admin",
+              initialObjectPosition: "50% 24%",
+            },
+          }
+        : {}),
     };
 
     // Disparar Shadow Read não bloqueante (fire-and-forget) se habilitado e não for fallback Turso ativo
@@ -1535,7 +1549,10 @@ export async function applyDbCatalogOverlayToDetail(
   const mergedSlim = mergeRowIntoSlim(detail, match);
   const cleanDbBanner = stripCatalogImageVersion(match.banner);
   const bannerWasCustomized = Boolean(
-    cleanDbBanner && isCustomImageUrl(cleanDbBanner, detail.banner),
+    cleanDbBanner &&
+      (isCustomImageUrl(cleanDbBanner, detail.banner) ||
+        !detail.banner?.trim() ||
+        normalizeImageUrl(cleanDbBanner) !== normalizeImageUrl(detail.banner)),
   );
 
   return {

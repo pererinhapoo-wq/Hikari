@@ -389,12 +389,31 @@ export function hasAdminCustomBanner(
   localRecord?: LocalAnime | null,
   remote?: Anime | null,
 ): boolean {
-  const localBanner = localRecord?.banner?.trim() ?? "";
-  if (!localBanner) return false;
-  if (!remote) return true;
-  const remoteBanner = remote.banner?.trim() ?? "";
-  if (!remoteBanner) return true;
-  return normalizeBannerUrl(localBanner) !== normalizeBannerUrl(remoteBanner);
+  if (localRecord != null) {
+    const localBanner = localRecord.banner?.trim() ?? "";
+    if (!localBanner) return false;
+    if (!remote) return true;
+    const remoteBanner = remote.banner?.trim() ?? "";
+    if (!remoteBanner) return true;
+    if (
+      remote.resolvedMobileBanner?.source === "admin" &&
+      normalizeBannerUrl(remote.resolvedMobileBanner.url ?? remoteBanner) ===
+        normalizeBannerUrl(localBanner)
+    ) {
+      return true;
+    }
+    return normalizeBannerUrl(localBanner) !== normalizeBannerUrl(remoteBanner);
+  }
+
+  // Visitante público sem localRecord: respeita a marcação explícita de banner
+  // cadastrado pelo Admin/local vinda do servidor (Neon/Turso/Redis).
+  if (!remote) return false;
+  if (remote.resolvedMobileBanner?.source === "admin") {
+    return Boolean(
+      (remote.resolvedMobileBanner.url ?? remote.banner)?.trim(),
+    );
+  }
+  return remote.source === "local" && Boolean(remote.banner?.trim());
 }
 
 /**

@@ -805,6 +805,103 @@ export function buildAdminCatalogAnimeSavePayload(
   };
 }
 
+export function resolveInitialAdminDirtyMedia(params: {
+  base: Pick<
+    LocalAnime,
+    | "id"
+    | "cover"
+    | "banner"
+    | "anilistId"
+    | "malId"
+    | "kitsuId"
+    | "duplicateOfId"
+    | "titleRomaji"
+    | "titleEnglish"
+    | "titleNative"
+    | "updatedAt"
+    | "syncedAt"
+    | "serverCatalogId"
+  >;
+  storedMatch?: Pick<
+    LocalAnime,
+    "id" | "cover" | "banner" | "updatedAt" | "syncedAt"
+  > | null;
+  remote?: Pick<
+    Anime,
+    "id" | "cover" | "banner" | "serverCatalogId" | "catalogUpdatedAt"
+  > | null;
+}): { cover: boolean; banner: boolean } {
+  const { base, storedMatch, remote } = params;
+  const cleanCover = base.cover?.trim() || "";
+  const cleanBanner = base.banner?.trim() || "";
+
+  if (!storedMatch) {
+    if (!remote && (Boolean(cleanCover) || Boolean(cleanBanner))) {
+      return {
+        cover: Boolean(cleanCover),
+        banner: Boolean(cleanBanner),
+      };
+    }
+    return { cover: false, banner: false };
+  }
+
+  const isLocalOnlyUnpersisted =
+    !remote && !base.serverCatalogId && !base.syncedAt;
+  const isCrossAnimeRemote = Boolean(
+    remote &&
+      storedMatch.id.startsWith("local-") &&
+      remote.id !== storedMatch.id &&
+      remote.serverCatalogId !== storedMatch.id,
+  );
+  const isDubbedContext =
+    isDubbedAnimeRecord(base) ||
+    Boolean(base.duplicateOfId && base.duplicateOfId !== base.id);
+  const needsInitialDubOrLocalMediaSync =
+    isLocalOnlyUnpersisted ||
+    (!base.serverCatalogId &&
+      !base.syncedAt &&
+      (isCrossAnimeRemote || isDubbedContext));
+
+  if (needsInitialDubOrLocalMediaSync) {
+    return {
+      cover: Boolean(cleanCover),
+      banner: Boolean(cleanBanner),
+    };
+  }
+
+  const hasUnsyncedLocalEdit = Boolean(
+    !base.syncedAt ||
+      (typeof base.updatedAt === "number" &&
+        typeof base.syncedAt === "number" &&
+        base.updatedAt > base.syncedAt),
+  );
+
+  if (!hasUnsyncedLocalEdit) {
+    return { cover: false, banner: false };
+  }
+
+  const remoteCover = remote?.cover?.trim() || "";
+  const remoteBanner = remote?.banner?.trim() || "";
+
+  const coverDiffersFromRemote = Boolean(
+    cleanCover &&
+      (!remote ||
+        !remoteCover ||
+        normalizeImageUrl(cleanCover) !== normalizeImageUrl(remoteCover)),
+  );
+  const bannerDiffersFromRemote = Boolean(
+    cleanBanner &&
+      (!remote ||
+        !remoteBanner ||
+        normalizeImageUrl(cleanBanner) !== normalizeImageUrl(remoteBanner)),
+  );
+
+  return {
+    cover: coverDiffersFromRemote,
+    banner: bannerDiffersFromRemote,
+  };
+}
+
 export function resolveSavedRecentBadgesFromServer(
   localBadges: AnimeRecentBadges | undefined,
   serverBadges: Partial<AnimeRecentBadges> | null | undefined,

@@ -99,6 +99,7 @@ import {
   fetchAnimePictures,
   fetchAnimeSeasonNavigation,
   fromCache,
+  inspectCache,
   toCache,
 } from "@/lib/api";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
@@ -387,9 +388,12 @@ export const Route = createFileRoute("/anime/$id")({
     }
 
     const detailKey = `detail:v7:${params.id}`;
-    const rawCachedRemote = fromCache<Anime | null>(detailKey, () =>
-      fetchAnimeDetail({ data: { id: params.id } }),
-    );
+    const clientFreshLookup =
+      typeof window !== "undefined"
+        ? inspectCache<Anime | null>(detailKey)
+        : null;
+    const rawCachedRemote =
+      clientFreshLookup?.status === "fresh" ? clientFreshLookup.data : null;
     const cachedRemote =
       rawCachedRemote && !isPubliclyBlockedAnime(rawCachedRemote)
         ? rawCachedRemote
@@ -566,12 +570,18 @@ export const Route = createFileRoute("/anime/$id")({
     }
 
     const animeId = remote.id || params.id;
-    const desktopBanner = remote.banner?.trim() || null;
+    const isAdminCustom = hasAdminCustomBanner(undefined, remote);
+    const desktopBanner =
+      (isAdminCustom && remote.resolvedMobileBanner?.source === "admin"
+        ? remote.resolvedMobileBanner.url?.trim()
+        : null) ||
+      remote.banner?.trim() ||
+      null;
     const syncMobile =
       remote.resolvedMobileBanner ??
       (animeId
         ? resolveSeasonMobileBannerSync(
-            buildSeasonBannerInputFromAnime(animeId, remote, false),
+            buildSeasonBannerInputFromAnime(animeId, remote, isAdminCustom),
             {
               skipClientCache:
                 typeof window === "undefined" || !clientHydrationState.hydrated,
