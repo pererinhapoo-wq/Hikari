@@ -2052,8 +2052,8 @@ export function resolvePublicRecentEpisodes(
     }
   }
 
-  // Ordena do mais recente para o mais antigo e limita aos 11 da vitrine
-  return selected.sort((a, b) => b.publishedAt - a.publishedAt).slice(0, 11);
+  // Ordena do mais recente para o mais antigo e limita aos 10 da vitrine
+  return selected.sort((a, b) => b.publishedAt - a.publishedAt).slice(0, 10);
 }
 
 /**

@@ -116,9 +116,9 @@ export function RecentEpisodesSection({
     return getRecentEpisodesSection(animes);
   }, [liveServerResult, effectiveServerResult, initialEpisodes, animes]);
 
-  // Exibe no máximo 11 episódios selecionados para a vitrine
+  // Exibe no máximo 10 episódios selecionados para a vitrine
   const recentEpisodes = useMemo(
-    () => displayEpisodes.slice(0, 11),
+    () => displayEpisodes.slice(0, 10),
     [displayEpisodes],
   );
   const relativeNowMs = useRelativeEpisodesNow(recentEpisodes);
@@ -163,7 +163,7 @@ export function RecentEpisodesSection({
       {isLoading ? (
         /* Grade de carregamento em 2 colunas lado a lado */
         <div className="grid grid-cols-2 gap-2.5 sm:gap-3.5 md:gap-4.5">
-          {Array.from({ length: 6 }, (_, i) => (
+          {Array.from({ length: 10 }, (_, i) => (
             <EpisodeCardSkeleton key={i} />
           ))}
         </div>
