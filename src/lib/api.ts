@@ -119,6 +119,7 @@ import {
   type AdultRedisCooldownState,
   type RedisAnimeDetailFence,
   type RedisEvalClient,
+  type RedisInvalidationResult,
   type RedisScopedFence,
 } from "@/lib/redis";
 
