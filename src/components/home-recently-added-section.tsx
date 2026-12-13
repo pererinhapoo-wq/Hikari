@@ -28,6 +28,12 @@ export function HomeRecentlyAddedSection({
     const deduped: SlimAnime[] = [];
     for (const item of overlaid) {
       if (!item?.id || seenIds.has(item.id)) continue;
+      const localMatch = locals.find(
+        (l) => l.id === item.id || (item.serverCatalogId && l.id === item.serverCatalogId),
+      );
+      if (localMatch && localMatch.showInRecent === false) {
+        continue;
+      }
       seenIds.add(item.id);
       deduped.push(item);
       if (deduped.length >= 18) break;
