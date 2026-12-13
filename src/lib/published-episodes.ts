@@ -4,7 +4,13 @@ import {
   type AnimeRecentBadges,
   type Episode,
   type LocalAnime,
+  type Season,
 } from "@/lib/types";
+import {
+  anilistImage,
+  getSmallImageFallback,
+  stripCatalogImageVersion,
+} from "@/lib/image-utils";
 import { inferIsDubbedFromTitles, rowIsDubbed } from "@/lib/anime-identity";
 import { getBearerToken } from "@/lib/auth/client";
 import { readOutbox, type OutboxOperation } from "@/lib/episode-writer";
@@ -1121,6 +1127,119 @@ export function isEpisodePublished(ep: {
   }
 
   return true;
+}
+
+export interface ResolvePublicAnimeDetailsEpisodesInput {
+  seasons?: Season[] | null;
+  enrichedEpisodes?: Episode[] | null;
+  watchedEpisodeIds?: string[] | null;
+}
+
+export interface ResolvePublicAnimeDetailsEpisodesResult {
+  currentSeason: Season | null;
+  episodes: Episode[];
+  episodeCount: number;
+  watchedCount: number;
+  hasAvailableEpisodes: boolean;
+}
+
+/**
+ * Resolve a lista efetiva, única e deduplicada de episódios publicamente disponíveis
+ * exclusivamente para a temporada atual exibida na página de detalhes do anime.
+ * Garante que contadores de disponíveis, assistidos e grid compartilhem exatamente
+ * os mesmos episódios reais da temporada, sem estimativas fixas nem episódios de outras temporadas.
+ */
+export function resolvePublicAnimeDetailsEpisodes(
+  input: ResolvePublicAnimeDetailsEpisodesInput,
+): ResolvePublicAnimeDetailsEpisodesResult {
+  const safeSeasons = Array.isArray(input.seasons)
+    ? input.seasons.filter((s): s is Season => Boolean(s && typeof s === "object"))
+    : [];
+  const currentSeason = safeSeasons[0] ?? null;
+  const rawSourceEpisodes = Array.isArray(input.enrichedEpisodes)
+    ? input.enrichedEpisodes
+    : Array.isArray(currentSeason?.episodes)
+      ? currentSeason.episodes
+      : [];
+
+  const seenIds = new Set<string>();
+  const seenNumbers = new Set<number>();
+  const episodes: Episode[] = [];
+  const sorted = [...rawSourceEpisodes].sort((a, b) => a.number - b.number);
+
+  for (const ep of sorted) {
+    if (!ep || !isEpisodePublished(ep)) continue;
+    const cleanId = ep.id.trim();
+    if (!cleanId || seenIds.has(cleanId) || seenNumbers.has(ep.number)) {
+      continue;
+    }
+    seenIds.add(cleanId);
+    seenNumbers.add(ep.number);
+    episodes.push(ep);
+  }
+
+  const watchedSet = new Set(
+    Array.isArray(input.watchedEpisodeIds) ? input.watchedEpisodeIds : [],
+  );
+  const episodeCount = episodes.length;
+  const watchedCount = episodes.reduce(
+    (acc, ep) => acc + (watchedSet.has(ep.id) ? 1 : 0),
+    0,
+  );
+
+  return {
+    currentSeason,
+    episodes,
+    episodeCount,
+    watchedCount,
+    hasAvailableEpisodes: episodeCount > 0,
+  };
+}
+
+export interface EpisodeGridThumbnailDisplay {
+  rawThumb: string | undefined;
+  imgSrc: string | null;
+  fallbackSrc: string | undefined;
+}
+
+export function resolveEpisodeGridThumbnailDisplay(
+  ep: {
+    thumbnail?: string | null;
+    thumbnailSource?: "manual" | "hikari-player" | "cloudinary" | "youtube" | null;
+    hikariPlayerEpisodeId?: string | null;
+    videoUrl?: string | null;
+    videoUrl2?: string | null;
+    videoUrl3?: string | null;
+    videoUrl4?: string | null;
+    videoUrl5?: string | null;
+  },
+  activeHikariPosterUrl?: string | null,
+  width = 320,
+): EpisodeGridThumbnailDisplay {
+  const validHikariId = normalizeHikariPlayerEpisodeId(ep.hikariPlayerEpisodeId);
+  const rawThumb = resolveEpisodeThumbnailUrl({
+    thumbnail: ep.thumbnail,
+    thumbnailSource: ep.thumbnailSource,
+    hikariPlayerEpisodeId: validHikariId,
+    hikariPlayerPosterUrl: activeHikariPosterUrl,
+    videoUrl: ep.videoUrl,
+    videoUrl2: ep.videoUrl2,
+    videoUrl3: ep.videoUrl3,
+    videoUrl4: ep.videoUrl4,
+    videoUrl5: ep.videoUrl5,
+  });
+  const imgSrc = rawThumb ? anilistImage(rawThumb, width) : null;
+  const smallImageFallback = getSmallImageFallback(rawThumb, imgSrc);
+  const directThumbFallback =
+    rawThumb && imgSrc && imgSrc !== rawThumb
+      ? stripCatalogImageVersion(rawThumb) || rawThumb
+      : undefined;
+
+  return {
+    rawThumb,
+    imgSrc,
+    fallbackSrc: smallImageFallback ?? directThumbFallback,
+  };
 }
 
 /**

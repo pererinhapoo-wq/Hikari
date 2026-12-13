@@ -16,6 +16,7 @@ import {
 import { readOutbox, type OutboxOperation } from "@/lib/episode-writer";
 import {
   hasEpisodePlayableSource,
+  sanitizeEpisodeThumbnailUrl,
   sanitizePlayableVideoUrl,
 } from "@/lib/published-episodes";
 import { normalizeHikariPlayerEpisodeId } from "@/lib/hikari-player";
@@ -500,7 +501,10 @@ export function buildResolvedSeasons(
     const remoteByNumber = new Map<number, CatalogEpisodeItem>();
     const remoteById = new Map<string, CatalogEpisodeItem>();
     for (const rep of remoteEpsForSeason) {
-      remoteByNumber.set(rep.number, rep);
+      const existingByNum = remoteByNumber.get(rep.number);
+      if (!existingByNum || (rep.published && !existingByNum.published)) {
+        remoteByNumber.set(rep.number, rep);
+      }
       remoteById.set(rep.id, rep);
     }
 
@@ -541,7 +545,7 @@ export function buildResolvedSeasons(
             id: rep.id,
             number: rep.number,
             title: rep.title?.trim() || lep.title?.trim() || `Episódio ${rep.number}`,
-            thumbnail: rep.thumbnail?.trim() || lep.thumbnail?.trim() || undefined,
+            thumbnail: sanitizeEpisodeThumbnailUrl(rep.thumbnail) ?? undefined,
             duration: rep.duration?.trim() || lep.duration?.trim() || undefined,
             synopsis: rep.synopsis?.trim() || lep.synopsis?.trim() || undefined,
             videoUrl: repHasCanonicalSources
@@ -594,7 +598,7 @@ export function buildResolvedSeasons(
           id: rep.id,
           number: rep.number,
           title: rep.title?.trim() || localByIdMatch?.title?.trim() || `Episódio ${rep.number}`,
-          thumbnail: rep.thumbnail?.trim() || localByIdMatch?.thumbnail?.trim() || undefined,
+          thumbnail: sanitizeEpisodeThumbnailUrl(rep.thumbnail) ?? undefined,
           duration: rep.duration?.trim() || localByIdMatch?.duration?.trim() || undefined,
           synopsis: rep.synopsis?.trim() || localByIdMatch?.synopsis?.trim() || undefined,
           videoUrl: rep.videoUrl?.trim() || localByIdMatch?.videoUrl?.trim() || undefined,
@@ -630,18 +634,31 @@ export function buildResolvedSeasons(
           }),
         });
       } else if (!rep && lep) {
-        if (remoteById.has(lep.id)) {
-          const op = animeOutbox.find(
-            (o) =>
-              o.episodeId === lep.id ||
-              (o.seasonNumber === sNum && o.episodeNumber === epNum),
-          );
-          if (!op) {
-            continue;
-          }
+        // Quando já existem dados canônicos do banco (hasRemoteData), não acrescentar placeholders
+        // externos (AniList/Kitsu) nem rascunhos locais sem operação pendente no outbox.
+        const outboxOp = animeOutbox.find(
+          (o) =>
+            o.episodeId === lep.id ||
+            (o.seasonNumber === sNum && o.episodeNumber === epNum),
+        );
+        if (
+          !outboxOp ||
+          outboxOp.type === "delete" ||
+          (outboxOp.status !== "pending" && outboxOp.status !== "conflict")
+        ) {
+          continue;
         }
         resolvedEpisodes.push(lep);
       }
+    }
+
+    if (
+      sNum > 1 &&
+      resolvedEpisodes.length === 0 &&
+      !seasonMeta &&
+      remoteEpsForSeason.length === 0
+    ) {
+      continue;
     }
 
     resolvedEpisodes.sort((a, b) => a.number - b.number);

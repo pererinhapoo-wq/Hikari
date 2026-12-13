@@ -139,7 +139,14 @@ import {
   resolveEpisodes,
   type CatalogEpisodesResult,
 } from "@/lib/catalog-episodes";
-import { resolveEpisodeThumbnailUrl } from "@/lib/published-episodes";
+import { normalizeHikariPlayerEpisodeId } from "@/lib/hikari-player";
+import {
+  peekCachedHikariPlayerPoster,
+  resolveEpisodeGridThumbnailDisplay,
+  resolveHikariPlayerPosterClient,
+  resolvePublicAnimeDetailsEpisodes,
+  sanitizeEpisodeThumbnailUrl,
+} from "@/lib/published-episodes";
 import {
   displayTitle,
   type Anime,
@@ -428,9 +435,16 @@ export const Route = createFileRoute("/anime/$id")({
       remote.serverCatalogId !== params.id &&
       (!catalogEpisodes || catalogEpisodes.episodes.length === 0)
     ) {
-      catalogEpisodes = await getCatalogEpisodes({
-        data: { animeId: remote.serverCatalogId },
-      }).catch(() => catalogEpisodes);
+      const cachedServerEpisodes =
+        typeof window !== "undefined"
+          ? getCachedCatalogEpisodes(remote.serverCatalogId)
+          : null;
+      catalogEpisodes =
+        cachedServerEpisodes && cachedServerEpisodes.episodes.length > 0
+          ? cachedServerEpisodes
+          : await getCatalogEpisodes({
+              data: { animeId: remote.serverCatalogId },
+            }).catch(() => catalogEpisodes);
     }
 
     if (typeof window !== "undefined" && remote) {
@@ -1250,7 +1264,12 @@ function AnimePageContent({
               const next = seasons[idx];
               const sEpisodes = Array.isArray(s?.episodes) ? s.episodes : [];
               const nextEpisodes = Array.isArray(next?.episodes) ? next.episodes : [];
-              if (!next || s.id !== next.id || sEpisodes.length !== nextEpisodes.length) {
+              if (
+                !next ||
+                s.id !== next.id ||
+                s.number !== next.number ||
+                sEpisodes.length !== nextEpisodes.length
+              ) {
                 return false;
               }
               return sEpisodes.every((ep, epIdx) => {
@@ -3396,54 +3415,38 @@ function AnimePageContent({
     id,
   ]);
 
-  const allEpisodes = useMemo(
-    () =>
-      (effectiveEpisodes ?? []).map((episode) => ({
-        ...episode,
-        seasonId: currentSeason?.id ?? "",
-      })),
-    [effectiveEpisodes, currentSeason?.id],
-  );
-
   const watchedEpisodeSet = useMemo(
     () => new Set(watchedEpisodes),
     [watchedEpisodes],
   );
 
-  const watchedCount = useMemo(
+  const {
+    episodes: availableSeasonEpisodes,
+    episodeCount,
+    watchedCount,
+    hasAvailableEpisodes,
+  } = useMemo(
     () =>
-      allEpisodes.reduce(
-        (acc, episode) => acc + (watchedEpisodeSet.has(episode.id) ? 1 : 0),
-        0,
-      ),
-    [allEpisodes, watchedEpisodeSet],
+      resolvePublicAnimeDetailsEpisodes({
+        seasons,
+        enrichedEpisodes: effectiveEpisodes,
+        watchedEpisodeIds: watchedEpisodes,
+      }),
+    [seasons, effectiveEpisodes, watchedEpisodes],
   );
 
-
+  const allEpisodes = useMemo(
+    () =>
+      availableSeasonEpisodes.map((episode) => ({
+        ...episode,
+        seasonId: currentSeason?.id ?? "",
+      })),
+    [availableSeasonEpisodes, currentSeason?.id],
+  );
 
   const title = displayTitle(anime);
   const isReleasing = anime?.status === "RELEASING";
   const yt = youtubeIdFrom(anime?.trailerId);
-
-  const hasCanonicalDbEpisodes = Boolean(
-    catalogEpisodes &&
-      Array.isArray(catalogEpisodes.episodes) &&
-      catalogEpisodes.episodes.length > 0,
-  );
-  const hasPublishedSeasonEpisodes = allEpisodes.some(
-    (ep) => ep.published === true,
-  );
-  const hasAvailableEpisodes = Boolean(
-    hasCanonicalDbEpisodes ||
-      hasPublishedSeasonEpisodes ||
-      (anime?.hasEpisode === true && allEpisodes.length > 0),
-  );
-
-  const rawEpisodeCount =
-    effectiveEpisodes?.length ||
-    anime?.episodesCount ||
-    0;
-  const episodeCount = hasAvailableEpisodes ? rawEpisodeCount : 0;
 
   /*
    * CONTINUAR
@@ -4149,7 +4152,7 @@ function AnimePageContent({
           <div className="mt-5">
             {hasAvailableEpisodes && currentSeason ? (
               <EpisodeGrid
-                episodes={effectiveEpisodes ?? currentSeason.episodes}
+                episodes={availableSeasonEpisodes}
                 animeId={anime.id}
                 watchedEpisodes={watchedEpisodes}
               />
@@ -5041,6 +5044,8 @@ type EpisodeItemData = {
   number: number;
   title: string;
   thumbnail?: string;
+  thumbnailSource?: Episode["thumbnailSource"];
+  hikariPlayerEpisodeId?: Episode["hikariPlayerEpisodeId"];
   duration?: string;
   videoUrl?: string;
   videoUrl2?: string;
@@ -5068,9 +5073,84 @@ const EpisodeGridItem = memo(function EpisodeGridItem({
   loadImage: boolean;
   onSelect: (epId: string) => void;
 }) {
-  const rawThumb = resolveEpisodeThumbnailUrl(ep);
-  const imgSrc = rawThumb ? anilistImage(rawThumb, 320) : null;
-  const fallbackSrc = getSmallImageFallback(rawThumb, imgSrc);
+  const hasManualThumbnail =
+    ep.thumbnailSource !== "cloudinary" &&
+    ep.thumbnailSource !== "youtube" &&
+    Boolean(sanitizeEpisodeThumbnailUrl(ep.thumbnail));
+  const validHikariPlayerId = normalizeHikariPlayerEpisodeId(
+    ep.hikariPlayerEpisodeId,
+  );
+  const shouldLookupHikariPoster =
+    !hasManualThumbnail && Boolean(validHikariPlayerId);
+
+  const [hikariPosterState, setHikariPosterState] = useState<{
+    episodeId: string;
+    posterUrl: string | null;
+  } | null>(() => {
+    if (
+      typeof window === "undefined" ||
+      !shouldLookupHikariPoster ||
+      !validHikariPlayerId
+    ) {
+      return null;
+    }
+    const cached = peekCachedHikariPlayerPoster(validHikariPlayerId);
+    return cached !== undefined
+      ? { episodeId: validHikariPlayerId, posterUrl: cached }
+      : null;
+  });
+  const [failedHikariPosterState, setFailedHikariPosterState] = useState<{
+    episodeId: string;
+    posterUrl: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shouldLookupHikariPoster || !validHikariPlayerId) {
+      return;
+    }
+
+    const cached = peekCachedHikariPlayerPoster(validHikariPlayerId);
+    if (cached !== undefined) {
+      setHikariPosterState({
+        episodeId: validHikariPlayerId,
+        posterUrl: cached,
+      });
+      return;
+    }
+
+    let cancelled = false;
+    void resolveHikariPlayerPosterClient(validHikariPlayerId).then(
+      (posterUrl) => {
+        if (cancelled) return;
+        setHikariPosterState({
+          episodeId: validHikariPlayerId,
+          posterUrl,
+        });
+      },
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLookupHikariPoster, validHikariPlayerId]);
+
+  const activeHikariPosterUrl =
+    shouldLookupHikariPoster &&
+    validHikariPlayerId &&
+    hikariPosterState?.episodeId === validHikariPlayerId &&
+    hikariPosterState.posterUrl &&
+    !(
+      failedHikariPosterState?.episodeId === validHikariPlayerId &&
+      failedHikariPosterState.posterUrl === hikariPosterState.posterUrl
+    )
+      ? hikariPosterState.posterUrl
+      : null;
+
+  const { rawThumb, imgSrc, fallbackSrc } = resolveEpisodeGridThumbnailDisplay(
+    ep,
+    activeHikariPosterUrl,
+    320,
+  );
 
   return (
     <li className="episode-card-cv">
@@ -5116,6 +5196,18 @@ const EpisodeGridItem = memo(function EpisodeGridItem({
             decoding="async"
             fetchPriority="low"
             defer={Boolean(imgSrc && !loadImage)}
+            onError={
+              activeHikariPosterUrl &&
+              validHikariPlayerId &&
+              rawThumb === activeHikariPosterUrl
+                ? () => {
+                    setFailedHikariPosterState({
+                      episodeId: validHikariPlayerId,
+                      posterUrl: activeHikariPosterUrl,
+                    });
+                  }
+                : undefined
+            }
             alt={ep.title ? `Episódio ${ep.number}: ${ep.title}` : `Episódio ${ep.number}`}
             width={320}
             height={180}
