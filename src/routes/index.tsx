@@ -428,7 +428,7 @@ function Home() {
   const featured = featuredItems[0];
 
   // Novos Episódios: apenas monta o container de carregamento progressivo se houver episódios cadastrados
-  // Prioriza os 18 itens resolvidos no loader (evitando serializar milhares de linhas no HTML SSR)
+  // Prioriza os 11 itens resolvidos no loader (evitando serializar milhares de linhas no HTML SSR)
   // e mescla com o catálogo local apenas quando houver registros locais no navegador
   const recentEpisodes = useMemo(() => {
     const base = (data.publicRecentEpisodes ?? []).filter(
@@ -436,9 +436,9 @@ function Home() {
         !isPubliclyBlockedId(ep.animeId, visCtx) &&
         !isPubliclyBlockedAnime({ id: ep.animeId }, visCtx),
     );
-    if (locals.length === 0) return base;
+    if (locals.length === 0) return base.slice(0, 11);
     const localRecent = getRecentEpisodesSection(locals);
-    if (localRecent.length === 0) return base;
+    if (localRecent.length === 0) return base.slice(0, 11);
     const seenIds = new Set(base.map((ep) => ep.episodeId));
     const merged = [...base];
     for (const ep of localRecent) {
@@ -448,7 +448,7 @@ function Home() {
       }
     }
     merged.sort((a, b) => b.publishedAt - a.publishedAt);
-    return merged.slice(0, 10);
+    return merged.slice(0, 11);
   }, [data.publicRecentEpisodes, locals, visCtx]);
 
   return (

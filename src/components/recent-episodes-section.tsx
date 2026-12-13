@@ -116,14 +116,14 @@ export function RecentEpisodesSection({
     return getRecentEpisodesSection(animes);
   }, [liveServerResult, effectiveServerResult, initialEpisodes, animes]);
 
-  // Exibe no máximo 10 episódios selecionados para a vitrine
+  // Exibe no máximo 11 episódios selecionados para a vitrine
   const recentEpisodes = useMemo(
-    () => displayEpisodes.slice(0, 10),
+    () => displayEpisodes.slice(0, 11),
     [displayEpisodes],
   );
   const relativeNowMs = useRelativeEpisodesNow(recentEpisodes);
 
-  const hasEpisodes = displayEpisodes.length > 0;
+  const hasEpisodes = recentEpisodes.length > 0;
   const isLoading = !hasEpisodes && (isSyncing || (!hydrated && serverResult === undefined));
 
   // Se não houver episódios publicados e não estiver carregando, oculta sem deixar espaços vazios
@@ -141,9 +141,9 @@ export function RecentEpisodesSection({
             <h2 className="font-section text-xl sm:text-2xl md:text-3xl font-bold tracking-tight text-white drop-shadow-sm truncate">
               {title}
             </h2>
-            {!isLoading && displayEpisodes.length > 0 && (
+            {!isLoading && recentEpisodes.length > 0 && (
               <span className="hidden sm:inline-flex shrink-0 rounded-full bg-purple-950/50 border border-purple-500/20 px-2 py-0.5 text-[10px] font-semibold text-purple-300/80">
-                {displayEpisodes.length} {displayEpisodes.length === 1 ? "episódio" : "episódios"}
+                {recentEpisodes.length} {recentEpisodes.length === 1 ? "episódio" : "episódios"}
               </span>
             )}
           </div>
