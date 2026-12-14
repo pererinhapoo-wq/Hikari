@@ -774,8 +774,8 @@ export function resolveCatalogRowIsDubbed(row: DbCatalogAnimeRow): boolean {
 }
 
 export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimAnime {
-  const cleanCover = stripCatalogImageVersion(row.cover);
-  const cleanBanner = stripCatalogImageVersion(row.banner);
+  const cleanCover = row.cover !== undefined && row.cover !== null ? stripCatalogImageVersion(row.cover) : item.cover;
+  const cleanBanner = row.banner !== undefined && row.banner !== null ? stripCatalogImageVersion(row.banner) : item.banner;
   const updatedAtMs = toTimestampMs(row.updatedAt);
   const isStubTitle =
     !row.title ||
@@ -783,40 +783,50 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
     (typeof row.anilistId === "number" && row.title.trim() === String(row.anilistId));
 
   const nextRomaji =
-    row.titleRomaji?.trim() ||
-    (!isStubTitle ? row.title.trim() : "") ||
-    item.titles.romaji;
-  const nextEnglish = row.titleEnglish?.trim() || item.titles.english;
-  const nextNative = row.titleNative?.trim() || item.titles.native;
+    row.titleRomaji !== undefined && row.titleRomaji !== null
+      ? row.titleRomaji.trim()
+      : !isStubTitle && row.title
+        ? row.title.trim()
+        : item.titles.romaji;
+  const nextEnglish =
+    row.titleEnglish !== undefined && row.titleEnglish !== null
+      ? row.titleEnglish.trim()
+      : item.titles.english;
+  const nextNative =
+    row.titleNative !== undefined && row.titleNative !== null
+      ? row.titleNative.trim()
+      : item.titles.native;
 
-  const hasGenres = Array.isArray(row.genres) && row.genres.length > 0;
+  const hasGenres = Array.isArray(row.genres);
   const hasEpisode = Boolean(row.hasEpisode);
 
   const resolvedOrigin =
-    normalizeCountryOfOrigin(row.countryOfOrigin ?? row.country_of_origin) ??
-    normalizeCountryOfOrigin(item.countryOfOrigin) ??
-    null;
+    row.countryOfOrigin !== undefined || row.country_of_origin !== undefined
+      ? normalizeCountryOfOrigin(row.countryOfOrigin ?? row.country_of_origin)
+      : item.countryOfOrigin;
   const resolvedDuplicateOfId =
-    row.duplicateOfId ?? row.duplicate_of_id ?? item.duplicateOfId ?? null;
+    row.duplicateOfId !== undefined || row.duplicate_of_id !== undefined
+      ? (row.duplicateOfId ?? row.duplicate_of_id ?? null)
+      : item.duplicateOfId;
 
   return {
     ...item,
-    cover: cleanCover || item.cover,
-    banner: cleanBanner || item.banner,
+    cover: cleanCover,
+    banner: cleanBanner,
     titles: {
       romaji: nextRomaji,
       english: nextEnglish,
       native: nextNative,
     },
-    synopsis: row.synopsis?.trim() || item.synopsis,
+    synopsis: row.synopsis !== undefined && row.synopsis !== null ? row.synopsis.trim() : item.synopsis,
     genres: hasGenres ? (row.genres as string[]) : item.genres,
-    format: row.format?.trim() || item.format,
-    status: row.status?.trim() || item.status,
-    episodesCount: row.episodesCount ?? item.episodesCount,
-    season: row.season?.trim() || item.season,
-    year: row.year ?? item.year,
-    trailerId: row.trailerId?.trim() || item.trailerId,
-    score: row.score ?? item.score,
+    format: row.format !== undefined && row.format !== null ? row.format.trim() : item.format,
+    status: row.status !== undefined && row.status !== null ? row.status.trim() : item.status,
+    episodesCount: row.episodesCount !== undefined ? row.episodesCount : item.episodesCount,
+    season: row.season !== undefined && row.season !== null ? row.season.trim() : item.season,
+    year: row.year !== undefined ? row.year : item.year,
+    trailerId: row.trailerId !== undefined && row.trailerId !== null ? row.trailerId.trim() : item.trailerId,
+    score: row.score !== undefined ? row.score : item.score,
     countryOfOrigin: resolvedOrigin,
     duplicateOfId: resolvedDuplicateOfId,
     catalogUpdatedAt: updatedAtMs || item.catalogUpdatedAt,
