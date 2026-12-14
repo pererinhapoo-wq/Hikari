@@ -1586,10 +1586,15 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
 export function resolvePublicEpisodes(
   serverResult?: PublicEpisodesResult | null,
   localAnimes?: LocalAnime[],
-  options?: { outbox?: OutboxOperation[]; tombstones?: TombstoneRecord[] },
+  options?: {
+    outbox?: OutboxOperation[];
+    tombstones?: TombstoneRecord[];
+    authoritativeServerOnly?: boolean;
+  },
 ): PublishedEpisode[] {
   const safeLocals = Array.isArray(localAnimes) ? localAnimes : [];
   const visCtx = buildClientVisibilityContext(safeLocals);
+  const authoritativeServerOnly = Boolean(options?.authoritativeServerOnly);
 
   const outboxOps =
     options?.outbox !== undefined
@@ -1605,6 +1610,15 @@ export function resolvePublicEpisodes(
         ? readTombstoneRecords()
         : [];
 
+  const serverStatus =
+    serverResult && "status" in serverResult ? serverResult.status : undefined;
+  const serverRespondedAuthoritatively = Boolean(
+    authoritativeServerOnly &&
+      serverResult &&
+      serverStatus !== "error" &&
+      Array.isArray(serverResult.episodes),
+  );
+
   const hasRemoteEpisodes = Boolean(
     serverResult &&
       (serverResult.status === "success" ||
@@ -1612,6 +1626,10 @@ export function resolvePublicEpisodes(
       Array.isArray(serverResult.episodes) &&
       serverResult.episodes.length > 0,
   );
+
+  if (serverRespondedAuthoritatively && !hasRemoteEpisodes) {
+    return [];
+  }
 
   // Se o servidor retornou erro, ou está vazio sem episódios remotos, utiliza o fallback local seguro
   if (!hasRemoteEpisodes || !serverResult) {
@@ -1892,8 +1910,8 @@ export function resolvePublicEpisodes(
     processedIds.add(row.id);
   }
 
-  // 2. Processa episódios locais adicionais que ainda não existem no PostgreSQL (offline / rascunhos publicados)
-  for (const anime of safeLocals) {
+  // 2. Processa episódios locais adicionais apenas quando não estiver em modo autoritativo estrito do servidor
+  for (const anime of serverRespondedAuthoritatively ? [] : safeLocals) {
     if (anime.hidden || isPubliclyBlockedAnime(anime, visCtx)) continue;
 
     const animeTitle = resolveAnimeCanonicalTitle(anime);
@@ -2116,7 +2134,11 @@ function resolveCanonicalRecentAnimeGroupKey(
 export function resolvePublicRecentEpisodes(
   serverResult?: PublicEpisodesResult | null,
   localAnimes?: LocalAnime[],
-  options?: { outbox?: OutboxOperation[]; tombstones?: TombstoneRecord[] },
+  options?: {
+    outbox?: OutboxOperation[];
+    tombstones?: TombstoneRecord[];
+    authoritativeServerOnly?: boolean;
+  },
 ): PublishedEpisode[] {
   const safeLocals = Array.isArray(localAnimes) ? localAnimes : [];
   const remoteRows = Array.isArray(serverResult?.episodes)

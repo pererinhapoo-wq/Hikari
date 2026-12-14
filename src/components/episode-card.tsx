@@ -24,6 +24,7 @@ export const EpisodeCard = memo(function EpisodeCard({
   first = false,
   showRecentBadges = true,
   relativeTimeNowMs,
+  syncStatus,
 }: {
   episode: PublishedEpisode;
   priority?: boolean;
@@ -31,9 +32,12 @@ export const EpisodeCard = memo(function EpisodeCard({
   first?: boolean;
   showRecentBadges?: boolean;
   relativeTimeNowMs?: number;
+  syncStatus?: "published" | "unpublished" | "pending_sync";
 }) {
   // Selo DUB apenas quando o episódio efetivamente exibido for dublado
   const isDub = useMemo(() => isPublishedEpisodeDubbed(episode), [episode]);
+  const effectiveSyncStatus =
+    syncStatus ?? (episode.published === false ? "unpublished" : "published");
 
   const [fallbackNowMs] = useState(() => Date.now());
   const effectiveRelativeNowMs = relativeTimeNowMs ?? fallbackNowMs;
@@ -234,6 +238,24 @@ export const EpisodeCard = memo(function EpisodeCard({
                 className="inline-flex items-center justify-center h-[21px] sm:h-[24px] px-2.5 sm:px-3 rounded-md bg-rose-600/95 border border-rose-300/65 text-[9.5px] sm:text-[11px] font-black tracking-widest text-white shadow-[0_2px_10px_rgba(225,29,72,0.45)] leading-none uppercase"
               >
                 FINAL
+              </span>
+            </div>
+          )}
+
+          {effectiveSyncStatus !== "published" && (
+            <div className="absolute bottom-1.5 left-1.5 sm:bottom-2 sm:left-2 flex items-center z-10 select-none pointer-events-none">
+              <span
+                data-episode-status={effectiveSyncStatus}
+                className={cn(
+                  "inline-flex items-center justify-center h-4 sm:h-[18px] px-1.5 rounded border text-[8px] sm:text-[9px] font-bold tracking-wide shadow-sm leading-none",
+                  effectiveSyncStatus === "pending_sync"
+                    ? "bg-amber-950/90 border-amber-400/50 text-amber-200"
+                    : "bg-zinc-950/90 border-zinc-400/40 text-zinc-200",
+                )}
+              >
+                {effectiveSyncStatus === "pending_sync"
+                  ? "Aguardando sincronização"
+                  : "Não publicado"}
               </span>
             </div>
           )}

@@ -287,7 +287,7 @@ function AllEpisodesPage() {
   }, [loaderData?.animeOptions, animes]);
   const selectedAnime = searchParams.animeId ?? "all";
 
-  // Resolve episódios publicados paginados com fallback local seguro
+  // Resolve episódios publicados paginados com fallback local apenas em falha do servidor
   const paginatedEpisodes = useMemo(() => {
     return resolvePublicEpisodes(
       paginatedResult
@@ -297,6 +297,11 @@ function AllEpisodesPage() {
           }
         : null,
       animes,
+      {
+        authoritativeServerOnly: Boolean(
+          paginatedResult && paginatedResult.status !== "error",
+        ),
+      },
     );
   }, [paginatedResult, animes]);
 

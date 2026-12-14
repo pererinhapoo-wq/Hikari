@@ -207,6 +207,8 @@ interface CacheEntry {
 
 const clientCatalogEpisodesCache = new Map<string, CacheEntry>();
 const clientInFlightPromises = new Map<string, Promise<CatalogEpisodesResult>>();
+const clientWatchCatalogEpisodesCache = new Map<string, CacheEntry>();
+const clientWatchInFlightPromises = new Map<string, Promise<CatalogEpisodesResult>>();
 
 import type { RedisCatalogReadSource } from "@/lib/redis";
 
@@ -251,10 +253,16 @@ export function invalidateCatalogEpisodesLocalCacheForScope(
       for (const id of ids) {
         clientCatalogEpisodesCache.delete(id);
         clientInFlightPromises.delete(id);
+        clientWatchCatalogEpisodesCache.delete(`public:${id}`);
+        clientWatchCatalogEpisodesCache.delete(`admin:${id}`);
+        clientWatchInFlightPromises.delete(`public:${id}`);
+        clientWatchInFlightPromises.delete(`admin:${id}`);
       }
     } else {
       clientCatalogEpisodesCache.clear();
       clientInFlightPromises.clear();
+      clientWatchCatalogEpisodesCache.clear();
+      clientWatchInFlightPromises.clear();
     }
   }
 }
@@ -307,6 +315,32 @@ export function getCachedCatalogEpisodes(
   return null;
 }
 
+export function primeWatchCatalogEpisodesCache(
+  animeId: string,
+  data: CatalogEpisodesResult,
+  isAdmin = false,
+): void {
+  if (!animeId) return;
+  const scope = isAdmin ? "admin" : "public";
+  clientWatchCatalogEpisodesCache.set(`${scope}:${animeId.trim()}`, {
+    timestamp: Date.now(),
+    data,
+  });
+}
+
+export function getCachedWatchCatalogEpisodes(
+  animeId: string,
+  isAdmin = false,
+): CatalogEpisodesResult | null {
+  if (!animeId) return null;
+  const scope = isAdmin ? "admin" : "public";
+  const cached = clientWatchCatalogEpisodesCache.get(`${scope}:${animeId.trim()}`);
+  if (cached && Date.now() - cached.timestamp < STALE_TIME_MS) {
+    return cached.data;
+  }
+  return null;
+}
+
 /**
  * Server Function GET para consultar episódios publicados de um anime no PostgreSQL (acesso público).
  * Caso `includeUnpublished: true` seja solicitado, exige sessão administrativa autorizada no servidor.
@@ -335,6 +369,30 @@ export const getCatalogEpisodes = createServerFn({
     return executeGetCatalogEpisodes(data.animeId, {
       includeUnpublished: wantUnpublished,
     });
+  });
+
+/**
+ * Server Function GET exclusiva da página `/watch/$id/$ep`:
+ * recupera metadados e imagens mesmo quando o episódio ainda não está publicado,
+ * bloqueando fontes reproduzíveis (`videoUrl*` e `hikariPlayerEpisodeId`) de rascunhos
+ * quando o chamador não é administrador autenticado.
+ */
+export const getWatchCatalogEpisodes = createServerFn({
+  method: "GET",
+})
+  .middleware([bearerForwardMiddleware])
+  .validator(getCatalogEpisodesSchema)
+  .handler(async ({ data, context }): Promise<CatalogEpisodesResult> => {
+    const { getAdminStatusFromServerCaller } = await import(
+      "@/lib/auth/admin.server"
+    );
+    const adminStatus = await getAdminStatusFromServerCaller(context?.bearerToken);
+    const isAdmin = Boolean(adminStatus.authenticated && adminStatus.isAdmin);
+
+    const { executeGetWatchCatalogEpisodes } = await import(
+      "@/lib/catalog-episodes.server"
+    );
+    return executeGetWatchCatalogEpisodes(data.animeId, { isAdmin });
   });
 
 /**
@@ -405,15 +463,26 @@ export function buildResolvedSeasons(
   animeId: string,
   remoteData: CatalogEpisodesResult,
   safeLocalSeasons: Season[],
-  options?: { outbox?: OutboxOperation[]; tombstones?: TombstoneRecord[] },
+  options?: {
+    outbox?: OutboxOperation[];
+    tombstones?: TombstoneRecord[];
+    aliasIds?: string[];
+  },
 ): Season[] {
   const cleanId = animeId?.trim() || "";
+  const targetAnimeIds = new Set(
+    [
+      cleanId,
+      remoteData?.animeId?.trim(),
+      ...(options?.aliasIds ?? []).map((aid) => aid?.trim()),
+    ].filter((id): id is string => Boolean(id)),
+  );
 
   const animeOutbox =
     options?.outbox !== undefined
-      ? options.outbox.filter((o) => o.animeId === cleanId)
+      ? options.outbox.filter((o) => targetAnimeIds.has(o.animeId))
       : typeof window !== "undefined"
-        ? readOutbox().filter((o) => o.animeId === cleanId)
+        ? readOutbox().filter((o) => targetAnimeIds.has(o.animeId))
         : [];
 
   const allTombstones =
@@ -425,7 +494,7 @@ export function buildResolvedSeasons(
 
   const animeDeleteOps = animeOutbox.filter((o) => o.type === "delete");
   const activeTombstones = allTombstones.filter(
-    (t) => !t.animeId || t.animeId === cleanId,
+    (t) => !t.animeId || targetAnimeIds.has(t.animeId),
   );
 
   const remoteEpisodes = remoteData?.episodes || [];
@@ -763,6 +832,66 @@ export async function resolveEpisodes(
   } catch (err) {
     clientInFlightPromises.delete(cleanId);
     console.warn("[Hikari] Erro ao resolver episódios, usando fallback local:", err);
+    return safeLocalSeasons;
+  }
+}
+
+export async function resolveWatchEpisodes(
+  animeId: string,
+  localSeasons?: Season[],
+  options?: { isAdmin?: boolean; aliasIds?: string[]; forceRefresh?: boolean },
+): Promise<Season[]> {
+  const tombstones =
+    typeof window !== "undefined" ? new Set(readTombstones()) : new Set<string>();
+
+  const safeLocalSeasons = Array.isArray(localSeasons)
+    ? localSeasons.map((s) => ({
+        ...s,
+        episodes: Array.isArray(s.episodes)
+          ? s.episodes.filter((ep) => !tombstones.has(ep.id))
+          : [],
+      }))
+    : [];
+
+  if (!animeId || typeof animeId !== "string" || !animeId.trim()) {
+    return safeLocalSeasons;
+  }
+
+  const cleanId = animeId.trim();
+  const isAdmin = Boolean(options?.isAdmin);
+  const scope = isAdmin ? "admin" : "public";
+  const cacheKey = `${scope}:${cleanId}`;
+
+  try {
+    if (!options?.forceRefresh) {
+      const cachedEntry = clientWatchCatalogEpisodesCache.get(cacheKey);
+      if (cachedEntry && Date.now() - cachedEntry.timestamp < STALE_TIME_MS) {
+        return buildResolvedSeasons(cleanId, cachedEntry.data, safeLocalSeasons, {
+          aliasIds: options?.aliasIds,
+        });
+      }
+    }
+
+    let fetchPromise = clientWatchInFlightPromises.get(cacheKey);
+    if (!fetchPromise) {
+      fetchPromise = getWatchCatalogEpisodes({ data: { animeId: cleanId } });
+      clientWatchInFlightPromises.set(cacheKey, fetchPromise);
+    }
+
+    const remoteData = await fetchPromise;
+    clientWatchInFlightPromises.delete(cacheKey);
+
+    clientWatchCatalogEpisodesCache.set(cacheKey, {
+      timestamp: Date.now(),
+      data: remoteData,
+    });
+
+    return buildResolvedSeasons(cleanId, remoteData, safeLocalSeasons, {
+      aliasIds: options?.aliasIds,
+    });
+  } catch (err) {
+    clientWatchInFlightPromises.delete(cacheKey);
+    console.warn("[Hikari] Erro ao resolver episódios de exibição:", err);
     return safeLocalSeasons;
   }
 }

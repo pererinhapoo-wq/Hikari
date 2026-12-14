@@ -100,21 +100,31 @@ export function RecentEpisodesSection({
 
   const displayEpisodes = useMemo(() => {
     if (liveServerResult !== null) {
-      return resolvePublicRecentEpisodes(liveServerResult, animes);
+      return resolvePublicRecentEpisodes(liveServerResult, animes, {
+        authoritativeServerOnly: liveServerResult.status !== "error",
+      });
     }
-    if (initialEpisodes && initialEpisodes.length > 0) {
-      const visCtx = buildClientVisibilityContext(animes);
-      return initialEpisodes.filter(
-        (ep) =>
-          !isPubliclyBlockedId(ep.animeId, visCtx) &&
-          !isPubliclyBlockedAnime({ id: ep.animeId }, visCtx),
-      );
+    if (effectiveStatus === "success" || effectiveStatus === "empty") {
+      if (initialEpisodes !== undefined) {
+        const visCtx = buildClientVisibilityContext(animes);
+        return initialEpisodes.filter(
+          (ep) =>
+            !isPubliclyBlockedId(ep.animeId, visCtx) &&
+            !isPubliclyBlockedAnime({ id: ep.animeId }, visCtx),
+        );
+      }
+      if (effectiveServerResult != null) {
+        return resolvePublicRecentEpisodes(effectiveServerResult, animes, {
+          authoritativeServerOnly: effectiveServerResult.status !== "error",
+        });
+      }
+      return [];
     }
-    if (effectiveServerResult !== undefined) {
+    if (effectiveServerResult != null) {
       return resolvePublicRecentEpisodes(effectiveServerResult, animes);
     }
     return getRecentEpisodesSection(animes);
-  }, [liveServerResult, effectiveServerResult, initialEpisodes, animes]);
+  }, [liveServerResult, effectiveServerResult, effectiveStatus, initialEpisodes, animes]);
 
   // Exibe no máximo 10 episódios selecionados para a vitrine
   const recentEpisodes = useMemo(

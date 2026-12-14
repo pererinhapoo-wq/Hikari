@@ -31,20 +31,26 @@ const EpisodeCommentsSection = lazy(() =>
 );
 
 import { fetchAnimeDetail, fromCache, toCache } from "@/lib/api";
+import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import { anilistImage, getResponsiveCoverAttrs } from "@/lib/image-utils";
 import { mergeDetail } from "@/lib/overlay";
 import { buildCleanCanonical, buildWatchJsonLd, DEFAULT_OG_IMAGE } from "@/lib/seo";
 import { useHikariStore } from "@/lib/store";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
+  readOutbox,
+  subscribeOutbox,
+  type OutboxOperation,
+} from "@/lib/episode-writer";
+import {
   buildResolvedSeasons,
-  getCachedCatalogEpisodes,
   getCachedResolvedSeasons,
-  getCatalogEpisodes,
-  primeCatalogEpisodesCache,
-  resolveEpisodes,
+  getWatchCatalogEpisodes,
+  primeWatchCatalogEpisodesCache,
+  resolveWatchEpisodes,
 } from "@/lib/catalog-episodes";
 import {
+  resolveEpisodePlayerSources,
   resolveEpisodeThumbnailUrl,
   selectEpisodeForWatch,
 } from "@/lib/published-episodes";
@@ -154,9 +160,6 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
       rawCachedRemote && !isPubliclyBlockedAnime(rawCachedRemote)
         ? rawCachedRemote
         : null;
-    const cachedClientEpisodes =
-      typeof window !== "undefined" ? getCachedCatalogEpisodes(params.id) : null;
-
     const [remote, initialCatalogEpisodes] = await Promise.all([
       cachedRemote
         ? Promise.resolve(cachedRemote)
@@ -174,9 +177,7 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
             }
             return fetched;
           }),
-      cachedClientEpisodes
-        ? Promise.resolve(cachedClientEpisodes)
-        : getCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
+      getWatchCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
     ]);
 
     if (!remote && !initialCatalogEpisodes?.episodes?.length) {
@@ -189,15 +190,9 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
       remote.serverCatalogId !== params.id &&
       (!catalogEpisodes || catalogEpisodes.episodes.length === 0)
     ) {
-      const cachedServerEps =
-        typeof window !== "undefined"
-          ? getCachedCatalogEpisodes(remote.serverCatalogId)
-          : null;
-      catalogEpisodes =
-        cachedServerEps ??
-        (await getCatalogEpisodes({
-          data: { animeId: remote.serverCatalogId },
-        }).catch(() => catalogEpisodes));
+      catalogEpisodes = await getWatchCatalogEpisodes({
+        data: { animeId: remote.serverCatalogId },
+      }).catch(() => catalogEpisodes);
     }
 
     return { remote, catalogEpisodes };
@@ -338,10 +333,23 @@ function WatchPage() {
 
   const locals = useHikariStore((s) => s.animes);
   const hydrated = useHikariStore((s) => s.hydrated);
+  const { isAdmin, isPending: isAdminPending } = useAdminAccess();
 
   const markContinue = useHikariStore(
     (s) => s.markContinue,
   );
+
+  const [outboxOps, setOutboxOps] = useState<OutboxOperation[]>(() =>
+    typeof window !== "undefined" ? readOutbox() : [],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setOutboxOps(readOutbox());
+    return subscribeOutbox(() => {
+      setOutboxOps(readOutbox());
+    });
+  }, []);
 
   const visCtx = useMemo(
     () => buildClientVisibilityContext(locals),
@@ -362,22 +370,52 @@ function WatchPage() {
 
   const episodeCatalogId = isRouteBlocked
     ? ""
-    : baseAnime?.serverCatalogId || baseAnime?.id || id;
+    : baseAnime?.serverCatalogId || catalogEpisodes?.animeId || baseAnime?.id || id;
+
+  const aliasIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [
+            id,
+            remote?.id,
+            remote?.serverCatalogId,
+            remote?.resolvedFromAliasId,
+            ...(remote?.resolvedAliasIds ?? []),
+            baseAnime?.id,
+            baseAnime?.serverCatalogId,
+            catalogEpisodes?.animeId,
+          ].filter((x): x is string => typeof x === "string" && Boolean(x.trim())),
+        ),
+      ),
+    [
+      id,
+      remote?.id,
+      remote?.serverCatalogId,
+      remote?.resolvedFromAliasId,
+      remote?.resolvedAliasIds,
+      baseAnime?.id,
+      baseAnime?.serverCatalogId,
+      catalogEpisodes?.animeId,
+    ],
+  );
 
   const [resolvedSeasons, setResolvedSeasons] = useState<Season[] | null>(() => {
     if (isRouteBlocked) return null;
     if (catalogEpisodes) {
       const cacheKey = catalogEpisodes.animeId || episodeCatalogId;
-      if (typeof window !== "undefined") {
-        primeCatalogEpisodesCache(cacheKey, catalogEpisodes);
+      if (typeof window !== "undefined" && !isAdminPending) {
+        primeWatchCatalogEpisodesCache(cacheKey, catalogEpisodes, isAdmin);
         if (episodeCatalogId && episodeCatalogId !== cacheKey) {
-          primeCatalogEpisodesCache(episodeCatalogId, catalogEpisodes);
+          primeWatchCatalogEpisodesCache(episodeCatalogId, catalogEpisodes, isAdmin);
         }
         if (id && id !== cacheKey && id !== episodeCatalogId) {
-          primeCatalogEpisodesCache(id, catalogEpisodes);
+          primeWatchCatalogEpisodesCache(id, catalogEpisodes, isAdmin);
         }
       }
-      return buildResolvedSeasons(cacheKey, catalogEpisodes, baseAnime?.seasons ?? []);
+      return buildResolvedSeasons(cacheKey, catalogEpisodes, baseAnime?.seasons ?? [], {
+        aliasIds,
+      });
     }
     return getCachedResolvedSeasons(episodeCatalogId, baseAnime?.seasons);
   });
@@ -394,9 +432,15 @@ function WatchPage() {
       setSettledCatalogId("");
       return;
     }
+    if (isAdminPending && catalogEpisodes) {
+      return;
+    }
 
     let cancelled = false;
-    void resolveEpisodes(episodeCatalogId, baseAnime?.seasons)
+    void resolveWatchEpisodes(episodeCatalogId, baseAnime?.seasons, {
+      isAdmin,
+      aliasIds,
+    })
       .then((seasons) => {
         if (cancelled) return;
         setResolvedSeasons(seasons);
@@ -410,7 +454,7 @@ function WatchPage() {
     return () => {
       cancelled = true;
     };
-  }, [episodeCatalogId, baseAnime?.seasons, isRouteBlocked]);
+  }, [episodeCatalogId, baseAnime?.seasons, isRouteBlocked, isAdmin, isAdminPending, aliasIds, catalogEpisodes]);
 
   const anime = useMemo(() => {
     if (isRouteBlocked) {
@@ -445,7 +489,11 @@ function WatchPage() {
     try {
       await router.invalidate();
       if (episodeCatalogId) {
-        const seasons = await resolveEpisodes(episodeCatalogId, baseAnime?.seasons);
+        const seasons = await resolveWatchEpisodes(
+          episodeCatalogId,
+          baseAnime?.seasons,
+          { isAdmin, aliasIds, forceRefresh: true },
+        );
         setResolvedSeasons(seasons);
         setSettledCatalogId(episodeCatalogId);
       }
@@ -454,7 +502,7 @@ function WatchPage() {
     } finally {
       setIsRetrying(false);
     }
-  }, [isRetrying, router, episodeCatalogId, baseAnime?.seasons]);
+  }, [isRetrying, router, episodeCatalogId, baseAnime?.seasons, isAdmin, aliasIds]);
 
   const episodes = useMemo(() => {
     if (!anime) {
@@ -471,14 +519,46 @@ function WatchPage() {
     [episodes, ep, targetEpNum],
   );
 
+  const isCurrentPublished = current?.published === true;
+  const isCurrentPlayable = Boolean(current && isCurrentPublished);
+
   const hikariPlayerEpisodeId = useMemo(
     () => normalizeHikariPlayerEpisodeId(current?.hikariPlayerEpisodeId),
     [current?.hikariPlayerEpisodeId],
   );
   const hikariPlayerEpisodeUrl = useMemo(
-    () => buildHikariPlayerEpisodeUrl(hikariPlayerEpisodeId),
-    [hikariPlayerEpisodeId],
+    () =>
+      isCurrentPlayable
+        ? buildHikariPlayerEpisodeUrl(hikariPlayerEpisodeId)
+        : null,
+    [isCurrentPlayable, hikariPlayerEpisodeId],
   );
+  const currentEpisodeThumbnail = useMemo(
+    () => (current ? resolveEpisodeThumbnailUrl(current) : undefined),
+    [current],
+  );
+  const currentVideoSourcesCount = useMemo(
+    () => (current ? resolveEpisodePlayerSources(current).length : 0),
+    [current],
+  );
+
+  const currentPublicationState: "published" | "unpublished" | "pending_sync" =
+    useMemo(() => {
+      if (current && outboxOps.length > 0) {
+        const aliasSet = new Set(aliasIds);
+        const pendingOp = outboxOps.find(
+          (o) =>
+            aliasSet.has(o.animeId) &&
+            o.type !== "delete" &&
+            (o.status === "pending" || o.status === "conflict") &&
+            (o.episodeId === current.id || o.episodeNumber === current.number),
+        );
+        if (pendingOp) {
+          return "pending_sync";
+        }
+      }
+      return isCurrentPublished ? "published" : "unpublished";
+    }, [current, outboxOps, aliasIds, isCurrentPublished]);
 
   const idx = current
     ? episodes.findIndex(
@@ -498,7 +578,7 @@ function WatchPage() {
       : null;
 
   useEffect(() => {
-    if (!anime || !current) {
+    if (!anime || !current || current.published !== true) {
       return;
     }
 
@@ -516,6 +596,7 @@ function WatchPage() {
   }, [
     anime?.id,
     current?.id,
+    current?.published,
   ]);
 
   const title = anime
@@ -613,8 +694,9 @@ function WatchPage() {
 
       <main
         className="mx-auto w-full max-w-6xl flex-1 px-3 pb-12 sm:px-5 -mt-16 sm:-mt-[78px] md:-mt-[84px] lg:-mt-[90px]"
-        data-hikari-player-episode-id={hikariPlayerEpisodeId ?? undefined}
-        data-hikari-player-url={hikariPlayerEpisodeUrl ?? undefined}
+        data-hikari-player-episode-id={isCurrentPlayable ? (hikariPlayerEpisodeId ?? undefined) : undefined}
+        data-hikari-player-url={isCurrentPlayable ? (hikariPlayerEpisodeUrl ?? undefined) : undefined}
+        data-episode-published={isCurrentPublished ? "true" : "false"}
       >
 
         {/* ================================================== */}
@@ -626,8 +708,9 @@ function WatchPage() {
             animeTitle={title}
             episodeNumber={current?.number ?? targetEpNum}
             episodeTitle={current?.title}
-            hikariPlayerEpisodeId={hikariPlayerEpisodeId}
-            hikariPlayerEpisodeUrl={hikariPlayerEpisodeUrl}
+            hikariPlayerEpisodeId={isCurrentPlayable ? hikariPlayerEpisodeId : null}
+            hikariPlayerEpisodeUrl={isCurrentPlayable ? hikariPlayerEpisodeUrl : null}
+            isPublished={isCurrentPublished}
           />
         </section>
 
@@ -681,14 +764,59 @@ function WatchPage() {
               </Link>
             </h1>
 
-            <div className="mt-1 flex items-center gap-2 text-xs sm:text-[13px] text-white/60">
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs sm:text-[13px] text-white/60">
               <span className="truncate font-medium">
                 {current
                   ? `Episódio ${current.number}${current.title ? ` · ${current.title}` : ""}`
                   : `Episódio ${targetEpNum}`}
               </span>
+
+              {(currentPublicationState !== "published" || isAdmin) && current && (
+                <span
+                  data-episode-status={currentPublicationState}
+                  className={
+                    currentPublicationState === "published"
+                      ? "inline-flex items-center rounded border border-emerald-500/35 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300"
+                      : currentPublicationState === "pending_sync"
+                        ? "inline-flex items-center rounded border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200"
+                        : "inline-flex items-center rounded border border-white/15 bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-300"
+                  }
+                >
+                  {currentPublicationState === "published"
+                    ? "Publicado"
+                    : currentPublicationState === "pending_sync"
+                      ? "Aguardando sincronização"
+                      : "Não publicado"}
+                </span>
+              )}
             </div>
+
+            {isAdmin && current && (
+              <p
+                data-admin-episode-meta="true"
+                className="mt-1 truncate text-[11px] text-purple-200/75"
+              >
+                {`Admin · Hikari Player ID: ${hikariPlayerEpisodeId ?? "não definido"} · Fontes: ${currentVideoSourcesCount}`}
+              </p>
+            )}
           </div>
+
+          {currentEpisodeThumbnail && (
+            <div
+              data-episode-thumbnail={currentEpisodeThumbnail}
+              className="relative aspect-video w-20 sm:w-28 shrink-0 overflow-hidden border border-white/15 bg-[#0a0812]"
+            >
+              <img
+                src={anilistImage(currentEpisodeThumbnail, 320)}
+                alt={current?.title?.trim() || `Episódio ${current?.number ?? targetEpNum}`}
+                width={160}
+                height={90}
+                loading="lazy"
+                decoding="async"
+                className="size-full object-cover"
+              />
+            </div>
+          )}
         </section>
 
         {/* ================================================== */}

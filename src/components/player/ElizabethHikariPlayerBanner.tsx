@@ -14,6 +14,7 @@ export interface ElizabethHikariPlayerBannerProps {
   episodeTitle?: string | null;
   hikariPlayerEpisodeId?: string | null;
   hikariPlayerEpisodeUrl?: string | null;
+  isPublished?: boolean;
   imageSrc?: string;
   imageWebpSrcSet?: string;
   className?: string;
@@ -25,25 +26,30 @@ export function ElizabethHikariPlayerBanner({
   episodeTitle,
   hikariPlayerEpisodeId,
   hikariPlayerEpisodeUrl,
+  isPublished,
   imageSrc = ELIZABETH_PLAYER_BANNER_IMAGE,
   imageWebpSrcSet = ELIZABETH_PLAYER_BANNER_WEBP_SRCSET,
   className,
 }: ElizabethHikariPlayerBannerProps) {
   const [imageFailed, setImageFailed] = useState(false);
 
-  // Garante construção/validação exclusivamente pelo helper seguro de src/lib/hikari-player.ts
-  const resolvedUrl = hikariPlayerEpisodeId
-    ? buildHikariPlayerEpisodeUrl(hikariPlayerEpisodeId)
-    : hikariPlayerEpisodeUrl
-      ? (() => {
-          const match = hikariPlayerEpisodeUrl.match(
-            /^https:\/\/(?:hikariplayer\.cc\.cd|hikari-player-2\.vercel\.app)\/e\/([^/?#]+)$/,
-          );
-          return match ? buildHikariPlayerEpisodeUrl(decodeURIComponent(match[1])) : null;
-        })()
-      : null;
+  const canOpenPlayer = isPublished !== false;
 
-  const isClickable = Boolean(resolvedUrl);
+  // Garante construção/validação exclusivamente pelo helper seguro de src/lib/hikari-player.ts
+  const resolvedUrl = canOpenPlayer
+    ? hikariPlayerEpisodeId
+      ? buildHikariPlayerEpisodeUrl(hikariPlayerEpisodeId)
+      : hikariPlayerEpisodeUrl
+        ? (() => {
+            const match = hikariPlayerEpisodeUrl.match(
+              /^https:\/\/(?:hikariplayer\.cc\.cd|hikari-player-2\.vercel\.app)\/e\/([^/?#]+)$/,
+            );
+            return match ? buildHikariPlayerEpisodeUrl(decodeURIComponent(match[1])) : null;
+          })()
+        : null
+    : null;
+
+  const isClickable = Boolean(canOpenPlayer && resolvedUrl);
 
   const episodeLabel = episodeTitle?.trim()
     ? `Episódio ${episodeNumber} — ${episodeTitle.trim()}`

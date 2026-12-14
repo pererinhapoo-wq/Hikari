@@ -1659,7 +1659,7 @@ const EpisodeCard = memo(function EpisodeCard({
                 className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-200"
                 title="Sincronização pendente: episódio preservado aguardando envio ao servidor"
               >
-                Pendente
+                Aguardando sincronização
               </span>
             )
           ) : isEffectivelyPublished ? (
@@ -1684,7 +1684,7 @@ const EpisodeCard = memo(function EpisodeCard({
               title="Salvo apenas como rascunho; oculto no catálogo público"
             >
               <EyeOff className="size-3" />
-              Rascunho
+              Não publicado
             </span>
           )}
         </div>

@@ -1739,8 +1739,22 @@ export async function resolveTursoAnimeCandidateIds(
       return true;
     });
 
-    if (compatible.length === 1) {
-      const target = compatible[0];
+    const pureNumericRouteLookup =
+      meta.isDubbed === null &&
+      parsePositiveIntId(cleanId) !== null &&
+      meta.titles.length === 0;
+    const resolvedCompatible =
+      compatible.length > 1 && pureNumericRouteLookup
+        ? (() => {
+            const nonDubbed = compatible.filter(
+              (r) => !rowIsDubbed(mapRawAnimeRowToIdentity(r)),
+            );
+            return nonDubbed.length === 1 ? nonDubbed : compatible;
+          })()
+        : compatible;
+
+    if (resolvedCompatible.length === 1) {
+      const target = resolvedCompatible[0];
       const canonicalId = toStringOrEmpty(target.id);
       const aliases = await getTursoAllAliasIdsForCanonical(canonicalId, options);
       ids.add(canonicalId);

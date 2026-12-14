@@ -1344,8 +1344,24 @@ export async function findCanonicalCatalogAnime(
       return true;
     });
 
-    if (compatible.length === 1) {
-      const target = compatible[0];
+    const pureNumericRouteLookup =
+      effectiveDubbed === null &&
+      numericRawId !== null &&
+      input.title === undefined &&
+      input.titleRomaji === undefined &&
+      input.titleEnglish === undefined &&
+      input.titleNative === undefined;
+
+    const resolvedCompatible =
+      compatible.length > 1 && pureNumericRouteLookup
+        ? (() => {
+            const nonDubbed = compatible.filter((row) => !rowIsDubbed(row));
+            return nonDubbed.length === 1 ? nonDubbed : compatible;
+          })()
+        : compatible;
+
+    if (resolvedCompatible.length === 1) {
+      const target = resolvedCompatible[0];
       const aliasIds = await getAllAliasIdsForCanonical(sql, target.id);
       if (rawId && rawId !== target.id) {
         resolvedFromAliasId = rawId;
@@ -1360,7 +1376,7 @@ export async function findCanonicalCatalogAnime(
         archivedMatchIds: visitedChainIds,
       };
     }
-    if (compatible.length > 1) {
+    if (resolvedCompatible.length > 1) {
       return {
         canonicalId: null,
         row: null,
