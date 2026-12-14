@@ -426,13 +426,13 @@ describe("Duração dos episódios na página inicial", () => {
       assert.equal(itemsC[0].todayEpisode?.number, 5);
       assert.equal(itemsC[0].todayEpisode?.duration, null);
 
-      // Renderização de AnimeCard
+      // Renderização de AnimeCard (apenas número do episódio, sem duração)
       const cardA = await renderWithRouter(
         React.createElement(AnimeCard, { anime: itemsA[0] }),
       );
       assert.match(cardA, /Episódio 5/);
-      assert.match(cardA, /data-testid="today-episode-duration"/);
-      assert.match(cardA, /24 min/);
+      assert.doesNotMatch(cardA, /data-testid="today-episode-duration"/);
+      assert.doesNotMatch(cardA, /24 min/);
 
       const cardC = await renderWithRouter(
         React.createElement(AnimeCard, { anime: itemsC[0] }),

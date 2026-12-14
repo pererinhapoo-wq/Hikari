@@ -445,8 +445,43 @@ export async function ensureTursoCatalogSchema(
     if (migration.version > maxVersion) continue;
     if (appliedSet.has(migration.version)) continue;
 
+    const filteredStatements: InStatement[] = [];
+    for (const stmt of migration.statements) {
+      const sqlStr =
+        typeof stmt === "string"
+          ? stmt
+          : typeof stmt === "object" && stmt !== null && "sql" in stmt
+            ? String((stmt as { sql: unknown }).sql)
+            : "";
+      const alterAddMatch = sqlStr.match(
+        /ALTER\s+TABLE\s+["`]?(\w+)["`]?\s+ADD\s+COLUMN\s+["`]?(\w+)["`]?/i,
+      );
+      if (alterAddMatch) {
+        const tableName = alterAddMatch[1];
+        const colName = alterAddMatch[2].toLowerCase();
+        try {
+          const colInfo = await runSchemaQuery(
+            `PRAGMA table_info("${tableName}")`,
+            [],
+            queryOpts,
+          );
+          const alreadyExists = colInfo.rows.some(
+            (row) =>
+              String((row as Record<string, unknown>).name ?? "").toLowerCase() ===
+              colName,
+          );
+          if (alreadyExists) {
+            continue;
+          }
+        } catch {
+          // fallback: keep statement
+        }
+      }
+      filteredStatements.push(stmt);
+    }
+
     const statements: InStatement[] = [
-      ...migration.statements,
+      ...filteredStatements,
       {
         sql: `INSERT OR IGNORE INTO "_turso_migrations" ("version", "name", "applied_at") VALUES (?, ?, ?)`,
         args: [migration.version, migration.name, new Date().toISOString()],
