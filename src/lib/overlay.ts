@@ -60,6 +60,10 @@ export function doesLocalAnimeMatchSeason(
   targetYear: number,
   options?: { allowRemoteLinked?: boolean },
 ): boolean {
+  if (isDubbedAnimeRecord(local)) {
+    return false;
+  }
+
   const isRemoteLinked = Boolean(local.anilistId || local.malId || local.kitsuId);
   if (isRemoteLinked && !options?.allowRemoteLinked) {
     return false;
@@ -105,7 +109,17 @@ export function overlaySeasonList(
             ? local.year
             : (mappedItem.year ?? remoteItem.year),
       }),
-    }).filter((item) => matchesAnimeSeasonYear(item, targetSeason, targetYear)),
+    }).filter(
+      (item) =>
+        matchesAnimeSeasonYear(item, targetSeason, targetYear) &&
+        !isDubbedAnimeRecord({
+          id: item.id,
+          titleRomaji: item.titles?.romaji,
+          titleEnglish: item.titles?.english,
+          titleNative: item.titles?.native,
+          duplicateOfId: item.duplicateOfId,
+        }),
+    ),
     visCtx,
   );
 }

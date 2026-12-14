@@ -19,6 +19,10 @@ import {
 } from "@/lib/catalog-admin-ops.server";
 import {
   applyDbCatalogOverlayToHome,
+  buildLocalAnimeFromDb,
+  invalidateCatalogIndex,
+  loadCatalogIndex,
+  mergeCurrentSeasonDbItems,
   mergeRowIntoSlim,
   type CatalogIndex,
   type DbCatalogAnimeRow,
@@ -1234,5 +1238,194 @@ describe("Separação estrita entre Animes Recém-Adicionados, Episódios Recent
       ["season-a", "season-b"],
       "Publicar episódio não deve alterar a ordem de Animes da Temporada",
     );
+  });
+
+  it("13. Fool Night Dublado NÃO entra em Animes da Temporada (server/client), mas permanece em Animes Recém-Adicionados e no catálogo sem alterar Fool Night original", async () => {
+    const sql = await getSql();
+    const foolSubId = "anilist-213457";
+    const foolDubId = "local-a96d58dd-39a3-438d-af0f-4ee50b78ca1e";
+    const foolDubEpId = `ep-fool-dub-${runId}`;
+    testAnimeIds.push(foolDubId, foolSubId);
+    testEpisodeIds.push(foolDubEpId);
+
+    // 1. Fool Night original (anilist-213457) + Fool Night Dublado (local-*) persistidos no banco com temporada atual
+    await executeAdminUpsertCatalogAnime({
+      id: foolSubId,
+      title: "Fool Night",
+      titleRomaji: "Fool Night",
+      titleEnglish: "Fool Night",
+      anilistId: 213457,
+      kitsuId: 50792,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    await executeAdminUpsertCatalogAnime({
+      id: foolDubId,
+      title: "Fool Night Dublado",
+      titleRomaji: "Fool Night Dublado",
+      titleEnglish: "Fool Night Dublado",
+      anilistId: null,
+      kitsuId: null,
+      duplicateOfId: foolSubId,
+      season: cur.season,
+      year: cur.year,
+      countryOfOrigin: "JP",
+      hidden: false,
+      seasons: [{ number: 1, title: "Temporada 1" }],
+    });
+
+    await sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "audio", "videoUrl", "published", "publishedAt")
+       VALUES ($1, $2, 1, 1, 'Episódio 1', 'dub', 'https://cdn.example.com/fool-night-dub-01.mp4', true, NOW() + INTERVAL '10 minutes');`,
+      [foolDubEpId, foolDubId],
+    );
+
+    invalidateCatalogIndex();
+    resetHomeRecentlyAddedTestState();
+
+    // Deve permanecer em Animes Recém-Adicionados e intacto no catálogo
+    const recentRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: sql,
+      bypassCache: true,
+    });
+    const recentDub = recentRes.items.find((i) => i.id === foolDubId);
+    assert.ok(
+      recentDub,
+      "Fool Night Dublado deve continuar aparecendo em Animes Recém-Adicionados",
+    );
+    assert.equal(recentDub.isDubbed, true);
+
+    const catalogDetailDub = await buildLocalAnimeFromDb(foolDubId, {
+      includeBlocked: true,
+    });
+    assert.ok(catalogDetailDub, "Fool Night Dublado deve permanecer no catálogo");
+    const catalogDetailSub = await buildLocalAnimeFromDb(foolSubId, {
+      includeBlocked: true,
+    });
+    assert.ok(catalogDetailSub, "Fool Night original deve permanecer inalterado no catálogo");
+    assert.equal(catalogDetailSub.titles.romaji, "Fool Night");
+    assert.equal(catalogDetailSub.anilistId, 213457);
+
+    // 2. No índice carregado do banco (updatedAt DESC: Dublado vem antes do original),
+    // mergeCurrentSeasonDbItems e applyDbCatalogOverlayToHome NÃO devem incluir Fool Night Dublado em Animes da Temporada,
+    // mesmo quando o original não está no top-18 do AniList ou tem formato de ID diferente ("213457" vs "anilist-213457").
+    const dbIndex = await loadCatalogIndex();
+    assert.ok(dbIndex);
+
+    const mergedWithoutOriginalInRemote = mergeCurrentSeasonDbItems(
+      [],
+      cur.season,
+      cur.year,
+      { index: dbIndex, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+    );
+    assert.equal(
+      mergedWithoutOriginalInRemote.some((i) => i.id === foolDubId),
+      false,
+      "Fool Night Dublado não deve entrar em Animes da Temporada mesmo se o original não vier na página do AniList",
+    );
+    assert.equal(
+      mergedWithoutOriginalInRemote.some((i) => i.id === foolSubId),
+      true,
+      "Fool Night original da temporada atual deve permanecer preservado",
+    );
+
+    const remoteOriginalAni = makeSlim("213457", {
+      anilistId: 213457,
+      titles: { romaji: "Fool Night", english: "Fool Night", native: "" },
+      season: cur.season,
+      year: cur.year,
+    });
+    const homeWithRemoteOriginal = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, [remoteOriginalAni]),
+      { catalogIndex: dbIndex, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+    );
+    assert.equal(
+      homeWithRemoteOriginal.season.some((i) => i.id === foolDubId),
+      false,
+      "Fool Night Dublado não deve entrar em home.season junto do original",
+    );
+    assert.equal(
+      homeWithRemoteOriginal.season.some((i) => i.id === "213457"),
+      true,
+      "Fool Night original deve permanecer intacto em home.season",
+    );
+
+    // 3. Mesmo um cadastro Dublado sem duplicateOfId (apenas título "Fool Night Dublado" e anilistId null) NÃO entra em Animes da Temporada
+    const orphanDubIndex = buildCatalogIndexFromRows([
+      {
+        id: "local-fool-dub-no-dup-ref",
+        title: "Fool Night Dublado",
+        anilistId: null,
+        malId: null,
+        kitsuId: null,
+        titleRomaji: "Fool Night Dublado",
+        titleEnglish: "Fool Night Dublado",
+        titleNative: null,
+        cover: null,
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "RELEASING",
+        episodesCount: 12,
+        year: cur.year,
+        season: cur.season,
+        genres: [],
+        trailerId: null,
+        hidden: false,
+        score: 80,
+        updatedAt: new Date().toISOString(),
+        countryOfOrigin: "JP",
+        duplicateOfId: null,
+        hasEpisode: true,
+        hasDubbedEpisode: true,
+      },
+    ]);
+    const homeOrphanDub = await applyDbCatalogOverlayToHome(
+      makeBaseHomeCatalog(cur.season, cur.year, []),
+      { catalogIndex: orphanDubIndex, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+    );
+    assert.equal(
+      homeOrphanDub.season.some((i) => i.id === "local-fool-dub-no-dup-ref"),
+      false,
+    );
+
+    // 4. Client-side overlaySeasonList também não deve reinjetar Fool Night Dublado em Animes da Temporada via locals
+    const localFoolSub = makeLocal(foolSubId, {
+      anilistId: 213457,
+      titleRomaji: "Fool Night",
+      titleEnglish: "Fool Night",
+      season: cur.season,
+      year: cur.year,
+    });
+    const localFoolDub = makeLocal(foolDubId, {
+      anilistId: undefined,
+      duplicateOfId: foolSubId,
+      titleRomaji: "Fool Night Dublado",
+      titleEnglish: "Fool Night Dublado",
+      season: cur.season,
+      year: cur.year,
+    });
+    const clientSeasonWithRemote = overlaySeasonList(
+      [remoteOriginalAni],
+      [localFoolDub, localFoolSub],
+      cur.season,
+      cur.year,
+    );
+    assert.deepEqual(
+      clientSeasonWithRemote.map((i) => i.id),
+      [foolSubId],
+    );
+
+    const clientSeasonEmptyRemote = overlaySeasonList(
+      [],
+      [localFoolDub],
+      cur.season,
+      cur.year,
+    );
+    assert.equal(clientSeasonEmptyRemote.length, 0);
   });
 });

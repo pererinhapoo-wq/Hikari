@@ -45,6 +45,7 @@ import {
   rowIsDubbed,
 } from "@/lib/anime-identity";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
+import { isDubbedAnimeRecord } from "@/lib/episode-id";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
@@ -765,8 +766,19 @@ export function mergeCurrentSeasonDbItems(
     includeBlocked?: boolean;
   },
 ): SlimAnime[] {
-  const scoped = items.filter((item) =>
-    matchesAnimeSeasonYear(item, seasonCode, seasonYear),
+  const isDubbedSeasonItem = (item: SlimAnime): boolean =>
+    isDubbedAnimeRecord({
+      id: item.id,
+      titleRomaji: item.titles?.romaji,
+      titleEnglish: item.titles?.english,
+      titleNative: item.titles?.native,
+      duplicateOfId: item.duplicateOfId,
+    });
+
+  const scoped = items.filter(
+    (item) =>
+      matchesAnimeSeasonYear(item, seasonCode, seasonYear) &&
+      !isDubbedSeasonItem(item),
   );
   const index = options?.index;
   if (!index || index.byId.size === 0 || !seasonCode) {
@@ -796,20 +808,17 @@ export function mergeCurrentSeasonDbItems(
   for (const row of index.byId.values()) {
     if (row.hidden) continue;
     if (!matchesAnimeSeasonYear(row, seasonCode, seasonYear)) continue;
+    if (isDubbedAnimeRecord(row)) continue;
     if (seenIds.has(row.id)) continue;
 
-    const dupTarget = (row.duplicateOfId ?? row.duplicate_of_id)?.trim() || null;
-    if (dupTarget && seenIds.has(dupTarget)) continue;
-    if (!dupTarget) {
-      if (typeof row.anilistId === "number" && row.anilistId > 0 && seenAnilistIds.has(row.anilistId)) {
-        continue;
-      }
-      if (typeof row.malId === "number" && row.malId > 0 && seenMalIds.has(row.malId)) {
-        continue;
-      }
-      if (typeof row.kitsuId === "number" && row.kitsuId > 0 && seenKitsuIds.has(row.kitsuId)) {
-        continue;
-      }
+    if (typeof row.anilistId === "number" && row.anilistId > 0 && seenAnilistIds.has(row.anilistId)) {
+      continue;
+    }
+    if (typeof row.malId === "number" && row.malId > 0 && seenMalIds.has(row.malId)) {
+      continue;
+    }
+    if (typeof row.kitsuId === "number" && row.kitsuId > 0 && seenKitsuIds.has(row.kitsuId)) {
+      continue;
     }
 
     const slim = dbCatalogRowToSlim(row);
