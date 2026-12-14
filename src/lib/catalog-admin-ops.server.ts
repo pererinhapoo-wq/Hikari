@@ -40,6 +40,14 @@ export const seasonItemSchema = z.object({
   position: z.number().int().min(0).optional().nullable(),
 });
 
+export const VALID_ADMIN_STATUSES = [
+  "FINISHED",
+  "RELEASING",
+  "NOT_YET_RELEASED",
+  "CANCELLED",
+  "HIATUS",
+] as const;
+
 export const animeAdminPostSchema = z.object({
   id: z.string().trim().min(1, "id é obrigatório").max(128, "id muito longo"),
   title: z.string().max(255).optional().nullable(),
@@ -52,7 +60,15 @@ export const animeAdminPostSchema = z.object({
   bannerExplicitlyEdited: z.boolean().optional(),
   synopsis: z.string().max(10000).optional().nullable(),
   format: z.string().max(32).optional().nullable(),
-  status: z.string().max(32).optional().nullable(),
+  status: z.union([
+    z.enum(VALID_ADMIN_STATUSES),
+    z.literal(""),
+    z.null(),
+  ]).optional().transform((val) => {
+    if (val === undefined) return undefined;
+    if (val === "" || val === null) return null;
+    return val;
+  }),
   episodesCount: z.number().int().min(0).optional().nullable(),
   year: z.number().int().min(1900).max(2100).optional().nullable(),
   season: z.string().max(32).optional().nullable(),

@@ -562,12 +562,35 @@ export async function executeGetHomeRecentlyAdded(options?: {
     now - cachedEntry.timestamp < HOME_RECENTLY_ADDED_CACHE_TTL_MS
   ) {
     if (!options?.sqlOverride) {
-      emitCacheDiagnostic({
-        domain: "home_recently_added",
-        event: "l1_hit",
-      });
-      return cachedEntry.data;
-    }
+      try {
+        const redisRead = await getRedisHomeRecentlyAddedWithFence(
+          options?.redisOverride,
+          activeSource,
+        );
+        if (redisRead.status === "hit" && redisRead.data) {
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: "l1_hit",
+          });
+          return cachedEntry.data;
+        }
+        if (redisRead.status === "miss") {
+          cachedHomeRecentlyAddedResultBySource.delete(activeSource);
+        } else {
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: "l1_hit",
+          });
+          return cachedEntry.data;
+        }
+      } catch {
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "l1_hit",
+        });
+        return cachedEntry.data;
+      }
+    } else {
     const visCtx = await resolveSafePublicVisibilityContext(
       options.sqlOverride,
       options.redisOverride,
@@ -589,6 +612,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       total: filtered.length,
     };
   }
+}
 
   const existingFlight = homeRecentlyAddedInFlightBySource.get(activeSource);
   if (existingFlight) {

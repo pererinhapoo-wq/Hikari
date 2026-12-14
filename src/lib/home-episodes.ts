@@ -467,12 +467,39 @@ export async function executeGetHomePublicEpisodes(options?: {
     cached.visEpoch === currentVisEpoch &&
     now - cached.timestamp < HOME_PUBLIC_EPISODES_CACHE_TTL_MS
   ) {
-    emitCacheDiagnostic({
-      domain: "home_episodes",
-      event: "l1_hit",
-      key: cacheKey,
-    });
-    return cached.data;
+    try {
+      const redisRead = await getRedisHomePublicEpisodesWithFence(
+        limit,
+        offset,
+        redisOverride,
+        activeSource,
+      );
+      if (redisRead.status === "hit" && redisRead.data) {
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "l1_hit",
+          key: cacheKey,
+        });
+        return cached.data;
+      }
+      if (redisRead.status === "miss") {
+        clientHomeEpisodesCache.delete(cacheKey);
+      } else {
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "l1_hit",
+          key: cacheKey,
+        });
+        return cached.data;
+      }
+    } catch {
+      emitCacheDiagnostic({
+        domain: "home_episodes",
+        event: "l1_hit",
+        key: cacheKey,
+      });
+      return cached.data;
+    }
   }
 
   const existingFlight = clientHomeEpisodesInFlight.get(cacheKey);

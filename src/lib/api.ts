@@ -8454,13 +8454,42 @@ export async function executeFetchAnimeDetail(
     if (!allowBlocked) {
       const localHit = inspectCache<Anime | null>(key, serverDetailL1Options);
       if (localHit.status === "fresh" && localHit.data) {
-        emitCacheDiagnostic({
-          domain: "anime_detail",
-          event: "l1_hit",
-          status: "l1_hit",
-          durationMs: performance.now() - startedAt,
-        });
-        return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+        try {
+          const preAliases = [id];
+          const redisRead = await getRedisAnimeDetailWithFence(
+            id,
+            preAliases,
+            redisOverride,
+          );
+          if (redisRead.status === "hit" && redisRead.detail) {
+            emitCacheDiagnostic({
+              domain: "anime_detail",
+              event: "l1_hit",
+              status: "l1_hit",
+              durationMs: performance.now() - startedAt,
+            });
+            return filterPublicAnimeDetail(redisRead.detail, initialVisCtx);
+          }
+          if (redisRead.status === "miss") {
+            domainCaches.get("detail")?.delete(key);
+          } else {
+            emitCacheDiagnostic({
+              domain: "anime_detail",
+              event: "l1_hit",
+              status: "l1_hit",
+              durationMs: performance.now() - startedAt,
+            });
+            return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+          }
+        } catch {
+          emitCacheDiagnostic({
+            domain: "anime_detail",
+            event: "l1_hit",
+            status: "l1_hit",
+            durationMs: performance.now() - startedAt,
+          });
+          return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+        }
       }
 
       let preAliases: string[] = [id];
@@ -8568,13 +8597,53 @@ export async function executeFetchAnimeDetail(
   if (!allowBlocked) {
     const localHit = inspectCache<Anime | null>(key, serverDetailL1Options);
     if (localHit.status === "fresh" && localHit.data) {
-      emitCacheDiagnostic({
-        domain: "anime_detail",
-        event: "l1_hit",
-        status: "l1_hit",
-        durationMs: performance.now() - startedAt,
-      });
-      return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+      try {
+        let preAliases = [id];
+        try {
+          const { resolveCatalogDetailAliasesForId } = await import(
+            "@/lib/catalog-server-overlay.server"
+          );
+          preAliases = await resolveCatalogDetailAliasesForId(id, {
+            visCtx: initialVisCtx,
+            redisOverride,
+          });
+        } catch {
+          preAliases = [id];
+        }
+        const redisRead = await getRedisAnimeDetailWithFence(
+          id,
+          preAliases,
+          redisOverride,
+        );
+        if (redisRead.status === "hit" && redisRead.detail) {
+          emitCacheDiagnostic({
+            domain: "anime_detail",
+            event: "l1_hit",
+            status: "l1_hit",
+            durationMs: performance.now() - startedAt,
+          });
+          return filterPublicAnimeDetail(redisRead.detail, initialVisCtx);
+        }
+        if (redisRead.status === "miss") {
+          domainCaches.get("detail")?.delete(key);
+        } else {
+          emitCacheDiagnostic({
+            domain: "anime_detail",
+            event: "l1_hit",
+            status: "l1_hit",
+            durationMs: performance.now() - startedAt,
+          });
+          return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+        }
+      } catch {
+        emitCacheDiagnostic({
+          domain: "anime_detail",
+          event: "l1_hit",
+          status: "l1_hit",
+          durationMs: performance.now() - startedAt,
+        });
+        return filterPublicAnimeDetail(localHit.data, initialVisCtx);
+      }
     }
   }
 

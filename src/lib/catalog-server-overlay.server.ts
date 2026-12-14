@@ -10,6 +10,7 @@ import {
   invalidateRedisCatalogSearch,
   normalizeCatalogSearchQuery,
   scheduleRedisBackgroundWrite,
+  type ConventionalRedisReadResult,
   type RedisEvalClient,
   type RedisInvalidationResult,
 } from "@/lib/redis";
@@ -37,6 +38,7 @@ import {
 } from "@/lib/anime-search-ranking";
 import {
   findCanonicalCatalogAnime,
+  inferIsDubbedFromTitles,
   resolveAnimeCandidateIdsFromDb,
   resolveAnimeRelatedEntitiesFromDb,
   getAllAliasIdsForCanonical,
@@ -140,6 +142,8 @@ let cachedCatalogIndex: {
   timestamp: number;
   visEpoch: number;
   source: CatalogReadSource;
+  gens: string[] | null;
+  redisCachedAt: number | null;
 } | null = null;
 const catalogIndexInFlightBySource = new Map<
   CatalogReadSource,
@@ -147,6 +151,32 @@ const catalogIndexInFlightBySource = new Map<
 >();
 let catalogIndexCacheEpoch = 0;
 const CATALOG_INDEX_TTL_MS = 3 * 60 * 1000; // 3 minutos
+
+function catalogIndexGensMatch(
+  a: string[] | null | undefined,
+  b: string[] | null | undefined,
+): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) {
+    return false;
+  }
+  return a.every((gen, idx) => gen === b[idx]);
+}
+
+function isValidCatalogIndexRedisPayload(
+  rows: unknown,
+): rows is DbCatalogAnimeRow[] {
+  return (
+    Array.isArray(rows) &&
+    rows.length > 0 &&
+    rows.every(
+      (r) =>
+        Boolean(r) &&
+        typeof r === "object" &&
+        typeof (r as DbCatalogAnimeRow).hasEpisode === "boolean" &&
+        "countryOfOrigin" in (r as Record<string, unknown>),
+    )
+  );
+}
 
 function buildCatalogIndexFromRows(rows: DbCatalogAnimeRow[]): CatalogIndex {
   const byId = new Map<string, DbCatalogAnimeRow>();
@@ -227,18 +257,107 @@ export async function loadCatalogIndex(options?: {
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
   const redisOverride = options?.redisOverride;
-  if (
+  const l1Snapshot =
     cachedCatalogIndex &&
     cachedCatalogIndex.source === activeSource &&
     cachedCatalogIndex.visEpoch === currentVisEpoch &&
     now - cachedCatalogIndex.timestamp < CATALOG_INDEX_TTL_MS
-  ) {
-    emitCacheDiagnostic({
-      domain: "catalog_index",
-      event: "l1_hit",
-      count: cachedCatalogIndex.data.byId.size,
-    });
-    return cachedCatalogIndex.data;
+      ? cachedCatalogIndex
+      : null;
+  const l1RequestEpoch = catalogIndexCacheEpoch;
+  const l1VisEpoch = currentVisEpoch;
+  let prefetchedRedisMiss: Extract<
+    ConventionalRedisReadResult<DbCatalogAnimeRow[]>,
+    { status: "miss" }
+  > | null = null;
+
+  if (l1Snapshot) {
+    const l1StartMs = performance.now();
+    try {
+      const redisRead = await getRedisCatalogIndexWithFence({
+        redisOverride,
+        sourceScope: activeSource,
+      });
+      const localEpochValid =
+        l1RequestEpoch === catalogIndexCacheEpoch &&
+        l1VisEpoch === getSharedPublicVisibilityEpoch();
+
+      if (localEpochValid) {
+        if (
+          redisRead.status === "hit" &&
+          isValidCatalogIndexRedisPayload(redisRead.data)
+        ) {
+          const sameGen = catalogIndexGensMatch(l1Snapshot.gens, redisRead.gens);
+          const sameEnvelope =
+            l1Snapshot.redisCachedAt !== null
+              ? l1Snapshot.redisCachedAt === redisRead.cachedAt
+              : redisRead.cachedAt <= l1Snapshot.timestamp;
+
+          if (sameGen && sameEnvelope) {
+            if (l1Snapshot.redisCachedAt === null && cachedCatalogIndex === l1Snapshot) {
+              l1Snapshot.redisCachedAt = redisRead.cachedAt;
+            }
+            emitCacheDiagnostic({
+              domain: "catalog_index",
+              event: "l1_hit",
+              count: l1Snapshot.data.byId.size,
+            });
+            return l1Snapshot.data;
+          }
+
+          const refreshedIndex = buildCatalogIndexFromRows(redisRead.data);
+          if (
+            l1RequestEpoch === catalogIndexCacheEpoch &&
+            l1VisEpoch === getSharedPublicVisibilityEpoch()
+          ) {
+            cachedCatalogIndex = {
+              data: refreshedIndex,
+              timestamp: Date.now(),
+              visEpoch: l1VisEpoch,
+              source: activeSource,
+              gens: [...redisRead.gens],
+              redisCachedAt: redisRead.cachedAt,
+            };
+          }
+          emitCacheDiagnostic({
+            domain: "catalog_index",
+            event: "l2_hit",
+            count: refreshedIndex.byId.size,
+            durationMs: performance.now() - l1StartMs,
+          });
+          return refreshedIndex;
+        }
+        if (redisRead.status === "hit") {
+          if (cachedCatalogIndex === l1Snapshot) {
+            cachedCatalogIndex = null;
+          }
+        } else if (redisRead.status === "miss") {
+          if (cachedCatalogIndex === l1Snapshot) {
+            cachedCatalogIndex = null;
+          }
+          prefetchedRedisMiss = redisRead;
+        } else {
+          emitCacheDiagnostic({
+            domain: "catalog_index",
+            event: "l1_hit",
+            count: l1Snapshot.data.byId.size,
+          });
+          return l1Snapshot.data;
+        }
+      }
+    } catch {
+      if (
+        l1RequestEpoch === catalogIndexCacheEpoch &&
+        l1VisEpoch === getSharedPublicVisibilityEpoch()
+      ) {
+        emitCacheDiagnostic({
+          domain: "catalog_index",
+          event: "l1_hit",
+          count: l1Snapshot.data.byId.size,
+        });
+        return l1Snapshot.data;
+      }
+    }
   }
 
   const existingFlight = catalogIndexInFlightBySource.get(activeSource);
@@ -247,23 +366,21 @@ export async function loadCatalogIndex(options?: {
   }
 
   const requestEpoch = catalogIndexCacheEpoch;
-  const visEpochBeforeRead = currentVisEpoch;
+  const visEpochBeforeRead = getSharedPublicVisibilityEpoch();
   let flightRef: Promise<CatalogIndex | null> | null = null;
 
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
     const startMs = performance.now();
     try {
-      const redisRead = await getRedisCatalogIndexWithFence({
-        redisOverride,
-        sourceScope: activeSource,
-      });
+      const redisRead =
+        prefetchedRedisMiss ??
+        (await getRedisCatalogIndexWithFence({
+          redisOverride,
+          sourceScope: activeSource,
+        }));
       if (
         redisRead.status === "hit" &&
-        Array.isArray(redisRead.data) &&
-        redisRead.data.length > 0 &&
-        redisRead.data.every(
-          (r) => typeof r.hasEpisode === "boolean" && "countryOfOrigin" in r,
-        )
+        isValidCatalogIndexRedisPayload(redisRead.data)
       ) {
         const index = buildCatalogIndexFromRows(redisRead.data);
         if (
@@ -275,6 +392,8 @@ export async function loadCatalogIndex(options?: {
             timestamp: Date.now(),
             visEpoch: visEpochBeforeRead,
             source: activeSource,
+            gens: [...redisRead.gens],
+            redisCachedAt: redisRead.cachedAt,
           };
         }
         emitCacheDiagnostic({
@@ -430,6 +549,8 @@ export async function loadCatalogIndex(options?: {
           timestamp: Date.now(),
           visEpoch: visEpochBeforeRead,
           source: activeSource,
+          gens: redisRead.status === "miss" ? [...redisRead.gens] : null,
+          redisCachedAt: null,
         };
       }
       emitCacheDiagnostic({
@@ -1042,7 +1163,42 @@ export async function buildLocalAnimeFromDb(
     }
 
     const sql = await getSql();
-    const candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+    let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
+    if (!candidateLookup.row) {
+      const refIds = extractOverlayExternalIds(animeId, null);
+      if (
+        refIds.strippedRequestedId !== refIds.cleanRequestedId ||
+        refIds.requestedMalId !== null ||
+        refIds.requestedKitsuId !== null
+      ) {
+        const extFallback = await findCanonicalCatalogAnime(sql, {
+          id: refIds.strippedRequestedId || animeId,
+          anilistId: refIds.requestedAnilistId,
+          malId: refIds.requestedMalId,
+          kitsuId: refIds.requestedKitsuId,
+          isDubbed: refIds.expectedDubbed,
+        });
+        if (extFallback.canonicalId && extFallback.row) {
+          const fallbackIds = new Set<string>([
+            animeId,
+            extFallback.canonicalId,
+            ...extFallback.aliasIds,
+          ]);
+          if (!rowIsDubbed(extFallback.row)) {
+            if (extFallback.row.anilistId) fallbackIds.add(String(extFallback.row.anilistId));
+            if (extFallback.row.malId) fallbackIds.add(String(extFallback.row.malId));
+            if (extFallback.row.kitsuId) fallbackIds.add(String(extFallback.row.kitsuId));
+          }
+          candidateLookup = {
+            canonicalId: extFallback.canonicalId,
+            candidateIds: Array.from(fallbackIds),
+            resolvedFromAliasId:
+              extFallback.canonicalId !== animeId ? animeId : undefined,
+            row: extFallback.row,
+          };
+        }
+      }
+    }
     let resolvedCanonicalId = candidateLookup.canonicalId || animeId;
     let resolvedFromAliasId = candidateLookup.resolvedFromAliasId;
     let knownAliasIds = candidateLookup.candidateIds;
@@ -1109,6 +1265,10 @@ export async function buildLocalAnimeFromDb(
     }
 
     if (!row) return null;
+
+    if (!includeBlocked && row.hidden) {
+      return null;
+    }
 
     if (
       visCtx &&
@@ -1357,6 +1517,7 @@ export async function buildLocalAnimeFromDb(
       resolvedFromAliasId: resolvedFromAliasId ?? (animeId !== row.id ? animeId : undefined),
       resolvedAliasIds: knownAliasIds,
       hasEpisode: episodeRows.length > 0,
+      ...(includeBlocked ? { hidden: Boolean(row.hidden) } : {}),
       ...(cleanLocalBanner
         ? {
             resolvedMobileBanner: {
@@ -1407,6 +1568,458 @@ export async function buildLocalAnimeFromDb(
   }
 }
 
+type OverlayExternalIdRefs = {
+  cleanRequestedId: string;
+  strippedRequestedId: string;
+  requestedAnilistId: number | null;
+  requestedMalId: number | null;
+  requestedKitsuId: number | null;
+  detailAnilistId: number | null;
+  detailMalId: number | null;
+  detailKitsuId: number | null;
+  expectedDubbed: boolean | null;
+};
+
+function toNullableOverlayInt(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? Math.trunc(value) : null;
+  }
+  if (typeof value === "bigint") {
+    return Number(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+  }
+  return null;
+}
+
+function toNullableOverlayString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function toOverlayBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const norm = value.trim().toLowerCase();
+    return norm === "1" || norm === "true" || norm === "t";
+  }
+  return false;
+}
+
+function parseOverlayGenres(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((item) => (typeof item === "string" ? item.trim() : ""))
+          .filter(Boolean);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function extractOverlayExternalIds(
+  requestedId: string,
+  detail?: Anime | null,
+): OverlayExternalIdRefs {
+  const cleanRequestedId = requestedId?.trim() ?? "";
+  const strippedRequestedId = cleanRequestedId.startsWith("anilist-")
+    ? cleanRequestedId.slice(8).trim()
+    : cleanRequestedId;
+
+  const requestedAnilistId = parsePositiveIntId(strippedRequestedId);
+  const requestedMalId = cleanRequestedId.startsWith("mal-")
+    ? parsePositiveIntId(cleanRequestedId.slice(4))
+    : null;
+  const requestedKitsuId = cleanRequestedId.startsWith("kitsu-")
+    ? parsePositiveIntId(cleanRequestedId.slice(6))
+    : null;
+
+  const detailId = detail?.id?.trim() ?? "";
+  const strippedDetailId = detailId.startsWith("anilist-")
+    ? detailId.slice(8).trim()
+    : detailId;
+  const detailAnilistId =
+    parsePositiveIntId(detail?.anilistId) ?? parsePositiveIntId(strippedDetailId);
+  const detailMalId =
+    parsePositiveIntId(detail?.malId) ??
+    (detailId.startsWith("mal-") ? parsePositiveIntId(detailId.slice(4)) : null);
+  const detailKitsuId =
+    parsePositiveIntId(detail?.kitsuId) ??
+    (detailId.startsWith("kitsu-") ? parsePositiveIntId(detailId.slice(6)) : null);
+
+  const expectedDubbed: boolean | null = detail
+    ? Boolean(
+        detail.isDubbed ||
+          isDubbedAnimeRecord({
+            id: detail.serverCatalogId || detail.id || cleanRequestedId,
+            titleRomaji: detail.titles?.romaji,
+            titleEnglish: detail.titles?.english,
+            titleNative: detail.titles?.native,
+            duplicateOfId: detail.duplicateOfId,
+          }),
+      )
+    : inferIsDubbedFromTitles({
+        id: cleanRequestedId,
+        requestedId: cleanRequestedId,
+      });
+
+  return {
+    cleanRequestedId,
+    strippedRequestedId,
+    requestedAnilistId,
+    requestedMalId,
+    requestedKitsuId,
+    detailAnilistId,
+    detailMalId,
+    detailKitsuId,
+    expectedDubbed,
+  };
+}
+
+function isCompatibleOverlayRow(
+  row: {
+    id: string;
+    title?: string | null;
+    titleRomaji?: string | null;
+    titleEnglish?: string | null;
+    titleNative?: string | null;
+    duplicate_of_id?: string | null;
+    duplicateOfId?: string | null;
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+  },
+  ref: OverlayExternalIdRefs,
+  matchedBy: "id" | "alias" | "external_id",
+): boolean {
+  if (matchedBy === "id" || matchedBy === "alias") {
+    return true;
+  }
+
+  if (
+    ref.expectedDubbed !== null &&
+    rowIsDubbed({
+      id: row.id,
+      title: row.title ?? "",
+      titleRomaji: row.titleRomaji ?? null,
+      titleEnglish: row.titleEnglish ?? null,
+      titleNative: row.titleNative ?? null,
+      duplicate_of_id: row.duplicate_of_id ?? row.duplicateOfId ?? null,
+    }) !== ref.expectedDubbed
+  ) {
+    return false;
+  }
+
+  const rowAni = parsePositiveIntId(row.anilistId);
+  const rowMal = parsePositiveIntId(row.malId);
+  const rowKitsu = parsePositiveIntId(row.kitsuId);
+
+  if (
+    ref.requestedAnilistId !== null &&
+    rowAni !== null &&
+    rowAni !== ref.requestedAnilistId
+  ) {
+    return false;
+  }
+  if (
+    ref.requestedMalId !== null &&
+    rowMal !== null &&
+    rowMal !== ref.requestedMalId
+  ) {
+    return false;
+  }
+  if (
+    ref.requestedKitsuId !== null &&
+    rowKitsu !== null &&
+    rowKitsu !== ref.requestedKitsuId
+  ) {
+    return false;
+  }
+
+  if (ref.detailAnilistId !== null && rowAni !== null && rowAni !== ref.detailAnilistId) {
+    return false;
+  }
+  if (ref.detailMalId !== null && rowMal !== null && rowMal !== ref.detailMalId) {
+    return false;
+  }
+  if (ref.detailKitsuId !== null && rowKitsu !== null && rowKitsu !== ref.detailKitsuId) {
+    return false;
+  }
+
+  return true;
+}
+
+async function fetchNeonCatalogAnimeRowById(
+  sql: Awaited<ReturnType<typeof getSql>>,
+  canonicalId: string,
+): Promise<DbCatalogAnimeRow | null> {
+  const buildSingleRowQuery = (includeOriginCols: boolean) => `SELECT
+       a."id",
+       a."title",
+       a."anilistId",
+       a."malId",
+       a."kitsuId",
+       a."titleRomaji",
+       a."titleEnglish",
+       a."titleNative",
+       a."cover",
+       a."banner",
+       a."synopsis",
+       a."format",
+       a."status",
+       a."episodesCount",
+       a."year",
+       a."season",
+       a."genres",
+       a."trailerId",
+       a."hidden",
+       a."score",
+       a."updatedAt",
+       ${
+         includeOriginCols
+           ? `a."country_of_origin" AS "countryOfOrigin",
+       a."duplicate_of_id" AS "duplicateOfId",`
+           : `NULL::text AS "countryOfOrigin",
+       NULL::text AS "duplicateOfId",`
+       }
+       EXISTS (
+         SELECT 1
+         FROM "catalog_episode" e
+         WHERE e."animeId" = a."id"
+           AND e."published" = true
+       ) AS "hasEpisode",
+       EXISTS (
+         SELECT 1
+         FROM "catalog_episode" e
+         LEFT JOIN "catalog_season" cs
+           ON cs."animeId" = e."animeId"
+          AND cs."number" = e."seasonNumber"
+         WHERE e."animeId" = a."id"
+           AND e."published" = true
+           AND ${buildEpisodeDubbedSqlCondition("e", "cs", "a")}
+       ) AS "hasDubbedEpisode"
+     FROM "catalog_anime" a
+     WHERE a."id" = $1
+       AND a."archived_at" IS NULL
+     LIMIT 1;`;
+
+  let rows: DbCatalogAnimeRow[];
+  try {
+    rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true), [canonicalId]);
+  } catch (err: unknown) {
+    if ((err as { code?: string } | null)?.code === "42703") {
+      rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(false), [canonicalId]);
+    } else {
+      throw err;
+    }
+  }
+  return rows[0] ?? null;
+}
+
+async function resolveNeonRowForDetailOverlay(
+  sql: Awaited<ReturnType<typeof getSql>>,
+  requestedId: string,
+  detail: Anime,
+): Promise<{ row: DbCatalogAnimeRow | null; aliasIds: string[] }> {
+  const ref = extractOverlayExternalIds(requestedId, detail);
+  const idCandidates = Array.from(
+    new Set([ref.cleanRequestedId, ref.strippedRequestedId].filter(Boolean)),
+  );
+  if (idCandidates.length === 0 && detail.id?.trim()) {
+    idCandidates.push(detail.id.trim());
+  }
+
+  const attemptPlans: Array<{
+    lookupId: string;
+    serverCatalogId?: string | null;
+    anilistId: number | null;
+    malId: number | null;
+    kitsuId: number | null;
+  }> = [];
+
+  for (const lookupId of idCandidates) {
+    attemptPlans.push({
+      lookupId,
+      serverCatalogId: detail.serverCatalogId,
+      anilistId: ref.requestedAnilistId,
+      malId: ref.requestedMalId,
+      kitsuId: ref.requestedKitsuId,
+    });
+  }
+
+  const hasSecondaryExt =
+    (ref.detailAnilistId !== null && ref.detailAnilistId !== ref.requestedAnilistId) ||
+    (ref.detailMalId !== null && ref.detailMalId !== ref.requestedMalId) ||
+    (ref.detailKitsuId !== null && ref.detailKitsuId !== ref.requestedKitsuId);
+
+  if (hasSecondaryExt) {
+    attemptPlans.push({
+      lookupId: idCandidates[0] ?? "",
+      serverCatalogId: detail.serverCatalogId,
+      anilistId: ref.requestedAnilistId ?? ref.detailAnilistId,
+      malId: ref.requestedMalId ?? ref.detailMalId,
+      kitsuId: ref.requestedKitsuId ?? ref.detailKitsuId,
+    });
+  }
+
+  for (const plan of attemptPlans) {
+    const candidate = await findCanonicalCatalogAnime(sql, {
+      id: plan.lookupId,
+      serverCatalogId: plan.serverCatalogId,
+      anilistId: plan.anilistId,
+      malId: plan.malId,
+      kitsuId: plan.kitsuId,
+      isDubbed: ref.expectedDubbed,
+    });
+    if (!candidate.canonicalId || !candidate.row || candidate.matchedBy === "title") {
+      continue;
+    }
+    const matchedKind: "id" | "alias" | "external_id" =
+      candidate.matchedBy === "id"
+        ? "id"
+        : candidate.matchedBy === "alias"
+          ? "alias"
+          : "external_id";
+    if (!isCompatibleOverlayRow(candidate.row, ref, matchedKind)) {
+      continue;
+    }
+    const fullRow = await fetchNeonCatalogAnimeRowById(sql, candidate.canonicalId);
+    if (fullRow) {
+      return {
+        row: fullRow,
+        aliasIds: candidate.aliasIds.filter((cid) => cid !== candidate.canonicalId),
+      };
+    }
+  }
+
+  return { row: null, aliasIds: [] };
+}
+
+async function resolveTursoRowForDetailOverlay(
+  requestedId: string,
+  detail: Anime,
+): Promise<{ row: DbCatalogAnimeRow | null; aliasIds: string[] }> {
+  const ref = extractOverlayExternalIds(requestedId, detail);
+  const { resolveTursoAnimeCandidateIds, buildTursoLocalAnimeById } = await import(
+    "@/lib/turso-catalog-read.server"
+  );
+
+  const lookupAttempts: Array<{ lookupId: string; allowAliasWithoutExtMatch: boolean }> = [];
+  const seenLookup = new Set<string>();
+  const pushAttempt = (idVal: string | null | undefined, allowAliasWithoutExtMatch: boolean) => {
+    const clean = idVal?.trim();
+    if (!clean || seenLookup.has(clean)) return;
+    seenLookup.add(clean);
+    lookupAttempts.push({ lookupId: clean, allowAliasWithoutExtMatch });
+  };
+
+  pushAttempt(ref.cleanRequestedId, !ref.requestedAnilistId && !ref.requestedMalId && !ref.requestedKitsuId);
+  if (ref.strippedRequestedId !== ref.cleanRequestedId) {
+    pushAttempt(ref.strippedRequestedId, false);
+  }
+  pushAttempt(detail.serverCatalogId, true);
+  pushAttempt(ref.detailAnilistId ? String(ref.detailAnilistId) : null, false);
+  pushAttempt(ref.detailMalId ? `mal-${ref.detailMalId}` : null, false);
+  pushAttempt(ref.detailKitsuId ? `kitsu-${ref.detailKitsuId}` : null, false);
+
+  for (const attempt of lookupAttempts) {
+    const candidateInfo = await resolveTursoAnimeCandidateIds(attempt.lookupId);
+    const rawRow = candidateInfo.row;
+    if (!rawRow || !candidateInfo.canonicalId) {
+      continue;
+    }
+
+    const rawId = typeof rawRow.id === "string" ? rawRow.id.trim() : String(rawRow.id ?? "").trim();
+    const matchedKind: "id" | "alias" | "external_id" =
+      rawId === attempt.lookupId
+        ? "id"
+        : attempt.allowAliasWithoutExtMatch && candidateInfo.resolvedFromAliasId
+          ? "alias"
+          : "external_id";
+
+    const normalizedIdentity = {
+      id: rawId,
+      title: typeof rawRow.title === "string" ? rawRow.title : "",
+      titleRomaji: toNullableOverlayString(rawRow.titleRomaji),
+      titleEnglish: toNullableOverlayString(rawRow.titleEnglish),
+      titleNative: toNullableOverlayString(rawRow.titleNative),
+      duplicateOfId: toNullableOverlayString(rawRow.duplicate_of_id),
+      duplicate_of_id: toNullableOverlayString(rawRow.duplicate_of_id),
+      anilistId: toNullableOverlayInt(rawRow.anilistId),
+      malId: toNullableOverlayInt(rawRow.malId),
+      kitsuId: toNullableOverlayInt(rawRow.kitsuId),
+    };
+
+    if (!isCompatibleOverlayRow(normalizedIdentity, ref, matchedKind)) {
+      continue;
+    }
+
+    const tursoLocal = await buildTursoLocalAnimeById(candidateInfo.canonicalId, {
+      includeBlocked: true,
+    });
+    const origin = normalizeCountryOfOrigin(toNullableOverlayString(rawRow.country_of_origin));
+    const duplicate = toNullableOverlayString(rawRow.duplicate_of_id);
+
+    const dbRow: DbCatalogAnimeRow = {
+      id: rawId,
+      title: typeof rawRow.title === "string" ? rawRow.title : "",
+      anilistId: normalizedIdentity.anilistId,
+      malId: normalizedIdentity.malId,
+      kitsuId: normalizedIdentity.kitsuId,
+      titleRomaji: normalizedIdentity.titleRomaji,
+      titleEnglish: normalizedIdentity.titleEnglish,
+      titleNative: normalizedIdentity.titleNative,
+      cover: toNullableOverlayString(rawRow.cover),
+      banner: toNullableOverlayString(rawRow.banner),
+      synopsis: toNullableOverlayString(rawRow.synopsis),
+      format: toNullableOverlayString(rawRow.format),
+      status: toNullableOverlayString(rawRow.status),
+      episodesCount: toNullableOverlayInt(rawRow.episodesCount),
+      year: toNullableOverlayInt(rawRow.year),
+      season: toNullableOverlayString(rawRow.season),
+      genres: parseOverlayGenres(rawRow.genres),
+      trailerId: toNullableOverlayString(rawRow.trailerId),
+      hidden: toOverlayBoolean(rawRow.hidden),
+      score: toNullableOverlayInt(rawRow.score),
+      updatedAt:
+        typeof rawRow.updatedAt === "string" || rawRow.updatedAt instanceof Date
+          ? rawRow.updatedAt
+          : null,
+      countryOfOrigin: origin,
+      duplicateOfId: duplicate,
+      country_of_origin: origin,
+      duplicate_of_id: duplicate,
+      hasEpisode: Boolean(tursoLocal?.hasEpisode),
+      hasDubbedEpisode: Boolean(tursoLocal?.isDubbed),
+    };
+
+    return {
+      row: dbRow,
+      aliasIds: candidateInfo.candidateIds.filter((cid) => cid !== candidateInfo.canonicalId),
+    };
+  }
+
+  return { row: null, aliasIds: [] };
+}
+
 export async function applyDbCatalogOverlayToDetail(
   detail: Anime | null,
   requestedId: string,
@@ -1444,9 +2057,45 @@ export async function applyDbCatalogOverlayToDetail(
       ? options.catalogIndex
       : await loadCatalogIndex({ redisOverride: options?.redisOverride });
   let match = index ? findMatchingRow(index, detail, requestedId) : undefined;
+  if (!includeBlocked && match?.hidden) {
+    match = undefined;
+  }
   let resolvedAliasIds: string[] = [];
 
-  if (!match && requestedId) {
+  if (!match && includeBlocked) {
+    const activeSource = getConfiguredCatalogReadSource();
+    if (activeSource === "turso") {
+      try {
+        const resolved = await resolveTursoRowForDetailOverlay(requestedId, detail);
+        if (resolved.row) {
+          match = resolved.row;
+          resolvedAliasIds = resolved.aliasIds;
+        }
+      } catch (tursoErr) {
+        if (!isTursoSchemaNotReadyError(tursoErr)) {
+          throw tursoErr;
+        }
+        logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
+        const sql = await getSql();
+        const resolved = await resolveNeonRowForDetailOverlay(sql, requestedId, detail);
+        if (resolved.row) {
+          match = resolved.row;
+          resolvedAliasIds = resolved.aliasIds;
+        }
+      }
+    } else {
+      try {
+        const sql = await getSql();
+        const resolved = await resolveNeonRowForDetailOverlay(sql, requestedId, detail);
+        if (resolved.row) {
+          match = resolved.row;
+          resolvedAliasIds = resolved.aliasIds;
+        }
+      } catch {
+        // fail-open
+      }
+    }
+  } else if (!match && requestedId) {
     const mappedCanonical = visCtx?.aliasToCanonicalId?.get(requestedId);
     if (mappedCanonical) {
       match = index?.byId.get(mappedCanonical);
@@ -1499,6 +2148,9 @@ export async function applyDbCatalogOverlayToDetail(
         }
       }
     }
+    if (!includeBlocked && match?.hidden) {
+      match = undefined;
+    }
   } else if (match) {
     if (visCtx) {
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
@@ -1533,7 +2185,11 @@ export async function applyDbCatalogOverlayToDetail(
   const mappedRecommendationsRaw = Array.isArray(detail.recommendations)
     ? sortByHasEpisodeFirst(
         detail.recommendations.map((rec) => {
-          const recMatch = index ? findMatchingRow(index, rec) : undefined;
+          const rawRecMatch = index ? findMatchingRow(index, rec) : undefined;
+          const recMatch =
+            rawRecMatch && (includeBlocked || !rawRecMatch.hidden)
+              ? rawRecMatch
+              : undefined;
           return recMatch
             ? mergeRowIntoSlim(rec, recMatch)
             : { ...rec, hasEpisode: false, isDubbed: false };
@@ -1567,6 +2223,7 @@ export async function applyDbCatalogOverlayToDetail(
   return {
     ...detail,
     ...mergedSlim,
+    ...(includeBlocked ? { hidden: Boolean(match.hidden) } : {}),
     serverCatalogId: match.id,
     resolvedFromAliasId:
       requestedId && requestedId !== match.id ? requestedId : undefined,
