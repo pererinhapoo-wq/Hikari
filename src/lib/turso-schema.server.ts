@@ -127,6 +127,7 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
         "episode_history" TEXT NOT NULL DEFAULT '[]',
         "country_of_origin" TEXT,
         "duplicate_of_id" TEXT,
+        "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1)),
         "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
       )`,
@@ -293,6 +294,13 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
       TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ai,
       TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_au,
       TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS.anime_alias_fts_ad,
+    ],
+  },
+  {
+    version: 6,
+    name: "0006_turso_catalog_show_in_recent",
+    statements: [
+      `ALTER TABLE "catalog_anime" ADD COLUMN "show_in_recent" INTEGER NOT NULL DEFAULT 1`,
     ],
   },
 ] as const;

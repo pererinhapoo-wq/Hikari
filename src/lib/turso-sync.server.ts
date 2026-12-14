@@ -941,6 +941,7 @@ const CATALOG_ANIME_COMPARE_FIELDS = [
   "episode_history",
   "country_of_origin",
   "duplicate_of_id",
+  "show_in_recent",
   "createdAt",
   "updatedAt",
 ] as const;
@@ -1055,6 +1056,7 @@ function normalizeCatalogAnimeRow(
     episode_history: normalizeJsonString(raw.episode_history, "[]"),
     country_of_origin: normalizeNullableString(raw.country_of_origin),
     duplicate_of_id: normalizeNullableString(raw.duplicate_of_id),
+    show_in_recent: normalizeBit(raw.show_in_recent, 1),
     createdAt: normalizeRequiredIsoTimestamp(raw.createdAt, fallbackIso),
     updatedAt: normalizeRequiredIsoTimestamp(raw.updatedAt, fallbackIso),
   };
@@ -1244,7 +1246,7 @@ async function prepareEntityBatch(
             `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
                     "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
                     "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "createdAt", "updatedAt"
+                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
              FROM "catalog_anime"
              WHERE ("updatedAt" > $1::timestamptz) OR ("updatedAt" = $1::timestamptz AND "id" > $2)
              ORDER BY "updatedAt" ASC, "id" ASC
@@ -1255,7 +1257,7 @@ async function prepareEntityBatch(
             `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
                     "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
                     "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "createdAt", "updatedAt"
+                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
              FROM "catalog_anime"
              ORDER BY "updatedAt" ASC, "id" ASC
              LIMIT $1`,
@@ -2941,7 +2943,7 @@ async function prepareReconcileDeleteBatch(params: {
     `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
             "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
             "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "createdAt", "updatedAt"
+            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
      FROM "catalog_anime"
      WHERE "id" = ANY($1::text[])`,
     [ids],

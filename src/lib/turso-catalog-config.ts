@@ -43,7 +43,7 @@ export type TursoSearchMode = "legacy" | "fts5_hybrid";
 export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
-export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 5;
+export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
   "catalog_anime",
