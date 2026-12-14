@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getSql, withTransaction, type Sql } from "@/lib/db";
-import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
+import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import {
@@ -136,6 +136,7 @@ export async function executeAdminUpsertCatalogAnime(
     cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
     del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
     token?: string;
+    withTransactionOverride?: typeof withTransaction;
   },
 ): Promise<{
   animeId: string;
@@ -195,7 +196,8 @@ export async function executeAdminUpsertCatalogAnime(
     manualFields.push("banner");
   }
 
-  const txResult = await withTransaction(async (tx) => {
+  const runTransaction = options?.withTransactionOverride ?? withTransaction;
+  const txResult = await runTransaction(async (tx) => {
     // 1. Resolver identidade canônica / reutilização segura de ID original em recadastro
     const reregResolution = await resolveReregistrationTargetId(tx, {
       requestedId: data.id,
@@ -743,23 +745,32 @@ export async function executeAdminUpsertCatalogAnime(
     data.kitsuId ? `kitsu-${data.kitsuId}` : null,
   ];
 
-  const epRes = await invalidateCatalogEpisodesCacheAsync(
-    canonicalSavedId,
-    data.id !== canonicalSavedId ? data.id : undefined,
-    ...invalidationExtraIds
-      .map((v) => (typeof v === "number" ? String(v) : v ?? undefined))
-      .filter((v): v is string => Boolean(v)),
-  );
+  const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
+    animeIds: [
+      canonicalSavedId,
+      data.id !== canonicalSavedId ? data.id : undefined,
+      ...invalidationExtraIds.map((v) =>
+        typeof v === "number" ? String(v) : v ?? undefined,
+      ),
+    ],
+    sourceScope: "neon",
+    redisOverride: options?.redisOverride,
+  });
   const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
     skipHeroAndTrending: true,
     redisOverride: options?.redisOverride,
+    sourceScope: "neon",
   });
   const recentRes = await invalidateHomeRecentlyAddedCacheAsync({
     redisOverride: options?.redisOverride,
+    sourceScope: "neon",
   });
 
-  invalidatePublicVisibilityCache();
-  const sitemapRes = await invalidateSitemapCacheAsync(options?.redisOverride);
+  invalidatePublicVisibilityCache({ sourceScope: "neon" });
+  const sitemapRes = await invalidateSitemapCacheAsync(
+    options?.redisOverride,
+    "neon",
+  );
 
   const baseInvalidation = await invalidateServerCatalogCachesAsync(
     canonicalSavedId,
@@ -770,6 +781,7 @@ export async function executeAdminUpsertCatalogAnime(
       extraIds: invalidationExtraIds,
     },
     options?.redisOverride,
+    { sourceScope: "neon" },
   );
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
@@ -827,14 +839,18 @@ export async function executeAdminUpsertCatalogAnime(
 
 export async function executeAdminArchiveCatalogAnime(
   animeId: string,
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+    withTransactionOverride?: typeof withTransaction;
+  },
 ): Promise<{
   found: boolean;
   targetId: string;
   allAliases: string[];
   cacheInvalidation?: CacheInvalidationReport;
 }> {
-  const archiveResult = await withTransaction(async (tx) => {
+  const runTransaction = options?.withTransactionOverride ?? withTransaction;
+  const archiveResult = await runTransaction(async (tx) => {
     const lookup = await findCanonicalCatalogAnime(tx, { id: animeId });
     let target = lookup.row;
 
@@ -1003,20 +1019,29 @@ export async function executeAdminArchiveCatalogAnime(
       ? `kitsu-${archiveResult.previousExternalIds.kitsuId}`
       : undefined,
   ];
-  const epRes = await invalidateCatalogEpisodesCacheAsync(...epInvalidationIds);
+  const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
+    animeIds: epInvalidationIds,
+    sourceScope: "neon",
+    redisOverride: options?.redisOverride,
+  });
   const homeEpRes = archiveResult.found
     ? await invalidateHomePublicEpisodesCacheAsync({
         skipHeroAndTrending: true,
         redisOverride: options?.redisOverride,
+        sourceScope: "neon",
       })
     : undefined;
   const recentRes = archiveResult.found
     ? await invalidateHomeRecentlyAddedCacheAsync({
         redisOverride: options?.redisOverride,
+        sourceScope: "neon",
       })
     : undefined;
-  invalidatePublicVisibilityCache();
-  const sitemapRes = await invalidateSitemapCacheAsync(options?.redisOverride);
+  invalidatePublicVisibilityCache({ sourceScope: "neon" });
+  const sitemapRes = await invalidateSitemapCacheAsync(
+    options?.redisOverride,
+    "neon",
+  );
 
   const baseInvalidation = await invalidateServerCatalogCachesAsync(
     archiveResult.targetId,
@@ -1027,6 +1052,7 @@ export async function executeAdminArchiveCatalogAnime(
       extraIds: archiveResult.allAliases,
     },
     options?.redisOverride,
+    { sourceScope: "neon" },
   );
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },

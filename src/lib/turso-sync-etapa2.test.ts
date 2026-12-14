@@ -1221,8 +1221,8 @@ describe("Etapa 2 — Robustez da Sincronização Turso e Reconciliação de Min
     assert.equal(store.has(neonKeyA), true);
     assert.equal(store.has(homeNeonKey), true);
     assert.ok(
-      Number(store.get(tursoGenA)) >= 3,
-      "Pre-write fence + pós-commit invalidation devem avançar o gen key do anime alterado",
+      Number(store.get(tursoGenA)) >= 2,
+      "Invalidação pós-commit confirmada no Turso deve avançar o gen key do anime alterado",
     );
     assert.equal(store.get(tursoGenB), "1");
 

@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql, withTransaction } from "@/lib/db";
-import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
+import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
 import {
@@ -17,12 +17,111 @@ import {
   parseEpisodeHistoryArray,
 } from "@/lib/anime-identity";
 
-import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
+import {
+  getConfiguredCatalogReadSource,
+  isTursoCatalogSyncEnabled,
+  type CatalogFeatureFlagEnv,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
+import type { RedisEvalClient } from "@/lib/redis";
+import type { TriggerReliableTursoSyncResult } from "@/lib/turso-sync.server";
 
 export interface CatalogAnimeAdminDeps {
   assertSameSite?: () => void;
   requireAdmin?: typeof requireAdminUser;
   triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
+  envOverride?: CatalogFeatureFlagEnv;
+  executeUpsert?: typeof executeAdminUpsertCatalogAnime;
+  executeArchive?: typeof executeAdminArchiveCatalogAnime;
+  redisOverride?: RedisEvalClient | null;
+  withTransactionOverride?: typeof withTransaction;
+  getSqlOverride?: typeof getSql;
+}
+
+export interface AdminTursoSyncSummary {
+  neonCommitted: true;
+  readSource: CatalogReadSource;
+  syncEnabled: boolean;
+  triggered: boolean;
+  mode: TriggerReliableTursoSyncResult["mode"] | "not_applicable";
+  synced: boolean;
+  tursoSynced: boolean;
+  confirmed: boolean;
+  cacheInvalidated: boolean;
+  recoveryPending: boolean;
+  staleReadRisk: boolean;
+  reason?: string;
+  changedAnimeIds?: string[];
+  failedDomains?: string[];
+}
+
+function buildAdminTursoSyncSummary(
+  syncOutcome: TriggerReliableTursoSyncResult | undefined,
+  envOverride?: CatalogFeatureFlagEnv,
+): AdminTursoSyncSummary {
+  const readSource =
+    syncOutcome?.readSource ?? getConfiguredCatalogReadSource(envOverride);
+  const syncEnabled =
+    syncOutcome?.syncEnabled ?? isTursoCatalogSyncEnabled(envOverride);
+
+  if (!syncOutcome) {
+    return {
+      neonCommitted: true,
+      readSource,
+      syncEnabled,
+      triggered: false,
+      mode: syncEnabled ? "not_applicable" : "disabled",
+      synced: false,
+      tursoSynced: false,
+      confirmed: false,
+      cacheInvalidated: false,
+      recoveryPending: false,
+      staleReadRisk: readSource === "turso",
+      reason: syncEnabled ? "no_changes_to_propagate" : "sync_disabled",
+    };
+  }
+
+  const confirmed =
+    typeof syncOutcome.confirmed === "boolean"
+      ? syncOutcome.confirmed
+      : syncOutcome.mode === "awaited" &&
+        Boolean(syncOutcome.result?.ok) &&
+        !syncOutcome.result?.blocked &&
+        !syncOutcome.result?.hasMorePending &&
+        syncOutcome.result?.cacheInvalidation?.ok !== false;
+
+  const synced =
+    typeof syncOutcome.synced === "boolean" ? syncOutcome.synced : confirmed;
+  const cacheInvalidated =
+    typeof syncOutcome.cacheInvalidated === "boolean"
+      ? syncOutcome.cacheInvalidated
+      : Boolean(syncOutcome.result?.cacheInvalidation?.ok);
+  const recoveryPending = Boolean(syncOutcome.recoveryPending);
+  const staleReadRisk =
+    typeof syncOutcome.staleReadRisk === "boolean"
+      ? syncOutcome.staleReadRisk
+      : !confirmed && readSource === "turso";
+
+  return {
+    neonCommitted: true,
+    readSource,
+    syncEnabled,
+    triggered: syncOutcome.triggered,
+    mode: syncOutcome.mode,
+    synced,
+    tursoSynced: confirmed,
+    confirmed,
+    cacheInvalidated,
+    recoveryPending,
+    staleReadRisk,
+    ...(syncOutcome.reason ? { reason: syncOutcome.reason } : {}),
+    ...(syncOutcome.result?.changedAnimeIds?.length
+      ? { changedAnimeIds: syncOutcome.result.changedAnimeIds }
+      : {}),
+    ...(syncOutcome.result?.cacheInvalidation?.failedDomains?.length
+      ? { failedDomains: syncOutcome.result.cacheInvalidation.failedDomains }
+      : {}),
+  };
 }
 
 export async function handlePostCatalogAnime(
@@ -61,23 +160,39 @@ export async function handlePostCatalogAnime(
       );
     }
 
-    const result = await executeAdminUpsertCatalogAnime(data);
+    const result = await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
+      data,
+      {
+        ...(deps?.redisOverride !== undefined
+          ? { redisOverride: deps.redisOverride }
+          : {}),
+        ...(deps?.withTransactionOverride
+          ? { withTransactionOverride: deps.withTransactionOverride }
+          : {}),
+      },
+    );
 
+    const syncEnabled = isTursoCatalogSyncEnabled(deps?.envOverride);
     const triggerSync =
       deps?.triggerTursoSync ??
-      (isTursoCatalogSyncEnabled()
+      (syncEnabled
         ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
         : undefined);
-    if (triggerSync) {
-      await triggerSync({
-        trigger: "admin_anime_post",
-        request,
-        animeIds: [result.animeId, data.id, ...(result.aliases ?? [])],
-      });
-    }
+    const syncOutcome = triggerSync
+      ? await triggerSync({
+          trigger: "admin_anime_post",
+          request,
+          animeIds: [result.animeId, data.id, ...(result.aliases ?? [])],
+          syncOptions: deps?.envOverride
+            ? { envOverride: deps.envOverride }
+            : undefined,
+        })
+      : undefined;
+    const tursoSync = buildAdminTursoSyncSummary(syncOutcome, deps?.envOverride);
 
     return Response.json({
       ok: true,
+      neonCommitted: true,
       animeId: result.animeId,
       reusedOriginalId: result.reusedOriginalId,
       matchedBy: result.matchedBy,
@@ -86,6 +201,7 @@ export async function handlePostCatalogAnime(
       banner: result.banner,
       updatedAt: result.updatedAt,
       cacheInvalidation: result.cacheInvalidation,
+      tursoSync,
       adminId,
     });
   } catch (err) {
@@ -147,11 +263,11 @@ export async function handleDeleteCatalogAnime(
     }
 
     if (seasonNumber !== null) {
-      const sql = await getSql();
+      const sql = await (deps?.getSqlOverride ?? getSql)();
       const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
       const resolvedAnimeId = lookup.canonicalId ?? animeId;
 
-      const seasonResult = await withTransaction(async (tx) => {
+      const seasonResult = await (deps?.withTransactionOverride ?? withTransaction)(async (tx) => {
         const seasonEpRows = await tx.query<{
           id: string;
           seasonNumber: number | null;
@@ -236,21 +352,34 @@ export async function handleDeleteCatalogAnime(
       if (lookup.row?.malId) seasonAliases.add(`mal-${lookup.row.malId}`);
       if (lookup.row?.kitsuId) seasonAliases.add(`kitsu-${lookup.row.kitsuId}`);
 
-      const epRes = await invalidateCatalogEpisodesCacheAsync(...Array.from(seasonAliases));
+      const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
+        animeIds: Array.from(seasonAliases),
+        sourceScope: "neon",
+        redisOverride: deps?.redisOverride,
+      });
       const homeEpRes =
         seasonResult.sRes.length > 0 || seasonResult.epRes.length > 0
-          ? await invalidateHomePublicEpisodesCacheAsync()
+          ? await invalidateHomePublicEpisodesCacheAsync({
+              redisOverride: deps?.redisOverride,
+              sourceScope: "neon",
+            })
           : undefined;
       const recentRes =
         seasonResult.sRes.length > 0 || seasonResult.epRes.length > 0
-          ? await invalidateHomeRecentlyAddedCacheAsync()
+          ? await invalidateHomeRecentlyAddedCacheAsync({
+              redisOverride: deps?.redisOverride,
+              sourceScope: "neon",
+            })
           : undefined;
       const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
       const {
         invalidateSelectiveCatalogCachesAsync,
         mergeCacheInvalidationReports,
       } = await import("@/lib/api");
-      const sitemapRes = await invalidateSitemapCacheAsync();
+      const sitemapRes = await invalidateSitemapCacheAsync(
+        deps?.redisOverride,
+        "neon",
+      );
       const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
         "episodes",
         resolvedAnimeId,
@@ -260,6 +389,8 @@ export async function handleDeleteCatalogAnime(
           kitsuId: lookup.row?.kitsuId,
           extraIds: Array.from(seasonAliases),
         },
+        deps?.redisOverride,
+        { sourceScope: "neon" },
       );
       const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
         { domain: "catalog_episodes", result: epRes },
@@ -268,14 +399,15 @@ export async function handleDeleteCatalogAnime(
         { domain: "sitemap", result: sitemapRes },
       ]);
 
+      let seasonSyncOutcome: TriggerReliableTursoSyncResult | undefined;
       if (seasonResult.sRes.length > 0 || seasonResult.epRes.length > 0) {
         const triggerSync =
           deps?.triggerTursoSync ??
-          (isTursoCatalogSyncEnabled()
+          (isTursoCatalogSyncEnabled(deps?.envOverride)
             ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
             : undefined);
         if (triggerSync) {
-          await triggerSync({
+          seasonSyncOutcome = await triggerSync({
             trigger: "admin_anime_season_delete",
             request,
             animeIds: Array.from(seasonAliases),
@@ -284,46 +416,75 @@ export async function handleDeleteCatalogAnime(
               seasonResult.sRes.length > 0
                 ? [{ animeId: resolvedAnimeId, seasonNumber }]
                 : undefined,
+            syncOptions: deps?.envOverride
+              ? { envOverride: deps.envOverride }
+              : undefined,
           });
         }
       }
+      const tursoSync = buildAdminTursoSyncSummary(
+        seasonSyncOutcome,
+        deps?.envOverride,
+      );
 
       return Response.json({
         ok: true,
+        neonCommitted: true,
         animeId: resolvedAnimeId,
         seasonNumber,
         found: seasonResult.sRes.length > 0,
         deletedEpisodesCount: seasonResult.epRes.length,
         cacheInvalidation,
+        tursoSync,
         adminId,
       });
     }
 
     // Exclusão lógica / arquivamento seguro do anime (sem perder referências de usuários nem histórico de episódios)
-    const archiveResult = await executeAdminArchiveCatalogAnime(animeId);
+    const archiveResult = await (deps?.executeArchive ?? executeAdminArchiveCatalogAnime)(
+      animeId,
+      {
+        ...(deps?.redisOverride !== undefined
+          ? { redisOverride: deps.redisOverride }
+          : {}),
+        ...(deps?.withTransactionOverride
+          ? { withTransactionOverride: deps.withTransactionOverride }
+          : {}),
+      },
+    );
 
+    let archiveSyncOutcome: TriggerReliableTursoSyncResult | undefined;
     if (archiveResult.found) {
       const triggerSync =
         deps?.triggerTursoSync ??
-        (isTursoCatalogSyncEnabled()
+        (isTursoCatalogSyncEnabled(deps?.envOverride)
           ? (await import("@/lib/turso-sync.server")).triggerReliableTursoCatalogSync
           : undefined);
       if (triggerSync) {
-        await triggerSync({
+        archiveSyncOutcome = await triggerSync({
           trigger: "admin_anime_archive",
           request,
           animeIds: [archiveResult.targetId, animeId],
+          syncOptions: deps?.envOverride
+            ? { envOverride: deps.envOverride }
+            : undefined,
         });
       }
     }
+    const tursoSync = buildAdminTursoSyncSummary(
+      archiveSyncOutcome,
+      deps?.envOverride,
+    );
 
     return Response.json({
       ok: true,
+      neonCommitted: true,
       deletedId: archiveResult.targetId,
       requestedId: animeId,
       found: archiveResult.found,
       archived: archiveResult.found,
       cacheInvalidation: archiveResult.cacheInvalidation,
+      tursoSync,
       adminId,
     });
   } catch (err) {

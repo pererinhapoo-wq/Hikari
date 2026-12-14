@@ -158,6 +158,8 @@ export interface TursoSyncDeleteHints {
 
 export interface TursoSyncPendingRecoveryState {
   pending: true;
+  markerId?: string;
+  seq?: number;
   trigger: string;
   reason: string;
   animeIds: string[];
@@ -459,6 +461,8 @@ function mergeSeasonRefsLimited(
   return Array.from(map.values());
 }
 
+let pendingRecoverySeqCounter = 0;
+
 export async function readTursoSyncPendingRecovery(
   redis?: TursoSyncRedisLike | null,
 ): Promise<TursoSyncPendingRecoveryState | null> {
@@ -474,6 +478,12 @@ export async function readTursoSyncPendingRecovery(
     if (!parsed || parsed.pending !== true) return null;
     return {
       pending: true,
+      ...(typeof parsed.markerId === "string" && parsed.markerId
+        ? { markerId: parsed.markerId }
+        : {}),
+      ...(typeof parsed.seq === "number" && Number.isFinite(parsed.seq)
+        ? { seq: parsed.seq }
+        : {}),
       trigger: typeof parsed.trigger === "string" ? parsed.trigger : "unknown",
       reason: typeof parsed.reason === "string" ? parsed.reason : "unknown",
       animeIds: Array.isArray(parsed.animeIds)
@@ -537,8 +547,11 @@ export async function markTursoSyncPendingRecovery(
     const sanitizedErrors = (params.errors ?? [])
       .map((e) => sanitizeSyncError(e, params.envOverride))
       .filter(Boolean);
+    pendingRecoverySeqCounter += 1;
     const nextState: TursoSyncPendingRecoveryState = {
       pending: true,
+      markerId: randomUUID(),
+      seq: pendingRecoverySeqCounter,
       trigger: params.trigger || existing?.trigger || "unknown",
       reason: params.reason || existing?.reason || "unknown",
       animeIds: appendUniqueLimitedStrings(existing?.animeIds, params.animeIds),
@@ -577,6 +590,7 @@ export async function markTursoSyncPendingRecovery(
 export async function clearTursoSyncPendingRecoveryIfUnchanged(
   redis: TursoSyncRedisLike | null | undefined,
   runStartedAtIso: string,
+  options?: { baselineMarkerId?: string; baselineSeq?: number },
 ): Promise<boolean> {
   const client = resolveSyncRedisClient(redis);
   if (!client) return false;
@@ -585,6 +599,25 @@ export async function clearTursoSyncPendingRecoveryIfUnchanged(
     if (!existing) return true;
     const markerMs = Date.parse(existing.recordedAt);
     const runStartMs = Date.parse(runStartedAtIso);
+
+    if (
+      typeof options?.baselineSeq === "number" &&
+      typeof existing.seq === "number" &&
+      existing.seq > options.baselineSeq
+    ) {
+      return false;
+    }
+
+    if (
+      options?.baselineMarkerId &&
+      existing.markerId &&
+      existing.markerId !== options.baselineMarkerId &&
+      (!(Number.isFinite(markerMs) && Number.isFinite(runStartMs)) ||
+        markerMs >= runStartMs)
+    ) {
+      return false;
+    }
+
     if (
       Number.isFinite(markerMs) &&
       Number.isFinite(runStartMs) &&
@@ -3103,125 +3136,6 @@ export function isTransientSyncError(err: unknown): boolean {
   );
 }
 
-async function applyTursoPreWriteFenceForBatch(params: {
-  animeIds: string[];
-  detailExtraIds?: string[];
-  animeDomainChanged: boolean;
-  episodeDomainChanged: boolean;
-  allowExecutionForTest?: boolean;
-  cacheInvalidationRedisOverride?: RedisEvalClient | null;
-  envOverride?: TursoCatalogEnvInput;
-}): Promise<void> {
-  const uniqueAnimeIds = Array.from(
-    new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
-  );
-  const uniqueDetailIds = Array.from(
-    new Set(
-      [...uniqueAnimeIds, ...(params.detailExtraIds ?? []).map((id) => id.trim())].filter(
-        Boolean,
-      ),
-    ),
-  );
-  try {
-    const [catalogEpisodesMod, homeEpMod, recentMod, trendingMod, heroMod] =
-      await Promise.all([
-        import("@/lib/catalog-episodes"),
-        import("@/lib/home-episodes"),
-        import("@/lib/home-recently-added.server"),
-        import("@/lib/home-trending.server"),
-        import("@/lib/home-hero.server"),
-      ]);
-    catalogEpisodesMod.invalidateCatalogEpisodesLocalCacheForScope(
-      "turso",
-      ...uniqueAnimeIds,
-    );
-    catalogEpisodesMod.invalidatePublicCatalogEpisodesLocalCacheForScope("turso");
-    homeEpMod.invalidateHomePublicEpisodesLocalCache({ sourceScope: "turso" });
-    recentMod.invalidateHomeRecentlyAddedLocalCache({ sourceScope: "turso" });
-    trendingMod.invalidateHomeTrendingLocalCache({ sourceScope: "turso" });
-    heroMod.invalidateHomeHeroLocalCache({ sourceScope: "turso" });
-
-    if (params.animeDomainChanged) {
-      const [overlayMod, visMod, seoMod] = await Promise.all([
-        import("@/lib/catalog-server-overlay.server"),
-        import("@/lib/public-visibility-server"),
-        import("@/lib/seo"),
-      ]);
-      overlayMod.invalidateCatalogIndex({ sourceScope: "turso" });
-      visMod.invalidatePublicVisibilityCache({ sourceScope: "turso" });
-      seoMod.invalidateSitemapCache();
-    }
-
-    if (!params.allowExecutionForTest || params.cacheInvalidationRedisOverride) {
-      const redisOverride = params.cacheInvalidationRedisOverride;
-      const {
-        invalidateRedisCatalogEpisodes,
-        invalidateRedisPublicCatalogEpisodes,
-        invalidateRedisHomePublicEpisodes,
-        invalidateRedisHomeRecentlyAdded,
-        invalidateRedisHomeTrending,
-        invalidateRedisHeroBannerPool,
-        invalidateRedisPublicPaginatedEpisodes,
-        invalidateRedisPublicCatalogAnimeOptions,
-        invalidateRedisAnimeDetail,
-        invalidateRedisCatalogIndex,
-        invalidateRedisBrowse,
-        invalidateRedisPublicSearch,
-        invalidateRedisPublicVisibility,
-        invalidateRedisSitemap,
-      } = await import("@/lib/redis");
-
-      const fenceTasks: Promise<unknown>[] = [];
-      for (const animeId of uniqueAnimeIds) {
-        fenceTasks.push(
-          invalidateRedisCatalogEpisodes(animeId, redisOverride, "turso"),
-        );
-      }
-      if (params.episodeDomainChanged || uniqueAnimeIds.length > 0) {
-        fenceTasks.push(
-          invalidateRedisPublicCatalogEpisodes(redisOverride, "turso"),
-          invalidateRedisHomePublicEpisodes(redisOverride, "turso"),
-          invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
-          invalidateRedisHomeTrending(redisOverride, "turso"),
-          invalidateRedisHeroBannerPool(redisOverride, "turso"),
-          invalidateRedisPublicPaginatedEpisodes(redisOverride, "turso"),
-          invalidateRedisPublicCatalogAnimeOptions(redisOverride, "turso"),
-        );
-      }
-      if (params.animeDomainChanged) {
-        if (uniqueDetailIds.length > 0) {
-          fenceTasks.push(
-            invalidateRedisAnimeDetail(
-              uniqueDetailIds[0],
-              { extraIds: uniqueDetailIds.slice(1) },
-              redisOverride,
-              "turso",
-            ),
-          );
-        }
-        fenceTasks.push(
-          invalidateRedisCatalogIndex(redisOverride, "turso"),
-          invalidateRedisBrowse(redisOverride, "turso"),
-          invalidateRedisPublicSearch(redisOverride, "turso"),
-          invalidateRedisPublicVisibility(redisOverride, "turso"),
-          invalidateRedisSitemap(redisOverride, "turso"),
-        );
-      }
-      await Promise.allSettled(fenceTasks);
-    }
-  } catch (err) {
-    emitTursoSyncLog(
-      "warn",
-      "turso_pre_write_fence_error",
-      {
-        error: sanitizeSyncError(err, params.envOverride),
-        animeCount: uniqueAnimeIds.length,
-      },
-      params.envOverride,
-    );
-  }
-}
-
 export async function invalidateTursoCachesForSync(params: {
   animeIds: string[];
   detailExtraIds?: string[];
@@ -3250,12 +3164,29 @@ export async function invalidateTursoCachesForSync(params: {
   const redisOverride = params.cacheInvalidationRedisOverride;
   const includeAnimeDomains =
     params.animeDomainChanged || (params.deletedCount ?? 0) > 0;
+  const activeReadSource = getConfiguredCatalogReadSource(params.envOverride);
 
   type ScopedTask = {
     domain: string;
     run: () => Promise<{ ok?: boolean; error?: string } | unknown>;
   };
   const tasks: ScopedTask[] = [];
+
+  tasks.push({
+    domain: "api_local_l1",
+    run: async () => {
+      const apiMod = await import("@/lib/api");
+      apiMod.invalidateApiLocalDomainCachesForScope(
+        "turso",
+        uniqueDetailIds[0],
+        uniqueDetailIds.length > 1
+          ? { extraIds: uniqueDetailIds.slice(1) }
+          : undefined,
+        activeReadSource,
+      );
+      return { ok: true };
+    },
+  });
 
   if (uniqueAnimeIds.length > 0) {
     tasks.push({
@@ -3404,6 +3335,14 @@ export async function invalidateTursoCachesForSync(params: {
         },
       },
       {
+        domain: "catalog_search",
+        run: async () => {
+          if (!shouldRunRedis) return { ok: true, skipped: true };
+          const { invalidateRedisCatalogSearch } = await import("@/lib/redis");
+          return invalidateRedisCatalogSearch(undefined, redisOverride, "turso");
+        },
+      },
+      {
         domain: "browse",
         run: async () => {
           if (!shouldRunRedis) return { ok: true, skipped: true };
@@ -3437,11 +3376,14 @@ export async function invalidateTursoCachesForSync(params: {
         domain: "sitemap",
         run: async () => {
           const seoMod = await import("@/lib/seo");
-          if (!shouldRunRedis) {
+          if (activeReadSource === "turso") {
             seoMod.invalidateSitemapCache();
+          }
+          if (!shouldRunRedis) {
             return { ok: true, skipped: true };
           }
-          return seoMod.invalidateSitemapCacheAsync(redisOverride, "turso");
+          const { invalidateRedisSitemap } = await import("@/lib/redis");
+          return invalidateRedisSitemap(redisOverride, "turso");
         },
       },
     );
@@ -3840,31 +3782,84 @@ export async function syncCatalogNeonToTurso(
   let nextResumeEntity: TursoSyncEntity | null = null;
   let budgetExhausted = false;
 
-  const buildLockLostResult = (
+  const changedAnimeIds = new Set<string>(
+    (options?.deleteHints?.animeIds ?? [])
+      .map((id) => id.trim())
+      .filter(Boolean),
+  );
+  const changedDetailExtraIds = new Set<string>();
+  let animeDomainChanged = false;
+  let episodeDomainChanged = false;
+  let cacheInvalidationReport: TursoSyncCacheInvalidationReport | undefined;
+
+  const invalidateCommittedTursoCachesIfNeeded = async (): Promise<void> => {
+    if (cacheInvalidationReport || inserted + updated + deleted <= 0) {
+      return;
+    }
+    const changedAnimeIdsList = Array.from(changedAnimeIds);
+    const changedDetailExtraIdsList = Array.from(changedDetailExtraIds);
+    cacheInvalidationReport = await invalidateTursoCachesForSync({
+      animeIds: changedAnimeIdsList,
+      detailExtraIds: changedDetailExtraIdsList,
+      animeDomainChanged,
+      episodeDomainChanged,
+      deletedCount: deleted,
+      allowExecutionForTest: options?.allowExecutionForTest,
+      cacheInvalidationRedisOverride: options?.cacheInvalidationRedisOverride,
+      envOverride: options?.envOverride,
+    });
+    if (
+      !cacheInvalidationReport.ok &&
+      (!options?.allowExecutionForTest ||
+        Boolean(options?.cacheInvalidationRedisOverride))
+    ) {
+      await markTursoSyncPendingRecovery(redis, {
+        trigger: "post_sync_cache_invalidation",
+        reason: "cache_invalidation_failed",
+        animeIds: changedAnimeIdsList,
+        failedDomains: cacheInvalidationReport.failedDomains,
+        errors: cacheInvalidationReport.errors,
+        nowIso: new Date(now()).toISOString(),
+        envOverride: options?.envOverride,
+      });
+    }
+  };
+
+  const buildLockLostResult = async (
     resumeEntity: TursoSyncEntity,
-  ): TursoSyncRunResult => ({
-    ok: false,
-    blocked: false,
-    reason: "lock_lost",
-    lockAcquired: true,
-    lockRenewals: lockSession.renewals,
-    lockLost: true,
-    batchesProcessed,
-    inserted,
-    updated,
-    deleted,
-    skipped,
-    failed,
-    reconcileBatchesProcessed,
-    transientRetries,
-    hasMorePending: true,
-    nextResumeEntity: resumeEntity,
-    conservativePresetApplied,
-    entities: entitiesMap,
-    errors,
-    startedAt,
-    finishedAt: new Date(now()).toISOString(),
-  });
+  ): Promise<TursoSyncRunResult> => {
+    await invalidateCommittedTursoCachesIfNeeded();
+    const changedAnimeIdsList = Array.from(changedAnimeIds);
+    return {
+      ok: false,
+      blocked: false,
+      reason: "lock_lost",
+      lockAcquired: true,
+      lockRenewals: lockSession.renewals,
+      lockLost: true,
+      batchesProcessed,
+      inserted,
+      updated,
+      deleted,
+      skipped,
+      failed,
+      reconcileBatchesProcessed,
+      transientRetries,
+      hasMorePending: true,
+      nextResumeEntity: resumeEntity,
+      conservativePresetApplied,
+      ...(changedAnimeIdsList.length > 0
+        ? { changedAnimeIds: changedAnimeIdsList }
+        : {}),
+      ...(cacheInvalidationReport
+        ? { cacheInvalidation: cacheInvalidationReport }
+        : {}),
+      entities: entitiesMap,
+      errors,
+      startedAt,
+      finishedAt: new Date(now()).toISOString(),
+    };
+  };
 
   try {
     const activeSearchMode = getConfiguredTursoSearchMode(options?.envOverride);
@@ -3912,15 +3907,6 @@ export async function syncCatalogNeonToTurso(
 
     let totalBatchesThisRun = 0;
     const fullScannedInPhase1 = new Set<TursoSyncEntity>();
-    const changedAnimeIds = new Set<string>(
-      (options?.deleteHints?.animeIds ?? [])
-        .map((id) => id.trim())
-        .filter(Boolean),
-    );
-    const changedDetailExtraIds = new Set<string>();
-    let animeDomainChanged = false;
-    let episodeDomainChanged = false;
-    let cacheInvalidationReport: TursoSyncCacheInvalidationReport | undefined;
 
     const recordChangedBatch = (meta: {
       changedAnimeIds?: string[];
@@ -4019,7 +4005,7 @@ export async function syncCatalogNeonToTurso(
             entityReport.lastError =
               "Lock distribuído expirado ou perdido durante a execução.";
             errors.push(entityReport.lastError);
-            return buildLockLostResult(entity);
+            return await buildLockLostResult(entity);
           }
 
           const prepared = await executeBatchWithLockAndRetry(entity, async () => {
@@ -4086,19 +4072,6 @@ export async function syncCatalogNeonToTurso(
               nowIso: batchFinishIso,
             });
 
-            if (candidateBatch.statements.length > 0) {
-              await applyTursoPreWriteFenceForBatch({
-                animeIds: candidateBatch.changedAnimeIds ?? [],
-                detailExtraIds: candidateBatch.detailExtraIds ?? [],
-                animeDomainChanged: Boolean(candidateBatch.animeDomainChanged),
-                episodeDomainChanged: Boolean(candidateBatch.episodeDomainChanged),
-                allowExecutionForTest: options?.allowExecutionForTest,
-                cacheInvalidationRedisOverride:
-                  options?.cacheInvalidationRedisOverride,
-                envOverride: options?.envOverride,
-              });
-            }
-
             await executeTursoCatalogBatch(
               [...candidateBatch.statements, stateStmt],
               tursoOpts,
@@ -4147,7 +4120,7 @@ export async function syncCatalogNeonToTurso(
           entityReport.status = "aborted_lock_lost";
           entityReport.lastError = err.message;
           errors.push(err.message);
-          return buildLockLostResult(entity);
+          return await buildLockLostResult(entity);
         }
         const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
         entityReport.status = "failed";
@@ -4215,7 +4188,7 @@ export async function syncCatalogNeonToTurso(
             entityReport.lastError =
               "Lock distribuído perdido antes de redefinir estado de varredura.";
             errors.push(entityReport.lastError);
-            return buildLockLostResult(entity);
+            return await buildLockLostResult(entity);
           }
           const finishIso = new Date(now()).toISOString();
           await executeTursoCatalogBatch(
@@ -4284,7 +4257,7 @@ export async function syncCatalogNeonToTurso(
               entityReport.lastError =
                 "Lock distribuído expirado ou perdido durante reconciliação de atualizações.";
               errors.push(entityReport.lastError);
-              return buildLockLostResult(entity);
+              return await buildLockLostResult(entity);
             }
 
             const preparedSweep = await executeBatchWithLockAndRetry(
@@ -4322,20 +4295,6 @@ export async function syncCatalogNeonToTurso(
                   Boolean(options?.resetCursor);
 
                 if (shouldPersistState) {
-                  if (candidate.statements.length > 0) {
-                    await applyTursoPreWriteFenceForBatch({
-                      animeIds: candidate.changedAnimeIds ?? [],
-                      detailExtraIds: candidate.detailExtraIds ?? [],
-                      animeDomainChanged: Boolean(candidate.animeDomainChanged),
-                      episodeDomainChanged: Boolean(
-                        candidate.episodeDomainChanged,
-                      ),
-                      allowExecutionForTest: options?.allowExecutionForTest,
-                      cacheInvalidationRedisOverride:
-                        options?.cacheInvalidationRedisOverride,
-                      envOverride: options?.envOverride,
-                    });
-                  }
                   const stateStmt = buildSyncStateUpsertStatement({
                     entity: sweepStateKey,
                     cursorTs: reachedEnd ? finishIso : existingSweepState?.cursorTs ?? null,
@@ -4390,7 +4349,7 @@ export async function syncCatalogNeonToTurso(
             entityReport.status = "aborted_lock_lost";
             entityReport.lastError = err.message;
             errors.push(err.message);
-            return buildLockLostResult(entity);
+            return await buildLockLostResult(entity);
           }
           const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
           entityReport.status = "failed";
@@ -4486,7 +4445,7 @@ export async function syncCatalogNeonToTurso(
               entityReport.lastError =
                 "Lock distribuído expirado ou perdido durante reconciliação de exclusões.";
               errors.push(entityReport.lastError);
-              return buildLockLostResult(entity);
+              return await buildLockLostResult(entity);
             }
 
             const preparedDelete = await executeBatchWithLockAndRetry(
@@ -4524,20 +4483,6 @@ export async function syncCatalogNeonToTurso(
                   Boolean(options?.resetCursor);
 
                 if (shouldPersistState) {
-                  if (candidate.statements.length > 0) {
-                    await applyTursoPreWriteFenceForBatch({
-                      animeIds: candidate.changedAnimeIds ?? [],
-                      detailExtraIds: candidate.detailExtraIds ?? [],
-                      animeDomainChanged: Boolean(candidate.animeDomainChanged),
-                      episodeDomainChanged: Boolean(
-                        candidate.episodeDomainChanged,
-                      ),
-                      allowExecutionForTest: options?.allowExecutionForTest,
-                      cacheInvalidationRedisOverride:
-                        options?.cacheInvalidationRedisOverride,
-                      envOverride: options?.envOverride,
-                    });
-                  }
                   const stateStmt = buildSyncStateUpsertStatement({
                     entity: deleteStateKey,
                     cursorTs: reachedEnd
@@ -4595,7 +4540,7 @@ export async function syncCatalogNeonToTurso(
             entityReport.status = "aborted_lock_lost";
             entityReport.lastError = err.message;
             errors.push(err.message);
-            return buildLockLostResult(entity);
+            return await buildLockLostResult(entity);
           }
           const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
           entityReport.status = "failed";
@@ -4654,7 +4599,7 @@ export async function syncCatalogNeonToTurso(
         errors.push(
           "Lock distribuído expirado ou perdido antes da reconciliação direcionada de exclusões.",
         );
-        return buildLockLostResult("catalog_episode");
+        return await buildLockLostResult("catalog_episode");
       }
 
       const targeted = await executeBatchWithLockAndRetry(
@@ -4679,15 +4624,6 @@ export async function syncCatalogNeonToTurso(
               "Lock distribuído perdido antes de gravar exclusões direcionadas no Turso.",
             );
           }
-          await applyTursoPreWriteFenceForBatch({
-            animeIds: candidate.changedAnimeIds,
-            animeDomainChanged: candidate.animeDomainChanged,
-            episodeDomainChanged: candidate.episodeDomainChanged,
-            allowExecutionForTest: options?.allowExecutionForTest,
-            cacheInvalidationRedisOverride:
-              options?.cacheInvalidationRedisOverride,
-            envOverride: options?.envOverride,
-          });
           await executeTursoCatalogBatch(candidate.statements, tursoOpts);
           return candidate;
         },
@@ -4703,37 +4639,8 @@ export async function syncCatalogNeonToTurso(
     const hasMorePending =
       budgetExhausted || hasMoreReconcilePending || failed > 0;
     const changedAnimeIdsList = Array.from(changedAnimeIds);
-    const changedDetailExtraIdsList = Array.from(changedDetailExtraIds);
 
-    if (inserted + updated + deleted > 0 && failed === 0) {
-      cacheInvalidationReport = await invalidateTursoCachesForSync({
-        animeIds: changedAnimeIdsList,
-        detailExtraIds: changedDetailExtraIdsList,
-        animeDomainChanged,
-        episodeDomainChanged,
-        deletedCount: deleted,
-        allowExecutionForTest: options?.allowExecutionForTest,
-        cacheInvalidationRedisOverride:
-          options?.cacheInvalidationRedisOverride,
-        envOverride: options?.envOverride,
-      });
-
-      if (
-        !cacheInvalidationReport.ok &&
-        (!options?.allowExecutionForTest ||
-          Boolean(options?.cacheInvalidationRedisOverride))
-      ) {
-        await markTursoSyncPendingRecovery(redis, {
-          trigger: "post_sync_cache_invalidation",
-          reason: "cache_invalidation_failed",
-          animeIds: changedAnimeIdsList,
-          failedDomains: cacheInvalidationReport.failedDomains,
-          errors: cacheInvalidationReport.errors,
-          nowIso: new Date(now()).toISOString(),
-          envOverride: options?.envOverride,
-        });
-      }
-    }
+    await invalidateCommittedTursoCachesIfNeeded();
 
     return {
       ok: errors.length === 0 && failed === 0 && !lockSession.lost,
@@ -4773,8 +4680,10 @@ export async function syncCatalogNeonToTurso(
   } catch (err) {
     if (err instanceof SyncLockLostAbortError) {
       errors.push(err.message);
-      return buildLockLostResult("catalog_episode");
+      return await buildLockLostResult("catalog_episode");
     }
+    await invalidateCommittedTursoCachesIfNeeded();
+    const changedAnimeIdsList = Array.from(changedAnimeIds);
     const sanitized = sanitizeSyncError(err, options?.envOverride);
     errors.push(sanitized);
     emitTursoSyncLog(
@@ -4807,6 +4716,12 @@ export async function syncCatalogNeonToTurso(
       hasMorePending: true,
       nextResumeEntity,
       conservativePresetApplied,
+      ...(changedAnimeIdsList.length > 0
+        ? { changedAnimeIds: changedAnimeIdsList }
+        : {}),
+      ...(cacheInvalidationReport
+        ? { cacheInvalidation: cacheInvalidationReport }
+        : {}),
       entities: entitiesMap,
       errors,
       startedAt,
@@ -4896,6 +4811,13 @@ export interface TriggerReliableTursoSyncResult {
   triggered: boolean;
   skipped?: boolean;
   mode: "disabled" | "waitUntil" | "awaited" | "timeout_recovery";
+  synced?: boolean;
+  tursoSynced?: boolean;
+  confirmed?: boolean;
+  cacheInvalidated?: boolean;
+  syncEnabled?: boolean;
+  readSource?: CatalogReadSource;
+  staleReadRisk?: boolean;
   reason?: string;
   result?: TursoSyncRunResult;
   recoveryPending?: boolean;
@@ -4908,16 +4830,25 @@ export async function triggerReliableTursoCatalogSync(
   const canBypassFlag =
     params.syncOptions?.allowExecutionForTest === true &&
     Boolean(params.syncOptions?.neonSql);
-  const enabled =
-    canBypassFlag ||
-    Boolean(params.runSync) ||
-    isTursoCatalogSyncEnabled(params.syncOptions?.envOverride);
+  const flagEnabled = isTursoCatalogSyncEnabled(params.syncOptions?.envOverride);
+  const enabled = canBypassFlag || Boolean(params.runSync) || flagEnabled;
+  const readSource = getConfiguredCatalogReadSource(
+    params.syncOptions?.envOverride,
+  );
 
   if (!enabled) {
     return {
       triggered: false,
       skipped: true,
       mode: "disabled",
+      synced: false,
+      tursoSynced: false,
+      confirmed: false,
+      cacheInvalidated: false,
+      syncEnabled: false,
+      readSource,
+      staleReadRisk: readSource === "turso",
+      recoveryPending: false,
       reason: "sync_disabled",
     };
   }
@@ -4955,9 +4886,14 @@ export async function triggerReliableTursoCatalogSync(
     ...(deleteHints ? { deleteHints } : {}),
   };
 
-  const executeAndInspect = async (): Promise<TursoSyncRunResult> => {
+  const executeAndInspect = async (baseline?: {
+    baselineMarkerId?: string;
+    baselineSeq?: number;
+    runStartedAtIso?: string;
+  }): Promise<TursoSyncRunResult> => {
     const syncRunner = params.runSync ?? syncCatalogNeonToTurso;
-    const nowIso = new Date().toISOString();
+    const nowIso = baseline?.runStartedAtIso ?? new Date().toISOString();
+    const runStartSeq = baseline?.baselineSeq ?? pendingRecoverySeqCounter;
     try {
       const result = await syncRunner(effectiveSyncOptions);
 
@@ -5041,6 +4977,10 @@ export async function triggerReliableTursoCatalogSync(
       await clearTursoSyncPendingRecoveryIfUnchanged(
         redis,
         result.startedAt || nowIso,
+        {
+          baselineMarkerId: baseline?.baselineMarkerId,
+          baselineSeq: baseline?.baselineSeq ?? runStartSeq,
+        },
       );
       emitTursoSyncLog(
         "info",
@@ -5109,12 +5049,36 @@ export async function triggerReliableTursoCatalogSync(
 
   const waitUntilFn = resolveRequestWaitUntil(params.request, params.waitUntil);
   if (waitUntilFn) {
-    const taskPromise = executeAndInspect();
+    const scheduledIso = new Date().toISOString();
+    const inFlightMarker = await markTursoSyncPendingRecovery(redis, {
+      trigger: params.trigger,
+      reason: "wait_until_in_flight",
+      animeIds,
+      episodeIds,
+      deletedEpisodeIds,
+      deletedSeasonRefs,
+      nowIso: scheduledIso,
+      envOverride: params.syncOptions?.envOverride,
+    });
+    const taskPromise = executeAndInspect({
+      baselineMarkerId: inFlightMarker?.markerId,
+      baselineSeq: inFlightMarker?.seq ?? pendingRecoverySeqCounter,
+      runStartedAtIso: scheduledIso,
+    });
     try {
       waitUntilFn(taskPromise.then(() => undefined));
       return {
         triggered: true,
         mode: "waitUntil",
+        synced: false,
+        tursoSynced: false,
+        confirmed: false,
+        cacheInvalidated: false,
+        syncEnabled: true,
+        readSource,
+        staleReadRisk: readSource === "turso",
+        recoveryPending: true,
+        reason: "scheduled_async_wait_until",
         pendingPromise: taskPromise,
       };
     } catch (waitErr) {
@@ -5135,7 +5099,19 @@ export async function triggerReliableTursoCatalogSync(
     50,
     Math.min(params.noWaitUntilTimeoutMs ?? 3_000, 15_000),
   );
-  const taskPromise = executeAndInspect();
+  const timeoutBaseline: {
+    baselineMarkerId?: string;
+    baselineSeq?: number;
+  } = {};
+  let taskSettledCleanly = false;
+  const taskPromise = executeAndInspect(timeoutBaseline).then((res) => {
+    taskSettledCleanly =
+      Boolean(res.ok) &&
+      !res.blocked &&
+      !res.hasMorePending &&
+      res.cacheInvalidation?.ok !== false;
+    return res;
+  });
   let timerId: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
 
@@ -5154,16 +5130,24 @@ export async function triggerReliableTursoCatalogSync(
   }
 
   if (!timedOut && outcome.kind === "settled") {
+    const res = outcome.res;
+    const cacheInvalidated = res.cacheInvalidation?.ok !== false;
+    const isSynced = Boolean(
+      res.ok && !res.blocked && !res.hasMorePending && cacheInvalidated,
+    );
     return {
       triggered: true,
       mode: "awaited",
-      reason: outcome.res.reason,
-      result: outcome.res,
-      recoveryPending:
-        outcome.res.blocked ||
-        !outcome.res.ok ||
-        Boolean(outcome.res.hasMorePending) ||
-        outcome.res.cacheInvalidation?.ok === false,
+      synced: isSynced,
+      tursoSynced: isSynced,
+      confirmed: isSynced,
+      cacheInvalidated: isSynced && cacheInvalidated,
+      syncEnabled: true,
+      readSource,
+      staleReadRisk: !isSynced && readSource === "turso",
+      reason: res.reason,
+      result: res,
+      recoveryPending: !isSynced,
     };
   }
 
@@ -5178,21 +5162,41 @@ export async function triggerReliableTursoCatalogSync(
     },
     params.syncOptions?.envOverride,
   );
-  await markTursoSyncPendingRecovery(redis, {
+  const timeoutIso = new Date().toISOString();
+  const timeoutMarker = await markTursoSyncPendingRecovery(redis, {
     trigger: params.trigger,
     reason: "sync_bounded_timeout",
     animeIds,
     episodeIds,
     deletedEpisodeIds,
     deletedSeasonRefs,
-    nowIso: new Date().toISOString(),
+    nowIso: timeoutIso,
     envOverride: params.syncOptions?.envOverride,
   });
+  if (timeoutMarker?.markerId) {
+    timeoutBaseline.baselineMarkerId = timeoutMarker.markerId;
+  }
+  if (typeof timeoutMarker?.seq === "number") {
+    timeoutBaseline.baselineSeq = timeoutMarker.seq;
+  }
+  if (taskSettledCleanly) {
+    await clearTursoSyncPendingRecoveryIfUnchanged(redis, timeoutIso, {
+      baselineMarkerId: timeoutMarker?.markerId,
+      baselineSeq: timeoutMarker?.seq,
+    });
+  }
   void taskPromise.catch(() => {});
 
   return {
     triggered: true,
     mode: "timeout_recovery",
+    synced: false,
+    tursoSynced: false,
+    confirmed: false,
+    cacheInvalidated: false,
+    syncEnabled: true,
+    readSource,
+    staleReadRisk: readSource === "turso",
     reason: "sync_bounded_timeout",
     recoveryPending: true,
     pendingPromise: taskPromise,
@@ -5252,6 +5256,7 @@ export async function runTursoCatalogRecoverySync(
 
   const redis = resolveSyncRedisClient(options?.syncOptions?.redisClient);
   const pendingMarker = await readTursoSyncPendingRecovery(redis);
+  const recoveryBaselineSeq = pendingRecoverySeqCounter;
 
   const incompleteEntities: string[] = [];
   try {
@@ -5424,7 +5429,10 @@ export async function runTursoCatalogRecoverySync(
     };
   }
 
-  await clearTursoSyncPendingRecoveryIfUnchanged(redis, finalResult.startedAt);
+  await clearTursoSyncPendingRecoveryIfUnchanged(redis, finalResult.startedAt, {
+    baselineMarkerId: pendingMarker?.markerId,
+    baselineSeq: recoveryBaselineSeq,
+  });
   emitTursoSyncLog(
     "info",
     "turso_sync_recovery_completed",

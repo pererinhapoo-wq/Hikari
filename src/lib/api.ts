@@ -65,6 +65,7 @@ import {
 import {
   buildCreditsRedisScopeKey,
   collectCatalogInvalidationTargetIds,
+  getActiveRedisCatalogSource,
   getRedisAnimeDetailWithFence,
   setRedisAnimeDetail,
   invalidateRedisAnimeDetail,
@@ -862,7 +863,8 @@ function applyLocalServerCatalogInvalidation(
   return targetIds;
 }
 
-async function applyLocalServerCatalogInvalidationAsync(
+export function invalidateApiLocalDomainCachesForScope(
+  sourceScope: "neon" | "turso" | "all",
   animeId?: string | null,
   externalIds?: {
     anilistId?: number | null;
@@ -870,7 +872,14 @@ async function applyLocalServerCatalogInvalidationAsync(
     kitsuId?: number | null;
     extraIds?: Array<string | number | null | undefined>;
   },
-): Promise<string[]> {
+  activeReadSourceOverride?: "neon" | "turso",
+): string[] {
+  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+  const activeSource = activeReadSourceOverride ?? getActiveRedisCatalogSource();
+  if (sourceScope !== "all" && sourceScope !== activeSource) {
+    return targetIds;
+  }
+
   domainCaches.get("home")?.clear();
   domainCaches.get("calendar")?.clear();
   domainCaches.get("browse")?.clear();
@@ -881,7 +890,6 @@ async function applyLocalServerCatalogInvalidationAsync(
   adultCatalogInFlight.clear();
   adultTagsInFlight.clear();
 
-  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
   const candidateDetailKeys = new Set<string>(
     targetIds.map((tid) => `detail:v7:${tid}`),
   );
@@ -920,25 +928,71 @@ async function applyLocalServerCatalogInvalidationAsync(
   evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
   evictLocalJikanEpisodesCacheByIds(targetIds);
 
+  return targetIds;
+}
+
+async function applyLocalServerCatalogInvalidationAsync(
+  animeId?: string | null,
+  externalIds?: {
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    extraIds?: Array<string | number | null | undefined>;
+  },
+  options?: { sourceScope?: "neon" | "turso" | "all" },
+): Promise<string[]> {
+  const scope = options?.sourceScope ?? "all";
+  const activeSource = getActiveRedisCatalogSource();
+  const targetIds = invalidateApiLocalDomainCachesForScope(
+    scope,
+    animeId,
+    externalIds,
+    activeSource,
+  );
+  const scopeOpt = scope === "all" ? undefined : { sourceScope: scope };
+  const scopedSource = scope === "all" ? undefined : scope;
+  const shouldClearActiveOnlySingletons =
+    scope === "all" || scope === activeSource;
+
   await Promise.allSettled([
-    import("@/lib/catalog-server-overlay.server").then((m) => m.invalidateCatalogIndex()),
-    import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalCalendarCaches()),
-    import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
-    import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
-    import("@/lib/home-recently-added.server").then((m) => m.invalidateHomeRecentlyAddedLocalCache()),
+    import("@/lib/catalog-server-overlay.server").then((m) =>
+      m.invalidateCatalogIndex(scopeOpt),
+    ),
+    ...(shouldClearActiveOnlySingletons
+      ? [
+          import("@/lib/calendar-schedule.server").then((m) =>
+            m.invalidateLocalCalendarCaches(),
+          ),
+        ]
+      : []),
+    import("@/lib/home-hero.server").then((m) =>
+      m.invalidateHomeHeroLocalCache(scopeOpt),
+    ),
+    import("@/lib/home-trending.server").then((m) =>
+      m.invalidateHomeTrendingLocalCache(scopeOpt),
+    ),
+    import("@/lib/home-recently-added.server").then((m) =>
+      m.invalidateHomeRecentlyAddedLocalCache(scopeOpt),
+    ),
     import("@/lib/catalog-episodes").then((m) => {
-      m.invalidatePublicCatalogEpisodesLocalCache();
-      m.invalidateCatalogEpisodesLocalCache(...targetIds);
+      m.invalidatePublicCatalogEpisodesLocalCacheForScope(scopedSource);
+      m.invalidateCatalogEpisodesLocalCacheForScope(scopedSource, ...targetIds);
     }),
     ...(typeof window === "undefined"
       ? [
-          loadHomeEpisodesServer().then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+          loadHomeEpisodesServer().then((m) =>
+            m.invalidateHomePublicEpisodesLocalCache(scopeOpt),
+          ),
         ]
       : []),
-    import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+    ...(shouldClearActiveOnlySingletons
+      ? [import("@/lib/seo").then((m) => m.invalidateSitemapCache())]
+      : []),
     ...(typeof window === "undefined"
       ? [
-          loadPublicVisibilityServer().then((m) => m.invalidatePublicVisibilityCache()),
+          loadPublicVisibilityServer().then((m) =>
+            m.invalidatePublicVisibilityCache(scopeOpt),
+          ),
         ]
       : []),
   ]);
@@ -1120,63 +1174,118 @@ export async function invalidateSelectiveCatalogCachesAsync(
   options?: { sourceScope?: "neon" | "turso" | "all" },
 ): Promise<CacheInvalidationReport> {
   const targetScope = options?.sourceScope ?? "all";
+  const activeSource = getActiveRedisCatalogSource();
+  const scopeOpt =
+    targetScope === "all" ? undefined : { sourceScope: targetScope };
+  const scopedSource = targetScope === "all" ? undefined : targetScope;
+  const shouldClearActiveOnlySingletons =
+    targetScope === "all" || targetScope === activeSource;
   const failedDomains: string[] = [];
   const retriedDomains: string[] = [];
   const warnings: string[] = [];
 
   const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
 
+  const runDualScope = async (
+    fn: (
+      s: "neon" | "turso",
+    ) => Promise<RedisInvalidationResult | unknown>,
+  ) => {
+    if (targetScope === "neon") {
+      return fn("neon");
+    }
+    if (targetScope === "turso") {
+      return fn("turso");
+    }
+    const [rNeon, rTurso] = await Promise.all([fn("neon"), fn("turso")]);
+    if (
+      rNeon &&
+      typeof rNeon === "object" &&
+      "ok" in rNeon &&
+      !(rNeon as { ok: boolean }).ok
+    ) {
+      return rNeon;
+    }
+    return rTurso;
+  };
+
   // 1. Invalida caches RAM locais de forma síncrona/aguardada antes de prosseguir
   if (scope === "calendar") {
-    domainCaches.get("calendar")?.clear();
-    for (const fk of Array.from(inFlight.keys())) {
-      if (fk.startsWith("calendar:") || fk.startsWith("today-raw:")) {
-        inFlight.delete(fk);
+    if (shouldClearActiveOnlySingletons) {
+      domainCaches.get("calendar")?.clear();
+      for (const fk of Array.from(inFlight.keys())) {
+        if (fk.startsWith("calendar:") || fk.startsWith("today-raw:")) {
+          inFlight.delete(fk);
+        }
       }
     }
     await Promise.allSettled([
-      import("@/lib/calendar-schedule.server").then((m) => m.invalidateLocalCalendarCaches()),
-      import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
-      import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
-      import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+      ...(shouldClearActiveOnlySingletons
+        ? [
+            import("@/lib/calendar-schedule.server").then((m) =>
+              m.invalidateLocalCalendarCaches(),
+            ),
+            import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+          ]
+        : []),
+      import("@/lib/home-hero.server").then((m) =>
+        m.invalidateHomeHeroLocalCache(scopeOpt),
+      ),
+      import("@/lib/home-trending.server").then((m) =>
+        m.invalidateHomeTrendingLocalCache(scopeOpt),
+      ),
     ]);
   } else if (scope === "episodes") {
-    domainCaches.get("episodes")?.clear();
-    domainCaches.get("browse")?.clear();
-    domainCaches.get("search")?.clear();
-    for (const fk of Array.from(inFlight.keys())) {
-      if (
-        fk.startsWith("episodes:") ||
-        fk.startsWith("jikan-episodes:") ||
-        fk.startsWith("browse:") ||
-        fk.startsWith("search:")
-      ) {
-        inFlight.delete(fk);
+    if (shouldClearActiveOnlySingletons) {
+      domainCaches.get("episodes")?.clear();
+      domainCaches.get("browse")?.clear();
+      domainCaches.get("search")?.clear();
+      for (const fk of Array.from(inFlight.keys())) {
+        if (
+          fk.startsWith("episodes:") ||
+          fk.startsWith("jikan-episodes:") ||
+          fk.startsWith("browse:") ||
+          fk.startsWith("search:")
+        ) {
+          inFlight.delete(fk);
+        }
       }
+      evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
+      evictLocalJikanEpisodesCacheByIds(targetIds);
     }
-    evictTrackedDomainKeys("episodes", animeEpisodesRamKeys, targetIds);
-    evictLocalJikanEpisodesCacheByIds(targetIds);
     await Promise.allSettled([
       import("@/lib/catalog-episodes").then((m) => {
-        m.invalidatePublicCatalogEpisodesLocalCache();
-        m.invalidateCatalogEpisodesLocalCache(...targetIds);
+        m.invalidatePublicCatalogEpisodesLocalCacheForScope(scopedSource);
+        m.invalidateCatalogEpisodesLocalCacheForScope(scopedSource, ...targetIds);
       }),
       ...(typeof window === "undefined"
         ? [
-            loadHomeEpisodesServer().then((m) => m.invalidateHomePublicEpisodesLocalCache()),
+            loadHomeEpisodesServer().then((m) =>
+              m.invalidateHomePublicEpisodesLocalCache(scopeOpt),
+            ),
           ]
         : []),
       import("@/lib/home-recently-added.server").then((m) =>
-        m.invalidateHomeRecentlyAddedLocalCache(),
+        m.invalidateHomeRecentlyAddedLocalCache(scopeOpt),
       ),
-      import("@/lib/home-hero.server").then((m) => m.invalidateHomeHeroLocalCache()),
-      import("@/lib/home-trending.server").then((m) => m.invalidateHomeTrendingLocalCache()),
-      import("@/lib/catalog-server-overlay.server").then((m) => m.invalidateCatalogIndex()),
-      import("@/lib/seo").then((m) => m.invalidateSitemapCache()),
+      import("@/lib/home-hero.server").then((m) =>
+        m.invalidateHomeHeroLocalCache(scopeOpt),
+      ),
+      import("@/lib/home-trending.server").then((m) =>
+        m.invalidateHomeTrendingLocalCache(scopeOpt),
+      ),
+      import("@/lib/catalog-server-overlay.server").then((m) =>
+        m.invalidateCatalogIndex(scopeOpt),
+      ),
+      ...(shouldClearActiveOnlySingletons
+        ? [import("@/lib/seo").then((m) => m.invalidateSitemapCache())]
+        : []),
     ]);
   } else {
     // "catalog" ou "all"
-    await applyLocalServerCatalogInvalidationAsync(animeId, externalIds);
+    await applyLocalServerCatalogInvalidationAsync(animeId, externalIds, {
+      sourceScope: targetScope,
+    });
   }
 
   // 2. Prepara tarefas de invalidação Redis correspondentes
@@ -1194,115 +1303,98 @@ export async function invalidateSelectiveCatalogCachesAsync(
       { domain: "news_calendar", execute: () => invalidateRedisNewsCalendar(redisOverride) },
       {
         domain: "hero_banner",
-        execute: async () => {
-          if (targetScope === "neon") return invalidateRedisHeroBannerPool(redisOverride, "neon");
-          if (targetScope === "turso") return invalidateRedisHeroBannerPool(redisOverride, "turso");
-          const [rNeon, rTurso] = await Promise.all([
-            invalidateRedisHeroBannerPool(redisOverride, "neon"),
-            invalidateRedisHeroBannerPool(redisOverride, "turso"),
-          ]);
-          return !rNeon.ok ? rNeon : rTurso;
-        },
+        execute: () =>
+          runDualScope((s) => invalidateRedisHeroBannerPool(redisOverride, s)),
       },
       {
         domain: "home_trending",
-        execute: async () => {
-          if (targetScope === "neon") return invalidateRedisHomeTrending(redisOverride, "neon");
-          if (targetScope === "turso") return invalidateRedisHomeTrending(redisOverride, "turso");
-          const [rNeon, rTurso] = await Promise.all([
-            invalidateRedisHomeTrending(redisOverride, "neon"),
-            invalidateRedisHomeTrending(redisOverride, "turso"),
-          ]);
-          return !rNeon.ok ? rNeon : rTurso;
-        },
+        execute: () =>
+          runDualScope((s) => invalidateRedisHomeTrending(redisOverride, s)),
       },
-      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride) },
+      {
+        domain: "sitemap",
+        execute: () =>
+          runDualScope((s) => invalidateRedisSitemap(redisOverride, s)),
+      },
     );
   } else if (scope === "episodes") {
     tasks.push(
-      { domain: "catalog_episodes", execute: () => invalidateRedisPublicCatalogEpisodes(redisOverride, targetScope === "all" ? "neon" : targetScope) },
-      { domain: "home_episodes", execute: () => invalidateRedisHomePublicEpisodes(redisOverride, targetScope === "all" ? "neon" : targetScope) },
+      {
+        domain: "catalog_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicCatalogEpisodes(redisOverride, s),
+          ),
+      },
+      {
+        domain: "home_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisHomePublicEpisodes(redisOverride, s),
+          ),
+      },
       {
         domain: "home_recently_added",
-        execute: async () => {
-          if (targetScope === "neon") return invalidateRedisHomeRecentlyAdded(redisOverride, "neon");
-          if (targetScope === "turso") return invalidateRedisHomeRecentlyAdded(redisOverride, "turso");
-          const [rNeon, rTurso] = await Promise.all([
-            invalidateRedisHomeRecentlyAdded(redisOverride, "neon"),
-            invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
-          ]);
-          return !rNeon.ok ? rNeon : rTurso;
-        },
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisHomeRecentlyAdded(redisOverride, s),
+          ),
       },
-      { domain: "paginated_episodes", execute: () => invalidateRedisPublicPaginatedEpisodes(redisOverride, targetScope === "all" ? "neon" : targetScope) },
-      { domain: "public_catalog_anime_options", execute: () => invalidateRedisPublicCatalogAnimeOptions(redisOverride, targetScope === "all" ? "neon" : targetScope) },
-      { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
-      { domain: "catalog_index", execute: () => invalidateRedisCatalogIndex(redisOverride, targetScope === "all" ? "neon" : targetScope) },
+      {
+        domain: "paginated_episodes",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicPaginatedEpisodes(redisOverride, s),
+          ),
+      },
+      {
+        domain: "public_catalog_anime_options",
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisPublicCatalogAnimeOptions(redisOverride, s),
+          ),
+      },
+      {
+        domain: "anime_jikan_episodes",
+        execute: () =>
+          invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride),
+      },
+      {
+        domain: "catalog_index",
+        execute: () =>
+          runDualScope((s) => invalidateRedisCatalogIndex(redisOverride, s)),
+      },
       {
         domain: "hero_banner",
-        execute: async () => {
-          if (targetScope === "neon") {
-            const r = await invalidateRedisHeroBannerPool(redisOverride, "neon");
-            const rc = await invalidateRedisHomeHeroCatalogCandidates(redisOverride, "neon");
+        execute: () =>
+          runDualScope(async (s) => {
+            const r = await invalidateRedisHeroBannerPool(redisOverride, s);
+            const rc = await invalidateRedisHomeHeroCatalogCandidates(
+              redisOverride,
+              s,
+            );
             return !r.ok ? r : rc;
-          }
-          if (targetScope === "turso") {
-            const r = await invalidateRedisHeroBannerPool(redisOverride, "turso");
-            const rc = await invalidateRedisHomeHeroCatalogCandidates(redisOverride, "turso");
-            return !r.ok ? r : rc;
-          }
-          const results = await Promise.all([
-            invalidateRedisHeroBannerPool(redisOverride, "neon"),
-            invalidateRedisHeroBannerPool(redisOverride, "turso"),
-            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "neon"),
-            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "turso"),
-          ]);
-          return results.find((r) => !r.ok) ?? results[0];
-        },
+          }),
       },
       {
         domain: "home_trending",
-        execute: async () => {
-          if (targetScope === "neon") {
-            const r = await invalidateRedisHomeTrending(redisOverride, "neon");
-            const rc = await invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "neon");
+        execute: () =>
+          runDualScope(async (s) => {
+            const r = await invalidateRedisHomeTrending(redisOverride, s);
+            const rc = await invalidateRedisHomeTrendingCatalogCandidates(
+              redisOverride,
+              s,
+            );
             return !r.ok ? r : rc;
-          }
-          if (targetScope === "turso") {
-            const r = await invalidateRedisHomeTrending(redisOverride, "turso");
-            const rc = await invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "turso");
-            return !r.ok ? r : rc;
-          }
-          const results = await Promise.all([
-            invalidateRedisHomeTrending(redisOverride, "neon"),
-            invalidateRedisHomeTrending(redisOverride, "turso"),
-            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "neon"),
-            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "turso"),
-          ]);
-          return results.find((r) => !r.ok) ?? results[0];
-        },
+          }),
       },
-      { domain: "sitemap", execute: () => invalidateRedisSitemap(redisOverride, targetScope === "all" ? "neon" : targetScope) },
+      {
+        domain: "sitemap",
+        execute: () =>
+          runDualScope((s) => invalidateRedisSitemap(redisOverride, s)),
+      },
     );
   } else {
-    const runDualScope = async (
-      fn: (
-        scope: "neon" | "turso",
-      ) => Promise<RedisInvalidationResult | unknown>,
-    ) => {
-      if (targetScope === "neon") {
-        return fn("neon");
-      }
-      if (targetScope === "turso") {
-        return fn("turso");
-      }
-      const [rNeon, rTurso] = await Promise.all([fn("neon"), fn("turso")]);
-      if (rNeon && typeof rNeon === "object" && "ok" in rNeon && !(rNeon as { ok: boolean }).ok) {
-        return rNeon;
-      }
-      return rTurso;
-    };
-
     tasks.push(
       {
         domain: "anime_detail",
@@ -1338,27 +1430,27 @@ export async function invalidateSelectiveCatalogCachesAsync(
       },
       {
         domain: "hero_banner",
-        execute: async () => {
-          const results = await Promise.all([
-            invalidateRedisHeroBannerPool(redisOverride, "neon"),
-            invalidateRedisHeroBannerPool(redisOverride, "turso"),
-            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "neon"),
-            invalidateRedisHomeHeroCatalogCandidates(redisOverride, "turso"),
-          ]);
-          return results.find((r) => !r.ok) ?? results[0];
-        },
+        execute: () =>
+          runDualScope(async (s) => {
+            const r = await invalidateRedisHeroBannerPool(redisOverride, s);
+            const rc = await invalidateRedisHomeHeroCatalogCandidates(
+              redisOverride,
+              s,
+            );
+            return !r.ok ? r : rc;
+          }),
       },
       {
         domain: "home_trending",
-        execute: async () => {
-          const results = await Promise.all([
-            invalidateRedisHomeTrending(redisOverride, "neon"),
-            invalidateRedisHomeTrending(redisOverride, "turso"),
-            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "neon"),
-            invalidateRedisHomeTrendingCatalogCandidates(redisOverride, "turso"),
-          ]);
-          return results.find((r) => !r.ok) ?? results[0];
-        },
+        execute: () =>
+          runDualScope(async (s) => {
+            const r = await invalidateRedisHomeTrending(redisOverride, s);
+            const rc = await invalidateRedisHomeTrendingCatalogCandidates(
+              redisOverride,
+              s,
+            );
+            return !r.ok ? r : rc;
+          }),
       },
       {
         domain: "catalog_episodes",
@@ -1376,13 +1468,10 @@ export async function invalidateSelectiveCatalogCachesAsync(
       },
       {
         domain: "home_recently_added",
-        execute: async () => {
-          const [rNeon, rTurso] = await Promise.all([
-            invalidateRedisHomeRecentlyAdded(redisOverride, "neon"),
-            invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
-          ]);
-          return !rNeon.ok ? rNeon : rTurso;
-        },
+        execute: () =>
+          runDualScope((s) =>
+            invalidateRedisHomeRecentlyAdded(redisOverride, s),
+          ),
       },
       {
         domain: "paginated_episodes",
