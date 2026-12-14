@@ -113,7 +113,7 @@ export function invalidateHomeRecentlyAddedCache(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceScope?: CatalogReadSource;
 }): void {
-  const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
+  const activeSource = options?.sourceScope ?? "neon";
   invalidateHomeRecentlyAddedLocalCache(
     options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
   );
@@ -127,7 +127,7 @@ export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceScope?: CatalogReadSource;
 }): Promise<RedisInvalidationResult> {
-  const activeSource = options?.sourceScope ?? getConfiguredCatalogReadSource();
+  const activeSource = options?.sourceScope ?? "neon";
   invalidateHomeRecentlyAddedLocalCache(
     options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
   );

@@ -1791,6 +1791,7 @@ function AdminEditor() {
         );
         return;
       }
+      invalidateClientAnimeCaches([currentForm.id, currentForm.serverCatalogId]);
     } catch (err) {
       const currentSyncState = animeSyncStateRef.current;
       const isSyncedOnServer =

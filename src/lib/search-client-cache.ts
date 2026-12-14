@@ -136,3 +136,9 @@ export function setCachedUserSearch(params: UserSearchParams, viewerId: string |
   });
   enforceCacheLimit(userSearchCache);
 }
+
+export function invalidateAnimeSearchCache(): void {
+  if (!isBrowser()) return;
+  animeSearchCache.clear();
+}
+
