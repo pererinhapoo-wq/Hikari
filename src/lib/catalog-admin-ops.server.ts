@@ -8,6 +8,7 @@ import {
   mergeCacheInvalidationReports,
   type CacheInvalidationReport,
 } from "@/lib/api";
+import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
 import { invalidateSitemapCacheAsync } from "@/lib/seo";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveCatalogAnimeMediaWrite } from "@/lib/types";
@@ -1060,6 +1061,8 @@ export async function executeAdminArchiveCatalogAnime(
     options?.redisOverride,
     { sourceScope: "neon" },
   );
+
+  await invalidateCatalogIndexAsync(options?.redisOverride, "neon");
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
     { domain: "home_episodes", result: homeEpRes },
