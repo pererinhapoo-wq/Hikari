@@ -2944,6 +2944,10 @@ function AnimePageContent({
       },
     );
 
+    if (!isHydratedClient || !remote?.resolvedMobileBanner) {
+      return null;
+    }
+
     if (syncResolved) {
       return {
         forId: animeId,
@@ -2953,17 +2957,13 @@ function AnimePageContent({
       };
     }
 
-    if (remote?.resolvedMobileBanner) {
-      return {
-        forId: animeId,
-        url: remote.resolvedMobileBanner.url,
-        isAlternative: remote.resolvedMobileBanner.isAlternative,
-        initialObjectPosition:
-          remote.resolvedMobileBanner.initialObjectPosition,
-      };
-    }
-
-    return null;
+    return {
+      forId: animeId,
+      url: remote.resolvedMobileBanner.url,
+      isAlternative: remote.resolvedMobileBanner.isAlternative,
+      initialObjectPosition:
+        remote.resolvedMobileBanner.initialObjectPosition,
+    };
   }, [
     animeId,
     isAdminBanner,
