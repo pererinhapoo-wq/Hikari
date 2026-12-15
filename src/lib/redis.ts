@@ -1243,7 +1243,14 @@ const GET_DETAIL_OR_FENCE_SCRIPT = `
 local v = redis.call("GET", KEYS[1])
 local g = tostring(redis.call("GET", KEYS[2]) or "0")
 if v then
-  return {"hit", ":" .. v, ":" .. g}
+  if #KEYS <= 2 then
+    return {"hit", ":" .. v, ":" .. g}
+  end
+  local out = { "hit", ":" .. v, ":" .. g }
+  for i = 3, #KEYS do
+    out[#out + 1] = ":" .. tostring(redis.call("GET", KEYS[i]) or "0")
+  end
+  return out
 end
 local out = { "miss", ":" .. g }
 for i = 3, #KEYS do
@@ -1368,8 +1375,26 @@ function buildFenceKeysAndArgs(
 
 type ParsedRedisDetailEnvelope = {
   globalGen: string;
+  idGens?: Record<string, string>;
   anime: Anime;
 };
+
+function parseEnvelopeIdGens(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  let hasAny = false;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = k.trim();
+    if (!cleanKey) continue;
+    if (typeof v === "string" || typeof v === "number") {
+      out[cleanKey] = String(v);
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
 
 function parseDetailEnvelope(raw: string): ParsedRedisDetailEnvelope | null {
   try {
@@ -1381,8 +1406,10 @@ function parseDetailEnvelope(raw: string): ParsedRedisDetailEnvelope | null {
     if (obj.__v === 2 && obj.data && typeof obj.data === "object") {
       const anime = obj.data as Anime;
       if (typeof anime.id === "string") {
+        const idGens = parseEnvelopeIdGens(obj.idGens);
         return {
           globalGen: String(obj.globalGen ?? "0"),
+          ...(idGens ? { idGens } : {}),
           anime,
         };
       }
@@ -1401,10 +1428,16 @@ function parseDetailEnvelope(raw: string): ParsedRedisDetailEnvelope | null {
   }
 }
 
-function serializeDetailEnvelope(anime: Anime, globalGen: string): string {
+function serializeDetailEnvelope(
+  anime: Anime,
+  globalGen: string,
+  idGens?: Record<string, string>,
+): string {
+  const cleanIdGens = idGens ? parseEnvelopeIdGens(idGens) : undefined;
   return JSON.stringify({
     __v: 2,
     globalGen,
+    ...(cleanIdGens ? { idGens: cleanIdGens } : {}),
     data: anime,
   });
 }
@@ -1587,9 +1620,49 @@ export async function getRedisAnimeDetailWithFence(
     if (res[0] === "hit") {
       const raw = extractPrefixedRaw(res[1]);
       const currentGlobalGen = extractGenToken(res[2]) ?? "0";
+      let currentIdGens: Record<string, string> | null = null;
+      if (res.length === 3 + fenceIds.length) {
+        const parsedCurrentIdGens: Record<string, string> = {};
+        let validIdGens = true;
+        for (let i = 0; i < fenceIds.length; i++) {
+          const token = extractGenToken(res[3 + i]);
+          if (!token) {
+            validIdGens = false;
+            break;
+          }
+          parsedCurrentIdGens[fenceIds[i]] = token;
+        }
+        if (validIdGens) {
+          currentIdGens = parsedCurrentIdGens;
+        }
+      }
+
       const parsedEnv = raw ? parseDetailEnvelope(raw) : null;
-      if (parsedEnv && parsedEnv.globalGen === currentGlobalGen) {
+      let idGensMatch = true;
+      if (parsedEnv && currentIdGens && parsedEnv.idGens) {
+        for (const [fid, storedGen] of Object.entries(parsedEnv.idGens)) {
+          if (
+            Object.prototype.hasOwnProperty.call(currentIdGens, fid) &&
+            currentIdGens[fid] !== storedGen
+          ) {
+            idGensMatch = false;
+            break;
+          }
+        }
+      }
+
+      if (parsedEnv && parsedEnv.globalGen === currentGlobalGen && idGensMatch) {
         return { status: "hit", detail: parsedEnv.anime, fence: null };
+      }
+      if (currentIdGens) {
+        return {
+          status: "miss",
+          detail: null,
+          fence: {
+            globalGen: currentGlobalGen,
+            idGens: currentIdGens,
+          },
+        };
       }
       const fallbackFence = await captureRedisAnimeDetailFence(fenceIds, redisOverride, sourceScope);
       if (!fallbackFence) {
@@ -1702,9 +1775,10 @@ export async function setRedisAnimeDetail(
   const key = resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${cleanId}`, sourceScope);
   const { keys: fenceKeys, args: fenceArgs } = buildFenceKeysAndArgs(fence, sourceScope);
   const envelopeGlobalGen = fence?.globalGen ?? "0";
+  const envelopeIdGens = fence?.idGens;
 
   try {
-    const initialRaw = serializeDetailEnvelope(data, envelopeGlobalGen);
+    const initialRaw = serializeDetailEnvelope(data, envelopeGlobalGen, envelopeIdGens);
     const initialRes = await withRedisTimeout(
       client.eval<string[], unknown[]>(
         SET_IF_MISSING_OR_READ_WITH_FENCE_SCRIPT,
@@ -1740,7 +1814,11 @@ export async function setRedisAnimeDetail(
           : data;
       if (!merged) return "unchanged";
 
-      const nextRaw = serializeDetailEnvelope(merged, envelopeGlobalGen);
+      const nextRaw = serializeDetailEnvelope(
+        merged,
+        envelopeGlobalGen,
+        envelopeIdGens ?? existingEnv.idGens,
+      );
       if (nextRaw === expectedRaw) return "unchanged";
 
       const casRes = await withRedisTimeout(
@@ -1829,7 +1907,10 @@ export async function updateRedisAnimeDetailAtomic(
         return { status: "unchanged", detail: currentEnv.anime };
       }
 
-      const nextRaw = serializeDetailEnvelope(nextObj, globalGen);
+      const nextRaw = serializeDetailEnvelope(nextObj, globalGen, {
+        ...(currentEnv.idGens ?? {}),
+        [cleanId]: idGen,
+      });
       if (nextRaw === expectedRaw) {
         return { status: "unchanged", detail: currentEnv.anime };
       }
@@ -1878,6 +1959,69 @@ export async function updateRedisAnimeDetailAtomic(
   }
 }
 
+function extractSafeDetailAliasHintsFromPayload(
+  payload: unknown,
+  knownIdSet: Set<string>,
+  knownAnilistId: number,
+): string[] {
+  let raw: string | null = null;
+  if (typeof payload === "string") {
+    raw = payload;
+  } else if (payload && typeof payload === "object") {
+    try {
+      raw = JSON.stringify(payload);
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw) return [];
+
+  const env = parseDetailEnvelope(raw);
+  const anime = env?.anime;
+  if (!anime) return [];
+
+  const cleanDetailId = typeof anime.id === "string" ? anime.id.trim() : "";
+  const cleanServerCatalogId =
+    typeof anime.serverCatalogId === "string" ? anime.serverCatalogId.trim() : "";
+  const matchesKnownCatalogOrId =
+    (cleanServerCatalogId && knownIdSet.has(cleanServerCatalogId)) ||
+    (cleanDetailId && knownIdSet.has(cleanDetailId)) ||
+    (!cleanServerCatalogId &&
+      knownAnilistId > 0 &&
+      typeof anime.anilistId === "number" &&
+      anime.anilistId === knownAnilistId);
+
+  if (!matchesKnownCatalogOrId) {
+    return [];
+  }
+
+  const hints = new Set<string>();
+  const addSafe = (value?: string | null) => {
+    const clean = value?.trim();
+    if (clean) hints.add(clean);
+  };
+
+  addSafe(cleanDetailId);
+  addSafe(cleanServerCatalogId);
+  addSafe(anime.resolvedFromAliasId);
+  if (Array.isArray(anime.resolvedAliasIds)) {
+    for (const a of anime.resolvedAliasIds) addSafe(a);
+  }
+  if (typeof anime.anilistId === "number" && anime.anilistId > 0) {
+    const aniNum = Math.floor(anime.anilistId);
+    addSafe(String(aniNum));
+    addSafe(`anilist-${aniNum}`);
+  }
+  if (typeof anime.malId === "number" && anime.malId > 0) {
+    addSafe(`mal-${Math.floor(anime.malId)}`);
+  }
+  if (typeof anime.kitsuId === "number" && anime.kitsuId > 0) {
+    addSafe(`kitsu-${Math.floor(anime.kitsuId)}`);
+  }
+
+  return Array.from(hints);
+}
+
 export async function invalidateRedisAnimeDetail(
   animeId?: string | null,
   externalIds?: {
@@ -1893,7 +2037,43 @@ export async function invalidateRedisAnimeDetail(
   if (!client) return { ok: true, skipped: true };
   const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
   try {
-    const idList = collectCatalogInvalidationTargetIds(animeId, externalIds);
+    const baseIdList = collectCatalogInvalidationTargetIds(animeId, externalIds);
+    const expandedIdSet = new Set<string>(baseIdList);
+    if (baseIdList.length > 0) {
+      const mgetFn = (
+        client as RedisEvalClient & {
+          mget?: (...keys: string[]) => Promise<unknown[]>;
+        }
+      ).mget;
+      if (typeof mgetFn === "function") {
+        try {
+          const baseDetailKeys = baseIdList.map((tid) =>
+            resolveCatalogScopedRedisKey(`${DETAIL_REDIS_KEY_PREFIX}${tid}`, sourceScope),
+          );
+          const cachedValues = await withRedisTimeout(
+            mgetFn.call(client, ...baseDetailKeys),
+            "invalidateRedisAnimeDetail.mgetHints",
+          );
+          if (Array.isArray(cachedValues)) {
+            const knownAnilistId = normalizePositiveInt(externalIds?.anilistId);
+            for (const payload of cachedValues) {
+              if (!payload) continue;
+              for (const hint of extractSafeDetailAliasHintsFromPayload(
+                payload,
+                expandedIdSet,
+                knownAnilistId,
+              )) {
+                expandedIdSet.add(hint);
+              }
+            }
+          }
+        } catch {
+          // fail-open: prossegue com baseIdList se mget de descoberta falhar
+        }
+      }
+    }
+
+    const idList = Array.from(expandedIdSet);
     if (idList.length > 0) {
       const genKeys = idList.map((tid) =>
         resolveCatalogScopedRedisKey(`${DETAIL_ID_GEN_PREFIX}${tid}`, sourceScope),
@@ -5304,13 +5484,27 @@ export function collectCatalogInvalidationTargetIds(
   },
 ): string[] {
   const targetIds = new Set<string>();
+  const addNormalizedId = (raw: string) => {
+    const clean = raw.trim();
+    if (!clean) return;
+    targetIds.add(clean);
+    const anilistPrefixed = /^anilist-(\d+)$/.exec(clean);
+    if (anilistPrefixed) {
+      targetIds.add(anilistPrefixed[1]);
+    }
+  };
+
   const cleanId = animeId?.trim();
-  if (cleanId) {
-    targetIds.add(cleanId);
-  }
   const anilistId = normalizePositiveInt(externalIds?.anilistId);
+  if (cleanId) {
+    addNormalizedId(cleanId);
+    if (/^\d+$/.test(cleanId) && (anilistId === 0 || String(anilistId) === cleanId)) {
+      targetIds.add(`anilist-${cleanId}`);
+    }
+  }
   if (anilistId > 0) {
     targetIds.add(String(anilistId));
+    targetIds.add(`anilist-${anilistId}`);
   }
   const malId = normalizePositiveInt(externalIds?.malId);
   if (malId > 0) {
@@ -5323,7 +5517,7 @@ export function collectCatalogInvalidationTargetIds(
   if (Array.isArray(externalIds?.extraIds)) {
     for (const extra of externalIds.extraIds) {
       if (typeof extra === "string" && extra.trim()) {
-        targetIds.add(extra.trim());
+        addNormalizedId(extra);
       } else if (typeof extra === "number" && Number.isFinite(extra) && extra > 0) {
         targetIds.add(String(Math.floor(extra)));
       }

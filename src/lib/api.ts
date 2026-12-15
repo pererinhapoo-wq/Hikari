@@ -64,6 +64,7 @@ import {
 
 import {
   buildCreditsRedisScopeKey,
+  captureRedisAnimeDetailFence,
   collectCatalogInvalidationTargetIds,
   getActiveRedisCatalogSource,
   getRedisAnimeDetailWithFence,
@@ -759,6 +760,143 @@ registerJikanEpisodesRamInvalidator((ids) => {
   evictLocalJikanEpisodesCacheByIds(ids);
 });
 
+function evictMatchingL1DetailKeys(
+  targetIds: string[],
+  externalIds?: {
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+  },
+  evictLocal = true,
+): string[] {
+  const expanded = new Set<string>(targetIds);
+  const detailCache = domainCaches.get("detail");
+
+  if (targetIds.length === 0) {
+    if (evictLocal) {
+      detailCache?.clear();
+      for (const flightKey of Array.from(inFlight.keys())) {
+        if (flightKey.startsWith("detail:")) {
+          inFlight.delete(flightKey);
+        }
+      }
+    }
+    return [];
+  }
+
+  const candidateDetailKeys = new Set<string>(
+    targetIds.map((tid) => `detail:v7:${tid}`),
+  );
+  const targetAnilistId =
+    typeof externalIds?.anilistId === "number" &&
+    Number.isFinite(externalIds.anilistId) &&
+    externalIds.anilistId > 0
+      ? Math.floor(externalIds.anilistId)
+      : 0;
+
+  if (detailCache) {
+    for (const [cacheKey, entry] of Array.from(detailCache.entries())) {
+      let matches = candidateDetailKeys.has(cacheKey);
+      const cachedDetail =
+        entry?.data && typeof entry.data === "object"
+          ? (entry.data as Partial<Anime>)
+          : null;
+
+      if (!matches && cachedDetail) {
+        const cleanDetailId =
+          typeof cachedDetail.id === "string" ? cachedDetail.id.trim() : "";
+        const cleanServerCatalogId =
+          typeof cachedDetail.serverCatalogId === "string"
+            ? cachedDetail.serverCatalogId.trim()
+            : "";
+        const cleanFromAlias =
+          typeof cachedDetail.resolvedFromAliasId === "string"
+            ? cachedDetail.resolvedFromAliasId.trim()
+            : "";
+        const resolvedAliases = Array.isArray(cachedDetail.resolvedAliasIds)
+          ? cachedDetail.resolvedAliasIds
+          : [];
+
+        if (
+          (cleanServerCatalogId && expanded.has(cleanServerCatalogId)) ||
+          (cleanDetailId && expanded.has(cleanDetailId)) ||
+          (cleanFromAlias && expanded.has(cleanFromAlias)) ||
+          resolvedAliases.some((a) => typeof a === "string" && expanded.has(a.trim()))
+        ) {
+          matches = true;
+        } else if (!cleanServerCatalogId) {
+          if (
+            targetAnilistId > 0 &&
+            typeof cachedDetail.anilistId === "number" &&
+            cachedDetail.anilistId === targetAnilistId &&
+            !cachedDetail.duplicateOfId
+          ) {
+            matches = true;
+          } else if (
+            typeof cachedDetail.malId === "number" &&
+            cachedDetail.malId > 0 &&
+            expanded.has(`mal-${Math.floor(cachedDetail.malId)}`)
+          ) {
+            matches = true;
+          } else if (
+            typeof cachedDetail.kitsuId === "number" &&
+            cachedDetail.kitsuId > 0 &&
+            expanded.has(`kitsu-${Math.floor(cachedDetail.kitsuId)}`)
+          ) {
+            matches = true;
+          }
+        }
+      }
+
+      if (matches) {
+        if (evictLocal) {
+          detailCache.delete(cacheKey);
+          inFlight.delete(cacheKey);
+        }
+        if (cacheKey.startsWith("detail:v7:")) {
+          const rawCacheId = cacheKey.slice("detail:v7:".length).trim();
+          if (rawCacheId) expanded.add(rawCacheId);
+        }
+        if (cachedDetail) {
+          if (typeof cachedDetail.id === "string" && cachedDetail.id.trim()) {
+            expanded.add(cachedDetail.id.trim());
+          }
+          if (
+            typeof cachedDetail.serverCatalogId === "string" &&
+            cachedDetail.serverCatalogId.trim()
+          ) {
+            expanded.add(cachedDetail.serverCatalogId.trim());
+          }
+          if (
+            typeof cachedDetail.resolvedFromAliasId === "string" &&
+            cachedDetail.resolvedFromAliasId.trim()
+          ) {
+            expanded.add(cachedDetail.resolvedFromAliasId.trim());
+          }
+          if (Array.isArray(cachedDetail.resolvedAliasIds)) {
+            for (const a of cachedDetail.resolvedAliasIds) {
+              if (typeof a === "string" && a.trim()) expanded.add(a.trim());
+            }
+          }
+          if (typeof cachedDetail.anilistId === "number" && cachedDetail.anilistId > 0) {
+            const aniNum = Math.floor(cachedDetail.anilistId);
+            expanded.add(String(aniNum));
+            expanded.add(`anilist-${aniNum}`);
+          }
+          if (typeof cachedDetail.malId === "number" && cachedDetail.malId > 0) {
+            expanded.add(`mal-${Math.floor(cachedDetail.malId)}`);
+          }
+          if (typeof cachedDetail.kitsuId === "number" && cachedDetail.kitsuId > 0) {
+            expanded.add(`kitsu-${Math.floor(cachedDetail.kitsuId)}`);
+          }
+        }
+      }
+    }
+  }
+
+  return Array.from(expanded);
+}
+
 function applyLocalServerCatalogInvalidation(
   animeId?: string | null,
   externalIds?: {
@@ -798,7 +936,28 @@ function applyLocalServerCatalogInvalidation(
     m.invalidateHomeRecentlyAddedLocalCache();
   }).catch(() => {});
 
-  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+  const baseTargetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+
+  for (const flightKey of Array.from(inFlight.keys())) {
+    if (
+      flightKey.startsWith("home:") ||
+      flightKey.startsWith("calendar:") ||
+      flightKey.startsWith("today-raw:") ||
+      flightKey.startsWith("browse:") ||
+      flightKey.startsWith("search:") ||
+      flightKey.startsWith("adult-catalog:") ||
+      flightKey.startsWith("adult-tags:") ||
+      flightKey.startsWith("episodes:") ||
+      flightKey.startsWith("jikan-episodes:")
+    ) {
+      inFlight.delete(flightKey);
+    }
+  }
+
+  const targetIds = evictMatchingL1DetailKeys(baseTargetIds, externalIds, true);
+  for (const tid of targetIds) {
+    inFlight.delete(`detail:v7:${tid}`);
+  }
 
   import("@/lib/catalog-episodes").then((m) => {
     m.invalidatePublicCatalogEpisodesLocalCache();
@@ -811,7 +970,6 @@ function applyLocalServerCatalogInvalidation(
     }).catch(() => {});
   }
 
-
   import("@/lib/seo").then((m) => {
     m.invalidateSitemapCache();
   }).catch(() => {});
@@ -820,40 +978,6 @@ function applyLocalServerCatalogInvalidation(
     loadPublicVisibilityServer().then((m) => {
       m.invalidatePublicVisibilityCache();
     }).catch(() => {});
-  }
-
-  const candidateDetailKeys = new Set<string>(
-    targetIds.map((tid) => `detail:v7:${tid}`),
-  );
-
-  const detailCache = domainCaches.get("detail");
-  if (detailCache) {
-    if (candidateDetailKeys.size > 0) {
-      for (const k of candidateDetailKeys) {
-        detailCache.delete(k);
-      }
-    } else {
-      detailCache.clear();
-    }
-  }
-
-  for (const flightKey of Array.from(inFlight.keys())) {
-    if (
-      flightKey.startsWith("home:") ||
-      flightKey.startsWith("calendar:") ||
-      flightKey.startsWith("today-raw:") ||
-      flightKey.startsWith("browse:") ||
-      flightKey.startsWith("search:") ||
-      flightKey.startsWith("adult-catalog:") ||
-      flightKey.startsWith("adult-tags:") ||
-      flightKey.startsWith("episodes:") ||
-      flightKey.startsWith("jikan-episodes:") ||
-      (candidateDetailKeys.size === 0
-        ? flightKey.startsWith("detail:")
-        : candidateDetailKeys.has(flightKey))
-    ) {
-      inFlight.delete(flightKey);
-    }
   }
 
   evictTrackedDomainKeys("credits", animeCreditsRamKeys, targetIds);
@@ -874,10 +998,11 @@ export function invalidateApiLocalDomainCachesForScope(
   },
   activeReadSourceOverride?: "neon" | "turso",
 ): string[] {
-  const targetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
+  const baseTargetIds = collectCatalogInvalidationTargetIds(animeId, externalIds);
   const activeSource = activeReadSourceOverride ?? getActiveRedisCatalogSource();
-  if (sourceScope !== "all" && sourceScope !== activeSource) {
-    return targetIds;
+  const isActiveScope = sourceScope === "all" || sourceScope === activeSource;
+  if (!isActiveScope) {
+    return evictMatchingL1DetailKeys(baseTargetIds, externalIds, false);
   }
 
   domainCaches.get("home")?.clear();
@@ -890,21 +1015,6 @@ export function invalidateApiLocalDomainCachesForScope(
   adultCatalogInFlight.clear();
   adultTagsInFlight.clear();
 
-  const candidateDetailKeys = new Set<string>(
-    targetIds.map((tid) => `detail:v7:${tid}`),
-  );
-
-  const detailCache = domainCaches.get("detail");
-  if (detailCache) {
-    if (candidateDetailKeys.size > 0) {
-      for (const k of candidateDetailKeys) {
-        detailCache.delete(k);
-      }
-    } else {
-      detailCache.clear();
-    }
-  }
-
   for (const flightKey of Array.from(inFlight.keys())) {
     if (
       flightKey.startsWith("home:") ||
@@ -915,13 +1025,15 @@ export function invalidateApiLocalDomainCachesForScope(
       flightKey.startsWith("adult-catalog:") ||
       flightKey.startsWith("adult-tags:") ||
       flightKey.startsWith("episodes:") ||
-      flightKey.startsWith("jikan-episodes:") ||
-      (candidateDetailKeys.size === 0
-        ? flightKey.startsWith("detail:")
-        : candidateDetailKeys.has(flightKey))
+      flightKey.startsWith("jikan-episodes:")
     ) {
       inFlight.delete(flightKey);
     }
+  }
+
+  const targetIds = evictMatchingL1DetailKeys(baseTargetIds, externalIds, true);
+  for (const tid of targetIds) {
+    inFlight.delete(`detail:v7:${tid}`);
   }
 
   evictTrackedDomainKeys("credits", animeCreditsRamKeys, targetIds);
@@ -1281,11 +1393,28 @@ export async function invalidateSelectiveCatalogCachesAsync(
         ? [import("@/lib/seo").then((m) => m.invalidateSitemapCache())]
         : []),
     ]);
-  } else {
+  }
+  let effectiveExternalIds = externalIds;
+  if (scope !== "calendar" && scope !== "episodes") {
     // "catalog" ou "all"
-    await applyLocalServerCatalogInvalidationAsync(animeId, externalIds, {
-      sourceScope: targetScope,
-    });
+    const expandedTargetIds = await applyLocalServerCatalogInvalidationAsync(
+      animeId,
+      externalIds,
+      {
+        sourceScope: targetScope,
+      },
+    );
+    if (expandedTargetIds.length > targetIds.length) {
+      effectiveExternalIds = {
+        ...externalIds,
+        extraIds: Array.from(
+          new Set([
+            ...(externalIds?.extraIds ?? []),
+            ...expandedTargetIds,
+          ]),
+        ),
+      };
+    }
   }
 
   // 2. Prepara tarefas de invalidação Redis correspondentes
@@ -1400,11 +1529,16 @@ export async function invalidateSelectiveCatalogCachesAsync(
         domain: "anime_detail",
         execute: () =>
           runDualScope((s) =>
-            invalidateRedisAnimeDetail(animeId, externalIds, redisOverride, s),
+            invalidateRedisAnimeDetail(
+              animeId,
+              effectiveExternalIds,
+              redisOverride,
+              s,
+            ),
           ),
       },
-      { domain: "anime_credits", execute: () => invalidateRedisAnimeCredits(animeId, externalIds, redisOverride) },
-      { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, externalIds, redisOverride) },
+      { domain: "anime_credits", execute: () => invalidateRedisAnimeCredits(animeId, effectiveExternalIds, redisOverride) },
+      { domain: "anime_jikan_episodes", execute: () => invalidateRedisAnimeJikanEpisodes(animeId, effectiveExternalIds, redisOverride) },
       { domain: "calendar", execute: () => invalidateRedisCalendar(redisOverride) },
       { domain: "home_calendar_signals", execute: () => invalidateRedisHomeCalendarSignals(redisOverride) },
       {
@@ -2747,7 +2881,8 @@ function collectDetailAliasIds(
     extraIds?: Array<string | number | null | undefined>;
   },
 ): string[] {
-  const seen = new Set<string>([primaryId.trim()]);
+  const cleanPrimary = primaryId.trim();
+  const seen = new Set<string>([cleanPrimary]);
   const aliases: string[] = [];
 
   const pushAlias = (candidate?: string | number | null) => {
@@ -2758,6 +2893,10 @@ function collectDetailAliasIds(
     aliases.push(clean);
   };
 
+  const aniMatch = /^anilist-(\d+)$/.exec(cleanPrimary);
+  if (aniMatch) {
+    pushAlias(aniMatch[1]);
+  }
   pushAlias(refs.serverCatalogId);
   pushAlias(refs.resolvedFromAliasId);
   if (Array.isArray(refs.resolvedAliasIds)) {
@@ -2767,13 +2906,17 @@ function collectDetailAliasIds(
     for (const a of refs.extraIds) pushAlias(a);
   }
   if (typeof refs.anilistId === "number" && refs.anilistId > 0) {
-    pushAlias(String(refs.anilistId));
+    const aniNum = Math.floor(refs.anilistId);
+    pushAlias(String(aniNum));
+    pushAlias(`anilist-${aniNum}`);
+  } else if (/^\d+$/.test(cleanPrimary)) {
+    pushAlias(`anilist-${cleanPrimary}`);
   }
   if (typeof refs.malId === "number" && refs.malId > 0) {
-    pushAlias(`mal-${refs.malId}`);
+    pushAlias(`mal-${Math.floor(refs.malId)}`);
   }
   if (typeof refs.kitsuId === "number" && refs.kitsuId > 0) {
-    pushAlias(`kitsu-${refs.kitsuId}`);
+    pushAlias(`kitsu-${Math.floor(refs.kitsuId)}`);
   }
 
   return aliases;
@@ -8541,26 +8684,68 @@ export async function executeFetchAnimeDetail(
     (!/^\d+$/.test(id) && !id.startsWith("kitsu-") && !id.startsWith("mal-"))
   ) {
     if (!allowBlocked) {
+      let resolvedPreAliases: string[] | null = null;
+      const getLocalPreAliases = async (cached?: Anime | null): Promise<string[]> => {
+        if (!resolvedPreAliases) {
+          try {
+            const { resolveCatalogDetailAliasesForId } = await import(
+              "@/lib/catalog-server-overlay.server"
+            );
+            resolvedPreAliases = await resolveCatalogDetailAliasesForId(id, {
+              visCtx: initialVisCtx,
+              redisOverride,
+            });
+          } catch {
+            resolvedPreAliases = [id];
+          }
+        }
+        if (!cached) return resolvedPreAliases;
+        return Array.from(
+          new Set([
+            ...resolvedPreAliases,
+            ...collectDetailAliasIds(id, {
+              serverCatalogId: cached.serverCatalogId,
+              anilistId: cached.anilistId,
+              malId: cached.malId,
+              kitsuId: cached.kitsuId,
+              resolvedFromAliasId: cached.resolvedFromAliasId,
+              resolvedAliasIds: cached.resolvedAliasIds,
+            }),
+          ]),
+        );
+      };
+
       const localHit = inspectCache<Anime | null>(key, serverDetailL1Options);
       if (localHit.status === "fresh" && localHit.data) {
         try {
-          const preAliases = [id];
+          const preAliases = await getLocalPreAliases(localHit.data);
           const redisRead = await getRedisAnimeDetailWithFence(
             id,
             preAliases,
             redisOverride,
           );
           if (redisRead.status === "hit" && redisRead.detail) {
+            const filteredRedis = filterPublicAnimeDetail(
+              redisRead.detail,
+              initialVisCtx,
+            );
+            if (!filteredRedis) {
+              evictLocalDetailCacheAliases(id, localHit.data);
+              inFlight.delete(key);
+              return null;
+            }
+            toCache(key, filteredRedis);
             emitCacheDiagnostic({
               domain: "anime_detail",
               event: "l1_hit",
               status: "l1_hit",
               durationMs: performance.now() - startedAt,
             });
-            return filterPublicAnimeDetail(redisRead.detail, initialVisCtx);
+            return filteredRedis;
           }
           if (redisRead.status === "miss") {
-            domainCaches.get("detail")?.delete(key);
+            evictLocalDetailCacheAliases(id, localHit.data);
+            inFlight.delete(key);
           } else {
             emitCacheDiagnostic({
               domain: "anime_detail",
@@ -8581,18 +8766,7 @@ export async function executeFetchAnimeDetail(
         }
       }
 
-      let preAliases: string[] = [id];
-      try {
-        const { resolveCatalogDetailAliasesForId } = await import(
-          "@/lib/catalog-server-overlay.server"
-        );
-        preAliases = await resolveCatalogDetailAliasesForId(id, {
-          visCtx: initialVisCtx,
-          redisOverride,
-        });
-      } catch {
-        preAliases = [id];
-      }
+      const preAliases = await getLocalPreAliases();
 
       const redisRead = await getRedisAnimeDetailWithFence(
         id,
@@ -8605,6 +8779,7 @@ export async function executeFetchAnimeDetail(
           initialVisCtx,
         );
         if (!filteredRedis) {
+          evictLocalDetailCacheAliases(id, redisRead.detail);
           return null;
         }
         toCache(key, filteredRedis);
@@ -8655,7 +8830,41 @@ export async function executeFetchAnimeDetail(
         if (writeStatus === "fenced") {
           evictLocalDetailCacheAliases(id, filteredLocal);
         } else {
-          toCache(key, filteredLocal);
+          const allLocalAliases = collectDetailAliasIds(id, {
+            serverCatalogId: filteredLocal.serverCatalogId,
+            anilistId: filteredLocal.anilistId,
+            malId: filteredLocal.malId,
+            kitsuId: filteredLocal.kitsuId,
+            resolvedFromAliasId: filteredLocal.resolvedFromAliasId,
+            resolvedAliasIds: filteredLocal.resolvedAliasIds,
+          });
+          let localFencedDuringAliases = false;
+          for (const aliasId of allLocalAliases) {
+            if (aliasId === id) continue;
+            const aliasCoveredByFence =
+              localFence === undefined ||
+              (localFence !== null &&
+                Object.prototype.hasOwnProperty.call(
+                  localFence.idGens,
+                  aliasId,
+                ));
+            if (aliasCoveredByFence) {
+              const aliasWrite = await setRedisAnimeDetail(
+                aliasId,
+                filteredLocal,
+                localFence,
+                redisOverride,
+              );
+              if (aliasWrite === "fenced") {
+                localFencedDuringAliases = true;
+                evictLocalDetailCacheAliases(id, filteredLocal);
+                break;
+              }
+            }
+          }
+          if (!localFencedDuringAliases) {
+            toCache(key, filteredLocal);
+          }
         }
         emitCacheDiagnostic({
           domain: "anime_detail",
@@ -8699,22 +8908,46 @@ export async function executeFetchAnimeDetail(
         } catch {
           preAliases = [id];
         }
+        preAliases = Array.from(
+          new Set([
+            ...preAliases,
+            ...collectDetailAliasIds(id, {
+              serverCatalogId: localHit.data.serverCatalogId,
+              anilistId: localHit.data.anilistId,
+              malId: localHit.data.malId,
+              kitsuId: localHit.data.kitsuId,
+              resolvedFromAliasId: localHit.data.resolvedFromAliasId,
+              resolvedAliasIds: localHit.data.resolvedAliasIds,
+            }),
+          ]),
+        );
         const redisRead = await getRedisAnimeDetailWithFence(
           id,
           preAliases,
           redisOverride,
         );
         if (redisRead.status === "hit" && redisRead.detail) {
+          const filteredRedis = filterPublicAnimeDetail(
+            redisRead.detail,
+            initialVisCtx,
+          );
+          if (!filteredRedis) {
+            evictLocalDetailCacheAliases(id, localHit.data);
+            inFlight.delete(key);
+            return null;
+          }
+          toCache(key, filteredRedis);
           emitCacheDiagnostic({
             domain: "anime_detail",
             event: "l1_hit",
             status: "l1_hit",
             durationMs: performance.now() - startedAt,
           });
-          return filterPublicAnimeDetail(redisRead.detail, initialVisCtx);
+          return filteredRedis;
         }
         if (redisRead.status === "miss") {
-          domainCaches.get("detail")?.delete(key);
+          evictLocalDetailCacheAliases(id, localHit.data);
+          inFlight.delete(key);
         } else {
           emitCacheDiagnostic({
             domain: "anime_detail",
@@ -9563,7 +9796,7 @@ export async function executeFetchAnimeDetail(
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const activeFence: RedisAnimeDetailFence | null | undefined =
+      let activeFence: RedisAnimeDetailFence | null | undefined =
         redisRead.status === "miss"
           ? redisRead.fence
           : redisRead.status === "failed"
@@ -9580,6 +9813,57 @@ export async function executeFetchAnimeDetail(
           durationMs: performance.now() - startedAt,
         });
         return await resolveExternalFallback(ctx);
+      }
+
+      if (activeFence) {
+        const discoveredExternalIds = collectDetailAliasIds(id, {
+          serverCatalogId: fresh.serverCatalogId,
+          anilistId: fresh.anilistId,
+          malId: fresh.malId,
+          kitsuId: fresh.kitsuId,
+        });
+        if (fresh.anilistId && fresh.anilistId > 0) {
+          try {
+            const { resolveCatalogDetailAliasesForId } = await import(
+              "@/lib/catalog-server-overlay.server"
+            );
+            const aniAliases = await resolveCatalogDetailAliasesForId(
+              String(fresh.anilistId),
+              { visCtx: initialVisCtx, redisOverride },
+            );
+            for (const a of aniAliases) {
+              if (!discoveredExternalIds.includes(a)) {
+                discoveredExternalIds.push(a);
+              }
+            }
+          } catch {
+            // fail-open
+          }
+        }
+        const missingFenceIds = discoveredExternalIds.filter(
+          (aliasId) =>
+            !Object.prototype.hasOwnProperty.call(activeFence!.idGens, aliasId),
+        );
+        if (missingFenceIds.length > 0) {
+          const extraFence = await captureRedisAnimeDetailFence(
+            missingFenceIds,
+            redisOverride,
+          );
+          if (!extraFence) {
+            activeFence = null;
+          } else if (extraFence.globalGen !== activeFence.globalGen) {
+            flightState.fenced = true;
+            activeFence = null;
+          } else {
+            activeFence = {
+              globalGen: activeFence.globalGen,
+              idGens: {
+                ...activeFence.idGens,
+                ...extraFence.idGens,
+              },
+            };
+          }
+        }
       }
 
       let finalDetail: Anime | null = fresh;
@@ -9605,7 +9889,7 @@ export async function executeFetchAnimeDetail(
         return null;
       }
 
-      if (ctx && !ctx.isCurrentFlight()) {
+      if (flightState.fenced || (ctx && !ctx.isCurrentFlight())) {
         flightState.fenced = true;
         evictLocalDetailCacheAliases(id, finalDetail);
         return finalDetail;
@@ -9628,6 +9912,8 @@ export async function executeFetchAnimeDetail(
         anilistId: finalDetail.anilistId,
         malId: finalDetail.malId,
         kitsuId: finalDetail.kitsuId,
+        resolvedFromAliasId: finalDetail.resolvedFromAliasId,
+        resolvedAliasIds: finalDetail.resolvedAliasIds,
       });
 
       for (const aliasId of allAliases) {

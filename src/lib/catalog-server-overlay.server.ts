@@ -595,6 +595,18 @@ function findMatchingRow(
   if (requestedId) {
     const byReq = index.byId.get(requestedId);
     if (byReq) return byReq;
+    if (requestedId.startsWith("anilist-")) {
+      const strippedReq = requestedId.slice(8).trim();
+      if (strippedReq) {
+        const byStripped = index.byId.get(strippedReq);
+        if (byStripped) return byStripped;
+        const aniNum = Number(strippedReq);
+        if (Number.isFinite(aniNum) && aniNum > 0) {
+          const byAni = index.byAnilistId.get(aniNum);
+          if (byAni) return byAni;
+        }
+      }
+    }
   }
 
   const direct = index.byId.get(item.id);
@@ -610,6 +622,14 @@ function findMatchingRow(
     if (numId > 0) {
       const byNumAni = index.byAnilistId.get(numId);
       if (byNumAni) return byNumAni;
+    }
+  }
+
+  if (item.id.startsWith("anilist-")) {
+    const aniNum = Number(item.id.slice(8));
+    if (Number.isFinite(aniNum) && aniNum > 0) {
+      const byAni = index.byAnilistId.get(aniNum);
+      if (byAni) return byAni;
     }
   }
 
@@ -653,8 +673,36 @@ export async function resolveCatalogDetailAliasesForId(
   const cleanId = requestedId?.trim();
   if (!cleanId) return [];
 
+  const lookupCleanId = cleanId.startsWith("anilist-")
+    ? cleanId.slice(8).trim() || cleanId
+    : cleanId;
   const activeSource = getConfiguredCatalogReadSource();
   const aliases = new Set<string>([cleanId]);
+  if (lookupCleanId !== cleanId) {
+    aliases.add(lookupCleanId);
+  }
+
+  const addMatchAliases = (
+    match: Pick<DbCatalogAnimeRow, "id" | "anilistId" | "malId" | "kitsuId">,
+    visCtx: VisibilityIndexContext,
+  ) => {
+    if (match.id?.trim()) {
+      aliases.add(match.id.trim());
+      for (const visAlias of getAliasesForCanonicalFromVisibility(visCtx, match.id)) {
+        if (visAlias) aliases.add(visAlias);
+      }
+    }
+    if (typeof match.anilistId === "number" && match.anilistId > 0) {
+      aliases.add(String(match.anilistId));
+      aliases.add(`anilist-${match.anilistId}`);
+    }
+    if (typeof match.malId === "number" && match.malId > 0) {
+      aliases.add(`mal-${match.malId}`);
+    }
+    if (typeof match.kitsuId === "number" && match.kitsuId > 0) {
+      aliases.add(`kitsu-${match.kitsuId}`);
+    }
+  };
 
   try {
     const [visCtx, index] = await Promise.all([
@@ -680,12 +728,14 @@ export async function resolveCatalogDetailAliasesForId(
             ),
     ]);
 
-    const mappedCanonical = visCtx.aliasToCanonicalId?.get(cleanId);
+    const mappedCanonical =
+      visCtx.aliasToCanonicalId?.get(cleanId) ??
+      visCtx.aliasToCanonicalId?.get(lookupCleanId);
     if (mappedCanonical) {
       aliases.add(mappedCanonical);
     }
 
-    const candidateCanonical = mappedCanonical || cleanId;
+    const candidateCanonical = mappedCanonical || lookupCleanId;
     for (const visAlias of getAliasesForCanonicalFromVisibility(visCtx, candidateCanonical)) {
       if (visAlias) aliases.add(visAlias);
     }
@@ -693,23 +743,10 @@ export async function resolveCatalogDetailAliasesForId(
     if (index) {
       const match =
         findMatchingRow(index, { id: candidateCanonical }, candidateCanonical) ||
+        findMatchingRow(index, { id: lookupCleanId }, lookupCleanId) ||
         findMatchingRow(index, { id: cleanId }, cleanId);
       if (match) {
-        if (match.id?.trim()) {
-          aliases.add(match.id.trim());
-          for (const visAlias of getAliasesForCanonicalFromVisibility(visCtx, match.id)) {
-            if (visAlias) aliases.add(visAlias);
-          }
-        }
-        if (typeof match.anilistId === "number" && match.anilistId > 0) {
-          aliases.add(String(match.anilistId));
-        }
-        if (typeof match.malId === "number" && match.malId > 0) {
-          aliases.add(`mal-${match.malId}`);
-        }
-        if (typeof match.kitsuId === "number" && match.kitsuId > 0) {
-          aliases.add(`kitsu-${match.kitsuId}`);
-        }
+        addMatchAliases(match, visCtx);
         return Array.from(aliases);
       }
       // Se índice A1.1 e índice de catálogo estão aquecidos e completos, evita query redundante ao banco
@@ -718,36 +755,101 @@ export async function resolveCatalogDetailAliasesForId(
       }
     }
 
-    let candidateInfo: { canonicalId: string; candidateIds: string[] };
+    let candidateInfo: {
+      canonicalId: string;
+      candidateIds: string[];
+      row: DbCatalogAnimeRow | { id: string; anilistId: number | null; malId: number | null; kitsuId: number | null } | null;
+    };
     if (activeSource === "turso") {
       try {
         const { resolveTursoAnimeCandidateIds } = await import(
           "@/lib/turso-catalog-read.server"
         );
-        candidateInfo = await resolveTursoAnimeCandidateIds(cleanId);
+        const tursoInfo = await resolveTursoAnimeCandidateIds(lookupCleanId);
+        candidateInfo = {
+          canonicalId: tursoInfo.canonicalId,
+          candidateIds: tursoInfo.candidateIds,
+          row: null,
+        };
       } catch (tursoErr) {
         if (!isTursoSchemaNotReadyError(tursoErr)) {
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_aliases", tursoErr);
         const sql = await getSql();
-        candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+        candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
       }
     } else {
       const sql = await getSql();
-      candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+      candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
+      if (!candidateInfo.row) {
+        const refIds = extractOverlayExternalIds(lookupCleanId, null);
+        if (
+          refIds.strippedRequestedId !== refIds.cleanRequestedId ||
+          refIds.requestedMalId !== null ||
+          refIds.requestedKitsuId !== null
+        ) {
+          const extFallback = await findCanonicalCatalogAnime(sql, {
+            id: refIds.strippedRequestedId || lookupCleanId,
+            anilistId: refIds.requestedAnilistId,
+            malId: refIds.requestedMalId,
+            kitsuId: refIds.requestedKitsuId,
+            isDubbed: refIds.expectedDubbed,
+          });
+          if (extFallback.canonicalId && extFallback.row) {
+            const safeIds = new Set<string>([
+              cleanId,
+              lookupCleanId,
+              extFallback.canonicalId,
+              ...extFallback.aliasIds,
+            ]);
+            if (!rowIsDubbed(extFallback.row)) {
+              if (extFallback.row.anilistId) {
+                safeIds.add(String(extFallback.row.anilistId));
+                safeIds.add(`anilist-${extFallback.row.anilistId}`);
+              }
+              if (extFallback.row.malId) safeIds.add(`mal-${extFallback.row.malId}`);
+              if (extFallback.row.kitsuId) safeIds.add(`kitsu-${extFallback.row.kitsuId}`);
+            }
+            candidateInfo = {
+              canonicalId: extFallback.canonicalId,
+              candidateIds: Array.from(safeIds),
+              row: extFallback.row,
+            };
+          }
+        }
+      }
     }
-    for (const c of candidateInfo.candidateIds) {
-      if (c) aliases.add(c);
+
+    if (candidateInfo.row) {
+      const row = candidateInfo.row;
+      const bareMalStr =
+        row.malId && row.malId !== row.anilistId && String(row.malId) !== row.id
+          ? String(row.malId)
+          : null;
+      const bareKitsuStr =
+        row.kitsuId && row.kitsuId !== row.anilistId && String(row.kitsuId) !== row.id
+          ? String(row.kitsuId)
+          : null;
+      for (const c of candidateInfo.candidateIds) {
+        if (!c) continue;
+        if (c === bareMalStr || c === bareKitsuStr) continue;
+        aliases.add(c);
+      }
+      addMatchAliases(row, visCtx);
+    } else {
+      for (const c of candidateInfo.candidateIds) {
+        if (c) aliases.add(c);
+      }
     }
+
     if (index) {
-      const targetId = candidateInfo.canonicalId || cleanId;
-      const match = findMatchingRow(index, { id: targetId }, cleanId);
+      const targetId = candidateInfo.canonicalId || lookupCleanId;
+      const match =
+        findMatchingRow(index, { id: targetId }, lookupCleanId) ||
+        findMatchingRow(index, { id: targetId }, cleanId);
       if (match) {
-        if (match.id?.trim()) aliases.add(match.id.trim());
-        if (typeof match.anilistId === "number" && match.anilistId > 0) aliases.add(String(match.anilistId));
-        if (typeof match.malId === "number" && match.malId > 0) aliases.add(`mal-${match.malId}`);
-        if (typeof match.kitsuId === "number" && match.kitsuId > 0) aliases.add(`kitsu-${match.kitsuId}`);
+        addMatchAliases(match, visCtx);
       }
     }
   } catch (err) {
