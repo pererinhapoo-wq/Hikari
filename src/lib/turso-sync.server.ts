@@ -30,6 +30,7 @@ import {
   inspectTursoCatalogSchema,
   type TursoSchemaInspectionResult,
 } from "@/lib/turso-schema.server";
+import { isRemoteDefaultCdn } from "@/lib/types";
 
 export const TURSO_SYNC_LOCK_KEY = "hikari:lock:turso-catalog-sync:v1";
 export const TURSO_SYNC_PENDING_RECOVERY_KEY = "hikari:turso:sync:pending-recovery:v1";
@@ -722,6 +723,216 @@ function normalizeStringArrayJson(value: unknown): string {
   return "[]";
 }
 
+export function normalizeManualFieldsSet(value: unknown): Set<string> {
+  const result = new Set<string>();
+  const addToken = (token: unknown) => {
+    const clean = String(token ?? "").trim();
+    if (clean) result.add(clean);
+  };
+
+  if (value instanceof Set) {
+    for (const item of value) addToken(item);
+    return result;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) addToken(item);
+    return result;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return result;
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) addToken(item);
+          return result;
+        }
+      } catch {
+        // Fallback para parsing literal abaixo
+      }
+    }
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      const inner = trimmed.slice(1, -1).trim();
+      if (!inner) return result;
+      for (const part of inner.split(",")) {
+        addToken(part.trim().replace(/^"(.*)"$/, "$1"));
+      }
+      return result;
+    }
+    for (const part of trimmed.split(",")) {
+      addToken(part);
+    }
+  }
+  return result;
+}
+
+export function resolveSyncedCatalogMediaField(params: {
+  field: "cover" | "banner";
+  neonValue: InValue;
+  tursoValue: InValue | undefined;
+  manualFields: ReadonlySet<string>;
+}): string | null {
+  const neonStr = normalizeNullableString(params.neonValue);
+  if (params.tursoValue === undefined) {
+    return neonStr;
+  }
+
+  if (params.manualFields.has(params.field)) {
+    return neonStr;
+  }
+
+  const neonTrim = neonStr?.trim() ?? "";
+  const tursoStr = normalizeNullableString(params.tursoValue);
+  const tursoTrim = tursoStr?.trim() ?? "";
+
+  const neonIsCustom = neonTrim.length > 0 && !isRemoteDefaultCdn(neonTrim);
+  if (neonIsCustom) {
+    return neonStr;
+  }
+
+  const tursoIsCustom = tursoTrim.length > 0 && !isRemoteDefaultCdn(tursoTrim);
+  if (tursoIsCustom) {
+    return tursoStr;
+  }
+
+  return neonStr;
+}
+
+function applyCatalogAnimeMediaResolution(
+  neonItem: Record<string, InValue>,
+  tursoPrev: Record<string, InValue> | undefined,
+  manualFields: ReadonlySet<string>,
+): Record<string, InValue> {
+  if (!tursoPrev) return neonItem;
+  const resolvedCover = resolveSyncedCatalogMediaField({
+    field: "cover",
+    neonValue: neonItem.cover ?? null,
+    tursoValue: tursoPrev.cover ?? null,
+    manualFields,
+  });
+  const resolvedBanner = resolveSyncedCatalogMediaField({
+    field: "banner",
+    neonValue: neonItem.banner ?? null,
+    tursoValue: tursoPrev.banner ?? null,
+    manualFields,
+  });
+  if (resolvedCover === neonItem.cover && resolvedBanner === neonItem.banner) {
+    return neonItem;
+  }
+  return {
+    ...neonItem,
+    cover: resolvedCover,
+    banner: resolvedBanner,
+  };
+}
+
+async function prepareCatalogAnimeExternalIdConflictCleanupStatements(
+  items: Array<Record<string, InValue>>,
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput },
+): Promise<{
+  statements: InStatement[];
+  affectedAnimeIds: string[];
+}> {
+  if (items.length === 0) {
+    return { statements: [], affectedAnimeIds: [] };
+  }
+
+  const anilistOwners = new Map<number, string>();
+  const malOwners = new Map<number, string>();
+  const kitsuOwners = new Map<number, string>();
+
+  for (const item of items) {
+    const id = String(item.id);
+    if (typeof item.anilistId === "number" && item.anilistId > 0) {
+      anilistOwners.set(item.anilistId, id);
+    }
+    if (typeof item.malId === "number" && item.malId > 0) {
+      malOwners.set(item.malId, id);
+    }
+    if (typeof item.kitsuId === "number" && item.kitsuId > 0) {
+      kitsuOwners.set(item.kitsuId, id);
+    }
+  }
+
+  const anilistIds = Array.from(anilistOwners.keys());
+  const malIds = Array.from(malOwners.keys());
+  const kitsuIds = Array.from(kitsuOwners.keys());
+
+  if (anilistIds.length === 0 && malIds.length === 0 && kitsuIds.length === 0) {
+    return { statements: [], affectedAnimeIds: [] };
+  }
+
+  const whereParts: string[] = [];
+  const args: InValue[] = [];
+  if (anilistIds.length > 0) {
+    whereParts.push(`"anilistId" IN (${makePlaceholders(anilistIds.length)})`);
+    args.push(...anilistIds);
+  }
+  if (malIds.length > 0) {
+    whereParts.push(`"malId" IN (${makePlaceholders(malIds.length)})`);
+    args.push(...malIds);
+  }
+  if (kitsuIds.length > 0) {
+    whereParts.push(`"kitsuId" IN (${makePlaceholders(kitsuIds.length)})`);
+    args.push(...kitsuIds);
+  }
+
+  const conflictsRes = await executeTursoCatalogQuery(
+    `SELECT "id", "anilistId", "malId", "kitsuId"
+     FROM "catalog_anime"
+     WHERE ${whereParts.join(" OR ")}`,
+    args,
+    tursoOpts,
+  );
+
+  const statements: InStatement[] = [];
+  const affectedAnimeIds: string[] = [];
+
+  for (const row of conflictsRes.rows) {
+    const rec = row as Record<string, unknown>;
+    const conflictId = String(rec.id ?? "");
+    if (!conflictId) continue;
+
+    const rowAnilistId = normalizeNullableInteger(rec.anilistId);
+    const rowMalId = normalizeNullableInteger(rec.malId);
+    const rowKitsuId = normalizeNullableInteger(rec.kitsuId);
+
+    const setClauses: string[] = [];
+    if (
+      rowAnilistId !== null &&
+      anilistOwners.has(rowAnilistId) &&
+      anilistOwners.get(rowAnilistId) !== conflictId
+    ) {
+      setClauses.push(`"anilistId" = NULL`);
+    }
+    if (
+      rowMalId !== null &&
+      malOwners.has(rowMalId) &&
+      malOwners.get(rowMalId) !== conflictId
+    ) {
+      setClauses.push(`"malId" = NULL`);
+    }
+    if (
+      rowKitsuId !== null &&
+      kitsuOwners.has(rowKitsuId) &&
+      kitsuOwners.get(rowKitsuId) !== conflictId
+    ) {
+      setClauses.push(`"kitsuId" = NULL`);
+    }
+
+    if (setClauses.length > 0) {
+      affectedAnimeIds.push(conflictId);
+      statements.push({
+        sql: `UPDATE "catalog_anime" SET ${setClauses.join(", ")} WHERE "id" = ?`,
+        args: [conflictId],
+      });
+    }
+  }
+
+  return { statements, affectedAnimeIds };
+}
+
 function recordsEqual(
   a: Record<string, InValue>,
   b: Record<string, InValue>,
@@ -1220,6 +1431,7 @@ interface PreparedEntityBatch {
   skipped: number;
   changedAnimeIds?: string[];
   detailExtraIds?: string[];
+  fetchedIds?: string[];
   animeDomainChanged?: boolean;
   episodeDomainChanged?: boolean;
 }
@@ -1279,7 +1491,9 @@ async function prepareEntityBatch(
             `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
                     "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
                     "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
+                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt",
+                    "manual_fields",
+                    to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "__cursor_updated_at"
              FROM "catalog_anime"
              WHERE ("updatedAt" > $1::timestamptz) OR ("updatedAt" = $1::timestamptz AND "id" > $2)
              ORDER BY "updatedAt" ASC, "id" ASC
@@ -1290,7 +1504,9 @@ async function prepareEntityBatch(
             `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
                     "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
                     "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
+                    "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt",
+                    "manual_fields",
+                    to_char("updatedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "__cursor_updated_at"
              FROM "catalog_anime"
              ORDER BY "updatedAt" ASC, "id" ASC
              LIMIT $1`,
@@ -1309,7 +1525,12 @@ async function prepareEntityBatch(
       };
     }
 
-    const normalized = rows.map((r) => normalizeCatalogAnimeRow(r, fallbackIso));
+    const manualFieldsMap = new Map<string, Set<string>>();
+    const normalized = rows.map((r) => {
+      const norm = normalizeCatalogAnimeRow(r, fallbackIso);
+      manualFieldsMap.set(String(norm.id), normalizeManualFieldsSet(r.manual_fields));
+      return norm;
+    });
     const ids = normalized.map((r) => String(r.id));
     const existingRes = await executeTursoCatalogQuery(
       `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
@@ -1328,6 +1549,7 @@ async function prepareEntityBatch(
     }
 
     const statements: InStatement[] = [];
+    const itemsToUpsert: Array<Record<string, InValue>> = [];
     const batchAnimeIds = new Set<string>();
     const batchDetailExtraIds = new Set<string>();
     let inserted = 0;
@@ -1335,8 +1557,15 @@ async function prepareEntityBatch(
     let skipped = 0;
 
     for (const item of normalized) {
-      const prev = existingMap.get(String(item.id));
-      if (prev && recordsEqual(item, prev, CATALOG_ANIME_COMPARE_FIELDS)) {
+      const itemId = String(item.id);
+      const prev = existingMap.get(itemId);
+      const manualFields = manualFieldsMap.get(itemId) ?? new Set<string>();
+      const effectiveItem = applyCatalogAnimeMediaResolution(
+        item,
+        prev,
+        manualFields,
+      );
+      if (prev && recordsEqual(effectiveItem, prev, CATALOG_ANIME_COMPARE_FIELDS)) {
         skipped += 1;
         continue;
       }
@@ -1345,8 +1574,8 @@ async function prepareEntityBatch(
       } else {
         inserted += 1;
       }
-      batchAnimeIds.add(String(item.id));
-      for (const sourceRow of [item, prev]) {
+      batchAnimeIds.add(itemId);
+      for (const sourceRow of [effectiveItem, prev]) {
         if (!sourceRow) continue;
         const aniId =
           typeof sourceRow.anilistId === "number" && sourceRow.anilistId > 0
@@ -1364,21 +1593,34 @@ async function prepareEntityBatch(
         if (malId !== null) batchDetailExtraIds.add(`mal-${malId}`);
         if (kitsuId !== null) batchDetailExtraIds.add(`kitsu-${kitsuId}`);
       }
-      statements.push({
-        sql: `INSERT INTO "catalog_anime" (${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
-              VALUES (${makePlaceholders(CATALOG_ANIME_COMPARE_FIELDS.length)})
-              ON CONFLICT ("id") DO UPDATE SET
-              ${CATALOG_ANIME_COMPARE_FIELDS.filter((c) => c !== "id" && c !== "createdAt")
-                .map((c) => `"${c}" = excluded."${c}"`)
-                .join(", ")}`,
-        args: CATALOG_ANIME_COMPARE_FIELDS.map((c) => item[c] ?? null),
-      });
+      itemsToUpsert.push(effectiveItem);
     }
 
+    if (itemsToUpsert.length > 0) {
+      const conflictCleanup =
+        await prepareCatalogAnimeExternalIdConflictCleanupStatements(
+          itemsToUpsert,
+          tursoOpts,
+        );
+      for (const affectedId of conflictCleanup.affectedAnimeIds) {
+        batchAnimeIds.add(affectedId);
+      }
+      statements.push(...conflictCleanup.statements);
+      for (const effectiveItem of itemsToUpsert) {
+        statements.push(buildCatalogAnimeUpsertStatement(effectiveItem));
+      }
+    }
+
+    const rawLast = rows[rows.length - 1]!;
     const last = normalized[normalized.length - 1]!;
+    const rawCursorTs =
+      typeof rawLast.__cursor_updated_at === "string" &&
+      rawLast.__cursor_updated_at.trim().length > 0
+        ? rawLast.__cursor_updated_at.trim()
+        : null;
     return {
       fetchedCount: rows.length,
-      nextCursorTs: String(last.updatedAt),
+      nextCursorTs: rawCursorTs ?? String(last.updatedAt),
       nextCursorId: String(last.id),
       statements,
       inserted,
@@ -1386,6 +1628,7 @@ async function prepareEntityBatch(
       skipped,
       changedAnimeIds: Array.from(batchAnimeIds),
       detailExtraIds: Array.from(batchDetailExtraIds),
+      fetchedIds: ids,
       animeDomainChanged: statements.length > 0,
       episodeDomainChanged: false,
     };
@@ -2976,20 +3219,25 @@ async function prepareReconcileDeleteBatch(params: {
     `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
             "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
             "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
-            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt"
+            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt",
+            "manual_fields"
      FROM "catalog_anime"
      WHERE "id" = ANY($1::text[])`,
     [ids],
   );
   const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
   const neonMap = new Map<string, Record<string, InValue>>();
+  const manualFieldsMap = new Map<string, Set<string>>();
   for (const r of neonRows) {
     const norm = normalizeCatalogAnimeRow(r, fallbackIso);
-    neonMap.set(String(norm.id), norm);
+    const id = String(norm.id);
+    neonMap.set(id, norm);
+    manualFieldsMap.set(id, normalizeManualFieldsSet(r.manual_fields));
   }
 
   const missingIds: string[] = [];
   const statements: InStatement[] = [];
+  const itemsToUpsert: Array<Record<string, InValue>> = [];
   const batchAnimeIds = new Set<string>();
   const batchDetailExtraIds = new Set<string>();
   let updated = 0;
@@ -3015,12 +3263,33 @@ async function prepareReconcileDeleteBatch(params: {
       collectAliases(tursoItem);
       continue;
     }
-    if (!recordsEqual(neonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
+    const manualFields = manualFieldsMap.get(id) ?? new Set<string>();
+    const effectiveNeonItem = applyCatalogAnimeMediaResolution(
+      neonItem,
+      tursoItem,
+      manualFields,
+    );
+    if (!recordsEqual(effectiveNeonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
       updated += 1;
       batchAnimeIds.add(id);
       collectAliases(tursoItem);
-      collectAliases(neonItem);
-      statements.push(buildCatalogAnimeUpsertStatement(neonItem));
+      collectAliases(effectiveNeonItem);
+      itemsToUpsert.push(effectiveNeonItem);
+    }
+  }
+
+  if (itemsToUpsert.length > 0) {
+    const conflictCleanup =
+      await prepareCatalogAnimeExternalIdConflictCleanupStatements(
+        itemsToUpsert,
+        tursoOpts,
+      );
+    for (const affectedId of conflictCleanup.affectedAnimeIds) {
+      batchAnimeIds.add(affectedId);
+    }
+    statements.push(...conflictCleanup.statements);
+    for (const effectiveNeonItem of itemsToUpsert) {
+      statements.push(buildCatalogAnimeUpsertStatement(effectiveNeonItem));
     }
   }
 
@@ -3580,6 +3849,155 @@ async function prepareTargetedDeleteHintsBatch(params: {
   };
 }
 
+interface PreparedTargetedAnimeHintsBatch {
+  fetchedCount: number;
+  statements: InStatement[];
+  inserted: number;
+  updated: number;
+  changedAnimeIds: string[];
+  detailExtraIds: string[];
+  animeDomainChanged: boolean;
+}
+
+async function prepareTargetedAnimeHintsBatch(params: {
+  animeIds: string[];
+  neonSql: Sql;
+  tursoOpts: { clientOverride?: Client | null; envOverride?: TursoCatalogEnvInput };
+  fallbackIso: string;
+}): Promise<PreparedTargetedAnimeHintsBatch> {
+  const uniqueIds = Array.from(
+    new Set(params.animeIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) {
+    return {
+      fetchedCount: 0,
+      statements: [],
+      inserted: 0,
+      updated: 0,
+      changedAnimeIds: [],
+      detailExtraIds: [],
+      animeDomainChanged: false,
+    };
+  }
+
+  const rawNeon = await params.neonSql.query<Record<string, unknown>>(
+    `SELECT "id", "title", "anilistId", "malId", "kitsuId", "titleRomaji", "titleEnglish", "titleNative",
+            "cover", "banner", "synopsis", "format", "status", "episodesCount", "year", "season",
+            "genres", "trailerId", "title_norm", "search_blob", "hidden", "score", "popularity", "trending",
+            "archived_at", "episode_history", "country_of_origin", "duplicate_of_id", "show_in_recent", "createdAt", "updatedAt",
+            "manual_fields"
+     FROM "catalog_anime"
+     WHERE "id" = ANY($1::text[])`,
+    [uniqueIds],
+  );
+  const neonRows = assertValidNeonVerificationRows(rawNeon, "catalog_anime", "id");
+  if (neonRows.length === 0) {
+    return {
+      fetchedCount: 0,
+      statements: [],
+      inserted: 0,
+      updated: 0,
+      changedAnimeIds: [],
+      detailExtraIds: [],
+      animeDomainChanged: false,
+    };
+  }
+
+  const manualFieldsMap = new Map<string, Set<string>>();
+  const normalized = neonRows.map((r) => {
+    const norm = normalizeCatalogAnimeRow(r, params.fallbackIso);
+    manualFieldsMap.set(String(norm.id), normalizeManualFieldsSet(r.manual_fields));
+    return norm;
+  });
+  const ids = normalized.map((r) => String(r.id));
+  const existingRes = await executeTursoCatalogQuery(
+    `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+     FROM "catalog_anime"
+     WHERE "id" IN (${makePlaceholders(ids.length)})`,
+    ids,
+    params.tursoOpts,
+  );
+  const existingMap = new Map<string, Record<string, InValue>>();
+  for (const row of existingRes.rows) {
+    const norm = normalizeCatalogAnimeRow(
+      row as Record<string, unknown>,
+      params.fallbackIso,
+    );
+    existingMap.set(String(norm.id), norm);
+  }
+
+  const itemsToUpsert: Array<Record<string, InValue>> = [];
+  const batchAnimeIds = new Set<string>();
+  const batchDetailExtraIds = new Set<string>();
+  let inserted = 0;
+  let updated = 0;
+
+  for (const item of normalized) {
+    const id = String(item.id);
+    const prev = existingMap.get(id);
+    const manualFields = manualFieldsMap.get(id) ?? new Set<string>();
+    const effectiveItem = applyCatalogAnimeMediaResolution(
+      item,
+      prev,
+      manualFields,
+    );
+    if (prev && recordsEqual(effectiveItem, prev, CATALOG_ANIME_COMPARE_FIELDS)) {
+      continue;
+    }
+    if (prev) {
+      updated += 1;
+    } else {
+      inserted += 1;
+    }
+    batchAnimeIds.add(id);
+    for (const sourceRow of [effectiveItem, prev]) {
+      if (!sourceRow) continue;
+      const aniId =
+        typeof sourceRow.anilistId === "number" && sourceRow.anilistId > 0
+          ? sourceRow.anilistId
+          : null;
+      const malId =
+        typeof sourceRow.malId === "number" && sourceRow.malId > 0
+          ? sourceRow.malId
+          : null;
+      const kitsuId =
+        typeof sourceRow.kitsuId === "number" && sourceRow.kitsuId > 0
+          ? sourceRow.kitsuId
+          : null;
+      if (aniId !== null) batchDetailExtraIds.add(String(aniId));
+      if (malId !== null) batchDetailExtraIds.add(`mal-${malId}`);
+      if (kitsuId !== null) batchDetailExtraIds.add(`kitsu-${kitsuId}`);
+    }
+    itemsToUpsert.push(effectiveItem);
+  }
+
+  const statements: InStatement[] = [];
+  if (itemsToUpsert.length > 0) {
+    const conflictCleanup =
+      await prepareCatalogAnimeExternalIdConflictCleanupStatements(
+        itemsToUpsert,
+        params.tursoOpts,
+      );
+    for (const affectedId of conflictCleanup.affectedAnimeIds) {
+      batchAnimeIds.add(affectedId);
+    }
+    statements.push(...conflictCleanup.statements);
+    for (const effectiveItem of itemsToUpsert) {
+      statements.push(buildCatalogAnimeUpsertStatement(effectiveItem));
+    }
+  }
+
+  return {
+    fetchedCount: neonRows.length,
+    statements,
+    inserted,
+    updated,
+    changedAnimeIds: Array.from(batchAnimeIds),
+    detailExtraIds: Array.from(batchDetailExtraIds),
+    animeDomainChanged: statements.length > 0,
+  };
+}
+
 /**
  * Sincronizador incremental, idempotente, reconciliável e retomável (Neon -> Turso).
  * Permanece DESABILITADO por padrão até ser explicitamente habilitado
@@ -3962,10 +4380,22 @@ export async function syncCatalogNeonToTurso(
       }
     };
 
+    const targetedAnimeIds = Array.from(
+      new Set(
+        (options?.deleteHints?.animeIds ?? [])
+          .map((id) => id.trim())
+          .filter(Boolean),
+      ),
+    );
+    const phase1FetchedCatalogAnimeIds = new Set<string>();
+
     // =========================================================================
     // FASE 1: Sincronização Incremental por Cursor
     // =========================================================================
     for (const entity of targetEntities) {
+      if (failed > 0) {
+        break;
+      }
       const entityReport = entitiesMap[entity];
       const existingState = options?.resetCursor
         ? null
@@ -4079,6 +4509,12 @@ export async function syncCatalogNeonToTurso(
             return candidateBatch;
           });
 
+          if (entity === "catalog_anime" && prepared.fetchedIds?.length) {
+            for (const fetchedId of prepared.fetchedIds) {
+              phase1FetchedCatalogAnimeIds.add(fetchedId);
+            }
+          }
+
           if (prepared.statements.length > 0) {
             recordChangedBatch(prepared);
           }
@@ -4157,6 +4593,104 @@ export async function syncCatalogNeonToTurso(
           }
         }
         break;
+      }
+
+      // Sincronização direcionada para animeIds indicados que não entraram na varredura
+      // incremental desta execução (ex.: cursor global já adiantado ou timestamp não avançado).
+      if (entity === "catalog_anime" && failed === 0 && !budgetExhausted) {
+        const remainingTargetedAnimeIds = targetedAnimeIds.filter(
+          (id) => !phase1FetchedCatalogAnimeIds.has(id),
+        );
+        if (remainingTargetedAnimeIds.length > 0) {
+          try {
+            for (
+              let offset = 0;
+              offset < remainingTargetedAnimeIds.length;
+              offset += batchSize
+            ) {
+              if (
+                totalBatchesThisRun >= maxBatches ||
+                now() - startEpochMs >= maxDurationMs
+              ) {
+                budgetExhausted = true;
+                entityReport.status = "partial";
+                if (!nextResumeEntity) nextResumeEntity = "catalog_anime";
+                break;
+              }
+
+              const lockAlive = await ensureLockAliveOrRenew(
+                redis,
+                lockSession,
+                now(),
+              );
+              if (!lockAlive) {
+                entityReport.status = "aborted_lock_lost";
+                entityReport.lastError =
+                  "Lock distribuído expirado ou perdido durante sincronização direcionada de anime.";
+                errors.push(entityReport.lastError);
+                return await buildLockLostResult("catalog_anime");
+              }
+
+              const chunkIds = remainingTargetedAnimeIds.slice(
+                offset,
+                offset + batchSize,
+              );
+              const targeted = await executeBatchWithLockAndRetry(
+                "catalog_anime",
+                async () => {
+                  const candidate = await prepareTargetedAnimeHintsBatch({
+                    animeIds: chunkIds,
+                    neonSql,
+                    tursoOpts,
+                    fallbackIso: startedAt,
+                  });
+                  if (candidate.statements.length === 0) {
+                    return candidate;
+                  }
+                  const lockBeforeWrite = await ensureLockAliveOrRenew(
+                    redis,
+                    lockSession,
+                    now(),
+                    { verifyOwnership: true },
+                  );
+                  if (!lockBeforeWrite) {
+                    throw new SyncLockLostAbortError(
+                      "Lock distribuído perdido antes de gravar anime direcionado no Turso.",
+                    );
+                  }
+                  await executeTursoCatalogBatch(candidate.statements, tursoOpts);
+                  return candidate;
+                },
+              );
+
+              if (targeted.statements.length > 0) {
+                recordChangedBatch(targeted);
+                entityReport.batchesProcessed += 1;
+                entityReport.inserted += targeted.inserted;
+                entityReport.updated += targeted.updated;
+                batchesProcessed += 1;
+                totalBatchesThisRun += 1;
+                inserted += targeted.inserted;
+                updated += targeted.updated;
+              }
+            }
+          } catch (err) {
+            if (err instanceof SyncLockLostAbortError) {
+              entityReport.status = "aborted_lock_lost";
+              entityReport.lastError = err.message;
+              errors.push(err.message);
+              return await buildLockLostResult("catalog_anime");
+            }
+            const sanitizedErr = sanitizeSyncError(err, options?.envOverride);
+            entityReport.status = "failed";
+            entityReport.failed += 1;
+            entityReport.lastError = sanitizedErr;
+            failed += 1;
+            errors.push(`[catalog_anime:targeted] ${sanitizedErr}`);
+            if (!nextResumeEntity) nextResumeEntity = "catalog_anime";
+            break;
+          }
+        }
       }
     }
 
