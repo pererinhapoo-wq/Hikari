@@ -485,11 +485,7 @@ export const useHikariStore = create<HikariState>()(
           }
 
           const next = s.animes.slice();
-          next[idx] = {
-            ...next[idx],
-            ...anime,
-            id: next[idx].id,
-          };
+          next[idx] = mergeLocalAnimePreservingMediaFlags(next[idx], anime);
 
           return {
             animes: next,
@@ -514,19 +510,14 @@ export const useHikariStore = create<HikariState>()(
             if (existingIdx !== undefined) {
               const base = next ?? (next = s.animes.slice());
               const prev = base[existingIdx];
-              base[existingIdx] = {
-                ...prev,
-                ...anime,
-                id: prev.id,
-              };
+              base[existingIdx] = mergeLocalAnimePreservingMediaFlags(prev, anime);
             } else {
               const pIdx = prependedIndexById.get(anime.id);
               if (pIdx !== undefined) {
-                prepended[pIdx] = {
-                  ...prepended[pIdx],
-                  ...anime,
-                  id: prepended[pIdx].id,
-                };
+                prepended[pIdx] = mergeLocalAnimePreservingMediaFlags(
+                  prepended[pIdx],
+                  anime,
+                );
               } else {
                 prependedIndexById.set(anime.id, prepended.length);
                 prepended.push(anime);
@@ -1237,6 +1228,35 @@ if (typeof window !== "undefined") {
   });
 }
 
+function isTransientLocalOrTempId(id: string | undefined | null): boolean {
+  const trimmed = typeof id === "string" ? id.trim().toLowerCase() : "";
+  return (
+    !trimmed ||
+    trimmed === "new" ||
+    trimmed.startsWith("local-") ||
+    trimmed.startsWith("temp-")
+  );
+}
+
+function mergeLocalAnimePreservingMediaFlags(
+  prev: LocalAnime,
+  incoming: LocalAnime,
+): LocalAnime {
+  return {
+    ...prev,
+    ...incoming,
+    id: prev.id,
+    coverExplicitlyEdited:
+      typeof incoming.coverExplicitlyEdited === "boolean"
+        ? incoming.coverExplicitlyEdited
+        : prev.coverExplicitlyEdited,
+    bannerExplicitlyEdited:
+      typeof incoming.bannerExplicitlyEdited === "boolean"
+        ? incoming.bannerExplicitlyEdited
+        : prev.bannerExplicitlyEdited,
+  };
+}
+
 export type OverlaySlimOptions<T> = {
   includeExtras?: boolean | ((local: LocalAnime) => boolean);
   mapMatched?: (mappedItem: T, remoteItem: T, local: LocalAnime) => T;
@@ -1267,7 +1287,85 @@ export function overlaySlim<
     /\b(dub|dublado|dublada)\b/i.test(`${a.titleRomaji} ${a.titleEnglish} ${a.titleNative}`);
 
   const usedLocalIds = new Set<string>();
+  const matchedNonDubAnilistIds = new Set<number>();
   const mapMatched = options?.mapMatched;
+
+  const buildMatchedItem = (remoteItem: T, local: LocalAnime): T => {
+    usedLocalIds.add(local.id);
+    if (local.anilistId && !isDubbed(local)) {
+      matchedNonDubAnilistIds.add(local.anilistId);
+    }
+    if (remoteItem.anilistId && !isDubbed(local)) {
+      matchedNonDubAnilistIds.add(remoteItem.anilistId);
+    }
+
+    const rawItem = toLocalItem(local) as T & {
+      hasEpisode?: boolean;
+      isDubbed?: boolean;
+      cover?: string;
+      banner?: string;
+    };
+    const remoteMedia = remoteItem as T & {
+      hasEpisode?: boolean;
+      isDubbed?: boolean;
+      cover?: string;
+      banner?: string;
+    };
+
+    const remoteHasEp = remoteMedia.hasEpisode;
+    const remoteIsDubbed = remoteMedia.isDubbed;
+    const preserveRemoteDubbed =
+      !hasLocalPublishedEpisodes(local.seasons) &&
+      typeof remoteIsDubbed === "boolean" &&
+      typeof rawItem.isDubbed !== "boolean";
+
+    // Preservar sempre o ID canônico público remoto frente a IDs temporários/locais ("local-*", "temp-*", "new", "")
+    const preservedId =
+      !isTransientLocalOrTempId(remoteItem.id) &&
+      isTransientLocalOrTempId(rawItem.id)
+        ? remoteItem.id
+        : rawItem.id;
+
+    // Precedência independente por campo baseada exclusivamente nas flags explícitas (sem heurísticas de datas)
+    const cleanLocalCover =
+      typeof rawItem.cover === "string" ? rawItem.cover.trim() : "";
+    const cleanRemoteCover =
+      typeof remoteMedia.cover === "string" ? remoteMedia.cover.trim() : "";
+    const resolvedCover =
+      local.coverExplicitlyEdited === true
+        ? cleanLocalCover
+          ? rawItem.cover
+          : (remoteMedia.cover ?? rawItem.cover)
+        : cleanRemoteCover
+          ? remoteMedia.cover
+          : rawItem.cover;
+
+    const cleanLocalBanner =
+      typeof rawItem.banner === "string" ? rawItem.banner.trim() : "";
+    const cleanRemoteBanner =
+      typeof remoteMedia.banner === "string" ? remoteMedia.banner.trim() : "";
+    const resolvedBanner =
+      local.bannerExplicitlyEdited === true
+        ? cleanLocalBanner
+          ? rawItem.banner
+          : (remoteMedia.banner ?? rawItem.banner)
+        : cleanRemoteBanner
+          ? remoteMedia.banner
+          : rawItem.banner;
+
+    const item = {
+      ...rawItem,
+      id: preservedId,
+      ...(resolvedCover !== undefined ? { cover: resolvedCover } : {}),
+      ...(resolvedBanner !== undefined ? { banner: resolvedBanner } : {}),
+      ...(typeof remoteHasEp === "boolean" || typeof rawItem.hasEpisode === "boolean"
+        ? { hasEpisode: Boolean(remoteHasEp || rawItem.hasEpisode) }
+        : {}),
+      ...(preserveRemoteDubbed ? { isDubbed: remoteIsDubbed } : {}),
+    } as T;
+
+    return mapMatched ? mapMatched(item, remoteItem, local) : item;
+  };
 
   const mapped = remote
     .filter(
@@ -1281,22 +1379,7 @@ export function overlaySlim<
         (a) => !a.hidden && !usedLocalIds.has(a.id) && a.id === r.id,
       );
       if (direct) {
-        usedLocalIds.add(direct.id);
-        const rawItem = toLocalItem(direct) as T & { hasEpisode?: boolean; isDubbed?: boolean };
-        const remoteHasEp = (r as T & { hasEpisode?: boolean }).hasEpisode;
-        const remoteIsDubbed = (r as T & { isDubbed?: boolean }).isDubbed;
-        const preserveRemoteDubbed =
-          !hasLocalPublishedEpisodes(direct.seasons) &&
-          typeof remoteIsDubbed === "boolean" &&
-          typeof rawItem.isDubbed !== "boolean";
-        const item = {
-          ...rawItem,
-          ...(typeof remoteHasEp === "boolean" || typeof rawItem.hasEpisode === "boolean"
-            ? { hasEpisode: Boolean(remoteHasEp || rawItem.hasEpisode) }
-            : {}),
-          ...(preserveRemoteDubbed ? { isDubbed: remoteIsDubbed } : {}),
-        } as T;
-        return mapMatched ? mapMatched(item, r, direct) : item;
+        return buildMatchedItem(r, direct);
       }
 
       // 2. AniList ID match: only merge non-dubbed local anime onto canonical non-duplicate remote entries
@@ -1311,22 +1394,7 @@ export function overlaySlim<
         );
 
         if (aniLocal) {
-          usedLocalIds.add(aniLocal.id);
-          const rawItem = toLocalItem(aniLocal) as T & { hasEpisode?: boolean; isDubbed?: boolean };
-          const remoteHasEp = (r as T & { hasEpisode?: boolean }).hasEpisode;
-          const remoteIsDubbed = (r as T & { isDubbed?: boolean }).isDubbed;
-          const preserveRemoteDubbed =
-            !hasLocalPublishedEpisodes(aniLocal.seasons) &&
-            typeof remoteIsDubbed === "boolean" &&
-            typeof rawItem.isDubbed !== "boolean";
-          const item = {
-            ...rawItem,
-            ...(typeof remoteHasEp === "boolean" || typeof rawItem.hasEpisode === "boolean"
-              ? { hasEpisode: Boolean(remoteHasEp || rawItem.hasEpisode) }
-              : {}),
-            ...(preserveRemoteDubbed ? { isDubbed: remoteIsDubbed } : {}),
-          } as T;
-          return mapMatched ? mapMatched(item, r, aniLocal) : item;
+          return buildMatchedItem(r, aniLocal);
         }
       }
 
@@ -1345,6 +1413,7 @@ export function overlaySlim<
               !a.hidden &&
               !usedLocalIds.has(a.id) &&
               !remoteIds.has(a.id) &&
+              !(a.anilistId && !isDubbed(a) && matchedNonDubAnilistIds.has(a.anilistId)) &&
               (includeExtras === true || includeExtras(a)),
           )
           .map(toLocalItem);

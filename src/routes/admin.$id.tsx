@@ -275,6 +275,8 @@ function emptyLocal(): LocalAnime {
     titleNative: "",
     cover: "",
     banner: "",
+    coverExplicitlyEdited: false,
+    bannerExplicitlyEdited: false,
     synopsis: "",
     score: null,
     genres: [],
@@ -1691,6 +1693,15 @@ function AdminEditor() {
         if (prevCover && prevCover !== nextCover) {
           releaseUnsavedSessionMediaUrl(prevCover);
         }
+        setForm((f) =>
+          f
+            ? {
+                ...f,
+                cover: value as LocalAnime["cover"],
+                coverExplicitlyEdited: Boolean(nextCover),
+              }
+            : f,
+        );
       } else if (key === "banner") {
         dirtyMediaRef.current.banner = true;
         const prevBanner = formRef.current?.banner?.trim();
@@ -1698,8 +1709,18 @@ function AdminEditor() {
         if (prevBanner && prevBanner !== nextBanner) {
           releaseUnsavedSessionMediaUrl(prevBanner);
         }
+        setForm((f) =>
+          f
+            ? {
+                ...f,
+                banner: value as LocalAnime["banner"],
+                bannerExplicitlyEdited: Boolean(nextBanner),
+              }
+            : f,
+        );
+      } else {
+        setForm((f) => (f ? { ...f, [key]: value } : f));
       }
-      setForm((f) => (f ? { ...f, [key]: value } : f));
       setAnimeSyncState((prev) => (prev === "synced" ? "local" : prev));
     },
     [releaseUnsavedSessionMediaUrl],

@@ -542,9 +542,29 @@ export function animeToLocal(
   const now = Date.now();
   const maybeAnime = anime as Partial<Anime>;
   const titles = anime.titles ?? existing?.titles;
+  const hasExplicitCoverFlag = typeof anime.coverExplicitlyEdited === "boolean";
+  const hasExplicitBannerFlag = typeof anime.bannerExplicitlyEdited === "boolean";
+  const coverExplicitlyEdited = hasExplicitCoverFlag
+    ? anime.coverExplicitlyEdited
+    : existing?.coverExplicitlyEdited === true;
+  const bannerExplicitlyEdited = hasExplicitBannerFlag
+    ? anime.bannerExplicitlyEdited
+    : existing?.bannerExplicitlyEdited === true;
+  const preserveExistingCustomCover =
+    !anime.coverExplicitlyEdited &&
+    existing?.coverExplicitlyEdited === true &&
+    Boolean(existing.cover?.trim());
+  const preserveExistingCustomBanner =
+    !anime.bannerExplicitlyEdited &&
+    existing?.bannerExplicitlyEdited === true &&
+    Boolean(existing.banner?.trim());
   return {
     ...existing,
     ...anime,
+    cover: preserveExistingCustomCover ? existing!.cover : anime.cover,
+    banner: preserveExistingCustomBanner ? existing!.banner : anime.banner,
+    coverExplicitlyEdited,
+    bannerExplicitlyEdited,
     titles,
     titleRomaji: titles?.romaji ?? existing?.titleRomaji ?? "",
     titleEnglish: titles?.english ?? existing?.titleEnglish ?? "",

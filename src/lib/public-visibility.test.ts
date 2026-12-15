@@ -879,7 +879,7 @@ describe("Regra centralizada de visibilidade pública (Donghua CN + 41 IDs AniLi
     );
     assert.deepEqual(
       overlaid.map((a) => a.id),
-      ["local-tw-1", "710004"],
+      ["710003", "710004"],
     );
 
     const overlaidSeason = overlaySeasonList(
@@ -893,7 +893,7 @@ describe("Regra centralizada de visibilidade pública (Donghua CN + 41 IDs AniLi
     );
     assert.deepEqual(
       overlaidSeason.map((a) => a.id),
-      ["local-tw-1"],
+      ["710003"],
     );
 
     const overlaidSeasonFromLocalsOnly = overlaySeasonList(

@@ -623,11 +623,15 @@ export function shouldPreferRemoteMedia(
   remoteUrl: string | undefined,
   storedMatch: Pick<LocalAnime, "updatedAt" | "syncedAt">,
   remoteCatalogUpdatedAt?: number,
+  explicitlyEdited?: boolean,
 ): boolean {
   const cleanRemote = remoteUrl?.trim() || "";
   if (!cleanRemote) return false;
   const cleanLocal = localUrl?.trim() || "";
   if (!cleanLocal) return true;
+  if (explicitlyEdited === true) {
+    return false;
+  }
   if (normalizeImageUrl(cleanLocal) === normalizeImageUrl(cleanRemote)) {
     return false;
   }
@@ -1006,12 +1010,14 @@ export function resolveAdminAnimeWithRemote(
     remote.cover,
     storedMatch,
     isCrossAnimeRemote ? undefined : remote.catalogUpdatedAt,
+    storedMatch.coverExplicitlyEdited,
   );
   const useRemoteBanner = shouldPreferRemoteMedia(
     storedMatch.banner,
     remote.banner,
     storedMatch,
     isCrossAnimeRemote ? undefined : remote.catalogUpdatedAt,
+    storedMatch.bannerExplicitlyEdited,
   );
   const remoteIsNewer = Boolean(
     !isCrossAnimeRemote &&
