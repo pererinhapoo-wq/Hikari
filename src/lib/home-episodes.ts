@@ -594,6 +594,48 @@ export async function executeGetHomePublicEpisodes(options?: {
               });
             }
           } else {
+            if (result.status === "success" && Array.isArray(result.episodes) && result.episodes.length > 0) {
+              const missingIds = Array.from(
+                new Set(
+                  result.episodes
+                    .filter((ep) => !ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "")
+                    .map((ep) => ep.id)
+                )
+              );
+              if (missingIds.length > 0) {
+                try {
+                  const sql = getSql();
+                  const neonRows = await sql<{ id: string; hikari_player_episode_id: string | null }[]>`
+                    SELECT "id", "hikari_player_episode_id"
+                    FROM "catalog_episode"
+                    WHERE "id" = ANY(${missingIds})
+                  `;
+                  const neonIdMap = new Map<string, string>();
+                  for (const row of neonRows) {
+                    if (row.hikari_player_episode_id) {
+                      neonIdMap.set(row.id, row.hikari_player_episode_id);
+                    }
+                  }
+                  if (neonIdMap.size > 0) {
+                    result = {
+                      ...result,
+                      episodes: result.episodes.map((ep) => {
+                        if (!ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "") {
+                          const foundNeonId = neonIdMap.get(ep.id);
+                          if (foundNeonId) {
+                            return { ...ep, hikariPlayerEpisodeId: foundNeonId };
+                          }
+                        }
+                        return ep;
+                      }),
+                    };
+                  }
+                } catch (enrichErr) {
+                  console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
+                }
+              }
+            }
+
             emitCacheDiagnostic({
               domain: "home_episodes",
               event: "turso_query",
