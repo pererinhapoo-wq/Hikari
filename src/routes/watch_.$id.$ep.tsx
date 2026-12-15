@@ -871,22 +871,7 @@ function WatchPage() {
             )}
           </div>
 
-          {currentEpisodeThumbnail && (
-            <div
-              data-episode-thumbnail={currentEpisodeThumbnail}
-              className="relative aspect-video w-20 sm:w-28 shrink-0 overflow-hidden border border-white/15 bg-[#0a0812]"
-            >
-              <img
-                src={anilistImage(currentEpisodeThumbnail, 320)}
-                alt={current?.title?.trim() || `Episódio ${current?.number ?? targetEpNum}`}
-                width={160}
-                height={90}
-                loading="lazy"
-                decoding="async"
-                className="size-full object-cover"
-              />
-            </div>
-          )}
+
         </section>
 
         {/* ================================================== */}
