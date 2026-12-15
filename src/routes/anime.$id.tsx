@@ -1086,6 +1086,23 @@ function AnimePageContent({
 
   const canonicalNavigate = useNavigate();
 
+  useIsomorphicLayoutEffect(() => {
+    if (
+      remote?.id &&
+      remote.id !== id &&
+      (remote.resolvedFromAliasId === id ||
+        Boolean(remote.resolvedAliasIds?.includes(id)) ||
+        id.startsWith("local-"))
+    ) {
+      void canonicalNavigate({
+        to: "/anime/$id",
+        params: { id: remote.id },
+        search: (prev) => prev,
+        replace: true,
+      });
+    }
+  }, [remote?.id, remote?.resolvedFromAliasId, remote?.resolvedAliasIds, id, canonicalNavigate]);
+
   useEffect(() => {
     if (
       remote?.id &&
