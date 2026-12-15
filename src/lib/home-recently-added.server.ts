@@ -55,6 +55,7 @@ export interface HomeRecentlyAddedDbRow {
   trailerId: string | null;
   countryOfOrigin: string | null;
   duplicateOfId: string | null;
+  show_in_recent?: boolean | number | null;
   hasEpisode: boolean;
   hasDubbedEpisode: boolean;
   lastPublishedAt?: string | Date | null;
@@ -458,7 +459,11 @@ export async function queryHomeRecentlyAddedFromDb(
       }
     }
 
-    const mapped = (Array.isArray(rows) ? rows : []).map(
+    const safeRows = (Array.isArray(rows) ? rows : []).filter(
+      (r) => r.show_in_recent !== false && r.show_in_recent !== 0,
+    );
+
+    const mapped = safeRows.map(
       mapRecentlyAddedDbRowToSlim,
     );
     const items = applyPublicVisibilityFilter(mapped, visCtx);
