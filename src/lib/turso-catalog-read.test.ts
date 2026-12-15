@@ -1512,7 +1512,7 @@ test("15. Failed Turso queries and status:'error' results are NEVER cached in L1
   }
 });
 
-test("16. Home recently added, Home public episodes (dubbed + first/last), and episode_sources resolution work accurately", async () => {
+test("16. Home recently added, Home public episodes (dubbed + chronological), and episode_sources resolution work accurately", async () => {
   const client = createMemoryClient();
   await seedRichPublicCatalog(client);
 
@@ -1526,10 +1526,10 @@ test("16. Home recently added, Home public episodes (dubbed + first/last), and e
   const homeEps = await getTursoHomePublicEpisodes({}, { clientOverride: client });
   assert.equal(homeEps.status, "success");
   const soloEps = homeEps.episodes.filter((e) => e.animeId === "anime-solo-dub");
-  // Keeps first (ep 1) and last (ep 3) of solo-dub group, dropping middle ep 2
+  // Preserves all published episodes (1, 2, 3) of solo-dub group
   assert.deepEqual(
     soloEps.map((e) => e.number).sort((a, b) => a - b),
-    [1, 3],
+    [1, 2, 3],
   );
   // Public exclusions honored
   assert.ok(!homeEps.episodes.some((e) => e.animeId === "anime-hidden"));
@@ -1819,7 +1819,7 @@ test("19. Episode pagination runs in SQL (COUNT + LIMIT/OFFSET), avoids duplicat
   assert.equal(new Set(collectedIds).size, 15, "Must never duplicate or skip episodes across pages");
 });
 
-test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed), avoids substring false positives, and slices via LIMIT/OFFSET", async () => {
+test("20. Home episodes CTE keeps all published playable episodes deduplicated per (canonicalGroup, season, dubbed, number), supports Apothecary Diaries Eps 2..10, avoids substring false positives, and slices via LIMIT/OFFSET", async () => {
   const rawClient = createMemoryClient();
   await ensureTursoCatalogSchema({ clientOverride: rawClient });
   const spy = wrapClientWithQuerySpy(rawClient);
@@ -1836,13 +1836,17 @@ test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed
     sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
           VALUES ('anime-subway', 'Subway Legends', 77002, 0, 'JP', '[]')`,
   });
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres")
+          VALUES ('anime-apothecary', 'Kusuriya no Hitorigoto', 195516, 0, 'JP', '[]')`,
+  });
   // Alias linking old ID to the same Anilist canonical group as anime-dublin
   await rawClient.execute({
     sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
           VALUES ('anime-dublin-old', 'anime-dublin', 77001)`,
   });
 
-  // 4 episodes for anime-dublin (S1, all sub despite "Dublin" containing "dub"): keeps ep 1 & 4, drops 2 & 3
+  // 4 episodes for anime-dublin (S1, all sub despite "Dublin" containing "dub") + duplicate ep 4 via alias (older)
   for (let i = 1; i <= 4; i += 1) {
     const ts = `2026-03-0${i}T10:00:00.000Z`;
     await rawClient.execute({
@@ -1859,6 +1863,10 @@ test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed
       ],
     });
   }
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published", "publishedAt", "createdAt")
+          VALUES ('ep-dublin-4-older-dup', 'anime-dublin', 1, 4, 'Dublin Night 4 Dup', 'https://cdn.example/dublin-4-dup.m3u8', 1, '2026-03-01T08:00:00.000Z', '2026-03-01T08:00:00.000Z')`,
+  });
 
   // anime-subway: ep 1 has valid dub source in episode_sources, ep 2 is plain sub -> separate dubbed vs sub groups
   await rawClient.execute({
@@ -1874,36 +1882,71 @@ test("20. Home episodes CTE keeps first+last per (canonicalGroup, season, dubbed
           VALUES ('src-subway-1-dub', 'ep-subway-1', 'custom-hls', 'dub', 1, 'active', 'https://cdn.example/subway-1-dub.m3u8')`,
   });
 
+  // The Apothecary Diaries: Eps 1..10 published with hikari_player_episode_id (Ep 10 with NULL publishedAt falling back to createdAt), Ep 11 draft (published=0)
+  for (let i = 1; i <= 10; i += 1) {
+    const padded = String(i).padStart(2, "0");
+    const pubAt = i === 10 ? null : `2026-12-${padded}T12:00:00.000Z`;
+    const createdAt = `2026-12-${padded}T12:00:00.000Z`;
+    await rawClient.execute({
+      sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "hikari_player_episode_id", "published", "publishedAt", "createdAt")
+            VALUES (?, 'anime-apothecary', 1, ?, ?, ?, 1, ?, ?)`,
+      args: [
+        `ep-apo-${i}`,
+        i,
+        `Diário ${i}`,
+        `hp_apo_${i}`,
+        pubAt,
+        createdAt,
+      ],
+    });
+  }
+  await rawClient.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "hikari_player_episode_id", "published", "publishedAt", "createdAt")
+          VALUES ('ep-apo-11-draft', 'anime-apothecary', 1, 11, 'Rascunho 11', 'hp_apo_11_draft', 0, '2026-12-20T12:00:00.000Z', '2026-12-20T12:00:00.000Z')`,
+  });
+
   spy.reset();
   const homeAll = await getTursoHomePublicEpisodes(
-    { limit: 20, offset: 0 },
+    { limit: 30, offset: 0 },
     { clientOverride: spy.client },
   );
   assert.equal(homeAll.status, "success");
   const ids = homeAll.episodes.map((e) => e.id);
-  // Keeps ep-dublin-1 & ep-dublin-4 (grouped across alias!), drops 2 & 3; keeps both subway eps because ep 1 is dub and ep 2 is sub
-  assert.deepEqual(ids.sort(), [
-    "ep-dublin-1",
-    "ep-dublin-4",
-    "ep-subway-1",
+  // All published episodes are preserved (including ep-dublin-2/3 & ep-apo-1..10), alias dup dropped, unpublished ep-apo-11-draft hidden
+  assert.deepEqual(ids, [
+    "ep-apo-10",
+    "ep-apo-9",
+    "ep-apo-8",
+    "ep-apo-7",
+    "ep-apo-6",
+    "ep-apo-5",
+    "ep-apo-4",
+    "ep-apo-3",
+    "ep-apo-2",
+    "ep-apo-1",
     "ep-subway-2",
+    "ep-subway-1",
+    "ep-dublin-4",
+    "ep-dublin-3",
+    "ep-dublin-2",
+    "ep-dublin-1",
   ]);
-  assert.ok(spy.queries.some((q) => /ROW_NUMBER\(\)\s+OVER/i.test(q.sql) && /"rn_first"\s*=\s*1\s+OR\s+"rn_last"\s*=\s*1/i.test(q.sql)));
+  assert.ok(spy.queries.some((q) => /ROW_NUMBER\(\)\s+OVER/i.test(q.sql) && /"rn_ep"\s*=\s*1/i.test(q.sql)));
 
   // Verify LIMIT/OFFSET slice
   const slice1 = await getTursoHomePublicEpisodes(
-    { limit: 2, offset: 0 },
+    { limit: 8, offset: 0 },
     { clientOverride: spy.client },
   );
   const slice2 = await getTursoHomePublicEpisodes(
-    { limit: 2, offset: 2 },
+    { limit: 8, offset: 8 },
     { clientOverride: spy.client },
   );
-  assert.equal(slice1.episodes.length, 2);
-  assert.equal(slice2.episodes.length, 2);
+  assert.equal(slice1.episodes.length, 8);
+  assert.equal(slice2.episodes.length, 8);
   assert.equal(
     new Set([...slice1.episodes, ...slice2.episodes].map((e) => e.id)).size,
-    4,
+    16,
   );
 });
 

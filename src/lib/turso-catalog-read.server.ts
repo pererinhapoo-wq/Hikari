@@ -3627,8 +3627,9 @@ export async function getTursoHomeRecentlyAdded(
 
 /**
  * Consulta episódios públicos exibidos na Home no Turso:
- * mantém o primeiro e o último episódio publicado/reproduzível por
- * (grupo canônico do anime, temporada, dubbed).
+ * seleciona todos os episódios publicados e reproduzíveis (deduplicados por
+ * grupo canônico do anime, temporada, dubbed e número do episódio),
+ * ordenados cronologicamente por data efetiva de publicação.
  */
 export async function getTursoHomePublicEpisodes(
   params?: { limit?: number; offset?: number },
@@ -3685,6 +3686,7 @@ export async function getTursoHomePublicEpisodes(
         e."number",
         e."publishedAt",
         e."createdAt",
+        COALESCE(NULLIF(TRIM(COALESCE(e."publishedAt", '')), ''), e."createdAt") AS "effectivePublishedAt",
         ${canonicalAnimeGroupExpr} AS "canonical_group",
         ${SQLITE_EPISODE_DUBBED_EXPR} AS "is_dubbed_group"
       FROM public_animes a
@@ -3704,25 +3706,26 @@ export async function getTursoHomePublicEpisodes(
         pe."number",
         pe."publishedAt",
         pe."createdAt",
+        pe."effectivePublishedAt",
         ROW_NUMBER() OVER (
-          PARTITION BY pe."canonical_group", pe."seasonNumber", pe."is_dubbed_group"
-          ORDER BY pe."number" ASC, CASE WHEN pe."publishedAt" IS NULL THEN 1 ELSE 0 END ASC, pe."publishedAt" DESC, pe."createdAt" DESC, pe."id" ASC
-        ) AS "rn_first",
-        ROW_NUMBER() OVER (
-          PARTITION BY pe."canonical_group", pe."seasonNumber", pe."is_dubbed_group"
-          ORDER BY pe."number" DESC, CASE WHEN pe."publishedAt" IS NULL THEN 1 ELSE 0 END ASC, pe."publishedAt" DESC, pe."createdAt" DESC, pe."id" ASC
-        ) AS "rn_last"
+          PARTITION BY pe."canonical_group", pe."seasonNumber", pe."is_dubbed_group", pe."number"
+          ORDER BY CASE WHEN pe."effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+                   pe."effectivePublishedAt" DESC,
+                   pe."createdAt" DESC,
+                   pe."id" ASC
+        ) AS "rn_ep"
       FROM prepared_episodes pe
     )`;
 
     const selectedCte = `selected_episodes AS (
       SELECT
         "id",
-        "seasonNumber"
+        "seasonNumber",
+        "effectivePublishedAt"
       FROM ranked_episodes
-      WHERE "rn_first" = 1 OR "rn_last" = 1
-      ORDER BY CASE WHEN "publishedAt" IS NULL THEN 1 ELSE 0 END ASC,
-               "publishedAt" DESC,
+      WHERE "rn_ep" = 1
+      ORDER BY CASE WHEN "effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+               "effectivePublishedAt" DESC,
                "createdAt" DESC,
                "seasonNumber" DESC,
                "number" DESC,
@@ -3788,8 +3791,8 @@ export async function getTursoHomePublicEpisodes(
       INNER JOIN "catalog_episode" e ON e."id" = sel."id"
       INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
       LEFT JOIN "catalog_season" s ON s."animeId" = e."animeId" AND s."number" = e."seasonNumber"
-      ORDER BY CASE WHEN e."publishedAt" IS NULL THEN 1 ELSE 0 END ASC,
-               e."publishedAt" DESC,
+      ORDER BY CASE WHEN sel."effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+               sel."effectivePublishedAt" DESC,
                e."createdAt" DESC,
                sel."seasonNumber" DESC,
                e."number" DESC,

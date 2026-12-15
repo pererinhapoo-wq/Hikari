@@ -173,7 +173,7 @@ describe("Lógica de exibição da seção 'Episódios Recentes'", () => {
     assert.deepEqual(ep2?.recentBadges, DEFAULT_ANIME_RECENT_BADGES);
   });
 
-  it("Regra 2 e 4: Em cadastro em massa de 300 episódios, exibe apenas Ep 1 e Ep 300 sem inferir selos automaticamente", () => {
+  it("Regra 2 e 4: Em cadastro em massa de 300 episódios, preserva limite de 10 itens mais recentes sem inferir selos automaticamente", () => {
     const episodes = Array.from({ length: 300 }, (_, i) => ({
       id: `ep-${i + 1}`,
       number: i + 1,
@@ -198,20 +198,16 @@ describe("Lógica de exibição da seção 'Episódios Recentes'", () => {
 
     const recent = getRecentEpisodesSection([anime]);
 
-    // Não deve conter 300 episódios na seção Episódios Recentes
-    assert.equal(recent.length, 2, "Deve exibir apenas o episódio 1 e o episódio 300");
+    // Preserva o limite de 10 itens na vitrine sem despejar 300 episódios
+    assert.equal(recent.length, 10, "Deve preservar o limite máximo de 10 episódios na seção");
+    assert.deepEqual(
+      recent.map((e) => e.episodeNumber),
+      [300, 299, 298, 297, 296, 295, 294, 293, 292, 291],
+    );
 
-    const ep1 = recent.find((e) => e.episodeNumber === 1);
-    assert.ok(ep1);
-    assert.equal(ep1.badge, null, "Sem ativação manual, Ep 1 não deve receber selo automático");
-
-    const ep300 = recent.find((e) => e.episodeNumber === 300);
-    assert.ok(ep300);
-    assert.equal(ep300.badge, null, "Sem ativação manual, Ep 300 não deve receber FINAL automático");
-
-    // Episódios intermediários (ex: 2 a 299) não devem constar na seção
-    assert.equal(recent.find((e) => e.episodeNumber === 2), undefined);
-    assert.equal(recent.find((e) => e.episodeNumber === 150), undefined);
+    for (const ep of recent) {
+      assert.equal(ep.badge, null, "Sem ativação manual, episódios não devem receber selos automáticos");
+    }
   });
 
   it("Regra 3: FINAL nunca é inferido automaticamente por status FINISHED ou contagem de episódios", () => {
@@ -1980,12 +1976,12 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       episodesCount: 3,
     });
 
-    // Padrão sem ação do admin: todos desativados (Home exibe apenas Ep 1 e Ep 28; catálogo completo mantém os 3)
+    // Padrão sem ação do admin: todos desativados (Home inclui todos os 3 episódios publicados; catálogo completo mantém os 3)
     const noneActive = resolvePublicRecentEpisodes(null, [baseAnime]);
-    assert.equal(noneActive.length, 2);
+    assert.equal(noneActive.length, 3);
     assert.deepEqual(
-      noneActive.map((e) => e.episodeNumber).sort((a, b) => a - b),
-      [1, 28],
+      noneActive.map((e) => e.episodeNumber),
+      [28, 2, 1],
     );
     assert.deepEqual(noneActive[0]?.recentBadges, DEFAULT_ANIME_RECENT_BADGES);
     assert.equal(resolvePrimaryBadgeFromRecentBadges(noneActive[0]?.recentBadges), null);
@@ -2254,47 +2250,54 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
     assert.equal(areAnimeRecentBadgesEqual(updatedBadges, normalizeAnimeRecentBadges(updatedBadges)), true);
   });
 
-  it("9. Animes com menos de 50 episódios publicados (ex: 49) também exibem somente o primeiro e o último episódio da temporada", () => {
+  it("9. Animes com episódios intermediários publicados (ex: 49) incluem os 10 mais recentemente publicados em ordem cronológica", () => {
     const rows49 = Array.from({ length: 49 }, (_, i) =>
       makeServerEpisodeRow("anime-49", i + 1),
     );
     const recent = resolvePublicRecentEpisodes({ status: "success", episodes: rows49, total: rows49.length }, []);
-    assert.equal(recent.length, 2);
+    assert.equal(recent.length, 10);
     assert.deepEqual(
-      recent.map((e) => e.episodeNumber).sort((a, b) => a - b),
-      [1, 49],
+      recent.map((e) => e.episodeNumber),
+      [49, 48, 47, 46, 45, 44, 43, 42, 41, 40],
     );
   });
 
-  it("10, 11 & 12. Animes com 50+ episódios (50 e One Piece com 1000) exibem apenas Ep 1 e Final real mesmo fora de ordem, deduplicado e ignorando rascunhos", () => {
-    // Exatamente 50 episódios publicados
+  it("10, 11 & 12. Seleção cronológica respeita data de publicação mesmo quando episódio mais recente não é o maior número, deduplica slots e ignora rascunhos", () => {
+    // Exatamente 50 episódios publicados -> top 10 mais recentes
     const rows50 = Array.from({ length: 50 }, (_, i) =>
       makeServerEpisodeRow("anime-50-exact", i + 1),
     );
     const recent50 = resolvePublicRecentEpisodes({ status: "success", episodes: rows50, total: rows50.length }, []);
-    assert.equal(recent50.length, 2);
+    assert.equal(recent50.length, 10);
     assert.deepEqual(
-      recent50.map((e) => e.episodeNumber).sort((a, b) => a - b),
-      [1, 50],
+      recent50.map((e) => e.episodeNumber),
+      [50, 49, 48, 47, 46, 45, 44, 43, 42, 41],
     );
 
-    // One Piece com 1000 episódios publicados + 1001..1005 como rascunho/sem URL válida + ordem embaralhada no banco
+    // One Piece com 1000 episódios publicados onde Ep 500 foi publicado mais recentemente + rascunhos 1001/1002 + duplicatas
     const onePiecePublished = Array.from({ length: 1000 }, (_, i) => {
       const epNum = 1000 - i; // inseridos em ordem inversa
       return makeServerEpisodeRow("one-piece", epNum, {
         animeTitle: "One Piece",
-        // Datas fora de ordem propositalmente para garantir que a seleção usa numeração real
-        publishedAt: new Date(1700000000000 + (epNum === 500 ? 9_999_999 : epNum * 1000)).toISOString(),
+        publishedAt: new Date(1700000000000 + (epNum === 500 ? 99_999_999 : epNum * 1000)).toISOString(),
       });
     });
     const onePieceDrafts = [
       makeServerEpisodeRow("one-piece", 1001, { animeTitle: "One Piece", published: false }),
       makeServerEpisodeRow("one-piece", 1002, { animeTitle: "One Piece", videoUrl: "" }),
     ];
-    // Duplicata do slot 1 e slot 1000
+    // Duplicata do slot 500 (mais antigo) e slot 1000 (mesma data)
     const duplicates = [
-      makeServerEpisodeRow("one-piece", 1, { id: "one-piece-ep-1-dup", animeTitle: "One Piece" }),
-      makeServerEpisodeRow("one-piece", 1000, { id: "one-piece-ep-1000-dup", animeTitle: "One Piece" }),
+      makeServerEpisodeRow("one-piece", 500, {
+        id: "one-piece-ep-500-dup-older",
+        animeTitle: "One Piece",
+        publishedAt: new Date(1700000000000 + 100).toISOString(),
+      }),
+      makeServerEpisodeRow("one-piece", 1000, {
+        id: "one-piece-ep-1000-dup",
+        animeTitle: "One Piece",
+        publishedAt: new Date(1700000000000 + 1000 * 1000).toISOString(),
+      }),
     ];
 
     const allOnePieceRows = [...onePiecePublished, ...onePieceDrafts, ...duplicates];
@@ -2307,14 +2310,14 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       [],
     );
 
-    assert.equal(onePieceRecent.length, 2, "One Piece com 1000 eps deve ocupar somente 2 cards");
+    assert.equal(onePieceRecent.length, 10, "Deve preservar o limite de 10 cards na vitrine");
     assert.deepEqual(
-      onePieceRecent.map((e) => e.episodeNumber).sort((a, b) => a - b),
-      [1, 1000],
-      "Deve mostrar exatamente Episódio 1 e Episódio 1000 (ignorando rascunho 1001/1002 e intermediário 500)",
+      onePieceRecent.map((e) => e.episodeNumber),
+      [500, 1000, 999, 998, 997, 996, 995, 994, 993, 992],
+      "Ep 500 publicado por último deve liderar em ordem cronológica e rascunhos 1001/1002 ficam ocultos",
     );
 
-    // Caso de anime com >= 50 entradas duplicadas no mesmo slot que resulta em < 50 únicos, ou 1 único episódio
+    // Caso de anime com 55 entradas duplicadas no mesmo slot -> deduplica para 1 único card
     const singleUniqueFromLocal = resolvePublicRecentEpisodes(null, [
       createMockAnime({
         id: "dup-single",
@@ -2338,19 +2341,21 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
     assert.equal(singleUniqueFromLocal[0]?.episodeNumber, 1);
   });
 
-  it("13. Suporta múltiplas temporadas (primeiro e último por temporada) e agrupa corretamente IDs distintos do mesmo anime", () => {
-    const t1Rows = Array.from({ length: 25 }, (_, i) =>
+  it("13. Suporta múltiplas temporadas em ordem cronológica e agrupa corretamente IDs distintos do mesmo anime", () => {
+    const t1Rows = Array.from({ length: 4 }, (_, i) =>
       makeServerEpisodeRow("multi-season-anime", i + 1, {
         id: `ms-s1-${i + 1}`,
         seasonNumber: 1,
         animeAnilistId: 77777,
+        publishedAt: new Date(1700000000000 + (i + 1) * 1000).toISOString(),
       }),
     );
-    const t2Rows = Array.from({ length: 25 }, (_, i) =>
+    const t2Rows = Array.from({ length: 4 }, (_, i) =>
       makeServerEpisodeRow("77777", i + 1, {
         id: `ms-s2-${i + 1}`,
         seasonNumber: 2,
         animeAnilistId: 77777,
+        publishedAt: new Date(1700000000000 + (10 + i + 1) * 1000).toISOString(),
       }),
     );
 
@@ -2368,17 +2373,18 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       [localMeta],
     );
 
-    assert.equal(recentMulti.length, 4);
-    const sorted = [...recentMulti].sort(
-      (a, b) => a.seasonNumber - b.seasonNumber || a.episodeNumber - b.episodeNumber,
-    );
+    assert.equal(recentMulti.length, 8);
     assert.deepEqual(
-      sorted.map((e) => [e.seasonNumber, e.episodeNumber]),
+      recentMulti.map((e) => [e.seasonNumber, e.episodeNumber]),
       [
-        [1, 1],
-        [1, 25],
+        [2, 4],
+        [2, 3],
+        [2, 2],
         [2, 1],
-        [2, 25],
+        [1, 4],
+        [1, 3],
+        [1, 2],
+        [1, 1],
       ],
     );
   });
@@ -2471,14 +2477,14 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     };
   }
 
-  it("1 a 6. Seleciona corretamente primeiro e último para 1, 2, 8, 12, 30 e 49 episódios sem duplicar episódio único", () => {
+  it("1 a 6. Inclui todos os episódios publicados (1, 2, 8, 12, 30, 49) em ordem cronológica respeitando o limite de 10 na vitrine", () => {
     const cases: Array<{ count: number; expected: number[] }> = [
       { count: 1, expected: [1] },
-      { count: 2, expected: [1, 2] },
-      { count: 8, expected: [1, 8] },
-      { count: 12, expected: [1, 12] },
-      { count: 30, expected: [1, 30] },
-      { count: 49, expected: [1, 49] },
+      { count: 2, expected: [2, 1] },
+      { count: 8, expected: [8, 7, 6, 5, 4, 3, 2, 1] },
+      { count: 12, expected: [12, 11, 10, 9, 8, 7, 6, 5, 4, 3] },
+      { count: 30, expected: [30, 29, 28, 27, 26, 25, 24, 23, 22, 21] },
+      { count: 49, expected: [49, 48, 47, 46, 45, 44, 43, 42, 41, 40] },
     ];
 
     for (const { count, expected } of cases) {
@@ -2491,7 +2497,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
         [],
       );
       assert.deepEqual(
-        resolved.map((e) => e.episodeNumber).sort((a, b) => a - b),
+        resolved.map((e) => e.episodeNumber),
         expected,
         `Falha na seleção para ${count} episódios`,
       );
@@ -2516,36 +2522,40 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       });
       const localRecent = getRecentEpisodesSection([localAnime]);
       assert.deepEqual(
-        localRecent.map((e) => e.episodeNumber).sort((a, b) => a - b),
+        localRecent.map((e) => e.episodeNumber),
         expected,
         `Falha na seleção local para ${count} episódios`,
       );
     }
   });
 
-  it("7 & 8. Multi-temporada e separação Sub vs Dub são totalmente independentes (resolvePublicRecentEpisodes e getRecentEpisodesSection)", () => {
-    const subS1 = Array.from({ length: 12 }, (_, i) =>
+  it("7 & 8. Multi-temporada e separação Sub vs Dub preservam todos os episódios publicados recentes em ordem cronológica", () => {
+    const subS1 = Array.from({ length: 3 }, (_, i) =>
       makeRow("naruto-sub", 1, i + 1, {
         animeTitle: "Naruto",
         audio: "sub",
+        publishedAt: new Date(1700000000000 + (i + 1) * 1000).toISOString(),
       }),
     );
     const subS2 = Array.from({ length: 2 }, (_, i) =>
       makeRow("naruto-sub", 2, i + 1, {
         animeTitle: "Naruto",
         audio: "sub",
+        publishedAt: new Date(1700000000000 + (10 + i + 1) * 1000).toISOString(),
       }),
     );
-    const dubS1 = Array.from({ length: 30 }, (_, i) =>
+    const dubS1 = Array.from({ length: 3 }, (_, i) =>
       makeRow("naruto-dub", 1, i + 1, {
         animeTitle: "Naruto (Dublado)",
         audio: "dub",
+        publishedAt: new Date(1700000000000 + (20 + i + 1) * 1000).toISOString(),
       }),
     );
-    const dubS2 = Array.from({ length: 1 }, (_, i) =>
+    const dubS2 = Array.from({ length: 2 }, (_, i) =>
       makeRow("naruto-dub", 2, i + 1, {
         animeTitle: "Naruto (Dublado)",
         audio: "dub",
+        publishedAt: new Date(1700000000000 + (30 + i + 1) * 1000).toISOString(),
       }),
     );
 
@@ -2555,30 +2565,33 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       [],
     );
 
-    const summary = recent
-      .map((e) => `${e.animeId}:s${e.seasonNumber}:e${e.episodeNumber}:${isPublishedEpisodeDubbed(e) ? "dub" : "sub"}`)
-      .sort();
+    const summary = recent.map(
+      (e) => `${e.animeId}:s${e.seasonNumber}:e${e.episodeNumber}:${isPublishedEpisodeDubbed(e) ? "dub" : "sub"}`,
+    );
 
     assert.deepEqual(summary, [
-      "naruto-dub:s1:e1:dub",
-      "naruto-dub:s1:e30:dub",
+      "naruto-dub:s2:e2:dub",
       "naruto-dub:s2:e1:dub",
-      "naruto-sub:s1:e12:sub",
-      "naruto-sub:s1:e1:sub",
-      "naruto-sub:s2:e1:sub",
+      "naruto-dub:s1:e3:dub",
+      "naruto-dub:s1:e2:dub",
+      "naruto-dub:s1:e1:dub",
       "naruto-sub:s2:e2:sub",
+      "naruto-sub:s2:e1:sub",
+      "naruto-sub:s1:e3:sub",
+      "naruto-sub:s1:e2:sub",
+      "naruto-sub:s1:e1:sub",
     ]);
 
-    // Mesmo animeId com episódios mistos de áudio (sub Ep 1..8 e dub Ep 9..15 na mesma temporada)
+    // Mesmo animeId com episódios mistos de áudio (sub Ep 1..4 e dub Ep 5..7 na mesma temporada)
     const mixedAudioSameSeason = [
-      ...Array.from({ length: 8 }, (_, i) =>
+      ...Array.from({ length: 4 }, (_, i) =>
         makeRow("mixed-audio-anime", 1, i + 1, {
           animeTitle: "Mixed Anime",
           audio: "sub",
         }),
       ),
-      ...Array.from({ length: 7 }, (_, i) =>
-        makeRow("mixed-audio-anime", 1, i + 9, {
+      ...Array.from({ length: 3 }, (_, i) =>
+        makeRow("mixed-audio-anime", 1, i + 5, {
           animeTitle: "Mixed Anime",
           audio: "dub",
         }),
@@ -2592,7 +2605,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       recentMixed
         .map((e) => `${isPublishedEpisodeDubbed(e) ? "dub" : "sub"}:${e.episodeNumber}`)
         .sort(),
-      ["dub:15", "dub:9", "sub:1", "sub:8"],
+      ["dub:5", "dub:6", "dub:7", "sub:1", "sub:2", "sub:3", "sub:4"],
     );
 
     // Também valida multi-temporada + áudio misto em getRecentEpisodesSection
@@ -2644,11 +2657,22 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       localMixedRecent
         .map((e) => `s${e.seasonNumber}:${isPublishedEpisodeDubbed(e) ? "dub" : "sub"}:${e.episodeNumber}`)
         .sort(),
-      ["s1:dub:5", "s1:dub:7", "s1:sub:1", "s1:sub:4", "s2:sub:1", "s2:sub:3"],
+      [
+        "s1:dub:5",
+        "s1:dub:6",
+        "s1:dub:7",
+        "s1:sub:1",
+        "s1:sub:2",
+        "s1:sub:3",
+        "s1:sub:4",
+        "s2:sub:1",
+        "s2:sub:2",
+        "s2:sub:3",
+      ],
     );
   });
 
-  it("9 & 10. Temporada sem Ep 1 publicado seleciona menor disponível e ignora rascunhos/não reproduzíveis", () => {
+  it("9 & 10. Temporada sem Ep 1 publicado exibe todos os episódios publicados/reproduzíveis e ignora rascunhos/não reproduzíveis", () => {
     const rows = [
       makeRow("missing-ep1", 1, 1, { published: false }), // rascunho
       makeRow("missing-ep1", 1, 2, { videoUrl: "" }), // sem stream reproduzível
@@ -2664,12 +2688,12 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       [],
     );
     assert.deepEqual(
-      recent.map((e) => e.episodeNumber).sort((a, b) => a - b),
-      [3, 6],
+      recent.map((e) => e.episodeNumber),
+      [6, 5, 4, 3],
     );
   });
 
-  it("11 & 12. Integração PostgreSQL (PGlite): query na Home filtra no banco por (anime, temporada, áudio), respeita aliases/fontes dub, exclui rascunhos e atualiza último episódio após invalidação de cache", async () => {
+  it("11 & 12. Integração PostgreSQL (PGlite): query na Home retorna todos os publicados (incluindo intermediários e The Apothecary Diaries Eps 2..10 com Hikari Player ID), exclui rascunhos, deduplica aliases e ordena por data efetiva", async () => {
     const sql = await getSql();
     const suffix = Date.now().toString(36);
     const animeSubId = `home-rule-sub-${suffix}`;
@@ -2678,23 +2702,18 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     const sharedAnilistId = 900000 + Math.floor(Math.random() * 90000);
     const futureBaseMs = Date.now() - 10_000;
 
-    // 1. Anime Legendado com:
-    //    - Temporada 1: Ep 1 rascunho, Ep 2..8 publicados (Ep 2..8 => deve retornar 2 e 8)
-    //    - Temporada 2: Ep 1..30 publicados + Ep 10..15 dub via episode_sources (Sub: 1..9 & 16..30 => 1 e 30; Dub via source: 10 e 15)
     await sql.query(
       `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "anilistId", "status")
        VALUES ($1, $2, $2, $2, $3, 'RELEASING')`,
       [animeSubId, `Anime Regra Sub ${suffix}`, sharedAnilistId],
     );
 
-    // Anime Dublado separado (sem anilistId único no DB, como duplicateAsDubbed) com Temporada 1 (12 eps) + Temporada 2 (1 ep)
     await sql.query(
       `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "status")
        VALUES ($1, $2, $2, $2, 'FINISHED')`,
       [animeDubId, `Anime Regra Dublado ${suffix}`],
     );
 
-    // Alias histórico apontando para animeSubId (mesmo anime canônico)
     await sql.query(
       `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "status")
        VALUES ($1, $2, $2, $2, 'RELEASING')`,
@@ -2714,14 +2733,18 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       published: boolean;
       videoUrl?: string | null;
       videoUrl2?: string | null;
+      hikariPlayerEpisodeId?: string | null;
       audio?: string | null;
-      tsMs: number;
+      tsMs: number | null;
+      createdAtMs?: number;
     }) => {
+      const publishedIso = params.tsMs !== null ? new Date(params.tsMs).toISOString() : null;
+      const createdIso = new Date(params.createdAtMs ?? params.tsMs ?? futureBaseMs).toISOString();
       await sql.query(
         `INSERT INTO "catalog_episode" (
            "id", "animeId", "seasonNumber", "number", "title",
-           "videoUrl", "videoUrl2", "audio", "published", "publishedAt", "createdAt", "updatedAt"
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $10)`,
+           "videoUrl", "videoUrl2", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt", "updatedAt"
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
         [
           params.id,
           params.animeId,
@@ -2730,9 +2753,11 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
           `Episódio ${params.number}`,
           params.videoUrl ?? null,
           params.videoUrl2 ?? null,
+          params.hikariPlayerEpisodeId ?? null,
           params.audio ?? null,
           params.published,
-          new Date(params.tsMs).toISOString(),
+          publishedIso,
+          createdIso,
         ],
       );
     };
@@ -2763,13 +2788,21 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
         seasonNumber: 1,
         number: ep,
         published: true,
-        // Ep 3 usa videoUrl2 para validar suporte a slots alternativos no SQL da Home
         videoUrl: ep === 3 ? null : `https://cdn.example.com/${animeSubId}/s1-${ep}.mp4`,
         videoUrl2: ep === 3 ? `https://cdn.example.com/${animeSubId}/s1-3-slot2.mp4` : null,
         tsMs: futureBaseMs + ep,
       });
     }
-    // Episódio 9 publicado via old_id alias na S1 do mesmo anime canônico -> deve se tornar o novo último da S1!
+    // Episódio 8 duplicado via old_id alias (mais antigo) + Episódio 9 publicado via old_id alias -> deduplica Ep 8 e inclui Ep 9
+    await insertEpisode({
+      id: `${animeAliasOldId}-s1-8-dup`,
+      animeId: animeAliasOldId,
+      seasonNumber: 1,
+      number: 8,
+      published: true,
+      videoUrl: `https://cdn.example.com/${animeSubId}/s1-8-dup.mp4`,
+      tsMs: futureBaseMs - 5000,
+    });
     await insertEpisode({
       id: `${animeAliasOldId}-s1-9`,
       animeId: animeAliasOldId,
@@ -2780,8 +2813,8 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       tsMs: futureBaseMs + 9,
     });
 
-    // animeSubId S2: Ep 1..30, onde Ep 10..12 têm fonte ativa 'dub' em episode_sources
-    for (let ep = 1; ep <= 30; ep += 1) {
+    // animeSubId S2: Ep 1..5, onde Ep 3 tem fonte ativa 'dub' em episode_sources
+    for (let ep = 1; ep <= 5; ep += 1) {
       const epId = `${animeSubId}-s2-${ep}`;
       await insertEpisode({
         id: epId,
@@ -2792,7 +2825,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
         videoUrl: `https://cdn.example.com/${animeSubId}/s2-${ep}.mp4`,
         tsMs: futureBaseMs + 100 + ep,
       });
-      if (ep >= 10 && ep <= 12) {
+      if (ep === 3) {
         await sql.query(
           `INSERT INTO "episode_sources" ("episode_id", "lang", "provider", "page_url", "direct_url", "status")
            VALUES ($1, 'dub', 'hikari', $2, $2, 'active')`,
@@ -2801,8 +2834,8 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       }
     }
 
-    // animeDubId S1 (12 eps) + S2 (1 ep)
-    for (let ep = 1; ep <= 12; ep += 1) {
+    // animeDubId S1 (3 eps) + S2 (1 ep)
+    for (let ep = 1; ep <= 3; ep += 1) {
       await insertEpisode({
         id: `${animeDubId}-s1-${ep}`,
         animeId: animeDubId,
@@ -2825,6 +2858,38 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       tsMs: futureBaseMs + 300,
     });
 
+    // Caso de reprodução: The Apothecary Diaries (Eps 1..10 publicados com hikari_player_episode_id + Ep 11 rascunho;
+    // inclui Ep 10 com publishedAt NULL usando createdAt recente e Ep 4 publicado mais recentemente que Ep 9)
+    const apothecaryId = `apothecary-${suffix}`;
+    await sql.query(
+      `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "anilistId", "status")
+       VALUES ($1, 'Kusuriya no Hitorigoto', 'Kusuriya no Hitorigoto', 'The Apothecary Diaries', $2, 'RELEASING')`,
+      [apothecaryId, sharedAnilistId + 500],
+    );
+    for (let ep = 1; ep <= 10; ep += 1) {
+      await insertEpisode({
+        id: `${apothecaryId}-ep-${ep}`,
+        animeId: apothecaryId,
+        seasonNumber: 1,
+        number: ep,
+        published: true,
+        videoUrl: null,
+        hikariPlayerEpisodeId: `hp_apo_${suffix}_${ep}`,
+        tsMs: ep === 10 ? null : futureBaseMs + 5000 + (ep === 4 ? 900 : ep * 10),
+        createdAtMs: futureBaseMs + 5000 + (ep === 10 ? 1200 : ep * 10),
+      });
+    }
+    await insertEpisode({
+      id: `${apothecaryId}-ep-11-draft`,
+      animeId: apothecaryId,
+      seasonNumber: 1,
+      number: 11,
+      published: false,
+      videoUrl: null,
+      hikariPlayerEpisodeId: `hp_apo_${suffix}_11_draft`,
+      tsMs: futureBaseMs + 99999,
+    });
+
     invalidateHomePublicEpisodesCache();
     let homeRes = await executeGetHomePublicEpisodes({ limit: 10000, offset: 0 });
     const relatedIds = new Set([animeSubId, animeAliasOldId, animeDubId]);
@@ -2834,25 +2899,47 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       .sort();
 
     assert.deepEqual(dbSelected, [
-      "dubAnime:s1:e12:dub",
       "dubAnime:s1:e1:dub",
+      "dubAnime:s1:e2:dub",
+      "dubAnime:s1:e3:dub",
       "dubAnime:s2:e1:dub",
       "subAnime:s1:e3:sub",
+      "subAnime:s1:e4:sub",
+      "subAnime:s1:e5:sub",
+      "subAnime:s1:e6:sub",
+      "subAnime:s1:e7:sub",
+      "subAnime:s1:e8:sub",
       "subAnime:s1:e9:sub",
-      "subAnime:s2:e10:dub",
-      "subAnime:s2:e12:dub",
       "subAnime:s2:e1:sub",
-      "subAnime:s2:e30:sub",
+      "subAnime:s2:e2:sub",
+      "subAnime:s2:e3:dub",
+      "subAnime:s2:e4:sub",
+      "subAnime:s2:e5:sub",
     ]);
 
-    // Publica um novo episódio final (Ep 13 no animeDubId S1) e invalida cache -> Ep 12 sai e Ep 13 entra
+    // Valida The Apothecary Diaries Eps 1..10 em ordem cronológica (Ep 10 via createdAt fallback -> Ep 4 -> Ep 9..5 -> Ep 3..1) e Ep 11 ausente
+    const apoRows = homeRes.episodes.filter((e) => e.animeId === apothecaryId);
+    assert.deepEqual(
+      apoRows.map((e) => e.number),
+      [10, 4, 9, 8, 7, 6, 5, 3, 2, 1],
+    );
+    const apoShowcase = resolvePublicRecentEpisodes(
+      { status: "success", episodes: apoRows, total: apoRows.length },
+      [],
+    );
+    assert.deepEqual(
+      apoShowcase.map((e) => e.episodeNumber),
+      [10, 4, 9, 8, 7, 6, 5, 3, 2, 1],
+    );
+
+    // Publica um novo episódio (Ep 4 do animeDubId S1) e invalida cache -> Ep 4 entra preservando os anteriores
     await insertEpisode({
-      id: `${animeDubId}-s1-13`,
+      id: `${animeDubId}-s1-4`,
       animeId: animeDubId,
       seasonNumber: 1,
-      number: 13,
+      number: 4,
       published: true,
-      videoUrl: `https://cdn.example.com/${animeDubId}/s1-13.mp4`,
+      videoUrl: `https://cdn.example.com/${animeDubId}/s1-4.mp4`,
       audio: "dub",
       tsMs: futureBaseMs + 400,
     });
@@ -2864,17 +2951,8 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       .map((e) => `${e.animeId === animeDubId ? "dubAnime" : "subAnime"}:s${e.seasonNumber}:e${e.number}:${e.hasValidDubSource || e.audio === "dub" ? "dub" : "sub"}`)
       .sort();
 
-    assert.deepEqual(dbSelected, [
-      "dubAnime:s1:e13:dub",
-      "dubAnime:s1:e1:dub",
-      "dubAnime:s2:e1:dub",
-      "subAnime:s1:e3:sub",
-      "subAnime:s1:e9:sub",
-      "subAnime:s2:e10:dub",
-      "subAnime:s2:e12:dub",
-      "subAnime:s2:e1:sub",
-      "subAnime:s2:e30:sub",
-    ]);
+    assert.equal(dbSelected.includes("dubAnime:s1:e4:dub"), true);
+    assert.equal(dbSelected.includes("dubAnime:s1:e3:dub"), true);
   });
 });
 

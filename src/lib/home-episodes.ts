@@ -320,13 +320,9 @@ async function queryHomePublicEpisodesFromDb(
              }
              s."title" AS "seasonTitle",
              ROW_NUMBER() OVER (
-               PARTITION BY ${canonicalAnimeGroupExpr}, ${seasonExpr}, ${dubbedExpr}
-               ORDER BY e."number" ASC, e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."id" ASC
-             ) AS "rn_first",
-             ROW_NUMBER() OVER (
-               PARTITION BY ${canonicalAnimeGroupExpr}, ${seasonExpr}, ${dubbedExpr}
-               ORDER BY e."number" DESC, e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."id" ASC
-             ) AS "rn_last"
+               PARTITION BY ${canonicalAnimeGroupExpr}, ${seasonExpr}, ${dubbedExpr}, e."number"
+               ORDER BY COALESCE(e."publishedAt", e."createdAt") DESC NULLS LAST, e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."id" ASC
+             ) AS "rn_ep"
            FROM "catalog_episode" e
            LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
            LEFT JOIN "catalog_anime_id_alias" alias_id ON alias_id."old_id" = e."animeId"
@@ -378,8 +374,8 @@ async function queryHomePublicEpisodesFromDb(
            "animeDuplicateOfId",
            "seasonTitle"
          FROM ranked_episodes
-         WHERE "rn_first" = 1 OR "rn_last" = 1
-         ORDER BY "publishedAt" DESC NULLS LAST, "createdAt" DESC, "seasonNumber" DESC, "number" DESC
+         WHERE "rn_ep" = 1
+         ORDER BY COALESCE("publishedAt", "createdAt") DESC NULLS LAST, "publishedAt" DESC NULLS LAST, "createdAt" DESC, "seasonNumber" DESC, "number" DESC, "id" ASC
          LIMIT $1 OFFSET $2;`,
         params,
       );
