@@ -594,7 +594,8 @@ export async function executeGetHomePublicEpisodes(options?: {
               });
             }
           } else {
-            if (result.status === "success" && Array.isArray(result.episodes) && result.episodes.length > 0) {
+            if (result.status === "success" && Array.isArray(result.episodes)) {
+              // 1. Enriquecimento de hikariPlayerEpisodeId ausentes
               const missingIds = Array.from(
                 new Set(
                   result.episodes
@@ -633,6 +634,56 @@ export async function executeGetHomePublicEpisodes(options?: {
                 } catch (enrichErr) {
                   console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
                 }
+              }
+
+              // 2. Complementação de episódios publicados ausentes no Turso via leitura do Neon CORE em lote
+              try {
+                const tursoIds = new Set(result.episodes.map((ep) => ep.id));
+                const tursoKeys = new Set(
+                  result.episodes.map((ep) => {
+                    const sNum = ep.seasonNumber || 1;
+                    const audioKey = ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
+                    return `${ep.animeId}::s${sNum}::${audioKey}::e${ep.number}`;
+                  })
+                );
+
+                const neonFullRes = await queryHomePublicEpisodesFromDb(Math.max(limit * 2, 50), 0, {
+                  visCtx,
+                  redisOverride,
+                });
+
+                if (neonFullRes.status === "success" && Array.isArray(neonFullRes.episodes) && neonFullRes.episodes.length > 0) {
+                  const missingNeonEps = neonFullRes.episodes.filter((neonEp) => {
+                    if (tursoIds.has(neonEp.id)) return false;
+                    const sNum = neonEp.seasonNumber || 1;
+                    const audioKey = neonEp.audio === "dub" || (neonEp.hasValidDubSource && !neonEp.audio) ? "dub" : "sub";
+                    const slotKey = `${neonEp.animeId}::s${sNum}::${audioKey}::e${neonEp.number}`;
+                    if (tursoKeys.has(slotKey)) return false;
+                    return true;
+                  });
+
+                  if (missingNeonEps.length > 0) {
+                    const combined = [...result.episodes, ...missingNeonEps];
+                    combined.sort((a, b) => {
+                      const tA = a.publishedAt ? new Date(a.publishedAt).getTime() : new Date(a.createdAt || 0).getTime();
+                      const tB = b.publishedAt ? new Date(b.publishedAt).getTime() : new Date(b.createdAt || 0).getTime();
+                      if (tB !== tA) return tB - tA;
+                      if ((b.seasonNumber || 1) !== (a.seasonNumber || 1)) return (b.seasonNumber || 1) - (a.seasonNumber || 1);
+                      if (b.number !== a.number) return b.number - a.number;
+                      return a.id.localeCompare(b.id);
+                    });
+
+                    const sliced = combined.slice(offset, offset + limit);
+                    result = {
+                      ...result,
+                      episodes: sliced,
+                      total: combined.length,
+                      status: sliced.length > 0 ? "success" : "empty",
+                    };
+                  }
+                }
+              } catch (compErr) {
+                console.warn("[Hikari] Falha não crítica ao complementar episódios do Neon:", compErr);
               }
             }
 
