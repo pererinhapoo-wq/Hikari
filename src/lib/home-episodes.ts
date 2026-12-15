@@ -274,7 +274,7 @@ async function queryHomePublicEpisodesFromDb(
       const visSql = visConds.length > 0 ? `AND ${visConds.join(" AND ")}` : "";
 
       return sql.query<HomeEpisodeRow>(
-        `WITH ranked_episodes AS (
+        `WITH prepared_ranked AS (
            SELECT
              e."id",
              e."animeId",
@@ -319,6 +319,8 @@ async function queryHomePublicEpisodesFromDb(
              NULL::text AS "animeDuplicateOfId",`
              }
              s."title" AS "seasonTitle",
+             ${canonicalAnimeGroupExpr} AS "canonical_anime_group",
+             ${dubbedExpr} AS "is_dubbed_group",
              ROW_NUMBER() OVER (
                PARTITION BY ${canonicalAnimeGroupExpr}, ${seasonExpr}, ${dubbedExpr}, e."number"
                ORDER BY COALESCE(e."publishedAt", e."createdAt") DESC NULLS LAST, e."publishedAt" DESC NULLS LAST, e."createdAt" DESC, e."id" ASC
@@ -332,6 +334,22 @@ async function queryHomePublicEpisodesFromDb(
              AND (a."id" IS NULL OR a."archived_at" IS NULL)
              AND ${PLAYABLE_EPISODE_SQL_CONDITION}
              ${visSql}
+         ),
+         deduped_ranked AS (
+           SELECT * FROM prepared_ranked WHERE "rn_ep" = 1
+         ),
+         bounds AS (
+           SELECT "canonical_anime_group", "seasonNumber", "is_dubbed_group", MIN("number") AS "min_num", MAX("number") AS "max_num"
+           FROM deduped_ranked
+           GROUP BY "canonical_anime_group", "seasonNumber", "is_dubbed_group"
+         ),
+         ranked_episodes AS (
+           SELECT d.*,
+                  CASE WHEN d."number" = b."min_num" OR d."number" = b."max_num" THEN 1 ELSE 0 END AS "is_first_or_last"
+           FROM deduped_ranked d
+           INNER JOIN bounds b ON d."canonical_anime_group" = b."canonical_anime_group"
+                              AND d."seasonNumber" = b."seasonNumber"
+                              AND d."is_dubbed_group" = b."is_dubbed_group"
          )
          SELECT
            "id",
@@ -374,7 +392,7 @@ async function queryHomePublicEpisodesFromDb(
            "animeDuplicateOfId",
            "seasonTitle"
          FROM ranked_episodes
-         WHERE "rn_ep" = 1
+         WHERE "rn_ep" = 1 AND "is_first_or_last" = 1
          ORDER BY COALESCE("publishedAt", "createdAt") DESC NULLS LAST, "publishedAt" DESC NULLS LAST, "createdAt" DESC, "seasonNumber" DESC, "number" DESC, "id" ASC
          LIMIT $1 OFFSET $2;`,
         params,
@@ -594,7 +612,7 @@ export async function executeGetHomePublicEpisodes(options?: {
               });
             }
           } else {
-            if (result.status === "success" && Array.isArray(result.episodes)) {
+            if ((result.status === "success" || result.status === "empty") && Array.isArray(result.episodes)) {
               // 1. Enriquecimento de hikariPlayerEpisodeId ausentes
               const missingIds = Array.from(
                 new Set(
@@ -605,12 +623,13 @@ export async function executeGetHomePublicEpisodes(options?: {
               );
               if (missingIds.length > 0) {
                 try {
-                  const sql = getSql();
-                  const neonRows = await sql<{ id: string; hikari_player_episode_id: string | null }[]>`
-                    SELECT "id", "hikari_player_episode_id"
-                    FROM "catalog_episode"
-                    WHERE "id" = ANY(${missingIds})
-                  `;
+                  const sql = options?.sqlOverride ?? (await getSql());
+                  const neonRows = await sql.query<{ id: string; hikari_player_episode_id: string | null }>(
+                    `SELECT "id", "hikari_player_episode_id"
+                     FROM "catalog_episode"
+                     WHERE "id" = ANY($1::text[]);`,
+                    [missingIds],
+                  );
                   const neonIdMap = new Map<string, string>();
                   for (const row of neonRows) {
                     if (row.hikari_player_episode_id) {
@@ -638,13 +657,23 @@ export async function executeGetHomePublicEpisodes(options?: {
 
               // 2. Complementação de episódios publicados ausentes no Turso via leitura do Neon CORE em lote
               try {
+                const resolveCanonicalGroup = (ep: HomeEpisodeRow): string => {
+                  const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(ep.animeId);
+                  if (ep.animeAnilistId) return `anilist:${ep.animeAnilistId}`;
+                  if (canonicalFromAlias) return canonicalFromAlias;
+                  if (/^\d+$/.test(ep.animeId)) return `anilist:${ep.animeId}`;
+                  return ep.animeId;
+                };
+                const resolveSlotKey = (ep: HomeEpisodeRow): string => {
+                  const groupKey = resolveCanonicalGroup(ep);
+                  const sNum = ep.seasonNumber || 1;
+                  const audioKey = ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
+                  return `${groupKey}::s${sNum}::${audioKey}`;
+                };
+
                 const tursoIds = new Set(result.episodes.map((ep) => ep.id));
-                const tursoKeys = new Set(
-                  result.episodes.map((ep) => {
-                    const sNum = ep.seasonNumber || 1;
-                    const audioKey = ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
-                    return `${ep.animeId}::s${sNum}::${audioKey}::e${ep.number}`;
-                  })
+                const tursoEpKeys = new Set(
+                  result.episodes.map((ep) => `${resolveSlotKey(ep)}::e${ep.number}`)
                 );
 
                 const neonFullRes = await queryHomePublicEpisodesFromDb(Math.max(limit * 2, 50), 0, {
@@ -655,15 +684,47 @@ export async function executeGetHomePublicEpisodes(options?: {
                 if (neonFullRes.status === "success" && Array.isArray(neonFullRes.episodes) && neonFullRes.episodes.length > 0) {
                   const missingNeonEps = neonFullRes.episodes.filter((neonEp) => {
                     if (tursoIds.has(neonEp.id)) return false;
-                    const sNum = neonEp.seasonNumber || 1;
-                    const audioKey = neonEp.audio === "dub" || (neonEp.hasValidDubSource && !neonEp.audio) ? "dub" : "sub";
-                    const slotKey = `${neonEp.animeId}::s${sNum}::${audioKey}::e${neonEp.number}`;
-                    if (tursoKeys.has(slotKey)) return false;
+                    const epKey = `${resolveSlotKey(neonEp)}::e${neonEp.number}`;
+                    if (tursoEpKeys.has(epKey)) return false;
                     return true;
                   });
 
                   if (missingNeonEps.length > 0) {
-                    const combined = [...result.episodes, ...missingNeonEps];
+                    // Mescla Turso + Neon e garante que apenas o primeiro e último episódio por (grupo canônico, temporada, áudio) permaneçam
+                    const mergedByEpSlot = new Map<string, HomeEpisodeRow>();
+                    for (const ep of [...result.episodes, ...missingNeonEps]) {
+                      const epKey = `${resolveSlotKey(ep)}::e${ep.number}`;
+                      if (!mergedByEpSlot.has(epKey)) {
+                        mergedByEpSlot.set(epKey, ep);
+                      }
+                    }
+
+                    const byAnimeSeasonAudio = new Map<string, HomeEpisodeRow[]>();
+                    for (const ep of mergedByEpSlot.values()) {
+                      const groupSlot = resolveSlotKey(ep);
+                      const arr = byAnimeSeasonAudio.get(groupSlot);
+                      if (arr) {
+                        arr.push(ep);
+                      } else {
+                        byAnimeSeasonAudio.set(groupSlot, [ep]);
+                      }
+                    }
+
+                    const combined: HomeEpisodeRow[] = [];
+                    for (const groupEps of byAnimeSeasonAudio.values()) {
+                      let firstEp = groupEps[0]!;
+                      let lastEp = groupEps[0]!;
+                      for (let i = 1; i < groupEps.length; i += 1) {
+                        const candidate = groupEps[i]!;
+                        if (candidate.number < firstEp.number) firstEp = candidate;
+                        if (candidate.number > lastEp.number) lastEp = candidate;
+                      }
+                      combined.push(firstEp);
+                      if (lastEp.id !== firstEp.id && lastEp.number !== firstEp.number) {
+                        combined.push(lastEp);
+                      }
+                    }
+
                     combined.sort((a, b) => {
                       const tA = a.publishedAt ? new Date(a.publishedAt).getTime() : new Date(a.createdAt || 0).getTime();
                       const tB = b.publishedAt ? new Date(b.publishedAt).getTime() : new Date(b.createdAt || 0).getTime();

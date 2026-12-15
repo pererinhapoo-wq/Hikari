@@ -3627,8 +3627,9 @@ export async function getTursoHomeRecentlyAdded(
 
 /**
  * Consulta episódios públicos exibidos na Home no Turso:
- * seleciona todos os episódios publicados e reproduzíveis (deduplicados por
- * grupo canônico do anime, temporada, dubbed e número do episódio),
+ * seleciona somente o primeiro e o último episódio publicado e reproduzível
+ * de cada anime (deduplicados por grupo canônico do anime, temporada, dubbed
+ * e número do episódio, sem duplicar quando houver apenas 1 episódio),
  * ordenados cronologicamente por data efetiva de publicação.
  */
 export async function getTursoHomePublicEpisodes(
@@ -3707,6 +3708,8 @@ export async function getTursoHomePublicEpisodes(
         pe."publishedAt",
         pe."createdAt",
         pe."effectivePublishedAt",
+        pe."canonical_group",
+        pe."is_dubbed_group",
         ROW_NUMBER() OVER (
           PARTITION BY pe."canonical_group", pe."seasonNumber", pe."is_dubbed_group", pe."number"
           ORDER BY CASE WHEN pe."effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
@@ -3717,19 +3720,48 @@ export async function getTursoHomePublicEpisodes(
       FROM prepared_episodes pe
     )`;
 
-    const selectedCte = `selected_episodes AS (
+    const dedupedCte = `deduped_episodes AS (
       SELECT
         "id",
         "seasonNumber",
-        "effectivePublishedAt"
+        "number",
+        "publishedAt",
+        "createdAt",
+        "effectivePublishedAt",
+        "canonical_group",
+        "is_dubbed_group"
       FROM ranked_episodes
       WHERE "rn_ep" = 1
-      ORDER BY CASE WHEN "effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
-               "effectivePublishedAt" DESC,
-               "createdAt" DESC,
-               "seasonNumber" DESC,
-               "number" DESC,
-               "id" ASC
+    )`;
+
+    const boundsCte = `episode_bounds AS (
+      SELECT
+        "canonical_group",
+        "seasonNumber",
+        "is_dubbed_group",
+        MIN("number") AS "min_num",
+        MAX("number") AS "max_num"
+      FROM deduped_episodes
+      GROUP BY "canonical_group", "seasonNumber", "is_dubbed_group"
+    )`;
+
+    const selectedCte = `selected_episodes AS (
+      SELECT
+        de."id",
+        de."seasonNumber",
+        de."effectivePublishedAt"
+      FROM deduped_episodes de
+      INNER JOIN episode_bounds eb
+        ON de."canonical_group" = eb."canonical_group"
+       AND de."seasonNumber" = eb."seasonNumber"
+       AND de."is_dubbed_group" = eb."is_dubbed_group"
+      WHERE de."number" = eb."min_num" OR de."number" = eb."max_num"
+      ORDER BY CASE WHEN de."effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+               de."effectivePublishedAt" DESC,
+               de."createdAt" DESC,
+               de."seasonNumber" DESC,
+               de."number" DESC,
+               de."id" ASC
       LIMIT ? OFFSET ?
     )`;
 
@@ -3738,6 +3770,8 @@ export async function getTursoHomePublicEpisodes(
       publicAnimesCte,
       preparedCte,
       rankedCte,
+      dedupedCte,
+      boundsCte,
       selectedCte,
     ];
     const homeSql = `WITH ${allCtes.join(",\n")}

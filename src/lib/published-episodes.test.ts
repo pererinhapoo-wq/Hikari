@@ -25,6 +25,7 @@ import { persistEpisode } from "./episode-writer";
 import { getSql } from "./db";
 import {
   buildResolvedSeasons,
+  executeGetCatalogEpisodes,
   mergeAdminEpisodesWithServer,
   invalidateCatalogEpisodesCache,
   primeCatalogEpisodesCache,
@@ -34,6 +35,15 @@ import {
   executeGetHomePublicEpisodes,
   invalidateHomePublicEpisodesCache,
 } from "./home-episodes";
+import { createClient } from "@libsql/client/node";
+import type { Client } from "@libsql/client/web";
+import {
+  getTursoCatalogClient,
+  resetTursoCatalogClientForTests,
+} from "./turso-catalog";
+import { resetTursoCatalogReadinessCacheForTests } from "./turso-catalog-config";
+import { ensureTursoCatalogSchema } from "./turso-schema.server";
+import { invalidatePublicVisibilityCache } from "./public-visibility-server";
 import {
   buildAdminCatalogAnimeSavePayload,
   mergeDetail,
@@ -173,7 +183,7 @@ describe("Lógica de exibição da seção 'Episódios Recentes'", () => {
     assert.deepEqual(ep2?.recentBadges, DEFAULT_ANIME_RECENT_BADGES);
   });
 
-  it("Regra 2 e 4: Em cadastro em massa de 300 episódios, preserva limite de 10 itens mais recentes sem inferir selos automaticamente", () => {
+  it("Regra 2 e 4: Em cadastro em massa de 300 episódios, seleciona apenas o primeiro (1) e o último (300) sem inferir selos automaticamente", () => {
     const episodes = Array.from({ length: 300 }, (_, i) => ({
       id: `ep-${i + 1}`,
       number: i + 1,
@@ -198,11 +208,11 @@ describe("Lógica de exibição da seção 'Episódios Recentes'", () => {
 
     const recent = getRecentEpisodesSection([anime]);
 
-    // Preserva o limite de 10 itens na vitrine sem despejar 300 episódios
-    assert.equal(recent.length, 10, "Deve preservar o limite máximo de 10 episódios na seção");
+    // Seleciona somente o último (300) e o primeiro (1), omitindo os intermediários
+    assert.equal(recent.length, 2, "Deve exibir somente o primeiro e o último episódio na seção");
     assert.deepEqual(
       recent.map((e) => e.episodeNumber),
-      [300, 299, 298, 297, 296, 295, 294, 293, 292, 291],
+      [300, 1],
     );
 
     for (const ep of recent) {
@@ -1976,12 +1986,12 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       episodesCount: 3,
     });
 
-    // Padrão sem ação do admin: todos desativados (Home inclui todos os 3 episódios publicados; catálogo completo mantém os 3)
+    // Padrão sem ação do admin: todos desativados (Home inclui apenas o primeiro e o último episódio; catálogo completo mantém os 3)
     const noneActive = resolvePublicRecentEpisodes(null, [baseAnime]);
-    assert.equal(noneActive.length, 3);
+    assert.equal(noneActive.length, 2);
     assert.deepEqual(
       noneActive.map((e) => e.episodeNumber),
-      [28, 2, 1],
+      [28, 1],
     );
     assert.deepEqual(noneActive[0]?.recentBadges, DEFAULT_ANIME_RECENT_BADGES);
     assert.equal(resolvePrimaryBadgeFromRecentBadges(noneActive[0]?.recentBadges), null);
@@ -2250,46 +2260,46 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
     assert.equal(areAnimeRecentBadgesEqual(updatedBadges, normalizeAnimeRecentBadges(updatedBadges)), true);
   });
 
-  it("9. Animes com episódios intermediários publicados (ex: 49) incluem os 10 mais recentemente publicados em ordem cronológica", () => {
+  it("9. Animes com 49 episódios publicados exibem apenas o último (49) e o primeiro (1) em ordem cronológica", () => {
     const rows49 = Array.from({ length: 49 }, (_, i) =>
       makeServerEpisodeRow("anime-49", i + 1),
     );
     const recent = resolvePublicRecentEpisodes({ status: "success", episodes: rows49, total: rows49.length }, []);
-    assert.equal(recent.length, 10);
+    assert.equal(recent.length, 2);
     assert.deepEqual(
       recent.map((e) => e.episodeNumber),
-      [49, 48, 47, 46, 45, 44, 43, 42, 41, 40],
+      [49, 1],
     );
   });
 
-  it("10, 11 & 12. Seleção cronológica respeita data de publicação mesmo quando episódio mais recente não é o maior número, deduplica slots e ignora rascunhos", () => {
-    // Exatamente 50 episódios publicados -> top 10 mais recentes
+  it("10, 11 & 12. Seleção primeiro/último respeita data de publicação, deduplica slots e ignora rascunhos", () => {
+    // Exatamente 50 episódios publicados -> apenas último (50) e primeiro (1)
     const rows50 = Array.from({ length: 50 }, (_, i) =>
       makeServerEpisodeRow("anime-50-exact", i + 1),
     );
     const recent50 = resolvePublicRecentEpisodes({ status: "success", episodes: rows50, total: rows50.length }, []);
-    assert.equal(recent50.length, 10);
+    assert.equal(recent50.length, 2);
     assert.deepEqual(
       recent50.map((e) => e.episodeNumber),
-      [50, 49, 48, 47, 46, 45, 44, 43, 42, 41],
+      [50, 1],
     );
 
-    // One Piece com 1000 episódios publicados onde Ep 500 foi publicado mais recentemente + rascunhos 1001/1002 + duplicatas
+    // One Piece com 1000 episódios publicados + rascunhos 1001/1002 + duplicatas -> seleciona Ep 1000 e Ep 1 (intermediários e rascunhos ocultos)
     const onePiecePublished = Array.from({ length: 1000 }, (_, i) => {
       const epNum = 1000 - i; // inseridos em ordem inversa
       return makeServerEpisodeRow("one-piece", epNum, {
         animeTitle: "One Piece",
-        publishedAt: new Date(1700000000000 + (epNum === 500 ? 99_999_999 : epNum * 1000)).toISOString(),
+        publishedAt: new Date(1700000000000 + (epNum === 1 ? 99_999_999 : epNum * 1000)).toISOString(),
       });
     });
     const onePieceDrafts = [
       makeServerEpisodeRow("one-piece", 1001, { animeTitle: "One Piece", published: false }),
       makeServerEpisodeRow("one-piece", 1002, { animeTitle: "One Piece", videoUrl: "" }),
     ];
-    // Duplicata do slot 500 (mais antigo) e slot 1000 (mesma data)
+    // Duplicata do slot 1 (mais antigo) e slot 1000 (mesma data)
     const duplicates = [
-      makeServerEpisodeRow("one-piece", 500, {
-        id: "one-piece-ep-500-dup-older",
+      makeServerEpisodeRow("one-piece", 1, {
+        id: "one-piece-ep-1-dup-older",
         animeTitle: "One Piece",
         publishedAt: new Date(1700000000000 + 100).toISOString(),
       }),
@@ -2310,14 +2320,14 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       [],
     );
 
-    assert.equal(onePieceRecent.length, 10, "Deve preservar o limite de 10 cards na vitrine");
+    assert.equal(onePieceRecent.length, 2, "Deve exibir somente o primeiro e o último episódio publicado");
     assert.deepEqual(
       onePieceRecent.map((e) => e.episodeNumber),
-      [500, 1000, 999, 998, 997, 996, 995, 994, 993, 992],
-      "Ep 500 publicado por último deve liderar em ordem cronológica e rascunhos 1001/1002 ficam ocultos",
+      [1, 1000],
+      "Ep 1 (mais recente cronologicamente) e Ep 1000 (último publicado) aparecem sem intermediários e com rascunhos 1001/1002 ocultos",
     );
 
-    // Caso de anime com 55 entradas duplicadas no mesmo slot -> deduplica para 1 único card
+    // Caso de anime com 55 entradas duplicadas no mesmo slot -> deduplica para 1 único card sem duplicar primeiro/último
     const singleUniqueFromLocal = resolvePublicRecentEpisodes(null, [
       createMockAnime({
         id: "dup-single",
@@ -2341,7 +2351,7 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
     assert.equal(singleUniqueFromLocal[0]?.episodeNumber, 1);
   });
 
-  it("13. Suporta múltiplas temporadas em ordem cronológica e agrupa corretamente IDs distintos do mesmo anime", () => {
+  it("13. Suporta múltiplas temporadas em ordem cronológica (primeiro e último por temporada) e agrupa corretamente IDs distintos do mesmo anime", () => {
     const t1Rows = Array.from({ length: 4 }, (_, i) =>
       makeServerEpisodeRow("multi-season-anime", i + 1, {
         id: `ms-s1-${i + 1}`,
@@ -2373,17 +2383,13 @@ describe("Selos em Episódios Recentes, controles do Admin e regra de 50+ episó
       [localMeta],
     );
 
-    assert.equal(recentMulti.length, 8);
+    assert.equal(recentMulti.length, 4);
     assert.deepEqual(
       recentMulti.map((e) => [e.seasonNumber, e.episodeNumber]),
       [
         [2, 4],
-        [2, 3],
-        [2, 2],
         [2, 1],
         [1, 4],
-        [1, 3],
-        [1, 2],
         [1, 1],
       ],
     );
@@ -2477,14 +2483,16 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     };
   }
 
-  it("1 a 6. Inclui todos os episódios publicados (1, 2, 8, 12, 30, 49) em ordem cronológica respeitando o limite de 10 na vitrine", () => {
+  it("1 a 6. Seleciona apenas primeiro e último episódio publicado (1, 2, 8, 12, 24, 30, 49, 50) sem duplicar nem mostrar intermediários", () => {
     const cases: Array<{ count: number; expected: number[] }> = [
       { count: 1, expected: [1] },
       { count: 2, expected: [2, 1] },
-      { count: 8, expected: [8, 7, 6, 5, 4, 3, 2, 1] },
-      { count: 12, expected: [12, 11, 10, 9, 8, 7, 6, 5, 4, 3] },
-      { count: 30, expected: [30, 29, 28, 27, 26, 25, 24, 23, 22, 21] },
-      { count: 49, expected: [49, 48, 47, 46, 45, 44, 43, 42, 41, 40] },
+      { count: 8, expected: [8, 1] },
+      { count: 12, expected: [12, 1] },
+      { count: 24, expected: [24, 1] },
+      { count: 30, expected: [30, 1] },
+      { count: 49, expected: [49, 1] },
+      { count: 50, expected: [50, 1] },
     ];
 
     for (const { count, expected } of cases) {
@@ -2529,7 +2537,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     }
   });
 
-  it("7 & 8. Multi-temporada e separação Sub vs Dub preservam todos os episódios publicados recentes em ordem cronológica", () => {
+  it("7 & 8. Multi-temporada e separação Sub vs Dub preservam primeiro e último episódio por (anime, temporada, áudio) em ordem cronológica", () => {
     const subS1 = Array.from({ length: 3 }, (_, i) =>
       makeRow("naruto-sub", 1, i + 1, {
         animeTitle: "Naruto",
@@ -2573,12 +2581,10 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       "naruto-dub:s2:e2:dub",
       "naruto-dub:s2:e1:dub",
       "naruto-dub:s1:e3:dub",
-      "naruto-dub:s1:e2:dub",
       "naruto-dub:s1:e1:dub",
       "naruto-sub:s2:e2:sub",
       "naruto-sub:s2:e1:sub",
       "naruto-sub:s1:e3:sub",
-      "naruto-sub:s1:e2:sub",
       "naruto-sub:s1:e1:sub",
     ]);
 
@@ -2605,7 +2611,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       recentMixed
         .map((e) => `${isPublishedEpisodeDubbed(e) ? "dub" : "sub"}:${e.episodeNumber}`)
         .sort(),
-      ["dub:5", "dub:6", "dub:7", "sub:1", "sub:2", "sub:3", "sub:4"],
+      ["dub:5", "dub:7", "sub:1", "sub:4"],
     );
 
     // Também valida multi-temporada + áudio misto em getRecentEpisodesSection
@@ -2659,20 +2665,16 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
         .sort(),
       [
         "s1:dub:5",
-        "s1:dub:6",
         "s1:dub:7",
         "s1:sub:1",
-        "s1:sub:2",
-        "s1:sub:3",
         "s1:sub:4",
         "s2:sub:1",
-        "s2:sub:2",
         "s2:sub:3",
       ],
     );
   });
 
-  it("9 & 10. Temporada sem Ep 1 publicado exibe todos os episódios publicados/reproduzíveis e ignora rascunhos/não reproduzíveis", () => {
+  it("9 & 10. Temporada sem Ep 1 publicado exibe apenas o primeiro e o último episódio elegíveis e ignora rascunhos/não reproduzíveis", () => {
     const rows = [
       makeRow("missing-ep1", 1, 1, { published: false }), // rascunho
       makeRow("missing-ep1", 1, 2, { videoUrl: "" }), // sem stream reproduzível
@@ -2689,11 +2691,11 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     );
     assert.deepEqual(
       recent.map((e) => e.episodeNumber),
-      [6, 5, 4, 3],
+      [6, 3],
     );
   });
 
-  it("11 & 12. Integração PostgreSQL (PGlite): query na Home retorna todos os publicados (incluindo intermediários e The Apothecary Diaries Eps 2..10 com Hikari Player ID), exclui rascunhos, deduplica aliases e ordena por data efetiva", async () => {
+  it("11 & 12. Integração PostgreSQL (PGlite): query na Home retorna apenas primeiro e último publicado (incluindo The Apothecary Diaries com Hikari Player ID), exclui rascunhos/intermediários, deduplica aliases e ordena por data efetiva", async () => {
     const sql = await getSql();
     const suffix = Date.now().toString(36);
     const animeSubId = `home-rule-sub-${suffix}`;
@@ -2793,7 +2795,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
         tsMs: futureBaseMs + ep,
       });
     }
-    // Episódio 8 duplicado via old_id alias (mais antigo) + Episódio 9 publicado via old_id alias -> deduplica Ep 8 e inclui Ep 9
+    // Episódio 8 duplicado via old_id alias (mais antigo) + Episódio 9 publicado via old_id alias -> Ep 3 (primeiro) e Ep 9 (último)
     await insertEpisode({
       id: `${animeAliasOldId}-s1-8-dup`,
       animeId: animeAliasOldId,
@@ -2859,7 +2861,7 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
     });
 
     // Caso de reprodução: The Apothecary Diaries (Eps 1..10 publicados com hikari_player_episode_id + Ep 11 rascunho;
-    // inclui Ep 10 com publishedAt NULL usando createdAt recente e Ep 4 publicado mais recentemente que Ep 9)
+    // inclui Ep 10 com publishedAt NULL usando createdAt recente)
     const apothecaryId = `apothecary-${suffix}`;
     await sql.query(
       `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "anilistId", "status")
@@ -2900,39 +2902,33 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
 
     assert.deepEqual(dbSelected, [
       "dubAnime:s1:e1:dub",
-      "dubAnime:s1:e2:dub",
       "dubAnime:s1:e3:dub",
       "dubAnime:s2:e1:dub",
       "subAnime:s1:e3:sub",
-      "subAnime:s1:e4:sub",
-      "subAnime:s1:e5:sub",
-      "subAnime:s1:e6:sub",
-      "subAnime:s1:e7:sub",
-      "subAnime:s1:e8:sub",
       "subAnime:s1:e9:sub",
       "subAnime:s2:e1:sub",
-      "subAnime:s2:e2:sub",
       "subAnime:s2:e3:dub",
-      "subAnime:s2:e4:sub",
       "subAnime:s2:e5:sub",
     ]);
 
-    // Valida The Apothecary Diaries Eps 1..10 em ordem cronológica (Ep 10 via createdAt fallback -> Ep 4 -> Ep 9..5 -> Ep 3..1) e Ep 11 ausente
+    // Valida The Apothecary Diaries: apenas Ep 10 (via createdAt fallback) e Ep 1, preservando hikariPlayerEpisodeId e ocultando intermediários/rascunho
     const apoRows = homeRes.episodes.filter((e) => e.animeId === apothecaryId);
     assert.deepEqual(
       apoRows.map((e) => e.number),
-      [10, 4, 9, 8, 7, 6, 5, 3, 2, 1],
+      [10, 1],
     );
+    assert.equal(apoRows[0]?.hikariPlayerEpisodeId, `hp_apo_${suffix}_10`);
+    assert.equal(apoRows[1]?.hikariPlayerEpisodeId, `hp_apo_${suffix}_1`);
     const apoShowcase = resolvePublicRecentEpisodes(
       { status: "success", episodes: apoRows, total: apoRows.length },
       [],
     );
     assert.deepEqual(
       apoShowcase.map((e) => e.episodeNumber),
-      [10, 4, 9, 8, 7, 6, 5, 3, 2, 1],
+      [10, 1],
     );
 
-    // Publica um novo episódio (Ep 4 do animeDubId S1) e invalida cache -> Ep 4 entra preservando os anteriores
+    // Publica um novo episódio (Ep 4 do animeDubId S1) e invalida cache -> Ep 4 passa a ser o último, substituindo Ep 3 e mantendo Ep 1
     await insertEpisode({
       id: `${animeDubId}-s1-4`,
       animeId: animeDubId,
@@ -2952,7 +2948,149 @@ describe("Episódios Recentes por (anime, temporada, áudio) — regra universal
       .sort();
 
     assert.equal(dbSelected.includes("dubAnime:s1:e4:dub"), true);
-    assert.equal(dbSelected.includes("dubAnime:s1:e3:dub"), true);
+    assert.equal(dbSelected.includes("dubAnime:s1:e1:dub"), true);
+    assert.equal(dbSelected.includes("dubAnime:s1:e3:dub"), false);
+  });
+
+  it("13. Regra Primeiro & Último: Noragami (12 eps -> 1 e 12), complementação Turso+Neon (TURSO_CATALOG_SYNC_ENABLED=false) preserva hikariPlayerEpisodeId e mantém detalhes completos", async () => {
+    const prevReadSource = process.env.HIKARI_CATALOG_READ_SOURCE;
+    const prevSync = process.env.TURSO_CATALOG_SYNC_ENABLED;
+    const prevTursoUrl = process.env.TURSO_CATALOG_DATABASE_URL;
+    const prevTursoToken = process.env.TURSO_CATALOG_AUTH_TOKEN;
+    const tursoClient = createClient({ url: ":memory:" }) as unknown as Client;
+
+    try {
+      await ensureTursoCatalogSchema({ clientOverride: tursoClient });
+      process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+      process.env.TURSO_CATALOG_SYNC_ENABLED = "false";
+      process.env.TURSO_CATALOG_DATABASE_URL = "https://unit-test.turso.io";
+      process.env.TURSO_CATALOG_AUTH_TOKEN = "unit-test-token-not-real";
+
+      getTursoCatalogClient();
+      const globalRef = globalThis as unknown as {
+        __hikariTursoCatalogClientEntry__?: { fingerprint: string; client: Client };
+      };
+      assert.ok(globalRef.__hikariTursoCatalogClientEntry__);
+      globalRef.__hikariTursoCatalogClientEntry__.client = tursoClient;
+
+      const sql = await getSql();
+      const suffix = `${Date.now().toString(36)}n`;
+      const noragamiId = `noragami-${suffix}`;
+      const noragamiAnilistId = 800000 + Math.floor(Math.random() * 50000);
+      const baseMs = Date.now() - 5000;
+
+      // Noragami no Neon CORE: 12 episódios publicados com hikari_player_episode_id + Ep 13 rascunho
+      await sql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "anilistId", "status")
+         VALUES ($1, 'Noragami', 'Noragami', 'Noragami', $2, 'FINISHED')`,
+        [noragamiId, noragamiAnilistId],
+      );
+      await tursoClient.execute({
+        sql: `INSERT INTO "catalog_anime" ("id", "title", "titleRomaji", "titleEnglish", "anilistId", "status", "hidden", "country_of_origin", "genres")
+              VALUES (?, 'Noragami', 'Noragami', 'Noragami', ?, 'FINISHED', 0, 'JP', '[]')`,
+        args: [noragamiId, noragamiAnilistId],
+      });
+
+      for (let ep = 1; ep <= 12; ep += 1) {
+        const tsIso = new Date(baseMs + ep * 1000).toISOString();
+        await sql.query(
+          `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "hikari_player_episode_id", "published", "publishedAt", "createdAt", "updatedAt")
+           VALUES ($1, $2, 1, $3, $4, $5, true, $6, $6, $6)`,
+          [
+            `${noragamiId}-ep-${ep}`,
+            noragamiId,
+            ep,
+            `Noragami Episódio ${ep}`,
+            `hp_nora_${suffix}_${ep}`,
+            tsIso,
+          ],
+        );
+
+        // Turso desatualizado: possui apenas Eps 1..10 e SEM hikari_player_episode_id nos registros replicados
+        if (ep <= 10) {
+          await tursoClient.execute({
+            sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "hikari_player_episode_id", "published", "publishedAt", "createdAt", "updatedAt")
+                  VALUES (?, ?, 1, ?, ?, ?, NULL, 1, ?, ?, ?)`,
+            args: [
+              `${noragamiId}-ep-${ep}`,
+              noragamiId,
+              ep,
+              `Noragami Episódio ${ep}`,
+              `https://cdn.example.com/${noragamiId}/${ep}.m3u8`,
+              tsIso,
+              tsIso,
+              tsIso,
+            ],
+          });
+        }
+      }
+
+      // Ep 13 rascunho no Neon não pode aparecer na Home nem nos detalhes públicos
+      await sql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "hikari_player_episode_id", "published", "publishedAt", "createdAt", "updatedAt")
+         VALUES ($1, $2, 1, 13, 'Noragami Rascunho 13', $3, false, $4, $4, $4)`,
+        [
+          `${noragamiId}-ep-13-draft`,
+          noragamiId,
+          `hp_nora_${suffix}_13_draft`,
+          new Date(baseMs + 99999).toISOString(),
+        ],
+      );
+
+      invalidateHomePublicEpisodesCache();
+      invalidateCatalogEpisodesCache(noragamiId);
+      invalidatePublicVisibilityCache();
+
+      // 1) Home (Turso ativo + complementação Neon com TURSO_CATALOG_SYNC_ENABLED=false):
+      // Turso tinha 1..10, Neon tem 1..12 -> Home retorna apenas Ep 12 e Ep 1, descarta Ep 10 intermediário e recupera hikariPlayerEpisodeId do Neon
+      const homeRes = await executeGetHomePublicEpisodes({ limit: 50, offset: 0 });
+      const noragamiHome = homeRes.episodes.filter((e) => e.animeId === noragamiId);
+      assert.deepEqual(
+        noragamiHome.map((e) => e.number),
+        [12, 1],
+      );
+      assert.equal(
+        noragamiHome.find((e) => e.number === 1)?.hikariPlayerEpisodeId,
+        `hp_nora_${suffix}_1`,
+      );
+      assert.equal(
+        noragamiHome.find((e) => e.number === 12)?.hikariPlayerEpisodeId,
+        `hp_nora_${suffix}_12`,
+      );
+
+      const showcase = resolvePublicRecentEpisodes(homeRes, []);
+      const showcaseNoragami = showcase.filter((e) => e.animeId === noragamiId);
+      assert.deepEqual(
+        showcaseNoragami.map((e) => e.episodeNumber),
+        [12, 1],
+      );
+
+      // 2) Página de detalhes do anime continua recebendo TODOS os 12 episódios publicados (sem Ep 13 rascunho)
+      const detailsRes = await executeGetCatalogEpisodes(noragamiId);
+      assert.equal(detailsRes.animeId, noragamiId);
+      assert.deepEqual(
+        detailsRes.episodes.map((e) => e.number).sort((a, b) => a - b),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      );
+    } finally {
+      try {
+        tursoClient.close();
+      } catch {
+        // ignore close errors
+      }
+      resetTursoCatalogClientForTests();
+      resetTursoCatalogReadinessCacheForTests();
+      invalidateHomePublicEpisodesCache();
+      invalidatePublicVisibilityCache();
+      if (prevReadSource === undefined) delete process.env.HIKARI_CATALOG_READ_SOURCE;
+      else process.env.HIKARI_CATALOG_READ_SOURCE = prevReadSource;
+      if (prevSync === undefined) delete process.env.TURSO_CATALOG_SYNC_ENABLED;
+      else process.env.TURSO_CATALOG_SYNC_ENABLED = prevSync;
+      if (prevTursoUrl === undefined) delete process.env.TURSO_CATALOG_DATABASE_URL;
+      else process.env.TURSO_CATALOG_DATABASE_URL = prevTursoUrl;
+      if (prevTursoToken === undefined) delete process.env.TURSO_CATALOG_AUTH_TOKEN;
+      else process.env.TURSO_CATALOG_AUTH_TOKEN = prevTursoToken;
+    }
   });
 });
 

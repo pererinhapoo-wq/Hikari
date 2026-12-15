@@ -307,18 +307,16 @@ describe("Selos individuais por episódio — DB (PGLite), API, Admin e Exibiç�
       executeGetCatalogEpisodes(animeId, { includeUnpublished: true }),
     ]);
 
-    // A Home retorna todos os 12 episódios publicados em ordem cronológica (e a vitrine limita aos 10 mais recentes)
+    // A Home retorna apenas o primeiro (1) e o último (12) episódio publicado do anime, preservando seus selos manuais
     const homeAnimeEps = homeRes.episodes.filter((e) => e.animeId === animeId);
-    assert.equal(homeAnimeEps.length, 12);
+    assert.equal(homeAnimeEps.length, 2);
     assert.deepEqual(
       homeAnimeEps.map((e) => e.number).sort((a, b) => a - b),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+      [1, 12],
     );
     assert.equal(homeAnimeEps.find((e) => e.number === 1)?.badgeLancamento, false);
     assert.equal(homeAnimeEps.find((e) => e.number === 1)?.badgeNovo, false);
     assert.equal(homeAnimeEps.find((e) => e.number === 1)?.badgeFinal, false);
-    assert.equal(homeAnimeEps.find((e) => e.number === 2)?.badgeNovo, true);
-    assert.equal(homeAnimeEps.find((e) => e.number === 5)?.badgeLancamento, true);
     assert.equal(homeAnimeEps.find((e) => e.number === 12)?.badgeLancamento, false);
     assert.equal(homeAnimeEps.find((e) => e.number === 12)?.badgeNovo, false);
     assert.equal(homeAnimeEps.find((e) => e.number === 12)?.badgeFinal, true);
@@ -359,9 +357,12 @@ describe("Selos individuais por episódio — DB (PGLite), API, Admin e Exibiç�
 
     const resolvedRecent = resolvePublicRecentEpisodes(homeRes, []);
     const recentForAnime = resolvedRecent.filter((e) => e.animeId === animeId);
-    assert.equal(recentForAnime.length, 10);
-    assert.equal(recentForAnime.find((e) => e.episodeNumber === 5)?.badge, "LANÇAMENTO");
-    assert.equal(recentForAnime.find((e) => e.episodeNumber === 11)?.badge, null);
+    assert.equal(recentForAnime.length, 2);
+    assert.deepEqual(
+      recentForAnime.map((e) => e.episodeNumber).sort((a, b) => a - b),
+      [1, 12],
+    );
+    assert.equal(recentForAnime.find((e) => e.episodeNumber === 1)?.badge, null);
     assert.equal(recentForAnime.find((e) => e.episodeNumber === 12)?.badge, "FINAL");
 
     // Reabertura no Admin recupera os estados exatos do banco

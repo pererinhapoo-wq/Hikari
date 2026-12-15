@@ -1295,23 +1295,35 @@ export function isConfirmedFinalEpisode(
 }
 
 /**
- * Retorna os episódios selecionados para a seção "Novos Episódios".
- * 
- * Regras implementadas:
- * 1. LANÇAMENTO: reservado para animes novos. O anime aparece nessa categoria apenas
- *    uma vez, associado ao episódio 1, sem repetir o status nos episódios seguintes.
- * 2. Novos episódios: para animes em lançamento semanal, destacar os episódios realmente
- *    recentes, sem listar todos os episódios antigos quando vários forem cadastrados de uma vez.
- * 3. FINAL: destacar o último episódio somente quando houver confirmação de que o anime foi concluído.
- *    Ter o último episódio cadastrado, por si só, não significa que a série terminou.
- * 4. Cadastro em massa: se forem cadastrados 300 episódios de um anime de uma vez, não exibir
- *    os 300 na seção "Novos Episódios". Mostrar o episódio 1 como "LANÇAMENTO" e o episódio 300
- *    como "FINAL" somente se esse for realmente o encerramento da série, omitindo os intermediários.
- * 5. Disponibilidade: todos os episódios continuam acessíveis normalmente na página do anime.
+ * Retorna os episódios selecionados para a seção "Episódios Recentes":
+ * - Seleciona somente o primeiro e o último episódio publicado de cada anime
+ *   (respeitando identidade canônica, temporada e versão de áudio sub/dub,
+ *   sem duplicar quando houver apenas 1 episódio publicado).
+ * - Preserva episódios dublados e legendados e ordena cronologicamente do mais
+ *   recente para o mais antigo, limitando aos 10 itens exibidos na vitrine.
  */
 export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode[] {
-  const result: PublishedEpisode[] = [];
   const visCtx = buildClientVisibilityContext(animes);
+
+  type LocalPublishedItem = {
+    anime: LocalAnime;
+    animeGroupKey: string;
+    animeTitle: string;
+    altTitles: string[];
+    season: LocalAnime["seasons"][number];
+    ep: LocalAnime["seasons"][number]["episodes"][number];
+    seasonNumber: number;
+    episodeNumber: number;
+    isDubbed: boolean;
+    validVideo?: string;
+    validHikariId?: string;
+    resolvedThumb?: string;
+    resolvedThumbSource?: PublishedEpisode["thumbnailSource"];
+    publishedAt: number;
+    publishedTimestamp: number | null;
+  };
+
+  const dedupedSlots = new Map<string, LocalPublishedItem>();
 
   for (const anime of animes) {
     if (anime.hidden || isPubliclyBlockedAnime(anime, visCtx)) continue;
@@ -1319,21 +1331,9 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
     const animeTitle = resolveAnimeCanonicalTitle(anime);
     const altTitles = resolveAnimeAltTitles(anime, animeTitle);
     const baseTime = anime.updatedAt || anime.createdAt || 0;
-
-    type LocalPublishedItem = {
-      season: LocalAnime["seasons"][number];
-      ep: LocalAnime["seasons"][number]["episodes"][number];
-      seasonNumber: number;
-      episodeNumber: number;
-      isDubbed: boolean;
-      validVideo?: string;
-      validHikariId?: string;
-      resolvedThumb?: string;
-      resolvedThumbSource?: PublishedEpisode["thumbnailSource"];
-      publishedAt: number;
-      publishedTimestamp: number | null;
-    };
-    const dedupedSlots = new Map<string, LocalPublishedItem>();
+    const animeGroupKey = anime.anilistId
+      ? `anilist:${anime.anilistId}`
+      : anime.serverCatalogId || anime.id;
 
     for (const season of anime.seasons || []) {
       for (const ep of season.episodes || []) {
@@ -1367,7 +1367,7 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
           hasValidDubSource: (ep as Episode & { hasValidDubSource?: boolean }).hasValidDubSource,
         });
         const audioKey = isDubbed ? "dub" : "sub";
-        const slotKey = `${sNum}:${audioKey}:${ep.number}`;
+        const slotKey = `${animeGroupKey}::s${sNum}::${audioKey}::e${ep.number}`;
 
         const epWithPublishedAt = ep as Episode & {
           publishedAt?: string | number | null;
@@ -1397,6 +1397,10 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
             : undefined;
 
         dedupedSlots.set(slotKey, {
+          anime,
+          animeGroupKey,
+          animeTitle,
+          altTitles,
           season,
           ep,
           seasonNumber: sNum,
@@ -1412,43 +1416,77 @@ export function getRecentEpisodesSection(animes: LocalAnime[]): PublishedEpisode
         });
       }
     }
+  }
 
-    if (dedupedSlots.size === 0) continue;
+  if (dedupedSlots.size === 0) return [];
 
-    for (const item of Array.from(dedupedSlots.values())) {
-      const epBadges = normalizeAnimeRecentBadges(item.ep.recentBadges);
-      const epPrimaryBadge = resolvePrimaryBadgeFromRecentBadges(epBadges);
-      result.push({
-        animeId: anime.id,
-        animeTitle,
-        animeAltTitles: altTitles,
-        animeCover: anime.cover,
-        animeBanner: anime.banner || anime.cover,
-        seasonId: item.season.id,
-        seasonNumber: item.seasonNumber,
-        seasonTitle: item.season.title || `Temporada ${item.seasonNumber}`,
-        episodeId: item.ep.id,
-        episodeNumber: item.episodeNumber,
-        episodeTitle: item.ep.title || `Episódio ${item.episodeNumber}`,
-        thumbnail: item.resolvedThumb,
-        ...(item.resolvedThumbSource
-          ? { thumbnailSource: item.resolvedThumbSource }
-          : {}),
-        duration: item.ep.duration?.trim() || undefined,
-        videoUrl: item.validVideo,
-        ...(item.validHikariId
-          ? { hikariPlayerEpisodeId: item.validHikariId }
-          : {}),
-        publishedAt: item.publishedAt,
-        published: item.ep.published === true,
-        publishedTimestamp: item.publishedTimestamp,
-        badge: epPrimaryBadge,
-        recentBadges: epBadges,
-        ...(item.ep.audio ? { audio: item.ep.audio } : {}),
-        ...(item.ep.audioVersion ? { audioVersion: item.ep.audioVersion } : {}),
-      });
+  const byAnimeSeasonAudio = new Map<string, LocalPublishedItem[]>();
+  for (const item of dedupedSlots.values()) {
+    const audioKey = item.isDubbed ? "dub" : "sub";
+    const groupKey = `${item.animeGroupKey}::s${item.seasonNumber}::${audioKey}`;
+    const arr = byAnimeSeasonAudio.get(groupKey);
+    if (arr) {
+      arr.push(item);
+    } else {
+      byAnimeSeasonAudio.set(groupKey, [item]);
     }
   }
+
+  const selectedItems: LocalPublishedItem[] = [];
+  for (const groupItems of byAnimeSeasonAudio.values()) {
+    let firstItem = groupItems[0]!;
+    let lastItem = groupItems[0]!;
+    for (let i = 1; i < groupItems.length; i += 1) {
+      const candidate = groupItems[i]!;
+      if (candidate.episodeNumber < firstItem.episodeNumber) {
+        firstItem = candidate;
+      }
+      if (candidate.episodeNumber > lastItem.episodeNumber) {
+        lastItem = candidate;
+      }
+    }
+    selectedItems.push(firstItem);
+    if (
+      lastItem.episodeNumber !== firstItem.episodeNumber &&
+      lastItem.ep.id !== firstItem.ep.id
+    ) {
+      selectedItems.push(lastItem);
+    }
+  }
+
+  const result: PublishedEpisode[] = selectedItems.map((item) => {
+    const epBadges = normalizeAnimeRecentBadges(item.ep.recentBadges);
+    const epPrimaryBadge = resolvePrimaryBadgeFromRecentBadges(epBadges);
+    return {
+      animeId: item.anime.id,
+      animeTitle: item.animeTitle,
+      animeAltTitles: item.altTitles,
+      animeCover: item.anime.cover,
+      animeBanner: item.anime.banner || item.anime.cover,
+      seasonId: item.season.id,
+      seasonNumber: item.seasonNumber,
+      seasonTitle: item.season.title || `Temporada ${item.seasonNumber}`,
+      episodeId: item.ep.id,
+      episodeNumber: item.episodeNumber,
+      episodeTitle: item.ep.title || `Episódio ${item.episodeNumber}`,
+      thumbnail: item.resolvedThumb,
+      ...(item.resolvedThumbSource
+        ? { thumbnailSource: item.resolvedThumbSource }
+        : {}),
+      duration: item.ep.duration?.trim() || undefined,
+      videoUrl: item.validVideo,
+      ...(item.validHikariId
+        ? { hikariPlayerEpisodeId: item.validHikariId }
+        : {}),
+      publishedAt: item.publishedAt,
+      published: item.ep.published === true,
+      publishedTimestamp: item.publishedTimestamp,
+      badge: epPrimaryBadge,
+      recentBadges: epBadges,
+      ...(item.ep.audio ? { audio: item.ep.audio } : {}),
+      ...(item.ep.audioVersion ? { audioVersion: item.ep.audioVersion } : {}),
+    };
+  });
 
   // Ordena do mais recente para o mais antigo e preserva o limite de 10 da vitrine
   return result
@@ -2110,8 +2148,10 @@ function resolveCanonicalRecentAnimeGroupKey(
 
 /**
  * Retorna os episódios selecionados para a seção "Episódios Recentes":
- * - Considera todos os episódios efetivamente publicados e reproduzíveis
+ * - Considera somente episódios efetivamente publicados e reproduzíveis
  *   (deduplicados por anime canônico, temporada, versão de áudio e número do episódio).
+ * - Seleciona apenas o primeiro e o último episódio publicado de cada anime
+ *   (por grupo canônico, temporada e versão de áudio, sem duplicar quando houver apenas 1).
  * - Preserva episódios dublados e legendados e ordena cronologicamente do mais recente
  *   para o mais antigo, limitando aos 10 itens exibidos na vitrine.
  * - Selos manuais (LANÇAMENTO, NOVO, FINAL) nunca são inferidos automaticamente.
@@ -2134,6 +2174,8 @@ export function resolvePublicRecentEpisodes(
   if (all.length === 0) return [];
 
   const dedupedByCanonicalSlot = new Map<string, PublishedEpisode>();
+  const byAnimeSeasonAudio = new Map<string, PublishedEpisode[]>();
+
   for (const ep of all) {
     const animeGroupKey = resolveCanonicalRecentAnimeGroupKey(
       ep,
@@ -2149,8 +2191,47 @@ export function resolvePublicRecentEpisodes(
     }
   }
 
+  for (const ep of dedupedByCanonicalSlot.values()) {
+    const animeGroupKey = resolveCanonicalRecentAnimeGroupKey(
+      ep,
+      safeLocals,
+      remoteRows,
+    );
+    const sNum = ep.seasonNumber || 1;
+    const audioKey = isPublishedEpisodeDubbed(ep) ? "dub" : "sub";
+    const groupKey = `${animeGroupKey}::s${sNum}::${audioKey}`;
+    const arr = byAnimeSeasonAudio.get(groupKey);
+    if (arr) {
+      arr.push(ep);
+    } else {
+      byAnimeSeasonAudio.set(groupKey, [ep]);
+    }
+  }
+
+  const selected: PublishedEpisode[] = [];
+  for (const groupEps of byAnimeSeasonAudio.values()) {
+    let firstEp = groupEps[0]!;
+    let lastEp = groupEps[0]!;
+    for (let i = 1; i < groupEps.length; i += 1) {
+      const candidate = groupEps[i]!;
+      if (candidate.episodeNumber < firstEp.episodeNumber) {
+        firstEp = candidate;
+      }
+      if (candidate.episodeNumber > lastEp.episodeNumber) {
+        lastEp = candidate;
+      }
+    }
+    selected.push(firstEp);
+    if (
+      lastEp.episodeNumber !== firstEp.episodeNumber &&
+      lastEp.episodeId !== firstEp.episodeId
+    ) {
+      selected.push(lastEp);
+    }
+  }
+
   // Ordena do mais recente para o mais antigo e limita aos 10 da vitrine
-  return Array.from(dedupedByCanonicalSlot.values())
+  return selected
     .sort(
       (a, b) =>
         b.publishedAt - a.publishedAt ||

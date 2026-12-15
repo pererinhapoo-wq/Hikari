@@ -1526,10 +1526,10 @@ test("16. Home recently added, Home public episodes (dubbed + chronological), an
   const homeEps = await getTursoHomePublicEpisodes({}, { clientOverride: client });
   assert.equal(homeEps.status, "success");
   const soloEps = homeEps.episodes.filter((e) => e.animeId === "anime-solo-dub");
-  // Preserves all published episodes (1, 2, 3) of solo-dub group
+  // Preserves only first (1) and last (3) published episodes of solo-dub group
   assert.deepEqual(
     soloEps.map((e) => e.number).sort((a, b) => a - b),
-    [1, 2, 3],
+    [1, 3],
   );
   // Public exclusions honored
   assert.ok(!homeEps.episodes.some((e) => e.animeId === "anime-hidden"));
@@ -1819,7 +1819,7 @@ test("19. Episode pagination runs in SQL (COUNT + LIMIT/OFFSET), avoids duplicat
   assert.equal(new Set(collectedIds).size, 15, "Must never duplicate or skip episodes across pages");
 });
 
-test("20. Home episodes CTE keeps all published playable episodes deduplicated per (canonicalGroup, season, dubbed, number), supports Apothecary Diaries Eps 2..10, avoids substring false positives, and slices via LIMIT/OFFSET", async () => {
+test("20. Home episodes CTE keeps only first and last published playable episodes per (canonicalGroup, season, dubbed), avoids substring false positives, and slices via LIMIT/OFFSET", async () => {
   const rawClient = createMemoryClient();
   await ensureTursoCatalogSchema({ clientOverride: rawClient });
   const spy = wrapClientWithQuerySpy(rawClient);
@@ -1912,41 +1912,31 @@ test("20. Home episodes CTE keeps all published playable episodes deduplicated p
   );
   assert.equal(homeAll.status, "success");
   const ids = homeAll.episodes.map((e) => e.id);
-  // All published episodes are preserved (including ep-dublin-2/3 & ep-apo-1..10), alias dup dropped, unpublished ep-apo-11-draft hidden
+  // Only first & last published episodes per (canonicalGroup, season, dubbed), alias dup & intermediates dropped, unpublished ep-apo-11-draft hidden
   assert.deepEqual(ids, [
     "ep-apo-10",
-    "ep-apo-9",
-    "ep-apo-8",
-    "ep-apo-7",
-    "ep-apo-6",
-    "ep-apo-5",
-    "ep-apo-4",
-    "ep-apo-3",
-    "ep-apo-2",
     "ep-apo-1",
     "ep-subway-2",
     "ep-subway-1",
     "ep-dublin-4",
-    "ep-dublin-3",
-    "ep-dublin-2",
     "ep-dublin-1",
   ]);
   assert.ok(spy.queries.some((q) => /ROW_NUMBER\(\)\s+OVER/i.test(q.sql) && /"rn_ep"\s*=\s*1/i.test(q.sql)));
 
   // Verify LIMIT/OFFSET slice
   const slice1 = await getTursoHomePublicEpisodes(
-    { limit: 8, offset: 0 },
+    { limit: 3, offset: 0 },
     { clientOverride: spy.client },
   );
   const slice2 = await getTursoHomePublicEpisodes(
-    { limit: 8, offset: 8 },
+    { limit: 3, offset: 3 },
     { clientOverride: spy.client },
   );
-  assert.equal(slice1.episodes.length, 8);
-  assert.equal(slice2.episodes.length, 8);
+  assert.equal(slice1.episodes.length, 3);
+  assert.equal(slice2.episodes.length, 3);
   assert.equal(
     new Set([...slice1.episodes, ...slice2.episodes].map((e) => e.id)).size,
-    16,
+    6,
   );
 });
 
