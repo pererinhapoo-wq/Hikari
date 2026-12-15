@@ -9,10 +9,16 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 import {
+  CATALOG_EPISODES_GLOBAL_GEN_KEY,
+  CATALOG_EPISODES_ID_GEN_PREFIX,
+  PUBLIC_VISIBILITY_GEN_KEY,
+  catalogEpisodesRedisCooldownState,
   emitCacheDiagnostic,
   getActiveRedisCatalogSource,
   getRedisCatalogEpisodesWithFence,
+  getRedisConventionalEnvelopeWithFence,
   setRedisCatalogEpisodesWithFence,
+  setRedisConventionalEnvelopeWithFence,
   invalidateRedisCatalogEpisodes,
   invalidateRedisAnimeJikanEpisodes,
   notifyJikanEpisodesRamInvalidation,
@@ -25,6 +31,7 @@ import {
   getRedisPublicCatalogAnimeOptionsWithFence,
   setRedisPublicCatalogAnimeOptions,
   invalidateRedisPublicCatalogAnimeOptions,
+  resolveCatalogScopedRedisKey,
   resolveRedisReadDiagnosticStatus,
   scheduleRedisBackgroundWrite,
   type RedisCatalogReadSource,
@@ -136,12 +143,141 @@ function setServerCatalogEpisodesRamCache(
   });
 }
 
+const WATCH_CATALOG_EPISODES_L1_TTL_MS = 60 * 1000; // 60s por instância (somente público sanitizado)
+const WATCH_CATALOG_EPISODES_L1_MAX_ENTRIES = 300;
+const WATCH_CATALOG_EPISODES_REDIS_KEY_PREFIX = "hikari:watch:episodes:public:v1:";
+const WATCH_CATALOG_EPISODES_REDIS_TTL_SEC = 120; // 120s compatível com as invalidações existentes
+const serverWatchCatalogEpisodesCache = new Map<
+  string,
+  {
+    timestamp: number;
+    visEpoch: number;
+    animeId: string;
+    data: CatalogEpisodesResult;
+    candidateIds: string[];
+  }
+>();
+const serverWatchCatalogEpisodesInFlight = new Map<string, Promise<CatalogEpisodesResult>>();
+let serverWatchCatalogEpisodesCacheEpoch = 0;
+
+function sanitizePublicWatchCatalogEpisodesResult(
+  result: CatalogEpisodesResult,
+): CatalogEpisodesResult {
+  return {
+    animeId: result.animeId,
+    seasons: result.seasons,
+    episodes: result.episodes.map((ep) =>
+      ep.published === true
+        ? ep
+        : {
+            ...ep,
+            videoUrl: null,
+            videoUrl2: null,
+            videoUrl3: null,
+            videoUrl4: null,
+            videoUrl5: null,
+            hikariPlayerEpisodeId: null,
+            published: false,
+            publishedAt: null,
+          },
+    ),
+  };
+}
+
+function isValidPublicWatchEpisodesData(
+  value: unknown,
+): value is CatalogEpisodesResult {
+  if (!value || typeof value !== "object") return false;
+  const res = value as Partial<CatalogEpisodesResult>;
+  if (
+    typeof res.animeId !== "string" ||
+    !Array.isArray(res.seasons) ||
+    !Array.isArray(res.episodes)
+  ) {
+    return false;
+  }
+  for (const ep of res.episodes) {
+    if (!ep || typeof ep !== "object") return false;
+    if (ep.published !== true) {
+      if (
+        ep.published !== false ||
+        ep.publishedAt !== null ||
+        ep.videoUrl !== null ||
+        ep.videoUrl2 !== null ||
+        ep.videoUrl3 !== null ||
+        ep.videoUrl4 !== null ||
+        ep.videoUrl5 !== null ||
+        ep.hikariPlayerEpisodeId !== null
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function buildWatchCatalogEpisodesGenKeys(
+  animeId: string,
+  aliasIds?: string[],
+): string[] {
+  const cleanIds = Array.from(
+    new Set(
+      [animeId, ...(aliasIds ?? [])]
+        .map((id) => id?.trim())
+        .filter((id): id is string => Boolean(id)),
+    ),
+  );
+  return [
+    resolveCatalogScopedRedisKey(CATALOG_EPISODES_GLOBAL_GEN_KEY, "neon"),
+    resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, "neon"),
+    ...cleanIds.map((cid) =>
+      resolveCatalogScopedRedisKey(`${CATALOG_EPISODES_ID_GEN_PREFIX}${cid}`, "neon"),
+    ),
+  ];
+}
+
+function setServerWatchCatalogEpisodesRamCache(
+  key: string,
+  animeId: string,
+  data: CatalogEpisodesResult,
+  candidateIds: string[],
+  visEpoch: number,
+): void {
+  if (!isValidPublicWatchEpisodesData(data)) {
+    return;
+  }
+  if (
+    !serverWatchCatalogEpisodesCache.has(key) &&
+    serverWatchCatalogEpisodesCache.size >= WATCH_CATALOG_EPISODES_L1_MAX_ENTRIES
+  ) {
+    const oldestKey = serverWatchCatalogEpisodesCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      serverWatchCatalogEpisodesCache.delete(oldestKey);
+    }
+  }
+  serverWatchCatalogEpisodesCache.set(key, {
+    timestamp: Date.now(),
+    visEpoch,
+    animeId,
+    data,
+    candidateIds,
+  });
+}
+
 function invalidateServerCatalogEpisodesRam(
   ids: string[],
   sourceScope?: RedisCatalogReadSource,
 ): void {
   serverCatalogEpisodesCacheEpoch += 1;
+  const shouldInvalidateWatchNeon = !sourceScope || sourceScope === "neon";
+  if (shouldInvalidateWatchNeon) {
+    serverWatchCatalogEpisodesCacheEpoch += 1;
+  }
   if (ids.length === 0) {
+    if (shouldInvalidateWatchNeon) {
+      serverWatchCatalogEpisodesCache.clear();
+      serverWatchCatalogEpisodesInFlight.clear();
+    }
     if (sourceScope) {
       for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
         if (entry.source === sourceScope) {
@@ -162,6 +298,25 @@ function invalidateServerCatalogEpisodesRam(
     return;
   }
   const targetSet = new Set(ids);
+  if (shouldInvalidateWatchNeon) {
+    for (const [entryKey, entry] of serverWatchCatalogEpisodesCache.entries()) {
+      const rawEntryKeyId = entryKey.replace(/^public:/, "");
+      if (
+        targetSet.has(entryKey) ||
+        targetSet.has(rawEntryKeyId) ||
+        targetSet.has(entry.animeId) ||
+        entry.candidateIds.some((cid) => targetSet.has(cid))
+      ) {
+        serverWatchCatalogEpisodesCache.delete(entryKey);
+      }
+    }
+    for (const flightKey of serverWatchCatalogEpisodesInFlight.keys()) {
+      const rawFlightId = flightKey.replace(/^(?:public|admin):/, "");
+      if (targetSet.has(flightKey) || targetSet.has(rawFlightId)) {
+        serverWatchCatalogEpisodesInFlight.delete(flightKey);
+      }
+    }
+  }
   const scopePrefix = sourceScope ? `${sourceScope}:` : null;
   for (const [entryKey, entry] of serverCatalogEpisodesCache.entries()) {
     if (sourceScope && entry.source !== sourceScope) {
@@ -808,7 +963,8 @@ export async function executeGetCatalogEpisodes(
  * - Recupera metadados e imagens mesmo quando `published = false`.
  * - Para visitantes não administradores, remove estritamente `hikariPlayerEpisodeId` e
  *   `videoUrl..videoUrl5` de episódios não publicados, impedindo vazamento/liberação de reprodução.
- * - Não grava em caches públicos (`serverCatalogEpisodesCache` / Redis `catalog_episodes`).
+ * - Usa cache L1 (RAM) e L2 (Redis com fence) + singleflight estritamente para resultados públicos
+ *   já sanitizados, mantendo o escopo administrativo rigorosamente isolado.
  */
 export async function executeGetWatchCatalogEpisodes(
   animeId: string,
@@ -825,149 +981,317 @@ export async function executeGetWatchCatalogEpisodes(
 
   const isAdmin = Boolean(options?.isAdmin);
   const redisOverride = options?.redisOverride;
+  const publicRamKey = `public:${cleanId}`;
+  const flightKey = isAdmin ? `admin:${cleanId}` : publicRamKey;
+  const currentVisEpoch = getSharedPublicVisibilityEpoch();
 
-  let visCtx: VisibilityIndexContext = EMPTY_PUBLIC_VISIBILITY_CONTEXT;
-  let knownAliasIds: string[] = [cleanId];
-
-  try {
-    const {
-      getServerPublicVisibilityContext,
-      getAliasesForCanonicalFromVisibility,
-    } = await import("@/lib/public-visibility-server");
-    visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
-    if (isPubliclyBlockedId(cleanId, visCtx)) {
-      return { animeId: cleanId, seasons: [], episodes: [] };
+  if (!isAdmin) {
+    // 1. RAM L1 primeiro apenas para escopo público sanitizado (0 consultas Neon/Redis)
+    const cachedRam = serverWatchCatalogEpisodesCache.get(publicRamKey);
+    if (
+      cachedRam &&
+      cachedRam.visEpoch === currentVisEpoch &&
+      Date.now() - cachedRam.timestamp < WATCH_CATALOG_EPISODES_L1_TTL_MS &&
+      isValidPublicWatchEpisodesData(cachedRam.data)
+    ) {
+      emitCacheDiagnostic({
+        domain: "watch_catalog_episodes",
+        event: "l1_hit",
+        key: publicRamKey,
+      });
+      return cachedRam.data;
     }
-    const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(cleanId);
-    const visAliases = getAliasesForCanonicalFromVisibility(
-      visCtx,
-      canonicalFromAlias ?? cleanId,
-    );
-    knownAliasIds = Array.from(
-      new Set(
-        [cleanId, canonicalFromAlias, ...visAliases].filter((v): v is string =>
-          Boolean(v && v.trim()),
-        ),
-      ),
-    );
-    if (knownAliasIds.some((aid) => isPubliclyBlockedId(aid, visCtx))) {
-      return { animeId: cleanId, seasons: [], episodes: [] };
-    }
-  } catch {
-    // fail-open para consulta direta no Neon CORE
   }
 
-  try {
-    const sql = options?.sqlOverride ?? (await getSql());
-    const candidateIds = [...knownAliasIds];
-    let canonicalAnimeId = cleanId;
+  const existingFlight = serverWatchCatalogEpisodesInFlight.get(flightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const requestWatchEpoch = serverWatchCatalogEpisodesCacheEpoch;
+
+  const runFetch = async (): Promise<CatalogEpisodesResult> => {
+    const startMs = performance.now();
+    let visCtx: VisibilityIndexContext = EMPTY_PUBLIC_VISIBILITY_CONTEXT;
+    let resolvedVisEpoch = currentVisEpoch;
+    let knownAliasIds: string[] = [cleanId];
+    let redisValueKey: string | null = null;
+    let redisGenKeys: string[] = [];
+    let redisRead: Awaited<
+      ReturnType<typeof getRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>>
+    > | null = null;
 
     try {
-      const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
-      if (candidateInfo.canonicalId) {
-        canonicalAnimeId = candidateInfo.canonicalId;
+      const {
+        getServerPublicVisibilityContext,
+        getAliasesForCanonicalFromVisibility,
+      } = await import("@/lib/public-visibility-server");
+      visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      resolvedVisEpoch = getSharedPublicVisibilityEpoch();
+      if (isPubliclyBlockedId(cleanId, visCtx)) {
+        return { animeId: cleanId, seasons: [], episodes: [] };
       }
-      for (const c of candidateInfo.candidateIds) {
-        if (c && !candidateIds.includes(c)) {
-          candidateIds.push(c);
+      const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(cleanId);
+      const visAliases = getAliasesForCanonicalFromVisibility(
+        visCtx,
+        canonicalFromAlias ?? cleanId,
+      );
+      knownAliasIds = Array.from(
+        new Set(
+          [cleanId, canonicalFromAlias, ...visAliases].filter((v): v is string =>
+            Boolean(v && v.trim()),
+          ),
+        ),
+      );
+      if (knownAliasIds.some((aid) => isPubliclyBlockedId(aid, visCtx))) {
+        return { animeId: cleanId, seasons: [], episodes: [] };
+      }
+
+      if (!isAdmin) {
+        // 2. Tentar Redis L2 com fence somente para visitantes públicos
+        redisValueKey = resolveCatalogScopedRedisKey(
+          `${WATCH_CATALOG_EPISODES_REDIS_KEY_PREFIX}${cleanId}`,
+          "neon",
+        );
+        redisGenKeys = buildWatchCatalogEpisodesGenKeys(cleanId, knownAliasIds);
+        redisRead = await getRedisConventionalEnvelopeWithFence<CatalogEpisodesResult>(
+          redisValueKey,
+          redisGenKeys,
+          isValidPublicWatchEpisodesData,
+          {
+            cooldownState: catalogEpisodesRedisCooldownState,
+            redisOverride,
+            sourceScope: "neon",
+          },
+        );
+        if (redisRead.status === "hit" && redisRead.data) {
+          if (
+            isPubliclyBlockedId(redisRead.data.animeId, visCtx) ||
+            redisRead.data.episodes.some((ep) => isPubliclyBlockedId(ep.animeId, visCtx))
+          ) {
+            return { animeId: cleanId, seasons: [], episodes: [] };
+          }
+          const sanitizedHit = sanitizePublicWatchCatalogEpisodesResult(redisRead.data);
+          if (
+            requestWatchEpoch === serverWatchCatalogEpisodesCacheEpoch &&
+            resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+          ) {
+            const hitCandidateIds = Array.from(
+              new Set([
+                cleanId,
+                sanitizedHit.animeId,
+                ...knownAliasIds,
+                ...sanitizedHit.episodes.map((ep) => ep.animeId),
+              ]),
+            );
+            setServerWatchCatalogEpisodesRamCache(
+              publicRamKey,
+              sanitizedHit.animeId || cleanId,
+              sanitizedHit,
+              hitCandidateIds,
+              resolvedVisEpoch,
+            );
+          }
+          emitCacheDiagnostic({
+            domain: "watch_catalog_episodes",
+            event: "l2_hit",
+            key: publicRamKey,
+            durationMs: performance.now() - startMs,
+          });
+          return sanitizedHit;
         }
+        emitCacheDiagnostic({
+          domain: "watch_catalog_episodes",
+          event: "miss",
+          key: publicRamKey,
+          status: resolveRedisReadDiagnosticStatus(redisRead),
+        });
       }
     } catch {
-      // ignore e prossegue com knownAliasIds
+      // fail-open para consulta direta no Neon CORE sem expor dados administrativos
     }
 
-    if (candidateIds.some((cid) => isPubliclyBlockedId(cid, visCtx))) {
-      return { animeId: cleanId, seasons: [], episodes: [] };
-    }
+    try {
+      const dbStart = performance.now();
+      const sql = options?.sqlOverride ?? (await getSql());
+      const candidateIds = [...knownAliasIds];
+      let canonicalAnimeId = cleanId;
 
-    const [episodeRows, seasonRows] = await Promise.all([
-      sql.query<CatalogEpisodeItem>(
-        `SELECT
-           e."id",
-           e."animeId",
-           e."seasonNumber",
-           e."number",
-           e."title",
-           e."thumbnail",
-           e."duration",
-           e."synopsis",
-           e."videoUrl",
-           e."videoUrl2",
-           e."videoUrl3",
-           e."videoUrl4",
-           e."videoUrl5",
-           e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-           e."audio",
-           EXISTS (
-             SELECT 1
-             FROM "episode_sources" es
-             WHERE es."episode_id" = e."id"
-               AND es."lang" = 'dub'
-               AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
-           ) AS "hasValidDubSource",
-           e."opening_start_seconds" AS "openingStartSeconds",
-           e."opening_end_seconds" AS "openingEndSeconds",
-           COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
-           COALESCE(e."badge_novo", false) AS "badgeNovo",
-           COALESCE(e."badge_final", false) AS "badgeFinal",
-           e."published",
-           e."publishedAt",
-           e."createdAt",
-           e."updatedAt"
-         FROM "catalog_episode" e
-         LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
-         WHERE e."animeId" = ANY($1::text[])
-           AND (a."id" IS NULL OR a."archived_at" IS NULL)
-         ORDER BY e."seasonNumber" ASC, e."number" ASC;`,
-        [candidateIds],
-      ),
-      sql.query<CatalogSeasonItem>(
-        `SELECT
-           s."animeId",
-           s."number",
-           s."title",
-           s."position",
-           s."createdAt"
-         FROM "catalog_season" s
-         LEFT JOIN "catalog_anime" a ON a."id" = s."animeId"
-         WHERE s."animeId" = ANY($1::text[])
-           AND (a."id" IS NULL OR a."archived_at" IS NULL)
-         ORDER BY s."position" ASC, s."number" ASC;`,
-        [candidateIds],
-      ),
-    ]);
+      try {
+        const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, cleanId);
+        if (candidateInfo.canonicalId) {
+          canonicalAnimeId = candidateInfo.canonicalId;
+        }
+        for (const c of candidateInfo.candidateIds) {
+          if (c && !candidateIds.includes(c)) {
+            candidateIds.push(c);
+          }
+        }
+      } catch {
+        // ignore e prossegue com knownAliasIds
+      }
 
-    const safeEpisodes: CatalogEpisodeItem[] = isAdmin
-      ? episodeRows
-      : episodeRows.map((ep) =>
-          ep.published === true
-            ? ep
-            : {
-                ...ep,
-                videoUrl: null,
-                videoUrl2: null,
-                videoUrl3: null,
-                videoUrl4: null,
-                videoUrl5: null,
-                hikariPlayerEpisodeId: null,
-                published: false,
-                publishedAt: null,
-              },
+      if (candidateIds.some((cid) => isPubliclyBlockedId(cid, visCtx))) {
+        return { animeId: cleanId, seasons: [], episodes: [] };
+      }
+
+      const [episodeRows, seasonRows] = await Promise.all([
+        sql.query<CatalogEpisodeItem>(
+          `SELECT
+             e."id",
+             e."animeId",
+             e."seasonNumber",
+             e."number",
+             e."title",
+             e."thumbnail",
+             e."duration",
+             e."synopsis",
+             e."videoUrl",
+             e."videoUrl2",
+             e."videoUrl3",
+             e."videoUrl4",
+             e."videoUrl5",
+             e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+             e."audio",
+             EXISTS (
+               SELECT 1
+               FROM "episode_sources" es
+               WHERE es."episode_id" = e."id"
+                 AND es."lang" = 'dub'
+                 AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+             ) AS "hasValidDubSource",
+             e."opening_start_seconds" AS "openingStartSeconds",
+             e."opening_end_seconds" AS "openingEndSeconds",
+             COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+             COALESCE(e."badge_novo", false) AS "badgeNovo",
+             COALESCE(e."badge_final", false) AS "badgeFinal",
+             e."published",
+             e."publishedAt",
+             e."createdAt",
+             e."updatedAt"
+           FROM "catalog_episode" e
+           LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+           WHERE e."animeId" = ANY($1::text[])
+             AND (a."id" IS NULL OR a."archived_at" IS NULL)
+           ORDER BY e."seasonNumber" ASC, e."number" ASC;`,
+          [candidateIds],
+        ),
+        sql.query<CatalogSeasonItem>(
+          `SELECT
+             s."animeId",
+             s."number",
+             s."title",
+             s."position",
+             s."createdAt"
+           FROM "catalog_season" s
+           LEFT JOIN "catalog_anime" a ON a."id" = s."animeId"
+           WHERE s."animeId" = ANY($1::text[])
+             AND (a."id" IS NULL OR a."archived_at" IS NULL)
+           ORDER BY s."position" ASC, s."number" ASC;`,
+          [candidateIds],
+        ),
+      ]);
+
+      emitCacheDiagnostic({
+        domain: "watch_catalog_episodes",
+        event: "neon_query",
+        key: flightKey,
+        count: episodeRows.length,
+        durationMs: performance.now() - dbStart,
+      });
+
+      if (isAdmin) {
+        return {
+          animeId: canonicalAnimeId,
+          seasons: seasonRows,
+          episodes: episodeRows,
+        };
+      }
+
+      const sanitizedResult = sanitizePublicWatchCatalogEpisodesResult({
+        animeId: canonicalAnimeId,
+        seasons: seasonRows,
+        episodes: episodeRows,
+      });
+
+      if (
+        requestWatchEpoch === serverWatchCatalogEpisodesCacheEpoch &&
+        resolvedVisEpoch === getSharedPublicVisibilityEpoch()
+      ) {
+        const cacheCandidateIds = Array.from(
+          new Set([
+            cleanId,
+            canonicalAnimeId,
+            ...candidateIds,
+            ...sanitizedResult.episodes.map((ep) => ep.animeId),
+          ]),
         );
+        setServerWatchCatalogEpisodesRamCache(
+          publicRamKey,
+          canonicalAnimeId,
+          sanitizedResult,
+          cacheCandidateIds,
+          resolvedVisEpoch,
+        );
+        if (
+          redisValueKey &&
+          redisGenKeys.length > 0 &&
+          redisRead &&
+          redisRead.status === "miss" &&
+          redisRead.gens
+        ) {
+          scheduleRedisBackgroundWrite(
+            setRedisConventionalEnvelopeWithFence(
+              redisValueKey,
+              redisGenKeys,
+              sanitizedResult,
+              WATCH_CATALOG_EPISODES_REDIS_TTL_SEC,
+              redisRead.gens,
+              isValidPublicWatchEpisodesData,
+              {
+                cooldownState: catalogEpisodesRedisCooldownState,
+                redisOverride,
+                sourceScope: "neon",
+              },
+            ),
+            "setRedisWatchCatalogEpisodesWithFence",
+          );
+        }
+        emitCacheDiagnostic({
+          domain: "watch_catalog_episodes",
+          event: "rebuild",
+          key: publicRamKey,
+          count: sanitizedResult.episodes.length,
+          durationMs: performance.now() - startMs,
+        });
+      }
 
-    return {
-      animeId: canonicalAnimeId,
-      seasons: seasonRows,
-      episodes: safeEpisodes,
-    };
-  } catch (err) {
-    console.warn("[Hikari] Falha segura ao consultar watch catalog_episode:", err);
-    return {
-      animeId: cleanId,
-      seasons: [],
-      episodes: [],
-    };
-  }
+      return sanitizedResult;
+    } catch (err) {
+      emitCacheDiagnostic({
+        domain: "watch_catalog_episodes",
+        event: "neon_query_error",
+        key: flightKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      console.warn("[Hikari] Falha segura ao consultar watch catalog_episode:", err);
+      return {
+        animeId: cleanId,
+        seasons: [],
+        episodes: [],
+      };
+    }
+  };
+
+  let flightRef: Promise<CatalogEpisodesResult> | null = null;
+  const currentFlight = runFetch().finally(() => {
+    if (serverWatchCatalogEpisodesInFlight.get(flightKey) === flightRef) {
+      serverWatchCatalogEpisodesInFlight.delete(flightKey);
+    }
+  });
+  flightRef = currentFlight;
+  serverWatchCatalogEpisodesInFlight.set(flightKey, currentFlight);
+  return currentFlight;
 }
 
 function setPublicCatalogEpisodesRamCache(

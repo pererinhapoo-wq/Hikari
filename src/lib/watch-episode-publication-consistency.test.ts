@@ -16,8 +16,19 @@ import {
 import {
   executeGetCatalogEpisodes,
   executeGetWatchCatalogEpisodes,
+  invalidateCatalogEpisodesCacheScopedAsync,
+  invalidateCatalogEpisodesLocalCache,
 } from "@/lib/catalog-episodes.server";
-import { buildResolvedSeasons } from "@/lib/catalog-episodes";
+import {
+  buildResolvedSeasons,
+  getCachedWatchCatalogEpisodes,
+  primeWatchCatalogEpisodesCache,
+} from "@/lib/catalog-episodes";
+import {
+  catalogEpisodesRedisCooldownState,
+  visibilityRedisCooldownState,
+  type RedisEvalClient,
+} from "@/lib/redis";
 import { executeGetHomePublicEpisodes } from "@/lib/home-episodes";
 import {
   resolvePublicRecentEpisodes,
@@ -500,5 +511,378 @@ describe("watch-episode-publication-consistency — 9 cenários obrigatórios", 
     });
     assert.match(pendingSyncCardHtml, /data-episode-status="pending_sync"/);
     assert.match(pendingSyncCardHtml, /Aguardando sincronização/);
+  });
+
+  it("Otimização 1: Cache L1/L2 público, isolamento Admin vs visitante, singleflight, invalidação, envelope corrompido e falha Redis", async () => {
+    class MockWatchRedis implements RedisEvalClient {
+      store = new Map<string, string>();
+      ttlByKey = new Map<string, number>();
+      evalCalls = 0;
+      shouldThrow = false;
+
+      private bumpGen(key: string): number {
+        const next = (Number(this.store.get(key) ?? "0") || 0) + 1;
+        this.store.set(key, String(next));
+        return next;
+      }
+
+      async del(...keys: string[]): Promise<number> {
+        if (this.shouldThrow) throw new Error("Simulated Redis failure on DEL");
+        let count = 0;
+        for (const k of keys) {
+          if (this.store.delete(k)) count += 1;
+        }
+        return count;
+      }
+
+      async eval<TArgs extends unknown[], TData = unknown>(
+        script: string,
+        keys: string[],
+        args: TArgs,
+      ): Promise<TData> {
+        this.evalCalls += 1;
+        if (this.shouldThrow) {
+          throw new Error("Simulated Redis failure");
+        }
+        const strArgs = (args ?? []).map((a) => String(a));
+
+        if (
+          script.includes('redis.call("GET", KEYS[1])') &&
+          script.includes("out = { v")
+        ) {
+          const v = this.store.get(keys[0]) ?? null;
+          const out: string[] = [v ? `:${v}` : ""];
+          for (let i = 1; i < keys.length; i += 1) {
+            const g = this.store.get(keys[i]) ?? "0";
+            out.push(`:${g}`);
+          }
+          return out as TData;
+        }
+
+        if (script.includes("currentGen ~= tostring(ARGV[i + 1])")) {
+          for (let i = 1; i < keys.length; i += 1) {
+            const curGen = this.store.get(keys[i]) ?? "0";
+            if (curGen !== strArgs[i + 1]) {
+              return ["fenced"] as TData;
+            }
+          }
+          this.store.set(keys[0], strArgs[0]);
+          const ttl = Number(strArgs[1]);
+          if (Number.isFinite(ttl) && ttl > 0) {
+            this.ttlByKey.set(keys[0], ttl);
+          }
+          return ["inserted"] as TData;
+        }
+
+        if (
+          script.includes("tonumber(ARGV[1])") &&
+          script.includes('redis.call("DEL"')
+        ) {
+          const n = Number(strArgs[0] ?? "0") || 0;
+          for (let i = 0; i < Math.min(n, keys.length); i += 1) {
+            this.bumpGen(keys[i]);
+          }
+          for (let i = n; i < keys.length; i += 1) {
+            this.store.delete(keys[i]);
+          }
+          return n as TData;
+        }
+
+        if (script.trim() === 'return ":" .. tostring(redis.call("INCR", KEYS[1]))') {
+          return `:${this.bumpGen(keys[0])}` as TData;
+        }
+
+        return [] as unknown as TData;
+      }
+    }
+
+    function wrapCountingSql(baseSql: Sql) {
+      let queryCalls = 0;
+      const proxySql = Object.assign(
+        (strings: TemplateStringsArray, ...values: unknown[]) => {
+          queryCalls += 1;
+          return baseSql(strings, ...values);
+        },
+        {
+          query: <T = Record<string, unknown>>(text: string, params?: unknown[]) => {
+            queryCalls += 1;
+            return baseSql.query<T>(text, params);
+          },
+        },
+      ) as Sql;
+      return {
+        sql: proxySql,
+        getCount: () => queryCalls,
+        reset: () => {
+          queryCalls = 0;
+        },
+      };
+    }
+
+    catalogEpisodesRedisCooldownState.cooldownUntil = 0;
+    visibilityRedisCooldownState.cooldownUntil = 0;
+    invalidateCatalogEpisodesLocalCache();
+
+    const mockRedis = new MockWatchRedis();
+    const counted = wrapCountingSql(sql);
+
+    // 1. Primeira chamada pública: miss -> Neon + grava L1 e Redis L2
+    const firstPublic = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const dbCallsOnColdMiss = counted.getCount();
+    assert.ok(dbCallsOnColdMiss > 0);
+    const ep10First = firstPublic.episodes.find((e) => e.number === 10);
+    assert.ok(ep10First);
+    assert.equal(ep10First.hikariPlayerEpisodeId, null);
+    assert.equal(ep10First.videoUrl, null);
+    assert.equal(ep10First.thumbnail, "https://cdn.hikari.test/apo/ep10.jpg");
+
+    const watchRedisKey = `hikari:watch:episodes:public:v1:${APOTHECARY_ANILIST_ID}`;
+    assert.ok(mockRedis.store.has(watchRedisKey));
+    assert.equal(mockRedis.ttlByKey.get(watchRedisKey), 120);
+
+    // 2. Segunda chamada pública: HIT no L1 RAM -> 0 consultas Neon e 0 chamadas Redis
+    counted.reset();
+    const evalsBeforeL1 = mockRedis.evalCalls;
+    const secondPublic = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.equal(counted.getCount(), 0);
+    assert.equal(mockRedis.evalCalls, evalsBeforeL1);
+    assert.equal(secondPublic.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+
+    // 3. Limpar apenas L1 local -> HIT no Redis L2 -> 0 consultas Neon
+    invalidateCatalogEpisodesLocalCache();
+    counted.reset();
+    const l2Public = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.equal(counted.getCount(), 0);
+    assert.ok(mockRedis.evalCalls > evalsBeforeL1);
+    assert.equal(l2Public.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+
+    // 4. Chamada Admin NUNCA lê cache público e sempre recupera fontes de rascunho direto do Neon
+    counted.reset();
+    const adminResult = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: true, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.ok(counted.getCount() > 0);
+    const adminEp10 = adminResult.episodes.find((e) => e.number === 10);
+    assert.equal(adminEp10?.hikariPlayerEpisodeId, "hp_apo_ep10_draft");
+    assert.equal(adminEp10?.videoUrl, "https://cdn.hikari.test/apo/ep10-main.m3u8");
+
+    // Chamada pública logo após Admin continua recebendo apenas dados sanitizados
+    const visitorAfterAdmin = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.equal(
+      visitorAfterAdmin.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId,
+      null,
+    );
+
+    // 5. Singleflight: N requisições públicas simultâneas para chave fria disparam apenas 1 ida ao Neon
+    invalidateCatalogEpisodesLocalCache();
+    mockRedis.store.clear();
+    counted.reset();
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    const gatedSql = Object.assign(
+      async (strings: TemplateStringsArray, ...values: unknown[]) => {
+        await gate;
+        return counted.sql(strings, ...values);
+      },
+      {
+        query: async <T = Record<string, unknown>>(text: string, params?: unknown[]) => {
+          await gate;
+          return counted.sql.query<T>(text, params);
+        },
+      },
+    ) as Sql;
+
+    const concurrentPublic = Promise.all([
+      executeGetWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), {
+        isAdmin: false,
+        sqlOverride: gatedSql,
+        redisOverride: mockRedis,
+      }),
+      executeGetWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), {
+        isAdmin: false,
+        sqlOverride: gatedSql,
+        redisOverride: mockRedis,
+      }),
+      executeGetWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), {
+        isAdmin: false,
+        sqlOverride: gatedSql,
+        redisOverride: mockRedis,
+      }),
+    ]);
+    const concurrentAdmin = executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      {
+        isAdmin: true,
+        sqlOverride: gatedSql,
+        redisOverride: mockRedis,
+      },
+    );
+    resolveGate();
+    const [pubBatch, admRes] = await Promise.all([concurrentPublic, concurrentAdmin]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(counted.getCount(), dbCallsOnColdMiss * 2);
+    for (const r of pubBatch) {
+      assert.equal(r.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+    }
+    assert.equal(
+      admRes.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId,
+      "hp_apo_ep10_draft",
+    );
+
+    // 6. Invalidação limpa L1 (mesmo indexado por AniList ID) e avança geração Redis
+    await invalidateCatalogEpisodesCacheScopedAsync({
+      animeIds: [APOTHECARY_CANONICAL_ID, String(APOTHECARY_ANILIST_ID)],
+      sourceScope: "neon",
+      redisOverride: mockRedis,
+      skipJikan: true,
+    });
+    counted.reset();
+    await executeGetWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), {
+      isAdmin: false,
+      sqlOverride: counted.sql,
+      redisOverride: mockRedis,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(counted.getCount() > 0, "Após invalidação deve reconsultar Neon CORE");
+
+    // 7. Rejeição de payload Redis corrompido/não sanitizado (nunca expõe draft stream)
+    invalidateCatalogEpisodesLocalCache();
+    const rawEnvelope = mockRedis.store.get(watchRedisKey);
+    assert.ok(rawEnvelope);
+    const parsedEnv = JSON.parse(rawEnvelope) as {
+      v: number;
+      gens: string[];
+      cachedAt: number;
+      data: { animeId: string; seasons: unknown[]; episodes: Array<Record<string, unknown>> };
+    };
+    const ep10Poison = parsedEnv.data.episodes.find((e) => e.number === 10);
+    assert.ok(ep10Poison);
+    ep10Poison.hikariPlayerEpisodeId = "LEAKED_DRAFT_ID";
+    ep10Poison.videoUrl = "https://leaked.test/draft.m3u8";
+    mockRedis.store.set(watchRedisKey, JSON.stringify(parsedEnv));
+
+    counted.reset();
+    const afterPoison = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.ok(counted.getCount() > 0, "Envelope contaminado deve ser rejeitado e reconstruído do Neon");
+    assert.equal(afterPoison.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+    assert.equal(afterPoison.episodes.find((e) => e.number === 10)?.videoUrl, null);
+
+    // 8. Falha de Redis faz fail-open seguro sem expor fontes privadas
+    invalidateCatalogEpisodesLocalCache();
+    catalogEpisodesRedisCooldownState.cooldownUntil = 0;
+    visibilityRedisCooldownState.cooldownUntil = 0;
+    mockRedis.shouldThrow = true;
+    counted.reset();
+    const onRedisFailure = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: counted.sql, redisOverride: mockRedis },
+    );
+    assert.ok(counted.getCount() > 0);
+    assert.equal(onRedisFailure.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+    assert.equal(onRedisFailure.episodes.find((e) => e.number === 10)?.videoUrl, null);
+    catalogEpisodesRedisCooldownState.cooldownUntil = 0;
+    visibilityRedisCooldownState.cooldownUntil = 0;
+  });
+
+  it("Otimização 2: Reuso do cache cliente de 2min preserva escopo (público vs admin) e expiração/invalidação", async () => {
+    invalidateCatalogEpisodesLocalCache();
+
+    const publicPayload = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: false, sqlOverride: sql, redisOverride: null },
+    );
+    const adminPayload = await executeGetWatchCatalogEpisodes(
+      String(APOTHECARY_ANILIST_ID),
+      { isAdmin: true, sqlOverride: sql, redisOverride: null },
+    );
+
+    primeWatchCatalogEpisodesCache(String(APOTHECARY_ANILIST_ID), publicPayload, false);
+
+    const reusedPublic = getCachedWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), false);
+    assert.ok(reusedPublic);
+    assert.equal(reusedPublic.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId, null);
+
+    assert.equal(getCachedWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), true), null);
+
+    primeWatchCatalogEpisodesCache(APOTHECARY_CANONICAL_ID, adminPayload, true);
+    const reusedAdmin = getCachedWatchCatalogEpisodes(APOTHECARY_CANONICAL_ID, true);
+    assert.equal(
+      reusedAdmin?.episodes.find((e) => e.number === 10)?.hikariPlayerEpisodeId,
+      "hp_apo_ep10_draft",
+    );
+    assert.equal(getCachedWatchCatalogEpisodes(APOTHECARY_CANONICAL_ID, false), null);
+
+    const realDateNow = Date.now;
+    try {
+      const future = realDateNow() + 121_000;
+      Date.now = () => future;
+      assert.equal(getCachedWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), false), null);
+    } finally {
+      Date.now = realDateNow;
+    }
+
+    invalidateCatalogEpisodesLocalCache(String(APOTHECARY_ANILIST_ID));
+    assert.equal(getCachedWatchCatalogEpisodes(String(APOTHECARY_ANILIST_ID), false), null);
+  });
+
+  it("Otimização 3: findCanonicalCatalogAnime reutiliza resolveAliasChainTarget quando lookupId === rawId", async () => {
+    let aliasChainOldIdQueries = 0;
+    let aliasTableQueries = 0;
+    const countQuery = (text: string) => {
+      if (text.includes('FROM "catalog_anime_id_alias"')) {
+        aliasTableQueries += 1;
+        if (text.includes('WHERE "old_id" =')) {
+          aliasChainOldIdQueries += 1;
+        }
+      }
+    };
+    const trackedSql = Object.assign(
+      (strings: TemplateStringsArray, ...values: unknown[]) => {
+        countQuery(strings.join(" "));
+        return sql(strings, ...values);
+      },
+      {
+        query: <T = Record<string, unknown>>(text: string, params?: unknown[]) => {
+          countQuery(text);
+          return sql.query<T>(text, params);
+        },
+      },
+    ) as Sql;
+
+    const res = await findCanonicalCatalogAnime(trackedSql, {
+      id: String(APOTHECARY_ANILIST_ID),
+      anilistId: APOTHECARY_ANILIST_ID,
+    });
+    assert.equal(res.canonicalId, APOTHECARY_CANONICAL_ID);
+    assert.equal(res.ambiguous, false);
+    assert.equal(aliasChainOldIdQueries, 1);
+    assert.equal(aliasTableQueries, 3);
+
+    aliasChainOldIdQueries = 0;
+    aliasTableQueries = 0;
+    const aliasRes = await findCanonicalCatalogAnime(trackedSql, {
+      id: APOTHECARY_ALIAS_OLD_ID,
+    });
+    assert.equal(aliasRes.canonicalId, APOTHECARY_CANONICAL_ID);
+    assert.equal(aliasRes.matchedBy, "alias");
   });
 });

@@ -31,6 +31,11 @@ const EpisodeCommentsSection = lazy(() =>
 );
 
 import { fetchAnimeDetail, fromCache, toCache } from "@/lib/api";
+import {
+  hasSignedOutClientMarker,
+  subscribeAuthMarkerChange,
+} from "@/lib/auth/auth-markers";
+import { getBearerToken } from "@/lib/auth/client";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import { anilistImage, getResponsiveCoverAttrs } from "@/lib/image-utils";
 import { mergeDetail } from "@/lib/overlay";
@@ -45,6 +50,7 @@ import {
 import {
   buildResolvedSeasons,
   getCachedResolvedSeasons,
+  getCachedWatchCatalogEpisodes,
   getWatchCatalogEpisodes,
   primeWatchCatalogEpisodesCache,
   resolveWatchEpisodes,
@@ -69,6 +75,32 @@ import {
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
+
+let verifiedClientWatchScope: {
+  isAdmin: boolean;
+  token: string | null;
+  signedOut: boolean;
+} | null = null;
+
+if (typeof window !== "undefined") {
+  subscribeAuthMarkerChange(() => {
+    verifiedClientWatchScope = null;
+  });
+}
+
+function getVerifiedClientWatchScope(): boolean | null {
+  if (typeof window === "undefined" || !verifiedClientWatchScope) {
+    return null;
+  }
+  if (
+    verifiedClientWatchScope.signedOut !== hasSignedOutClientMarker() ||
+    verifiedClientWatchScope.token !== getBearerToken()
+  ) {
+    verifiedClientWatchScope = null;
+    return null;
+  }
+  return verifiedClientWatchScope.isAdmin;
+}
 
 function parseEpisodeNumber(epStr?: string): number {
   if (!epStr) return 1;
@@ -160,6 +192,24 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
       rawCachedRemote && !isPubliclyBlockedAnime(rawCachedRemote)
         ? rawCachedRemote
         : null;
+    const verifiedIsAdmin = getVerifiedClientWatchScope();
+    const cachedWatchEpisodes =
+      verifiedIsAdmin !== null
+        ? getCachedWatchCatalogEpisodes(params.id, verifiedIsAdmin) ??
+          (cachedRemote?.serverCatalogId &&
+          cachedRemote.serverCatalogId !== params.id
+            ? getCachedWatchCatalogEpisodes(
+                cachedRemote.serverCatalogId,
+                verifiedIsAdmin,
+              )
+            : null) ??
+          (cachedRemote?.id &&
+          cachedRemote.id !== params.id &&
+          cachedRemote.id !== cachedRemote.serverCatalogId
+            ? getCachedWatchCatalogEpisodes(cachedRemote.id, verifiedIsAdmin)
+            : null)
+        : null;
+
     const [remote, initialCatalogEpisodes] = await Promise.all([
       cachedRemote
         ? Promise.resolve(cachedRemote)
@@ -177,7 +227,9 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
             }
             return fetched;
           }),
-      getWatchCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
+      cachedWatchEpisodes
+        ? Promise.resolve(cachedWatchEpisodes)
+        : getWatchCatalogEpisodes({ data: { animeId: params.id } }).catch(() => null),
     ]);
 
     if (!remote && !initialCatalogEpisodes?.episodes?.length) {
@@ -190,9 +242,18 @@ export const Route = createFileRoute("/watch_/$id/$ep")({
       remote.serverCatalogId !== params.id &&
       (!catalogEpisodes || catalogEpisodes.episodes.length === 0)
     ) {
-      catalogEpisodes = await getWatchCatalogEpisodes({
-        data: { animeId: remote.serverCatalogId },
-      }).catch(() => catalogEpisodes);
+      const cachedCanonicalWatchEpisodes =
+        verifiedIsAdmin !== null
+          ? getCachedWatchCatalogEpisodes(
+              remote.serverCatalogId,
+              verifiedIsAdmin,
+            )
+          : null;
+      catalogEpisodes =
+        cachedCanonicalWatchEpisodes ??
+        (await getWatchCatalogEpisodes({
+          data: { animeId: remote.serverCatalogId },
+        }).catch(() => catalogEpisodes));
     }
 
     return { remote, catalogEpisodes };
@@ -334,6 +395,15 @@ function WatchPage() {
   const locals = useHikariStore((s) => s.animes);
   const hydrated = useHikariStore((s) => s.hydrated);
   const { isAdmin, isPending: isAdminPending } = useAdminAccess();
+
+  useEffect(() => {
+    if (typeof window === "undefined" || isAdminPending) return;
+    verifiedClientWatchScope = {
+      isAdmin,
+      token: getBearerToken(),
+      signedOut: hasSignedOutClientMarker(),
+    };
+  }, [isAdmin, isAdminPending]);
 
   const markContinue = useHikariStore(
     (s) => s.markContinue,

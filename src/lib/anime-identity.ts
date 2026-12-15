@@ -1163,6 +1163,8 @@ export async function findCanonicalCatalogAnime(
   let resolvedFromAliasId: string | undefined;
   let lastAliasMetadata: IdentityMatchInput | null = null;
   let visitedChainIds: string[] = [];
+  let rawIdChain: Awaited<ReturnType<typeof resolveAliasChainTarget>> | null =
+    null;
 
   const candidateLookupIds = Array.from(
     new Set(
@@ -1204,6 +1206,9 @@ export async function findCanonicalCatalogAnime(
 
     // 2. Alias chain lookup
     const chain = await resolveAliasChainTarget(sql, lookupId);
+    if (lookupId === rawId) {
+      rawIdChain = chain;
+    }
     if (visitedChainIds.length === 0) {
       visitedChainIds = chain.visitedIds;
     }
@@ -1224,7 +1229,7 @@ export async function findCanonicalCatalogAnime(
   }
 
   if (rawId && rawId.toLowerCase() !== "new") {
-    const chain = await resolveAliasChainTarget(sql, rawId);
+    const chain = rawIdChain ?? (await resolveAliasChainTarget(sql, rawId));
     visitedChainIds = chain.visitedIds;
 
     // Check if an archived tombstone row exists for rawId (to recover metadata for re-resolution)
