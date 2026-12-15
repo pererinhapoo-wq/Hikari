@@ -687,9 +687,90 @@ export async function executeGetCatalogEpisodes(
         try {
           const dbStart = performance.now();
           const { getTursoPublishedEpisodes } = await loadTursoCatalogRead();
-          const result = await getTursoPublishedEpisodes(cleanId, {
+          const tursoResult = await getTursoPublishedEpisodes(cleanId, {
             visCtx: visCtx !== EMPTY_PUBLIC_VISIBILITY_CONTEXT ? visCtx : undefined,
           });
+
+          let result = tursoResult;
+          try {
+            const sql = options?.sqlOverride ?? (await getSql());
+            const candidateIdsForComp = Array.from(
+              new Set([cleanId, ...knownAliasIds, ...tursoResult.episodes.map((ep) => ep.animeId)])
+            );
+            const neonRes = await sql.query<CatalogEpisodeItem>(
+              `SELECT
+                 e."id",
+                 e."animeId",
+                 e."seasonNumber",
+                 e."number",
+                 e."title",
+                 e."thumbnail",
+                 e."duration",
+                 e."synopsis",
+                 e."videoUrl",
+                 e."videoUrl2",
+                 e."videoUrl3",
+                 e."videoUrl4",
+                 e."videoUrl5",
+                 e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+                 e."audio",
+                 EXISTS (
+                   SELECT 1
+                   FROM "episode_sources" es
+                   WHERE es."episode_id" = e."id"
+                     AND es."lang" = 'dub'
+                     AND COALESCE(es."status", 'active') NOT IN ('broken', 'incomplete')
+                 ) AS "hasValidDubSource",
+                 e."opening_start_seconds" AS "openingStartSeconds",
+                 e."opening_end_seconds" AS "openingEndSeconds",
+                 COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+                 COALESCE(e."badge_novo", false) AS "badgeNovo",
+                 COALESCE(e."badge_final", false) AS "badgeFinal",
+                 e."published",
+                 e."publishedAt",
+                 e."createdAt",
+                 e."updatedAt"
+               FROM "catalog_episode" e
+               LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+               WHERE e."animeId" = ANY($1::text[])
+                 AND e."published" = true
+                 AND (a."id" IS NULL OR a."archived_at" IS NULL)
+               ORDER BY e."seasonNumber" ASC, e."number" ASC;`,
+              [candidateIdsForComp]
+            );
+
+            const neonRows = Array.isArray(neonRes) ? neonRes : (neonRes as { rows?: CatalogEpisodeItem[] })?.rows ?? [];
+            if (neonRows.length > 0) {
+              const tursoEpisodeIds = new Set(tursoResult.episodes.map((ep) => ep.id));
+              const tursoEpisodeKeys = new Set(
+                tursoResult.episodes.map((ep) => `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`)
+              );
+
+              const missingNeonEps = neonRows.filter((neonEp) => {
+                if (tursoEpisodeIds.has(neonEp.id)) return false;
+                const key = `${neonEp.seasonNumber || 1}::${neonEp.number}::${neonEp.audio || "sub"}`;
+                if (tursoEpisodeKeys.has(key)) return false;
+                return true;
+              });
+
+              if (missingNeonEps.length > 0) {
+                const allEpisodes = [...tursoResult.episodes, ...missingNeonEps];
+                allEpisodes.sort((a, b) => {
+                  if ((a.seasonNumber || 1) !== (b.seasonNumber || 1)) {
+                    return (a.seasonNumber || 1) - (b.seasonNumber || 1);
+                  }
+                  return a.number - b.number;
+                });
+                result = {
+                  ...tursoResult,
+                  episodes: allEpisodes,
+                };
+              }
+            }
+          } catch (compErr) {
+            console.warn("[Hikari] Falha não crítica ao complementar episódios do anime no Neon:", compErr);
+          }
+
           const candidateIds = Array.from(
             new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
           );
