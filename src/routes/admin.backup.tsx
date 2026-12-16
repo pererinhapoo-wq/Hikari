@@ -31,7 +31,11 @@ export const Route = createFileRoute("/admin/backup")({
 
 interface PreviewResult {
   valid: boolean;
+  format?: string;
   counts: {
+    totalRecords?: number;
+    validCount?: number;
+    invalidCount?: number;
     animes: number;
     seasons: number;
     episodes: number;
@@ -46,6 +50,7 @@ interface PreviewResult {
     existingAnimes: Array<{ id: string; title: string }>;
     statusChanges: Array<{ id: string; title: string; oldStatus: string | null; newStatus: string | null }>;
     ambiguousRecords: Array<{ id: string; title: string; reason: string }>;
+    invalidRecords?: Array<{ index: number; id: string; title: string; reason: string }>;
   };
   version: string;
   exportedAt: string | null;
@@ -353,7 +358,7 @@ function AdminBackupPage() {
                 Clique aqui para selecionar o arquivo de backup (.json)
               </p>
               <p className="mt-0.5 text-[11px] text-[var(--color-subtle)]">
-                Suporta exportações de catálogo, configurações ou backup unificado do Hikari
+                Suporta array JSON (Hikari AniList), exportações de catálogo, configurações ou backup unificado do Hikari
               </p>
             </div>
           </label>
@@ -366,121 +371,157 @@ function AdminBackupPage() {
           </div>
         )}
 
-        {previewResult && uploadedFile && (
-          <div className="space-y-4 rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-4">
-            <div className="flex items-center justify-between border-b border-emerald-500/20 pb-3">
-              <div className="flex min-w-0 items-center gap-2 text-emerald-300">
-                <FileCheck2 className="size-4 shrink-0" />
-                <span className="truncate text-xs font-semibold">
-                  Arquivo Válido: {uploadedFile.name}
-                </span>
-                <span className="studio-mono shrink-0 text-[10px] text-emerald-400/80">
-                  ({(uploadedFile.size / 1024).toFixed(1)} KB)
-                </span>
+        {previewResult && uploadedFile && (() => {
+          const validCount = previewResult.counts.validCount ?? previewResult.counts.animes;
+          const invalidCount = previewResult.counts.invalidCount ?? 0;
+          const canProceed = validCount > 0 || previewResult.counts.settings > 0;
+          return (
+            <div className="space-y-4 rounded-xl border border-emerald-500/35 bg-emerald-950/15 p-4">
+              <div className="flex items-center justify-between border-b border-emerald-500/20 pb-3">
+                <div className="flex min-w-0 items-center gap-2 text-emerald-300">
+                  <FileCheck2 className="size-4 shrink-0" />
+                  <span className="truncate text-xs font-semibold">
+                    Prévia (Dry-Run): {uploadedFile.name}
+                  </span>
+                  <span className="studio-mono shrink-0 text-[10px] text-emerald-400/80">
+                    ({(uploadedFile.size / 1024).toFixed(1)} KB)
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUploadedFile(null);
+                    setFileContent(null);
+                    setPreviewResult(null);
+                  }}
+                  className="text-emerald-400/80 hover:text-white"
+                  aria-label="Descartar arquivo selecionado"
+                >
+                  <X className="size-4" />
+                </button>
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setUploadedFile(null);
-                  setFileContent(null);
-                  setPreviewResult(null);
-                }}
-                className="text-emerald-400/80 hover:text-white"
-                aria-label="Descartar arquivo selecionado"
-              >
-                <X className="size-4" />
-              </button>
-            </div>
+              <StudioStatStrip
+                columns={4}
+                items={[
+                  {
+                    label: "Registros Válidos",
+                    value: validCount.toLocaleString("pt-BR"),
+                  },
+                  {
+                    label: "Temporadas",
+                    value: previewResult.counts.seasons.toLocaleString("pt-BR"),
+                  },
+                  {
+                    label: "Episódios & Players",
+                    value: previewResult.counts.episodes.toLocaleString("pt-BR"),
+                  },
+                  {
+                    label: "Configurações",
+                    value: previewResult.counts.settings.toLocaleString("pt-BR"),
+                  },
+                ]}
+              />
 
-            <StudioStatStrip
-              columns={4}
-              items={[
-                {
-                  label: "Animes Detectados",
-                  value: previewResult.counts.animes.toLocaleString("pt-BR"),
-                },
-                {
-                  label: "Temporadas",
-                  value: previewResult.counts.seasons.toLocaleString("pt-BR"),
-                },
-                {
-                  label: "Episódios & Players",
-                  value: previewResult.counts.episodes.toLocaleString("pt-BR"),
-                },
-                {
-                  label: "Configurações",
-                  value: previewResult.counts.settings.toLocaleString("pt-BR"),
-                },
-              ]}
-            />
-
-            {previewResult.counts.newAnimesCount !== undefined && (
-              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4 pt-2 border-t border-emerald-500/20">
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 lg:grid-cols-6 pt-2 border-t border-emerald-500/20">
                 <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
-                  <div className="text-[10px] text-emerald-300/80">Novos Animes</div>
-                  <div className="font-bold text-white">{previewResult.counts.newAnimesCount}</div>
+                  <div className="text-[10px] text-emerald-300/80">Válidos</div>
+                  <div className="font-bold text-emerald-300">{validCount}</div>
                 </div>
                 <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
-                  <div className="text-[10px] text-emerald-300/80">Já Existentes</div>
-                  <div className="font-bold text-white">{previewResult.counts.existingAnimesCount}</div>
+                  <div className="text-[10px] text-emerald-300/80">Inválidos</div>
+                  <div className={`font-bold ${invalidCount > 0 ? "text-rose-400" : "text-white"}`}>
+                    {invalidCount}
+                  </div>
+                </div>
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Novos</div>
+                  <div className="font-bold text-white">{previewResult.counts.newAnimesCount ?? 0}</div>
+                </div>
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Existentes</div>
+                  <div className="font-bold text-white">{previewResult.counts.existingAnimesCount ?? 0}</div>
                 </div>
                 <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
                   <div className="text-[10px] text-emerald-300/80">Alterações de Status</div>
-                  <div className="font-bold text-violet-300">{previewResult.counts.statusChangesCount}</div>
+                  <div className="font-bold text-violet-300">{previewResult.counts.statusChangesCount ?? 0}</div>
                 </div>
                 <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
                   <div className="text-[10px] text-emerald-300/80">Ignorados (Ambiguidade)</div>
-                  <div className="font-bold text-amber-300">{previewResult.counts.ambiguousCount}</div>
+                  <div className="font-bold text-amber-300">{previewResult.counts.ambiguousCount ?? 0}</div>
                 </div>
               </div>
-            )}
 
-            {previewResult.details?.statusChanges && previewResult.details.statusChanges.length > 0 && (
-              <div className="rounded-lg bg-surface/80 p-3 text-xs space-y-1 border border-violet-500/20">
-                <div className="font-semibold text-violet-300">Alterações de Status Identificadas:</div>
-                <ul className="space-y-1 text-muted text-[11px] max-h-32 overflow-y-auto">
-                  {previewResult.details.statusChanges.map((sc, i) => (
-                    <li key={i} className="flex justify-between items-center">
-                      <span className="truncate pr-2 font-medium text-white">{sc.title}</span>
-                      <span className="studio-mono shrink-0 text-violet-300">
-                        {sc.oldStatus || "N/A"} → <strong className="text-emerald-400">{sc.newStatus}</strong>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+              {previewResult.details?.invalidRecords && previewResult.details.invalidRecords.length > 0 && (
+                <div className="rounded-lg bg-rose-950/25 p-3 text-xs space-y-1 border border-rose-500/30">
+                  <div className="font-semibold text-rose-300">
+                    Registros Inválidos Ignorados ({previewResult.details.invalidRecords.length}):
+                  </div>
+                  <ul className="space-y-1 text-rose-200/80 text-[11px] max-h-28 overflow-y-auto">
+                    {previewResult.details.invalidRecords.map((ir, i) => (
+                      <li key={i} className="flex justify-between gap-2 items-center">
+                        <span className="truncate font-medium text-white">
+                          [{ir.index + 1}] {ir.title} ({ir.id})
+                        </span>
+                        <span className="studio-mono shrink-0 text-[10px] text-rose-300">{ir.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {previewResult.details?.statusChanges && previewResult.details.statusChanges.length > 0 && (
+                <div className="rounded-lg bg-surface/80 p-3 text-xs space-y-1 border border-violet-500/20">
+                  <div className="font-semibold text-violet-300">Alterações de Status Identificadas:</div>
+                  <ul className="space-y-1 text-muted text-[11px] max-h-32 overflow-y-auto">
+                    {previewResult.details.statusChanges.map((sc, i) => (
+                      <li key={i} className="flex justify-between items-center">
+                        <span className="truncate pr-2 font-medium text-white">{sc.title}</span>
+                        <span className="studio-mono shrink-0 text-violet-300">
+                          {sc.oldStatus || "N/A"} → <strong className="text-emerald-400">{sc.newStatus}</strong>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {previewResult.details?.ambiguousRecords && previewResult.details.ambiguousRecords.length > 0 && (
+                <div className="rounded-lg bg-amber-950/20 p-3 text-xs space-y-1 border border-amber-500/30">
+                  <div className="font-semibold text-amber-300">Registros Ignorados por Ambiguidade ou Conflito:</div>
+                  <ul className="space-y-1 text-amber-200/80 text-[11px] max-h-24 overflow-y-auto">
+                    {previewResult.details.ambiguousRecords.map((ar, i) => (
+                      <li key={i} className="flex justify-between items-center">
+                        <span className="truncate pr-2">{ar.title}</span>
+                        <span className="studio-mono shrink-0 text-[10px] text-amber-400">{ar.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <p className="text-[11px] text-emerald-200/80">
+                  {canProceed
+                    ? invalidCount > 0
+                      ? `Validação concluída: ${validCount} registro(s) válido(s) prontos para importação e ${invalidCount} inválido(s) serão ignorados.`
+                      : "A validação prévia foi concluída sem conflitos estruturais."
+                    : "Nenhum registro válido encontrado para importar neste arquivo."}
+                </p>
+
+                <Button
+                  size="sm"
+                  disabled={!canProceed}
+                  onClick={() => setConfirmModalOpen(true)}
+                  className="h-9 bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  Prosseguir para Restauração
+                </Button>
               </div>
-            )}
-
-            {previewResult.details?.ambiguousRecords && previewResult.details.ambiguousRecords.length > 0 && (
-              <div className="rounded-lg bg-amber-950/20 p-3 text-xs space-y-1 border border-amber-500/30">
-                <div className="font-semibold text-amber-300">Registros Ignorados por Ambiguidade ou Conflito:</div>
-                <ul className="space-y-1 text-amber-200/80 text-[11px] max-h-24 overflow-y-auto">
-                  {previewResult.details.ambiguousRecords.map((ar, i) => (
-                    <li key={i} className="flex justify-between items-center">
-                      <span className="truncate pr-2">{ar.title}</span>
-                      <span className="studio-mono shrink-0 text-[10px] text-amber-400">{ar.reason}</span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <p className="text-[11px] text-emerald-200/80">
-                A validação prévia foi concluída sem conflitos estruturais.
-              </p>
-
-              <Button
-                size="sm"
-                onClick={() => setConfirmModalOpen(true)}
-                className="h-9 bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-500"
-              >
-                Prosseguir para Restauração
-              </Button>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </StudioPanel>
 
       {/* Modal de Confirmação Obrigatória de Restauração */}
@@ -501,21 +542,33 @@ function AdminBackupPage() {
             </div>
 
             <p className="text-xs leading-relaxed text-[var(--color-muted)]">
-              Você está prestes a aplicar os dados do arquivo de backup no banco de dados. Os títulos existentes correspondentes aos IDs do arquivo serão atualizados via upsert transacional.
+              Você está prestes a importar os registros válidos no banco de dados. Novos animes serão cadastrados normalmente e animes já existentes terão apenas o status atualizado (quando diferente), preservando episódios, temporadas, capas, banners, sinopses e edições manuais.
             </p>
 
             <div className="space-y-1.5 rounded-xl border border-[var(--studio-line)] bg-[var(--studio-panel-alt)] p-3.5 text-xs">
               <div className="flex justify-between">
-                <span className="text-[var(--color-subtle)]">Animes a gravar:</span>
-                <span className="studio-tabular font-bold text-white">{previewResult.counts.animes}</span>
+                <span className="text-[var(--color-subtle)]">Registros válidos:</span>
+                <span className="studio-tabular font-bold text-white">
+                  {previewResult.counts.validCount ?? previewResult.counts.animes}
+                </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[var(--color-subtle)]">Temporadas:</span>
-                <span className="studio-tabular font-bold text-white">{previewResult.counts.seasons}</span>
+                <span className="text-[var(--color-subtle)]">Novos animes:</span>
+                <span className="studio-tabular font-bold text-emerald-300">
+                  {previewResult.counts.newAnimesCount ?? 0}
+                </span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[var(--color-subtle)]">Episódios:</span>
-                <span className="studio-tabular font-bold text-white">{previewResult.counts.episodes}</span>
+                <span className="text-[var(--color-subtle)]">Existentes (status/preservação):</span>
+                <span className="studio-tabular font-bold text-white">
+                  {previewResult.counts.existingAnimesCount ?? 0}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[var(--color-subtle)]">Registros inválidos ignorados:</span>
+                <span className="studio-tabular font-bold text-rose-300">
+                  {previewResult.counts.invalidCount ?? 0}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[var(--color-subtle)]">Configurações globais:</span>
