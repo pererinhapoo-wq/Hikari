@@ -36,6 +36,16 @@ interface PreviewResult {
     seasons: number;
     episodes: number;
     settings: number;
+    newAnimesCount?: number;
+    existingAnimesCount?: number;
+    statusChangesCount?: number;
+    ambiguousCount?: number;
+  };
+  details?: {
+    newAnimes: Array<{ id: string; title: string }>;
+    existingAnimes: Array<{ id: string; title: string }>;
+    statusChanges: Array<{ id: string; title: string; oldStatus: string | null; newStatus: string | null }>;
+    ambiguousRecords: Array<{ id: string; title: string; reason: string }>;
   };
   version: string;
   exportedAt: string | null;
@@ -404,6 +414,57 @@ function AdminBackupPage() {
                 },
               ]}
             />
+
+            {previewResult.counts.newAnimesCount !== undefined && (
+              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4 pt-2 border-t border-emerald-500/20">
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Novos Animes</div>
+                  <div className="font-bold text-white">{previewResult.counts.newAnimesCount}</div>
+                </div>
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Já Existentes</div>
+                  <div className="font-bold text-white">{previewResult.counts.existingAnimesCount}</div>
+                </div>
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Alterações de Status</div>
+                  <div className="font-bold text-violet-300">{previewResult.counts.statusChangesCount}</div>
+                </div>
+                <div className="rounded-lg bg-emerald-950/30 p-2 text-center">
+                  <div className="text-[10px] text-emerald-300/80">Ignorados (Ambiguidade)</div>
+                  <div className="font-bold text-amber-300">{previewResult.counts.ambiguousCount}</div>
+                </div>
+              </div>
+            )}
+
+            {previewResult.details?.statusChanges && previewResult.details.statusChanges.length > 0 && (
+              <div className="rounded-lg bg-surface/80 p-3 text-xs space-y-1 border border-violet-500/20">
+                <div className="font-semibold text-violet-300">Alterações de Status Identificadas:</div>
+                <ul className="space-y-1 text-muted text-[11px] max-h-32 overflow-y-auto">
+                  {previewResult.details.statusChanges.map((sc, i) => (
+                    <li key={i} className="flex justify-between items-center">
+                      <span className="truncate pr-2 font-medium text-white">{sc.title}</span>
+                      <span className="studio-mono shrink-0 text-violet-300">
+                        {sc.oldStatus || "N/A"} → <strong className="text-emerald-400">{sc.newStatus}</strong>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {previewResult.details?.ambiguousRecords && previewResult.details.ambiguousRecords.length > 0 && (
+              <div className="rounded-lg bg-amber-950/20 p-3 text-xs space-y-1 border border-amber-500/30">
+                <div className="font-semibold text-amber-300">Registros Ignorados por Ambiguidade ou Conflito:</div>
+                <ul className="space-y-1 text-amber-200/80 text-[11px] max-h-24 overflow-y-auto">
+                  {previewResult.details.ambiguousRecords.map((ar, i) => (
+                    <li key={i} className="flex justify-between items-center">
+                      <span className="truncate pr-2">{ar.title}</span>
+                      <span className="studio-mono shrink-0 text-[10px] text-amber-400">{ar.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <p className="text-[11px] text-emerald-200/80">
