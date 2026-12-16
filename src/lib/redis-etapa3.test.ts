@@ -92,6 +92,8 @@ import type { Sql } from "@/lib/db";
 const ENV_KEYS = [
   "UPSTASH_REDIS_REST_URL",
   "UPSTASH_REDIS_REST_TOKEN",
+  "UPSTASH_REDIS_REST_URL_PUBLIC_2",
+  "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2",
   "UPSTASH_REDIS_REST_URL_INTERNAL",
   "UPSTASH_REDIS_REST_TOKEN_INTERNAL",
   "DATABASE_URL",
@@ -101,6 +103,8 @@ const ENV_KEYS = [
 
 const PUBLIC_URL = "https://public-etapa3.upstash.test";
 const PUBLIC_TOKEN = "pub_etapa3_secret_token_alpha";
+const PUBLIC_2_URL = "https://public2-etapa3.upstash.test";
+const PUBLIC_2_TOKEN = "pub2_etapa3_token_beta";
 const INTERNAL_URL = "https://internal-etapa3.upstash.test";
 const INTERNAL_TOKEN = "int_etapa3_secret_token_omega";
 
@@ -112,7 +116,12 @@ async function withTempEnv<T>(
   for (const key of ENV_KEYS) {
     snapshot[key] = process.env[key];
   }
-  for (const [key, value] of Object.entries(overrides)) {
+  const mergedOverrides: Record<string, string | undefined> = {
+    UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
+    UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+    ...overrides,
+  };
+  for (const [key, value] of Object.entries(mergedOverrides)) {
     if (value === undefined) {
       delete process.env[key];
     } else {
@@ -495,6 +504,9 @@ async function withDualRedisMock<T>(
     let target: FakeUpstashInstance | null = null;
     if (url.startsWith(PUBLIC_URL)) {
       assert.equal(auth, `Bearer ${PUBLIC_TOKEN}`);
+      target = publicRedis;
+    } else if (url.startsWith(PUBLIC_2_URL)) {
+      assert.equal(auth, `Bearer ${PUBLIC_2_TOKEN}`);
       target = publicRedis;
     } else if (url.startsWith(INTERNAL_URL)) {
       assert.equal(auth, `Bearer ${INTERNAL_TOKEN}`);

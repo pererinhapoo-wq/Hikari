@@ -12,7 +12,7 @@ import type { HomeEpisodesResult } from "@/lib/home-episodes";
 import type { HikariPublicSettings } from "@/lib/settings/settings-types";
 import type { Anime, Episode, HomeCatalog, SearchResult, Season, SlimAnime } from "@/lib/types";
 
-export type RedisClientRole = "public" | "internal";
+export type RedisClientRole = "public" | "public_2" | "internal";
 
 export interface RedisRoleConfigStatus {
   role: RedisClientRole;
@@ -20,9 +20,13 @@ export interface RedisRoleConfigStatus {
   partial: boolean;
   hasUrl: boolean;
   hasToken: boolean;
-  urlEnvVar: "UPSTASH_REDIS_REST_URL" | "UPSTASH_REDIS_REST_URL_INTERNAL";
+  urlEnvVar:
+    | "UPSTASH_REDIS_REST_URL"
+    | "UPSTASH_REDIS_REST_URL_PUBLIC_2"
+    | "UPSTASH_REDIS_REST_URL_INTERNAL";
   tokenEnvVar:
     | "UPSTASH_REDIS_REST_TOKEN"
+    | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2"
     | "UPSTASH_REDIS_REST_TOKEN_INTERNAL";
   missingVars: string[];
   errorMessage?: string;
@@ -52,6 +56,10 @@ const REDIS_ROLE_ENV_VARS = {
   public: {
     url: "UPSTASH_REDIS_REST_URL",
     token: "UPSTASH_REDIS_REST_TOKEN",
+  },
+  public_2: {
+    url: "UPSTASH_REDIS_REST_URL_PUBLIC_2",
+    token: "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2",
   },
   internal: {
     url: "UPSTASH_REDIS_REST_URL_INTERNAL",
@@ -93,11 +101,18 @@ function resolveRedisCredentialsForRole(
 
   let errorMessage: string | undefined;
   if (!configured) {
-    const roleLabel = role === "internal" ? "INTERNAL" : "PUBLIC";
+    const roleLabel =
+      role === "internal"
+        ? "INTERNAL"
+        : role === "public_2"
+          ? "PUBLIC 2"
+          : "PUBLIC";
     const noFallbackNote =
       role === "internal"
         ? " Fallback para o Redis PUBLIC não é permitido."
-        : "";
+        : role === "public_2"
+          ? " Fallback para o Redis PUBLIC 1 ou INTERNAL não é permitido."
+          : "";
     errorMessage = partial
       ? `Configuração parcial do Redis ${roleLabel}: variável ausente (${missingVars.join(", ")}).${noFallbackNote}`
       : `Credenciais do Redis ${roleLabel} ausentes: configure ${missingVars.join(" e ")}.${noFallbackNote}`;
@@ -122,11 +137,15 @@ function resolveRedisCredentialsForRole(
 
 const restUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.url);
 const restToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.token);
+const public2RestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_2.url);
+const public2RestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_2.token);
 const internalRestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.url);
 const internalRestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.token);
 
 let publicRoleClientEntry: CachedRoleRedisClient | null = null;
+let public2RoleClientEntry: CachedRoleRedisClient | null = null;
 let internalRoleClientEntry: CachedRoleRedisClient | null = null;
+let lastLoggedPublic2ConfigIssue: string | null = null;
 let lastLoggedInternalConfigIssue: string | null = null;
 
 function createRoleRedisClientInstance(
@@ -168,9 +187,21 @@ function getOrCreateRoleRedisClient(
     if (!options?.envOverride) {
       if (role === "public") {
         publicRoleClientEntry = null;
+      } else if (role === "public_2") {
+        public2RoleClientEntry = null;
       } else {
         internalRoleClientEntry = null;
       }
+    }
+
+    if (
+      role === "public_2" &&
+      !options?.silent &&
+      status.errorMessage &&
+      lastLoggedPublic2ConfigIssue !== status.missingVars.join(",")
+    ) {
+      lastLoggedPublic2ConfigIssue = status.missingVars.join(",");
+      console.warn(`[redis:public_2] ${status.errorMessage}`);
     }
 
     if (
@@ -202,6 +233,20 @@ function getOrCreateRoleRedisClient(
     return created;
   }
 
+  if (role === "public_2") {
+    lastLoggedPublic2ConfigIssue = null;
+    if (
+      public2RoleClientEntry &&
+      public2RoleClientEntry.url === url &&
+      public2RoleClientEntry.token === token
+    ) {
+      return public2RoleClientEntry.client;
+    }
+    const created = createRoleRedisClientInstance("public_2", url, token);
+    public2RoleClientEntry = created ? { url, token, client: created } : null;
+    return created;
+  }
+
   lastLoggedInternalConfigIssue = null;
   if (
     internalRoleClientEntry &&
@@ -222,6 +267,12 @@ export function getRedisPublicConfigStatus(
   return resolveRedisCredentialsForRole("public", envOverride).status;
 }
 
+export function getRedisPublic2ConfigStatus(
+  envOverride?: Record<string, string | undefined>,
+): RedisRoleConfigStatus {
+  return resolveRedisCredentialsForRole("public_2", envOverride).status;
+}
+
 export function getRedisInternalConfigStatus(
   envOverride?: Record<string, string | undefined>,
 ): RedisRoleConfigStatus {
@@ -239,6 +290,13 @@ export function getRedisPublicClient(options?: {
   envOverride?: Record<string, string | undefined>;
 }): Redis | null {
   return getOrCreateRoleRedisClient("public", options);
+}
+
+export function getRedisPublic2Client(options?: {
+  envOverride?: Record<string, string | undefined>;
+  silent?: boolean;
+}): Redis | null {
+  return getOrCreateRoleRedisClient("public_2", options);
 }
 
 export function getRedisInternalClient(options?: {
@@ -287,7 +345,9 @@ export function requireRedisInternalClient(options?: {
 
 export function resetRedisClientInstancesForTests(): void {
   publicRoleClientEntry = null;
+  public2RoleClientEntry = null;
   internalRoleClientEntry = null;
+  lastLoggedPublic2ConfigIssue = null;
   lastLoggedInternalConfigIssue = null;
 }
 
@@ -361,6 +421,14 @@ function sanitizeRedisErrorMessage(err: unknown): {
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
       : undefined;
+  const livePublic2Url =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_PUBLIC_2?.trim()
+      : undefined;
+  const livePublic2Token =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2?.trim()
+      : undefined;
   const liveInternalUrl =
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
@@ -370,7 +438,14 @@ function sanitizeRedisErrorMessage(err: unknown): {
       ? process.env.UPSTASH_REDIS_REST_TOKEN_INTERNAL?.trim()
       : undefined;
 
-  for (const urlSecret of [restUrl, liveUrl, internalRestUrl, liveInternalUrl]) {
+  for (const urlSecret of [
+    restUrl,
+    liveUrl,
+    public2RestUrl,
+    livePublic2Url,
+    internalRestUrl,
+    liveInternalUrl,
+  ]) {
     if (urlSecret) {
       message = message.split(urlSecret).join("[REDACTED_URL]");
     }
@@ -378,6 +453,8 @@ function sanitizeRedisErrorMessage(err: unknown): {
   for (const tokenSecret of [
     restToken,
     liveToken,
+    public2RestToken,
+    livePublic2Token,
     internalRestToken,
     liveInternalToken,
   ]) {
@@ -1540,7 +1617,7 @@ export async function captureRedisAnimeDetailFence(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailFence | null> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) return null;
   const cleanIds = Array.from(
     new Set(ids.map((v) => v.trim()).filter(Boolean)),
@@ -1582,7 +1659,7 @@ export async function getRedisAnimeDetailWithFence(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailReadResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) {
     return { status: "unavailable", detail: null, fence: null };
   }
@@ -1713,7 +1790,7 @@ export async function getRedisAnimeDetail(
   id: string,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<Anime | null> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic2Client();
   if (!client || typeof window !== "undefined" || !id) return null;
   const cleanId = id.trim();
   if (!cleanId) return null;
@@ -1752,7 +1829,7 @@ export async function setRedisAnimeDetail(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailWriteStatus> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) {
     return "unavailable";
   }
@@ -1855,7 +1932,7 @@ export async function updateRedisAnimeDetailAtomic(
   mergeDetail: (current: Anime) => Anime | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisAnimeDetailUpdateResult> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic2Client();
   if (!client || typeof window !== "undefined") {
     return { status: "unavailable" };
   }
@@ -2033,7 +2110,7 @@ export async function invalidateRedisAnimeDetail(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) return { ok: true, skipped: true };
   const globalGenKey = resolveCatalogScopedRedisKey(DETAIL_GLOBAL_GEN_KEY, sourceScope);
   try {
@@ -3144,7 +3221,7 @@ export async function getRedisPublicCatalogAnimeOptionsWithFence(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesReadResult<PublicCatalogAnimeOption[]>> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) {
     return { status: "unavailable", data: null, fence: null };
   }
@@ -3216,7 +3293,7 @@ export async function setRedisPublicCatalogAnimeOptions(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisPublicEpisodesWriteStatus> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) {
     return "unavailable";
   }
@@ -3268,7 +3345,7 @@ export async function invalidateRedisPublicCatalogAnimeOptions(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) return { ok: true, skipped: true };
   const valueKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_REDIS_KEY, sourceScope);
   const genKey = resolveCatalogScopedRedisKey(PUBLIC_CATALOG_ANIME_OPTIONS_GEN_KEY, sourceScope);
@@ -5445,9 +5522,13 @@ function resolveScopedRedisClient(
   if (typeof window !== "undefined") {
     return null;
   }
-  return role === "internal"
-    ? getRedisInternalClient()
-    : getRedisPublicClient();
+  if (role === "internal") {
+    return getRedisInternalClient();
+  }
+  if (role === "public_2") {
+    return getRedisPublic2Client();
+  }
+  return getRedisPublicClient();
 }
 
 function normalizeScopeText(value?: string | null): string {
@@ -7691,6 +7772,21 @@ export async function pingRedisPublicHealth(options?: {
   );
 }
 
+export async function pingRedisPublic2Health(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Promise<RedisHealthPingResult> {
+  const status = getRedisPublic2ConfigStatus(options?.envOverride);
+  const client = getRedisPublic2Client({
+    envOverride: options?.envOverride,
+    silent: true,
+  });
+  return pingRedisClientHealthInternal(
+    client,
+    "pingRedisPublic2Health",
+    status.configured ? undefined : status.errorMessage,
+  );
+}
+
 export async function pingRedisInternalHealth(options?: {
   envOverride?: Record<string, string | undefined>;
 }): Promise<RedisHealthPingResult> {
@@ -8894,6 +8990,14 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
       : undefined;
+  const livePublic2Url =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_PUBLIC_2?.trim()
+      : undefined;
+  const livePublic2Token =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2?.trim()
+      : undefined;
   const liveInternalUrl =
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
@@ -8906,6 +9010,8 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
   for (const urlSecret of [
     restUrl,
     livePublicUrl,
+    public2RestUrl,
+    livePublic2Url,
     internalRestUrl,
     liveInternalUrl,
   ]) {
@@ -8914,6 +9020,8 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
   for (const tokenSecret of [
     restToken,
     livePublicToken,
+    public2RestToken,
+    livePublic2Token,
     internalRestToken,
     liveInternalToken,
   ]) {
@@ -9101,6 +9209,7 @@ export async function getRedisPublicVisibilityWithFence(
       cooldownState: visibilityRedisCooldownState,
       cooldownMs: getPublicVisibilityRedisCooldownMs(),
       ...options,
+      clientRole: "public_2",
     },
   );
 }
@@ -9122,6 +9231,7 @@ export async function setRedisPublicVisibilityWithFence(
       cooldownState: visibilityRedisCooldownState,
       cooldownMs: getPublicVisibilityRedisCooldownMs(),
       ...options,
+      clientRole: "public_2",
     },
   );
 }
@@ -9140,6 +9250,7 @@ export async function acquirePublicVisibilityLock(
       cooldownState: visibilityRedisCooldownState,
       cooldownMs: getPublicVisibilityRedisCooldownMs(),
       ...options,
+      clientRole: "public_2",
     },
   );
 }
@@ -9151,7 +9262,10 @@ export async function releasePublicVisibilityLock(
   return releaseConventionalCacheLock(
     resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_LOCK_KEY, options?.sourceScope),
     ownerToken,
-    options,
+    {
+      ...options,
+      clientRole: "public_2",
+    },
   );
 }
 
@@ -9159,7 +9273,7 @@ export async function invalidateRedisPublicVisibility(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) return { ok: true, skipped: true };
   const valueKey = resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_REDIS_KEY, sourceScope);
   const genKey = resolveCatalogScopedRedisKey(PUBLIC_VISIBILITY_GEN_KEY, sourceScope);
@@ -9439,6 +9553,7 @@ export async function getRedisPaginatedPublicEpisodesWithFence(
     {
       cooldownState: paginatedEpisodesRedisCooldownState,
       ...options,
+      clientRole: "public_2",
     },
   );
 }
@@ -9472,6 +9587,7 @@ export async function setRedisPaginatedPublicEpisodesWithFence(
     {
       cooldownState: paginatedEpisodesRedisCooldownState,
       ...options,
+      clientRole: "public_2",
     },
   );
 }
@@ -9480,7 +9596,7 @@ export async function invalidateRedisPublicPaginatedEpisodes(
   redisOverride?: RedisEvalClient | null,
   sourceScope?: RedisCatalogReadSource,
 ): Promise<RedisInvalidationResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_2");
   if (!client) return { ok: true, skipped: true };
   const genKey = resolveCatalogScopedRedisKey(
     PUBLIC_PAGINATED_EPISODES_GEN_KEY,

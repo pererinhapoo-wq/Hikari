@@ -1,0 +1,126 @@
+name: Validate Redis Public Split
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-redis-public-split
+  cancel-in-progress: false
+
+jobs:
+  validate-redis-connections:
+    name: Validate PUBLIC 1, PUBLIC 2, and INTERNAL Redis Connections
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate Required GitHub Secrets Presence
+        env:
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          UPSTASH_REDIS_REST_URL_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_INTERNAL }}
+          UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_INTERNAL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [[ -z "${UPSTASH_REDIS_REST_URL:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_TOKEN:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_URL_PUBLIC_2:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_PUBLIC_2 secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_TOKEN_PUBLIC_2:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_URL_INTERNAL:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_INTERNAL secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_TOKEN_INTERNAL:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_INTERNAL secret is missing."; missing=1; fi
+          if [[ $missing -eq 1 ]]; then exit 1; fi
+          echo "::notice::All 6 Redis GitHub Secrets are configured."
+
+      - name: Ping PUBLIC 1, PUBLIC 2, and INTERNAL (Read-Only)
+        env:
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          UPSTASH_REDIS_REST_URL_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_INTERNAL }}
+          UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_INTERNAL }}
+        shell: bash
+        run: |
+          npx tsx -e '
+            import {
+              getRedisInternalConfigStatus,
+              getRedisPublic2ConfigStatus,
+              getRedisPublicConfigStatus,
+              pingRedisInternalHealth,
+              pingRedisPublic2Health,
+              pingRedisPublicHealth,
+            } from "./src/lib/redis.ts";
+
+            async function main() {
+              const statuses = {
+                public_1: getRedisPublicConfigStatus(),
+                public_2: getRedisPublic2ConfigStatus(),
+                internal: getRedisInternalConfigStatus(),
+              };
+
+              const [public1, public2, internal] = await Promise.all([
+                pingRedisPublicHealth(),
+                pingRedisPublic2Health(),
+                pingRedisInternalHealth(),
+              ]);
+
+              const report = {
+                public_1: {
+                  configured: statuses.public_1.configured,
+                  partial: statuses.public_1.partial,
+                  ok: public1.ok,
+                  status: public1.status,
+                  latencyMs: public1.latencyMs,
+                  ...(public1.error ? { error: public1.error } : {}),
+                },
+                public_2: {
+                  configured: statuses.public_2.configured,
+                  partial: statuses.public_2.partial,
+                  ok: public2.ok,
+                  status: public2.status,
+                  latencyMs: public2.latencyMs,
+                  ...(public2.error ? { error: public2.error } : {}),
+                },
+                internal: {
+                  configured: statuses.internal.configured,
+                  partial: statuses.internal.partial,
+                  ok: internal.ok,
+                  status: internal.status,
+                  latencyMs: internal.latencyMs,
+                  ...(internal.error ? { error: internal.error } : {}),
+                },
+              };
+
+              console.log(JSON.stringify(report, null, 2));
+
+              if (!public1.ok || !public2.ok || !internal.ok) {
+                process.exitCode = 1;
+              }
+            }
+
+            main().catch((err) => {
+              console.error("Failed to validate Redis split PING:", err instanceof Error ? err.message : "Unknown error");
+              process.exitCode = 1;
+            });
+          '
+
+      - name: Run Redis Public Split Unit Tests
+        run: node --import tsx --test src/lib/redis-public-split.test.ts
