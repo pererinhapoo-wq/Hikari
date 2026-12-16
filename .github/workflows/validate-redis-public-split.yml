@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   validate-redis-connections:
-    name: Validate PUBLIC 1, PUBLIC 2, and INTERNAL Redis Connections
+    name: Validate PUBLIC 1, PUBLIC 2, PUBLIC 3, and INTERNAL Redis Connections
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -34,6 +34,8 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           UPSTASH_REDIS_REST_URL_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_2 }}
           UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_URL_PUBLIC_3: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_3 }}
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_3 }}
           UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_INTERNAL }}
           UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_INTERNAL }}
         shell: bash
@@ -44,17 +46,21 @@ jobs:
           if [[ -z "${UPSTASH_REDIS_REST_TOKEN:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN secret is missing."; missing=1; fi
           if [[ -z "${UPSTASH_REDIS_REST_URL_PUBLIC_2:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_PUBLIC_2 secret is missing."; missing=1; fi
           if [[ -z "${UPSTASH_REDIS_REST_TOKEN_PUBLIC_2:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_URL_PUBLIC_3:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_PUBLIC_3 secret is missing."; missing=1; fi
+          if [[ -z "${UPSTASH_REDIS_REST_TOKEN_PUBLIC_3:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_PUBLIC_3 secret is missing."; missing=1; fi
           if [[ -z "${UPSTASH_REDIS_REST_URL_INTERNAL:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_INTERNAL secret is missing."; missing=1; fi
           if [[ -z "${UPSTASH_REDIS_REST_TOKEN_INTERNAL:-}" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_INTERNAL secret is missing."; missing=1; fi
           if [[ $missing -eq 1 ]]; then exit 1; fi
-          echo "::notice::All 6 Redis GitHub Secrets are configured."
+          echo "::notice::All 8 Redis GitHub Secrets are configured."
 
-      - name: Ping PUBLIC 1, PUBLIC 2, and INTERNAL (Read-Only)
+      - name: Ping PUBLIC 1, PUBLIC 2, PUBLIC 3, and INTERNAL (Read-Only)
         env:
           UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           UPSTASH_REDIS_REST_URL_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_2 }}
           UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 }}
+          UPSTASH_REDIS_REST_URL_PUBLIC_3: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_3 }}
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_3 }}
           UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_INTERNAL }}
           UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_INTERNAL }}
         shell: bash
@@ -63,9 +69,11 @@ jobs:
             import {
               getRedisInternalConfigStatus,
               getRedisPublic2ConfigStatus,
+              getRedisPublic3ConfigStatus,
               getRedisPublicConfigStatus,
               pingRedisInternalHealth,
               pingRedisPublic2Health,
+              pingRedisPublic3Health,
               pingRedisPublicHealth,
             } from "./src/lib/redis.ts";
 
@@ -73,12 +81,14 @@ jobs:
               const statuses = {
                 public_1: getRedisPublicConfigStatus(),
                 public_2: getRedisPublic2ConfigStatus(),
+                public_3: getRedisPublic3ConfigStatus(),
                 internal: getRedisInternalConfigStatus(),
               };
 
-              const [public1, public2, internal] = await Promise.all([
+              const [public1, public2, public3, internal] = await Promise.all([
                 pingRedisPublicHealth(),
                 pingRedisPublic2Health(),
+                pingRedisPublic3Health(),
                 pingRedisInternalHealth(),
               ]);
 
@@ -99,6 +109,14 @@ jobs:
                   latencyMs: public2.latencyMs,
                   ...(public2.error ? { error: public2.error } : {}),
                 },
+                public_3: {
+                  configured: statuses.public_3.configured,
+                  partial: statuses.public_3.partial,
+                  ok: public3.ok,
+                  status: public3.status,
+                  latencyMs: public3.latencyMs,
+                  ...(public3.error ? { error: public3.error } : {}),
+                },
                 internal: {
                   configured: statuses.internal.configured,
                   partial: statuses.internal.partial,
@@ -111,7 +129,7 @@ jobs:
 
               console.log(JSON.stringify(report, null, 2));
 
-              if (!public1.ok || !public2.ok || !internal.ok) {
+              if (!public1.ok || !public2.ok || !public3.ok || !internal.ok) {
                 process.exitCode = 1;
               }
             }

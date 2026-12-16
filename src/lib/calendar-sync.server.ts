@@ -1,5 +1,11 @@
 import { dbSource, getSql, type DbSource, type Sql } from "@/lib/db";
-import { getRedisPublicClient, invalidateRedisCalendar, type RedisEvalClient } from "@/lib/redis";
+import {
+  getRedisPublic2Client,
+  getRedisPublic3Client,
+  getRedisPublicClient,
+  invalidateRedisCalendar,
+  type RedisEvalClient,
+} from "@/lib/redis";
 import { invalidateLocalCalendarCaches } from "@/lib/calendar-schedule.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";
 
@@ -221,7 +227,13 @@ export async function runAdminCalendarSync(options?: {
 
     const result = await syncMod.runSync({
       pool: poolToUse,
-      redis: options?.redis !== undefined ? options.redis : getRedisPublicClient(),
+      ...(options?.redis !== undefined
+        ? { redis: options.redis }
+        : {
+            redisPublic1: getRedisPublicClient({ silent: true }),
+            redisPublic2: getRedisPublic2Client({ silent: true }),
+            redisPublic3: getRedisPublic3Client(),
+          }),
       mode,
       scheduleDaysForward,
       timeBudgetMs,
@@ -237,10 +249,12 @@ export async function runAdminCalendarSync(options?: {
     if (result.status !== "skipped_locked") {
       invalidateLocalCalendarCaches();
       const redisOverride =
-        options?.redis &&
-        typeof (options.redis as { eval?: unknown }).eval === "function"
-          ? (options.redis as unknown as RedisEvalClient)
-          : undefined;
+        options?.redis === null
+          ? null
+          : options?.redis &&
+              typeof (options.redis as { eval?: unknown }).eval === "function"
+            ? (options.redis as unknown as RedisEvalClient)
+            : undefined;
       await Promise.allSettled([
         invalidateServerCatalogCachesAsync(undefined, undefined, redisOverride),
         invalidateRedisCalendar(

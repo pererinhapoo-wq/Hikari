@@ -12,7 +12,7 @@ import type { HomeEpisodesResult } from "@/lib/home-episodes";
 import type { HikariPublicSettings } from "@/lib/settings/settings-types";
 import type { Anime, Episode, HomeCatalog, SearchResult, Season, SlimAnime } from "@/lib/types";
 
-export type RedisClientRole = "public" | "public_2" | "internal";
+export type RedisClientRole = "public" | "public_2" | "public_3" | "internal";
 
 export interface RedisRoleConfigStatus {
   role: RedisClientRole;
@@ -23,10 +23,12 @@ export interface RedisRoleConfigStatus {
   urlEnvVar:
     | "UPSTASH_REDIS_REST_URL"
     | "UPSTASH_REDIS_REST_URL_PUBLIC_2"
+    | "UPSTASH_REDIS_REST_URL_PUBLIC_3"
     | "UPSTASH_REDIS_REST_URL_INTERNAL";
   tokenEnvVar:
     | "UPSTASH_REDIS_REST_TOKEN"
     | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2"
+    | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_3"
     | "UPSTASH_REDIS_REST_TOKEN_INTERNAL";
   missingVars: string[];
   errorMessage?: string;
@@ -60,6 +62,10 @@ const REDIS_ROLE_ENV_VARS = {
   public_2: {
     url: "UPSTASH_REDIS_REST_URL_PUBLIC_2",
     token: "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2",
+  },
+  public_3: {
+    url: "UPSTASH_REDIS_REST_URL_PUBLIC_3",
+    token: "UPSTASH_REDIS_REST_TOKEN_PUBLIC_3",
   },
   internal: {
     url: "UPSTASH_REDIS_REST_URL_INTERNAL",
@@ -106,13 +112,17 @@ function resolveRedisCredentialsForRole(
         ? "INTERNAL"
         : role === "public_2"
           ? "PUBLIC 2"
-          : "PUBLIC";
+          : role === "public_3"
+            ? "PUBLIC 3"
+            : "PUBLIC";
     const noFallbackNote =
       role === "internal"
         ? " Fallback para o Redis PUBLIC não é permitido."
         : role === "public_2"
-          ? " Fallback para o Redis PUBLIC 1 ou INTERNAL não é permitido."
-          : "";
+          ? " Fallback para o Redis PUBLIC 1, PUBLIC 3 ou INTERNAL não é permitido."
+          : role === "public_3"
+            ? " Fallback para o Redis PUBLIC 1, PUBLIC 2 ou INTERNAL não é permitido."
+            : "";
     errorMessage = partial
       ? `Configuração parcial do Redis ${roleLabel}: variável ausente (${missingVars.join(", ")}).${noFallbackNote}`
       : `Credenciais do Redis ${roleLabel} ausentes: configure ${missingVars.join(" e ")}.${noFallbackNote}`;
@@ -139,13 +149,17 @@ const restUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.url);
 const restToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public.token);
 const public2RestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_2.url);
 const public2RestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_2.token);
+const public3RestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_3.url);
+const public3RestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.public_3.token);
 const internalRestUrl = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.url);
 const internalRestToken = readRoleEnvString(REDIS_ROLE_ENV_VARS.internal.token);
 
 let publicRoleClientEntry: CachedRoleRedisClient | null = null;
 let public2RoleClientEntry: CachedRoleRedisClient | null = null;
+let public3RoleClientEntry: CachedRoleRedisClient | null = null;
 let internalRoleClientEntry: CachedRoleRedisClient | null = null;
 let lastLoggedPublic2ConfigIssue: string | null = null;
+let lastLoggedPublic3ConfigIssue: string | null = null;
 let lastLoggedInternalConfigIssue: string | null = null;
 
 function createRoleRedisClientInstance(
@@ -189,6 +203,8 @@ function getOrCreateRoleRedisClient(
         publicRoleClientEntry = null;
       } else if (role === "public_2") {
         public2RoleClientEntry = null;
+      } else if (role === "public_3") {
+        public3RoleClientEntry = null;
       } else {
         internalRoleClientEntry = null;
       }
@@ -202,6 +218,16 @@ function getOrCreateRoleRedisClient(
     ) {
       lastLoggedPublic2ConfigIssue = status.missingVars.join(",");
       console.warn(`[redis:public_2] ${status.errorMessage}`);
+    }
+
+    if (
+      role === "public_3" &&
+      !options?.silent &&
+      status.errorMessage &&
+      lastLoggedPublic3ConfigIssue !== status.missingVars.join(",")
+    ) {
+      lastLoggedPublic3ConfigIssue = status.missingVars.join(",");
+      console.warn(`[redis:public_3] ${status.errorMessage}`);
     }
 
     if (
@@ -247,6 +273,20 @@ function getOrCreateRoleRedisClient(
     return created;
   }
 
+  if (role === "public_3") {
+    lastLoggedPublic3ConfigIssue = null;
+    if (
+      public3RoleClientEntry &&
+      public3RoleClientEntry.url === url &&
+      public3RoleClientEntry.token === token
+    ) {
+      return public3RoleClientEntry.client;
+    }
+    const created = createRoleRedisClientInstance("public_3", url, token);
+    public3RoleClientEntry = created ? { url, token, client: created } : null;
+    return created;
+  }
+
   lastLoggedInternalConfigIssue = null;
   if (
     internalRoleClientEntry &&
@@ -273,6 +313,12 @@ export function getRedisPublic2ConfigStatus(
   return resolveRedisCredentialsForRole("public_2", envOverride).status;
 }
 
+export function getRedisPublic3ConfigStatus(
+  envOverride?: Record<string, string | undefined>,
+): RedisRoleConfigStatus {
+  return resolveRedisCredentialsForRole("public_3", envOverride).status;
+}
+
 export function getRedisInternalConfigStatus(
   envOverride?: Record<string, string | undefined>,
 ): RedisRoleConfigStatus {
@@ -288,6 +334,7 @@ export function getRedisRoleConfigStatus(
 
 export function getRedisPublicClient(options?: {
   envOverride?: Record<string, string | undefined>;
+  silent?: boolean;
 }): Redis | null {
   return getOrCreateRoleRedisClient("public", options);
 }
@@ -297,6 +344,13 @@ export function getRedisPublic2Client(options?: {
   silent?: boolean;
 }): Redis | null {
   return getOrCreateRoleRedisClient("public_2", options);
+}
+
+export function getRedisPublic3Client(options?: {
+  envOverride?: Record<string, string | undefined>;
+  silent?: boolean;
+}): Redis | null {
+  return getOrCreateRoleRedisClient("public_3", options);
 }
 
 export function getRedisInternalClient(options?: {
@@ -346,8 +400,10 @@ export function requireRedisInternalClient(options?: {
 export function resetRedisClientInstancesForTests(): void {
   publicRoleClientEntry = null;
   public2RoleClientEntry = null;
+  public3RoleClientEntry = null;
   internalRoleClientEntry = null;
   lastLoggedPublic2ConfigIssue = null;
+  lastLoggedPublic3ConfigIssue = null;
   lastLoggedInternalConfigIssue = null;
 }
 
@@ -429,6 +485,14 @@ function sanitizeRedisErrorMessage(err: unknown): {
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2?.trim()
       : undefined;
+  const livePublic3Url =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_PUBLIC_3?.trim()
+      : undefined;
+  const livePublic3Token =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_3?.trim()
+      : undefined;
   const liveInternalUrl =
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
@@ -443,6 +507,8 @@ function sanitizeRedisErrorMessage(err: unknown): {
     liveUrl,
     public2RestUrl,
     livePublic2Url,
+    public3RestUrl,
+    livePublic3Url,
     internalRestUrl,
     liveInternalUrl,
   ]) {
@@ -455,6 +521,8 @@ function sanitizeRedisErrorMessage(err: unknown): {
     liveToken,
     public2RestToken,
     livePublic2Token,
+    public3RestToken,
+    livePublic3Token,
     internalRestToken,
     liveInternalToken,
   ]) {
@@ -5198,7 +5266,7 @@ const CALENDAR_REDIS_TTL_SEC = 1800; // 30 minutos
 const CALENDAR_TODAY_REDIS_TTL_SEC = 900; // 15 minutos
 
 export async function getRedisCalendarGen(): Promise<string> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic3Client();
   if (!client || typeof window !== "undefined") return "0";
   try {
     const gen = await withRedisTimeout(
@@ -5245,6 +5313,7 @@ export async function getRedisCalendarScheduleWithFence<T = unknown>(
     {
       cooldownState: calendarRedisCooldownState,
       ...options,
+      clientRole: "public_3",
     },
   );
 }
@@ -5267,6 +5336,7 @@ export async function setRedisCalendarScheduleWithFence<T = unknown>(
     {
       cooldownState: calendarRedisCooldownState,
       ...options,
+      clientRole: "public_3",
     },
   );
 }
@@ -5284,6 +5354,7 @@ export async function getRedisCalendarTodayWithFence<T = unknown>(
     {
       cooldownState: calendarRedisCooldownState,
       ...options,
+      clientRole: "public_3",
     },
   );
 }
@@ -5306,12 +5377,13 @@ export async function setRedisCalendarTodayWithFence<T = unknown>(
     {
       cooldownState: calendarRedisCooldownState,
       ...options,
+      clientRole: "public_3",
     },
   );
 }
 
 export async function getRedisCalendarSchedule<T = unknown>(weekKey: string): Promise<T | null> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic3Client();
   if (!client || typeof window !== "undefined" || !weekKey) return null;
   const fenced = await getRedisCalendarScheduleWithFence<T>(weekKey);
   if (fenced.status === "hit") return fenced.data;
@@ -5334,7 +5406,7 @@ export async function getRedisCalendarSchedule<T = unknown>(weekKey: string): Pr
 }
 
 export async function setRedisCalendarSchedule<T = unknown>(weekKey: string, data: T): Promise<void> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic3Client();
   if (!client || typeof window !== "undefined" || !weekKey || data === undefined || data === null) return;
   const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}`;
   try {
@@ -5350,7 +5422,7 @@ export async function setRedisCalendarSchedule<T = unknown>(weekKey: string, dat
 }
 
 export async function getRedisCalendarToday<T = unknown>(dayKey: string): Promise<T | null> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic3Client();
   if (!client || typeof window !== "undefined" || !dayKey) return null;
   const fenced = await getRedisCalendarTodayWithFence<T>(dayKey);
   if (fenced.status === "hit") return fenced.data;
@@ -5373,7 +5445,7 @@ export async function getRedisCalendarToday<T = unknown>(dayKey: string): Promis
 }
 
 export async function setRedisCalendarToday<T = unknown>(dayKey: string, data: T): Promise<void> {
-  const client = getRedisPublicClient();
+  const client = getRedisPublic3Client();
   if (!client || typeof window !== "undefined" || !dayKey || data === undefined || data === null) return;
   const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}`;
   try {
@@ -5403,7 +5475,7 @@ export async function invalidateRedisCalendar(
 ): Promise<RedisInvalidationResult> {
   if (typeof window !== "undefined") return { ok: true, skipped: true };
   const client: CalendarRedisInvalidationClient | null =
-    redisOverride !== undefined ? redisOverride : getRedisPublicClient();
+    redisOverride !== undefined ? redisOverride : getRedisPublic3Client();
   if (!client) return { ok: true, skipped: true };
 
   try {
@@ -5527,6 +5599,9 @@ function resolveScopedRedisClient(
   }
   if (role === "public_2") {
     return getRedisPublic2Client();
+  }
+  if (role === "public_3") {
+    return getRedisPublic3Client();
   }
   return getRedisPublicClient();
 }
@@ -7787,6 +7862,21 @@ export async function pingRedisPublic2Health(options?: {
   );
 }
 
+export async function pingRedisPublic3Health(options?: {
+  envOverride?: Record<string, string | undefined>;
+}): Promise<RedisHealthPingResult> {
+  const status = getRedisPublic3ConfigStatus(options?.envOverride);
+  const client = getRedisPublic3Client({
+    envOverride: options?.envOverride,
+    silent: true,
+  });
+  return pingRedisClientHealthInternal(
+    client,
+    "pingRedisPublic3Health",
+    status.configured ? undefined : status.errorMessage,
+  );
+}
+
 export async function pingRedisInternalHealth(options?: {
   envOverride?: Record<string, string | undefined>;
 }): Promise<RedisHealthPingResult> {
@@ -8810,7 +8900,7 @@ export async function invalidateRedisAutomaticNews(
 export async function invalidateRedisNewsCalendar(
   redisOverride?: RedisEvalClient | null,
 ): Promise<RedisInvalidationResult> {
-  const client = resolveScopedRedisClient(redisOverride);
+  const client = resolveScopedRedisClient(redisOverride, "public_3");
   if (!client) return { ok: true, skipped: true };
 
   try {
@@ -8998,6 +9088,14 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2?.trim()
       : undefined;
+  const livePublic3Url =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_URL_PUBLIC_3?.trim()
+      : undefined;
+  const livePublic3Token =
+    typeof process !== "undefined"
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_3?.trim()
+      : undefined;
   const liveInternalUrl =
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
@@ -9012,6 +9110,8 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
     livePublicUrl,
     public2RestUrl,
     livePublic2Url,
+    public3RestUrl,
+    livePublic3Url,
     internalRestUrl,
     liveInternalUrl,
   ]) {
@@ -9022,6 +9122,8 @@ function sanitizeDiagnosticText(raw?: string): string | undefined {
     livePublicToken,
     public2RestToken,
     livePublic2Token,
+    public3RestToken,
+    livePublic3Token,
     internalRestToken,
     liveInternalToken,
   ]) {

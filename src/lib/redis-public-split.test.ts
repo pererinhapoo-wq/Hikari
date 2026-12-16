@@ -1,20 +1,30 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  CALENDAR_GEN_KEY,
   HERO_BANNER_PAYLOAD_VERSION,
   HOME_TRENDING_PAYLOAD_VERSION,
+  NEWS_CALENDAR_GEN_KEY,
+  acquireConventionalCacheLock,
   acquirePublicVisibilityLock,
   acquireSitemapLock,
+  buildNewsCalendarRedisKey,
   bumpRedisRoomVersion,
   captureRedisAnimeDetailFence,
   getActiveRedisCatalogSource,
   getRedisAnimeDetail,
   getRedisAnimeDetailWithFence,
+  getRedisCalendarGen,
+  getRedisCalendarSchedule,
+  getRedisCalendarScheduleWithFence,
+  getRedisCalendarToday,
+  getRedisCalendarTodayWithFence,
   getRedisCatalogBadges,
   getRedisCatalogIndexWithFence,
   getRedisCatalogSearchWithFence,
   getRedisClient,
   getRedisClientByRole,
+  getRedisConventionalEnvelopeWithFence,
   getRedisHeroBannerPoolWithFence,
   getRedisHomeHeroCatalogCandidatesWithFence,
   getRedisHomePublicEpisodesWithFence,
@@ -25,6 +35,8 @@ import {
   getRedisPaginatedPublicEpisodesWithFence,
   getRedisPublic2Client,
   getRedisPublic2ConfigStatus,
+  getRedisPublic3Client,
+  getRedisPublic3ConfigStatus,
   getRedisPublicCatalogAnimeOptionsWithFence,
   getRedisPublicClient,
   getRedisPublicCommentsListWithFence,
@@ -33,6 +45,7 @@ import {
   getRedisSitemapCatalogWithFence,
   getRedisTypingStatus,
   invalidateRedisAnimeDetail,
+  invalidateRedisCalendar,
   invalidateRedisCatalogBadges,
   invalidateRedisCatalogIndex,
   invalidateRedisCatalogSearch,
@@ -41,13 +54,16 @@ import {
   invalidateRedisHomePublicEpisodes,
   invalidateRedisHomeRecentlyAdded,
   invalidateRedisHomeTrending,
+  invalidateRedisNewsCalendar,
   invalidateRedisPublicCatalogAnimeOptions,
   invalidateRedisPublicPaginatedEpisodes,
   invalidateRedisPublicVisibility,
   invalidateRedisSitemap,
   pingRedisInternalHealth,
   pingRedisPublic2Health,
+  pingRedisPublic3Health,
   pingRedisPublicHealth,
+  releaseConventionalCacheLock,
   releasePublicVisibilityLock,
   releaseSitemapLock,
   requireRedisInternalClient,
@@ -57,9 +73,14 @@ import {
   resolveHeroEnvironmentName,
   sanitizeRedisErrorMessage,
   setRedisAnimeDetail,
+  setRedisCalendarSchedule,
+  setRedisCalendarScheduleWithFence,
+  setRedisCalendarToday,
+  setRedisCalendarTodayWithFence,
   setRedisCatalogBadges,
   setRedisCatalogIndexWithFence,
   setRedisCatalogSearchWithFence,
+  setRedisConventionalEnvelopeWithFence,
   setRedisHeroBannerPool,
   setRedisHomeHeroCatalogCandidates,
   setRedisHomePublicEpisodes,
@@ -74,13 +95,14 @@ import {
   updateRedisAnimeDetailAtomic,
   type SerializedPublicVisibilityContext,
 } from "@/lib/redis";
+import { runAdminCalendarSync } from "@/lib/calendar-sync.server";
+import type { Sql } from "@/lib/db";
 import {
   TURSO_SYNC_LOCK_KEY,
   TURSO_SYNC_PENDING_RECOVERY_KEY,
   clearTursoSyncPendingRecoveryIfUnchanged,
   markTursoSyncPendingRecovery,
   readTursoSyncPendingRecovery,
-  validateUpstashCoordination,
 } from "@/lib/turso-sync.server";
 import type { Anime, SlimAnime } from "@/lib/types";
 
@@ -89,6 +111,8 @@ const ENV_KEYS = [
   "UPSTASH_REDIS_REST_TOKEN",
   "UPSTASH_REDIS_REST_URL_PUBLIC_2",
   "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2",
+  "UPSTASH_REDIS_REST_URL_PUBLIC_3",
+  "UPSTASH_REDIS_REST_TOKEN_PUBLIC_3",
   "UPSTASH_REDIS_REST_URL_INTERNAL",
   "UPSTASH_REDIS_REST_TOKEN_INTERNAL",
   "NODE_ENV",
@@ -98,6 +122,8 @@ const PUBLIC_1_URL = "https://public1-split.upstash.test";
 const PUBLIC_1_TOKEN = "pub1_split_token_alpha";
 const PUBLIC_2_URL = "https://public2-split.upstash.test";
 const PUBLIC_2_TOKEN = "pub2_split_token_beta";
+const PUBLIC_3_URL = "https://public3-split.upstash.test";
+const PUBLIC_3_TOKEN = "pub3_split_token_delta";
 const INTERNAL_URL = "https://internal-split.upstash.test";
 const INTERNAL_TOKEN = "int_split_token_gamma";
 
@@ -212,6 +238,15 @@ class FakeUpstashInstance {
           if (delKv || delZs) count += 1;
         }
         return count;
+      }
+      case "SCAN": {
+        const matchIdx = args.findIndex((a) => String(a).toUpperCase() === "MATCH");
+        const pattern = matchIdx >= 0 ? String(args[matchIdx + 1] ?? "*") : "*";
+        const regex = new RegExp(
+          `^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`,
+        );
+        const matched = Array.from(this.kv.keys()).filter((k) => regex.test(k));
+        return ["0", matched];
       }
       case "ZADD": {
         const key = String(args[0] ?? "");
@@ -483,15 +518,17 @@ class FakeUpstashInstance {
   }
 }
 
-async function withTriRedisMock<T>(
+async function withQuadRedisMock<T>(
   fn: (ctx: {
     public1Redis: FakeUpstashInstance;
     public2Redis: FakeUpstashInstance;
+    public3Redis: FakeUpstashInstance;
     internalRedis: FakeUpstashInstance;
   }) => Promise<T>,
 ): Promise<T> {
   const public1Redis = new FakeUpstashInstance();
   const public2Redis = new FakeUpstashInstance();
+  const public3Redis = new FakeUpstashInstance();
   const internalRedis = new FakeUpstashInstance();
   const prevFetch = globalThis.fetch;
 
@@ -507,6 +544,9 @@ async function withTriRedisMock<T>(
     } else if (url.startsWith(PUBLIC_2_URL)) {
       assert.equal(auth, `Bearer ${PUBLIC_2_TOKEN}`);
       target = public2Redis;
+    } else if (url.startsWith(PUBLIC_3_URL)) {
+      assert.equal(auth, `Bearer ${PUBLIC_3_TOKEN}`);
+      target = public3Redis;
     } else if (url.startsWith(INTERNAL_URL)) {
       assert.equal(auth, `Bearer ${INTERNAL_TOKEN}`);
       target = internalRedis;
@@ -537,7 +577,7 @@ async function withTriRedisMock<T>(
   }) as typeof globalThis.fetch;
 
   try {
-    return await fn({ public1Redis, public2Redis, internalRedis });
+    return await fn({ public1Redis, public2Redis, public3Redis, internalRedis });
   } finally {
     globalThis.fetch = prevFetch;
   }
@@ -572,6 +612,7 @@ function makeAnimeDetail(id: string): Anime {
   return {
     ...makeSlimAnime(id),
     duration: 24,
+    studios: [],
     nextAiringEpisode: null,
     relations: [],
     recommendations: [],
@@ -592,7 +633,7 @@ function makeSampleVisibilityContext(): SerializedPublicVisibilityContext {
   };
 }
 
-describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
+describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
   beforeEach(() => {
     resetRedisClientInstancesForTests();
     resetConventionalRedisCooldown();
@@ -605,69 +646,84 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
     resetCommentsPublicRedisCooldown();
   });
 
-  it("1. Inicializa clientes independentes para PUBLIC 1, PUBLIC 2 e INTERNAL e roteia PING para cada endpoint", async () => {
+  it("1. Inicializa clientes independentes para PUBLIC 1, PUBLIC 2, PUBLIC 3 e INTERNAL e roteia PING para cada endpoint", async () => {
     await withTempEnv(
       {
         UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
         UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
         UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
         UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
         UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
         UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
       },
       async () => {
         const p1 = getRedisPublicClient();
         const p2 = getRedisPublic2Client();
+        const p3 = getRedisPublic3Client();
         const intClient = getRedisInternalClient();
 
         assert.ok(p1);
         assert.ok(p2);
+        assert.ok(p3);
         assert.ok(intClient);
         assert.notEqual(p1, p2);
+        assert.notEqual(p1, p3);
+        assert.notEqual(p2, p3);
         assert.notEqual(p1, intClient);
         assert.notEqual(p2, intClient);
+        assert.notEqual(p3, intClient);
         assert.equal(getRedisClient(), p1);
         assert.equal(getRedisClientByRole("public"), p1);
         assert.equal(getRedisClientByRole("public_2"), p2);
+        assert.equal(getRedisClientByRole("public_3"), p3);
         assert.equal(getRedisClientByRole("internal"), intClient);
         assert.equal(requireRedisInternalClient(), intClient);
 
         assert.equal(getRedisPublicConfigStatus().configured, true);
         assert.equal(getRedisPublic2ConfigStatus().configured, true);
+        assert.equal(getRedisPublic3ConfigStatus().configured, true);
         assert.equal(getRedisInternalConfigStatus().configured, true);
 
-        await withTriRedisMock(async ({ public1Redis, public2Redis, internalRedis }) => {
-          const [h1, h2, hInt] = await Promise.all([
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
+          const [h1, h2, h3, hInt] = await Promise.all([
             pingRedisPublicHealth(),
             pingRedisPublic2Health(),
+            pingRedisPublic3Health(),
             pingRedisInternalHealth(),
           ]);
           assert.equal(h1.ok, true);
           assert.equal(h2.ok, true);
+          assert.equal(h3.ok, true);
           assert.equal(hInt.ok, true);
           assert.equal(public1Redis.calls.length, 1);
           assert.equal(public2Redis.calls.length, 1);
+          assert.equal(public3Redis.calls.length, 1);
           assert.equal(internalRedis.calls.length, 1);
           assert.equal(public1Redis.calls[0]?.cmd, "PING");
           assert.equal(public2Redis.calls[0]?.cmd, "PING");
+          assert.equal(public3Redis.calls[0]?.cmd, "PING");
           assert.equal(internalRedis.calls[0]?.cmd, "PING");
         });
       },
     );
   });
 
-  it("2. Prefixos do PUBLIC 1 (catálogo, busca, home, sitemap, locks/recuperação Turso) usam exclusivamente PUBLIC 1 sem vazar para PUBLIC 2 ou INTERNAL", async () => {
+  it("2. Prefixos do PUBLIC 1 (catálogo, busca, home, sitemap, locks/recuperação Turso) usam exclusivamente PUBLIC 1 sem vazar para PUBLIC 2, PUBLIC 3 ou INTERNAL", async () => {
     await withTempEnv(
       {
         UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
         UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
         UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
         UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
         UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
         UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
       },
       async () => {
-        await withTriRedisMock(async ({ public1Redis, public2Redis, internalRedis }) => {
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
           // Badges (SET, GET, DEL no PUBLIC 1)
           await setRedisCatalogBadges([{ key: "badge", value: "1" }]);
           assert.deepEqual(await getRedisCatalogBadges(), [{ key: "badge", value: "1" }]);
@@ -821,11 +877,14 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
           // Locks hikari:lock:turso-catalog-sync:* & Recuperação hikari:turso:sync:pending-recovery:*
           assert.equal(TURSO_SYNC_LOCK_KEY, "hikari:lock:turso-catalog-sync:v1");
           assert.equal(TURSO_SYNC_PENDING_RECOVERY_KEY, "hikari:turso:sync:pending-recovery:v1");
-          const recState = await markTursoSyncPendingRecovery(getRedisPublicClient(), {
-            trigger: "test",
-            reason: "split_validation",
-            animeIds: ["anilist-209502"],
-          });
+          const recState = await markTursoSyncPendingRecovery(
+            getRedisPublicClient() as unknown as Parameters<typeof markTursoSyncPendingRecovery>[0],
+            {
+              trigger: "test",
+              reason: "split_validation",
+              animeIds: ["anilist-209502"],
+            },
+          );
           assert.ok(recState);
           const readRec = await readTursoSyncPendingRecovery(undefined);
           assert.equal(readRec?.pending, true);
@@ -845,6 +904,11 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
             "PUBLIC 2 não deve receber operações destinadas ao PUBLIC 1",
           );
           assert.equal(
+            public3Redis.calls.length,
+            0,
+            "PUBLIC 3 não deve receber operações destinadas ao PUBLIC 1",
+          );
+          assert.equal(
             internalRedis.calls.length,
             0,
             "INTERNAL não deve receber operações destinadas ao PUBLIC 1",
@@ -861,11 +925,13 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
         UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
         UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
         UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
         UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
         UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
       },
       async () => {
-        await withTriRedisMock(async ({ public1Redis, public2Redis, internalRedis }) => {
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
           // 1) hikari:episodes:public:paginated:*
           const pagParams = { page: 1, pageSize: 24, animeId: "all", q: "" };
           const pagMiss = await getRedisPaginatedPublicEpisodesWithFence(pagParams);
@@ -1006,6 +1072,11 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
             "Operações dos 4 domínios do PUBLIC 2 não devem ir para PUBLIC 1",
           );
           assert.equal(
+            public3Redis.calls.length,
+            0,
+            "Operações dos 4 domínios do PUBLIC 2 não devem ir para PUBLIC 3",
+          );
+          assert.equal(
             internalRedis.calls.length,
             0,
             "Operações dos 4 domínios do PUBLIC 2 não devem ir para INTERNAL",
@@ -1020,18 +1091,215 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
     );
   });
 
-  it("4. Redis INTERNAL permanece integralmente preservado e isolado de PUBLIC 1 e PUBLIC 2", async () => {
+  it("4. Prefixos do PUBLIC 3 (calendário público, agenda e programação de episódios) usam exclusivamente PUBLIC 3 com GET/SET/DEL/TTL/locks/invalidações consistentes", async () => {
     await withTempEnv(
       {
         UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
         UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
         UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
         UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
         UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
         UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
       },
       async () => {
-        await withTriRedisMock(async ({ public1Redis, public2Redis, internalRedis }) => {
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
+          // 1) Programação semanal com fence + TTL + invalidação
+          const weekKey = "2026-W51";
+          const schedMiss = await getRedisCalendarScheduleWithFence(weekKey);
+          assert.equal(schedMiss.status, "miss");
+          assert.equal(
+            await setRedisCalendarScheduleWithFence(
+              weekKey,
+              { items: [{ id: "cal-week-1" }] },
+              schedMiss.gens!,
+            ),
+            "inserted",
+          );
+          assert.equal(
+            public3Redis.ttl.get(`hikari:calendar:week:v1:${weekKey}:v2`),
+            1800,
+          );
+          const schedHit = await getRedisCalendarScheduleWithFence<{ items: Array<{ id: string }> }>(weekKey);
+          assert.equal(schedHit.status, "hit");
+          assert.equal(schedHit.data?.items[0]?.id, "cal-week-1");
+
+          // 2) Programação de hoje com fence + TTL + invalidação
+          const dayKey = "2026-12-15";
+          const todayMiss = await getRedisCalendarTodayWithFence(dayKey);
+          assert.equal(todayMiss.status, "miss");
+          assert.equal(
+            await setRedisCalendarTodayWithFence(
+              dayKey,
+              { items: [{ id: "cal-today-1" }] },
+              todayMiss.gens!,
+            ),
+            "inserted",
+          );
+          assert.equal(
+            public3Redis.ttl.get(`hikari:calendar:today:v1:${dayKey}:v2`),
+            900,
+          );
+          const todayHit = await getRedisCalendarTodayWithFence<{ items: Array<{ id: string }> }>(dayKey);
+          assert.equal(todayHit.status, "hit");
+          assert.equal(todayHit.data?.items[0]?.id, "cal-today-1");
+
+          // 3) Helpers legados + leitura de geração do calendário
+          await setRedisCalendarSchedule("legacy-w51", { ok: true });
+          assert.deepEqual(await getRedisCalendarSchedule("legacy-w51"), { ok: true });
+          await setRedisCalendarToday("legacy-2026-12-15", { ok: true });
+          assert.deepEqual(await getRedisCalendarToday("legacy-2026-12-15"), { ok: true });
+          assert.equal(await getRedisCalendarGen(), "0");
+
+          // 4) Invalidação do calendário + fencing na mesma base PUBLIC 3
+          assert.equal((await invalidateRedisCalendar()).ok, true);
+          assert.equal(await getRedisCalendarGen(), "1");
+          assert.equal(
+            await setRedisCalendarScheduleWithFence(
+              weekKey,
+              { items: [{ id: "stale-week" }] },
+              schedMiss.gens!,
+            ),
+            "fenced",
+          );
+          assert.equal(
+            await setRedisCalendarTodayWithFence(
+              dayKey,
+              { items: [{ id: "stale-today" }] },
+              todayMiss.gens!,
+            ),
+            "fenced",
+          );
+
+          // 5) Calendário de notícias + lock convencional de agenda com clientRole: "public_3"
+          const newsCalKey = buildNewsCalendarRedisKey("2026-12");
+          const newsCalMiss = await getRedisConventionalEnvelopeWithFence<{ ok: boolean }>(
+            newsCalKey,
+            NEWS_CALENDAR_GEN_KEY,
+            (v): v is { ok: boolean } => Boolean(v && typeof v === "object"),
+            { clientRole: "public_3" },
+          );
+          assert.equal(newsCalMiss.status, "miss");
+          const newsLock = await acquireConventionalCacheLock(
+            "hikari:cache:lock:v1:calendar:news:2026-12",
+            NEWS_CALENDAR_GEN_KEY,
+            "tok-cal-news-1",
+            15,
+            { clientRole: "public_3" },
+          );
+          assert.equal(newsLock.acquired, true);
+          assert.equal(
+            await setRedisConventionalEnvelopeWithFence(
+              newsCalKey,
+              NEWS_CALENDAR_GEN_KEY,
+              { ok: true },
+              900,
+              newsLock.generations,
+              (v): v is { ok: boolean } => Boolean(v && typeof v === "object"),
+              { clientRole: "public_3" },
+            ),
+            "inserted",
+          );
+          assert.equal(
+            await releaseConventionalCacheLock(
+              "hikari:cache:lock:v1:calendar:news:2026-12",
+              "tok-cal-news-1",
+              { clientRole: "public_3" },
+            ),
+            "released",
+          );
+          assert.equal((await invalidateRedisNewsCalendar()).ok, true);
+          assert.equal(
+            public3Redis.kv.get(NEWS_CALENDAR_GEN_KEY),
+            "1",
+          );
+
+          assert.ok(public3Redis.calls.length > 0);
+          assert.equal(
+            public1Redis.calls.length,
+            0,
+            "Operações de calendário e agenda não devem tocar no PUBLIC 1",
+          );
+          assert.equal(
+            public2Redis.calls.length,
+            0,
+            "Operações de calendário e agenda não devem tocar no PUBLIC 2",
+          );
+          assert.equal(
+            internalRedis.calls.length,
+            0,
+            "Operações de calendário e agenda não devem tocar no INTERNAL",
+          );
+
+          // 6) Sincronização de calendário via runAdminCalendarSync:
+          //    calendário vai exclusivamente para PUBLIC 3, catálogo/home para PUBLIC 1 e detalhes para PUBLIC 2
+          const p3CallsBeforeSync = public3Redis.calls.length;
+          const sqlStub = { query: async () => [] } as unknown as Sql;
+          const syncRes = await runAdminCalendarSync({
+            mode: "schedule",
+            sql: sqlStub,
+            rateLimitDelayMs: 0,
+            retries: 1,
+            fetchImpl: (async () =>
+              new Response(
+                JSON.stringify({
+                  data: {
+                    Page: {
+                      pageInfo: { hasNextPage: false },
+                      airingSchedules: [],
+                    },
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              )) as typeof fetch,
+          });
+          assert.notEqual(syncRes.status, "skipped_locked");
+          assert.ok(public3Redis.calls.length > p3CallsBeforeSync);
+          assert.equal(
+            public3Redis.kv.has(`hikari:calendar:week:v1:${weekKey}:v2`),
+            false,
+            "runAdminCalendarSync deve limpar chaves de semana do calendário no PUBLIC 3 via SCAN/DEL",
+          );
+          assert.equal(
+            public3Redis.kv.has(`hikari:calendar:today:v1:${dayKey}:v2`),
+            false,
+            "runAdminCalendarSync deve limpar chaves de hoje do calendário no PUBLIC 3 via SCAN/DEL",
+          );
+          assert.equal(
+            public1Redis.touchedKeys().some((k) => k.startsWith("hikari:calendar:") || k.startsWith("calendar:")),
+            false,
+            "PUBLIC 1 não deve receber chaves de calendário durante runAdminCalendarSync",
+          );
+          assert.equal(
+            public2Redis.touchedKeys().some((k) => k.startsWith("hikari:calendar:") || k.startsWith("calendar:")),
+            false,
+            "PUBLIC 2 não deve receber chaves de calendário durante runAdminCalendarSync",
+          );
+          assert.equal(
+            internalRedis.calls.length,
+            0,
+            "runAdminCalendarSync não deve tocar no INTERNAL",
+          );
+        });
+      },
+    );
+  });
+
+  it("5. Redis INTERNAL permanece integralmente preservado e isolado de PUBLIC 1, PUBLIC 2 e PUBLIC 3", async () => {
+    await withTempEnv(
+      {
+        UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
+        UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
+        UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
+        UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
+      },
+      async () => {
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
           assert.equal(await setRedisTypingStatus("an-int", "ep-1", "u-1", true), true);
           const typing = await getRedisTypingStatus("an-int", "ep-1", "u-2");
           assert.equal(typing?.isTyping, true);
@@ -1072,12 +1340,13 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
           assert.ok(internalRedis.calls.length > 0);
           assert.equal(public1Redis.calls.length, 0);
           assert.equal(public2Redis.calls.length, 0);
+          assert.equal(public3Redis.calls.length, 0);
         });
       },
     );
   });
 
-  it("5. Ausência ou configuração parcial de PUBLIC 2 gera diagnóstico claro e fail-open seguro, sem fallback silencioso para PUBLIC 1 ou INTERNAL", async () => {
+  it("6. Ausência ou configuração parcial de PUBLIC 2 e PUBLIC 3 gera diagnóstico claro e fail-open seguro, sem fallback silencioso entre bases", async () => {
     const warnings: string[] = [];
     const origWarn = console.warn;
     console.warn = (...args: unknown[]) => {
@@ -1091,11 +1360,13 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
           UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
           UPSTASH_REDIS_REST_URL_PUBLIC_2: undefined,
           UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: undefined,
+          UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
           UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
           UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
         },
         async () => {
-          await withTriRedisMock(async ({ public1Redis, internalRedis }) => {
+          await withQuadRedisMock(async ({ public1Redis, public3Redis, internalRedis }) => {
             assert.equal(getRedisPublic2Client(), null);
 
             const status = getRedisPublic2ConfigStatus();
@@ -1115,7 +1386,7 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
             assert.equal(health.status, "unconfigured");
             assert.ok(health.error?.includes("UPSTASH_REDIS_REST_URL_PUBLIC_2"));
 
-            // Operações do PUBLIC 2 devem falhar-aberto sem chamar PUBLIC 1 ou INTERNAL
+            // Operações do PUBLIC 2 devem falhar-aberto sem chamar PUBLIC 1, PUBLIC 3 ou INTERNAL
             assert.equal(
               (await getRedisPaginatedPublicEpisodesWithFence({ page: 1, pageSize: 20 })).status,
               "unavailable",
@@ -1187,15 +1458,22 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
               "Ausência de PUBLIC 2 não pode fazer fallback silencioso para PUBLIC 1",
             );
             assert.equal(
+              public3Redis.calls.length,
+              0,
+              "Ausência de PUBLIC 2 não pode fazer fallback silencioso para PUBLIC 3",
+            );
+            assert.equal(
               internalRedis.calls.length,
               0,
               "Ausência de PUBLIC 2 não pode fazer fallback silencioso para INTERNAL",
             );
 
-            // PUBLIC 1 e INTERNAL seguem operacionais normalmente
+            // PUBLIC 1, PUBLIC 3 e INTERNAL seguem operacionais normalmente
             await setRedisCatalogBadges([{ key: "ok", value: "1" }]);
+            assert.equal((await invalidateRedisCalendar()).ok, true);
             assert.equal(await setRedisTypingStatus("an-1", "ep-1", "u-1", true), true);
             assert.equal(public1Redis.calls.length, 1);
+            assert.equal(public3Redis.calls.length, 1);
             assert.ok(internalRedis.calls.length > 0);
           });
 
@@ -1204,13 +1482,110 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
               (w) =>
                 w.includes("UPSTASH_REDIS_REST_URL_PUBLIC_2") &&
                 !w.includes(PUBLIC_1_TOKEN) &&
+                !w.includes(PUBLIC_3_TOKEN) &&
                 !w.includes(INTERNAL_TOKEN),
             ),
           );
         },
       );
 
-      // Configuração parcial de PUBLIC 2
+      // Ausência total de PUBLIC 3 (com PUBLIC 1, PUBLIC 2 e INTERNAL ativos)
+      resetRedisClientInstancesForTests();
+      await withTempEnv(
+        {
+          UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
+          UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
+          UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+          UPSTASH_REDIS_REST_URL_PUBLIC_3: undefined,
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: undefined,
+          UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
+          UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
+        },
+        async () => {
+          await withQuadRedisMock(async ({ public1Redis, public2Redis, internalRedis }) => {
+            assert.equal(getRedisPublic3Client(), null);
+
+            const status3 = getRedisPublic3ConfigStatus();
+            assert.equal(status3.role, "public_3");
+            assert.equal(status3.configured, false);
+            assert.equal(status3.partial, false);
+            assert.deepEqual(status3.missingVars, [
+              "UPSTASH_REDIS_REST_URL_PUBLIC_3",
+              "UPSTASH_REDIS_REST_TOKEN_PUBLIC_3",
+            ]);
+            assert.ok(status3.errorMessage?.includes("UPSTASH_REDIS_REST_URL_PUBLIC_3"));
+            assert.ok(status3.errorMessage?.includes("Fallback"));
+
+            const health3 = await pingRedisPublic3Health();
+            assert.equal(health3.configured, false);
+            assert.equal(health3.ok, false);
+            assert.equal(health3.status, "unconfigured");
+            assert.ok(health3.error?.includes("UPSTASH_REDIS_REST_URL_PUBLIC_3"));
+
+            // Operações do PUBLIC 3 devem falhar-aberto sem chamar PUBLIC 1, PUBLIC 2 ou INTERNAL
+            assert.equal(await getRedisCalendarGen(), "0");
+            assert.equal((await getRedisCalendarScheduleWithFence("2026-W51")).status, "unavailable");
+            assert.equal(
+              await setRedisCalendarScheduleWithFence("2026-W51", { ok: true }, ["0", "0", "0"]),
+              "unavailable",
+            );
+            assert.equal((await getRedisCalendarTodayWithFence("2026-12-15")).status, "unavailable");
+            assert.equal(
+              await setRedisCalendarTodayWithFence("2026-12-15", { ok: true }, ["0", "0", "0"]),
+              "unavailable",
+            );
+            assert.equal(await getRedisCalendarSchedule("2026-W51"), null);
+            await setRedisCalendarSchedule("2026-W51", { ok: true });
+            assert.equal(await getRedisCalendarToday("2026-12-15"), null);
+            await setRedisCalendarToday("2026-12-15", { ok: true });
+            assert.deepEqual(await invalidateRedisCalendar(), {
+              ok: true,
+              skipped: true,
+            });
+            assert.deepEqual(await invalidateRedisNewsCalendar(), {
+              ok: true,
+              skipped: true,
+            });
+
+            assert.equal(
+              public1Redis.calls.length,
+              0,
+              "Ausência de PUBLIC 3 não pode fazer fallback silencioso para PUBLIC 1",
+            );
+            assert.equal(
+              public2Redis.calls.length,
+              0,
+              "Ausência de PUBLIC 3 não pode fazer fallback silencioso para PUBLIC 2",
+            );
+            assert.equal(
+              internalRedis.calls.length,
+              0,
+              "Ausência de PUBLIC 3 não pode fazer fallback silencioso para INTERNAL",
+            );
+
+            // PUBLIC 1, PUBLIC 2 e INTERNAL continuam operacionais normalmente
+            await setRedisCatalogBadges([{ key: "ok", value: "1" }]);
+            assert.equal((await invalidateRedisPublicVisibility()).ok, true);
+            assert.equal(await setRedisTypingStatus("an-1", "ep-1", "u-1", true), true);
+            assert.equal(public1Redis.calls.length, 1);
+            assert.equal(public2Redis.calls.length, 1);
+            assert.ok(internalRedis.calls.length > 0);
+          });
+
+          assert.ok(
+            warnings.some(
+              (w) =>
+                w.includes("UPSTASH_REDIS_REST_URL_PUBLIC_3") &&
+                !w.includes(PUBLIC_1_TOKEN) &&
+                !w.includes(PUBLIC_2_TOKEN) &&
+                !w.includes(INTERNAL_TOKEN),
+            ),
+          );
+        },
+      );
+
+      // Configuração parcial de PUBLIC 2 e PUBLIC 3
       resetRedisClientInstancesForTests();
       await withTempEnv(
         {
@@ -1218,17 +1593,29 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
           UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
           UPSTASH_REDIS_REST_URL_PUBLIC_2: "https://partial-pub2.upstash.test",
           UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: undefined,
+          UPSTASH_REDIS_REST_URL_PUBLIC_3: "https://partial-pub3.upstash.test",
+          UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: undefined,
           UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
           UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
         },
         () => {
           assert.equal(getRedisPublic2Client({ silent: true }), null);
-          const partialStatus = getRedisPublic2ConfigStatus();
-          assert.equal(partialStatus.configured, false);
-          assert.equal(partialStatus.partial, true);
-          assert.deepEqual(partialStatus.missingVars, ["UPSTASH_REDIS_REST_TOKEN_PUBLIC_2"]);
+          const partialStatus2 = getRedisPublic2ConfigStatus();
+          assert.equal(partialStatus2.configured, false);
+          assert.equal(partialStatus2.partial, true);
+          assert.deepEqual(partialStatus2.missingVars, ["UPSTASH_REDIS_REST_TOKEN_PUBLIC_2"]);
           assert.equal(
-            partialStatus.errorMessage?.includes("https://partial-pub2.upstash.test"),
+            partialStatus2.errorMessage?.includes("https://partial-pub2.upstash.test"),
+            false,
+          );
+
+          assert.equal(getRedisPublic3Client({ silent: true }), null);
+          const partialStatus3 = getRedisPublic3ConfigStatus();
+          assert.equal(partialStatus3.configured, false);
+          assert.equal(partialStatus3.partial, true);
+          assert.deepEqual(partialStatus3.missingVars, ["UPSTASH_REDIS_REST_TOKEN_PUBLIC_3"]);
+          assert.equal(
+            partialStatus3.errorMessage?.includes("https://partial-pub3.upstash.test"),
             false,
           );
         },
@@ -1238,22 +1625,26 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / INTERNAL", () => {
     }
   });
 
-  it("6. sanitizeRedisErrorMessage redaciona URL e token de PUBLIC 2 além de PUBLIC 1 e INTERNAL", async () => {
+  it("7. sanitizeRedisErrorMessage redaciona URL e token de PUBLIC 1, PUBLIC 2, PUBLIC 3 e INTERNAL", async () => {
     await withTempEnv(
       {
         UPSTASH_REDIS_REST_URL: "https://pub1-leak.upstash.io",
         UPSTASH_REDIS_REST_TOKEN: "pub1_leak_secret_111",
         UPSTASH_REDIS_REST_URL_PUBLIC_2: "https://pub2-leak.upstash.io",
         UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: "pub2_leak_secret_222",
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: "https://pub3-leak.upstash.io",
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: "pub3_leak_secret_444",
         UPSTASH_REDIS_REST_URL_INTERNAL: "https://int-leak.upstash.io",
         UPSTASH_REDIS_REST_TOKEN_INTERNAL: "int_leak_secret_333",
       },
       () => {
         const sanitized = sanitizeRedisErrorMessage(
           new Error(
-            "Erro https://pub2-leak.upstash.io Bearer pub2_leak_secret_222 / https://pub1-leak.upstash.io token=pub1_leak_secret_111 / https://int-leak.upstash.io Bearer int_leak_secret_333",
+            "Erro https://pub3-leak.upstash.io Bearer pub3_leak_secret_444 / https://pub2-leak.upstash.io Bearer pub2_leak_secret_222 / https://pub1-leak.upstash.io token=pub1_leak_secret_111 / https://int-leak.upstash.io Bearer int_leak_secret_333",
           ),
         );
+        assert.equal(sanitized.errorMessage.includes("pub3-leak.upstash.io"), false);
+        assert.equal(sanitized.errorMessage.includes("pub3_leak_secret_444"), false);
         assert.equal(sanitized.errorMessage.includes("pub2-leak.upstash.io"), false);
         assert.equal(sanitized.errorMessage.includes("pub2_leak_secret_222"), false);
         assert.equal(sanitized.errorMessage.includes("pub1-leak.upstash.io"), false);

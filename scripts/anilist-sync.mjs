@@ -753,8 +753,16 @@ export async function runSync(options = {}) {
     timeBudgetMs !== null && Date.now() - runClockStart >= timeBudgetMs;
 
   const DATABASE_URL = process.env.DATABASE_URL;
-  const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL;
-  const UPSTASH_REDIS_REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
+  const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const UPSTASH_REDIS_REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const UPSTASH_REDIS_REST_URL_PUBLIC_2 =
+    process.env.UPSTASH_REDIS_REST_URL_PUBLIC_2?.trim();
+  const UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 =
+    process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_2?.trim();
+  const UPSTASH_REDIS_REST_URL_PUBLIC_3 =
+    process.env.UPSTASH_REDIS_REST_URL_PUBLIC_3?.trim();
+  const UPSTASH_REDIS_REST_TOKEN_PUBLIC_3 =
+    process.env.UPSTASH_REDIS_REST_TOKEN_PUBLIC_3?.trim();
 
   console.log("=======================================================");
   console.log("[anilist-sync] Importação Manual da AniList (Hikari)");
@@ -780,20 +788,65 @@ export async function runSync(options = {}) {
   let hasLock = false;
   let hasIncompleteSync = false;
   let pausedByTimeBudget = false;
-  let redis = options.redis ?? null;
+  const hasScopedRedisOverride =
+    options.redisPublic1 !== undefined ||
+    options.redisPublic2 !== undefined ||
+    options.redisPublic3 !== undefined;
 
-  if (!redis && !isTestRun && UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
-    try {
-      redis = new Redis({
-        url: UPSTASH_REDIS_REST_URL,
-        token: UPSTASH_REDIS_REST_TOKEN,
-      });
-      console.log("[anilist-sync] Upstash Redis conectado.");
-    } catch (e) {
-      console.warn(
-        "[anilist-sync] Aviso: Falha ao iniciar Redis:",
-        e?.message || e
-      );
+  let redisPublic1 = hasScopedRedisOverride
+    ? (options.redisPublic1 ?? null)
+    : (options.redis !== undefined ? options.redis : null);
+  let redisPublic2 = hasScopedRedisOverride
+    ? (options.redisPublic2 ?? null)
+    : (options.redis !== undefined ? options.redis : null);
+  let redisPublic3 = hasScopedRedisOverride
+    ? (options.redisPublic3 ?? null)
+    : (options.redis !== undefined ? options.redis : null);
+
+  if (!hasScopedRedisOverride && options.redis === undefined && !isTestRun) {
+    if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
+      try {
+        redisPublic1 = new Redis({
+          url: UPSTASH_REDIS_REST_URL,
+          token: UPSTASH_REDIS_REST_TOKEN,
+        });
+        console.log("[anilist-sync] Upstash Redis PUBLIC 1 conectado.");
+      } catch (e) {
+        console.warn(
+          "[anilist-sync] Aviso: Falha ao iniciar Redis PUBLIC 1:",
+          e?.message || e
+        );
+      }
+    }
+
+    if (UPSTASH_REDIS_REST_URL_PUBLIC_2 && UPSTASH_REDIS_REST_TOKEN_PUBLIC_2) {
+      try {
+        redisPublic2 = new Redis({
+          url: UPSTASH_REDIS_REST_URL_PUBLIC_2,
+          token: UPSTASH_REDIS_REST_TOKEN_PUBLIC_2,
+        });
+        console.log("[anilist-sync] Upstash Redis PUBLIC 2 conectado.");
+      } catch (e) {
+        console.warn(
+          "[anilist-sync] Aviso: Falha ao iniciar Redis PUBLIC 2:",
+          e?.message || e
+        );
+      }
+    }
+
+    if (UPSTASH_REDIS_REST_URL_PUBLIC_3 && UPSTASH_REDIS_REST_TOKEN_PUBLIC_3) {
+      try {
+        redisPublic3 = new Redis({
+          url: UPSTASH_REDIS_REST_URL_PUBLIC_3,
+          token: UPSTASH_REDIS_REST_TOKEN_PUBLIC_3,
+        });
+        console.log("[anilist-sync] Upstash Redis PUBLIC 3 conectado.");
+      } catch (e) {
+        console.warn(
+          "[anilist-sync] Aviso: Falha ao iniciar Redis PUBLIC 3:",
+          e?.message || e
+        );
+      }
     }
   } else if (isTestRun) {
     console.log(
@@ -2049,63 +2102,94 @@ export async function runSync(options = {}) {
       console.error("=======================================================\n");
     }
 
-    // 5. Invalidação seletiva no Upstash Redis (SCAN não-bloqueante + contadores atômicos, fail-open)
-    if (redis && !pausedByTimeBudget) {
+    // 5. Invalidação seletiva no Upstash Redis por base (PUBLIC 1 / PUBLIC 2 / PUBLIC 3, sem fallback entre bases)
+    if ((redisPublic1 || redisPublic2 || redisPublic3) && !pausedByTimeBudget) {
       console.log(
         "[anilist-sync] Invalidando caches seletivos no Upstash Redis via SCAN e contadores atômicos..."
       );
-      try {
-        await redis.incr("hikari:calendar:gen:v1");
-        await redis.incr("hikari:catalog:episodes:public:gen:v1");
-        await redis.incr("hikari:home:episodes:gen:v1");
-        await redis.incr("hikari:catalog:detail:gen:global:v1");
+      const CHUNK_DEL = 100;
 
-        const directKeys = [
-          "hikari:catalog:index:v1",
-          "hikari:catalog:badges:v1",
-          "hikari:home:episodes:v1",
-          "hikari:catalog:episodes:public:v1",
-        ];
-
-        // Invalidação seletiva por IDs tocados (consistente com fence global + id)
-        if (touchedAnimeIds.size > 0 && touchedAnimeIds.size <= 500) {
-          for (const id of touchedAnimeIds) {
-            await redis.incr(`hikari:catalog:detail:gen:id:v1:${id}`);
-            directKeys.push(`hikari:catalog:detail:v1:${id}`);
+      // PUBLIC 3: calendário público, agenda e programação de episódios
+      if (redisPublic3) {
+        try {
+          await redisPublic3.incr("hikari:calendar:gen:v1");
+          const calendarPatterns = [
+            "hikari:calendar:today:v1:*",
+            "hikari:calendar:week:v1:*",
+            "calendar:*",
+            "calendar:proxy:*",
+            "calendar:week:*",
+          ];
+          for (const pattern of calendarPatterns) {
+            await scanAndDeleteByPattern(redisPublic3, pattern);
           }
+        } catch (redisErr) {
+          console.warn(
+            "[anilist-sync] Aviso: Falha ao invalidar Redis PUBLIC 3 (calendário, fail-open preservado):",
+            redisErr?.message || redisErr
+          );
         }
-
-        const CHUNK_DEL = 100;
-        for (let i = 0; i < directKeys.length; i += CHUNK_DEL) {
-          await redis.del(...directKeys.slice(i, i + CHUNK_DEL));
-        }
-
-        const patternsToScan = [
-          "hikari:home:today-raw:v1:*",
-          "hikari:calendar:today:v1:*",
-          "hikari:calendar:week:v1:*",
-          "calendar:*",
-          "calendar:proxy:*",
-          "calendar:week:*",
-          "hikari:catalog:search:v1:*",
-          "hikari:catalog:detail:v1:*",
-          "hikari:home:catalog:v1:*",
-          "hikari:home:season:v1:*",
-        ];
-
-        for (const pattern of patternsToScan) {
-          await scanAndDeleteByPattern(redis, pattern);
-        }
-
-        console.log(
-          "[anilist-sync] Invalidação seletiva no Upstash Redis concluída via SCAN."
-        );
-      } catch (redisErr) {
-        console.warn(
-          "[anilist-sync] Aviso: Falha ao invalidar Redis (fail-open preservado):",
-          redisErr?.message || redisErr
-        );
       }
+
+      // PUBLIC 2: detalhes de animes
+      if (redisPublic2) {
+        try {
+          await redisPublic2.incr("hikari:catalog:detail:gen:global:v1");
+          const detailDirectKeys = [];
+          if (touchedAnimeIds.size > 0 && touchedAnimeIds.size <= 500) {
+            for (const id of touchedAnimeIds) {
+              await redisPublic2.incr(`hikari:catalog:detail:gen:id:v1:${id}`);
+              detailDirectKeys.push(`hikari:catalog:detail:v1:${id}`);
+            }
+          }
+          for (let i = 0; i < detailDirectKeys.length; i += CHUNK_DEL) {
+            await redisPublic2.del(...detailDirectKeys.slice(i, i + CHUNK_DEL));
+          }
+          await scanAndDeleteByPattern(redisPublic2, "hikari:catalog:detail:v1:*");
+        } catch (redisErr) {
+          console.warn(
+            "[anilist-sync] Aviso: Falha ao invalidar Redis PUBLIC 2 (detalhes, fail-open preservado):",
+            redisErr?.message || redisErr
+          );
+        }
+      }
+
+      // PUBLIC 1: catálogo, busca e Home
+      if (redisPublic1) {
+        try {
+          await redisPublic1.incr("hikari:catalog:episodes:public:gen:v1");
+          await redisPublic1.incr("hikari:home:episodes:gen:v1");
+
+          const public1DirectKeys = [
+            "hikari:catalog:index:v1",
+            "hikari:catalog:badges:v1",
+            "hikari:home:episodes:v1",
+            "hikari:catalog:episodes:public:v1",
+          ];
+          for (let i = 0; i < public1DirectKeys.length; i += CHUNK_DEL) {
+            await redisPublic1.del(...public1DirectKeys.slice(i, i + CHUNK_DEL));
+          }
+
+          const public1Patterns = [
+            "hikari:home:today-raw:v1:*",
+            "hikari:catalog:search:v1:*",
+            "hikari:home:catalog:v1:*",
+            "hikari:home:season:v1:*",
+          ];
+          for (const pattern of public1Patterns) {
+            await scanAndDeleteByPattern(redisPublic1, pattern);
+          }
+        } catch (redisErr) {
+          console.warn(
+            "[anilist-sync] Aviso: Falha ao invalidar Redis PUBLIC 1 (catálogo/home, fail-open preservado):",
+            redisErr?.message || redisErr
+          );
+        }
+      }
+
+      console.log(
+        "[anilist-sync] Invalidação seletiva no Upstash Redis concluída via SCAN."
+      );
     }
 
     if (pausedByTimeBudget && !hasIncompleteSync) {
