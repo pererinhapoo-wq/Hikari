@@ -5,6 +5,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Database,
+  FlaskConical,
   Layers,
   Loader2,
   RefreshCw,
@@ -12,17 +13,25 @@ import {
   Server,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Wrench,
   Zap,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { getBearerToken } from "@/lib/auth/client";
 import { usePublicSettings } from "@/lib/settings/use-public-settings";
+import {
+  CalendarDryRunPanel,
+  createInitialDryRunAccumulator,
+  mergeDryRunBatchReport,
+  type DryRunAccumulator,
+  type DryRunBatchResult,
+} from "@/components/admin/calendar-dry-run-panel";
 import {
   StudioLoadingState,
   StudioPageHeader,
@@ -96,6 +105,10 @@ function AdminMaintenancePage() {
 
   const [isClearingCache, setIsClearingCache] = useState<string | null>(null);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState<"schedule" | "full" | null>(null);
+  const [isSimulatingDryRun, setIsSimulatingDryRun] = useState(false);
+  const [dryRunSimulation, setDryRunSimulation] = useState<DryRunAccumulator | null>(null);
+  const [dryRunError, setDryRunError] = useState<string | null>(null);
+  const dryRunAbortRef = useRef<AbortController | null>(null);
   const [isPinging, setIsPinging] = useState(false);
   const [currentPing, setCurrentPing] = useState<number | null>(null);
 
@@ -139,6 +152,9 @@ function AdminMaintenancePage() {
 
   useEffect(() => {
     void fetchData();
+    return () => {
+      dryRunAbortRef.current?.abort();
+    };
   }, []);
 
   const handleSaveMaintenance = async () => {
@@ -315,6 +331,126 @@ function AdminMaintenancePage() {
       );
     } finally {
       setIsSyncingCalendar(null);
+    }
+  };
+
+  const handleStopDryRun = () => {
+    dryRunAbortRef.current?.abort();
+  };
+
+  const handleRunFullDryRun = async () => {
+    if (isSimulatingDryRun || isSyncingCalendar !== null) return;
+
+    const controller = new AbortController();
+    dryRunAbortRef.current = controller;
+    setIsSimulatingDryRun(true);
+    setDryRunError(null);
+    setDryRunSimulation(createInitialDryRunAccumulator());
+
+    const MAX_DRY_RUN_BATCHES = 100;
+    const seenCursors = new Set<string>();
+    let cursor: DryRunBatchResult["nextCursor"] = null;
+    let batchCount = 0;
+
+    try {
+      const token = getBearerToken();
+      while (batchCount < MAX_DRY_RUN_BATCHES) {
+        if (controller.signal.aborted) break;
+        batchCount += 1;
+
+        const res = await fetch("/api/admin/calendar-sync", {
+          method: "POST",
+          credentials: "include",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            mode: "full",
+            dryRun: true,
+            scheduleDaysForward: 90,
+            dryRunCursor: cursor,
+            timeBudgetMs: 18000,
+          }),
+        });
+
+        const resJson = (await res.json().catch(() => null)) as
+          | {
+              ok?: boolean;
+              error?: string;
+              message?: string;
+              result?: DryRunBatchResult;
+            }
+          | null;
+
+        if (!res.ok || !resJson?.result) {
+          throw new Error(
+            resJson?.error || "Falha ao executar simulação somente leitura da AniList.",
+          );
+        }
+
+        const batchResult = resJson.result;
+        setDryRunSimulation((prev) =>
+          mergeDryRunBatchReport(prev ?? createInitialDryRunAccumulator(), batchResult),
+        );
+
+        if (!batchResult.paused || !batchResult.nextCursor) {
+          toast.success(
+            resJson.message ||
+              "Simulação completa somente leitura concluída (nenhuma gravação realizada).",
+          );
+          break;
+        }
+
+        const nextKey = `${batchResult.nextCursor.stage}:${batchResult.nextCursor.seasonIndex}:${batchResult.nextCursor.page}`;
+        if (seenCursors.has(nextKey)) {
+          throw new Error(
+            `Cursor repetido detectado na simulação (${nextKey}). Execução interrompida com segurança.`,
+          );
+        }
+        seenCursors.add(nextKey);
+        cursor = batchResult.nextCursor;
+      }
+
+      if (batchCount >= MAX_DRY_RUN_BATCHES && cursor) {
+        toast.warning(
+          `Simulação atingiu o limite de ${MAX_DRY_RUN_BATCHES} lotes nesta sessão (zero gravações realizadas).`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setDryRunSimulation((prev) =>
+          prev
+            ? {
+                ...prev,
+                stoppedByUser: true,
+                finishedAtMs: Date.now(),
+              }
+            : prev,
+        );
+        toast.info("Simulação somente leitura interrompida pelo administrador.");
+      } else {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Erro inesperado ao simular sincronização AniList.";
+        setDryRunError(msg);
+        setDryRunSimulation((prev) =>
+          prev
+            ? {
+                ...prev,
+                finishedAtMs: Date.now(),
+              }
+            : prev,
+        );
+        toast.error(msg);
+      }
+    } finally {
+      if (dryRunAbortRef.current === controller) {
+        dryRunAbortRef.current = null;
+      }
+      setIsSimulatingDryRun(false);
     }
   };
 
@@ -609,10 +745,32 @@ function AdminMaintenancePage() {
             >
               <Link to="/admin/calendar">Recorrências Semanais</Link>
             </Button>
+            {isSimulatingDryRun ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleStopDryRun}
+                className="h-9 border-amber-500/40 bg-amber-500/15 px-3.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                <Square className="mr-1.5 size-3.5 fill-current" />
+                Parar Simulação
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleRunFullDryRun()}
+                disabled={isSyncingCalendar !== null}
+                className="h-9 border-sky-500/40 bg-sky-500/15 px-3.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+              >
+                <FlaskConical className="mr-1.5 size-3.5" />
+                Simular Full Dry-Run (Somente Leitura)
+              </Button>
+            )}
             <Button
               size="sm"
               onClick={() => void handleSyncCalendar("schedule")}
-              disabled={isSyncingCalendar !== null}
+              disabled={isSyncingCalendar !== null || isSimulatingDryRun}
               className="h-9 bg-violet-600 px-3.5 text-xs font-semibold text-white hover:bg-violet-500"
             >
               {isSyncingCalendar === "schedule" ? (
@@ -629,7 +787,7 @@ function AdminMaintenancePage() {
               variant="outline"
               size="sm"
               onClick={() => void handleSyncCalendar("full")}
-              disabled={isSyncingCalendar !== null}
+              disabled={isSyncingCalendar !== null || isSimulatingDryRun}
               className="h-9 border-[var(--studio-line)] bg-[var(--studio-panel-alt)] px-3.5 text-xs hover:bg-white/[0.08]"
             >
               {isSyncingCalendar === "full" ? (
@@ -681,6 +839,11 @@ function AdminMaintenancePage() {
                 : "amber",
             },
           ]}
+        />
+        <CalendarDryRunPanel
+          simulation={dryRunSimulation}
+          isRunning={isSimulatingDryRun}
+          errorMessage={dryRunError}
         />
       </StudioPanel>
 

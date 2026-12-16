@@ -3,13 +3,29 @@ import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { AdminGuardError, requireAdminUser } from "@/lib/auth/admin-guard";
 import {
+  createReadOnlySql,
   getCalendarSyncStatus,
+  ReadOnlyGuardError,
   runAdminCalendarSync,
+  sanitizeCalendarSyncErrorMessage,
 } from "@/lib/calendar-sync.server";
+import { getSql } from "@/lib/db";
+
+const dryRunCursorSchema = z.object({
+  mode: z.string().min(1).max(32),
+  stage: z.string().min(1).max(64),
+  page: z.number().int().min(1).max(5000),
+  seasonIndex: z.number().int().min(0).max(500),
+  startedAt: z.number().int().min(0),
+  updatedAt: z.number().int().min(0).optional(),
+});
 
 const syncRequestSchema = z.object({
   mode: z.enum(["schedule", "incremental", "full"]).default("schedule"),
   scheduleDaysForward: z.number().int().min(7).max(180).optional(),
+  dryRun: z.boolean().optional().default(false),
+  dryRunCursor: dryRunCursorSchema.nullable().optional(),
+  timeBudgetMs: z.number().int().min(5000).max(25000).optional(),
 });
 
 export const Route = createFileRoute("/api/admin/calendar-sync")({
@@ -36,7 +52,10 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
-          console.error("[api/admin/calendar-sync] Erro no GET:", err);
+          console.error(
+            "[api/admin/calendar-sync] Erro no GET:",
+            sanitizeCalendarSyncErrorMessage(err instanceof Error ? err.message : String(err)),
+          );
           return Response.json(
             { error: "Erro interno ao consultar status da sincronização do calendário." },
             { status: 500 },
@@ -71,11 +90,15 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
             );
           }
 
-          const { mode, scheduleDaysForward } = parsed.data;
+          const { mode, scheduleDaysForward, dryRun, dryRunCursor, timeBudgetMs } =
+            parsed.data;
+
           const result = await runAdminCalendarSync({
             mode,
+            dryRun,
+            dryRunCursor: dryRunCursor ?? null,
             scheduleDaysForward: scheduleDaysForward ?? 90,
-            timeBudgetMs: 25000,
+            timeBudgetMs: timeBudgetMs ?? (dryRun ? 18000 : 25000),
             request,
           });
 
@@ -91,17 +114,30 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
             );
           }
 
-          const status = await getCalendarSyncStatus();
+          const status = dryRun
+            ? await getCalendarSyncStatus({
+                sql: createReadOnlySql(await getSql()),
+              })
+            : await getCalendarSyncStatus();
+
+          let message: string;
+          if (dryRun) {
+            message = result.paused
+              ? `Simulação somente leitura pausada após orçamento do lote (${result.totalProcessed ?? 0} registros analisados, zero gravações realizadas).`
+              : `Simulação completa somente leitura concluída — nenhuma gravação foi realizada (${result.totalUpdated ?? 0} atualizações simuladas, ${result.totalInserted ?? 0} novos, ${result.importedSchedulesCount ?? 0} entradas de calendário).`;
+          } else {
+            message =
+              result.status === "paused_checkpoint"
+                ? `Sincronização avançou e salvou checkpoint (${result.importedSchedulesCount ?? 0} horários importados nesta etapa). Clique para retomar.`
+                : `Sincronização concluída (${result.importedSchedulesCount ?? 0} horários em catalog_airing_schedule, ${result.totalInserted ?? 0} animes inseridos, ${result.totalUpdated ?? 0} atualizados).`;
+          }
 
           return Response.json({
             ok: true,
             adminId,
             result,
             ...status,
-            message:
-              result.status === "paused_checkpoint"
-                ? `Sincronização avançou e salvou checkpoint (${result.importedSchedulesCount ?? 0} horários importados nesta etapa). Clique para retomar.`
-                : `Sincronização concluída (${result.importedSchedulesCount ?? 0} horários em catalog_airing_schedule, ${result.totalInserted ?? 0} animes inseridos, ${result.totalUpdated ?? 0} atualizados).`,
+            message,
           });
         } catch (err) {
           if (err instanceof CrossSiteRequestError) {
@@ -113,13 +149,18 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
-          console.error("[api/admin/calendar-sync] Erro no POST:", err);
+          if (err instanceof ReadOnlyGuardError) {
+            return Response.json({ error: err.message }, { status: err.status });
+          }
+          const safeMsg = sanitizeCalendarSyncErrorMessage(
+            err instanceof Error ? err.message : String(err),
+          );
+          console.error("[api/admin/calendar-sync] Erro no POST:", safeMsg);
           return Response.json(
             {
               error:
-                err instanceof Error
-                  ? err.message
-                  : "Erro interno ao executar sincronização do calendário.",
+                safeMsg ||
+                "Erro interno ao executar sincronização do calendário.",
             },
             { status: 500 },
           );

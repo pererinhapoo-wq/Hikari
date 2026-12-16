@@ -814,9 +814,29 @@ export async function fetchAniListWithRetry(
     retryAfterScaleMs = rateLimitDelayMs > 0 ? 1000 : 1,
     onRetry = null,
     onRequest = null,
+    onResponse = null,
   } = {}
 ) {
   let lastError = null;
+
+  const readRateLimitHeaders = (headers) => {
+    const getHeader = (name) => {
+      if (!headers) return null;
+      if (typeof headers.get === "function") return headers.get(name);
+      return headers[name] ?? headers[name.toLowerCase()] ?? null;
+    };
+    const parseNum = (val) => {
+      if (val === null || val === undefined || String(val).trim() === "") return null;
+      const n = Number(String(val).trim());
+      return Number.isFinite(n) ? n : null;
+    };
+    return {
+      limit: parseNum(getHeader("x-ratelimit-limit")),
+      remaining: parseNum(getHeader("x-ratelimit-remaining")),
+      reset: parseNum(getHeader("x-ratelimit-reset")),
+      retryAfter: getHeader("retry-after"),
+    };
+  };
 
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
@@ -835,6 +855,9 @@ export async function fetchAniListWithRetry(
         },
         body: JSON.stringify({ query, variables }),
       });
+
+      const rateInfo = readRateLimitHeaders(res.headers);
+      onResponse?.({ status: res.status, ...rateInfo });
 
       if (res.status === 429) {
         const progressiveMs = backoffBaseMs * Math.pow(2, attempt);
@@ -871,6 +894,7 @@ export async function fetchAniListWithRetry(
         if (!json.data) {
           throw new Error(`AniList GraphQL error: ${msg}`);
         }
+        onResponse?.({ status: res.status, ...rateInfo, graphqlWarning: msg });
         console.warn(`[anilist-sync] Aviso da API AniList: ${msg}`);
       }
 
@@ -995,6 +1019,9 @@ function resolveRequestedMode(args, options) {
 export async function runSync(options = {}) {
   const args = options.argv ?? process.argv.slice(2);
   const isTestRun = args.includes("--test");
+  const isDryRunFlag = options.dryRun === true || args.includes("--dry-run");
+  const isFullDryRun = isDryRunFlag && !isTestRun;
+  const isDryRun = isTestRun || isFullDryRun;
   const requestedMode = resolveRequestedMode(args, options);
 
   const limitArgIndex = args.findIndex((a) => a.startsWith("--limit="));
@@ -1041,7 +1068,7 @@ export async function runSync(options = {}) {
   console.log("=======================================================");
   console.log("[anilist-sync] Importação Manual da AniList (Hikari)");
   console.log(
-    `[anilist-sync] Execução: ${isTestRun ? "TESTE (DRY-RUN / SOMENTE LEITURA)" : "PRODUÇÃO"} | Fluxo solicitado: ${requestedMode || "padrão"}`
+    `[anilist-sync] Execução: ${isTestRun ? "TESTE (DRY-RUN / SOMENTE LEITURA)" : isFullDryRun ? "SIMULAÇÃO COMPLETA (FULL DRY-RUN / SOMENTE LEITURA)" : "PRODUÇÃO"} | Fluxo solicitado: ${requestedMode || "padrão"}`
   );
   if (isTestRun) {
     console.log(
@@ -1067,17 +1094,23 @@ export async function runSync(options = {}) {
     options.redisPublic2 !== undefined ||
     options.redisPublic3 !== undefined;
 
-  let redisPublic1 = hasScopedRedisOverride
-    ? (options.redisPublic1 ?? null)
-    : (options.redis !== undefined ? options.redis : null);
-  let redisPublic2 = hasScopedRedisOverride
-    ? (options.redisPublic2 ?? null)
-    : (options.redis !== undefined ? options.redis : null);
-  let redisPublic3 = hasScopedRedisOverride
-    ? (options.redisPublic3 ?? null)
-    : (options.redis !== undefined ? options.redis : null);
+  let redisPublic1 = isDryRun
+    ? null
+    : hasScopedRedisOverride
+      ? (options.redisPublic1 ?? null)
+      : (options.redis !== undefined ? options.redis : null);
+  let redisPublic2 = isDryRun
+    ? null
+    : hasScopedRedisOverride
+      ? (options.redisPublic2 ?? null)
+      : (options.redis !== undefined ? options.redis : null);
+  let redisPublic3 = isDryRun
+    ? null
+    : hasScopedRedisOverride
+      ? (options.redisPublic3 ?? null)
+      : (options.redis !== undefined ? options.redis : null);
 
-  if (!hasScopedRedisOverride && options.redis === undefined && !isTestRun) {
+  if (!hasScopedRedisOverride && options.redis === undefined && !isDryRun) {
     if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
       try {
         redisPublic1 = new Redis({
@@ -1122,7 +1155,10 @@ export async function runSync(options = {}) {
         );
       }
     }
-  } else if (isTestRun) {
+  } else if (isDryRun) {
+    redisPublic1 = null;
+    redisPublic2 = null;
+    redisPublic3 = null;
     console.log(
       "[anilist-sync] [DRY-RUN] Redis configurado em modo simulação (nenhuma chave será modificada)."
     );
@@ -1130,6 +1166,16 @@ export async function runSync(options = {}) {
 
   const touchedAnimeIds = new Set();
   let httpRequestsCount = 0;
+  const apiDiagnostics = {
+    rateLimitLimit: null,
+    rateLimitRemaining: null,
+    rateLimitReset: null,
+    rateLimitHits: 0,
+    retriesCount: 0,
+    graphqlWarnings: [],
+    limitWarnings: [],
+    errors: [],
+  };
 
   async function requestAniList(query, variables) {
     if (isTestRun && httpRequestsCount >= MAX_TEST_REQUESTS) {
@@ -1148,7 +1194,27 @@ export async function runSync(options = {}) {
           httpRequestsCount++;
         }
       },
-      onRetry: options.onRetry,
+      onResponse: (info) => {
+        if (info.limit !== null && info.limit !== undefined) {
+          apiDiagnostics.rateLimitLimit = info.limit;
+        }
+        if (info.remaining !== null && info.remaining !== undefined) {
+          apiDiagnostics.rateLimitRemaining = info.remaining;
+        }
+        if (info.reset !== null && info.reset !== undefined) {
+          apiDiagnostics.rateLimitReset = info.reset;
+        }
+        if (info.status === 429) {
+          apiDiagnostics.rateLimitHits++;
+        }
+        if (info.graphqlWarning && apiDiagnostics.graphqlWarnings.length < 50) {
+          apiDiagnostics.graphqlWarnings.push(info.graphqlWarning);
+        }
+      },
+      onRetry: (retryInfo) => {
+        apiDiagnostics.retriesCount++;
+        options.onRetry?.(retryInfo);
+      },
     });
   }
 
@@ -1168,7 +1234,7 @@ export async function runSync(options = {}) {
   }
 
   async function upsertAdminSetting(key, value) {
-    if (isTestRun) return;
+    if (isDryRun) return;
     const serialized = typeof value === "string" ? value : JSON.stringify(value);
     await client.query(
       `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
@@ -1180,26 +1246,28 @@ export async function runSync(options = {}) {
   }
 
   async function deleteAdminSetting(key) {
-    if (isTestRun) return;
+    if (isDryRun) return;
     await client.query(`DELETE FROM "admin_settings" WHERE "key" = $1;`, [key]);
   }
 
   try {
-    // 0. Concorrência: Advisory Lock exclusivo na mesma conexão/PoolClient
-    const lockRes = await client.query(
-      "SELECT pg_try_advisory_lock($1) AS locked;",
-      [ADVISORY_LOCK_ID]
-    );
-    hasLock = Boolean(lockRes.rows[0]?.locked);
-    if (!hasLock) {
-      console.log(
-        `[anilist-sync] Outro processo de importação já está em execução (advisory lock ${ADVISORY_LOCK_ID} ativo). Finalizando com segurança.`
+    // 0. Concorrência: Advisory Lock exclusivo na mesma conexão/PoolClient (dispensado no full dry-run)
+    if (!isFullDryRun) {
+      const lockRes = await client.query(
+        "SELECT pg_try_advisory_lock($1) AS locked;",
+        [ADVISORY_LOCK_ID]
       );
-      return { status: "skipped_locked" };
+      hasLock = Boolean(lockRes.rows[0]?.locked);
+      if (!hasLock) {
+        console.log(
+          `[anilist-sync] Outro processo de importação já está em execução (advisory lock ${ADVISORY_LOCK_ID} ativo). Finalizando com segurança.`
+        );
+        return { status: "skipped_locked" };
+      }
+      console.log(
+        `[anilist-sync] Advisory Lock ${ADVISORY_LOCK_ID} adquirido com sucesso.`
+      );
     }
-    console.log(
-      `[anilist-sync] Advisory Lock ${ADVISORY_LOCK_ID} adquirido com sucesso.`
-    );
 
     // 1. Verificar colunas e tabelas auxiliares disponíveis no Neon CORE
     let hasCatalogSchemaIntrospected = false;
@@ -1336,12 +1404,41 @@ export async function runSync(options = {}) {
       ambiguousContinuityCount: 0,
     };
 
-    function recordAmbiguousMatch(anilistId, reason, candidateIds = []) {
+    // Estruturas detalhadas para simulação dry-run (sem escrita)
+    const simulatedToUpdateMap = new Map();
+    const simulatedToInsertMap = new Map();
+    const simulatedIgnoredList = [];
+    const simulatedAmbiguousList = [];
+    const simulatedSeasonsMap = new Map();
+    const simulatedSchedulesMap = new Map();
+    let currentStageName = syncMode;
+    let latestDryRunCursor = null;
+    let currentPageExistingIds = [];
+
+    function resolveMediaDisplayName(media) {
+      return (
+        media?.title?.english?.trim() ||
+        media?.title?.romaji?.trim() ||
+        media?.title?.native?.trim() ||
+        `Anime ${media?.id ?? "?"}`
+      );
+    }
+
+    function recordAmbiguousMatch(anilistId, reason, candidateIds = [], mediaTitle = null) {
       if (ambiguousMatches.length < 50) {
         ambiguousMatches.push({
           anilistId,
           reason,
           candidateIds: candidateIds.slice(0, 10),
+        });
+      }
+      if (isDryRun) {
+        simulatedAmbiguousList.push({
+          anilistId,
+          title: mediaTitle || `Anime ${anilistId}`,
+          reason,
+          candidateIds: candidateIds.slice(0, 10),
+          stage: currentStageName,
         });
       }
       console.warn(
@@ -1650,7 +1747,12 @@ export async function runSync(options = {}) {
           selectCols
         );
         if (aliasLookup.ambiguous) {
-          recordAmbiguousMatch(anilistId, aliasLookup.reason, aliasLookup.candidateIds);
+          recordAmbiguousMatch(
+            anilistId,
+            aliasLookup.reason,
+            aliasLookup.candidateIds,
+            resolveMediaDisplayName(media)
+          );
           return null;
         }
         existingRow = aliasLookup.row;
@@ -1668,7 +1770,8 @@ export async function runSync(options = {}) {
           recordAmbiguousMatch(
             anilistId,
             "ambiguous_mal_id",
-            malMatches.map((r) => r.id)
+            malMatches.map((r) => r.id),
+            resolveMediaDisplayName(media)
           );
           return null;
         }
@@ -1684,7 +1787,12 @@ export async function runSync(options = {}) {
           selectCols
         );
         if (titleLookup.ambiguous) {
-          recordAmbiguousMatch(anilistId, titleLookup.reason, titleLookup.candidateIds);
+          recordAmbiguousMatch(
+            anilistId,
+            titleLookup.reason,
+            titleLookup.candidateIds,
+            resolveMediaDisplayName(media)
+          );
           return null;
         }
         existingRow = titleLookup.row;
@@ -1698,6 +1806,15 @@ export async function runSync(options = {}) {
         );
         if (archivedBlockingRow) {
           skippedArchivedCount++;
+          if (isDryRun) {
+            simulatedIgnoredList.push({
+              anilistId,
+              existingId: archivedBlockingRow.id,
+              title: resolveMediaDisplayName(media),
+              reason: "archived_row_preserved",
+              stage: currentStageName,
+            });
+          }
           console.log(
             `[anilist-sync] Registro arquivado preservado (${archivedBlockingRow.id}); inserção para anilist-${anilistId} ignorada.`
           );
@@ -1732,10 +1849,57 @@ export async function runSync(options = {}) {
         }
       }
 
-      if (isTestRun) {
+      if (isDryRun) {
         simulatedReadsCount++;
-        if (!existingRow) totalInserted++;
-        else totalUpdated++;
+        if (!existingRow) {
+          totalInserted++;
+          if (!simulatedToInsertMap.has(targetId)) {
+            simulatedToInsertMap.set(targetId, {
+              id: targetId,
+              anilistId,
+              malId: safeMalId,
+              title: resolved.title,
+              format: resolved.format,
+              year: resolved.year,
+              season: resolved.season,
+              status: resolved.status,
+              stage: currentStageName,
+            });
+          }
+        } else {
+          totalUpdated++;
+          currentPageExistingIds.push(targetId);
+          if (!simulatedToUpdateMap.has(targetId)) {
+            const manualFieldsPreserved = Array.isArray(existingRow.manual_fields)
+              ? [...existingRow.manual_fields]
+              : [];
+            const customCoverPreserved = Boolean(
+              existingRow.cover &&
+                isValidImageUrl(existingRow.cover) &&
+                !isRemoteDefaultCdn(existingRow.cover)
+            );
+            const customBannerPreserved = Boolean(
+              existingRow.banner &&
+                isValidImageUrl(existingRow.banner) &&
+                !isRemoteDefaultCdn(existingRow.banner)
+            );
+            simulatedToUpdateMap.set(targetId, {
+              id: targetId,
+              anilistId,
+              malId: safeMalId,
+              title: resolved.title,
+              format: resolved.format,
+              year: resolved.year,
+              stage: currentStageName,
+              manualFieldsPreserved,
+              customImagesPreserved: {
+                cover: customCoverPreserved,
+                banner: customBannerPreserved,
+              },
+              hasExistingSeason: null,
+            });
+          }
+        }
         touchedAnimeIds.add(targetId);
         touchedAnimeIds.add(String(anilistId));
         return targetId;
@@ -1926,9 +2090,34 @@ export async function runSync(options = {}) {
     }
 
     async function upsertScheduleEntry(item, internalId) {
-      if (!internalId) return;
-      if (isTestRun) {
+      if (!internalId) {
+        if (isDryRun && item?.media?.id) {
+          simulatedIgnoredList.push({
+            anilistId: item.media.id,
+            existingId: null,
+            title: resolveMediaDisplayName(item.media),
+            reason: "schedule_skipped_target_unresolved",
+            stage: "schedule",
+          });
+        }
+        return;
+      }
+      if (isDryRun) {
         importedSchedulesCount++;
+        const epNumber = item.episode;
+        const anilistId = item.media.id;
+        const airingDate = new Date(item.airingAt * 1000).toISOString();
+        const schedId = `sched-${anilistId}-${epNumber}`;
+        if (!simulatedSchedulesMap.has(schedId)) {
+          simulatedSchedulesMap.set(schedId, {
+            id: schedId,
+            anilistId,
+            animeId: internalId,
+            title: resolveMediaDisplayName(item.media),
+            episode: epNumber,
+            airingAt: airingDate,
+          });
+        }
         return;
       }
       const epNumber = item.episode;
@@ -2141,30 +2330,88 @@ export async function runSync(options = {}) {
               ? INITIAL_STAGES
               : INCREMENTAL_STAGES;
 
-    const activeCheckpointValid =
-      savedCheckpoint &&
-      savedCheckpoint.mode === syncMode &&
-      stageList.includes(savedCheckpoint.stage);
+    const externalDryRunCursor =
+      isFullDryRun &&
+      options.dryRunCursor &&
+      typeof options.dryRunCursor === "object" &&
+      !Array.isArray(options.dryRunCursor)
+        ? options.dryRunCursor
+        : null;
+    const effectiveCheckpoint = isFullDryRun ? externalDryRunCursor : savedCheckpoint;
 
-    const resumeStage = activeCheckpointValid ? savedCheckpoint.stage : stageList[0];
+    const activeCheckpointValid =
+      effectiveCheckpoint &&
+      (!effectiveCheckpoint.mode || effectiveCheckpoint.mode === syncMode) &&
+      stageList.includes(effectiveCheckpoint.stage);
+
+    const resumeStage = activeCheckpointValid ? effectiveCheckpoint.stage : stageList[0];
     const resumeStageIdx = Math.max(0, stageList.indexOf(resumeStage));
     const resumePage = activeCheckpointValid
-      ? Math.max(1, Number(savedCheckpoint.page) || 1)
+      ? Math.max(1, Number(effectiveCheckpoint.page) || 1)
       : 1;
     const resumeSeasonIndex = activeCheckpointValid
-      ? Math.max(0, Number(savedCheckpoint.seasonIndex) || 0)
+      ? Math.max(0, Number(effectiveCheckpoint.seasonIndex) || 0)
       : 0;
     const floorTimestamp =
       activeCheckpointValid &&
-      Number.isFinite(Number(savedCheckpoint.startedAt)) &&
-      Number(savedCheckpoint.startedAt) > 0
-        ? Math.floor(Number(savedCheckpoint.startedAt))
+      Number.isFinite(Number(effectiveCheckpoint.startedAt)) &&
+      Number(effectiveCheckpoint.startedAt) > 0
+        ? Math.floor(Number(effectiveCheckpoint.startedAt))
         : runStartTime;
 
     if (activeCheckpointValid) {
       console.log(
-        `[anilist-sync] Retomando execução anterior a partir da etapa '${resumeStage}' (página ${resumePage}, temporadaIdx ${resumeSeasonIndex}).`
+        `[anilist-sync] Retomando ${isFullDryRun ? "simulação" : "execução anterior"} a partir da etapa '${resumeStage}' (página ${resumePage}, temporadaIdx ${resumeSeasonIndex}).`
       );
+    }
+
+    async function saveCheckpointOrCursor(cp) {
+      if (isFullDryRun) {
+        latestDryRunCursor = cp;
+        return;
+      }
+      await upsertAdminSetting("anilist_sync_checkpoint", cp);
+    }
+
+    async function syncExistingSeasonsForPage() {
+      if (!isDryRun || currentPageExistingIds.length === 0) {
+        currentPageExistingIds = [];
+        return;
+      }
+      const uniqueIds = Array.from(new Set(currentPageExistingIds));
+      currentPageExistingIds = [];
+      try {
+        const seasExistRes = await client.query(
+          `SELECT DISTINCT "animeId" FROM "catalog_season" WHERE "animeId" = ANY($1::text[]);`,
+          [uniqueIds]
+        );
+        const existingSet = new Set((seasExistRes.rows || []).map((r) => r.animeId));
+        for (const id of uniqueIds) {
+          const entry = simulatedToUpdateMap.get(id);
+          if (entry) {
+            entry.hasExistingSeason = existingSet.has(id);
+          }
+        }
+      } catch {
+        // Ignore if catalog_season table is unavailable in simplified test DB
+      }
+    }
+
+    function recordApiError(stage, info = {}) {
+      const msg = String(info.message || "Erro desconhecido na API AniList")
+        .replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "[REDACTED_DB_URL]")
+        .replace(/rediss?:\/\/[^\s]+/gi, "[REDACTED_REDIS_URL]")
+        .slice(0, 300);
+      if (apiDiagnostics.errors.length < 100) {
+        apiDiagnostics.errors.push({
+          stage,
+          ...(info.page !== undefined ? { page: info.page } : {}),
+          ...(info.season !== undefined ? { season: info.season } : {}),
+          status: info.status ?? null,
+          message: msg,
+          at: new Date().toISOString(),
+        });
+      }
     }
 
     async function reportProgress(stage, page, seasonIndex = 0) {
@@ -2198,6 +2445,7 @@ export async function runSync(options = {}) {
       useCutoff = false,
       strictPagination = false,
     }) {
+      currentStageName = stageName;
       const hadIncompleteBeforeStage = hasIncompleteSync;
       console.log(
         `[anilist-sync] Etapa '${stageName}' (sort: ${sort.join(",")}, startPage: ${startPage}, maxPages: ${maxPages}${useCutoff ? `, cutoffSec: ${cutoffSec}` : ""})...`
@@ -2206,18 +2454,38 @@ export async function runSync(options = {}) {
       let pagesProcessed = 0;
       let hasNextPage = true;
       let reachedCutoff = false;
+      const absMaxPage = isFullDryRun && !strictPagination ? maxPages : Infinity;
 
-      while (hasNextPage && pagesProcessed < maxPages) {
-        const data = await requestAniList(query, {
-          page,
-          perPage,
-          sort,
-        });
+      while (hasNextPage && pagesProcessed < maxPages && page <= absMaxPage) {
+        let data;
+        try {
+          data = await requestAniList(query, {
+            page,
+            perPage,
+            sort,
+          });
+        } catch (reqErr) {
+          if (!isFullDryRun) throw reqErr;
+          const statusMatch = String(reqErr?.message || "").match(/HTTP error (\d{3})/);
+          recordApiError(stageName, {
+            page,
+            status: statusMatch ? Number(statusMatch[1]) : null,
+            message: reqErr?.message || String(reqErr),
+          });
+          hasIncompleteSync = true;
+          hasNextPage = false;
+          break;
+        }
         const pageData = data?.Page;
         if (!pageData || !Array.isArray(pageData.media)) {
-          throw new Error(
+          const invalidErr = new Error(
             `Resposta inválida da AniList na etapa '${stageName}' (página ${page}).`
           );
+          if (!isFullDryRun) throw invalidErr;
+          recordApiError(stageName, { page, message: invalidErr.message });
+          hasIncompleteSync = true;
+          hasNextPage = false;
+          break;
         }
 
         if (pageData.media.length === 0) {
@@ -2227,7 +2495,9 @@ export async function runSync(options = {}) {
 
         const hitLimitParam = () => limitParam !== null && totalProcessed >= limitParam;
 
-        await client.query("BEGIN");
+        if (!isDryRun) {
+          await client.query("BEGIN");
+        }
         try {
           for (const media of pageData.media) {
             if (
@@ -2244,20 +2514,23 @@ export async function runSync(options = {}) {
             await upsertAnime(media);
           }
 
+          await syncExistingSeasonsForPage();
+
           hasNextPage = reachedCutoff
             ? false
             : Boolean(pageData.pageInfo?.hasNextPage);
 
           const reachedLimitNow = hitLimitParam();
+          const hasRemainingPagesInStage =
+            strictPagination || (pagesProcessed + 1 < maxPages && page < absMaxPage);
           const shouldSaveNextPageCheckpoint =
-            !hadIncompleteBeforeStage &&
-            !hasIncompleteSync &&
+            (isFullDryRun || (!hadIncompleteBeforeStage && !hasIncompleteSync)) &&
             hasNextPage &&
             !reachedLimitNow &&
-            (strictPagination || pagesProcessed + 1 < maxPages);
+            hasRemainingPagesInStage;
 
           if (shouldSaveNextPageCheckpoint) {
-            await upsertAdminSetting("anilist_sync_checkpoint", {
+            await saveCheckpointOrCursor({
               mode: syncMode,
               stage: stageName,
               page: page + 1,
@@ -2267,9 +2540,13 @@ export async function runSync(options = {}) {
             });
           }
 
-          await client.query("COMMIT");
+          if (!isDryRun) {
+            await client.query("COMMIT");
+          }
         } catch (txErr) {
-          await client.query("ROLLBACK").catch(() => {});
+          if (!isDryRun) {
+            await client.query("ROLLBACK").catch(() => {});
+          }
           throw txErr;
         }
 
@@ -2279,7 +2556,7 @@ export async function runSync(options = {}) {
         if (reachedCutoff || hitLimitParam()) {
           break;
         }
-        if (hasNextPage && pagesProcessed < maxPages && isTimeBudgetExceeded()) {
+        if (hasNextPage && pagesProcessed < maxPages && page < absMaxPage && isTimeBudgetExceeded()) {
           pausedByTimeBudget = true;
           break;
         }
@@ -2288,21 +2565,25 @@ export async function runSync(options = {}) {
 
       if (
         !pausedByTimeBudget &&
-        strictPagination &&
         hasNextPage &&
-        !(limitParam && totalProcessed >= limitParam)
+        !(limitParam && totalProcessed >= limitParam) &&
+        (strictPagination || (isFullDryRun && page > absMaxPage))
       ) {
-        console.error(
-          `[anilist-sync] ERRO: Limite de ${maxPages} páginas atingido em '${stageName}' com hasNextPage ainda verdadeiro.`
-        );
-        hasIncompleteSync = true;
+        const msg = `Limite de ${maxPages} páginas atingido na etapa '${stageName}' com hasNextPage ainda verdadeiro.`;
+        if (strictPagination) {
+          console.error(`[anilist-sync] ERRO: ${msg}`);
+          hasIncompleteSync = true;
+        }
+        if (isFullDryRun && apiDiagnostics.limitWarnings.length < 50) {
+          apiDiagnostics.limitWarnings.push(msg);
+        }
       }
 
-      // Avança checkpoint para a próxima etapa somente se nenhuma etapa marcou execução incompleta
-      if (!pausedByTimeBudget && !hadIncompleteBeforeStage && !hasIncompleteSync) {
+      // Avança checkpoint/cursor para a próxima etapa somente se nenhuma etapa marcou execução incompleta (ou sempre no full dry-run)
+      if (!pausedByTimeBudget && (isFullDryRun || (!hadIncompleteBeforeStage && !hasIncompleteSync))) {
         const nextStageIdx = stageList.indexOf(stageName) + 1;
         if (nextStageIdx < stageList.length) {
-          await upsertAdminSetting("anilist_sync_checkpoint", {
+          await saveCheckpointOrCursor({
             mode: syncMode,
             stage: stageList[nextStageIdx],
             page: 1,
@@ -2313,6 +2594,8 @@ export async function runSync(options = {}) {
           if (isTimeBudgetExceeded()) {
             pausedByTimeBudget = true;
           }
+        } else if (isFullDryRun) {
+          latestDryRunCursor = null;
         }
       }
     }
@@ -2327,6 +2610,7 @@ export async function runSync(options = {}) {
       perPage = 50,
       maxSeasonPages = 25,
     }) {
+      currentStageName = stageName;
       const hadIncompleteBeforeStage = hasIncompleteSync;
       console.log(
         `[anilist-sync] Etapa '${stageName}' (iniciando em índice ${startSeasonIndex}/${seasonCombos.length}, página ${startPage})...`
@@ -2335,12 +2619,23 @@ export async function runSync(options = {}) {
 
       for (let idx = startSeasonIndex; idx < seasonCombos.length; idx++) {
         const { season: seas, year: yr } = seasonCombos[idx];
+        const seasonKey = `${seas}-${yr}`;
+        if (isDryRun && !simulatedSeasonsMap.has(seasonKey)) {
+          simulatedSeasonsMap.set(seasonKey, {
+            season: seas,
+            year: yr,
+            pagesFetched: 0,
+            mediaCount: 0,
+            hasNextPage: false,
+          });
+        }
         let seasonPage = idx === startSeasonIndex ? startPage : 1;
         let seasonPagesProcessed = 0;
         let seasonHasNext = true;
+        const absMaxSeasonPage = isFullDryRun ? maxSeasonPages : Infinity;
 
         try {
-          while (seasonHasNext && seasonPagesProcessed < maxSeasonPages) {
+          while (seasonHasNext && seasonPagesProcessed < maxSeasonPages && seasonPage <= absMaxSeasonPage) {
             const seasData = await requestAniList(SEASON_QUERY, {
               season: seas,
               year: yr,
@@ -2359,19 +2654,36 @@ export async function runSync(options = {}) {
               break;
             }
 
-            await client.query("BEGIN");
+            if (isDryRun) {
+              const sEntry = simulatedSeasonsMap.get(seasonKey);
+              if (sEntry) {
+                sEntry.pagesFetched += 1;
+                sEntry.mediaCount += sPage.media.length;
+                sEntry.hasNextPage = Boolean(sPage.pageInfo?.hasNextPage);
+              }
+            }
+
+            if (!isDryRun) {
+              await client.query("BEGIN");
+            }
             try {
               for (const media of sPage.media) {
+                if (isFullDryRun) totalProcessed++;
                 await upsertAnime(media);
               }
+              await syncExistingSeasonsForPage();
               seasonHasNext = Boolean(sPage.pageInfo?.hasNextPage);
               if (
-                !hadIncompleteBeforeStage &&
-                !hasIncompleteSync &&
-                !firstFailureCheckpoint &&
-                seasonHasNext
+                (isFullDryRun ||
+                  (!hadIncompleteBeforeStage &&
+                    !hasIncompleteSync &&
+                    !firstFailureCheckpoint)) &&
+                seasonHasNext &&
+                (!isFullDryRun ||
+                  (seasonPagesProcessed + 1 < maxSeasonPages &&
+                    seasonPage < absMaxSeasonPage))
               ) {
-                await upsertAdminSetting("anilist_sync_checkpoint", {
+                await saveCheckpointOrCursor({
                   mode: syncMode,
                   stage: stageName,
                   page: seasonPage + 1,
@@ -2380,9 +2692,13 @@ export async function runSync(options = {}) {
                   updatedAt: Date.now(),
                 });
               }
-              await client.query("COMMIT");
+              if (!isDryRun) {
+                await client.query("COMMIT");
+              }
             } catch (seasTxErr) {
-              await client.query("ROLLBACK").catch(() => {});
+              if (!isDryRun) {
+                await client.query("ROLLBACK").catch(() => {});
+              }
               throw seasTxErr;
             }
 
@@ -2391,10 +2707,10 @@ export async function runSync(options = {}) {
             await reportProgress(stageName, seasonPage - 1, idx);
 
             if (
-              !hasIncompleteSync &&
-              !firstFailureCheckpoint &&
+              (isFullDryRun || (!hasIncompleteSync && !firstFailureCheckpoint)) &&
               seasonHasNext &&
               seasonPagesProcessed < maxSeasonPages &&
+              seasonPage <= absMaxSeasonPage &&
               isTimeBudgetExceeded()
             ) {
               pausedByTimeBudget = true;
@@ -2407,9 +2723,11 @@ export async function runSync(options = {}) {
           }
 
           if (seasonHasNext) {
-            console.error(
-              `[anilist-sync] ERRO: Limite de ${maxSeasonPages} páginas atingido na temporada ${seas} ${yr} com hasNextPage ainda verdadeiro.`
-            );
+            const msg = `Limite de ${maxSeasonPages} páginas atingido na temporada ${seas} ${yr} com hasNextPage ainda verdadeiro.`;
+            console.error(`[anilist-sync] ERRO: ${msg}`);
+            if (isFullDryRun && apiDiagnostics.limitWarnings.length < 50) {
+              apiDiagnostics.limitWarnings.push(msg);
+            }
             hasIncompleteSync = true;
             if (!firstFailureCheckpoint) {
               firstFailureCheckpoint = {
@@ -2418,13 +2736,28 @@ export async function runSync(options = {}) {
                 page: seasonPage,
               };
             }
+            if (isFullDryRun && idx + 1 < seasonCombos.length) {
+              await saveCheckpointOrCursor({
+                mode: syncMode,
+                stage: stageName,
+                page: 1,
+                seasonIndex: idx + 1,
+                startedAt: floorTimestamp,
+                updatedAt: Date.now(),
+              });
+              if (isTimeBudgetExceeded()) {
+                pausedByTimeBudget = true;
+                break;
+              }
+            }
           } else if (
-            !hadIncompleteBeforeStage &&
-            !hasIncompleteSync &&
-            !firstFailureCheckpoint &&
+            (isFullDryRun ||
+              (!hadIncompleteBeforeStage &&
+                !hasIncompleteSync &&
+                !firstFailureCheckpoint)) &&
             idx + 1 < seasonCombos.length
           ) {
-            await upsertAdminSetting("anilist_sync_checkpoint", {
+            await saveCheckpointOrCursor({
               mode: syncMode,
               stage: stageName,
               page: 1,
@@ -2442,6 +2775,15 @@ export async function runSync(options = {}) {
             `[anilist-sync] ERRO na importação da temporada ${seas} ${yr}:`,
             seasErr?.message || seasErr
           );
+          if (isFullDryRun) {
+            const statusMatch = String(seasErr?.message || "").match(/HTTP error (\d{3})/);
+            recordApiError(stageName, {
+              season: seasonKey,
+              page: seasonPage,
+              status: statusMatch ? Number(statusMatch[1]) : null,
+              message: seasErr?.message || String(seasErr),
+            });
+          }
           hasIncompleteSync = true;
           if (!firstFailureCheckpoint) {
             firstFailureCheckpoint = {
@@ -2453,9 +2795,9 @@ export async function runSync(options = {}) {
         }
       }
 
-      if (!hadIncompleteBeforeStage && !pausedByTimeBudget) {
-        if (firstFailureCheckpoint) {
-          await upsertAdminSetting("anilist_sync_checkpoint", {
+      if ((isFullDryRun || !hadIncompleteBeforeStage) && !pausedByTimeBudget) {
+        if (firstFailureCheckpoint && !isFullDryRun) {
+          await saveCheckpointOrCursor({
             mode: syncMode,
             stage: stageName,
             page: firstFailureCheckpoint.page,
@@ -2463,10 +2805,10 @@ export async function runSync(options = {}) {
             startedAt: floorTimestamp,
             updatedAt: Date.now(),
           });
-        } else if (!hasIncompleteSync) {
+        } else if (!hasIncompleteSync || isFullDryRun) {
           const nextStageIdx = stageList.indexOf(stageName) + 1;
           if (nextStageIdx < stageList.length) {
-            await upsertAdminSetting("anilist_sync_checkpoint", {
+            await saveCheckpointOrCursor({
               mode: syncMode,
               stage: stageList[nextStageIdx],
               page: 1,
@@ -2477,6 +2819,8 @@ export async function runSync(options = {}) {
             if (isTimeBudgetExceeded()) {
               pausedByTimeBudget = true;
             }
+          } else if (isFullDryRun) {
+            latestDryRunCursor = null;
           }
         }
       }
@@ -2486,6 +2830,7 @@ export async function runSync(options = {}) {
      * Executa importação completa de Airing Schedules (horizonte configurável, padrão 90 dias) para catalog_airing_schedule.
      */
     async function runScheduleStage({ startPage = 1, maxSchedulePages = 30 }) {
+      currentStageName = "schedule";
       const hadIncompleteBeforeStage = hasIncompleteSync;
       console.log(
         `[anilist-sync] Etapa 'schedule' (janela de -1 a +${scheduleDaysForward} dias UTC, iniciando página ${startPage})...`
@@ -2496,9 +2841,10 @@ export async function runSync(options = {}) {
       let schedulePage = startPage;
       let schedulePagesProcessed = 0;
       let scheduleHasNext = true;
+      const absMaxSchedulePage = isFullDryRun ? maxSchedulePages : Infinity;
 
       try {
-        while (scheduleHasNext && schedulePagesProcessed < maxSchedulePages) {
+        while (scheduleHasNext && schedulePagesProcessed < maxSchedulePages && schedulePage <= absMaxSchedulePage) {
           const schedData = await requestAniList(AIRING_SCHEDULE_QUERY, {
             start: startSec,
             end: endSec,
@@ -2517,16 +2863,26 @@ export async function runSync(options = {}) {
             break;
           }
 
-          await client.query("BEGIN");
+          if (!isDryRun) {
+            await client.query("BEGIN");
+          }
           try {
             for (const item of sPage.airingSchedules) {
               if (!item.media || !item.airingAt || !item.episode) continue;
+              if (isFullDryRun) totalProcessed++;
               const internalId = await upsertAnime(item.media);
               await upsertScheduleEntry(item, internalId);
             }
+            await syncExistingSeasonsForPage();
             scheduleHasNext = Boolean(sPage.pageInfo?.hasNextPage);
-            if (!hadIncompleteBeforeStage && !hasIncompleteSync && scheduleHasNext) {
-              await upsertAdminSetting("anilist_sync_checkpoint", {
+            if (
+              (isFullDryRun || (!hadIncompleteBeforeStage && !hasIncompleteSync)) &&
+              scheduleHasNext &&
+              (!isFullDryRun ||
+                (schedulePagesProcessed + 1 < maxSchedulePages &&
+                  schedulePage < absMaxSchedulePage))
+            ) {
+              await saveCheckpointOrCursor({
                 mode: syncMode,
                 stage: "schedule",
                 page: schedulePage + 1,
@@ -2535,9 +2891,13 @@ export async function runSync(options = {}) {
                 updatedAt: Date.now(),
               });
             }
-            await client.query("COMMIT");
+            if (!isDryRun) {
+              await client.query("COMMIT");
+            }
           } catch (schedTxErr) {
-            await client.query("ROLLBACK").catch(() => {});
+            if (!isDryRun) {
+              await client.query("ROLLBACK").catch(() => {});
+            }
             throw schedTxErr;
           }
 
@@ -2548,6 +2908,7 @@ export async function runSync(options = {}) {
           if (
             scheduleHasNext &&
             schedulePagesProcessed < maxSchedulePages &&
+            schedulePage <= absMaxSchedulePage &&
             isTimeBudgetExceeded()
           ) {
             pausedByTimeBudget = true;
@@ -2556,16 +2917,28 @@ export async function runSync(options = {}) {
         }
 
         if (!pausedByTimeBudget && scheduleHasNext) {
-          console.error(
-            `[anilist-sync] ERRO: Limite de ${maxSchedulePages} páginas atingido no calendário com hasNextPage ainda verdadeiro.`
-          );
+          const msg = `Limite de ${maxSchedulePages} páginas atingido no calendário com hasNextPage ainda verdadeiro.`;
+          console.error(`[anilist-sync] ERRO: ${msg}`);
+          if (isFullDryRun && apiDiagnostics.limitWarnings.length < 50) {
+            apiDiagnostics.limitWarnings.push(msg);
+          }
           hasIncompleteSync = true;
+        } else if (!pausedByTimeBudget && isFullDryRun) {
+          latestDryRunCursor = null;
         }
       } catch (schedErr) {
         console.error(
           "[anilist-sync] ERRO ao importar Airing Schedules:",
           schedErr?.message || schedErr
         );
+        if (isFullDryRun) {
+          const statusMatch = String(schedErr?.message || "").match(/HTTP error (\d{3})/);
+          recordApiError("schedule", {
+            page: schedulePage,
+            status: statusMatch ? Number(statusMatch[1]) : null,
+            message: schedErr?.message || String(schedErr),
+          });
+        }
         hasIncompleteSync = true;
       }
     }
@@ -2577,14 +2950,14 @@ export async function runSync(options = {}) {
     const scheduleLimits = options.scheduleLimits ?? {};
 
     if (syncMode === "schedule") {
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= SCHEDULE_STAGES.indexOf("schedule")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= SCHEDULE_STAGES.indexOf("schedule")) {
         await runScheduleStage({
           startPage: resumeStage === "schedule" ? resumePage : 1,
           maxSchedulePages: scheduleLimits.maxSchedulePages ?? 60,
         });
       }
     } else if (syncMode === "announcements") {
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("incremental")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("incremental")) {
         const hasAnnCutoff = cutoffSec > 0;
         await runMediaStage({
           stageName: "incremental",
@@ -2597,7 +2970,7 @@ export async function runSync(options = {}) {
           strictPagination: hasAnnCutoff,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("announced_new")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("announced_new")) {
         await runMediaStage({
           stageName: "announced_new",
           query: ANNOUNCED_MEDIA_QUERY,
@@ -2607,7 +2980,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "announced_new" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("future_seasons")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= ANNOUNCEMENTS_STAGES.indexOf("future_seasons")) {
         await runSeasonsStage({
           stageName: "future_seasons",
           startSeasonIndex: resumeStage === "future_seasons" ? resumeSeasonIndex : 0,
@@ -2618,7 +2991,7 @@ export async function runSync(options = {}) {
       }
     } else if (syncMode === "initial" || syncMode === "full") {
       const stagesRef = syncMode === "full" ? FULL_STAGES : INITIAL_STAGES;
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("trending")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("trending")) {
         await runMediaStage({
           stageName: "trending",
           sort: ["TRENDING_DESC", "POPULARITY_DESC"],
@@ -2627,7 +3000,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "trending" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("popular")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("popular")) {
         await runMediaStage({
           stageName: "popular",
           sort: ["POPULARITY_DESC"],
@@ -2636,7 +3009,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "popular" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("top")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("top")) {
         await runMediaStage({
           stageName: "top",
           sort: ["SCORE_DESC"],
@@ -2645,7 +3018,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "top" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("recent")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("recent")) {
         await runMediaStage({
           stageName: "recent",
           sort: ["UPDATED_AT_DESC"],
@@ -2654,7 +3027,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "recent" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("seasons")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("seasons")) {
         await runSeasonsStage({
           stageName: "seasons",
           startSeasonIndex: resumeStage === "seasons" ? resumeSeasonIndex : 0,
@@ -2663,14 +3036,14 @@ export async function runSync(options = {}) {
           maxSeasonPages: initialLimits.seasonPages ?? 15,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("schedule")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= stagesRef.indexOf("schedule")) {
         await runScheduleStage({
           startPage: resumeStage === "schedule" ? resumePage : 1,
           maxSchedulePages: initialLimits.schedulePages ?? 30,
         });
       }
     } else {
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("incremental")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("incremental")) {
         await runMediaStage({
           stageName: "incremental",
           sort: ["UPDATED_AT_DESC"],
@@ -2681,7 +3054,7 @@ export async function runSync(options = {}) {
           strictPagination: true,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("trending_refresh")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("trending_refresh")) {
         await runMediaStage({
           stageName: "trending_refresh",
           sort: ["TRENDING_DESC", "POPULARITY_DESC"],
@@ -2690,7 +3063,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "trending_refresh" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("popular_refresh")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("popular_refresh")) {
         await runMediaStage({
           stageName: "popular_refresh",
           sort: ["POPULARITY_DESC"],
@@ -2699,7 +3072,7 @@ export async function runSync(options = {}) {
           startPage: resumeStage === "popular_refresh" ? resumePage : 1,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("seasons")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("seasons")) {
         await runSeasonsStage({
           stageName: "seasons",
           startSeasonIndex: resumeStage === "seasons" ? resumeSeasonIndex : 0,
@@ -2708,7 +3081,7 @@ export async function runSync(options = {}) {
           maxSeasonPages: incrementalLimits.seasonPages ?? 25,
         });
       }
-      if (!hasIncompleteSync && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("schedule")) {
+      if ((isFullDryRun || !hasIncompleteSync) && !pausedByTimeBudget && resumeStageIdx <= INCREMENTAL_STAGES.indexOf("schedule")) {
         await runScheduleStage({
           startPage: resumeStage === "schedule" ? resumePage : 1,
           maxSchedulePages: incrementalLimits.schedulePages ?? 30,
@@ -2720,8 +3093,8 @@ export async function runSync(options = {}) {
       `[anilist-sync] Entradas de calendário em catalog_airing_schedule: ${importedSchedulesCount}`
     );
 
-    // 4. Atualizar marcadores de conclusão SOMENTE se todas as etapas tiveram sucesso integral
-    if (!hasIncompleteSync && !pausedByTimeBudget) {
+    // 4. Atualizar marcadores de conclusão SOMENTE se todas as etapas tiveram sucesso integral e NÃO for dry-run
+    if (!isDryRun && !hasIncompleteSync && !pausedByTimeBudget) {
       await client.query("BEGIN");
       try {
         if (syncMode === "schedule") {
@@ -2779,13 +3152,13 @@ export async function runSync(options = {}) {
         `[anilist-sync] Títulos processados: ${totalProcessed} | Inseridos: ${totalInserted} | Atualizados: ${totalUpdated}`
       );
       console.log("=======================================================\n");
-    } else if (pausedByTimeBudget && !hasIncompleteSync) {
+    } else if (!isDryRun && pausedByTimeBudget && !hasIncompleteSync) {
       console.log("\n=======================================================");
       console.log(
         `[anilist-sync] PAUSA CONTROLADA (${syncMode}): Orçamento de tempo da etapa atingido; checkpoint preservado para continuação imediata.`
       );
       console.log("=======================================================\n");
-    } else {
+    } else if (!isDryRun) {
       console.error("\n=======================================================");
       console.error(
         "[anilist-sync] ERRO: Sincronização INCOMPLETA. Marcadores finais NÃO foram avançados; checkpoint preservado para retomada."
@@ -2797,7 +3170,7 @@ export async function runSync(options = {}) {
     }
 
     // 5. Invalidação seletiva no Upstash Redis por base (PUBLIC 1 / PUBLIC 2 / PUBLIC 3, sem tocar INTERNAL e sem fallback)
-    if ((redisPublic1 || redisPublic2 || redisPublic3) && !pausedByTimeBudget) {
+    if (!isDryRun && (redisPublic1 || redisPublic2 || redisPublic3) && !pausedByTimeBudget) {
       console.log(
         "[anilist-sync] Invalidando caches seletivos no Upstash Redis via SCAN e contadores atômicos..."
       );
@@ -2954,6 +3327,89 @@ export async function runSync(options = {}) {
     }
 
     const touchedIdsList = Array.from(touchedAnimeIds);
+
+    if (isFullDryRun) {
+      const toUpdate = Array.from(simulatedToUpdateMap.values());
+      const toInsert = Array.from(simulatedToInsertMap.values());
+      const seasonsList = Array.from(simulatedSeasonsMap.values());
+      const schedulesList = Array.from(simulatedSchedulesMap.values());
+      let wouldCreateDefaultSeasonCount = toInsert.length;
+      let existingSeasonsPreservedCount = 0;
+      for (const upd of toUpdate) {
+        if (upd.hasExistingSeason === true) existingSeasonsPreservedCount++;
+        else if (upd.hasExistingSeason === false) wouldCreateDefaultSeasonCount++;
+      }
+
+      const nextCursor = pausedByTimeBudget ? latestDryRunCursor : null;
+      const dryRunReport = {
+        readOnlyVerified: true,
+        summary: {
+          totalProcessed,
+          uniqueAnimeCount: toUpdate.length + toInsert.length,
+          wouldUpdateCount: toUpdate.length,
+          wouldInsertCount: toInsert.length,
+          ignoredCount: simulatedIgnoredList.length,
+          ambiguousCount: simulatedAmbiguousList.length,
+          identifiedSeasonsCount: seasonsList.length,
+          wouldCreateDefaultSeasonCount,
+          existingSeasonsPreservedCount,
+          identifiedSchedulesCount: schedulesList.length,
+        },
+        items: {
+          toUpdate,
+          toInsert,
+          ignored: simulatedIgnoredList,
+          ambiguous: simulatedAmbiguousList,
+          seasons: seasonsList,
+          schedules: schedulesList,
+        },
+        apiDiagnostics: {
+          httpRequestsCount,
+          ...apiDiagnostics,
+        },
+        stageProgress: {
+          currentStage: currentStageName,
+          stageList,
+          seasonCombosTotal: seasonCombos.length,
+        },
+      };
+
+      console.log("\n=======================================================");
+      console.log(
+        `[anilist-sync] [FULL DRY-RUN] Lote concluído (${pausedByTimeBudget ? "pausado por orçamento de tempo" : "finalizado"}) — ZERO gravações!`
+      );
+      console.log(
+        `[anilist-sync] Simulado -> Atualizar: ${toUpdate.length} | Novos: ${toInsert.length} | Ignorados: ${simulatedIgnoredList.length} | Ambíguos: ${simulatedAmbiguousList.length} | Temporadas: ${seasonsList.length} | Calendário: ${schedulesList.length}`
+      );
+      console.log("=======================================================\n");
+
+      return {
+        status: pausedByTimeBudget
+          ? "dry_run_paused"
+          : hasIncompleteSync
+            ? "dry_run_partial"
+            : "dry_run_success",
+        mode: syncMode,
+        dryRun: true,
+        readOnlyVerified: true,
+        paused: pausedByTimeBudget,
+        completed: !pausedByTimeBudget,
+        incomplete: hasIncompleteSync,
+        nextCursor,
+        httpRequestsCount,
+        totalProcessed,
+        totalInserted: toInsert.length,
+        totalUpdated: toUpdate.length,
+        importedSchedulesCount: schedulesList.length,
+        ambiguousMatchesCount: simulatedAmbiguousList.length,
+        ambiguousMatches,
+        skippedArchivedCount,
+        relationsSummary,
+        touchedAnimeIds: touchedIdsList,
+        timestampUpdated: false,
+        dryRunReport,
+      };
+    }
 
     if (pausedByTimeBudget && !hasIncompleteSync) {
       return {
