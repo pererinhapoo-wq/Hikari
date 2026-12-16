@@ -41,6 +41,12 @@ import {
   type CatalogAnimeIdentityRow,
   type EpisodeHistoryEntry,
 } from "@/lib/anime-identity";
+import {
+  buildMetadataRecoveryPlan,
+  executeMetadataRecovery,
+} from "@/lib/backup-metadata-recovery.server";
+import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
+import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
 
 const episodeSchema = z.object({
   id: z.string().trim().min(1).max(128),
@@ -646,7 +652,10 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
 
 export async function handlePostBackup(
   { request }: { request: Request },
-  deps?: { assertSameSite?: () => void },
+  deps?: {
+    assertSameSite?: () => void;
+    withTransactionOverride?: typeof withTransaction;
+  },
 ): Promise<Response> {
   try {
     (deps?.assertSameSite ?? assertSameSiteRequest)();
@@ -1529,6 +1538,126 @@ export async function handlePostBackup(
                 seasons: importedSeasons,
                 episodes: importedEpisodes,
                 settings: importedSettings,
+              },
+              cacheInvalidation,
+            });
+          }
+
+          // 3. Restauração Seletiva de Metadados — Dry-Run (Prévia Sem Gravação)
+          if (action === "recover_metadata_preview") {
+            const rawContent = bodyObj?.content;
+            const envelope = parseBackupEnvelope(rawContent);
+            if (!envelope.ok) {
+              return Response.json(
+                {
+                  valid: false,
+                  error: envelope.error,
+                  ...(envelope.issues ? { details: envelope.issues } : {}),
+                },
+                { status: 400 },
+              );
+            }
+
+            if (envelope.rawAnimes.length === 0) {
+              return Response.json(
+                {
+                  valid: false,
+                  error: "O arquivo selecionado não contém animes para restauração de metadados.",
+                },
+                { status: 400 },
+              );
+            }
+
+            const sql = await getSql();
+            const plan = await buildMetadataRecoveryPlan(sql, envelope.rawAnimes);
+
+            return Response.json({
+              valid: true,
+              dryRun: true,
+              format: envelope.sourceFormat,
+              counts: plan.counts,
+              details: plan.details,
+              version: envelope.version,
+              exportedAt: envelope.exportedAt,
+            });
+          }
+
+          // 4. Restauração Seletiva de Metadados — Execução Transacional com Confirmação Obrigatória
+          if (action === "recover_metadata") {
+            const confirmed = bodyObj?.confirmed === true;
+            if (!confirmed) {
+              return Response.json(
+                { error: "A confirmação explícita é obrigatória para restaurar metadados." },
+                { status: 400 },
+              );
+            }
+
+            const rawContent = bodyObj?.content;
+            const envelope = parseBackupEnvelope(rawContent);
+            if (!envelope.ok) {
+              return Response.json(
+                {
+                  error: envelope.error || "Dados inválidos para restauração de metadados.",
+                  ...(envelope.issues ? { details: envelope.issues } : {}),
+                },
+                { status: 400 },
+              );
+            }
+
+            if (envelope.rawAnimes.length === 0) {
+              return Response.json(
+                { error: "O arquivo selecionado não contém animes para restauração de metadados." },
+                { status: 400 },
+              );
+            }
+
+            const sql = await getSql();
+            const result = await executeMetadataRecovery(sql, envelope.rawAnimes, {
+              ...(deps?.withTransactionOverride
+                ? { withTransactionOverride: deps.withTransactionOverride }
+                : {}),
+            });
+
+            invalidatePublicVisibilityCache();
+            const epRes = await invalidateCatalogEpisodesCacheAsync(...result.affectedAnimeIds);
+            const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({ skipHeroAndTrending: true });
+            const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+            const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
+            const sitemapRes = await invalidateSitemapCacheAsync();
+            const baseInvalidation = await invalidateServerCatalogCachesAsync(undefined, {
+              extraIds: result.affectedAnimeIds,
+            });
+            await invalidateCatalogIndexAsync(undefined, "neon");
+            const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
+              { domain: "catalog_episodes", result: epRes },
+              { domain: "home_episodes", result: homeEpRes },
+              { domain: "home_recently_added", result: recentRes },
+              { domain: "sitemap", result: sitemapRes },
+            ]);
+
+            if (result.affectedAnimeIds.length > 0 && isTursoCatalogSyncEnabled()) {
+              const { triggerReliableTursoCatalogSync } = await import("@/lib/turso-sync.server");
+              await triggerReliableTursoCatalogSync({
+                trigger: "admin_backup_metadata_recovery",
+                request,
+                animeIds: result.affectedAnimeIds,
+              }).catch(() => undefined);
+            }
+
+            return Response.json({
+              ok: true,
+              adminId,
+              message:
+                result.animesRecovered > 0
+                  ? `Metadados restaurados com segurança em ${result.animesRecovered} anime(s)!`
+                  : "Nenhum campo ausente ou incompleto precisou ser restaurado.",
+              recovered: {
+                animesRecovered: result.animesRecovered,
+                alreadyComplete: result.alreadyComplete,
+                unmatched: result.unmatched,
+                ambiguous: result.ambiguous,
+                invalid: result.invalid,
+                fieldsRestored: result.fieldsRestored,
               },
               cacheInvalidation,
             });
