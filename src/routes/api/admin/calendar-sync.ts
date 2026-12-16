@@ -76,6 +76,7 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
             mode,
             scheduleDaysForward: scheduleDaysForward ?? 90,
             timeBudgetMs: 25000,
+            request,
           });
 
           if (result.status === "skipped_locked") {

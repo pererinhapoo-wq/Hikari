@@ -1654,4 +1654,114 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
       },
     );
   });
+
+  it("8. runAdminCalendarSync com escrita de catálogo propaga para Turso e invalida PUBLIC 1, PUBLIC 2 e PUBLIC 3 sem tocar INTERNAL", async () => {
+    await withTempEnv(
+      {
+        UPSTASH_REDIS_REST_URL: PUBLIC_1_URL,
+        UPSTASH_REDIS_REST_TOKEN: PUBLIC_1_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_2: PUBLIC_2_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_2: PUBLIC_2_TOKEN,
+        UPSTASH_REDIS_REST_URL_PUBLIC_3: PUBLIC_3_URL,
+        UPSTASH_REDIS_REST_TOKEN_PUBLIC_3: PUBLIC_3_TOKEN,
+        UPSTASH_REDIS_REST_URL_INTERNAL: INTERNAL_URL,
+        UPSTASH_REDIS_REST_TOKEN_INTERNAL: INTERNAL_TOKEN,
+      },
+      async () => {
+        await withQuadRedisMock(async ({ public1Redis, public2Redis, public3Redis, internalRedis }) => {
+          const queries: string[] = [];
+          const sqlStub = {
+            query: async (sqlText: string) => {
+              queries.push(sqlText);
+              return [];
+            },
+          } as unknown as Sql;
+
+          const syncRes = await runAdminCalendarSync({
+            mode: "incremental",
+            sql: sqlStub,
+            rateLimitDelayMs: 0,
+            retries: 1,
+            fetchImpl: (async (_url, init) => {
+              const { query } = JSON.parse(String(init?.body ?? "{}")) as { query: string };
+              if (query.includes("MediaListQuery")) {
+                return new Response(
+                  JSON.stringify({
+                    data: {
+                      Page: {
+                        pageInfo: { hasNextPage: false },
+                        media: [
+                          {
+                            id: 55101,
+                            idMal: 65101,
+                            updatedAt: 1700000000,
+                            title: { romaji: "Split Sync", english: "Split Sync", native: "テスト" },
+                            coverImage: { extraLarge: "https://s4.anilist.co/c.jpg", large: "https://s4.anilist.co/c.jpg" },
+                            bannerImage: null,
+                            description: "Desc",
+                            countryOfOrigin: "JP",
+                            format: "TV",
+                            status: "RELEASING",
+                            episodes: 12,
+                            season: "FALL",
+                            seasonYear: 2026,
+                            averageScore: 80,
+                            popularity: 1000,
+                            trending: 100,
+                            genres: ["Action"],
+                            trailer: null,
+                          },
+                        ],
+                      },
+                    },
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                );
+              }
+              return new Response(
+                JSON.stringify({
+                  data: {
+                    Page: {
+                      pageInfo: { hasNextPage: false },
+                      media: [],
+                      airingSchedules: [],
+                    },
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            }) as typeof fetch,
+          });
+
+          assert.equal(syncRes.status, "success");
+          assert.ok(queries.some((q) => q.includes('INSERT INTO "catalog_anime"')));
+          assert.ok(syncRes.touchedAnimeIds?.includes("anilist-55101"));
+          assert.ok(syncRes.tursoSync);
+
+          const p1Keys = public1Redis.touchedKeys();
+          const p2Keys = public2Redis.touchedKeys();
+          const p3Keys = public3Redis.touchedKeys();
+
+          assert.ok(p1Keys.includes("hikari:catalog:index:gen:v1"));
+          assert.ok(p1Keys.includes("hikari:catalog:index:gen:v1:src:turso"));
+          assert.ok(p1Keys.includes("hikari:sitemap:gen:v1"));
+
+          assert.ok(p2Keys.includes("hikari:catalog:detail:gen:global:v1"));
+          assert.ok(p2Keys.includes("hikari:catalog:detail:gen:global:v1:src:turso"));
+          assert.ok(p2Keys.includes("hikari:public:visibility:gen:v1"));
+          assert.ok(p2Keys.includes("hikari:episodes:public:paginated:gen:v1"));
+          assert.ok(p2Keys.includes("hikari:catalog:anime-options:gen:v1"));
+
+          assert.ok(p3Keys.includes("hikari:calendar:gen:v1"));
+          assert.ok(p3Keys.includes("hikari:calendar:news:gen:v1"));
+
+          assert.equal(
+            internalRedis.calls.length,
+            0,
+            "Sincronização completa não deve tocar no Redis INTERNAL",
+          );
+        });
+      },
+    );
+  });
 });

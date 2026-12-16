@@ -101,6 +101,231 @@ export function computeSearchBlob(title, titleRomaji, titleEnglish, titleNative)
     .toLowerCase();
 }
 
+export const DUB_MARKER_REGEX =
+  /(?:\((?:[^)]*\b(?:dublado|dublada|dubbed|dub|dual\s*audio|audio\s*dual|pt-?br)\b[^)]*)\)|\[(?:[^\]]*\b(?:dublado|dublada|dubbed|dub|dual\s*audio|audio\s*dual|pt-?br)\b[^\]]*)\]|\b(?:dublado|dublada|dubbed|dual\s*audio|audio\s*dual)\b|\bdub\b)/gi;
+
+export const SUB_MARKER_REGEX =
+  /(?:\((?:[^)]*\b(?:legendado|legendada|subbed|sub)\b[^)]*)\)|\[(?:[^\]]*\b(?:legendado|legendada|subbed|sub)\b[^\]]*)\]|\b(?:legendado|legendada|subbed)\b)/gi;
+
+export function stripDiacritics(input) {
+  return String(input || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+export function parsePositiveIntId(val) {
+  if (typeof val === "number") {
+    return Number.isSafeInteger(val) && val > 0 ? val : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function parseNullableYear(val) {
+  if (typeof val === "number") {
+    return Number.isSafeInteger(val) && val >= 1900 && val <= 2100 ? val : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!/^\d{4}$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return parsed >= 1900 && parsed <= 2100 ? parsed : null;
+  }
+  return null;
+}
+
+export function isDubbedText(text) {
+  if (!text || typeof text !== "string") return false;
+  DUB_MARKER_REGEX.lastIndex = 0;
+  return DUB_MARKER_REGEX.test(text);
+}
+
+export function rowIsDubbed(row) {
+  if (!row || typeof row !== "object") return false;
+  const dupOf =
+    typeof row.duplicate_of_id === "string"
+      ? row.duplicate_of_id.trim()
+      : typeof row.duplicateOfId === "string"
+        ? row.duplicateOfId.trim()
+        : "";
+  const ownId = typeof row.id === "string" ? row.id.trim() : "";
+  if (dupOf && dupOf !== ownId) {
+    return true;
+  }
+  if (typeof row.is_dubbed === "boolean" && row.is_dubbed) return true;
+  if (typeof row.isDubbed === "boolean" && row.isDubbed) return true;
+  return [row.title, row.titleRomaji, row.titleEnglish, row.titleNative].some((t) =>
+    isDubbedText(t)
+  );
+}
+
+/**
+ * Normaliza título preservando números de temporada, romanos e subtítulos,
+ * removendo apenas marcadores de áudio (Dublado/Legendado) e pontuação redundante.
+ */
+export function normalizeIdentityTitle(title) {
+  if (!title || typeof title !== "string") return "";
+  let s = stripDiacritics(title).toLowerCase();
+  DUB_MARKER_REGEX.lastIndex = 0;
+  s = s.replace(DUB_MARKER_REGEX, " ");
+  SUB_MARKER_REGEX.lastIndex = 0;
+  s = s.replace(SUB_MARKER_REGEX, " ");
+  s = s
+    .replace(/[\u2018\u2019\u02bc]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[·•・]/g, " ")
+    .replace(/\s*[-–—:|/]+\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s;
+}
+
+export function normalizeCatalogFormat(format) {
+  if (!format || typeof format !== "string") return "";
+  const cleaned = stripDiacritics(format).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!cleaned) return "";
+  if (cleaned === "tv_series" || cleaned === "serie" || cleaned === "series") {
+    return "tv";
+  }
+  if (cleaned === "filme" || cleaned === "film") return "movie";
+  if (cleaned === "especiais" || cleaned === "especial") return "special";
+  return cleaned;
+}
+
+export function areFormatsCompatible(a, b) {
+  const na = normalizeCatalogFormat(a);
+  const nb = normalizeCatalogFormat(b);
+  if (!na || !nb) return true;
+  if (na === nb) return true;
+  if ((na === "tv" && nb === "tv_short") || (na === "tv_short" && nb === "tv")) {
+    return true;
+  }
+  return false;
+}
+
+export function areYearsCompatible(a, b) {
+  const ya = parseNullableYear(a);
+  const yb = parseNullableYear(b);
+  if (ya === null || yb === null) return true;
+  return Math.abs(ya - yb) <= 1;
+}
+
+export function isTitleFallbackCompatible(a, b) {
+  if (!areFormatsCompatible(a.format, b.format)) return false;
+  if (!areYearsCompatible(a.year, b.year)) return false;
+
+  const aAnilist = parsePositiveIntId(a.anilistId);
+  const bAnilist = parsePositiveIntId(b.anilistId);
+  if (aAnilist !== null && bAnilist !== null && aAnilist !== bAnilist) return false;
+
+  const aMal = parsePositiveIntId(a.malId);
+  const bMal = parsePositiveIntId(b.malId);
+  if (aMal !== null && bMal !== null && aMal !== bMal) return false;
+
+  const hasAFormat = Boolean(normalizeCatalogFormat(a.format));
+  const hasBFormat = Boolean(normalizeCatalogFormat(b.format));
+  const hasAYear = parseNullableYear(a.year) !== null;
+  const hasBYear = parseNullableYear(b.year) !== null;
+
+  const formatVerified = hasAFormat && hasBFormat;
+  const yearVerified = hasAYear && hasBYear;
+
+  const titleNorms = Array.isArray(a.titleNorms) ? a.titleNorms : [];
+  if (formatVerified && yearVerified) return true;
+  if (formatVerified || yearVerified) {
+    return titleNorms.some((t) => t.length >= 4);
+  }
+  return titleNorms.some((t) => t.length >= 6);
+}
+
+export function resolveMediaYear(media) {
+  const sy = parseNullableYear(media?.seasonYear);
+  if (sy !== null) return sy;
+  const sd = parseNullableYear(media?.startDate?.year);
+  return sd;
+}
+
+export function collectMediaAliases(media) {
+  const rawCandidates = [
+    media?.title?.romaji,
+    media?.title?.english,
+    media?.title?.native,
+    ...(Array.isArray(media?.synonyms) ? media.synonyms : []),
+  ];
+  const byNorm = new Map();
+  for (const raw of rawCandidates) {
+    if (typeof raw !== "string") continue;
+    const alias = raw.trim();
+    if (!alias || isDubbedText(alias)) continue;
+    const aliasNorm = normalizeIdentityTitle(alias);
+    if (!aliasNorm || aliasNorm.length < 2) continue;
+    if (!byNorm.has(aliasNorm)) {
+      byNorm.set(aliasNorm, { alias, aliasNorm });
+    }
+  }
+  return Array.from(byNorm.values());
+}
+
+export function extractAniListRelations(media) {
+  const edges = Array.isArray(media?.relations?.edges) ? media.relations.edges : [];
+  const relations = [];
+  const prequels = [];
+  const sequels = [];
+  let missingTargetCount = 0;
+
+  for (const edge of edges) {
+    if (!edge || typeof edge !== "object") continue;
+    const node = edge.node;
+    if (!node || typeof node !== "object") {
+      missingTargetCount++;
+      continue;
+    }
+    if (node.type && node.type !== "ANIME") continue;
+
+    const relationType =
+      typeof edge.relationType === "string" ? edge.relationType.trim().toUpperCase() : "";
+    const nodeId = parsePositiveIntId(node.id);
+    if (!relationType || nodeId === null) {
+      missingTargetCount++;
+      continue;
+    }
+
+    const entry = {
+      relationType,
+      id: nodeId,
+      idMal: parsePositiveIntId(node.idMal),
+      format: typeof node.format === "string" ? node.format : null,
+      status: typeof node.status === "string" ? node.status : null,
+      season: typeof node.season === "string" ? node.season : null,
+      seasonYear: resolveMediaYear(node),
+      countryOfOrigin:
+        typeof node.countryOfOrigin === "string" ? node.countryOfOrigin : null,
+      title: {
+        romaji: node.title?.romaji?.trim() || null,
+        english: node.title?.english?.trim() || null,
+        native: node.title?.native?.trim() || null,
+      },
+    };
+    relations.push(entry);
+    if (relationType === "PREQUEL") prequels.push(entry);
+    else if (relationType === "SEQUEL") sequels.push(entry);
+  }
+
+  const hasAmbiguousContinuity =
+    prequels.length > 1 || sequels.length > 1 || missingTargetCount > 0;
+
+  return {
+    relations,
+    prequels,
+    sequels,
+    hasAmbiguousContinuity,
+  };
+}
+
 export function isValidImageUrl(url) {
   if (!url || typeof url !== "string") return false;
   const trimmed = url.trim();
@@ -178,7 +403,7 @@ export function resolveCatalogAnimeFields(media, existingRow = null) {
   const status = media.status || null;
   const episodesCount =
     typeof media.episodes === "number" ? media.episodes : null;
-  const year = typeof media.seasonYear === "number" ? media.seasonYear : null;
+  const year = resolveMediaYear(media);
   const season = media.season || null;
   const score =
     typeof media.averageScore === "number" ? media.averageScore : null;
@@ -310,6 +535,37 @@ export function resolveCatalogAnimeFields(media, existingRow = null) {
   };
 }
 
+const ANILIST_RELATIONS_FRAGMENT = `
+      synonyms
+      startDate {
+        year
+        month
+        day
+      }
+      relations {
+        edges {
+          relationType(version: 2)
+          node {
+            id
+            idMal
+            type
+            format
+            status
+            season
+            seasonYear
+            startDate {
+              year
+            }
+            countryOfOrigin
+            title {
+              romaji
+              english
+              native
+            }
+          }
+        }
+      }`;
+
 // 1. Query válida para Listagens / Rankings / Varredura Incremental (UPDATED_AT_DESC)
 export const MEDIA_LIST_QUERY = `
 query MediaListQuery($page: Int, $perPage: Int, $sort: [MediaSort]) {
@@ -358,7 +614,7 @@ query MediaListQuery($page: Int, $perPage: Int, $sort: [MediaSort]) {
       nextAiringEpisode {
         episode
         airingAt
-      }
+      }${ANILIST_RELATIONS_FRAGMENT}
     }
   }
 }
@@ -402,6 +658,15 @@ query SeasonQuery($season: MediaSeason, $year: Int, $page: Int, $perPage: Int) {
         site
         thumbnail
       }
+      studios(isMain: true) {
+        nodes {
+          name
+        }
+      }
+      nextAiringEpisode {
+        episode
+        airingAt
+      }${ANILIST_RELATIONS_FRAGMENT}
     }
   }
 }
@@ -450,6 +715,15 @@ query AiringScheduleQuery($start: Int, $end: Int, $page: Int, $perPage: Int) {
           site
           thumbnail
         }
+        studios(isMain: true) {
+          nodes {
+            name
+          }
+        }
+        nextAiringEpisode {
+          episode
+          airingAt
+        }${ANILIST_RELATIONS_FRAGMENT}
       }
     }
   }
@@ -504,7 +778,7 @@ query AnnouncedMediaQuery($page: Int, $perPage: Int, $sort: [MediaSort]) {
       nextAiringEpisode {
         episode
         airingAt
-      }
+      }${ANILIST_RELATIONS_FRAGMENT}
     }
   }
 }
@@ -927,21 +1201,33 @@ export async function runSync(options = {}) {
       `[anilist-sync] Advisory Lock ${ADVISORY_LOCK_ID} adquirido com sucesso.`
     );
 
-    // 1. Verificar colunas disponíveis em catalog_anime (compatível antes e após migration 0037)
+    // 1. Verificar colunas e tabelas auxiliares disponíveis no Neon CORE
+    let hasCatalogSchemaIntrospected = false;
     let hasTitleNormCol = true;
     let hasSearchBlobCol = true;
     let hasPopularityCol = true;
     let hasTrendingCol = true;
     let hasManualFieldsCol = true;
     let hasCountryOfOriginCol = true;
+    let hasArchivedAtCol = false;
+    let hasDuplicateOfIdCol = false;
+    let hasFormatCol = false;
+    let hasYearCol = false;
+    let hasAnimeAliasTable = false;
+    let hasIdAliasTable = false;
     try {
       const colRes = await client.query(
         `SELECT "column_name"
          FROM "information_schema"."columns"
          WHERE "table_name" = 'catalog_anime'
-           AND "column_name" IN ('title_norm', 'search_blob', 'popularity', 'trending', 'manual_fields', 'country_of_origin');`
+           AND "column_name" IN (
+             'title_norm', 'search_blob', 'popularity', 'trending',
+             'manual_fields', 'country_of_origin', 'archived_at',
+             'duplicate_of_id', 'format', 'year'
+           );`
       );
       if (colRes.rows.length > 0) {
+        hasCatalogSchemaIntrospected = true;
         const present = new Set(colRes.rows.map((r) => r.column_name));
         hasTitleNormCol = present.has("title_norm");
         hasSearchBlobCol = present.has("search_blob");
@@ -949,6 +1235,10 @@ export async function runSync(options = {}) {
         hasTrendingCol = present.has("trending");
         hasManualFieldsCol = present.has("manual_fields");
         hasCountryOfOriginCol = present.has("country_of_origin");
+        hasArchivedAtCol = present.has("archived_at");
+        hasDuplicateOfIdCol = present.has("duplicate_of_id");
+        hasFormatCol = present.has("format");
+        hasYearCol = present.has("year");
         if (!hasPopularityCol || !hasTrendingCol) {
           console.warn(
             "[anilist-sync] Aviso: Colunas 'popularity' e/ou 'trending' ausentes em catalog_anime (migration 0037 ainda não aplicada). Rankings serão ignorados até a migration."
@@ -957,6 +1247,22 @@ export async function runSync(options = {}) {
       }
     } catch {
       // Fallback para ambientes de teste simplificados
+    }
+
+    if (hasCatalogSchemaIntrospected) {
+      try {
+        const tblRes = await client.query(
+          `SELECT "table_name"
+           FROM "information_schema"."tables"
+           WHERE "table_schema" = 'public'
+             AND "table_name" IN ('anime_alias', 'catalog_anime_id_alias');`
+        );
+        const tables = new Set(tblRes.rows.map((r) => r.table_name));
+        hasAnimeAliasTable = tables.has("anime_alias");
+        hasIdAliasTable = tables.has("catalog_anime_id_alias");
+      } catch {
+        // Fallback seguro
+      }
     }
 
     // 2. Ler estado da importação e checkpoint retomável
@@ -1020,16 +1326,276 @@ export async function runSync(options = {}) {
     let totalUpdated = 0;
     let importedSchedulesCount = 0;
     let simulatedReadsCount = 0;
+    const ambiguousMatches = [];
+    let skippedArchivedCount = 0;
+    const relationsSummary = {
+      mediaWithRelations: 0,
+      totalRelationsEdges: 0,
+      prequelLinksCount: 0,
+      sequelLinksCount: 0,
+      ambiguousContinuityCount: 0,
+    };
+
+    function recordAmbiguousMatch(anilistId, reason, candidateIds = []) {
+      if (ambiguousMatches.length < 50) {
+        ambiguousMatches.push({
+          anilistId,
+          reason,
+          candidateIds: candidateIds.slice(0, 10),
+        });
+      }
+      console.warn(
+        `[anilist-sync] Correspondência ambígua ignorada para anilist-${anilistId} (${reason}): candidatos=[${candidateIds.join(", ")}]`
+      );
+    }
+
+    async function resolveActiveRowByAlias(anilistId, incomingMalId, candidateId, selectCols) {
+      if (!hasIdAliasTable) return { row: null, ambiguous: false };
+      try {
+        const aliasRes = await client.query(
+          `SELECT "old_id", "current_id", "anilist_id", "mal_id", "is_dubbed", "archived_at"
+           FROM "catalog_anime_id_alias"
+           WHERE "archived_at" IS NULL
+             AND COALESCE("is_dubbed", false) = false
+             AND (
+               "old_id" = $1
+               OR "old_id" = $2
+               OR ($3::int IS NOT NULL AND "anilist_id" = $3)
+               OR ($4::int IS NOT NULL AND "mal_id" = $4)
+             );`,
+          [candidateId, String(anilistId), anilistId, incomingMalId]
+        );
+        const rows = aliasRes.rows || [];
+        if (rows.length === 0) return { row: null, ambiguous: false };
+
+        let frontier = Array.from(
+          new Set(
+            rows
+              .map((r) => (typeof r.current_id === "string" && r.current_id.trim() ? r.current_id.trim() : r.old_id))
+              .filter(Boolean)
+          )
+        );
+        const visited = new Set(frontier);
+        for (let hop = 0; hop < 10 && frontier.length > 0; hop++) {
+          const hopRes = await client.query(
+            `SELECT "old_id", "current_id"
+             FROM "catalog_anime_id_alias"
+             WHERE "archived_at" IS NULL
+               AND "old_id" = ANY($1::text[])
+               AND "current_id" IS NOT NULL;`,
+            [frontier]
+          );
+          const nextFrontier = [];
+          const replacements = new Map();
+          for (const hr of hopRes.rows || []) {
+            const nextId = typeof hr.current_id === "string" ? hr.current_id.trim() : "";
+            if (nextId && nextId !== hr.old_id) {
+              replacements.set(hr.old_id, nextId);
+              if (!visited.has(nextId)) {
+                visited.add(nextId);
+                nextFrontier.push(nextId);
+              }
+            }
+          }
+          if (replacements.size === 0) break;
+          frontier = Array.from(
+            new Set(frontier.map((id) => replacements.get(id) ?? id))
+          );
+          if (nextFrontier.length === 0) break;
+        }
+
+        const resolvedIds = Array.from(new Set(frontier));
+        if (resolvedIds.length === 0) return { row: null, ambiguous: false };
+
+        const targetRes = await client.query(
+          `SELECT ${selectCols}
+           FROM "catalog_anime"
+           WHERE "id" = ANY($1::text[])${hasArchivedAtCol ? ` AND "archived_at" IS NULL` : ""};`,
+          [resolvedIds]
+        );
+        const activeTargets = (targetRes.rows || []).filter((r) => !rowIsDubbed(r));
+        if (activeTargets.length > 1) {
+          return {
+            row: null,
+            ambiguous: true,
+            reason: "ambiguous_id_alias",
+            candidateIds: activeTargets.map((r) => r.id),
+          };
+        }
+        return { row: activeTargets[0] || null, ambiguous: false };
+      } catch {
+        return { row: null, ambiguous: false };
+      }
+    }
+
+    async function resolveActiveRowByTitleFallback(
+      media,
+      incomingYear,
+      incomingFormat,
+      incomingMalId,
+      selectCols
+    ) {
+      if (!hasCatalogSchemaIntrospected) return { row: null, ambiguous: false };
+      const incomingAliases = collectMediaAliases(media);
+      const incomingNormTitles = Array.from(
+        new Set(
+          [
+            media?.title?.romaji,
+            media?.title?.english,
+            media?.title?.native,
+            ...incomingAliases.map((a) => a.alias),
+          ]
+            .map((t) => normalizeIdentityTitle(t))
+            .filter(Boolean)
+        )
+      );
+      if (incomingNormTitles.length === 0) return { row: null, ambiguous: false };
+
+      try {
+        const aliasMap = new Map();
+        const candidateById = new Map();
+
+        const rawTitlePatterns = Array.from(
+          new Set(
+            [
+              ...incomingNormTitles,
+              media?.title?.romaji?.trim().toLowerCase(),
+              media?.title?.english?.trim().toLowerCase(),
+              media?.title?.native?.trim().toLowerCase(),
+              ...incomingAliases.map((a) => a.alias.trim().toLowerCase()),
+            ].filter(Boolean)
+          )
+        );
+
+        const archiveFilter = hasArchivedAtCol ? ` AND "archived_at" IS NULL` : "";
+        const yearCond =
+          hasYearCol && incomingYear !== null
+            ? ` OR ("year" BETWEEN $2 - 1 AND $2 + 1)`
+            : "";
+
+        const sqlParams =
+          hasYearCol && incomingYear !== null
+            ? [rawTitlePatterns, incomingYear]
+            : [rawTitlePatterns];
+
+        const titleRes = await client.query(
+          `SELECT ${selectCols}
+           FROM "catalog_anime"
+           WHERE "anilistId" IS NULL${archiveFilter}
+             AND (
+               ${hasTitleNormCol ? `"title_norm" = ANY($1::text[]) OR ` : ""}LOWER(TRIM("title")) = ANY($1::text[])
+               OR LOWER(TRIM(COALESCE("titleRomaji", ''))) = ANY($1::text[])
+               OR LOWER(TRIM(COALESCE("titleEnglish", ''))) = ANY($1::text[])
+               OR LOWER(TRIM(COALESCE("titleNative", ''))) = ANY($1::text[])${yearCond}
+             );`,
+          sqlParams
+        );
+
+        for (const r of titleRes.rows || []) {
+          candidateById.set(r.id, r);
+        }
+
+        if (hasAnimeAliasTable) {
+          const aaRes = await client.query(
+            `SELECT a."anime_id", a."alias_norm"
+             FROM "anime_alias" a
+             WHERE a."alias_norm" = ANY($1::text[]);`,
+            [incomingNormTitles]
+          );
+          const aliasAnimeIds = [];
+          for (const ar of aaRes.rows || []) {
+            if (!ar.anime_id) continue;
+            if (!aliasMap.has(ar.anime_id)) aliasMap.set(ar.anime_id, new Set());
+            if (ar.alias_norm) aliasMap.get(ar.anime_id).add(ar.alias_norm);
+            if (!candidateById.has(ar.anime_id)) {
+              aliasAnimeIds.push(ar.anime_id);
+            }
+          }
+          if (aliasAnimeIds.length > 0) {
+            const extraRes = await client.query(
+              `SELECT ${selectCols}
+               FROM "catalog_anime"
+               WHERE "id" = ANY($1::text[])
+                 AND "anilistId" IS NULL${archiveFilter};`,
+              [Array.from(new Set(aliasAnimeIds))]
+            );
+            for (const r of extraRes.rows || []) {
+              candidateById.set(r.id, r);
+            }
+          }
+        }
+
+        const incomingSet = new Set(incomingNormTitles);
+        const compatible = [];
+        for (const r of candidateById.values()) {
+          if (rowIsDubbed(r)) continue;
+          const rowNorms = [
+            normalizeIdentityTitle(r.title),
+            normalizeIdentityTitle(r.titleRomaji),
+            normalizeIdentityTitle(r.titleEnglish),
+            normalizeIdentityTitle(r.titleNative),
+            ...Array.from(aliasMap.get(r.id) || []),
+          ].filter(Boolean);
+          if (!rowNorms.some((n) => incomingSet.has(n))) continue;
+          if (
+            !isTitleFallbackCompatible(
+              {
+                titleNorms: incomingNormTitles,
+                format: incomingFormat,
+                year: incomingYear,
+                anilistId: media.id,
+                malId: incomingMalId,
+              },
+              {
+                format: hasFormatCol ? r.format : null,
+                year: hasYearCol ? r.year : null,
+                anilistId: r.anilistId,
+                malId: r.malId,
+              }
+            )
+          ) {
+            continue;
+          }
+          compatible.push(r);
+        }
+
+        if (compatible.length > 1) {
+          return {
+            row: null,
+            ambiguous: true,
+            reason: "ambiguous_title_fallback",
+            candidateIds: compatible.map((r) => r.id),
+          };
+        }
+        return { row: compatible[0] || null, ambiguous: false };
+      } catch {
+        return { row: null, ambiguous: false };
+      }
+    }
 
     /**
-     * Upsert real (ou simulação dry-run em --test) preservando campos manuais,
-     * imagens customizadas e proteção contra colisão entre anilistId, malId e id.
+     * Upsert real (ou simulação dry-run em --test) preservando IDs internos, campos manuais,
+     * imagens customizadas, registros arquivados/dublados e proteção contra ambiguidade.
      */
     async function upsertAnime(media) {
       const anilistId = media.id;
       const incomingMalId =
         typeof media.idMal === "number" && media.idMal > 0 ? media.idMal : null;
       const candidateId = `anilist-${anilistId}`;
+      const incomingFormat = typeof media.format === "string" ? media.format : null;
+      const incomingYear = resolveMediaYear(media);
+
+      const relInfo = extractAniListRelations(media);
+      if (relInfo.relations.length > 0) {
+        relationsSummary.mediaWithRelations++;
+        relationsSummary.totalRelationsEdges += relInfo.relations.length;
+        relationsSummary.prequelLinksCount += relInfo.prequels.length;
+        relationsSummary.sequelLinksCount += relInfo.sequels.length;
+      }
+      if (relInfo.hasAmbiguousContinuity) {
+        relationsSummary.ambiguousContinuityCount++;
+      }
+
       const selectCols = [
         `"id"`,
         `"cover"`,
@@ -1043,6 +1609,10 @@ export async function runSync(options = {}) {
         `"malId"`,
         ...(hasManualFieldsCol ? [`"manual_fields"`] : []),
         ...(hasCountryOfOriginCol ? [`"country_of_origin"`] : []),
+        ...(hasFormatCol ? [`"format"`] : []),
+        ...(hasYearCol ? [`"year"`] : []),
+        ...(hasArchivedAtCol ? [`"archived_at"`] : []),
+        ...(hasDuplicateOfIdCol ? [`"duplicate_of_id"`] : []),
       ].join(", ");
 
       const existingRes = await client.query(
@@ -1055,33 +1625,105 @@ export async function runSync(options = {}) {
       );
 
       const matchedRows = existingRes.rows || [];
-      const isDubbedText = (row) =>
-        /\b(dub|dublado|dublada)\b/i.test(
-          `${row.title || ""} ${row.titleRomaji || ""} ${row.titleEnglish || ""} ${row.titleNative || ""}`
-        );
+      const activeNonDubbed = matchedRows.filter(
+        (r) => !r.archived_at && !rowIsDubbed(r)
+      );
 
       const exactAnilistRow =
-        matchedRows.find((r) => r.anilistId === anilistId) || null;
+        activeNonDubbed.find((r) => r.anilistId === anilistId) || null;
       const exactIdRow =
-        matchedRows.find((r) => r.id === candidateId) || null;
-      const canonicalMalRow =
-        matchedRows.find(
+        activeNonDubbed.find(
           (r) =>
-            incomingMalId !== null &&
-            r.malId === incomingMalId &&
-            (r.anilistId === null || r.anilistId === undefined) &&
-            !isDubbedText(r)
+            r.id === candidateId &&
+            (r.anilistId === null ||
+              r.anilistId === undefined ||
+              r.anilistId === anilistId)
         ) || null;
 
-      const existingRow =
-        exactAnilistRow || exactIdRow || canonicalMalRow || null;
+      let existingRow = exactAnilistRow || exactIdRow || null;
+
+      if (!existingRow) {
+        const aliasLookup = await resolveActiveRowByAlias(
+          anilistId,
+          incomingMalId,
+          candidateId,
+          selectCols
+        );
+        if (aliasLookup.ambiguous) {
+          recordAmbiguousMatch(anilistId, aliasLookup.reason, aliasLookup.candidateIds);
+          return null;
+        }
+        existingRow = aliasLookup.row;
+      }
+
+      if (!existingRow && incomingMalId !== null) {
+        const malMatches = activeNonDubbed.filter(
+          (r) =>
+            r.malId === incomingMalId &&
+            (r.anilistId === null || r.anilistId === undefined) &&
+            areFormatsCompatible(incomingFormat, hasFormatCol ? r.format : null) &&
+            areYearsCompatible(incomingYear, hasYearCol ? r.year : null)
+        );
+        if (malMatches.length > 1) {
+          recordAmbiguousMatch(
+            anilistId,
+            "ambiguous_mal_id",
+            malMatches.map((r) => r.id)
+          );
+          return null;
+        }
+        existingRow = malMatches[0] || null;
+      }
+
+      if (!existingRow) {
+        const titleLookup = await resolveActiveRowByTitleFallback(
+          media,
+          incomingYear,
+          incomingFormat,
+          incomingMalId,
+          selectCols
+        );
+        if (titleLookup.ambiguous) {
+          recordAmbiguousMatch(anilistId, titleLookup.reason, titleLookup.candidateIds);
+          return null;
+        }
+        existingRow = titleLookup.row;
+      }
+
+      if (!existingRow) {
+        const archivedBlockingRow = matchedRows.find(
+          (r) =>
+            Boolean(r.archived_at) &&
+            (r.anilistId === anilistId || r.id === candidateId)
+        );
+        if (archivedBlockingRow) {
+          skippedArchivedCount++;
+          console.log(
+            `[anilist-sync] Registro arquivado preservado (${archivedBlockingRow.id}); inserção para anilist-${anilistId} ignorada.`
+          );
+          return null;
+        }
+      }
+
       const resolved = resolveCatalogAnimeFields(media, existingRow);
       const targetId = existingRow ? existingRow.id : resolved.internalId;
 
       let safeAnilistId = anilistId;
       let safeMalId = incomingMalId;
+      const archivedIdsToClearAnilist = [];
+      const archivedIdsToClearMal = [];
+
       for (const r of matchedRows) {
         if (r.id === targetId) continue;
+        if (r.archived_at && existingRow) {
+          if (safeAnilistId !== null && r.anilistId === safeAnilistId) {
+            archivedIdsToClearAnilist.push(r.id);
+          }
+          if (safeMalId !== null && r.malId === safeMalId) {
+            archivedIdsToClearMal.push(r.id);
+          }
+          continue;
+        }
         if (safeAnilistId !== null && r.anilistId === safeAnilistId) {
           safeAnilistId = null;
         }
@@ -1097,6 +1739,25 @@ export async function runSync(options = {}) {
         touchedAnimeIds.add(targetId);
         touchedAnimeIds.add(String(anilistId));
         return targetId;
+      }
+
+      if (hasArchivedAtCol && archivedIdsToClearAnilist.length > 0) {
+        await client.query(
+          `UPDATE "catalog_anime"
+           SET "anilistId" = NULL
+           WHERE "id" = ANY($1::text[])
+             AND "archived_at" IS NOT NULL;`,
+          [archivedIdsToClearAnilist]
+        );
+      }
+      if (hasArchivedAtCol && archivedIdsToClearMal.length > 0) {
+        await client.query(
+          `UPDATE "catalog_anime"
+           SET "malId" = NULL
+           WHERE "id" = ANY($1::text[])
+             AND "archived_at" IS NOT NULL;`,
+          [archivedIdsToClearMal]
+        );
       }
 
       if (!existingRow) {
@@ -1222,18 +1883,42 @@ export async function runSync(options = {}) {
              "anilistId" = COALESCE("anilistId", $17),
              "malId" = COALESCE("malId", $18)${extraUpdateSql},
              "updatedAt" = CURRENT_TIMESTAMP
-           WHERE "id" = $1;`,
+           WHERE "id" = $1${hasArchivedAtCol ? ` AND "archived_at" IS NULL` : ""};`,
           params
         );
         totalUpdated++;
       }
 
+      // Cria temporada padrão APENAS se o anime ainda não possuir temporadas cadastradas (preserva temporadas personalizadas)
       await client.query(
         `INSERT INTO "catalog_season" ("animeId", "number", "title", "position")
-         VALUES ($1, 1, 'Temporada 1', 1)
+         SELECT $1, 1, 'Temporada 1', 1
+         WHERE NOT EXISTS (
+           SELECT 1 FROM "catalog_season" WHERE "animeId" = $1
+         )
          ON CONFLICT ("animeId", "number") DO NOTHING;`,
         [targetId]
       );
+
+      if (hasAnimeAliasTable) {
+        const aliasesToPersist = collectMediaAliases(media);
+        if (aliasesToPersist.length > 0) {
+          const aliasValues = [];
+          const aliasParams = [targetId];
+          for (const entry of aliasesToPersist) {
+            aliasParams.push(entry.alias, entry.aliasNorm);
+            const idxA = aliasParams.length - 1;
+            const idxN = aliasParams.length;
+            aliasValues.push(`($1, $${idxA}, $${idxN})`);
+          }
+          await client.query(
+            `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
+             VALUES ${aliasValues.join(", ")}
+             ON CONFLICT ("anime_id", "alias_norm") DO NOTHING;`,
+            aliasParams
+          );
+        }
+      }
 
       touchedAnimeIds.add(targetId);
       touchedAnimeIds.add(String(anilistId));
@@ -1241,6 +1926,7 @@ export async function runSync(options = {}) {
     }
 
     async function upsertScheduleEntry(item, internalId) {
+      if (!internalId) return;
       if (isTestRun) {
         importedSchedulesCount++;
         return;
@@ -1426,6 +2112,11 @@ export async function runSync(options = {}) {
         simulatedInserted: totalInserted,
         simulatedUpdated: totalUpdated,
         simulatedSchedulesCount: importedSchedulesCount,
+        ambiguousMatchesCount: ambiguousMatches.length,
+        ambiguousMatches,
+        skippedArchivedCount,
+        relationsSummary,
+        touchedAnimeIds: Array.from(touchedAnimeIds),
         timestampUpdated: false,
       };
     }
@@ -2069,6 +2760,9 @@ export async function runSync(options = {}) {
           totalUpdated,
           importedSchedulesCount,
           scheduleDaysForward,
+          ambiguousMatchesCount: ambiguousMatches.length,
+          skippedArchivedCount,
+          relationsSummary,
         });
         await deleteAdminSetting("anilist_sync_checkpoint");
         await client.query("COMMIT");
@@ -2102,7 +2796,7 @@ export async function runSync(options = {}) {
       console.error("=======================================================\n");
     }
 
-    // 5. Invalidação seletiva no Upstash Redis por base (PUBLIC 1 / PUBLIC 2 / PUBLIC 3, sem fallback entre bases)
+    // 5. Invalidação seletiva no Upstash Redis por base (PUBLIC 1 / PUBLIC 2 / PUBLIC 3, sem tocar INTERNAL e sem fallback)
     if ((redisPublic1 || redisPublic2 || redisPublic3) && !pausedByTimeBudget) {
       console.log(
         "[anilist-sync] Invalidando caches seletivos no Upstash Redis via SCAN e contadores atômicos..."
@@ -2113,9 +2807,11 @@ export async function runSync(options = {}) {
       if (redisPublic3) {
         try {
           await redisPublic3.incr("hikari:calendar:gen:v1");
+          await redisPublic3.incr("hikari:calendar:news:gen:v1");
           const calendarPatterns = [
             "hikari:calendar:today:v1:*",
             "hikari:calendar:week:v1:*",
+            "hikari:calendar:news:v1:*",
             "calendar:*",
             "calendar:proxy:*",
             "calendar:week:*",
@@ -2131,15 +2827,36 @@ export async function runSync(options = {}) {
         }
       }
 
-      // PUBLIC 2: detalhes de animes
+      // PUBLIC 2: detalhes de animes, episódios públicos paginados, opções de catálogo e visibilidade pública
       if (redisPublic2) {
         try {
-          await redisPublic2.incr("hikari:catalog:detail:gen:global:v1");
-          const detailDirectKeys = [];
+          const detailDirectKeys = [
+            "hikari:public:visibility:v1",
+            "hikari:public:visibility:v1:src:turso",
+            "hikari:catalog:anime-options:v1",
+            "hikari:catalog:anime-options:v1:src:turso",
+          ];
+          const detailGenKeys = [
+            "hikari:catalog:detail:gen:global:v1",
+            "hikari:catalog:detail:gen:global:v1:src:turso",
+            "hikari:public:visibility:gen:v1",
+            "hikari:public:visibility:gen:v1:src:turso",
+            "hikari:episodes:public:paginated:gen:v1",
+            "hikari:episodes:public:paginated:gen:v1:src:turso",
+            "hikari:catalog:anime-options:gen:v1",
+            "hikari:catalog:anime-options:gen:v1:src:turso",
+          ];
+          for (const genKey of detailGenKeys) {
+            await redisPublic2.incr(genKey);
+          }
           if (touchedAnimeIds.size > 0 && touchedAnimeIds.size <= 500) {
             for (const id of touchedAnimeIds) {
               await redisPublic2.incr(`hikari:catalog:detail:gen:id:v1:${id}`);
-              detailDirectKeys.push(`hikari:catalog:detail:v1:${id}`);
+              await redisPublic2.incr(`hikari:catalog:detail:gen:id:v1:${id}:src:turso`);
+              detailDirectKeys.push(
+                `hikari:catalog:detail:v1:${id}`,
+                `hikari:catalog:detail:v1:${id}:src:turso`
+              );
             }
           }
           for (let i = 0; i < detailDirectKeys.length; i += CHUNK_DEL) {
@@ -2154,17 +2871,61 @@ export async function runSync(options = {}) {
         }
       }
 
-      // PUBLIC 1: catálogo, busca e Home
+      // PUBLIC 1: catálogo, busca, Home, Trending, Hero e sitemap
       if (redisPublic1) {
         try {
-          await redisPublic1.incr("hikari:catalog:episodes:public:gen:v1");
-          await redisPublic1.incr("hikari:home:episodes:gen:v1");
+          const public1GenKeys = [
+            "hikari:catalog:index:gen:v1",
+            "hikari:catalog:index:gen:v1:src:turso",
+            "hikari:catalog:search:gen:v1",
+            "hikari:catalog:search:gen:v1:src:turso",
+            "hikari:search:public:gen:v1",
+            "hikari:search:public:gen:v1:src:turso",
+            "hikari:browse:gen:v1",
+            "hikari:browse:gen:v1:src:turso",
+            "hikari:sitemap:gen:v1",
+            "hikari:sitemap:gen:v1:src:turso",
+            "hikari:home:recently-added:gen:v1",
+            "hikari:home:recently-added:gen:v1:src:turso",
+            "hikari:catalog:episodes:public:gen:v1",
+            "hikari:catalog:episodes:public:gen:v3",
+            "hikari:catalog:episodes:public:gen:v3:src:turso",
+            "hikari:home:episodes:gen:v1",
+            "hikari:home:episodes:gen:v3",
+            "hikari:home:episodes:gen:v3:src:turso",
+          ];
+          for (const envName of ["production", "preview", "development"]) {
+            public1GenKeys.push(
+              `hikari:${envName}:home:hero-banner:gen:v4`,
+              `hikari:${envName}:home:hero-banner:gen:v4:src:turso`,
+              `hikari:${envName}:home:hero-candidates:gen:v1`,
+              `hikari:${envName}:home:hero-candidates:gen:v1:src:turso`,
+              `hikari:${envName}:home:trending:gen:v3`,
+              `hikari:${envName}:home:trending:gen:v3:src:turso`,
+              `hikari:${envName}:home:trending-candidates:gen:v1`,
+              `hikari:${envName}:home:trending-candidates:gen:v1:src:turso`,
+              `hikari:${envName}:home:calendar-signals:gen:v1`
+            );
+          }
+          for (const genKey of public1GenKeys) {
+            await redisPublic1.incr(genKey);
+          }
 
           const public1DirectKeys = [
             "hikari:catalog:index:v1",
+            "hikari:catalog:index:v2",
+            "hikari:catalog:index:v2:src:turso",
             "hikari:catalog:badges:v1",
             "hikari:home:episodes:v1",
+            "hikari:home:episodes:v3",
+            "hikari:home:episodes:v3:src:turso",
             "hikari:catalog:episodes:public:v1",
+            "hikari:catalog:episodes:public:v3",
+            "hikari:catalog:episodes:public:v3:src:turso",
+            "hikari:home:recently-added:v1",
+            "hikari:home:recently-added:v1:src:turso",
+            "hikari:sitemap:animes:v1",
+            "hikari:sitemap:animes:v1:src:turso",
           ];
           for (let i = 0; i < public1DirectKeys.length; i += CHUNK_DEL) {
             await redisPublic1.del(...public1DirectKeys.slice(i, i + CHUNK_DEL));
@@ -2192,6 +2953,8 @@ export async function runSync(options = {}) {
       );
     }
 
+    const touchedIdsList = Array.from(touchedAnimeIds);
+
     if (pausedByTimeBudget && !hasIncompleteSync) {
       return {
         status: "paused_checkpoint",
@@ -2203,6 +2966,11 @@ export async function runSync(options = {}) {
         totalInserted,
         totalUpdated,
         importedSchedulesCount,
+        ambiguousMatchesCount: ambiguousMatches.length,
+        ambiguousMatches,
+        skippedArchivedCount,
+        relationsSummary,
+        touchedAnimeIds: touchedIdsList,
         timestampUpdated: false,
       };
     }
@@ -2222,6 +2990,11 @@ export async function runSync(options = {}) {
       totalInserted,
       totalUpdated,
       importedSchedulesCount,
+      ambiguousMatchesCount: ambiguousMatches.length,
+      ambiguousMatches,
+      skippedArchivedCount,
+      relationsSummary,
+      touchedAnimeIds: touchedIdsList,
       timestampUpdated: true,
       initialCompleted: true,
     };

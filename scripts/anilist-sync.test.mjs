@@ -12,8 +12,10 @@ import {
   MAX_TEST_REQUESTS,
   SEASON_QUERY,
   buildFutureSeasonCombinations,
+  collectMediaAliases,
   computeSearchBlob,
   computeTitleNorm,
+  extractAniListRelations,
   fetchAniListWithRetry,
   isCustomImageUrl,
   parseAdminSettingValue,
@@ -1618,5 +1620,368 @@ describe("Etapa 1 — Sincronização Periódica da AniList (Hikari)", () => {
       await db.pg.close();
     }
   });
+
+  it("24. Preserva IDs internos via alias/título, temporadas personalizadas, episódios, flags (hidden/show_in_recent/dub/archived) e grava anime_alias", async () => {
+    const db = await createRealPglitePool();
+    try {
+      await db.pg.query(
+        `INSERT INTO "admin_settings" ("key", "value") VALUES ('anilist_sync_initial_completed', 'true');`
+      );
+
+      // 1) Anime com ID customizado resolvido via cadeia em catalog_anime_id_alias, temporada customizada, flag hidden & show_in_recent=false
+      await db.pg.query(
+        `INSERT INTO "catalog_anime" (
+           "id", "title", "anilistId", "malId", "cover", "banner", "hidden", "show_in_recent", "manual_fields"
+         ) VALUES (
+           'hikari-custom-901',
+           'Frieren Custom',
+           NULL,
+           NULL,
+           'https://cdn.hikari.app/frieren-cover.webp',
+           'https://cdn.hikari.app/frieren-banner.webp',
+           true,
+           false,
+           ARRAY['title']::text[]
+         );`
+      );
+      await db.pg.query(
+        `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
+         VALUES
+           ('anilist-9001', 'legacy-frieren', 9001),
+           ('legacy-frieren', 'hikari-custom-901', NULL);`
+      );
+      await db.pg.query(
+        `INSERT INTO "catalog_season" ("animeId", "number", "title", "position")
+         VALUES ('hikari-custom-901', 2, 'Temporada Especial Custom', 1);`
+      );
+      await db.pg.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+         VALUES ('ep-custom-901-1', 'hikari-custom-901', 2, 1, 'Ep Custom', 'https://cdn.hikari.app/ep1.mp4', true);`
+      );
+
+      // 2) Registro sem anilistId correspondido por título + formato + ano compatíveis, mais variante dublada separada
+      await db.pg.query(
+        `INSERT INTO "catalog_anime" (
+           "id", "title", "titleRomaji", "format", "year", "anilistId", "malId", "manual_fields"
+         ) VALUES
+         ('legacy-title-902', 'Dandadan', 'Dandadan', 'TV', 2024, NULL, NULL, '{}'::text[]),
+         ('dub-dandadan-902', 'Dandadan (Dublado)', 'Dandadan', 'TV', 2024, NULL, NULL, '{}'::text[]);`
+      );
+      await db.pg.query(
+        `UPDATE "catalog_anime" SET "duplicate_of_id" = 'legacy-title-902' WHERE "id" = 'dub-dandadan-902';`
+      );
+
+      // 3) Registro arquivado bloqueando anilist-9003 (não deve ser reativado nem duplicado)
+      await db.pg.query(
+        `INSERT INTO "catalog_anime" (
+           "id", "title", "anilistId", "archived_at", "manual_fields"
+         ) VALUES (
+           'anilist-9003', 'Anime Arquivado', 9003, CURRENT_TIMESTAMP, '{}'::text[]
+         );`
+      );
+
+      const res = await runSync({
+        pool: db.pool,
+        redis: createTrackingRedis(),
+        argv: ["--manual"],
+        rateLimitDelayMs: 0,
+        retries: 1,
+        fetchImpl: async (_url, init) => {
+          const { query, variables } = JSON.parse(init.body);
+          if (query.includes("MediaListQuery") && variables.sort[0] === "UPDATED_AT_DESC") {
+            return jsonResponse({
+              Page: {
+                pageInfo: { hasNextPage: false },
+                media: [
+                  makeMedia(9001, {
+                    synonyms: ["Sousou no Frieren", "Frieren (Dublado)"],
+                    startDate: { year: 2023, month: 9, day: 29 },
+                    seasonYear: null,
+                  }),
+                  makeMedia(9002, {
+                    title: { romaji: "Dandadan", english: "DAN DA DAN", native: "ダンダダン" },
+                    synonyms: ["Dandadan TV"],
+                    format: "TV",
+                    seasonYear: 2024,
+                  }),
+                  makeMedia(9003, {
+                    title: { romaji: "Archived Show", english: "Archived Show", native: null },
+                  }),
+                ],
+              },
+            });
+          }
+          if (query.includes("AiringScheduleQuery")) {
+            return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, airingSchedules: [] } });
+          }
+          return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [] } });
+        },
+      });
+
+      assert.equal(res.status, "success");
+      assert.equal(res.skippedArchivedCount, 1);
+
+      // ID interno preservado, sem criar anilist-9001 duplicado
+      const row9001 = (
+        await db.pg.query(`SELECT * FROM "catalog_anime" WHERE "id" = 'hikari-custom-901';`)
+      ).rows[0];
+      assert.equal(row9001.anilistId, 9001);
+      assert.equal(row9001.title, "Frieren Custom");
+      assert.equal(row9001.cover, "https://cdn.hikari.app/frieren-cover.webp");
+      assert.equal(row9001.banner, "https://cdn.hikari.app/frieren-banner.webp");
+      assert.equal(row9001.hidden, true);
+      assert.equal(row9001.show_in_recent, false);
+      assert.equal(row9001.year, 2023);
+      assert.equal(
+        (await db.pg.query(`SELECT COUNT(*)::int AS c FROM "catalog_anime" WHERE "id" = 'anilist-9001';`)).rows[0].c,
+        0
+      );
+
+      // Temporada customizada preservada (não criou Temporada 1 em cima!)
+      const seasons9001 = (
+        await db.pg.query(`SELECT "number", "title" FROM "catalog_season" WHERE "animeId" = 'hikari-custom-901';`)
+      ).rows;
+      assert.equal(seasons9001.length, 1);
+      assert.equal(seasons9001[0].number, 2);
+      assert.equal(seasons9001[0].title, "Temporada Especial Custom");
+
+      // Episódio preservado
+      const eps9001 = (
+        await db.pg.query(`SELECT "id", "videoUrl" FROM "catalog_episode" WHERE "animeId" = 'hikari-custom-901';`)
+      ).rows;
+      assert.equal(eps9001.length, 1);
+      assert.equal(eps9001[0].id, "ep-custom-901-1");
+
+      // Aliases gravados em anime_alias sem marcadores dublados
+      const aliases9001 = (
+        await db.pg.query(`SELECT "alias_norm" FROM "anime_alias" WHERE "anime_id" = 'hikari-custom-901';`)
+      ).rows.map((r) => r.alias_norm);
+      assert.ok(aliases9001.includes("sousou no frieren"));
+      assert.equal(aliases9001.some((a) => a.includes("dublado")), false);
+
+      // Fallback por título preservou legacy-title-902 e não misturou dub-dandadan-902
+      const row9002 = (
+        await db.pg.query(`SELECT "id", "anilistId" FROM "catalog_anime" WHERE "id" = 'legacy-title-902';`)
+      ).rows[0];
+      assert.equal(row9002.anilistId, 9002);
+      const dub9002 = (
+        await db.pg.query(`SELECT "anilistId", "duplicate_of_id" FROM "catalog_anime" WHERE "id" = 'dub-dandadan-902';`)
+      ).rows[0];
+      assert.equal(dub9002.anilistId, null);
+      assert.equal(dub9002.duplicate_of_id, "legacy-title-902");
+
+      // Arquivado permanece intacto
+      const arch9003 = (
+        await db.pg.query(`SELECT "archived_at", "title" FROM "catalog_anime" WHERE "id" = 'anilist-9003';`)
+      ).rows[0];
+      assert.ok(arch9003.archived_at);
+      assert.equal(arch9003.title, "Anime Arquivado");
+    } finally {
+      await db.pg.close();
+    }
+  });
+
+  it("25. Coleta relações/prequels/sequels nas queries GraphQL e bloqueia associações automáticas ambíguas", async () => {
+    for (const q of [MEDIA_LIST_QUERY, SEASON_QUERY, AIRING_SCHEDULE_QUERY, ANNOUNCED_MEDIA_QUERY]) {
+      assert.ok(q.includes("relations {"));
+      assert.ok(q.includes("relationType(version: 2)"));
+      assert.ok(q.includes("synonyms"));
+      assert.ok(q.includes("startDate {"));
+      assert.ok(q.includes("studios(isMain: true)"));
+      assert.ok(q.includes("nextAiringEpisode"));
+    }
+
+    const relInfo = extractAniListRelations({
+      relations: {
+        edges: [
+          {
+            relationType: "PREQUEL",
+            node: { id: 10, idMal: 100, type: "ANIME", format: "TV", seasonYear: 2024, title: { romaji: "S1" } },
+          },
+          {
+            relationType: "SEQUEL",
+            node: { id: 20, idMal: 200, type: "ANIME", format: "TV", seasonYear: 2026, title: { romaji: "S3" } },
+          },
+          {
+            relationType: "SEQUEL",
+            node: { id: 21, idMal: 201, type: "ANIME", format: "MOVIE", seasonYear: 2027, title: { romaji: "Movie" } },
+          },
+          {
+            relationType: "ADAPTATION",
+            node: { id: 99, type: "MANGA", title: { romaji: "Manga" } },
+          },
+        ],
+      },
+    });
+    assert.equal(relInfo.prequels.length, 1);
+    assert.equal(relInfo.sequels.length, 2);
+    assert.equal(relInfo.hasAmbiguousContinuity, true);
+    assert.equal(collectMediaAliases({ title: { romaji: "Title A", english: "Title A (Dublado)" }, synonyms: ["Alt 1"] }).length, 2);
+
+    const db = await createRealPglitePool();
+    try {
+      await db.pg.query(
+        `INSERT INTO "admin_settings" ("key", "value") VALUES ('anilist_sync_initial_completed', 'true');`
+      );
+      // Dois registros ativos sem anilistId com o mesmo título/ano/formato -> ambiguidade real!
+      await db.pg.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "format", "year", "anilistId", "manual_fields")
+         VALUES
+         ('amb-a', 'Ambiguous Title', 'TV', 2025, NULL, '{}'::text[]),
+         ('amb-b', 'Ambiguous Title', 'TV', 2025, NULL, '{}'::text[]);`
+      );
+
+      // Prequel já cadastrado: sequel com outro AniList ID nunca deve se fundir automaticamente com o prequel
+      await db.pg.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "format", "year", "anilistId", "manual_fields")
+         VALUES ('anilist-8100', 'Series Season 1', 'TV', 2024, 8100, '{}'::text[]);`
+      );
+
+      const res = await runSync({
+        pool: db.pool,
+        redis: createTrackingRedis(),
+        argv: ["--manual"],
+        rateLimitDelayMs: 0,
+        retries: 1,
+        fetchImpl: async (_url, init) => {
+          const { query, variables } = JSON.parse(init.body);
+          if (query.includes("MediaListQuery") && variables.sort[0] === "UPDATED_AT_DESC") {
+            return jsonResponse({
+              Page: {
+                pageInfo: { hasNextPage: false },
+                media: [
+                  makeMedia(8200, {
+                    title: { romaji: "Ambiguous Title", english: "Ambiguous Title", native: null },
+                    format: "TV",
+                    seasonYear: 2025,
+                  }),
+                  makeMedia(8101, {
+                    title: { romaji: "Series Season 2", english: "Series Season 2", native: null },
+                    format: "TV",
+                    seasonYear: 2026,
+                    relations: {
+                      edges: [
+                        {
+                          relationType: "PREQUEL",
+                          node: { id: 8100, idMal: 18100, type: "ANIME", format: "TV", seasonYear: 2024 },
+                        },
+                      ],
+                    },
+                  }),
+                ],
+              },
+            });
+          }
+          if (query.includes("AiringScheduleQuery")) {
+            return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, airingSchedules: [] } });
+          }
+          return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [] } });
+        },
+      });
+
+      assert.equal(res.status, "success");
+      assert.equal(res.ambiguousMatchesCount, 1);
+      assert.equal(res.ambiguousMatches[0].anilistId, 8200);
+      assert.equal(res.relationsSummary.prequelLinksCount, 1);
+
+      // Nenhuma das duas linhas ambíguas recebeu anilistId nem foi criado anilist-8200
+      const ambRows = (
+        await db.pg.query(`SELECT "id", "anilistId" FROM "catalog_anime" WHERE "title" = 'Ambiguous Title';`)
+      ).rows;
+      assert.equal(ambRows.length, 2);
+      assert.ok(ambRows.every((r) => r.anilistId === null));
+
+      // Sequel 8101 criado separadamente sem sobrescrever prequel 8100
+      const seqRow = (
+        await db.pg.query(`SELECT "id", "title" FROM "catalog_anime" WHERE "anilistId" = 8101;`)
+      ).rows[0];
+      assert.equal(seqRow.id, "anilist-8101");
+      assert.equal(
+        (await db.pg.query(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anilist-8100';`)).rows[0].title,
+        "Series Season 1"
+      );
+    } finally {
+      await db.pg.close();
+    }
+  });
+
+  it("26. Invalida PUBLIC 1, PUBLIC 2 e PUBLIC 3 isoladamente sem tocar INTERNAL e mantém --test sem escritas", async () => {
+    const db = await createRealPglitePool();
+    await db.pg.query(
+      `INSERT INTO "admin_settings" ("key", "value") VALUES ('anilist_sync_initial_completed', 'true');`
+    );
+    const redisPublic1 = createTrackingRedis();
+    const redisPublic2 = createTrackingRedis();
+    const redisPublic3 = createTrackingRedis();
+
+    try {
+      const dryRes = await runSync({
+        pool: db.pool,
+        redisPublic1,
+        redisPublic2,
+        redisPublic3,
+        argv: ["--manual", "--test", "--limit=2"],
+        rateLimitDelayMs: 0,
+        retries: 1,
+        fetchImpl: async (_url, init) => {
+          const { query } = JSON.parse(init.body);
+          if (query.includes("MediaListQuery")) {
+            return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [makeMedia(9501)] } });
+          }
+          return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [], airingSchedules: [] } });
+        },
+      });
+      assert.equal(dryRes.status, "dry_run_success");
+      assert.equal((await db.pg.query(`SELECT COUNT(*)::int AS c FROM "anime_alias";`)).rows[0].c, 0);
+      assert.equal(redisPublic1.getStats().incrs.length, 0);
+      assert.equal(redisPublic2.getStats().incrs.length, 0);
+      assert.equal(redisPublic3.getStats().incrs.length, 0);
+
+      const realRes = await runSync({
+        pool: db.pool,
+        redisPublic1,
+        redisPublic2,
+        redisPublic3,
+        argv: ["--manual"],
+        rateLimitDelayMs: 0,
+        retries: 1,
+        fetchImpl: async (_url, init) => {
+          const { query, variables } = JSON.parse(init.body);
+          if (query.includes("MediaListQuery") && variables.sort[0] === "UPDATED_AT_DESC") {
+            return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [makeMedia(9502)] } });
+          }
+          if (query.includes("AiringScheduleQuery")) {
+            return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, airingSchedules: [] } });
+          }
+          return jsonResponse({ Page: { pageInfo: { hasNextPage: false }, media: [] } });
+        },
+      });
+      assert.equal(realRes.status, "success");
+
+      const p1 = redisPublic1.getStats();
+      const p2 = redisPublic2.getStats();
+      const p3 = redisPublic3.getStats();
+
+      assert.ok(p1.incrs.includes("hikari:catalog:index:gen:v1"));
+      assert.ok(p1.incrs.includes("hikari:catalog:index:gen:v1:src:turso"));
+      assert.ok(p1.incrs.includes("hikari:catalog:search:gen:v1"));
+      assert.ok(p1.incrs.includes("hikari:sitemap:gen:v1"));
+      assert.equal(p1.incrs.some((k) => k.includes("calendar:gen") || k.includes("detail:gen")), false);
+
+      assert.ok(p2.incrs.includes("hikari:catalog:detail:gen:global:v1"));
+      assert.ok(p2.incrs.includes("hikari:catalog:detail:gen:global:v1:src:turso"));
+      assert.ok(p2.incrs.includes("hikari:public:visibility:gen:v1"));
+      assert.ok(p2.incrs.includes("hikari:episodes:public:paginated:gen:v1"));
+      assert.ok(p2.incrs.includes("hikari:catalog:anime-options:gen:v1"));
+      assert.equal(p2.incrs.some((k) => k.includes("calendar:gen") || k.includes("catalog:index")), false);
+
+      assert.ok(p3.incrs.includes("hikari:calendar:gen:v1"));
+      assert.ok(p3.incrs.includes("hikari:calendar:news:gen:v1"));
+      assert.equal(p3.incrs.some((k) => k.includes("detail:gen") || k.includes("catalog:index")), false);
+    } finally {
+      await db.pg.close();
+    }
+  });
 });
+
 

@@ -4,10 +4,16 @@ import {
   getRedisPublic3Client,
   getRedisPublicClient,
   invalidateRedisCalendar,
+  invalidateRedisNewsCalendar,
   type RedisEvalClient,
 } from "@/lib/redis";
 import { invalidateLocalCalendarCaches } from "@/lib/calendar-schedule.server";
 import { invalidateServerCatalogCachesAsync } from "@/lib/api";
+import {
+  triggerReliableTursoCatalogSync,
+  type TriggerReliableTursoSyncResult,
+  type TursoSyncOptions,
+} from "@/lib/turso-sync.server";
 
 export type CalendarSyncMode = "schedule" | "incremental" | "full" | "announcements";
 
@@ -21,6 +27,22 @@ export interface CalendarSyncResult {
   totalInserted?: number;
   totalUpdated?: number;
   importedSchedulesCount?: number;
+  ambiguousMatchesCount?: number;
+  ambiguousMatches?: Array<{
+    anilistId: number;
+    reason: string;
+    candidateIds: string[];
+  }>;
+  skippedArchivedCount?: number;
+  relationsSummary?: {
+    mediaWithRelations: number;
+    totalRelationsEdges: number;
+    prequelLinksCount: number;
+    sequelLinksCount: number;
+    ambiguousContinuityCount: number;
+  };
+  touchedAnimeIds?: string[];
+  tursoSync?: TriggerReliableTursoSyncResult;
   timestampUpdated?: boolean;
 }
 
@@ -197,6 +219,9 @@ export async function runAdminCalendarSync(options?: {
   rateLimitDelayMs?: number;
   retries?: number;
   now?: () => Date;
+  request?: Request;
+  waitUntil?: (promise: Promise<unknown>) => void;
+  tursoSyncOptions?: TursoSyncOptions;
 }): Promise<CalendarSyncResult> {
   const mode: CalendarSyncMode = options?.mode ?? "schedule";
   const scheduleDaysForward = options?.scheduleDaysForward ?? 90;
@@ -246,7 +271,32 @@ export async function runAdminCalendarSync(options?: {
       ...(options?.now ? { now: options.now } : {}),
     });
 
-    if (result.status !== "skipped_locked") {
+    if (result.status !== "skipped_locked" && !result.dryRun) {
+      const touchedIds = Array.isArray(result.touchedAnimeIds)
+        ? result.touchedAnimeIds
+        : [];
+      const hasCatalogWrites =
+        (result.totalInserted ?? 0) > 0 ||
+        (result.totalUpdated ?? 0) > 0 ||
+        touchedIds.length > 0;
+
+      if (hasCatalogWrites) {
+        try {
+          result.tursoSync = await triggerReliableTursoCatalogSync({
+            trigger: `admin_calendar_sync:${mode}`,
+            animeIds: touchedIds,
+            request: options?.request,
+            waitUntil: options?.waitUntil,
+            syncOptions: options?.tursoSyncOptions,
+          });
+        } catch (tursoErr) {
+          console.warn(
+            "[calendar-sync] Aviso ao propagar alterações para o Turso:",
+            tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+          );
+        }
+      }
+
       invalidateLocalCalendarCaches();
       const redisOverride =
         options?.redis === null
@@ -256,13 +306,26 @@ export async function runAdminCalendarSync(options?: {
             ? (options.redis as unknown as RedisEvalClient)
             : undefined;
       await Promise.allSettled([
-        invalidateServerCatalogCachesAsync(undefined, undefined, redisOverride),
+        invalidateServerCatalogCachesAsync(
+          undefined,
+          touchedIds.length > 0 ? { extraIds: touchedIds } : undefined,
+          redisOverride,
+          { sourceScope: "all" },
+        ),
         invalidateRedisCalendar(
           options?.redis === null
             ? null
             : options?.redis &&
                 typeof (options.redis as { eval?: unknown }).eval === "function"
               ? (options.redis as unknown as Parameters<typeof invalidateRedisCalendar>[0])
+              : undefined,
+        ),
+        invalidateRedisNewsCalendar(
+          options?.redis === null
+            ? null
+            : options?.redis &&
+                typeof (options.redis as { eval?: unknown }).eval === "function"
+              ? (options.redis as unknown as Parameters<typeof invalidateRedisNewsCalendar>[0])
               : undefined,
         ),
       ]);
