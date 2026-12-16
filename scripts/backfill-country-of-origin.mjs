@@ -21,6 +21,11 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 
 const ANILIST_GRAPHQL_URL = "https://graphql.anilist.co";
+const EXTERNAL_ANILIST_DISABLED_MESSAGE =
+  "Consumo externo da API do AniList desativado por configuração (ANILIST_EXTERNAL_ENABLED=false).";
+function isExternalAniListEnabled() {
+  return String(process.env.ANILIST_EXTERNAL_ENABLED ?? "").trim().toLowerCase() === "true";
+}
 export const DEFAULT_BATCH_SIZE = 25;
 export const DEFAULT_DELAY_MS = 900;
 export const MAX_BATCH_RETRIES = 4;
@@ -85,6 +90,9 @@ export async function fetchAniListOriginBatch(
   const built = buildAniListOriginBatchQuery(anilistIds);
   if (!built) {
     return { origins: new Map(), error: null, rateLimitedCount: 0 };
+  }
+  if (fetchFn === globalThis.fetch && !isExternalAniListEnabled()) {
+    throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
   }
 
   let rateLimitedCount = 0;
@@ -340,6 +348,9 @@ function parseCliArgs(argv) {
 }
 
 async function main() {
+  if (!isExternalAniListEnabled()) {
+    throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+  }
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     console.error(

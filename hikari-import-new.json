@@ -1,0 +1,33 @@
+{
+  "version": "2.0",
+  "exportedAt": "2026-12-16T13:12:34.112Z",
+  "type": "imported_anilist_catalog",
+  "counts": {
+    "animes": 1
+  },
+  "animes": [
+    {
+      "id": "999999",
+      "titleRomaji": "New Test Anime",
+      "titleEnglish": "New Test English",
+      "titleNative": "テスト",
+      "cover": "https://s4.anilist.co/file/test.jpg",
+      "banner": "https://s4.anilist.co/file/test-banner.jpg",
+      "synopsis": "Sinopse de teste",
+      "score": 88,
+      "genres": [
+        "Action"
+      ],
+      "format": "TV",
+      "status": "RELEASING",
+      "episodesCount": 12,
+      "season": "SPRING",
+      "year": 2026,
+      "anilistId": 999999,
+      "malId": 999999,
+      "kitsuId": null,
+      "hidden": false,
+      "seasons": []
+    }
+  ]
+}

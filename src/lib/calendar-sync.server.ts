@@ -14,6 +14,10 @@ import {
   type TriggerReliableTursoSyncResult,
   type TursoSyncOptions,
 } from "@/lib/turso-sync.server";
+import {
+  EXTERNAL_ANILIST_DISABLED_MESSAGE,
+  isExternalAniListEnabled,
+} from "@/lib/anilist-mode";
 
 export type CalendarSyncMode = "schedule" | "incremental" | "full" | "announcements";
 
@@ -648,6 +652,9 @@ export async function runAdminCalendarSync(options?: {
   waitUntil?: (promise: Promise<unknown>) => void;
   tursoSyncOptions?: TursoSyncOptions;
 }): Promise<CalendarSyncResult> {
+  if (!isExternalAniListEnabled() && !options?.fetchImpl) {
+    throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+  }
   const mode: CalendarSyncMode = options?.mode ?? "schedule";
   const isDryRun = options?.dryRun === true;
   const scheduleDaysForward = options?.scheduleDaysForward ?? 90;

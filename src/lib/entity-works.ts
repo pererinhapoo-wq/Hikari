@@ -2,6 +2,7 @@ import {
   isConfirmedDonghuaOrigin,
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
+import { isExternalAniListEnabled } from "@/lib/anilist-mode";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 
@@ -159,6 +160,14 @@ export async function getStudioWorks(
   }
 
   const cleanName = studioName.trim();
+  if (!isExternalAniListEnabled()) {
+    return {
+      kind: "studio",
+      name: cleanName,
+      subtitle: "Estúdio de animação",
+      studioAnimes: [],
+    };
+  }
   const numericId = studioId ? Number(studioId) : undefined;
   const variables = Number.isFinite(numericId) && numericId! > 0
     ? { id: numericId }
@@ -232,6 +241,18 @@ export async function getPersonWorks(
   }
 
   const cleanName = personName.trim();
+  if (!isExternalAniListEnabled()) {
+    return {
+      kind: prefer === "dublador" ? "dublador" : "staff",
+      name: cleanName,
+      subtitle:
+        prefer === "dublador"
+          ? "Dublador / Seiyū"
+          : "Equipe Técnica / Staff",
+      dubladorWorks: [],
+      staffWorks: [],
+    };
+  }
   const numericId = personId ? Number(personId) : undefined;
   const variables = Number.isFinite(numericId) && numericId! > 0
     ? { id: numericId }

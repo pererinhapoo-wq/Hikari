@@ -331,7 +331,7 @@ export interface SearchResult {
   total?: number;
   lastPage?: number;
   hasNextPage?: boolean;
-  source?: "anilist" | "kitsu" | "jikan";
+  source?: "anilist" | "kitsu" | "jikan" | "local";
 }
 
 export function displayTitle(anime?: {

@@ -10,6 +10,10 @@ import {
   sanitizeCalendarSyncErrorMessage,
 } from "@/lib/calendar-sync.server";
 import { getSql } from "@/lib/db";
+import {
+  EXTERNAL_ANILIST_DISABLED_MESSAGE,
+  isExternalAniListEnabled,
+} from "@/lib/anilist-mode";
 
 const dryRunCursorSchema = z.object({
   mode: z.string().min(1).max(32),
@@ -40,6 +44,7 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
           return Response.json({
             ok: true,
             adminId,
+            externalAniListEnabled: isExternalAniListEnabled(),
             ...status,
           });
         } catch (err) {
@@ -67,6 +72,17 @@ export const Route = createFileRoute("/api/admin/calendar-sync")({
         try {
           assertSameSiteRequest();
           const adminId = await requireAdminUser(request);
+
+          if (!isExternalAniListEnabled()) {
+            return Response.json(
+              {
+                ok: false,
+                disabled: true,
+                error: EXTERNAL_ANILIST_DISABLED_MESSAGE,
+              },
+              { status: 503 },
+            );
+          }
 
           let rawBody: unknown = {};
           const textBody = await request.text().catch(() => "");

@@ -138,6 +138,11 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 
+import {
+  EXTERNAL_ANILIST_DISABLED_MESSAGE,
+  isExternalAniListEnabled,
+} from "@/lib/anilist-mode";
+
 const ANILIST = "https://graphql.anilist.co";
 const JIKAN = "https://api.jikan.moe/v4";
 const KITSU = "https://kitsu.io/api/edge";
@@ -2000,6 +2005,11 @@ async function anilistGraphQL<T>(
     unknown
   >,
 ): Promise<T> {
+  if (!isExternalAniListEnabled()) {
+    const disabledErr = new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+    (disabledErr as unknown as { nonRetryable?: boolean }).nonRetryable = true;
+    throw disabledErr;
+  }
   let lastError: unknown;
 
   // O AniList pode ficar temporariamente lento ou retornar 5xx/429.
@@ -4348,10 +4358,11 @@ async function resolveAnimeCredits(input: {
         }
       };
 
+      const skipAnilist = Boolean(input.skipAnilist) || !isExternalAniListEnabled();
       let triedAniById: number | undefined;
 
       // 1. AniList por ID direto
-      if (!input.skipAnilist && resolvedAniId) {
+      if (!skipAnilist && resolvedAniId) {
         triedAniById = resolvedAniId;
         mergePart(await fetchAniCreditsById(resolvedAniId));
       }
@@ -4369,7 +4380,7 @@ async function resolveAnimeCredits(input: {
           resolvedMalId = mapped.malId;
         }
         if (
-          !input.skipAnilist &&
+          !skipAnilist &&
           resolvedAniId &&
           resolvedAniId !== triedAniById
         ) {
@@ -4380,7 +4391,7 @@ async function resolveAnimeCredits(input: {
 
       // 3. AniList por malId
       if (
-        !input.skipAnilist &&
+        !skipAnilist &&
         resolvedMalId &&
         !triedAniById &&
         (characters.length === 0 || staff.length === 0 || studios.length === 0)
@@ -4393,7 +4404,7 @@ async function resolveAnimeCredits(input: {
 
       // 4. AniList por correspondência estrita de título (para animes locais sem ID externo)
       if (
-        !input.skipAnilist &&
+        !skipAnilist &&
         !triedAniById &&
         cleanTitles.length > 0 &&
         (characters.length === 0 || staff.length === 0)
@@ -5462,6 +5473,9 @@ function mapAniFull(
 async function fetchRecentAdultReleasesFromAni(
   visCtxOverride?: VisibilityIndexContext,
 ): Promise<SlimAnime[]> {
+  if (!isExternalAniListEnabled()) {
+    return [];
+  }
   const now =
     Math.floor(
       Date.now() / 1000,
@@ -5588,6 +5602,9 @@ async function fetchRecentAdultReleasesFromAni(
 async function fetchRecentReleasesFromAni(): Promise<
   SlimAnime[]
 > {
+  if (!isExternalAniListEnabled()) {
+    return [];
+  }
   const now =
     Math.floor(
       Date.now() / 1000,
@@ -6134,42 +6151,59 @@ export const fetchSeasonSection = createServerFn({
         }
       }
 
-      // 3. Tenta AniList (fonte principal)
-      try {
-        const fetchStartedAt = Date.now();
-        const data = await anilistGraphQL<{
-          season: {
-            media: AniMedia[];
-          };
-        }>(
-          `
-          query Season($season: MediaSeason, $year: Int) {
-            season: Page(page: 1, perPage: 18) {
-              media(type: ANIME, season: $season, seasonYear: $year, sort: POPULARITY_DESC) {
-                ${CARD_FIELDS}
+      // 3. Se AniList externo estiver desativado, prioriza catálogo local Neon/Turso
+      if (!isExternalAniListEnabled()) {
+        try {
+          const { appendCurrentSeasonDbItems } = await import(
+            "@/lib/catalog-server-overlay.server"
+          );
+          const dbSeasonItems = await appendCurrentSeasonDbItems([], season, year, {
+            visCtx,
+          });
+          if (dbSeasonItems.length > 0) {
+            return dbSeasonItems;
+          }
+        } catch (err) {
+          console.warn("[Hikari] Falha ao carregar temporada local do banco:", err);
+        }
+      } else {
+        // 3. Tenta AniList (fonte principal)
+        try {
+          const fetchStartedAt = Date.now();
+          const data = await anilistGraphQL<{
+            season: {
+              media: AniMedia[];
+            };
+          }>(
+            `
+            query Season($season: MediaSeason, $year: Int) {
+              season: Page(page: 1, perPage: 18) {
+                media(type: ANIME, season: $season, seasonYear: $year, sort: POPULARITY_DESC) {
+                  ${CARD_FIELDS}
+                }
               }
             }
-          }
-          `,
-          { season, year },
-        );
-
-        const items = filterPublicAnimes(
-          (data.season?.media ?? [])
-            .filter((anime) => !isAdultAnime(anime))
-            .map(mapAniSlim),
-          visCtx,
-        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
-
-        if (items.length > 0) {
-          scheduleRedisBackgroundWrite(
-            setRedisHomeSeason(year, season, items, fetchStartedAt),
-            "setRedisHomeSeason",
+            `,
+            { season, year },
           );
-          return items;
+
+          const items = filterPublicAnimes(
+            (data.season?.media ?? [])
+              .filter((anime) => !isAdultAnime(anime))
+              .map(mapAniSlim),
+            visCtx,
+          ).filter((item) => matchesAnimeSeasonYear(item, season, year));
+
+          if (items.length > 0) {
+            scheduleRedisBackgroundWrite(
+              setRedisHomeSeason(year, season, items, fetchStartedAt),
+              "setRedisHomeSeason",
+            );
+            return items;
+          }
+        } catch (err) {
+          console.warn("[Hikari] Falha ao carregar animes da temporada de AniList:", err);
         }
-      } catch (err) {
-        console.warn("[Hikari] Falha ao carregar animes da temporada de AniList:", err);
       }
 
       // 4. Fallback Jikan / Kitsu / estático (nunca gravados no Redis)
@@ -6385,30 +6419,49 @@ export const fetchHomeCatalog =
               status: resolveRedisReadDiagnosticStatus(redisRes),
             });
 
-            // 3. Tenta AniList (fonte primária das prateleiras em alta/populares/temporada)
-            try {
-              const fetchStartedAt = Date.now();
-              const aniData = await fetchHomeFromAni();
-              if (
-                aniData?.source === "anilist" &&
-                aniData.trending.length > 0 &&
-                aniData.popular.length > 0 &&
-                aniData.season.length > 0
-              ) {
-                scheduleRedisBackgroundWrite(
-                  setRedisHomeCatalog(todayKey, aniData, fetchStartedAt),
-                  "setRedisHomeCatalog",
+            // 3. Com AniList externo desativado, prioriza catálogo local (Neon/Turso)
+            if (!isExternalAniListEnabled()) {
+              try {
+                const { buildLocalHomeCatalogFromDb } = await import(
+                  "@/lib/catalog-server-overlay.server"
+                );
+                const localData = await buildLocalHomeCatalogFromDb({ visCtx });
+                if (localData && localData.trending.length > 0) {
+                  homeSourceStatus = "local_db";
+                  return localData;
+                }
+              } catch (localErr) {
+                console.warn(
+                  "[Hikari] Falha ao carregar catálogo local da Home:",
+                  localErr instanceof Error ? localErr.message : localErr,
                 );
               }
-              if (aniData?.trending?.length > 0) {
-                homeSourceStatus = "rebuild";
-                return aniData;
+            } else {
+              // 3. Tenta AniList (fonte primária das prateleiras em alta/populares/temporada)
+              try {
+                const fetchStartedAt = Date.now();
+                const aniData = await fetchHomeFromAni();
+                if (
+                  aniData?.source === "anilist" &&
+                  aniData.trending.length > 0 &&
+                  aniData.popular.length > 0 &&
+                  aniData.season.length > 0
+                ) {
+                  scheduleRedisBackgroundWrite(
+                    setRedisHomeCatalog(todayKey, aniData, fetchStartedAt),
+                    "setRedisHomeCatalog",
+                  );
+                }
+                if (aniData?.trending?.length > 0) {
+                  homeSourceStatus = "rebuild";
+                  return aniData;
+                }
+              } catch (aniErr) {
+                console.warn(
+                  "[Hikari] AniList indisponível, tentando reserva MyAnimeList / Jikan...",
+                  aniErr instanceof Error ? aniErr.message : aniErr,
+                );
               }
-            } catch (aniErr) {
-              console.warn(
-                "[Hikari] AniList indisponível, tentando reserva MyAnimeList / Jikan...",
-                aniErr instanceof Error ? aniErr.message : aniErr,
-              );
             }
 
             // 4. Tenta MyAnimeList / Jikan (reserva secundária — não gravada no Redis)
@@ -6444,7 +6497,8 @@ export const fetchHomeCatalog =
           {
             shouldCache: (catalog) =>
               (catalog?.trending?.length ?? 0) > 0 &&
-              catalog.source === "anilist",
+              (catalog.source === "anilist" ||
+                (!isExternalAniListEnabled() && catalog.source === "local")),
             fallback: () => {
               homeSourceStatus = "fallback";
               const fallback = getEmergencyFallbackCatalog();
@@ -6930,17 +6984,44 @@ async function searchRelaxed(
   };
 
   let aniItems: SlimAnime[] = [];
-  try {
-    const aniRes = await searchAni(searchParams, options);
-    aniItems = aniRes.items;
-    if (aniItems.length >= 3) {
-      const ranked = rankSearchResults(aniItems, original);
-      return options?.allowBlocked
-        ? ranked
-        : filterPublicAnimes(ranked, await getSafePublicVisibilityCtx());
+  if (!isExternalAniListEnabled()) {
+    try {
+      const { queryLocalCatalogBrowseOrSearch } = await import(
+        "@/lib/catalog-server-overlay.server"
+      );
+      const localRes = await queryLocalCatalogBrowseOrSearch({
+        q: additionalVariant,
+        genre: params.genre,
+        year: params.year,
+        format: params.format,
+        status: params.status,
+        page: 1,
+        perPage: 24,
+        adult: params.adult,
+        includeBlocked: Boolean(options?.allowBlocked),
+      });
+      if (localRes.items.length > 0) {
+        const ranked = rankSearchResults(localRes.items, original);
+        return options?.allowBlocked
+          ? ranked
+          : filterPublicAnimes(ranked, await getSafePublicVisibilityCtx());
+      }
+    } catch {
+      aniItems = [];
     }
-  } catch {
-    aniItems = [];
+  } else {
+    try {
+      const aniRes = await searchAni(searchParams, options);
+      aniItems = aniRes.items;
+      if (aniItems.length >= 3) {
+        const ranked = rankSearchResults(aniItems, original);
+        return options?.allowBlocked
+          ? ranked
+          : filterPublicAnimes(ranked, await getSafePublicVisibilityCtx());
+      }
+    } catch {
+      aniItems = [];
+    }
   }
 
   const fallbackResults = await Promise.allSettled([
@@ -7149,7 +7230,7 @@ async function searchDirectFast(
 ): Promise<{
   items: SlimAnime[];
   hasNext: boolean;
-  source: "anilist" | "jikan" | "kitsu";
+  source: "anilist" | "jikan" | "kitsu" | "local";
   aniCount: number;
 }> {
   const isFirstPageTextSearch =
@@ -7157,6 +7238,79 @@ async function searchDirectFast(
   const shouldRankByRelevance =
     !params.sort || params.sort === "SEARCH_MATCH";
   const allowBlocked = Boolean(options?.allowBlocked);
+
+  if (!isExternalAniListEnabled()) {
+    const [localCatalogItems, localStructured] = await Promise.all([
+      isFirstPageTextSearch && params.q
+        ? import("@/lib/catalog-server-overlay.server")
+            .then((m) =>
+              m.searchLocalCatalogAnime(params.q!, 24, {
+                includeBlocked: allowBlocked,
+              }),
+            )
+            .catch(() => [])
+        : Promise.resolve([] as SlimAnime[]),
+      import("@/lib/catalog-server-overlay.server")
+        .then((m) =>
+          m.queryLocalCatalogBrowseOrSearch({
+            q: params.q,
+            genre: params.genre,
+            year: params.year,
+            format: params.format,
+            status: params.status,
+            sort: params.sort,
+            page: params.page ?? 1,
+            perPage: 24,
+            adult: params.adult,
+            includeBlocked: allowBlocked,
+          }),
+        )
+        .catch(() => ({ items: [] as SlimAnime[], page: params.page ?? 1, hasNext: false, total: 0 })),
+    ]);
+
+    const visCtxLocal = allowBlocked
+      ? EMPTY_PUBLIC_VISIBILITY_CONTEXT
+      : await getSafePublicVisibilityCtx();
+
+    const mergedLocal = mergeSearchItems(localCatalogItems, localStructured.items);
+    const filteredLocal = allowBlocked
+      ? mergedLocal
+      : filterPublicAnimes(mergedLocal, visCtxLocal);
+
+    if (filteredLocal.length > 0 || params.adult) {
+      return {
+        items: shouldRankByRelevance
+          ? rankSearchResults(filteredLocal, params.q)
+          : sortByExplicitSearchOption(filteredLocal, params.sort!),
+        hasNext: localStructured.hasNext,
+        source: "local",
+        aniCount: filteredLocal.length,
+      };
+    }
+
+    const fallbackSettled = await Promise.allSettled([
+      searchJikan(params, options),
+      searchKitsu(params, options),
+    ]);
+    const fallbackResults: SearchResult[] = [];
+    if (fallbackSettled[0].status === "fulfilled") fallbackResults.push(fallbackSettled[0].value);
+    if (fallbackSettled[1].status === "fulfilled") fallbackResults.push(fallbackSettled[1].value);
+
+    const rawMerged = fallbackResults.reduce(
+      (acc, cur) => mergeSearchItems(acc, cur.items),
+      [] as SlimAnime[],
+    );
+    const merged = allowBlocked ? rawMerged : filterPublicAnimes(rawMerged, visCtxLocal);
+    const primary = fallbackResults.find((r) => r.items.length > 0);
+    return {
+      items: shouldRankByRelevance
+        ? rankSearchResults(merged, params.q)
+        : sortByExplicitSearchOption(merged, params.sort!),
+      hasNext: fallbackResults.some((r) => r.hasNext),
+      source: primary?.source ?? "local",
+      aniCount: merged.length,
+    };
+  }
 
   // 1. Consulta prioritariamente o AniList em paralelo com busca de prefixo MAL e catálogo local na página 1
   const [aniSettled, malPrefixItems, localCatalogItems] = await Promise.all([
@@ -7322,6 +7476,41 @@ async function runSearchCatalogQuery(
       hasNext: direct.hasNext,
       source: direct.source,
     };
+  }
+
+  if (!isExternalAniListEnabled()) {
+    try {
+      const { queryLocalCatalogBrowseOrSearch } = await import(
+        "@/lib/catalog-server-overlay.server"
+      );
+      const localRes = await queryLocalCatalogBrowseOrSearch({
+        genre: normalizedData.genre,
+        year: normalizedData.year,
+        format: normalizedData.format,
+        status: normalizedData.status,
+        sort: normalizedData.sort,
+        page: normalizedData.page ?? 1,
+        perPage: 24,
+        adult: normalizedData.adult,
+        includeBlocked: allowBlocked,
+      });
+      if (localRes.items.length > 0 || normalizedData.adult) {
+        return {
+          items: localRes.items,
+          page: localRes.page,
+          hasNext: localRes.hasNext,
+          source: "local",
+        };
+      }
+    } catch {
+      // fall through to Jikan/Kitsu
+    }
+
+    try {
+      return await searchJikan(normalizedData, options);
+    } catch {
+      return await searchKitsu(normalizedData, options);
+    }
   }
 
   try {
@@ -7850,6 +8039,41 @@ export async function executeFetchAdultCatalog(
     deps?.getVisibilityState ?? getSafePublicVisibilityState
   )();
 
+  if (!isExternalAniListEnabled() && !deps?.fetchPage) {
+    try {
+      const { queryLocalCatalogBrowseOrSearch } = await import(
+        "@/lib/catalog-server-overlay.server"
+      );
+      const localAdult = await queryLocalCatalogBrowseOrSearch({
+        genre: normalized.tag,
+        year: normalized.year,
+        format: normalized.format,
+        status: normalized.status,
+        sort: normalized.sort,
+        page: normalized.page,
+        perPage: normalized.perPage,
+        adult: true,
+        visCtx: visState.ctx,
+        redisOverride: deps?.redis,
+      });
+      return {
+        items: localAdult.items,
+        recentItems: [],
+        page: normalized.page,
+        hasNext: localAdult.hasNext,
+        source: "local",
+      };
+    } catch {
+      return {
+        items: [],
+        recentItems: [],
+        page: normalized.page,
+        hasNext: false,
+        source: "local",
+      };
+    }
+  }
+
   const fetchPageFn =
     deps?.fetchPage ??
     (async (params: NormalizedAdultCatalogParams) => {
@@ -8126,6 +8350,33 @@ export async function executeFetchAdultTags(
   const visState = await (
     deps?.getVisibilityState ?? getSafePublicVisibilityState
   )();
+
+  if (!isExternalAniListEnabled() && !deps?.fetchFirstPage) {
+    let localItems: SlimAnime[] = [];
+    try {
+      const { queryLocalCatalogBrowseOrSearch } = await import(
+        "@/lib/catalog-server-overlay.server"
+      );
+      const localAdult = await queryLocalCatalogBrowseOrSearch({
+        adult: true,
+        page: 1,
+        perPage: 48,
+        visCtx: visState.ctx,
+        redisOverride: deps?.redis,
+      });
+      localItems = localAdult.items;
+    } catch {
+      localItems = [];
+    }
+    return {
+      items: localItems,
+      tags: MAIN_ADULT_TAGS.map((t) => ({
+        name: t.name,
+        count: 0,
+        animeIds: [],
+      })),
+    };
+  }
 
   const sleepFn =
     deps?.sleep ??
@@ -9189,7 +9440,7 @@ export async function executeFetchAnimeDetail(
       let json: { data: JikanAnime } | null = null;
       let aniMedia: AniMedia | null = null;
 
-      // Executa Jikan com tolerância rápida a falhas e tenta AniList como alternativa
+      // Executa Jikan com tolerância rápida a falhas e tenta AniList somente se habilitado
       try {
         json = await jikanFetch<{
           data: JikanAnime;
@@ -9198,10 +9449,12 @@ export async function executeFetchAnimeDetail(
         json = null;
       }
 
-      try {
-        aniMedia = await fetchAniMediaByMalId(malId);
-      } catch {
-        aniMedia = null;
+      if (isExternalAniListEnabled()) {
+        try {
+          aniMedia = await fetchAniMediaByMalId(malId);
+        } catch {
+          aniMedia = null;
+        }
       }
 
       if (!json?.data && !aniMedia) {
@@ -9355,6 +9608,10 @@ export async function executeFetchAnimeDetail(
       };
 
       return anime;
+    }
+
+    if (!isExternalAniListEnabled()) {
+      return null;
     }
 
     const anilistId = Number(id);
@@ -9726,6 +9983,13 @@ export async function executeFetchAnimeDetail(
   };
 
   if (allowBlocked) {
+    if (!isExternalAniListEnabled()) {
+      const dbFirst = await resolveDbFallbackOnce();
+      if (dbFirst) {
+        return dbFirst;
+      }
+    }
+
     let fresh: Anime | null = null;
     try {
       fresh = await fetchFreshExternalDetail();
@@ -9803,7 +10067,9 @@ export async function executeFetchAnimeDetail(
             ? null
             : undefined;
 
-      const fresh = await fetchFreshExternalDetail();
+      const fresh = !isExternalAniListEnabled()
+        ? (await resolveDbFallbackOnce()) ?? (await fetchFreshExternalDetail())
+        : await fetchFreshExternalDetail();
 
       if (!fresh) {
         emitCacheDiagnostic({
@@ -9996,6 +10262,9 @@ export const fetchAnimeSeasonNavigation = createServerFn({
 
     try {
       if (id.startsWith("mal-")) {
+        if (!isExternalAniListEnabled()) {
+          return null;
+        }
         const malId = Number(id.replace("mal-", ""));
         if (!Number.isFinite(malId)) return null;
 
@@ -10049,6 +10318,29 @@ export const fetchAnimeSeasonNavigation = createServerFn({
       }
 
       const navKey = `season-nav:v3:${anilistId}`;
+      if (!isExternalAniListEnabled()) {
+        const cachedNav = fromCache<SeasonNavigation>(navKey);
+        if (cachedNav) {
+          return filterSeasonNavigationByVisibility(cachedNav, visCtx) ?? null;
+        }
+        const cachedMedia = fromCache<AniMedia>(`media:raw:${anilistId}`);
+        if (cachedMedia) {
+          if (
+            isConfirmedDonghuaOrigin(cachedMedia.countryOfOrigin) ||
+            isPubliclyBlockedId(cachedMedia.id, visCtx)
+          ) {
+            return null;
+          }
+          return (
+            filterSeasonNavigationByVisibility(
+              buildDirectSeasonNavigation(cachedMedia),
+              visCtx,
+            ) ?? null
+          );
+        }
+        return null;
+      }
+
       let failedFirstRound = false;
 
       const nav = await withCache<SeasonNavigation | null>(
@@ -10103,6 +10395,10 @@ export const fetchAnimeSeasonNavigation = createServerFn({
 export const fetchGenres = createServerFn({
   method: "GET",
 }).handler(async () => {
+  if (!isExternalAniListEnabled()) {
+    return [...DEFAULT_GENRE_LIST];
+  }
+
   const key = "genres:all";
 
   return withCache<string[]>(
@@ -10140,7 +10436,7 @@ export const fetchGenres = createServerFn({
 async function fetchCuratedAnimeBatchFromAniList(
   ids: number[],
 ): Promise<CuratedGenreMediaRow[]> {
-  if (ids.length === 0) return [];
+  if (!isExternalAniListEnabled() || ids.length === 0) return [];
   const res = await anilistGraphQL<{
     Page?: {
       media?: CuratedGenreMediaRow[] | null;
@@ -10261,6 +10557,35 @@ export async function executeBrowseCatalog(
         ...browseParams,
         visCtx,
       });
+    }
+
+    if (!isExternalAniListEnabled()) {
+      try {
+        const { queryLocalCatalogBrowseOrSearch } = await import(
+          "@/lib/catalog-server-overlay.server"
+        );
+        const localBrowse = await queryLocalCatalogBrowseOrSearch({
+          section: data.section,
+          season,
+          year,
+          genre,
+          page,
+          perPage: 24,
+          includeBlocked: allowBlocked,
+          visCtx,
+          redisOverride: options?.redisOverride,
+        });
+        if (localBrowse.items.length > 0) {
+          return {
+            items: localBrowse.items,
+            page,
+            hasNext: localBrowse.hasNext,
+            source: "local",
+          };
+        }
+      } catch {
+        // Fallback para Jikan/Kitsu apenas se catálogo local estiver vazio
+      }
     }
 
     const sortMap = {

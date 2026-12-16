@@ -75,6 +75,7 @@ interface MaintenanceData {
 
 interface CalendarSyncStatusData {
   dbSource: "neon" | "pglite";
+  externalAniListEnabled?: boolean;
   counts: {
     scheduleCount: number;
     animeCount: number;
@@ -298,7 +299,13 @@ function AdminMaintenancePage() {
     }
   };
 
+  const externalAniListEnabled = calendarSync?.externalAniListEnabled === true;
+
   const handleSyncCalendar = async (mode: "schedule" | "full") => {
+    if (!externalAniListEnabled) {
+      toast.info("Consumo externo da API do AniList está desativado.");
+      return;
+    }
     if (isSyncingCalendar) return;
     setIsSyncingCalendar(mode);
 
@@ -366,6 +373,10 @@ function AdminMaintenancePage() {
   };
 
   const handleRunFullDryRun = async () => {
+    if (!externalAniListEnabled) {
+      toast.info("Consumo externo da API do AniList está desativado.");
+      return;
+    }
     if (isSimulatingDryRun || isSyncingCalendar !== null) return;
 
     const controller = new AbortController();
@@ -787,8 +798,8 @@ function AdminMaintenancePage() {
                 variant="outline"
                 size="sm"
                 onClick={() => void handleRunFullDryRun()}
-                disabled={isSyncingCalendar !== null}
-                className="h-9 border-sky-500/40 bg-sky-500/15 px-3.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25"
+                disabled={!externalAniListEnabled || isSyncingCalendar !== null}
+                className="h-9 border-sky-500/40 bg-sky-500/15 px-3.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
               >
                 <FlaskConical className="mr-1.5 size-3.5" />
                 Simular Full Dry-Run (Somente Leitura)
@@ -797,8 +808,8 @@ function AdminMaintenancePage() {
             <Button
               size="sm"
               onClick={() => void handleSyncCalendar("schedule")}
-              disabled={isSyncingCalendar !== null || isSimulatingDryRun}
-              className="h-9 bg-violet-600 px-3.5 text-xs font-semibold text-white hover:bg-violet-500"
+              disabled={!externalAniListEnabled || isSyncingCalendar !== null || isSimulatingDryRun}
+              className="h-9 bg-violet-600 px-3.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
             >
               {isSyncingCalendar === "schedule" ? (
                 <Loader2 className="mr-1.5 size-3.5 animate-spin" />
@@ -814,8 +825,8 @@ function AdminMaintenancePage() {
               variant="outline"
               size="sm"
               onClick={() => void handleSyncCalendar("full")}
-              disabled={isSyncingCalendar !== null || isSimulatingDryRun}
-              className="h-9 border-[var(--studio-line)] bg-[var(--studio-panel-alt)] px-3.5 text-xs hover:bg-white/[0.08]"
+              disabled={!externalAniListEnabled || isSyncingCalendar !== null || isSimulatingDryRun}
+              className="h-9 border-[var(--studio-line)] bg-[var(--studio-panel-alt)] px-3.5 text-xs hover:bg-white/[0.08] disabled:opacity-50"
             >
               {isSyncingCalendar === "full" ? (
                 <Loader2 className="mr-1.5 size-3.5 animate-spin" />
@@ -828,6 +839,17 @@ function AdminMaintenancePage() {
         }
         bodyClassName="space-y-4"
       >
+        {!externalAniListEnabled && (
+          <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-950/20 px-4 py-3 text-xs text-amber-200">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-400" />
+            <div>
+              <strong className="font-semibold text-white">
+                Integração externa com AniList desativada (ANILIST_EXTERNAL_ENABLED=false).
+              </strong>{" "}
+              Nenhuma chamada externa ao AniList é permitida. As recorrências semanais locais e a inspeção de conflito AniList 14075 continuam operando normalmente sobre o banco local.
+            </div>
+          </div>
+        )}
         <StudioStatStrip
           columns={3}
           items={[

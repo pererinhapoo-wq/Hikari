@@ -1,4 +1,5 @@
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
+import { isExternalAniListEnabled } from "@/lib/anilist-mode";
 import { stripHtml } from "@/lib/utils";
 import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
@@ -397,95 +398,138 @@ export async function getSitemapAnimeCatalog(
           }
 
           let anilistSucceededCount = 0;
-          try {
-            const query = `
-              query SitemapCatalog($page: Int) {
-                Page(page: $page, perPage: 50) {
-                  pageInfo { hasNextPage }
-                  media(type: ANIME, sort: POPULARITY_DESC, isAdult: false) {
-                    id
-                    countryOfOrigin
-                    episodes
-                    updatedAt
+          if (!isExternalAniListEnabled()) {
+            try {
+              const overlayModName = "@/lib/catalog-server-overlay.server";
+              const { loadCatalogIndex } = await import(/* @vite-ignore */ overlayModName);
+              const catalogIndex =
+                typeof loadCatalogIndex === "function"
+                  ? await loadCatalogIndex({ redisOverride })
+                  : null;
+              if (catalogIndex && catalogIndex.byId?.size > 0) {
+                for (const row of catalogIndex.byId.values()) {
+                  if (row.hidden) continue;
+                  if (isConfirmedDonghuaOrigin(row.countryOfOrigin ?? row.country_of_origin)) {
+                    continue;
                   }
-                }
-              }
-            `;
-            const pagesToFetch = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-            const results = await Promise.allSettled(
-              pagesToFetch.map(async (page) => {
-                const res = await fetch("https://graphql.anilist.co", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json", Accept: "application/json" },
-                  body: JSON.stringify({ query, variables: { page } }),
-                  signal: AbortSignal.timeout(8000),
-                });
-                if (!res.ok) return [];
-                const json = (await res.json()) as {
-                  data?: {
-                    Page?: {
-                      media?: Array<{
-                        id: number;
-                        countryOfOrigin?: string | null;
-                        episodes?: number | null;
-                        updatedAt?: number | null;
-                      }>;
-                    };
-                  };
-                };
-                return json.data?.Page?.media ?? [];
-              }),
-            );
-
-            for (const result of results) {
-              if (
-                result.status === "fulfilled" &&
-                Array.isArray(result.value) &&
-                result.value.length > 0
-              ) {
-                anilistSucceededCount += 1;
-                for (const m of result.value) {
-                  if (!m?.id) continue;
-                  if (isConfirmedDonghuaOrigin(m.countryOfOrigin)) continue;
-                  if (isPubliclyBlockedId(m.id, visCtx)) continue;
-                  const canonicalId = canonicalizeSitemapId(String(m.id), visCtx);
-                  if (isPubliclyBlockedId(canonicalId, visCtx)) continue;
-                  const lastmod = m.updatedAt
-                    ? new Date(m.updatedAt * 1000).toISOString().split("T")[0]
-                    : todayIso;
+                  const canonicalId = canonicalizeSitemapId(String(row.id), visCtx);
+                  if (
+                    isPubliclyBlockedId(row.id, visCtx) ||
+                    isPubliclyBlockedId(canonicalId, visCtx)
+                  ) {
+                    continue;
+                  }
+                  const updatedMs =
+                    typeof row.updatedAt === "number"
+                      ? row.updatedAt
+                      : row.updatedAt
+                        ? Date.parse(String(row.updatedAt))
+                        : Number.NaN;
+                  const lastmod =
+                    Number.isFinite(updatedMs) && updatedMs > 0
+                      ? new Date(updatedMs).toISOString().split("T")[0]
+                      : todayIso;
                   itemsMap.set(canonicalId, {
                     id: canonicalId,
-                    episodesCount: Math.max(1, Math.min(m.episodes || 12, 150)),
+                    episodesCount: Math.max(1, Math.min(row.episodesCount || 12, 150)),
                     lastmod,
                   });
                 }
               }
+            } catch (err) {
+              console.warn("[sitemap] Falha ao carregar catálogo local do banco:", err);
             }
-          } catch (err) {
-            emitCacheDiagnostic({
-              domain: "sitemap",
-              event: "rebuild_failure",
-              error: err instanceof Error ? err.message : String(err),
-            });
-            console.warn("[sitemap] Falha ao consultar AniList em lote:", err);
-          }
+          } else {
+            try {
+              const query = `
+                query SitemapCatalog($page: Int) {
+                  Page(page: $page, perPage: 50) {
+                    pageInfo { hasNextPage }
+                    media(type: ANIME, sort: POPULARITY_DESC, isAdult: false) {
+                      id
+                      countryOfOrigin
+                      episodes
+                      updatedAt
+                    }
+                  }
+                }
+              `;
+              const pagesToFetch = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+              const results = await Promise.allSettled(
+                pagesToFetch.map(async (page) => {
+                  const res = await fetch("https://graphql.anilist.co", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Accept: "application/json" },
+                    body: JSON.stringify({ query, variables: { page } }),
+                    signal: AbortSignal.timeout(8000),
+                  });
+                  if (!res.ok) return [];
+                  const json = (await res.json()) as {
+                    data?: {
+                      Page?: {
+                        media?: Array<{
+                          id: number;
+                          countryOfOrigin?: string | null;
+                          episodes?: number | null;
+                          updatedAt?: number | null;
+                        }>;
+                      };
+                    };
+                  };
+                  return json.data?.Page?.media ?? [];
+                }),
+              );
 
-          if (anilistSucceededCount === 0) {
-            emitCacheDiagnostic({
-              domain: "sitemap",
-              event: "rebuild_failure",
-              status: "incomplete_anilist_zero_pages",
-            });
-            const emergencyFallback = Array.from(itemsMap.values()).filter(
-              (item) => !isPubliclyBlockedId(item.id, visCtx),
-            );
-            return {
-              items:
-                staleCacheSnapshot && staleCacheSnapshot.length > 0
-                  ? staleCacheSnapshot.filter((item) => !isPubliclyBlockedId(item.id, visCtx))
-                  : emergencyFallback,
-              complete: false,
-            };
+              for (const result of results) {
+                if (
+                  result.status === "fulfilled" &&
+                  Array.isArray(result.value) &&
+                  result.value.length > 0
+                ) {
+                  anilistSucceededCount += 1;
+                  for (const m of result.value) {
+                    if (!m?.id) continue;
+                    if (isConfirmedDonghuaOrigin(m.countryOfOrigin)) continue;
+                    if (isPubliclyBlockedId(m.id, visCtx)) continue;
+                    const canonicalId = canonicalizeSitemapId(String(m.id), visCtx);
+                    if (isPubliclyBlockedId(canonicalId, visCtx)) continue;
+                    const lastmod = m.updatedAt
+                      ? new Date(m.updatedAt * 1000).toISOString().split("T")[0]
+                      : todayIso;
+                    itemsMap.set(canonicalId, {
+                      id: canonicalId,
+                      episodesCount: Math.max(1, Math.min(m.episodes || 12, 150)),
+                      lastmod,
+                    });
+                  }
+                }
+              }
+            } catch (err) {
+              emitCacheDiagnostic({
+                domain: "sitemap",
+                event: "rebuild_failure",
+                error: err instanceof Error ? err.message : String(err),
+              });
+              console.warn("[sitemap] Falha ao consultar AniList em lote:", err);
+            }
+
+            if (anilistSucceededCount === 0) {
+              emitCacheDiagnostic({
+                domain: "sitemap",
+                event: "rebuild_failure",
+                status: "incomplete_anilist_zero_pages",
+              });
+              const emergencyFallback = Array.from(itemsMap.values()).filter(
+                (item) => !isPubliclyBlockedId(item.id, visCtx),
+              );
+              return {
+                items:
+                  staleCacheSnapshot && staleCacheSnapshot.length > 0
+                    ? staleCacheSnapshot.filter((item) => !isPubliclyBlockedId(item.id, visCtx))
+                    : emergencyFallback,
+                complete: false,
+              };
+            }
           }
 
           const filtered = Array.from(itemsMap.values()).filter(

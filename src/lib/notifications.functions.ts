@@ -141,6 +141,7 @@ export interface RawNotificationRow {
 
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
+import { isExternalAniListEnabled } from "@/lib/anilist-mode";
 import { displayTitle } from "@/lib/types";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
@@ -310,7 +311,7 @@ export async function resolveAnimeMetadataMap(
     }
   }
 
-  if (numericToFetch.length > 0) {
+  if (numericToFetch.length > 0 && isExternalAniListEnabled()) {
     try {
       const uniqueNumeric = Array.from(new Set(numericToFetch)).slice(0, 50);
       const response = await fetch(ANILIST_ENDPOINT, {

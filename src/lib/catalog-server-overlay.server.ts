@@ -33,6 +33,8 @@ import {
 } from "@/lib/utils";
 import {
   countDistinctTitlesWithEpisode,
+  normalizeSearchText,
+  rankSearchResults,
   selectHomeSectionItems,
   sortByHasEpisodeFirst,
 } from "@/lib/anime-search-ranking";
@@ -2725,4 +2727,237 @@ export async function searchLocalCatalogAnime(
   }
   return flightPromise;
 }
+
+function isAdultCatalogRow(row: DbCatalogAnimeRow, slim: SlimAnime): boolean {
+  if (slim.isAdult) return true;
+  if (Array.isArray(row.genres)) {
+    return row.genres.some((g) => g.trim().toLowerCase() === "hentai");
+  }
+  return false;
+}
+
+export async function buildLocalHomeCatalogFromDb(options?: {
+  visCtx?: VisibilityIndexContext;
+  redisOverride?: RedisEvalClient | null;
+}): Promise<HomeCatalog | null> {
+  const [index, visCtx] = await Promise.all([
+    loadCatalogIndex({ redisOverride: options?.redisOverride }),
+    options?.visCtx
+      ? Promise.resolve(options.visCtx)
+      : getServerPublicVisibilityContext(undefined, {
+          redisOverride: options?.redisOverride,
+        }),
+  ]);
+
+  if (!index || index.byId.size === 0) {
+    return null;
+  }
+
+  const { season, year } = currentAnimeSeason();
+  const candidates: SlimAnime[] = [];
+
+  for (const row of index.byId.values()) {
+    if (row.hidden) continue;
+    const slim = dbCatalogRowToSlim(row);
+    if (isAdultCatalogRow(row, slim)) continue;
+    if (isPubliclyBlockedAnime(slim, visCtx)) continue;
+    candidates.push(slim);
+  }
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const nonDubbed = candidates.filter((item) => !isDubbedAnimeRecord(item));
+  const pool = nonDubbed.length > 0 ? nonDubbed : candidates;
+
+  const trending = [...pool]
+    .sort((a, b) => {
+      const epDiff = Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode));
+      if (epDiff !== 0) return epDiff;
+      const popDiff = (b.popularity ?? b.score ?? 0) - (a.popularity ?? a.score ?? 0);
+      if (popDiff !== 0) return popDiff;
+      return (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0);
+    })
+    .slice(0, 18);
+
+  const popular = [...pool]
+    .sort((a, b) => {
+      const popDiff = (b.popularity ?? 0) - (a.popularity ?? 0);
+      if (popDiff !== 0) return popDiff;
+      const scoreDiff = (b.score ?? 0) - (a.score ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0);
+    })
+    .slice(0, 18);
+
+  const top = [...pool]
+    .sort((a, b) => {
+      const scoreDiff = (b.score ?? 0) - (a.score ?? 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      return (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0);
+    })
+    .slice(0, 18);
+
+  const seasonItems = [...pool]
+    .filter((item) => matchesAnimeSeasonYear(item, season, year))
+    .sort((a, b) => {
+      const epDiff = Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode));
+      if (epDiff !== 0) return epDiff;
+      return (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0);
+    })
+    .slice(0, 18);
+
+  const releases = [...pool]
+    .filter((item) => Boolean(item.hasEpisode))
+    .sort((a, b) => (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0))
+    .slice(0, 18);
+
+  const seasonNames: Record<string, string> = {
+    WINTER: "Inverno",
+    SPRING: "Primavera",
+    SUMMER: "Verão",
+    FALL: "Outono",
+  };
+
+  return {
+    todaySchedule: [],
+    trending,
+    popular,
+    top,
+    season: seasonItems,
+    releases: releases.length > 0 ? releases : trending.slice(0, 12),
+    seasonName: seasonNames[season] ?? "Temporada",
+    seasonYear: year,
+    seasonCode: season,
+    source: "local",
+  };
+}
+
+export async function queryLocalCatalogBrowseOrSearch(params: {
+  q?: string;
+  section?: "popular" | "season" | "top" | "trending";
+  genre?: string;
+  year?: number | string;
+  format?: string;
+  status?: string;
+  season?: string;
+  sort?: string;
+  page?: number;
+  perPage?: number;
+  adult?: boolean;
+  includeBlocked?: boolean;
+  visCtx?: VisibilityIndexContext;
+  redisOverride?: RedisEvalClient | null;
+}): Promise<{
+  items: SlimAnime[];
+  page: number;
+  hasNext: boolean;
+  total: number;
+}> {
+  const page = Math.max(1, params.page ?? 1);
+  const perPage = Math.max(1, Math.min(48, params.perPage ?? 24));
+  const includeBlocked = Boolean(params.includeBlocked);
+
+  const [index, visCtx] = await Promise.all([
+    loadCatalogIndex({ redisOverride: params.redisOverride }),
+    includeBlocked
+      ? Promise.resolve(EMPTY_PUBLIC_VISIBILITY_CONTEXT)
+      : params.visCtx
+        ? Promise.resolve(params.visCtx)
+        : getServerPublicVisibilityContext(undefined, {
+            redisOverride: params.redisOverride,
+          }),
+  ]);
+
+  if (!index || index.byId.size === 0) {
+    return { items: [], page, hasNext: false, total: 0 };
+  }
+
+  const targetGenre = params.genre?.trim().toLowerCase();
+  const targetYear =
+    params.year !== undefined && params.year !== null && String(params.year).trim() !== ""
+      ? Number(params.year)
+      : undefined;
+  const targetFormat = params.format?.trim().toUpperCase();
+  const targetStatus = params.status?.trim().toUpperCase();
+  const targetSeason = params.season?.trim().toUpperCase();
+  const cleanQuery = params.q?.trim() || "";
+  const normQuery = cleanQuery ? normalizeSearchText(cleanQuery) : "";
+
+  let matched: SlimAnime[] = [];
+
+  for (const row of index.byId.values()) {
+    if (!includeBlocked && row.hidden) continue;
+    const slim = dbCatalogRowToSlim(row);
+    const isAdult = isAdultCatalogRow(row, slim);
+    if (params.adult ? !isAdult : isAdult) continue;
+    if (!includeBlocked && isPubliclyBlockedAnime(slim, visCtx)) continue;
+
+    if (params.section === "season") {
+      if (!matchesAnimeSeasonYear(slim, targetSeason, targetYear)) continue;
+      if (isDubbedAnimeRecord(slim)) continue;
+    } else {
+      if (targetSeason && (slim.season ?? "").toUpperCase() !== targetSeason) continue;
+      if (targetYear && Number.isFinite(targetYear) && slim.year !== targetYear) continue;
+    }
+
+    if (targetGenre) {
+      const hasGenre = (slim.genres ?? []).some(
+        (g) => g.trim().toLowerCase() === targetGenre,
+      );
+      if (!hasGenre) continue;
+    }
+    if (targetFormat && (slim.format ?? "").toUpperCase() !== targetFormat) continue;
+    if (targetStatus && (slim.status ?? "").toUpperCase() !== targetStatus) continue;
+
+    if (normQuery) {
+      const hay = normalizeSearchText(
+        `${slim.titles.romaji} ${slim.titles.english} ${slim.titles.native}`,
+      );
+      if (!hay.includes(normQuery)) continue;
+    }
+
+    matched.push(slim);
+  }
+
+  if (cleanQuery && (!params.sort || params.sort === "SEARCH_MATCH")) {
+    matched = rankSearchResults(matched, cleanQuery);
+  } else if (params.section === "top" || params.sort === "SCORE_DESC") {
+    matched.sort((a, b) => {
+      const epDiff = Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode));
+      if (epDiff !== 0) return epDiff;
+      return (b.score ?? -1) - (a.score ?? -1);
+    });
+  } else if (params.sort === "START_DATE_DESC") {
+    matched.sort((a, b) => (b.year ?? -1) - (a.year ?? -1));
+  } else if (params.sort === "TITLE_ROMAJI") {
+    matched.sort((a, b) =>
+      (a.titles.romaji || a.titles.english).localeCompare(
+        b.titles.romaji || b.titles.english,
+      ),
+    );
+  } else {
+    matched.sort((a, b) => {
+      const epDiff = Number(Boolean(b.hasEpisode)) - Number(Boolean(a.hasEpisode));
+      if (epDiff !== 0) return epDiff;
+      const popDiff = (b.popularity ?? b.score ?? 0) - (a.popularity ?? a.score ?? 0);
+      if (popDiff !== 0) return popDiff;
+      return (b.catalogUpdatedAt ?? 0) - (a.catalogUpdatedAt ?? 0);
+    });
+  }
+
+  matched = sortByHasEpisodeFirst(matched);
+
+  const start = (page - 1) * perPage;
+  const sliced = matched.slice(start, start + perPage);
+
+  return {
+    items: sliced,
+    page,
+    hasNext: start + perPage < matched.length,
+    total: matched.length,
+  };
+}
+
 

@@ -405,18 +405,22 @@ function AdminHealthPage() {
                 <span
                   className={cn(
                     "studio-mono text-[10px] font-bold uppercase",
-                    checkingExternal && !anilist?.checked
+                    checkingExternal && !anilist?.checked && anilist?.status !== "disabled"
                       ? "text-amber-300"
-                      : anilist?.status === "online"
-                        ? "text-emerald-400"
-                        : anilist?.status === "degraded"
-                          ? "text-amber-300"
-                          : "text-rose-400",
+                      : anilist?.status === "disabled"
+                        ? "text-[var(--color-muted)]"
+                        : anilist?.status === "online"
+                          ? "text-emerald-400"
+                          : anilist?.status === "degraded"
+                            ? "text-amber-300"
+                            : "text-rose-400",
                   )}
                 >
-                  {checkingExternal && !anilist?.checked
+                  {checkingExternal && !anilist?.checked && anilist?.status !== "disabled"
                     ? "VERIFICANDO..."
-                    : anilist?.status || "offline"}
+                    : anilist?.status === "disabled"
+                      ? "DESATIVADA"
+                      : anilist?.status || "offline"}
                 </span>
                 {anilist?.checked && (
                   <span className="studio-tabular text-xs text-[var(--color-muted)]">
@@ -433,8 +437,9 @@ function AdminHealthPage() {
             )}
 
             <p className="text-[11px] leading-relaxed text-[var(--color-subtle)]">
-              Utilizada para importação e enriquecimento automático de metadados dos animes.
-              Verificada de forma independente para não bloquear o diagnóstico do banco.
+              {anilist?.status === "disabled"
+                ? "Consumo externo da API do AniList desativado (ANILIST_EXTERNAL_ENABLED=false). O catálogo e o calendário operam exclusivamente com PostgreSQL (Neon) / Turso e Redis."
+                : "Utilizada para importação e enriquecimento automático de metadados dos animes. Verificada de forma independente para não bloquear o diagnóstico do banco."}
             </p>
           </div>
         </StudioPanel>

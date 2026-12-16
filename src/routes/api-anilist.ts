@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { withCache } from "@/lib/api";
 import {
+  EXTERNAL_ANILIST_DISABLED_MESSAGE,
+  isExternalAniListEnabled,
+} from "@/lib/anilist-mode";
+import {
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   isConfirmedDonghuaOrigin,
   isPubliclyBlockedAnime,
@@ -768,6 +772,9 @@ export async function executeAniListFetch(
   body: { query: string; variables?: Record<string, unknown> },
   authHeader: string | null,
 ): Promise<ProxyResult> {
+  if (!isExternalAniListEnabled()) {
+    throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+  }
   const release = await anilistLimiter.acquire(TIMEOUT_MS);
 
   const controller = new AbortController();
@@ -834,6 +841,22 @@ export async function handleProxyRequest(
     variables?: Record<string, unknown>;
   } | null,
 ): Promise<Response> {
+  if (!isExternalAniListEnabled()) {
+    return Response.json(
+      {
+        disabled: true,
+        errors: [{ message: EXTERNAL_ANILIST_DISABLED_MESSAGE }],
+        error: "Service Unavailable",
+      },
+      {
+        status: 503,
+        headers: {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
+      },
+    );
+  }
+
   if (
     !queryPayload ||
     typeof queryPayload !== "object" ||

@@ -7,6 +7,7 @@ import {
   isConfirmedDonghuaOrigin,
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
+import { isExternalAniListEnabled } from "@/lib/anilist-mode";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 export const ENTITY_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
@@ -132,6 +133,9 @@ export async function searchCharacters(
   const clean = query.trim();
   if (!clean) {
     return { items: [], page, hasNext: false };
+  }
+  if (!isExternalAniListEnabled()) {
+    return searchCharactersLocalFallback(clean, page, perPage);
   }
 
   const cacheKey = getEntityCacheKey(clean, page, perPage);
@@ -380,6 +384,9 @@ export async function searchPeople(
   const clean = query.trim();
   if (!clean) {
     return { items: [], page, hasNext: false };
+  }
+  if (!isExternalAniListEnabled()) {
+    return searchPeopleLocalFallback(clean, page, perPage);
   }
 
   const cacheKey = getEntityCacheKey(clean, page, perPage);

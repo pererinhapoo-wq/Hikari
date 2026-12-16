@@ -7,6 +7,7 @@ import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import {
   verifyAllDatabasesIntegrity,
 } from "@/lib/db-registry";
+import { isExternalAniListEnabled } from "@/lib/anilist-mode";
 import type { AllDatabasesIntegrityReport } from "@/lib/db-types";
 
 export type HealthCheckScope = "all" | "core" | "external";
@@ -35,7 +36,7 @@ export interface SystemHealthReport {
   }>;
   externalServices: {
     anilist: {
-      status: "online" | "degraded" | "offline" | "skipped";
+      status: "online" | "degraded" | "offline" | "skipped" | "disabled";
       latencyMs: number;
       error?: string;
       checked: boolean;
@@ -351,6 +352,13 @@ export async function checkAniListHealth(
   fetchImpl: typeof fetch = fetch,
   timeoutMs = 4000,
 ): Promise<SystemHealthReport["externalServices"]["anilist"]> {
+  if (!isExternalAniListEnabled()) {
+    return {
+      status: "disabled",
+      latencyMs: 0,
+      checked: false,
+    };
+  }
   const aniStart = performance.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);

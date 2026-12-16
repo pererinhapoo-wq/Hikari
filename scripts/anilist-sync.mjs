@@ -35,6 +35,11 @@ import pg from "pg";
 import { Redis } from "@upstash/redis";
 
 export const ANILIST_GRAPHQL_URL = "https://graphql.anilist.co";
+export const EXTERNAL_ANILIST_DISABLED_MESSAGE =
+  "Consumo externo da API do AniList desativado por configuração (ANILIST_EXTERNAL_ENABLED=false).";
+export function isExternalAniListEnabled() {
+  return String(process.env.ANILIST_EXTERNAL_ENABLED ?? "").trim().toLowerCase() === "true";
+}
 export const RATE_LIMIT_DELAY_MS = 650;
 export const ADVISORY_LOCK_ID = 849201;
 export const MAX_TEST_LIMIT = 20;
@@ -846,6 +851,10 @@ export async function fetchAniListWithRetry(
 
       onRequest?.({ variables, attempt });
 
+      if (fetchImpl === fetch && !isExternalAniListEnabled()) {
+        throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+      }
+
       const res = await fetchImpl(ANILIST_GRAPHQL_URL, {
         method: "POST",
         headers: {
@@ -1037,6 +1046,9 @@ export async function runSync(options = {}) {
       : null;
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (!options.fetchImpl && !isExternalAniListEnabled()) {
+    throw new Error(EXTERNAL_ANILIST_DISABLED_MESSAGE);
+  }
   const rateLimitDelayMs = options.rateLimitDelayMs ?? RATE_LIMIT_DELAY_MS;
   const backoffBaseMs =
     options.backoffBaseMs ?? (rateLimitDelayMs > 0 ? 2000 : 1);
