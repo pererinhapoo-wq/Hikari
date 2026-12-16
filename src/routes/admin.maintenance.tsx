@@ -10,6 +10,7 @@ import {
   Loader2,
   RefreshCw,
   Save,
+  Search,
   Server,
   ShieldCheck,
   Sparkles,
@@ -111,6 +112,32 @@ function AdminMaintenancePage() {
   const dryRunAbortRef = useRef<AbortController | null>(null);
   const [isPinging, setIsPinging] = useState(false);
   const [currentPing, setCurrentPing] = useState<number | null>(null);
+
+  const [inspectData, setInspectData] = useState<any | null>(null);
+  const [isInspecting, setIsInspecting] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+
+  const handleInspectConflict = async () => {
+    setIsInspecting(true);
+    setInspectError(null);
+    try {
+      const token = getBearerToken();
+      const res = await fetch("/api/admin/inspect-conflict-14075", {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao consultar conflito de identidade.");
+      }
+      setInspectData(data);
+      toast.success("Inspeção de conflito concluída (somente leitura)!");
+    } catch (err: any) {
+      setInspectError(err.message);
+      toast.error(err.message || "Falha na inspeção.");
+    } finally {
+      setIsInspecting(false);
+    }
+  };
 
   const fetchData = async () => {
     setLoading(true);
@@ -845,6 +872,158 @@ function AdminMaintenancePage() {
           isRunning={isSimulatingDryRun}
           errorMessage={dryRunError}
         />
+      </StudioPanel>
+
+      {/* Bloco de Inspeção de Conflito AniList 14075 */}
+      <StudioPanel
+        title="Inspecionar conflito AniList 14075"
+        description="Consulta em modo somente leitura (Neon CORE) dos registros 'anilist-14075', 'kitsu-7078', AniList ID 14075 e Kitsu ID 7078."
+        icon={<ShieldCheck className="size-4 text-emerald-400" />}
+        right={
+          <Button
+            variant="default"
+            size="sm"
+            onClick={() => void handleInspectConflict()}
+            disabled={isInspecting}
+            className="h-9 bg-emerald-600 text-xs text-white hover:bg-emerald-500"
+          >
+            {isInspecting ? (
+              <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+            ) : (
+              <Search className="mr-1.5 size-3.5" />
+            )}
+            {isInspecting ? "Inspecionando..." : "Executar Inspeção (Somente Leitura)"}
+          </Button>
+        }
+        bodyClassName="space-y-4"
+      >
+        {inspectError && (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-950/20 px-4 py-3 text-xs text-rose-200">
+            <strong className="font-semibold text-white">Erro na inspeção:</strong> {inspectError}
+          </div>
+        )}
+
+        {inspectData && (
+          <div className="space-y-4 rounded-xl border border-[var(--studio-line)] bg-[var(--studio-panel-alt)] p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--studio-line)] pb-3">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center rounded-md bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                  Zero Gravações Realizadas (Read-Only SELECT)
+                </span>
+                <span className="text-[var(--color-subtle)]">
+                  Consultado em: {new Date(inspectData.consultedAt).toLocaleString("pt-BR")}
+                </span>
+              </div>
+              <span className="studio-mono text-xs text-[var(--color-muted)]">
+                Registros encontrados: {inspectData.recordsFoundCount}
+              </span>
+            </div>
+
+            {inspectData.recordsFoundCount === 0 ? (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-4 text-amber-200">
+                <AlertTriangle className="mb-1 inline size-4 mr-1 text-amber-400" />
+                Nenhum dos registros pesquisados ("anilist-14075", "kitsu-7078", 14075, 7078) foi retornado pela consulta SELECT.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {inspectData.records.map((rec: any, idx: number) => {
+                  const a = rec.anime;
+                  return (
+                    <div key={a.id || idx} className="space-y-3 rounded-lg border border-[var(--studio-line)] bg-white/[0.01] p-4">
+                      <div className="flex items-center justify-between border-b border-[var(--studio-line)] pb-2">
+                        <span className="studio-mono font-bold text-white text-sm">
+                          ID Interno: {a.id}
+                        </span>
+                        <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] text-[var(--color-muted)]">
+                          Format: {a.format || "--"} | Ano: {a.year || "--"}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <div>
+                          <span className="text-[var(--color-subtle)]">AniList ID:</span>{" "}
+                          <span className="font-semibold text-white">{a.anilistId ?? "NULL"}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">MAL ID:</span>{" "}
+                          <span className="font-semibold text-white">{a.malId ?? "NULL"}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Kitsu ID:</span>{" "}
+                          <span className="font-semibold text-white">{a.kitsuId ?? "NULL"}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Dublado (dub):</span>{" "}
+                          <span className="font-semibold text-white">{String(a.dub)}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Archived At:</span>{" "}
+                          <span className="font-semibold text-white">{a.archived_at ?? "NULL"}</span>
+                        </div>
+                        <div>
+                          <span className="font-semibold text-[var(--color-subtle)]">Duplicate Of ID:</span>{" "}
+                          <span className="font-semibold text-white">{a.duplicate_of_id ?? "NULL"}</span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1 rounded bg-black/20 p-2.5">
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Título Principal:</span>{" "}
+                          <span className="font-medium text-white">{a.title || "--"}</span>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Inglês:</span> {a.english || "--"} |{" "}
+                          <span className="text-[var(--color-subtle)]">Romaji:</span> {a.romaji || "--"}
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Sinônimos:</span>{" "}
+                          {Array.isArray(a.synonyms) ? a.synonyms.join(", ") : String(a.synonyms || "--")}
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Manual Fields:</span>{" "}
+                          {Array.isArray(a.manual_fields) ? a.manual_fields.join(", ") : "Nenhum"}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 rounded bg-black/20 p-2.5 text-[11px]">
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Temporadas ({rec.seasons.count}):</span>
+                          <div className="mt-0.5 studio-mono text-[10px] text-[var(--color-muted)] max-h-16 overflow-y-auto">
+                            {rec.seasons.items.map((s: any) => `#${s.number} (${s.id})`).join(", ") || "Nenhuma"}
+                          </div>
+                        </div>
+                        <div>
+                          <span className="text-[var(--color-subtle)]">Episódios ({rec.episodes.count}):</span>
+                          <div className="mt-0.5 studio-mono text-[10px] text-[var(--color-muted)] max-h-16 overflow-y-auto">
+                            {rec.episodes.items.map((e: any) => `Ep ${e.episode}`).join(", ") || "Nenhum"}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded bg-black/20 p-2.5 text-[11px]">
+                        <span className="text-[var(--color-subtle)]">Aliases e Referências:</span>
+                        <div className="mt-1 space-y-0.5 text-[10px]">
+                          <div>anime_alias: {JSON.stringify(rec.aliases.animeAlias)}</div>
+                          <div>catalog_anime_id_alias count: {rec.aliases.catalogAnimeIdAlias.length}</div>
+                        </div>
+                      </div>
+
+                      <div className="rounded bg-black/20 p-2.5 text-[11px]">
+                        <span className="text-[var(--color-subtle)]">Dependências Internas (Agregadas):</span>
+                        <div className="mt-1 grid grid-cols-2 gap-2 text-[10px]">
+                          <div>Airing Schedule: <span className="font-bold text-white">{rec.dependencies.airingScheduleCount}</span></div>
+                          <div>User Favorites: <span className="font-bold text-white">{rec.dependencies.userFavoritesCount}</span></div>
+                          <div>User Progress: <span className="font-bold text-white">{rec.dependencies.userProgressCount}</span></div>
+                          <div>Comments: <span className="font-bold text-white">{rec.dependencies.commentsCount}</span></div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </StudioPanel>
 
       {/* Bloco 3: Diagnóstico do Neon PostgreSQL */}
