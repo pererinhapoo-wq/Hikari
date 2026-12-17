@@ -3771,7 +3771,7 @@ function AnimePageContent({
               <div>
                 <div className="mb-1.5 sm:mb-2 flex items-center gap-2">
                   {anime.score != null && (
-                    <span className="inline-flex items-center gap-1 rounded-md sm:rounded-lg border border-amber-500/35 bg-amber-950/60 px-1.5 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-xs font-bold tabular-nums text-amber-300 shadow-[0_0_8px_rgba(245,158,11,0.2)]">
+                    <span className="inline-flex sm:hidden items-center gap-1 rounded-md sm:rounded-lg border border-amber-500/35 bg-amber-950/60 px-1.5 sm:px-2.5 py-0.5 sm:py-1 text-[10px] sm:text-xs font-bold tabular-nums text-amber-300 shadow-[0_0_8px_rgba(245,158,11,0.2)]">
                       ★ {scoreLabel(anime.score)}
                     </span>
                   )}
