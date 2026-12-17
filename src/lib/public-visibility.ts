@@ -40,6 +40,7 @@ export const BLOCKED_ANILIST_IDS = [
   218942,
   217577,
   212144,
+  206283,
 ] as const;
 
 export const BLOCKED_ANILIST_ID_SET: ReadonlySet<number> = new Set<number>(
