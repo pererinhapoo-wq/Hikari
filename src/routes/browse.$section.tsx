@@ -3,11 +3,13 @@ import {
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 import {
   createFileRoute,
   Link,
+  useLocation,
   useNavigate,
 } from "@tanstack/react-router";
 
@@ -57,6 +59,137 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { GenresCatalogView } from "@/components/browse/GenresCatalogView";
 
 type AnimeSeason = OfficialAnimeSeason;
+
+type BrowseLoaderResult = NonNullable<
+  Awaited<ReturnType<typeof fetchBrowse>>
+>;
+
+interface BrowseRestorationEntry {
+  items: BrowseLoaderResult["items"];
+  page: number;
+  latestResult: BrowseLoaderResult;
+  savedAt: number;
+}
+
+const BROWSE_SESSION_STORAGE_KEY = "hikari:browse-restoration:v1";
+const BROWSE_CACHE_TTL_MS = 1000 * 60 * 30;
+const MAX_MEMORY_BROWSE_CACHE = 20;
+const MAX_SESSION_BROWSE_CACHE = 5;
+const browseMemoryCache = new Map<string, BrowseRestorationEntry>();
+
+const emptySubscribe = () => () => {};
+const getClientHydratedSnapshot = () => true;
+const getServerHydratedSnapshot = () => false;
+
+function getBrowseLocationKey(location: {
+  state?: unknown;
+  href: string;
+}): string {
+  const tsrKey = (location.state as { __TSR_key?: unknown } | undefined)
+    ?.__TSR_key;
+  return typeof tsrKey === "string" && tsrKey ? tsrKey : location.href;
+}
+
+function readBrowseState(
+  key: string,
+  allowSessionFallback: boolean,
+): BrowseRestorationEntry | null {
+  if (typeof window === "undefined") return null;
+
+  const memEntry = browseMemoryCache.get(key);
+  if (memEntry) {
+    if (Date.now() - memEntry.savedAt < BROWSE_CACHE_TTL_MS) {
+      return memEntry;
+    }
+    browseMemoryCache.delete(key);
+  }
+
+  if (!allowSessionFallback) return null;
+
+  try {
+    const raw = window.sessionStorage.getItem(BROWSE_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      BrowseRestorationEntry
+    > | null;
+    if (!parsed || typeof parsed !== "object") return null;
+    const entry = parsed[key];
+    if (
+      !entry ||
+      !Array.isArray(entry.items) ||
+      typeof entry.page !== "number" ||
+      !entry.latestResult
+    ) {
+      return null;
+    }
+    if (Date.now() - entry.savedAt >= BROWSE_CACHE_TTL_MS) {
+      return null;
+    }
+    browseMemoryCache.set(key, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function writeBrowseState(key: string, entry: BrowseRestorationEntry): void {
+  if (typeof window === "undefined") return;
+
+  browseMemoryCache.delete(key);
+  browseMemoryCache.set(key, entry);
+  while (browseMemoryCache.size > MAX_MEMORY_BROWSE_CACHE) {
+    const oldest = browseMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    browseMemoryCache.delete(oldest);
+  }
+
+  try {
+    const raw = window.sessionStorage.getItem(BROWSE_SESSION_STORAGE_KEY);
+    const parsed = raw
+      ? (JSON.parse(raw) as Record<string, BrowseRestorationEntry>)
+      : {};
+    const nextMap: Record<string, BrowseRestorationEntry> =
+      parsed && typeof parsed === "object" ? { ...parsed } : {};
+    delete nextMap[key];
+    nextMap[key] = entry;
+    const keys = Object.keys(nextMap);
+    if (keys.length > MAX_SESSION_BROWSE_CACHE) {
+      for (const oldKey of keys.slice(
+        0,
+        keys.length - MAX_SESSION_BROWSE_CACHE,
+      )) {
+        delete nextMap[oldKey];
+      }
+    }
+    window.sessionStorage.setItem(
+      BROWSE_SESSION_STORAGE_KEY,
+      JSON.stringify(nextMap),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function removeSessionBrowseState(key: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const raw = window.sessionStorage.getItem(BROWSE_SESSION_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<
+      string,
+      BrowseRestorationEntry
+    > | null;
+    if (!parsed || typeof parsed !== "object" || !(key in parsed)) return;
+    delete parsed[key];
+    window.sessionStorage.setItem(
+      BROWSE_SESSION_STORAGE_KEY,
+      JSON.stringify(parsed),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 type BrowseSearch = {
   season?: AnimeSeason;
@@ -464,6 +597,8 @@ export const Route = createFileRoute(
 function BrowsePage() {
   const navigate =
     useNavigate();
+  const location =
+    useLocation();
 
   const search = Route.useSearch();
 
@@ -483,37 +618,89 @@ function BrowsePage() {
       (s) => s.animes,
     );
 
-  // Chave unificada para detectar mudanças de filtro/seção
+  const isClientPostHydration = useSyncExternalStore(
+    emptySubscribe,
+    getClientHydratedSnapshot,
+    getServerHydratedSnapshot,
+  );
+
+  // Chave unificada para detectar mudanças de filtro/seção e entrada de histórico
   const currentQueryKey = `${section}-${genre ?? ""}-${season ?? ""}-${year ?? ""}`;
-  const [accumulatedItems, setAccumulatedItems] = useState(() => result?.items ?? []);
-  const [currentPage, setCurrentPage] = useState(() => page);
-  const [latestResult, setLatestResult] = useState(() => result);
-  const lastKeyRef = useRef(currentQueryKey);
-  const lastLoaderPageRef = useRef(page);
-  const lastLoaderResultRef = useRef(result);
-  const activeQueryKeyRef = useRef(currentQueryKey);
-  useEffect(() => {
-    activeQueryKeyRef.current = currentQueryKey;
-  }, [currentQueryKey]);
+  const locationKey = getBrowseLocationKey(location);
+  const restorationKey = `${locationKey}::${currentQueryKey}`;
+
+  const [initialState] = useState(() => {
+    const restored = readBrowseState(restorationKey, isClientPostHydration);
+    return {
+      wasSsrHydrated: !isClientPostHydration,
+      initialRestorationKey: restorationKey,
+      items: restored?.items ?? result?.items ?? [],
+      page: restored?.page ?? page,
+      latestResult: restored?.latestResult ?? result,
+    };
+  });
+
+  const [accumulatedItems, setAccumulatedItems] = useState(
+    () => initialState.items,
+  );
+  const [currentPage, setCurrentPage] = useState(() => initialState.page);
+  const [latestResult, setLatestResult] = useState(
+    () => initialState.latestResult,
+  );
+  const [syncSnapshot, setSyncSnapshot] = useState(() => ({
+    restorationKey,
+    page,
+    result,
+  }));
+
+  if (
+    syncSnapshot.restorationKey !== restorationKey ||
+    syncSnapshot.page !== page ||
+    syncSnapshot.result !== result
+  ) {
+    const isSameEntryLoaderRefresh =
+      syncSnapshot.restorationKey === restorationKey &&
+      syncSnapshot.page === page &&
+      currentPage > page;
+    setSyncSnapshot({ restorationKey, page, result });
+    if (!isSameEntryLoaderRefresh) {
+      const nextCached = readBrowseState(restorationKey, isClientPostHydration);
+      setCurrentPage(nextCached?.page ?? page);
+      setLatestResult(nextCached?.latestResult ?? result);
+      setAccumulatedItems(nextCached?.items ?? result?.items ?? []);
+    }
+  }
+
+  const activeRestorationKeyRef = useRef(restorationKey);
   const isLoadingMoreRef = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
 
-  // Reseta a listagem somente quando os parâmetros da rota/filtro mudam
   useEffect(() => {
-    if (
-      lastKeyRef.current !== currentQueryKey ||
-      lastLoaderPageRef.current !== page ||
-      lastLoaderResultRef.current !== result
-    ) {
-      lastKeyRef.current = currentQueryKey;
-      lastLoaderPageRef.current = page;
-      lastLoaderResultRef.current = result;
-      isLoadingMoreRef.current = false;
-      setCurrentPage(page);
-      setLatestResult(result);
-      setAccumulatedItems(result?.items ?? []);
+    if (initialState.wasSsrHydrated) {
+      removeSessionBrowseState(initialState.initialRestorationKey);
     }
-  }, [result, page, currentQueryKey]);
+  }, [initialState.wasSsrHydrated, initialState.initialRestorationKey]);
+
+  useEffect(() => {
+    activeRestorationKeyRef.current = restorationKey;
+    isLoadingMoreRef.current = false;
+    return () => {
+      if (activeRestorationKeyRef.current === restorationKey) {
+        activeRestorationKeyRef.current = "";
+      }
+    };
+  }, [restorationKey]);
+
+  useEffect(() => {
+    if (currentPage > page && latestResult && accumulatedItems.length > 0) {
+      writeBrowseState(restorationKey, {
+        items: accumulatedItems,
+        page: currentPage,
+        latestResult,
+        savedAt: Date.now(),
+      });
+    }
+  }, [restorationKey, currentPage, page, latestResult, accumulatedItems]);
 
   // Determina se há próxima página a partir do resultado mais recente
   const activeResult = latestResult ?? result;
@@ -534,7 +721,7 @@ function BrowsePage() {
     if (isLoadingMoreRef.current || !hasNextPage) return;
     if (section === "genres" && !genre) return;
 
-    const requestQueryKey = currentQueryKey;
+    const requestRestorationKey = restorationKey;
     const nextPage = currentPage + 1;
     isLoadingMoreRef.current = true;
 
@@ -552,7 +739,7 @@ function BrowsePage() {
         },
       });
 
-      if (activeQueryKeyRef.current !== requestQueryKey) {
+      if (activeRestorationKeyRef.current !== requestRestorationKey) {
         return;
       }
 
@@ -568,12 +755,12 @@ function BrowsePage() {
         });
       }
     } catch (err) {
-      if (activeQueryKeyRef.current === requestQueryKey) {
+      if (activeRestorationKeyRef.current === requestRestorationKey) {
         isLoadingMoreRef.current = false;
       }
       console.warn("[Hikari] Falha ao carregar mais animes:", err);
     }
-  }, [currentPage, currentQueryKey, genre, hasNextPage, season, section, year]);
+  }, [currentPage, genre, hasNextPage, restorationKey, season, section, year]);
 
   // IntersectionObserver para carregamento automático sem alterar a rota ou resetar o scroll
   useEffect(() => {
