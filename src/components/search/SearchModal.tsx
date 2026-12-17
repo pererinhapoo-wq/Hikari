@@ -1162,14 +1162,14 @@ export function SearchModal({
                 className="text-[18px] sm:text-[20px] font-semibold text-[var(--text-1)] tracking-tight"
                 style={{ fontFamily: "var(--font-sans)" }}
               >
-                Find something to watch
+                Encontre seu próximo anime
               </h2>
               <p
                 className="mt-1.5 text-[13px] sm:text-[14px] text-[var(--text-3)] max-w-sm leading-relaxed"
                 style={{ fontFamily: "var(--font-sans)" }}
               >
                 {category === "animes"
-                  ? "Pesquise animes por título original, romaji ou em português."
+                  ? "Pesquise por título, nome original ou em português."
                   : category === "users"
                     ? "Encontre amigos e membros da comunidade pelo @username."
                     : category === "people"
