@@ -155,12 +155,12 @@ export async function handlePostCatalogImport(
           // 3. Execução transacional dedicada para integridade completa do lote
           try {
             await withTransaction(async (tx) => {
-              for (const anime of animes) {
-                const animeTitle =
-                  anime.titleRomaji?.trim() ||
-                  anime.titleEnglish?.trim() ||
-                  anime.titleNative?.trim() ||
-                  anime.id;
+            for (const anime of animes) {
+              const animeTitle =
+                anime.titleRomaji?.trim() ||
+                anime.titleEnglish?.trim() ||
+                anime.titleNative?.trim() ||
+                anime.id;
 
               const cleanCover =
                 anime.cover?.trim() && !anime.cover.startsWith("blob:")

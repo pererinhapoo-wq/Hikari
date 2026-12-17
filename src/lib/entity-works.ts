@@ -3,7 +3,6 @@ import {
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
 import { isExternalAniListEnabled } from "@/lib/anilist-mode";
-import { getSql } from "@/lib/db";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 
@@ -162,44 +161,6 @@ export async function getStudioWorks(
 
   const cleanName = studioName.trim();
   if (!isExternalAniListEnabled()) {
-    try {
-      const sql = await getSql();
-      const sId = studioId != null ? String(studioId) : undefined;
-      const rows = await sql<{
-        id: string;
-        title: string;
-        cover: string | null;
-        format: string | null;
-        year: number | null;
-      }>`
-        SELECT DISTINCT ca."id", ca."title", ca."cover", ca."format", ca."year"
-        FROM "catalog_anime" ca
-        INNER JOIN "anime_studio" ans ON ans."animeId" = ca."id"
-        INNER JOIN "catalog_studio" cs ON cs."id" = ans."studioId"
-        WHERE (${sId != null ? sql`cs."id" = ${sId} OR` : sql``} cs."name" ILIKE ${`%${cleanName}%`})
-          AND ca."archived_at" IS NULL
-        ORDER BY ca."year" DESC NULLS LAST
-        LIMIT 30
-      `;
-      const studioAnimes: StudioWorkAnime[] = rows.map((r) => ({
-        id: String(r.id),
-        title: r.title || "Anime",
-        cover: r.cover || null,
-        format: r.format || "TV",
-        year: r.year ?? null,
-      }));
-      const result: EntityWorksData = {
-        kind: "studio",
-        name: cleanName,
-        subtitle: "Estúdio de animação",
-        studioAnimes,
-      };
-      cache.set(cacheKey, { data: result, timestamp: Date.now() });
-      return result;
-    } catch (err) {
-      console.warn("[getStudioWorks] Falha ao consultar banco local:", err);
-    }
-
     return {
       kind: "studio",
       name: cleanName,
@@ -281,122 +242,6 @@ export async function getPersonWorks(
 
   const cleanName = personName.trim();
   if (!isExternalAniListEnabled()) {
-    try {
-      const sql = await getSql();
-      const pId = personId != null ? String(personId) : undefined;
-
-      if (prefer === "dublador") {
-        const rows = await sql<{
-          animeId: string;
-          animeTitle: string;
-          cover: string | null;
-          year: number | null;
-          charName: string;
-          role: string | null;
-          personName: string;
-          personImage: string | null;
-        }>`
-          SELECT
-            ca."id" AS "animeId",
-            ca."title" AS "animeTitle",
-            ca."cover",
-            ca."year",
-            cc."name" AS "charName",
-            ac."role",
-            cp."name" AS "personName",
-            cp."imageUrl" AS "personImage"
-          FROM "character_voice_actor" cva
-          INNER JOIN "catalog_anime" ca ON ca."id" = cva."animeId"
-          INNER JOIN "catalog_character" cc ON cc."id" = cva."characterId"
-          INNER JOIN "anime_character" ac ON ac."animeId" = cva."animeId" AND ac."characterId" = cva."characterId"
-          INNER JOIN "catalog_person" cp ON cp."id" = cva."personId"
-          WHERE (${pId != null ? sql`cp."id" = ${pId} OR` : sql``} cp."name" ILIKE ${`%${cleanName}%`})
-            AND ca."archived_at" IS NULL
-          ORDER BY ca."year" DESC NULLS LAST
-          LIMIT 30
-        `;
-
-        const dubladorWorks: DubladorWorkItem[] = rows.map((r, i) => ({
-          id: `${r.animeId}-${i}`,
-          anime: {
-            id: String(r.animeId),
-            title: r.animeTitle || "Anime",
-            cover: r.cover || null,
-            year: r.year ?? null,
-          },
-          character: {
-            name: r.charName || "Personagem",
-            role: r.role || "Secundário",
-          },
-        }));
-
-        const resolvedName = rows[0]?.personName || cleanName;
-        const personImage = rows[0]?.personImage || null;
-
-        const result: EntityWorksData = {
-          kind: "dublador",
-          name: resolvedName,
-          image: personImage,
-          subtitle: "Dublador(a) / Ator de voz",
-          dubladorWorks,
-        };
-        cache.set(cacheKey, { data: result, timestamp: Date.now() });
-        return result;
-      } else {
-        const rows = await sql<{
-          animeId: string;
-          animeTitle: string;
-          cover: string | null;
-          year: number | null;
-          role: string;
-          personName: string;
-          personImage: string | null;
-        }>`
-          SELECT
-            ca."id" AS "animeId",
-            ca."title" AS "animeTitle",
-            ca."cover",
-            ca."year",
-            ast."role",
-            cp."name" AS "personName",
-            cp."imageUrl" AS "personImage"
-          FROM "anime_staff" ast
-          INNER JOIN "catalog_anime" ca ON ca."id" = ast."animeId"
-          INNER JOIN "catalog_person" cp ON cp."id" = ast."personId"
-          WHERE (${pId != null ? sql`cp."id" = ${pId} OR` : sql``} cp."name" ILIKE ${`%${cleanName}%`})
-            AND ca."archived_at" IS NULL
-          ORDER BY ca."year" DESC NULLS LAST
-          LIMIT 30
-        `;
-
-        const staffWorks: StaffWorkItem[] = rows.map((r, i) => ({
-          id: `${r.animeId}-${i}`,
-          roleLabel: r.role || "Equipe técnica",
-          anime: {
-            id: String(r.animeId),
-            title: r.animeTitle || "Anime",
-            cover: r.cover || null,
-            year: r.year ?? null,
-          },
-        }));
-
-        const resolvedName = rows[0]?.personName || cleanName;
-        const personImage = rows[0]?.personImage || null;
-
-        const result: EntityWorksData = {
-          kind: "staff",
-          name: resolvedName,
-          image: personImage,
-          subtitle: "Direção e equipe técnica",
-          staffWorks,
-        };
-        cache.set(cacheKey, { data: result, timestamp: Date.now() });
-        return result;
-      }
-    } catch (err) {
-      console.warn("[getPersonWorks] Falha ao consultar banco local:", err);
-    }
-
     return {
       kind: prefer === "dublador" ? "dublador" : "staff",
       name: cleanName,

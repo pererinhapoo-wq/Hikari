@@ -1607,7 +1607,6 @@ export async function buildLocalAnimeFromDb(
       synopsis: row.synopsis?.trim() || "",
       score: row.score ?? null,
       genres: Array.isArray(row.genres) ? row.genres : [],
-      tags: Array.isArray(row.genres) ? row.genres : [],
       format: row.format?.trim() || "TV",
       status: row.status?.trim() || "FINISHED",
       episodesCount: row.episodesCount ?? null,

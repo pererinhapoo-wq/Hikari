@@ -76,6 +76,7 @@ import { Route as ApiAdminCommentReportsRouteImport } from './routes/api/admin/c
 import { Route as ApiAdminCommentsRouteImport } from './routes/api/admin/comments'
 import { Route as ApiAdminHealthRouteImport } from './routes/api/admin/health'
 import { Route as ApiAdminImagesRouteImport } from './routes/api/admin/images'
+import { Route as ApiAdminInspectConflict14075RouteImport } from './routes/api/admin/inspect-conflict-14075'
 import { Route as ApiAdminKitsuImageSearchRouteImport } from './routes/api/admin/kitsu-image-search'
 import { Route as ApiAdminMaintenanceRouteImport } from './routes/api/admin/maintenance'
 import { Route as ApiAdminOpeningSuggestionsRouteImport } from './routes/api/admin/opening-suggestions'
@@ -441,6 +442,12 @@ const ApiAdminImagesRoute = ApiAdminImagesRouteImport.update({
   path: '/api/admin/images',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiAdminInspectConflict14075Route =
+  ApiAdminInspectConflict14075RouteImport.update({
+    id: '/api/admin/inspect-conflict-14075',
+    path: '/api/admin/inspect-conflict-14075',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiAdminKitsuImageSearchRoute =
   ApiAdminKitsuImageSearchRouteImport.update({
     id: '/api/admin/kitsu-image-search',
@@ -655,6 +662,7 @@ export interface FileRoutesByFullPath {
   '/api/admin/comments': typeof ApiAdminCommentsRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
+  '/api/admin/inspect-conflict-14075': typeof ApiAdminInspectConflict14075Route
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
   '/api/admin/maintenance': typeof ApiAdminMaintenanceRoute
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
@@ -751,6 +759,7 @@ export interface FileRoutesByTo {
   '/api/admin/comments': typeof ApiAdminCommentsRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
+  '/api/admin/inspect-conflict-14075': typeof ApiAdminInspectConflict14075Route
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
   '/api/admin/maintenance': typeof ApiAdminMaintenanceRoute
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
@@ -849,6 +858,7 @@ export interface FileRoutesById {
   '/api/admin/comments': typeof ApiAdminCommentsRoute
   '/api/admin/health': typeof ApiAdminHealthRoute
   '/api/admin/images': typeof ApiAdminImagesRoute
+  '/api/admin/inspect-conflict-14075': typeof ApiAdminInspectConflict14075Route
   '/api/admin/kitsu-image-search': typeof ApiAdminKitsuImageSearchRoute
   '/api/admin/maintenance': typeof ApiAdminMaintenanceRoute
   '/api/admin/opening-suggestions': typeof ApiAdminOpeningSuggestionsRoute
@@ -948,6 +958,7 @@ export interface FileRouteTypes {
     | '/api/admin/comments'
     | '/api/admin/health'
     | '/api/admin/images'
+    | '/api/admin/inspect-conflict-14075'
     | '/api/admin/kitsu-image-search'
     | '/api/admin/maintenance'
     | '/api/admin/opening-suggestions'
@@ -1044,6 +1055,7 @@ export interface FileRouteTypes {
     | '/api/admin/comments'
     | '/api/admin/health'
     | '/api/admin/images'
+    | '/api/admin/inspect-conflict-14075'
     | '/api/admin/kitsu-image-search'
     | '/api/admin/maintenance'
     | '/api/admin/opening-suggestions'
@@ -1141,6 +1153,7 @@ export interface FileRouteTypes {
     | '/api/admin/comments'
     | '/api/admin/health'
     | '/api/admin/images'
+    | '/api/admin/inspect-conflict-14075'
     | '/api/admin/kitsu-image-search'
     | '/api/admin/maintenance'
     | '/api/admin/opening-suggestions'
@@ -1223,6 +1236,7 @@ export interface RootRouteChildren {
   ApiAdminCommentsRoute: typeof ApiAdminCommentsRoute
   ApiAdminHealthRoute: typeof ApiAdminHealthRoute
   ApiAdminImagesRoute: typeof ApiAdminImagesRoute
+  ApiAdminInspectConflict14075Route: typeof ApiAdminInspectConflict14075Route
   ApiAdminKitsuImageSearchRoute: typeof ApiAdminKitsuImageSearchRoute
   ApiAdminMaintenanceRoute: typeof ApiAdminMaintenanceRoute
   ApiAdminOpeningSuggestionsRoute: typeof ApiAdminOpeningSuggestionsRoute
@@ -1719,6 +1733,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAdminImagesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/admin/inspect-conflict-14075': {
+      id: '/api/admin/inspect-conflict-14075'
+      path: '/api/admin/inspect-conflict-14075'
+      fullPath: '/api/admin/inspect-conflict-14075'
+      preLoaderRoute: typeof ApiAdminInspectConflict14075RouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/admin/kitsu-image-search': {
       id: '/api/admin/kitsu-image-search'
       path: '/api/admin/kitsu-image-search'
@@ -2030,6 +2051,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAdminCommentsRoute: ApiAdminCommentsRoute,
   ApiAdminHealthRoute: ApiAdminHealthRoute,
   ApiAdminImagesRoute: ApiAdminImagesRoute,
+  ApiAdminInspectConflict14075Route: ApiAdminInspectConflict14075Route,
   ApiAdminKitsuImageSearchRoute: ApiAdminKitsuImageSearchRoute,
   ApiAdminMaintenanceRoute: ApiAdminMaintenanceRoute,
   ApiAdminOpeningSuggestionsRoute: ApiAdminOpeningSuggestionsRoute,
