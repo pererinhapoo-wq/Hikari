@@ -20,6 +20,11 @@ import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeEpisodeAudio, type EpisodeAudio } from "@/lib/types";
 import {
+  catalogMetadataZodShape,
+  persistAnimeMetadataRelations,
+  type PersistAnimeMetadataInput,
+} from "@/lib/catalog-metadata.server";
+import {
   discoverMatchingOrphanIdsFromUserTables,
   findMatchingTombstoneAliases,
   getAllAliasIdsForCanonical,
@@ -104,6 +109,7 @@ const animeImportSchema = z.object({
   countryOfOrigin: z.string().max(16).optional().nullable(),
   duplicateOfId: z.string().max(128).optional().nullable(),
   seasons: z.array(seasonImportSchema).default([]),
+  ...catalogMetadataZodShape,
 });
 
 const batchImportPayloadSchema = z.object({
@@ -460,6 +466,12 @@ export async function handlePostCatalogImport(
               );
 
               const savedAnimeRow = savedAnimeRows[0];
+
+              await persistAnimeMetadataRelations(
+                tx,
+                savedAnimeRow?.id || targetAnimeId,
+                anime as PersistAnimeMetadataInput,
+              );
 
               await tx.query(
                 `DELETE FROM "catalog_anime_id_alias" WHERE "old_id" = $1;`,

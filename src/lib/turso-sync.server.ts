@@ -31,6 +31,7 @@ import {
   type TursoSchemaInspectionResult,
 } from "@/lib/turso-schema.server";
 import { isRemoteDefaultCdn } from "@/lib/types";
+import { fetchBatchAnimeMetadataForSync } from "@/lib/catalog-metadata.server";
 
 export const TURSO_SYNC_LOCK_KEY = "hikari:lock:turso-catalog-sync:v1";
 export const TURSO_SYNC_PENDING_RECOVERY_KEY = "hikari:turso:sync:pending-recovery:v1";
@@ -1186,9 +1187,15 @@ const CATALOG_ANIME_COMPARE_FIELDS = [
   "country_of_origin",
   "duplicate_of_id",
   "show_in_recent",
+  "tags",
+  "related_entities",
   "createdAt",
   "updatedAt",
 ] as const;
+
+const CATALOG_ANIME_BASE_COMPARE_FIELDS = CATALOG_ANIME_COMPARE_FIELDS.filter(
+  (c) => c !== "tags" && c !== "related_entities",
+);
 
 const CATALOG_SEASON_COMPARE_FIELDS = [
   "animeId",
@@ -1301,9 +1308,55 @@ function normalizeCatalogAnimeRow(
     country_of_origin: normalizeNullableString(raw.country_of_origin),
     duplicate_of_id: normalizeNullableString(raw.duplicate_of_id),
     show_in_recent: normalizeBit(raw.show_in_recent, 1),
+    tags: normalizeStringArrayJson(raw.tags),
+    related_entities: normalizeJsonString(raw.related_entities, "{}"),
     createdAt: normalizeRequiredIsoTimestamp(raw.createdAt, fallbackIso),
     updatedAt: normalizeRequiredIsoTimestamp(raw.updatedAt, fallbackIso),
   };
+}
+
+async function getTursoAnimeCompareFields(tursoOpts: {
+  clientOverride?: Client | null;
+  envOverride?: TursoCatalogEnvInput;
+}): Promise<readonly string[]> {
+  try {
+    const info = await executeTursoCatalogQuery(
+      `PRAGMA table_info("catalog_anime")`,
+      [],
+      tursoOpts,
+    );
+    const cols = new Set(
+      info.rows.map((r) => String((r as Record<string, unknown>).name ?? "")),
+    );
+    if (cols.has("tags") && cols.has("related_entities")) {
+      return CATALOG_ANIME_COMPARE_FIELDS;
+    }
+  } catch {
+    // Fallback para esquema legado
+  }
+  return CATALOG_ANIME_BASE_COMPARE_FIELDS;
+}
+
+async function enrichNeonAnimeRowsWithMetadata(
+  neonSql: Sql,
+  rawRows: Array<Record<string, unknown>>,
+): Promise<void> {
+  if (rawRows.length === 0) return;
+  const ids = rawRows
+    .map((r) => (typeof r.id === "string" ? r.id.trim() : String(r.id ?? "").trim()))
+    .filter(Boolean);
+  if (ids.length === 0) return;
+  const meta = await fetchBatchAnimeMetadataForSync(neonSql, ids);
+  for (const row of rawRows) {
+    const id = typeof row.id === "string" ? row.id.trim() : String(row.id ?? "").trim();
+    if (!id) continue;
+    if (row.tags === undefined && meta.tagsByAnimeId.has(id)) {
+      row.tags = meta.tagsByAnimeId.get(id) ?? [];
+    }
+    if (row.related_entities === undefined && meta.relatedEntitiesJsonByAnimeId.has(id)) {
+      row.related_entities = meta.relatedEntitiesJsonByAnimeId.get(id) ?? "{}";
+    }
+  }
 }
 
 function normalizeCatalogSeasonRow(
@@ -1525,6 +1578,9 @@ async function prepareEntityBatch(
       };
     }
 
+    await enrichNeonAnimeRowsWithMetadata(neonSql, rows);
+    const compareFields = await getTursoAnimeCompareFields(tursoOpts);
+
     const manualFieldsMap = new Map<string, Set<string>>();
     const normalized = rows.map((r) => {
       const norm = normalizeCatalogAnimeRow(r, fallbackIso);
@@ -1533,7 +1589,7 @@ async function prepareEntityBatch(
     });
     const ids = normalized.map((r) => String(r.id));
     const existingRes = await executeTursoCatalogQuery(
-      `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+      `SELECT ${compareFields.map((c) => `"${c}"`).join(", ")}
        FROM "catalog_anime"
        WHERE "id" IN (${makePlaceholders(ids.length)})`,
       ids,
@@ -1565,7 +1621,7 @@ async function prepareEntityBatch(
         prev,
         manualFields,
       );
-      if (prev && recordsEqual(effectiveItem, prev, CATALOG_ANIME_COMPARE_FIELDS)) {
+      if (prev && recordsEqual(effectiveItem, prev, compareFields)) {
         skipped += 1;
         continue;
       }
@@ -1607,7 +1663,7 @@ async function prepareEntityBatch(
       }
       statements.push(...conflictCleanup.statements);
       for (const effectiveItem of itemsToUpsert) {
-        statements.push(buildCatalogAnimeUpsertStatement(effectiveItem));
+        statements.push(buildCatalogAnimeUpsertStatement(effectiveItem, compareFields));
       }
     }
 
@@ -2212,15 +2268,19 @@ interface PreparedReconcileSweepBatch {
   episodeDomainChanged?: boolean;
 }
 
-function buildCatalogAnimeUpsertStatement(item: Record<string, InValue>): InStatement {
+function buildCatalogAnimeUpsertStatement(
+  item: Record<string, InValue>,
+  fields: readonly string[] = CATALOG_ANIME_COMPARE_FIELDS,
+): InStatement {
   return {
-    sql: `INSERT INTO "catalog_anime" (${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")})
-          VALUES (${makePlaceholders(CATALOG_ANIME_COMPARE_FIELDS.length)})
+    sql: `INSERT INTO "catalog_anime" (${fields.map((c) => `"${c}"`).join(", ")})
+          VALUES (${makePlaceholders(fields.length)})
           ON CONFLICT ("id") DO UPDATE SET
-          ${CATALOG_ANIME_COMPARE_FIELDS.filter((c) => c !== "id" && c !== "createdAt")
+          ${fields
+            .filter((c) => c !== "id" && c !== "createdAt")
             .map((c) => `"${c}" = excluded."${c}"`)
             .join(", ")}`,
-    args: CATALOG_ANIME_COMPARE_FIELDS.map((c) => item[c] ?? null),
+    args: fields.map((c) => item[c] ?? null),
   };
 }
 
@@ -3182,9 +3242,10 @@ async function prepareReconcileDeleteBatch(params: {
   }
 
   // catalog_anime (pai — remove dependentes residuais no Turso antes do DELETE para integridade referencial)
+  const compareFields = await getTursoAnimeCompareFields(tursoOpts);
   const tursoRes = deleteCursor
     ? await executeTursoCatalogQuery(
-        `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+        `SELECT ${compareFields.map((c) => `"${c}"`).join(", ")}
          FROM "catalog_anime"
          WHERE "id" > ?
          ORDER BY "id" ASC
@@ -3193,7 +3254,7 @@ async function prepareReconcileDeleteBatch(params: {
         tursoOpts,
       )
     : await executeTursoCatalogQuery(
-        `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+        `SELECT ${compareFields.map((c) => `"${c}"`).join(", ")}
          FROM "catalog_anime"
          ORDER BY "id" ASC
          LIMIT ?`,
@@ -3226,6 +3287,7 @@ async function prepareReconcileDeleteBatch(params: {
     [ids],
   );
   const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
+  await enrichNeonAnimeRowsWithMetadata(neonSql, neonRows);
   const neonMap = new Map<string, Record<string, InValue>>();
   const manualFieldsMap = new Map<string, Set<string>>();
   for (const r of neonRows) {
@@ -3269,7 +3331,7 @@ async function prepareReconcileDeleteBatch(params: {
       tursoItem,
       manualFields,
     );
-    if (!recordsEqual(effectiveNeonItem, tursoItem, CATALOG_ANIME_COMPARE_FIELDS)) {
+    if (!recordsEqual(effectiveNeonItem, tursoItem, compareFields)) {
       updated += 1;
       batchAnimeIds.add(id);
       collectAliases(tursoItem);
@@ -3289,7 +3351,7 @@ async function prepareReconcileDeleteBatch(params: {
     }
     statements.push(...conflictCleanup.statements);
     for (const effectiveNeonItem of itemsToUpsert) {
-      statements.push(buildCatalogAnimeUpsertStatement(effectiveNeonItem));
+      statements.push(buildCatalogAnimeUpsertStatement(effectiveNeonItem, compareFields));
     }
   }
 
@@ -3903,6 +3965,9 @@ async function prepareTargetedAnimeHintsBatch(params: {
     };
   }
 
+  await enrichNeonAnimeRowsWithMetadata(params.neonSql, neonRows);
+  const compareFields = await getTursoAnimeCompareFields(params.tursoOpts);
+
   const manualFieldsMap = new Map<string, Set<string>>();
   const normalized = neonRows.map((r) => {
     const norm = normalizeCatalogAnimeRow(r, params.fallbackIso);
@@ -3911,7 +3976,7 @@ async function prepareTargetedAnimeHintsBatch(params: {
   });
   const ids = normalized.map((r) => String(r.id));
   const existingRes = await executeTursoCatalogQuery(
-    `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
+    `SELECT ${compareFields.map((c) => `"${c}"`).join(", ")}
      FROM "catalog_anime"
      WHERE "id" IN (${makePlaceholders(ids.length)})`,
     ids,
@@ -3941,7 +4006,7 @@ async function prepareTargetedAnimeHintsBatch(params: {
       prev,
       manualFields,
     );
-    if (prev && recordsEqual(effectiveItem, prev, CATALOG_ANIME_COMPARE_FIELDS)) {
+    if (prev && recordsEqual(effectiveItem, prev, compareFields)) {
       continue;
     }
     if (prev) {
@@ -3983,7 +4048,7 @@ async function prepareTargetedAnimeHintsBatch(params: {
     }
     statements.push(...conflictCleanup.statements);
     for (const effectiveItem of itemsToUpsert) {
-      statements.push(buildCatalogAnimeUpsertStatement(effectiveItem));
+      statements.push(buildCatalogAnimeUpsertStatement(effectiveItem, compareFields));
     }
   }
 

@@ -8,6 +8,10 @@ import {
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
 import { isExternalAniListEnabled } from "@/lib/anilist-mode";
+import {
+  searchLocalCharactersFn,
+  searchLocalPeopleFn,
+} from "@/lib/entity-works-fn";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 export const ENTITY_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
@@ -135,7 +139,7 @@ export async function searchCharacters(
     return { items: [], page, hasNext: false };
   }
   if (!isExternalAniListEnabled()) {
-    return searchCharactersLocalFallback(clean, page, perPage);
+    return await searchCharactersLocalFallback(clean, page, perPage);
   }
 
   const cacheKey = getEntityCacheKey(clean, page, perPage);
@@ -170,7 +174,7 @@ export async function searchCharacters(
       });
 
       if (!res.ok) {
-        return searchCharactersLocalFallback(clean, page, perPage);
+        return await searchCharactersLocalFallback(clean, page, perPage);
       }
 
       const json = (await res.json()) as {
@@ -254,7 +258,7 @@ export async function searchCharacters(
       enforceEntityCacheLimit(characterSearchCache);
       return finalResult;
     } catch {
-      return searchCharactersLocalFallback(clean, page, perPage);
+      return await searchCharactersLocalFallback(clean, page, perPage);
     } finally {
       characterInFlight.delete(cacheKey);
     }
@@ -305,18 +309,53 @@ function getLocalCharacters(query: string): SearchCharacterItem[] {
   }
 }
 
-function searchCharactersLocalFallback(
+async function searchCharactersLocalFallback(
   query: string,
   page: number,
   perPage: number,
-): SearchEntitiesResult<SearchCharacterItem> {
-  const local = getLocalCharacters(query);
+): Promise<SearchEntitiesResult<SearchCharacterItem>> {
+  let dbResult: SearchEntitiesResult<SearchCharacterItem> = {
+    items: [],
+    page,
+    hasNext: false,
+  };
+  try {
+    dbResult = await searchLocalCharactersFn({ data: { query, page, perPage } });
+  } catch {
+    // fail-open para fallback em store cliente
+  }
+
+  const localStoreItems = getLocalCharacters(query);
+  if (localStoreItems.length === 0) {
+    return dbResult;
+  }
+
+  if (page === 1) {
+    const seen = new Set<string>();
+    const merged: SearchCharacterItem[] = [];
+    for (const item of [...dbResult.items, ...localStoreItems]) {
+      const key = String(item.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+    return {
+      items: merged.slice(0, perPage),
+      page,
+      hasNext: dbResult.hasNext || merged.length > perPage,
+    };
+  }
+
+  if (dbResult.items.length > 0) {
+    return dbResult;
+  }
+
   const start = (page - 1) * perPage;
-  const sliced = local.slice(start, start + perPage);
+  const sliced = localStoreItems.slice(start, start + perPage);
   return {
     items: sliced,
     page,
-    hasNext: start + perPage < local.length,
+    hasNext: start + perPage < localStoreItems.length,
   };
 }
 
@@ -386,7 +425,7 @@ export async function searchPeople(
     return { items: [], page, hasNext: false };
   }
   if (!isExternalAniListEnabled()) {
-    return searchPeopleLocalFallback(clean, page, perPage);
+    return await searchPeopleLocalFallback(clean, page, perPage);
   }
 
   const cacheKey = getEntityCacheKey(clean, page, perPage);
@@ -421,7 +460,7 @@ export async function searchPeople(
       });
 
       if (!res.ok) {
-        return searchPeopleLocalFallback(clean, page, perPage);
+        return await searchPeopleLocalFallback(clean, page, perPage);
       }
 
       const json = (await res.json()) as {
@@ -528,7 +567,7 @@ export async function searchPeople(
       enforceEntityCacheLimit(peopleSearchCache);
       return finalResult;
     } catch {
-      return searchPeopleLocalFallback(clean, page, perPage);
+      return await searchPeopleLocalFallback(clean, page, perPage);
     } finally {
       peopleInFlight.delete(cacheKey);
     }
@@ -578,17 +617,52 @@ function getLocalPeople(query: string): SearchPersonItem[] {
   }
 }
 
-function searchPeopleLocalFallback(
+async function searchPeopleLocalFallback(
   query: string,
   page: number,
   perPage: number,
-): SearchEntitiesResult<SearchPersonItem> {
-  const local = getLocalPeople(query);
+): Promise<SearchEntitiesResult<SearchPersonItem>> {
+  let dbResult: SearchEntitiesResult<SearchPersonItem> = {
+    items: [],
+    page,
+    hasNext: false,
+  };
+  try {
+    dbResult = await searchLocalPeopleFn({ data: { query, page, perPage } });
+  } catch {
+    // fail-open para fallback em store cliente
+  }
+
+  const localStoreItems = getLocalPeople(query);
+  if (localStoreItems.length === 0) {
+    return dbResult;
+  }
+
+  if (page === 1) {
+    const seen = new Set<string>();
+    const merged: SearchPersonItem[] = [];
+    for (const item of [...dbResult.items, ...localStoreItems]) {
+      const key = String(item.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+    return {
+      items: merged.slice(0, perPage),
+      page,
+      hasNext: dbResult.hasNext || merged.length > perPage,
+    };
+  }
+
+  if (dbResult.items.length > 0) {
+    return dbResult;
+  }
+
   const start = (page - 1) * perPage;
-  const sliced = local.slice(start, start + perPage);
+  const sliced = localStoreItems.slice(start, start + perPage);
   return {
     items: sliced,
     page,
-    hasNext: start + perPage < local.length,
+    hasNext: start + perPage < localStoreItems.length,
   };
 }

@@ -837,7 +837,7 @@ test("2. Versioned Turso schema applies idempotently and excludes private/auth t
   const client = createMemoryTursoClient();
 
   const first = await ensureTursoCatalogSchema({ clientOverride: client });
-  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4]);
+  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(first.currentVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
   assert.equal(first.alreadyUpToDate, false);
 
@@ -1072,9 +1072,9 @@ test("5. Batching and cursor resumption recover cleanly after mid-run failure wi
     },
   );
 
-  // Fail on the 2nd Neon query (batch 2 of catalog_anime) with a secret-containing error
+  // Fail on batch 2 of catalog_anime (after batch 1 + its 6 metadata queries) with a secret-containing error
   const failingMock = createMockNeonSql(dataset, {
-    failOnCallIndex: 2,
+    failOnCallIndex: 8,
     failureError: new Error(
       "Connection dropped to postgres://admin:supersecret@ep-x.neon.tech/hikari",
     ),

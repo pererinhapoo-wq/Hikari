@@ -4361,8 +4361,46 @@ async function resolveAnimeCredits(input: {
       const skipAnilist = Boolean(input.skipAnilist) || !isExternalAniListEnabled();
       let triedAniById: number | undefined;
 
+      // 0. Banco local primeiro (Neon ou Turso, respeitando HIKARI_CATALOG_READ_SOURCE)
+      if (typeof window === "undefined") {
+        try {
+          const { buildLocalAnimeFromDb } = await import(
+            "@/lib/catalog-server-overlay.server"
+          );
+          const lookupIds = [
+            input.animeId?.trim(),
+            resolvedAniId ? String(resolvedAniId) : undefined,
+            resolvedMalId ? `mal-${resolvedMalId}` : undefined,
+            resolvedKitsuId ? `kitsu-${resolvedKitsuId}` : undefined,
+          ].filter((v): v is string => Boolean(v));
+          for (const lookupId of lookupIds) {
+            const localAnime = await buildLocalAnimeFromDb(lookupId).catch(() => null);
+            if (!localAnime) continue;
+            const localHasAnyCredits =
+              (localAnime.studios?.length ?? 0) > 0 ||
+              (localAnime.characters?.length ?? 0) > 0 ||
+              (localAnime.staff?.length ?? 0) > 0;
+            if (localHasAnyCredits) {
+              mergePart({
+                studios: localAnime.studios ?? [],
+                characters: localAnime.characters ?? [],
+                staff: localAnime.staff ?? [],
+                anilistId: localAnime.anilistId,
+                malId: localAnime.malId,
+                kitsuId: localAnime.kitsuId,
+              });
+              if (studios.length > 0 && characters.length > 0 && staff.length > 0) {
+                break;
+              }
+            }
+          }
+        } catch {
+          // fail-open para fallback
+        }
+      }
+
       // 1. AniList por ID direto
-      if (!skipAnilist && resolvedAniId) {
+      if (!skipAnilist && resolvedAniId && (characters.length === 0 || staff.length === 0 || studios.length === 0)) {
         triedAniById = resolvedAniId;
         mergePart(await fetchAniCreditsById(resolvedAniId));
       }

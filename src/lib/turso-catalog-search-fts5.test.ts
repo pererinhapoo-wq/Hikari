@@ -524,8 +524,8 @@ test("2. Migration v4 creates catalog_anime_fts (trigram remove_diacritics 1) + 
   const client = createMemoryClient();
 
   const first = await ensureTursoCatalogSchema({ clientOverride: client });
-  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4]);
-  assert.equal(first.currentVersion, 4);
+  assert.deepEqual(first.appliedVersions, [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(first.currentVersion, 7);
 
   const second = await ensureTursoCatalogSchema({ clientOverride: client });
   assert.deepEqual(second.appliedVersions, []);
@@ -1493,11 +1493,14 @@ test("8. Phase 1.1: LEGACY mode works seamlessly with schema v3 (no FTS5 table/t
   assert.equal(legacyReadiness.searchMode, "legacy");
   assert.equal(legacyReadiness.currentVersion, 3);
   assert.equal(legacyReadiness.expectedVersion, 3);
-  assert.equal(legacyReadiness.latestVersion, 4);
+  assert.equal(legacyReadiness.latestVersion, 7);
   assert.deepEqual(legacyReadiness.missingSearchTables, ["catalog_anime_fts"]);
   assert.equal(legacyReadiness.missingTriggers.length, 6);
   assert.deepEqual(legacyReadiness.pendingMigrations, [
     { version: 4, name: "0004_turso_catalog_search_fts5" },
+    { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
+    { version: 6, name: "0006_turso_catalog_show_in_recent" },
+    { version: 7, name: "0007_turso_catalog_metadata" },
   ]);
 
   const legacyInspect = await inspectTursoCatalogSchema({
@@ -1738,6 +1741,9 @@ test("9. Phase 1.1: LEGACY works without backfill even on v4, and normal sync un
   assert.equal(afterSyncInspect.currentVersion, 3);
   assert.deepEqual(afterSyncInspect.pendingMigrations, [
     { version: 4, name: "0004_turso_catalog_search_fts5" },
+    { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
+    { version: 6, name: "0006_turso_catalog_show_in_recent" },
+    { version: 7, name: "0007_turso_catalog_metadata" },
   ]);
   assert.deepEqual(afterSyncInspect.missingSearchTables, ["catalog_anime_fts"]);
   assert.equal(afterSyncInspect.missingTriggers.length, 6);

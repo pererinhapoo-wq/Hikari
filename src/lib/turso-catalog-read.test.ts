@@ -2571,8 +2571,8 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
     ],
   });
   const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
-  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5]);
-  assert.equal(upgradeRes.currentVersion, 5);
+  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5, 6, 7]);
+  assert.equal(upgradeRes.currentVersion, LATEST_TURSO_CATALOG_SCHEMA_VERSION);
   const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
   assert.deepEqual(rerunRes.appliedVersions, []);
   assert.equal(rerunRes.alreadyUpToDate, true);

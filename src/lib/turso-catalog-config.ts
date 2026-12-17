@@ -43,7 +43,7 @@ export type TursoSearchMode = "legacy" | "fts5_hybrid";
 export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
-export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
+export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 7;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
   "catalog_anime",
@@ -243,6 +243,8 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
     { version: 3, name: "0003_turso_catalog_additional_indexes" },
     { version: 4, name: "0004_turso_catalog_search_fts5" },
     { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
+    { version: 6, name: "0006_turso_catalog_show_in_recent" },
+    { version: 7, name: "0007_turso_catalog_metadata" },
   ];
 
 export interface TursoCatalogReadinessResult {

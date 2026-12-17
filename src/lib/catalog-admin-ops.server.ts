@@ -18,6 +18,11 @@ import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import type { RedisEvalClient } from "@/lib/redis";
 import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
 import {
+  catalogMetadataZodShape,
+  persistAnimeMetadataRelations,
+  type PersistAnimeMetadataInput,
+} from "@/lib/catalog-metadata.server";
+import {
   discoverMatchingOrphanIdsFromUserTables,
   findCanonicalCatalogAnime,
   findMatchingTombstoneAliases,
@@ -93,6 +98,7 @@ export const animeAdminPostSchema = z.object({
   duplicateOfId: z.string().max(128).optional().nullable(),
   showInRecent: z.boolean().optional().nullable(),
   seasons: z.array(seasonItemSchema).optional().nullable(),
+  ...catalogMetadataZodShape,
 });
 
 export type AdminCatalogAnimeUpsertInput = z.infer<typeof animeAdminPostSchema>;
@@ -607,6 +613,13 @@ export async function executeAdminUpsertCatalogAnime(
         );
       }
     }
+
+    // 3.1 Persistência de tags e entidades relacionadas (estúdios, empresas, personagens, dubladores, equipe técnica)
+    await persistAnimeMetadataRelations(
+      tx,
+      canonicalSavedId,
+      data as PersistAnimeMetadataInput,
+    );
 
     // 4. Vincular oldIds -> canonicalSavedId em catalog_anime_id_alias e achatar cadeias anteriores
     await tx.query(

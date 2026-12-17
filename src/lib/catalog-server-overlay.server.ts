@@ -93,6 +93,7 @@ export interface DbCatalogAnimeRow {
   year: number | null;
   season: string | null;
   genres: string[] | null;
+  tags?: string[] | null;
   trailerId: string | null;
   hidden: boolean;
   score: number | null;
@@ -419,7 +420,10 @@ export async function loadCatalogIndex(options?: {
 
       const queryNeonCatalogIndexRows = async () => {
         const sql = await getSql();
-        const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
+        const buildCatalogIndexQuery = (
+          includeOriginCols: boolean,
+          includeTagsCol: boolean,
+        ) => `SELECT
              a."id",
              a."title",
              a."anilistId",
@@ -437,6 +441,7 @@ export async function loadCatalogIndex(options?: {
              a."year",
              a."season",
              a."genres",
+             ${includeTagsCol ? `a."tags",` : `'{}'::text[] AS "tags",`}
              a."trailerId",
              a."hidden",
              a."score",
@@ -469,10 +474,17 @@ export async function loadCatalogIndex(options?: {
             ORDER BY a."updatedAt" DESC;`;
 
         try {
-          return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
+          return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true, true));
         } catch (err: unknown) {
           if ((err as { code?: string } | null)?.code === "42703") {
-            return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
+            try {
+              return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true, false));
+            } catch (err2: unknown) {
+              if ((err2 as { code?: string } | null)?.code === "42703") {
+                return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false, false));
+              }
+              throw err2;
+            }
           }
           throw err;
         }
@@ -924,6 +936,9 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
     },
     synopsis: row.synopsis !== undefined && row.synopsis !== null ? row.synopsis.trim() : item.synopsis,
     genres: hasGenres ? (row.genres as string[]) : item.genres,
+    ...(Array.isArray(row.tags) && row.tags.length > 0
+      ? { tags: row.tags.filter(Boolean) }
+      : {}),
     format: row.format !== undefined && row.format !== null ? row.format.trim() : item.format,
     status: row.status !== undefined && row.status !== null ? row.status.trim() : item.status,
     episodesCount: row.episodesCount !== undefined ? row.episodesCount : item.episodesCount,
@@ -977,6 +992,9 @@ export function dbCatalogRowToSlim(row: DbCatalogAnimeRow): SlimAnime {
     season: row.season?.trim() || null,
     year: row.year ?? null,
     genres: Array.isArray(row.genres) ? row.genres.filter(Boolean) : [],
+    ...(Array.isArray(row.tags) && row.tags.length > 0
+      ? { tags: row.tags.filter(Boolean) }
+      : {}),
     score: row.score ?? null,
     trailerId: row.trailerId?.trim() || null,
     countryOfOrigin: normalizeCountryOfOrigin(
@@ -1319,11 +1337,16 @@ export async function buildLocalAnimeFromDb(
 
     let row = candidateLookup.row as DbCatalogAnimeRow | null;
     if (!row) {
-      const buildRowQuery = (includeOriginCols: boolean) => `SELECT
+      const buildRowQuery = (
+        includeOriginCols: boolean,
+        includeTagsCol: boolean,
+      ) => `SELECT
            "id", "title", "anilistId", "malId", "kitsuId",
            "titleRomaji", "titleEnglish", "titleNative",
            "cover", "banner", "synopsis", "format", "status",
-           "episodesCount", "year", "season", "genres", "trailerId",
+           "episodesCount", "year", "season", "genres",
+           ${includeTagsCol ? `"tags",` : `'{}'::text[] AS "tags",`}
+           "trailerId",
            "hidden", "score",
            ${
              includeOriginCols
@@ -1336,10 +1359,18 @@ export async function buildLocalAnimeFromDb(
          LIMIT 1;`;
       let rows: DbCatalogAnimeRow[];
       try {
-        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true), [resolvedCanonicalId]);
+        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true, true), [resolvedCanonicalId]);
       } catch (err: unknown) {
         if ((err as { code?: string } | null)?.code === "42703") {
-          rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(false), [resolvedCanonicalId]);
+          try {
+            rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true, false), [resolvedCanonicalId]);
+          } catch (err2: unknown) {
+            if ((err2 as { code?: string } | null)?.code === "42703") {
+              rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(false, false), [resolvedCanonicalId]);
+            } else {
+              throw err2;
+            }
+          }
         } else {
           throw err;
         }
@@ -1589,6 +1620,25 @@ export async function buildLocalAnimeFromDb(
         }))
       : [];
 
+    let resolvedTags = Array.isArray(row.tags)
+      ? row.tags.map((t) => String(t).trim()).filter(Boolean)
+      : undefined;
+    if (resolvedTags === undefined) {
+      try {
+        const tagRows = await sql.query<{ tags: string[] | null }>(
+          `SELECT "tags" FROM "catalog_anime" WHERE "id" = $1 LIMIT 1;`,
+          [row.id],
+        );
+        if (Array.isArray(tagRows[0]?.tags)) {
+          resolvedTags = tagRows[0].tags.map((t) => String(t).trim()).filter(Boolean);
+        }
+      } catch (err: unknown) {
+        if ((err as { code?: string } | null)?.code !== "42703") {
+          throw err;
+        }
+      }
+    }
+
     const cleanLocalCover = stripCatalogImageVersion(row.cover);
     const cleanLocalBanner = stripCatalogImageVersion(row.banner);
 
@@ -1607,6 +1657,7 @@ export async function buildLocalAnimeFromDb(
       synopsis: row.synopsis?.trim() || "",
       score: row.score ?? null,
       genres: Array.isArray(row.genres) ? row.genres : [],
+      tags: resolvedTags ?? [],
       format: row.format?.trim() || "TV",
       status: row.status?.trim() || "FINISHED",
       episodesCount: row.episodesCount ?? null,
@@ -1885,7 +1936,10 @@ async function fetchNeonCatalogAnimeRowById(
   sql: Awaited<ReturnType<typeof getSql>>,
   canonicalId: string,
 ): Promise<DbCatalogAnimeRow | null> {
-  const buildSingleRowQuery = (includeOriginCols: boolean) => `SELECT
+  const buildSingleRowQuery = (
+    includeOriginCols: boolean,
+    includeTagsCol: boolean,
+  ) => `SELECT
        a."id",
        a."title",
        a."anilistId",
@@ -1903,6 +1957,7 @@ async function fetchNeonCatalogAnimeRowById(
        a."year",
        a."season",
        a."genres",
+       ${includeTagsCol ? `a."tags",` : `'{}'::text[] AS "tags",`}
        a."trailerId",
        a."hidden",
        a."score",
@@ -1937,10 +1992,18 @@ async function fetchNeonCatalogAnimeRowById(
 
   let rows: DbCatalogAnimeRow[];
   try {
-    rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true), [canonicalId]);
+    rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true, true), [canonicalId]);
   } catch (err: unknown) {
     if ((err as { code?: string } | null)?.code === "42703") {
-      rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(false), [canonicalId]);
+      try {
+        rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true, false), [canonicalId]);
+      } catch (err2: unknown) {
+        if ((err2 as { code?: string } | null)?.code === "42703") {
+          rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(false, false), [canonicalId]);
+        } else {
+          throw err2;
+        }
+      }
     } else {
       throw err;
     }
@@ -2110,6 +2173,11 @@ async function resolveTursoRowForDetailOverlay(
       year: toNullableOverlayInt(rawRow.year),
       season: toNullableOverlayString(rawRow.season),
       genres: parseOverlayGenres(rawRow.genres),
+      ...(Array.isArray(tursoLocal?.tags)
+        ? { tags: tursoLocal.tags }
+        : rawRow.tags !== undefined
+          ? { tags: parseOverlayGenres(rawRow.tags) }
+          : {}),
       trailerId: toNullableOverlayString(rawRow.trailerId),
       hidden: toOverlayBoolean(rawRow.hidden),
       score: toNullableOverlayInt(rawRow.score),

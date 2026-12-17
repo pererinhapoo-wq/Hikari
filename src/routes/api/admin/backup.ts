@@ -25,6 +25,17 @@ import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeEpisodeAudio, type EpisodeAudio } from "@/lib/types";
 import {
+  catalogMetadataZodShape,
+  fetchBatchAnimeMetadataForSync,
+  mapSerializedRelatedEntitiesToAnimeFields,
+  normalizeIncomingCharactersField,
+  normalizeIncomingNamedEntitiesField,
+  normalizeIncomingStaffField,
+  normalizeIncomingTagsField,
+  persistAnimeMetadataRelations,
+  type PersistAnimeMetadataInput,
+} from "@/lib/catalog-metadata.server";
+import {
   discoverMatchingOrphanIdsFromUserTables,
   findMatchingTombstoneAliases,
   getAllAliasIdsForCanonical,
@@ -105,6 +116,7 @@ const animeSchema = z.object({
   duplicateOfId: z.string().max(128).optional().nullable(),
   hidden: z.boolean().optional().nullable(),
   seasons: z.array(seasonSchema).default([]),
+  ...catalogMetadataZodShape,
 });
 
 export type ValidatedBackupAnime = z.infer<typeof animeSchema>;
@@ -231,6 +243,12 @@ function normalizeIncomingAnimeRecord(raw: unknown): unknown {
     duplicateOfId: item.duplicateOfId !== undefined ? item.duplicateOfId : item.duplicate_of_id,
     hidden: item.hidden,
     seasons: item.seasons === undefined || item.seasons === null ? [] : item.seasons,
+    ...(item.tags !== undefined ? { tags: normalizeIncomingTagsField(item.tags) } : {}),
+    ...(item.studios !== undefined ? { studios: normalizeIncomingNamedEntitiesField(item.studios) } : {}),
+    ...(item.producers !== undefined ? { producers: normalizeIncomingNamedEntitiesField(item.producers) } : {}),
+    ...(item.licensors !== undefined ? { licensors: normalizeIncomingNamedEntitiesField(item.licensors) } : {}),
+    ...(item.characters !== undefined ? { characters: normalizeIncomingCharactersField(item.characters) } : {}),
+    ...(item.staff !== undefined ? { staff: normalizeIncomingStaffField(item.staff) } : {}),
   };
 
   return normalized;
@@ -563,8 +581,17 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
             seasonsByAnime.set(s.animeId, list);
           }
 
+          const metadataBundle = await fetchBatchAnimeMetadataForSync(
+            sql,
+            animes.map((a) => a.id),
+          );
+
           const catalogTree = animes.map((a) => {
             const aSeasons = seasonsByAnime.get(a.id) || [];
+            const metaTags = metadataBundle.tagsByAnimeId.get(a.id) ?? [];
+            const metaEntities = mapSerializedRelatedEntitiesToAnimeFields(
+              metadataBundle.relatedEntitiesByAnimeId.get(a.id),
+            );
             return {
               id: a.id,
               titleRomaji: a.title,
@@ -575,6 +602,12 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               synopsis: a.synopsis,
               score: a.score,
               genres: a.genres || [],
+              tags: metaTags,
+              studios: metaEntities.studios,
+              producers: metaEntities.producers,
+              licensors: metaEntities.licensors,
+              characters: metaEntities.characters,
+              staff: metaEntities.staff,
               format: a.format,
               status: a.status,
               episodesCount: a.episodesCount,
@@ -1047,6 +1080,15 @@ export async function handlePostBackup(
                       affectedAnimeIds.add(targetAnimeId);
                     }
 
+                    const metaWrite = await persistAnimeMetadataRelations(
+                      tx,
+                      targetAnimeId,
+                      anime as PersistAnimeMetadataInput,
+                    );
+                    if (metaWrite.updated) {
+                      affectedAnimeIds.add(targetAnimeId);
+                    }
+
                     updatedAnimes++;
                     importedAnimes++;
                     continue;
@@ -1231,6 +1273,12 @@ export async function handlePostBackup(
                   );
 
                   const savedAnimeRow = savedAnimeRows[0];
+
+                  await persistAnimeMetadataRelations(
+                    tx,
+                    savedAnimeRow?.id || targetAnimeId,
+                    anime as PersistAnimeMetadataInput,
+                  );
 
                   await tx.query(
                     `DELETE FROM "catalog_anime_id_alias" WHERE "old_id" = $1;`,

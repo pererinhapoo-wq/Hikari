@@ -445,7 +445,7 @@ test("6. Clientes e caches dos dois perfis (produção vs staging) são completa
   });
   assert.equal(stagingReadiness.connectionProfile, "staging");
   assert.equal(stagingReadiness.ready, true);
-  assert.equal(stagingReadiness.currentVersion, 4);
+  assert.equal(stagingReadiness.currentVersion, 7);
   assert.equal(stagingReadiness.maskedHostname, "hika***rso.io");
 
   // Reconsulta em produção não sofre contaminação do cache staging
@@ -576,6 +576,9 @@ test("9 & 10. Nenhuma migration nem backfill é executada durante inicializaçã
   assert.equal(inspect.currentVersion, 3);
   assert.deepEqual(inspect.pendingMigrations, [
     { version: 4, name: "0004_turso_catalog_search_fts5" },
+    { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
+    { version: 6, name: "0006_turso_catalog_show_in_recent" },
+    { version: 7, name: "0007_turso_catalog_metadata" },
   ]);
 
   const forbiddenWriteOrMigrationPatterns = [

@@ -3,6 +3,10 @@ import {
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
 import { isExternalAniListEnabled } from "@/lib/anilist-mode";
+import {
+  fetchLocalPersonWorksFn,
+  fetchLocalStudioWorksFn,
+} from "@/lib/entity-works-fn";
 
 const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 
@@ -161,12 +165,22 @@ export async function getStudioWorks(
 
   const cleanName = studioName.trim();
   if (!isExternalAniListEnabled()) {
-    return {
-      kind: "studio",
-      name: cleanName,
-      subtitle: "Estúdio de animação",
-      studioAnimes: [],
-    };
+    try {
+      const localResult = await fetchLocalStudioWorksFn({
+        data: { studioName: cleanName, studioId: studioId ?? null },
+      });
+      if ((localResult.studioAnimes?.length ?? 0) > 0) {
+        cache.set(cacheKey, { data: localResult, timestamp: Date.now() });
+      }
+      return localResult;
+    } catch {
+      return {
+        kind: "studio",
+        name: cleanName,
+        subtitle: "Estúdio de animação",
+        studioAnimes: [],
+      };
+    }
   }
   const numericId = studioId ? Number(studioId) : undefined;
   const variables = Number.isFinite(numericId) && numericId! > 0
@@ -242,16 +256,29 @@ export async function getPersonWorks(
 
   const cleanName = personName.trim();
   if (!isExternalAniListEnabled()) {
-    return {
-      kind: prefer === "dublador" ? "dublador" : "staff",
-      name: cleanName,
-      subtitle:
-        prefer === "dublador"
-          ? "Dublador / Seiyū"
-          : "Equipe Técnica / Staff",
-      dubladorWorks: [],
-      staffWorks: [],
-    };
+    try {
+      const localResult = await fetchLocalPersonWorksFn({
+        data: { personName: cleanName, personId: personId ?? null, prefer },
+      });
+      if (
+        (localResult.dubladorWorks?.length ?? 0) > 0 ||
+        (localResult.staffWorks?.length ?? 0) > 0
+      ) {
+        cache.set(cacheKey, { data: localResult, timestamp: Date.now() });
+      }
+      return localResult;
+    } catch {
+      return {
+        kind: prefer === "dublador" ? "dublador" : "staff",
+        name: cleanName,
+        subtitle:
+          prefer === "dublador"
+            ? "Dublador / Seiyū"
+            : "Equipe Técnica / Staff",
+        dubladorWorks: [],
+        staffWorks: [],
+      };
+    }
   }
   const numericId = personId ? Number(personId) : undefined;
   const variables = Number.isFinite(numericId) && numericId! > 0

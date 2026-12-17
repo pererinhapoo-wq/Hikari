@@ -17,6 +17,7 @@ import {
   type CatalogAnimeIdAliasRow,
   type CatalogAnimeIdentityRow,
 } from "@/lib/anime-identity";
+import { mapSerializedRelatedEntitiesToAnimeFields } from "@/lib/catalog-metadata.server";
 import type {
   CatalogEpisodeItem,
   CatalogEpisodesResult,
@@ -150,6 +151,8 @@ type RawTursoAnimeRow = {
   episode_history: unknown;
   country_of_origin: unknown;
   duplicate_of_id: unknown;
+  tags?: unknown;
+  related_entities?: unknown;
   createdAt: unknown;
   updatedAt: unknown;
 };
@@ -1191,6 +1194,7 @@ function mapRawAnimeRowToDbCatalogRow(
     year: toNullableInt(row.year),
     season: toNullableString(row.season),
     genres: parseJsonStringArray(row.genres),
+    ...(row.tags !== undefined ? { tags: parseJsonStringArray(row.tags) } : {}),
     trailerId: toNullableString(row.trailerId),
     hidden: toBool(row.hidden),
     score: toNullableInt(row.score),
@@ -1231,6 +1235,7 @@ function mapRawAnimeRowToSlim(
 
   const updatedAtMs = toTimestampMs(row.updatedAt);
   const createdAtMs = toTimestampMs(row.createdAt);
+  const tagsList = parseJsonStringArray(row.tags);
 
   return {
     id,
@@ -1247,6 +1252,7 @@ function mapRawAnimeRowToSlim(
     synopsis: toNullableString(row.synopsis) || "",
     score: toNullableInt(row.score),
     genres: parseJsonStringArray(row.genres),
+    ...(tagsList.length > 0 ? { tags: tagsList } : {}),
     format: toNullableString(row.format) || "TV",
     status: toNullableString(row.status) || "FINISHED",
     episodesCount: toNullableInt(row.episodesCount),
@@ -2016,6 +2022,28 @@ export async function loadTursoCatalogIndexRows(
   );
 
   const rawRows = res.rows as unknown as RawTursoAnimeRow[];
+  try {
+    const tagsRes = await executeTursoCatalogQuery(
+      `SELECT "id", "tags" FROM "catalog_anime" WHERE "archived_at" IS NULL`,
+      [],
+      queryOpts,
+    );
+    const tagsMap = new Map<string, unknown>();
+    for (const tr of tagsRes.rows) {
+      const rec = tr as Record<string, unknown>;
+      const tid = toStringOrEmpty(rec.id);
+      if (tid) tagsMap.set(tid, rec.tags);
+    }
+    for (const r of rawRows) {
+      const rid = toStringOrEmpty(r.id);
+      if (rid && tagsMap.has(rid)) {
+        r.tags = tagsMap.get(rid);
+      }
+    }
+  } catch {
+    // Bancos Turso anteriores à v7 podem não ter coluna "tags"
+  }
+
   const flagsById = await computeEpisodeFlagsByAnimeIds(rawRows, options, false);
 
   return rawRows.map((r) => {
@@ -2304,7 +2332,13 @@ export async function buildTursoLocalAnimeById(
   }
 
   const queryOpts = toQueryOpts(options);
-  const [seasonRes, episodeRes] = await Promise.all([
+  const metaQueryPromise = executeTursoCatalogQuery(
+    `SELECT "tags", "related_entities" FROM "catalog_anime" WHERE "id" = ? LIMIT 1`,
+    [canonicalId],
+    queryOpts,
+  ).catch(() => null);
+
+  const [seasonRes, episodeRes, metaRes] = await Promise.all([
     executeTursoCatalogQuery(
       `SELECT "number", "title", "position"
        FROM "catalog_season"
@@ -2339,6 +2373,7 @@ export async function buildTursoLocalAnimeById(
       [canonicalId],
       queryOpts,
     ),
+    metaQueryPromise,
   ]);
 
   const seasonOrder: number[] = [];
@@ -2402,6 +2437,12 @@ export async function buildTursoLocalAnimeById(
     .map((num) => seasonMap.get(num))
     .filter((s): s is Season => Boolean(s));
 
+  const metaRow = (metaRes?.rows?.[0] as Record<string, unknown> | undefined) ?? null;
+  if (metaRow) {
+    if (metaRow.tags !== undefined) row.tags = metaRow.tags;
+    if (metaRow.related_entities !== undefined) row.related_entities = metaRow.related_entities;
+  }
+
   const slim = mapRawAnimeRowToSlim(row, {
     hasEpisode: rawEpRows.length > 0,
     isDubbed: rawEpRows.some((ep) =>
@@ -2418,19 +2459,24 @@ export async function buildTursoLocalAnimeById(
     ),
   });
 
+  const tagsList = parseJsonStringArray(row.tags);
+  const relatedFields = mapSerializedRelatedEntitiesToAnimeFields(row.related_entities);
   const cleanLocalBanner = slim.banner?.trim() || "";
 
   return {
     ...slim,
-    studios: [],
+    tags: tagsList,
+    studios: relatedFields.studios,
+    ...(relatedFields.producers.length > 0 ? { producers: relatedFields.producers } : {}),
+    ...(relatedFields.licensors.length > 0 ? { licensors: relatedFields.licensors } : {}),
     streamingEpisodes: [],
     seasons:
       orderedSeasons.length > 0
         ? orderedSeasons
         : [{ id: `s-${canonicalId}-1`, number: 1, title: "Temporada 1", episodes: [] }],
     recommendations: [],
-    characters: [],
-    staff: [],
+    characters: relatedFields.characters,
+    staff: relatedFields.staff,
     resolvedFromAliasId:
       candidateLookup.resolvedFromAliasId ??
       (cleanId !== canonicalId ? cleanId : undefined),

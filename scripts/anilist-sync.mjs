@@ -606,6 +606,10 @@ query MediaListQuery($page: Int, $perPage: Int, $sort: [MediaSort]) {
       popularity
       trending
       genres
+      tags {
+        name
+        isMediaSpoiler
+      }
       trailer {
         id
         site
@@ -658,6 +662,10 @@ query SeasonQuery($season: MediaSeason, $year: Int, $page: Int, $perPage: Int) {
       popularity
       trending
       genres
+      tags {
+        name
+        isMediaSpoiler
+      }
       trailer {
         id
         site
@@ -715,6 +723,10 @@ query AiringScheduleQuery($start: Int, $end: Int, $page: Int, $perPage: Int) {
         }
         bannerImage
         genres
+        tags {
+          name
+          isMediaSpoiler
+        }
         trailer {
           id
           site
@@ -770,6 +782,10 @@ query AnnouncedMediaQuery($page: Int, $perPage: Int, $sort: [MediaSort]) {
       popularity
       trending
       genres
+      tags {
+        name
+        isMediaSpoiler
+      }
       trailer {
         id
         site
@@ -1293,8 +1309,11 @@ export async function runSync(options = {}) {
     let hasDuplicateOfIdCol = false;
     let hasFormatCol = false;
     let hasYearCol = false;
+    let hasTagsCol = false;
     let hasAnimeAliasTable = false;
     let hasIdAliasTable = false;
+    let hasCatalogStudioTable = false;
+    let hasAnimeStudioTable = false;
     try {
       const colRes = await client.query(
         `SELECT "column_name"
@@ -1303,7 +1322,7 @@ export async function runSync(options = {}) {
            AND "column_name" IN (
              'title_norm', 'search_blob', 'popularity', 'trending',
              'manual_fields', 'country_of_origin', 'archived_at',
-             'duplicate_of_id', 'format', 'year'
+             'duplicate_of_id', 'format', 'year', 'tags'
            );`
       );
       if (colRes.rows.length > 0) {
@@ -1319,6 +1338,7 @@ export async function runSync(options = {}) {
         hasDuplicateOfIdCol = present.has("duplicate_of_id");
         hasFormatCol = present.has("format");
         hasYearCol = present.has("year");
+        hasTagsCol = present.has("tags");
         if (!hasPopularityCol || !hasTrendingCol) {
           console.warn(
             "[anilist-sync] Aviso: Colunas 'popularity' e/ou 'trending' ausentes em catalog_anime (migration 0037 ainda não aplicada). Rankings serão ignorados até a migration."
@@ -1335,11 +1355,13 @@ export async function runSync(options = {}) {
           `SELECT "table_name"
            FROM "information_schema"."tables"
            WHERE "table_schema" = 'public'
-             AND "table_name" IN ('anime_alias', 'catalog_anime_id_alias');`
+             AND "table_name" IN ('anime_alias', 'catalog_anime_id_alias', 'catalog_studio', 'anime_studio');`
         );
         const tables = new Set(tblRes.rows.map((r) => r.table_name));
         hasAnimeAliasTable = tables.has("anime_alias");
         hasIdAliasTable = tables.has("catalog_anime_id_alias");
+        hasCatalogStudioTable = tables.has("catalog_studio");
+        hasAnimeStudioTable = tables.has("anime_studio");
       } catch {
         // Fallback seguro
       }
@@ -2093,6 +2115,66 @@ export async function runSync(options = {}) {
              ON CONFLICT ("anime_id", "alias_norm") DO NOTHING;`,
             aliasParams
           );
+        }
+      }
+
+      if (hasTagsCol && Array.isArray(media.tags) && media.tags.length > 0) {
+        const normalizedTags = Array.from(
+          new Set(
+            media.tags
+              .filter((t) => t && t.isMediaSpoiler !== true && typeof t.name === "string" && t.name.trim())
+              .map((t) => t.name.trim().slice(0, 128))
+          )
+        );
+        if (normalizedTags.length > 0) {
+          try {
+            await client.query(
+              `UPDATE "catalog_anime"
+               SET "tags" = CASE WHEN array_length("tags", 1) IS NULL THEN $2::text[] ELSE "tags" END
+               WHERE "id" = $1;`,
+              [targetId, normalizedTags]
+            );
+          } catch {
+            // Ignora em tabelas sem suporte a tags
+          }
+        }
+      }
+
+      if (hasCatalogStudioTable && hasAnimeStudioTable && Array.isArray(media.studios?.nodes)) {
+        const studioNames = Array.from(
+          new Set(
+            media.studios.nodes
+              .map((s) => (typeof s?.name === "string" ? s.name.trim() : ""))
+              .filter(Boolean)
+          )
+        );
+        for (const studioName of studioNames) {
+          try {
+            const existingSt = await client.query(
+              `SELECT "id" FROM "catalog_studio" WHERE LOWER(TRIM("name")) = LOWER(TRIM($1)) LIMIT 1;`,
+              [studioName]
+            );
+            let studioId = existingSt.rows?.[0]?.id;
+            if (!studioId) {
+              const slug = studioName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64) || "studio";
+              const insSt = await client.query(
+                `INSERT INTO "catalog_studio" ("id", "name", "createdAt", "updatedAt")
+                 VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                 ON CONFLICT ("name") DO UPDATE SET "updatedAt" = CURRENT_TIMESTAMP
+                 RETURNING "id";`,
+                [`studio-${slug}`, studioName]
+              );
+              studioId = insSt.rows?.[0]?.id ?? `studio-${slug}`;
+            }
+            await client.query(
+              `INSERT INTO "anime_studio" ("animeId", "studioId", "isMain", "createdAt")
+               VALUES ($1, $2, true, CURRENT_TIMESTAMP)
+               ON CONFLICT ("animeId", "studioId") DO NOTHING;`,
+              [targetId, studioId]
+            );
+          } catch {
+            // Ignora falha pontual de estúdio em bancos simplificados
+          }
         }
       }
 

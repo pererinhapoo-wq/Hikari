@@ -13,6 +13,7 @@
  *   node scripts/catalog-import.mjs <caminho-do-json> [--dedupe]
  */
 
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import pg from "pg";
@@ -59,6 +60,330 @@ function hasValidVideoSource(ep) {
     (ep.videoUrl4 && typeof ep.videoUrl4 === "string" && ep.videoUrl4.trim()) ||
     (ep.videoUrl5 && typeof ep.videoUrl5 === "string" && ep.videoUrl5.trim())
   );
+}
+
+function deterministicEntityId(prefix, seed) {
+  const hash = createHash("sha1").update(String(seed).trim().toLowerCase()).digest("hex").slice(0, 16);
+  return `${prefix}-${hash}`;
+}
+
+async function runWithSavepoint(client, name, fn) {
+  const safeSp = name.replace(/[^a-zA-Z0-9_]/g, "_");
+  let created = false;
+  try {
+    await client.query(`SAVEPOINT "${safeSp}";`);
+    created = true;
+    await fn();
+    await client.query(`RELEASE SAVEPOINT "${safeSp}";`);
+  } catch (err) {
+    if (created) {
+      await client.query(`ROLLBACK TO SAVEPOINT "${safeSp}";`).catch(() => {});
+      await client.query(`RELEASE SAVEPOINT "${safeSp}";`).catch(() => {});
+    }
+    const code = err?.code;
+    if (code === "42703" || code === "42P01" || code === "25P01") {
+      return;
+    }
+    throw err;
+  }
+}
+
+function normalizeTagsList(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    let name = "";
+    if (typeof item === "string") name = item.trim();
+    else if (item && typeof item === "object" && !Array.isArray(item)) {
+      if (item.isMediaSpoiler === true) continue;
+      if (typeof item.name === "string") name = item.name.trim();
+    }
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name.slice(0, 128));
+  }
+  return out;
+}
+
+function normalizeNamedList(raw) {
+  let list = null;
+  if (Array.isArray(raw)) list = raw;
+  else if (raw && typeof raw === "object" && Array.isArray(raw.nodes)) list = raw.nodes;
+  else if (raw && typeof raw === "object" && Array.isArray(raw.edges)) {
+    list = raw.edges.map((e) => (e && typeof e === "object" && e.node ? { ...e, ...e.node } : e));
+  }
+  if (!list) return undefined;
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    let name = "";
+    let id = null;
+    let isMain = true;
+    if (typeof item === "string") name = item.trim();
+    else if (item && typeof item === "object") {
+      if (typeof item.name === "string") name = item.name.trim();
+      if (item.id !== undefined && item.id !== null && String(item.id).trim()) id = String(item.id).trim();
+      if (typeof item.isMain === "boolean") isMain = item.isMain;
+    }
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id, name: name.slice(0, 255), isMain });
+  }
+  return out;
+}
+
+function normalizePersonName(val) {
+  if (typeof val === "string") return { full: val.trim(), native: null };
+  if (val && typeof val === "object") {
+    const full = String(val.full ?? val.userPreferred ?? val.name ?? "").trim();
+    const native = typeof val.native === "string" && val.native.trim() ? val.native.trim() : null;
+    return { full: full || native || "", native };
+  }
+  return { full: "", native: null };
+}
+
+function extractImageUrl(val) {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed && !trimmed.startsWith("blob:") ? trimmed : null;
+  }
+  if (val && typeof val === "object") {
+    const u = val.large ?? val.medium ?? val.extraLarge ?? val.url;
+    if (typeof u === "string") {
+      const trimmed = u.trim();
+      return trimmed && !trimmed.startsWith("blob:") ? trimmed : null;
+    }
+  }
+  return null;
+}
+
+async function resolveOrCreateNamedEntity(client, table, prefix, name, rawId) {
+  const existing = await client.query(
+    `SELECT "id" FROM "${table}" WHERE LOWER(TRIM("name")) = LOWER(TRIM($1)) LIMIT 1;`,
+    [name],
+  );
+  if (existing.rows[0]?.id) return existing.rows[0].id;
+  const preferredId = rawId ? String(rawId).trim().slice(0, 128) : deterministicEntityId(prefix, name);
+  const conflict = await client.query(`SELECT "id" FROM "${table}" WHERE "id" = $1 LIMIT 1;`, [preferredId]);
+  const candidateId = conflict.rows[0]?.id ? deterministicEntityId(prefix, `${name}:${Date.now()}`) : preferredId;
+  const inserted = await client.query(
+    `INSERT INTO "${table}" ("id", "name", "createdAt", "updatedAt")
+     VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT ("name") DO UPDATE SET "updatedAt" = CURRENT_TIMESTAMP
+     RETURNING "id";`,
+    [candidateId, name],
+  );
+  return inserted.rows[0]?.id ?? candidateId;
+}
+
+async function resolveOrCreateCharacter(client, c) {
+  if (c.id) {
+    await client.query(
+      `INSERT INTO "catalog_character" ("id", "name", "nativeName", "imageUrl", "createdAt", "updatedAt")
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("id") DO UPDATE
+       SET "name" = COALESCE(NULLIF(EXCLUDED."name", ''), "catalog_character"."name"),
+           "nativeName" = COALESCE(EXCLUDED."nativeName", "catalog_character"."nativeName"),
+           "imageUrl" = COALESCE(EXCLUDED."imageUrl", "catalog_character"."imageUrl"),
+           "updatedAt" = CURRENT_TIMESTAMP;`,
+      [c.id, c.name, c.nativeName, c.imageUrl],
+    );
+    return c.id;
+  }
+  const existing = await client.query(
+    `SELECT "id" FROM "catalog_character" WHERE LOWER(TRIM("name")) = LOWER(TRIM($1)) LIMIT 1;`,
+    [c.name],
+  );
+  const resolvedId = existing.rows[0]?.id ?? deterministicEntityId("char", `${c.name}|${c.nativeName ?? ""}`);
+  await client.query(
+    `INSERT INTO "catalog_character" ("id", "name", "nativeName", "imageUrl", "createdAt", "updatedAt")
+     VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT ("id") DO UPDATE
+     SET "name" = COALESCE(NULLIF(EXCLUDED."name", ''), "catalog_character"."name"),
+         "nativeName" = COALESCE(EXCLUDED."nativeName", "catalog_character"."nativeName"),
+         "imageUrl" = COALESCE(EXCLUDED."imageUrl", "catalog_character"."imageUrl"),
+         "updatedAt" = CURRENT_TIMESTAMP;`,
+    [resolvedId, c.name, c.nativeName, c.imageUrl],
+  );
+  return resolvedId;
+}
+
+async function resolveOrCreatePerson(client, p) {
+  if (p.id) {
+    await client.query(
+      `INSERT INTO "catalog_person" ("id", "name", "nativeName", "imageUrl", "createdAt", "updatedAt")
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("id") DO UPDATE
+       SET "name" = COALESCE(NULLIF(EXCLUDED."name", ''), "catalog_person"."name"),
+           "nativeName" = COALESCE(EXCLUDED."nativeName", "catalog_person"."nativeName"),
+           "imageUrl" = COALESCE(EXCLUDED."imageUrl", "catalog_person"."imageUrl"),
+           "updatedAt" = CURRENT_TIMESTAMP;`,
+      [p.id, p.name, p.nativeName ?? null, p.imageUrl ?? null],
+    );
+    return p.id;
+  }
+  const existing = await client.query(
+    `SELECT "id" FROM "catalog_person" WHERE LOWER(TRIM("name")) = LOWER(TRIM($1)) LIMIT 1;`,
+    [p.name],
+  );
+  const resolvedId = existing.rows[0]?.id ?? deterministicEntityId("person", `${p.name}|${p.nativeName ?? ""}`);
+  await client.query(
+    `INSERT INTO "catalog_person" ("id", "name", "nativeName", "imageUrl", "createdAt", "updatedAt")
+     VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT ("id") DO UPDATE
+     SET "name" = COALESCE(NULLIF(EXCLUDED."name", ''), "catalog_person"."name"),
+         "nativeName" = COALESCE(EXCLUDED."nativeName", "catalog_person"."nativeName"),
+         "imageUrl" = COALESCE(EXCLUDED."imageUrl", "catalog_person"."imageUrl"),
+         "updatedAt" = CURRENT_TIMESTAMP;`,
+    [resolvedId, p.name, p.nativeName ?? null, p.imageUrl ?? null],
+  );
+  return resolvedId;
+}
+
+async function persistAnimeMetadata(client, animeId, anime) {
+  const tags = normalizeTagsList(anime.tags);
+  if (tags !== undefined) {
+    await runWithSavepoint(client, "cli_meta_tags", async () => {
+      await client.query(`UPDATE "catalog_anime" SET "tags" = $1::text[] WHERE "id" = $2;`, [tags, animeId]);
+    });
+  }
+
+  const studios = normalizeNamedList(anime.studios);
+  if (studios !== undefined) {
+    await runWithSavepoint(client, "cli_meta_studios", async () => {
+      await client.query(`DELETE FROM "anime_studio" WHERE "animeId" = $1;`, [animeId]);
+      for (const st of studios) {
+        const studioId = await resolveOrCreateNamedEntity(client, "catalog_studio", "studio", st.name, st.id);
+        await client.query(
+          `INSERT INTO "anime_studio" ("animeId", "studioId", "isMain", "createdAt")
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT ("animeId", "studioId") DO UPDATE SET "isMain" = EXCLUDED."isMain";`,
+          [animeId, studioId, st.isMain !== false],
+        );
+      }
+    });
+  }
+
+  const producers = normalizeNamedList(anime.producers);
+  const licensors = normalizeNamedList(anime.licensors);
+  if (producers !== undefined || licensors !== undefined) {
+    await runWithSavepoint(client, "cli_meta_companies", async () => {
+      if (producers !== undefined) {
+        await client.query(`DELETE FROM "anime_company" WHERE "animeId" = $1 AND "role" = 'producer';`, [animeId]);
+        for (const pr of producers) {
+          const companyId = await resolveOrCreateNamedEntity(client, "catalog_company", "company", pr.name, pr.id);
+          await client.query(
+            `INSERT INTO "anime_company" ("animeId", "companyId", "role", "createdAt")
+             VALUES ($1, $2, 'producer', CURRENT_TIMESTAMP)
+             ON CONFLICT ("animeId", "companyId", "role") DO NOTHING;`,
+            [animeId, companyId],
+          );
+        }
+      }
+      if (licensors !== undefined) {
+        await client.query(`DELETE FROM "anime_company" WHERE "animeId" = $1 AND "role" = 'licensor';`, [animeId]);
+        for (const lic of licensors) {
+          const companyId = await resolveOrCreateNamedEntity(client, "catalog_company", "company", lic.name, lic.id);
+          await client.query(
+            `INSERT INTO "anime_company" ("animeId", "companyId", "role", "createdAt")
+             VALUES ($1, $2, 'licensor', CURRENT_TIMESTAMP)
+             ON CONFLICT ("animeId", "companyId", "role") DO NOTHING;`,
+            [animeId, companyId],
+          );
+        }
+      }
+    });
+  }
+
+  const rawChars = Array.isArray(anime.characters)
+    ? anime.characters
+    : Array.isArray(anime.characters?.edges)
+      ? anime.characters.edges
+      : Array.isArray(anime.characters?.nodes)
+        ? anime.characters.nodes
+        : null;
+  if (rawChars) {
+    await runWithSavepoint(client, "cli_meta_chars", async () => {
+      await client.query(`DELETE FROM "character_voice_actor" WHERE "animeId" = $1;`, [animeId]);
+      await client.query(`DELETE FROM "anime_character" WHERE "animeId" = $1;`, [animeId]);
+      for (const item of rawChars) {
+        if (!item || typeof item !== "object") continue;
+        const node = item.node && typeof item.node === "object" ? item.node : item;
+        const charName = normalizePersonName(node.name);
+        if (!charName.full) continue;
+        const charId = await resolveOrCreateCharacter(client, {
+          id: node.id !== undefined && node.id !== null && String(node.id).trim() ? String(node.id).trim().slice(0, 128) : null,
+          name: charName.full.slice(0, 255),
+          nativeName: charName.native ? charName.native.slice(0, 255) : null,
+          imageUrl: extractImageUrl(node.image),
+        });
+        const rawRole = String(item.role ?? node.role ?? "SUPPORTING").trim().toLowerCase();
+        const dbRole = rawRole === "main" || rawRole === "principal" ? "main" : rawRole === "background" || rawRole === "extra" ? "background" : "supporting";
+        await client.query(
+          `INSERT INTO "anime_character" ("animeId", "characterId", "role", "createdAt")
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT ("animeId", "characterId") DO UPDATE SET "role" = EXCLUDED."role";`,
+          [animeId, charId, dbRole],
+        );
+        const rawVas = Array.isArray(item.voiceActors) ? item.voiceActors : Array.isArray(item.voiceActorRoles) ? item.voiceActorRoles : Array.isArray(node.voiceActors) ? node.voiceActors : [];
+        for (const rawVa of rawVas) {
+          if (!rawVa || typeof rawVa !== "object") continue;
+          const vaNode = rawVa.voiceActor && typeof rawVa.voiceActor === "object" ? rawVa.voiceActor : rawVa;
+          const vaName = normalizePersonName(vaNode.name);
+          if (!vaName.full) continue;
+          const personId = await resolveOrCreatePerson(client, {
+            id: vaNode.id !== undefined && vaNode.id !== null && String(vaNode.id).trim() ? String(vaNode.id).trim().slice(0, 128) : null,
+            name: vaName.full.slice(0, 255),
+            nativeName: vaName.native ? vaName.native.slice(0, 255) : null,
+            imageUrl: extractImageUrl(vaNode.image),
+          });
+          const lang = String(vaNode.languageV2 ?? vaNode.language ?? rawVa.language ?? "Japanese").trim().slice(0, 64) || "Japanese";
+          await client.query(
+            `INSERT INTO "character_voice_actor" ("animeId", "characterId", "personId", "language", "createdAt")
+             VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+             ON CONFLICT ("animeId", "characterId", "personId", "language") DO NOTHING;`,
+            [animeId, charId, personId, lang],
+          );
+        }
+      }
+    });
+  }
+
+  const rawStaff = Array.isArray(anime.staff)
+    ? anime.staff
+    : Array.isArray(anime.staff?.edges)
+      ? anime.staff.edges
+      : Array.isArray(anime.staff?.nodes)
+        ? anime.staff.nodes
+        : null;
+  if (rawStaff) {
+    await runWithSavepoint(client, "cli_meta_staff", async () => {
+      await client.query(`DELETE FROM "anime_staff" WHERE "animeId" = $1;`, [animeId]);
+      for (const item of rawStaff) {
+        if (!item || typeof item !== "object") continue;
+        const node = item.node && typeof item.node === "object" ? item.node : item;
+        const staffName = normalizePersonName(node.name);
+        if (!staffName.full) continue;
+        const personId = await resolveOrCreatePerson(client, {
+          id: node.id !== undefined && node.id !== null && String(node.id).trim() ? String(node.id).trim().slice(0, 128) : null,
+          name: staffName.full.slice(0, 255),
+          imageUrl: extractImageUrl(node.image),
+        });
+        const role = String(item.role ?? node.role ?? "Equipe técnica").trim().slice(0, 160) || "Equipe técnica";
+        await client.query(
+          `INSERT INTO "anime_staff" ("animeId", "personId", "role", "createdAt")
+           VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+           ON CONFLICT ("animeId", "personId", "role") DO NOTHING;`,
+          [animeId, personId, role],
+        );
+      }
+    });
+  }
 }
 
 async function main() {
@@ -284,6 +609,8 @@ async function main() {
           genres, trailerId, countryOfOrigin, duplicateOfId,
         ],
       );
+
+      await persistAnimeMetadata(client, id, anime);
 
       importedAnimes++;
 
