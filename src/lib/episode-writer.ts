@@ -782,10 +782,11 @@ export function reconcileLocalEpisode(
   // 1. Atualizar referências locais e miniatura canônica no Outbox sem criar duplicatas
   if (idChanged || thumbPatch.hasUpdate) {
     const ops = readOutbox();
+    const targetAnimeIds = collectSameAnimeIds(animeId);
     let opsChanged = false;
     const mappedOps = ops.map((op) => {
       const matchesTarget =
-        op.animeId === animeId &&
+        doesOutboxOpMatchAnime(op, targetAnimeIds) &&
         (op.episodeId === cleanOldId || op.episodeId === cleanCanonicalId);
       if (!matchesTarget) {
         return op;
@@ -841,8 +842,12 @@ export function reconcileLocalEpisode(
       const seenTargetIndices = new Map<string, number>();
       const deduped: OutboxOperation[] = [];
       for (const op of mappedOps) {
-        if (op.animeId === animeId && op.episodeId === cleanCanonicalId) {
-          const key = `${op.animeId}\u0000${op.episodeId}`;
+        if (
+          doesOutboxOpMatchAnime(op, targetAnimeIds) &&
+          op.episodeId === cleanCanonicalId
+        ) {
+          const audioBucket = getOutboxAudioBucket(op.audio ?? op.payload?.audio);
+          const key = `${cleanCanonicalId}\u0000${audioBucket}`;
           const prevIdx = seenTargetIndices.get(key);
           if (prevIdx !== undefined) {
             const prev = deduped[prevIdx];
@@ -976,6 +981,34 @@ function getOutboxAudioBucket(audio?: unknown): "sub" | "dub" {
   return normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
 }
 
+function collectSameAnimeIds(
+  ...animeIds: Array<string | null | undefined>
+): string[] {
+  const result = new Set<string>();
+  for (const id of animeIds) {
+    const trimmed = typeof id === "string" ? id.trim() : "";
+    if (trimmed) result.add(trimmed);
+  }
+  if (typeof window !== "undefined" && result.size > 0) {
+    try {
+      const animes = useHikariStore.getState().animes || [];
+      for (const a of animes) {
+        if (!a?.id) continue;
+        const aId = a.id.trim();
+        const sId =
+          typeof a.serverCatalogId === "string" ? a.serverCatalogId.trim() : "";
+        if ((aId && result.has(aId)) || (sId && result.has(sId))) {
+          if (aId) result.add(aId);
+          if (sId) result.add(sId);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(result);
+}
+
 function doesOutboxOpMatchAnime(
   op: OutboxOperation,
   animeIds: string | Iterable<string>,
@@ -990,6 +1023,31 @@ function doesOutboxOpMatchAnime(
     return true;
   }
   return false;
+}
+
+function isOutboxAudioCompatible(
+  op: OutboxOperation,
+  targetAudio?: unknown,
+  options: { strictNoInferDub?: boolean } = {},
+): boolean {
+  const opAudioRaw = op.audio ?? op.payload?.audio;
+  const normOp =
+    opAudioRaw !== undefined && opAudioRaw !== null
+      ? normalizeEpisodeAudio(opAudioRaw)
+      : null;
+  const normTarget =
+    targetAudio !== undefined && targetAudio !== null
+      ? normalizeEpisodeAudio(targetAudio)
+      : null;
+
+  if (normOp && normTarget) {
+    return normOp === normTarget;
+  }
+  if (options.strictNoInferDub) {
+    if (!normOp && normTarget === "dub") return false;
+    if (normOp === "dub" && !normTarget) return false;
+  }
+  return true;
 }
 
 function doesOutboxOpMatchSlot(
@@ -1013,6 +1071,28 @@ function doesOutboxOpMatchSlot(
   return getOutboxAudioBucket(opAudioRaw) === getOutboxAudioBucket(audio);
 }
 
+function doesOutboxOpMatchEpisodeTarget(
+  op: OutboxOperation,
+  animeIds: string | Iterable<string>,
+  episodeId: string | undefined,
+  seasonNumber: number | undefined,
+  episodeNumber: number | undefined,
+  audio?: unknown,
+): boolean {
+  if (!doesOutboxOpMatchAnime(op, animeIds)) {
+    return false;
+  }
+  const cleanEpId = typeof episodeId === "string" ? episodeId.trim() : "";
+  if (
+    cleanEpId &&
+    op.episodeId === cleanEpId &&
+    isOutboxAudioCompatible(op, audio, { strictNoInferDub: isExternalEpisodeId(cleanEpId) })
+  ) {
+    return true;
+  }
+  return doesOutboxOpMatchSlot(op, seasonNumber, episodeNumber, audio);
+}
+
 /**
  * Enfileira uma operação no Outbox com coalescência inteligente por episódio e slot.
  * Se a fila atingir o limite de 40 operações, não descarta silenciosamente as anteriores:
@@ -1025,22 +1105,21 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
     inputAudioRaw !== undefined && inputAudioRaw !== null
       ? normalizeEpisodeAudio(inputAudioRaw)
       : undefined;
-  const animeIdCandidates = [
+  const animeIdCandidates = collectSameAnimeIds(
     input.animeId,
-    ...(input.payload?.animeId ? [input.payload.animeId] : []),
-  ];
+    input.payload?.animeId,
+  );
 
   // Coalescência: busca operação pendente existente para o mesmo anime/episódio ou mesmo slot (temporada, número e áudio)
-  const existingIdx = currentOps.findIndex(
-    (op) =>
-      doesOutboxOpMatchAnime(op, animeIdCandidates) &&
-      (op.episodeId === input.episodeId ||
-        doesOutboxOpMatchSlot(
-          op,
-          input.seasonNumber,
-          input.episodeNumber,
-          normalizedInputAudio,
-        )),
+  const existingIdx = currentOps.findIndex((op) =>
+    doesOutboxOpMatchEpisodeTarget(
+      op,
+      animeIdCandidates,
+      input.episodeId,
+      input.seasonNumber,
+      input.episodeNumber,
+      normalizedInputAudio,
+    ),
   );
 
   // Se a fila estiver cheia e for uma nova operação independente, não descarta as pendências
@@ -1436,6 +1515,9 @@ export function repairDubbedOutboxEpisodeIds(options?: {
   const animeById = new Map<string, LocalAnime>();
   for (const a of localAnimes) {
     if (a?.id) animeById.set(a.id, a);
+    if (a?.serverCatalogId && !animeById.has(a.serverCatalogId)) {
+      animeById.set(a.serverCatalogId, a);
+    }
   }
 
   const explicitTargets = options?.targetAnimeIds
@@ -1444,20 +1526,30 @@ export function repairDubbedOutboxEpisodeIds(options?: {
 
   const isTargetDubbedOp = (op: OutboxOperation): boolean => {
     const cleanAnimeId = op.animeId?.trim() || "";
-    if (!cleanAnimeId) return false;
+    const cleanPayloadAnimeId = op.payload?.animeId?.trim() || "";
+    if (!cleanAnimeId && !cleanPayloadAnimeId) return false;
     if (explicitTargets) {
-      return explicitTargets.has(cleanAnimeId);
+      return (
+        (cleanAnimeId ? explicitTargets.has(cleanAnimeId) : false) ||
+        (cleanPayloadAnimeId ? explicitTargets.has(cleanPayloadAnimeId) : false)
+      );
     }
-    const storeAnime = animeById.get(cleanAnimeId);
+    const storeAnime =
+      (cleanAnimeId ? animeById.get(cleanAnimeId) : undefined) ??
+      (cleanPayloadAnimeId ? animeById.get(cleanPayloadAnimeId) : undefined);
     if (storeAnime) {
       return isDubbedAnimeRecord(storeAnime);
     }
-    if (cleanAnimeId === "local-a96d58dd-39a3-438d-af0f-4ee50b78ca1e") {
+    if (
+      cleanAnimeId === "local-a96d58dd-39a3-438d-af0f-4ee50b78ca1e" ||
+      cleanPayloadAnimeId === "local-a96d58dd-39a3-438d-af0f-4ee50b78ca1e"
+    ) {
       return true;
     }
     return (
       cleanAnimeId.startsWith("local-") &&
       (op.payload?.audio === "dub" ||
+        op.audio === "dub" ||
         isDubbedAnimeRecord({
           id: cleanAnimeId,
           title: op.payload?.animeTitle,
@@ -1634,10 +1726,23 @@ export function repairDubbedOutboxEpisodeIds(options?: {
   for (const op of nextOps) {
     if (!isTargetDubbedOp(op)) continue;
     if (op.episodeNumber !== undefined) {
-      outboxSlotMap.set(`${op.animeId}:${op.seasonNumber}:${op.episodeNumber}`, {
-        id: op.episodeId,
-        externalEpisodeId: op.payload?.externalEpisodeId?.trim() || undefined,
-      });
+      const audioBucket = getOutboxAudioBucket(op.audio ?? op.payload?.audio);
+      outboxSlotMap.set(
+        `${op.animeId}:${op.seasonNumber}:${op.episodeNumber}:${audioBucket}`,
+        {
+          id: op.episodeId,
+          externalEpisodeId: op.payload?.externalEpisodeId?.trim() || undefined,
+        },
+      );
+      if (op.payload?.animeId && op.payload.animeId !== op.animeId) {
+        outboxSlotMap.set(
+          `${op.payload.animeId}:${op.seasonNumber}:${op.episodeNumber}:${audioBucket}`,
+          {
+            id: op.episodeId,
+            externalEpisodeId: op.payload?.externalEpisodeId?.trim() || undefined,
+          },
+        );
+      }
     }
   }
   const repairByAnimeOldId = new Map<string, RepairedOutboxEpisodeEntry>();
@@ -1653,7 +1758,8 @@ export function repairDubbedOutboxEpisodeIds(options?: {
       let anyAnimeUpdated = false;
       const nextAnimes = s.animes.map((anime) => {
         const isTargetAnime = explicitTargets
-          ? explicitTargets.has(anime.id)
+          ? explicitTargets.has(anime.id) ||
+            (anime.serverCatalogId ? explicitTargets.has(anime.serverCatalogId) : false)
           : isDubbedAnimeRecord(anime) ||
             anime.id === "local-a96d58dd-39a3-438d-af0f-4ee50b78ca1e";
         if (!isTargetAnime) return anime;
@@ -1664,12 +1770,22 @@ export function repairDubbedOutboxEpisodeIds(options?: {
           let seasonUpdated = false;
           const nextEpisodes = (season.episodes ?? []).map((ep) => {
             const rawEpId = ep.id?.trim() || "";
+            const epAudioBucket = getOutboxAudioBucket(ep.audio);
             const byOldId = rawEpId
-              ? repairByAnimeOldId.get(`${anime.id}:${rawEpId}`)
+              ? repairByAnimeOldId.get(`${anime.id}:${rawEpId}`) ??
+                (anime.serverCatalogId
+                  ? repairByAnimeOldId.get(`${anime.serverCatalogId}:${rawEpId}`)
+                  : undefined)
               : undefined;
-            const bySlot = outboxSlotMap.get(
-              `${anime.id}:${season.number}:${ep.number}`,
-            );
+            const bySlot =
+              outboxSlotMap.get(
+                `${anime.id}:${season.number}:${ep.number}:${epAudioBucket}`,
+              ) ??
+              (anime.serverCatalogId
+                ? outboxSlotMap.get(
+                    `${anime.serverCatalogId}:${season.number}:${ep.number}:${epAudioBucket}`,
+                  )
+                : undefined);
 
             if (byOldId && byOldId.newEpisodeId !== rawEpId) {
               animeUpdated = true;
@@ -1829,9 +1945,10 @@ export async function flushOutbox(options?: {
         failedParents.set(aId, classified);
 
         if (classified.category === "auth") {
+          const matchedParentIds = collectSameAnimeIds(aId);
           mutateOutbox((current) =>
             current.map((o) =>
-              o.animeId === aId &&
+              doesOutboxOpMatchAnime(o, matchedParentIds) &&
               (o.status !== "conflict" || Boolean(options?.forceConflicts))
                 ? {
                     ...o,
@@ -1854,9 +1971,10 @@ export async function flushOutbox(options?: {
         const isConflictOrValidation =
           classified.category === "validation" || classified.category === "conflict";
 
+        const matchedParentIds = collectSameAnimeIds(aId);
         mutateOutbox((current) =>
           current.map((o) =>
-            o.animeId === aId &&
+            doesOutboxOpMatchAnime(o, matchedParentIds) &&
             (o.status !== "conflict" || Boolean(options?.forceConflicts))
               ? {
                   ...o,
@@ -1881,13 +1999,18 @@ export async function flushOutbox(options?: {
     for (let i = 0; i < refreshedOps.length; i++) {
       const op = refreshedOps[i];
 
+      // Ignora operações que já foram superadas/removidas por uma operação anterior neste mesmo flush
+      if (!readOutbox().some((liveOp) => liveOp.id === op.id)) {
+        continue;
+      }
+
       // Erros permanentes/conflitos não devem entrar em ciclo infinito de tentativas automáticas
       if (op.status === "conflict" && !options?.forceConflicts) {
         continue;
       }
 
       // Nunca enviar episódios de um anime cuja consolidação falhou neste lote
-      if (failedParents.has(op.animeId)) {
+      if (doesOutboxOpMatchAnime(op, failedParents.keys())) {
         continue;
       }
 
@@ -1986,19 +2109,29 @@ export async function flushOutbox(options?: {
         }
 
         // Remove da lista de pendências usando leitura/gravação atômica para não sobrescrever novas operações concorrentes
+        const opAnimeIds = collectSameAnimeIds(op.animeId, op.payload?.animeId);
+        const opAudio = op.audio ?? op.payload?.audio;
         mutateOutbox((current) =>
-          current.filter(
-            (o) =>
-              o.id !== op.id &&
-              !(
-                doesOutboxOpMatchAnime(o, op.animeId) &&
-                (o.episodeId === op.episodeId || o.episodeId === canonicalId) &&
-                o.createdAt <= op.createdAt
-              ),
-          ),
+          current.filter((o) => {
+            if (o.id === op.id) return false;
+            if (o.createdAt > op.createdAt) return true;
+            if (!doesOutboxOpMatchAnime(o, opAnimeIds)) return true;
+            if (!isOutboxAudioCompatible(o, opAudio, { strictNoInferDub: false })) {
+              return true;
+            }
+            const matchesId =
+              o.episodeId === op.episodeId || o.episodeId === canonicalId;
+            const matchesSlot = doesOutboxOpMatchSlot(
+              o,
+              op.seasonNumber,
+              op.episodeNumber,
+              opAudio,
+            );
+            return !(matchesId || matchesSlot);
+          }),
         );
 
-        invalidateCatalogEpisodesCache(op.animeId);
+        invalidateCatalogEpisodesCache(...opAnimeIds);
         continue;
       }
 
@@ -2084,6 +2217,37 @@ export async function flushOutbox(options?: {
               : o,
           ),
         );
+        if (op.type === "delete") {
+          const opAnimeIds = collectSameAnimeIds(op.animeId, op.payload?.animeId);
+          const opAudio = op.audio ?? op.payload?.audio;
+          const normOpAudio =
+            opAudio !== undefined && opAudio !== null
+              ? normalizeEpisodeAudio(opAudio) ?? undefined
+              : undefined;
+          const stillHasRecoverableDelete = readOutbox().some(
+            (o) =>
+              o.type === "delete" &&
+              o.status !== "conflict" &&
+              doesOutboxOpMatchEpisodeTarget(
+                o,
+                opAnimeIds,
+                op.episodeId,
+                op.seasonNumber,
+                op.episodeNumber,
+                normOpAudio,
+              ),
+          );
+          if (!stillHasRecoverableDelete) {
+            for (const targetAid of opAnimeIds) {
+              clearTombstone(op.episodeId, {
+                animeId: targetAid,
+                seasonNumber: op.seasonNumber,
+                episodeNumber: op.episodeNumber,
+                audio: normOpAudio,
+              });
+            }
+          }
+        }
         continue;
       }
 
@@ -2455,16 +2619,22 @@ export async function persistEpisode(
   }
 
   // Limpa tombstone do episódio na republicação ou salvamento (tanto ID original quanto canônico)
+  const tombstoneAudio =
+    episode.audio !== undefined
+      ? normalizeEpisodeAudio(episode.audio) ?? undefined
+      : undefined;
   clearTombstone(effectiveEpisodeId, {
     animeId: effectiveAnimeId,
     seasonNumber,
     episodeNumber: episode.number,
+    audio: tombstoneAudio,
   });
   if (effectiveEpisodeId !== episode.id) {
     clearTombstone(episode.id, {
       animeId: effectiveAnimeId,
       seasonNumber,
       episodeNumber: episode.number,
+      audio: tombstoneAudio,
     });
   }
   if (effectiveAnimeId !== animeId) {
@@ -2472,6 +2642,7 @@ export async function persistEpisode(
       animeId,
       seasonNumber,
       episodeNumber: episode.number,
+      audio: tombstoneAudio,
     });
   }
 
@@ -2931,10 +3102,52 @@ export async function persistEpisodeDelete(
   errorCategory?: EpisodeSyncErrorCategory;
   error?: string;
 }> {
-  // Registra tombstone imediatamente para proteger a experiência local e offline com escopo de anime e slot
-  addTombstone(episodeId, { animeId, seasonNumber, episodeNumber });
+  const deleteStartedAt = Date.now();
   const normalizedAudio =
-    audio !== undefined ? normalizeEpisodeAudio(audio) : undefined;
+    audio !== undefined && audio !== null
+      ? normalizeEpisodeAudio(audio) ?? undefined
+      : undefined;
+  const animeIdCandidates = collectSameAnimeIds(animeId);
+
+  // Registra tombstone imediatamente para proteger a experiência local e offline com escopo de anime, slot e áudio
+  const createdTombstone = addTombstone(episodeId, {
+    animeId,
+    seasonNumber,
+    episodeNumber,
+    audio: normalizedAudio,
+  });
+
+  const hasRecoverableDeleteInOutbox = (): boolean =>
+    readOutbox().some(
+      (o) =>
+        o.type === "delete" &&
+        o.status !== "conflict" &&
+        doesOutboxOpMatchEpisodeTarget(
+          o,
+          animeIdCandidates,
+          episodeId,
+          seasonNumber,
+          episodeNumber,
+          normalizedAudio,
+        ),
+    );
+
+  const rollbackTombstoneIfOrphan = (forceRemoveUnrecoverable = false): void => {
+    if (hasRecoverableDeleteInOutbox()) {
+      return;
+    }
+    if (!forceRemoveUnrecoverable && !createdTombstone) {
+      return;
+    }
+    for (const candidateAnimeId of animeIdCandidates) {
+      clearTombstone(episodeId, {
+        animeId: candidateAnimeId,
+        seasonNumber,
+        episodeNumber,
+        audio: normalizedAudio,
+      });
+    }
+  };
 
   try {
     const res = await fetch("/api/admin/catalog-episode", {
@@ -2948,6 +3161,32 @@ export async function persistEpisodeDelete(
     });
 
     if (res.ok) {
+      // Remove upserts (e deletes anteriores já superados) que pertençam comprovadamente a este episódio excluído
+      mutateOutbox((current) =>
+        current.filter((o) => {
+          if (o.createdAt > deleteStartedAt) return true;
+          if (
+            !doesOutboxOpMatchEpisodeTarget(
+              o,
+              animeIdCandidates,
+              episodeId,
+              seasonNumber,
+              episodeNumber,
+              normalizedAudio,
+            )
+          ) {
+            return true;
+          }
+          // Isolamento estrito Sub/Dub: nunca remover operação sem áudio ao excluir Dub
+          if (
+            !isOutboxAudioCompatible(o, normalizedAudio, { strictNoInferDub: true })
+          ) {
+            return true;
+          }
+          return false;
+        }),
+      );
+      invalidateCatalogEpisodesCache(...animeIdCandidates);
       return { confirmed: true, queued: false, status: "synced" };
     }
 
@@ -2978,6 +3217,8 @@ export async function persistEpisodeDelete(
               : o,
           ),
         );
+      } else {
+        rollbackTombstoneIfOrphan(false);
       }
       return {
         confirmed: false,
@@ -3023,6 +3264,8 @@ export async function persistEpisodeDelete(
           ),
         );
       }
+      // Não deixar tombstone órfão para DELETE com erro não recuperável (preservando se houver outro DELETE ainda pendente)
+      rollbackTombstoneIfOrphan(true);
       return {
         confirmed: false,
         queued: Boolean(op),
@@ -3047,6 +3290,7 @@ export async function persistEpisodeDelete(
     });
 
     if (!op) {
+      rollbackTombstoneIfOrphan(false);
       return {
         confirmed: false,
         queued: false,
@@ -3090,6 +3334,7 @@ export async function persistEpisodeDelete(
     });
 
     if (!op) {
+      rollbackTombstoneIfOrphan(false);
       return {
         confirmed: false,
         queued: false,
@@ -3115,18 +3360,59 @@ export function getEpisodeOutboxStatus(
   episodeId: string,
 ): "synced" | "pending" | "conflict" {
   const ops = readOutbox();
-  const op = ops.find((o) => o.episodeId === episodeId && o.animeId === animeId);
+  const animeIds = collectSameAnimeIds(animeId);
+  const op = ops.find(
+    (o) => o.episodeId === episodeId && doesOutboxOpMatchAnime(o, animeIds),
+  );
   if (!op) return "synced";
   return op.status === "conflict" ? "conflict" : "pending";
 }
 
 /**
  * Descarta uma operação específica do Outbox (usado para intervenção em conflitos permanentes).
+ * Quando a operação descartada é do tipo "delete", remove o tombstone correspondente se não houver
+ * outra exclusão recuperável pendente para o mesmo episódio.
  */
 export function dismissOutboxOperation(operationId: string): void {
   const ops = readOutbox();
+  const targetOp = ops.find((o) => o.id === operationId);
   const filtered = ops.filter((o) => o.id !== operationId);
   writeOutbox(filtered);
+
+  if (targetOp && targetOp.type === "delete") {
+    const rawAudio = targetOp.audio ?? targetOp.payload?.audio;
+    const normAudio =
+      rawAudio !== undefined && rawAudio !== null
+        ? normalizeEpisodeAudio(rawAudio) ?? undefined
+        : undefined;
+    const targetAnimeIds = collectSameAnimeIds(
+      targetOp.animeId,
+      targetOp.payload?.animeId,
+    );
+    const stillHasRecoverableDelete = filtered.some(
+      (o) =>
+        o.type === "delete" &&
+        o.status !== "conflict" &&
+        doesOutboxOpMatchEpisodeTarget(
+          o,
+          targetAnimeIds,
+          targetOp.episodeId,
+          targetOp.seasonNumber,
+          targetOp.episodeNumber,
+          normAudio,
+        ),
+    );
+    if (!stillHasRecoverableDelete) {
+      for (const targetAnimeId of targetAnimeIds) {
+        clearTombstone(targetOp.episodeId, {
+          animeId: targetAnimeId,
+          seasonNumber: targetOp.seasonNumber,
+          episodeNumber: targetOp.episodeNumber,
+          audio: normAudio,
+        });
+      }
+    }
+  }
 }
 
 /**
@@ -3135,7 +3421,8 @@ export function dismissOutboxOperation(operationId: string): void {
 export function clearOutboxForAnime(animeId: string): void {
   if (!animeId) return;
   const ops = readOutbox();
-  const filtered = ops.filter((o) => o.animeId !== animeId);
+  const animeIds = collectSameAnimeIds(animeId);
+  const filtered = ops.filter((o) => !doesOutboxOpMatchAnime(o, animeIds));
   if (filtered.length !== ops.length) {
     writeOutbox(filtered);
   }

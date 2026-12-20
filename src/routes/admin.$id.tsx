@@ -2724,8 +2724,19 @@ function AdminEditor() {
       if (typeof window !== "undefined") {
         try {
           const existingOps = readOutbox();
+          const seasonAnimeIds = new Set(
+            [currentForm.id, currentForm.serverCatalogId].filter(
+              (v): v is string => typeof v === "string" && Boolean(v.trim()),
+            ),
+          );
           const filteredOps = existingOps.filter(
-            (op) => !(op.animeId === currentForm.id && op.seasonNumber === targetSeason.number),
+            (op) =>
+              !(
+                (seasonAnimeIds.has(op.animeId) ||
+                  (typeof op.payload?.animeId === "string" &&
+                    seasonAnimeIds.has(op.payload.animeId))) &&
+                op.seasonNumber === targetSeason.number
+              ),
           );
           if (filteredOps.length !== existingOps.length) {
             writeOutbox(filteredOps);
@@ -2739,7 +2750,13 @@ function AdminEditor() {
       // 2. Persist tombstone para garantir que qualquer outro nó/cache saiba da exclusão
       for (const ep of targetSeason.episodes) {
         sourcesSessionRef.current?.removeEpisode(ep.id);
-        void persistEpisodeDelete(currentForm.id, targetSeason.number, ep.id, ep.number);
+        void persistEpisodeDelete(
+          currentForm.id,
+          targetSeason.number,
+          ep.id,
+          ep.number,
+          ep.audio,
+        );
       }
 
       // 3. Atualiza estado local de forma segura

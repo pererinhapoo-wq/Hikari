@@ -1606,6 +1606,48 @@ export function getAllPublishedEpisodes(animes: LocalAnime[]): PublishedEpisode[
  * 7. Nunca exibe rascunhos (published = false ou sem player válido).
  * 8. Quando o banco falhar ou estiver vazio, utiliza o catálogo local de forma segura e não destrutiva.
  */
+function normalizeOutboxOpAudio(op: OutboxOperation): "sub" | "dub" | null {
+  const raw = op.audio ?? op.payload?.audio;
+  if (raw === undefined || raw === null || raw === "") return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "dub" || s === "dubbed" || s === "dublado") return "dub";
+  if (s === "sub" || s === "subbed" || s === "legendado") return "sub";
+  return null;
+}
+
+function isPendingDeleteForPublishedTarget(
+  outboxOps: OutboxOperation[],
+  target: {
+    animeIds: readonly string[];
+    episodeId: string;
+    seasonNumber: number;
+    episodeNumber: number;
+    audio: "sub" | "dub";
+  },
+): boolean {
+  const animeIdSet = new Set(target.animeIds.filter(Boolean));
+  return outboxOps.some((op) => {
+    if (op.type !== "delete" || op.status === "conflict") return false;
+    const opAnimeMatches =
+      animeIdSet.has(op.animeId) ||
+      (typeof op.payload?.animeId === "string" && animeIdSet.has(op.payload.animeId));
+    const opAudio = normalizeOutboxOpAudio(op);
+    // Nunca inferir "dub" para operações legadas sem áudio; nunca cruzar sub <-> dub
+    if (opAudio && opAudio !== target.audio) return false;
+    if (!opAudio && target.audio === "dub") return false;
+
+    if (op.episodeId === target.episodeId) {
+      return opAnimeMatches || !op.animeId;
+    }
+
+    return (
+      opAnimeMatches &&
+      op.seasonNumber === target.seasonNumber &&
+      op.episodeNumber === target.episodeNumber
+    );
+  });
+}
+
 export function resolvePublicEpisodes(
   serverResult?: PublicEpisodesResult | null,
   localAnimes?: LocalAnime[],
@@ -1657,20 +1699,30 @@ export function resolvePublicEpisodes(
   // Se o servidor retornou erro, ou está vazio sem episódios remotos, utiliza o fallback local seguro
   if (!hasRemoteEpisodes || !serverResult) {
     return getAllPublishedEpisodes(safeLocals).filter((ep) => {
-      // Respeita exclusões pendentes na Outbox
-      const isPendingDelete = outboxOps.some(
-        (op) =>
-          op.type === "delete" &&
-          (op.episodeId === ep.episodeId ||
-            (op.animeId === ep.animeId &&
-              op.seasonNumber === ep.seasonNumber &&
-              op.episodeNumber === ep.episodeNumber)),
+      const matchedAnime = safeLocals.find(
+        (a) => a.id === ep.animeId || a.serverCatalogId === ep.animeId,
       );
+      const animeIds = [
+        ep.animeId,
+        ...(matchedAnime?.id ? [matchedAnime.id] : []),
+        ...(matchedAnime?.serverCatalogId ? [matchedAnime.serverCatalogId] : []),
+      ];
+      const epAudio: "sub" | "dub" = isPublishedEpisodeDubbed(ep) ? "dub" : "sub";
+
+      // Respeita exclusões pendentes na Outbox com isolamento Sub/Dub
+      const isPendingDelete = isPendingDeleteForPublishedTarget(outboxOps, {
+        animeIds,
+        episodeId: ep.episodeId,
+        seasonNumber: ep.seasonNumber,
+        episodeNumber: ep.episodeNumber,
+        audio: epAudio,
+      });
       if (isPendingDelete) return false;
 
-      // Respeita tombstones válidos daquele anime
+      // Respeita tombstones válidos daquele anime com isolamento Sub/Dub
+      const animeIdSet = new Set(animeIds.filter(Boolean));
       const applicableTombstones = tombstones.filter(
-        (t) => t.animeId === ep.animeId,
+        (t) => t.animeId && animeIdSet.has(t.animeId),
       );
       if (
         isEpisodeTombstoned(
@@ -1679,6 +1731,7 @@ export function resolvePublicEpisodes(
           ep.episodeId,
           ep.seasonNumber,
           ep.episodeNumber,
+          epAudio,
         )
       ) {
         return false;
@@ -1729,15 +1782,24 @@ export function resolvePublicEpisodes(
     const audioKey = isDubbedRow ? "dub" : "sub";
     const slotKey = `${row.animeId}:${sNum}:${audioKey}:${epNum}`;
 
-    // Verifica se há exclusão intencional pendente no Outbox local
-    const isPendingDelete = outboxOps.some(
-      (op) =>
-        op.type === "delete" &&
-        (op.episodeId === row.id ||
-          (op.animeId === row.animeId &&
-            op.seasonNumber === sNum &&
-            op.episodeNumber === epNum)),
+    // Verifica se há exclusão intencional pendente no Outbox local com isolamento Sub/Dub
+    const matchedDeleteAnime = safeLocals.find(
+      (a) => a.id === row.animeId || a.serverCatalogId === row.animeId,
     );
+    const rowDeleteAnimeIds = [
+      row.animeId,
+      ...(matchedDeleteAnime?.id ? [matchedDeleteAnime.id] : []),
+      ...(matchedDeleteAnime?.serverCatalogId
+        ? [matchedDeleteAnime.serverCatalogId]
+        : []),
+    ];
+    const isPendingDelete = isPendingDeleteForPublishedTarget(outboxOps, {
+      animeIds: rowDeleteAnimeIds,
+      episodeId: row.id,
+      seasonNumber: sNum,
+      episodeNumber: epNum,
+      audio: audioKey,
+    });
     if (isPendingDelete) {
       processedSlots.add(slotKey);
       processedIds.add(row.id);
@@ -1978,18 +2040,21 @@ export function resolvePublicEpisodes(
           continue;
         }
 
-        // Verifica exclusão pendente no Outbox
-        const isPendingDelete = outboxOps.some(
-          (op) =>
-            op.type === "delete" &&
-            (op.episodeId === ep.id ||
-              (op.animeId === anime.id &&
-                op.seasonNumber === season.number &&
-                op.episodeNumber === ep.number)),
-        );
+        // Verifica exclusão pendente no Outbox com isolamento Sub/Dub
+        const localAnimeIds = [
+          anime.id,
+          ...(anime.serverCatalogId ? [anime.serverCatalogId] : []),
+        ];
+        const isPendingDelete = isPendingDeleteForPublishedTarget(outboxOps, {
+          animeIds: localAnimeIds,
+          episodeId: ep.id,
+          seasonNumber: season.number,
+          episodeNumber: ep.number,
+          audio: audioKey,
+        });
         if (isPendingDelete) continue;
 
-        // Verifica tombstone
+        // Verifica tombstone com isolamento Sub/Dub
         if (
           isEpisodeTombstoned(
             applicableTombstones,
@@ -1997,6 +2062,7 @@ export function resolvePublicEpisodes(
             ep.id,
             season.number,
             ep.number,
+            audioKey,
           )
         ) {
           continue;

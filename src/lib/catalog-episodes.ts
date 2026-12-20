@@ -504,6 +504,31 @@ export function buildResolvedSeasons(
   const remoteEpisodes = remoteData?.episodes || [];
   const remoteSeasonsMeta = remoteData?.seasons || [];
 
+  const matchesOpAudioStrict = (
+    op: OutboxOperation,
+    audio?: string | null,
+  ): boolean => {
+    const opAudioRaw = op.audio ?? op.payload?.audio;
+    const normOpAudio =
+      opAudioRaw !== undefined && opAudioRaw !== null
+        ? normalizeEpisodeAudio(opAudioRaw)
+        : null;
+    const normTargetAudio =
+      audio !== undefined && audio !== null
+        ? normalizeEpisodeAudio(audio)
+        : null;
+    if (normOpAudio && normTargetAudio) {
+      return normOpAudio === normTargetAudio;
+    }
+    if (!normOpAudio && normTargetAudio === "dub") {
+      return false;
+    }
+    if (normOpAudio === "dub" && !normTargetAudio) {
+      return false;
+    }
+    return true;
+  };
+
   const hasRemoteData = remoteEpisodes.length > 0 || remoteSeasonsMeta.length > 0;
   if (!hasRemoteData) {
     return safeLocalSeasons.map((s) => ({
@@ -511,16 +536,10 @@ export function buildResolvedSeasons(
       episodes: s.episodes.filter(
         (ep) =>
           !animeDeleteOps.some((op) => {
+            if (op.status === "conflict") return false;
+            if (!matchesOpAudioStrict(op, ep.audio)) return false;
             if (op.episodeId === ep.id) return true;
-            if (op.seasonNumber !== s.number || op.episodeNumber !== ep.number) {
-              return false;
-            }
-            const opAudio = op.audio ?? op.payload?.audio;
-            if (!opAudio && !ep.audio) return true;
-            return (
-              (normalizeEpisodeAudio(opAudio) === "dub" ? "dub" : "sub") ===
-              (normalizeEpisodeAudio(ep.audio) === "dub" ? "dub" : "sub")
-            );
+            return op.seasonNumber === s.number && op.episodeNumber === ep.number;
           }) &&
           !isEpisodeTombstoned(
             activeTombstones,
@@ -528,6 +547,7 @@ export function buildResolvedSeasons(
             ep.id,
             s.number,
             ep.number,
+            ep.audio,
           ),
       ),
     }));
@@ -566,17 +586,16 @@ export function buildResolvedSeasons(
       normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
     const getSlotKey = (num: number, audio?: string | null): string =>
       `${num}:${getAudioBucket(audio)}`;
-    const matchesOpAudio = (op: OutboxOperation, audio?: string | null): boolean => {
-      const opAudio = op.audio ?? op.payload?.audio;
-      if (!opAudio && !audio) return true;
-      return getAudioBucket(opAudio) === getAudioBucket(audio);
-    };
+    const matchesOpAudio = (op: OutboxOperation, audio?: string | null): boolean =>
+      matchesOpAudioStrict(op, audio);
     const findOutboxOp = (
       episodeId: string,
       epNum: number,
       audio?: string | null,
     ): OutboxOperation | undefined =>
-      animeOutbox.find((o) => o.episodeId === episodeId) ??
+      animeOutbox.find(
+        (o) => o.episodeId === episodeId && matchesOpAudio(o, audio),
+      ) ??
       animeOutbox.find(
         (o) =>
           o.seasonNumber === sNum &&
@@ -588,10 +607,10 @@ export function buildResolvedSeasons(
       (ep) =>
         !animeDeleteOps.some(
           (op) =>
-            op.episodeId === ep.id ||
-            (op.seasonNumber === sNum &&
-              op.episodeNumber === ep.number &&
-              matchesOpAudio(op, ep.audio)),
+            op.status !== "conflict" &&
+            matchesOpAudio(op, ep.audio) &&
+            (op.episodeId === ep.id ||
+              (op.seasonNumber === sNum && op.episodeNumber === ep.number)),
         ) &&
         !isEpisodeTombstoned(
           activeTombstones,
@@ -599,6 +618,7 @@ export function buildResolvedSeasons(
           ep.id,
           sNum,
           ep.number,
+          ep.audio,
         ),
     );
 
@@ -1158,18 +1178,58 @@ export function mergeAdminEpisodesWithServer(
 
     const localEpisodes = localSeason?.episodes || [];
 
+    const matchesOpAudio = (op: OutboxOperation, audio?: string | null): boolean => {
+      const opAudioRaw = op.audio ?? op.payload?.audio;
+      const normOpAudio =
+        opAudioRaw !== undefined && opAudioRaw !== null
+          ? normalizeEpisodeAudio(opAudioRaw)
+          : null;
+      const normTargetAudio =
+        audio !== undefined && audio !== null
+          ? normalizeEpisodeAudio(audio)
+          : null;
+
+      if (normOpAudio && normTargetAudio) {
+        return normOpAudio === normTargetAudio;
+      }
+      // Nunca atribuir operações sem áudio automaticamente a "dub"
+      if (!normOpAudio && normTargetAudio === "dub") {
+        return false;
+      }
+      // Operação explícita "dub" nunca casa com alvo sem áudio ("sub" padrão)
+      if (normOpAudio === "dub" && !normTargetAudio) {
+        return false;
+      }
+      return true;
+    };
+
     const findOutboxOp = (
       episodeId: string,
       epNum: number,
       audio?: string | null,
     ): OutboxOperation | undefined =>
-      animeOutbox.find((o) => o.episodeId === episodeId) ??
+      animeOutbox.find(
+        (o) => o.episodeId === episodeId && matchesOpAudio(o, audio),
+      ) ??
       animeOutbox.find(
         (o) =>
           o.seasonNumber === sNum &&
           o.episodeNumber === epNum &&
-          (!o.payload?.audio ||
-            getAudioBucket(o.payload.audio) === getAudioBucket(audio)),
+          matchesOpAudio(o, audio),
+      );
+
+    const hasPendingDeleteOp = (
+      episodeIds: readonly string[],
+      epNum: number,
+      audio?: string | null,
+    ): boolean =>
+      animeOutbox.some(
+        (o) =>
+          o.type === "delete" &&
+          o.status !== "conflict" &&
+          matchesOpAudio(o, audio) &&
+          (episodeIds.includes(o.episodeId) ||
+            (o.seasonNumber === sNum && o.episodeNumber === epNum)),
       );
 
     const serverById = new Map<string, CatalogEpisodeItem>();
@@ -1226,7 +1286,11 @@ export function mergeAdminEpisodesWithServer(
 
     for (const { lep, sep, epNum } of pairs) {
       if (lep && sep) {
-        const outboxOp = findOutboxOp(lep.id, epNum, lep.audio ?? sep.audio);
+        const targetAudio = lep.audio ?? sep.audio;
+        if (hasPendingDeleteOp([lep.id, sep.id], epNum, targetAudio)) {
+          continue;
+        }
+        const outboxOp = findOutboxOp(lep.id, epNum, targetAudio);
         const isDirtyLocal = Boolean(dirtyEpisodeIds?.has(lep.id));
 
         if (outboxOp?.status === "conflict") {
@@ -1247,6 +1311,9 @@ export function mergeAdminEpisodesWithServer(
           recoveredCount++;
         }
       } else if (lep && !sep) {
+        if (hasPendingDeleteOp([lep.id], epNum, lep.audio)) {
+          continue;
+        }
         const outboxOp = findOutboxOp(lep.id, epNum, lep.audio);
         if (outboxOp?.status === "conflict") {
           preservedConflictCount++;
@@ -1257,6 +1324,9 @@ export function mergeAdminEpisodesWithServer(
         }
         mergedEpisodes.push(lep);
       } else if (!lep && sep) {
+        if (hasPendingDeleteOp([sep.id], epNum, sep.audio)) {
+          continue;
+        }
         mergedEpisodes.push(catalogItemToEpisode(sep));
         recoveredCount++;
       }
