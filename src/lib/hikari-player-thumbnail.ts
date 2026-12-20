@@ -193,6 +193,7 @@ interface EpisodeLookupSlot {
   lastResolvedId: string | null;
   lastResolvedStatus: HikariPlayerThumbLookupStatus | null;
   controller: AbortController | null;
+  promise: Promise<void> | null;
 }
 
 export interface HikariPlayerThumbnailManager {
@@ -201,6 +202,8 @@ export interface HikariPlayerThumbnailManager {
     rawHikariPlayerId: string | null | undefined,
     options?: { force?: boolean },
   ) => Promise<void>;
+  hasPending: (episodeKey?: string) => boolean;
+  waitForPending: (episodeKey?: string) => Promise<void>;
   cancel: (episodeKey: string, options?: { clearStatus?: boolean }) => void;
   dispose: () => void;
 }
@@ -231,6 +234,7 @@ export function createHikariPlayerThumbnailManager(
         lastResolvedId: null,
         lastResolvedStatus: null,
         controller: null,
+        promise: null,
       };
       slots.set(episodeKey, slot);
     }
@@ -247,6 +251,7 @@ export function createHikariPlayerThumbnailManager(
       slot.inFlightId = null;
       slot.lastResolvedId = null;
       slot.lastResolvedStatus = null;
+      slot.promise = null;
       if (slot.controller) {
         slot.controller.abort();
         slot.controller = null;
@@ -262,6 +267,7 @@ export function createHikariPlayerThumbnailManager(
     for (const slot of slots.values()) {
       slot.seq += 1;
       slot.inFlightId = null;
+      slot.promise = null;
       if (slot.controller) {
         slot.controller.abort();
         slot.controller = null;
@@ -288,6 +294,9 @@ export function createHikariPlayerThumbnailManager(
 
     // Evita consulta repetida enquanto uma requisição para o mesmo ID já está em andamento
     if (!options?.force && slot.inFlightId === normalizedId) {
+      if (slot.promise) {
+        await slot.promise;
+      }
       return;
     }
 
@@ -348,59 +357,131 @@ export function createHikariPlayerThumbnailManager(
       return liveId === normalizedId;
     };
 
-    try {
-      const fetchImpl = callbacks.fetchImpl ?? fetch;
-      const headers: Record<string, string> = {
-        Accept: "application/json",
-        ...(callbacks.getAuthHeaders ? callbacks.getAuthHeaders() : {}),
-      };
-
-      const res = await fetchImpl(
-        `/api/admin/hikari-player-episode/${encodeURIComponent(normalizedId)}`,
-        {
-          method: "GET",
-          headers,
-          credentials: "include",
-          signal: controller.signal,
-        },
-      );
-
-      if (!isStillCurrent()) {
-        return;
-      }
-
-      if (res.status === 404) {
-        slot.lastResolvedId = normalizedId;
-        slot.lastResolvedStatus = "not_found";
-        callbacks.onStatusChange(episodeKey, {
-          status: "not_found",
-          episodeIdRequested: normalizedId,
-          message: messages.not_found,
-        });
-        return;
-      }
-
-      if (
-        res.status === 401 ||
-        res.status === 403 ||
-        res.status >= 500 ||
-        !res.ok
-      ) {
-        slot.lastResolvedId = normalizedId;
-        slot.lastResolvedStatus = "error";
-        callbacks.onStatusChange(episodeKey, {
-          status: "error",
-          episodeIdRequested: normalizedId,
-          message: messages.error,
-        });
-        return;
-      }
-
-      let data: unknown;
+    const task = (async (): Promise<void> => {
       try {
-        data = await res.json();
+        const fetchImpl = callbacks.fetchImpl ?? fetch;
+        const headers: Record<string, string> = {
+          Accept: "application/json",
+          ...(callbacks.getAuthHeaders ? callbacks.getAuthHeaders() : {}),
+        };
+
+        const res = await fetchImpl(
+          `/api/admin/hikari-player-episode/${encodeURIComponent(normalizedId)}`,
+          {
+            method: "GET",
+            headers,
+            credentials: "include",
+            signal: controller.signal,
+          },
+        );
+
+        if (!isStillCurrent()) {
+          return;
+        }
+
+        if (res.status === 404) {
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "not_found";
+          callbacks.onStatusChange(episodeKey, {
+            status: "not_found",
+            episodeIdRequested: normalizedId,
+            message: messages.not_found,
+          });
+          return;
+        }
+
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status >= 500 ||
+          !res.ok
+        ) {
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "error";
+          callbacks.onStatusChange(episodeKey, {
+            status: "error",
+            episodeIdRequested: normalizedId,
+            message: messages.error,
+          });
+          return;
+        }
+
+        let data: unknown;
+        try {
+          data = await res.json();
+        } catch {
+          if (!isStillCurrent()) return;
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "error";
+          callbacks.onStatusChange(episodeKey, {
+            status: "error",
+            episodeIdRequested: normalizedId,
+            message: messages.error,
+          });
+          return;
+        }
+
+        if (!isStillCurrent()) {
+          return;
+        }
+
+        const rawPosterUrl =
+          data &&
+          typeof data === "object" &&
+          "poster_url" in data &&
+          typeof (data as { poster_url?: unknown }).poster_url === "string"
+            ? (data as { poster_url: string }).poster_url
+            : null;
+        const cleanPosterUrl = sanitizeEpisodeThumbnailUrl(rawPosterUrl);
+
+        if (!cleanPosterUrl) {
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "no_image";
+          callbacks.onStatusChange(episodeKey, {
+            status: "no_image",
+            episodeIdRequested: normalizedId,
+            message: messages.no_image,
+          });
+          return;
+        }
+
+        const currentThumb = callbacks.getCurrentThumbnailState(episodeKey);
+        const isPendingMatchingInputId =
+          Boolean(callbacks.allowReplacePendingId) &&
+          normalizeHikariPlayerEpisodeId(currentThumb.thumbnail) === normalizedId &&
+          classifyThumbnailInput(currentThumb.thumbnail).kind === "hikari_player_id";
+        if (
+          isPendingMatchingInputId ||
+          canAutoApplyHikariPlayerThumbnail(
+            currentThumb.thumbnail,
+            currentThumb.origin,
+          )
+        ) {
+          callbacks.onApplyPoster(episodeKey, cleanPosterUrl, normalizedId);
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "imported";
+          callbacks.onStatusChange(episodeKey, {
+            status: "imported",
+            episodeIdRequested: normalizedId,
+            message: messages.imported,
+          });
+        } else {
+          slot.lastResolvedId = normalizedId;
+          slot.lastResolvedStatus = "imported";
+          callbacks.onStatusChange(episodeKey, {
+            status: "imported",
+            episodeIdRequested: normalizedId,
+            preservedManual: true,
+            message: messages.importedManualPreserved,
+          });
+        }
       } catch {
-        if (!isStillCurrent()) return;
+        if (!isStillCurrent()) {
+          return;
+        }
+        if (controller.signal.aborted && !timedOut) {
+          return;
+        }
         slot.lastResolvedId = normalizedId;
         slot.lastResolvedStatus = "error";
         callbacks.onStatusChange(episodeKey, {
@@ -408,91 +489,56 @@ export function createHikariPlayerThumbnailManager(
           episodeIdRequested: normalizedId,
           message: messages.error,
         });
-        return;
-      }
-
-      if (!isStillCurrent()) {
-        return;
-      }
-
-      const rawPosterUrl =
-        data &&
-        typeof data === "object" &&
-        "poster_url" in data &&
-        typeof (data as { poster_url?: unknown }).poster_url === "string"
-          ? (data as { poster_url: string }).poster_url
-          : null;
-      const cleanPosterUrl = sanitizeEpisodeThumbnailUrl(rawPosterUrl);
-
-      if (!cleanPosterUrl) {
-        slot.lastResolvedId = normalizedId;
-        slot.lastResolvedStatus = "no_image";
-        callbacks.onStatusChange(episodeKey, {
-          status: "no_image",
-          episodeIdRequested: normalizedId,
-          message: messages.no_image,
-        });
-        return;
-      }
-
-      const currentThumb = callbacks.getCurrentThumbnailState(episodeKey);
-      const isPendingMatchingInputId =
-        Boolean(callbacks.allowReplacePendingId) &&
-        normalizeHikariPlayerEpisodeId(currentThumb.thumbnail) === normalizedId &&
-        classifyThumbnailInput(currentThumb.thumbnail).kind === "hikari_player_id";
-      if (
-        isPendingMatchingInputId ||
-        canAutoApplyHikariPlayerThumbnail(
-          currentThumb.thumbnail,
-          currentThumb.origin,
-        )
-      ) {
-        callbacks.onApplyPoster(episodeKey, cleanPosterUrl, normalizedId);
-        slot.lastResolvedId = normalizedId;
-        slot.lastResolvedStatus = "imported";
-        callbacks.onStatusChange(episodeKey, {
-          status: "imported",
-          episodeIdRequested: normalizedId,
-          message: messages.imported,
-        });
-      } else {
-        slot.lastResolvedId = normalizedId;
-        slot.lastResolvedStatus = "imported";
-        callbacks.onStatusChange(episodeKey, {
-          status: "imported",
-          episodeIdRequested: normalizedId,
-          preservedManual: true,
-          message: messages.importedManualPreserved,
-        });
-      }
-    } catch {
-      if (!isStillCurrent()) {
-        return;
-      }
-      if (controller.signal.aborted && !timedOut) {
-        return;
-      }
-      slot.lastResolvedId = normalizedId;
-      slot.lastResolvedStatus = "error";
-      callbacks.onStatusChange(episodeKey, {
-        status: "error",
-        episodeIdRequested: normalizedId,
-        message: messages.error,
-      });
-    } finally {
-      clearTimeout(timeoutHandle);
-      const currentSlot = slots.get(episodeKey);
-      if (currentSlot && currentSlot.seq === requestSeq) {
-        currentSlot.inFlightId = null;
-        if (currentSlot.controller === controller) {
-          currentSlot.controller = null;
+      } finally {
+        clearTimeout(timeoutHandle);
+        const currentSlot = slots.get(episodeKey);
+        if (currentSlot && currentSlot.seq === requestSeq) {
+          currentSlot.inFlightId = null;
+          currentSlot.promise = null;
+          if (currentSlot.controller === controller) {
+            currentSlot.controller = null;
+          }
         }
       }
+    })();
+
+    slot.promise = task;
+    await task;
+  };
+
+  const hasPending = (episodeKey?: string): boolean => {
+    if (episodeKey !== undefined) {
+      return Boolean(slots.get(episodeKey)?.promise);
+    }
+    for (const slot of slots.values()) {
+      if (slot.promise) return true;
+    }
+    return false;
+  };
+
+  const waitForPending = async (episodeKey?: string): Promise<void> => {
+    if (episodeKey !== undefined) {
+      const pending = slots.get(episodeKey)?.promise;
+      if (pending) {
+        await pending.catch(() => {});
+      }
+      return;
+    }
+    const pendingList: Promise<void>[] = [];
+    for (const slot of slots.values()) {
+      if (slot.promise) {
+        pendingList.push(slot.promise.catch(() => {}));
+      }
+    }
+    if (pendingList.length > 0) {
+      await Promise.all(pendingList);
     }
   };
 
   return {
     lookup,
+    hasPending,
+    waitForPending,
     cancel,
     dispose,
   };

@@ -4,6 +4,7 @@ import {
   isRemoteDefaultCdn,
   localToAnime,
   normalizeAnimeRecentBadges,
+  normalizeEpisodeAudio,
   normalizeImageUrl,
   type Anime,
   type AnimeRecentBadges,
@@ -497,34 +498,54 @@ export function mergeSeasonsWithRemoteForAdmin(
     const localEps = ls?.episodes ?? [];
     const remoteEps = rs?.episodes ?? [];
 
-    const localByEpNum = new Map<number, Episode>();
-    for (const ep of localEps) {
-      localByEpNum.set(ep.number, ep);
-    }
+    const getAudioBucket = (audio?: string | null): "sub" | "dub" =>
+      normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+    const getSlotKey = (num: number, audio?: string | null): string =>
+      `${num}:${getAudioBucket(audio)}`;
 
-    const remoteByEpNum = new Map<number, Episode>();
+    const remoteById = new Map<string, Episode>();
+    const remoteBySlot = new Map<string, Episode>();
     for (const ep of remoteEps) {
-      remoteByEpNum.set(ep.number, ep);
+      remoteById.set(ep.id, ep);
+      remoteBySlot.set(getSlotKey(ep.number, ep.audio), ep);
     }
 
-    const allEpNumbers = Array.from(
-      new Set([
-        ...localEps.map((e) => e.number),
-        ...remoteEps.map((e) => e.number),
-      ]),
-    ).sort((a, b) => a - b);
+    const matchedRemoteIds = new Set<string>();
+    const pairs: Array<{ rawLep?: Episode; rep?: Episode; epNum: number }> = [];
+
+    for (const rawLep of localEps) {
+      const repById = remoteById.get(rawLep.id);
+      const repBySlot = remoteBySlot.get(getSlotKey(rawLep.number, rawLep.audio));
+      const rep =
+        repById && !matchedRemoteIds.has(repById.id)
+          ? repById
+          : repBySlot && !matchedRemoteIds.has(repBySlot.id)
+            ? repBySlot
+            : undefined;
+      if (rep) {
+        matchedRemoteIds.add(rep.id);
+      }
+      pairs.push({ rawLep, rep, epNum: rawLep.number });
+    }
+
+    for (const rep of remoteEps) {
+      if (matchedRemoteIds.has(rep.id)) continue;
+      pairs.push({ rep, epNum: rep.number });
+    }
+
+    pairs.sort((a, b) => {
+      if (a.epNum !== b.epNum) return a.epNum - b.epNum;
+      const aAudio = getAudioBucket(a.rawLep?.audio ?? a.rep?.audio);
+      const bAudio = getAudioBucket(b.rawLep?.audio ?? b.rep?.audio);
+      return aAudio === bAudio ? 0 : aAudio === "sub" ? -1 : 1;
+    });
 
     const mergedEpisodes: Episode[] = [];
-    for (const epNum of allEpNumbers) {
-      const rawLep = localByEpNum.get(epNum);
-      const rep = remoteByEpNum.get(epNum);
-
+    for (const { rawLep, rep, epNum } of pairs) {
       if (rawLep && rep) {
         const lep = ensureSafeLocalEpisodeId(rawLep);
         const cleanLocalThumb = sanitizeEpisodeThumbnailUrl(lep.thumbnail);
         const cleanRemoteThumb = sanitizeEpisodeThumbnailUrl(rep.thumbnail);
-        const isUneditedStub =
-          lep.published !== true && !hasEpisodePlayableSource(lep);
         const preservedExternalId =
           lep.externalEpisodeId?.trim() ||
           (isDubbedDuplicate && isExternalEpisodeId(rep.id)
@@ -534,9 +555,7 @@ export function mergeSeasonsWithRemoteForAdmin(
         mergedEpisodes.push({
           ...lep,
           ...(preservedExternalId ? { externalEpisodeId: preservedExternalId } : {}),
-          thumbnail:
-            cleanLocalThumb ??
-            (isUneditedStub ? cleanRemoteThumb ?? undefined : undefined),
+          thumbnail: cleanLocalThumb ?? cleanRemoteThumb ?? undefined,
           title: lep.title?.trim() || rep.title?.trim() || `Episódio ${epNum}`,
           duration: lep.duration?.trim() || rep.duration?.trim() || undefined,
           synopsis: lep.synopsis?.trim() || rep.synopsis?.trim() || undefined,

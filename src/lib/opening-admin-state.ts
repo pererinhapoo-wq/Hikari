@@ -33,6 +33,16 @@ export interface ServerEpisodeSnapshot {
   id: string;
   seasonNumber?: number;
   number: number;
+  title?: string | null;
+  synopsis?: string | null;
+  duration?: string | null;
+  thumbnail?: string | null;
+  videoUrl?: string | null;
+  videoUrl2?: string | null;
+  videoUrl3?: string | null;
+  videoUrl4?: string | null;
+  videoUrl5?: string | null;
+  hikariPlayerEpisodeId?: string | null;
   audio?: string | null;
   openingStartSeconds?: number | null;
   openingEndSeconds?: number | null;
@@ -109,10 +119,17 @@ export function reconcileDirtyEpisodeIdsAfterFormPopulation(
 ): Set<string> {
   const serverById = new Map<string, ServerEpisodeSnapshot>();
   const serverBySlot = new Map<string, ServerEpisodeSnapshot>();
+  const getAudioBucket = (audio?: string | null): "sub" | "dub" =>
+    normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+  const normalizeText = (value?: string | null): string =>
+    typeof value === "string" ? value.trim() : "";
 
   for (const sep of serverEpisodes ?? []) {
     serverById.set(sep.id, sep);
-    serverBySlot.set(`${sep.seasonNumber || 1}:${sep.number}`, sep);
+    serverBySlot.set(
+      `${sep.seasonNumber || 1}:${sep.number}:${getAudioBucket(sep.audio)}`,
+      sep,
+    );
   }
 
   for (const season of seasons) {
@@ -123,7 +140,8 @@ export function reconcileDirtyEpisodeIdsAfterFormPopulation(
       }
 
       const matchedServer =
-        serverById.get(ep.id) ?? serverBySlot.get(`${season.number}:${ep.number}`);
+        serverById.get(ep.id) ??
+        serverBySlot.get(`${season.number}:${ep.number}:${getAudioBucket(ep.audio)}`);
 
       if (!matchedServer) {
         dirtyEpisodeIds.add(ep.id);
@@ -137,6 +155,33 @@ export function reconcileDirtyEpisodeIdsAfterFormPopulation(
       const publishDiffers = Boolean(ep.published) !== Boolean(matchedServer.published);
       const audioDiffers =
         normalizeEpisodeAudio(ep.audio) !== normalizeEpisodeAudio(matchedServer.audio);
+      const titleDiffers =
+        matchedServer.title !== undefined &&
+        normalizeText(ep.title) !== normalizeText(matchedServer.title);
+      const synopsisDiffers =
+        matchedServer.synopsis !== undefined &&
+        normalizeText(ep.synopsis) !== normalizeText(matchedServer.synopsis);
+      const durationDiffers =
+        matchedServer.duration !== undefined &&
+        normalizeText(ep.duration) !== normalizeText(matchedServer.duration);
+      const thumbnailDiffers =
+        matchedServer.thumbnail !== undefined &&
+        normalizeText(ep.thumbnail) !== normalizeText(matchedServer.thumbnail);
+      const videoUrlDiffers =
+        (matchedServer.videoUrl !== undefined &&
+          normalizeText(ep.videoUrl) !== normalizeText(matchedServer.videoUrl)) ||
+        (matchedServer.videoUrl2 !== undefined &&
+          normalizeText(ep.videoUrl2) !== normalizeText(matchedServer.videoUrl2)) ||
+        (matchedServer.videoUrl3 !== undefined &&
+          normalizeText(ep.videoUrl3) !== normalizeText(matchedServer.videoUrl3)) ||
+        (matchedServer.videoUrl4 !== undefined &&
+          normalizeText(ep.videoUrl4) !== normalizeText(matchedServer.videoUrl4)) ||
+        (matchedServer.videoUrl5 !== undefined &&
+          normalizeText(ep.videoUrl5) !== normalizeText(matchedServer.videoUrl5));
+      const hikariPlayerIdDiffers =
+        matchedServer.hikariPlayerEpisodeId !== undefined &&
+        normalizeText(ep.hikariPlayerEpisodeId) !==
+          normalizeText(matchedServer.hikariPlayerEpisodeId);
       const serverBadges = normalizeAnimeRecentBadges({
         lancamento: matchedServer.badgeLancamento,
         novo: matchedServer.badgeNovo,
@@ -145,7 +190,19 @@ export function reconcileDirtyEpisodeIdsAfterFormPopulation(
       const localBadges = normalizeAnimeRecentBadges(ep.recentBadges);
       const badgesDiffer = !areAnimeRecentBadgesEqual(localBadges, serverBadges);
 
-      if (openingStartDiffers || openingEndDiffers || publishDiffers || audioDiffers || badgesDiffer) {
+      if (
+        openingStartDiffers ||
+        openingEndDiffers ||
+        publishDiffers ||
+        audioDiffers ||
+        titleDiffers ||
+        synopsisDiffers ||
+        durationDiffers ||
+        thumbnailDiffers ||
+        videoUrlDiffers ||
+        hikariPlayerIdDiffers ||
+        badgesDiffer
+      ) {
         dirtyEpisodeIds.add(ep.id);
       } else {
         dirtyEpisodeIds.delete(ep.id);

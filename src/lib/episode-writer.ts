@@ -20,7 +20,6 @@ import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { buildAdminCatalogAnimeSavePayload } from "@/lib/overlay";
 import {
   hasEpisodePlayableSource,
-  isPersistablePlayableVideoUrl,
   sanitizeEpisodeThumbnailUrl,
 } from "@/lib/published-episodes";
 import { ensureCatalogLoaded, useHikariStore } from "@/lib/store";
@@ -2079,18 +2078,25 @@ export async function persistEpisode(
   seasonNumber: number,
   episode: Episode,
   animeTitle?: string,
-  options?: { replaceThumbnail?: boolean },
+  options?: { replaceThumbnail?: boolean; clearHikariPlayerEpisodeId?: boolean },
 ): Promise<PersistEpisodeResult> {
-  const hasValidUrlSource = [
-    episode.videoUrl,
-    episode.videoUrl2,
-    episode.videoUrl3,
-    episode.videoUrl4,
-    episode.videoUrl5,
-  ].some(isPersistablePlayableVideoUrl);
+  const hasHikariPlayerInput =
+    typeof episode.hikariPlayerEpisodeId === "string" &&
+    episode.hikariPlayerEpisodeId.trim().length > 0;
   const hikariPlayerValidation = validateHikariPlayerEpisodeId(
     episode.hikariPlayerEpisodeId,
   );
+  if (hasHikariPlayerInput && !hikariPlayerValidation.valid) {
+    return {
+      confirmed: false,
+      queued: false,
+      status: "conflict",
+      errorCategory: "validation",
+      error:
+        hikariPlayerValidation.error ||
+        "ID do episódio no Hikari Player inválido.",
+    };
+  }
   const hasPlayableSource = hasEpisodePlayableSource(episode);
 
   // Não publicar automaticamente episódios sem aprovação explícita do administrador.
@@ -2211,6 +2217,21 @@ export async function persistEpisode(
     }
   }
 
+  const hikariPlayerPayloadField: { hikariPlayerEpisodeId?: string | null } =
+    options?.clearHikariPlayerEpisodeId === true
+      ? { hikariPlayerEpisodeId: null }
+      : hasHikariPlayerInput && hikariPlayerValidation.valid && hikariPlayerValidation.value
+        ? { hikariPlayerEpisodeId: hikariPlayerValidation.value }
+        : {};
+  const thumbnailPayloadField: { thumbnail?: string | null } =
+    isUnresolvedHikariId
+      ? {}
+      : rawThumbnail
+        ? { thumbnail: rawThumbnail }
+        : shouldReplaceThumbnail
+          ? { thumbnail: null }
+          : {};
+
   const basePayload: EpisodePayload = {
     id: effectiveEpisodeId,
     ...(preservedExternalEpisodeId
@@ -2220,7 +2241,7 @@ export async function persistEpisode(
     seasonNumber,
     number: episode.number,
     title: episode.title,
-    thumbnail: isUnresolvedHikariId ? null : rawThumbnail || null,
+    ...thumbnailPayloadField,
     duration: episode.duration || null,
     synopsis: episode.synopsis || null,
     videoUrl: episode.videoUrl || null,
@@ -2228,11 +2249,7 @@ export async function persistEpisode(
     videoUrl3: episode.videoUrl3 || null,
     videoUrl4: episode.videoUrl4 || null,
     videoUrl5: episode.videoUrl5 || null,
-    hikariPlayerEpisodeId: hikariPlayerValidation.valid
-      ? hikariPlayerValidation.value
-      : hasValidUrlSource
-        ? null
-        : normalizeHikariPlayerEpisodeId(episode.hikariPlayerEpisodeId),
+    ...hikariPlayerPayloadField,
     ...(episode.audio !== undefined
       ? { audio: normalizeEpisodeAudio(episode.audio) }
       : {}),
@@ -2261,19 +2278,33 @@ export async function persistEpisode(
     );
 
     if (classified.category === "auth") {
+      const authOp = enqueue({
+        type: "upsert",
+        episodeId: effectiveEpisodeId,
+        animeId,
+        seasonNumber,
+        episodeNumber: episode.number,
+        payload: basePayload,
+      });
       mutateOutbox((ops) =>
         ops.map((o) =>
-          o.animeId === animeId &&
-          (o.episodeId === effectiveEpisodeId ||
-            o.episodeId === episode.id ||
-            (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
-            ? { ...o, lastError: classified.message, lastAttemptAt: Date.now() }
+          (authOp && o.id === authOp.id) ||
+          (o.animeId === animeId &&
+            (o.episodeId === effectiveEpisodeId ||
+              o.episodeId === episode.id ||
+              (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number)))
+            ? {
+                ...o,
+                status: "conflict",
+                lastError: classified.message,
+                lastAttemptAt: Date.now(),
+              }
             : o,
         ),
       );
       return {
         confirmed: false,
-        queued: false,
+        queued: Boolean(authOp),
         canonicalId:
           effectiveEpisodeId !== episode.id ? effectiveEpisodeId : undefined,
         status: "conflict",
@@ -2526,19 +2557,46 @@ export async function persistEpisode(
         res,
         "Acesso negado: sessão expirada ou privilégios de administrador necessários.",
       );
+      if (effectiveAnimeId !== animeId) {
+        mutateOutbox((ops) =>
+          ops.filter(
+            (o) =>
+              !(
+                o.animeId === animeId &&
+                (o.episodeId === effectiveEpisodeId ||
+                  o.episodeId === episode.id ||
+                  (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+              ),
+          ),
+        );
+      }
+      const authOp = enqueue({
+        type: "upsert",
+        episodeId: effectiveEpisodeId,
+        animeId: effectiveAnimeId,
+        seasonNumber,
+        episodeNumber: episode.number,
+        payload,
+      });
       mutateOutbox((ops) =>
         ops.map((o) =>
-          (o.animeId === animeId || o.animeId === effectiveAnimeId) &&
-          (o.episodeId === effectiveEpisodeId ||
-            o.episodeId === episode.id ||
-            (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
-            ? { ...o, lastError: authErr.message, lastAttemptAt: Date.now() }
+          (authOp && o.id === authOp.id) ||
+          ((o.animeId === animeId || o.animeId === effectiveAnimeId) &&
+            (o.episodeId === effectiveEpisodeId ||
+              o.episodeId === episode.id ||
+              (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number)))
+            ? {
+                ...o,
+                status: "conflict",
+                lastError: authErr.message,
+                lastAttemptAt: Date.now(),
+              }
             : o,
         ),
       );
       return {
         confirmed: false,
-        queued: false,
+        queued: Boolean(authOp),
         canonicalId:
           effectiveEpisodeId !== episode.id ? effectiveEpisodeId : undefined,
         status: "conflict",

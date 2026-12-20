@@ -680,7 +680,11 @@ describe("Imagem manual do episódio (Episode.thumbnail) e prioridade", () => {
       assert.equal(sentPayloads[0]?.replaceSources, true);
       assert.equal(sentPayloads[0]?.replaceThumbnail, true);
 
-      assert.equal(sentPayloads[1]?.thumbnail, null);
+      assert.equal(sentPayloads[1]?.thumbnail, undefined);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(sentPayloads[1] ?? {}, "thumbnail"),
+        false,
+      );
       assert.equal(sentPayloads[1]?.replaceSources, true);
       assert.equal(sentPayloads[1]?.replaceThumbnail, false);
 

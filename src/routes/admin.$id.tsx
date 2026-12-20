@@ -80,6 +80,7 @@ import {
   runWithConcurrency,
 } from "@/lib/concurrency";
 import {
+  consolidateCatalogEpisodesResults,
   getAdminCatalogEpisodes,
   invalidateCatalogEpisodesCache,
   mergeAdminEpisodesWithServer,
@@ -248,14 +249,17 @@ export const Route = createFileRoute("/admin/$id")({
       params.id &&
       params.id !== "new" &&
       !isPrimaryDubbedOrDuplicate &&
-      (!serverEpisodes || serverEpisodes.episodes.length === 0) &&
       remote?.serverCatalogId &&
       remote.serverCatalogId !== params.id
     ) {
       try {
-        serverEpisodes = await getAdminCatalogEpisodes({
+        const altServerEpisodes = await getAdminCatalogEpisodes({
           data: { animeId: remote.serverCatalogId },
         });
+        serverEpisodes = consolidateCatalogEpisodesResults(
+          altServerEpisodes?.animeId || serverEpisodes?.animeId || remote.serverCatalogId,
+          [serverEpisodes, altServerEpisodes],
+        );
       } catch (err) {
         console.warn("[admin loader] Erro ao carregar episódios alternativos do servidor:", err);
       }
@@ -386,6 +390,7 @@ function AdminEditor() {
     Record<string, HikariPlayerThumbStatusEntry>
   >({});
   const latestHikariIdsRef = useRef<Record<string, string>>({});
+  const clearedHikariPlayerIdsRef = useRef<Set<string>>(new Set());
   const hikariThumbManagerRef = useRef<HikariPlayerThumbnailManager | null>(null);
   const [thumbInputHikariStatuses, setThumbInputHikariStatuses] = useState<
     Record<string, HikariPlayerThumbStatusEntry>
@@ -565,23 +570,31 @@ function AdminEditor() {
 
       try {
         let result = forcedResult;
-        if (!result) {
-          const candidateIds = Array.from(
-            new Set(
-              [effectiveId, formRef.current?.id, remote?.serverCatalogId].filter(
-                (cid): cid is string => Boolean(cid && cid !== "new"),
-              ),
+        const candidateIds = Array.from(
+          new Set(
+            [effectiveId, formRef.current?.id, remote?.serverCatalogId].filter(
+              (cid): cid is string => Boolean(cid && cid !== "new"),
             ),
-          );
+          ),
+        );
+        if (!result) {
+          const fetchedResults: Array<CatalogEpisodesResult | null> = [];
           for (const candidateId of candidateIds) {
-            const fetched = await getAdminCatalogEpisodes({
-              data: { animeId: candidateId },
-            });
-            result = fetched;
-            if (fetched && fetched.episodes.length > 0) {
-              break;
+            try {
+              const fetched = await getAdminCatalogEpisodes({
+                data: { animeId: candidateId },
+              });
+              fetchedResults.push(fetched);
+            } catch (err) {
+              console.warn(`[admin] Falha ao consultar candidateId=${candidateId}:`, err);
             }
           }
+          const primaryId =
+            fetchedResults.find((r) => r && r.episodes.length > 0)?.animeId ||
+            remote?.serverCatalogId ||
+            formRef.current?.id ||
+            effectiveId;
+          result = consolidateCatalogEpisodesResults(primaryId, fetchedResults);
         }
 
         if (!result || !result.episodes || result.episodes.length === 0) {
@@ -599,6 +612,8 @@ function AdminEditor() {
         if (baseForm) {
           const mergeResult = mergeAdminEpisodesWithServer({
             animeId: mergeAnimeId,
+            aliasIds: candidateIds,
+            dirtyEpisodeIds: dirtyEpisodeIdsRef.current,
             localSeasons: baseForm.seasons,
             serverResult: result!,
             outboxOps: currentOps,
@@ -643,7 +658,13 @@ function AdminEditor() {
       if (patchEntries.length === 0) return;
 
       if ("hikariPlayerEpisodeId" in patch) {
-        latestHikariIdsRef.current[eid] = patch.hikariPlayerEpisodeId ?? "";
+        const nextHikariRaw = patch.hikariPlayerEpisodeId ?? "";
+        latestHikariIdsRef.current[eid] = nextHikariRaw;
+        if (nextHikariRaw.trim().length === 0) {
+          clearedHikariPlayerIdsRef.current.add(eid);
+        } else {
+          clearedHikariPlayerIdsRef.current.delete(eid);
+        }
       }
       if ("thumbnail" in patch) {
         latestThumbnailValuesRef.current[eid] = patch.thumbnail ?? "";
@@ -1407,6 +1428,10 @@ function AdminEditor() {
           if (baseForm) {
             const mergeResult = mergeAdminEpisodesWithServer({
               animeId: serverEpisodes.animeId || baseForm.id || id,
+              aliasIds: [id, baseForm.id, remote?.serverCatalogId].filter(
+                (cid): cid is string => Boolean(cid && cid !== "new"),
+              ),
+              dirtyEpisodeIds: dirtyEpisodeIdsRef.current,
               localSeasons: baseForm.seasons,
               serverResult: serverEpisodes,
               outboxOps: currentOps,
@@ -1461,6 +1486,7 @@ function AdminEditor() {
     setThumbnailEditModes({});
     setHikariThumbStatuses({});
     latestHikariIdsRef.current = {};
+    clearedHikariPlayerIdsRef.current = new Set();
     setThumbInputHikariStatuses({});
     latestThumbnailValuesRef.current = {};
     dirtyEpisodeIdsRef.current = new Set();
@@ -1523,6 +1549,10 @@ function AdminEditor() {
         serverEpisodes.animeId || (base.id !== "new" ? base.id : id);
       const mergeResult = mergeAdminEpisodesWithServer({
         animeId: mergeAnimeId,
+        aliasIds: [id, base.id, remote?.serverCatalogId].filter(
+          (cid): cid is string => Boolean(cid && cid !== "new"),
+        ),
+        dirtyEpisodeIds: dirtyEpisodeIdsRef.current,
         localSeasons: base.seasons,
         serverResult: serverEpisodes,
         outboxOps: currentOps,
@@ -1848,11 +1878,44 @@ function AdminEditor() {
   }, [removeAnime, navigate]);
 
   const save = useCallback(async () => {
-    const currentForm = formRef.current;
-    if (!currentForm || isSavingRef.current) return;
+    const initialForm = formRef.current;
+    if (!initialForm || isSavingRef.current) return;
 
     const currentRouteId = idRef.current;
     const currentImportId = importIdRef.current;
+
+    // Aguardar buscas automáticas pendentes de thumbnail no Hikari Player antes de ler o estado final
+    const pendingCandidateLookups: Promise<void>[] = [];
+    for (const season of initialForm.seasons) {
+      for (const ep of season.episodes) {
+        const pendingThumbRaw = latestThumbnailValuesRef.current[ep.id];
+        if (pendingThumbRaw) {
+          const classification = classifyThumbnailInput(pendingThumbRaw);
+          if (
+            classification.kind === "hikari_player_id" &&
+            thumbInputHikariManagerRef.current
+          ) {
+            pendingCandidateLookups.push(
+              thumbInputHikariManagerRef.current.lookup(ep.id, classification.id),
+            );
+          }
+        }
+      }
+    }
+    if (
+      pendingCandidateLookups.length > 0 ||
+      hikariThumbManagerRef.current?.hasPending() ||
+      thumbInputHikariManagerRef.current?.hasPending()
+    ) {
+      await Promise.all([
+        ...pendingCandidateLookups.map((p) => p.catch(() => {})),
+        hikariThumbManagerRef.current?.waitForPending() ?? Promise.resolve(),
+        thumbInputHikariManagerRef.current?.waitForPending() ?? Promise.resolve(),
+      ]);
+    }
+
+    const currentForm = formRef.current;
+    if (!currentForm || isSavingRef.current) return;
 
     const genres = genreTextRef.current
       .split(",")
@@ -1871,21 +1934,17 @@ function AdminEditor() {
       return;
     }
 
-    // Validação pré-salvamento: episódio marcado como Publicado exige ao menos 1 fonte válida
-    // (URL válida de Player 1 a Player 5 ou ID válido do Hikari Player)
+    // Validação pré-salvamento: ID inválido do Hikari Player sempre bloqueia o salvamento;
+    // episódio marcado como Publicado exige ao menos 1 fonte válida.
     for (const season of next.seasons) {
       for (const ep of season.episodes) {
-        const hasValidUrlSource = [
-          ep.videoUrl,
-          ep.videoUrl2,
-          ep.videoUrl3,
-          ep.videoUrl4,
-          ep.videoUrl5,
-        ].some(isPersistablePlayableVideoUrl);
+        const hasHikariInput =
+          typeof ep.hikariPlayerEpisodeId === "string" &&
+          ep.hikariPlayerEpisodeId.trim().length > 0;
         const hikariPlayerValidation = validateHikariPlayerEpisodeId(
           ep.hikariPlayerEpisodeId,
         );
-        if (!hikariPlayerValidation.valid && !hasValidUrlSource) {
+        if (hasHikariInput && !hikariPlayerValidation.valid) {
           toast.error(
             `Não foi possível salvar: Episódio ${ep.number} (Temporada ${season.number}) — ${hikariPlayerValidation.error}`,
           );
@@ -1933,6 +1992,7 @@ function AdminEditor() {
     // 1. Persistência local imediata (IndexedDB via Zustand)
     upsertAnime(effectiveAnime);
 
+    let oldAnimeIdToRemove: string | null = null;
     let metadataSavedOnServer = false;
     let episodesConfirmedOnServer = false;
     let allEpisodesSynced = true;
@@ -2016,11 +2076,15 @@ function AdminEditor() {
             markAnimeParentConfirmed(currentForm.id, canonicalId);
           }
 
-          if (canonicalId !== effectiveAnime.id) {
-            if (typeof window !== "undefined") {
+          if (canonicalId !== effectiveAnime.id || canonicalId !== currentForm.id) {
+            const oldIds = new Set(
+              [effectiveAnime.id, currentForm.id].filter((oid) => oid && oid !== canonicalId),
+            );
+            if (typeof window !== "undefined" && oldIds.size > 0) {
               const currentOps = readOutbox();
               const remapped = currentOps.map((op) =>
-                op.animeId === effectiveAnime.id || op.payload?.animeId === effectiveAnime.id
+                oldIds.has(op.animeId) ||
+                (op.payload?.animeId && oldIds.has(op.payload.animeId))
                   ? {
                       ...op,
                       animeId: canonicalId,
@@ -2033,7 +2097,9 @@ function AdminEditor() {
               writeOutbox(remapped);
               setOutboxOps(remapped);
             }
-            removeAnime(effectiveAnime.id);
+            if (canonicalId !== effectiveAnime.id) {
+              oldAnimeIdToRemove = effectiveAnime.id;
+            }
           }
 
           effectiveAnime = {
@@ -2141,6 +2207,8 @@ function AdminEditor() {
             continue;
           }
 
+          const explicitClearHikariId =
+            clearedHikariPlayerIdsRef.current.has(ep.id);
           episodeTasks.push({
             seasonId: season.id,
             episodeId: ep.id,
@@ -2150,16 +2218,18 @@ function AdminEditor() {
                 season.number,
                 ep,
                 animeTitleLabel,
-                { replaceThumbnail: shouldReplaceThumb },
+                {
+                  replaceThumbnail: shouldReplaceThumb,
+                  ...(explicitClearHikariId
+                    ? { clearHikariPlayerEpisodeId: true }
+                    : {}),
+                },
               ),
           });
         }
       }
 
-      const isAuthRejectedOnParent =
-        serverErrorStatus === 401 || serverErrorStatus === 403;
-
-      if (episodeTasks.length > 0 && !isAuthRejectedOnParent) {
+      if (episodeTasks.length > 0) {
         const results = await runWithConcurrency(
           episodeTasks.map((task) => async (): Promise<PersistEpisodeResult> => {
             try {
@@ -2184,6 +2254,7 @@ function AdminEditor() {
           if (result) {
             resultByPair.set(`${task.seasonId}:${task.episodeId}`, result);
             if (result.confirmed) {
+              clearedHikariPlayerIdsRef.current.delete(task.episodeId);
               if (result.thumbnail) {
                 sessionUploadedMediaUrlsRef.current.delete(result.thumbnail.trim());
               }
@@ -2450,7 +2521,18 @@ function AdminEditor() {
       isSavingRef.current = false;
       setIsSaving(false);
       if (typeof window !== "undefined") {
-        setOutboxOps(readOutbox());
+        const latestOps = readOutbox();
+        setOutboxOps(latestOps);
+        if (oldAnimeIdToRemove && oldAnimeIdToRemove !== effectiveAnime.id) {
+          const hasPendingForOldId = latestOps.some(
+            (op) =>
+              op.animeId === oldAnimeIdToRemove ||
+              op.payload?.animeId === oldAnimeIdToRemove,
+          );
+          if (!hasPendingForOldId && allEpisodesSynced) {
+            removeAnime(oldAnimeIdToRemove);
+          }
+        }
       }
       if (metadataSavedOnServer || episodesConfirmedOnServer) {
         void invalidateRouterRoutes(
@@ -2710,19 +2792,19 @@ function AdminEditor() {
 
   const handleEpisodeThumbnailChange = useCallback(
     (sid: string, ep: Episode, value: string) => {
+      const classification = classifyThumbnailInput(value);
+      if (classification.kind === "hikari_player_id") {
+        // Mantém a thumbnail anterior intacta no formulário e IndexedDB enquanto busca a imagem do ID
+        latestThumbnailValuesRef.current[ep.id] = value;
+        return;
+      }
       const prevThumb = ep.thumbnail?.trim();
       if (prevThumb && prevThumb !== value.trim()) {
         releaseUnsavedSessionMediaUrl(prevThumb);
       }
       patchEpisode(sid, ep.id, { thumbnail: value });
-      const classification = classifyThumbnailInput(value);
-      if (classification.kind === "hikari_player_id") {
-        setEpisodeThumbnailEditMode(ep.id, "modified");
-        setEpisodeThumbnailOrigin(ep.id, "empty");
-      } else {
-        setEpisodeThumbnailEditMode(ep.id, value.trim() ? "modified" : "cleared");
-        setEpisodeThumbnailOrigin(ep.id, value.trim() ? "manual" : "empty");
-      }
+      setEpisodeThumbnailEditMode(ep.id, value.trim() ? "modified" : "cleared");
+      setEpisodeThumbnailOrigin(ep.id, value.trim() ? "manual" : "empty");
     },
     [
       patchEpisode,

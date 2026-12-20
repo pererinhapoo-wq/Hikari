@@ -499,7 +499,7 @@ describe("hikari-player — publicação sem Player 1-5 e matriz completa de val
       assert.equal(capturedPayloads[0]?.videoUrl, null);
       assert.equal(capturedPayloads[0]?.published, true);
 
-      // Permite URL válida + ID inválido (descarta ID inválido no payload e publica pela URL)
+      // Bloqueia URL válida + ID inválido (nunca converte ID inválido em null silenciosamente)
       const resUrlWithInvalidId = await persistEpisode(animeId, 1, {
         id: "p-url-bad-id",
         number: 2,
@@ -508,10 +508,42 @@ describe("hikari-player — publicação sem Player 1-5 e matriz completa de val
         hikariPlayerEpisodeId: invalidHikariId,
         published: true,
       });
-      assert.equal(resUrlWithInvalidId.confirmed, true);
-      assert.equal(resUrlWithInvalidId.published, true);
-      assert.equal(capturedPayloads[1]?.videoUrl, validUrl);
-      assert.equal(capturedPayloads[1]?.hikariPlayerEpisodeId, null);
+      assert.equal(resUrlWithInvalidId.confirmed, false);
+      assert.equal(resUrlWithInvalidId.queued, false);
+      assert.equal(resUrlWithInvalidId.status, "conflict");
+      assert.equal(resUrlWithInvalidId.errorCategory, "validation");
+      assert.equal(capturedPayloads.length, 1);
+
+      // Campo omitido não envia hikariPlayerEpisodeId no payload (preserva valor no servidor)
+      const resOmittedId = await persistEpisode(animeId, 1, {
+        id: "p-omitted-id",
+        number: 2,
+        title: "Ep 2",
+        videoUrl: validUrl,
+        published: true,
+      });
+      assert.equal(resOmittedId.confirmed, true);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(capturedPayloads[1] ?? {}, "hikariPlayerEpisodeId"),
+        false,
+      );
+
+      // Limpeza explícita envia hikariPlayerEpisodeId: null
+      const resExplicitClear = await persistEpisode(
+        animeId,
+        1,
+        {
+          id: "p-clear-id",
+          number: 2,
+          title: "Ep 2",
+          videoUrl: validUrl,
+          published: true,
+        },
+        undefined,
+        { clearHikariPlayerEpisodeId: true },
+      );
+      assert.equal(resExplicitClear.confirmed, true);
+      assert.equal(capturedPayloads[2]?.hikariPlayerEpisodeId, null);
 
       // Permite URL válida + ID válido e preserva ambos
       const resBoth = await persistEpisode(animeId, 1, {
@@ -524,8 +556,8 @@ describe("hikari-player — publicação sem Player 1-5 e matriz completa de val
       });
       assert.equal(resBoth.confirmed, true);
       assert.equal(resBoth.published, true);
-      assert.equal(capturedPayloads[2]?.videoUrl, validUrl);
-      assert.equal(capturedPayloads[2]?.hikariPlayerEpisodeId, sampleId);
+      assert.equal(capturedPayloads[3]?.videoUrl, validUrl);
+      assert.equal(capturedPayloads[3]?.hikariPlayerEpisodeId, sampleId);
     } finally {
       globalThis.fetch = originalFetch;
       if (prevWindow === undefined) {

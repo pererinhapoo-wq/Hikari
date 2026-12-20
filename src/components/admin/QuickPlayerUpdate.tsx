@@ -24,6 +24,7 @@ import {
   stripTimeQueryParam,
 } from "@/lib/anitube22";
 import { sanitizePlayableVideoUrl } from "@/lib/published-episodes";
+import { persistEpisode, type PersistEpisodeResult } from "@/lib/episode-writer";
 import { cn } from "@/lib/utils";
 
 export type PlayerKey =
@@ -123,6 +124,122 @@ export function validateHttpVideoUrl(url: string): {
 
 function resolveAnimeDisplayTitle(a: LocalAnime): string {
   return a.titleEnglish || a.titleRomaji || a.titleNative || "Sem título";
+}
+
+export type QuickPlayerSyncStatus =
+  | { state: "idle" }
+  | { state: "saving"; message: string }
+  | { state: "synced"; message: string }
+  | { state: "pending"; message: string }
+  | { state: "error"; message: string };
+
+export interface SaveQuickPlayerEpisodeUpdateDeps {
+  upsertAnime: (anime: LocalAnime) => void;
+  persistEpisodeImpl?: typeof persistEpisode;
+  invalidateRoutes?: () => void | Promise<unknown>;
+}
+
+export async function saveQuickPlayerEpisodeUpdate(
+  params: {
+    currentAnime: LocalAnime;
+    selectedSeasonId: string;
+    selectedEpisodeId: string;
+    playerConfig: { id: number; key: PlayerKey; label: string };
+    safeDurableUrl: string;
+  },
+  deps: SaveQuickPlayerEpisodeUpdateDeps,
+): Promise<{
+  ok: boolean;
+  syncStatus: QuickPlayerSyncStatus;
+  persistResult?: PersistEpisodeResult;
+}> {
+  const {
+    currentAnime,
+    selectedSeasonId,
+    selectedEpisodeId,
+    playerConfig,
+    safeDurableUrl,
+  } = params;
+
+  const targetSeason = currentAnime.seasons.find((s) => s.id === selectedSeasonId);
+  const targetEpisode = targetSeason?.episodes.find((ep) => ep.id === selectedEpisodeId);
+  if (!targetSeason || !targetEpisode) {
+    return {
+      ok: false,
+      syncStatus: {
+        state: "error",
+        message: "Episódio ou temporada não encontrados.",
+      },
+    };
+  }
+
+  const updatedEpisode: Episode = {
+    ...targetEpisode,
+    [playerConfig.key]: safeDurableUrl,
+  };
+
+  const updatedAnime: LocalAnime = {
+    ...currentAnime,
+    seasons: currentAnime.seasons.map((s) => {
+      if (s.id !== selectedSeasonId) return s;
+      return {
+        ...s,
+        episodes: s.episodes.map((ep) =>
+          ep.id === selectedEpisodeId ? updatedEpisode : ep,
+        ),
+      };
+    }),
+    updatedAt: Date.now(),
+  };
+
+  deps.upsertAnime(updatedAnime);
+
+  const persistImpl = deps.persistEpisodeImpl ?? persistEpisode;
+  const result = await persistImpl(
+    updatedAnime.id,
+    targetSeason.number,
+    updatedEpisode,
+    updatedAnime,
+    { replaceThumbnail: false },
+  );
+
+  if (result.confirmed) {
+    await deps.invalidateRoutes?.();
+    return {
+      ok: true,
+      persistResult: result,
+      syncStatus: {
+        state: "synced",
+        message: `${playerConfig.label} do Episódio ${targetEpisode.number} salvo e confirmado no servidor.`,
+      },
+    };
+  }
+
+  if (result.queued) {
+    const authHint =
+      result.errorCategory === "auth"
+        ? "Sessão expirada (401/403). Faça login novamente para sincronizar."
+        : "Alteração salva localmente e pendente de sincronização no servidor.";
+    return {
+      ok: false,
+      persistResult: result,
+      syncStatus: {
+        state: "pending",
+        message: authHint,
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    persistResult: result,
+    syncStatus: {
+      state: "error",
+      message:
+        result.error ||
+        `Não foi possível confirmar ${playerConfig.label} do Episódio ${targetEpisode.number} no servidor.`,
+    },
+  };
 }
 
 const QuickAnimeCatalogSelector = memo(function QuickAnimeCatalogSelector({
@@ -348,11 +465,16 @@ const QuickPlayerSlotPicker = memo(function QuickPlayerSlotPicker({
 const QuickPlayerUrlEditor = memo(function QuickPlayerUrlEditor({
   episode,
   playerConfig,
+  syncStatus,
   onSaveUrl,
 }: {
   episode: Episode;
   playerConfig: { id: number; key: PlayerKey; label: string };
-  onSaveUrl: (safeDurableUrl: string, playerConfig: { id: number; key: PlayerKey; label: string }) => void;
+  syncStatus: QuickPlayerSyncStatus;
+  onSaveUrl: (
+    safeDurableUrl: string,
+    playerConfig: { id: number; key: PlayerKey; label: string },
+  ) => Promise<void> | void;
 }) {
   const registeredUrl = episode[playerConfig.key] ?? "";
   const [urlInput, setUrlInput] = useState(registeredUrl);
@@ -402,7 +524,7 @@ const QuickPlayerUrlEditor = memo(function QuickPlayerUrlEditor({
     }
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const trimmedUrl = urlInput.trim();
     const validation = validateHttpVideoUrl(trimmedUrl);
     if (!validation.valid) {
@@ -411,7 +533,7 @@ const QuickPlayerUrlEditor = memo(function QuickPlayerUrlEditor({
     }
 
     const safeDurableUrl = sanitizePlayableVideoUrl(trimmedUrl) ?? trimmedUrl;
-    onSaveUrl(safeDurableUrl, playerConfig);
+    await onSaveUrl(safeDurableUrl, playerConfig);
     setUrlInput(safeDurableUrl);
   };
 
@@ -470,6 +592,20 @@ const QuickPlayerUrlEditor = memo(function QuickPlayerUrlEditor({
             {urlValidationPreview.error}
           </p>
         )}
+
+        {syncStatus.state !== "idle" && (
+          <p
+            className={cn(
+              "mt-2 text-xs font-medium",
+              syncStatus.state === "synced" && "text-emerald-400",
+              syncStatus.state === "pending" && "text-amber-400",
+              syncStatus.state === "error" && "text-rose-400",
+              syncStatus.state === "saving" && "text-violet-300",
+            )}
+          >
+            {syncStatus.message}
+          </p>
+        )}
       </div>
 
       <div className="flex flex-col items-start justify-between gap-3 border-t border-[var(--studio-line)] pt-4 sm:flex-row sm:items-center">
@@ -499,11 +635,12 @@ const QuickPlayerUrlEditor = memo(function QuickPlayerUrlEditor({
 
           <Button
             type="button"
-            onClick={handleSave}
-            className="h-10 flex-1 bg-violet-600 px-6 text-xs font-semibold text-white hover:bg-violet-500 sm:flex-initial"
+            disabled={syncStatus.state === "saving"}
+            onClick={() => void handleSave()}
+            className="h-10 flex-1 bg-violet-600 px-6 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-60 sm:flex-initial"
           >
             <CheckCircle2 className="size-4" />
-            Salvar Alteração
+            {syncStatus.state === "saving" ? "Salvando..." : "Salvar Alteração"}
           </Button>
         </div>
       </div>
@@ -523,6 +660,9 @@ export function QuickPlayerUpdate() {
   const [selectedPlayerNumber, setSelectedPlayerNumber] = useState<number | null>(
     null,
   );
+  const [syncStatus, setSyncStatus] = useState<QuickPlayerSyncStatus>({
+    state: "idle",
+  });
 
   const animeById = useMemo(() => {
     const map = new Map<string, LocalAnime>();
@@ -583,6 +723,7 @@ export function QuickPlayerUpdate() {
         setSelectedEpisodeId("");
       }
       setSelectedPlayerNumber(null);
+      setSyncStatus({ state: "idle" });
     },
     [animeById],
   );
@@ -593,6 +734,7 @@ export function QuickPlayerUpdate() {
       const targetSeason = seasons.find((s) => s.id === sid);
       setSelectedEpisodeId(targetSeason?.episodes?.[0]?.id ?? "");
       setSelectedPlayerNumber(null);
+      setSyncStatus({ state: "idle" });
     },
     [seasons],
   );
@@ -600,14 +742,16 @@ export function QuickPlayerUpdate() {
   const handleSelectEpisode = useCallback((eid: string) => {
     setSelectedEpisodeId(eid);
     setSelectedPlayerNumber(null);
+    setSyncStatus({ state: "idle" });
   }, []);
 
   const handleSelectPlayer = useCallback((playerNum: number) => {
     setSelectedPlayerNumber(playerNum);
+    setSyncStatus({ state: "idle" });
   }, []);
 
   const handleSaveUrl = useCallback(
-    (
+    async (
       safeDurableUrl: string,
       playerConfig: { id: number; key: PlayerKey; label: string },
     ) => {
@@ -624,38 +768,37 @@ export function QuickPlayerUpdate() {
         return;
       }
 
-      const playerKey = playerConfig.key;
+      setSyncStatus({
+        state: "saving",
+        message: `Salvando ${playerConfig.label} do Episódio ${currentEpisode.number} no servidor...`,
+      });
 
-      const updatedAnime: LocalAnime = {
-        ...currentAnime,
-        seasons: currentAnime.seasons.map((s) => {
-          if (s.id !== selectedSeasonId) return s;
-          return {
-            ...s,
-            episodes: s.episodes.map((ep) => {
-              if (ep.id !== selectedEpisodeId) return ep;
-              return {
-                ...ep,
-                [playerKey]: safeDurableUrl,
-              };
-            }),
-          };
-        }),
-        updatedAt: Date.now(),
-      };
-
-      upsertAnime(updatedAnime);
-
-      void invalidateRouterRoutes([
-        "/",
-        "/episodes",
-        "/browse/$section",
-        "/anime/$id",
-      ], { includeCommitted: false });
-
-      toast.success(
-        `${playerConfig.label} do Episódio ${currentEpisode.number} atualizado com sucesso!`,
+      const outcome = await saveQuickPlayerEpisodeUpdate(
+        {
+          currentAnime,
+          selectedSeasonId,
+          selectedEpisodeId,
+          playerConfig,
+          safeDurableUrl,
+        },
+        {
+          upsertAnime,
+          invalidateRoutes: () =>
+            invalidateRouterRoutes(
+              ["/", "/episodes", "/browse/$section", "/anime/$id"],
+              { includeCommitted: false },
+            ),
+        },
       );
+
+      setSyncStatus(outcome.syncStatus);
+      if (outcome.syncStatus.state === "synced") {
+        toast.success(outcome.syncStatus.message);
+      } else if (outcome.syncStatus.state === "pending") {
+        toast.warning(outcome.syncStatus.message);
+      } else if (outcome.syncStatus.state === "error") {
+        toast.error(outcome.syncStatus.message);
+      }
     },
     [currentAnime, currentEpisode, selectedEpisodeId, selectedSeasonId, upsertAnime],
   );
@@ -712,6 +855,7 @@ export function QuickPlayerUpdate() {
           <QuickPlayerUrlEditor
             episode={currentEpisode}
             playerConfig={activePlayerConfig}
+            syncStatus={syncStatus}
             onSaveUrl={handleSaveUrl}
           />
         )}

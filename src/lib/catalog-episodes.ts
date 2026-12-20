@@ -551,12 +551,33 @@ export function buildResolvedSeasons(
     );
     const seasonMeta = seasonMetaMap.get(sNum);
 
+    const getAudioBucket = (audio?: string | null): "sub" | "dub" =>
+      normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+    const getSlotKey = (num: number, audio?: string | null): string =>
+      `${num}:${getAudioBucket(audio)}`;
+    const findOutboxOp = (
+      episodeId: string,
+      epNum: number,
+      audio?: string | null,
+    ): OutboxOperation | undefined =>
+      animeOutbox.find((o) => o.episodeId === episodeId) ??
+      animeOutbox.find(
+        (o) =>
+          o.seasonNumber === sNum &&
+          o.episodeNumber === epNum &&
+          (!o.payload?.audio ||
+            getAudioBucket(o.payload.audio) === getAudioBucket(audio)),
+      );
+
     const localEpisodes = (localSeason?.episodes || []).filter(
       (ep) =>
         !animeDeleteOps.some(
           (op) =>
             op.episodeId === ep.id ||
-            (op.seasonNumber === sNum && op.episodeNumber === ep.number),
+            (op.seasonNumber === sNum &&
+              op.episodeNumber === ep.number &&
+              (!op.payload?.audio ||
+                getAudioBucket(op.payload.audio) === getAudioBucket(ep.audio))),
         ) &&
         !isEpisodeTombstoned(
           activeTombstones,
@@ -567,12 +588,13 @@ export function buildResolvedSeasons(
         ),
     );
 
-    const remoteByNumber = new Map<number, CatalogEpisodeItem>();
+    const remoteBySlot = new Map<string, CatalogEpisodeItem>();
     const remoteById = new Map<string, CatalogEpisodeItem>();
     for (const rep of remoteEpsForSeason) {
-      const existingByNum = remoteByNumber.get(rep.number);
-      if (!existingByNum || (rep.published && !existingByNum.published)) {
-        remoteByNumber.set(rep.number, rep);
+      const key = getSlotKey(rep.number, rep.audio);
+      const existingBySlot = remoteBySlot.get(key);
+      if (!existingBySlot || (rep.published && !existingBySlot.published)) {
+        remoteBySlot.set(key, rep);
       }
       remoteById.set(rep.id, rep);
     }
@@ -582,27 +604,58 @@ export function buildResolvedSeasons(
       localById.set(lep.id, lep);
     }
 
-    const allNumbers = new Set<number>();
+    const matchedRemoteIds = new Set<string>();
+    const pairs: Array<{
+      lep?: Episode;
+      rep?: CatalogEpisodeItem;
+      epNum: number;
+      audioBucket: "sub" | "dub";
+    }> = [];
+
     for (const lep of localEpisodes) {
-      allNumbers.add(lep.number);
-    }
-    for (const rep of remoteEpsForSeason) {
-      allNumbers.add(rep.number);
+      const repById = remoteById.get(lep.id);
+      const repBySlot = remoteBySlot.get(getSlotKey(lep.number, lep.audio));
+      const rep =
+        repById && !matchedRemoteIds.has(repById.id)
+          ? repById
+          : repBySlot && !matchedRemoteIds.has(repBySlot.id)
+            ? repBySlot
+            : undefined;
+      if (rep) {
+        matchedRemoteIds.add(rep.id);
+      }
+      pairs.push({
+        lep,
+        rep,
+        epNum: rep?.number ?? lep.number,
+        audioBucket: getAudioBucket(rep?.audio ?? lep.audio),
+      });
     }
 
-    const sortedNumbers = Array.from(allNumbers).sort((a, b) => a - b);
+    for (const rep of remoteEpsForSeason) {
+      if (matchedRemoteIds.has(rep.id)) continue;
+      const slotWinner = remoteBySlot.get(getSlotKey(rep.number, rep.audio));
+      if (slotWinner && slotWinner.id !== rep.id) {
+        continue;
+      }
+      matchedRemoteIds.add(rep.id);
+      pairs.push({
+        rep,
+        epNum: rep.number,
+        audioBucket: getAudioBucket(rep.audio),
+      });
+    }
+
+    pairs.sort((a, b) => {
+      if (a.epNum !== b.epNum) return a.epNum - b.epNum;
+      return a.audioBucket === b.audioBucket ? 0 : a.audioBucket === "sub" ? -1 : 1;
+    });
+
     const resolvedEpisodes: Episode[] = [];
 
-    for (const epNum of sortedNumbers) {
-      const lep = localEpisodes.find((e) => e.number === epNum);
-      const rep = remoteByNumber.get(epNum);
-
+    for (const { lep, rep, epNum } of pairs) {
       if (rep && lep) {
-        const outboxOp = animeOutbox.find(
-          (o) =>
-            o.episodeId === lep.id ||
-            (o.seasonNumber === sNum && o.episodeNumber === epNum),
-        );
+        const outboxOp = findOutboxOp(lep.id, epNum, lep.audio ?? rep.audio);
 
         if (outboxOp && outboxOp.type === "delete") {
           continue;
@@ -610,11 +663,18 @@ export function buildResolvedSeasons(
           resolvedEpisodes.push(lep);
         } else {
           const repHasCanonicalSources = hasEpisodePlayableSource(rep);
+          const isExternalPlaceholder =
+            lep.id !== rep.id && !lep.published && !hasEpisodePlayableSource(lep);
           resolvedEpisodes.push({
             id: rep.id,
             number: rep.number,
             title: rep.title?.trim() || lep.title?.trim() || `Episódio ${rep.number}`,
-            thumbnail: sanitizeEpisodeThumbnailUrl(rep.thumbnail) ?? undefined,
+            thumbnail:
+              sanitizeEpisodeThumbnailUrl(rep.thumbnail) ??
+              (isExternalPlaceholder
+                ? undefined
+                : sanitizeEpisodeThumbnailUrl(lep.thumbnail)) ??
+              undefined,
             duration: rep.duration?.trim() || lep.duration?.trim() || undefined,
             synopsis: rep.synopsis?.trim() || lep.synopsis?.trim() || undefined,
             videoUrl: repHasCanonicalSources
@@ -703,18 +763,10 @@ export function buildResolvedSeasons(
           }),
         });
       } else if (!rep && lep) {
-        // Quando já existem dados canônicos do banco (hasRemoteData), não acrescentar placeholders
-        // externos (AniList/Kitsu) nem rascunhos locais sem operação pendente no outbox.
-        const outboxOp = animeOutbox.find(
-          (o) =>
-            o.episodeId === lep.id ||
-            (o.seasonNumber === sNum && o.episodeNumber === epNum),
-        );
-        if (
-          !outboxOp ||
-          outboxOp.type === "delete" ||
-          (outboxOp.status !== "pending" && outboxOp.status !== "conflict")
-        ) {
+        // Preserva episódios locais mesmo quando existem episódios remotos;
+        // exclui somente se houver operação de delete ou tombstone correspondente.
+        const outboxOp = findOutboxOp(lep.id, epNum, lep.audio);
+        if (outboxOp && outboxOp.type === "delete") {
           continue;
         }
         resolvedEpisodes.push(lep);
@@ -730,7 +782,12 @@ export function buildResolvedSeasons(
       continue;
     }
 
-    resolvedEpisodes.sort((a, b) => a.number - b.number);
+    resolvedEpisodes.sort((a, b) => {
+      if (a.number !== b.number) return a.number - b.number;
+      const aAudio = getAudioBucket(a.audio);
+      const bAudio = getAudioBucket(b.audio);
+      return aAudio === bAudio ? 0 : aAudio === "sub" ? -1 : 1;
+    });
 
     const seasonTitle =
       (localSeason?.title && localSeason.title !== `Temporada ${sNum}`
@@ -933,8 +990,73 @@ export function catalogItemToEpisode(item: CatalogEpisodeItem): Episode {
   };
 }
 
+/**
+ * Consolida múltiplos resultados de `catalog-episodes` vindos de candidateIds
+ * (ID canônico, IDs legados e aliases) sem descartar episódios distintos nem
+ * sobrescrever registros conflitantes.
+ */
+export function consolidateCatalogEpisodesResults(
+  primaryAnimeId: string,
+  results: readonly (CatalogEpisodesResult | null | undefined)[],
+): CatalogEpisodesResult {
+  const seasonsByNumber = new Map<number, CatalogSeasonItem>();
+  const episodesById = new Map<string, CatalogEpisodeItem>();
+  const getAudioBucket = (audio?: string | null): "sub" | "dub" =>
+    normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+
+  for (const res of results) {
+    if (!res) continue;
+    for (const s of res.seasons ?? []) {
+      const existingSeason = seasonsByNumber.get(s.number);
+      if (!existingSeason) {
+        seasonsByNumber.set(s.number, s);
+      } else {
+        seasonsByNumber.set(s.number, {
+          ...existingSeason,
+          title:
+            existingSeason.title && existingSeason.title !== `Temporada ${s.number}`
+              ? existingSeason.title
+              : s.title || existingSeason.title,
+          position: existingSeason.position ?? s.position,
+        });
+      }
+    }
+    for (const ep of res.episodes ?? []) {
+      if (!ep?.id) continue;
+      if (!episodesById.has(ep.id)) {
+        episodesById.set(ep.id, ep);
+      }
+    }
+  }
+
+  const consolidatedSeasons = Array.from(seasonsByNumber.values()).sort((a, b) => {
+    const posA = a.position ?? a.number;
+    const posB = b.position ?? b.number;
+    if (posA !== posB) return posA - posB;
+    return a.number - b.number;
+  });
+
+  const consolidatedEpisodes = Array.from(episodesById.values()).sort((a, b) => {
+    const sDiff = (a.seasonNumber || 1) - (b.seasonNumber || 1);
+    if (sDiff !== 0) return sDiff;
+    const nDiff = a.number - b.number;
+    if (nDiff !== 0) return nDiff;
+    const aAudio = getAudioBucket(a.audio);
+    const bAudio = getAudioBucket(b.audio);
+    return aAudio === bAudio ? 0 : aAudio === "sub" ? -1 : 1;
+  });
+
+  return {
+    animeId: primaryAnimeId,
+    seasons: consolidatedSeasons,
+    episodes: consolidatedEpisodes,
+  };
+}
+
 export interface MergeAdminEpisodesInput {
   animeId: string;
+  aliasIds?: readonly string[];
+  dirtyEpisodeIds?: ReadonlySet<string>;
   localSeasons?: Season[] | null;
   serverResult: CatalogEpisodesResult;
   outboxOps?: OutboxOperation[];
@@ -952,11 +1074,32 @@ export interface MergeAdminEpisodesResult {
 export function mergeAdminEpisodesWithServer(
   input: MergeAdminEpisodesInput,
 ): MergeAdminEpisodesResult {
-  const { animeId, localSeasons, serverResult, outboxOps = [] } = input;
+  const {
+    animeId,
+    aliasIds = [],
+    dirtyEpisodeIds,
+    localSeasons,
+    serverResult,
+    outboxOps = [],
+  } = input;
 
-  const animeOutbox = outboxOps.filter((o) => o.animeId === animeId);
+  const targetAnimeIds = new Set<string>(
+    [animeId, ...aliasIds]
+      .map((id) => (typeof id === "string" ? id.trim() : ""))
+      .filter(Boolean),
+  );
+  const animeOutbox = outboxOps.filter(
+    (o) =>
+      targetAnimeIds.has(o.animeId) ||
+      (o.payload?.animeId ? targetAnimeIds.has(o.payload.animeId) : false),
+  );
   const serverEpisodes = serverResult?.episodes || [];
   const serverSeasonsMeta = serverResult?.seasons || [];
+
+  const getAudioBucket = (audio?: string | null): "sub" | "dub" =>
+    normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+  const getSlotKey = (num: number, audio?: string | null): string =>
+    `${num}:${getAudioBucket(audio)}`;
 
   let recoveredCount = 0;
   let preservedPendingCount = 0;
@@ -1001,37 +1144,84 @@ export function mergeAdminEpisodesWithServer(
 
     const localEpisodes = localSeason?.episodes || [];
 
-    const serverByNumber = new Map<number, CatalogEpisodeItem>();
+    const findOutboxOp = (
+      episodeId: string,
+      epNum: number,
+      audio?: string | null,
+    ): OutboxOperation | undefined =>
+      animeOutbox.find((o) => o.episodeId === episodeId) ??
+      animeOutbox.find(
+        (o) =>
+          o.seasonNumber === sNum &&
+          o.episodeNumber === epNum &&
+          (!o.payload?.audio ||
+            getAudioBucket(o.payload.audio) === getAudioBucket(audio)),
+      );
+
+    const serverById = new Map<string, CatalogEpisodeItem>();
+    const serverBySlot = new Map<string, CatalogEpisodeItem>();
     for (const sep of serverEpsForSeason) {
-      serverByNumber.set(sep.number, sep);
+      serverById.set(sep.id, sep);
+      serverBySlot.set(getSlotKey(sep.number, sep.audio), sep);
     }
 
-    const allNumbers = new Set<number>();
+    const matchedServerIds = new Set<string>();
+    const pairs: Array<{
+      lep?: Episode;
+      sep?: CatalogEpisodeItem;
+      epNum: number;
+      audioBucket: "sub" | "dub";
+    }> = [];
+
     for (const lep of localEpisodes) {
-      allNumbers.add(lep.number);
-    }
-    for (const sep of serverEpsForSeason) {
-      allNumbers.add(sep.number);
+      const sepById = serverById.get(lep.id);
+      const sepBySlot = serverBySlot.get(getSlotKey(lep.number, lep.audio));
+      const sep =
+        sepById && !matchedServerIds.has(sepById.id)
+          ? sepById
+          : sepBySlot && !matchedServerIds.has(sepBySlot.id)
+            ? sepBySlot
+            : undefined;
+      if (sep) {
+        matchedServerIds.add(sep.id);
+      }
+      pairs.push({
+        lep,
+        sep,
+        epNum: sep?.number ?? lep.number,
+        audioBucket: getAudioBucket(sep?.audio ?? lep.audio),
+      });
     }
 
-    const sortedNumbers = Array.from(allNumbers).sort((a, b) => a - b);
+    for (const sep of serverEpsForSeason) {
+      if (matchedServerIds.has(sep.id)) continue;
+      matchedServerIds.add(sep.id);
+      pairs.push({
+        sep,
+        epNum: sep.number,
+        audioBucket: getAudioBucket(sep.audio),
+      });
+    }
+
+    pairs.sort((a, b) => {
+      if (a.epNum !== b.epNum) return a.epNum - b.epNum;
+      return a.audioBucket === b.audioBucket ? 0 : a.audioBucket === "sub" ? -1 : 1;
+    });
+
     const mergedEpisodes: Episode[] = [];
 
-    for (const epNum of sortedNumbers) {
-      const lep = localEpisodes.find((e) => e.number === epNum);
-      const sep = serverByNumber.get(epNum);
-
+    for (const { lep, sep, epNum } of pairs) {
       if (lep && sep) {
-        const outboxOp = animeOutbox.find(
-          (o) =>
-            o.episodeId === lep.id ||
-            (o.seasonNumber === sNum && o.episodeNumber === epNum),
-        );
+        const outboxOp = findOutboxOp(lep.id, epNum, lep.audio ?? sep.audio);
+        const isDirtyLocal = Boolean(dirtyEpisodeIds?.has(lep.id));
 
         if (outboxOp?.status === "conflict") {
           mergedEpisodes.push(lep);
           preservedConflictCount++;
         } else if (outboxOp?.status === "pending" || outboxOp) {
+          mergedEpisodes.push(lep);
+          preservedPendingCount++;
+        } else if (isDirtyLocal) {
           mergedEpisodes.push(lep);
           preservedPendingCount++;
         } else {
@@ -1043,11 +1233,7 @@ export function mergeAdminEpisodesWithServer(
           recoveredCount++;
         }
       } else if (lep && !sep) {
-        const outboxOp = animeOutbox.find(
-          (o) =>
-            o.episodeId === lep.id ||
-            (o.seasonNumber === sNum && o.episodeNumber === epNum),
-        );
+        const outboxOp = findOutboxOp(lep.id, epNum, lep.audio);
         if (outboxOp?.status === "conflict") {
           preservedConflictCount++;
         } else if (outboxOp?.status === "pending" || outboxOp) {
@@ -1062,7 +1248,12 @@ export function mergeAdminEpisodesWithServer(
       }
     }
 
-    mergedEpisodes.sort((a, b) => a.number - b.number);
+    mergedEpisodes.sort((a, b) => {
+      if (a.number !== b.number) return a.number - b.number;
+      const aAudio = getAudioBucket(a.audio);
+      const bAudio = getAudioBucket(b.audio);
+      return aAudio === bAudio ? 0 : aAudio === "sub" ? -1 : 1;
+    });
 
     const seasonTitle =
       (localSeason?.title && localSeason.title !== `Temporada ${sNum}`

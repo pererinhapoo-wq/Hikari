@@ -1202,7 +1202,11 @@ describe("campo Imagem do episódio (URL) — detecção segura de ID vs URL e p
       );
       assert.equal(sentPayloads[0]?.replaceThumbnail, true);
 
-      assert.equal(sentPayloads[1]?.thumbnail, null);
+      assert.equal(sentPayloads[1]?.thumbnail, undefined);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(sentPayloads[1] ?? {}, "thumbnail"),
+        false,
+      );
       assert.equal(sentPayloads[1]?.replaceThumbnail, false);
     } finally {
       globalThis.fetch = originalFetch;

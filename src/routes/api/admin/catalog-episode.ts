@@ -490,11 +490,7 @@ export async function handlePostCatalogEpisode(
 
       const hasValidUrlSource = Boolean(v1 || v2 || v3 || v4 || v5);
 
-      if (
-        hasHikariPlayerField &&
-        !hikariPlayerValidation.valid &&
-        !hasValidUrlSource
-      ) {
+      if (hasHikariPlayerField && !hikariPlayerValidation.valid) {
         throw new EpisodeHttpError(400, {
           error: hikariPlayerValidation.error || "ID do Hikari Player inválido.",
         });
