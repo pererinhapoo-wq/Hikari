@@ -478,11 +478,15 @@ export function buildResolvedSeasons(
     ].filter((id): id is string => Boolean(id)),
   );
 
+  const matchesTargetAnime = (o: OutboxOperation): boolean =>
+    targetAnimeIds.has(o.animeId) ||
+    (typeof o.payload?.animeId === "string" && targetAnimeIds.has(o.payload.animeId));
+
   const animeOutbox =
     options?.outbox !== undefined
-      ? options.outbox.filter((o) => targetAnimeIds.has(o.animeId))
+      ? options.outbox.filter(matchesTargetAnime)
       : typeof window !== "undefined"
-        ? readOutbox().filter((o) => targetAnimeIds.has(o.animeId))
+        ? readOutbox().filter(matchesTargetAnime)
         : [];
 
   const allTombstones =
@@ -506,11 +510,18 @@ export function buildResolvedSeasons(
       ...s,
       episodes: s.episodes.filter(
         (ep) =>
-          !animeDeleteOps.some(
-            (op) =>
-              op.episodeId === ep.id ||
-              (op.seasonNumber === s.number && op.episodeNumber === ep.number),
-          ) &&
+          !animeDeleteOps.some((op) => {
+            if (op.episodeId === ep.id) return true;
+            if (op.seasonNumber !== s.number || op.episodeNumber !== ep.number) {
+              return false;
+            }
+            const opAudio = op.audio ?? op.payload?.audio;
+            if (!opAudio && !ep.audio) return true;
+            return (
+              (normalizeEpisodeAudio(opAudio) === "dub" ? "dub" : "sub") ===
+              (normalizeEpisodeAudio(ep.audio) === "dub" ? "dub" : "sub")
+            );
+          }) &&
           !isEpisodeTombstoned(
             activeTombstones,
             cleanId,
@@ -555,6 +566,11 @@ export function buildResolvedSeasons(
       normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
     const getSlotKey = (num: number, audio?: string | null): string =>
       `${num}:${getAudioBucket(audio)}`;
+    const matchesOpAudio = (op: OutboxOperation, audio?: string | null): boolean => {
+      const opAudio = op.audio ?? op.payload?.audio;
+      if (!opAudio && !audio) return true;
+      return getAudioBucket(opAudio) === getAudioBucket(audio);
+    };
     const findOutboxOp = (
       episodeId: string,
       epNum: number,
@@ -565,8 +581,7 @@ export function buildResolvedSeasons(
         (o) =>
           o.seasonNumber === sNum &&
           o.episodeNumber === epNum &&
-          (!o.payload?.audio ||
-            getAudioBucket(o.payload.audio) === getAudioBucket(audio)),
+          matchesOpAudio(o, audio),
       );
 
     const localEpisodes = (localSeason?.episodes || []).filter(
@@ -576,8 +591,7 @@ export function buildResolvedSeasons(
             op.episodeId === ep.id ||
             (op.seasonNumber === sNum &&
               op.episodeNumber === ep.number &&
-              (!op.payload?.audio ||
-                getAudioBucket(op.payload.audio) === getAudioBucket(ep.audio))),
+              matchesOpAudio(op, ep.audio)),
         ) &&
         !isEpisodeTombstoned(
           activeTombstones,

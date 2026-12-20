@@ -576,7 +576,7 @@ export function mergeSeasonsWithRemoteForAdmin(
                       : (rep.audio ?? undefined),
               }
             : {}),
-          ...(lep.openingStartSeconds !== undefined || rep.openingEndSeconds !== undefined
+          ...(lep.openingStartSeconds !== undefined || rep.openingStartSeconds !== undefined
             ? {
                 openingStartSeconds:
                   lep.openingStartSeconds !== undefined

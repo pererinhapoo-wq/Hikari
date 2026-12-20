@@ -172,6 +172,7 @@ interface EditorSeasonsProps {
   hikariThumbStatuses?: Record<string, HikariPlayerThumbStatusEntry>;
   onLookupHikariPlayerThumbnail?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelHikariPlayerThumbnailLookup?: (episodeId: string, clearStatus?: boolean) => void;
+  onRegisterHikariFlush?: (episodeId: string, flushFn: (() => void) | null) => void;
   thumbInputHikariStatuses?: Record<string, HikariPlayerThumbStatusEntry>;
   onLookupThumbnailHikariPlayer?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelThumbnailHikariPlayerLookup?: (episodeId: string, clearStatus?: boolean) => void;
@@ -286,6 +287,7 @@ export function EditorSeasons({
   hikariThumbStatuses,
   onLookupHikariPlayerThumbnail,
   onCancelHikariPlayerThumbnailLookup,
+  onRegisterHikariFlush,
   thumbInputHikariStatuses,
   onLookupThumbnailHikariPlayer,
   onCancelThumbnailHikariPlayerLookup,
@@ -564,6 +566,7 @@ export function EditorSeasons({
               onUploadVideoToB2={onUploadVideoToB2}
               onLookupHikariPlayerThumbnail={onLookupHikariPlayerThumbnail}
               onCancelHikariPlayerThumbnailLookup={onCancelHikariPlayerThumbnailLookup}
+              onRegisterHikariFlush={onRegisterHikariFlush}
               onLookupThumbnailHikariPlayer={onLookupThumbnailHikariPlayer}
               onCancelThumbnailHikariPlayerLookup={onCancelThumbnailHikariPlayerLookup}
               onThumbnailChange={onThumbnailChange}
@@ -683,6 +686,7 @@ interface SeasonSectionProps {
   ) => Promise<void>;
   onLookupHikariPlayerThumbnail?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelHikariPlayerThumbnailLookup?: (episodeId: string, clearStatus?: boolean) => void;
+  onRegisterHikariFlush?: (episodeId: string, flushFn: (() => void) | null) => void;
   onLookupThumbnailHikariPlayer?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelThumbnailHikariPlayerLookup?: (episodeId: string, clearStatus?: boolean) => void;
   onThumbnailChange?: (sid: string, ep: Episode, value: string) => void;
@@ -731,6 +735,7 @@ const SeasonSection = memo(function SeasonSection({
   onUploadVideoToB2,
   onLookupHikariPlayerThumbnail,
   onCancelHikariPlayerThumbnailLookup,
+  onRegisterHikariFlush,
   onLookupThumbnailHikariPlayer,
   onCancelThumbnailHikariPlayerLookup,
   onThumbnailChange,
@@ -1148,6 +1153,7 @@ const SeasonSection = memo(function SeasonSection({
                         onUploadVideoToB2={onUploadVideoToB2}
                         onLookupHikariPlayerThumbnail={onLookupHikariPlayerThumbnail}
                         onCancelHikariPlayerThumbnailLookup={onCancelHikariPlayerThumbnailLookup}
+                        onRegisterHikariFlush={onRegisterHikariFlush}
                         onLookupThumbnailHikariPlayer={onLookupThumbnailHikariPlayer}
                         onCancelThumbnailHikariPlayerLookup={onCancelThumbnailHikariPlayerLookup}
                         onThumbnailChange={onThumbnailChange}
@@ -1316,6 +1322,7 @@ interface EpisodeCardProps {
   ) => Promise<void>;
   onLookupHikariPlayerThumbnail?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelHikariPlayerThumbnailLookup?: (episodeId: string, clearStatus?: boolean) => void;
+  onRegisterHikariFlush?: (episodeId: string, flushFn: (() => void) | null) => void;
   onLookupThumbnailHikariPlayer?: (episodeId: string, rawHikariPlayerId: string) => void;
   onCancelThumbnailHikariPlayerLookup?: (episodeId: string, clearStatus?: boolean) => void;
   onThumbnailChange?: (sid: string, ep: Episode, value: string) => void;
@@ -1359,6 +1366,7 @@ const EpisodeCard = memo(function EpisodeCard({
   onUploadVideoToB2,
   onLookupHikariPlayerThumbnail,
   onCancelHikariPlayerThumbnailLookup,
+  onRegisterHikariFlush,
   onLookupThumbnailHikariPlayer,
   onCancelThumbnailHikariPlayerLookup,
   onThumbnailChange,
@@ -1374,11 +1382,37 @@ const EpisodeCard = memo(function EpisodeCard({
   const inlinePublishError =
     explicitPublishError ??
     (isMarkedPublished && !hasValidSource ? getPublishSourceError(ep) : undefined);
-  const displayThumbnail =
+  const [thumbInputDraft, setThumbInputDraft] = useState<string | null>(null);
+  const prevEpThumbnailRef = useRef<string>(ep.thumbnail ?? "");
+  useEffect(() => {
+    const currentThumb = ep.thumbnail ?? "";
+    if (currentThumb !== prevEpThumbnailRef.current) {
+      prevEpThumbnailRef.current = currentThumb;
+      setThumbInputDraft(null);
+    }
+  }, [ep.thumbnail]);
+  useEffect(() => {
+    if (
+      thumbInputDraft !== null &&
+      thumbInputHikariStatus?.status === "imported" &&
+      !thumbInputHikariStatus.preservedManual
+    ) {
+      const cls = classifyThumbnailInput(thumbInputDraft);
+      if (
+        cls.kind === "hikari_player_id" &&
+        cls.id === thumbInputHikariStatus.episodeIdRequested
+      ) {
+        setThumbInputDraft(null);
+      }
+    }
+  }, [thumbInputDraft, thumbInputHikariStatus]);
+  const previewThumbnail =
     thumbnailEditMode === "cleared"
       ? ""
       : (ep.thumbnail ?? inheritedThumbnail ?? "");
-  const hasExistingThumbnail = Boolean(displayThumbnail.trim());
+  const displayThumbnail =
+    thumbInputDraft !== null ? thumbInputDraft : previewThumbnail;
+  const hasExistingThumbnail = Boolean(previewThumbnail.trim());
   const isDiscovering = Boolean(candidateState?.loading);
 
   const handleSetEpisodePublished = (nextPublished: boolean) => {
@@ -1415,6 +1449,11 @@ const EpisodeCard = memo(function EpisodeCard({
 
   const hikariLookupTimerRef = useRef<number | null>(null);
   const hikariRecentPasteAtRef = useRef<number>(0);
+  const latestHikariInputRef = useRef<string>(ep.hikariPlayerEpisodeId ?? "");
+
+  useEffect(() => {
+    latestHikariInputRef.current = ep.hikariPlayerEpisodeId ?? "";
+  }, [ep.hikariPlayerEpisodeId]);
 
   const clearHikariLookupTimer = useCallback(() => {
     if (hikariLookupTimerRef.current !== null && typeof window !== "undefined") {
@@ -1450,10 +1489,35 @@ const EpisodeCard = memo(function EpisodeCard({
     ],
   );
 
+  const flushPendingHikariLookup = useCallback(() => {
+    if (hikariLookupTimerRef.current === null) return;
+    clearHikariLookupTimer();
+    const validation = validateHikariPlayerEpisodeId(latestHikariInputRef.current);
+    if (!validation.valid || !validation.value) {
+      onCancelHikariPlayerThumbnailLookup?.(ep.id, true);
+      return;
+    }
+    onLookupHikariPlayerThumbnail?.(ep.id, validation.value);
+  }, [
+    clearHikariLookupTimer,
+    ep.id,
+    onCancelHikariPlayerThumbnailLookup,
+    onLookupHikariPlayerThumbnail,
+  ]);
+
+  useEffect(() => {
+    if (!onRegisterHikariFlush) return;
+    onRegisterHikariFlush(ep.id, flushPendingHikariLookup);
+    return () => {
+      onRegisterHikariFlush(ep.id, null);
+    };
+  }, [ep.id, flushPendingHikariLookup, onRegisterHikariFlush]);
+
   const handleHikariPlayerIdChange = (
     value: string,
     options?: { triggerLookup?: boolean },
   ) => {
+    latestHikariInputRef.current = value;
     const updatedEp = { ...ep, hikariPlayerEpisodeId: value };
     const stillValid = hasEpisodePlayableSource(updatedEp);
     if (stillValid) {
@@ -1529,6 +1593,12 @@ const EpisodeCard = memo(function EpisodeCard({
   );
 
   const handleThumbInputChange = (nextValue: string) => {
+    const classification = classifyThumbnailInput(nextValue);
+    if (classification.kind === "hikari_player_id") {
+      setThumbInputDraft(nextValue);
+    } else {
+      setThumbInputDraft(null);
+    }
     if (onThumbnailChange) {
       onThumbnailChange(seasonId, ep, nextValue);
     } else {
@@ -1545,6 +1615,7 @@ const EpisodeCard = memo(function EpisodeCard({
   };
 
   const handleThumbInputClear = () => {
+    setThumbInputDraft(null);
     clearThumbHikariLookupTimer();
     onCancelThumbnailHikariPlayerLookup?.(ep.id, true);
     if (onThumbnailClear) {
@@ -2212,7 +2283,7 @@ const EpisodeCard = memo(function EpisodeCard({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
               <EpisodeThumbnailPreview
                 key={ep.id}
-                src={displayThumbnail}
+                src={previewThumbnail}
                 episodeNumber={ep.number}
                 immediatePreview={thumbnailOrigin === "hikari-player"}
                 onClear={handleThumbInputClear}

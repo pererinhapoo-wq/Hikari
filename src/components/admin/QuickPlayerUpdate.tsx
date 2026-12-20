@@ -192,18 +192,18 @@ export async function saveQuickPlayerEpisodeUpdate(
     updatedAt: Date.now(),
   };
 
-  deps.upsertAnime(updatedAnime);
-
+  const animeTitle = resolveAnimeDisplayTitle(updatedAnime);
   const persistImpl = deps.persistEpisodeImpl ?? persistEpisode;
   const result = await persistImpl(
     updatedAnime.id,
     targetSeason.number,
     updatedEpisode,
-    updatedAnime,
+    animeTitle,
     { replaceThumbnail: false },
   );
 
   if (result.confirmed) {
+    deps.upsertAnime(updatedAnime);
     await deps.invalidateRoutes?.();
     return {
       ok: true,
@@ -216,6 +216,7 @@ export async function saveQuickPlayerEpisodeUpdate(
   }
 
   if (result.queued) {
+    deps.upsertAnime(updatedAnime);
     const authHint =
       result.errorCategory === "auth"
         ? "Sessão expirada (401/403). Faça login novamente para sincronizar."

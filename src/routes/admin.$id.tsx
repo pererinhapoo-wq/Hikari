@@ -396,6 +396,8 @@ function AdminEditor() {
     Record<string, HikariPlayerThumbStatusEntry>
   >({});
   const latestThumbnailValuesRef = useRef<Record<string, string>>({});
+  const failedThumbCandidateIdsRef = useRef<Record<string, string>>({});
+  const pendingHikariFlushersRef = useRef<Map<string, () => void>>(new Map());
   const thumbInputHikariManagerRef = useRef<HikariPlayerThumbnailManager | null>(null);
 
   const revokeEpisodePreviewUrls = useCallback((epId: string) => {
@@ -855,6 +857,24 @@ function AdminEditor() {
         };
       },
       onStatusChange: (epId, status) => {
+        if (
+          status &&
+          (status.status === "error" ||
+            status.status === "not_found" ||
+            status.status === "no_image")
+        ) {
+          const curRaw = latestThumbnailValuesRef.current[epId];
+          if (curRaw) {
+            const curCls = classifyThumbnailInput(curRaw);
+            if (
+              curCls.kind === "hikari_player_id" &&
+              curCls.id === status.episodeIdRequested
+            ) {
+              failedThumbCandidateIdsRef.current[epId] = status.episodeIdRequested;
+              delete latestThumbnailValuesRef.current[epId];
+            }
+          }
+        }
         setThumbInputHikariStatuses((prev) => {
           const next = { ...prev };
           if (status) {
@@ -865,7 +885,18 @@ function AdminEditor() {
           return next;
         });
       },
-      onApplyPoster: (epId, posterUrl) => {
+      onApplyPoster: (epId, posterUrl, appliedId) => {
+        const curRaw = latestThumbnailValuesRef.current[epId];
+        if (curRaw !== undefined) {
+          const curCls = classifyThumbnailInput(curRaw);
+          if (curCls.kind === "hikari_player_id" && curCls.id !== appliedId) {
+            return;
+          }
+          if (curCls.kind === "hikari_player_id" && curCls.id === appliedId) {
+            delete latestThumbnailValuesRef.current[epId];
+          }
+        }
+        delete failedThumbCandidateIdsRef.current[epId];
         const seasons = formRef.current?.seasons ?? [];
         for (const s of seasons) {
           if (s.episodes.some((e) => e.id === epId)) {
@@ -888,8 +919,20 @@ function AdminEditor() {
     return () => {
       hikariThumbManagerRef.current?.dispose();
       thumbInputHikariManagerRef.current?.dispose();
+      pendingHikariFlushersRef.current.clear();
     };
   }, []);
+
+  const handleRegisterHikariFlush = useCallback(
+    (episodeId: string, flushFn: (() => void) | null) => {
+      if (flushFn) {
+        pendingHikariFlushersRef.current.set(episodeId, flushFn);
+      } else {
+        pendingHikariFlushersRef.current.delete(episodeId);
+      }
+    },
+    [],
+  );
 
   const handleLookupHikariPlayerThumbnail = useCallback(
     (episodeId: string, rawHikariPlayerId: string) => {
@@ -914,6 +957,7 @@ function AdminEditor() {
 
   const handleCancelThumbnailHikariPlayerLookup = useCallback(
     (episodeId: string, clearStatus = true) => {
+      delete failedThumbCandidateIdsRef.current[episodeId];
       thumbInputHikariManagerRef.current?.cancel(episodeId, { clearStatus });
     },
     [],
@@ -1489,6 +1533,7 @@ function AdminEditor() {
     clearedHikariPlayerIdsRef.current = new Set();
     setThumbInputHikariStatuses({});
     latestThumbnailValuesRef.current = {};
+    failedThumbCandidateIdsRef.current = {};
     dirtyEpisodeIdsRef.current = new Set();
     explicitUserDirtyEpisodeIdsRef.current = new Set();
     dirtyMediaRef.current = { cover: false, banner: false };
@@ -1884,6 +1929,11 @@ function AdminEditor() {
     const currentRouteId = idRef.current;
     const currentImportId = importIdRef.current;
 
+    // Executa imediatamente qualquer debounce pendente do campo dedicado hikariPlayerEpisodeId
+    for (const flushFn of Array.from(pendingHikariFlushersRef.current.values())) {
+      flushFn();
+    }
+
     // Aguardar buscas automáticas pendentes de thumbnail no Hikari Player antes de ler o estado final
     const pendingCandidateLookups: Promise<void>[] = [];
     for (const season of initialForm.seasons) {
@@ -1893,6 +1943,7 @@ function AdminEditor() {
           const classification = classifyThumbnailInput(pendingThumbRaw);
           if (
             classification.kind === "hikari_player_id" &&
+            failedThumbCandidateIdsRef.current[ep.id] !== classification.id &&
             thumbInputHikariManagerRef.current
           ) {
             pendingCandidateLookups.push(
@@ -2172,12 +2223,19 @@ function AdminEditor() {
         effectiveAnime.titleEnglish ||
         effectiveAnime.titleNative ||
         "Anime";
+      const availableAnimeIds = new Set(
+        [effectiveAnime.id, currentForm.id, remote?.serverCatalogId].filter(
+          (aid): aid is string => Boolean(aid && aid.trim()),
+        ),
+      );
       const existingOutboxIds = new Set(
         (typeof window !== "undefined" ? readOutbox() : [])
           .filter(
             (op) =>
               op.type === "upsert" &&
-              (op.animeId === effectiveAnime.id || op.animeId === currentForm.id),
+              (availableAnimeIds.has(op.animeId) ||
+                (typeof op.payload?.animeId === "string" &&
+                  availableAnimeIds.has(op.payload.animeId))),
           )
           .map((op) => op.episodeId),
       );
@@ -2255,6 +2313,9 @@ function AdminEditor() {
             resultByPair.set(`${task.seasonId}:${task.episodeId}`, result);
             if (result.confirmed) {
               clearedHikariPlayerIdsRef.current.delete(task.episodeId);
+              if (result.canonicalId) {
+                clearedHikariPlayerIdsRef.current.delete(result.canonicalId);
+              }
               if (result.thumbnail) {
                 sessionUploadedMediaUrlsRef.current.delete(result.thumbnail.trim());
               }
@@ -2270,6 +2331,13 @@ function AdminEditor() {
                 dirtyEpisodeIdsRef.current.delete(result.canonicalId);
                 explicitUserDirtyEpisodeIdsRef.current.delete(result.canonicalId);
               }
+            } else if (
+              result.canonicalId &&
+              result.canonicalId !== task.episodeId &&
+              clearedHikariPlayerIdsRef.current.has(task.episodeId)
+            ) {
+              clearedHikariPlayerIdsRef.current.add(result.canonicalId);
+              clearedHikariPlayerIdsRef.current.delete(task.episodeId);
             }
           }
         });
@@ -2763,7 +2831,13 @@ function AdminEditor() {
         };
       });
       if (currentForm && season) {
-        void persistEpisodeDelete(currentForm.id, season.number, eid, targetEp?.number).then(
+        void persistEpisodeDelete(
+          currentForm.id,
+          season.number,
+          eid,
+          targetEp?.number,
+          targetEp?.audio,
+        ).then(
           (res) => {
             if (res.confirmed) {
               void invalidateRouterRoutes(
@@ -2778,6 +2852,7 @@ function AdminEditor() {
       delete latestHikariIdsRef.current[eid];
       thumbInputHikariManagerRef.current?.cancel(eid, { clearStatus: true });
       delete latestThumbnailValuesRef.current[eid];
+      delete failedThumbCandidateIdsRef.current[eid];
       setEpisodeThumbnailOrigin(eid, undefined);
       setEpisodeThumbnailEditMode(eid, undefined);
     },
@@ -2795,9 +2870,14 @@ function AdminEditor() {
       const classification = classifyThumbnailInput(value);
       if (classification.kind === "hikari_player_id") {
         // Mantém a thumbnail anterior intacta no formulário e IndexedDB enquanto busca a imagem do ID
+        if (failedThumbCandidateIdsRef.current[ep.id] !== classification.id) {
+          delete failedThumbCandidateIdsRef.current[ep.id];
+        }
         latestThumbnailValuesRef.current[ep.id] = value;
         return;
       }
+      delete failedThumbCandidateIdsRef.current[ep.id];
+      delete latestThumbnailValuesRef.current[ep.id];
       const prevThumb = ep.thumbnail?.trim();
       if (prevThumb && prevThumb !== value.trim()) {
         releaseUnsavedSessionMediaUrl(prevThumb);
@@ -2819,6 +2899,8 @@ function AdminEditor() {
       if (ep.thumbnail) {
         releaseUnsavedSessionMediaUrl(ep.thumbnail);
       }
+      delete latestThumbnailValuesRef.current[ep.id];
+      delete failedThumbCandidateIdsRef.current[ep.id];
       thumbInputHikariManagerRef.current?.cancel(ep.id, { clearStatus: true });
       patchEpisode(sid, ep.id, { thumbnail: "" });
       setEpisodeThumbnailEditMode(ep.id, "cleared");
@@ -2869,13 +2951,20 @@ function AdminEditor() {
   );
 
   const currentAnimeId = form?.id ?? "";
-  const animeOutboxOps = useMemo(
-    () =>
-      currentAnimeId
-        ? outboxOps.filter((o) => o.animeId === currentAnimeId)
-        : [],
-    [outboxOps, currentAnimeId],
-  );
+  const currentServerCatalogId = remote?.serverCatalogId ?? "";
+  const animeOutboxOps = useMemo(() => {
+    const ids = new Set(
+      [currentAnimeId, currentServerCatalogId].filter(
+        (aid): aid is string => Boolean(aid && aid.trim()),
+      ),
+    );
+    if (ids.size === 0) return [];
+    return outboxOps.filter(
+      (o) =>
+        ids.has(o.animeId) ||
+        (typeof o.payload?.animeId === "string" && ids.has(o.payload.animeId)),
+    );
+  }, [outboxOps, currentAnimeId, currentServerCatalogId]);
 
   const canDelete = useMemo(
     () =>
@@ -3178,6 +3267,7 @@ function AdminEditor() {
           hikariThumbStatuses={hikariThumbStatuses}
           onLookupHikariPlayerThumbnail={handleLookupHikariPlayerThumbnail}
           onCancelHikariPlayerThumbnailLookup={handleCancelHikariPlayerThumbnailLookup}
+          onRegisterHikariFlush={handleRegisterHikariFlush}
           thumbInputHikariStatuses={thumbInputHikariStatuses}
           onLookupThumbnailHikariPlayer={handleLookupThumbnailHikariPlayer}
           onCancelThumbnailHikariPlayerLookup={handleCancelThumbnailHikariPlayerLookup}

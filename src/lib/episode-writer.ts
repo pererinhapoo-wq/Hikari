@@ -284,11 +284,13 @@ export interface OutboxOperation {
   animeId: string;
   seasonNumber: number;
   episodeNumber?: number;
+  audio?: EpisodeAudio | null;
   payload?: EpisodePayload;
   createdAt: number;
   attempts: number;
   lastAttemptAt?: number;
   lastError?: string;
+  errorCategory?: EpisodeSyncErrorCategory;
   status?: "pending" | "conflict";
 }
 
@@ -298,6 +300,7 @@ export interface OutboxOperationInput {
   animeId: string;
   seasonNumber: number;
   episodeNumber?: number;
+  audio?: EpisodeAudio | null;
   payload?: EpisodePayload;
 }
 
@@ -969,6 +972,47 @@ export function reconcileLocalEpisode(
   }
 }
 
+function getOutboxAudioBucket(audio?: unknown): "sub" | "dub" {
+  return normalizeEpisodeAudio(audio) === "dub" ? "dub" : "sub";
+}
+
+function doesOutboxOpMatchAnime(
+  op: OutboxOperation,
+  animeIds: string | Iterable<string>,
+): boolean {
+  const idSet =
+    typeof animeIds === "string"
+      ? new Set([animeIds])
+      : new Set(Array.from(animeIds).filter(Boolean));
+  if (idSet.size === 0) return false;
+  if (idSet.has(op.animeId)) return true;
+  if (typeof op.payload?.animeId === "string" && idSet.has(op.payload.animeId)) {
+    return true;
+  }
+  return false;
+}
+
+function doesOutboxOpMatchSlot(
+  op: OutboxOperation,
+  seasonNumber: number | undefined,
+  episodeNumber: number | undefined,
+  audio?: unknown,
+): boolean {
+  if (
+    seasonNumber === undefined ||
+    episodeNumber === undefined ||
+    op.seasonNumber !== seasonNumber ||
+    op.episodeNumber !== episodeNumber
+  ) {
+    return false;
+  }
+  const opAudioRaw = op.audio ?? op.payload?.audio;
+  // Compatibilidade com registros antigos sem campo de áudio:
+  // trata ausência de áudio como "sub" (padrão), sem nunca colidir com "dub".
+  if (!opAudioRaw && !audio) return true;
+  return getOutboxAudioBucket(opAudioRaw) === getOutboxAudioBucket(audio);
+}
+
 /**
  * Enfileira uma operação no Outbox com coalescência inteligente por episódio e slot.
  * Se a fila atingir o limite de 40 operações, não descarta silenciosamente as anteriores:
@@ -976,15 +1020,27 @@ export function reconcileLocalEpisode(
  */
 export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
   const currentOps = readOutbox();
+  const inputAudioRaw = input.audio ?? input.payload?.audio;
+  const normalizedInputAudio =
+    inputAudioRaw !== undefined && inputAudioRaw !== null
+      ? normalizeEpisodeAudio(inputAudioRaw)
+      : undefined;
+  const animeIdCandidates = [
+    input.animeId,
+    ...(input.payload?.animeId ? [input.payload.animeId] : []),
+  ];
 
-  // Coalescência: busca operação pendente existente para o mesmo episódio ou mesmo slot
+  // Coalescência: busca operação pendente existente para o mesmo anime/episódio ou mesmo slot (temporada, número e áudio)
   const existingIdx = currentOps.findIndex(
     (op) =>
-      op.animeId === input.animeId &&
+      doesOutboxOpMatchAnime(op, animeIdCandidates) &&
       (op.episodeId === input.episodeId ||
-        (input.episodeNumber !== undefined &&
-          op.seasonNumber === input.seasonNumber &&
-          op.episodeNumber === input.episodeNumber)),
+        doesOutboxOpMatchSlot(
+          op,
+          input.seasonNumber,
+          input.episodeNumber,
+          normalizedInputAudio,
+        )),
   );
 
   // Se a fila estiver cheia e for uma nova operação independente, não descarta as pendências
@@ -1005,17 +1061,22 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
 
   if (existingIdx !== -1) {
     const existing = currentOps[existingIdx];
+    const preservedAudio =
+      normalizedInputAudio !== undefined ? normalizedInputAudio : existing.audio;
 
     // Se existia upsert e agora é delete: substitui por delete
     if (existing.type === "upsert" && input.type === "delete") {
       operation = {
         ...existing,
         type: "delete",
+        animeId: input.animeId,
+        audio: preservedAudio,
         payload: undefined,
         createdAt: now,
         attempts: 0,
         status: "pending",
         lastError: undefined,
+        errorCategory: undefined,
       };
       currentOps[existingIdx] = operation;
     }
@@ -1023,26 +1084,32 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
     else if (existing.type === "upsert" && input.type === "upsert") {
       operation = {
         ...existing,
+        animeId: input.animeId,
         episodeId: input.episodeId,
+        audio: preservedAudio,
         payload: input.payload,
         createdAt: now,
         attempts: 0,
         status: "pending",
         lastError: undefined,
+        errorCategory: undefined,
       };
       currentOps[existingIdx] = operation;
     }
-    // Se era delete e agora é upsert: preserva ordem e substitui por upsert atualizado
+    // Se era delete e agora é upsert (ou delete repetido): preserva ordem e evita duplicação
     else {
       operation = {
         ...existing,
         type: input.type,
+        animeId: input.animeId,
         episodeId: input.episodeId,
+        audio: preservedAudio,
         payload: input.payload,
         createdAt: now,
         attempts: 0,
         status: "pending",
         lastError: undefined,
+        errorCategory: undefined,
       };
       currentOps[existingIdx] = operation;
     }
@@ -1055,6 +1122,7 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
       animeId: input.animeId,
       seasonNumber: input.seasonNumber,
       episodeNumber: input.episodeNumber,
+      ...(normalizedInputAudio !== undefined ? { audio: normalizedInputAudio } : {}),
       payload: input.payload,
       createdAt: now,
       attempts: 0,
@@ -1767,6 +1835,8 @@ export async function flushOutbox(options?: {
               (o.status !== "conflict" || Boolean(options?.forceConflicts))
                 ? {
                     ...o,
+                    status: "pending",
+                    errorCategory: "auth",
                     lastError: classified.message,
                     lastAttemptAt: Date.now(),
                   }
@@ -1792,6 +1862,7 @@ export async function flushOutbox(options?: {
                   ...o,
                   attempts: (o.attempts || 0) + 1,
                   status: isConflictOrValidation ? "conflict" : "pending",
+                  errorCategory: classified.category,
                   lastError: classified.message,
                   lastAttemptAt: Date.now(),
                 }
@@ -1920,7 +1991,7 @@ export async function flushOutbox(options?: {
             (o) =>
               o.id !== op.id &&
               !(
-                o.animeId === op.animeId &&
+                doesOutboxOpMatchAnime(o, op.animeId) &&
                 (o.episodeId === op.episodeId || o.episodeId === canonicalId) &&
                 o.createdAt <= op.createdAt
               ),
@@ -1931,7 +2002,7 @@ export async function flushOutbox(options?: {
         continue;
       }
 
-      // 2. Erros de autorização (401 ou 403): interrompe o flush imediatamente preservando a fila
+      // 2. Erros de autorização (401 ou 403): interrompe o flush preservando a operação como pendente recuperável
       if (res && (res.status === 401 || res.status === 403)) {
         const authErr = await parseHttpErrorResponse(
           res,
@@ -1940,7 +2011,13 @@ export async function flushOutbox(options?: {
         mutateOutbox((current) =>
           current.map((o) =>
             o.id === op.id
-              ? { ...o, lastError: authErr.message, lastAttemptAt: Date.now() }
+              ? {
+                  ...o,
+                  status: "pending",
+                  errorCategory: "auth",
+                  lastError: authErr.message,
+                  lastAttemptAt: Date.now(),
+                }
               : o,
           ),
         );
@@ -1962,7 +2039,12 @@ export async function flushOutbox(options?: {
         mutateOutbox((current) =>
           current.map((o) =>
             o.id === op.id
-              ? { ...o, lastError: rateErr.message, lastAttemptAt: Date.now() }
+              ? {
+                  ...o,
+                  errorCategory: "rate_limit",
+                  lastError: rateErr.message,
+                  lastAttemptAt: Date.now(),
+                }
               : o,
           ),
         );
@@ -1995,6 +2077,7 @@ export async function flushOutbox(options?: {
                   ...o,
                   attempts: (o.attempts || 0) + 1,
                   status: "conflict",
+                  errorCategory: conflictErr.category,
                   lastError: conflictErr.message,
                   lastAttemptAt: Date.now(),
                 }
@@ -2158,10 +2241,9 @@ export async function persistEpisode(
       const currentOps = readOutbox();
       const existingSlotOp = currentOps.find(
         (o) =>
-          o.animeId === animeId &&
+          doesOutboxOpMatchAnime(o, animeId) &&
           o.type === "upsert" &&
-          o.seasonNumber === seasonNumber &&
-          o.episodeNumber === episode.number,
+          doesOutboxOpMatchSlot(o, seasonNumber, episode.number, episode.audio),
       );
 
       const usedIds = new Set<string>();
@@ -2277,6 +2359,8 @@ export async function persistEpisode(
       "Falha ao consolidar cadastro do anime no servidor.",
     );
 
+    const normalizedEpisodeAudio =
+      episode.audio !== undefined ? normalizeEpisodeAudio(episode.audio) : undefined;
     if (classified.category === "auth") {
       const authOp = enqueue({
         type: "upsert",
@@ -2284,18 +2368,20 @@ export async function persistEpisode(
         animeId,
         seasonNumber,
         episodeNumber: episode.number,
+        ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
         payload: basePayload,
       });
       mutateOutbox((ops) =>
         ops.map((o) =>
           (authOp && o.id === authOp.id) ||
-          (o.animeId === animeId &&
+          (doesOutboxOpMatchAnime(o, animeId) &&
             (o.episodeId === effectiveEpisodeId ||
               o.episodeId === episode.id ||
-              (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number)))
+              doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio)))
             ? {
                 ...o,
-                status: "conflict",
+                status: "pending",
+                errorCategory: "auth",
                 lastError: classified.message,
                 lastAttemptAt: Date.now(),
               }
@@ -2307,7 +2393,7 @@ export async function persistEpisode(
         queued: Boolean(authOp),
         canonicalId:
           effectiveEpisodeId !== episode.id ? effectiveEpisodeId : undefined,
-        status: "conflict",
+        status: authOp ? "pending" : "conflict",
         errorStatus: classified.status,
         errorCategory: "auth",
         error: classified.message,
@@ -2323,6 +2409,7 @@ export async function persistEpisode(
       animeId,
       seasonNumber,
       episodeNumber: episode.number,
+      ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
       payload: basePayload,
     });
 
@@ -2346,6 +2433,7 @@ export async function persistEpisode(
           ? {
               ...o,
               status: isConflictOrValidation ? "conflict" : "pending",
+              errorCategory: classified.category,
               lastError: classified.message,
               attempts: Math.max(1, o.attempts || 0),
               lastAttemptAt: Date.now(),
@@ -2519,16 +2607,19 @@ export async function persistEpisode(
         }
       }
 
-      // Limpa qualquer pendência deste episódio no Outbox (pelo ID original ou canônico do anime e episódio)
+      // Limpa apenas a pendência correspondente ao anime/episódio/áudio confirmado no Outbox
+      const targetAnimeIds = [animeId, effectiveAnimeId];
+      const targetEpisodeAudio =
+        episode.audio !== undefined ? normalizeEpisodeAudio(episode.audio) : undefined;
       mutateOutbox((currentOps) =>
         currentOps.filter(
           (o) =>
             !(
-              (o.animeId === animeId || o.animeId === effectiveAnimeId) &&
+              doesOutboxOpMatchAnime(o, targetAnimeIds) &&
               (o.episodeId === episode.id ||
                 o.episodeId === effectiveEpisodeId ||
                 o.episodeId === canonicalId ||
-                (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+                doesOutboxOpMatchSlot(o, seasonNumber, episode.number, targetEpisodeAudio))
             ),
         ),
       );
@@ -2552,6 +2643,10 @@ export async function persistEpisode(
       };
     }
 
+    const normalizedEpisodeAudio =
+      episode.audio !== undefined ? normalizeEpisodeAudio(episode.audio) : undefined;
+    const targetAnimeIds = [animeId, effectiveAnimeId];
+
     if (res.status === 401 || res.status === 403) {
       const authErr = await parseHttpErrorResponse(
         res,
@@ -2562,10 +2657,10 @@ export async function persistEpisode(
           ops.filter(
             (o) =>
               !(
-                o.animeId === animeId &&
+                doesOutboxOpMatchAnime(o, animeId) &&
                 (o.episodeId === effectiveEpisodeId ||
                   o.episodeId === episode.id ||
-                  (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+                  doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio))
               ),
           ),
         );
@@ -2576,18 +2671,20 @@ export async function persistEpisode(
         animeId: effectiveAnimeId,
         seasonNumber,
         episodeNumber: episode.number,
+        ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
         payload,
       });
       mutateOutbox((ops) =>
         ops.map((o) =>
           (authOp && o.id === authOp.id) ||
-          ((o.animeId === animeId || o.animeId === effectiveAnimeId) &&
+          (doesOutboxOpMatchAnime(o, targetAnimeIds) &&
             (o.episodeId === effectiveEpisodeId ||
               o.episodeId === episode.id ||
-              (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number)))
+              doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio)))
             ? {
                 ...o,
-                status: "conflict",
+                status: "pending",
+                errorCategory: "auth",
                 lastError: authErr.message,
                 lastAttemptAt: Date.now(),
               }
@@ -2599,7 +2696,7 @@ export async function persistEpisode(
         queued: Boolean(authOp),
         canonicalId:
           effectiveEpisodeId !== episode.id ? effectiveEpisodeId : undefined,
-        status: "conflict",
+        status: authOp ? "pending" : "conflict",
         errorStatus: res.status,
         errorCategory: "auth",
         error: authErr.message,
@@ -2623,10 +2720,10 @@ export async function persistEpisode(
           ops.filter(
             (o) =>
               !(
-                o.animeId === animeId &&
+                doesOutboxOpMatchAnime(o, animeId) &&
                 (o.episodeId === effectiveEpisodeId ||
                   o.episodeId === episode.id ||
-                  (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+                  doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio))
               ),
           ),
         );
@@ -2638,6 +2735,7 @@ export async function persistEpisode(
         animeId: effectiveAnimeId,
         seasonNumber,
         episodeNumber: episode.number,
+        ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
         payload,
       });
 
@@ -2648,6 +2746,7 @@ export async function persistEpisode(
               ? {
                   ...o,
                   status: "conflict",
+                  errorCategory: conflictErr.category,
                   lastError: conflictErr.message,
                   attempts: 1,
                   lastAttemptAt: Date.now(),
@@ -2680,10 +2779,10 @@ export async function persistEpisode(
         ops.filter(
           (o) =>
             !(
-              o.animeId === animeId &&
+              doesOutboxOpMatchAnime(o, animeId) &&
               (o.episodeId === effectiveEpisodeId ||
                 o.episodeId === episode.id ||
-                (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+                doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio))
             ),
         ),
       );
@@ -2695,6 +2794,7 @@ export async function persistEpisode(
       animeId: effectiveAnimeId,
       seasonNumber,
       episodeNumber: episode.number,
+      ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
       payload,
     });
 
@@ -2718,6 +2818,7 @@ export async function persistEpisode(
           ? {
               ...o,
               status: "pending",
+              errorCategory: transientErr.category,
               lastError: transientErr.message,
               attempts: 1,
               lastAttemptAt: Date.now(),
@@ -2742,16 +2843,18 @@ export async function persistEpisode(
       err,
       "Conexão de rede indisponível. Episódio preservado na fila local para envio automático.",
     );
+    const normalizedEpisodeAudio =
+      episode.audio !== undefined ? normalizeEpisodeAudio(episode.audio) : undefined;
 
     if (effectiveAnimeId !== animeId) {
       mutateOutbox((ops) =>
         ops.filter(
           (o) =>
             !(
-              o.animeId === animeId &&
+              doesOutboxOpMatchAnime(o, animeId) &&
               (o.episodeId === effectiveEpisodeId ||
                 o.episodeId === episode.id ||
-                (o.seasonNumber === seasonNumber && o.episodeNumber === episode.number))
+                doesOutboxOpMatchSlot(o, seasonNumber, episode.number, normalizedEpisodeAudio))
             ),
         ),
       );
@@ -2763,6 +2866,7 @@ export async function persistEpisode(
       animeId: effectiveAnimeId,
       seasonNumber,
       episodeNumber: episode.number,
+      ...(normalizedEpisodeAudio !== undefined ? { audio: normalizedEpisodeAudio } : {}),
       payload,
     });
 
@@ -2786,6 +2890,7 @@ export async function persistEpisode(
           ? {
               ...o,
               status: "pending",
+              errorCategory: "network",
               lastError: netErr.message,
               attempts: 1,
               lastAttemptAt: Date.now(),
@@ -2818,9 +2923,18 @@ export async function persistEpisodeDelete(
   seasonNumber: number,
   episodeId: string,
   episodeNumber?: number,
-): Promise<{ confirmed: boolean; queued: boolean; error?: string }> {
+  audio?: EpisodeAudio | null,
+): Promise<{
+  confirmed: boolean;
+  queued: boolean;
+  status?: "synced" | "pending" | "conflict";
+  errorCategory?: EpisodeSyncErrorCategory;
+  error?: string;
+}> {
   // Registra tombstone imediatamente para proteger a experiência local e offline com escopo de anime e slot
   addTombstone(episodeId, { animeId, seasonNumber, episodeNumber });
+  const normalizedAudio =
+    audio !== undefined ? normalizeEpisodeAudio(audio) : undefined;
 
   try {
     const res = await fetch("/api/admin/catalog-episode", {
@@ -2834,58 +2948,159 @@ export async function persistEpisodeDelete(
     });
 
     if (res.ok) {
-      return { confirmed: true, queued: false };
+      return { confirmed: true, queued: false, status: "synced" };
     }
 
     if (res.status === 401 || res.status === 403) {
-      let errMsg = "Acesso negado: privilégios de administrador necessários.";
-      try {
-        const j = await res.json();
-        if (j?.error) errMsg = j.error;
-      } catch {
-        // ignore
+      const authErr = await parseHttpErrorResponse(
+        res,
+        "Acesso negado: privilégios de administrador necessários.",
+      );
+      const op = enqueue({
+        type: "delete",
+        episodeId,
+        animeId,
+        seasonNumber,
+        episodeNumber,
+        ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
+      });
+      if (op) {
+        mutateOutbox((ops) =>
+          ops.map((o) =>
+            o.id === op.id
+              ? {
+                  ...o,
+                  status: "pending",
+                  errorCategory: "auth",
+                  lastError: authErr.message,
+                  lastAttemptAt: Date.now(),
+                }
+              : o,
+          ),
+        );
       }
-      return { confirmed: false, queued: false, error: errMsg };
+      return {
+        confirmed: false,
+        queued: Boolean(op),
+        status: op ? "pending" : "conflict",
+        errorCategory: "auth",
+        error: authErr.message,
+      };
     }
 
-    // Erros 5xx ou 400/409: enfileira no Outbox
+    // Erros de validação ou conflito real (400, 404, 409, 422): não reenviar automaticamente
+    if (
+      res.status === 400 ||
+      res.status === 404 ||
+      res.status === 409 ||
+      res.status === 422
+    ) {
+      const conflictErr = await parseHttpErrorResponse(
+        res,
+        `Erro ao excluir episódio (HTTP ${res.status}).`,
+      );
+      const op = enqueue({
+        type: "delete",
+        episodeId,
+        animeId,
+        seasonNumber,
+        episodeNumber,
+        ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
+      });
+      if (op) {
+        mutateOutbox((ops) =>
+          ops.map((o) =>
+            o.id === op.id
+              ? {
+                  ...o,
+                  status: "conflict",
+                  errorCategory: conflictErr.category,
+                  lastError: conflictErr.message,
+                  attempts: 1,
+                  lastAttemptAt: Date.now(),
+                }
+              : o,
+          ),
+        );
+      }
+      return {
+        confirmed: false,
+        queued: Boolean(op),
+        status: "conflict",
+        errorCategory: conflictErr.category,
+        error: conflictErr.message,
+      };
+    }
+
+    // Erros 429 ou 5xx: enfileira como pendente recuperável no Outbox
+    const transientErr = await parseHttpErrorResponse(
+      res,
+      `Servidor temporariamente indisponível (${res.status}). Exclusão mantida na fila.`,
+    );
     const op = enqueue({
       type: "delete",
       episodeId,
       animeId,
       seasonNumber,
       episodeNumber,
+      ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
     });
 
     if (!op) {
       return {
         confirmed: false,
         queued: false,
+        status: "conflict",
+        errorCategory: transientErr.category,
         error:
           "Fila de sincronização cheia (40 operações). Conecte-se para sincronizar antes de adicionar novas alterações.",
       };
     }
 
-    return { confirmed: false, queued: true };
+    mutateOutbox((ops) =>
+      ops.map((o) =>
+        o.id === op.id
+          ? {
+              ...o,
+              status: "pending",
+              errorCategory: transientErr.category,
+              lastError: transientErr.message,
+              lastAttemptAt: Date.now(),
+            }
+          : o,
+      ),
+    );
+
+    return {
+      confirmed: false,
+      queued: true,
+      status: "pending",
+      errorCategory: transientErr.category,
+      error: transientErr.message,
+    };
   } catch {
-    // Falha de rede: enfileira no Outbox
+    // Falha de rede: enfileira no Outbox preservando número do episódio e áudio
     const op = enqueue({
       type: "delete",
       episodeId,
       animeId,
       seasonNumber,
+      episodeNumber,
+      ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
     });
 
     if (!op) {
       return {
         confirmed: false,
         queued: false,
+        status: "conflict",
+        errorCategory: "network",
         error:
           "Fila de sincronização cheia (40 operações). Conecte-se para sincronizar antes de adicionar novas alterações.",
       };
     }
 
-    return { confirmed: false, queued: true };
+    return { confirmed: false, queued: true, status: "pending", errorCategory: "network" };
   }
 }
 
