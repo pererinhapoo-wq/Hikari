@@ -817,7 +817,6 @@ export function buildAdminCatalogAnimeSavePayload(
     year: effectiveAnime.year,
     trailerId: effectiveAnime.trailerId,
     hidden: effectiveAnime.hidden,
-    showInRecent: effectiveAnime.showInRecent ?? true,
     anilistId: effectiveAnime.anilistId,
     malId: effectiveAnime.malId,
     kitsuId: effectiveAnime.kitsuId,
@@ -827,7 +826,7 @@ export function buildAdminCatalogAnimeSavePayload(
     ...(effectiveAnime.duplicateOfId !== undefined
       ? { duplicateOfId: effectiveAnime.duplicateOfId ?? null }
       : {}),
-    ...(effectiveAnime.showInRecent !== undefined
+    ...(typeof effectiveAnime.showInRecent === "boolean"
       ? { showInRecent: effectiveAnime.showInRecent }
       : {}),
     ...(shouldSendBadges
@@ -1043,6 +1042,29 @@ export function resolveAdminAnimeWithRemote(
       remote.catalogUpdatedAt &&
       remote.catalogUpdatedAt > (storedMatch.updatedAt ?? 0),
   );
+  const hasUnsyncedLocalEdit = Boolean(
+    !isCrossAnimeRemote &&
+      (storedMatch.syncedAt ?? 0) > 0 &&
+      (storedMatch.updatedAt ?? 0) > (storedMatch.syncedAt ?? 0),
+  );
+  const resolvedShowInRecent: boolean | undefined = (() => {
+    const localVal =
+      typeof storedMatch.showInRecent === "boolean"
+        ? storedMatch.showInRecent
+        : undefined;
+    if (isCrossAnimeRemote) {
+      return localVal;
+    }
+    const remoteVal =
+      typeof remote.showInRecent === "boolean" ? remote.showInRecent : undefined;
+    if (remoteVal === undefined) {
+      return localVal;
+    }
+    if (localVal === undefined || remoteIsNewer || !hasUnsyncedLocalEdit) {
+      return remoteVal;
+    }
+    return localVal;
+  })();
 
   const mergedSeasons = mergeSeasonsWithRemoteForAdmin(
     storedMatch.seasons,
@@ -1053,7 +1075,7 @@ export function resolveAdminAnimeWithRemote(
     },
   );
 
-  return {
+  const resolved: LocalAnime = {
     ...storedMatch,
     serverCatalogId: isCrossAnimeRemote
       ? storedMatch.serverCatalogId || undefined
@@ -1090,6 +1112,9 @@ export function resolveAdminAnimeWithRemote(
       normalizeCountryOfOrigin(remote.countryOfOrigin) ??
       null,
     duplicateOfId: storedMatch.duplicateOfId ?? remote.duplicateOfId ?? null,
+    ...(typeof resolvedShowInRecent === "boolean"
+      ? { showInRecent: resolvedShowInRecent }
+      : {}),
     trailerId: storedMatch.trailerId ?? remote.trailerId,
     seasons: mergedSeasons.length > 0 ? mergedSeasons : storedMatch.seasons,
     updatedAt:
@@ -1101,6 +1126,10 @@ export function resolveAdminAnimeWithRemote(
         ? remote.catalogUpdatedAt
         : storedMatch.syncedAt,
   };
+  if (typeof resolvedShowInRecent !== "boolean") {
+    delete resolved.showInRecent;
+  }
+  return resolved;
 }
 
 export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime[]): Anime | null {

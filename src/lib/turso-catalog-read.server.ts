@@ -143,6 +143,7 @@ type RawTursoAnimeRow = {
   title_norm: unknown;
   search_blob: unknown;
   hidden: unknown;
+  show_in_recent?: unknown;
   score: unknown;
   popularity: unknown;
   trending: unknown;
@@ -243,6 +244,7 @@ const TURSO_PUBLIC_ANIME_COLUMNS = `
   a."title_norm",
   a."search_blob",
   a."hidden",
+  a."show_in_recent",
   a."score",
   a."popularity",
   a."trending",
@@ -276,6 +278,7 @@ const TURSO_TRENDING_ANIME_COLUMNS = `
   NULL AS "title_norm",
   NULL AS "search_blob",
   a."hidden",
+  NULL AS "show_in_recent",
   a."score",
   a."popularity",
   a."trending",
@@ -309,6 +312,7 @@ const TURSO_HERO_ANIME_COLUMNS = `
   NULL AS "title_norm",
   NULL AS "search_blob",
   a."hidden",
+  NULL AS "show_in_recent",
   a."score",
   a."popularity",
   a."trending",
@@ -387,6 +391,18 @@ function toBool(val: unknown): boolean {
     return val.trim().toLowerCase() === "true";
   }
   return false;
+}
+
+function toOptionalBool(val: unknown): boolean | undefined {
+  if (typeof val === "boolean") return val;
+  if (val === 1 || val === "1") return true;
+  if (val === 0 || val === "0") return false;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (normalized === "true" || normalized === "t") return true;
+    if (normalized === "false" || normalized === "f") return false;
+  }
+  return undefined;
 }
 
 function toNullableString(val: unknown): string | null {
@@ -1173,6 +1189,7 @@ function mapRawAnimeRowToDbCatalogRow(
 ): DbCatalogAnimeRow {
   const origin = normalizeCountryOfOrigin(toNullableString(row.country_of_origin));
   const duplicate = toNullableString(row.duplicate_of_id);
+  const showInRecent = toOptionalBool(row.show_in_recent);
   return {
     id: toStringOrEmpty(row.id),
     title: toStringOrEmpty(row.title),
@@ -1193,6 +1210,7 @@ function mapRawAnimeRowToDbCatalogRow(
     genres: parseJsonStringArray(row.genres),
     trailerId: toNullableString(row.trailerId),
     hidden: toBool(row.hidden),
+    ...(typeof showInRecent === "boolean" ? { showInRecent } : {}),
     score: toNullableInt(row.score),
     updatedAt: toNullableString(row.updatedAt),
     countryOfOrigin: origin,
@@ -1231,6 +1249,7 @@ function mapRawAnimeRowToSlim(
 
   const updatedAtMs = toTimestampMs(row.updatedAt);
   const createdAtMs = toTimestampMs(row.createdAt);
+  const showInRecent = toOptionalBool(row.show_in_recent);
 
   return {
     id,
@@ -1258,6 +1277,7 @@ function mapRawAnimeRowToSlim(
     serverCatalogId: id,
     hasEpisode: flags.hasEpisode,
     isDubbed: flags.hasEpisode ? flags.isDubbed : false,
+    ...(typeof showInRecent === "boolean" ? { showInRecent } : {}),
     countryOfOrigin: normalizeCountryOfOrigin(toNullableString(row.country_of_origin)),
     duplicateOfId: toNullableString(row.duplicate_of_id),
   };

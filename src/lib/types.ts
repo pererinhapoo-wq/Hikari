@@ -558,7 +558,13 @@ export function animeToLocal(
     !anime.bannerExplicitlyEdited &&
     existing?.bannerExplicitlyEdited === true &&
     Boolean(existing.banner?.trim());
-  return {
+  const resolvedShowInRecent =
+    typeof anime.showInRecent === "boolean"
+      ? anime.showInRecent
+      : typeof existing?.showInRecent === "boolean"
+        ? existing.showInRecent
+        : undefined;
+  const merged: LocalAnime = {
     ...existing,
     ...anime,
     cover: preserveExistingCustomCover ? existing!.cover : anime.cover,
@@ -570,6 +576,9 @@ export function animeToLocal(
     titleEnglish: titles?.english ?? existing?.titleEnglish ?? "",
     titleNative: titles?.native ?? existing?.titleNative ?? "",
     hidden: Boolean(anime.hidden ?? existing?.hidden ?? false),
+    ...(typeof resolvedShowInRecent === "boolean"
+      ? { showInRecent: resolvedShowInRecent }
+      : {}),
     seasons: Array.isArray(maybeAnime.seasons)
       ? maybeAnime.seasons
       : Array.isArray(existing?.seasons)
@@ -582,4 +591,8 @@ export function animeToLocal(
         ? (anime as Partial<LocalAnime>).createdAt
         : existing?.createdAt ?? now,
   };
+  if (typeof resolvedShowInRecent !== "boolean") {
+    delete merged.showInRecent;
+  }
+  return merged;
 }

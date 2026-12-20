@@ -49,6 +49,9 @@ export function slimSnapshot(anime: SlimAnime): SlimAnime {
     source: "cache",
     ...(typeof anime.hasEpisode === "boolean" ? { hasEpisode: anime.hasEpisode } : {}),
     ...(typeof anime.isDubbed === "boolean" ? { isDubbed: anime.isDubbed } : {}),
+    ...(typeof anime.showInRecent === "boolean"
+      ? { showInRecent: anime.showInRecent }
+      : {}),
     ...(anime.countryOfOrigin ? { countryOfOrigin: anime.countryOfOrigin } : {}),
     ...(anime.duplicateOfId ? { duplicateOfId: anime.duplicateOfId } : {}),
   };
@@ -1242,7 +1245,13 @@ function mergeLocalAnimePreservingMediaFlags(
   prev: LocalAnime,
   incoming: LocalAnime,
 ): LocalAnime {
-  return {
+  const resolvedShowInRecent =
+    typeof incoming.showInRecent === "boolean"
+      ? incoming.showInRecent
+      : typeof prev.showInRecent === "boolean"
+        ? prev.showInRecent
+        : undefined;
+  const merged: LocalAnime = {
     ...prev,
     ...incoming,
     id: prev.id,
@@ -1254,7 +1263,14 @@ function mergeLocalAnimePreservingMediaFlags(
       typeof incoming.bannerExplicitlyEdited === "boolean"
         ? incoming.bannerExplicitlyEdited
         : prev.bannerExplicitlyEdited,
+    ...(typeof resolvedShowInRecent === "boolean"
+      ? { showInRecent: resolvedShowInRecent }
+      : {}),
   };
+  if (typeof resolvedShowInRecent !== "boolean") {
+    delete merged.showInRecent;
+  }
+  return merged;
 }
 
 export type OverlaySlimOptions<T> = {

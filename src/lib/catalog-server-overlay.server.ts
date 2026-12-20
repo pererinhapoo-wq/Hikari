@@ -93,6 +93,8 @@ export interface DbCatalogAnimeRow {
   genres: string[] | null;
   trailerId: string | null;
   hidden: boolean;
+  showInRecent?: boolean;
+  show_in_recent?: boolean | number | string | null;
   score: number | null;
   updatedAt: string | Date | null;
   countryOfOrigin?: string | null;
@@ -102,6 +104,18 @@ export interface DbCatalogAnimeRow {
   hasEpisode?: boolean;
   hasDubbedEpisode?: boolean;
   is_dubbed?: boolean;
+}
+
+export function parseOptionalBoolean(val: unknown): boolean | undefined {
+  if (typeof val === "boolean") return val;
+  if (val === 1 || val === "1") return true;
+  if (val === 0 || val === "0") return false;
+  if (typeof val === "string") {
+    const normalized = val.trim().toLowerCase();
+    if (normalized === "true" || normalized === "t") return true;
+    if (normalized === "false" || normalized === "f") return false;
+  }
+  return undefined;
 }
 
 export function toTimestampMs(val: unknown): number {
@@ -417,7 +431,10 @@ export async function loadCatalogIndex(options?: {
 
       const queryNeonCatalogIndexRows = async () => {
         const sql = await getSql();
-        const buildCatalogIndexQuery = (includeOriginCols: boolean) => `SELECT
+        const buildCatalogIndexQuery = (
+          includeOriginCols: boolean,
+          includeShowInRecent: boolean,
+        ) => `SELECT
              a."id",
              a."title",
              a."anilistId",
@@ -437,6 +454,11 @@ export async function loadCatalogIndex(options?: {
              a."genres",
              a."trailerId",
              a."hidden",
+             ${
+               includeShowInRecent
+                 ? `a."show_in_recent" AS "showInRecent",`
+                 : `NULL::boolean AS "showInRecent",`
+             }
              a."score",
              a."updatedAt",
              ${
@@ -467,10 +489,24 @@ export async function loadCatalogIndex(options?: {
             ORDER BY a."updatedAt" DESC;`;
 
         try {
-          return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true));
+          return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(true, true));
         } catch (err: unknown) {
           if ((err as { code?: string } | null)?.code === "42703") {
-            return await sql.query<DbCatalogAnimeRow>(buildCatalogIndexQuery(false));
+            const msg = err instanceof Error ? err.message.toLowerCase() : "";
+            try {
+              return await sql.query<DbCatalogAnimeRow>(
+                msg.includes("show_in_recent")
+                  ? buildCatalogIndexQuery(true, false)
+                  : buildCatalogIndexQuery(false, true),
+              );
+            } catch (err2: unknown) {
+              if ((err2 as { code?: string } | null)?.code === "42703") {
+                return await sql.query<DbCatalogAnimeRow>(
+                  buildCatalogIndexQuery(false, false),
+                );
+              }
+              throw err2;
+            }
           }
           throw err;
         }
@@ -910,6 +946,9 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
     row.duplicateOfId !== undefined || row.duplicate_of_id !== undefined
       ? (row.duplicateOfId ?? row.duplicate_of_id ?? null)
       : item.duplicateOfId;
+  const resolvedShowInRecent =
+    parseOptionalBoolean(row.showInRecent ?? row.show_in_recent) ??
+    (typeof item.showInRecent === "boolean" ? item.showInRecent : undefined);
 
   return {
     ...item,
@@ -931,6 +970,9 @@ export function mergeRowIntoSlim(item: SlimAnime, row: DbCatalogAnimeRow): SlimA
     score: row.score !== undefined ? row.score : item.score,
     countryOfOrigin: resolvedOrigin,
     duplicateOfId: resolvedDuplicateOfId,
+    ...(typeof resolvedShowInRecent === "boolean"
+      ? { showInRecent: resolvedShowInRecent }
+      : {}),
     catalogUpdatedAt: updatedAtMs || item.catalogUpdatedAt,
     serverCatalogId: row.id,
     hasEpisode,
@@ -949,6 +991,9 @@ export function dbCatalogRowToSlim(row: DbCatalogAnimeRow): SlimAnime {
     row.titleEnglish?.trim() ||
     row.titleNative?.trim() ||
     "";
+  const resolvedShowInRecent = parseOptionalBoolean(
+    row.showInRecent ?? row.show_in_recent,
+  );
 
   return {
     id: row.id,
@@ -981,6 +1026,9 @@ export function dbCatalogRowToSlim(row: DbCatalogAnimeRow): SlimAnime {
       row.countryOfOrigin ?? row.country_of_origin,
     ),
     duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
+    ...(typeof resolvedShowInRecent === "boolean"
+      ? { showInRecent: resolvedShowInRecent }
+      : {}),
     catalogUpdatedAt: toTimestampMs(row.updatedAt) || undefined,
     serverCatalogId: row.id,
     hasEpisode: Boolean(row.hasEpisode),
@@ -1317,12 +1365,15 @@ export async function buildLocalAnimeFromDb(
 
     let row = candidateLookup.row as DbCatalogAnimeRow | null;
     if (!row) {
-      const buildRowQuery = (includeOriginCols: boolean) => `SELECT
+      const buildRowQuery = (
+        includeOriginCols: boolean,
+        includeShowInRecent: boolean,
+      ) => `SELECT
            "id", "title", "anilistId", "malId", "kitsuId",
            "titleRomaji", "titleEnglish", "titleNative",
            "cover", "banner", "synopsis", "format", "status",
            "episodesCount", "year", "season", "genres", "trailerId",
-           "hidden", "score",
+           "hidden", ${includeShowInRecent ? `"show_in_recent" AS "showInRecent",` : `NULL::boolean AS "showInRecent",`} "score",
            ${
              includeOriginCols
                ? `"country_of_origin" AS "countryOfOrigin", "duplicate_of_id" AS "duplicateOfId",`
@@ -1334,15 +1385,53 @@ export async function buildLocalAnimeFromDb(
          LIMIT 1;`;
       let rows: DbCatalogAnimeRow[];
       try {
-        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true), [resolvedCanonicalId]);
+        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true, true), [resolvedCanonicalId]);
       } catch (err: unknown) {
         if ((err as { code?: string } | null)?.code === "42703") {
-          rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(false), [resolvedCanonicalId]);
+          const msg = err instanceof Error ? err.message.toLowerCase() : "";
+          try {
+            rows = await sql.query<DbCatalogAnimeRow>(
+              msg.includes("show_in_recent")
+                ? buildRowQuery(true, false)
+                : buildRowQuery(false, true),
+              [resolvedCanonicalId],
+            );
+          } catch (err2: unknown) {
+            if ((err2 as { code?: string } | null)?.code === "42703") {
+              rows = await sql.query<DbCatalogAnimeRow>(
+                buildRowQuery(false, false),
+                [resolvedCanonicalId],
+              );
+            } else {
+              throw err2;
+            }
+          }
         } else {
           throw err;
         }
       }
       row = rows[0] ?? null;
+    } else if (
+      row.showInRecent === undefined &&
+      row.show_in_recent === undefined
+    ) {
+      try {
+        const recentRows = await sql.query<{ showInRecent: unknown }>(
+          `SELECT "show_in_recent" AS "showInRecent"
+           FROM "catalog_anime"
+           WHERE "id" = $1
+           LIMIT 1;`,
+          [row.id],
+        );
+        const parsedRecent = parseOptionalBoolean(recentRows[0]?.showInRecent);
+        if (typeof parsedRecent === "boolean") {
+          row = { ...row, showInRecent: parsedRecent };
+        }
+      } catch (err: unknown) {
+        if ((err as { code?: string } | null)?.code !== "42703") {
+          // Keep row without showInRecent if query fails unexpectedly
+        }
+      }
     }
 
     if (!row) {
@@ -1630,6 +1719,14 @@ export async function buildLocalAnimeFromDb(
       resolvedAliasIds: knownAliasIds,
       hasEpisode: episodeRows.length > 0,
       ...(includeBlocked ? { hidden: Boolean(row.hidden) } : {}),
+      ...(() => {
+        const parsedShowInRecent = parseOptionalBoolean(
+          row.showInRecent ?? row.show_in_recent,
+        );
+        return typeof parsedShowInRecent === "boolean"
+          ? { showInRecent: parsedShowInRecent }
+          : {};
+      })(),
       ...(cleanLocalBanner
         ? {
             resolvedMobileBanner: {
@@ -1883,7 +1980,10 @@ async function fetchNeonCatalogAnimeRowById(
   sql: Awaited<ReturnType<typeof getSql>>,
   canonicalId: string,
 ): Promise<DbCatalogAnimeRow | null> {
-  const buildSingleRowQuery = (includeOriginCols: boolean) => `SELECT
+  const buildSingleRowQuery = (
+    includeOriginCols: boolean,
+    includeShowInRecent: boolean,
+  ) => `SELECT
        a."id",
        a."title",
        a."anilistId",
@@ -1903,6 +2003,11 @@ async function fetchNeonCatalogAnimeRowById(
        a."genres",
        a."trailerId",
        a."hidden",
+       ${
+         includeShowInRecent
+           ? `a."show_in_recent" AS "showInRecent",`
+           : `NULL::boolean AS "showInRecent",`
+       }
        a."score",
        a."updatedAt",
        ${
@@ -1935,10 +2040,27 @@ async function fetchNeonCatalogAnimeRowById(
 
   let rows: DbCatalogAnimeRow[];
   try {
-    rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true), [canonicalId]);
+    rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(true, true), [canonicalId]);
   } catch (err: unknown) {
     if ((err as { code?: string } | null)?.code === "42703") {
-      rows = await sql.query<DbCatalogAnimeRow>(buildSingleRowQuery(false), [canonicalId]);
+      const msg = err instanceof Error ? err.message.toLowerCase() : "";
+      try {
+        rows = await sql.query<DbCatalogAnimeRow>(
+          msg.includes("show_in_recent")
+            ? buildSingleRowQuery(true, false)
+            : buildSingleRowQuery(false, true),
+          [canonicalId],
+        );
+      } catch (err2: unknown) {
+        if ((err2 as { code?: string } | null)?.code === "42703") {
+          rows = await sql.query<DbCatalogAnimeRow>(
+            buildSingleRowQuery(false, false),
+            [canonicalId],
+          );
+        } else {
+          throw err2;
+        }
+      }
     } else {
       throw err;
     }
@@ -2110,6 +2232,14 @@ async function resolveTursoRowForDetailOverlay(
       genres: parseOverlayGenres(rawRow.genres),
       trailerId: toNullableOverlayString(rawRow.trailerId),
       hidden: toOverlayBoolean(rawRow.hidden),
+      ...(() => {
+        const parsedShowInRecent = parseOptionalBoolean(
+          rawRow.show_in_recent ?? tursoLocal?.showInRecent,
+        );
+        return typeof parsedShowInRecent === "boolean"
+          ? { showInRecent: parsedShowInRecent }
+          : {};
+      })(),
       score: toNullableOverlayInt(rawRow.score),
       updatedAt:
         typeof rawRow.updatedAt === "string" || rawRow.updatedAt instanceof Date
@@ -2610,6 +2740,14 @@ export async function searchLocalCatalogAnime(
                   row.countryOfOrigin ?? row.country_of_origin,
                 ),
                 duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
+                ...(() => {
+                  const parsedShowInRecent = parseOptionalBoolean(
+                    row.showInRecent ?? row.show_in_recent,
+                  );
+                  return typeof parsedShowInRecent === "boolean"
+                    ? { showInRecent: parsedShowInRecent }
+                    : {};
+                })(),
                 catalogUpdatedAt: toTimestampMs(row.updatedAt),
                 serverCatalogId: row.id,
                 hasEpisode: Boolean(row.hasEpisode),

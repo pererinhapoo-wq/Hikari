@@ -157,7 +157,21 @@ export function computeAdminCatalogMetaUpdates(
       match.updatedAt,
     );
 
-    if (useServerCover || useServerBanner) {
+    const hasUnsyncedLocalEdit = Boolean(
+      (local.syncedAt ?? 0) > 0 &&
+        (local.updatedAt ?? 0) > (local.syncedAt ?? 0),
+    );
+    const serverIsNewer = Boolean(
+      match.updatedAt && match.updatedAt > (local.updatedAt ?? 0),
+    );
+    const shouldUpdateShowInRecent =
+      typeof match.showInRecent === "boolean" &&
+      local.showInRecent !== match.showInRecent &&
+      (typeof local.showInRecent !== "boolean" ||
+        serverIsNewer ||
+        !hasUnsyncedLocalEdit);
+
+    if (useServerCover || useServerBanner || shouldUpdateShowInRecent) {
       const nextUpdatedAt =
         Math.max(local.updatedAt ?? 0, match.updatedAt || 0) || local.updatedAt;
       const nextSyncedAt =
@@ -167,6 +181,9 @@ export function computeAdminCatalogMetaUpdates(
         ...local,
         cover: useServerCover && match.cover ? match.cover : local.cover,
         banner: useServerBanner && match.banner ? match.banner : local.banner,
+        ...(shouldUpdateShowInRecent && typeof match.showInRecent === "boolean"
+          ? { showInRecent: match.showInRecent }
+          : {}),
         updatedAt: nextUpdatedAt,
         syncedAt: nextSyncedAt,
       });

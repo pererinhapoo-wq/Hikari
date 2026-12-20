@@ -465,11 +465,18 @@ export async function executeAdminUpsertCatalogAnime(
       );
     }
     if (hasShowInRecentCol) {
-      upsertParams.push(data.showInRecent ?? true);
+      const showInRecentProvided = typeof data.showInRecent === "boolean";
+      const showInRecentInsertValue = showInRecentProvided
+        ? data.showInRecent
+        : true;
+      upsertParams.push(showInRecentInsertValue);
+      const showInRecentValParam = upsertParams.length;
+      upsertParams.push(showInRecentProvided);
+      const showInRecentProvidedParam = upsertParams.length;
       visibilityInsertCols.push(`"show_in_recent"`);
-      visibilityInsertVals.push(`$${upsertParams.length}`);
+      visibilityInsertVals.push(`$${showInRecentValParam}`);
       visibilityUpdates.push(
-        `"show_in_recent" = COALESCE(EXCLUDED."show_in_recent", "catalog_anime"."show_in_recent")`,
+        `"show_in_recent" = CASE WHEN $${showInRecentProvidedParam}::boolean THEN EXCLUDED."show_in_recent" ELSE "catalog_anime"."show_in_recent" END`,
       );
     }
 

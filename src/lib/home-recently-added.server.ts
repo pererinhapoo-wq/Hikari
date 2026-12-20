@@ -55,7 +55,7 @@ export interface HomeRecentlyAddedDbRow {
   trailerId: string | null;
   countryOfOrigin: string | null;
   duplicateOfId: string | null;
-  show_in_recent?: boolean | number | null;
+  show_in_recent?: boolean | number | string | null;
   hasEpisode: boolean;
   hasDubbedEpisode: boolean;
   lastPublishedAt?: string | Date | null;
@@ -203,6 +203,13 @@ export function mapRecentlyAddedDbRowToSlim(
     isDubbed: Boolean(row.hasDubbedEpisode),
     countryOfOrigin: normalizeCountryOfOrigin(row.countryOfOrigin),
     duplicateOfId: row.duplicateOfId?.trim() || null,
+    ...(typeof row.show_in_recent === "boolean"
+      ? { showInRecent: row.show_in_recent }
+      : row.show_in_recent === 1 || row.show_in_recent === "1"
+        ? { showInRecent: true }
+        : row.show_in_recent === 0 || row.show_in_recent === "0"
+          ? { showInRecent: false }
+          : {}),
   };
 }
 
@@ -376,6 +383,11 @@ export async function queryHomeRecentlyAddedFromDb(
                  : `NULL::text AS "countryOfOrigin",
              NULL::text AS "duplicateOfId",`
              }
+             ${
+               includeShowInRecent
+                 ? `a."show_in_recent" AS "show_in_recent",`
+                 : `NULL::boolean AS "show_in_recent",`
+             }
              true AS "hasEpisode",
              g."hasDubbedEpisode",
              g."lastPublishedAt",
@@ -431,6 +443,7 @@ export async function queryHomeRecentlyAddedFromDb(
            "trailerId",
            "countryOfOrigin",
            "duplicateOfId",
+           "show_in_recent",
            "hasEpisode",
            "hasDubbedEpisode",
            "lastPublishedAt",
@@ -444,24 +457,61 @@ export async function queryHomeRecentlyAddedFromDb(
       );
     };
 
+    const isMissingShowInRecentError = (err: unknown): boolean => {
+      const code = (err as { code?: string } | null)?.code;
+      const msg = err instanceof Error ? err.message.toLowerCase() : "";
+      return code === "42703" && msg.includes("show_in_recent");
+    };
+
     let rows: HomeRecentlyAddedDbRow[];
     try {
       rows = await runQuery(true, true);
     } catch (err: unknown) {
       if ((err as { code?: string } | null)?.code === "42703") {
+        if (isMissingShowInRecentError(err)) {
+          console.warn(
+            "[home-recently-added] Coluna show_in_recent ausente; abortando consulta para não exibir animes desmarcados.",
+          );
+          return {
+            status: "error",
+            items: [],
+            total: 0,
+            errorCode: "SCHEMA_MISSING_SHOW_IN_RECENT",
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
         try {
-          rows = await runQuery(true, false);
-        } catch {
-          rows = await runQuery(false, false);
+          // Mantém o filtro show_in_recent ativo mesmo quando country_of_origin/duplicate_of_id não existem
+          rows = await runQuery(false, true);
+        } catch (err2: unknown) {
+          if (isMissingShowInRecentError(err2)) {
+            console.warn(
+              "[home-recently-added] Coluna show_in_recent ausente no fallback de compatibilidade; abortando consulta para não exibir animes desmarcados.",
+            );
+            return {
+              status: "error",
+              items: [],
+              total: 0,
+              errorCode: "SCHEMA_MISSING_SHOW_IN_RECENT",
+              error: err2 instanceof Error ? err2.message : String(err2),
+            };
+          }
+          throw err2;
         }
       } else {
         throw err;
       }
     }
 
-    const safeRows = (Array.isArray(rows) ? rows : []).filter(
-      (r) => r.show_in_recent !== false && r.show_in_recent !== 0,
-    );
+    const safeRows = (Array.isArray(rows) ? rows : []).filter((r) => {
+      const raw = r.show_in_recent;
+      if (raw === false || raw === 0 || raw === "0") return false;
+      if (typeof raw === "string") {
+        const norm = raw.trim().toLowerCase();
+        if (norm === "false" || norm === "f") return false;
+      }
+      return true;
+    });
 
     const mapped = safeRows.map(
       mapRecentlyAddedDbRowToSlim,

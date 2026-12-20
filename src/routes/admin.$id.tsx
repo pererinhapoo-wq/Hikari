@@ -232,6 +232,11 @@ export const Route = createFileRoute("/admin/$id")({
               ? primary.serverCatalogId ||
                 (primary.source === "local" ? params.id : undefined)
               : primary.serverCatalogId || canonicalRemote.serverCatalogId,
+            ...(typeof primary.showInRecent === "boolean"
+              ? { showInRecent: primary.showInRecent }
+              : typeof canonicalRemote.showInRecent === "boolean"
+                ? { showInRecent: canonicalRemote.showInRecent }
+                : {}),
             catalogUpdatedAt:
               primary.catalogUpdatedAt ?? canonicalRemote.catalogUpdatedAt,
           };

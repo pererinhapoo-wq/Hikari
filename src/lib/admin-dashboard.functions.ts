@@ -196,6 +196,7 @@ export interface AdminCatalogSyncMetaItem {
   titleEnglish: string | null;
   titleNative: string | null;
   hidden: boolean;
+  showInRecent?: boolean;
   updatedAt: number;
 }
 
@@ -220,7 +221,7 @@ export async function fetchAdminCatalogSyncMetaFromDb(
   input?: AdminCatalogSyncMetaInput,
 ): Promise<AdminCatalogSyncMetaItem[]> {
   const { stripCatalogImageVersion } = await import("@/lib/image-utils");
-  const { toTimestampMs } = await import(
+  const { parseOptionalBoolean, toTimestampMs } = await import(
     "@/lib/catalog-server-overlay.server"
   );
 
@@ -283,7 +284,18 @@ export async function fetchAdminCatalogSyncMetaFromDb(
   const whereClause =
     conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
-  const rows = await sql.query<{
+  const buildMetaQuery = (includeShowInRecent: boolean) => `SELECT
+       "id", "anilistId", "malId", "kitsuId",
+       "cover", "banner", "title", "titleRomaji",
+       "titleEnglish", "titleNative", "hidden",
+       ${includeShowInRecent ? `"show_in_recent",` : ""}
+       "updatedAt"
+     FROM "catalog_anime"
+     ${whereClause}
+     ORDER BY "updatedAt" DESC
+     LIMIT ${limitParam};`;
+
+  type MetaRow = {
     id: string;
     anilistId: number | null;
     malId: number | null;
@@ -295,37 +307,45 @@ export async function fetchAdminCatalogSyncMetaFromDb(
     titleEnglish: string | null;
     titleNative: string | null;
     hidden: boolean;
+    show_in_recent?: boolean | number | string | null;
     updatedAt: string | Date | null;
-  }>(
-    `SELECT
-       "id", "anilistId", "malId", "kitsuId",
-       "cover", "banner", "title", "titleRomaji",
-       "titleEnglish", "titleNative", "hidden", "updatedAt"
-     FROM "catalog_anime"
-     ${whereClause}
-     ORDER BY "updatedAt" DESC
-     LIMIT ${limitParam};`,
-    params,
-  );
+  };
+
+  let rows: MetaRow[];
+  try {
+    rows = await sql.query<MetaRow>(buildMetaQuery(true), params);
+  } catch (err: unknown) {
+    if ((err as { code?: string } | null)?.code === "42703") {
+      rows = await sql.query<MetaRow>(buildMetaQuery(false), params);
+    } else {
+      throw err;
+    }
+  }
 
   if (!rows || rows.length === 0) {
     return [];
   }
 
-  return rows.map((row) => ({
-    id: row.id,
-    anilistId: row.anilistId ?? null,
-    malId: row.malId ?? null,
-    kitsuId: row.kitsuId ?? null,
-    cover: row.cover ? stripCatalogImageVersion(row.cover) : null,
-    banner: row.banner ? stripCatalogImageVersion(row.banner) : null,
-    title: row.title,
-    titleRomaji: row.titleRomaji ?? null,
-    titleEnglish: row.titleEnglish ?? null,
-    titleNative: row.titleNative ?? null,
-    hidden: Boolean(row.hidden),
-    updatedAt: toTimestampMs(row.updatedAt),
-  }));
+  return rows.map((row) => {
+    const parsedShowInRecent = parseOptionalBoolean(row.show_in_recent);
+    return {
+      id: row.id,
+      anilistId: row.anilistId ?? null,
+      malId: row.malId ?? null,
+      kitsuId: row.kitsuId ?? null,
+      cover: row.cover ? stripCatalogImageVersion(row.cover) : null,
+      banner: row.banner ? stripCatalogImageVersion(row.banner) : null,
+      title: row.title,
+      titleRomaji: row.titleRomaji ?? null,
+      titleEnglish: row.titleEnglish ?? null,
+      titleNative: row.titleNative ?? null,
+      hidden: Boolean(row.hidden),
+      ...(typeof parsedShowInRecent === "boolean"
+        ? { showInRecent: parsedShowInRecent }
+        : {}),
+      updatedAt: toTimestampMs(row.updatedAt),
+    };
+  });
 }
 
 /**
