@@ -103,11 +103,24 @@ export const PROFILE_DATABASE_SPEC: DatabaseSpec = {
   poolMax: 2,
 };
 
+export const EPISODES_DATABASE_SPEC: DatabaseSpec = {
+  id: "episodes",
+  label: "Hikari EPISODES",
+  envVar: "HIKARI_EPISODE_DATABASE_URL",
+  allowPgliteFallbackInDev: false,
+  migrationsDir: "",
+  migrationsTable: "_migrations",
+  advisoryLockId: "884192038475",
+  requiredTables: ["catalog_anime", "catalog_episode"],
+  poolMax: 2,
+};
+
 const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
   core: CORE_DATABASE_SPEC,
   social: SOCIAL_DATABASE_SPEC,
   comments: COMMENTS_DATABASE_SPEC,
   profile: PROFILE_DATABASE_SPEC,
+  episodes: EPISODES_DATABASE_SPEC,
 };
 
 const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
@@ -116,6 +129,7 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   blocks: "core",
   notifications: "core",
   catalog: "core",
+  episodes: "episodes",
   progress: "core",
   admin: "core",
   social: "social",

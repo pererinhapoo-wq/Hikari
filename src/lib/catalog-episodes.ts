@@ -727,7 +727,11 @@ export function buildResolvedSeasons(
               ? rep.videoUrl5?.trim() || undefined
               : rep.videoUrl5?.trim() || sanitizePlayableVideoUrl(lep.videoUrl5) || undefined,
             hikariPlayerEpisodeId:
-              normalizeHikariPlayerEpisodeId(rep.hikariPlayerEpisodeId) ?? undefined,
+              normalizeHikariPlayerEpisodeId(rep.hikariPlayerEpisodeId) ??
+              (isExternalPlaceholder
+                ? undefined
+                : normalizeHikariPlayerEpisodeId(lep.hikariPlayerEpisodeId)) ??
+              undefined,
             audio:
               rep.audio !== undefined
                 ? (normalizeEpisodeAudio(rep.audio) ?? undefined)
@@ -1307,6 +1311,10 @@ export function mergeAdminEpisodesWithServer(
           mergedEpisodes.push({
             ...serverEp,
             thumbnail: serverEp.thumbnail || lep.thumbnail?.trim() || undefined,
+            hikariPlayerEpisodeId:
+              serverEp.hikariPlayerEpisodeId ||
+              lep.hikariPlayerEpisodeId?.trim() ||
+              undefined,
           });
           recoveredCount++;
         }

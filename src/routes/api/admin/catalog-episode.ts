@@ -6,7 +6,13 @@ import {
   sanitizeEpisodeThumbnailUrl,
   sanitizePlayableVideoUrl,
 } from "@/lib/published-episodes";
-import { getSql, withTransaction, type Sql } from "@/lib/db";
+import { DatabaseConfigurationError, getSql, withTransaction, type Sql } from "@/lib/db";
+import { withEpisodeTransaction } from "@/lib/episode-db";
+import {
+  deleteEpisodeMetadataFromEpisodeDb,
+  EpisodeMetadataConflictError,
+  upsertEpisodeMetadataInEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -88,6 +94,15 @@ export async function cleanupReplacedEpisodeThumbnail(
 const episodeDeleteSchema = z.object({
   id: z.string().trim().min(1, "id é obrigatório"),
   animeId: z.string().trim().optional().nullable(),
+  seasonNumber: z.number().int().min(1).optional().nullable(),
+  number: z.number().int().min(0).optional().nullable(),
+  audio: z
+    .preprocess((val) => {
+      if (val === undefined) return undefined;
+      if (val === null || val === "") return null;
+      return normalizeEpisodeAudio(val) ?? val;
+    }, z.enum(["sub", "dub"]).nullable())
+    .optional(),
 });
 
 class EpisodeHttpError extends Error {
@@ -150,6 +165,10 @@ function sanitizeVideoUrl(url?: string | null): string | null {
 
 export interface CatalogEpisodePostDeps {
   assertSameSite?: () => void;
+  requireAdmin?: typeof requireAdminUser;
+  getSql?: typeof getSql;
+  withTransaction?: typeof withTransaction;
+  withEpisodeTransaction?: typeof withEpisodeTransaction;
   commentsSql?: Sql | null;
   triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
 }
@@ -163,7 +182,7 @@ export async function handlePostCatalogEpisode(
     (deps?.assertSameSite ?? assertSameSiteRequest)();
 
     // 2. Validar administrador e obter adminId
-    const adminId = await requireAdminUser(request);
+    const adminId = await (deps?.requireAdmin ?? requireAdminUser)(request);
 
     // 3. Validar payload com Zod
     let rawBody: unknown;
@@ -209,8 +228,64 @@ export async function handlePostCatalogEpisode(
     validateIncomingSlot(data.videoUrl5);
 
     const shouldReplaceThumbnail = Boolean(data.replaceThumbnail);
+    const hasExplicitHikariClear =
+      hasHikariPlayerField &&
+      hikariPlayerValidation.valid &&
+      hikariPlayerValidation.value === null;
+    const hasExplicitThumbnailClear =
+      shouldReplaceThumbnail &&
+      (data.thumbnail === null || (typeof data.thumbnail === "string" && data.thumbnail.trim() === ""));
 
-    const txOutcome = await withTransaction(async (tx) => {
+    if (hasHikariPlayerField && !hikariPlayerValidation.valid) {
+      return Response.json(
+        { error: hikariPlayerValidation.error || "ID do Hikari Player inválido." },
+        { status: 400 },
+      );
+    }
+
+    // Persistência autoritativa do escopo no novo Neon (HIKARI_EPISODE_DATABASE_URL).
+    // Nunca faz fallback silencioso para DATABASE_URL quando a nova variável estiver ausente.
+    const episodeDbResult = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
+      async (epTx) =>
+        upsertEpisodeMetadataInEpisodeDb(epTx, {
+          id: data.id,
+          animeId: data.animeId,
+          animeTitle: data.animeTitle ?? null,
+          seasonNumber: data.seasonNumber,
+          number: data.number,
+          ...(data.audio !== undefined ? { audio: data.audio } : {}),
+          ...(hasHikariPlayerField
+            ? {
+                hikariPlayerEpisodeId: hikariPlayerValidation.value,
+                explicitClearHikariPlayerEpisodeId: hasExplicitHikariClear,
+              }
+            : {}),
+          ...(data.thumbnail !== undefined
+            ? {
+                thumbnail: data.thumbnail,
+                explicitClearThumbnail: hasExplicitThumbnailClear,
+              }
+            : hasExplicitThumbnailClear
+              ? {
+                  thumbnail: null,
+                  explicitClearThumbnail: true,
+                }
+              : {}),
+        }),
+    );
+    const authoritativeRow = episodeDbResult.row;
+    const hasNonScopedVideoWrite = Boolean(
+      data.replaceSources ||
+        data.videoUrl?.trim() ||
+        data.videoUrl2?.trim() ||
+        data.videoUrl3?.trim() ||
+        data.videoUrl4?.trim() ||
+        data.videoUrl5?.trim(),
+    );
+
+    let txOutcome;
+    try {
+      txOutcome = await (deps?.withTransaction ?? withTransaction)(async (tx) => {
       const rawAnimeId = data.animeId.trim();
       const extractedExt = parseExternalIdsFromAnimeId(rawAnimeId);
       const inferredFromTitle = inferIsDubbedFromTitles({
@@ -946,9 +1021,60 @@ export async function handlePostCatalogEpisode(
         audioPatch,
         isFirstTimePublished,
       };
-    });
+      });
+    } catch (coreErr) {
+      if (
+        coreErr instanceof SourceValidationError ||
+        coreErr instanceof EpisodeHttpError
+      ) {
+        throw coreErr;
+      }
+      // Se a operação envolve apenas campos do escopo do novo Neon e o Neon antigo estiver indisponível,
+      // confirma com transparência a gravação já efetivada no novo banco sem simular escrita no CORE.
+      if (!hasNonScopedVideoWrite && data.published !== true) {
+        console.warn(
+          "[api/admin/catalog-episode] CORE indisponível após gravação confirmada no novo Neon:",
+          coreErr instanceof Error ? coreErr.message : String(coreErr),
+        );
+        return Response.json({
+          ok: true,
+          episodeDbConfirmed: true,
+          coreConfirmed: false,
+          coreUnavailable: true,
+          thumbnail: authoritativeRow.thumbnail,
+          published: false,
+          hikariPlayerEpisodeId: authoritativeRow.hikariPlayerEpisodeId,
+          audio: authoritativeRow.audio,
+          episodeId: authoritativeRow.id,
+          canonicalId: authoritativeRow.id,
+          animeId: authoritativeRow.animeId,
+          reconciled: authoritativeRow.id !== data.id,
+          previousId: data.id,
+          adminId,
+          warnings: episodeDbResult.warnings,
+        });
+      }
+      console.error(
+        "[api/admin/catalog-episode] Novo Neon confirmou metadados, mas CORE falhou ao salvar fontes/publicação:",
+        coreErr instanceof Error ? coreErr.message : String(coreErr),
+      );
+      return Response.json(
+        {
+          ok: false,
+          episodeDbConfirmed: true,
+          coreConfirmed: false,
+          error:
+            "Metadados gravados no novo Neon, mas o banco principal do catálogo está indisponível para salvar fontes/publicação.",
+          code: "CORE_UNAVAILABLE_AFTER_EPISODE_DB_COMMIT",
+          episodeId: authoritativeRow.id,
+          hikariPlayerEpisodeId: authoritativeRow.hikariPlayerEpisodeId,
+          thumbnail: authoritativeRow.thumbnail,
+        },
+        { status: 503 },
+      );
+    }
 
-    const sql = await getSql();
+    const sql = await (deps?.getSql ?? getSql)();
     const {
       canonicalAnimeId,
       candidateAnimeIds,
@@ -1186,23 +1312,28 @@ export async function handlePostCatalogEpisode(
 
     return Response.json({
       ok: true,
-      thumbnail: finalThumbnail,
+      episodeDbConfirmed: true,
+      coreConfirmed: true,
+      thumbnail: authoritativeRow.thumbnail ?? finalThumbnail,
       published: finalPublished,
       publishedAt: finalPublishedAt,
       createdAt: finalCreatedAt,
-      hikariPlayerEpisodeId: finalHikariPlayerEpisodeId,
-      audio: finalAudio,
+      hikariPlayerEpisodeId:
+        authoritativeRow.hikariPlayerEpisodeId ??
+        (hasExplicitHikariClear ? null : finalHikariPlayerEpisodeId),
+      audio: authoritativeRow.audio ?? finalAudio,
       openingStartSeconds: finalOpeningStartSeconds,
       openingEndSeconds: finalOpeningEndSeconds,
       recentBadges: finalRecentBadges,
-      episodeId: effectiveId,
-      canonicalId: effectiveId,
-      animeId: canonicalAnimeId,
-      reconciled: effectiveId !== data.id,
+      episodeId: authoritativeRow.id || effectiveId,
+      canonicalId: authoritativeRow.id || effectiveId,
+      animeId: authoritativeRow.animeId || canonicalAnimeId,
+      reconciled: (authoritativeRow.id || effectiveId) !== data.id,
       previousId: data.id,
       cacheInvalidation,
       adminId,
       notifiedFollowers: isFirstTimePublished,
+      warnings: episodeDbResult.warnings,
     });
   } catch (err) {
     if (err instanceof CrossSiteRequestError) {
@@ -1213,6 +1344,18 @@ export async function handlePostCatalogEpisode(
     }
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
+    }
+    if (err instanceof DatabaseConfigurationError) {
+      return Response.json(
+        { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
+        { status: 503 },
+      );
+    }
+    if (err instanceof EpisodeMetadataConflictError) {
+      return Response.json(
+        { error: err.message, code: err.code, details: err.details },
+        { status: err.status },
+      );
     }
     if (err instanceof SourceValidationError) {
       return Response.json({ error: err.message }, { status: err.statusCode });
@@ -1234,6 +1377,7 @@ export interface CatalogEpisodeDeleteDeps {
   requireAdmin?: typeof requireAdminUser;
   getSql?: typeof getSql;
   withTransaction?: typeof withTransaction;
+  withEpisodeTransaction?: typeof withEpisodeTransaction;
   deleteSources?: (episodeId: string) => Promise<void>;
   cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
   del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
@@ -1252,17 +1396,38 @@ export async function handleDeleteCatalogEpisode(
     // 2. Validar administrador e obter adminId
     const adminId = await (deps?.requireAdmin ?? requireAdminUser)(request);
 
-    // 3. Obter ID do episódio a ser excluído
+    // 3. Obter alvo completo do episódio a ser excluído (id + escopo opcional)
     let episodeId = "";
     let animeId: string | undefined;
+    let seasonNumber: number | undefined;
+    let episodeNumber: number | undefined;
+    let audio: EpisodeAudio | null | undefined;
 
     const url = new URL(request.url);
     const qId = url.searchParams.get("id");
     const qAnimeId = url.searchParams.get("animeId");
+    const qSeason = url.searchParams.get("seasonNumber");
+    const qNumber = url.searchParams.get("number");
+    const qAudio = url.searchParams.get("audio");
 
     if (qId) {
       episodeId = qId.trim();
       if (qAnimeId) animeId = qAnimeId.trim();
+      if (qSeason) {
+        const parsedSeason = Number.parseInt(qSeason, 10);
+        if (Number.isFinite(parsedSeason) && parsedSeason >= 1) {
+          seasonNumber = parsedSeason;
+        }
+      }
+      if (qNumber) {
+        const parsedNum = Number.parseInt(qNumber, 10);
+        if (Number.isFinite(parsedNum) && parsedNum >= 0) {
+          episodeNumber = parsedNum;
+        }
+      }
+      if (qAudio) {
+        audio = normalizeEpisodeAudio(qAudio) ?? undefined;
+      }
     } else {
       try {
         const body = await request.json();
@@ -1270,6 +1435,9 @@ export async function handleDeleteCatalogEpisode(
         if (parsed.success) {
           episodeId = parsed.data.id;
           animeId = parsed.data.animeId || undefined;
+          seasonNumber = parsed.data.seasonNumber ?? undefined;
+          episodeNumber = parsed.data.number ?? undefined;
+          audio = parsed.data.audio;
         }
       } catch {
         // Body vazio ou não JSON
@@ -1280,58 +1448,121 @@ export async function handleDeleteCatalogEpisode(
       return Response.json({ error: "Identificador 'id' do episódio é obrigatório." }, { status: 400 });
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
-
-    const { deleted, targetAnimeId } = await (deps?.withTransaction ?? withTransaction)(
-      async (tx: Sql) => {
-        const result = await tx.query<{
-          id: string;
-          animeId: string;
-          seasonNumber: number | null;
-          number: number;
-          thumbnail: string | null;
-        }>(
-          `DELETE FROM "catalog_episode"
-           WHERE "id" = $1
-           RETURNING "id", "animeId", "seasonNumber", "number", "thumbnail";`,
-          [episodeId],
-        );
-
-        const del = result[0];
-        const tAnimeId = animeId || del?.animeId;
-        if (del?.animeId) {
-          const lookupRow = await tx.query<{ episode_history: unknown }>(
-            `SELECT "episode_history" FROM "catalog_anime" WHERE "id" = $1`,
-            [del.animeId],
-          );
-          const existingHist = parseEpisodeHistoryArray(lookupRow[0]?.episode_history);
-          const newEntry = {
-            episodeId: del.id,
-            seasonNumber: Number(del.seasonNumber ?? 1),
-            number: Number(del.number),
-          };
-          const merged = mergeEpisodeHistory(existingHist, [newEntry]);
-          const mergedJson = JSON.stringify(merged);
-
-          await tx.query(
-            `UPDATE "catalog_anime"
-             SET "episode_history" = $2::jsonb,
-                 "updatedAt" = CURRENT_TIMESTAMP
-             WHERE "id" = $1;`,
-            [del.animeId, mergedJson],
-          );
-
-          await tx.query(
-            `UPDATE "catalog_anime_id_alias"
-             SET "episode_history" = $2::jsonb,
-                 "updated_at" = CURRENT_TIMESTAMP
-             WHERE "current_id" = $1 OR "old_id" = $1;`,
-            [del.animeId, mergedJson],
-          );
-        }
-        return { deleted: del, targetAnimeId: tAnimeId };
-      },
+    // Exclusão autoritativa no novo Neon (HIKARI_EPISODE_DATABASE_URL) respeitando anime, temporada, episódio e áudio.
+    const episodeDbDeleted = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
+      async (epTx: Sql) =>
+        deleteEpisodeMetadataFromEpisodeDb(epTx, {
+          id: episodeId,
+          animeId,
+          seasonNumber,
+          number: episodeNumber,
+          audio,
+        }),
     );
+
+    let sql: Sql | null = null;
+    let deleted: {
+      id: string;
+      animeId: string;
+      seasonNumber: number | null;
+      number: number;
+      thumbnail: string | null;
+    } | undefined = undefined;
+    let targetAnimeId: string | undefined = animeId || episodeDbDeleted?.animeId;
+    let coreConfirmed = false;
+
+    try {
+      sql = await (deps?.getSql ?? getSql)();
+      const coreDelResult = await (deps?.withTransaction ?? withTransaction)(
+        async (tx: Sql) => {
+          const delParams: unknown[] = [episodeId];
+          const delConds: string[] = [`"id" = $1`];
+          if (animeId) {
+            delParams.push(animeId);
+            delConds.push(`"animeId" = $${delParams.length}`);
+          }
+          if (typeof seasonNumber === "number") {
+            delParams.push(seasonNumber);
+            delConds.push(`"seasonNumber" = $${delParams.length}`);
+          }
+          if (typeof episodeNumber === "number") {
+            delParams.push(episodeNumber);
+            delConds.push(`"number" = $${delParams.length}`);
+          }
+          if (audio === "dub") {
+            delConds.push(`"audio" = 'dub'`);
+          } else if (audio === "sub") {
+            delConds.push(`("audio" = 'sub' OR "audio" IS NULL)`);
+          }
+
+          const result = await tx.query<{
+            id: string;
+            animeId: string;
+            seasonNumber: number | null;
+            number: number;
+            thumbnail: string | null;
+          }>(
+            `DELETE FROM "catalog_episode"
+             WHERE ${delConds.join(" AND ")}
+             RETURNING "id", "animeId", "seasonNumber", "number", "thumbnail";`,
+            delParams,
+          );
+
+          const del = result[0];
+          const tAnimeId = animeId || del?.animeId || episodeDbDeleted?.animeId;
+          if (del?.animeId) {
+            const lookupRow = await tx.query<{ episode_history: unknown }>(
+              `SELECT "episode_history" FROM "catalog_anime" WHERE "id" = $1`,
+              [del.animeId],
+            );
+            const existingHist = parseEpisodeHistoryArray(lookupRow[0]?.episode_history);
+            const newEntry = {
+              episodeId: del.id,
+              seasonNumber: Number(del.seasonNumber ?? 1),
+              number: Number(del.number),
+            };
+            const merged = mergeEpisodeHistory(existingHist, [newEntry]);
+            const mergedJson = JSON.stringify(merged);
+
+            await tx.query(
+              `UPDATE "catalog_anime"
+               SET "episode_history" = $2::jsonb,
+                   "updatedAt" = CURRENT_TIMESTAMP
+               WHERE "id" = $1;`,
+              [del.animeId, mergedJson],
+            );
+
+            await tx.query(
+              `UPDATE "catalog_anime_id_alias"
+               SET "episode_history" = $2::jsonb,
+                   "updated_at" = CURRENT_TIMESTAMP
+               WHERE "current_id" = $1 OR "old_id" = $1;`,
+              [del.animeId, mergedJson],
+            );
+          }
+          return { deleted: del, targetAnimeId: tAnimeId };
+        },
+      );
+      deleted = coreDelResult.deleted;
+      targetAnimeId = coreDelResult.targetAnimeId;
+      coreConfirmed = true;
+    } catch (coreDelErr) {
+      console.warn(
+        "[api/admin/catalog-episode] Novo Neon confirmou exclusão, mas CORE estava indisponível:",
+        coreDelErr instanceof Error ? coreDelErr.message : String(coreDelErr),
+      );
+    }
+
+    if (!coreConfirmed || !sql) {
+      return Response.json({
+        ok: true,
+        episodeDbConfirmed: true,
+        coreConfirmed: false,
+        deletedId: episodeId,
+        found: Boolean(episodeDbDeleted),
+        adminId,
+      });
+    }
 
     await (deps?.deleteSources ?? deleteEpisodeSourcesForEpisode)(episodeId);
 
@@ -1415,8 +1646,10 @@ export async function handleDeleteCatalogEpisode(
 
     return Response.json({
       ok: true,
+      episodeDbConfirmed: true,
+      coreConfirmed: true,
       deletedId: episodeId,
-      found: Boolean(deleted),
+      found: Boolean(deleted || episodeDbDeleted),
       cacheInvalidation,
       adminId,
     });
@@ -1426,6 +1659,12 @@ export async function handleDeleteCatalogEpisode(
     }
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
+    }
+    if (err instanceof DatabaseConfigurationError) {
+      return Response.json(
+        { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
+        { status: 503 },
+      );
     }
 
     console.error("[api/admin/catalog-episode] Erro ao excluir episódio:", err);

@@ -1,5 +1,10 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import {
+  applyAuthoritativeEpisodeOverlay,
+  getEpisodesMetadataForAnimeFromEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import {
   normalizeCountryOfOrigin,
   isPubliclyBlockedAnime,
@@ -566,6 +571,7 @@ export async function executeGetCatalogEpisodes(
     includeUnpublished?: boolean;
     redisOverride?: RedisEvalClient | null;
     sqlOverride?: Sql;
+    episodeSqlOverride?: Sql;
   },
 ): Promise<CatalogEpisodesResult> {
   const cleanId = animeId?.trim();
@@ -741,9 +747,25 @@ export async function executeGetCatalogEpisodes(
 
             const neonRows = Array.isArray(neonRes) ? neonRes : (neonRes as { rows?: CatalogEpisodeItem[] })?.rows ?? [];
             if (neonRows.length > 0) {
-              const tursoEpisodeIds = new Set(tursoResult.episodes.map((ep) => ep.id));
+              const neonById = new Map(neonRows.map((ep) => [ep.id, ep]));
+              const neonByKey = new Map(
+                neonRows.map((ep) => [`${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`, ep]),
+              );
+              const enrichedTursoEpisodes = tursoResult.episodes.map((ep) => {
+                const key = `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`;
+                const neonMatch = neonById.get(ep.id) ?? neonByKey.get(key);
+                if (!neonMatch) return ep;
+                return {
+                  ...ep,
+                  hikariPlayerEpisodeId:
+                    neonMatch.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId || null,
+                  thumbnail: neonMatch.thumbnail || ep.thumbnail || null,
+                };
+              });
+
+              const tursoEpisodeIds = new Set(enrichedTursoEpisodes.map((ep) => ep.id));
               const tursoEpisodeKeys = new Set(
-                tursoResult.episodes.map((ep) => `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`)
+                enrichedTursoEpisodes.map((ep) => `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`)
               );
 
               const missingNeonEps = neonRows.filter((neonEp) => {
@@ -753,22 +775,41 @@ export async function executeGetCatalogEpisodes(
                 return true;
               });
 
-              if (missingNeonEps.length > 0) {
-                const allEpisodes = [...tursoResult.episodes, ...missingNeonEps];
-                allEpisodes.sort((a, b) => {
-                  if ((a.seasonNumber || 1) !== (b.seasonNumber || 1)) {
-                    return (a.seasonNumber || 1) - (b.seasonNumber || 1);
-                  }
-                  return a.number - b.number;
-                });
-                result = {
-                  ...tursoResult,
-                  episodes: allEpisodes,
-                };
-              }
+              const allEpisodes = [...enrichedTursoEpisodes, ...missingNeonEps];
+              allEpisodes.sort((a, b) => {
+                if ((a.seasonNumber || 1) !== (b.seasonNumber || 1)) {
+                  return (a.seasonNumber || 1) - (b.seasonNumber || 1);
+                }
+                return a.number - b.number;
+              });
+              result = {
+                ...tursoResult,
+                episodes: allEpisodes,
+              };
             }
           } catch (compErr) {
             console.warn("[Hikari] Falha não crítica ao complementar episódios do anime no Neon:", compErr);
+          }
+
+          if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
+            try {
+              const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+              const epIds = Array.from(
+                new Set([cleanId, ...knownAliasIds, ...result.episodes.map((ep) => ep.animeId)]),
+              );
+              const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, epIds);
+              if (authRows.length > 0) {
+                result = {
+                  ...result,
+                  episodes: applyAuthoritativeEpisodeOverlay(result.episodes, authRows),
+                };
+              }
+            } catch (epOverlayErr) {
+              console.warn(
+                "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon (Turso):",
+                epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
+              );
+            }
           }
 
           const candidateIds = Array.from(
@@ -952,10 +993,29 @@ export async function executeGetCatalogEpisodes(
         ),
       ]);
 
+      let mergedEpisodeRows = episodeRows;
+      if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
+        try {
+          const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+          const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, candidateIds);
+          if (authRows.length > 0) {
+            mergedEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authRows);
+          }
+        } catch (epOverlayErr) {
+          if (wantUnpublished) {
+            throw epOverlayErr;
+          }
+          console.warn(
+            "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon:",
+            epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
+          );
+        }
+      }
+
       const result: CatalogEpisodesResult = {
         animeId: cleanId,
         seasons: seasonRows,
-        episodes: episodeRows,
+        episodes: mergedEpisodeRows,
       };
 
       emitCacheDiagnostic({
@@ -1010,6 +1070,10 @@ export async function executeGetCatalogEpisodes(
         key: ramKey,
         error: err instanceof Error ? err.message : String(err),
       });
+      if (wantUnpublished) {
+        // No modo administrativo, nunca mascarar indisponibilidade do banco como lista vazia.
+        throw err;
+      }
       if (!wantUnpublished && activeSource === "turso") {
         throw err;
       }
@@ -1053,6 +1117,7 @@ export async function executeGetWatchCatalogEpisodes(
     isAdmin?: boolean;
     redisOverride?: RedisEvalClient | null;
     sqlOverride?: Sql;
+    episodeSqlOverride?: Sql;
   },
 ): Promise<CatalogEpisodesResult> {
   const cleanId = animeId?.trim();
@@ -1281,18 +1346,37 @@ export async function executeGetWatchCatalogEpisodes(
         durationMs: performance.now() - dbStart,
       });
 
+      let watchEpisodeRows = episodeRows;
+      if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
+        try {
+          const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+          const authRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, candidateIds);
+          if (authRows.length > 0) {
+            watchEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authRows);
+          }
+        } catch (epOverlayErr) {
+          if (isAdmin) {
+            throw epOverlayErr;
+          }
+          console.warn(
+            "[Hikari] Falha ao aplicar overlay autoritativo do novo Neon (watch):",
+            epOverlayErr instanceof Error ? epOverlayErr.message : String(epOverlayErr),
+          );
+        }
+      }
+
       if (isAdmin) {
         return {
           animeId: canonicalAnimeId,
           seasons: seasonRows,
-          episodes: episodeRows,
+          episodes: watchEpisodeRows,
         };
       }
 
       const sanitizedResult = sanitizePublicWatchCatalogEpisodesResult({
         animeId: canonicalAnimeId,
         seasons: seasonRows,
-        episodes: episodeRows,
+        episodes: watchEpisodeRows,
       });
 
       if (
@@ -1355,6 +1439,9 @@ export async function executeGetWatchCatalogEpisodes(
         key: flightKey,
         error: err instanceof Error ? err.message : String(err),
       });
+      if (isAdmin) {
+        throw err;
+      }
       console.warn("[Hikari] Falha segura ao consultar watch catalog_episode:", err);
       return {
         animeId: cleanId,

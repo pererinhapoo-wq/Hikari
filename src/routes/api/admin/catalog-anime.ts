@@ -1,7 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql, withTransaction } from "@/lib/db";
+import { DatabaseConfigurationError, getSql, withTransaction } from "@/lib/db";
+import { withEpisodeTransaction } from "@/lib/episode-db";
+import {
+  EpisodeMetadataConflictError,
+  upsertAnimeShowInRecentInEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -35,6 +40,7 @@ export interface CatalogAnimeAdminDeps {
   executeArchive?: typeof executeAdminArchiveCatalogAnime;
   redisOverride?: RedisEvalClient | null;
   withTransactionOverride?: typeof withTransaction;
+  withEpisodeTransactionOverride?: typeof withEpisodeTransaction;
   getSqlOverride?: typeof getSql;
 }
 
@@ -160,17 +166,75 @@ export async function handlePostCatalogAnime(
       );
     }
 
-    const result = await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
-      data,
-      {
-        ...(deps?.redisOverride !== undefined
-          ? { redisOverride: deps.redisOverride }
-          : {}),
-        ...(deps?.withTransactionOverride
-          ? { withTransactionOverride: deps.withTransactionOverride }
-          : {}),
-      },
-    );
+    // Quando showInRecent é explicitamente boolean, o novo Neon (HIKARI_EPISODE_DATABASE_URL)
+    // é a fonte de verdade. Nunca faz fallback silencioso para DATABASE_URL.
+    const hasShowInRecentWrite = typeof data.showInRecent === "boolean";
+    let authoritativeShowInRecent: { animeId: string; showInRecent: boolean } | null = null;
+    if (hasShowInRecentWrite) {
+      authoritativeShowInRecent = await (
+        deps?.withEpisodeTransactionOverride ?? withEpisodeTransaction
+      )(async (epTx) =>
+        upsertAnimeShowInRecentInEpisodeDb(
+          epTx,
+          data.id,
+          data.showInRecent as boolean,
+          data.title || data.titleRomaji || data.titleEnglish || data.id,
+        ),
+      );
+    }
+
+    let result;
+    try {
+      result = await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
+        data,
+        {
+          ...(deps?.redisOverride !== undefined
+            ? { redisOverride: deps.redisOverride }
+            : {}),
+          ...(deps?.withTransactionOverride
+            ? { withTransactionOverride: deps.withTransactionOverride }
+            : {}),
+        },
+      );
+    } catch (coreErr) {
+      if (hasShowInRecentWrite && authoritativeShowInRecent) {
+        const hasOtherCatalogEdits = Boolean(
+          data.coverExplicitlyEdited ||
+            data.bannerExplicitlyEdited ||
+            data.badgesExplicitlyEdited ||
+            (Array.isArray(data.seasons) && data.seasons.length > 0),
+        );
+        if (!hasOtherCatalogEdits) {
+          console.warn(
+            "[api/admin/catalog-anime] CORE indisponível após gravar showInRecent no novo Neon:",
+            coreErr instanceof Error ? coreErr.message : String(coreErr),
+          );
+          return Response.json({
+            ok: true,
+            episodeDbConfirmed: true,
+            coreConfirmed: false,
+            coreUnavailable: true,
+            neonCommitted: false,
+            animeId: authoritativeShowInRecent.animeId,
+            showInRecent: authoritativeShowInRecent.showInRecent,
+            adminId,
+          });
+        }
+        return Response.json(
+          {
+            ok: false,
+            episodeDbConfirmed: true,
+            coreConfirmed: false,
+            showInRecent: authoritativeShowInRecent.showInRecent,
+            error:
+              "showInRecent foi gravado no novo Neon, mas o catálogo principal está indisponível para concluir as demais alterações.",
+            code: "CORE_UNAVAILABLE_AFTER_EPISODE_DB_COMMIT",
+          },
+          { status: 503 },
+        );
+      }
+      throw coreErr;
+    }
 
     const syncEnabled = isTursoCatalogSyncEnabled(deps?.envOverride);
     const triggerSync =
@@ -193,6 +257,13 @@ export async function handlePostCatalogAnime(
     return Response.json({
       ok: true,
       neonCommitted: true,
+      coreConfirmed: true,
+      ...(authoritativeShowInRecent
+        ? {
+            episodeDbConfirmed: true,
+            showInRecent: authoritativeShowInRecent.showInRecent,
+          }
+        : {}),
       animeId: result.animeId,
       reusedOriginalId: result.reusedOriginalId,
       matchedBy: result.matchedBy,
@@ -213,6 +284,18 @@ export async function handlePostCatalogAnime(
     }
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
+    }
+    if (err instanceof DatabaseConfigurationError) {
+      return Response.json(
+        { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
+        { status: 503 },
+      );
+    }
+    if (err instanceof EpisodeMetadataConflictError) {
+      return Response.json(
+        { error: err.message, code: err.code, details: err.details },
+        { status: err.status },
+      );
     }
 
     console.error("[api/admin/catalog-anime] Erro ao salvar anime:", err);

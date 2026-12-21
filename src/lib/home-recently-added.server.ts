@@ -1,4 +1,9 @@
 import { getSql, type Sql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import {
+  applyAuthoritativeShowInRecent,
+  getAnimesShowInRecentMapFromEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
@@ -247,6 +252,7 @@ export async function queryHomeRecentlyAddedFromDb(
   sqlOverride?: Sql,
   visCtxOverride?: VisibilityIndexContext,
   redisOverride?: RedisEvalClient | null,
+  episodeSqlOverride?: Sql,
 ): Promise<HomeRecentlyAddedResult> {
   try {
     const dbStart = performance.now();
@@ -513,9 +519,44 @@ export async function queryHomeRecentlyAddedFromDb(
       return true;
     });
 
-    const mapped = safeRows.map(
-      mapRecentlyAddedDbRowToSlim,
-    );
+    let authoritativeShowInRecentMap = new Map<string, boolean>();
+    if (
+      (episodeSqlOverride || isEpisodeDatabaseConfigured()) &&
+      safeRows.length > 0
+    ) {
+      try {
+        const epSql = episodeSqlOverride ?? (await getEpisodeSql());
+        authoritativeShowInRecentMap = await getAnimesShowInRecentMapFromEpisodeDb(
+          epSql,
+          safeRows.map((r) => r.id),
+        );
+      } catch (epErr) {
+        console.warn(
+          "[home-recently-added] Falha ao consultar show_in_recent no novo Neon:",
+          epErr instanceof Error ? epErr.message : String(epErr),
+        );
+      }
+    }
+
+    const filteredByAuthoritativeRecent = safeRows.filter((r) => {
+      if (authoritativeShowInRecentMap.has(r.id)) {
+        return authoritativeShowInRecentMap.get(r.id) === true;
+      }
+      return true;
+    });
+
+    const mapped = filteredByAuthoritativeRecent.map((row) => {
+      const slim = mapRecentlyAddedDbRowToSlim(row);
+      const authVal = applyAuthoritativeShowInRecent(
+        row.id,
+        slim.showInRecent,
+        authoritativeShowInRecentMap,
+      );
+      if (typeof authVal === "boolean") {
+        return { ...slim, showInRecent: authVal };
+      }
+      return slim;
+    });
     const items = applyPublicVisibilityFilter(mapped, visCtx);
     emitCacheDiagnostic({
       domain: "home_recently_added",
@@ -553,8 +594,45 @@ export async function executeGetHomeRecentlyAdded(options?: {
   sqlOverride?: Sql;
   redisOverride?: RedisEvalClient | null;
   bypassCache?: boolean;
+  episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
+  const applyAuthoritativeFilterToResult = async (
+    res: HomeRecentlyAddedResult,
+  ): Promise<HomeRecentlyAddedResult> => {
+    if (res.status !== "success" || res.items.length === 0) return res;
+    if (!options?.episodeSqlOverride && !isEpisodeDatabaseConfigured()) return res;
+    try {
+      const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+      const authMap = await getAnimesShowInRecentMapFromEpisodeDb(
+        epSql,
+        res.items.map((item) => item.id),
+      );
+      if (authMap.size === 0) return res;
+      const filtered = res.items
+        .filter((item) => (authMap.has(item.id) ? authMap.get(item.id) === true : true))
+        .map((item) => {
+          const authVal = applyAuthoritativeShowInRecent(
+            item.id,
+            item.showInRecent,
+            authMap,
+          );
+          return typeof authVal === "boolean" ? { ...item, showInRecent: authVal } : item;
+        });
+      return {
+        status: filtered.length > 0 ? "success" : "empty",
+        items: filtered,
+        total: filtered.length,
+      };
+    } catch (epErr) {
+      console.warn(
+        "[home-recently-added] Falha ao aplicar show_in_recent do novo Neon sobre resultado Turso:",
+        epErr instanceof Error ? epErr.message : String(epErr),
+      );
+      return res;
+    }
+  };
+
   const activeSource: CatalogReadSource = options?.sqlOverride
     ? "neon"
     : getConfiguredCatalogReadSource();
@@ -580,9 +658,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
             options.sqlOverride,
             undefined,
             options.redisOverride,
+            options.episodeSqlOverride,
           );
         }
-        return res;
+        return applyAuthoritativeFilterToResult(res);
       } catch (tursoErr: unknown) {
         emitCacheDiagnostic({
           domain: "home_recently_added",
@@ -596,6 +675,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             options.sqlOverride,
             undefined,
             options.redisOverride,
+            options.episodeSqlOverride,
           );
         }
         throw tursoErr;
@@ -605,6 +685,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       options.sqlOverride,
       undefined,
       options.redisOverride,
+      options.episodeSqlOverride,
     );
   }
 

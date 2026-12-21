@@ -1,4 +1,10 @@
 import { getSql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import {
+  applyAuthoritativeEpisodeOverlay,
+  getAnimeShowInRecentFromEpisodeDb,
+  getEpisodesMetadataForAnimeFromEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import {
   emitCacheDiagnostic,
   getRedisCatalogIndexWithFence,
@@ -1434,6 +1440,21 @@ export async function buildLocalAnimeFromDb(
       }
     }
 
+    if (row && isEpisodeDatabaseConfigured()) {
+      try {
+        const epSql = await getEpisodeSql();
+        const authShowInRecent = await getAnimeShowInRecentFromEpisodeDb(epSql, row.id);
+        if (typeof authShowInRecent === "boolean") {
+          row = { ...row, showInRecent: authShowInRecent };
+        }
+      } catch (epRecentErr) {
+        console.warn(
+          "[catalog-server-overlay] Falha ao ler show_in_recent autoritativo do novo Neon:",
+          epRecentErr instanceof Error ? epRecentErr.message : String(epRecentErr),
+        );
+      }
+    }
+
     if (!row) {
       try {
         const snapRows = await sql.query<{ animeSnapshot: unknown }>(
@@ -1558,7 +1579,23 @@ export async function buildLocalAnimeFromDb(
       });
     }
 
-    for (const ep of episodeRows) {
+    let resolvedEpisodeRows = episodeRows;
+    if (episodeRows.length > 0 && isEpisodeDatabaseConfigured()) {
+      try {
+        const epSql = await getEpisodeSql();
+        const authEpRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, [row.id]);
+        if (authEpRows.length > 0) {
+          resolvedEpisodeRows = applyAuthoritativeEpisodeOverlay(episodeRows, authEpRows);
+        }
+      } catch (epMetaErr) {
+        console.warn(
+          "[catalog-server-overlay] Falha ao aplicar overlay de episódios do novo Neon:",
+          epMetaErr instanceof Error ? epMetaErr.message : String(epMetaErr),
+        );
+      }
+    }
+
+    for (const ep of resolvedEpisodeRows) {
       let targetSeason = seasonMap.get(ep.seasonNumber);
       if (!targetSeason) {
         targetSeason = {

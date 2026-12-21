@@ -734,6 +734,7 @@ export interface ReconcileEpisodeMetadata {
   publishedAt?: string | null;
   createdAt?: string | null;
   thumbnail?: string | null;
+  hikariPlayerEpisodeId?: string | null;
 }
 
 function normalizeReconcileThumbnail(
@@ -759,28 +760,52 @@ function normalizeReconcileThumbnail(
   return { hasUpdate: true, value: sanitized };
 }
 
+function normalizeReconcileHikariId(
+  raw: string | null | undefined,
+): { hasUpdate: boolean; value: string | null } {
+  if (raw === undefined) {
+    return { hasUpdate: false, value: null };
+  }
+  if (raw === null) {
+    return { hasUpdate: true, value: null };
+  }
+  if (typeof raw !== "string") {
+    return { hasUpdate: false, value: null };
+  }
+  const normalized = normalizeHikariPlayerEpisodeId(raw);
+  if (!normalized) {
+    return { hasUpdate: true, value: null };
+  }
+  return { hasUpdate: true, value: normalized };
+}
+
 export function reconcileLocalEpisode(
   animeId: string,
   seasonNumber: number,
   oldId: string,
   canonicalId: string,
   metadata?: ReconcileEpisodeMetadata,
+  options?: { maxOpCreatedAt?: number },
 ): void {
   const cleanOldId = oldId?.trim() || "";
   const cleanCanonicalId = canonicalId?.trim() || cleanOldId;
   const idChanged = Boolean(cleanOldId && cleanCanonicalId && cleanOldId !== cleanCanonicalId);
   const thumbPatch = normalizeReconcileThumbnail(metadata?.thumbnail);
+  const hikariPatch = normalizeReconcileHikariId(metadata?.hikariPlayerEpisodeId);
   const hasMetadata = Boolean(
     metadata &&
       (metadata.published !== undefined ||
         metadata.publishedAt !== undefined ||
         metadata.createdAt !== undefined ||
-        thumbPatch.hasUpdate),
+        thumbPatch.hasUpdate ||
+        hikariPatch.hasUpdate),
   );
   if (!cleanOldId || (!idChanged && !hasMetadata)) return;
 
-  // 1. Atualizar referências locais e miniatura canônica no Outbox sem criar duplicatas
-  if (idChanged || thumbPatch.hasUpdate) {
+  // 1. Atualizar referências locais e metadados canônicos no Outbox sem criar duplicatas
+  //    e sem injetar limpeza implícita (replaceThumbnail: true) em operações pendentes.
+  //    Quando maxOpCreatedAt é informado, nunca sobrescreve campos de uma edição mais recente na fila.
+  if (idChanged || thumbPatch.hasUpdate || hikariPatch.hasUpdate) {
     const ops = readOutbox();
     const targetAnimeIds = collectSameAnimeIds(animeId);
     let opsChanged = false;
@@ -791,6 +816,10 @@ export function reconcileLocalEpisode(
       if (!matchesTarget) {
         return op;
       }
+
+      const isNewerPendingOp =
+        typeof options?.maxOpCreatedAt === "number" &&
+        op.createdAt > options.maxOpCreatedAt;
 
       const nextEpisodeId =
         idChanged && op.episodeId === cleanOldId ? cleanCanonicalId : op.episodeId;
@@ -806,22 +835,31 @@ export function reconcileLocalEpisode(
           };
           opModified = true;
         }
-        if (thumbPatch.hasUpdate && op.type === "upsert") {
-          const shouldSetReplaceThumb =
-            thumbPatch.value === null &&
-            Boolean(payloadUpdated.thumbnail) &&
-            payloadUpdated.replaceThumbnail !== true;
-          if (
-            payloadUpdated.thumbnail !== thumbPatch.value ||
-            shouldSetReplaceThumb
-          ) {
-            payloadUpdated = {
-              ...payloadUpdated,
-              thumbnail: thumbPatch.value,
-              ...(shouldSetReplaceThumb ? { replaceThumbnail: true } : {}),
-            };
-            opModified = true;
-          }
+        if (
+          !isNewerPendingOp &&
+          thumbPatch.hasUpdate &&
+          thumbPatch.value !== null &&
+          op.type === "upsert" &&
+          payloadUpdated.thumbnail !== thumbPatch.value
+        ) {
+          payloadUpdated = {
+            ...payloadUpdated,
+            thumbnail: thumbPatch.value,
+          };
+          opModified = true;
+        }
+        if (
+          !isNewerPendingOp &&
+          hikariPatch.hasUpdate &&
+          hikariPatch.value !== null &&
+          op.type === "upsert" &&
+          payloadUpdated.hikariPlayerEpisodeId !== hikariPatch.value
+        ) {
+          payloadUpdated = {
+            ...payloadUpdated,
+            hikariPlayerEpisodeId: hikariPatch.value,
+          };
+          opModified = true;
         }
         nextPayload = payloadUpdated;
       }
@@ -902,13 +940,19 @@ export function reconcileLocalEpisode(
                 ? undefined
                 : thumbPatch.value
               : ep.thumbnail;
+            const nextHikariId = hikariPatch.hasUpdate
+              ? hikariPatch.value === null
+                ? undefined
+                : hikariPatch.value
+              : ep.hikariPlayerEpisodeId;
 
             if (
               nextId !== ep.id ||
               nextPublished !== ep.published ||
               nextPublishedAt !== ep.publishedAt ||
               nextCreatedAt !== ep.createdAt ||
-              nextThumbnail !== ep.thumbnail
+              nextThumbnail !== ep.thumbnail ||
+              nextHikariId !== ep.hikariPlayerEpisodeId
             ) {
               epChanged = true;
               const nextEp: Episode = {
@@ -920,6 +964,9 @@ export function reconcileLocalEpisode(
               };
               if (thumbPatch.hasUpdate) {
                 nextEp.thumbnail = nextThumbnail;
+              }
+              if (hikariPatch.hasUpdate) {
+                nextEp.hikariPlayerEpisodeId = nextHikariId;
               }
               return nextEp;
             }
@@ -946,6 +993,9 @@ export function reconcileLocalEpisode(
                   thumbnail: thumbPatch.hasUpdate
                     ? ep.thumbnail
                     : ep.thumbnail ?? prev.thumbnail,
+                  hikariPlayerEpisodeId: hikariPatch.hasUpdate
+                    ? ep.hikariPlayerEpisodeId
+                    : ep.hikariPlayerEpisodeId ?? prev.hikariPlayerEpisodeId,
                 };
                 epChanged = true;
                 continue;
@@ -1159,14 +1209,37 @@ export function enqueue(input: OutboxOperationInput): OutboxOperation | null {
       };
       currentOps[existingIdx] = operation;
     }
-    // Se existia upsert e agora é novo upsert: atualiza payload mantendo integridade
+    // Se existia upsert e agora é novo upsert: faz merge seletivo preservando
+    // hikariPlayerEpisodeId, thumbnail e audio omitidos (a menos que haja limpeza explícita).
     else if (existing.type === "upsert" && input.type === "upsert") {
+      const prevPayload = existing.payload;
+      const nextPayload = input.payload;
+      const mergedPayload: EpisodePayload | undefined =
+        prevPayload && nextPayload
+          ? {
+              ...prevPayload,
+              ...nextPayload,
+              ...(nextPayload.hikariPlayerEpisodeId === undefined &&
+              prevPayload.hikariPlayerEpisodeId !== undefined
+                ? { hikariPlayerEpisodeId: prevPayload.hikariPlayerEpisodeId }
+                : {}),
+              ...(nextPayload.thumbnail === undefined &&
+              nextPayload.replaceThumbnail !== true &&
+              prevPayload.thumbnail !== undefined
+                ? { thumbnail: prevPayload.thumbnail }
+                : {}),
+              ...(nextPayload.audio === undefined && prevPayload.audio !== undefined
+                ? { audio: prevPayload.audio }
+                : {}),
+            }
+          : nextPayload ?? prevPayload;
+
       operation = {
         ...existing,
         animeId: input.animeId,
         episodeId: input.episodeId,
         audio: preservedAudio,
-        payload: input.payload,
+        payload: mergedPayload,
         createdAt: now,
         attempts: 0,
         status: "pending",
@@ -2030,6 +2103,7 @@ export async function flushOutbox(options?: {
             body: JSON.stringify(outboundPayload),
           });
         } else if (op.type === "delete") {
+          const deleteAudio = op.audio ?? op.payload?.audio;
           res = await fetch("/api/admin/catalog-episode", {
             method: "DELETE",
             headers: buildAdminRequestHeaders(),
@@ -2037,6 +2111,9 @@ export async function flushOutbox(options?: {
             body: JSON.stringify({
               id: op.episodeId,
               animeId: op.animeId,
+              seasonNumber: op.seasonNumber,
+              number: op.episodeNumber,
+              ...(deleteAudio !== undefined ? { audio: deleteAudio } : {}),
             }),
           });
         }
@@ -2047,65 +2124,102 @@ export async function flushOutbox(options?: {
         );
       }
 
-      // 1. Sucesso na operação (2xx)
+      // 1. Sucesso na operação (2xx) — somente confirma após validar JSON { ok: true }
       if (res && res.ok) {
+        let json: Record<string, any> | null = null;
+        try {
+          const parsedBody = await res.json();
+          if (parsedBody && typeof parsedBody === "object" && parsedBody.ok === true) {
+            json = parsedBody as Record<string, any>;
+          }
+        } catch {
+          json = null;
+        }
+
+        if (!json) {
+          const invalidMsg =
+            "Resposta HTTP 2xx inválida ou sem confirmação de persistência do servidor. Operação mantida no Outbox.";
+          mutateOutbox((current) =>
+            current.map((o) =>
+              o.id === op.id
+                ? {
+                    ...o,
+                    attempts: (o.attempts || 0) + 1,
+                    status: "pending",
+                    errorCategory: "server",
+                    lastError: invalidMsg,
+                    lastAttemptAt: Date.now(),
+                  }
+                : o,
+            ),
+          );
+          return {
+            processed: processedCount,
+            remaining: readOutbox().length,
+            error: invalidMsg,
+            errorCategory: "server",
+          };
+        }
+
         processedCount++;
 
         let canonicalId = op.episodeId;
-        try {
-          const json = await res.json();
-          const returnedId = json?.episodeId || json?.canonicalId;
-          if (typeof returnedId === "string" && returnedId.trim()) {
-            canonicalId = returnedId.trim();
-          }
-          const metadata: ReconcileEpisodeMetadata = {};
-          if (typeof json?.published === "boolean") {
-            metadata.published = json.published;
-          }
-          if (json?.publishedAt !== undefined) {
-            metadata.publishedAt = json.publishedAt ?? null;
-          }
-          if (json?.createdAt !== undefined) {
-            metadata.createdAt = json.createdAt ?? null;
-          }
-          if (json?.thumbnail !== undefined) {
-            if (json.thumbnail === null) {
+        const returnedId = json.episodeId || json.canonicalId;
+        if (typeof returnedId === "string" && returnedId.trim()) {
+          canonicalId = returnedId.trim();
+        }
+        const metadata: ReconcileEpisodeMetadata = {};
+        if (typeof json.published === "boolean") {
+          metadata.published = json.published;
+        }
+        if (json.publishedAt !== undefined) {
+          metadata.publishedAt = json.publishedAt ?? null;
+        }
+        if (json.createdAt !== undefined) {
+          metadata.createdAt = json.createdAt ?? null;
+        }
+        if (json.hikariPlayerEpisodeId !== undefined) {
+          metadata.hikariPlayerEpisodeId = normalizeHikariPlayerEpisodeId(
+            json.hikariPlayerEpisodeId,
+          );
+        }
+        if (json.thumbnail !== undefined) {
+          if (json.thumbnail === null) {
+            metadata.thumbnail = null;
+          } else if (typeof json.thumbnail === "string") {
+            const trimmedThumb = json.thumbnail.trim();
+            if (!trimmedThumb) {
               metadata.thumbnail = null;
-            } else if (typeof json.thumbnail === "string") {
-              const trimmedThumb = json.thumbnail.trim();
-              if (!trimmedThumb) {
-                metadata.thumbnail = null;
-              } else {
-                const sanitizedThumb = sanitizeEpisodeThumbnailUrl(trimmedThumb);
-                if (sanitizedThumb) {
-                  metadata.thumbnail = sanitizedThumb;
-                }
+            } else {
+              const sanitizedThumb = sanitizeEpisodeThumbnailUrl(trimmedThumb);
+              if (sanitizedThumb) {
+                metadata.thumbnail = sanitizedThumb;
               }
             }
-          } else if (
-            op.type === "upsert" &&
-            op.payload?.replaceThumbnail === true &&
-            op.payload?.thumbnail === null
-          ) {
-            metadata.thumbnail = null;
           }
-          if (
-            canonicalId !== op.episodeId ||
-            metadata.published !== undefined ||
-            metadata.publishedAt !== undefined ||
-            metadata.createdAt !== undefined ||
-            metadata.thumbnail !== undefined
-          ) {
-            reconcileLocalEpisode(
-              op.animeId,
-              op.seasonNumber,
-              op.episodeId,
-              canonicalId,
-              metadata,
-            );
-          }
-        } catch {
-          // ignore
+        } else if (
+          op.type === "upsert" &&
+          op.payload?.replaceThumbnail === true &&
+          op.payload?.thumbnail === null
+        ) {
+          metadata.thumbnail = null;
+        }
+        if (
+          canonicalId !== op.episodeId ||
+          metadata.published !== undefined ||
+          metadata.publishedAt !== undefined ||
+          metadata.createdAt !== undefined ||
+          metadata.thumbnail !== undefined ||
+          metadata.hikariPlayerEpisodeId !== undefined
+        ) {
+          reconcileLocalEpisode(
+            op.animeId,
+            op.seasonNumber,
+            op.episodeId,
+            canonicalId,
+            metadata,
+            { maxOpCreatedAt: op.createdAt },
+          );
         }
 
         // Remove da lista de pendências usando leitura/gravação atômica para não sobrescrever novas operações concorrentes
@@ -2270,6 +2384,7 @@ export async function flushOutbox(options?: {
                 ...o,
                 attempts: (o.attempts || 0) + 1,
                 status: "pending",
+                errorCategory: transientErr.category,
                 lastError: transientErr.message,
                 lastAttemptAt: Date.now(),
               }
@@ -2651,6 +2766,7 @@ export async function persistEpisode(
       ? basePayload
       : { ...basePayload, animeId: effectiveAnimeId };
 
+  const requestStartedAt = Date.now();
   try {
     const res = await fetch("/api/admin/catalog-episode", {
       method: "POST",
@@ -2660,6 +2776,52 @@ export async function persistEpisode(
     });
 
     if (res.ok) {
+      let j: Record<string, any> | null = null;
+      try {
+        const parsedBody = await res.json();
+        if (parsedBody && typeof parsedBody === "object" && parsedBody.ok === true) {
+          j = parsedBody as Record<string, any>;
+        }
+      } catch {
+        j = null;
+      }
+
+      if (!j) {
+        const invalidMsg =
+          "Resposta HTTP 2xx inválida ou sem confirmação de persistência do servidor. Alteração preservada no Outbox.";
+        const queuedOp = enqueue({
+          type: "upsert",
+          episodeId: effectiveEpisodeId,
+          animeId: effectiveAnimeId,
+          seasonNumber,
+          episodeNumber: episode.number,
+          ...(episode.audio !== undefined ? { audio: normalizeEpisodeAudio(episode.audio) } : {}),
+          payload,
+        });
+        if (queuedOp) {
+          mutateOutbox((ops) =>
+            ops.map((o) =>
+              o.id === queuedOp.id
+                ? {
+                    ...o,
+                    status: "pending",
+                    errorCategory: "server",
+                    lastError: invalidMsg,
+                    lastAttemptAt: Date.now(),
+                  }
+                : o,
+            ),
+          );
+        }
+        return {
+          confirmed: false,
+          queued: Boolean(queuedOp),
+          status: "pending",
+          errorCategory: "server",
+          error: invalidMsg,
+        };
+      }
+
       let canonicalId = effectiveEpisodeId;
       let serverThumbnail: string | null | undefined = undefined;
       let serverPublished: boolean = isPublished;
@@ -2670,49 +2832,44 @@ export async function persistEpisode(
       let serverOpeningStartSeconds: number | null | undefined = undefined;
       let serverOpeningEndSeconds: number | null | undefined = undefined;
       let serverRecentBadges: AnimeRecentBadges | undefined = undefined;
-      try {
-        const j = await res.json();
-        if (j?.episodeId || j?.canonicalId) {
-          canonicalId = j.episodeId || j.canonicalId;
+      if (j.episodeId || j.canonicalId) {
+        canonicalId = j.episodeId || j.canonicalId;
+      }
+      if (j.thumbnail !== undefined) {
+        if (j.thumbnail === null) {
+          serverThumbnail = null;
+        } else if (typeof j.thumbnail === "string") {
+          const trimmedThumb = j.thumbnail.trim();
+          serverThumbnail = trimmedThumb
+            ? (sanitizeEpisodeThumbnailUrl(trimmedThumb) ?? undefined)
+            : null;
         }
-        if (j?.thumbnail !== undefined) {
-          if (j.thumbnail === null) {
-            serverThumbnail = null;
-          } else if (typeof j.thumbnail === "string") {
-            const trimmedThumb = j.thumbnail.trim();
-            serverThumbnail = trimmedThumb
-              ? (sanitizeEpisodeThumbnailUrl(trimmedThumb) ?? undefined)
-              : null;
-          }
-        }
-        if (typeof j?.published === "boolean") {
-          serverPublished = j.published;
-        }
-        if (j?.publishedAt !== undefined) {
-          serverPublishedAt = j.publishedAt ?? null;
-        }
-        if (j?.createdAt !== undefined) {
-          serverCreatedAt = j.createdAt ?? null;
-        }
-        if (j?.hikariPlayerEpisodeId !== undefined) {
-          serverHikariPlayerEpisodeId = normalizeHikariPlayerEpisodeId(
-            j.hikariPlayerEpisodeId,
-          );
-        }
-        if (j?.audio !== undefined) {
-          serverAudio = normalizeEpisodeAudio(j.audio);
-        }
-        if (j?.openingStartSeconds !== undefined) {
-          serverOpeningStartSeconds = j.openingStartSeconds;
-        }
-        if (j?.openingEndSeconds !== undefined) {
-          serverOpeningEndSeconds = j.openingEndSeconds;
-        }
-        if (j?.recentBadges && typeof j.recentBadges === "object") {
-          serverRecentBadges = normalizeAnimeRecentBadges(j.recentBadges);
-        }
-      } catch {
-        // ignore
+      }
+      if (typeof j.published === "boolean") {
+        serverPublished = j.published;
+      }
+      if (j.publishedAt !== undefined) {
+        serverPublishedAt = j.publishedAt ?? null;
+      }
+      if (j.createdAt !== undefined) {
+        serverCreatedAt = j.createdAt ?? null;
+      }
+      if (j.hikariPlayerEpisodeId !== undefined) {
+        serverHikariPlayerEpisodeId = normalizeHikariPlayerEpisodeId(
+          j.hikariPlayerEpisodeId,
+        );
+      }
+      if (j.audio !== undefined) {
+        serverAudio = normalizeEpisodeAudio(j.audio);
+      }
+      if (j.openingStartSeconds !== undefined) {
+        serverOpeningStartSeconds = j.openingStartSeconds;
+      }
+      if (j.openingEndSeconds !== undefined) {
+        serverOpeningEndSeconds = j.openingEndSeconds;
+      }
+      if (j.recentBadges && typeof j.recentBadges === "object") {
+        serverRecentBadges = normalizeAnimeRecentBadges(j.recentBadges);
       }
 
       const effectiveServerThumbnail =
@@ -2721,11 +2878,18 @@ export async function persistEpisode(
           : shouldReplaceThumbnail && basePayload.thumbnail === null
             ? null
             : undefined;
+      const effectiveServerHikariId =
+        serverHikariPlayerEpisodeId !== undefined
+          ? serverHikariPlayerEpisodeId
+          : options?.clearHikariPlayerEpisodeId === true
+            ? null
+            : undefined;
 
       const reconciledMetadata: ReconcileEpisodeMetadata | undefined =
         serverPublishedAt !== undefined ||
         serverCreatedAt !== undefined ||
-        effectiveServerThumbnail !== undefined
+        effectiveServerThumbnail !== undefined ||
+        effectiveServerHikariId !== undefined
           ? {
               published: serverPublished,
               ...(serverPublishedAt !== undefined
@@ -2736,6 +2900,9 @@ export async function persistEpisode(
                 : {}),
               ...(effectiveServerThumbnail !== undefined
                 ? { thumbnail: effectiveServerThumbnail }
+                : {}),
+              ...(effectiveServerHikariId !== undefined
+                ? { hikariPlayerEpisodeId: effectiveServerHikariId }
                 : {}),
             }
           : undefined;
@@ -2748,6 +2915,7 @@ export async function persistEpisode(
           effectiveEpisodeId,
           canonicalId,
           reconciledMetadata,
+          { maxOpCreatedAt: requestStartedAt },
         );
         if (effectiveAnimeId !== animeId) {
           reconcileLocalEpisode(
@@ -2756,6 +2924,7 @@ export async function persistEpisode(
             effectiveEpisodeId,
             canonicalId,
             reconciledMetadata,
+            { maxOpCreatedAt: requestStartedAt },
           );
         }
       }
@@ -2766,6 +2935,7 @@ export async function persistEpisode(
           episode.id,
           canonicalId,
           reconciledMetadata,
+          { maxOpCreatedAt: requestStartedAt },
         );
         if (effectiveAnimeId !== animeId) {
           reconcileLocalEpisode(
@@ -2774,25 +2944,35 @@ export async function persistEpisode(
             episode.id,
             canonicalId,
             reconciledMetadata,
+            { maxOpCreatedAt: requestStartedAt },
           );
         }
       }
 
-      // Limpa apenas a pendência correspondente ao anime/episódio/áudio confirmado no Outbox
+      // Limpa apenas pendências anteriores a requestStartedAt do mesmo anime/episódio/áudio
+      // (nunca remove edições mais recentes enfileiradas durante a requisição).
       const targetAnimeIds = [animeId, effectiveAnimeId];
       const targetEpisodeAudio =
         episode.audio !== undefined ? normalizeEpisodeAudio(episode.audio) : undefined;
       mutateOutbox((currentOps) =>
-        currentOps.filter(
-          (o) =>
-            !(
-              doesOutboxOpMatchAnime(o, targetAnimeIds) &&
-              (o.episodeId === episode.id ||
-                o.episodeId === effectiveEpisodeId ||
-                o.episodeId === canonicalId ||
-                doesOutboxOpMatchSlot(o, seasonNumber, episode.number, targetEpisodeAudio))
-            ),
-        ),
+        currentOps.filter((o) => {
+          if (o.createdAt > requestStartedAt) return true;
+          if (!doesOutboxOpMatchAnime(o, targetAnimeIds)) return true;
+          if (!isOutboxAudioCompatible(o, targetEpisodeAudio, { strictNoInferDub: true })) {
+            return true;
+          }
+          const matchesId =
+            o.episodeId === episode.id ||
+            o.episodeId === effectiveEpisodeId ||
+            o.episodeId === canonicalId;
+          const matchesSlot = doesOutboxOpMatchSlot(
+            o,
+            seasonNumber,
+            episode.number,
+            targetEpisodeAudio,
+          );
+          return !(matchesId || matchesSlot);
+        }),
       );
 
       invalidateCatalogEpisodesCache(animeId, effectiveAnimeId);
@@ -3157,10 +3337,56 @@ export async function persistEpisodeDelete(
       body: JSON.stringify({
         id: episodeId,
         animeId,
+        seasonNumber,
+        ...(typeof episodeNumber === "number" ? { number: episodeNumber } : {}),
+        ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
       }),
     });
 
     if (res.ok) {
+      let confirmedDeleteJson = false;
+      try {
+        const j = await res.json();
+        confirmedDeleteJson = Boolean(j && typeof j === "object" && j.ok === true);
+      } catch {
+        confirmedDeleteJson = false;
+      }
+
+      if (!confirmedDeleteJson) {
+        const invalidMsg =
+          "Resposta HTTP 2xx inválida ao confirmar exclusão. Operação mantida no Outbox.";
+        const op = enqueue({
+          type: "delete",
+          episodeId,
+          animeId,
+          seasonNumber,
+          episodeNumber,
+          ...(normalizedAudio !== undefined ? { audio: normalizedAudio } : {}),
+        });
+        if (op) {
+          mutateOutbox((ops) =>
+            ops.map((o) =>
+              o.id === op.id
+                ? {
+                    ...o,
+                    status: "pending",
+                    errorCategory: "server",
+                    lastError: invalidMsg,
+                    lastAttemptAt: Date.now(),
+                  }
+                : o,
+            ),
+          );
+        }
+        return {
+          confirmed: false,
+          queued: Boolean(op),
+          status: "pending",
+          errorCategory: "server",
+          error: invalidMsg,
+        };
+      }
+
       // Remove upserts (e deletes anteriores já superados) que pertençam comprovadamente a este episódio excluído
       mutateOutbox((current) =>
         current.filter((o) => {
