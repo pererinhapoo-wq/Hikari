@@ -225,6 +225,108 @@ function filterSeasonNavigationByVisibility(
   };
 }
 
+type SeasonNavItem = {
+  id: string;
+  label?: string;
+  title?: string;
+};
+
+async function findDubbedSeasonIds(ids: string[]): Promise<Set<string>> {
+  if (!ids || ids.length === 0) return new Set();
+  const cleanedIds = Array.from(new Set(ids.map(id => String(id).trim()).filter(Boolean)));
+  if (cleanedIds.length === 0) return new Set();
+
+  const dubbed = new Set<string>();
+
+  try {
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const rows = await sql.query<{ duplicate_of_id: string }>(
+      `SELECT DISTINCT "duplicate_of_id" FROM "catalog_anime" WHERE "duplicate_of_id" = ANY($1) AND "duplicate_of_id" IS NOT NULL AND BTRIM("duplicate_of_id") <> ''`,
+      [cleanedIds]
+    );
+    for (const row of rows) {
+      if (row?.duplicate_of_id) {
+        dubbed.add(String(row.duplicate_of_id).trim());
+      }
+    }
+  } catch (err) {
+    console.warn("[Hikari] Falha ao verificar dublados no PostgreSQL para temporadas:", err);
+  }
+
+  try {
+    const { executeTursoCatalogQuery } = await import("@/lib/turso-catalog");
+    const placeholders = cleanedIds.map(() => '?').join(', ');
+    const res = await executeTursoCatalogQuery(
+      `SELECT DISTINCT "duplicate_of_id" FROM "catalog_anime" WHERE "duplicate_of_id" IN (${placeholders}) AND "duplicate_of_id" IS NOT NULL AND TRIM("duplicate_of_id") <> ''`,
+      cleanedIds
+    );
+    if (res && Array.isArray(res.rows)) {
+      for (const row of res.rows) {
+        const dupId = String((row as Record<string, unknown>).duplicate_of_id ?? (row as Record<string, unknown>).DUPLICATE_OF_ID ?? "").trim();
+        if (dupId) {
+          dubbed.add(dupId);
+        }
+      }
+    }
+  } catch {
+    // Turso opcional
+  }
+
+  return dubbed;
+}
+
+export async function enrichSeasonNavigationWithDubbed(
+  nav: SeasonNavigation | undefined | null,
+): Promise<SeasonNavigation | undefined | null> {
+  if (!nav || !Array.isArray(nav.items) || nav.items.length === 0) {
+    return nav;
+  }
+
+  const allIds: string[] = [];
+  for (const item of nav.items) {
+    if (item?.id) allIds.push(item.id);
+  }
+  if (nav.previous?.id) allIds.push(nav.previous.id);
+  if (nav.next?.id) allIds.push(nav.next.id);
+
+  const dubbedIds = await findDubbedSeasonIds(allIds);
+  if (dubbedIds.size === 0) {
+    return nav;
+  }
+
+  const decorateItem = (item: SeasonNavItem): SeasonNavItem => {
+    if (!item?.id || !dubbedIds.has(item.id)) {
+      return item;
+    }
+    const currentTitle = item.title ?? item.label;
+    const currentLabel = item.label ?? item.title;
+
+    const hasDubbedInTitle = currentTitle && /(?:—|-)\s*dublado/i.test(currentTitle);
+    const hasDubbedInLabel = currentLabel && /(?:—|-)\s*dublado/i.test(currentLabel);
+
+    const newTitle = currentTitle && !hasDubbedInTitle 
+      ? `${currentTitle} — Dublado` 
+      : currentTitle;
+    const newLabel = currentLabel && !hasDubbedInLabel 
+      ? `${currentLabel} — Dublado` 
+      : currentLabel;
+
+    return {
+      ...item,
+      ...(newTitle !== undefined ? { title: newTitle } : {}),
+      ...(newLabel !== undefined ? { label: newLabel } : {}),
+    };
+  };
+
+  return {
+    ...nav,
+    items: nav.items.map(decorateItem),
+    previous: nav.previous ? decorateItem(nav.previous) : undefined,
+    next: nav.next ? decorateItem(nav.next) : undefined,
+  };
+}
+
 function filterPublicAnimeDetail<
   T extends Anime & { seasonNavigation?: SeasonNavigation },
 >(
