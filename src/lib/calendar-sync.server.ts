@@ -1,5 +1,10 @@
 import { dbSource, getSql, type DbSource, type Sql } from "@/lib/db";
 import {
+  getCore2Sql,
+  isCore2FeatureEnabled,
+  readCore2DatabaseUrl,
+} from "@/lib/core2-db";
+import {
   getRedisPublic2Client,
   getRedisPublic3Client,
   getRedisPublicClient,
@@ -97,7 +102,9 @@ function createSqlPoolAdapter(sql: Sql) {
 export async function getCalendarSyncStatus(deps?: {
   sql?: Sql;
 }): Promise<CalendarSyncStatus> {
-  const sql = deps?.sql ?? (await getSql());
+  const useCore2Calendar = !deps?.sql && isCore2FeatureEnabled("calendar");
+  const sql =
+    deps?.sql ?? (useCore2Calendar ? await getCore2Sql() : await getSql());
 
   const [
     [scheduleRow],
@@ -154,7 +161,7 @@ export async function getCalendarSyncStatus(deps?: {
   const rawSummary = settingsMap.get("anilist_sync_last_summary");
 
   return {
-    dbSource,
+    dbSource: useCore2Calendar ? "neon" : dbSource,
     counts: {
       scheduleCount: parseInt(scheduleRow?.count || "0", 10) || 0,
       animeCount: parseInt(animeRow?.count || "0", 10) || 0,
@@ -206,7 +213,19 @@ export async function runAdminCalendarSync(options?: {
   let ownsPool = false;
 
   if (!poolToUse) {
-    if (!options?.sql && dbSource === "neon" && process.env.DATABASE_URL) {
+    const core2Url =
+      !options?.sql && isCore2FeatureEnabled("calendar")
+        ? readCore2DatabaseUrl()
+        : undefined;
+    if (core2Url) {
+      const { default: pg } = await import("pg");
+      poolToUse = new pg.Pool({
+        connectionString: core2Url,
+        max: 2,
+        connectionTimeoutMillis: 8000,
+      });
+      ownsPool = true;
+    } else if (!options?.sql && dbSource === "neon" && process.env.DATABASE_URL) {
       const { default: pg } = await import("pg");
       poolToUse = new pg.Pool({
         connectionString: process.env.DATABASE_URL,

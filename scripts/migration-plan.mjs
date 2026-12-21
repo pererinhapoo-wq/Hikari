@@ -44,3 +44,7 @@ export function pendingMigrations(paths, applied) {
     .sort((a, b) => a.name.localeCompare(b.name))
     .filter(({ name }) => !done.has(name));
 }
+
+export const CORE2_MIGRATIONS_DIR = "migrations/core2";
+export const CORE2_MIGRATIONS_TABLE = "_core2_migrations";
+

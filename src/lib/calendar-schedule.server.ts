@@ -1,4 +1,13 @@
 import { getSql, type Sql } from "@/lib/db";
+import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
+import {
+  type LoadTursoAnimeMetadataFn,
+  type TursoAnimeCalendarMetadata,
+  loadCalendarAnimeMetadataFromTurso,
+  queryDecoupledCalendarEntriesFromCore2,
+  resolveMetadataForEntry,
+  searchCalendarAnimeOptionsFromTurso,
+} from "@/lib/core2-calendar.server";
 import { sortByHasEpisodeFirst } from "@/lib/anime-search-ranking";
 import {
   CALENDAR_TIMEZONE,
@@ -698,7 +707,10 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const sql = deps?.sql ?? (await getSql());
+    const useCore2Calendar = !deps?.sql && isCore2FeatureEnabled("calendar");
+    const sql = useCore2Calendar
+      ? null
+      : (deps?.sql ?? (await getSql()));
 
   type CombinedTodayRow = DbTodayScheduleRow & {
     entryType: "specific" | "recurring";
@@ -851,41 +863,97 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
      ORDER BY "entryType" DESC, "airingAtEpoch" ASC, "episode" ASC, "title" ASC;`;
 
   let combinedRows: CombinedTodayRow[];
-  try {
-    combinedRows = await sql.query<CombinedTodayRow>(buildTodayQuery(true), [
-      startTimestamp,
-      endTimestamp,
-      todayWeekday,
-      CALENDAR_TIMEZONE,
-    ]);
-  } catch (err: unknown) {
-    if ((err as { code?: string } | null)?.code === "42703") {
-      try {
-        combinedRows = await sql.query<CombinedTodayRow>(buildTodayQuery(false), [
-          startTimestamp,
-          endTimestamp,
-          todayWeekday,
-          CALENDAR_TIMEZONE,
-        ]);
-      } catch (fallbackErr: unknown) {
-        emitCacheDiagnostic({
-          domain: "calendar",
-          event: "neon_query_error",
-          durationMs: performance.now() - dbStart,
-          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-          meta: { kind: "today" },
-        });
-        throw fallbackErr;
-      }
-    } else {
+  if (useCore2Calendar) {
+    try {
+      const core2Sql = await getCore2Sql();
+      const decoupled = await queryDecoupledCalendarEntriesFromCore2({
+        sql: core2Sql,
+        startTimestamp,
+        endTimestamp,
+        timezone: CALENDAR_TIMEZONE,
+        weekdayFilter: todayWeekday,
+      });
+      combinedRows = decoupled.map((item) => ({
+        entryType: item.entryType,
+        recurrenceId: item.recurrenceId,
+        dayOfWeek: item.dayOfWeek,
+        timezone: item.timezone,
+        active: item.active,
+        anilistId: item.anilistId ?? 0,
+        animeId: item.animeId,
+        episode: item.episode,
+        airingAtEpoch: item.airingAtEpoch,
+        malId: item.metadata.malId,
+        kitsuId: item.metadata.kitsuId,
+        title: item.metadata.title,
+        titleRomaji: item.metadata.titleRomaji,
+        titleEnglish: item.metadata.titleEnglish,
+        titleNative: item.metadata.titleNative,
+        cover: item.metadata.cover,
+        banner: item.metadata.banner,
+        synopsis: item.metadata.synopsis,
+        score: item.metadata.score,
+        genres: item.metadata.genres,
+        format: item.metadata.format,
+        status: item.metadata.status,
+        episodesCount: item.metadata.episodesCount,
+        season: item.metadata.season,
+        year: item.metadata.year,
+        trailerId: item.metadata.trailerId,
+        updatedAt: item.metadata.updatedAt,
+        countryOfOrigin: item.metadata.countryOfOrigin,
+        duplicateOfId: item.metadata.duplicateOfId,
+        hasEpisode: false,
+        hasDubbedEpisode: false,
+        duration: null,
+      }));
+    } catch (err: unknown) {
       emitCacheDiagnostic({
         domain: "calendar",
         event: "neon_query_error",
         durationMs: performance.now() - dbStart,
         error: err instanceof Error ? err.message : String(err),
-        meta: { kind: "today" },
+        meta: { kind: "today", source: "core2_turso" },
       });
       throw err;
+    }
+  } else {
+    try {
+      combinedRows = await sql!.query<CombinedTodayRow>(buildTodayQuery(true), [
+        startTimestamp,
+        endTimestamp,
+        todayWeekday,
+        CALENDAR_TIMEZONE,
+      ]);
+    } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code === "42703") {
+        try {
+          combinedRows = await sql!.query<CombinedTodayRow>(buildTodayQuery(false), [
+            startTimestamp,
+            endTimestamp,
+            todayWeekday,
+            CALENDAR_TIMEZONE,
+          ]);
+        } catch (fallbackErr: unknown) {
+          emitCacheDiagnostic({
+            domain: "calendar",
+            event: "neon_query_error",
+            durationMs: performance.now() - dbStart,
+            error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+            meta: { kind: "today" },
+          });
+          throw fallbackErr;
+        }
+      } else {
+        emitCacheDiagnostic({
+          domain: "calendar",
+          event: "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: err instanceof Error ? err.message : String(err),
+          meta: { kind: "today" },
+        });
+        throw err;
+      }
     }
   }
 
@@ -1091,7 +1159,10 @@ export async function getWeeklyScheduleFromDbAndRedis(
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const sql = deps?.sql ?? (await getSql());
+    const useCore2CalendarWeekly = !deps?.sql && isCore2FeatureEnabled("calendar");
+    const sql = useCore2CalendarWeekly
+      ? null
+      : (deps?.sql ?? (await getSql()));
 
   type CombinedWeeklyRow = {
     entryType: "specific" | "recurring";
@@ -1226,39 +1297,86 @@ export async function getWeeklyScheduleFromDbAndRedis(
      ORDER BY "entryType" DESC, "airingAtEpoch" ASC, "episode" ASC, "dayOfWeek" ASC, "title" ASC;`;
 
   let combinedRows: CombinedWeeklyRow[];
-  try {
-    combinedRows = await sql.query<CombinedWeeklyRow>(buildWeeklyQuery(true), [
-      startTimestamp,
-      endTimestamp,
-      CALENDAR_TIMEZONE,
-    ]);
-  } catch (err: unknown) {
-    if ((err as { code?: string } | null)?.code === "42703") {
-      try {
-        combinedRows = await sql.query<CombinedWeeklyRow>(buildWeeklyQuery(false), [
-          startTimestamp,
-          endTimestamp,
-          CALENDAR_TIMEZONE,
-        ]);
-      } catch (fallbackErr: unknown) {
-        emitCacheDiagnostic({
-          domain: "calendar",
-          event: "neon_query_error",
-          durationMs: performance.now() - dbStart,
-          error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-          meta: { kind: "weekly" },
-        });
-        throw fallbackErr;
-      }
-    } else {
+  if (useCore2CalendarWeekly) {
+    try {
+      const core2Sql = await getCore2Sql();
+      const decoupled = await queryDecoupledCalendarEntriesFromCore2({
+        sql: core2Sql,
+        startTimestamp,
+        endTimestamp,
+        timezone: CALENDAR_TIMEZONE,
+      });
+      combinedRows = decoupled.map((item) => ({
+        entryType: item.entryType,
+        scheduleId: item.scheduleId,
+        recurrenceId: item.recurrenceId,
+        dayOfWeek: item.dayOfWeek,
+        timezone: item.timezone,
+        active: item.active,
+        anilistId: item.anilistId,
+        animeId: item.animeId,
+        episode: item.episode,
+        airingAtEpoch: item.airingAtEpoch,
+        timeUntilAiring: item.timeUntilAiring,
+        title: item.metadata.title,
+        titleRomaji: item.metadata.titleRomaji,
+        titleEnglish: item.metadata.titleEnglish,
+        titleNative: item.metadata.titleNative,
+        cover: item.metadata.cover,
+        banner: item.metadata.banner,
+        format: item.metadata.format,
+        status: item.metadata.status,
+        genres: item.metadata.genres,
+        countryOfOrigin: item.metadata.countryOfOrigin,
+        duplicateOfId: item.metadata.duplicateOfId,
+        hasEpisode: false,
+        hasDubbedEpisode: false,
+      }));
+    } catch (err: unknown) {
       emitCacheDiagnostic({
         domain: "calendar",
         event: "neon_query_error",
         durationMs: performance.now() - dbStart,
         error: err instanceof Error ? err.message : String(err),
-        meta: { kind: "weekly" },
+        meta: { kind: "weekly", source: "core2_turso" },
       });
       throw err;
+    }
+  } else {
+    try {
+      combinedRows = await sql!.query<CombinedWeeklyRow>(buildWeeklyQuery(true), [
+        startTimestamp,
+        endTimestamp,
+        CALENDAR_TIMEZONE,
+      ]);
+    } catch (err: unknown) {
+      if ((err as { code?: string } | null)?.code === "42703") {
+        try {
+          combinedRows = await sql!.query<CombinedWeeklyRow>(buildWeeklyQuery(false), [
+            startTimestamp,
+            endTimestamp,
+            CALENDAR_TIMEZONE,
+          ]);
+        } catch (fallbackErr: unknown) {
+          emitCacheDiagnostic({
+            domain: "calendar",
+            event: "neon_query_error",
+            durationMs: performance.now() - dbStart,
+            error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+            meta: { kind: "weekly" },
+          });
+          throw fallbackErr;
+        }
+      } else {
+        emitCacheDiagnostic({
+          domain: "calendar",
+          event: "neon_query_error",
+          durationMs: performance.now() - dbStart,
+          error: err instanceof Error ? err.message : String(err),
+          meta: { kind: "weekly" },
+        });
+        throw err;
+      }
     }
   }
 
@@ -1473,9 +1591,81 @@ const RECURRENCE_SELECT_COLS = `
   false AS "hasEpisode"
 `;
 
+interface Core2RecurrenceRow {
+  id: string;
+  animeId: string;
+  dayOfWeek: number;
+  timezone: string;
+  active: boolean;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
+
+function mapCore2RecurrenceRecord(
+  row: Core2RecurrenceRow,
+  meta: TursoAnimeCalendarMetadata | undefined,
+): CalendarRecurrenceRecord {
+  return {
+    id: row.id,
+    animeId: row.animeId,
+    dayOfWeek: Number(row.dayOfWeek),
+    timezone: row.timezone || CALENDAR_TIMEZONE,
+    active: Boolean(row.active),
+    createdAt: toIsoString(row.createdAt),
+    updatedAt: toIsoString(row.updatedAt),
+    anime: {
+      id: meta?.id ?? row.animeId,
+      anilistId: meta?.anilistId ?? null,
+      title: meta?.title ?? row.animeId,
+      titleRomaji: meta?.titleRomaji ?? null,
+      titleEnglish: meta?.titleEnglish ?? null,
+      cover: meta?.cover ?? null,
+      format: meta?.format ?? null,
+      status: meta?.status ?? null,
+    },
+  };
+}
+
 export async function listCalendarRecurrences(
   sqlOverride?: Sql,
+  options?: {
+    useCore2?: boolean;
+    loadMetadata?: LoadTursoAnimeMetadataFn;
+  },
 ): Promise<CalendarRecurrenceRecord[]> {
+  const useCore2 =
+    options?.useCore2 ?? (!sqlOverride && isCore2FeatureEnabled("calendar"));
+
+  if (useCore2) {
+    const sql = sqlOverride ?? (await getCore2Sql());
+    const loadMetadata = options?.loadMetadata ?? loadCalendarAnimeMetadataFromTurso;
+    const rows = await sql.query<Core2RecurrenceRow>(
+      `SELECT
+         "id",
+         "animeId",
+         "dayOfWeek",
+         "timezone",
+         "active",
+         "createdAt",
+         "updatedAt"
+       FROM "catalog_weekly_recurrence"
+       ORDER BY "dayOfWeek" ASC, "createdAt" DESC;`,
+    );
+    const list = Array.isArray(rows) ? rows : [];
+    const metaMaps = await loadMetadata({
+      animeIds: list.map((r) => r.animeId),
+      anilistIds: [],
+    });
+    return list
+      .map((r) => mapCore2RecurrenceRecord(r, resolveMetadataForEntry(metaMaps, r.animeId)))
+      .sort((a, b) => {
+        if (a.dayOfWeek !== b.dayOfWeek) return a.dayOfWeek - b.dayOfWeek;
+        const titleCmp = a.anime.title.localeCompare(b.anime.title);
+        if (titleCmp !== 0) return titleCmp;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+  }
+
   const sql = sqlOverride ?? (await getSql());
   const rows = await sql.query<DbWeeklyRecurrenceJoinedRow>(
     `SELECT ${RECURRENCE_SELECT_COLS}
@@ -1489,7 +1679,21 @@ export async function listCalendarRecurrences(
 export async function searchCatalogAnimesForRecurrence(
   query: string,
   sqlOverride?: Sql,
+  options?: {
+    useCore2?: boolean;
+    searchTurso?: (q: string) => Promise<CatalogAnimeOptionForRecurrence[]>;
+  },
 ): Promise<CatalogAnimeOptionForRecurrence[]> {
+  const useCore2 =
+    options?.useCore2 ?? (!sqlOverride && isCore2FeatureEnabled("calendar"));
+
+  if (useCore2) {
+    if (options?.searchTurso) {
+      return options.searchTurso(query);
+    }
+    return searchCalendarAnimeOptionsFromTurso(query);
+  }
+
   const sql = sqlOverride ?? (await getSql());
   const clean = query.trim();
 
@@ -1561,6 +1765,8 @@ export async function createCalendarRecurrence(
   deps?: {
     sql?: Sql;
     redisOverride?: CalendarRedisInvalidationClient | null;
+    useCore2?: boolean;
+    loadMetadata?: LoadTursoAnimeMetadataFn;
   },
 ): Promise<CalendarRecurrenceRecord> {
   const animeId = input.animeId?.trim();
@@ -1577,17 +1783,33 @@ export async function createCalendarRecurrence(
     );
   }
 
-  const sql = deps?.sql ?? (await getSql());
+  const useCore2 =
+    deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
+  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
+  let core2Meta: TursoAnimeCalendarMetadata | undefined;
 
-  const [animeRow] = await sql.query<{ id: string }>(
-    `SELECT "id" FROM "catalog_anime" WHERE "id" = $1 AND "archived_at" IS NULL LIMIT 1;`,
-    [animeId],
-  );
-  if (!animeRow) {
-    throw new CalendarRecurrenceError(
-      "Anime não encontrado no catálogo do Hikari.",
-      404,
+  if (useCore2) {
+    const loadMetadata = deps?.loadMetadata ?? loadCalendarAnimeMetadataFromTurso;
+    const metaMaps = await loadMetadata({ animeIds: [animeId], anilistIds: [] });
+    const found = resolveMetadataForEntry(metaMaps, animeId);
+    if (!found || found.archivedAt) {
+      throw new CalendarRecurrenceError(
+        "Anime não encontrado no catálogo do Hikari.",
+        404,
+      );
+    }
+    core2Meta = found;
+  } else {
+    const [animeRow] = await sql.query<{ id: string }>(
+      `SELECT "id" FROM "catalog_anime" WHERE "id" = $1 AND "archived_at" IS NULL LIMIT 1;`,
+      [animeId],
     );
+    if (!animeRow) {
+      throw new CalendarRecurrenceError(
+        "Anime não encontrado no catálogo do Hikari.",
+        404,
+      );
+    }
   }
 
   const [existing] = await sql.query<{ id: string; active: boolean }>(
@@ -1609,6 +1831,18 @@ export async function createCalendarRecurrence(
 
   const id = `rec-${crypto.randomUUID()}`;
   try {
+    if (useCore2) {
+      const [insertedRow] = await sql.query<Core2RecurrenceRow>(
+        `INSERT INTO "catalog_weekly_recurrence" (
+           "id", "animeId", "dayOfWeek", "timezone", "active", "createdAt", "updatedAt"
+         ) VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+         RETURNING "id", "animeId", "dayOfWeek", "timezone", "active", "createdAt", "updatedAt";`,
+        [id, animeId, dayOfWeek, CALENDAR_TIMEZONE, active],
+      );
+      await invalidateCalendarAndTodayCaches(deps?.redisOverride);
+      return mapCore2RecurrenceRecord(insertedRow, core2Meta);
+    }
+
     await sql.query(
       `INSERT INTO "catalog_weekly_recurrence" (
          "id", "animeId", "dayOfWeek", "timezone", "active", "createdAt", "updatedAt"
@@ -1648,6 +1882,8 @@ export async function updateCalendarRecurrence(
   deps?: {
     sql?: Sql;
     redisOverride?: CalendarRedisInvalidationClient | null;
+    useCore2?: boolean;
+    loadMetadata?: LoadTursoAnimeMetadataFn;
   },
 ): Promise<CalendarRecurrenceRecord> {
   const id = input.id?.trim();
@@ -1670,7 +1906,9 @@ export async function updateCalendarRecurrence(
     );
   }
 
-  const sql = deps?.sql ?? (await getSql());
+  const useCore2 =
+    deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
+  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
 
   const [current] = await sql.query<{
     id: string;
@@ -1708,6 +1946,28 @@ export async function updateCalendarRecurrence(
   }
 
   try {
+    if (useCore2) {
+      const [updatedCore2] = await sql.query<Core2RecurrenceRow>(
+        `UPDATE "catalog_weekly_recurrence"
+         SET "dayOfWeek" = $2,
+             "active" = $3,
+             "updatedAt" = CURRENT_TIMESTAMP
+         WHERE "id" = $1
+         RETURNING "id", "animeId", "dayOfWeek", "timezone", "active", "createdAt", "updatedAt";`,
+        [id, nextDayOfWeek, nextActive],
+      );
+      const loadMetadata = deps?.loadMetadata ?? loadCalendarAnimeMetadataFromTurso;
+      const metaMaps = await loadMetadata({
+        animeIds: [updatedCore2.animeId],
+        anilistIds: [],
+      });
+      await invalidateCalendarAndTodayCaches(deps?.redisOverride);
+      return mapCore2RecurrenceRecord(
+        updatedCore2,
+        resolveMetadataForEntry(metaMaps, updatedCore2.animeId),
+      );
+    }
+
     await sql.query(
       `UPDATE "catalog_weekly_recurrence"
        SET "dayOfWeek" = $2,
@@ -1745,6 +2005,7 @@ export async function deleteCalendarRecurrence(
   deps?: {
     sql?: Sql;
     redisOverride?: CalendarRedisInvalidationClient | null;
+    useCore2?: boolean;
   },
 ): Promise<{ id: string; animeId: string; dayOfWeek: number }> {
   const cleanId = id?.trim();
@@ -1752,7 +2013,9 @@ export async function deleteCalendarRecurrence(
     throw new CalendarRecurrenceError("Identificador da recorrência é obrigatório.", 400);
   }
 
-  const sql = deps?.sql ?? (await getSql());
+  const useCore2 =
+    deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
+  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
   const deletedRows = await sql.query<{
     id: string;
     animeId: string;
