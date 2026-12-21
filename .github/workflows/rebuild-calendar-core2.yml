@@ -1,0 +1,621 @@
+name: HIKARI CORE 2 - Reconstruir Calendário
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de execução: "check" (padrão, somente leitura) ou "apply" (reconstrói catalog_airing_schedule via AniList --schedule)'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - apply
+      confirm_apply:
+        description: 'Segunda confirmação obrigatória para apply: digite exatamente true (ignorado no modo check)'
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-core2-calendar-rebuild
+  cancel-in-progress: false
+
+jobs:
+  validate-and-test:
+    name: Validar parâmetros e contrato de segurança
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validar modo e dupla confirmação
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "check" && "$WORKFLOW_MODE" != "apply" ]]; then
+            echo "::error::Modo inválido. Permitidos: check ou apply."
+            exit 1
+          fi
+
+          if [[ "$WORKFLOW_MODE" == "apply" && "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Execução abortada antes de qualquer acesso ao banco: mode=apply exige confirm_apply=true."
+            exit 1
+          fi
+
+          if [[ "$WORKFLOW_MODE" == "check" && -n "$CONFIRM_APPLY" ]]; then
+            echo "::notice::Modo check selecionado: confirm_apply será ignorado (execução somente leitura)."
+          fi
+
+          echo "::notice::Parâmetros validados para o modo: $WORKFLOW_MODE"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar testes de contrato do workflow e bootstrap
+        run: node --test scripts/rebuild-calendar-core2-workflow.test.mjs scripts/bootstrap-core2.test.mjs
+
+  check:
+    name: Verificar Calendário no CORE 2 (somente leitura)
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Diagnóstico somente leitura do CORE 2 (sem executar --schedule)
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
+          node --input-type=module <<'EOF'
+          import pg from "pg";
+          import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
+          import { CORE2_MIGRATIONS_TABLE } from "./scripts/migration-plan.mjs";
+
+          const requiredTables = [
+            "catalog_airing_schedule",
+            "catalog_weekly_recurrence",
+            "admin_settings",
+          ];
+          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const target = validateCore2TargetEnv({
+            DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
+          });
+
+          const pool = new pg.Pool({
+            connectionString: target.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("BEGIN READ ONLY");
+
+            const idRes = await client.query(
+              `SELECT current_database() AS db, pg_is_in_recovery() AS in_recovery`,
+            );
+            const dbName = String(idRes.rows[0]?.db ?? "").trim();
+            const inRecovery = Boolean(idRes.rows[0]?.in_recovery);
+            if (!dbName || dbName.toLowerCase() !== target.databaseName) {
+              throw new Error(
+                `BLOQUEIO: banco conectado ("${dbName || "desconhecido"}") diverge do destino esperado em DATABASE_URL_CORE_2.`,
+              );
+            }
+
+            const catRes = await client.query(
+              `SELECT to_regclass('public.catalog_anime') IS NOT NULL AS has_catalog_anime`,
+            );
+            const hasCatalogAnime = Boolean(catRes.rows[0]?.has_catalog_anime);
+            if (hasCatalogAnime) {
+              throw new Error(
+                "BLOQUEIO: tabela catalog_anime detectada; este destino não parece ser o HIKARI CORE 2 desacoplado.",
+              );
+            }
+
+            const tblRes = await client.query(
+              `SELECT table_name
+               FROM information_schema.tables
+               WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+            );
+            const tableSet = new Set(tblRes.rows.map((r) => r.table_name));
+            const missingTables = requiredTables.filter((t) => !tableSet.has(t));
+            if (missingTables.length > 0) {
+              throw new Error(
+                `BLOQUEIO: tabelas obrigatórias ausentes no CORE 2: ${missingTables.join(", ")}.`,
+              );
+            }
+
+            if (!tableSet.has(CORE2_MIGRATIONS_TABLE)) {
+              throw new Error(
+                `BLOQUEIO: tabela de controle "${CORE2_MIGRATIONS_TABLE}" ausente; destino CORE 2 não confirmado.`,
+              );
+            }
+
+            const migRes = await client.query(
+              `SELECT "name" FROM public."${CORE2_MIGRATIONS_TABLE}" WHERE "name" = $1 LIMIT 1`,
+              ["0002_calendar_schedule.sql"],
+            );
+            const hasMigration0002 = migRes.rows.length > 0;
+            if (!hasMigration0002) {
+              throw new Error(
+                "BLOQUEIO: migration 0002_calendar_schedule.sql não está registrada em _core2_migrations.",
+              );
+            }
+
+            const schedCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_airing_schedule"`,
+            );
+            const recCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_weekly_recurrence"`,
+            );
+            const settingsRes = await client.query(
+              `SELECT "key", "value"
+               FROM public."admin_settings"
+               WHERE "key" IN (
+                 'anilist_sync_schedule_last_timestamp',
+                 'anilist_sync_last_summary',
+                 'anilist_sync_checkpoint',
+                 'anilist_sync_initial_completed',
+                 'anilist_sync_last_timestamp',
+                 'anilist_sync_announcements_last_timestamp'
+               )`,
+            );
+            const settings = {};
+            for (const row of settingsRes.rows) {
+              settings[row.key] = row.value;
+            }
+
+            await client.query("ROLLBACK");
+
+            const report = {
+              mode: "check",
+              readOnly: true,
+              targetHash: target.hash,
+              database: dbName,
+              inRecovery,
+              isCore2Decoupled: true,
+              hasMigration0002,
+              tablesPresent: requiredTables,
+              counts: {
+                catalog_airing_schedule: String(schedCountRes.rows[0]?.total ?? "0"),
+                catalog_weekly_recurrence: String(recCountRes.rows[0]?.total ?? "0"),
+              },
+              adminSettings: settings,
+            };
+            console.log(JSON.stringify(report, null, 2));
+          } catch (err) {
+            if (client) {
+              await client.query("ROLLBACK").catch(() => {});
+            }
+            console.error(
+              "[core2-calendar-check] ERRO:",
+              sanitizeMessage(err, secrets),
+            );
+            process.exitCode = 1;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+          EOF
+
+  apply:
+    name: Reconstruir Calendário no CORE 2 (--schedule)
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'apply' && inputs.confirm_apply == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Revalidar dupla confirmação antes de acessar o secret
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer acesso ao banco: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Pré-verificação de identidade e schema do CORE 2 (somente leitura)
+        id: precheck
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from "node:fs";
+          import pg from "pg";
+          import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
+          import { CORE2_MIGRATIONS_TABLE } from "./scripts/migration-plan.mjs";
+
+          const requiredTables = [
+            "catalog_airing_schedule",
+            "catalog_weekly_recurrence",
+            "admin_settings",
+          ];
+          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const target = validateCore2TargetEnv({
+            DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
+          });
+
+          const pool = new pg.Pool({
+            connectionString: target.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("BEGIN READ ONLY");
+
+            const idRes = await client.query(
+              `SELECT current_database() AS db, pg_is_in_recovery() AS in_recovery`,
+            );
+            const dbName = String(idRes.rows[0]?.db ?? "").trim();
+            const inRecovery = Boolean(idRes.rows[0]?.in_recovery);
+            if (!dbName || dbName.toLowerCase() !== target.databaseName) {
+              throw new Error(
+                `BLOQUEIO: banco conectado ("${dbName || "desconhecido"}") diverge do destino esperado em DATABASE_URL_CORE_2.`,
+              );
+            }
+            if (inRecovery) {
+              throw new Error(
+                "BLOQUEIO: banco destino está em modo read-only/recovery.",
+              );
+            }
+
+            const catRes = await client.query(
+              `SELECT to_regclass('public.catalog_anime') IS NOT NULL AS has_catalog_anime`,
+            );
+            if (Boolean(catRes.rows[0]?.has_catalog_anime)) {
+              throw new Error(
+                "BLOQUEIO: tabela catalog_anime detectada; abortando porque o destino não é o HIKARI CORE 2 desacoplado.",
+              );
+            }
+
+            const tblRes = await client.query(
+              `SELECT table_name
+               FROM information_schema.tables
+               WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+            );
+            const tableSet = new Set(tblRes.rows.map((r) => r.table_name));
+            const missingTables = requiredTables.filter((t) => !tableSet.has(t));
+            if (missingTables.length > 0) {
+              throw new Error(
+                `BLOQUEIO: tabelas obrigatórias ausentes no CORE 2: ${missingTables.join(", ")}.`,
+              );
+            }
+
+            if (!tableSet.has(CORE2_MIGRATIONS_TABLE)) {
+              throw new Error(
+                `BLOQUEIO: tabela de controle "${CORE2_MIGRATIONS_TABLE}" ausente; destino CORE 2 não confirmado.`,
+              );
+            }
+
+            const migRes = await client.query(
+              `SELECT "name" FROM public."${CORE2_MIGRATIONS_TABLE}" WHERE "name" = $1 LIMIT 1`,
+              ["0002_calendar_schedule.sql"],
+            );
+            if (migRes.rows.length === 0) {
+              throw new Error(
+                "BLOQUEIO: migration 0002_calendar_schedule.sql não está registrada em _core2_migrations.",
+              );
+            }
+
+            const schedCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_airing_schedule"`,
+            );
+            const recCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_weekly_recurrence"`,
+            );
+            const markersRes = await client.query(
+              `SELECT "key", "value"
+               FROM public."admin_settings"
+               WHERE "key" IN (
+                 'anilist_sync_initial_completed',
+                 'anilist_sync_last_timestamp',
+                 'anilist_sync_announcements_last_timestamp'
+               )`,
+            );
+            const otherMarkers = {
+              anilist_sync_initial_completed: null,
+              anilist_sync_last_timestamp: null,
+              anilist_sync_announcements_last_timestamp: null,
+            };
+            for (const row of markersRes.rows) {
+              otherMarkers[row.key] = row.value;
+            }
+
+            await client.query("ROLLBACK");
+
+            const baselineReport = {
+              phase: "precheck",
+              targetHash: target.hash,
+              database: dbName,
+              inRecovery,
+              hasMigration0002: true,
+              tablesPresent: requiredTables,
+              countsBefore: {
+                catalog_airing_schedule: String(schedCountRes.rows[0]?.total ?? "0"),
+                catalog_weekly_recurrence: String(recCountRes.rows[0]?.total ?? "0"),
+              },
+              otherModeMarkersBefore: otherMarkers,
+            };
+            console.log(JSON.stringify(baselineReport, null, 2));
+
+            if (process.env.GITHUB_OUTPUT) {
+              const b64 = Buffer.from(JSON.stringify(otherMarkers), "utf8").toString("base64");
+              appendFileSync(process.env.GITHUB_OUTPUT, `other_markers_b64=${b64}\n`);
+            }
+          } catch (err) {
+            if (client) {
+              await client.query("ROLLBACK").catch(() => {});
+            }
+            console.error(
+              "[core2-calendar-precheck] ERRO:",
+              sanitizeMessage(err, secrets),
+            );
+            process.exitCode = 1;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+          EOF
+
+      - name: Executar reconstrução do calendário no CORE 2 (exclusivamente --schedule)
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+          if [[ -z "${DATABASE_URL:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente ao mapear DATABASE_URL."
+            exit 1
+          fi
+
+          # Blindagem adicional: remove qualquer variável de Redis/outros bancos herdada do runner.
+          for var in \
+            UPSTASH_REDIS_REST_URL \
+            UPSTASH_REDIS_REST_TOKEN \
+            UPSTASH_REDIS_REST_URL_PUBLIC_2 \
+            UPSTASH_REDIS_REST_TOKEN_PUBLIC_2 \
+            UPSTASH_REDIS_REST_URL_PUBLIC_3 \
+            UPSTASH_REDIS_REST_TOKEN_PUBLIC_3 \
+            UPSTASH_REDIS_REST_URL_INTERNAL \
+            UPSTASH_REDIS_REST_TOKEN_INTERNAL \
+            HIKARI_EPISODE_DATABASE_URL \
+            DATABASE_URL_PROFILE \
+            DATABASE_URL_SOCIAL \
+            DATABASE_URL_COMMENTS \
+            TURSO_CATALOG_DATABASE_URL \
+            TURSO_CATALOG_AUTH_TOKEN; do
+            unset "$var"
+          done
+
+          node --input-type=module -e '
+            import { validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
+            validateCore2TargetEnv({ DATABASE_URL_CORE_2: process.env.DATABASE_URL });
+          '
+
+          node scripts/anilist-sync.mjs --schedule
+
+      - name: Pós-verificação somente leitura do CORE 2
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          OTHER_MARKERS_B64: ${{ steps.precheck.outputs.other_markers_b64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from "node:fs";
+          import pg from "pg";
+          import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
+
+          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const target = validateCore2TargetEnv({
+            DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
+          });
+          const beforeMarkers = process.env.OTHER_MARKERS_B64
+            ? JSON.parse(Buffer.from(process.env.OTHER_MARKERS_B64, "base64").toString("utf8"))
+            : null;
+
+          const pool = new pg.Pool({
+            connectionString: target.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("BEGIN READ ONLY");
+
+            const catRes = await client.query(
+              `SELECT to_regclass('public.catalog_anime') IS NOT NULL AS has_catalog_anime`,
+            );
+            if (Boolean(catRes.rows[0]?.has_catalog_anime)) {
+              throw new Error(
+                "ALERTA: catalog_anime encontrada após execução; destino CORE 2 inválido.",
+              );
+            }
+
+            const schedCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_airing_schedule"`,
+            );
+            const recCountRes = await client.query(
+              `SELECT count(*)::bigint AS total FROM public."catalog_weekly_recurrence"`,
+            );
+            const settingsRes = await client.query(
+              `SELECT "key", "value"
+               FROM public."admin_settings"
+               WHERE "key" IN (
+                 'anilist_sync_schedule_last_timestamp',
+                 'anilist_sync_last_summary',
+                 'anilist_sync_checkpoint',
+                 'anilist_sync_initial_completed',
+                 'anilist_sync_last_timestamp',
+                 'anilist_sync_announcements_last_timestamp'
+               )`,
+            );
+            const settings = {};
+            for (const row of settingsRes.rows) {
+              settings[row.key] = row.value;
+            }
+
+            await client.query("ROLLBACK");
+
+            const scheduleCount = String(schedCountRes.rows[0]?.total ?? "0");
+            const recurrenceCount = String(recCountRes.rows[0]?.total ?? "0");
+            const rawSummary = settings.anilist_sync_last_summary ?? null;
+            let parsedSummary = null;
+            if (typeof rawSummary === "string" && rawSummary.trim()) {
+              parsedSummary = JSON.parse(rawSummary);
+            }
+
+            const onlyScheduleExecuted =
+              parsedSummary !== null &&
+              parsedSummary.mode === "schedule" &&
+              Number(parsedSummary.totalProcessed ?? 0) === 0 &&
+              Number(parsedSummary.totalInserted ?? 0) === 0 &&
+              Number(parsedSummary.totalUpdated ?? 0) === 0;
+
+            if (!onlyScheduleExecuted) {
+              throw new Error(
+                `BLOQUEIO DE AUDITORIA: anilist_sync_last_summary indica execução diferente de --schedule exclusivo (${JSON.stringify(parsedSummary)}).`,
+              );
+            }
+
+            const afterMarkers = {
+              anilist_sync_initial_completed: settings.anilist_sync_initial_completed ?? null,
+              anilist_sync_last_timestamp: settings.anilist_sync_last_timestamp ?? null,
+              anilist_sync_announcements_last_timestamp:
+                settings.anilist_sync_announcements_last_timestamp ?? null,
+            };
+
+            if (beforeMarkers) {
+              for (const key of Object.keys(afterMarkers)) {
+                if (afterMarkers[key] !== (beforeMarkers[key] ?? null)) {
+                  throw new Error(
+                    `BLOQUEIO DE AUDITORIA: marcador "${key}" foi alterado inesperadamente.`,
+                  );
+                }
+              }
+            }
+
+            const report = {
+              phase: "postcheck",
+              readOnly: true,
+              targetHash: target.hash,
+              counts: {
+                catalog_airing_schedule: scheduleCount,
+                catalog_weekly_recurrence: recurrenceCount,
+              },
+              anilist_sync_schedule_last_timestamp:
+                settings.anilist_sync_schedule_last_timestamp ?? null,
+              anilist_sync_last_summary: parsedSummary,
+              anilist_sync_checkpoint: settings.anilist_sync_checkpoint ?? null,
+              onlyScheduleModeConfirmed: true,
+              otherModeMarkersUnchanged: true,
+            };
+            console.log(JSON.stringify(report, null, 2));
+
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const md = [
+                "## HIKARI CORE 2 — Reconstrução do Calendário (--schedule)",
+                "",
+                `- **target_hash:** \`${target.hash}\``,
+                `- **catalog_airing_schedule:** \`${scheduleCount}\``,
+                `- **catalog_weekly_recurrence:** \`${recurrenceCount}\``,
+                `- **anilist_sync_schedule_last_timestamp:** \`${report.anilist_sync_schedule_last_timestamp ?? "null"}\``,
+                `- **onlyScheduleModeConfirmed:** \`true\``,
+                `- **otherModeMarkersUnchanged:** \`true\``,
+                "",
+                "```json",
+                JSON.stringify(parsedSummary, null, 2),
+                "```",
+                "",
+              ].join("\n");
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+            }
+          } catch (err) {
+            if (client) {
+              await client.query("ROLLBACK").catch(() => {});
+            }
+            console.error(
+              "[core2-calendar-postcheck] ERRO:",
+              sanitizeMessage(err, secrets),
+            );
+            process.exitCode = 1;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+          EOF
