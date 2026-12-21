@@ -71,34 +71,88 @@ function formatAnimeScore(score: number | null | undefined): string | null {
 function SearchPoster({
   src,
   srcSet,
+  fallbackSrc,
+  originalCover,
   alt = "",
+  priority = false,
 }: {
   src?: string | null;
   srcSet?: string;
+  fallbackSrc?: string;
+  originalCover?: string;
   alt?: string;
+  priority?: boolean;
 }) {
+  const [currentStage, setCurrentStage] = useState<"primary" | "fallback" | "original" | "error">("primary");
   const [status, setStatus] = useState<"loading" | "loaded" | "error">("loading");
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  const activeSrc =
+    currentStage === "primary"
+      ? src
+      : currentStage === "fallback"
+        ? fallbackSrc
+        : currentStage === "original"
+          ? originalCover
+          : null;
+
+  const [prevSrc, setPrevSrc] = useState(src);
+  if (src !== prevSrc) {
+    setPrevSrc(src);
+    setCurrentStage("primary");
+    setStatus("loading");
+  }
 
   useEffect(() => {
-    setStatus("loading");
-  }, [src]);
+    if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      setStatus("loaded");
+    }
+  }, [activeSrc]);
 
   return (
     <div className={cn("sr-poster", status !== "loaded" && "hikari-image-shimmer")}>
-      {status === "error" || !src ? (
+      {!activeSrc || currentStage === "error" ? (
         <div className="flex size-full items-center justify-center bg-[var(--bg-4)] text-[var(--text-4)]">
           <Film className="size-[14px] opacity-75" />
         </div>
       ) : (
         <img
-          src={src}
-          srcSet={srcSet}
+          ref={imgRef}
+          key={activeSrc}
+          src={activeSrc}
+          srcSet={currentStage === "primary" ? srcSet : undefined}
           alt={alt}
-          loading="lazy"
+          width={36}
+          height={50}
+          loading={priority ? "eager" : "lazy"}
           decoding="async"
           onLoad={() => setStatus("loaded")}
-          onError={() => setStatus("error")}
-          className={`sr-poster-img ${status === "loaded" ? "loaded" : ""}`}
+          onError={() => {
+            if (currentStage === "primary") {
+              if (fallbackSrc && fallbackSrc !== activeSrc) {
+                setCurrentStage("fallback");
+                setStatus("loading");
+                return;
+              }
+              if (originalCover && originalCover !== activeSrc && originalCover !== fallbackSrc) {
+                setCurrentStage("original");
+                setStatus("loading");
+                return;
+              }
+            } else if (currentStage === "fallback") {
+              if (originalCover && originalCover !== activeSrc && originalCover !== src) {
+                setCurrentStage("original");
+                setStatus("loading");
+                return;
+              }
+            }
+            setCurrentStage("error");
+            setStatus("error");
+          }}
+          className={cn(
+            "sr-poster-img",
+            (status === "loaded" || (imgRef.current?.complete && imgRef.current?.naturalWidth > 0)) && "loaded",
+          )}
         />
       )}
     </div>
@@ -1210,10 +1264,14 @@ export function SearchModal({
                 </div>
               ) : (
                 <div className={cn("space-y-0.5 transition-opacity duration-150", animeLoading && "opacity-75")}>
-                  {animeResults.map((anime) => {
+                  {animeResults.map((anime, index) => {
                     const coverAttrs = anime.cover
                       ? getResponsiveCoverAttrs(anime.cover, "thumb")
                       : null;
+                    const coverFallbackSrc = coverAttrs
+                      ? (coverAttrs.fallbackSrc ??
+                          (coverAttrs.src !== anime.cover ? anime.cover : undefined))
+                      : undefined;
                     const scoreFormatted = formatAnimeScore(anime.score);
                     const title = displayTitle(anime);
 
@@ -1231,7 +1289,10 @@ export function SearchModal({
                         <SearchPoster
                           src={coverAttrs?.src}
                           srcSet={coverAttrs?.srcSet}
+                          fallbackSrc={coverFallbackSrc}
+                          originalCover={anime.cover || undefined}
                           alt={title}
+                          priority={index < 4}
                         />
 
                         <div className="min-w-0 flex-1">
