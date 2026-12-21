@@ -91,7 +91,7 @@ jobs:
       - name: Diagnóstico somente leitura do CORE 2 (sem executar --schedule)
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
-          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
+          CORE2_EXPECTED_HOST: ${{ secrets.CORE2_EXPECTED_HOST }}
         shell: bash
         run: |
           set -euo pipefail
