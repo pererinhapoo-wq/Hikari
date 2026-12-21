@@ -474,7 +474,7 @@ export function EditorMetadata({
               <label className="flex cursor-pointer items-center gap-3.5 rounded-xl border border-white/[0.08] bg-[var(--studio-panel-alt)] p-3.5 transition-colors hover:border-white/15">
                 <input
                   type="checkbox"
-                  checked={form.showInRecent ?? true}
+                  checked={form.showInRecent === true}
                   onChange={(e) => onChange("showInRecent", e.target.checked)}
                   className="size-4.5 rounded border-white/20 bg-black accent-violet-600"
                 />
@@ -485,16 +485,22 @@ export function EditorMetadata({
                     </span>
                     <span
                       className={
-                        form.showInRecent !== false
+                        form.showInRecent === true
                           ? "studio-mono text-[10px] font-semibold text-emerald-400"
-                          : "studio-mono text-[10px] font-semibold text-amber-300"
+                          : form.showInRecent === false
+                            ? "studio-mono text-[10px] font-semibold text-amber-300"
+                            : "studio-mono text-[10px] font-semibold text-slate-400"
                       }
                     >
-                      {form.showInRecent !== false ? "Visível na Home (Recém-adicionados)" : "Oculto de Recém-adicionados"}
+                      {form.showInRecent === true
+                        ? "Visível na Home (Recém-adicionados)"
+                        : form.showInRecent === false
+                          ? "Oculto de Recém-adicionados"
+                          : "Não definido no Episode DB (oculto até ativação explícita)"}
                     </span>
                   </div>
                   <p className="text-[11px] text-[var(--color-muted)]">
-                    Quando desativado, o anime é ocultado exclusivamente da categoria "Recém-adicionados" na página inicial, mantendo-se publicado e acessível nas demais áreas.
+                    Somente uma alteração explícita neste campo modifica o estado salvo no Hikari Episode Storage. Atualizações de episódios, capas ou banners não alteram esta opção.
                   </p>
                 </div>
               </label>

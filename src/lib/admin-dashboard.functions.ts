@@ -219,10 +219,17 @@ export type AdminCatalogSyncMetaInput = z.infer<
 export async function fetchAdminCatalogSyncMetaFromDb(
   sql: Sql,
   input?: AdminCatalogSyncMetaInput,
+  options?: { episodeSqlOverride?: Sql },
 ): Promise<AdminCatalogSyncMetaItem[]> {
   const { stripCatalogImageVersion } = await import("@/lib/image-utils");
-  const { parseOptionalBoolean, toTimestampMs } = await import(
+  const { toTimestampMs } = await import(
     "@/lib/catalog-server-overlay.server"
+  );
+  const { getEpisodeSql, isEpisodeDatabaseConfigured } = await import(
+    "@/lib/episode-db"
+  );
+  const { getAnimesShowInRecentMapFromEpisodeDb } = await import(
+    "@/lib/episode-persistence.server"
   );
 
   const hasIdsFilter =
@@ -326,8 +333,19 @@ export async function fetchAdminCatalogSyncMetaFromDb(
     return [];
   }
 
+  let authoritativeShowInRecentMap: Map<string, boolean> | null = null;
+  if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
+    const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+    authoritativeShowInRecentMap = await getAnimesShowInRecentMapFromEpisodeDb(
+      epSql,
+      rows.map((r) => r.id),
+    );
+  }
+
   return rows.map((row) => {
-    const parsedShowInRecent = parseOptionalBoolean(row.show_in_recent);
+    const authShowInRecent = authoritativeShowInRecentMap?.has(row.id)
+      ? authoritativeShowInRecentMap.get(row.id)
+      : undefined;
     return {
       id: row.id,
       anilistId: row.anilistId ?? null,
@@ -340,8 +358,8 @@ export async function fetchAdminCatalogSyncMetaFromDb(
       titleEnglish: row.titleEnglish ?? null,
       titleNative: row.titleNative ?? null,
       hidden: Boolean(row.hidden),
-      ...(typeof parsedShowInRecent === "boolean"
-        ? { showInRecent: parsedShowInRecent }
+      ...(typeof authShowInRecent === "boolean"
+        ? { showInRecent: authShowInRecent }
         : {}),
       updatedAt: toTimestampMs(row.updatedAt),
     };
@@ -350,8 +368,8 @@ export async function fetchAdminCatalogSyncMetaFromDb(
 
 /**
  * Retorna metadados essenciais de capa/banner/título salvos no PostgreSQL
- * para manter a listagem do Painel Administrativo alinhada ao site público.
- * Suporta filtro incremental (sinceUpdatedAt), escopo por IDs e limite seguro.
+ * e `showInRecent` autoritativo do Hikari Episode Storage (`HIKARI_EPISODE_DATABASE_URL`).
+ * Falhas de consulta propagam erro para não mascarar estado desatualizado como vazio.
  */
 export const getAdminCatalogSyncMeta = createServerFn({
   method: "GET",
@@ -361,16 +379,8 @@ export const getAdminCatalogSyncMeta = createServerFn({
   .handler(async ({ data }): Promise<AdminCatalogSyncMetaItem[]> => {
     const { getSql } = await import("@/lib/db");
 
-    try {
-      const sql = await getSql();
-      return await fetchAdminCatalogSyncMetaFromDb(sql, data);
-    } catch (err) {
-      console.warn(
-        "[admin-dashboard] Falha ao carregar metadados do catálogo:",
-        err,
-      );
-      return [];
-    }
+    const sql = await getSql();
+    return await fetchAdminCatalogSyncMetaFromDb(sql, data);
   });
 
 const adminSearchSchema = z.object({

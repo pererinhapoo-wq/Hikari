@@ -776,6 +776,7 @@ export interface CatalogAnimeSavePayload {
   trailerId: string | null;
   hidden: boolean;
   showInRecent?: boolean | null;
+  showInRecentExplicitlyEdited: boolean;
   anilistId?: number;
   malId?: number;
   kitsuId?: number;
@@ -788,16 +789,20 @@ export interface CatalogAnimeSavePayload {
 
 /**
  * Monta o payload de metadados enviado a `/api/admin/catalog-anime`, omitindo
- * estritamente `cover`, `banner` e `recentBadges` quando não houve alteração manual explícita pelo admin.
+ * estritamente `cover`, `banner`, `recentBadges` e `showInRecent` quando não houve
+ * alteração manual explícita pelo admin.
  */
 export function buildAdminCatalogAnimeSavePayload(
   effectiveAnime: LocalAnime,
   dirtyMedia: { cover: boolean; banner: boolean },
   dirtyBadges = false,
+  dirtyShowInRecent = false,
 ): CatalogAnimeSavePayload {
   const shouldSendCover = Boolean(dirtyMedia.cover);
   const shouldSendBanner = Boolean(dirtyMedia.banner);
   const shouldSendBadges = Boolean(dirtyBadges);
+  const shouldSendShowInRecent =
+    Boolean(dirtyShowInRecent) && typeof effectiveAnime.showInRecent === "boolean";
 
   return {
     id: effectiveAnime.id,
@@ -827,9 +832,10 @@ export function buildAdminCatalogAnimeSavePayload(
     ...(effectiveAnime.duplicateOfId !== undefined
       ? { duplicateOfId: effectiveAnime.duplicateOfId ?? null }
       : {}),
-    ...(typeof effectiveAnime.showInRecent === "boolean"
+    ...(shouldSendShowInRecent
       ? { showInRecent: effectiveAnime.showInRecent }
       : {}),
+    showInRecentExplicitlyEdited: shouldSendShowInRecent,
     ...(shouldSendBadges
       ? { recentBadges: normalizeAnimeRecentBadges(effectiveAnime.recentBadges) }
       : {}),
@@ -1053,18 +1059,20 @@ export function resolveAdminAnimeWithRemote(
       typeof storedMatch.showInRecent === "boolean"
         ? storedMatch.showInRecent
         : undefined;
+    const hasPendingLocalRecentEdit =
+      storedMatch.showInRecentExplicitlyEdited === true && hasUnsyncedLocalEdit;
     if (isCrossAnimeRemote) {
-      return localVal;
+      return hasPendingLocalRecentEdit ? localVal : undefined;
     }
     const remoteVal =
       typeof remote.showInRecent === "boolean" ? remote.showInRecent : undefined;
-    if (remoteVal === undefined) {
+    if (hasPendingLocalRecentEdit && localVal !== undefined && !remoteIsNewer) {
       return localVal;
     }
-    if (localVal === undefined || remoteIsNewer || !hasUnsyncedLocalEdit) {
+    if (remoteVal !== undefined) {
       return remoteVal;
     }
-    return localVal;
+    return hasPendingLocalRecentEdit ? localVal : undefined;
   })();
 
   const mergedSeasons = mergeSeasonsWithRemoteForAdmin(

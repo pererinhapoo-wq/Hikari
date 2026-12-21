@@ -15,7 +15,7 @@ import {
 } from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
+import { invalidateHomeRecentlyAddedAllScopesAsync } from "@/lib/home-recently-added.server";
 import {
   invalidateServerCatalogCachesAsync,
   mergeCacheInvalidationReports,
@@ -1270,7 +1270,7 @@ export async function handlePostCatalogEpisode(
     const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
       skipHeroAndTrending: true,
     });
-    const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+    const recentRes = await invalidateHomeRecentlyAddedAllScopesAsync();
     const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
     const sitemapRes = await invalidateSitemapCacheAsync();
     const baseInvalidation = await invalidateServerCatalogCachesAsync(
@@ -1619,7 +1619,7 @@ export async function handleDeleteCatalogEpisode(
     let cacheInvalidation;
     if (deleted) {
       const homeEpRes = await invalidateHomePublicEpisodesCacheAsync();
-      const recentRes = await invalidateHomeRecentlyAddedCacheAsync();
+      const recentRes = await invalidateHomeRecentlyAddedAllScopesAsync();
       const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
       const sitemapRes = await invalidateSitemapCacheAsync();
       const baseInvalidation = await invalidateServerCatalogCachesAsync(delCanonicalId || targetAnimeId, {

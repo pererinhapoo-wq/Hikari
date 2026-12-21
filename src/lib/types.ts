@@ -180,6 +180,7 @@ export interface SlimAnime {
   coverExplicitlyEdited?: boolean;
   bannerExplicitlyEdited?: boolean;
   badgesExplicitlyEdited?: boolean;
+  showInRecentExplicitlyEdited?: boolean;
   hidden?: boolean;
   showInRecent?: boolean;
 }
@@ -564,6 +565,11 @@ export function animeToLocal(
     !anime.bannerExplicitlyEdited &&
     existing?.bannerExplicitlyEdited === true &&
     Boolean(existing.banner?.trim());
+  const hasExplicitShowInRecentFlag =
+    typeof anime.showInRecentExplicitlyEdited === "boolean";
+  const showInRecentExplicitlyEdited = hasExplicitShowInRecentFlag
+    ? anime.showInRecentExplicitlyEdited
+    : existing?.showInRecentExplicitlyEdited === true;
   const resolvedShowInRecent =
     typeof anime.showInRecent === "boolean"
       ? anime.showInRecent
@@ -577,6 +583,7 @@ export function animeToLocal(
     banner: preserveExistingCustomBanner ? existing!.banner : anime.banner,
     coverExplicitlyEdited,
     bannerExplicitlyEdited,
+    showInRecentExplicitlyEdited,
     titles,
     titleRomaji: titles?.romaji ?? existing?.titleRomaji ?? "",
     titleEnglish: titles?.english ?? existing?.titleEnglish ?? "",

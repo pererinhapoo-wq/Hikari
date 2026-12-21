@@ -9,6 +9,7 @@ import type { SlimAnime } from "@/lib/types";
 export function HomeRecentlyAddedSection({
   initialItems = [],
   status = "success",
+  error,
 }: {
   initialItems?: SlimAnime[];
   status?: "success" | "empty" | "error";
@@ -28,20 +29,42 @@ export function HomeRecentlyAddedSection({
     const deduped: SlimAnime[] = [];
     for (const item of overlaid) {
       if (!item?.id || seenIds.has(item.id)) continue;
-      const localMatch = locals.find(
-        (l) => l.id === item.id || (item.serverCatalogId && l.id === item.serverCatalogId),
-      );
-      if (localMatch && localMatch.showInRecent === false) {
-        continue;
-      }
+      const serverItem = filtered.find((f) => f.id === item.id);
       seenIds.add(item.id);
-      deduped.push(item);
+      deduped.push(
+        serverItem?.showInRecent === true
+          ? { ...item, showInRecent: true }
+          : item,
+      );
       if (deduped.length >= 18) break;
     }
     return deduped;
   }, [initialItems, locals, status]);
 
-  if (status === "error" || recentlyAdded.length === 0) {
+  if (status === "error") {
+    return (
+      <SectionReveal minHeight="140px" rootMargin="300px 0px" lazy={false}>
+        <section
+          aria-label="Animes Recém-Adicionados"
+          className="mx-auto w-full max-w-[1600px] px-4 py-4 sm:px-6 lg:px-10"
+        >
+          <h2 className="font-display mb-3 text-lg font-semibold tracking-tight text-[var(--color-fg)] sm:text-xl">
+            Animes Recém-Adicionados
+          </h2>
+          <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3 text-sm text-amber-200/90">
+            Não foi possível carregar os animes recém-adicionados no momento.
+            {error ? (
+              <span className="mt-1 block text-xs text-amber-200/65">
+                {error}
+              </span>
+            ) : null}
+          </div>
+        </section>
+      </SectionReveal>
+    );
+  }
+
+  if (recentlyAdded.length === 0) {
     return null;
   }
 

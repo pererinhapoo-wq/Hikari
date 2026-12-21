@@ -730,6 +730,48 @@ export async function getAnimesShowInRecentMapFromEpisodeDb(
   return result;
 }
 
+export interface ShowInRecentAuthoritativeState {
+  enabledIds: string[];
+  enabledSet: Set<string>;
+  disabledSet: Set<string>;
+  enabledIdsKey: string;
+}
+
+/**
+ * Lê o estado autoritativo completo de `show_in_recent` no novo Neon.
+ * Não usa fallback nem assume `true` para registros ausentes ou `null`.
+ */
+export async function getShowInRecentStateFromEpisodeDb(
+  sql: Sql,
+): Promise<ShowInRecentAuthoritativeState> {
+  const rows = await sql.query<{ id: string; showInRecent: unknown }>(
+    `SELECT "id", "show_in_recent" AS "showInRecent"
+     FROM "catalog_anime"
+     WHERE "show_in_recent" IS NOT NULL;`,
+  );
+
+  const enabledSet = new Set<string>();
+  const disabledSet = new Set<string>();
+  for (const row of rows) {
+    const id = typeof row.id === "string" ? row.id.trim() : "";
+    if (!id) continue;
+    const parsed = parseOptionalBoolean(row.showInRecent);
+    if (parsed === true) {
+      enabledSet.add(id);
+    } else if (parsed === false) {
+      disabledSet.add(id);
+    }
+  }
+
+  const enabledIds = Array.from(enabledSet).sort();
+  return {
+    enabledIds,
+    enabledSet,
+    disabledSet,
+    enabledIdsKey: enabledIds.join("\n"),
+  };
+}
+
 /**
  * Aplica overlay autoritativo do novo Neon sobre episódios vindos do CORE/Turso.
  * Dados vazios/nulos/antigos do CORE/Turso nunca sobrescrevem valores válidos do novo Neon.

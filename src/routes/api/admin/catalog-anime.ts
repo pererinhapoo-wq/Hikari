@@ -9,7 +9,8 @@ import {
 } from "@/lib/episode-persistence.server";
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
+import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
+import { invalidateHomeRecentlyAddedAllScopesAsync } from "@/lib/home-recently-added.server";
 import {
   animeAdminPostSchema,
   executeAdminArchiveCatalogAnime,
@@ -166,9 +167,25 @@ export async function handlePostCatalogAnime(
       );
     }
 
-    // Quando showInRecent é explicitamente boolean, o novo Neon (HIKARI_EPISODE_DATABASE_URL)
-    // é a fonte de verdade. Nunca faz fallback silencioso para DATABASE_URL.
-    const hasShowInRecentWrite = typeof data.showInRecent === "boolean";
+    // Quando showInRecent é explicitamente alterado pelo admin, o novo Neon
+    // (HIKARI_EPISODE_DATABASE_URL) é a fonte de verdade exclusiva.
+    // Nunca grava quando omitido ou quando enviado sem `showInRecentExplicitlyEdited: true`.
+    if (
+      data.showInRecentExplicitlyEdited === true &&
+      typeof data.showInRecent !== "boolean"
+    ) {
+      return Response.json(
+        {
+          error:
+            "showInRecent deve ser estritamente boolean quando showInRecentExplicitlyEdited=true.",
+          code: "INVALID_SHOW_IN_RECENT",
+        },
+        { status: 400 },
+      );
+    }
+    const hasShowInRecentWrite =
+      data.showInRecentExplicitlyEdited === true &&
+      typeof data.showInRecent === "boolean";
     let authoritativeShowInRecent: { animeId: string; showInRecent: boolean } | null = null;
     if (hasShowInRecentWrite) {
       authoritativeShowInRecent = await (
@@ -183,10 +200,32 @@ export async function handlePostCatalogAnime(
       );
     }
 
+    const corePayload = hasShowInRecentWrite
+      ? data
+      : {
+          ...data,
+          showInRecent: undefined,
+          showInRecentExplicitlyEdited: false,
+        };
+
+    const invalidateShowInRecentCaches = async () => {
+      const [recentInv, neonIdxInv, tursoIdxInv] = await Promise.all([
+        invalidateHomeRecentlyAddedAllScopesAsync(deps?.redisOverride),
+        invalidateCatalogIndexAsync(deps?.redisOverride, "neon"),
+        invalidateCatalogIndexAsync(deps?.redisOverride, "turso"),
+      ]);
+      return {
+        homeRecentlyAdded: recentInv,
+        catalogIndexNeon: neonIdxInv,
+        catalogIndexTurso: tursoIdxInv,
+        ok: recentInv.ok && neonIdxInv.ok && tursoIdxInv.ok,
+      };
+    };
+
     let result;
     try {
       result = await (deps?.executeUpsert ?? executeAdminUpsertCatalogAnime)(
-        data,
+        corePayload,
         {
           ...(deps?.redisOverride !== undefined
             ? { redisOverride: deps.redisOverride }
@@ -198,6 +237,8 @@ export async function handlePostCatalogAnime(
       );
     } catch (coreErr) {
       if (hasShowInRecentWrite && authoritativeShowInRecent) {
+        const cacheInvalidationAfterEpisodeCommit =
+          await invalidateShowInRecentCaches();
         const hasOtherCatalogEdits = Boolean(
           data.coverExplicitlyEdited ||
             data.bannerExplicitlyEdited ||
@@ -217,6 +258,7 @@ export async function handlePostCatalogAnime(
             neonCommitted: false,
             animeId: authoritativeShowInRecent.animeId,
             showInRecent: authoritativeShowInRecent.showInRecent,
+            cacheInvalidation: cacheInvalidationAfterEpisodeCommit,
             adminId,
           });
         }
@@ -226,6 +268,7 @@ export async function handlePostCatalogAnime(
             episodeDbConfirmed: true,
             coreConfirmed: false,
             showInRecent: authoritativeShowInRecent.showInRecent,
+            cacheInvalidation: cacheInvalidationAfterEpisodeCommit,
             error:
               "showInRecent foi gravado no novo Neon, mas o catálogo principal está indisponível para concluir as demais alterações.",
             code: "CORE_UNAVAILABLE_AFTER_EPISODE_DB_COMMIT",
@@ -234,6 +277,10 @@ export async function handlePostCatalogAnime(
         );
       }
       throw coreErr;
+    }
+
+    if (hasShowInRecentWrite) {
+      await invalidateShowInRecentCaches();
     }
 
     const syncEnabled = isTursoCatalogSyncEnabled(deps?.envOverride);

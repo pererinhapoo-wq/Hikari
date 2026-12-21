@@ -1,8 +1,8 @@
 import { getSql, type Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
-  applyAuthoritativeShowInRecent,
-  getAnimesShowInRecentMapFromEpisodeDb,
+  getShowInRecentStateFromEpisodeDb,
+  type ShowInRecentAuthoritativeState,
 } from "@/lib/episode-persistence.server";
 import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
@@ -63,6 +63,7 @@ export interface HomeRecentlyAddedDbRow {
   show_in_recent?: boolean | number | string | null;
   hasEpisode: boolean;
   hasDubbedEpisode: boolean;
+  matchedEpisodeAnimeIds?: string[] | null;
   lastPublishedAt?: string | Date | null;
   createdAt: string | Date | null;
   updatedAt: string | Date | null;
@@ -87,6 +88,7 @@ const cachedHomeRecentlyAddedResultBySource = new Map<
   {
     data: HomeRecentlyAddedResult;
     visEpoch: number;
+    enabledIdsKey: string;
     timestamp: number;
   }
 >();
@@ -133,11 +135,39 @@ export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceScope?: CatalogReadSource;
 }): Promise<RedisInvalidationResult> {
-  const activeSource = options?.sourceScope ?? "neon";
-  invalidateHomeRecentlyAddedLocalCache(
-    options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
-  );
+  if (!options?.sourceScope) {
+    return invalidateHomeRecentlyAddedAllScopesAsync(options?.redisOverride);
+  }
+  const activeSource = options.sourceScope;
+  invalidateHomeRecentlyAddedLocalCache({ sourceScope: activeSource });
   return invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource);
+}
+
+/**
+ * Invalida cache em memória e Redis nos escopos `neon` e `turso`.
+ */
+export async function invalidateHomeRecentlyAddedAllScopesAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  invalidateHomeRecentlyAddedLocalCache();
+  const [neonRes, tursoRes] = await Promise.all([
+    invalidateRedisHomeRecentlyAdded(redisOverride, "neon"),
+    invalidateRedisHomeRecentlyAdded(redisOverride, "turso"),
+  ]);
+  if (neonRes.ok && tursoRes.ok) {
+    return {
+      ok: true,
+      ...(neonRes.skipped && tursoRes.skipped ? { skipped: true } : {}),
+    };
+  }
+  const errors = [
+    !neonRes.ok ? `neon: ${neonRes.error || "failed"}` : "",
+    !tursoRes.ok ? `turso: ${tursoRes.error || "failed"}` : "",
+  ].filter(Boolean);
+  return {
+    ok: false,
+    error: errors.join("; "),
+  };
 }
 
 function toTimestampMs(val: unknown): number {
@@ -248,14 +278,78 @@ async function resolveSafePublicVisibilityContext(
   }
 }
 
+async function resolveAuthoritativeShowInRecentState(
+  episodeSqlOverride?: Sql,
+): Promise<
+  | { ok: true; state: ShowInRecentAuthoritativeState }
+  | { ok: false; result: HomeRecentlyAddedResult }
+> {
+  if (!episodeSqlOverride && !isEpisodeDatabaseConfigured()) {
+    return {
+      ok: false,
+      result: {
+        status: "error",
+        items: [],
+        total: 0,
+        errorCode: "EPISODE_DB_UNCONFIGURED",
+        error: "HIKARI_EPISODE_DATABASE_URL não está configurada.",
+      },
+    };
+  }
+  try {
+    const epSql = episodeSqlOverride ?? (await getEpisodeSql());
+    const state = await getShowInRecentStateFromEpisodeDb(epSql);
+    return { ok: true, state };
+  } catch (epErr: unknown) {
+    const msg = epErr instanceof Error ? epErr.message : String(epErr);
+    emitCacheDiagnostic({
+      domain: "home_recently_added",
+      event: "episode_db_error",
+      error: msg,
+    });
+    console.warn(
+      "[home-recently-added] Falha ao consultar show_in_recent no novo Neon:",
+      msg,
+    );
+    return {
+      ok: false,
+      result: {
+        status: "error",
+        items: [],
+        total: 0,
+        errorCode: "EPISODE_DB_RECENT_ERROR",
+        error: msg,
+      },
+    };
+  }
+}
+
 export async function queryHomeRecentlyAddedFromDb(
   sqlOverride?: Sql,
   visCtxOverride?: VisibilityIndexContext,
   redisOverride?: RedisEvalClient | null,
   episodeSqlOverride?: Sql,
+  preloadedAuthState?: ShowInRecentAuthoritativeState,
 ): Promise<HomeRecentlyAddedResult> {
   try {
     const dbStart = performance.now();
+    let authState = preloadedAuthState;
+    if (!authState) {
+      const authRes = await resolveAuthoritativeShowInRecentState(episodeSqlOverride);
+      if (!authRes.ok) {
+        return authRes.result;
+      }
+      authState = authRes.state;
+    }
+
+    if (authState.enabledIds.length === 0) {
+      return {
+        status: "empty",
+        items: [],
+        total: 0,
+      };
+    }
+
     const sql = sqlOverride ?? (await getSql());
     const visCtx =
       visCtxOverride ??
@@ -267,8 +361,9 @@ export async function queryHomeRecentlyAddedFromDb(
       new Set([...BLOCKED_ANILIST_IDS, ...visCtx.blockedAnilistIds]),
     );
 
-    const runQuery = async (includeVisibilityCols: boolean, includeShowInRecent: boolean) => {
-      const params: unknown[] = [sqlFetchLimit];
+    const runQuery = async (includeVisibilityCols: boolean) => {
+      const params: unknown[] = [sqlFetchLimit, authState.enabledIds];
+      const allowedIdsParam = "$2::text[]";
       const visConds: string[] = [];
 
       if (includeVisibilityCols) {
@@ -321,6 +416,7 @@ export async function queryHomeRecentlyAddedFromDb(
         `WITH resolved_episodes AS (
            SELECT
              a."id" AS "animeRowId",
+             e."animeId" AS "episodeAnimeId",
              COALESCE(e."publishedAt", e."createdAt") AS "effectivePublishedAt",
              ${dubbedCondition} AS "epIsDubbed"
            FROM "catalog_episode" e
@@ -350,14 +446,15 @@ export async function queryHomeRecentlyAddedFromDb(
              AND ${PLAYABLE_EPISODE_SQL_CONDITION}
              AND a."archived_at" IS NULL
              AND COALESCE(a."hidden", false) = false
-             ${includeShowInRecent ? 'AND COALESCE(a."show_in_recent", true) = true' : ''}
+             AND (a."id" = ANY(${allowedIdsParam}) OR e."animeId" = ANY(${allowedIdsParam}))
              ${visSql}
          ),
          grouped_by_anime AS (
            SELECT
              "animeRowId",
              MAX("effectivePublishedAt") AS "lastPublishedAt",
-             BOOL_OR("epIsDubbed") AS "hasDubbedEpisode"
+             BOOL_OR("epIsDubbed") AS "hasDubbedEpisode",
+             ARRAY_AGG(DISTINCT "episodeAnimeId") AS "matchedEpisodeAnimeIds"
            FROM resolved_episodes
            GROUP BY "animeRowId"
          ),
@@ -389,13 +486,10 @@ export async function queryHomeRecentlyAddedFromDb(
                  : `NULL::text AS "countryOfOrigin",
              NULL::text AS "duplicateOfId",`
              }
-             ${
-               includeShowInRecent
-                 ? `a."show_in_recent" AS "show_in_recent",`
-                 : `NULL::boolean AS "show_in_recent",`
-             }
+             true AS "show_in_recent",
              true AS "hasEpisode",
              g."hasDubbedEpisode",
+             g."matchedEpisodeAnimeIds",
              g."lastPublishedAt",
              a."createdAt",
              a."updatedAt",
@@ -452,6 +546,7 @@ export async function queryHomeRecentlyAddedFromDb(
            "show_in_recent",
            "hasEpisode",
            "hasDubbedEpisode",
+           "matchedEpisodeAnimeIds",
            "lastPublishedAt",
            "createdAt",
            "updatedAt"
@@ -463,100 +558,36 @@ export async function queryHomeRecentlyAddedFromDb(
       );
     };
 
-    const isMissingShowInRecentError = (err: unknown): boolean => {
-      const code = (err as { code?: string } | null)?.code;
-      const msg = err instanceof Error ? err.message.toLowerCase() : "";
-      return code === "42703" && msg.includes("show_in_recent");
-    };
-
     let rows: HomeRecentlyAddedDbRow[];
     try {
-      rows = await runQuery(true, true);
+      rows = await runQuery(true);
     } catch (err: unknown) {
       if ((err as { code?: string } | null)?.code === "42703") {
-        if (isMissingShowInRecentError(err)) {
-          console.warn(
-            "[home-recently-added] Coluna show_in_recent ausente; abortando consulta para não exibir animes desmarcados.",
-          );
-          return {
-            status: "error",
-            items: [],
-            total: 0,
-            errorCode: "SCHEMA_MISSING_SHOW_IN_RECENT",
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-        try {
-          // Mantém o filtro show_in_recent ativo mesmo quando country_of_origin/duplicate_of_id não existem
-          rows = await runQuery(false, true);
-        } catch (err2: unknown) {
-          if (isMissingShowInRecentError(err2)) {
-            console.warn(
-              "[home-recently-added] Coluna show_in_recent ausente no fallback de compatibilidade; abortando consulta para não exibir animes desmarcados.",
-            );
-            return {
-              status: "error",
-              items: [],
-              total: 0,
-              errorCode: "SCHEMA_MISSING_SHOW_IN_RECENT",
-              error: err2 instanceof Error ? err2.message : String(err2),
-            };
-          }
-          throw err2;
-        }
+        rows = await runQuery(false);
       } else {
         throw err;
       }
     }
 
-    const safeRows = (Array.isArray(rows) ? rows : []).filter((r) => {
-      const raw = r.show_in_recent;
-      if (raw === false || raw === 0 || raw === "0") return false;
-      if (typeof raw === "string") {
-        const norm = raw.trim().toLowerCase();
-        if (norm === "false" || norm === "f") return false;
-      }
-      return true;
-    });
+    const filteredByAuthoritativeRecent = (Array.isArray(rows) ? rows : []).filter(
+      (r) => {
+        if (!r?.id) return false;
+        if (authState.disabledSet.has(r.id)) return false;
+        if (authState.enabledSet.has(r.id)) return true;
+        if (
+          Array.isArray(r.matchedEpisodeAnimeIds) &&
+          r.matchedEpisodeAnimeIds.some((aid) => authState.enabledSet.has(aid))
+        ) {
+          return true;
+        }
+        return false;
+      },
+    );
 
-    let authoritativeShowInRecentMap = new Map<string, boolean>();
-    if (
-      (episodeSqlOverride || isEpisodeDatabaseConfigured()) &&
-      safeRows.length > 0
-    ) {
-      try {
-        const epSql = episodeSqlOverride ?? (await getEpisodeSql());
-        authoritativeShowInRecentMap = await getAnimesShowInRecentMapFromEpisodeDb(
-          epSql,
-          safeRows.map((r) => r.id),
-        );
-      } catch (epErr) {
-        console.warn(
-          "[home-recently-added] Falha ao consultar show_in_recent no novo Neon:",
-          epErr instanceof Error ? epErr.message : String(epErr),
-        );
-      }
-    }
-
-    const filteredByAuthoritativeRecent = safeRows.filter((r) => {
-      if (authoritativeShowInRecentMap.has(r.id)) {
-        return authoritativeShowInRecentMap.get(r.id) === true;
-      }
-      return true;
-    });
-
-    const mapped = filteredByAuthoritativeRecent.map((row) => {
-      const slim = mapRecentlyAddedDbRowToSlim(row);
-      const authVal = applyAuthoritativeShowInRecent(
-        row.id,
-        slim.showInRecent,
-        authoritativeShowInRecentMap,
-      );
-      if (typeof authVal === "boolean") {
-        return { ...slim, showInRecent: authVal };
-      }
-      return slim;
-    });
+    const mapped = filteredByAuthoritativeRecent.map((row) => ({
+      ...mapRecentlyAddedDbRowToSlim(row),
+      showInRecent: true,
+    }));
     const items = applyPublicVisibilityFilter(mapped, visCtx);
     emitCacheDiagnostic({
       domain: "home_recently_added",
@@ -597,41 +628,22 @@ export async function executeGetHomeRecentlyAdded(options?: {
   episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
-  const applyAuthoritativeFilterToResult = async (
-    res: HomeRecentlyAddedResult,
-  ): Promise<HomeRecentlyAddedResult> => {
-    if (res.status !== "success" || res.items.length === 0) return res;
-    if (!options?.episodeSqlOverride && !isEpisodeDatabaseConfigured()) return res;
-    try {
-      const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
-      const authMap = await getAnimesShowInRecentMapFromEpisodeDb(
-        epSql,
-        res.items.map((item) => item.id),
-      );
-      if (authMap.size === 0) return res;
-      const filtered = res.items
-        .filter((item) => (authMap.has(item.id) ? authMap.get(item.id) === true : true))
-        .map((item) => {
-          const authVal = applyAuthoritativeShowInRecent(
-            item.id,
-            item.showInRecent,
-            authMap,
-          );
-          return typeof authVal === "boolean" ? { ...item, showInRecent: authVal } : item;
-        });
-      return {
-        status: filtered.length > 0 ? "success" : "empty",
-        items: filtered,
-        total: filtered.length,
-      };
-    } catch (epErr) {
-      console.warn(
-        "[home-recently-added] Falha ao aplicar show_in_recent do novo Neon sobre resultado Turso:",
-        epErr instanceof Error ? epErr.message : String(epErr),
-      );
-      return res;
-    }
-  };
+  // Passo 1 obrigatório: consultar sempre o estado autoritativo no novo Neon
+  // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
+  const authRes = await resolveAuthoritativeShowInRecentState(
+    options?.episodeSqlOverride,
+  );
+  if (!authRes.ok) {
+    return authRes.result;
+  }
+  const authState = authRes.state;
+  if (authState.enabledIds.length === 0) {
+    return {
+      status: "empty",
+      items: [],
+      total: 0,
+    };
+  }
 
   const activeSource: CatalogReadSource = options?.sqlOverride
     ? "neon"
@@ -644,7 +656,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
         const { getTursoHomeRecentlyAdded } = await import(
           "@/lib/turso-catalog-read.server"
         );
-        const res = await getTursoHomeRecentlyAdded({ bypassCache: true });
+        const res = await getTursoHomeRecentlyAdded({
+          bypassCache: true,
+          allowedAnimeIds: authState.enabledIds,
+        });
         emitCacheDiagnostic({
           domain: "home_recently_added",
           event: res.status === "error" ? "turso_query_error" : "turso_query",
@@ -659,9 +674,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
             undefined,
             options.redisOverride,
             options.episodeSqlOverride,
+            authState,
           );
         }
-        return applyAuthoritativeFilterToResult(res);
+        return res;
       } catch (tursoErr: unknown) {
         emitCacheDiagnostic({
           domain: "home_recently_added",
@@ -676,6 +692,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             undefined,
             options.redisOverride,
             options.episodeSqlOverride,
+            authState,
           );
         }
         throw tursoErr;
@@ -686,6 +703,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       undefined,
       options.redisOverride,
       options.episodeSqlOverride,
+      authState,
     );
   }
 
@@ -695,6 +713,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
   if (
     cachedEntry &&
     cachedEntry.visEpoch === currentVisEpoch &&
+    cachedEntry.enabledIdsKey === authState.enabledIdsKey &&
     now - cachedEntry.timestamp < HOME_RECENTLY_ADDED_CACHE_TTL_MS
   ) {
     if (!options?.sqlOverride) {
@@ -703,14 +722,22 @@ export async function executeGetHomeRecentlyAdded(options?: {
           options?.redisOverride,
           activeSource,
         );
-        if (redisRead.status === "hit" && redisRead.data) {
+        if (
+          redisRead.status === "hit" &&
+          redisRead.data &&
+          redisRead.data.enabledIdsKey === authState.enabledIdsKey
+        ) {
           emitCacheDiagnostic({
             domain: "home_recently_added",
             event: "l1_hit",
           });
           return cachedEntry.data;
         }
-        if (redisRead.status === "miss") {
+        if (
+          redisRead.status === "miss" ||
+          (redisRead.status === "hit" &&
+            redisRead.data?.enabledIdsKey !== authState.enabledIdsKey)
+        ) {
           cachedHomeRecentlyAddedResultBySource.delete(activeSource);
         } else {
           emitCacheDiagnostic({
@@ -727,28 +754,33 @@ export async function executeGetHomeRecentlyAdded(options?: {
         return cachedEntry.data;
       }
     } else {
-    const visCtx = await resolveSafePublicVisibilityContext(
-      options.sqlOverride,
-      options.redisOverride,
-      activeSource,
-    );
-    const filtered = applyPublicVisibilityFilter(
-      cachedEntry.data.items,
-      visCtx,
-    );
-    if (filtered.length === cachedEntry.data.items.length) {
-      return cachedEntry.data;
+      const visCtx = await resolveSafePublicVisibilityContext(
+        options.sqlOverride,
+        options.redisOverride,
+        activeSource,
+      );
+      const filtered = applyPublicVisibilityFilter(
+        cachedEntry.data.items,
+        visCtx,
+      );
+      if (filtered.length === cachedEntry.data.items.length) {
+        return cachedEntry.data;
+      }
+      if (cachedEntry.data.status === "error") {
+        return cachedEntry.data;
+      }
+      return {
+        status: filtered.length > 0 ? "success" : "empty",
+        items: filtered,
+        total: filtered.length,
+      };
     }
-    if (cachedEntry.data.status === "error") {
-      return cachedEntry.data;
-    }
-    return {
-      status: filtered.length > 0 ? "success" : "empty",
-      items: filtered,
-      total: filtered.length,
-    };
+  } else if (
+    cachedEntry &&
+    cachedEntry.enabledIdsKey !== authState.enabledIdsKey
+  ) {
+    cachedHomeRecentlyAddedResultBySource.delete(activeSource);
   }
-}
 
   const existingFlight = homeRecentlyAddedInFlightBySource.get(activeSource);
   if (existingFlight) {
@@ -766,7 +798,11 @@ export async function executeGetHomeRecentlyAdded(options?: {
         options?.redisOverride,
         activeSource,
       );
-      if (redisRead.status === "hit" && redisRead.data) {
+      if (
+        redisRead.status === "hit" &&
+        redisRead.data &&
+        redisRead.data.enabledIdsKey === authState.enabledIdsKey
+      ) {
         const visCtx = await resolveSafePublicVisibilityContext(
           options?.sqlOverride,
           options?.redisOverride,
@@ -776,7 +812,11 @@ export async function executeGetHomeRecentlyAdded(options?: {
         const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
         const normalizedHit: HomeRecentlyAddedResult =
           filtered.length === redisRead.data.items.length
-            ? redisRead.data
+            ? {
+                status: redisRead.data.status,
+                items: redisRead.data.items,
+                total: redisRead.data.total,
+              }
             : {
                 status: filtered.length > 0 ? "success" : "empty",
                 items: filtered,
@@ -789,6 +829,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
           cachedHomeRecentlyAddedResultBySource.set(activeSource, {
             data: normalizedHit,
             visEpoch: visEpochAfterRead,
+            enabledIdsKey: authState.enabledIdsKey,
             timestamp: Date.now(),
           });
         }
@@ -803,7 +844,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
       emitCacheDiagnostic({
         domain: "home_recently_added",
         event: "miss",
-        status: resolveRedisReadDiagnosticStatus(redisRead),
+        status:
+          redisRead.status === "hit"
+            ? "stale_enabled_ids"
+            : resolveRedisReadDiagnosticStatus(redisRead),
       });
 
       const visCtx = await resolveSafePublicVisibilityContext(
@@ -821,7 +865,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
           const { getTursoHomeRecentlyAdded } = await import(
             "@/lib/turso-catalog-read.server"
           );
-          result = await getTursoHomeRecentlyAdded({ visCtx });
+          result = await getTursoHomeRecentlyAdded({
+            visCtx,
+            allowedAnimeIds: authState.enabledIds,
+          });
           emitCacheDiagnostic({
             domain: "home_recently_added",
             event: result.status === "error" ? "turso_query_error" : "turso_query",
@@ -836,6 +883,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
               options?.sqlOverride,
               visCtx,
               options?.redisOverride,
+              options?.episodeSqlOverride,
+              authState,
             );
           }
         } catch (tursoErr: unknown) {
@@ -852,6 +901,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
               options?.sqlOverride,
               visCtx,
               options?.redisOverride,
+              options?.episodeSqlOverride,
+              authState,
             );
           } else {
             throw tursoErr;
@@ -862,6 +913,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
           options?.sqlOverride,
           visCtx,
           options?.redisOverride,
+          options?.episodeSqlOverride,
+          authState,
         );
       }
 
@@ -874,6 +927,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         cachedHomeRecentlyAddedResultBySource.set(activeSource, {
           data: result,
           visEpoch: visEpochOnRebuild,
+          enabledIdsKey: authState.enabledIdsKey,
           timestamp: Date.now(),
         });
         if (redisRead.fence) {
@@ -881,6 +935,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             status: result.status === "success" ? "success" : "empty",
             items: result.items,
             total: result.total,
+            enabledIdsKey: authState.enabledIdsKey,
           };
           scheduleWrite(
             setRedisHomeRecentlyAdded(

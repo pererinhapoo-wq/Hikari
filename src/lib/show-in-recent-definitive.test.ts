@@ -168,6 +168,31 @@ function createMockUpsertTransaction(options: {
   };
 }
 
+function createMockEpisodeDbForDefinitive(
+  stateMap: Record<string, boolean | null>,
+): Sql {
+  const mock = {
+    query: async <T = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = [],
+    ): Promise<T[]> => {
+      if (text.includes('WHERE "id" = ANY(')) {
+        const ids = Array.isArray(params[0]) ? params[0].map(String) : [];
+        return ids
+          .filter((id) => Object.prototype.hasOwnProperty.call(stateMap, id) && stateMap[id] !== null)
+          .map((id) => ({ id, showInRecent: stateMap[id] })) as T[];
+      }
+      if (text.includes('WHERE "show_in_recent" IS NOT NULL')) {
+        return Object.entries(stateMap)
+          .filter(([, v]) => v !== null)
+          .map(([id, showInRecent]) => ({ id, showInRecent })) as T[];
+      }
+      return [] as T[];
+    },
+  };
+  return mock as unknown as Sql;
+}
+
 function createMockTursoClient(showInRecentRaw: unknown): Client {
   const row = {
     id: "anilist-5001",
@@ -265,20 +290,26 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
   });
 
   // --- PAYLOAD (1–4) ---
-  it("1. Payload envia showInRecent: false quando desmarcado", () => {
+  it("1. Payload envia showInRecent: false quando desmarcado explicitamente", () => {
     const payload = buildAdminCatalogAnimeSavePayload(
       makeLocalAnime({ showInRecent: false }),
       { cover: false, banner: false },
+      false,
+      true,
     );
+    assert.equal(payload.showInRecentExplicitlyEdited, true);
     assert.equal("showInRecent" in payload, true);
     assert.equal(payload.showInRecent, false);
   });
 
-  it("2. Payload envia showInRecent: true quando marcado", () => {
+  it("2. Payload envia showInRecent: true quando marcado explicitamente", () => {
     const payload = buildAdminCatalogAnimeSavePayload(
       makeLocalAnime({ showInRecent: true }),
       { cover: false, banner: false },
+      false,
+      true,
     );
+    assert.equal(payload.showInRecentExplicitlyEdited, true);
     assert.equal("showInRecent" in payload, true);
     assert.equal(payload.showInRecent, true);
   });
@@ -306,7 +337,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
   });
 
   // --- PERSISTÊNCIA (5–9) ---
-  it("5. INSERT novo sem showInRecent usa padrão true e marca provided = false", async () => {
+  it("5. INSERT novo sem showInRecent usa padrão seguro false e marca provided = false", async () => {
     const mock = createMockUpsertTransaction({ existingRows: [] });
     await executeAdminUpsertCatalogAnime(
       {
@@ -320,7 +351,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.ok(upsert);
     const valParam = upsert.params[upsert.params.length - 2];
     const providedParam = upsert.params[upsert.params.length - 1];
-    assert.equal(valParam, true);
+    assert.equal(valParam, false);
     assert.equal(providedParam, false);
     assert.ok(
       upsert.text.includes(
@@ -371,7 +402,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.equal(upsert.params[upsert.params.length - 1], false);
   });
 
-  it("8. UPDATE existente com showInRecent: false grava false (provided = true)", async () => {
+  it("8. UPDATE existente com showInRecent: false e flag explícita grava false (provided = true)", async () => {
     const mock = createMockUpsertTransaction({
       existingRows: [{ id: "anilist-5001", title: "Test Anime", archived_at: null }],
     });
@@ -380,6 +411,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
         id: "anilist-5001",
         title: "Test Anime False",
         showInRecent: false,
+        showInRecentExplicitlyEdited: true,
         countryOfOrigin: "JP",
       },
       { withTransactionOverride: mock.withTransactionOverride },
@@ -390,7 +422,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.equal(upsert.params[upsert.params.length - 1], true);
   });
 
-  it("9. UPDATE existente com showInRecent: true grava true (provided = true)", async () => {
+  it("9. UPDATE existente com showInRecent: true e flag explícita grava true (provided = true)", async () => {
     const mock = createMockUpsertTransaction({
       existingRows: [{ id: "anilist-5001", title: "Test Anime", archived_at: null }],
     });
@@ -399,6 +431,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
         id: "anilist-5001",
         title: "Test Anime True",
         showInRecent: true,
+        showInRecentExplicitlyEdited: true,
         countryOfOrigin: "JP",
       },
       { withTransactionOverride: mock.withTransactionOverride },
@@ -485,7 +518,12 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
         },
       ],
     } as unknown as Sql;
-    const meta = await fetchAdminCatalogSyncMetaFromDb(metaSql);
+    const meta = await fetchAdminCatalogSyncMetaFromDb(metaSql, undefined, {
+      episodeSqlOverride: createMockEpisodeDbForDefinitive({
+        "anilist-5001": false,
+        "anilist-5002": null,
+      }),
+    });
     assert.equal(meta[0]?.showInRecent, false);
     assert.equal("showInRecent" in (meta[1] ?? {}), false);
   });
@@ -534,6 +572,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
 
     const pendingLocal = makeLocalAnime({
       showInRecent: false,
+      showInRecentExplicitlyEdited: true,
       updatedAt: 3000,
       syncedAt: 1000,
     });
@@ -586,7 +625,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
   });
 
   // --- ATUALIZAÇÕES INDEPENDENTES (14–17) ---
-  it("14. Atualização de episódio/consolidação sem alterar checkbox preserva showInRecent: false", () => {
+  it("14. Atualização de episódio/consolidação omite showInRecent (nunca reenvia valor antigo)", () => {
     const anime = makeLocalAnime({
       showInRecent: false,
       seasons: [
@@ -599,7 +638,8 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
       ],
     });
     const payload = buildConsolidatedAnimePayload(anime);
-    assert.equal(payload.showInRecent, false);
+    assert.equal(payload.showInRecentExplicitlyEdited, false);
+    assert.equal("showInRecent" in payload, false);
 
     const payloadWithoutFlag = buildConsolidatedAnimePayload(
       makeLocalAnime({ showInRecent: undefined }),
@@ -607,7 +647,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.equal("showInRecent" in payloadWithoutFlag, false);
   });
 
-  it("15. Troca de capa sem alterar checkbox preserva showInRecent: false", () => {
+  it("15. Troca de capa sem alterar checkbox omite showInRecent", () => {
     const payload = buildAdminCatalogAnimeSavePayload(
       makeLocalAnime({
         cover: "https://cdn.example.com/nova-capa.jpg",
@@ -616,10 +656,11 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
       { cover: true, banner: false },
     );
     assert.equal(payload.coverExplicitlyEdited, true);
-    assert.equal(payload.showInRecent, false);
+    assert.equal(payload.showInRecentExplicitlyEdited, false);
+    assert.equal("showInRecent" in payload, false);
   });
 
-  it("16. Troca de banner sem alterar checkbox preserva showInRecent: false", () => {
+  it("16. Troca de banner sem alterar checkbox omite showInRecent", () => {
     const payload = buildAdminCatalogAnimeSavePayload(
       makeLocalAnime({
         banner: "https://cdn.example.com/novo-banner.jpg",
@@ -628,10 +669,11 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
       { cover: false, banner: true },
     );
     assert.equal(payload.bannerExplicitlyEdited, true);
-    assert.equal(payload.showInRecent, false);
+    assert.equal(payload.showInRecentExplicitlyEdited, false);
+    assert.equal("showInRecent" in payload, false);
   });
 
-  it("17. Edição de metadados sem alterar checkbox preserva showInRecent: false", () => {
+  it("17. Edição de metadados sem alterar checkbox omite showInRecent", () => {
     const payload = buildAdminCatalogAnimeSavePayload(
       makeLocalAnime({
         titleRomaji: "Título Atualizado",
@@ -644,90 +686,38 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.equal(payload.titleRomaji, "Título Atualizado");
     assert.equal(payload.synopsis, "Sinopse atualizada");
     assert.equal(payload.score, 91);
-    assert.equal(payload.showInRecent, false);
+    assert.equal(payload.showInRecentExplicitlyEdited, false);
+    assert.equal("showInRecent" in payload, false);
   });
 
   // --- HOME (18–20) ---
-  it("18. Home exclui animes com show_in_recent = false (ou 0/'0'/'false')", async () => {
+  it("18. Home exclui animes com show_in_recent = false no Episode DB", async () => {
+    const epSql = createMockEpisodeDbForDefinitive({
+      "anilist-hidden": false,
+      "anilist-zero": false,
+    });
     const mockSql = {
-      query: async (text: string) => {
-        if (!text.includes("resolved_episodes")) return [];
-        assert.ok(text.includes('a."show_in_recent" AS "show_in_recent"'));
-        return [
-          {
-            id: "anilist-hidden",
-            title: "Hidden Recent",
-            anilistId: 6001,
-            malId: null,
-            kitsuId: null,
-            titleRomaji: "Hidden Recent",
-            titleEnglish: null,
-            titleNative: null,
-            cover: null,
-            banner: null,
-            synopsis: null,
-            format: "TV",
-            status: "RELEASING",
-            episodesCount: 12,
-            year: 2026,
-            season: "SPRING",
-            genres: [],
-            score: 80,
-            trailerId: null,
-            countryOfOrigin: "JP",
-            duplicateOfId: null,
-            show_in_recent: false,
-            hasEpisode: true,
-            hasDubbedEpisode: false,
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-02T00:00:00.000Z",
-          },
-          {
-            id: "anilist-zero",
-            title: "Zero Recent",
-            anilistId: 6002,
-            malId: null,
-            kitsuId: null,
-            titleRomaji: "Zero Recent",
-            titleEnglish: null,
-            titleNative: null,
-            cover: null,
-            banner: null,
-            synopsis: null,
-            format: "TV",
-            status: "RELEASING",
-            episodesCount: 12,
-            year: 2026,
-            season: "SPRING",
-            genres: [],
-            score: 80,
-            trailerId: null,
-            countryOfOrigin: "JP",
-            duplicateOfId: null,
-            show_in_recent: 0,
-            hasEpisode: true,
-            hasDubbedEpisode: false,
-            createdAt: "2026-01-01T00:00:00.000Z",
-            updatedAt: "2026-01-02T00:00:00.000Z",
-          },
-        ];
-      },
+      query: async () => [],
     } as unknown as Sql;
 
     const res = await executeGetHomeRecentlyAdded({
       sqlOverride: mockSql,
+      episodeSqlOverride: epSql,
       bypassCache: true,
     });
     assert.equal(res.status, "empty");
     assert.equal(res.items.length, 0);
   });
 
-  it("19. Home mantém elegíveis os animes com show_in_recent = true", async () => {
+  it("19. Home mantém elegíveis os animes com show_in_recent = true no Episode DB", async () => {
+    const epSql = createMockEpisodeDbForDefinitive({
+      "anilist-visible": true,
+    });
     const mockSql = {
       query: async (text: string) => {
         if (!text.includes("resolved_episodes")) return [];
-        assert.ok(text.includes('COALESCE(a."show_in_recent", true) = true'));
-        assert.ok(text.includes('a."show_in_recent" AS "show_in_recent"'));
+        assert.equal(text.includes('COALESCE(a."show_in_recent", true)'), false);
+        assert.ok(text.includes('ANY($2::text[])'));
         return [
           {
             id: "anilist-visible",
@@ -754,6 +744,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
             show_in_recent: true,
             hasEpisode: true,
             hasDubbedEpisode: false,
+            matchedEpisodeAnimeIds: ["anilist-visible"],
             createdAt: "2026-01-01T00:00:00.000Z",
             updatedAt: "2026-01-02T00:00:00.000Z",
           },
@@ -763,6 +754,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
 
     const res = await executeGetHomeRecentlyAdded({
       sqlOverride: mockSql,
+      episodeSqlOverride: epSql,
       bypassCache: true,
     });
     assert.equal(res.status, "success");
@@ -771,7 +763,11 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
     assert.equal(res.items[0]?.showInRecent, true);
   });
 
-  it("20. Fallback 42703 nunca desativa silenciosamente o filtro show_in_recent", async () => {
+  it("20. Fallback 42703 no CORE mantém autoridade do Episode DB e falha do Episode DB retorna erro explícito", async () => {
+    const epSql = createMockEpisodeDbForDefinitive({
+      "anilist-keep-true": true,
+      "anilist-filter-false": false,
+    });
     const executedQueries: string[] = [];
     const mockMissingOriginSql = {
       query: async (text: string) => {
@@ -810,6 +806,7 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
             show_in_recent: true,
             hasEpisode: true,
             hasDubbedEpisode: false,
+            matchedEpisodeAnimeIds: ["anilist-keep-true"],
             createdAt: "2026-01-01T00:00:00.000Z",
             updatedAt: "2026-01-02T00:00:00.000Z",
           },
@@ -835,9 +832,10 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
             trailerId: null,
             countryOfOrigin: null,
             duplicateOfId: null,
-            show_in_recent: false,
+            show_in_recent: true,
             hasEpisode: true,
             hasDubbedEpisode: false,
+            matchedEpisodeAnimeIds: ["anilist-filter-false"],
             createdAt: "2026-01-01T00:00:00.000Z",
             updatedAt: "2026-01-02T00:00:00.000Z",
           },
@@ -847,34 +845,30 @@ describe("Correção definitiva de showInRecent (20 cenários isolados com mocks
 
     const resOrigin = await executeGetHomeRecentlyAdded({
       sqlOverride: mockMissingOriginSql,
+      episodeSqlOverride: epSql,
       bypassCache: true,
     });
     assert.equal(executedQueries.length, 2);
-    assert.ok(executedQueries[1]?.includes('COALESCE(a."show_in_recent", true) = true'));
-    assert.ok(executedQueries[1]?.includes('a."show_in_recent" AS "show_in_recent"'));
+    assert.equal(executedQueries[1]?.includes('COALESCE(a."show_in_recent", true)'), false);
     assert.equal(resOrigin.status, "success");
     assert.deepEqual(
       resOrigin.items.map((a) => a.id),
       ["anilist-keep-true"],
     );
 
-    const mockMissingShowInRecentSql = {
-      query: async (text: string) => {
-        if (!text.includes("resolved_episodes")) return [];
-        const err = new Error("column a.show_in_recent does not exist") as Error & {
-          code: string;
-        };
-        err.code = "42703";
-        throw err;
+    const failingEpSql = {
+      query: async () => {
+        throw new Error("Episode DB unavailable");
       },
     } as unknown as Sql;
 
     const resMissing = await executeGetHomeRecentlyAdded({
-      sqlOverride: mockMissingShowInRecentSql,
+      sqlOverride: mockMissingOriginSql,
+      episodeSqlOverride: failingEpSql,
       bypassCache: true,
     });
     assert.equal(resMissing.status, "error");
-    assert.equal(resMissing.errorCode, "SCHEMA_MISSING_SHOW_IN_RECENT");
+    assert.equal(resMissing.errorCode, "EPISODE_DB_RECENT_ERROR");
     assert.equal(resMissing.items.length, 0);
   });
 });

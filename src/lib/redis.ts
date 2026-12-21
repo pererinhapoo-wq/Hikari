@@ -2984,6 +2984,7 @@ export interface HomeRecentlyAddedCachePayload {
   status: "success" | "empty";
   items: SlimAnime[];
   total: number;
+  enabledIdsKey?: string;
 }
 
 export function isValidHomeRecentlyAddedPayload(

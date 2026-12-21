@@ -3,6 +3,7 @@ import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   applyAuthoritativeEpisodeOverlay,
   getAnimeShowInRecentFromEpisodeDb,
+  getAnimesShowInRecentMapFromEpisodeDb,
   getEpisodesMetadataForAnimeFromEpisodeDb,
 } from "@/lib/episode-persistence.server";
 import {
@@ -569,6 +570,26 @@ export async function loadCatalogIndex(options?: {
 
       if (!rows || rows.length === 0) {
         return null;
+      }
+
+      if (isEpisodeDatabaseConfigured()) {
+        const epSql = await getEpisodeSql();
+        const authMap = await getAnimesShowInRecentMapFromEpisodeDb(
+          epSql,
+          rows.map((r) => r.id),
+        );
+        rows = rows.map((r) => {
+          const next = { ...r };
+          if (authMap.has(r.id)) {
+            const authVal = authMap.get(r.id) as boolean;
+            next.showInRecent = authVal;
+            next.show_in_recent = authVal;
+          } else {
+            delete next.showInRecent;
+            delete next.show_in_recent;
+          }
+          return next;
+        });
       }
 
       if (!usedTursoSchemaFallback && redisRead.status === "miss" && redisRead.gens) {
@@ -1433,42 +1454,20 @@ export async function buildLocalAnimeFromDb(
         }
       }
       row = rows[0] ?? row;
-    } else if (
-      row.showInRecent === undefined &&
-      row.show_in_recent === undefined
-    ) {
-      try {
-        const recentRows = await sql.query<{ showInRecent: unknown }>(
-          `SELECT "show_in_recent" AS "showInRecent"
-           FROM "catalog_anime"
-           WHERE "id" = $1
-           LIMIT 1;`,
-          [row.id],
-        );
-        const parsedRecent = parseOptionalBoolean(recentRows[0]?.showInRecent);
-        if (typeof parsedRecent === "boolean") {
-          row = { ...row, showInRecent: parsedRecent };
-        }
-      } catch (err: unknown) {
-        if ((err as { code?: string } | null)?.code !== "42703") {
-          // Keep row without showInRecent if query fails unexpectedly
-        }
-      }
     }
 
     if (row && isEpisodeDatabaseConfigured()) {
-      try {
-        const epSql = await getEpisodeSql();
-        const authShowInRecent = await getAnimeShowInRecentFromEpisodeDb(epSql, row.id);
-        if (typeof authShowInRecent === "boolean") {
-          row = { ...row, showInRecent: authShowInRecent };
-        }
-      } catch (epRecentErr) {
-        console.warn(
-          "[catalog-server-overlay] Falha ao ler show_in_recent autoritativo do novo Neon:",
-          epRecentErr instanceof Error ? epRecentErr.message : String(epRecentErr),
-        );
+      const epSql = await getEpisodeSql();
+      const authShowInRecent = await getAnimeShowInRecentFromEpisodeDb(epSql, row.id);
+      const nextRow: DbCatalogAnimeRow = { ...row };
+      if (typeof authShowInRecent === "boolean") {
+        nextRow.showInRecent = authShowInRecent;
+        nextRow.show_in_recent = authShowInRecent;
+      } else {
+        delete nextRow.showInRecent;
+        delete nextRow.show_in_recent;
       }
+      row = nextRow;
     }
 
     if (!row) {
@@ -2325,14 +2324,16 @@ async function resolveTursoRowForDetailOverlay(
       genres: parseOverlayGenres(rawRow.genres),
       trailerId: toNullableOverlayString(rawRow.trailerId),
       hidden: toOverlayBoolean(rawRow.hidden),
-      ...(() => {
-        const parsedShowInRecent = parseOptionalBoolean(
-          rawRow.show_in_recent ?? tursoLocal?.showInRecent,
-        );
-        return typeof parsedShowInRecent === "boolean"
-          ? { showInRecent: parsedShowInRecent }
-          : {};
-      })(),
+      ...(await (async () => {
+        if (isEpisodeDatabaseConfigured()) {
+          const epSql = await getEpisodeSql();
+          const authShowInRecent = await getAnimeShowInRecentFromEpisodeDb(epSql, rawId);
+          return typeof authShowInRecent === "boolean"
+            ? { showInRecent: authShowInRecent, show_in_recent: authShowInRecent }
+            : {};
+        }
+        return {};
+      })()),
       score: toNullableOverlayInt(rawRow.score),
       updatedAt:
         typeof rawRow.updatedAt === "string" || rawRow.updatedAt instanceof Date
@@ -2363,6 +2364,7 @@ export async function applyDbCatalogOverlayToDetail(
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
+    episodeSqlOverride?: Awaited<ReturnType<typeof getEpisodeSql>>;
   },
 ): Promise<Anime | null> {
   const includeBlocked = Boolean(options?.includeBlocked);
@@ -2547,6 +2549,16 @@ export async function applyDbCatalogOverlayToDetail(
   }
 
   const mergedSlim = mergeRowIntoSlim(detail, match);
+  let authoritativeShowInRecent: boolean | undefined;
+  let checkedEpisodeDbForShowInRecent = false;
+  if (options?.episodeSqlOverride || isEpisodeDatabaseConfigured()) {
+    checkedEpisodeDbForShowInRecent = true;
+    const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+    authoritativeShowInRecent = await getAnimeShowInRecentFromEpisodeDb(
+      epSql,
+      match.id,
+    );
+  }
   const cleanDbBanner = stripCatalogImageVersion(match.banner);
   const bannerWasCustomized = Boolean(
     cleanDbBanner &&
@@ -2555,7 +2567,7 @@ export async function applyDbCatalogOverlayToDetail(
         normalizeImageUrl(cleanDbBanner) !== normalizeImageUrl(detail.banner)),
   );
 
-  return {
+  const resultAnime: Anime = {
     ...detail,
     ...mergedSlim,
     ...(includeBlocked ? { hidden: Boolean(match.hidden) } : {}),
@@ -2574,6 +2586,14 @@ export async function applyDbCatalogOverlayToDetail(
         }
       : detail.resolvedMobileBanner,
   };
+  if (checkedEpisodeDbForShowInRecent) {
+    if (typeof authoritativeShowInRecent === "boolean") {
+      resultAnime.showInRecent = authoritativeShowInRecent;
+    } else {
+      delete resultAnime.showInRecent;
+    }
+  }
+  return resultAnime;
 }
 
 interface LocalSearchCacheEntry {
@@ -2833,14 +2853,6 @@ export async function searchLocalCatalogAnime(
                   row.countryOfOrigin ?? row.country_of_origin,
                 ),
                 duplicateOfId: row.duplicateOfId ?? row.duplicate_of_id ?? null,
-                ...(() => {
-                  const parsedShowInRecent = parseOptionalBoolean(
-                    row.showInRecent ?? row.show_in_recent,
-                  );
-                  return typeof parsedShowInRecent === "boolean"
-                    ? { showInRecent: parsedShowInRecent }
-                    : {};
-                })(),
                 catalogUpdatedAt: toTimestampMs(row.updatedAt),
                 serverCatalogId: row.id,
                 hasEpisode: Boolean(row.hasEpisode),

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { Client, InStatement, InValue } from "@libsql/client/web";
 import { getSql, type Sql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import { getAnimesShowInRecentMapFromEpisodeDb } from "@/lib/episode-persistence.server";
 import { getRedisClient, type RedisEvalClient } from "@/lib/redis";
 import type { AdminUserSession } from "@/lib/auth/admin.server";
 import {
@@ -1300,10 +1302,33 @@ function normalizeCatalogAnimeRow(
     episode_history: normalizeJsonString(raw.episode_history, "[]"),
     country_of_origin: normalizeNullableString(raw.country_of_origin),
     duplicate_of_id: normalizeNullableString(raw.duplicate_of_id),
-    show_in_recent: normalizeBit(raw.show_in_recent, 1),
+    show_in_recent: normalizeBit(raw.show_in_recent, 0),
     createdAt: normalizeRequiredIsoTimestamp(raw.createdAt, fallbackIso),
     updatedAt: normalizeRequiredIsoTimestamp(raw.updatedAt, fallbackIso),
   };
+}
+
+export async function applyAuthoritativeShowInRecentForTursoSync(
+  normalizedRows: Array<Record<string, InValue>>,
+  options?: { episodeSqlOverride?: Sql },
+): Promise<Array<Record<string, InValue>>> {
+  if (normalizedRows.length === 0) return normalizedRows;
+  if (!options?.episodeSqlOverride && !isEpisodeDatabaseConfigured()) {
+    return normalizedRows.map((row) => ({
+      ...row,
+      show_in_recent: 0,
+    }));
+  }
+  const epSql = options?.episodeSqlOverride ?? (await getEpisodeSql());
+  const ids = normalizedRows.map((r) => String(r.id));
+  const authMap = await getAnimesShowInRecentMapFromEpisodeDb(epSql, ids);
+  return normalizedRows.map((row) => {
+    const id = String(row.id);
+    return {
+      ...row,
+      show_in_recent: authMap.has(id) ? (authMap.get(id) === true ? 1 : 0) : 0,
+    };
+  });
 }
 
 function normalizeCatalogSeasonRow(
@@ -1526,11 +1551,12 @@ async function prepareEntityBatch(
     }
 
     const manualFieldsMap = new Map<string, Set<string>>();
-    const normalized = rows.map((r) => {
+    const normalizedBase = rows.map((r) => {
       const norm = normalizeCatalogAnimeRow(r, fallbackIso);
       manualFieldsMap.set(String(norm.id), normalizeManualFieldsSet(r.manual_fields));
       return norm;
     });
+    const normalized = await applyAuthoritativeShowInRecentForTursoSync(normalizedBase);
     const ids = normalized.map((r) => String(r.id));
     const existingRes = await executeTursoCatalogQuery(
       `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}
@@ -3228,11 +3254,14 @@ async function prepareReconcileDeleteBatch(params: {
   const neonRows = assertValidNeonVerificationRows(rawNeon, entity, "id");
   const neonMap = new Map<string, Record<string, InValue>>();
   const manualFieldsMap = new Map<string, Set<string>>();
-  for (const r of neonRows) {
+  const normalizedNeonBase = neonRows.map((r) => {
     const norm = normalizeCatalogAnimeRow(r, fallbackIso);
-    const id = String(norm.id);
-    neonMap.set(id, norm);
-    manualFieldsMap.set(id, normalizeManualFieldsSet(r.manual_fields));
+    manualFieldsMap.set(String(norm.id), normalizeManualFieldsSet(r.manual_fields));
+    return norm;
+  });
+  const normalizedNeon = await applyAuthoritativeShowInRecentForTursoSync(normalizedNeonBase);
+  for (const norm of normalizedNeon) {
+    neonMap.set(String(norm.id), norm);
   }
 
   const missingIds: string[] = [];
@@ -3904,11 +3933,12 @@ async function prepareTargetedAnimeHintsBatch(params: {
   }
 
   const manualFieldsMap = new Map<string, Set<string>>();
-  const normalized = neonRows.map((r) => {
+  const normalizedBase = neonRows.map((r) => {
     const norm = normalizeCatalogAnimeRow(r, params.fallbackIso);
     manualFieldsMap.set(String(norm.id), normalizeManualFieldsSet(r.manual_fields));
     return norm;
   });
+  const normalized = await applyAuthoritativeShowInRecentForTursoSync(normalizedBase);
   const ids = normalized.map((r) => String(r.id));
   const existingRes = await executeTursoCatalogQuery(
     `SELECT ${CATALOG_ANIME_COMPARE_FIELDS.map((c) => `"${c}"`).join(", ")}

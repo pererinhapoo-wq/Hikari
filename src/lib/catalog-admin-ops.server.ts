@@ -2,7 +2,7 @@ import { z } from "zod";
 import { getSql, withTransaction, type Sql } from "@/lib/db";
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
+import { invalidateHomeRecentlyAddedAllScopesAsync } from "@/lib/home-recently-added.server";
 import {
   invalidateServerCatalogCachesAsync,
   mergeCacheInvalidationReports,
@@ -92,6 +92,7 @@ export const animeAdminPostSchema = z.object({
   countryOfOrigin: z.string().max(16).optional().nullable(),
   duplicateOfId: z.string().max(128).optional().nullable(),
   showInRecent: z.boolean().optional().nullable(),
+  showInRecentExplicitlyEdited: z.boolean().optional(),
   seasons: z.array(seasonItemSchema).optional().nullable(),
 });
 
@@ -465,10 +466,12 @@ export async function executeAdminUpsertCatalogAnime(
       );
     }
     if (hasShowInRecentCol) {
-      const showInRecentProvided = typeof data.showInRecent === "boolean";
+      const showInRecentProvided =
+        data.showInRecentExplicitlyEdited === true &&
+        typeof data.showInRecent === "boolean";
       const showInRecentInsertValue = showInRecentProvided
         ? data.showInRecent
-        : true;
+        : false;
       upsertParams.push(showInRecentInsertValue);
       const showInRecentValParam = upsertParams.length;
       upsertParams.push(showInRecentProvided);
@@ -775,10 +778,9 @@ export async function executeAdminUpsertCatalogAnime(
     redisOverride: options?.redisOverride,
     sourceScope: "neon",
   });
-  const recentRes = await invalidateHomeRecentlyAddedCacheAsync({
-    redisOverride: options?.redisOverride,
-    sourceScope: "neon",
-  });
+  const recentRes = await invalidateHomeRecentlyAddedAllScopesAsync(
+    options?.redisOverride,
+  );
 
   invalidatePublicVisibilityCache({ sourceScope: "neon" });
   const sitemapRes = await invalidateSitemapCacheAsync(

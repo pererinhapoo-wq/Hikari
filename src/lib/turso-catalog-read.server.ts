@@ -103,6 +103,7 @@ export interface TursoCatalogReadOptions {
   connectionProfile?: TursoConnectionProfile;
   visitedDuplicateIds?: Set<string>;
   resolveExternalSource?: ((externalId: string) => Promise<Anime | null>) | null;
+  allowedAnimeIds?: ReadonlyArray<string>;
 }
 
 export interface TursoPublicAnimeListInput {
@@ -3475,6 +3476,36 @@ export async function getTursoHomeRecentlyAdded(
         ? `AND ${visFilter.episodeAndAliasConditions.join(" AND ")}`
         : "";
 
+    const hasAllowedAnimeIds = Array.isArray(options?.allowedAnimeIds);
+    const normalizedAllowedIds = hasAllowedAnimeIds
+      ? Array.from(
+          new Set(
+            (options?.allowedAnimeIds ?? [])
+              .map((id) => (typeof id === "string" ? id.trim() : ""))
+              .filter(Boolean),
+          ),
+        )
+      : [];
+    if (hasAllowedAnimeIds && normalizedAllowedIds.length === 0) {
+      return {
+        status: "empty",
+        items: [],
+        total: 0,
+      };
+    }
+
+    const allowedAnimeIdsSql =
+      hasAllowedAnimeIds && normalizedAllowedIds.length <= SQLITE_IN_CHUNK_SIZE
+        ? `AND a."id" IN (${normalizedAllowedIds.map(() => "?").join(", ")})`
+        : "";
+    const allowedAnimeIdsArgs =
+      hasAllowedAnimeIds && normalizedAllowedIds.length <= SQLITE_IN_CHUNK_SIZE
+        ? normalizedAllowedIds
+        : [];
+    const allowedAnimeSet = hasAllowedAnimeIds
+      ? new Set(normalizedAllowedIds)
+      : null;
+
     const buildPublicAnimesCte = (includeShowInRecent: boolean) => `public_animes AS MATERIALIZED (
       SELECT
         a."id",
@@ -3499,7 +3530,7 @@ export async function getTursoHomeRecentlyAdded(
        AND dup_a."id" = TRIM(a."duplicate_of_id")
       WHERE a."archived_at" IS NULL
         AND COALESCE(a."hidden", 0) = 0
-        ${includeShowInRecent ? 'AND COALESCE(a."show_in_recent", 1) = 1' : ''}
+        ${hasAllowedAnimeIds ? allowedAnimeIdsSql : includeShowInRecent ? 'AND a."show_in_recent" = 1' : ""}
         AND (dup_a."id" IS NULL OR (dup_a."archived_at" IS NULL AND COALESCE(dup_a."hidden", 0) = 0))
         ${animeVisSql}
     )`;
@@ -3625,7 +3656,13 @@ export async function getTursoHomeRecentlyAdded(
                 CASE WHEN a."updatedAt" IS NULL OR TRIM(a."updatedAt") = '' THEN 1 ELSE 0 END ASC,
                 a."updatedAt" DESC,
                 a."id" ASC`,
-      [...visFilter.cteArgs, MAX_HOME_RECENTLY_ADDED_ITEMS * 3],
+      [
+        ...visFilter.cteArgs,
+        ...allowedAnimeIdsArgs,
+        hasAllowedAnimeIds && normalizedAllowedIds.length > SQLITE_IN_CHUNK_SIZE
+          ? Math.max(MAX_HOME_RECENTLY_ADDED_ITEMS * 3, 500)
+          : MAX_HOME_RECENTLY_ADDED_ITEMS * 3,
+      ],
       queryOpts,
     );
     const rawRows = res.rows as unknown as RawTursoAnimeRow[];
@@ -3639,6 +3676,9 @@ export async function getTursoHomeRecentlyAdded(
         hasDirectEpisode?: unknown;
       };
       const id = toStringOrEmpty(r.id);
+      if (allowedAnimeSet && !allowedAnimeSet.has(id)) {
+        continue;
+      }
       const flags = flagsById.get(id);
       const hasDirectEpisode = Number(extRow.hasDirectEpisode ?? 0) === 1;
       if (hasDirectEpisode && !flags?.hasEpisode) {
@@ -3648,6 +3688,9 @@ export async function getTursoHomeRecentlyAdded(
         hasEpisode: true,
         isDubbed: Boolean(flags?.hasDubbedEpisode) || toBool(extRow.hasDubbedEpisode),
       });
+      if (allowedAnimeSet) {
+        slim.showInRecent = true;
+      }
       const lastPublishedMs = toTimestampMs(extRow.lastPublishedAt);
       if (lastPublishedMs > 0) {
         slim.catalogUpdatedAt = lastPublishedMs;

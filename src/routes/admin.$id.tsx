@@ -234,7 +234,7 @@ export const Route = createFileRoute("/admin/$id")({
               : primary.serverCatalogId || canonicalRemote.serverCatalogId,
             ...(typeof primary.showInRecent === "boolean"
               ? { showInRecent: primary.showInRecent }
-              : typeof canonicalRemote.showInRecent === "boolean"
+              : !isPrimaryDubbedOrDuplicate && typeof canonicalRemote.showInRecent === "boolean"
                 ? { showInRecent: canonicalRemote.showInRecent }
                 : {}),
             catalogUpdatedAt:
@@ -296,7 +296,8 @@ function emptyLocal(): LocalAnime {
     year: new Date().getFullYear(),
     trailerId: null,
     hidden: false,
-    showInRecent: true,
+    showInRecent: false,
+    showInRecentExplicitlyEdited: false,
     seasons: [
       {
         id: `s-${crypto.randomUUID()}`,
@@ -363,6 +364,8 @@ function AdminEditor() {
     cover: false,
     banner: false,
   });
+  const dirtyShowInRecentRef = useRef<boolean>(false);
+  const showInRecentEditSeqRef = useRef<number>(0);
   const sourcesSessionRef = useRef<EpisodeSourcesSessionStore | null>(null);
   if (!sourcesSessionRef.current) {
     sourcesSessionRef.current = createEpisodeSourcesSessionStore();
@@ -1542,6 +1545,7 @@ function AdminEditor() {
     dirtyEpisodeIdsRef.current = new Set();
     explicitUserDirtyEpisodeIdsRef.current = new Set();
     dirtyMediaRef.current = { cover: false, banner: false };
+    dirtyShowInRecentRef.current = false;
     revokeAllCandidatePreviewUrls();
 
     const isDubbedTitle = (a: LocalAnime) =>
@@ -1810,6 +1814,20 @@ function AdminEditor() {
               }
             : f,
         );
+      } else if (key === "showInRecent") {
+        if (typeof value === "boolean") {
+          dirtyShowInRecentRef.current = true;
+          showInRecentEditSeqRef.current += 1;
+          setForm((f) =>
+            f
+              ? {
+                  ...f,
+                  showInRecent: value,
+                  showInRecentExplicitlyEdited: true,
+                }
+              : f,
+          );
+        }
       } else {
         setForm((f) => (f ? { ...f, [key]: value } : f));
       }
@@ -2152,9 +2170,13 @@ function AdminEditor() {
             ? Math.min(100, Math.max(0, Math.round(effectiveAnime.score)))
             : null,
       };
+      const showInRecentSeqAtSubmit = showInRecentEditSeqRef.current;
+      const shouldSendShowInRecent = dirtyShowInRecentRef.current;
       const savePayload = buildAdminCatalogAnimeSavePayload(
         sanitizedSaveInput,
         dirtyMediaRef.current,
+        false,
+        shouldSendShowInRecent,
       );
       const shouldSendCover = savePayload.coverExplicitlyEdited;
       const shouldSendBanner = savePayload.bannerExplicitlyEdited;
@@ -2169,12 +2191,18 @@ function AdminEditor() {
       if (res.ok) {
         metadataSavedOnServer = true;
         dirtyMediaRef.current = { cover: false, banner: false };
+        const showInRecentEditedDuringRequest =
+          showInRecentEditSeqRef.current !== showInRecentSeqAtSubmit;
+        if (shouldSendShowInRecent && !showInRecentEditedDuringRequest) {
+          dirtyShowInRecentRef.current = false;
+        }
         try {
           const json = (await res.json()) as {
             animeId?: string;
             cover?: string | null;
             banner?: string | null;
             updatedAt?: number;
+            showInRecent?: boolean;
           };
           const canonicalId =
             typeof json.animeId === "string" && json.animeId.trim()
@@ -2238,15 +2266,32 @@ function AdminEditor() {
             }
           }
 
+          const latestShowInRecent =
+            showInRecentEditSeqRef.current !== showInRecentSeqAtSubmit
+              ? formRef.current?.showInRecent
+              : typeof json.showInRecent === "boolean"
+                ? json.showInRecent
+                : effectiveAnime.showInRecent;
+          const latestShowInRecentDirty =
+            showInRecentEditSeqRef.current !== showInRecentSeqAtSubmit
+              ? true
+              : false;
           effectiveAnime = {
             ...effectiveAnime,
             id: canonicalId,
             serverCatalogId: canonicalId,
             cover: canonicalCover,
             banner: canonicalBanner,
+            ...(typeof latestShowInRecent === "boolean"
+              ? { showInRecent: latestShowInRecent }
+              : {}),
+            showInRecentExplicitlyEdited: latestShowInRecentDirty,
             updatedAt: serverUpdatedAt,
             syncedAt: Date.now(),
           };
+          if (typeof latestShowInRecent !== "boolean") {
+            delete effectiveAnime.showInRecent;
+          }
           upsertAnime(effectiveAnime);
           setForm(effectiveAnime);
         } catch {

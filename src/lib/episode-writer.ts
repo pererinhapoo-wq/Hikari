@@ -1370,6 +1370,7 @@ export function buildConsolidatedAnimePayload(targetAnime: LocalAnime) {
       banner: Boolean(safeBanner),
     },
     false,
+    false,
   );
 }
 
