@@ -91,6 +91,7 @@ jobs:
       - name: Diagnóstico somente leitura do CORE 2 (sem executar --schedule)
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
         shell: bash
         run: |
           set -euo pipefail
@@ -101,6 +102,7 @@ jobs:
           fi
 
           node --input-type=module <<'EOF'
+          import { createHash } from "node:crypto";
           import pg from "pg";
           import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
           import { CORE2_MIGRATIONS_TABLE } from "./scripts/migration-plan.mjs";
@@ -110,10 +112,40 @@ jobs:
             "catalog_weekly_recurrence",
             "admin_settings",
           ];
-          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const secrets = [
+            process.env.DATABASE_URL_CORE_2,
+            process.env.CORE2_EXPECTED_HOST,
+          ].filter(Boolean);
           const target = validateCore2TargetEnv({
             DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
           });
+          if (!target.isNeon || !target.endpointId) {
+            throw new Error(
+              "BLOQUEIO: hostname de DATABASE_URL_CORE_2 não corresponde a um endpoint Neon válido (*.neon.tech).",
+            );
+          }
+          const expectedHostRaw = (process.env.CORE2_EXPECTED_HOST ?? "").trim().toLowerCase();
+          if (expectedHostRaw) {
+            if (
+              expectedHostRaw.includes("://") ||
+              expectedHostRaw.includes("/") ||
+              expectedHostRaw.includes("@")
+            ) {
+              throw new Error(
+                "BLOQUEIO: CORE2_EXPECTED_HOST deve conter apenas hostname ou endpoint ID, sem URL ou credenciais.",
+              );
+            }
+            const hostMatch = expectedHostRaw.includes(".")
+              ? target.hostname === expectedHostRaw
+              : target.endpointId === expectedHostRaw;
+            if (!hostMatch) {
+              throw new Error(
+                "BLOQUEIO: hostname/endpoint de DATABASE_URL_CORE_2 diverge de CORE2_EXPECTED_HOST.",
+              );
+            }
+          }
+          const hostHash = createHash("sha256").update(target.hostname).digest("hex").slice(0, 12);
+          const endpointHash = createHash("sha256").update(target.endpointId).digest("hex").slice(0, 12);
 
           const pool = new pg.Pool({
             connectionString: target.trimmed,
@@ -205,6 +237,9 @@ jobs:
               mode: "check",
               readOnly: true,
               targetHash: target.hash,
+              hostHash,
+              endpointHash,
+              expectedHostConfigured: Boolean(expectedHostRaw),
               database: dbName,
               inRecovery,
               isCore2Decoupled: true,
@@ -268,6 +303,7 @@ jobs:
         id: precheck
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
         shell: bash
         run: |
           set -euo pipefail
@@ -278,6 +314,7 @@ jobs:
           fi
 
           node --input-type=module <<'EOF'
+          import { createHash } from "node:crypto";
           import { appendFileSync } from "node:fs";
           import pg from "pg";
           import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
@@ -288,10 +325,40 @@ jobs:
             "catalog_weekly_recurrence",
             "admin_settings",
           ];
-          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const secrets = [
+            process.env.DATABASE_URL_CORE_2,
+            process.env.CORE2_EXPECTED_HOST,
+          ].filter(Boolean);
           const target = validateCore2TargetEnv({
             DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
           });
+          if (!target.isNeon || !target.endpointId) {
+            throw new Error(
+              "BLOQUEIO: hostname de DATABASE_URL_CORE_2 não corresponde a um endpoint Neon válido (*.neon.tech).",
+            );
+          }
+          const expectedHostRaw = (process.env.CORE2_EXPECTED_HOST ?? "").trim().toLowerCase();
+          if (expectedHostRaw) {
+            if (
+              expectedHostRaw.includes("://") ||
+              expectedHostRaw.includes("/") ||
+              expectedHostRaw.includes("@")
+            ) {
+              throw new Error(
+                "BLOQUEIO: CORE2_EXPECTED_HOST deve conter apenas hostname ou endpoint ID, sem URL ou credenciais.",
+              );
+            }
+            const hostMatch = expectedHostRaw.includes(".")
+              ? target.hostname === expectedHostRaw
+              : target.endpointId === expectedHostRaw;
+            if (!hostMatch) {
+              throw new Error(
+                "BLOQUEIO: hostname/endpoint de DATABASE_URL_CORE_2 diverge de CORE2_EXPECTED_HOST.",
+              );
+            }
+          }
+          const hostHash = createHash("sha256").update(target.hostname).digest("hex").slice(0, 12);
+          const endpointHash = createHash("sha256").update(target.endpointId).digest("hex").slice(0, 12);
 
           const pool = new pg.Pool({
             connectionString: target.trimmed,
@@ -386,6 +453,9 @@ jobs:
             const baselineReport = {
               phase: "precheck",
               targetHash: target.hash,
+              hostHash,
+              endpointHash,
+              expectedHostConfigured: Boolean(expectedHostRaw),
               database: dbName,
               inRecovery,
               hasMigration0002: true,
@@ -400,7 +470,16 @@ jobs:
 
             if (process.env.GITHUB_OUTPUT) {
               const b64 = Buffer.from(JSON.stringify(otherMarkers), "utf8").toString("base64");
-              appendFileSync(process.env.GITHUB_OUTPUT, `other_markers_b64=${b64}\n`);
+              appendFileSync(
+                process.env.GITHUB_OUTPUT,
+                [
+                  `other_markers_b64=${b64}`,
+                  `expected_target_hash=${target.hash}`,
+                  `expected_host_hash=${hostHash}`,
+                  `expected_endpoint_hash=${endpointHash}`,
+                  `expected_database=${dbName}`,
+                ].join("\n") + "\n",
+              );
             }
           } catch (err) {
             if (client) {
@@ -422,6 +501,10 @@ jobs:
           WORKFLOW_MODE: ${{ inputs.mode }}
           CONFIRM_APPLY: ${{ inputs.confirm_apply }}
           DATABASE_URL: ${{ secrets.DATABASE_URL_CORE_2 }}
+          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
+          EXPECTED_TARGET_HASH: ${{ steps.precheck.outputs.expected_target_hash }}
+          EXPECTED_HOST_HASH: ${{ steps.precheck.outputs.expected_host_hash }}
+          EXPECTED_ENDPOINT_HASH: ${{ steps.precheck.outputs.expected_endpoint_hash }}
         shell: bash
         run: |
           set -euo pipefail
@@ -456,8 +539,37 @@ jobs:
           done
 
           node --input-type=module -e '
+            import { createHash } from "node:crypto";
             import { validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
-            validateCore2TargetEnv({ DATABASE_URL_CORE_2: process.env.DATABASE_URL });
+            const target = validateCore2TargetEnv({ DATABASE_URL_CORE_2: process.env.DATABASE_URL });
+            if (!target.isNeon || !target.endpointId) {
+              throw new Error("BLOQUEIO: hostname não corresponde a um endpoint Neon válido.");
+            }
+            const expectedHostRaw = (process.env.CORE2_EXPECTED_HOST ?? "").trim().toLowerCase();
+            if (expectedHostRaw) {
+              if (
+                expectedHostRaw.includes("://") ||
+                expectedHostRaw.includes("/") ||
+                expectedHostRaw.includes("@")
+              ) {
+                throw new Error("BLOQUEIO: CORE2_EXPECTED_HOST inválido.");
+              }
+              const hostMatch = expectedHostRaw.includes(".")
+                ? target.hostname === expectedHostRaw
+                : target.endpointId === expectedHostRaw;
+              if (!hostMatch) {
+                throw new Error("BLOQUEIO: hostname/endpoint diverge de CORE2_EXPECTED_HOST.");
+              }
+            }
+            const hostHash = createHash("sha256").update(target.hostname).digest("hex").slice(0, 12);
+            const endpointHash = createHash("sha256").update(target.endpointId).digest("hex").slice(0, 12);
+            if (
+              target.hash !== process.env.EXPECTED_TARGET_HASH ||
+              hostHash !== process.env.EXPECTED_HOST_HASH ||
+              endpointHash !== process.env.EXPECTED_ENDPOINT_HASH
+            ) {
+              throw new Error("BLOQUEIO: destino diverge da pré-verificação.");
+            }
           '
 
           node scripts/anilist-sync.mjs --schedule
@@ -465,7 +577,12 @@ jobs:
       - name: Pós-verificação somente leitura do CORE 2
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
           OTHER_MARKERS_B64: ${{ steps.precheck.outputs.other_markers_b64 }}
+          EXPECTED_TARGET_HASH: ${{ steps.precheck.outputs.expected_target_hash }}
+          EXPECTED_HOST_HASH: ${{ steps.precheck.outputs.expected_host_hash }}
+          EXPECTED_ENDPOINT_HASH: ${{ steps.precheck.outputs.expected_endpoint_hash }}
+          EXPECTED_DATABASE: ${{ steps.precheck.outputs.expected_database }}
         shell: bash
         run: |
           set -euo pipefail
@@ -476,14 +593,70 @@ jobs:
           fi
 
           node --input-type=module <<'EOF'
+          import { createHash } from "node:crypto";
           import { appendFileSync } from "node:fs";
           import pg from "pg";
           import { sanitizeMessage, validateCore2TargetEnv } from "./scripts/bootstrap-core2.mjs";
+          import { CORE2_MIGRATIONS_TABLE } from "./scripts/migration-plan.mjs";
 
-          const secrets = [process.env.DATABASE_URL_CORE_2].filter(Boolean);
+          const requiredTables = [
+            "catalog_airing_schedule",
+            "catalog_weekly_recurrence",
+            "admin_settings",
+          ];
+          const secrets = [
+            process.env.DATABASE_URL_CORE_2,
+            process.env.CORE2_EXPECTED_HOST,
+          ].filter(Boolean);
           const target = validateCore2TargetEnv({
             DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
           });
+          if (!target.isNeon || !target.endpointId) {
+            throw new Error(
+              "BLOQUEIO: hostname de DATABASE_URL_CORE_2 não corresponde a um endpoint Neon válido (*.neon.tech).",
+            );
+          }
+          const expectedHostRaw = (process.env.CORE2_EXPECTED_HOST ?? "").trim().toLowerCase();
+          if (expectedHostRaw) {
+            if (
+              expectedHostRaw.includes("://") ||
+              expectedHostRaw.includes("/") ||
+              expectedHostRaw.includes("@")
+            ) {
+              throw new Error(
+                "BLOQUEIO: CORE2_EXPECTED_HOST deve conter apenas hostname ou endpoint ID, sem URL ou credenciais.",
+              );
+            }
+            const hostMatch = expectedHostRaw.includes(".")
+              ? target.hostname === expectedHostRaw
+              : target.endpointId === expectedHostRaw;
+            if (!hostMatch) {
+              throw new Error(
+                "BLOQUEIO: hostname/endpoint de DATABASE_URL_CORE_2 diverge de CORE2_EXPECTED_HOST.",
+              );
+            }
+          }
+          const hostHash = createHash("sha256").update(target.hostname).digest("hex").slice(0, 12);
+          const endpointHash = createHash("sha256").update(target.endpointId).digest("hex").slice(0, 12);
+          if (
+            process.env.EXPECTED_TARGET_HASH &&
+            target.hash !== process.env.EXPECTED_TARGET_HASH
+          ) {
+            throw new Error("BLOQUEIO: target_hash do pós-check diverge do pré-check.");
+          }
+          if (
+            process.env.EXPECTED_HOST_HASH &&
+            hostHash !== process.env.EXPECTED_HOST_HASH
+          ) {
+            throw new Error("BLOQUEIO: hostHash do pós-check diverge do pré-check.");
+          }
+          if (
+            process.env.EXPECTED_ENDPOINT_HASH &&
+            endpointHash !== process.env.EXPECTED_ENDPOINT_HASH
+          ) {
+            throw new Error("BLOQUEIO: endpointHash do pós-check diverge do pré-check.");
+          }
+
           const beforeMarkers = process.env.OTHER_MARKERS_B64
             ? JSON.parse(Buffer.from(process.env.OTHER_MARKERS_B64, "base64").toString("utf8"))
             : null;
@@ -498,12 +671,63 @@ jobs:
             client = await pool.connect();
             await client.query("BEGIN READ ONLY");
 
+            const idRes = await client.query(
+              `SELECT current_database() AS db, pg_is_in_recovery() AS in_recovery`,
+            );
+            const dbName = String(idRes.rows[0]?.db ?? "").trim();
+            const inRecovery = Boolean(idRes.rows[0]?.in_recovery);
+            if (!dbName || dbName.toLowerCase() !== target.databaseName) {
+              throw new Error(
+                `BLOQUEIO: banco conectado ("${dbName || "desconhecido"}") diverge do destino esperado em DATABASE_URL_CORE_2.`,
+              );
+            }
+            if (
+              process.env.EXPECTED_DATABASE &&
+              dbName !== process.env.EXPECTED_DATABASE
+            ) {
+              throw new Error(
+                `BLOQUEIO: banco do pós-check ("${dbName}") diverge do pré-check.`,
+              );
+            }
+            if (inRecovery) {
+              throw new Error(
+                "BLOQUEIO: banco destino está em modo read-only/recovery no pós-check.",
+              );
+            }
+
             const catRes = await client.query(
               `SELECT to_regclass('public.catalog_anime') IS NOT NULL AS has_catalog_anime`,
             );
             if (Boolean(catRes.rows[0]?.has_catalog_anime)) {
               throw new Error(
                 "ALERTA: catalog_anime encontrada após execução; destino CORE 2 inválido.",
+              );
+            }
+
+            const tblRes = await client.query(
+              `SELECT table_name
+               FROM information_schema.tables
+               WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+            );
+            const tableSet = new Set(tblRes.rows.map((r) => r.table_name));
+            const missingTables = requiredTables.filter((t) => !tableSet.has(t));
+            if (missingTables.length > 0) {
+              throw new Error(
+                `BLOQUEIO: tabelas obrigatórias ausentes no pós-check: ${missingTables.join(", ")}.`,
+              );
+            }
+            if (!tableSet.has(CORE2_MIGRATIONS_TABLE)) {
+              throw new Error(
+                `BLOQUEIO: tabela de controle "${CORE2_MIGRATIONS_TABLE}" ausente no pós-check.`,
+              );
+            }
+            const migRes = await client.query(
+              `SELECT "name" FROM public."${CORE2_MIGRATIONS_TABLE}" WHERE "name" = $1 LIMIT 1`,
+              ["0002_calendar_schedule.sql"],
+            );
+            if (migRes.rows.length === 0) {
+              throw new Error(
+                "BLOQUEIO: migration 0002_calendar_schedule.sql não está registrada em _core2_migrations no pós-check.",
               );
             }
 
@@ -534,22 +758,67 @@ jobs:
 
             const scheduleCount = String(schedCountRes.rows[0]?.total ?? "0");
             const recurrenceCount = String(recCountRes.rows[0]?.total ?? "0");
-            const rawSummary = settings.anilist_sync_last_summary ?? null;
-            let parsedSummary = null;
-            if (typeof rawSummary === "string" && rawSummary.trim()) {
+
+            // admin_settings.value é coluna text NOT NULL: anilist-sync.mjs grava JSON.stringify(obj)
+            const rawSummary = settings.anilist_sync_last_summary;
+            if (typeof rawSummary !== "string" || !rawSummary.trim()) {
+              throw new Error(
+                "BLOQUEIO DE AUDITORIA: admin_settings.anilist_sync_last_summary ausente ou não é string JSON.",
+              );
+            }
+            let parsedSummary;
+            try {
               parsedSummary = JSON.parse(rawSummary);
+            } catch {
+              throw new Error(
+                "BLOQUEIO DE AUDITORIA: admin_settings.anilist_sync_last_summary contém JSON inválido.",
+              );
+            }
+            const isPlainObject =
+              parsedSummary !== null &&
+              typeof parsedSummary === "object" &&
+              !Array.isArray(parsedSummary);
+
+            const scheduleTsRaw = settings.anilist_sync_schedule_last_timestamp;
+            const hasValidScheduleTs =
+              typeof scheduleTsRaw === "string" &&
+              /^\d+$/.test(scheduleTsRaw.trim()) &&
+              Number.isSafeInteger(Number(scheduleTsRaw.trim())) &&
+              Number(scheduleTsRaw.trim()) > 0;
+            if (!hasValidScheduleTs) {
+              throw new Error(
+                "BLOQUEIO DE AUDITORIA: anilist_sync_schedule_last_timestamp ausente ou inválido.",
+              );
             }
 
             const onlyScheduleExecuted =
-              parsedSummary !== null &&
+              isPlainObject &&
               parsedSummary.mode === "schedule" &&
-              Number(parsedSummary.totalProcessed ?? 0) === 0 &&
-              Number(parsedSummary.totalInserted ?? 0) === 0 &&
-              Number(parsedSummary.totalUpdated ?? 0) === 0;
+              typeof parsedSummary.completedAt === "number" &&
+              Number.isFinite(parsedSummary.completedAt) &&
+              parsedSummary.completedAt > 0 &&
+              parsedSummary.totalProcessed === 0 &&
+              parsedSummary.totalInserted === 0 &&
+              parsedSummary.totalUpdated === 0 &&
+              typeof parsedSummary.importedSchedulesCount === "number" &&
+              Number.isInteger(parsedSummary.importedSchedulesCount) &&
+              parsedSummary.importedSchedulesCount >= 0 &&
+              typeof parsedSummary.scheduleDaysForward === "number" &&
+              Number.isInteger(parsedSummary.scheduleDaysForward) &&
+              parsedSummary.scheduleDaysForward > 0;
 
             if (!onlyScheduleExecuted) {
               throw new Error(
-                `BLOQUEIO DE AUDITORIA: anilist_sync_last_summary indica execução diferente de --schedule exclusivo (${JSON.stringify(parsedSummary)}).`,
+                `BLOQUEIO DE AUDITORIA: anilist_sync_last_summary fora do contrato real do modo --schedule (${JSON.stringify(parsedSummary)}).`,
+              );
+            }
+
+            if (
+              settings.anilist_sync_checkpoint !== undefined &&
+              settings.anilist_sync_checkpoint !== null
+            ) {
+              throw new Error(
+                "BLOQUEIO DE AUDITORIA: anilist_sync_checkpoint ainda presente após conclusão do --schedule.",
               );
             }
 
@@ -574,12 +843,19 @@ jobs:
               phase: "postcheck",
               readOnly: true,
               targetHash: target.hash,
+              hostHash,
+              endpointHash,
+              expectedHostConfigured: Boolean(expectedHostRaw),
+              database: dbName,
+              inRecovery,
+              isCore2Decoupled: true,
+              hasMigration0002: true,
+              tablesPresent: requiredTables,
               counts: {
                 catalog_airing_schedule: scheduleCount,
                 catalog_weekly_recurrence: recurrenceCount,
               },
-              anilist_sync_schedule_last_timestamp:
-                settings.anilist_sync_schedule_last_timestamp ?? null,
+              anilist_sync_schedule_last_timestamp: scheduleTsRaw.trim(),
               anilist_sync_last_summary: parsedSummary,
               anilist_sync_checkpoint: settings.anilist_sync_checkpoint ?? null,
               onlyScheduleModeConfirmed: true,
@@ -591,10 +867,14 @@ jobs:
               const md = [
                 "## HIKARI CORE 2 — Reconstrução do Calendário (--schedule)",
                 "",
+                `- **database:** \`${dbName}\``,
                 `- **target_hash:** \`${target.hash}\``,
+                `- **host_hash:** \`${hostHash}\``,
+                `- **endpoint_hash:** \`${endpointHash}\``,
+                `- **expected_host_configured:** \`${Boolean(expectedHostRaw)}\``,
                 `- **catalog_airing_schedule:** \`${scheduleCount}\``,
                 `- **catalog_weekly_recurrence:** \`${recurrenceCount}\``,
-                `- **anilist_sync_schedule_last_timestamp:** \`${report.anilist_sync_schedule_last_timestamp ?? "null"}\``,
+                `- **anilist_sync_schedule_last_timestamp:** \`${report.anilist_sync_schedule_last_timestamp}\``,
                 `- **onlyScheduleModeConfirmed:** \`true\``,
                 `- **otherModeMarkersUnchanged:** \`true\``,
                 "",

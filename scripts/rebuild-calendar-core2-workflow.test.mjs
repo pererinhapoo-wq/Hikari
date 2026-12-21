@@ -115,8 +115,14 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
   assert.equal(content.includes("import-recent-episodes-to-core2"), false);
   assert.equal(content.includes("bootstrap-core2.mjs --apply"), false);
 
-  // Pre-check must confirm CORE 2 identity, decoupled schema, tables, and migration 0002
+  // Pre-check must confirm CORE 2 identity, Neon endpoint, decoupled schema, tables, and migration 0002
   assert.match(content, /validateCore2TargetEnv/);
+  assert.match(content, /target\.isNeon/);
+  assert.match(content, /target\.endpointId/);
+  assert.match(content, /CORE2_EXPECTED_HOST/);
+  assert.match(content, /EXPECTED_TARGET_HASH/);
+  assert.match(content, /EXPECTED_HOST_HASH/);
+  assert.match(content, /EXPECTED_ENDPOINT_HASH/);
   assert.match(content, /BEGIN READ ONLY/);
   assert.match(content, /current_database\(\)/);
   assert.match(content, /pg_is_in_recovery\(\)/);
@@ -126,11 +132,33 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
   assert.match(content, /catalog_weekly_recurrence/);
   assert.match(content, /admin_settings/);
 
-  // Post-check must confirm counts, timestamps, summary, and only schedule mode
-  assert.match(content, /anilist_sync_schedule_last_timestamp/);
-  assert.match(content, /anilist_sync_last_summary/);
-  assert.match(content, /parsedSummary\.mode === "schedule"/);
-  assert.match(content, /otherModeMarkersUnchanged/);
+  // Post-check must repeat identity/recovery/schema/migration 0002 checks and validate exact summary contract
+  const postCheckSection = content.split("- name: Pós-verificação somente leitura do CORE 2")[1];
+  assert.ok(postCheckSection, "postcheck step must exist");
+  assert.match(postCheckSection, /validateCore2TargetEnv/);
+  assert.match(postCheckSection, /current_database\(\)/);
+  assert.match(postCheckSection, /pg_is_in_recovery\(\)/);
+  assert.match(postCheckSection, /to_regclass\('public\.catalog_anime'\)/);
+  assert.match(postCheckSection, /information_schema\.tables/);
+  assert.match(postCheckSection, /CORE2_MIGRATIONS_TABLE/);
+  assert.match(postCheckSection, /0002_calendar_schedule\.sql/);
+  assert.match(postCheckSection, /EXPECTED_DATABASE/);
+  assert.match(postCheckSection, /EXPECTED_HOST_HASH/);
+  assert.match(postCheckSection, /EXPECTED_ENDPOINT_HASH/);
+  assert.match(postCheckSection, /typeof rawSummary !== "string"/);
+  assert.match(postCheckSection, /parsedSummary\.mode === "schedule"/);
+  assert.match(postCheckSection, /parsedSummary\.completedAt/);
+  assert.match(postCheckSection, /parsedSummary\.totalProcessed === 0/);
+  assert.match(postCheckSection, /parsedSummary\.totalInserted === 0/);
+  assert.match(postCheckSection, /parsedSummary\.totalUpdated === 0/);
+  assert.match(postCheckSection, /Number\.isInteger\(parsedSummary\.importedSchedulesCount\)/);
+  assert.match(postCheckSection, /Number\.isInteger\(parsedSummary\.scheduleDaysForward\)/);
+  assert.match(postCheckSection, /anilist_sync_schedule_last_timestamp/);
+  assert.match(postCheckSection, /anilist_sync_last_summary/);
+  assert.match(postCheckSection, /anilist_sync_checkpoint/);
+  assert.match(postCheckSection, /otherModeMarkersUnchanged/);
+  assert.equal(postCheckSection.includes("?? 0"), false);
+
   assert.match(content, /unset "\$var"/);
 });
 
@@ -158,4 +186,49 @@ test("rebuild-calendar-core2.yml has no tabs, no direct expression injection, an
       `bash -n failed for run block #${i + 1}: ${bashCheck.stderr}`,
     );
   }
+
+  // Validate embedded ESM heredoc blocks syntax
+  const esmRegex = /node --input-type=module <<'EOF'\n([\s\S]*?)\n\s+EOF/g;
+  let esmCount = 0;
+  let match;
+  while ((match = esmRegex.exec(content)) !== null) {
+    esmCount += 1;
+    const dedented = match[1]
+      .split("\n")
+      .map((line) => line.replace(/^          /, ""))
+      .join("\n");
+    const esmCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], {
+      input: dedented,
+      encoding: "utf8",
+    });
+    assert.equal(
+      esmCheck.status,
+      0,
+      `node --check failed for embedded ESM block #${esmCount}: ${esmCheck.stderr}`,
+    );
+  }
+  assert.equal(esmCount, 3);
+});
+
+test("anilist-sync.mjs --schedule summary format contract matches text JSON string with exact fields", async () => {
+  const migrationSql = await readFile(
+    new URL("../migrations/core2/0002_calendar_schedule.sql", import.meta.url),
+    "utf8",
+  );
+  const syncSrc = await readFile(
+    new URL("./anilist-sync.mjs", import.meta.url),
+    "utf8",
+  );
+
+  // admin_settings.value is text NOT NULL (not jsonb), serialized via JSON.stringify
+  assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS "admin_settings"[\s\S]*?"value"\s+text\s+NOT NULL/i);
+  assert.match(syncSrc, /const serialized = typeof value === "string" \? value : JSON\.stringify\(value\);/);
+  assert.match(
+    syncSrc,
+    /upsertAdminSetting\("anilist_sync_last_summary",\s*\{\s*mode:\s*syncMode,\s*completedAt:\s*Date\.now\(\),\s*totalProcessed,\s*totalInserted,\s*totalUpdated,\s*importedSchedulesCount,\s*scheduleDaysForward,\s*\}\);/,
+  );
+  assert.match(
+    syncSrc,
+    /upsertAdminSetting\(\s*"anilist_sync_schedule_last_timestamp",\s*String\(floorTimestamp\)\s*\);/,
+  );
 });
