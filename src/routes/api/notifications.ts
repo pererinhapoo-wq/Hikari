@@ -158,7 +158,7 @@ export const Route = createFileRoute("/api/notifications")({
           // No ambiente dev/preview, se não houver notificações, popular automaticamente
           if (
             result.totalCount === 0 &&
-            (!process.env.DATABASE_URL || apiUser.id === "dev-user")
+            (!process.env.DATABASE_URL?.trim() || apiUser.id === "dev-user")
           ) {
             await seedInitialDevNotifications(sql, apiUser.id);
             result = await executeGetNotifications(sql, apiUser.id, {

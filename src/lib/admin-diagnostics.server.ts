@@ -31,6 +31,7 @@ export function sanitizeDiagnosticError(
   let sanitized = raw;
 
   const envSecrets = [
+    process.env.DATABASE_URL_CORE_2,
     process.env.DATABASE_URL,
     process.env.UPSTASH_REDIS_REST_URL,
     process.env.UPSTASH_REDIS_REST_TOKEN,

@@ -39,7 +39,11 @@ export function resolveDbBackend(
   envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
     ? process.env
     : {},
-): { source: DbSource; databaseUrl?: string; isProduction: boolean } {
+): {
+  source: DbSource;
+  databaseUrl?: string;
+  isProduction: boolean;
+} {
   const databaseUrl = readDatabaseUrl(envObj);
   const isProduction = isNeonProductionEnvironment(envObj);
 
@@ -62,10 +66,10 @@ const initialDbConfig =
     : ({ source: "pglite", isProduction: false } as const);
 
 /**
- * Active backend: real **Neon** when `DATABASE_URL` is set (deployed / configured
- * sandbox), otherwise a local embedded **PGLite** (Postgres compiled to WASM) in
- * development/tests only. In production (`NODE_ENV === "production"` or
- * `VERCEL_ENV === "production"`), missing `DATABASE_URL` fails explicitly.
+ * Active backend: real **Neon** when `DATABASE_URL` is set, otherwise a local
+ * embedded **PGLite** (Postgres compiled to WASM) in development/tests only. In
+ * production (`NODE_ENV === "production"` or `VERCEL_ENV === "production"`),
+ * missing `DATABASE_URL` fails explicitly.
  */
 export const dbSource: DbSource = initialDbConfig.source;
 
