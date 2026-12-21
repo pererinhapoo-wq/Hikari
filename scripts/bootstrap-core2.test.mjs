@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdir } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import {
@@ -50,6 +50,22 @@ test("parseBootstrapCore2Args enforces explicit confirmation for --apply", () =>
   assert.throws(
     () => parseBootstrapCore2Args(["--apply"]),
     /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target=DATABASE_URL"]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target=database_url_core_2"]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target="]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--unknown"]),
+    /Argumento desconhecido/,
   );
   assert.equal(parseBootstrapCore2Args(["--check"]).mode, "check");
   assert.equal(
@@ -238,5 +254,57 @@ test("legacy --migrations-dir skips seed and guards destructive 0023/0038 migrat
     assert.equal(String(epCount.rows[0].total), "1");
   } finally {
     await pg.close();
+  }
+});
+
+test("validate-core2.yml workflow enforces read-only default, double confirmation, and strict isolation", async () => {
+  const workflowPath = new URL("../.github/workflows/validate-core2.yml", import.meta.url);
+  const content = await readFile(workflowPath, "utf8");
+
+  // Default read-only mode and explicit second confirmation
+  assert.match(content, /default:\s*check/);
+  assert.match(content, /confirm_apply:/);
+  assert.match(content, /permissions:\s*\n\s*contents:\s*read/);
+  assert.match(content, /node --test scripts\/bootstrap-core2\.test\.mjs/);
+  assert.match(content, /npm ci/);
+  assert.match(content, /node scripts\/bootstrap-core2\.mjs --check/);
+  assert.match(
+    content,
+    /node scripts\/bootstrap-core2\.mjs --apply --confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.match(content, /"\$WORKFLOW_MODE"\s*!=\s*"apply"/);
+  assert.match(content, /"\$CONFIRM_APPLY"\s*!=\s*"true"/);
+  assert.match(
+    content,
+    /if:\s*needs\.validate-and-test\.result == 'success' && inputs\.mode == 'check'/,
+  );
+  assert.match(
+    content,
+    /if:\s*needs\.validate-and-test\.result == 'success' && inputs\.mode == 'apply' && inputs\.confirm_apply == 'true'/,
+  );
+
+  // Only DATABASE_URL_CORE_2 secret may be referenced, and validate-and-test never receives it
+  const secretRefs = [...content.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]);
+  assert.ok(secretRefs.length > 0);
+  assert.ok(
+    secretRefs.every((name) => name === "DATABASE_URL_CORE_2"),
+    `Unexpected secrets referenced: ${secretRefs.join(", ")}`,
+  );
+  const validateJobSection = content.split("\n  check:")[0];
+  assert.equal(validateJobSection.includes("secrets."), false);
+
+  // Forbidden scripts, flags, and services must never appear
+  assert.equal(content.includes("migrate-core-to-core2"), false);
+  assert.equal(content.includes("import-recent-episodes-to-core2"), false);
+  assert.equal(content.includes("anilist-sync"), false);
+  assert.equal(/CORE2_[A-Z_]*ENABLED/.test(content), false);
+  assert.equal(/UPSTASH_REDIS|TURSO_|DATABASE_URL_PROFILE|DATABASE_URL_SOCIAL|DATABASE_URL_COMMENTS|HIKARI_EPISODE_DATABASE_URL/.test(content), false);
+
+  // Prevent GitHub Actions expression injection inside shell run blocks
+  const runBlocks = [...content.matchAll(/run:\s*\|([\s\S]*?)(?=\n\s{6}-|\n\s{2}[a-z]|\s*$)/g)].map(
+    (m) => m[1],
+  );
+  for (const block of runBlocks) {
+    assert.equal(block.includes("${{"), false, "GitHub expression found directly in run block");
   }
 });
