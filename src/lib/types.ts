@@ -201,6 +201,12 @@ export interface Anime extends SlimAnime {
   resolvedMobileBanner?: ResolvedMobileBannerInfo;
   resolvedFromAliasId?: string | null;
   resolvedAliasIds?: string[];
+  /** IDs externos da obra original (somente em memória via duplicateOfId; nunca persistidos em catalog_anime) */
+  sourceExternalIds?: {
+    anilistId?: number;
+    malId?: number;
+    kitsuId?: number;
+  };
   seasonNavigation?: {
     items: Array<{
       id: string;

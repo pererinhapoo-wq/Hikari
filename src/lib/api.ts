@@ -61,6 +61,11 @@ import {
   getDayKeySaoPaulo,
   getTodayRangeSaoPaulo,
 } from "@/lib/calendar-timezone";
+import {
+  mergeCharacterListsPreservingOwn,
+  resolveExternalLookupIdFromSource,
+  stripDubbedTitleSuffix,
+} from "@/lib/duplicate-metadata-inheritance";
 
 import {
   buildCreditsRedisScopeKey,
@@ -2838,22 +2843,33 @@ function mergeEpisodeTitlesIntoAnime(
   };
 }
 
-function mergeCreditsIntoAnime(
+export function mergeCreditsIntoAnime(
   target: Anime,
   credits: AnimeCreditsResult,
 ): Anime | null {
-  // Limitação conhecida e intencional:
-  // `Anime` e `AnimeCreditsResult` não registram a origem (AniList/Kitsu/Jikan/DB admin)
-  // e cada provedor usa IDs numéricos incompatíveis e formatos distintos (ex.: Jikan omite
-  // `name.native`, Kitsu filtra `voiceActors` por idioma e `studios` pode vir de edição manual
-  // no overlay do PostgreSQL). Como não há critério verificável e seguro para ranquear qualidade
-  // entre conjuntos não vazios sem risco de degradar dados completos ou sobrescrever curadoria,
-  // arrays já preenchidos são preservados e apenas categorias vazias são completadas.
+  const isDuplicate = Boolean(
+    target.duplicateOfId?.trim() || target.id.startsWith("local-"),
+  );
   const hasChar = (target.characters?.length ?? 0) > 0;
   const hasStf = (target.staff?.length ?? 0) > 0;
   const hasStd = (target.studios?.length ?? 0) > 0;
 
-  const updateChar = !hasChar && credits.characters.length > 0;
+  let nextCharacters = target.characters;
+  let updateChar = false;
+  if (!hasChar && credits.characters.length > 0) {
+    nextCharacters = credits.characters;
+    updateChar = true;
+  } else if (hasChar && isDuplicate && credits.characters.length > 0) {
+    const merged = mergeCharacterListsPreservingOwn(
+      target.characters,
+      credits.characters,
+    );
+    if (merged && JSON.stringify(merged) !== JSON.stringify(target.characters)) {
+      nextCharacters = merged;
+      updateChar = true;
+    }
+  }
+
   const updateStf = !hasStf && credits.staff.length > 0;
   const updateStd = !hasStd && credits.studios.length > 0;
 
@@ -2863,7 +2879,7 @@ function mergeCreditsIntoAnime(
 
   return {
     ...target,
-    characters: updateChar ? credits.characters : target.characters,
+    characters: nextCharacters,
     staff: updateStf ? credits.staff : target.staff,
     studios: updateStd ? credits.studios : target.studios,
   };
@@ -2920,6 +2936,29 @@ function collectDetailAliasIds(
   }
 
   return aliases;
+}
+
+export function resolveSafeCreditsDetailAliasIds(
+  primaryId: string,
+  refs: {
+    serverCatalogId?: string | null;
+    duplicateOfId?: string | null;
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    resolvedFromAliasId?: string | null;
+    resolvedAliasIds?: string[] | null;
+  },
+): string[] {
+  const cleanPrimary = primaryId.trim();
+  if (cleanPrimary.startsWith("local-") || Boolean(refs.duplicateOfId?.trim())) {
+    return collectDetailAliasIds(cleanPrimary, {
+      serverCatalogId: refs.serverCatalogId,
+      resolvedFromAliasId: refs.resolvedFromAliasId,
+      resolvedAliasIds: refs.resolvedAliasIds,
+    });
+  }
+  return collectDetailAliasIds(cleanPrimary, refs);
 }
 
 function syncLocalDetailCacheAliases(primaryId: string, detail: Anime): void {
@@ -4296,33 +4335,86 @@ async function resolveAnimeCredits(input: {
   anilistId?: number;
   malId?: number;
   kitsuId?: number;
+  duplicateOfId?: string | null;
+  sourceExternalIds?: {
+    anilistId?: number;
+    malId?: number;
+    kitsuId?: number;
+  };
   titles?: string[];
   year?: number | null;
   format?: string | null;
   skipAnilist?: boolean;
   animeId?: string;
 }): Promise<AnimeCreditsResult> {
-  const cleanTitles = (input.titles ?? [])
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+  const cleanTitles = Array.from(
+    new Set(
+      (input.titles ?? [])
+        .flatMap((t) => {
+          const raw = t.trim();
+          const stripped = stripDubbedTitleSuffix(raw);
+          return stripped && stripped !== raw ? [stripped, raw] : [raw];
+        })
+        .filter((t) => t.length >= 2),
+    ),
+  );
+
+  const parsedSourceId = resolveExternalLookupIdFromSource(
+    input.duplicateOfId,
+    {
+      sourceExternalIds: input.sourceExternalIds,
+    },
+  );
+  const effectiveAnilistId =
+    input.anilistId ??
+    input.sourceExternalIds?.anilistId ??
+    (parsedSourceId && /^\d+$/.test(parsedSourceId)
+      ? Number(parsedSourceId)
+      : undefined);
+  const effectiveMalId =
+    input.malId ??
+    input.sourceExternalIds?.malId ??
+    (parsedSourceId?.startsWith("mal-")
+      ? Number(parsedSourceId.replace("mal-", ""))
+      : undefined);
+  const effectiveKitsuId =
+    input.kitsuId ??
+    input.sourceExternalIds?.kitsuId ??
+    (parsedSourceId?.startsWith("kitsu-")
+      ? Number(parsedSourceId.replace("kitsu-", ""))
+      : undefined);
+
+  const effectiveInput = {
+    ...input,
+    ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
+    ...(effectiveMalId ? { malId: effectiveMalId } : {}),
+    ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
+    titles: cleanTitles,
+  };
 
   return fetchCachedAnimeCreditsWithDeps(
-    input,
+    effectiveInput,
     async (markProviderSucceeded) => {
       let studios: string[] = [];
       let characters: AnimeCharacter[] = [];
       let staff: AnimeStaff[] = [];
       let resolvedAniId =
-        input.anilistId && Number.isFinite(input.anilistId) && input.anilistId > 0
-          ? input.anilistId
+        effectiveInput.anilistId &&
+        Number.isFinite(effectiveInput.anilistId) &&
+        effectiveInput.anilistId > 0
+          ? effectiveInput.anilistId
           : undefined;
       let resolvedMalId =
-        input.malId && Number.isFinite(input.malId) && input.malId > 0
-          ? input.malId
+        effectiveInput.malId &&
+        Number.isFinite(effectiveInput.malId) &&
+        effectiveInput.malId > 0
+          ? effectiveInput.malId
           : undefined;
       let resolvedKitsuId =
-        input.kitsuId && Number.isFinite(input.kitsuId) && input.kitsuId > 0
-          ? input.kitsuId
+        effectiveInput.kitsuId &&
+        Number.isFinite(effectiveInput.kitsuId) &&
+        effectiveInput.kitsuId > 0
+          ? effectiveInput.kitsuId
           : undefined;
 
       const mergePart = (part: AnimeCreditsResult | null) => {
@@ -4452,6 +4544,14 @@ export const fetchAnimeCredits = createServerFn({
       anilistId: z.number().optional(),
       malId: z.number().optional(),
       kitsuId: z.number().optional(),
+      duplicateOfId: z.string().nullable().optional(),
+      sourceExternalIds: z
+        .object({
+          anilistId: z.number().optional(),
+          malId: z.number().optional(),
+          kitsuId: z.number().optional(),
+        })
+        .optional(),
       titles: z.array(z.string()).optional(),
       year: z.number().nullable().optional(),
       format: z.string().nullable().optional(),
@@ -4485,11 +4585,14 @@ export const fetchAnimeCredits = createServerFn({
             syncLocalDetailCacheAliases(cleanAnimeId, refDetail);
           }
 
-          const aliasIds = collectDetailAliasIds(cleanAnimeId, {
+          const aliasIds = resolveSafeCreditsDetailAliasIds(cleanAnimeId, {
             serverCatalogId: refDetail?.serverCatalogId,
+            duplicateOfId: refDetail?.duplicateOfId ?? data.duplicateOfId,
             anilistId: refDetail?.anilistId ?? credits.anilistId ?? data.anilistId,
             malId: refDetail?.malId ?? credits.malId ?? data.malId,
             kitsuId: refDetail?.kitsuId ?? credits.kitsuId ?? data.kitsuId,
+            resolvedFromAliasId: refDetail?.resolvedFromAliasId,
+            resolvedAliasIds: refDetail?.resolvedAliasIds,
           });
 
           if (aliasIds.length > 0) {
@@ -8646,7 +8749,11 @@ function isValidAnimeDetail(detail: Anime | null | undefined): detail is Anime {
 
 export async function executeFetchAnimeDetail(
   rawId: string,
-  options?: { allowBlocked?: boolean; redisOverride?: RedisEvalClient | null },
+  options?: {
+    allowBlocked?: boolean;
+    redisOverride?: RedisEvalClient | null;
+    skipLocalDbFallback?: boolean;
+  },
 ): Promise<(Anime & { seasonNavigation?: SeasonNavigation }) | null> {
   const allowBlocked = Boolean(options?.allowBlocked);
   const redisOverride = options?.redisOverride;
@@ -8680,8 +8787,9 @@ export async function executeFetchAnimeDetail(
       : undefined;
 
   if (
-    id.startsWith("local-") ||
-    (!/^\d+$/.test(id) && !id.startsWith("kitsu-") && !id.startsWith("mal-"))
+    !options?.skipLocalDbFallback &&
+    (id.startsWith("local-") ||
+      (!/^\d+$/.test(id) && !id.startsWith("kitsu-") && !id.startsWith("mal-")))
   ) {
     if (!allowBlocked) {
       let resolvedPreAliases: string[] | null = null;
@@ -9724,6 +9832,18 @@ export async function executeFetchAnimeDetail(
 
     return mapped;
   };
+
+  if (options?.skipLocalDbFallback) {
+    const ramCached = fromCache<Anime>(key);
+    if (ramCached) {
+      return ramCached;
+    }
+    try {
+      return await fetchFreshExternalDetail();
+    } catch {
+      return null;
+    }
+  }
 
   if (allowBlocked) {
     let fresh: Anime | null = null;

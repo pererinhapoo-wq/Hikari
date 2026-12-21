@@ -67,6 +67,7 @@ import {
   filterServerPublicAnimes,
   getServerPublicVisibilityContext,
 } from "@/lib/public-visibility-server";
+import { resolveDuplicateOfInheritance } from "@/lib/duplicate-metadata-inheritance";
 import type { Client } from "@libsql/client/web";
 import {
   getConfiguredCatalogReadSource,
@@ -1286,8 +1287,16 @@ export async function buildLocalAnimeFromDb(
     includeBlocked?: boolean;
     visCtx?: VisibilityIndexContext;
     redisOverride?: RedisEvalClient | null;
+    visitedDuplicateIds?: Set<string>;
+    resolveExternalSource?: ((externalId: string) => Promise<Anime | null>) | null;
   },
 ): Promise<Anime | null> {
+  const trimmedRequestedId = animeId?.trim();
+  if (!trimmedRequestedId) return null;
+  if (options?.visitedDuplicateIds?.has(trimmedRequestedId)) {
+    return null;
+  }
+
   const activeSource = getConfiguredCatalogReadSource();
   let usedTursoSchemaFallback = false;
   if (activeSource === "turso") {
@@ -1305,6 +1314,12 @@ export async function buildLocalAnimeFromDb(
       return await buildTursoLocalAnimeById(animeId, {
         includeBlocked: options?.includeBlocked,
         ...(visCtx ? { visCtx } : {}),
+        ...(options?.visitedDuplicateIds
+          ? { visitedDuplicateIds: options.visitedDuplicateIds }
+          : {}),
+        ...(options?.resolveExternalSource !== undefined
+          ? { resolveExternalSource: options.resolveExternalSource }
+          : {}),
       });
     } catch (tursoErr) {
       if (!isTursoSchemaNotReadyError(tursoErr)) {
@@ -1370,7 +1385,8 @@ export async function buildLocalAnimeFromDb(
     let knownAliasIds = candidateLookup.candidateIds;
 
     let row = candidateLookup.row as DbCatalogAnimeRow | null;
-    if (!row) {
+    if (!row || row.score === undefined || row.genres === undefined) {
+      const targetRowId = row?.id || resolvedCanonicalId;
       const buildRowQuery = (
         includeOriginCols: boolean,
         includeShowInRecent: boolean,
@@ -1391,7 +1407,7 @@ export async function buildLocalAnimeFromDb(
          LIMIT 1;`;
       let rows: DbCatalogAnimeRow[];
       try {
-        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true, true), [resolvedCanonicalId]);
+        rows = await sql.query<DbCatalogAnimeRow>(buildRowQuery(true, true), [targetRowId]);
       } catch (err: unknown) {
         if ((err as { code?: string } | null)?.code === "42703") {
           const msg = err instanceof Error ? err.message.toLowerCase() : "";
@@ -1400,13 +1416,13 @@ export async function buildLocalAnimeFromDb(
               msg.includes("show_in_recent")
                 ? buildRowQuery(true, false)
                 : buildRowQuery(false, true),
-              [resolvedCanonicalId],
+              [targetRowId],
             );
           } catch (err2: unknown) {
             if ((err2 as { code?: string } | null)?.code === "42703") {
               rows = await sql.query<DbCatalogAnimeRow>(
                 buildRowQuery(false, false),
-                [resolvedCanonicalId],
+                [targetRowId],
               );
             } else {
               throw err2;
@@ -1416,7 +1432,7 @@ export async function buildLocalAnimeFromDb(
           throw err;
         }
       }
-      row = rows[0] ?? null;
+      row = rows[0] ?? row;
     } else if (
       row.showInRecent === undefined &&
       row.show_in_recent === undefined
@@ -1716,7 +1732,7 @@ export async function buildLocalAnimeFromDb(
     const cleanLocalCover = stripCatalogImageVersion(row.cover);
     const cleanLocalBanner = stripCatalogImageVersion(row.banner);
 
-    const animeResult: Anime = {
+    const rawAnimeResult: Anime = {
       id: row.id,
       anilistId: row.anilistId ?? undefined,
       malId: row.malId ?? undefined,
@@ -1731,8 +1747,8 @@ export async function buildLocalAnimeFromDb(
       synopsis: row.synopsis?.trim() || "",
       score: row.score ?? null,
       genres: Array.isArray(row.genres) ? row.genres : [],
-      format: row.format?.trim() || "TV",
-      status: row.status?.trim() || "FINISHED",
+      format: row.format?.trim() || "",
+      status: row.status?.trim() || "",
       episodesCount: row.episodesCount ?? null,
       season: row.season?.trim() || null,
       year: row.year ?? null,
@@ -1776,6 +1792,37 @@ export async function buildLocalAnimeFromDb(
         : {}),
     };
 
+    const resolvedAnime = rawAnimeResult.duplicateOfId?.trim()
+      ? await resolveDuplicateOfInheritance(rawAnimeResult, {
+          visitedDuplicateIds: options?.visitedDuplicateIds,
+          readLocalById: (dupId, nextVisited) =>
+            buildLocalAnimeFromDb(dupId, {
+              includeBlocked: options?.includeBlocked,
+              visCtx: options?.visCtx,
+              redisOverride: options?.redisOverride,
+              visitedDuplicateIds: nextVisited,
+              resolveExternalSource: options?.resolveExternalSource,
+            }),
+          resolveExternalById:
+            options?.resolveExternalSource !== undefined
+              ? options.resolveExternalSource
+              : async (externalId) => {
+                  const { executeFetchAnimeDetail } = await import("@/lib/api");
+                  return await executeFetchAnimeDetail(externalId, {
+                    allowBlocked: Boolean(options?.includeBlocked),
+                    redisOverride: options?.redisOverride,
+                    skipLocalDbFallback: true,
+                  });
+                },
+        })
+      : rawAnimeResult;
+
+    const animeResult: Anime = {
+      ...resolvedAnime,
+      format: resolvedAnime.format?.trim() || "TV",
+      status: resolvedAnime.status?.trim() || "FINISHED",
+    };
+
     // Disparar Shadow Read não bloqueante (fire-and-forget) se habilitado e não for fallback Turso ativo
     if (activeSource !== "turso") {
       void (async () => {
@@ -1790,7 +1837,16 @@ export async function buildLocalAnimeFromDb(
             await runTursoShadowReadComparison({
               entity: "catalog_anime_details",
               neonReader: async () => animeResult,
-              tursoReader: async () => buildTursoLocalAnimeById(animeId, { includeBlocked: options?.includeBlocked }),
+              tursoReader: async () =>
+                buildTursoLocalAnimeById(animeId, {
+                  includeBlocked: options?.includeBlocked,
+                  ...(options?.visitedDuplicateIds
+                    ? { visitedDuplicateIds: options.visitedDuplicateIds }
+                    : {}),
+                  ...(options?.resolveExternalSource !== undefined
+                    ? { resolveExternalSource: options.resolveExternalSource }
+                    : {}),
+                }),
             });
           }
         } catch (shadowErr) {

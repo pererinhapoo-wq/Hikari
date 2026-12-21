@@ -78,6 +78,7 @@ import {
   type FailedBatchItem,
 } from "@/lib/catalog-import-client";
 import {
+  fetchAdminAnimeDetail,
   searchAdminCatalog,
   type AdminSystemStatus,
 } from "@/lib/admin-dashboard.functions";
@@ -430,12 +431,39 @@ function AdminIndex() {
 
   async function duplicateAsDubbed(target: LocalAnime) {
     const newId = `local-${crypto.randomUUID()}`;
-    const baseTitleRomaji = target.titleRomaji ? `${target.titleRomaji} Dublado` : "";
-    const baseTitleEnglish = target.titleEnglish ? `${target.titleEnglish} Dublado` : "";
+    const sourceLookupId = target.serverCatalogId || target.id;
+    let sourceDetail: Awaited<ReturnType<typeof fetchAdminAnimeDetail>> | null =
+      null;
+    const needsSourceHydration =
+      !target.banner?.trim() ||
+      target.score == null ||
+      !Array.isArray(target.genres) ||
+      target.genres.length === 0 ||
+      target.year == null ||
+      !target.season?.trim() ||
+      !Array.isArray(target.studios) ||
+      target.studios.length === 0 ||
+      !Array.isArray(target.characters) ||
+      target.characters.length === 0;
+
+    if (needsSourceHydration && sourceLookupId) {
+      sourceDetail = await fetchAdminAnimeDetail({
+        data: { id: sourceLookupId },
+      }).catch(() => null);
+    }
+
+    const rawRomaji =
+      target.titleRomaji || sourceDetail?.titles?.romaji || "";
+    const rawEnglish =
+      target.titleEnglish || sourceDetail?.titles?.english || "";
+    const rawNative =
+      target.titleNative || sourceDetail?.titles?.native || "";
+    const baseTitleRomaji = rawRomaji ? `${rawRomaji} Dublado` : "";
+    const baseTitleEnglish = rawEnglish ? `${rawEnglish} Dublado` : "";
 
     const clonedSeasons = cloneSeasonsForDubbedAnime(target.seasons, {
       targetAnimeId: newId,
-      sourceAnimeAnilistId: target.anilistId,
+      sourceAnimeAnilistId: target.anilistId ?? sourceDetail?.anilistId,
     });
 
     const duplicated: LocalAnime = {
@@ -444,13 +472,78 @@ function AdminIndex() {
       serverCatalogId: undefined,
       syncedAt: undefined,
       hasEpisode: false,
-      countryOfOrigin: target.countryOfOrigin ?? null,
-      duplicateOfId: target.serverCatalogId || target.id,
+      anilistId: undefined,
+      malId: undefined,
+      kitsuId: undefined,
+      cover: target.cover || sourceDetail?.cover || "",
+      banner: target.banner || sourceDetail?.banner || "",
+      synopsis: target.synopsis || sourceDetail?.synopsis || "",
+      score: target.score ?? sourceDetail?.score ?? null,
+      genres:
+        Array.isArray(target.genres) && target.genres.length > 0
+          ? target.genres
+          : (sourceDetail?.genres ?? []),
+      format: target.format || sourceDetail?.format || "TV",
+      status: target.status || sourceDetail?.status || "FINISHED",
+      season: target.season ?? sourceDetail?.season ?? null,
+      year: target.year ?? sourceDetail?.year ?? null,
+      trailerId: target.trailerId ?? sourceDetail?.trailerId ?? null,
+      color: target.color ?? sourceDetail?.color ?? null,
+      duration: target.duration ?? sourceDetail?.duration ?? null,
+      originSource: target.originSource ?? sourceDetail?.originSource ?? null,
+      rating: target.rating ?? sourceDetail?.rating ?? null,
+      broadcast: target.broadcast ?? sourceDetail?.broadcast ?? null,
+      startDate: target.startDate ?? sourceDetail?.startDate ?? null,
+      endDate: target.endDate ?? sourceDetail?.endDate ?? null,
+      studios:
+        Array.isArray(target.studios) && target.studios.length > 0
+          ? target.studios
+          : (sourceDetail?.studios ?? []),
+      producers:
+        Array.isArray(target.producers) && target.producers.length > 0
+          ? target.producers
+          : sourceDetail?.producers,
+      licensors:
+        Array.isArray(target.licensors) && target.licensors.length > 0
+          ? target.licensors
+          : sourceDetail?.licensors,
+      tags:
+        Array.isArray(target.tags) && target.tags.length > 0
+          ? target.tags
+          : sourceDetail?.tags,
+      synonyms:
+        Array.isArray(target.synonyms) && target.synonyms.length > 0
+          ? target.synonyms
+          : sourceDetail?.synonyms,
+      images:
+        Array.isArray(target.images) && target.images.length > 0
+          ? target.images
+          : sourceDetail?.images,
+      relations:
+        Array.isArray(target.relations) && target.relations.length > 0
+          ? target.relations
+          : sourceDetail?.relations,
+      characters:
+        Array.isArray(target.characters) && target.characters.length > 0
+          ? target.characters
+          : sourceDetail?.characters,
+      staff:
+        Array.isArray(target.staff) && target.staff.length > 0
+          ? target.staff
+          : sourceDetail?.staff,
+      recommendations:
+        Array.isArray(target.recommendations) && target.recommendations.length > 0
+          ? target.recommendations
+          : (sourceDetail?.recommendations ?? []),
+      countryOfOrigin:
+        target.countryOfOrigin ?? sourceDetail?.countryOfOrigin ?? null,
+      duplicateOfId: sourceLookupId,
       titleRomaji:
         baseTitleRomaji ||
-        target.titleRomaji ||
-        (target.titleNative ? `${target.titleNative} Dublado` : ""),
-      titleEnglish: baseTitleEnglish || target.titleEnglish,
+        rawRomaji ||
+        (rawNative ? `${rawNative} Dublado` : ""),
+      titleEnglish: baseTitleEnglish || rawEnglish,
+      titleNative: rawNative,
       seasons:
         clonedSeasons.length > 0
           ? clonedSeasons

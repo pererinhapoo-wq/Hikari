@@ -118,6 +118,10 @@ import {
 import { mergeDetail, overlayList } from "@/lib/overlay";
 import { sortByHasEpisodeFirst } from "@/lib/anime-search-ranking";
 import {
+  mergeCharacterListsPreservingOwn,
+  stripDubbedTitleSuffix,
+} from "@/lib/duplicate-metadata-inheritance";
+import {
   analyzeBannerFramingAndTheme,
   hasAdminCustomBanner,
   resolveSeasonMobileBanner,
@@ -1344,6 +1348,12 @@ function AnimePageContent({
   const animeAnilistId = anime?.anilistId;
   const animeMalId = anime?.malId;
   const animeKitsuId = anime?.kitsuId;
+  const animeDuplicateOfId = anime?.duplicateOfId ?? null;
+  const animeSourceExternalIds = anime?.sourceExternalIds;
+  const animeSourceAnilistId =
+    animeAnilistId ?? animeSourceExternalIds?.anilistId;
+  const animeSourceMalId = animeMalId ?? animeSourceExternalIds?.malId;
+  const animeSourceKitsuId = animeKitsuId ?? animeSourceExternalIds?.kitsuId;
   const animeTitleRomaji = anime?.titles.romaji ?? "";
   const animeTitleEnglish = anime?.titles.english ?? "";
   const animeTitleNative = anime?.titles.native ?? "";
@@ -1456,20 +1466,29 @@ function AnimePageContent({
     let cancelled = false;
 
     const parsedAniId =
-      animeAnilistId ??
+      animeSourceAnilistId ??
       (/^\d+$/.test(animeId) ? Number(animeId) : undefined);
     const parsedMalId =
-      animeMalId ??
+      animeSourceMalId ??
       (animeId.startsWith("mal-")
         ? Number(animeId.replace("mal-", ""))
         : undefined);
     const parsedKitsuId =
-      animeKitsuId ??
+      animeSourceKitsuId ??
       (animeId.startsWith("kitsu-")
         ? Number(animeId.replace("kitsu-", ""))
         : undefined);
-    const titles = [animeTitleRomaji, animeTitleEnglish, animeTitleNative].filter(
-      (t) => Boolean(t && t.trim()),
+    const titles = Array.from(
+      new Set(
+        [animeTitleRomaji, animeTitleEnglish, animeTitleNative]
+          .flatMap((t) => {
+            const raw = t?.trim() || "";
+            if (!raw) return [];
+            const stripped = stripDubbedTitleSuffix(raw);
+            return stripped && stripped !== raw ? [stripped, raw] : [raw];
+          })
+          .filter(Boolean),
+      ),
     );
 
     fetchAnimeCredits({
@@ -1482,6 +1501,8 @@ function AnimePageContent({
           parsedKitsuId && Number.isFinite(parsedKitsuId)
             ? parsedKitsuId
             : undefined,
+        duplicateOfId: animeDuplicateOfId,
+        sourceExternalIds: animeSourceExternalIds,
         titles,
         year: animeYear,
         format: animeFormat,
@@ -1534,9 +1555,11 @@ function AnimePageContent({
     shouldLoadCredits,
     id,
     animeId,
-    animeAnilistId,
-    animeMalId,
-    animeKitsuId,
+    animeSourceAnilistId,
+    animeSourceMalId,
+    animeSourceKitsuId,
+    animeDuplicateOfId,
+    animeSourceExternalIds,
     animeTitleRomaji,
     animeTitleEnglish,
     animeTitleNative,
@@ -1550,10 +1573,10 @@ function AnimePageContent({
   const activeExtraCredits =
     anime && extraCredits?.forId === anime.id ? extraCredits : null;
 
-  const effectiveCharacters =
-    anime?.characters && anime.characters.length > 0
-      ? anime.characters
-      : activeExtraCredits?.characters;
+  const effectiveCharacters = mergeCharacterListsPreservingOwn(
+    anime?.characters,
+    activeExtraCredits?.characters,
+  );
 
   const effectiveStaff =
     anime?.staff && anime.staff.length > 0
@@ -2923,15 +2946,15 @@ function AnimePageContent({
   const initialSyncBanner = useMemo(() => {
     if (!animeId || isAdminBanner) return null;
     const parsedAniId =
-      animeAnilistId ??
+      animeSourceAnilistId ??
       (/^\d+$/.test(animeId) ? Number(animeId) : undefined);
     const parsedMalId =
-      animeMalId ??
+      animeSourceMalId ??
       (animeId.startsWith("mal-")
         ? Number(animeId.replace("mal-", ""))
         : undefined);
     const parsedKitsuId =
-      animeKitsuId ??
+      animeSourceKitsuId ??
       (animeId.startsWith("kitsu-")
         ? Number(animeId.replace("kitsu-", ""))
         : undefined);
@@ -2985,9 +3008,9 @@ function AnimePageContent({
     animeId,
     isAdminBanner,
     isHydratedClient,
-    animeAnilistId,
-    animeMalId,
-    animeKitsuId,
+    animeSourceAnilistId,
+    animeSourceMalId,
+    animeSourceKitsuId,
     animeYear,
     animeStartYear,
     animeFormat,
@@ -3020,15 +3043,15 @@ function AnimePageContent({
 
     const controller = new AbortController();
     const parsedAniId =
-      animeAnilistId ??
+      animeSourceAnilistId ??
       (/^\d+$/.test(animeId) ? Number(animeId) : undefined);
     const parsedMalId =
-      animeMalId ??
+      animeSourceMalId ??
       (animeId.startsWith("mal-")
         ? Number(animeId.replace("mal-", ""))
         : undefined);
     const parsedKitsuId =
-      animeKitsuId ??
+      animeSourceKitsuId ??
       (animeId.startsWith("kitsu-")
         ? Number(animeId.replace("kitsu-", ""))
         : undefined);
@@ -3077,9 +3100,9 @@ function AnimePageContent({
     isMobileViewport,
     isAdminBanner,
     activeMobileBannerState,
-    animeAnilistId,
-    animeMalId,
-    animeKitsuId,
+    animeSourceAnilistId,
+    animeSourceMalId,
+    animeSourceKitsuId,
     animeYear,
     animeStartYear,
     animeFormat,
@@ -4258,7 +4281,7 @@ function AnimePageContent({
           title={title}
           bannerUrl={anime.banner}
           coverUrl={anime.cover}
-          malId={anime.malId}
+          malId={anime.malId ?? anime.sourceExternalIds?.malId}
         />
       </SectionReveal>
 

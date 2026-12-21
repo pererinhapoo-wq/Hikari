@@ -37,6 +37,7 @@ import {
   isPubliclyBlockedId,
   normalizeCountryOfOrigin,
 } from "@/lib/public-visibility";
+import { mergeInheritedAnimeMetadata } from "@/lib/duplicate-metadata-inheritance";
 import {
   generateUniqueEpisodeId,
   isDubbedAnimeRecord,
@@ -1204,8 +1205,27 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
     const local = localToAnime(byId);
     const resolvedSeasons = mergeSeasonsWithRemote(local.seasons, remote?.seasons);
 
+    const dupRef = (byId.duplicateOfId ?? remote?.duplicateOfId)?.trim() || "";
+    const localParent = dupRef
+      ? locals.find(
+          (a) =>
+            a.id !== byId.id &&
+            (a.id === dupRef ||
+              a.serverCatalogId === dupRef ||
+              (byId.duplicateOfId &&
+                (String(a.anilistId ?? "") === dupRef ||
+                  (dupRef.startsWith("anilist-") &&
+                    String(a.anilistId ?? "") === dupRef.replace("anilist-", "")) ||
+                  (dupRef.startsWith("mal-") &&
+                    String(a.malId ?? "") === dupRef.replace("mal-", "")) ||
+                  (dupRef.startsWith("kitsu-") &&
+                    String(a.kitsuId ?? "") === dupRef.replace("kitsu-", ""))))) &&
+            !isPubliclyBlockedAnime(a, visCtx),
+        )
+      : undefined;
+
     if (!remote) {
-      return {
+      let offlineResult: Anime = {
         ...local,
         serverCatalogId: byId.serverCatalogId || undefined,
         seasons: resolvedSeasons,
@@ -1214,6 +1234,15 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
         staff: local.staff ?? [],
         recommendations: filterPublicAnimes(local.recommendations, visCtx),
       };
+      if (localParent) {
+        const parentAnime = localToAnime(localParent);
+        offlineResult = mergeInheritedAnimeMetadata(offlineResult, {
+          ...parentAnime,
+          recommendations: filterPublicAnimes(parentAnime.recommendations, visCtx),
+        });
+        offlineResult.seasons = resolvedSeasons;
+      }
+      return offlineResult;
     }
 
     const preserveExternalId =
@@ -1224,21 +1253,6 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
       byId.serverCatalogId ||
       (byId.id !== resolvedId ? byId.id : undefined);
 
-    const mergedCharacters =
-      local.characters && local.characters.length > 0
-        ? local.characters
-        : (remote.characters ?? []);
-
-    const mergedStaff =
-      local.staff && local.staff.length > 0
-        ? local.staff
-        : (remote.staff ?? []);
-
-    const mergedStudios =
-      local.studios && local.studios.length > 0
-        ? local.studios
-        : (remote.studios ?? []);
-
     const preferRemoteKitsuCover =
       isKitsuImageUrl(remote.cover) &&
       isRemoteDefaultCdn(local.cover) &&
@@ -1248,11 +1262,14 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
       isRemoteDefaultCdn(local.banner) &&
       !isKitsuImageUrl(local.banner);
 
-    const localGenres = Array.isArray(local.genres) ? local.genres : [];
-    const remoteGenres = Array.isArray(remote.genres) ? remote.genres : [];
-
-    return {
+    const filteredRemote: Anime = {
       ...remote,
+      recommendations: Array.isArray(remote.recommendations)
+        ? filterPublicAnimes(remote.recommendations, visCtx)
+        : [],
+    };
+
+    const localBase: Anime = {
       ...local,
       id: resolvedId,
       serverCatalogId: resolvedServerCatalogId,
@@ -1263,20 +1280,35 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
         normalizeCountryOfOrigin(remote.countryOfOrigin) ??
         null,
       duplicateOfId: local.duplicateOfId ?? remote.duplicateOfId ?? null,
-      titles: local.titles,
-      cover: preferRemoteKitsuCover ? remote.cover : local.cover || remote.cover,
-      banner: preferRemoteKitsuBanner ? remote.banner : local.banner || remote.banner,
-      synopsis: local.synopsis || remote.synopsis,
+      cover: preferRemoteKitsuCover ? remote.cover : local.cover,
+      banner: preferRemoteKitsuBanner ? remote.banner : local.banner,
       seasons: resolvedSeasons,
-      trailerId: local.trailerId || remote.trailerId,
-      genres: localGenres.length > 0 ? localGenres : remoteGenres,
-      recommendations: Array.isArray(remote.recommendations)
-        ? filterPublicAnimes(remote.recommendations, visCtx)
+      hasEpisode: Boolean(remote.hasEpisode || local.hasEpisode),
+      source: "local",
+    };
+
+    const withRemote = mergeInheritedAnimeMetadata(localBase, filteredRemote);
+    const withParent = localParent
+      ? mergeInheritedAnimeMetadata(withRemote, {
+          ...localToAnime(localParent),
+          recommendations: filterPublicAnimes(localParent.recommendations, visCtx),
+        })
+      : withRemote;
+
+    return {
+      ...withParent,
+      anilistId: dupRef ? local.anilistId : (local.anilistId ?? remote.anilistId),
+      malId: dupRef ? local.malId : (local.malId ?? remote.malId),
+      kitsuId: dupRef ? local.kitsuId : (local.kitsuId ?? remote.kitsuId),
+      format: withParent.format?.trim() || "TV",
+      status: withParent.status?.trim() || "FINISHED",
+      seasons: resolvedSeasons,
+      streamingEpisodes: Array.isArray(remote.streamingEpisodes)
+        ? remote.streamingEpisodes
         : [],
-      streamingEpisodes: Array.isArray(remote.streamingEpisodes) ? remote.streamingEpisodes : [],
-      studios: mergedStudios,
-      characters: mergedCharacters,
-      staff: mergedStaff,
+      recommendations: Array.isArray(withParent.recommendations)
+        ? filterPublicAnimes(withParent.recommendations, visCtx)
+        : [],
       hasEpisode: Boolean(remote.hasEpisode || local.hasEpisode),
       source: "local",
     };
@@ -1308,21 +1340,6 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
       byAni.serverCatalogId ||
       (byAni.id !== resolvedId ? byAni.id : undefined);
 
-    const mergedCharacters =
-      local.characters && local.characters.length > 0
-        ? local.characters
-        : (remote.characters ?? []);
-
-    const mergedStaff =
-      local.staff && local.staff.length > 0
-        ? local.staff
-        : (remote.staff ?? []);
-
-    const mergedStudios =
-      local.studios && local.studios.length > 0
-        ? local.studios
-        : (remote.studios ?? []);
-
     const preferRemoteKitsuCover =
       isKitsuImageUrl(remote.cover) &&
       isRemoteDefaultCdn(local.cover) &&
@@ -1332,11 +1349,14 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
       isRemoteDefaultCdn(local.banner) &&
       !isKitsuImageUrl(local.banner);
 
-    const localGenres = Array.isArray(local.genres) ? local.genres : [];
-    const remoteGenres = Array.isArray(remote.genres) ? remote.genres : [];
-
-    return {
+    const filteredRemote: Anime = {
       ...remote,
+      recommendations: Array.isArray(remote.recommendations)
+        ? filterPublicAnimes(remote.recommendations, visCtx)
+        : [],
+    };
+
+    const localBase: Anime = {
       ...local,
       id: resolvedId,
       serverCatalogId: resolvedServerCatalogId,
@@ -1345,18 +1365,27 @@ export function mergeDetail(remote: Anime | null, id: string, locals: LocalAnime
         normalizeCountryOfOrigin(remote.countryOfOrigin) ??
         null,
       duplicateOfId: local.duplicateOfId ?? remote.duplicateOfId ?? null,
-      cover: preferRemoteKitsuCover ? remote.cover : local.cover || remote.cover,
-      banner: preferRemoteKitsuBanner ? remote.banner : local.banner || remote.banner,
+      cover: preferRemoteKitsuCover ? remote.cover : local.cover,
+      banner: preferRemoteKitsuBanner ? remote.banner : local.banner,
       seasons: resolvedSeasons,
-      trailerId: local.trailerId || remote.trailerId,
-      genres: localGenres.length > 0 ? localGenres : remoteGenres,
-      recommendations: Array.isArray(remote.recommendations)
-        ? filterPublicAnimes(remote.recommendations, visCtx)
+      hasEpisode: Boolean(remote.hasEpisode || local.hasEpisode),
+    };
+
+    const withRemote = mergeInheritedAnimeMetadata(localBase, filteredRemote);
+    return {
+      ...withRemote,
+      anilistId: local.anilistId ?? remote.anilistId,
+      malId: local.malId ?? remote.malId,
+      kitsuId: local.kitsuId ?? remote.kitsuId,
+      format: withRemote.format?.trim() || "TV",
+      status: withRemote.status?.trim() || "FINISHED",
+      seasons: resolvedSeasons,
+      streamingEpisodes: Array.isArray(remote.streamingEpisodes)
+        ? remote.streamingEpisodes
         : [],
-      streamingEpisodes: Array.isArray(remote.streamingEpisodes) ? remote.streamingEpisodes : [],
-      studios: mergedStudios,
-      characters: mergedCharacters,
-      staff: mergedStaff,
+      recommendations: Array.isArray(withRemote.recommendations)
+        ? filterPublicAnimes(withRemote.recommendations, visCtx)
+        : [],
       hasEpisode: Boolean(remote.hasEpisode || local.hasEpisode),
     };
   }

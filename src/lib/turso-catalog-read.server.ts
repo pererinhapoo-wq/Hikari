@@ -35,6 +35,7 @@ import { buildHikariPlayerEpisodeUrl } from "@/lib/hikari-player";
 import type { HomeEpisodeRow, HomeEpisodesResult } from "@/lib/home-episodes";
 import type { HomeRecentlyAddedResult } from "@/lib/home-recently-added.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
+import { resolveDuplicateOfInheritance } from "@/lib/duplicate-metadata-inheritance";
 import {
   BLOCKED_ANILIST_IDS,
   buildServerVisibilityContextFromRows,
@@ -100,6 +101,8 @@ export interface TursoCatalogReadOptions {
   visCtx?: VisibilityIndexContext;
   searchModeOverride?: TursoSearchMode;
   connectionProfile?: TursoConnectionProfile;
+  visitedDuplicateIds?: Set<string>;
+  resolveExternalSource?: ((externalId: string) => Promise<Anime | null>) | null;
 }
 
 export interface TursoPublicAnimeListInput {
@@ -2288,6 +2291,9 @@ export async function buildTursoLocalAnimeById(
   await assertTursoCatalogReadAdapterReady(options);
   const cleanId = animeId?.trim();
   if (!cleanId) return null;
+  if (options?.visitedDuplicateIds?.has(cleanId)) {
+    return null;
+  }
 
   const visCtx = await resolveTursoVisibilityContext(options);
   if (!options?.includeBlocked && isPubliclyBlockedId(cleanId, visCtx)) {
@@ -2440,8 +2446,13 @@ export async function buildTursoLocalAnimeById(
 
   const cleanLocalBanner = slim.banner?.trim() || "";
 
-  return {
+  const rawFormat = toNullableString(row.format) || "";
+  const rawStatus = toNullableString(row.status) || "";
+
+  const rawAnimeResult: Anime = {
     ...slim,
+    format: rawFormat,
+    status: rawStatus,
     studios: [],
     streamingEpisodes: [],
     seasons:
@@ -2465,6 +2476,33 @@ export async function buildTursoLocalAnimeById(
           },
         }
       : {}),
+  };
+
+  const resolvedAnime = rawAnimeResult.duplicateOfId?.trim()
+    ? await resolveDuplicateOfInheritance(rawAnimeResult, {
+        visitedDuplicateIds: options?.visitedDuplicateIds,
+        readLocalById: (dupId, nextVisited) =>
+          buildTursoLocalAnimeById(dupId, {
+            ...options,
+            visitedDuplicateIds: nextVisited,
+          }),
+        resolveExternalById:
+          options?.resolveExternalSource !== undefined
+            ? options.resolveExternalSource
+            : async (externalId) => {
+                const { executeFetchAnimeDetail } = await import("@/lib/api");
+                return await executeFetchAnimeDetail(externalId, {
+                  allowBlocked: Boolean(options?.includeBlocked),
+                  skipLocalDbFallback: true,
+                });
+              },
+      })
+    : rawAnimeResult;
+
+  return {
+    ...resolvedAnime,
+    format: resolvedAnime.format?.trim() || "TV",
+    status: resolvedAnime.status?.trim() || "FINISHED",
   };
 }
 

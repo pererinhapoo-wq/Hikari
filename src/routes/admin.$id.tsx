@@ -1698,11 +1698,23 @@ function AdminEditor() {
       return;
     }
 
+    const effectiveAniId =
+      remote?.anilistId ??
+      remote?.sourceExternalIds?.anilistId ??
+      formAnilistId;
+    const effectiveMalId =
+      remote?.malId ?? remote?.sourceExternalIds?.malId ?? formMalId;
+    const effectiveKitsuId =
+      remote?.kitsuId ?? remote?.sourceExternalIds?.kitsuId ?? formKitsuId;
+
     const targetAnimeId =
-      remote?.id ||
-      (formAnilistId ? String(formAnilistId) : undefined) ||
-      (formKitsuId ? `kitsu-${formKitsuId}` : undefined) ||
-      (formMalId ? `mal-${formMalId}` : undefined) ||
+      (remote?.id && !remote.id.startsWith("local-") ? remote.id : undefined) ||
+      (effectiveAniId ? String(effectiveAniId) : undefined) ||
+      (effectiveKitsuId ? `kitsu-${effectiveKitsuId}` : undefined) ||
+      (effectiveMalId ? `mal-${effectiveMalId}` : undefined) ||
+      (remote?.duplicateOfId?.trim() && !remote.duplicateOfId.startsWith("local-")
+        ? remote.duplicateOfId.trim()
+        : undefined) ||
       id;
 
     if (!targetAnimeId || targetAnimeId === "new" || targetAnimeId.startsWith("local-")) {
@@ -1712,9 +1724,9 @@ function AdminEditor() {
 
     const bannerInput = {
       animeId: targetAnimeId,
-      anilistId: remote?.anilistId ?? formAnilistId,
-      malId: remote?.malId ?? formMalId,
-      kitsuId: remote?.kitsuId ?? formKitsuId,
+      anilistId: effectiveAniId,
+      malId: effectiveMalId,
+      kitsuId: effectiveKitsuId,
       year: remote?.year ?? formYear ?? null,
       startYear: remote?.startDate?.year ?? remote?.year ?? formYear ?? null,
       format: remote?.format ?? formFormat ?? null,
@@ -1816,18 +1828,20 @@ function AdminEditor() {
     if (!currentForm) return;
 
     const newId = `local-${crypto.randomUUID()}`;
-    const baseTitleRomaji = currentForm.titleRomaji
-      ? `${currentForm.titleRomaji} Dublado`
-      : "";
-    const baseTitleEnglish = currentForm.titleEnglish
-      ? `${currentForm.titleEnglish} Dublado`
-      : "";
+    const rawRomaji =
+      currentForm.titleRomaji || remote?.titles?.romaji || "";
+    const rawEnglish =
+      currentForm.titleEnglish || remote?.titles?.english || "";
+    const rawNative =
+      currentForm.titleNative || remote?.titles?.native || "";
+    const baseTitleRomaji = rawRomaji ? `${rawRomaji} Dublado` : "";
+    const baseTitleEnglish = rawEnglish ? `${rawEnglish} Dublado` : "";
 
     const clonedSeasons: Season[] = cloneSeasonsForDubbedAnime(
       currentForm.seasons,
       {
         targetAnimeId: newId,
-        sourceAnimeAnilistId: currentForm.anilistId,
+        sourceAnimeAnilistId: currentForm.anilistId ?? remote?.anilistId,
       },
     );
 
@@ -1837,13 +1851,79 @@ function AdminEditor() {
       serverCatalogId: undefined,
       syncedAt: undefined,
       hasEpisode: false,
-      countryOfOrigin: currentForm.countryOfOrigin ?? null,
+      anilistId: undefined,
+      malId: undefined,
+      kitsuId: undefined,
+      cover: currentForm.cover || remote?.cover || "",
+      banner: currentForm.banner || remote?.banner || "",
+      synopsis: currentForm.synopsis || remote?.synopsis || "",
+      score: currentForm.score ?? remote?.score ?? null,
+      genres:
+        Array.isArray(currentForm.genres) && currentForm.genres.length > 0
+          ? currentForm.genres
+          : (remote?.genres ?? []),
+      format: currentForm.format || remote?.format || "TV",
+      status: currentForm.status || remote?.status || "FINISHED",
+      season: currentForm.season ?? remote?.season ?? null,
+      year: currentForm.year ?? remote?.year ?? null,
+      trailerId: currentForm.trailerId ?? remote?.trailerId ?? null,
+      color: currentForm.color ?? remote?.color ?? null,
+      duration: currentForm.duration ?? remote?.duration ?? null,
+      originSource: currentForm.originSource ?? remote?.originSource ?? null,
+      rating: currentForm.rating ?? remote?.rating ?? null,
+      broadcast: currentForm.broadcast ?? remote?.broadcast ?? null,
+      startDate: currentForm.startDate ?? remote?.startDate ?? null,
+      endDate: currentForm.endDate ?? remote?.endDate ?? null,
+      studios:
+        Array.isArray(currentForm.studios) && currentForm.studios.length > 0
+          ? currentForm.studios
+          : (remote?.studios ?? []),
+      producers:
+        Array.isArray(currentForm.producers) && currentForm.producers.length > 0
+          ? currentForm.producers
+          : remote?.producers,
+      licensors:
+        Array.isArray(currentForm.licensors) && currentForm.licensors.length > 0
+          ? currentForm.licensors
+          : remote?.licensors,
+      tags:
+        Array.isArray(currentForm.tags) && currentForm.tags.length > 0
+          ? currentForm.tags
+          : remote?.tags,
+      synonyms:
+        Array.isArray(currentForm.synonyms) && currentForm.synonyms.length > 0
+          ? currentForm.synonyms
+          : remote?.synonyms,
+      images:
+        Array.isArray(currentForm.images) && currentForm.images.length > 0
+          ? currentForm.images
+          : remote?.images,
+      relations:
+        Array.isArray(currentForm.relations) && currentForm.relations.length > 0
+          ? currentForm.relations
+          : remote?.relations,
+      characters:
+        Array.isArray(currentForm.characters) && currentForm.characters.length > 0
+          ? currentForm.characters
+          : remote?.characters,
+      staff:
+        Array.isArray(currentForm.staff) && currentForm.staff.length > 0
+          ? currentForm.staff
+          : remote?.staff,
+      recommendations:
+        Array.isArray(currentForm.recommendations) &&
+        currentForm.recommendations.length > 0
+          ? currentForm.recommendations
+          : (remote?.recommendations ?? []),
+      countryOfOrigin:
+        currentForm.countryOfOrigin ?? remote?.countryOfOrigin ?? null,
       duplicateOfId: currentForm.serverCatalogId || currentForm.id,
       titleRomaji:
         baseTitleRomaji ||
-        currentForm.titleRomaji ||
-        (currentForm.titleNative ? `${currentForm.titleNative} Dublado` : ""),
-      titleEnglish: baseTitleEnglish || currentForm.titleEnglish,
+        rawRomaji ||
+        (rawNative ? `${rawNative} Dublado` : ""),
+      titleEnglish: baseTitleEnglish || rawEnglish,
+      titleNative: rawNative,
       seasons:
         clonedSeasons.length > 0
           ? clonedSeasons
@@ -1862,7 +1942,7 @@ function AdminEditor() {
     upsertAnime(duplicated);
     toast.success("Cadastro independente criado para a versão dublada!");
     void navigate({ to: "/admin/$id", params: { id: newId } });
-  }, [upsertAnime, navigate]);
+  }, [upsertAnime, navigate, remote]);
 
   const handleDeleteAnime = useCallback(async () => {
     const currentForm = formRef.current;
