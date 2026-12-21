@@ -9,7 +9,6 @@ import {
   Film,
   Heart,
   LogIn,
-  Play,
   X,
 } from "lucide-react";
 import type {
@@ -18,6 +17,7 @@ import type {
 } from "@/types/profile-tracking";
 import type { FavoriteTargetType } from "@/types/favorite";
 import { CardFavoriteButton } from "@/components/anime/CardFavoriteButton";
+import { HikariWatchButton } from "@/components/ui/HikariWatchButton";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
   Suspense,
@@ -3650,7 +3650,7 @@ function AnimePageContent({
   const watchButtonLabel =
     isAuthenticated && continueEpisode
       ? `Continuar no ep. ${continueEpisode.number}`
-      : "Assistir";
+      : "Assistir agora";
 
   return (
     <article key={anime.id} className="pb-12">
@@ -3872,24 +3872,18 @@ function AnimePageContent({
               {/* BOTÕES DE AÇÃO */}
               <div className="mt-5 flex flex-wrap items-center gap-2.5 sm:gap-3">
                 {hasAvailableEpisodes && (
-                  <Link
+                  <HikariWatchButton
                     to="/watch/$id/$ep"
                     params={{
                       id: anime.id,
                       ep: `ep-${continueTarget?.number || 1}`,
                     }}
+                    variant="details"
+                    label={watchButtonLabel}
+                    labelId="hikari-watch-btn-text"
+                    suppressHydrationWarning
                     resetScroll={true}
-                    className={cn(
-                      "group relative inline-flex h-11 sm:h-12 items-center justify-center gap-2.5 rounded-xl bg-gradient-to-r from-purple-600 to-purple-500 px-5 sm:px-6 text-sm sm:text-base font-semibold text-white shadow-[0_4px_20px_rgba(168,85,247,0.35)] transition-[color,background-color,border-color,box-shadow,filter] duration-200 ease-out select-none touch-manipulation [-webkit-tap-highlight-color:transparent] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400",
-                      "[@media(hover:hover)_and_(pointer:fine)]:hover:from-purple-500 [@media(hover:hover)_and_(pointer:fine)]:hover:to-purple-400 [@media(hover:hover)_and_(pointer:fine)]:hover:shadow-[0_4px_26px_rgba(168,85,247,0.5)] [@media(hover:hover)_and_(pointer:fine)]:hover:brightness-110",
-                      "active:brightness-120 active:shadow-[0_0_28px_rgba(168,85,247,0.65)] motion-reduce:transition-none",
-                    )}
-                  >
-                    <Play className="size-4 fill-current pointer-events-none transition-transform duration-250 ease-out [@media(hover:hover)_and_(pointer:fine)]:group-hover:scale-105" />
-                    <span id="hikari-watch-btn-text" suppressHydrationWarning>
-                      {watchButtonLabel}
-                    </span>
-                  </Link>
+                  />
                 )}
 
                 {/* 1. BOTÃO MINHA COLEÇÃO & 2. BOTÃO DE FAVORITOS (VISÍVEIS EXCLUSIVAMENTE PARA USUÁRIOS AUTENTICADOS) */}

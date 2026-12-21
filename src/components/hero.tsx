@@ -1,6 +1,7 @@
 import { Link, useRouter } from "@tanstack/react-router";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Info, Play } from "lucide-react";
+import { Check, ChevronRight, Info } from "lucide-react";
+import { HikariWatchButton } from "@/components/ui/HikariWatchButton";
 
 import { displayTitle, type SlimAnime } from "@/lib/types";
 import { genreLabel, scoreLabel, seasonLabel, statusLabel } from "@/lib/labels";
@@ -730,11 +731,13 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
           onTouchStart={(e) => e.stopPropagation()}
           className="mt-2.5 flex items-center justify-center gap-2.5 sm:gap-3 min-h-9 sm:min-h-10 w-auto pt-0.5"
         >
-          {/* Botão Assistir: Inspirado na referência com acabamento vibrante e identidade Hikari */}
+          {/* Botão Assistir: Identidade visual Hikari Premium */}
           {hasEpisodeAvailable && (
-            <Link
+            <HikariWatchButton
               to="/watch/$id/$ep"
               params={{ id: anime.id, ep: watchEpParam }}
+              variant="hero"
+              label="Assistir agora"
               preload={false}
               resetScroll={true}
               onFocus={() =>
@@ -754,15 +757,7 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
                   }),
                 );
               }}
-              className="group relative inline-flex items-center justify-center gap-2 h-9 sm:h-10 px-4.5 sm:px-5.5 rounded-xl sm:rounded-2xl bg-gradient-to-r from-purple-600 via-purple-500 to-fuchsia-600 active:opacity-90 text-white font-bold text-xs sm:text-sm tracking-wide border border-white/20 shadow-[0_4px_20px_rgba(168,85,247,0.38)] cursor-pointer select-none touch-manipulation [-webkit-tap-highlight-color:transparent] transition-opacity duration-140 ease-out motion-reduce:transition-none"
-            >
-              <span
-                aria-hidden="true"
-                className="pointer-events-none absolute -inset-px rounded-[inherit] bg-gradient-to-r from-purple-500 via-purple-400 to-fuchsia-500 border border-white/20 shadow-[0_4px_26px_rgba(168,85,247,0.55)] opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover:opacity-100 transition-opacity duration-140 ease-out motion-reduce:transition-none"
-              />
-              <Play className="relative z-[1] size-3.5 sm:size-4 fill-white text-white shrink-0 pointer-events-none" />
-              <span className="relative z-[1]">Assistir</span>
-            </Link>
+            />
           )}
 
           {/* Controle Detalhes: Ação secundária combinando estilo e acabamento em vidro translúcido */}
