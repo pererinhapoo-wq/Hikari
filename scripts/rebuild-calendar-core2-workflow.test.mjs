@@ -1,3 +1,4 @@
+
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -60,19 +61,28 @@ test("rebuild-calendar-core2.yml enforces read-only default and double confirmat
 test("rebuild-calendar-core2.yml isolates DATABASE_URL_CORE_2 and excludes Upstash and other services", async () => {
   const content = await readFile(WORKFLOW_URL, "utf8");
 
-  // Only DATABASE_URL_CORE_2 may ever be referenced from GitHub secrets
+  // Somente estas duas credenciais podem ser lidas de GitHub Secrets.
   const secretRefs = [...content.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]);
   assert.ok(secretRefs.length > 0);
   assert.ok(
-    secretRefs.every((name) => name === "DATABASE_URL_CORE_2"),
+    secretRefs.every((name) =>
+      name === "DATABASE_URL_CORE_2" || name === "CORE2_EXPECTED_HOST"
+    ),
     `Unexpected secrets referenced: ${secretRefs.join(", ")}`,
   );
 
-  // validate-and-test job must never receive any secret
+  // O endpoint esperado deve ser lido como Secret nos quatro pontos do workflow.
+  assert.equal(
+    (content.match(/\$\{\{\s*secrets\.CORE2_EXPECTED_HOST\s*\}\}/g) ?? []).length,
+    4,
+    "All four CORE2_EXPECTED_HOST mappings must read from GitHub Secrets",
+  );
+
+  // validate-and-test não pode receber nenhum secret.
   const validateSection = content.split("\n  check:")[0];
   assert.equal(validateSection.includes("secrets."), false);
 
-  // No YAML env block may map Upstash, Turso, flags, or any other DB variable
+  // Nenhum bloco env pode mapear Upstash, Turso, flags ou outros bancos.
   const envBlocks = [...content.matchAll(/env:\s*\n((?:\s+[A-Z0-9_]+:.*\n?)+)/g)].map(
     (m) => m[1],
   );
@@ -88,7 +98,7 @@ test("rebuild-calendar-core2.yml isolates DATABASE_URL_CORE_2 and excludes Upsta
     false,
   );
 
-  // DATABASE_URL mapping must only come from secrets.DATABASE_URL_CORE_2
+  // DATABASE_URL deve vir exclusivamente de DATABASE_URL_CORE_2.
   const dbUrlMappings = [...combinedEnvYaml.matchAll(/^\s*DATABASE_URL:\s*(.+)$/gm)].map(
     (m) => m[1].trim(),
   );
@@ -102,11 +112,9 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
   const syncCalls = content.match(/node scripts\/anilist-sync\.mjs[^\n]*/g) ?? [];
   assert.deepEqual(syncCalls, ["node scripts/anilist-sync.mjs --schedule"]);
 
-  // check job must NOT execute anilist-sync.mjs
   const checkSection = content.split("\n  check:")[1].split("\n  apply:")[0];
   assert.equal(checkSection.includes("anilist-sync.mjs"), false);
 
-  // No other sync modes or forbidden scripts may appear anywhere
   assert.equal(content.includes("--full"), false);
   assert.equal(content.includes("--announcements"), false);
   assert.equal(content.includes("--incremental"), false);
@@ -115,7 +123,6 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
   assert.equal(content.includes("import-recent-episodes-to-core2"), false);
   assert.equal(content.includes("bootstrap-core2.mjs --apply"), false);
 
-  // Pre-check must confirm CORE 2 identity, Neon endpoint, decoupled schema, tables, and migration 0002
   assert.match(content, /validateCore2TargetEnv/);
   assert.match(content, /target\.isNeon/);
   assert.match(content, /target\.endpointId/);
@@ -132,7 +139,6 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
   assert.match(content, /catalog_weekly_recurrence/);
   assert.match(content, /admin_settings/);
 
-  // Post-check must repeat identity/recovery/schema/migration 0002 checks and validate exact summary contract
   const postCheckSection = content.split("- name: Pós-verificação somente leitura do CORE 2")[1];
   assert.ok(postCheckSection, "postcheck step must exist");
   assert.match(postCheckSection, /validateCore2TargetEnv/);
@@ -164,7 +170,7 @@ test("rebuild-calendar-core2.yml runs exclusively anilist-sync --schedule in app
 
 test("rebuild-calendar-core2.yml has no tabs, no direct expression injection, and valid bash syntax", async () => {
   const content = await readFile(WORKFLOW_URL, "utf8");
-  assert.equal(content.includes("\t"), false, "Workflow YAML must not contain tabs");
+  assert.equal(content.includes("\t"), false);
 
   const blocks = extractRunBlocks(content);
   assert.ok(blocks.length >= 6);
@@ -187,7 +193,6 @@ test("rebuild-calendar-core2.yml has no tabs, no direct expression injection, an
     );
   }
 
-  // Validate embedded ESM heredoc blocks syntax
   const esmRegex = /node --input-type=module <<'EOF'\n([\s\S]*?)\n\s+EOF/g;
   let esmCount = 0;
   let match;
@@ -220,7 +225,6 @@ test("anilist-sync.mjs --schedule summary format contract matches text JSON stri
     "utf8",
   );
 
-  // admin_settings.value is text NOT NULL (not jsonb), serialized via JSON.stringify
   assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS "admin_settings"[\s\S]*?"value"\s+text\s+NOT NULL/i);
   assert.match(syncSrc, /const serialized = typeof value === "string" \? value : JSON\.stringify\(value\);/);
   assert.match(
