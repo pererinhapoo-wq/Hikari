@@ -934,6 +934,10 @@ function PublicProfile() {
       toast.error("Não é possível interagir com este perfil devido a um bloqueio.");
       return;
     }
+    if (!following && !hasPendingRequest && profile.allowFollowers === false) {
+      toast.error("Este usuário não está aceitando novos seguidores.");
+      return;
+    }
     setFollowLoading(true);
 
     const prevFollowing = following;
@@ -1024,7 +1028,22 @@ function PublicProfile() {
       setHasPendingRequest(prevPending);
       setFollowersCount(prevCount);
 
-      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+      const errMsg = err instanceof Error ? err.message : "";
+      const errCode =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code ?? "")
+          : "";
+      if (
+        errCode === "FOLLOWERS_DISABLED" ||
+        /não está aceitando novos seguidores/i.test(errMsg)
+      ) {
+        clearPendingOpId(actionKey);
+        setProfile((prev) =>
+          prev ? { ...prev, allowFollowers: false } : prev,
+        );
+        invalidatePublicProfileCache(profile.nick);
+        invalidatePublicProfileCache(nick);
+      } else if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }
       console.error("Erro ao alterar seguidor:", err);
@@ -1326,10 +1345,32 @@ function PublicProfile() {
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
-      // Reversão em caso de erro
-      setFollowersList(prevFollowers);
-      setFollowingList(prevFollowing);
-      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+      const errMsg = err instanceof Error ? err.message : "";
+      const errCode =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code ?? "")
+          : "";
+      const isFollowersDisabled =
+        errCode === "FOLLOWERS_DISABLED" ||
+        /não está aceitando novos seguidores/i.test(errMsg);
+      setFollowersList(
+        isFollowersDisabled
+          ? prevFollowers.map((p) =>
+              p.userId === targetUserId ? { ...p, allowFollowers: false } : p,
+            )
+          : prevFollowers,
+      );
+      setFollowingList(
+        isFollowersDisabled
+          ? prevFollowing.map((p) =>
+              p.userId === targetUserId ? { ...p, allowFollowers: false } : p,
+            )
+          : prevFollowing,
+      );
+      if (isFollowersDisabled) {
+        clearPendingOpId(actionKey);
+        invalidatePublicProfileCacheByUserId(targetUserId);
+      } else if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }
       console.error("Erro ao seguir de volta:", err);
@@ -1597,6 +1638,9 @@ function PublicProfile() {
 
   const headerActions = useMemo(() => {
     if (isBlockedByMe || isBlockedByTarget) return null;
+    if (!following && !hasPendingRequest && profile?.allowFollowers === false) {
+      return null;
+    }
     return (
       <button
         type="button"
@@ -1637,6 +1681,7 @@ function PublicProfile() {
     following,
     hasPendingRequest,
     profile?.isFollowedBy,
+    profile?.allowFollowers,
   ]);
 
   const handleConnectionsTabChange = async (tab: "followers" | "following" | "requests") => {
@@ -1860,6 +1905,33 @@ function PublicProfile() {
     !isBlockedByTarget &&
     !isBlockedByMe
   ) {
+    if (!profile.canViewLists) {
+      return (
+        <div className="mx-auto max-w-4xl px-4 py-12 text-white">
+          <Link
+            to="/profile/$nick"
+            params={{ nick }}
+            className="inline-flex items-center gap-2 text-sm text-zinc-400 transition hover:text-white mb-6"
+          >
+            <ArrowLeft className="size-4" />
+            Voltar ao perfil
+          </Link>
+
+          <div className="flex flex-col items-center justify-center rounded-3xl border border-white/[0.08] bg-[#0c0b14]/70 p-12 text-center backdrop-blur-xl shadow-xl">
+            <div className="flex size-16 items-center justify-center rounded-2xl bg-white/[0.05] ring-1 ring-white/10 mb-4">
+              <Lock className="size-8 text-amber-400" />
+            </div>
+            <h1 className="text-xl font-bold text-white mb-2">
+              Listas de animes privadas
+            </h1>
+            <p className="max-w-md text-sm text-zinc-400">
+              As listas de animes, status de acompanhamento e estatísticas deste perfil estão ocultas.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
     const cfg = STATUS_CONFIG[statusParam];
     const filteredCount =
       statusCounts?.[statusParam] ??
@@ -2031,7 +2103,7 @@ function PublicProfile() {
               onChangeSpace={handleSpaceChange}
               onPrefetchSpace={handlePrefetchSpace}
               counts={{
-                animes: trackingStats?.totalEntries ?? 0,
+                animes: profile.canViewLists ? (trackingStats?.totalEntries ?? 0) : 0,
                 comments: effectiveCommentCount,
                 activity: effectiveActivityCount,
               }}
@@ -2050,7 +2122,7 @@ function PublicProfile() {
                   <p className="max-w-md text-sm text-zinc-400 mb-6">
                     Siga esta conta para ver suas postagens, atividades, lista de favoritos e comentários.
                   </p>
-                  {!following && (
+                  {!following && (hasPendingRequest || profile.allowFollowers !== false) && (
                     <button
                       type="button"
                       onClick={handleFollowToggle}
@@ -2068,6 +2140,11 @@ function PublicProfile() {
                           ? "Seguir de volta"
                           : "Seguir esta conta"}
                     </button>
+                  )}
+                  {!following && !hasPendingRequest && profile.allowFollowers === false && (
+                    <p className="text-xs sm:text-sm text-zinc-400">
+                      Este usuário não está aceitando novos seguidores.
+                    </p>
                   )}
                 </div>
               ) : (
@@ -2087,6 +2164,7 @@ function PublicProfile() {
                         onRecentActivitiesNearVisible={handleRecentActivitiesNearVisible}
                         profileNick={profile.nick}
                         isOwner={false}
+                        canViewLists={profile.canViewLists}
                       />
                     </Suspense>
                   )}

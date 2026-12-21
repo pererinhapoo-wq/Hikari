@@ -470,7 +470,7 @@ export function ProfilePrivacyModal({
             <SectionPrivacyRow
               icon={Tv}
               title="Listas de Animes"
-              description="Listas personalizadas criadas na sua conta"
+              description="Listas de animes, status de acompanhamento, Anime Stats, estatísticas e histórico de acompanhamento nas atividades"
               value={privacyLists}
               onChange={setPrivacyLists}
             />

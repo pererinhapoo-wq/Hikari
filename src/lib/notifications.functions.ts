@@ -86,6 +86,7 @@ export type NotificationItem = {
 
   isFollowingActor?: boolean;
   hasPendingFollowRequestToActor?: boolean;
+  actorAllowFollowers?: boolean;
   groupedIds?: string[];
   groupedFollowers?: Array<{
     id: string;
@@ -124,6 +125,7 @@ export interface RawNotificationRow {
   actorName: string | null;
   actorNick: string | null;
   actorImage: string | null;
+  actorAllowFollowers?: boolean;
   commentId: string | null;
   animeId: string | null;
   episodeId: string | null;
@@ -793,6 +795,7 @@ export async function executeGetNotifications(
       actorName,
       actorNick,
       actorImage,
+      actorAllowFollowers: n.actorId ? (actorProfile?.allowFollowers ?? true) : true,
       commentId: n.commentId,
       animeId: n.animeId || cMeta?.animeId || null,
       episodeId: n.episodeId || cMeta?.episodeId || null,
@@ -906,6 +909,7 @@ export async function executeGetNotifications(
           : [],
       isFollowingActor,
       hasPendingFollowRequestToActor,
+      actorAllowFollowers: r.actorAllowFollowers ?? true,
     };
   });
 

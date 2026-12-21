@@ -408,6 +408,11 @@ export function ProfileConnectionsModal({
                         return null;
                       }
 
+                      // 5. Não permitir iniciar novo follow se o usuário desativou novos seguidores
+                      if (person.allowFollowers === false) {
+                        return null;
+                      }
+
                       // 5. Determinar se a pessoa listada já segue o visitante
                       const personFollowsViewer =
                         (isViewerTheProfileOwner && activeTab === "followers") ||

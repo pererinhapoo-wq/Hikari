@@ -230,6 +230,7 @@ export type ProfileUser = {
   followsOpenProfile?: boolean;
   hasPendingRequest?: boolean;
   isBlocked?: boolean;
+  allowFollowers?: boolean;
 };
 
 export type MyProfileComment = {
@@ -1219,7 +1220,7 @@ function buildPublicUserProfile(params: {
     nick: row.nick || row.userId,
     bio: privacy.canViewAccount && !isBlocked ? (row.bio ?? "") : "",
     image: row.image,
-    bannerUrl: privacy.canViewAccount && !isBlocked ? (row.bannerUrl ?? null) : null,
+    bannerUrl: row.bannerUrl ?? null,
     commentCount,
     followersCount,
     followingCount,
@@ -1428,7 +1429,8 @@ export async function executeGetPublicProfileBundle(
     };
   }
 
-  const canFetchTracking = privacy.canViewAccount && !privacy.isBlocked;
+  const canFetchTracking =
+    privacy.canViewAccount && !privacy.isBlocked && privacy.canViewLists;
   const canFetchFavorites =
     privacy.canViewAccount && !privacy.isBlocked && privacy.canViewFavorites;
 
@@ -1754,6 +1756,7 @@ export async function executeGetProfileFollowers(
       verifiedBlue: Boolean(profile?.verifiedBlue),
       followsOpenProfile: true,
       followsViewer: true,
+      allowFollowers: profile?.allowFollowers ?? true,
     };
   });
 
@@ -1854,6 +1857,7 @@ export async function executeGetProfileFollowing(
       verifiedBlue: Boolean(profile?.verifiedBlue),
       followsOpenProfile: followsViewerSet.has(row.followingId),
       followsViewer: followsViewerSet.has(row.followingId),
+      allowFollowers: profile?.allowFollowers ?? true,
     };
   });
 
@@ -2207,7 +2211,7 @@ export async function executeGetUserActivities(
             'episodeId', uwe."episodeId",
             'episodeNumber', uwe."episodeNumber",
             'origin', uwe."origin",
-            'status', uat."status"
+            'status', CASE WHEN $3::boolean = true THEN uat."status" ELSE NULL END
           )::text AS "metadata"
         FROM "user_watched_episode" uwe
         LEFT JOIN "catalog_anime" ca ON ca."id" = uwe."animeId" AND ca."archived_at" IS NULL
@@ -2280,6 +2284,7 @@ export async function executeGetUserActivities(
         FROM "user_anime_tracking" uat
         LEFT JOIN "catalog_anime" ca ON ca."id" = uat."animeId" AND ca."archived_at" IS NULL
         WHERE uat."userId" = $1
+          AND ($3::boolean = true)
           AND (
             $8::timestamptz IS NULL
             OR uat."createdAt" < $8::timestamptz
@@ -2450,7 +2455,7 @@ export async function executeGetUserActivities(
 
         SELECT uat."createdAt" AS "createdAt"
         FROM "user_anime_tracking" uat
-        WHERE uat."userId" = $1
+        WHERE uat."userId" = $1 AND ($3::boolean = true)
 
         UNION ALL
 
@@ -2733,6 +2738,7 @@ export async function executeGetPublicProfileFollowers(
       verifiedBlue: Boolean(profile?.verifiedBlue),
       followsOpenProfile: true,
       followsViewer: isBlocked ? false : followsViewerSet.has(r.followerId),
+      allowFollowers: profile?.allowFollowers ?? true,
     };
   });
 
@@ -2859,6 +2865,7 @@ export async function executeGetPublicProfileFollowing(
       verifiedBlue: Boolean(profile?.verifiedBlue),
       followsOpenProfile: followsOpenProfileSet.has(r.followingId),
       followsViewer: isBlocked ? false : followsViewerSet.has(r.followingId),
+      allowFollowers: profile?.allowFollowers ?? true,
     };
   });
 

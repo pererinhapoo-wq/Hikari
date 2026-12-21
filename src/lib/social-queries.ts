@@ -8,6 +8,7 @@ export interface HydratedProfileData {
   image: string | null;
   isVerified: boolean;
   verifiedBlue: boolean;
+  allowFollowers: boolean;
 }
 
 /**
@@ -89,6 +90,7 @@ export async function hydrateProfilesFromCore(
       image: prof?.avatarUrl || u.image || null,
       isVerified: Boolean(prof?.isVerified),
       verifiedBlue: Boolean(prof?.verifiedBlue),
+      allowFollowers: prof?.allowFollowers ?? true,
     });
   }
 

@@ -867,8 +867,8 @@ export const getMyAnimeTracking = createServerFn({
 
 /**
  * 2a-pub. executeGetPublicAnimeTracking & getPublicAnimeTracking — Consultar acompanhamentos
- * reais de outro perfil respeitando visibilidade da conta (pública / privada + seguidores aprovados)
- * e bloqueios mútuos, sem misturar com privacidade de listas/favoritos/histórico/comentários.
+ * reais de outro perfil respeitando visibilidade da conta (pública / privada + seguidores aprovados),
+ * privacidade de listas (canViewLists) e bloqueios mútuos.
  */
 export async function executeGetPublicAnimeTracking(
   sql: Sql,
@@ -906,6 +906,10 @@ export async function executeGetPublicAnimeTracking(
 
   if (privacy.isBlocked) {
     throw new Error("Não foi possível acessar as estatísticas deste perfil.");
+  }
+
+  if (!privacy.canViewLists) {
+    throw new Error("As listas e estatísticas de animes deste perfil são privadas.");
   }
 
   const canonicalEntries = await resolveCanonicalUserTrackingEntries(
@@ -1056,6 +1060,10 @@ export async function executeGetPublicTrackingStatsSummary(
     throw new Error("Não foi possível acessar as estatísticas deste perfil.");
   }
 
+  if (!privacy.canViewLists) {
+    throw new Error("As listas e estatísticas de animes deste perfil são privadas.");
+  }
+
   const canonicalEntries = await resolveCanonicalUserTrackingEntries(
     sql,
     cleanTargetUserId,
@@ -1135,6 +1143,10 @@ export async function executeGetPublicAnimeTrackingPaginated(
 
   if (privacy.isBlocked) {
     throw new Error("Não foi possível acessar as listas de animes deste perfil.");
+  }
+
+  if (!privacy.canViewLists) {
+    throw new Error("As listas de animes deste perfil são privadas.");
   }
 
   const canonicalEntries = await resolveCanonicalUserTrackingEntries(

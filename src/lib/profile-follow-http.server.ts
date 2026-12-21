@@ -410,7 +410,10 @@ export async function executeProfileFollowHttpRequest(
       return Response.json({ error: error.message }, { status: 409 });
     }
     if (error instanceof SocialMutationError) {
-      return Response.json({ error: error.message }, { status: error.statusCode });
+      return Response.json(
+        { error: error.message, code: error.code },
+        { status: error.statusCode },
+      );
     }
     const sanitized = sanitizeSocialErrorMessage(error);
     return Response.json({ error: sanitized }, { status: 500 });

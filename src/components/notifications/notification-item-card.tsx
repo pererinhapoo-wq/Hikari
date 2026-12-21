@@ -86,6 +86,7 @@ export type NotificationItem = {
 
   isFollowingActor?: boolean;
   hasPendingFollowRequestToActor?: boolean;
+  actorAllowFollowers?: boolean;
   groupedIds?: string[];
   groupedFollowers?: Array<{
     id: string;
@@ -432,6 +433,9 @@ export function NotificationItemCard({
   const [isRequested, setIsRequested] = useState(
     notification.hasPendingFollowRequestToActor ?? false,
   );
+  const [actorFollowersDisabled, setActorFollowersDisabled] = useState(
+    notification.actorAllowFollowers === false,
+  );
   const [followLoading, setFollowLoading] = useState(false);
 
   // Estado local para solicitações de perfil privado ("Aceitar" / "Recusar")
@@ -463,6 +467,10 @@ export function NotificationItemCard({
   }, [notification.hasPendingFollowRequestToActor]);
 
   useEffect(() => {
+    setActorFollowersDisabled(notification.actorAllowFollowers === false);
+  }, [notification.actorId, notification.actorAllowFollowers]);
+
+  useEffect(() => {
     setActorImgFailed(false);
   }, [notification.actorImage]);
 
@@ -488,7 +496,16 @@ export function NotificationItemCard({
   const handleFollowBack = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (isFollowing || isRequested || followLoading || !notification.actorId) return;
+    if (
+      isFollowing ||
+      isRequested ||
+      followLoading ||
+      !notification.actorId ||
+      actorFollowersDisabled ||
+      notification.actorAllowFollowers === false
+    ) {
+      return;
+    }
 
     const actionKey = `follow-back:${notification.actorId}`;
     const operationId = getOrCreatePendingOpId(actionKey);
@@ -537,6 +554,27 @@ export function NotificationItemCard({
       } else {
         setIsFollowing(prevFollowing);
         setIsRequested(prevRequested);
+        const errData = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          code?: string;
+        };
+        const errMsg = typeof errData.error === "string" ? errData.error.trim() : "";
+        const isFollowersDisabled =
+          res.status === 403 &&
+          (errData.code === "FOLLOWERS_DISABLED" ||
+            /não está aceitando novos seguidores/i.test(errMsg));
+
+        if (isFollowersDisabled) {
+          setActorFollowersDisabled(true);
+          if (notification.actorNick) {
+            invalidatePublicProfileCache(notification.actorNick);
+          }
+          invalidatePublicProfileCacheByUserId(notification.actorId);
+          toast.error(errMsg || "Este usuário não está aceitando novos seguidores.");
+        } else {
+          toast.error(errMsg || "Não foi possível seguir este usuário.");
+        }
+
         if (
           res.status >= 400 &&
           res.status < 500 &&
@@ -549,6 +587,7 @@ export function NotificationItemCard({
     } catch {
       setIsFollowing(prevFollowing);
       setIsRequested(prevRequested);
+      toast.error("Não foi possível seguir este usuário. Tente novamente.");
       // Falha transitória: mantém operationId em memória para eventual retentativa
     } finally {
       setFollowLoading(false);
@@ -1160,7 +1199,7 @@ export function NotificationItemCard({
                   <Clock className={compact ? "size-3" : "size-3.5"} />
                   <span>Solicitado</span>
                 </span>
-              ) : (
+              ) : actorFollowersDisabled || notification.actorAllowFollowers === false ? null : (
                 <button
                   type="button"
                   disabled={followLoading}

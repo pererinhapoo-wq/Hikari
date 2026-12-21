@@ -426,7 +426,7 @@ export function SettingsPrivacy() {
             <SectionPrivacyRow
               icon={<ListOrdered className="size-4 text-violet-400" />}
               title="Listas de Animes"
-              description="Coleções personalizadas de animes criadas por você"
+              description="Listas de animes, status de acompanhamento, Anime Stats, estatísticas e histórico de acompanhamento nas atividades"
               value={privacyLists}
               onChange={setPrivacyLists}
             />

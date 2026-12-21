@@ -291,7 +291,7 @@ async function runEtapa4ServerTests() {
       assert.equal(bundle.privacy.canViewFollowers, false);
       assert.equal(bundle.profile.isBlocked, true);
       assert.equal(bundle.profile.bio, "");
-      assert.equal(bundle.profile.bannerUrl, null);
+      assert.equal(bundle.profile.bannerUrl, "https://example.com/banner.jpg");
       assert.equal(bundle.trackingStats.totalEntries, 0);
       assert.equal(bundle.favoritesGrouped.anime.length, 0);
       assert.equal(
@@ -316,7 +316,7 @@ async function runEtapa4ServerTests() {
         const bundleAnon = await executeGetPublicProfileBundle(sql, ownerNick, null);
         assert.equal(bundleAnon.privacy.canViewAccount, false);
         assert.equal(bundleAnon.profile.bio, "");
-        assert.equal(bundleAnon.profile.bannerUrl, null);
+        assert.equal(bundleAnon.profile.bannerUrl, "https://example.com/banner.jpg");
         assert.equal(bundleAnon.profile.commentCount, 0);
         assert.equal(bundleAnon.profile.followersCount, 0);
         assert.equal(bundleAnon.trackingStats.totalEntries, 0);
@@ -368,7 +368,7 @@ async function runEtapa4ServerTests() {
       assert.equal(bundleStranger.privacy.canViewAccount, true);
       assert.equal(bundleStranger.privacy.canViewLists, false, "Listas privadas bloqueadas para não-seguidor");
       assert.equal(bundleStranger.privacy.canViewHistory, false, "Histórico followers bloqueado para não-seguidor");
-      assert.equal(bundleStranger.trackingStats.totalEntries, 1, "Anime Stats segue visibilidade da conta pública");
+      assert.equal(bundleStranger.trackingStats.totalEntries, 0, "Anime Stats respeita privacyLists='private'");
       assert.equal(bundleStranger.favoritesGrouped.anime.length, 0, "Favoritos followers bloqueados para não-seguidor");
       assert.equal(bundleStranger.profile.commentCount, 0);
       assert.equal(bundleStranger.profile.followersCount, 0);

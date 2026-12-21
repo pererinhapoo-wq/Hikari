@@ -43,6 +43,7 @@ import {
   getKnownViewerId,
   invalidateAccountProfileCache,
   invalidatePublicProfileCache,
+  invalidatePublicProfileCacheByUserId,
   setCachedAccountProfileBundle,
   setCachedProfileMeta,
   setKnownViewerId,
@@ -1406,10 +1407,33 @@ function AccountProfile() {
         toast.info("Solicitação para seguir enviada.");
       }
     } catch (err) {
-      setFollowersList(prevFollowers);
-      setFollowingList(prevFollowing);
+      const errMsg = err instanceof Error ? err.message : "";
+      const errCode =
+        err && typeof err === "object" && "code" in err
+          ? String((err as { code?: unknown }).code ?? "")
+          : "";
+      const isFollowersDisabled =
+        errCode === "FOLLOWERS_DISABLED" ||
+        /não está aceitando novos seguidores/i.test(errMsg);
+      setFollowersList(
+        isFollowersDisabled
+          ? prevFollowers.map((p) =>
+              p.userId === targetUserId ? { ...p, allowFollowers: false } : p,
+            )
+          : prevFollowers,
+      );
+      setFollowingList(
+        isFollowersDisabled
+          ? prevFollowing.map((p) =>
+              p.userId === targetUserId ? { ...p, allowFollowers: false } : p,
+            )
+          : prevFollowing,
+      );
       setProfile(prevProfile);
-      if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
+      if (isFollowersDisabled) {
+        clearPendingOpId(actionKey);
+        invalidatePublicProfileCacheByUserId(targetUserId);
+      } else if (err instanceof Error && /conflito|inválid/i.test(err.message)) {
         clearPendingOpId(actionKey);
       }
       console.error("Erro ao seguir de volta:", err);
