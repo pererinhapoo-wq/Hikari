@@ -12,13 +12,18 @@ export class EpisodeMetadataConflictError extends Error {
     message: string,
     code = "EPISODE_METADATA_CONFLICT",
     details?: Record<string, unknown>,
+    status = 409,
   ) {
     super(message);
     this.name = "EpisodeMetadataConflictError";
-    this.status = 409;
+    this.status = status;
     this.code = code;
     this.details = details;
   }
+}
+
+function toAudioSlotKey(audio: EpisodeAudio | null | undefined): string {
+  return audio === "dub" ? "dub" : audio === "sub" ? "sub" : "";
 }
 
 export interface EpisodeDbMetadataRow {
@@ -172,10 +177,23 @@ export async function upsertEpisodeMetadataInEpisodeDb(
     );
   }
 
-  const normalizedIncomingAudio =
-    input.audio !== undefined && input.audio !== null
-      ? normalizeEpisodeAudio(input.audio)
-      : input.audio;
+  let normalizedIncomingAudio: EpisodeAudio | null | undefined;
+  if (input.audio === undefined) {
+    normalizedIncomingAudio = undefined;
+  } else if (input.audio === null) {
+    normalizedIncomingAudio = null;
+  } else {
+    const parsedAudio = normalizeEpisodeAudio(input.audio);
+    if (parsedAudio === null) {
+      throw new EpisodeMetadataConflictError(
+        `Áudio inválido "${String(input.audio)}". Valores permitidos: "sub", "dub" ou null.`,
+        "INVALID_AUDIO",
+        undefined,
+        400,
+      );
+    }
+    normalizedIncomingAudio = parsedAudio;
+  }
 
   if (input.hikariPlayerEpisodeId !== undefined && input.hikariPlayerEpisodeId !== null) {
     const validation = validateHikariPlayerEpisodeId(input.hikariPlayerEpisodeId);
@@ -226,6 +244,35 @@ export async function upsertEpisodeMetadataInEpisodeDb(
     );
   }
 
+  const existingByIdAudioKey = existingById
+    ? toAudioSlotKey(existingById.audio)
+    : undefined;
+
+  // Determinar a chave lógica de áudio do slot alvo ("sub" | "dub" | "")
+  const effectiveAudioKey: string =
+    input.explicitClearAudio === true
+      ? ""
+      : normalizedIncomingAudio !== undefined
+        ? toAudioSlotKey(normalizedIncomingAudio)
+        : existingByIdAudioKey ?? "";
+
+  // Impedir que um ID já vinculado a outro áudio seja silenciosamente convertido
+  if (
+    existingById &&
+    (normalizedIncomingAudio !== undefined || input.explicitClearAudio === true) &&
+    existingByIdAudioKey !== effectiveAudioKey
+  ) {
+    throw new EpisodeMetadataConflictError(
+      `Conflito de áudio: o episódio "${cleanId}" já está vinculado ao áudio "${existingById.audio ?? "sem áudio"}" e não pode ser convertido para "${effectiveAudioKey || "sem áudio"}". Utilize um ID próprio para cada versão.`,
+      "AUDIO_SLOT_CONFLICT",
+      {
+        existingId: existingById.id,
+        existingAudio: existingById.audio,
+        incomingAudio: effectiveAudioKey || null,
+      },
+    );
+  }
+
   const existingBySlotRows = await tx.query<{
     id: string;
     animeId: string;
@@ -240,33 +287,34 @@ export async function upsertEpisodeMetadataInEpisodeDb(
             "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
             "thumbnail", "updatedAt"
      FROM "catalog_episode"
-     WHERE "animeId" = $1 AND "seasonNumber" = $2 AND "number" = $3
+     WHERE "animeId" = $1
+       AND "seasonNumber" = $2
+       AND "number" = $3
+       AND COALESCE("audio", '') = $4
      LIMIT 1;`,
-    [cleanAnimeId, seasonNumber, episodeNumber],
+    [cleanAnimeId, seasonNumber, episodeNumber, effectiveAudioKey],
   );
   const existingBySlot = existingBySlotRows[0]
     ? mapRawMetadataRow(existingBySlotRows[0])
     : null;
 
-  const existing = existingById ?? existingBySlot;
-
-  // Proteger separação estrita Sub/Dub em conflitos de áudio
   if (
-    existing &&
-    existing.audio &&
-    (normalizedIncomingAudio === "sub" || normalizedIncomingAudio === "dub") &&
-    existing.audio !== normalizedIncomingAudio
+    existingById &&
+    existingBySlot &&
+    existingBySlot.id !== existingById.id
   ) {
     throw new EpisodeMetadataConflictError(
-      `Conflito de áudio: o slot ${cleanAnimeId} T${seasonNumber} E${episodeNumber} já pertence ao áudio "${existing.audio}" e não pode ser sobrescrito por "${normalizedIncomingAudio}".`,
+      `Conflito de slot: já existe outro episódio ("${existingBySlot.id}") para ${cleanAnimeId} T${seasonNumber} E${episodeNumber} (${effectiveAudioKey || "sem áudio"}).`,
       "AUDIO_SLOT_CONFLICT",
       {
-        existingId: existing.id,
-        existingAudio: existing.audio,
-        incomingAudio: normalizedIncomingAudio,
+        existingId: existingBySlot.id,
+        incomingId: cleanId,
+        audio: effectiveAudioKey || null,
       },
     );
   }
+
+  const existing = existingById ?? existingBySlot;
 
   // Resolução segura de `hikari_player_episode_id`
   let shouldWriteHikariId = false;
@@ -337,6 +385,11 @@ export async function upsertEpisodeMetadataInEpisodeDb(
   await ensureMinimalAnimeStubInEpisodeDb(tx, cleanAnimeId, input.animeTitle);
 
   const canonicalId = existingBySlot?.id ?? existingById?.id ?? cleanId;
+  const targetInsertAudio: EpisodeAudio | null =
+    shouldWriteAudio
+      ? nextAudio
+      : existing?.audio ?? (normalizedIncomingAudio ?? null);
+
   const rows = await tx.query<{
     id: string;
     animeId: string;
@@ -357,7 +410,7 @@ export async function upsertEpisodeMetadataInEpisodeDb(
        $5, $6, $7,
        false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
      )
-     ON CONFLICT ("animeId", "seasonNumber", "number") DO UPDATE
+     ON CONFLICT ("animeId", "seasonNumber", "number", (COALESCE("audio", ''))) DO UPDATE
      SET
        "audio" = CASE
          WHEN $8::boolean THEN EXCLUDED."audio"
@@ -380,7 +433,7 @@ export async function upsertEpisodeMetadataInEpisodeDb(
       cleanAnimeId,
       seasonNumber,
       episodeNumber,
-      shouldWriteAudio ? nextAudio : existing?.audio ?? null,
+      targetInsertAudio,
       shouldWriteHikariId ? nextHikariId : existing?.hikariPlayerEpisodeId ?? null,
       shouldWriteThumbnail ? nextThumbnail : existing?.thumbnail ?? null,
       shouldWriteAudio,
@@ -433,10 +486,25 @@ export async function deleteEpisodeMetadataFromEpisodeDb(
     params.push(Math.trunc(target.number));
     conditions.push(`"number" = $${params.length}`);
   }
-  if (target.audio === "dub") {
-    conditions.push(`"audio" = 'dub'`);
-  } else if (target.audio === "sub") {
-    conditions.push(`("audio" = 'sub' OR "audio" IS NULL)`);
+  if (target.audio !== undefined) {
+    if (target.audio === null) {
+      conditions.push(`"audio" IS NULL`);
+    } else {
+      const normalizedAudio = normalizeEpisodeAudio(target.audio);
+      if (normalizedAudio === null) {
+        throw new EpisodeMetadataConflictError(
+          `Áudio inválido "${String(target.audio)}" na exclusão. Valores permitidos: "sub", "dub" ou null.`,
+          "INVALID_AUDIO",
+          undefined,
+          400,
+        );
+      }
+      if (normalizedAudio === "dub") {
+        conditions.push(`"audio" = 'dub'`);
+      } else {
+        conditions.push(`"audio" = 'sub'`);
+      }
+    }
   }
 
   const deletedRows = await tx.query<{
@@ -689,14 +757,14 @@ export function applyAuthoritativeEpisodeOverlay<
   const bySlot = new Map<string, EpisodeDbMetadataRow>();
   for (const row of authoritativeRows) {
     byId.set(row.id, row);
-    const audioBucket = normalizeEpisodeAudio(row.audio) ?? "sub";
-    bySlot.set(`${row.animeId}::${row.seasonNumber}::${row.number}::${audioBucket}`, row);
+    const audioKey = toAudioSlotKey(normalizeEpisodeAudio(row.audio));
+    bySlot.set(`${row.animeId}::${row.seasonNumber}::${row.number}::${audioKey}`, row);
   }
 
   return episodes.map((ep) => {
-    const epAudioBucket = normalizeEpisodeAudio(ep.audio) ?? "sub";
+    const epAudioKey = toAudioSlotKey(normalizeEpisodeAudio(ep.audio));
     const slotKey = ep.animeId
-      ? `${ep.animeId}::${ep.seasonNumber ?? 1}::${ep.number}::${epAudioBucket}`
+      ? `${ep.animeId}::${ep.seasonNumber ?? 1}::${ep.number}::${epAudioKey}`
       : "";
     const auth = byId.get(ep.id) ?? (slotKey ? bySlot.get(slotKey) : undefined);
     if (!auth) return ep;

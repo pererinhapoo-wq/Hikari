@@ -193,8 +193,11 @@ describe("GET /api/admin/episode-db-health", () => {
         "published" boolean NOT NULL DEFAULT false,
         "createdAt" timestamptz NOT NULL DEFAULT now(),
         "updatedAt" timestamptz NOT NULL DEFAULT now(),
-        UNIQUE ("animeId", "seasonNumber", "number")
+        CONSTRAINT "catalog_episode_audio_check"
+          CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub'))
       );
+      CREATE UNIQUE INDEX "catalog_episode_anime_season_number_audio_key"
+        ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')));
     `);
 
     const res = await handleEpisodeDbHealthGet(makeRequest(), {
@@ -304,7 +307,7 @@ describe("GET /api/admin/episode-db-health", () => {
     assert.ok(body.errors.some((e) => e.check === "table:catalog_episode"));
   });
 
-  it("9. Índice parcial UNIQUE em slot não é aceito como substituto do índice único completo", async () => {
+  it("9. Índice parcial UNIQUE em slot+áudio não é aceito como substituto do índice completo", async () => {
     await resetSchema(`
       CREATE TABLE "catalog_anime" (
         "id" text PRIMARY KEY,
@@ -321,7 +324,7 @@ describe("GET /api/admin/episode-db-health", () => {
         "updatedAt" timestamptz NOT NULL DEFAULT now()
       );
       CREATE UNIQUE INDEX "idx_partial_slot"
-        ON "catalog_episode" ("animeId", "seasonNumber", "number")
+        ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')))
         WHERE "audio" IS NOT NULL;
     `);
 
@@ -344,5 +347,38 @@ describe("GET /api/admin/episode-db-health", () => {
     assert.equal(/VITE_HIKARI_EPISODE_DATABASE_URL/.test(source), false);
     assert.equal(/\b(INSERT|UPDATE|DELETE|ALTER|DROP|TRUNCATE)\s+/i.test(source), false);
     assert.equal(/\b(getSql|withTransaction)\b/.test(source), false);
+  });
+
+  it("11. Constraint legada UNIQUE (animeId, seasonNumber, number) sem áudio é rejeitada pelo diagnóstico", async () => {
+    await resetSchema(`
+      CREATE TABLE "catalog_anime" (
+        "id" text PRIMARY KEY,
+        "show_in_recent" boolean NOT NULL DEFAULT true
+      );
+      CREATE TABLE "catalog_episode" (
+        "id" text PRIMARY KEY,
+        "animeId" text NOT NULL,
+        "seasonNumber" integer NOT NULL,
+        "number" integer NOT NULL,
+        "audio" text,
+        "hikari_player_episode_id" text,
+        "thumbnail" text,
+        "updatedAt" timestamptz NOT NULL DEFAULT now(),
+        UNIQUE ("animeId", "seasonNumber", "number")
+      );
+    `);
+
+    const res = await handleEpisodeDbHealthGet(makeRequest(), {
+      assertSameSite: () => {},
+      requireAdmin: async () => "admin-1",
+      isConfigured: () => true,
+      getEpisodeSql: async () => sql,
+    });
+
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as EpisodeDbHealthReport;
+    assert.equal(body.ok, false);
+    assert.equal(body.indexes.catalog_episode_slot_unique, false);
+    assert.ok(body.errors.some((e) => e.check === "index:catalog_episode_slot_unique"));
   });
 });

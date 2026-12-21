@@ -5,6 +5,7 @@ import {
   applyAuthoritativeEpisodeOverlay,
   getEpisodesMetadataForAnimeFromEpisodeDb,
 } from "@/lib/episode-persistence.server";
+import { normalizeEpisodeAudio } from "@/lib/types";
 import {
   normalizeCountryOfOrigin,
   isPubliclyBlockedAnime,
@@ -749,10 +750,13 @@ export async function executeGetCatalogEpisodes(
             if (neonRows.length > 0) {
               const neonById = new Map(neonRows.map((ep) => [ep.id, ep]));
               const neonByKey = new Map(
-                neonRows.map((ep) => [`${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`, ep]),
+                neonRows.map((ep) => [
+                  `${ep.seasonNumber || 1}::${ep.number}::${normalizeEpisodeAudio(ep.audio) ?? ""}`,
+                  ep,
+                ]),
               );
               const enrichedTursoEpisodes = tursoResult.episodes.map((ep) => {
-                const key = `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`;
+                const key = `${ep.seasonNumber || 1}::${ep.number}::${normalizeEpisodeAudio(ep.audio) ?? ""}`;
                 const neonMatch = neonById.get(ep.id) ?? neonByKey.get(key);
                 if (!neonMatch) return ep;
                 return {
@@ -765,12 +769,15 @@ export async function executeGetCatalogEpisodes(
 
               const tursoEpisodeIds = new Set(enrichedTursoEpisodes.map((ep) => ep.id));
               const tursoEpisodeKeys = new Set(
-                enrichedTursoEpisodes.map((ep) => `${ep.seasonNumber || 1}::${ep.number}::${ep.audio || "sub"}`)
+                enrichedTursoEpisodes.map(
+                  (ep) =>
+                    `${ep.seasonNumber || 1}::${ep.number}::${normalizeEpisodeAudio(ep.audio) ?? ""}`,
+                ),
               );
 
               const missingNeonEps = neonRows.filter((neonEp) => {
                 if (tursoEpisodeIds.has(neonEp.id)) return false;
-                const key = `${neonEp.seasonNumber || 1}::${neonEp.number}::${neonEp.audio || "sub"}`;
+                const key = `${neonEp.seasonNumber || 1}::${neonEp.number}::${normalizeEpisodeAudio(neonEp.audio) ?? ""}`;
                 if (tursoEpisodeKeys.has(key)) return false;
                 return true;
               });

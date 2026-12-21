@@ -1425,20 +1425,33 @@ export async function handleDeleteCatalogEpisode(
           episodeNumber = parsedNum;
         }
       }
-      if (qAudio) {
-        audio = normalizeEpisodeAudio(qAudio) ?? undefined;
+      if (qAudio !== null && qAudio.trim() !== "") {
+        const normalizedQAudio = normalizeEpisodeAudio(qAudio);
+        if (normalizedQAudio === null) {
+          return Response.json(
+            { error: `Áudio inválido "${qAudio}". Valores permitidos: "sub" ou "dub".`, code: "INVALID_AUDIO" },
+            { status: 400 },
+          );
+        }
+        audio = normalizedQAudio;
+      } else if (qAudio !== null && qAudio.trim() === "") {
+        audio = null;
       }
     } else {
       try {
         const body = await request.json();
         const parsed = episodeDeleteSchema.safeParse(body);
-        if (parsed.success) {
-          episodeId = parsed.data.id;
-          animeId = parsed.data.animeId || undefined;
-          seasonNumber = parsed.data.seasonNumber ?? undefined;
-          episodeNumber = parsed.data.number ?? undefined;
-          audio = parsed.data.audio;
+        if (!parsed.success) {
+          return Response.json(
+            { error: parsed.error.issues[0]?.message || "Dados inválidos para exclusão.", details: parsed.error.issues },
+            { status: 400 },
+          );
         }
+        episodeId = parsed.data.id;
+        animeId = parsed.data.animeId || undefined;
+        seasonNumber = parsed.data.seasonNumber ?? undefined;
+        episodeNumber = parsed.data.number ?? undefined;
+        audio = parsed.data.audio;
       } catch {
         // Body vazio ou não JSON
       }
@@ -1664,6 +1677,12 @@ export async function handleDeleteCatalogEpisode(
       return Response.json(
         { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
         { status: 503 },
+      );
+    }
+    if (err instanceof EpisodeMetadataConflictError) {
+      return Response.json(
+        { error: err.message, code: err.code, details: err.details },
+        { status: err.status },
       );
     }
 

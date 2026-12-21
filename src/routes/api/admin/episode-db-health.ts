@@ -193,6 +193,17 @@ function hasExactColumns(cols: string[], expected: readonly string[]): boolean {
   return expected.every((col) => set.has(col));
 }
 
+function hasCoalesceAudioEmptyExpr(indexExprs: unknown): boolean {
+  if (typeof indexExprs !== "string") return false;
+  const normalized = indexExprs.replace(/\s+/g, "").toLowerCase();
+  return (
+    normalized === `coalesce("audio",''::text)` ||
+    normalized === `coalesce(audio,''::text)` ||
+    normalized === `coalesce("audio",'')` ||
+    normalized === `coalesce(audio,'')`
+  );
+}
+
 function jsonWithNoStore(body: EpisodeDbHealthReport | { error: string }, status: number): Response {
   return Response.json(body, {
     status,
@@ -340,6 +351,7 @@ export async function handleEpisodeDbHealthGet(
       is_valid: unknown;
       is_partial: unknown;
       columns: unknown;
+      index_exprs: unknown;
     }>(
       `SELECT
          c.relname AS table_name,
@@ -354,7 +366,8 @@ export async function handleEpisodeDbHealthGet(
              ON a.attrelid = c.oid AND a.attnum = k.attnum
            WHERE k.attnum > 0
            ORDER BY k.ord
-         ) AS columns
+         ) AS columns,
+         pg_catalog.pg_get_expr(i.indexprs, i.indrelid) AS index_exprs
        FROM pg_catalog.pg_index i
        JOIN pg_catalog.pg_class c ON c.oid = i.indrelid
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -379,7 +392,12 @@ export async function handleEpisodeDbHealthGet(
         if (isPrimary) {
           report.indexes.catalog_episode_primary_key = true;
         }
-        if (isUnique && !isPartial && hasExactColumns(cols, SLOT_KEY_COLUMNS)) {
+        if (
+          isUnique &&
+          !isPartial &&
+          hasExactColumns(cols, SLOT_KEY_COLUMNS) &&
+          hasCoalesceAudioEmptyExpr(row.index_exprs)
+        ) {
           report.indexes.catalog_episode_slot_unique = true;
         }
       }
@@ -404,7 +422,7 @@ export async function handleEpisodeDbHealthGet(
         check: "index:catalog_episode_slot_unique",
         code: "MISSING_INDEX",
         message:
-          "Índice/constraint UNIQUE não parcial em catalog_episode (\"animeId\", \"seasonNumber\", \"number\") não encontrado.",
+          "Índice UNIQUE não parcial em catalog_episode (\"animeId\", \"seasonNumber\", \"number\", (COALESCE(\"audio\", ''))) não encontrado.",
       });
     }
   } catch (err) {

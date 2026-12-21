@@ -153,11 +153,12 @@ describe("Migração para o novo Neon (HIKARI_EPISODE_DATABASE_URL)", () => {
         "published" boolean NOT NULL DEFAULT false,
         "createdAt" timestamptz NOT NULL DEFAULT current_timestamp,
         "updatedAt" timestamptz NOT NULL DEFAULT current_timestamp,
-        CONSTRAINT "catalog_episode_anime_season_number_key"
-          UNIQUE ("animeId", "seasonNumber", "number"),
         CONSTRAINT "catalog_episode_audio_check"
           CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub'))
       );
+
+      CREATE UNIQUE INDEX "catalog_episode_anime_season_number_audio_key"
+        ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')));
     `);
     epSql = createTestSql(pg);
   });
@@ -278,32 +279,123 @@ describe("Migração para o novo Neon (HIKARI_EPISODE_DATABASE_URL)", () => {
     assert.equal(cleared.row.thumbnail, null);
   });
 
-  it("5. Separação estrita de Sub e Dub em conflito de slot e exclusão", async () => {
+  it("5. Coexistência Sub, Dub e NULL no mesmo anime, temporada e episódio com isolamento total", async () => {
+    // 1. Inserir Sub e Dub no mesmo anime X, temporada 1, episódio 10
     await upsertEpisodeMetadataInEpisodeDb(epSql, {
-      id: "ep-sub-1",
-      animeId: "anime-sub",
+      id: "ep-x-s1-e10-sub",
+      animeId: "anime-x",
       seasonNumber: 1,
-      number: 1,
+      number: 10,
       audio: "sub",
-      hikariPlayerEpisodeId: "hp_sub_01",
+      hikariPlayerEpisodeId: "abc123",
+      thumbnail: "https://cdn.hikari.example/thumbs/x-10-sub.webp",
     });
     await upsertEpisodeMetadataInEpisodeDb(epSql, {
-      id: "ep-dub-1",
-      animeId: "anime-dub",
+      id: "ep-x-s1-e10-dub",
+      animeId: "anime-x",
       seasonNumber: 1,
-      number: 1,
+      number: 10,
       audio: "dub",
-      hikariPlayerEpisodeId: "hp_dub_01",
+      hikariPlayerEpisodeId: "xyz789",
+      thumbnail: "https://cdn.hikari.example/thumbs/x-10-dub.webp",
+    });
+    // Registro sem áudio (NULL) também coexiste sem conflito
+    await upsertEpisodeMetadataInEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-null",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: null,
+      hikariPlayerEpisodeId: "null000",
+      thumbnail: "https://cdn.hikari.example/thumbs/x-10-null.webp",
     });
 
-    // Tentar sobrescrever slot sub com dub gera conflito 409 sem apagar
+    let allRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-x"]);
+    assert.equal(allRows.length, 3);
+
+    const byAudio = () =>
+      new Map(allRows.map((row) => [row.audio ?? "", row]));
+
+    let map = byAudio();
+    assert.equal(map.get("sub")?.hikariPlayerEpisodeId, "abc123");
+    assert.equal(map.get("sub")?.thumbnail, "https://cdn.hikari.example/thumbs/x-10-sub.webp");
+    assert.equal(map.get("dub")?.hikariPlayerEpisodeId, "xyz789");
+    assert.equal(map.get("dub")?.thumbnail, "https://cdn.hikari.example/thumbs/x-10-dub.webp");
+    assert.equal(map.get("")?.hikariPlayerEpisodeId, "null000");
+    assert.equal(map.get("")?.thumbnail, "https://cdn.hikari.example/thumbs/x-10-null.webp");
+
+    // 4 & 7. Repetir UPSERT e atualizar Sub NÃO modifica Dub nem NULL
+    await upsertEpisodeMetadataInEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-sub",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: "sub",
+      hikariPlayerEpisodeId: "abc123_v2",
+      thumbnail: "https://cdn.hikari.example/thumbs/x-10-sub-v2.webp",
+    });
+    // Omitir audio atualizando pelo ID preserva "sub"
+    await upsertEpisodeMetadataInEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-sub",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      hikariPlayerEpisodeId: "abc123_v3",
+    });
+    // Repetir UPSERT sem áudio atualiza somente a linha NULL
+    await upsertEpisodeMetadataInEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-null",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: null,
+      hikariPlayerEpisodeId: "null001",
+    });
+
+    // 5. Atualizar Dub NÃO modifica Sub nem NULL
+    await upsertEpisodeMetadataInEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-dub",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: "dub",
+      hikariPlayerEpisodeId: "xyz789_v2",
+    });
+
+    allRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-x"]);
+    assert.equal(allRows.length, 3);
+    map = byAudio();
+    assert.equal(map.get("sub")?.hikariPlayerEpisodeId, "abc123_v3");
+    assert.equal(map.get("sub")?.thumbnail, "https://cdn.hikari.example/thumbs/x-10-sub-v2.webp");
+    assert.equal(map.get("dub")?.hikariPlayerEpisodeId, "xyz789_v2");
+    assert.equal(map.get("dub")?.thumbnail, "https://cdn.hikari.example/thumbs/x-10-dub.webp");
+    assert.equal(map.get("")?.hikariPlayerEpisodeId, "null001");
+
+    // 8. Áudio inválido é rejeitado (HTTP 400)
     await assert.rejects(
       () =>
         upsertEpisodeMetadataInEpisodeDb(epSql, {
-          id: "ep-sub-1",
-          animeId: "anime-sub",
+          id: "ep-x-s1-e10-bad",
+          animeId: "anime-x",
           seasonNumber: 1,
-          number: 1,
+          number: 10,
+          audio: "jp" as unknown as "sub",
+          hikariPlayerEpisodeId: "bad_001",
+        }),
+      (err: unknown) =>
+        err instanceof EpisodeMetadataConflictError &&
+        err.code === "INVALID_AUDIO" &&
+        err.status === 400,
+    );
+
+    // Tentar converter ID de sub em dub continua gerando conflito 409 sem sobrescrever
+    await assert.rejects(
+      () =>
+        upsertEpisodeMetadataInEpisodeDb(epSql, {
+          id: "ep-x-s1-e10-sub",
+          animeId: "anime-x",
+          seasonNumber: 1,
+          number: 10,
           audio: "dub",
           hikariPlayerEpisodeId: "hp_wrong",
         }),
@@ -311,31 +403,70 @@ describe("Migração para o novo Neon (HIKARI_EPISODE_DATABASE_URL)", () => {
         err instanceof EpisodeMetadataConflictError && err.code === "AUDIO_SLOT_CONFLICT",
     );
 
-    // Excluir informando audio: "dub" NÃO pode apagar o episódio "sub"
+    // Overlay autoritativo mantém Sub, Dub e NULL separados no mesmo slot
+    const overlaid = applyAuthoritativeEpisodeOverlay(
+      [
+        { id: "other-sub", animeId: "anime-x", seasonNumber: 1, number: 10, audio: "sub", hikariPlayerEpisodeId: null },
+        { id: "other-dub", animeId: "anime-x", seasonNumber: 1, number: 10, audio: "dub", hikariPlayerEpisodeId: null },
+        { id: "other-null", animeId: "anime-x", seasonNumber: 1, number: 10, audio: null, hikariPlayerEpisodeId: null },
+      ],
+      allRows,
+    );
+    assert.equal(overlaid[0].hikariPlayerEpisodeId, "abc123_v3");
+    assert.equal(overlaid[1].hikariPlayerEpisodeId, "xyz789_v2");
+    assert.equal(overlaid[2].hikariPlayerEpisodeId, "null001");
+
+    // 6. Excluir Sub informando audio: "dub" NÃO apaga Sub
     const wrongDel = await deleteEpisodeMetadataFromEpisodeDb(epSql, {
-      id: "ep-sub-1",
-      animeId: "anime-sub",
+      id: "ep-x-s1-e10-sub",
+      animeId: "anime-x",
       seasonNumber: 1,
-      number: 1,
+      number: 10,
       audio: "dub",
     });
     assert.equal(wrongDel, null);
 
-    // Excluir o Dub apaga apenas o Dub
-    const rightDel = await deleteEpisodeMetadataFromEpisodeDb(epSql, {
-      id: "ep-dub-1",
-      animeId: "anime-dub",
+    // Excluir Sub informando audio: "sub" apaga somente Sub (preserva Dub e NULL)
+    const delSub = await deleteEpisodeMetadataFromEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-sub",
+      animeId: "anime-x",
       seasonNumber: 1,
-      number: 1,
-      audio: "dub",
+      number: 10,
+      audio: "sub",
     });
-    assert.equal(rightDel?.id, "ep-dub-1");
+    assert.equal(delSub?.id, "ep-x-s1-e10-sub");
 
-    const subRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-sub"]);
-    const dubRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-dub"]);
-    assert.equal(subRows.length, 1);
-    assert.equal(subRows[0].hikariPlayerEpisodeId, "hp_sub_01");
-    assert.equal(dubRows.length, 0);
+    allRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-x"]);
+    assert.equal(allRows.length, 2);
+    map = byAudio();
+    assert.equal(map.has("sub"), false);
+    assert.equal(map.get("dub")?.hikariPlayerEpisodeId, "xyz789_v2");
+    assert.equal(map.get("")?.hikariPlayerEpisodeId, "null001");
+
+    // Excluir com audio: "sub" NÃO apaga registro NULL
+    const wrongSubOnNull = await deleteEpisodeMetadataFromEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-null",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: "sub",
+    });
+    assert.equal(wrongSubOnNull, null);
+
+    // Excluir com audio: null apaga somente o registro NULL
+    const delNull = await deleteEpisodeMetadataFromEpisodeDb(epSql, {
+      id: "ep-x-s1-e10-null",
+      animeId: "anime-x",
+      seasonNumber: 1,
+      number: 10,
+      audio: null,
+    });
+    assert.equal(delNull?.id, "ep-x-s1-e10-null");
+
+    allRows = await getEpisodesMetadataForAnimeFromEpisodeDb(epSql, ["anime-x"]);
+    assert.equal(allRows.length, 1);
+    assert.equal(allRows[0].id, "ep-x-s1-e10-dub");
+    assert.equal(allRows[0].hikariPlayerEpisodeId, "xyz789_v2");
   });
 
   it("6. Isolamento entre animes, temporadas e episódios", async () => {
