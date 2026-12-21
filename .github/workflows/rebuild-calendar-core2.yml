@@ -1,3 +1,4 @@
+
 name: HIKARI CORE 2 - Reconstruir Calendário
 
 on:
@@ -303,7 +304,7 @@ jobs:
         id: precheck
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
-          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
+          CORE2_EXPECTED_HOST: ${{ secrets.CORE2_EXPECTED_HOST }}
         shell: bash
         run: |
           set -euo pipefail
@@ -501,7 +502,7 @@ jobs:
           WORKFLOW_MODE: ${{ inputs.mode }}
           CONFIRM_APPLY: ${{ inputs.confirm_apply }}
           DATABASE_URL: ${{ secrets.DATABASE_URL_CORE_2 }}
-          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
+          CORE2_EXPECTED_HOST: ${{ secrets.CORE2_EXPECTED_HOST }}
           EXPECTED_TARGET_HASH: ${{ steps.precheck.outputs.expected_target_hash }}
           EXPECTED_HOST_HASH: ${{ steps.precheck.outputs.expected_host_hash }}
           EXPECTED_ENDPOINT_HASH: ${{ steps.precheck.outputs.expected_endpoint_hash }}
@@ -577,7 +578,7 @@ jobs:
       - name: Pós-verificação somente leitura do CORE 2
         env:
           DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
-          CORE2_EXPECTED_HOST: ${{ vars.CORE2_EXPECTED_HOST }}
+          CORE2_EXPECTED_HOST: ${{ secrets.CORE2_EXPECTED_HOST }}
           OTHER_MARKERS_B64: ${{ steps.precheck.outputs.other_markers_b64 }}
           EXPECTED_TARGET_HASH: ${{ steps.precheck.outputs.expected_target_hash }}
           EXPECTED_HOST_HASH: ${{ steps.precheck.outputs.expected_host_hash }}
