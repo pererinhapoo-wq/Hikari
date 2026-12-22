@@ -148,6 +148,7 @@ export const ADMIN_REQUIRED_TABLES = [
   "catalog_anime_id_alias",
   "anime_alias",
   "admin_settings",
+  "catalog_anime_recent_badges",
 ];
 
 export const ADMIN_REQUIRED_COLUMNS = {
@@ -249,6 +250,7 @@ export const ADMIN_REQUIRED_COLUMNS = {
   ],
   anime_alias: ["anime_id", "alias", "alias_norm"],
   admin_settings: ["key", "value", "createdAt", "updatedAt"],
+  catalog_anime_recent_badges: ["key", "value", "createdAt", "updatedAt"],
 };
 
 export const ADMIN_REQUIRED_INDEXES = [

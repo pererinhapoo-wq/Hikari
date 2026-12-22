@@ -288,15 +288,21 @@ export async function loadAnimeRecentBadgesFromDb(ids: {
   return findAnimeRecentBadgesInLookup(lookup, ids);
 }
 
-export async function saveAnimeRecentBadgesToDb(input: {
-  animeId: string;
-  anilistId?: number | null;
-  malId?: number | null;
-  kitsuId?: number | null;
-  badges: Partial<AnimeRecentBadges>;
-  previousAliasId?: string | null;
-}): Promise<AnimeRecentBadges> {
-  const sql = await getHikariAdminSql();
+export async function saveAnimeRecentBadgesToDb(
+  input: {
+    animeId: string;
+    anilistId?: number | null;
+    malId?: number | null;
+    kitsuId?: number | null;
+    badges: Partial<AnimeRecentBadges>;
+    previousAliasId?: string | null;
+  },
+  options?: {
+    sqlOverride?: Sql;
+    skipCacheInvalidation?: boolean;
+  },
+): Promise<AnimeRecentBadges> {
+  const sql = options?.sqlOverride ?? (await getHikariAdminSql());
   const normalized = normalizeAnimeRecentBadges(input.badges);
   const cleanId = input.animeId.trim();
   const key = buildAnimeRecentBadgesKey(cleanId);
@@ -325,19 +331,34 @@ export async function saveAnimeRecentBadgesToDb(input: {
     await writeBadgeTombstone(sql, prevId);
   }
 
-  invalidateAnimeRecentBadgesCache();
+  if (!options?.skipCacheInvalidation) {
+    invalidateAnimeRecentBadgesCache();
+  }
   return normalized;
 }
 
 export async function deleteAnimeRecentBadgesFromDb(
   animeId: string,
+  options?: {
+    sqlOverride?: Sql;
+    skipCacheInvalidation?: boolean;
+  },
 ): Promise<void> {
   const cleanId = animeId?.trim();
   if (!cleanId) return;
+  if (options?.sqlOverride) {
+    await writeBadgeTombstone(options.sqlOverride, cleanId);
+    if (!options.skipCacheInvalidation) {
+      invalidateAnimeRecentBadgesCache();
+    }
+    return;
+  }
   try {
     const sql = await getHikariAdminSql();
     await writeBadgeTombstone(sql, cleanId);
-    invalidateAnimeRecentBadgesCache();
+    if (!options?.skipCacheInvalidation) {
+      invalidateAnimeRecentBadgesCache();
+    }
   } catch (err) {
     console.warn("[catalog-badges] Falha ao gravar tombstone de selos no HIKARI ADMIN:", err);
   }

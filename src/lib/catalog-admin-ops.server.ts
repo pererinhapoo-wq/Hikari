@@ -19,7 +19,11 @@ import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server
 import { invalidateSitemapCacheAsync } from "@/lib/seo";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveCatalogAnimeMediaWrite } from "@/lib/types";
-import { deleteAnimeRecentBadgesFromDb } from "@/lib/catalog-badges";
+import {
+  deleteAnimeRecentBadgesFromDb,
+  invalidateAnimeRecentBadgesCache,
+  saveAnimeRecentBadgesToDb,
+} from "@/lib/catalog-badges";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import type { RedisEvalClient } from "@/lib/redis";
@@ -669,6 +673,47 @@ export async function executeAdminUpsertCatalogAnime(
       });
     }
 
+    const shouldUpdateBadges =
+      data.badgesExplicitlyEdited === true && data.recentBadges !== undefined;
+    if (shouldUpdateBadges) {
+      if (data.recentBadges === null) {
+        await deleteAnimeRecentBadgesFromDb(canonicalSavedId, {
+          sqlOverride: tx,
+          skipCacheInvalidation: true,
+        });
+        for (const oldId of oldIdsList) {
+          await deleteAnimeRecentBadgesFromDb(oldId, {
+            sqlOverride: tx,
+            skipCacheInvalidation: true,
+          });
+        }
+      } else {
+        const previousAliasId = oldIdsList[0] ?? null;
+        await saveAnimeRecentBadgesToDb(
+          {
+            animeId: canonicalSavedId,
+            anilistId: savedRow?.anilistId ?? resolvedAnilistId ?? null,
+            malId: savedRow?.malId ?? resolvedMalId ?? null,
+            kitsuId: savedRow?.kitsuId ?? resolvedKitsuId ?? null,
+            badges: data.recentBadges,
+            previousAliasId,
+          },
+          {
+            sqlOverride: tx,
+            skipCacheInvalidation: true,
+          },
+        );
+        for (const oldId of oldIdsList) {
+          if (oldId !== previousAliasId && oldId !== canonicalSavedId) {
+            await deleteAnimeRecentBadgesFromDb(oldId, {
+              sqlOverride: tx,
+              skipCacheInvalidation: true,
+            });
+          }
+        }
+      }
+    }
+
     // Favorites, tracking, and custom-list items remain CORE-owned; PROFILE stores
     // profile metadata only. Do not reconcile user references in this ADMIN transaction.
     const allKnownAliases = await getAllAliasIdsForCanonical(tx, canonicalSavedId);
@@ -681,6 +726,7 @@ export async function executeAdminUpsertCatalogAnime(
       previousRow,
       allKnownAliases,
       oldIdsList,
+      badgesUpdated: shouldUpdateBadges,
     };
   });
 
@@ -692,7 +738,12 @@ export async function executeAdminUpsertCatalogAnime(
     previousRow,
     allKnownAliases,
     oldIdsList,
+    badgesUpdated,
   } = txResult;
+
+  if (badgesUpdated) {
+    invalidateAnimeRecentBadgesCache();
+  }
 
   const invalidationExtraIds: Array<string | number | null | undefined> = [
     data.id !== canonicalSavedId ? data.id : null,
@@ -954,14 +1005,8 @@ export async function executeAdminArchiveCatalogAnime(
 
     // Preservar temporadas, episódios e episode_sources durante o arquivamento lógico
     // para que IDs originais, URLs e estado published sobrevivam intactos à reativação.
-    await tx.query(
-      `DELETE FROM "catalog_airing_schedule" WHERE "animeId" = $1;`,
-      [target.id],
-    );
-    await tx.query(
-      `DELETE FROM "catalog_weekly_recurrence" WHERE "animeId" = $1;`,
-      [target.id],
-    );
+    // Tabelas de calendário (catalog_airing_schedule / catalog_weekly_recurrence) não
+    // pertencem ao schema isolado HIKARI ADMIN e não são manipuladas nesta transação.
 
     return {
       found: true,

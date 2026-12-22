@@ -130,7 +130,7 @@ test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hik
   assert.deepEqual(ok.comparedGuards, ISOLATED_ADMIN_GUARD_VARS);
 });
 
-test("migrations/admin/ cria exatamente as 7 tabelas, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
+test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
   const pg = new PGlite({ extensions: { pg_trgm } });
   await pg.waitReady;
   try {
@@ -150,6 +150,7 @@ test("migrations/admin/ cria exatamente as 7 tabelas, extensão pg_trgm, trigger
       "0002_catalog_season_and_episode.sql",
       "0003_episode_sources.sql",
       "0004_aliases_and_admin_settings.sql",
+      "0005_catalog_anime_recent_badges.sql",
     ]);
 
     const applyFirst = await runBootstrapAdminDb({
@@ -169,9 +170,10 @@ test("migrations/admin/ cria exatamente as 7 tabelas, extensão pg_trgm, trigger
       "0002_catalog_season_and_episode.sql",
       "0003_episode_sources.sql",
       "0004_aliases_and_admin_settings.sql",
+      "0005_catalog_anime_recent_badges.sql",
     ]);
 
-    // Apenas as 7 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
+    // Apenas as 8 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
     const tablesRes = await pg.query(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;`,
     );
@@ -181,7 +183,7 @@ test("migrations/admin/ cria exatamente as 7 tabelas, extensão pg_trgm, trigger
       [...ADMIN_REQUIRED_TABLES, ADMIN_MIGRATIONS_TABLE].sort(),
     );
 
-    // Conferir todas as colunas exigidas em cada uma das 7 tabelas
+    // Conferir todas as colunas exigidas em cada uma das 8 tabelas
     for (const [table, expectedCols] of Object.entries(ADMIN_REQUIRED_COLUMNS)) {
       const colRes = await pg.query(
         `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1;`,
