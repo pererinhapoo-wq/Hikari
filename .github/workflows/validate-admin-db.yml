@@ -1,0 +1,220 @@
+name: HIKARI ADMIN - Validação de Schema (Etapa 1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de execução: "check" (padrão, somente leitura) ou "apply" (aplica as 4 migrations isoladas no HIKARI ADMIN)'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - apply
+      confirm_apply:
+        description: 'Primeira confirmação obrigatória para apply: digite exatamente "true" (ignorado no modo check)'
+        type: string
+        required: false
+        default: ""
+      confirm_target:
+        description: 'Segunda confirmação obrigatória para apply: digite exatamente "HIKARI_ADMIN_DATABASE_URL" (ignorado no modo check)'
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-admin-db-validate
+  cancel-in-progress: false
+
+jobs:
+  validate-and-test:
+    name: Validar parâmetros e testes isolados do HIKARI ADMIN
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validar modo e dupla confirmação
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "check" && "$WORKFLOW_MODE" != "apply" ]]; then
+            echo "::error::Modo inválido. Permitidos: check ou apply."
+            exit 1
+          fi
+
+          if [[ "$WORKFLOW_MODE" == "apply" ]]; then
+            if [[ "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+              echo "::error::Aplicação abortada antes de qualquer escrita: mode=apply exige confirm_apply=true e confirm_target=HIKARI_ADMIN_DATABASE_URL."
+              exit 1
+            fi
+          elif [[ -n "$CONFIRM_APPLY" || -n "$CONFIRM_TARGET" ]]; then
+            echo "::notice::Modo check selecionado: confirmações de apply serão ignoradas (execução somente leitura)."
+          fi
+
+          echo "::notice::Parâmetros validados para o modo: $WORKFLOW_MODE"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar testes do schema e módulo HIKARI ADMIN
+        run: |
+          node --test scripts/bootstrap-admin-db.test.mjs
+          npx tsx --test src/lib/admin-db.test.ts
+
+  check:
+    name: Verificar HIKARI ADMIN (somente leitura)
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Verificar HIKARI ADMIN e isolamento de destino
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_ADMIN_DATABASE_URL ausente."
+            exit 1
+          fi
+
+          echo "::notice::Secret HIKARI_ADMIN_DATABASE_URL configurado (valor mascarado)."
+          node scripts/bootstrap-admin-db.mjs --check
+
+  apply:
+    name: Aplicar 4 migrations isoladas no HIKARI ADMIN
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'apply' && inputs.confirm_apply == 'true' && inputs.confirm_target == 'HIKARI_ADMIN_DATABASE_URL'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Revalidar dupla confirmação antes de acessar secrets
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Pré-verificação somente leitura e isolamento de destino
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_ADMIN_DATABASE_URL ausente."
+            exit 1
+          fi
+
+          echo "::notice::Secret HIKARI_ADMIN_DATABASE_URL configurado (valor mascarado)."
+          node scripts/bootstrap-admin-db.mjs --check
+
+      - name: Aplicar migrations pendentes em migrations/admin/
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_ADMIN_DATABASE_URL ausente."
+            exit 1
+          fi
+
+          node scripts/bootstrap-admin-db.mjs --apply --confirm-target=HIKARI_ADMIN_DATABASE_URL
+
+      - name: Pós-verificação somente leitura
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_ADMIN_DATABASE_URL ausente."
+            exit 1
+          fi
+
+          node scripts/bootstrap-admin-db.mjs --check

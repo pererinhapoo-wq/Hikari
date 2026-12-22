@@ -48,3 +48,5 @@ export function pendingMigrations(paths, applied) {
 export const CORE2_MIGRATIONS_DIR = "migrations/core2";
 export const CORE2_MIGRATIONS_TABLE = "_core2_migrations";
 
+export const ADMIN_MIGRATIONS_DIR = "migrations/admin";
+export const ADMIN_MIGRATIONS_TABLE = "_admin_migrations";
