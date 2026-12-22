@@ -13,16 +13,18 @@
  *
  * Tri-mode:
  *   - Deployed: the deployer injects a per-app `GROK_AUTH_*` + `BETTER_AUTH_URL`
- *     + `DATABASE_URL`, so real federated auth is persisted in Postgres.
+ *     + `DATABASE_URL_CORE_2`, so real federated auth is persisted in the
+ *     isolated HIKARI CORE 2 database. It never falls back to `DATABASE_URL`.
  *   - Sandbox live preview: no injection -> falls back to the shared **preview
  *     client** (`./preview`) and derives the preview's `https://*.grok-sandbox.com`
  *     origin from the request, so real sign-in works (no demo users). Sessions
- *     and identities persist in the embedded PGLite DB (same DB as app data);
- *     the process restart wipes both. Live-preview iframe clients use a bearer
- *     token (partitioned cookies) — see `client.ts`.
+ *     and identities persist in the embedded PGLite DB; the process restart
+ *     wipes them. Live-preview iframe clients use a bearer token (partitioned
+ *     cookies) — see `client.ts`.
  *   - Off (`VITE_AUTH_ENABLED=false`, the shipped default): no providers;
  *     `requireUserId` resolves a dev user with no database configured, and
- *     throws fail-closed once `DATABASE_URL` is set (see `verify.server.ts`).
+ *     throws fail-closed when a real database is configured (see
+ *     `verify.server.ts`).
  *
  * NEVER import this from client code — it pulls in `pg` + the preview secret +
  * server-only Better Auth internals. The client uses `@/lib/auth/client`;
@@ -34,13 +36,14 @@ import { bearer, genericOAuth } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { getCookie } from "@tanstack/react-start/server";
 import { randomBytes } from "node:crypto";
-import { Pool } from "pg";
-import { ensureDbReady, getPglite } from "../db";
-import { resolveCore2AuthDatabaseUrl } from "../core2-db";
+import { ensureDbReady } from "../db";
+import {
+  getAuthDatabase,
+  resolveAuthDatabaseBackend,
+} from "./database.server";
 import { emailAndPasswordEnabled } from "./email-password";
 import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
 import { GROK_PROVIDERS } from "./providers";
-import { pgliteDialect } from "./pglite-dialect";
 import {
   isTurnstileProductionRuntime,
   resolveTurnstilePlugin,
@@ -55,7 +58,7 @@ import {
 
 // Kick (and share) PGLite/legacy DB bootstrap only when Better Auth is not
 // explicitly bound to isolated HIKARI CORE 2.
-if (!resolveCore2AuthDatabaseUrl()) {
+if (resolveAuthDatabaseBackend().source === "pglite") {
   void ensureDbReady();
 }
 
@@ -199,9 +202,6 @@ const trustedOrigins: string[] = [
   ...LOCAL_DEV_ORIGINS,
 ];
 
-const core2AuthDatabaseUrl = resolveCore2AuthDatabaseUrl();
-const databaseUrl = core2AuthDatabaseUrl ?? env("DATABASE_URL");
-
 // Static broker OAuth endpoints (skip OIDC discovery on every sign-in / callback).
 // Discovery would cost an extra network hop to the broker before the popup can
 // even redirect to Google/X — the live-preview popup felt stuck on the app for
@@ -211,22 +211,9 @@ const grokAuthorizationUrl = `${issuerBase}/api/auth/oauth2/authorize`;
 const grokTokenUrl = `${issuerBase}/api/auth/oauth2/token`;
 const grokUserInfoUrl = `${issuerBase}/api/auth/oauth2/userinfo`;
 
-// Real Postgres when `DATABASE_URL` is set (deployed apps), else the app's
-// embedded PGLite (preview) via a Kysely dialect — so Better Auth persists to the
-// SAME DB as app data, including email/password users. Both use the Better Auth
-// schema from `migrations/auth/0001_auth.sql`, copied into `migrations/` when
-// the app turns sign-in on.
-const database = databaseUrl
-  ? new Pool({
-      connectionString: databaseUrl,
-      max: 2,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-    })
-  : {
-      dialect: pgliteDialect(() => getPglite()),
-      type: "postgres" as const,
-    };
+// Production auth uses its dedicated CORE 2 pool. In local development the
+// Kysely dialect reuses the same PGLite instance as getSql().
+const database = getAuthDatabase();
 
 /** Session token cookie name — also read by the live-preview popup completion page. */
 export const SESSION_TOKEN_COOKIE = "__Host-grok-auth.session_token";
@@ -254,7 +241,7 @@ const isDeployed =
   isProductionRuntime ||
   Boolean(env("VERCEL")) ||
   Boolean(env("DATABASE_URL")) ||
-  Boolean(core2AuthDatabaseUrl);
+  Boolean(env("DATABASE_URL_CORE_2"));
 
 const betterAuthSecret = env("BETTER_AUTH_SECRET");
 

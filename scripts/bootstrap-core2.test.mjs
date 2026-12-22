@@ -1,12 +1,28 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   parseBootstrapCore2Args,
+  resolveCore2PathWithinRoot,
+  resolveCore2MigrationPath,
+  validateOfficialMigrationRoot,
+  resolveCore2MigrationPlan,
   validateCore2TargetEnv,
   runBootstrapCore2,
+  CORE2_MIGRATION_MANIFEST,
 } from "./bootstrap-core2.mjs";
 import { CORE2_MIGRATIONS_TABLE } from "./migration-plan.mjs";
 
@@ -44,9 +60,124 @@ function createPgClientAdapter(pglite) {
   };
 }
 
+function createSimulatedClient({
+  appliedMigrations = Object.keys(CORE2_MIGRATION_MANIFEST),
+} = {}) {
+  const queries = [];
+  const migrationSqlAttempts = [];
+  const tables = appliedMigrations.length
+    ? [
+        CORE2_MIGRATIONS_TABLE,
+        "user",
+        "session",
+        "account",
+        "verification",
+        "catalog_airing_schedule",
+        "catalog_weekly_recurrence",
+        "admin_settings",
+        "catalog_episode",
+      ]
+    : [CORE2_MIGRATIONS_TABLE];
+  const normalizeQuery = (query) => query.trim().replace(/\s+/g, " ").toLowerCase();
+  const allowedQueries = new Set([
+    normalizeQuery(
+      "SELECT current_database() AS db, pg_is_in_recovery() AS in_recovery",
+    ),
+    normalizeQuery("SELECT pg_try_advisory_lock($1::bigint) AS acquired"),
+    normalizeQuery("SELECT pg_advisory_unlock($1::bigint)"),
+    normalizeQuery("BEGIN"),
+    normalizeQuery("ROLLBACK"),
+    normalizeQuery(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+        AND table_type = 'BASE TABLE'
+        AND table_name = ANY($1::text[])
+      ORDER BY table_name
+    `),
+    normalizeQuery(
+      `SELECT name FROM public."${CORE2_MIGRATIONS_TABLE}" ORDER BY name`,
+    ),
+    normalizeQuery(`
+      CREATE TABLE IF NOT EXISTS public."${CORE2_MIGRATIONS_TABLE}" (
+        "name" text PRIMARY KEY,
+        "applied_at" timestamptz NOT NULL DEFAULT now()
+      )
+    `),
+    ...tables
+      .filter((table) => table !== CORE2_MIGRATIONS_TABLE)
+      .map((table) =>
+        normalizeQuery(
+          `SELECT count(*)::bigint AS total FROM public."${table}"`,
+        ),
+      ),
+  ]);
+  return {
+    queries,
+    migrationSqlAttempts,
+    migrationSqlExecuted: false,
+    async query(text) {
+      const normalized = text.trim();
+      queries.push(normalized);
+      if (!allowedQueries.has(normalizeQuery(text))) {
+        migrationSqlAttempts.push(text);
+        throw new Error(
+          `Migration SQL is forbidden in the simulated client: ${normalized}`,
+        );
+      }
+      if (/^SELECT current_database\(\)/i.test(normalized)) {
+        return { rows: [{ db: "simulated-core2", in_recovery: false }] };
+      }
+      if (/^SELECT pg_try_advisory_lock/i.test(normalized)) {
+        return { rows: [{ acquired: true }] };
+      }
+      if (/^SELECT pg_advisory_unlock/i.test(normalized)) {
+        return { rows: [{ pg_advisory_unlock: true }] };
+      }
+      if (normalized === "BEGIN" || normalized === "ROLLBACK") {
+        return { rows: [] };
+      }
+      if (normalized.includes("information_schema.tables")) {
+        return { rows: tables.map((table_name) => ({ table_name })) };
+      }
+      if (/^SELECT count\(\*\)::bigint AS total FROM public\./i.test(normalized)) {
+        return { rows: [{ total: "0" }] };
+      }
+      if (
+        normalized ===
+        `SELECT name FROM public."${CORE2_MIGRATIONS_TABLE}" ORDER BY name`
+      ) {
+        return { rows: appliedMigrations.map((name) => ({ name })) };
+      }
+      if (
+        normalized.startsWith(
+          `CREATE TABLE IF NOT EXISTS public."${CORE2_MIGRATIONS_TABLE}"`,
+        )
+      ) {
+        return { rows: [] };
+      }
+      throw new Error(`Unexpected query in simulated client: ${normalized}`);
+    },
+  };
+}
+
 const noopLogger = { log() {}, warn() {}, error() {} };
 
-test("parseBootstrapCore2Args enforces explicit confirmation for --apply", () => {
+test("simulated client explicitly rejects migration SQL", async () => {
+  const client = createSimulatedClient();
+  for (const sql of [
+    'CREATE TABLE "user" ("id" text PRIMARY KEY)',
+    'ALTER TABLE "user" ADD COLUMN "active" boolean',
+    'INSERT INTO "user" ("id") VALUES (\'u1\')',
+    'UPDATE "user" SET "name" = \'changed\'',
+    'DELETE FROM "user"',
+    "SELECT 1;",
+  ]) {
+    await assert.rejects(client.query(sql), /Migration SQL is forbidden/);
+  }
+});
+
+test("parseBootstrapCore2Args selects only authorized CORE 2 migrations", () => {
   assert.throws(
     () => parseBootstrapCore2Args(["--apply"]),
     /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
@@ -68,9 +199,224 @@ test("parseBootstrapCore2Args enforces explicit confirmation for --apply", () =>
     /Argumento desconhecido/,
   );
   assert.equal(parseBootstrapCore2Args(["--check"]).mode, "check");
+  const initialMigrations = [
+    "0001_auth.sql",
+    "0002_calendar_schedule.sql",
+    "0003_recent_episodes_minimal.sql",
+  ];
+  assert.deepEqual(parseBootstrapCore2Args(["--check"]).migrations, initialMigrations);
+  assert.deepEqual(
+    parseBootstrapCore2Args(["--check", `--migrations=${initialMigrations.join(",")}`])
+      .migrations,
+    initialMigrations,
+  );
+  assert.deepEqual(
+    parseBootstrapCore2Args(["--check", "--migrations", initialMigrations.join(",")])
+      .migrations,
+    initialMigrations,
+  );
   assert.equal(
     parseBootstrapCore2Args(["--apply", "--confirm-target=DATABASE_URL_CORE_2"]).mode,
     "apply",
+  );
+});
+
+test("parseBootstrapCore2Args rejects unapproved, path-based, and duplicate migrations", () => {
+  for (const name of [
+    "0002_profile.sql",
+    "0003_comments.sql",
+    "0008_user_follow.sql",
+    "0019_catalog_entities.sql",
+    "0034_episode_sources.sql",
+    "migrations/0001_auth.sql",
+    "../0001_auth.sql",
+    "/tmp/0001_auth.sql",
+  ]) {
+    assert.throws(
+      () => parseBootstrapCore2Args(["--check", `--migrations=${name}`]),
+      /fora da allowlist/,
+    );
+  }
+
+  assert.throws(
+    () => parseBootstrapCore2Args(["--check", "--migrations=0001_auth.sql,0001_auth.sql"]),
+    /nomes duplicados/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--check", "--migrations="]),
+    /Valor ausente para --migrations/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--check", "--migrations-dir", "/tmp/alternate-migrations"]),
+    /Argumento desconhecido: --migrations-dir/,
+  );
+  assert.throws(
+    () =>
+      parseBootstrapCore2Args([
+        "--check",
+        "--migrations=0001_auth.sql",
+        "--migrations=0001_auth.sql",
+      ]),
+    /apenas uma vez/,
+  );
+});
+
+test("migration paths are restricted to official, existing regular files", async () => {
+  const officialFile = await resolveCore2MigrationPath("0001_auth.sql");
+  const expectedOfficialFile = await realpath(
+    fileURLToPath(new URL("../migrations/0001_auth.sql", import.meta.url)),
+  );
+  assert.equal(officialFile, expectedOfficialFile);
+
+  await assert.rejects(
+    resolveCore2MigrationPath("../0001_auth.sql"),
+    /fora da allowlist/,
+  );
+
+  const testRoot = await mkdtemp(join(tmpdir(), "core2-bootstrap-paths-"));
+  try {
+    const authorizedRoot = join(testRoot, "migrations");
+    const alternateRoot = join(testRoot, "alternate");
+    await mkdir(authorizedRoot);
+    await mkdir(alternateRoot);
+    const alternateFile = join(alternateRoot, "0001_auth.sql");
+    await writeFile(alternateFile, "SELECT 1;");
+
+    await assert.rejects(
+      resolveCore2PathWithinRoot(authorizedRoot, alternateFile),
+      /fora da raiz autorizada/,
+    );
+
+    const externalLink = join(authorizedRoot, "linked.sql");
+    await symlink(alternateFile, externalLink);
+    await assert.rejects(
+      resolveCore2PathWithinRoot(authorizedRoot, externalLink),
+      /fora da raiz autorizada/,
+    );
+
+    await assert.rejects(
+      resolveCore2PathWithinRoot(authorizedRoot, join(authorizedRoot, "missing.sql")),
+      /inexistente ou inválido/,
+    );
+    await assert.rejects(
+      resolveCore2PathWithinRoot(authorizedRoot, authorizedRoot),
+      /não é um arquivo regular/,
+    );
+    await assert.rejects(
+      resolveCore2PathWithinRoot(
+        authorizedRoot,
+        `${authorizedRoot}/../alternate/0001_auth.sql`,
+      ),
+      /Traversal de caminho/,
+    );
+  } finally {
+    await rm(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("official migration root rejects an external directory symlink", async () => {
+  const testRoot = await mkdtemp(join(tmpdir(), "core2-bootstrap-root-"));
+  try {
+    const repoRoot = join(testRoot, "repository");
+    const externalMigrations = join(testRoot, "external-migrations");
+    await mkdir(repoRoot);
+    await mkdir(externalMigrations);
+    const migrationLink = join(repoRoot, "migrations");
+    await symlink(externalMigrations, migrationLink, "dir");
+
+    await assert.rejects(
+      validateOfficialMigrationRoot(repoRoot, migrationLink),
+      /não corresponde ao diretório oficial/,
+    );
+  } finally {
+    await rm(testRoot, { recursive: true, force: true });
+  }
+});
+
+test("migration plan topologically orders selected migrations and checks dependencies", () => {
+  const manifest = {
+    "0001_base.sql": { dependencies: [] },
+    "0002_calendar.sql": { dependencies: ["0001_base.sql"] },
+  };
+  const availableMigrationNames = Object.keys(manifest);
+
+  const ordered = resolveCore2MigrationPlan({
+    requestedMigrations: ["0002_calendar.sql", "0001_base.sql"],
+    availableMigrationNames,
+    manifest,
+  });
+  assert.deepEqual(ordered.selectedMigrations, [
+    "0001_base.sql",
+    "0002_calendar.sql",
+  ]);
+  assert.deepEqual(ordered.pendingMigrations.map((m) => m.name), [
+    "0001_base.sql",
+    "0002_calendar.sql",
+  ]);
+
+  const alreadyAppliedDependency = resolveCore2MigrationPlan({
+    requestedMigrations: ["0002_calendar.sql"],
+    availableMigrationNames,
+    appliedMigrationNames: ["0001_base.sql"],
+    manifest,
+  });
+  assert.deepEqual(
+    alreadyAppliedDependency.pendingMigrations.map((m) => m.name),
+    ["0002_calendar.sql"],
+  );
+});
+
+test("migration plan rejects missing, unknown, unauthorized, and cyclic dependencies", () => {
+  const manifest = {
+    "0001_base.sql": { dependencies: [] },
+    "0002_calendar.sql": { dependencies: ["0001_base.sql"] },
+  };
+  const availableMigrationNames = Object.keys(manifest);
+
+  assert.throws(
+    () =>
+      resolveCore2MigrationPlan({
+        requestedMigrations: ["0002_calendar.sql"],
+        availableMigrationNames,
+        manifest,
+      }),
+    /não aplicada nem selecionada/,
+  );
+
+  assert.throws(
+    () =>
+      resolveCore2MigrationPlan({
+        requestedMigrations: ["0001_base.sql"],
+        availableMigrationNames,
+        manifest: {
+          "0001_base.sql": { dependencies: ["0009_unapproved.sql"] },
+        },
+        appliedMigrationNames: ["0009_unapproved.sql"],
+      }),
+    /desconhecida ou não autorizada/,
+  );
+
+  assert.throws(
+    () =>
+      resolveCore2MigrationPlan({
+        requestedMigrations: ["0001_base.sql", "0002_calendar.sql"],
+        availableMigrationNames,
+        manifest: {
+          "0001_base.sql": { dependencies: ["0002_calendar.sql"] },
+          "0002_calendar.sql": { dependencies: ["0001_base.sql"] },
+        },
+      }),
+    /Dependência cíclica/,
+  );
+
+  assert.throws(
+    () =>
+      resolveCore2MigrationPlan({
+        requestedMigrations: ["0003_unknown.sql"],
+        availableMigrationNames: ["0003_unknown.sql"],
+        manifest,
+      }),
+    /fora da allowlist/,
   );
 });
 
@@ -174,87 +520,87 @@ test("default bootstrap applies only selective migrations/core2 without catalog_
   }
 });
 
-test("legacy --migrations-dir skips seed and guards destructive 0023/0038 migrations", async () => {
-  const pg = new PGlite({ extensions: { pg_trgm } });
-  await pg.waitReady;
-  try {
-    const client = createPgClientAdapter(pg);
+test("check and apply use the same selection without executing migration SQL", async () => {
+  const checkClient = createSimulatedClient();
+  const check = await runBootstrapCore2({
+    argv: ["--check"],
+    clientOverride: checkClient,
+    logger: noopLogger,
+  });
 
-    await pg.exec(`
-      CREATE TABLE "notification" (
-        "id" text PRIMARY KEY,
-        "userId" text NOT NULL,
-        "actorId" text,
-        "type" text NOT NULL,
-        "commentId" text,
-        "read" boolean NOT NULL DEFAULT false,
-        "createdAt" timestamptz NOT NULL DEFAULT now()
-      );
-      INSERT INTO "notification" ("id", "userId", "actorId", "type") VALUES ('n1', 'u1', 'u2', 'new_follower');
-      CREATE TABLE "episode_sources" (
-        "id" text PRIMARY KEY,
-        "episode_id" text NOT NULL,
-        "provider" text NOT NULL,
-        "page_url" text,
-        "direct_url" text,
-        "priority" int NOT NULL DEFAULT 1,
-        "created_at" timestamptz NOT NULL DEFAULT now()
-      );
-      INSERT INTO "episode_sources" ("id", "episode_id", "provider", "page_url")
-      VALUES ('s1', 'e1', 'custom', 'https://example.com/ep1');
-      CREATE TABLE "catalog_episode" (
-        "id" text PRIMARY KEY,
-        "videoUrl" text
-      );
-      INSERT INTO "catalog_episode" ("id", "videoUrl") VALUES ('e1', 'https://example.com/video.mp4');
-      CREATE TABLE "${CORE2_MIGRATIONS_TABLE}" ("name" text PRIMARY KEY, "applied_at" timestamptz NOT NULL DEFAULT now());
-    `);
+  const applyClient = createSimulatedClient();
+  const apply = await runBootstrapCore2({
+    argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
+    clientOverride: applyClient,
+    logger: noopLogger,
+  });
 
-    const files = (await readdir("migrations"))
-      .filter(
-        (f) =>
-          f.endsWith(".sql") &&
-          f !== "0023_notification_dedup_key.sql" &&
-          f !== "0025_seed_pererinha.sql" &&
-          f !== "0038_episode_sources_durable.sql",
-      )
-      .sort();
-    for (const name of files) {
-      await pg.query(
-        `INSERT INTO "${CORE2_MIGRATIONS_TABLE}" ("name") VALUES ($1)`,
-        [name],
-      );
-    }
+  assert.deepEqual(
+    check.selectedMigrations,
+    Object.keys(CORE2_MIGRATION_MANIFEST),
+  );
+  assert.deepEqual(apply.selectedMigrations, check.selectedMigrations);
+  assert.deepEqual(apply.pendingMigrations, check.pendingMigrations);
+  assert.deepEqual(apply.appliedNow, []);
+  assert.ok(
+    ![...checkClient.queries, ...applyClient.queries].some((query) =>
+      query.includes("CREATE TABLE IF NOT EXISTS \"user\""),
+    ),
+  );
+});
 
-    const res = await runBootstrapCore2({
+test("pending auth migration is rejected by the simulated client without execution", async () => {
+  const client = createSimulatedClient({ appliedMigrations: [] });
+  const authMigrationSql = await readFile(
+    await resolveCore2MigrationPath("0001_auth.sql"),
+    "utf8",
+  );
+
+  await assert.rejects(
+    runBootstrapCore2({
+      argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
+      clientOverride: client,
+      logger: noopLogger,
+    }),
+    (error) => {
+      assert.match(
+        error.message,
+        /Falha ao aplicar migration 0001_auth\.sql: Migration SQL is forbidden/,
+      );
+      assert.doesNotMatch(error.message, /connection|conexão/i);
+      return true;
+    },
+  );
+
+  assert.deepEqual(client.migrationSqlAttempts, [authMigrationSql]);
+  assert.equal(client.migrationSqlExecuted, false);
+  assert.ok(client.queries.includes("BEGIN"));
+  assert.ok(client.queries.includes("ROLLBACK"));
+  assert.ok(!client.queries.includes("COMMIT"));
+});
+
+test("runBootstrapCore2 rejects unapproved migrations before issuing any database query", async () => {
+  const queries = [];
+  const client = {
+    async query(text) {
+      queries.push(text);
+      throw new Error("The simulated client should not be queried.");
+    },
+  };
+
+  await assert.rejects(
+    runBootstrapCore2({
       argv: [
         "--apply",
         "--confirm-target=DATABASE_URL_CORE_2",
-        "--migrations-dir",
-        "migrations",
+        "--migrations=0027_catalog_episodes.sql",
       ],
       clientOverride: client,
       logger: noopLogger,
-    });
-
-    assert.ok(res.skippedSeeds.includes("0025_seed_pererinha.sql"));
-    assert.ok(
-      res.skippedDueToExistingData.some(
-        (s) => s.migration === "0023_notification_dedup_key.sql",
-      ),
-    );
-    assert.ok(
-      res.skippedDueToExistingData.some(
-        (s) => s.migration === "0038_episode_sources_durable.sql",
-      ),
-    );
-    const notifCount = await pg.query(`SELECT count(*)::bigint AS total FROM "notification"`);
-    assert.equal(String(notifCount.rows[0].total), "1");
-    const epCount = await pg.query(`SELECT count(*)::bigint AS total FROM "episode_sources"`);
-    assert.equal(String(epCount.rows[0].total), "1");
-  } finally {
-    await pg.close();
-  }
+    }),
+    /fora da allowlist/,
+  );
+  assert.deepEqual(queries, []);
 });
 
 test("validate-core2.yml workflow enforces read-only default, double confirmation, and strict isolation", async () => {

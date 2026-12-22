@@ -15,15 +15,14 @@
  */
 
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import {
   CORE2_MIGRATIONS_DIR,
   CORE2_MIGRATIONS_TABLE,
-  pendingMigrations,
 } from "./migration-plan.mjs";
 
 export class Core2BootstrapError extends Error {
@@ -130,20 +129,16 @@ const DEFAULT_MIGRATIONS_DIR = join(ROOT_DIR, CORE2_MIGRATIONS_DIR);
 
 export const CORE2_BOOTSTRAP_LOCK_ID = "884192038479";
 
-/** Migrations de seed DML são ignoradas para nunca inventar usuários ou dados. */
-export const SKIPPED_SEED_MIGRATIONS = new Set(["0025_seed_pererinha.sql"]);
-
-/**
- * Migrations que executam DELETE/DROP em tabelas específicas: só são aplicadas
- * automaticamente se a tabela estiver ausente ou vazia (0 registros), evitando
- * qualquer remoção de dados existentes no CORE 2.
- */
-export const DESTRUCTIVE_DATA_GUARDS = {
-  "0015_drop_admin_banner_settings.sql": ["admin_banner_settings"],
-  "0023_notification_dedup_key.sql": ["notification"],
-  "0029_deduplicate_user_favorites.sql": ["user_favorite"],
-  "0038_episode_sources_durable.sql": ["episode_sources", "catalog_episode"],
-};
+export const CORE2_MIGRATION_MANIFEST = Object.freeze({
+  "0001_auth.sql": Object.freeze({ dependencies: Object.freeze([]) }),
+  "0002_calendar_schedule.sql": Object.freeze({ dependencies: Object.freeze([]) }),
+  "0003_recent_episodes_minimal.sql": Object.freeze({ dependencies: Object.freeze([]) }),
+});
+const CORE2_INITIAL_MIGRATIONS = Object.freeze([
+  "0001_auth.sql",
+  "0002_calendar_schedule.sql",
+  "0003_recent_episodes_minimal.sql",
+]);
 
 const ISOLATED_ENV_GUARD_VARS = [
   "DATABASE_URL",
@@ -176,7 +171,7 @@ function quoteIdent(ident) {
 export function parseBootstrapCore2Args(argv = []) {
   let mode = "check";
   let confirmTarget = null;
-  let migrationsDir = DEFAULT_MIGRATIONS_DIR;
+  let migrations = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -186,15 +181,37 @@ export function parseBootstrapCore2Args(argv = []) {
       mode = "apply";
     } else if (arg.startsWith("--confirm-target=")) {
       confirmTarget = arg.slice("--confirm-target=".length).trim();
-    } else if (arg === "--migrations-dir") {
-      const next = argv[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Core2BootstrapError("Valor ausente para --migrations-dir.");
+    } else if (arg === "--migrations" || arg.startsWith("--migrations=")) {
+      if (migrations !== null) {
+        throw new Core2BootstrapError("--migrations pode ser informado apenas uma vez.");
       }
-      migrationsDir = next;
-      i += 1;
+      let value = arg === "--migrations" ? argv[i + 1] : arg.slice("--migrations=".length);
+      if (arg === "--migrations") i += 1;
+      if (!value || value.startsWith("-")) {
+        throw new Core2BootstrapError("Valor ausente para --migrations.");
+      }
+      migrations = value.split(",").map((name) => name.trim());
     } else {
       throw new Core2BootstrapError(`Argumento desconhecido: ${arg}`);
+    }
+  }
+
+  migrations ??= [...CORE2_INITIAL_MIGRATIONS];
+  if (migrations.length === 0 || migrations.some((name) => !name)) {
+    throw new Core2BootstrapError("--migrations exige uma lista não vazia de migrations.");
+  }
+  if (new Set(migrations).size !== migrations.length) {
+    throw new Core2BootstrapError("--migrations não pode conter nomes duplicados.");
+  }
+  for (const name of migrations) {
+    if (
+      name.includes("/") ||
+      name.includes("\\") ||
+      !Object.hasOwn(CORE2_MIGRATION_MANIFEST, name)
+    ) {
+      throw new Core2BootstrapError(
+        `BLOQUEIO: migration fora da allowlist do CORE 2: ${name}`,
+      );
     }
   }
 
@@ -204,7 +221,179 @@ export function parseBootstrapCore2Args(argv = []) {
     );
   }
 
-  return { mode, confirmTarget, migrationsDir };
+  return { mode, confirmTarget, migrations };
+}
+
+function isPathWithin(rootPath, candidatePath) {
+  const relativePath = relative(rootPath, candidatePath);
+  return (
+    relativePath === "" ||
+    (relativePath !== ".." &&
+      !relativePath.startsWith(`..${sep}`) &&
+      !isAbsolute(relativePath))
+  );
+}
+
+export async function resolveCore2PathWithinRoot(rootPath, candidatePath) {
+  if (typeof rootPath !== "string" || typeof candidatePath !== "string") {
+    throw new Core2BootstrapError("Raiz ou caminho de migration inválido.");
+  }
+  if (candidatePath.split(/[\\/]+/).includes("..")) {
+    throw new Core2BootstrapError("Traversal de caminho de migration não permitido.");
+  }
+
+  let canonicalRoot;
+  let canonicalPath;
+  try {
+    canonicalRoot = await realpath(rootPath);
+    canonicalPath = await realpath(candidatePath);
+  } catch {
+    throw new Core2BootstrapError(
+      `Caminho de migration inexistente ou inválido: ${candidatePath}`,
+    );
+  }
+
+  const rootInfo = await stat(canonicalRoot);
+  if (!rootInfo.isDirectory()) {
+    throw new Core2BootstrapError("A raiz autorizada de migrations não é um diretório.");
+  }
+  if (!isPathWithin(canonicalRoot, canonicalPath)) {
+    throw new Core2BootstrapError(
+      `Caminho de migration fora da raiz autorizada: ${candidatePath}`,
+    );
+  }
+
+  const fileInfo = await stat(canonicalPath);
+  if (!fileInfo.isFile()) {
+    throw new Core2BootstrapError(
+      `O caminho de migration não é um arquivo regular: ${candidatePath}`,
+    );
+  }
+  return canonicalPath;
+}
+
+export async function validateOfficialMigrationRoot(repoRootPath, migrationsDirPath) {
+  let canonicalRepoRoot;
+  let canonicalMigrationsDir;
+  try {
+    canonicalRepoRoot = await realpath(repoRootPath);
+    canonicalMigrationsDir = await realpath(migrationsDirPath);
+  } catch {
+    throw new Core2BootstrapError(
+      "O diretório oficial de migrations do repositório não existe ou é inválido.",
+    );
+  }
+
+  const expectedMigrationsDir = resolve(canonicalRepoRoot, "migrations");
+  if (canonicalMigrationsDir !== expectedMigrationsDir) {
+    throw new Core2BootstrapError(
+      "O diretório migrations não corresponde ao diretório oficial do repositório.",
+    );
+  }
+  const directoryInfo = await stat(canonicalMigrationsDir);
+  if (!directoryInfo.isDirectory()) {
+    throw new Core2BootstrapError(
+      "O diretório oficial de migrations não é um diretório.",
+    );
+  }
+  return canonicalMigrationsDir;
+}
+
+async function resolveOfficialMigrationsDir() {
+  return validateOfficialMigrationRoot(ROOT_DIR, DEFAULT_MIGRATIONS_DIR);
+}
+
+export async function resolveCore2MigrationPath(name) {
+  if (
+    typeof name !== "string" ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    !Object.hasOwn(CORE2_MIGRATION_MANIFEST, name)
+  ) {
+    throw new Core2BootstrapError(
+      `BLOQUEIO: migration fora da allowlist do CORE 2: ${String(name)}`,
+    );
+  }
+  const root = await resolveOfficialMigrationsDir();
+  return resolveCore2PathWithinRoot(root, resolve(root, name));
+}
+
+export function resolveCore2MigrationPlan({
+  requestedMigrations,
+  availableMigrationNames,
+  appliedMigrationNames = [],
+  manifest = CORE2_MIGRATION_MANIFEST,
+} = {}) {
+  const manifestNames = new Set(Object.keys(manifest));
+  const requested = [...(requestedMigrations ?? [])];
+  const requestedSet = new Set(requested);
+  const available = new Set(availableMigrationNames ?? []);
+  const applied = new Set(appliedMigrationNames);
+
+  if (requested.length === 0) {
+    throw new Core2BootstrapError("A lista de migrations do CORE 2 está vazia.");
+  }
+  if (requestedSet.size !== requested.length) {
+    throw new Core2BootstrapError("A lista de migrations contém nomes duplicados.");
+  }
+
+  for (const name of requested) {
+    if (!manifestNames.has(name)) {
+      throw new Core2BootstrapError(
+        `BLOQUEIO: migration fora da allowlist do CORE 2: ${name}`,
+      );
+    }
+    if (!available.has(name)) {
+      throw new Core2BootstrapError(
+        `Migration autorizada não encontrada no diretório: ${name}`,
+      );
+    }
+  }
+
+  const visitState = new Map();
+  const orderedNames = [];
+  const visit = (name) => {
+    const state = visitState.get(name);
+    if (state === "visiting") {
+      throw new Core2BootstrapError(`Dependência cíclica detectada em ${name}.`);
+    }
+    if (state === "visited") return;
+
+    visitState.set(name, "visiting");
+    const dependencies = manifest[name]?.dependencies;
+    if (!Array.isArray(dependencies)) {
+      throw new Core2BootstrapError(
+        `Dependências inválidas no manifesto da migration ${name}.`,
+      );
+    }
+
+    for (const dependency of dependencies) {
+      if (!manifestNames.has(dependency)) {
+        throw new Core2BootstrapError(
+          `Dependência desconhecida ou não autorizada: ${name} requer ${dependency}.`,
+        );
+      }
+      if (!applied.has(dependency) && !requestedSet.has(dependency)) {
+        throw new Core2BootstrapError(
+          `Dependência não aplicada nem selecionada: ${name} requer ${dependency}.`,
+        );
+      }
+      if (requestedSet.has(dependency)) visit(dependency);
+    }
+
+    visitState.set(name, "visited");
+    orderedNames.push(name);
+  };
+
+  for (const name of requested) visit(name);
+
+  const selectedMigrations = [...new Set(orderedNames)];
+  return {
+    selectedMigrations,
+    pendingMigrations: selectedMigrations
+      .filter((name) => !applied.has(name))
+      .map((name) => ({ name, path: name })),
+  };
 }
 
 export function validateCore2TargetEnv(envObj = process.env) {
@@ -228,12 +417,18 @@ export function validateCore2TargetEnv(envObj = process.env) {
 }
 
 async function listPublicTables(client) {
+  const monitoredTables = [
+    CORE2_MIGRATIONS_TABLE,
+    ...Object.values(CORE2_REQUIRED_TABLE_GROUPS).flat(),
+  ];
   const res = await client.query(`
     SELECT table_name
     FROM information_schema.tables
-    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+    WHERE table_schema = 'public'
+      AND table_type = 'BASE TABLE'
+      AND table_name = ANY($1::text[])
     ORDER BY table_name
-  `);
+  `, [monitoredTables]);
   return new Set(res.rows.map((r) => r.table_name));
 }
 
@@ -274,6 +469,21 @@ export async function runBootstrapCore2({
   logger = console,
 } = {}) {
   const options = parseBootstrapCore2Args(argv);
+  const migrationsDir = await resolveOfficialMigrationsDir();
+  const entries = await readdir(migrationsDir, { withFileTypes: true });
+  const migrationFiles = entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".sql"))
+    .map((entry) => entry.name)
+    .sort();
+  for (const name of options.migrations) {
+    if (!migrationFiles.includes(name)) {
+      throw new Core2BootstrapError(
+        `Migration autorizada não encontrada no diretório oficial: ${name}`,
+      );
+    }
+    await resolveCore2MigrationPath(name);
+  }
+
   const secrets = [];
 
   let target = null;
@@ -327,30 +537,19 @@ export async function runBootstrapCore2({
       lockAcquired = true;
     }
 
-    const entries = await readdir(options.migrationsDir, { withFileTypes: true });
-    const migrationFiles = entries
-      .filter((e) => e.isFile() && e.name.endsWith(".sql"))
-      .map((e) => e.name)
-      .sort();
-
     let tableSet = await listPublicTables(client);
     const beforeState = await inspectSchemaState(client, tableSet);
     const appliedBefore = await readAppliedMigrations(client, tableSet);
-    const pendingAll = pendingMigrations(migrationFiles, appliedBefore);
-    const skippedSeeds = pendingAll
-      .filter((m) => SKIPPED_SEED_MIGRATIONS.has(m.name))
-      .map((m) => m.name);
-    const candidates = pendingAll.filter((m) => !SKIPPED_SEED_MIGRATIONS.has(m.name));
+    const migrationPlan = resolveCore2MigrationPlan({
+      requestedMigrations: options.migrations,
+      availableMigrationNames: migrationFiles,
+      appliedMigrationNames: appliedBefore,
+    });
+    const candidates = migrationPlan.pendingMigrations;
 
     logger.log(
-      `[core2-bootstrap] Tabelas existentes em public: ${tableSet.size} | migrations já registradas: ${appliedBefore.length} | pendentes (sem seeds): ${candidates.length}`,
+      `[core2-bootstrap] Tabelas CORE 2 monitoradas em public: ${tableSet.size} | migrations já registradas: ${appliedBefore.length} | selecionadas: ${migrationPlan.selectedMigrations.join(", ")} | pendentes: ${candidates.length}`,
     );
-
-    if (skippedSeeds.length > 0) {
-      logger.log(
-        `[core2-bootstrap] Seeds ignorados por segurança (não inventam dados): ${skippedSeeds.join(", ")}`,
-      );
-    }
 
     if (options.mode === "check") {
       return {
@@ -361,8 +560,9 @@ export async function runBootstrapCore2({
         missingByGroup: beforeState.missingByGroup,
         counts: beforeState.counts,
         appliedCount: appliedBefore.length,
+        selectedMigrations: migrationPlan.selectedMigrations,
         pendingMigrations: candidates.map((m) => m.name),
-        skippedSeeds,
+        skippedSeeds: [],
         appliedNow: [],
         skippedDueToExistingData: [],
       };
@@ -380,29 +580,8 @@ export async function runBootstrapCore2({
     const skippedDueToExistingData = [];
 
     for (const { name } of candidates) {
-      const guardedTables = DESTRUCTIVE_DATA_GUARDS[name];
-      if (guardedTables) {
-        let hasExistingRows = false;
-        for (const tbl of guardedTables) {
-          const countStr = await getRowCountIfExists(client, tableSet, tbl);
-          if (countStr !== null && BigInt(countStr) > 0n) {
-            hasExistingRows = true;
-            break;
-          }
-        }
-        if (hasExistingRows) {
-          skippedDueToExistingData.push({
-            migration: name,
-            tables: guardedTables,
-          });
-          logger.log(
-            `[core2-bootstrap] PULADA ${name}: tabela(s) [${guardedTables.join(", ")}] já possuem dados (preservados sem exclusão).`,
-          );
-          continue;
-        }
-      }
-
-      const sqlText = await readFile(join(options.migrationsDir, name), "utf8");
+      const migrationPath = await resolveCore2MigrationPath(name);
+      const sqlText = await readFile(migrationPath, "utf8");
       try {
         await client.query("BEGIN");
         await client.query(sqlText);
@@ -445,8 +624,9 @@ export async function runBootstrapCore2({
       missingByGroup: afterState.missingByGroup,
       counts: afterState.counts,
       appliedCount: appliedBefore.length + appliedNow.length,
+      selectedMigrations: migrationPlan.selectedMigrations,
       pendingMigrations: candidates.map((m) => m.name),
-      skippedSeeds,
+      skippedSeeds: [],
       appliedNow,
       skippedDueToExistingData,
     };

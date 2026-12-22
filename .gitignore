@@ -2,3 +2,4 @@
 .netlify
 .vercel/
 node-compile-cache/
+node_modules
