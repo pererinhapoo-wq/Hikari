@@ -205,6 +205,20 @@ jobs:
           node scripts/rebuild-admin-from-turso.mjs --dry-run > "$RUNNER_TEMP/pre-dry-run.json"
           cat "$RUNNER_TEMP/pre-dry-run.json"
 
+      - name: Validar pré-requisito safeToRebuild obrigatório
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF'
+          import { readFileSync } from "node:fs";
+          const preDry = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/pre-dry-run.json`, "utf8"));
+          if (!preDry.safeToRebuild || (preDry.issues?.schemaBlockers?.length ?? 0) > 0) {
+            console.error("::error::Pré-validação falhou: safeToRebuild não é true ou existem bloqueios de schema.");
+            process.exit(1);
+          }
+          console.log("::notice::Pré-validação confirmada: safeToRebuild é true e sem bloqueios.");
+          EOF
+
       - name: Executar reconstrução em modo --apply (exclusivamente HIKARI_ADMIN_DATABASE_URL)
         env:
           CONFIRM_APPLY: ${{ inputs.confirm_apply }}
@@ -401,7 +415,7 @@ jobs:
           EOF
 
       - name: Limpar relatórios temporários
-        if: always()
+        if: success()
         shell: bash
         run: |
           rm -f "$RUNNER_TEMP/episode-storage-before.json" \

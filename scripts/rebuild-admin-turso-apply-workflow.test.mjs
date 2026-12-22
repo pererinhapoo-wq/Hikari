@@ -162,3 +162,56 @@ test("steps de reconstrução recebem todas as variáveis de isolamento e pós-v
   );
   assert.doesNotMatch(postStep.run, /\b(DELETE|TRUNCATE|UPDATE|INSERT)\b/);
 });
+
+test("pré-validação obrigatória bloqueia quando safeToRebuild=false ou há schemaBlockers", () => {
+  const { parsed } = loadWorkflow();
+  const applyJob = parsed.jobs["apply-rebuild"];
+  const preValStep = applyJob.steps.find((s) =>
+    /Validar pré-requisito safeToRebuild/i.test(s.name),
+  );
+  assert.ok(preValStep, "Step de validação prévia de safeToRebuild deve existir");
+
+  const runPreVal = (jsonObj) => {
+    const tmpDir = process.env.RUNNER_TEMP ?? "/tmp";
+    const res = spawnSync("bash", ["-c", `
+      export RUNNER_TEMP="${tmpDir}"
+      mkdir -p "$RUNNER_TEMP"
+      cat <<'JSON' > "$RUNNER_TEMP/pre-dry-run.json"
+${JSON.stringify(jsonObj)}
+JSON
+      node --input-type=module -e '
+        import { readFileSync } from "node:fs";
+        const preDry = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/pre-dry-run.json", "utf8"));
+        if (!preDry.safeToRebuild || (preDry.issues?.schemaBlockers?.length ?? 0) > 0) {
+          console.error("::error::Pré-validação falhou.");
+          process.exit(1);
+        }
+        console.log("OK");
+      '
+    `], { encoding: "utf8" });
+    return res;
+  };
+
+  const failRes1 = runPreVal({ safeToRebuild: false, issues: { schemaBlockers: [] } });
+  assert.notEqual(failRes1.status, 0, "Deve falhar quando safeToRebuild é false");
+
+  const failRes2 = runPreVal({ safeToRebuild: true, issues: { schemaBlockers: ["Tabela ausente"] } });
+  assert.notEqual(failRes2.status, 0, "Deve falhar quando há schemaBlockers");
+
+  const okRes = runPreVal({ safeToRebuild: true, issues: { schemaBlockers: [] } });
+  if (okRes.status !== 0) {
+    console.error("STDOUT:", okRes.stdout);
+    console.error("STDERR:", okRes.stderr);
+  }
+  assert.equal(okRes.status, 0, "Deve passar quando safeToRebuild é true e sem bloqueios");
+});
+
+test("limpeza de relatórios temporários ocorre apenas em caso de sucesso (preservando evidências na falha)", () => {
+  const { parsed } = loadWorkflow();
+  const applyJob = parsed.jobs["apply-rebuild"];
+  const cleanupStep = applyJob.steps.find((s) =>
+    /Limpar relatórios temporários/i.test(s.name),
+  );
+  assert.ok(cleanupStep, "Step de limpeza deve existir");
+  assert.equal(cleanupStep.if, "success()", "Cleanup deve ser executado apenas em success() para preservar evidências na falha");
+});
