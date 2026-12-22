@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { afterEach, describe, it } from "node:test";
+import { after, afterEach, before, describe, it } from "node:test";
 import { createClient } from "@libsql/client/node";
 import type { Client } from "@libsql/client/web";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, withTransaction, type Sql } from "@/lib/db";
+import { setHikariAdminDatabaseTestAdapter } from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import {
   invalidateHomePublicEpisodesCacheAsync,
@@ -56,6 +57,22 @@ import {
 import type { LocalAnime } from "@/lib/types";
 
 const openClients: Client[] = [];
+
+before(async () => {
+  const sql = await getSql();
+  setHikariAdminDatabaseTestAdapter({
+    getSql: async () => sql,
+    withTransaction: (fn) => withTransaction(fn),
+  });
+  await sql.query(
+    `CREATE UNIQUE INDEX IF NOT EXISTS "catalog_episode_admin_test_slot_key"
+     ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')));`,
+  );
+});
+
+after(() => {
+  setHikariAdminDatabaseTestAdapter(undefined);
+});
 
 function createMemoryClient(): Client {
   const client = createClient({ url: ":memory:" }) as unknown as Client;
@@ -593,6 +610,7 @@ describe("Etapa 2 — Robustez da Sincronização Turso e Reconciliação de Min
         },
         {
           assertSameSite: () => {},
+          withEpisodeTransaction: (fn) => withTransaction(fn),
           triggerTursoSync: async (params) => {
             triggeredCalls.push({
               trigger: params.trigger,
@@ -628,6 +646,7 @@ describe("Etapa 2 — Robustez da Sincronização Turso e Reconciliação de Min
         },
         {
           assertSameSite: () => {},
+          withEpisodeTransactionOverride: (fn) => withTransaction(fn),
           triggerTursoSync: async (params) => {
             triggeredCalls.push({
               trigger: params.trigger,
@@ -804,6 +823,21 @@ describe("Etapa 2 — Robustez da Sincronização Turso e Reconciliação de Min
 
     try {
       // A) DELETE episódio
+      const episodeStorageSql = (async () => []) as unknown as Sql;
+      episodeStorageSql.query = async <T>(query: string): Promise<T[]> => {
+        if (!query.startsWith('DELETE FROM "catalog_episode"')) return [];
+        const deletedRow = {
+          id: epId,
+          animeId,
+          seasonNumber: 1,
+          number: 1,
+          audio: null,
+          hikariPlayerEpisodeId: null,
+          thumbnail: null,
+          updatedAt: null,
+        };
+        return [deletedRow as unknown as T];
+      };
       const delEpRes = await handleDeleteCatalogEpisode(
         {
           request: new Request("https://hikaritv.cc.cd/api/admin/catalog-episode", {
@@ -817,6 +851,7 @@ describe("Etapa 2 — Robustez da Sincronização Turso e Reconciliação de Min
         },
         {
           assertSameSite: () => {},
+          withEpisodeTransaction: (fn) => fn(episodeStorageSql),
           triggerTursoSync: async (params) => {
             deleteTriggers.push({
               trigger: params.trigger,

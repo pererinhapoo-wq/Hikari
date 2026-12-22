@@ -1,6 +1,7 @@
 import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { traceServerFn } from "@/lib/telemetry";
+import type { Sql } from "@/lib/db";
 
 import {
   currentAnimeSeason,
@@ -7071,7 +7072,7 @@ async function searchKitsu(
 
 async function searchRelaxed(
   params: SearchRequestParams,
-  options?: { allowBlocked?: boolean },
+  options?: { allowBlocked?: boolean; catalogSqlOverride?: Sql },
 ): Promise<SlimAnime[]> {
   const original = params.q?.trim() ?? "";
   const lowerOriginal = original.toLowerCase();
@@ -7350,7 +7351,7 @@ function sortByExplicitSearchOption(
 
 async function searchDirectFast(
   params: SearchRequestParams,
-  options?: { allowBlocked?: boolean },
+  options?: { allowBlocked?: boolean; catalogSqlOverride?: Sql },
 ): Promise<{
   items: SlimAnime[];
   hasNext: boolean;
@@ -7377,9 +7378,15 @@ async function searchDirectFast(
           .then((m) =>
             m.searchLocalCatalogAnime(params.q!, 12, {
               includeBlocked: allowBlocked,
+              ...(options?.catalogSqlOverride
+                ? { sqlOverride: options.catalogSqlOverride }
+                : {}),
             }),
           )
-          .catch(() => [])
+          .catch((err) => {
+            if (options?.catalogSqlOverride) throw err;
+            return [];
+          })
       : Promise.resolve([] as SlimAnime[]),
   ]);
 
@@ -7493,7 +7500,7 @@ async function searchDirectFast(
 
 async function runSearchCatalogQuery(
   normalizedData: SearchRequestParams,
-  options?: { allowBlocked?: boolean },
+  options?: { allowBlocked?: boolean; catalogSqlOverride?: Sql },
 ): Promise<SearchResult> {
   const allowBlocked = Boolean(options?.allowBlocked);
   const q = normalizedData.q ?? "";
@@ -7624,6 +7631,7 @@ export async function executeSearchCatalog(
   options?: {
     allowBlocked?: boolean;
     redisOverride?: RedisEvalClient | null;
+    catalogSqlOverride?: Sql;
     queryFn?: (normalized: SearchRequestParams) => Promise<SearchResult>;
     requestOverride?: Request | null;
     evaluateGateOverride?: typeof import("@/lib/security/adaptive-gate.server").evaluateAdaptiveGate;
@@ -7647,6 +7655,9 @@ export async function executeSearchCatalog(
       ? await options.queryFn(normalizedData)
       : await runSearchCatalogQuery(normalizedData, {
           allowBlocked: true,
+          ...(options?.catalogSqlOverride
+            ? { catalogSqlOverride: options.catalogSqlOverride }
+            : {}),
         });
     try {
       const { applyDbCatalogOverlayToSlimList } = await import(
@@ -7655,12 +7666,16 @@ export async function executeSearchCatalog(
       const overlaid = await applyDbCatalogOverlayToSlimList(rawResult.items, {
         includeBlocked: true,
         redisOverride: options?.redisOverride,
+        ...(options?.catalogSqlOverride
+          ? { sqlOverride: options.catalogSqlOverride }
+          : {}),
       });
       return {
         ...rawResult,
         items: sortByHasEpisodeFirst(overlaid),
       };
-    } catch {
+    } catch (err) {
+      if (options?.catalogSqlOverride) throw err;
       return rawResult;
     }
   }
@@ -8855,6 +8870,7 @@ export async function executeFetchAnimeDetail(
     allowBlocked?: boolean;
     redisOverride?: RedisEvalClient | null;
     skipLocalDbFallback?: boolean;
+    catalogSqlOverride?: Sql;
   },
 ): Promise<(Anime & { seasonNavigation?: SeasonNavigation }) | null> {
   const allowBlocked = Boolean(options?.allowBlocked);
@@ -9023,6 +9039,9 @@ export async function executeFetchAnimeDetail(
           includeBlocked: false,
           visCtx: initialVisCtx,
           redisOverride,
+          ...(options?.catalogSqlOverride
+            ? { sqlOverride: options.catalogSqlOverride }
+            : {}),
         });
         if (!localDetail) {
           return null;
@@ -9095,6 +9114,9 @@ export async function executeFetchAnimeDetail(
       return await buildLocalAnimeFromDb(id, {
         includeBlocked: true,
         redisOverride,
+        ...(options?.catalogSqlOverride
+          ? { sqlOverride: options.catalogSqlOverride }
+          : {}),
       });
     } catch {
       return null;
@@ -9195,6 +9217,9 @@ export async function executeFetchAnimeDetail(
         includeBlocked: allowBlocked,
         ...(allowBlocked ? {} : { visCtx: initialVisCtx }),
         redisOverride,
+        ...(options?.catalogSqlOverride
+          ? { sqlOverride: options.catalogSqlOverride }
+          : {}),
       });
     } catch {
       return null;
@@ -9262,6 +9287,9 @@ export async function executeFetchAnimeDetail(
               includeBlocked: allowBlocked,
               ...(allowBlocked ? {} : { visCtx: initialVisCtx }),
               redisOverride,
+              ...(options?.catalogSqlOverride
+                ? { sqlOverride: options.catalogSqlOverride }
+                : {}),
             },
           );
           if (!overlaid) {
@@ -9352,7 +9380,12 @@ export async function executeFetchAnimeDetail(
         const overlaid = await applyDbCatalogOverlayToDetail(
           fallbackDetail,
           id,
-          { includeBlocked: allowBlocked },
+          {
+            includeBlocked: allowBlocked,
+            ...(options?.catalogSqlOverride
+              ? { sqlOverride: options.catalogSqlOverride }
+              : {}),
+          },
         );
         if (!overlaid) {
           return null;
@@ -9965,6 +9998,9 @@ export async function executeFetchAnimeDetail(
       );
       return await applyDbCatalogOverlayToDetail(fresh, id, {
         includeBlocked: true,
+        ...(options?.catalogSqlOverride
+          ? { sqlOverride: options.catalogSqlOverride }
+          : {}),
       });
     } catch {
       return fresh;
@@ -10097,6 +10133,9 @@ export async function executeFetchAnimeDetail(
           includeBlocked: false,
           visCtx: initialVisCtx,
           redisOverride,
+          ...(options?.catalogSqlOverride
+            ? { sqlOverride: options.catalogSqlOverride }
+            : {}),
         });
       } catch {
         finalDetail = filterPublicAnimeDetail(fresh, initialVisCtx);

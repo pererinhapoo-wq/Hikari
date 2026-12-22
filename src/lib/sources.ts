@@ -1,6 +1,6 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
 import type { Client } from "@libsql/client/web";
-import { getSql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import type { VisibilityIndexContext } from "@/lib/public-visibility";
 import {
   ANITUBE22_INVALID_URL_ERROR,
@@ -34,6 +34,10 @@ import {
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
 );
+const loadCoreSql = createServerOnlyFn(async () => {
+  const { getSql } = await import("@/lib/db");
+  return getSql();
+});
 const loadPublicVisibilityServer = createServerOnlyFn(() =>
   import("@/lib/public-visibility-server"),
 );
@@ -119,7 +123,7 @@ function mapSourceRow(row: RawEpisodeSourceRow): EpisodeSourceItem {
 }
 
 async function getEpisodeLanguageHintFromDb(episodeId: string): Promise<SourceLang | null> {
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const rows = await sql.query<{
     episodeAudio: string | null;
     episodeTitle: string | null;
@@ -169,6 +173,7 @@ export async function listEpisodeSources(
   options?: {
     includeBroken?: boolean;
     lang?: SourceLang;
+    catalogAdmin?: boolean;
     visCtx?: VisibilityIndexContext;
     redisOverride?: RedisEvalClient | null;
     clientOverride?: Client | null;
@@ -177,7 +182,11 @@ export async function listEpisodeSources(
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return [];
 
-  if (typeof window === "undefined" && getActiveRedisCatalogSource() === "turso") {
+  if (
+    !options?.catalogAdmin &&
+    typeof window === "undefined" &&
+    getActiveRedisCatalogSource() === "turso"
+  ) {
     try {
       const [{ listTursoEpisodeSources }, { getServerPublicVisibilityContext }] =
         await Promise.all([
@@ -209,7 +218,9 @@ export async function listEpisodeSources(
     }
   }
 
-  const sql = await getSql();
+  const sql = options?.catalogAdmin
+    ? await getHikariAdminSql()
+    : await loadCoreSql();
   const conditions: string[] = [`"episode_id" = $1`];
   const params: unknown[] = [cleanEpId];
 
@@ -317,7 +328,7 @@ export async function upsertEpisodeSource(
     }
   }
 
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const quality = input.quality?.trim() || null;
   const priority =
     typeof input.priority === "number" && Number.isFinite(input.priority)
@@ -424,7 +435,7 @@ export async function syncCatalogEpisodeSlotsToSources(
     return [];
   }
 
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const existingRows = await sql.query<{
     id: string;
     url_path: string | null;
@@ -582,14 +593,14 @@ export async function syncCatalogEpisodeSlotsToSources(
 export async function deleteEpisodeSourcesForEpisode(episodeId: string): Promise<void> {
   const cleanEpId = episodeId?.trim();
   if (!cleanEpId) return;
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   await sql.query(`DELETE FROM "episode_sources" WHERE "episode_id" = $1;`, [cleanEpId]);
 }
 
 export async function deleteEpisodeSourceById(sourceId: string): Promise<boolean> {
   const cleanId = sourceId?.trim();
   if (!cleanId) return false;
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const rows = await sql.query<{ id: string }>(
     `DELETE FROM "episode_sources" WHERE "id" = $1 RETURNING "id";`,
     [cleanId],
@@ -619,7 +630,7 @@ export async function recordEpisodeSourceIndexResult(input: {
     return { updated: false };
   }
 
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
 
   if (statusCode >= 200 && statusCode < 400) {
     const rows = await sql.query<{
@@ -859,7 +870,7 @@ export async function checkAndRecordEpisodeSource(
     };
   }
 
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const rows = await sql.query<RawEpisodeSourceRow>(
     `SELECT
        "id", "episode_id", "provider", "external_id", "lang", "quality",
@@ -1189,7 +1200,7 @@ export async function resolveEpisode(
   const safetyMarginMs = 30000;
 
   try {
-    const sql = await getSql();
+    const sql = await getHikariAdminSql();
     const rows = await sql.query<RawEpisodeSourceRow>(
       `SELECT
          "id", "episode_id", "provider", "external_id", "lang", "quality",

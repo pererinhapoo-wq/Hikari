@@ -4,7 +4,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { AdminGuardError } from "./auth/admin-guard";
 import { CrossSiteRequestError } from "./auth/isolation.server";
-import { getSql } from "./db";
+import { getSql, withTransaction } from "./db";
+import { setHikariAdminDatabaseTestAdapter } from "./hikari-admin-db.server";
 import {
   DEFAULT_HIKARI_PLAYER_API_TIMEOUT_MS,
   fetchHikariPlayerEpisodePoster,
@@ -30,7 +31,8 @@ import {
   readOutbox,
   writeOutbox,
 } from "./episode-writer";
-import { type LocalAnime, useHikariStore } from "./store";
+import { useHikariStore } from "./store";
+import type { LocalAnime } from "./types";
 import {
   isValidImagePreviewUrl,
   shouldRunAutoThumbnailProbe,
@@ -589,6 +591,14 @@ describe("catalog-episode — integração com salvamento e fail-open no Postgre
 
   before(async () => {
     const sql = await getSql();
+    setHikariAdminDatabaseTestAdapter({
+      getSql: async () => sql,
+      withTransaction: (fn) => withTransaction(fn),
+    });
+    await sql.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "catalog_episode_admin_test_slot_key"
+       ON "catalog_episode" ("animeId", "seasonNumber", "number", (COALESCE("audio", '')));`,
+    );
     await sql.query(`DELETE FROM "catalog_episode" WHERE "animeId" = $1;`, [
       animeId,
     ]);
@@ -621,11 +631,20 @@ describe("catalog-episode — integração com salvamento e fail-open no Postgre
     ]);
     await sql.query(`DELETE FROM "catalog_anime" WHERE "id" = $1;`, [animeId]);
     await invalidateCatalogEpisodesCacheAsync(animeId);
+    setHikariAdminDatabaseTestAdapter(undefined);
   });
 
   it("12. Persiste thumbnail vinda do formulário, faz fallback fail-open no servidor quando vazia e preserva thumbnail manual", async () => {
     const postHandler = ({ request }: { request: Request }) =>
-      handlePostCatalogEpisode({ request }, { assertSameSite: () => {} });
+      handlePostCatalogEpisode(
+        { request },
+        {
+          assertSameSite: () => {},
+          getSql: async () => getSql(),
+          withTransaction: (fn) => withTransaction(fn),
+          withEpisodeTransaction: (fn) => withTransaction(fn),
+        },
+      );
 
     const prevBase = process.env.HIKARI_PLAYER_BASE_URL;
     const prevToken = process.env.HIKARI_PLAYER_API_TOKEN;

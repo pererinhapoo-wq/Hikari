@@ -42,46 +42,52 @@ function parseSettingJson(raw: string): unknown {
  * Mantém exatamente consultas paralelas no CORE e COMMENTS.
  */
 export async function fetchAdminSystemStatusFromDb(
-  sql: Sql,
+  catalogSql: Sql,
   dbSource: string,
   commentsSqlOverride?: Sql,
+  coreSqlOverride?: Sql,
 ): Promise<AdminSystemStatus> {
   const { listActiveBansMap } = await import("@/lib/moderation-bans.server");
   const { getCommentsSql } = await import("@/lib/comments-db");
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
+  const coreSql =
+    coreSqlOverride ?? (await (await import("@/lib/db")).getSql());
 
-  const [countsRows, activeBansMap, maintenanceRows, commentCountsRows, episodeReportCountsRows] = await Promise.all([
-    sql.query<{
+  const [
+    catalogCountsRows,
+    userCountsRows,
+    activeBansMap,
+    maintenanceRows,
+    commentCountsRows,
+    episodeReportCountsRows,
+  ] = await Promise.all([
+    catalogSql.query<{
       animesCount: number;
       episodesCount: number;
       publishedEpisodesCount: number;
       seasonsCount: number;
-      usersCount: number;
-      adminsCount: number;
     }>(`
       SELECT
         (SELECT count(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL) AS "animesCount",
         ep."total" AS "episodesCount",
         ep."published" AS "publishedEpisodesCount",
-        (SELECT count(*)::int FROM "catalog_season") AS "seasonsCount",
-        usr."totalUsers" AS "usersCount",
-        usr."totalAdmins" AS "adminsCount"
+        (SELECT count(*)::int FROM "catalog_season") AS "seasonsCount"
       FROM (
         SELECT
           count(*)::int AS "total",
           count(*) FILTER (WHERE "published" = true)::int AS "published"
         FROM "catalog_episode"
-      ) ep
-      CROSS JOIN (
-        SELECT
-          count(u."id")::int AS "totalUsers",
-          count(*) FILTER (WHERE COALESCE(p."role", 'user') = 'admin')::int AS "totalAdmins"
-        FROM "user" u
-        LEFT JOIN "profile" p ON p."userId" = u."id"
-      ) usr;
+      ) ep;
     `),
-    listActiveBansMap(sql),
-    sql.query<{ key: string; value: string }>(
+    coreSql.query<{ usersCount: number; adminsCount: number }>(`
+      SELECT
+        count(u."id")::int AS "usersCount",
+        count(*) FILTER (WHERE COALESCE(p."role", 'user') = 'admin')::int AS "adminsCount"
+      FROM "user" u
+      LEFT JOIN "profile" p ON p."userId" = u."id";
+    `),
+    listActiveBansMap(coreSql),
+    coreSql.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
       [[...MAINTENANCE_STATUS_KEYS]],
     ),
@@ -93,14 +99,15 @@ export async function fetchAdminSystemStatusFromDb(
         (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
         (SELECT count(*)::int FROM "comment") AS "commentsCount";
     `),
-    sql.query<{ pendingEpisodeReportsCount: number }>(`
+    coreSql.query<{ pendingEpisodeReportsCount: number }>(`
       SELECT count(*)::int AS "pendingEpisodeReportsCount"
       FROM "episode_report"
       WHERE "status" = 'pending';
     `),
   ]);
 
-  const counts = countsRows[0];
+  const catalogCounts = catalogCountsRows[0];
+  const userCounts = userCountsRows[0];
   const commentCounts = commentCountsRows[0];
   const episodeReportCounts = episodeReportCountsRows[0];
   let maintenanceMode = false;
@@ -122,12 +129,12 @@ export async function fetchAdminSystemStatusFromDb(
     connected: true,
     dbSource,
     checkedAt: Date.now(),
-    serverAnimesCount: Number(counts?.animesCount || 0),
-    serverEpisodesCount: Number(counts?.episodesCount || 0),
-    serverPublishedEpisodesCount: Number(counts?.publishedEpisodesCount || 0),
-    serverSeasonsCount: Number(counts?.seasonsCount || 0),
-    serverUsersCount: Number(counts?.usersCount || 0),
-    serverAdminsCount: Number(counts?.adminsCount || 0),
+    serverAnimesCount: Number(catalogCounts?.animesCount || 0),
+    serverEpisodesCount: Number(catalogCounts?.episodesCount || 0),
+    serverPublishedEpisodesCount: Number(catalogCounts?.publishedEpisodesCount || 0),
+    serverSeasonsCount: Number(catalogCounts?.seasonsCount || 0),
+    serverUsersCount: Number(userCounts?.usersCount || 0),
+    serverAdminsCount: Number(userCounts?.adminsCount || 0),
     serverPendingReportsCount: Number(commentCounts?.pendingReportsCount || 0),
     serverPendingEpisodeReportsCount: Number(episodeReportCounts?.pendingEpisodeReportsCount || 0),
     serverCommentsCount: Number(commentCounts?.commentsCount || 0),
@@ -160,11 +167,17 @@ export const getAdminSystemStatus = createServerFn({
     let flightPromise: Promise<AdminSystemStatus> | null = null;
     const promise = (async (): Promise<AdminSystemStatus> => {
       try {
-        const [sql, commentsSql] = await Promise.all([
+        const [catalogSql, coreSql, commentsSql] = await Promise.all([
+          (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
           getSql(),
           getCommentsSql(),
         ]);
-        return await fetchAdminSystemStatusFromDb(sql, dbSource, commentsSql);
+        return await fetchAdminSystemStatusFromDb(
+          catalogSql,
+          dbSource,
+          commentsSql,
+          coreSql,
+        );
       } catch (err: unknown) {
         return {
           connected: false,
@@ -377,9 +390,9 @@ export const getAdminCatalogSyncMeta = createServerFn({
   .middleware([adminMiddleware])
   .validator((data: unknown) => adminCatalogSyncMetaInputSchema.parse(data))
   .handler(async ({ data }): Promise<AdminCatalogSyncMetaItem[]> => {
-    const { getSql } = await import("@/lib/db");
-
-    const sql = await getSql();
+    const sql = await (
+      await import("@/lib/hikari-admin-db.server")
+    ).getHikariAdminSql();
     return await fetchAdminCatalogSyncMetaFromDb(sql, data);
   });
 
@@ -408,8 +421,14 @@ export const searchAdminCatalog = createServerFn({
   .middleware([adminMiddleware])
   .validator(adminSearchSchema)
   .handler(async ({ data }) => {
-    const { executeSearchCatalog } = await import("@/lib/api");
-    return await executeSearchCatalog(data, { allowBlocked: true });
+    const [sql, { executeSearchCatalog }] = await Promise.all([
+      (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
+      import("@/lib/api"),
+    ]);
+    return await executeSearchCatalog(data, {
+      allowBlocked: true,
+      catalogSqlOverride: sql,
+    });
   });
 
 /**
@@ -421,6 +440,12 @@ export const fetchAdminAnimeDetail = createServerFn({
   .middleware([adminMiddleware])
   .validator(adminDetailIdSchema)
   .handler(async ({ data }) => {
-    const { executeFetchAnimeDetail } = await import("@/lib/api");
-    return await executeFetchAnimeDetail(data.id, { allowBlocked: true });
+    const [sql, { executeFetchAnimeDetail }] = await Promise.all([
+      (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
+      import("@/lib/api"),
+    ]);
+    return await executeFetchAnimeDetail(data.id, {
+      allowBlocked: true,
+      catalogSqlOverride: sql,
+    });
   });

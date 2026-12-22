@@ -2,12 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql, withTransaction } from "@/lib/db";
 import {
-  loadAllSettingsFromDb,
-  saveSettingsWithInvalidation,
-  invalidatePublicSettingsCacheAsync,
-} from "@/lib/settings/settings.server";
+  getHikariAdminSql,
+  withHikariAdminTransaction,
+} from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -23,7 +21,6 @@ import { SOURCE_SYNC_CONCURRENCY, runWithConcurrency } from "@/lib/concurrency";
 import { resolveEpisodeAudioPatch, resolveEpisodeBadgesPatch } from "@/lib/episode-writer";
 import { normalizeEpisodeAudio, type EpisodeAudio } from "@/lib/types";
 import {
-  discoverMatchingOrphanIdsFromUserTables,
   findMatchingTombstoneAliases,
   getAllAliasIdsForCanonical,
   inferIsDubbedFromTitles,
@@ -31,8 +28,6 @@ import {
   parseEpisodeHistoryArray,
   parsePositiveIntId,
   mergeEpisodeHistory,
-  reconcileAnimeIdentityReferences,
-  reconcileEpisodeIdentityReferences,
   resolveReregistrationTargetId,
   rowIsDubbed,
   upsertAliasMapping,
@@ -119,12 +114,13 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
 
           const url = new URL(request.url);
           const type = (url.searchParams.get("type") || "full").trim().toLowerCase();
-          const sql = await getSql();
-
           const now = new Date().toISOString().split("T")[0];
 
           // 1. Exportação de Configurações
           if (type === "settings") {
+            const { loadAllSettingsFromDb } = await import(
+              "@/lib/settings/settings.server"
+            );
             const settings = await loadAllSettingsFromDb();
             const payload = {
               version: "2.0",
@@ -141,6 +137,8 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               },
             });
           }
+
+          const sql = await getHikariAdminSql();
 
           // 2. Consulta do Catálogo Completo (Animes + Temporadas + Episódios)
           const animes = await sql.query<{
@@ -309,6 +307,9 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
           }
 
           // 3. Exportação Unificada Completa (Catálogo + Configurações)
+          const { loadAllSettingsFromDb } = await import(
+            "@/lib/settings/settings.server"
+          );
           const allSettings = await loadAllSettingsFromDb();
 
           const fullPayload = {
@@ -447,7 +448,7 @@ export async function handlePostBackup(
 
             // Transação dedicada e segura para o catálogo
             if (animesList.length > 0) {
-              await withTransaction(async (tx) => {
+              await withHikariAdminTransaction(async (tx) => {
                 for (const anime of animesList) {
                   const animeTitle =
                     anime.titleRomaji?.trim() ||
@@ -507,7 +508,7 @@ export async function handlePostBackup(
                     year: anime.year,
                     isDubbed,
                     duplicateOfId: cleanDuplicateOfId,
-                  });
+                  }, { includeUserSnapshotFallback: false });
                   const rawTargetId = reregResolution.targetId || anime.id;
                   const isVolatileTarget =
                     !rawTargetId ||
@@ -605,22 +606,6 @@ export async function handlePostBackup(
                     ? []
                     : await findMatchingTombstoneAliases(tx, {
                         id: anime.id,
-                        anilistId: resolvedAnilistId,
-                        malId: resolvedMalId,
-                        kitsuId: resolvedKitsuId,
-                        title: animeTitle,
-                        titleRomaji: anime.titleRomaji,
-                        titleEnglish: anime.titleEnglish,
-                        titleNative: anime.titleNative,
-                        format: anime.format,
-                        year: anime.year,
-                        isDubbed,
-                        duplicateOfId: cleanDuplicateOfId,
-                      });
-                  const legacyOrphans = reregResolution.ambiguous
-                    ? []
-                    : await discoverMatchingOrphanIdsFromUserTables(tx, {
-                        canonicalId: targetAnimeId,
                         anilistId: resolvedAnilistId,
                         malId: resolvedMalId,
                         kitsuId: resolvedKitsuId,
@@ -763,9 +748,6 @@ export async function handlePostBackup(
                   for (const t of matchingTombstones) {
                     if (t.old_id !== targetAnimeId) oldIdsSet.add(t.old_id);
                   }
-                  for (const legacyId of legacyOrphans) {
-                    if (legacyId !== targetAnimeId) oldIdsSet.add(legacyId);
-                  }
                   if (!reregResolution.ambiguous) {
                     for (const row of existingRows) {
                       if (row.id !== targetAnimeId && isExistingRowCompatibleArchived(row)) {
@@ -793,25 +775,6 @@ export async function handlePostBackup(
                       archivedAt: null,
                     });
                     affectedAnimeIds.add(oldId);
-                  }
-
-                  const reconcileIds = new Set<string>(oldIds);
-                  if (savedAnimeRow?.anilistId && !isDubbed) {
-                    reconcileIds.add(String(savedAnimeRow.anilistId));
-                  }
-                  if (savedAnimeRow?.malId && !isDubbed) {
-                    reconcileIds.add(`mal-${savedAnimeRow.malId}`);
-                  }
-                  if (savedAnimeRow?.kitsuId && !isDubbed) {
-                    reconcileIds.add(`kitsu-${savedAnimeRow.kitsuId}`);
-                  }
-
-                  if (reconcileIds.size > 0) {
-                    await reconcileAnimeIdentityReferences(tx, {
-                      canonicalId: targetAnimeId,
-                      oldIds: Array.from(reconcileIds),
-                      episodeHistory: mergedHistory,
-                    });
                   }
 
                   affectedAnimeIds.add(targetAnimeId);
@@ -955,12 +918,6 @@ export async function handlePostBackup(
                           slots: candidateSlots,
                         });
                       }
-                      await reconcileEpisodeIdentityReferences(tx, {
-                        animeId: targetAnimeId,
-                        episodeId: ep.id,
-                        seasonNumber: season.number,
-                        number: ep.number,
-                      });
                       importedEpisodes++;
                     }
                   }
@@ -984,6 +941,9 @@ export async function handlePostBackup(
             // Importação de Configurações se houver
             let settingsInvalidation: { ok: boolean; error?: string } | undefined;
             if (settingsMap && typeof settingsMap === "object") {
+              const { saveSettingsWithInvalidation } = await import(
+                "@/lib/settings/settings.server"
+              );
               const savedSettings = await saveSettingsWithInvalidation(settingsMap as any);
               settingsInvalidation = savedSettings.cacheInvalidation;
               importedSettings = Object.keys(settingsMap).length;
@@ -998,6 +958,9 @@ export async function handlePostBackup(
             const baseInvalidation = await invalidateServerCatalogCachesAsync(undefined, {
               extraIds: Array.from(affectedAnimeIds),
             });
+            const { invalidatePublicSettingsCacheAsync } = await import(
+              "@/lib/settings/settings.server"
+            );
             const finalSettingsRes = await invalidatePublicSettingsCacheAsync();
             const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
               { domain: "catalog_episodes", result: epRes },

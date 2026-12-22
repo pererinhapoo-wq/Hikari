@@ -18,7 +18,7 @@ import {
   SourceValidationError,
   upsertEpisodeSource,
 } from "@/lib/sources";
-import { getSql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -48,7 +48,7 @@ async function invalidateCachesForEpisodeSource(
   explicitAnimeId?: string | null,
 ): Promise<void> {
   try {
-    const sql = await getSql();
+    const sql = await getHikariAdminSql();
     let resolvedAnimeId = explicitAnimeId?.trim() || "";
     if (!resolvedAnimeId && episodeId?.trim()) {
       const epRows = await sql.query<{ animeId: string }>(
@@ -59,7 +59,11 @@ async function invalidateCachesForEpisodeSource(
     }
 
     if (resolvedAnimeId) {
-      const lookup = await findCanonicalCatalogAnime(sql, { id: resolvedAnimeId });
+      const lookup = await findCanonicalCatalogAnime(
+        sql,
+        { id: resolvedAnimeId },
+        { includeUserSnapshotFallback: false },
+      );
       const matched = lookup.row;
       const canonicalId = lookup.canonicalId || resolvedAnimeId;
       const aliases = await getAllAliasIdsForCanonical(sql, canonicalId);
@@ -96,7 +100,7 @@ async function invalidateCachesForEpisodeSource(
 
 async function defaultLookupEpisodeIdForSource(sourceId: string): Promise<string | null> {
   try {
-    const sql = await getSql();
+    const sql = await getHikariAdminSql();
     const existing = await sql.query<{ episode_id: string }>(
       `SELECT "episode_id" FROM "episode_sources" WHERE "id" = $1 LIMIT 1;`,
       [sourceId.trim()],
@@ -217,6 +221,7 @@ export async function handleGetEpisodeSources(
     const allSources = await listSources(episodeId, {
       includeBroken,
       lang,
+      catalogAdmin: true,
     });
     const { sub, dub } = partitionEpisodeSourcesByLang(allSources);
 

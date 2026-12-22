@@ -1,7 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { DatabaseConfigurationError, getSql, withTransaction } from "@/lib/db";
+import {
+  HikariAdminDatabaseConfigurationError,
+  getHikariAdminSql,
+  withHikariAdminTransaction,
+} from "@/lib/hikari-admin-db.server";
 import { withEpisodeTransaction } from "@/lib/episode-db";
 import {
   EpisodeMetadataConflictError,
@@ -10,7 +14,10 @@ import {
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
-import { invalidateHomeRecentlyAddedAllScopesAsync } from "@/lib/home-recently-added.server";
+import {
+  invalidateHomeRecentlyAddedAllScopesAsync,
+  invalidateHomeRecentlyAddedCacheAsync,
+} from "@/lib/home-recently-added.server";
 import {
   animeAdminPostSchema,
   executeAdminArchiveCatalogAnime,
@@ -40,9 +47,9 @@ export interface CatalogAnimeAdminDeps {
   executeUpsert?: typeof executeAdminUpsertCatalogAnime;
   executeArchive?: typeof executeAdminArchiveCatalogAnime;
   redisOverride?: RedisEvalClient | null;
-  withTransactionOverride?: typeof withTransaction;
+  withTransactionOverride?: typeof withHikariAdminTransaction;
   withEpisodeTransactionOverride?: typeof withEpisodeTransaction;
-  getSqlOverride?: typeof getSql;
+  getSqlOverride?: typeof getHikariAdminSql;
 }
 
 export interface AdminTursoSyncSummary {
@@ -332,7 +339,7 @@ export async function handlePostCatalogAnime(
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
     }
-    if (err instanceof DatabaseConfigurationError) {
+    if (err instanceof HikariAdminDatabaseConfigurationError) {
       return Response.json(
         { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
         { status: 503 },
@@ -393,11 +400,15 @@ export async function handleDeleteCatalogAnime(
     }
 
     if (seasonNumber !== null) {
-      const sql = await (deps?.getSqlOverride ?? getSql)();
-      const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
+      const sql = await (deps?.getSqlOverride ?? getHikariAdminSql)();
+      const lookup = await findCanonicalCatalogAnime(
+        sql,
+        { id: animeId },
+        { includeUserSnapshotFallback: false },
+      );
       const resolvedAnimeId = lookup.canonicalId ?? animeId;
 
-      const seasonResult = await (deps?.withTransactionOverride ?? withTransaction)(async (tx) => {
+      const seasonResult = await (deps?.withTransactionOverride ?? withHikariAdminTransaction)(async (tx) => {
         const seasonEpRows = await tx.query<{
           id: string;
           seasonNumber: number | null;

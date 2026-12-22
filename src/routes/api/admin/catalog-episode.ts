@@ -6,7 +6,12 @@ import {
   sanitizeEpisodeThumbnailUrl,
   sanitizePlayableVideoUrl,
 } from "@/lib/published-episodes";
-import { DatabaseConfigurationError, getSql, withTransaction, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import {
+  HikariAdminDatabaseConfigurationError,
+  getHikariAdminSql,
+  withHikariAdminTransaction,
+} from "@/lib/hikari-admin-db.server";
 import { withEpisodeTransaction } from "@/lib/episode-db";
 import {
   deleteEpisodeMetadataFromEpisodeDb,
@@ -54,15 +59,12 @@ import {
   normalizeIdentityTitle,
   parseEpisodeHistoryArray,
   parsePositiveIntId,
-  reconcileAnimeIdentityReferences,
-  reconcileEpisodeIdentityReferences,
   resolveReregistrationTargetId,
   rowIsDubbed,
   upsertAliasMapping,
   type CatalogAnimeIdentityRow,
   type EpisodeHistoryEntry,
 } from "@/lib/anime-identity";
-import { dispatchEpisodePublishedNotifications } from "@/lib/notifications.functions";
 import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
 import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
 
@@ -166,8 +168,8 @@ function sanitizeVideoUrl(url?: string | null): string | null {
 export interface CatalogEpisodePostDeps {
   assertSameSite?: () => void;
   requireAdmin?: typeof requireAdminUser;
-  getSql?: typeof getSql;
-  withTransaction?: typeof withTransaction;
+  getSql?: typeof getHikariAdminSql;
+  withTransaction?: typeof withHikariAdminTransaction;
   withEpisodeTransaction?: typeof withEpisodeTransaction;
   commentsSql?: Sql | null;
   triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
@@ -243,7 +245,9 @@ export async function handlePostCatalogEpisode(
       );
     }
 
-    // Persistência autoritativa do escopo no novo Neon (HIKARI_EPISODE_DATABASE_URL).
+    const sql = await (deps?.getSql ?? getHikariAdminSql)();
+
+    // Persistência autoritativa do escopo no HIKARI EPISODE STORAGE.
     // Nunca faz fallback silencioso para DATABASE_URL quando a nova variável estiver ausente.
     const episodeDbResult = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
       async (epTx) =>
@@ -285,7 +289,7 @@ export async function handlePostCatalogEpisode(
 
     let txOutcome;
     try {
-      txOutcome = await (deps?.withTransaction ?? withTransaction)(async (tx) => {
+      txOutcome = await (deps?.withTransaction ?? withHikariAdminTransaction)(async (tx) => {
       const rawAnimeId = data.animeId.trim();
       const extractedExt = parseExternalIdsFromAnimeId(rawAnimeId);
       const inferredFromTitle = inferIsDubbedFromTitles({
@@ -357,7 +361,7 @@ export async function handlePostCatalogEpisode(
           kitsuId: extractedExt.kitsuId,
           title: data.animeTitle?.trim() || null,
           isDubbed: effectiveDubbedForResolution,
-        });
+        }, { includeUserSnapshotFallback: false });
 
         if (reregResolution.ambiguous) {
           throw new EpisodeHttpError(409, {
@@ -800,14 +804,7 @@ export async function handlePostCatalogEpisode(
               archivedAt: null,
             });
           }
-          if (oldIdsToLink.length > 0) {
-            await reconcileAnimeIdentityReferences(tx, {
-              canonicalId: canonicalAnimeId,
-              oldIds: oldIdsToLink,
-              episodeHistory: mergedAnimeHistory,
-              commentsSql: deps?.commentsSql,
-            });
-          }
+          // User-owned episode progress/favorites remain CORE-owned and are not rewritten here.
         }
       }
 
@@ -981,15 +978,6 @@ export async function handlePostCatalogEpisode(
       const savedRow = upsertResult[0];
       const effectiveId = savedRow ? savedRow.id : canonicalId;
 
-      // Reconciliar referências históricas de episódio dentro da transação
-      await reconcileEpisodeIdentityReferences(tx, {
-        animeId: canonicalAnimeId,
-        episodeId: effectiveId,
-        seasonNumber: data.seasonNumber,
-        number: data.number,
-        commentsSql: deps?.commentsSql,
-      });
-
       const cacheAliasIds = [
         ...candidateAnimeIds,
         matchedAnime?.anilistId ? String(matchedAnime.anilistId) : undefined,
@@ -1074,7 +1062,6 @@ export async function handlePostCatalogEpisode(
       );
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
     const {
       canonicalAnimeId,
       candidateAnimeIds,
@@ -1223,27 +1210,6 @@ export async function handlePostCatalogEpisode(
       }
     }
 
-    // Notificações para seguidores do anime quando o episódio for publicado pela primeira vez
-    if (isFirstTimePublished) {
-      try {
-        await dispatchEpisodePublishedNotifications(sql, {
-          animeId: canonicalAnimeId,
-          candidateAnimeIds,
-          episodeId: effectiveId,
-          animeTitle: data.animeTitle?.trim() || fallbackAnimeTitle || "Anime",
-          episodeTitle: data.title?.trim() || `Episódio ${data.number}`,
-          episodeNumber: data.number,
-          episodeAuthorId: savedRow?.authorId ?? existingRow?.authorId ?? adminId,
-          publisherId: adminId,
-        });
-      } catch (notifErr) {
-        console.warn(
-          "[catalog-episode] Falha não impeditiva no disparo de notificações:",
-          notifErr,
-        );
-      }
-    }
-
     const allInvalidationAliases = Array.from(
       new Set(
         [
@@ -1332,8 +1298,15 @@ export async function handlePostCatalogEpisode(
       previousId: data.id,
       cacheInvalidation,
       adminId,
-      notifiedFollowers: isFirstTimePublished,
-      warnings: episodeDbResult.warnings,
+      notifiedFollowers: false,
+      warnings: [
+        ...episodeDbResult.warnings,
+        ...(isFirstTimePublished
+          ? [
+              "Notificações não enviadas: o dispatcher atual lê catalog_episode, user_favorite, user_custom_list_item, user_watched_episode, user_anime_tracking e user, e grava notification no CORE. Não há cliente de notificações CORE2 separado; esses dados não podem ser consultados ou gravados pelo HIKARI ADMIN.",
+            ]
+          : []),
+      ],
     });
   } catch (err) {
     if (err instanceof CrossSiteRequestError) {
@@ -1345,7 +1318,7 @@ export async function handlePostCatalogEpisode(
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
     }
-    if (err instanceof DatabaseConfigurationError) {
+    if (err instanceof HikariAdminDatabaseConfigurationError) {
       return Response.json(
         { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
         { status: 503 },
@@ -1375,8 +1348,8 @@ export async function handlePostCatalogEpisode(
 export interface CatalogEpisodeDeleteDeps {
   assertSameSite?: () => void;
   requireAdmin?: typeof requireAdminUser;
-  getSql?: typeof getSql;
-  withTransaction?: typeof withTransaction;
+  getSql?: typeof getHikariAdminSql;
+  withTransaction?: typeof withHikariAdminTransaction;
   withEpisodeTransaction?: typeof withEpisodeTransaction;
   deleteSources?: (episodeId: string) => Promise<void>;
   cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
@@ -1461,7 +1434,9 @@ export async function handleDeleteCatalogEpisode(
       return Response.json({ error: "Identificador 'id' do episódio é obrigatório." }, { status: 400 });
     }
 
-    // Exclusão autoritativa no novo Neon (HIKARI_EPISODE_DATABASE_URL) respeitando anime, temporada, episódio e áudio.
+    const sql = await (deps?.getSql ?? getHikariAdminSql)();
+
+    // Exclusão autoritativa no HIKARI EPISODE STORAGE respeitando anime, temporada, episódio e áudio.
     const episodeDbDeleted = await (deps?.withEpisodeTransaction ?? withEpisodeTransaction)(
       async (epTx: Sql) =>
         deleteEpisodeMetadataFromEpisodeDb(epTx, {
@@ -1473,7 +1448,6 @@ export async function handleDeleteCatalogEpisode(
         }),
     );
 
-    let sql: Sql | null = null;
     let deleted: {
       id: string;
       animeId: string;
@@ -1485,8 +1459,7 @@ export async function handleDeleteCatalogEpisode(
     let coreConfirmed = false;
 
     try {
-      sql = await (deps?.getSql ?? getSql)();
-      const coreDelResult = await (deps?.withTransaction ?? withTransaction)(
+      const coreDelResult = await (deps?.withTransaction ?? withHikariAdminTransaction)(
         async (tx: Sql) => {
           const delParams: unknown[] = [episodeId];
           const delConds: string[] = [`"id" = $1`];
@@ -1600,7 +1573,11 @@ export async function handleDeleteCatalogEpisode(
     let delAliases: string[] = [];
     let delEpRes: Awaited<ReturnType<typeof invalidateCatalogEpisodesCacheAsync>> | undefined;
     if (targetAnimeId) {
-      const lookup = await findCanonicalCatalogAnime(sql, { id: targetAnimeId });
+      const lookup = await findCanonicalCatalogAnime(
+        sql,
+        { id: targetAnimeId },
+        { includeUserSnapshotFallback: false },
+      );
       matchedDelAnime = lookup.row;
       delCanonicalId = lookup.canonicalId ?? undefined;
       delAliases = lookup.canonicalId
@@ -1673,7 +1650,7 @@ export async function handleDeleteCatalogEpisode(
     if (err instanceof AdminGuardError) {
       return Response.json({ error: err.message }, { status: err.status });
     }
-    if (err instanceof DatabaseConfigurationError) {
+    if (err instanceof HikariAdminDatabaseConfigurationError) {
       return Response.json(
         { error: err.message, code: "EPISODE_DB_UNCONFIGURED" },
         { status: 503 },

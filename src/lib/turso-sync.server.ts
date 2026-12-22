@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Client, InStatement, InValue } from "@libsql/client/web";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import { getAnimesShowInRecentMapFromEpisodeDb } from "@/lib/episode-persistence.server";
 import { getRedisClient, type RedisEvalClient } from "@/lib/redis";
@@ -341,6 +342,10 @@ export function sanitizeSyncError(
 
   const dbUrl =
     typeof process !== "undefined" ? process.env.DATABASE_URL?.trim() : "";
+  const adminDbUrl =
+    typeof process !== "undefined"
+      ? process.env.HIKARI_ADMIN_DATABASE_URL?.trim()
+      : "";
   const redisToken =
     typeof process !== "undefined"
       ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
@@ -351,7 +356,7 @@ export function sanitizeSyncError(
       : "";
 
   let cleaned = errorMessage;
-  for (const secret of [dbUrl, redisToken, redisUrl]) {
+  for (const secret of [adminDbUrl, dbUrl, redisToken, redisUrl]) {
     if (secret) {
       cleaned = cleaned.split(secret).join("[REDACTED]");
     }
@@ -4315,7 +4320,7 @@ export async function syncCatalogNeonToTurso(
       ...tursoOpts,
       maxVersion: getRequiredTursoSchemaVersion(activeSearchMode),
     });
-    const neonSql = options?.neonSql ?? (await getSql());
+    const neonSql = options?.neonSql ?? (await getHikariAdminSql());
 
     const batchSize = Math.max(
       1,

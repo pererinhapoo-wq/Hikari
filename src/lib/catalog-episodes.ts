@@ -405,11 +405,13 @@ export const getAdminCatalogEpisodes = createServerFn({
   .middleware([adminMiddleware])
   .validator(getCatalogEpisodesSchema)
   .handler(async ({ data }): Promise<CatalogEpisodesResult> => {
-    const { executeGetCatalogEpisodes } = await import(
-      "@/lib/catalog-episodes.server"
-    );
+    const [sql, { executeGetCatalogEpisodes }] = await Promise.all([
+      (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
+      import("@/lib/catalog-episodes.server"),
+    ]);
     return executeGetCatalogEpisodes(data.animeId, {
       includeUnpublished: true,
+      sqlOverride: sql,
     });
   });
 

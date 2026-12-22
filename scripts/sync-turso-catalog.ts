@@ -29,16 +29,25 @@ function readIntFlag(args: readonly string[], prefix: string): number | undefine
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
 }
 
-function assertSafeEnvForNeonAndTurso(): {
-  hasDatabaseUrl: boolean;
+function assertSafeEnvForHikariAdminAndTurso(): {
+  hasHikariAdminDatabaseUrl: boolean;
   readSource: string;
 } {
-  const hasDatabaseUrl = Boolean(
-    typeof process !== "undefined" && process.env.DATABASE_URL?.trim(),
+  const adminEnabled =
+    typeof process !== "undefined" &&
+    process.env.HIKARI_ADMIN_DB_ENABLED?.trim().toLowerCase() === "true";
+  const hasHikariAdminDatabaseUrl = Boolean(
+    typeof process !== "undefined" &&
+      process.env.HIKARI_ADMIN_DATABASE_URL?.trim(),
   );
-  if (!hasDatabaseUrl) {
+  if (!adminEnabled) {
     throw new Error(
-      "DATABASE_URL (Neon CORE) ausente. Execução abortada para impedir fallback local para PGLite.",
+      "HIKARI_ADMIN_DB_ENABLED precisa estar explicitamente habilitado para sincronizar o catálogo.",
+    );
+  }
+  if (!hasHikariAdminDatabaseUrl) {
+    throw new Error(
+      "HIKARI_ADMIN_DATABASE_URL ausente. Não há fallback para DATABASE_URL.",
     );
   }
 
@@ -50,17 +59,11 @@ function assertSafeEnvForNeonAndTurso(): {
   }
 
   const readSource = getConfiguredCatalogReadSource();
-  if (readSource === "turso") {
-    throw new Error(
-      "HIKARI_CATALOG_READ_SOURCE está definido como 'turso'. Mantenha 'neon' durante a sincronização inicial.",
-    );
-  }
-
-  return { hasDatabaseUrl, readSource };
+  return { hasHikariAdminDatabaseUrl, readSource };
 }
 
 async function runPreflightInspection() {
-  const envCheck = assertSafeEnvForNeonAndTurso();
+  const envCheck = assertSafeEnvForHikariAdminAndTurso();
 
   const ping = await pingTursoCatalog();
   if (!ping.ok) {
@@ -190,7 +193,7 @@ async function runDryRun(): Promise<void> {
     JSON.stringify(
       {
         mode: "dry-run",
-        sourceOrigin: "DATABASE_URL (Neon CORE)",
+        sourceOrigin: "HIKARI_ADMIN_DATABASE_URL",
         destinationTarget: "TURSO_CATALOG_DATABASE_URL + TURSO_CATALOG_AUTH_TOKEN",
         readSource: preflight.envCheck.readSource,
         syncFlagEnabled: isTursoCatalogSyncEnabled(),

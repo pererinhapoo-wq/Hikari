@@ -22,7 +22,7 @@ export const TURSO_INTEGRITY_ENTITIES: readonly TursoIntegrityEntity[] = [
 export interface TursoIntegrityCompareOptions {
   /**
    * Proteção explícita contra execução acidental contra o Neon antes da restauração.
-   * Deve ser `true` para consultar `getSql()` real. Em testes offline com `neonSql` mockado,
+   * Deve ser `true` para consultar HIKARI ADMIN real. Em testes offline com `neonSql` mockado,
    * não é obrigatório.
    */
   allowNeonRead?: boolean;
@@ -626,7 +626,7 @@ function findDuplicateNumbers(values: Array<number | null>): number[] {
 
 /**
  * Ferramenta dedicada de auditoria de integridade Neon ↔ Turso.
- * Só executa leitura real contra o Neon quando `allowNeonRead: true` é passado explicitamente
+ * Só executa leitura real contra HIKARI ADMIN quando `allowNeonRead: true` é passado explicitamente
  * (ou quando um `neonSql` simulado é injetado em testes). Nunca grava ou altera dados em nenhum banco.
  */
 export async function compareNeonAndTursoCatalogIntegrity(
@@ -636,7 +636,7 @@ export async function compareNeonAndTursoCatalogIntegrity(
 
   if (!options?.neonSql && options?.allowNeonRead !== true) {
     throw new TursoError(
-      "Comparação Neon↔Turso bloqueada por segurança: passe allowNeonRead: true somente após restaurar a conexão com o Neon.",
+      "Comparação HIKARI ADMIN↔Turso bloqueada por segurança: passe allowNeonRead: true somente após configurar HIKARI ADMIN.",
       "CONFIG_ERROR",
     );
   }
@@ -644,7 +644,9 @@ export async function compareNeonAndTursoCatalogIntegrity(
   const batchSize = Math.max(10, Math.min(options?.batchSize ?? 100, 1000));
   const sampleLimit = Math.max(5, Math.min(options?.sampleLimit ?? 50, 500));
 
-  const neonSql = options?.neonSql ?? (await (await import("@/lib/db")).getSql());
+  const neonSql =
+    options?.neonSql ??
+    (await (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql());
   const tursoOpts = {
     clientOverride: options?.clientOverride,
     envOverride: options?.envOverride,

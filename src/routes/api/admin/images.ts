@@ -1,7 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { resolveProfileSql } from "@/lib/profile-db";
 
 export type ImageType = "cover" | "banner" | "thumbnail" | "avatar";
@@ -66,8 +67,11 @@ export async function queryAdminImagesFromDb(
     limit: number;
   },
   profileSqlOverride?: Sql,
+  coreSqlOverride?: Sql,
 ): Promise<AdminImagesQueryResult> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
+  const coreSql =
+    coreSqlOverride ?? (await (await import("@/lib/db")).getSql());
   const typeParam = (options.typeParam || "all").trim().toLowerCase();
   const search = (options.search || "").trim().toLowerCase();
   const page = Math.max(1, options.page || 1);
@@ -111,25 +115,27 @@ export async function queryAdminImagesFromDb(
   );
 
   // 1. Estatísticas globais de imagens
-  const [statsRow] = await sql.query<{
+  const [catalogStatsRow] = await sql.query<{
     covers_count: number;
     banners_count: number;
     thumbnails_count: number;
-    avatars_count: number;
   }>(
     `SELECT
        (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "cover" IS NOT NULL AND "cover" != '') AS covers_count,
        (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "banner" IS NOT NULL AND "banner" != '') AS banners_count,
-       (SELECT COUNT(*)::int FROM "catalog_episode" e INNER JOIN "catalog_anime" a ON a."id" = e."animeId" WHERE a."archived_at" IS NULL AND e."thumbnail" IS NOT NULL AND e."thumbnail" != '') AS thumbnails_count,
-       (SELECT COUNT(*)::int FROM "user" u
-        WHERE (u."image" IS NOT NULL AND u."image" != '') OR u."id" = ANY($1::text[])) AS avatars_count;`,
+       (SELECT COUNT(*)::int FROM "catalog_episode" e INNER JOIN "catalog_anime" a ON a."id" = e."animeId" WHERE a."archived_at" IS NULL AND e."thumbnail" IS NOT NULL AND e."thumbnail" != '') AS thumbnails_count;`,
+  );
+  const [avatarStatsRow] = await coreSql.query<{ avatars_count: number }>(
+    `SELECT COUNT(*)::int AS avatars_count
+     FROM "user" u
+     WHERE (u."image" IS NOT NULL AND u."image" != '') OR u."id" = ANY($1::text[]);`,
     [profileAvatarUserIds],
   );
 
-  const totalCovers = Number(statsRow?.covers_count || 0);
-  const totalBanners = Number(statsRow?.banners_count || 0);
-  const totalThumbnails = Number(statsRow?.thumbnails_count || 0);
-  const totalAvatars = Number(statsRow?.avatars_count || 0);
+  const totalCovers = Number(catalogStatsRow?.covers_count || 0);
+  const totalBanners = Number(catalogStatsRow?.banners_count || 0);
+  const totalThumbnails = Number(catalogStatsRow?.thumbnails_count || 0);
+  const totalAvatars = Number(avatarStatsRow?.avatars_count || 0);
   const totalAll = totalCovers + totalBanners + totalThumbnails + totalAvatars;
 
   const stats: AdminImagesStats = {
@@ -190,39 +196,7 @@ export async function queryAdminImagesFromDb(
     `);
   }
 
-  if (includeAvatars) {
-    baseParams.push(JSON.stringify(profileRows));
-    const profileParamIdx = baseParams.length;
-    queries.push(`
-      SELECT
-        ('avatar_' || u."id") AS "id",
-        'avatar' AS "type",
-        COALESCE(p."avatarUrl", u."image") AS "url",
-        u."id" AS "entityId",
-        COALESCE(p."displayName", u."name") AS "entityTitle",
-        COALESCE(p."nick", u."email") AS "subTitle",
-        u."updatedAt" AS "updatedAt"
-      FROM "user" u
-      LEFT JOIN jsonb_to_recordset($${profileParamIdx}::jsonb) AS p(
-        "userId" text,
-        "avatarUrl" text,
-        "displayName" text,
-        "nick" text
-      ) ON p."userId" = u."id"
-      WHERE (p."avatarUrl" IS NOT NULL AND p."avatarUrl" != '') OR (u."image" IS NOT NULL AND u."image" != '')
-    `);
-  }
-
-  if (queries.length === 0) {
-    return {
-      images: [],
-      pagination: { total: 0, page: 1, limit, totalPages: 1 },
-      stats,
-    };
-  }
-
   const combinedSql = queries.join(" UNION ALL ");
-
   let totalFiltered = 0;
   let rows: Array<{
     id: string;
@@ -233,14 +207,14 @@ export async function queryAdminImagesFromDb(
     subTitle: string | null;
     updatedAt: string | Date;
     totalCount?: number;
-  }>;
+  }> = [];
 
-  if (search) {
+  if (queries.length > 0 && search) {
     const searchLike = `%${search}%`;
-    const searchParams = [...baseParams, searchLike, limit, offset];
+    const fetchLimit = offset + limit;
+    const searchParams = [...baseParams, searchLike, fetchLimit];
     const searchIdx = baseParams.length + 1;
     const limitIdx = baseParams.length + 2;
-    const offsetIdx = baseParams.length + 3;
     rows = await sql.query<{
       id: string;
       type: string;
@@ -269,7 +243,7 @@ export async function queryAdminImagesFromDb(
          COUNT(*) OVER()::int AS "totalCount"
        FROM filtered
        ORDER BY "updatedAt" DESC NULLS LAST, "id" ASC
-       LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
+       LIMIT $${limitIdx};`,
       searchParams,
     );
 
@@ -285,7 +259,7 @@ export async function queryAdminImagesFromDb(
         [...baseParams, searchLike],
       );
       totalFiltered = Number(fallbackCount?.total || 0);
-    } else {
+    } else if (queries.length > 0) {
       totalFiltered = 0;
     }
   } else {
@@ -295,12 +269,12 @@ export async function queryAdminImagesFromDb(
     else if (typeParam === "avatar") totalFiltered = totalAvatars;
     else totalFiltered = totalAll;
 
-    const listParams = [...baseParams, limit, offset];
+    const fetchLimit = offset + limit;
+    const listParams = [...baseParams, fetchLimit];
     const limitIdx = baseParams.length + 1;
-    const offsetIdx = baseParams.length + 2;
 
     rows =
-      totalFiltered === 0 || offset >= totalFiltered
+      totalFiltered === 0
         ? []
         : await sql.query<{
             id: string;
@@ -321,10 +295,72 @@ export async function queryAdminImagesFromDb(
                sub."updatedAt"
              FROM (${combinedSql}) sub
              ORDER BY sub."updatedAt" DESC NULLS LAST, sub."id" ASC
-             LIMIT $${limitIdx} OFFSET $${offsetIdx};`,
+             LIMIT $${limitIdx};`,
             listParams,
           );
   }
+
+  if (includeAvatars) {
+    const avatarSourceSql = `SELECT
+         ('avatar_' || u."id") AS "id",
+         'avatar' AS "type",
+         COALESCE(p."avatarUrl", u."image") AS "url",
+         u."id" AS "entityId",
+         COALESCE(p."displayName", u."name") AS "entityTitle",
+         COALESCE(p."nick", u."email") AS "subTitle",
+         u."updatedAt" AS "updatedAt"
+       FROM "user" u
+       LEFT JOIN jsonb_to_recordset($1::jsonb) AS p(
+         "userId" text,
+         "avatarUrl" text,
+         "displayName" text,
+         "nick" text
+       ) ON p."userId" = u."id"
+       WHERE (p."avatarUrl" IS NOT NULL AND p."avatarUrl" != '')
+          OR (u."image" IS NOT NULL AND u."image" != '')`;
+    const avatarFilter = search
+      ? `WHERE LOWER(sub."entityTitle") LIKE $2
+          OR LOWER(COALESCE(sub."subTitle", '')) LIKE $2
+          OR LOWER(sub."url") LIKE $2`
+      : "";
+    const avatarParams = search
+      ? [JSON.stringify(profileRows), `%${search}%`]
+      : [JSON.stringify(profileRows)];
+    const [avatarCountRow] = await coreSql.query<{ total: number }>(
+      `SELECT COUNT(*)::int AS total
+       FROM (${avatarSourceSql}) sub
+       ${avatarFilter};`,
+      avatarParams,
+    );
+    const avatarRows = await coreSql.query<{
+      id: string;
+      type: string;
+      url: string;
+      entityId: string;
+      entityTitle: string;
+      subTitle: string | null;
+      updatedAt: string | Date;
+    }>(
+      `SELECT sub.*
+       FROM (${avatarSourceSql}) sub
+       ${avatarFilter}
+       ORDER BY sub."updatedAt" DESC NULLS LAST, sub."id" ASC
+       LIMIT $${avatarParams.length + 1};`,
+      [...avatarParams, offset + limit],
+    );
+    totalFiltered += Number(avatarCountRow?.total || 0);
+    rows.push(...avatarRows);
+  }
+
+  rows.sort((left, right) => {
+    const leftDate = new Date(left.updatedAt).getTime();
+    const rightDate = new Date(right.updatedAt).getTime();
+    const dateOrder =
+      (Number.isNaN(rightDate) ? -Infinity : rightDate) -
+      (Number.isNaN(leftDate) ? -Infinity : leftDate);
+    return dateOrder || left.id.localeCompare(right.id);
+  });
+  rows = rows.slice(offset, offset + limit);
 
   const images: AdminImageItem[] = rows.map((r) => {
     const cleanUrl = r.url?.trim() || "";
@@ -372,7 +408,7 @@ export const Route = createFileRoute("/api/admin/images")({
             Math.max(1, parseInt(url.searchParams.get("limit") || "24", 10) || 24),
           );
 
-          const sql = await getSql();
+          const sql = await getHikariAdminSql();
           const result = await queryAdminImagesFromDb(sql, {
             typeParam,
             search,

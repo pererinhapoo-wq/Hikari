@@ -1,8 +1,15 @@
 import { z } from "zod";
-import { getSql, withTransaction, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import {
+  getHikariAdminSql,
+  withHikariAdminTransaction,
+} from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheScopedAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
-import { invalidateHomeRecentlyAddedAllScopesAsync } from "@/lib/home-recently-added.server";
+import {
+  invalidateHomeRecentlyAddedAllScopesAsync,
+  invalidateHomeRecentlyAddedCacheAsync,
+} from "@/lib/home-recently-added.server";
 import {
   invalidateServerCatalogCachesAsync,
   mergeCacheInvalidationReports,
@@ -18,7 +25,6 @@ import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import type { RedisEvalClient } from "@/lib/redis";
 import { deleteUnreferencedBlobsSafely } from "@/lib/storage/blob-cleanup.server";
 import {
-  discoverMatchingOrphanIdsFromUserTables,
   findCanonicalCatalogAnime,
   findMatchingTombstoneAliases,
   getAllAliasIdsForCanonical,
@@ -26,7 +32,6 @@ import {
   mergeEpisodeHistory,
   normalizeIdentityTitle,
   parseEpisodeHistoryArray,
-  reconcileAnimeIdentityReferences,
   resolveReregistrationTargetId,
   rowIsDubbed,
   snapshotCatalogEpisodesMap,
@@ -138,7 +143,7 @@ export async function executeAdminUpsertCatalogAnime(
     cleanupBlobs?: typeof deleteUnreferencedBlobsSafely;
     del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
     token?: string;
-    withTransactionOverride?: typeof withTransaction;
+    withTransactionOverride?: typeof withHikariAdminTransaction;
   },
 ): Promise<{
   animeId: string;
@@ -198,7 +203,7 @@ export async function executeAdminUpsertCatalogAnime(
     manualFields.push("banner");
   }
 
-  const runTransaction = options?.withTransactionOverride ?? withTransaction;
+  const runTransaction = options?.withTransactionOverride ?? withHikariAdminTransaction;
   const txResult = await runTransaction(async (tx) => {
     // 1. Resolver identidade canônica / reutilização segura de ID original em recadastro
     const reregResolution = await resolveReregistrationTargetId(tx, {
@@ -215,7 +220,7 @@ export async function executeAdminUpsertCatalogAnime(
       year: data.year,
       isDubbed: incomingIsDubbed,
       duplicateOfId: data.duplicateOfId ?? null,
-    });
+    }, { includeUserSnapshotFallback: false });
     const rawTargetId = reregResolution.targetId || data.id;
     const isVolatileTarget =
       !rawTargetId ||
@@ -302,28 +307,11 @@ export async function executeAdminUpsertCatalogAnime(
       return !anilistConflict && !malConflict && !kitsuConflict;
     };
 
-    // Descobrir tombstones históricos (aliases com current_id IS NULL) e referências órfãs legadas
+    // Descobrir tombstones históricos mantidos no banco do catálogo.
     const matchingTombstones = reregResolution.ambiguous
       ? []
       : await findMatchingTombstoneAliases(tx, {
           id: data.id,
-          anilistId: resolvedAnilistId,
-          malId: resolvedMalId,
-          kitsuId: resolvedKitsuId,
-          title: canonicalTitle,
-          titleRomaji: data.titleRomaji,
-          titleEnglish: data.titleEnglish,
-          titleNative: data.titleNative,
-          format: data.format,
-          year: data.year,
-          isDubbed: incomingIsDubbed,
-          duplicateOfId: data.duplicateOfId ?? null,
-        });
-
-    const legacyOrphanIds = reregResolution.ambiguous
-      ? []
-      : await discoverMatchingOrphanIdsFromUserTables(tx, {
-          canonicalId: targetId,
           anilistId: resolvedAnilistId,
           malId: resolvedMalId,
           kitsuId: resolvedKitsuId,
@@ -648,9 +636,6 @@ export async function executeAdminUpsertCatalogAnime(
     for (const tomb of matchingTombstones) {
       if (tomb.old_id !== canonicalSavedId) oldIdsSet.add(tomb.old_id);
     }
-    for (const legacyId of legacyOrphanIds) {
-      if (legacyId !== canonicalSavedId) oldIdsSet.add(legacyId);
-    }
     if (!reregResolution.ambiguous) {
       for (const row of existingRows) {
         if (row.id !== canonicalSavedId && isExistingRowCompatibleArchived(row)) {
@@ -684,42 +669,8 @@ export async function executeAdminUpsertCatalogAnime(
       });
     }
 
-    const reconcileIds = new Set<string>(oldIdsList);
-    if (savedRow?.anilistId && !incomingIsDubbed) {
-      reconcileIds.add(String(savedRow.anilistId));
-    }
-    if (savedRow?.malId && !incomingIsDubbed) {
-      reconcileIds.add(`mal-${savedRow.malId}`);
-    }
-    if (savedRow?.kitsuId && !incomingIsDubbed) {
-      reconcileIds.add(`kitsu-${savedRow.kitsuId}`);
-    }
-
-    const canonicalSnapshot = {
-      title: savedRow?.title ?? canonicalTitle,
-      titleRomaji: savedRow?.titleRomaji ?? data.titleRomaji?.trim() ?? null,
-      titleEnglish: savedRow?.titleEnglish ?? data.titleEnglish?.trim() ?? null,
-      titleNative: savedRow?.titleNative ?? data.titleNative?.trim() ?? null,
-      cover: savedRow?.cover ?? cleanCover,
-      banner: savedRow?.banner ?? cleanBanner,
-      format: savedRow?.format ?? data.format?.trim() ?? null,
-      year: savedRow?.year ?? data.year ?? null,
-      episodesCount: savedRow?.episodesCount ?? data.episodesCount ?? null,
-      status: savedRow?.status ?? data.status?.trim() ?? null,
-      anilistId: savedRow?.anilistId ?? resolvedAnilistId,
-      malId: savedRow?.malId ?? resolvedMalId,
-      kitsuId: savedRow?.kitsuId ?? resolvedKitsuId,
-      serverCatalogId: canonicalSavedId,
-    };
-
-    // 5. Reconciliação automática das referências órfãs para canonicalSavedId
-    await reconcileAnimeIdentityReferences(tx, {
-      canonicalId: canonicalSavedId,
-      oldIds: Array.from(reconcileIds),
-      canonicalSnapshot,
-      episodeHistory: mergedEpisodeHistory,
-    });
-
+    // Favorites, tracking, and custom-list items remain CORE-owned; PROFILE stores
+    // profile metadata only. Do not reconcile user references in this ADMIN transaction.
     const allKnownAliases = await getAllAliasIdsForCanonical(tx, canonicalSavedId);
 
     return {
@@ -826,7 +777,7 @@ export async function executeAdminUpsertCatalogAnime(
   });
   if (replacedMediaUrls.length > 0) {
     try {
-      const sql = await getSql();
+      const sql = await getHikariAdminSql();
       await (options?.cleanupBlobs ?? deleteUnreferencedBlobsSafely)(
         replacedMediaUrls,
         {
@@ -857,7 +808,7 @@ export async function executeAdminArchiveCatalogAnime(
   animeId: string,
   options?: {
     redisOverride?: RedisEvalClient | null;
-    withTransactionOverride?: typeof withTransaction;
+    withTransactionOverride?: typeof withHikariAdminTransaction;
   },
 ): Promise<{
   found: boolean;
@@ -865,9 +816,13 @@ export async function executeAdminArchiveCatalogAnime(
   allAliases: string[];
   cacheInvalidation?: CacheInvalidationReport;
 }> {
-  const runTransaction = options?.withTransactionOverride ?? withTransaction;
+  const runTransaction = options?.withTransactionOverride ?? withHikariAdminTransaction;
   const archiveResult = await runTransaction(async (tx) => {
-    const lookup = await findCanonicalCatalogAnime(tx, { id: animeId });
+    const lookup = await findCanonicalCatalogAnime(
+      tx,
+      { id: animeId },
+      { includeUserSnapshotFallback: false },
+    );
     let target = lookup.row;
 
     if (!target) {

@@ -2,7 +2,11 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql, withTransaction, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import {
+  getHikariAdminSql,
+  withHikariAdminTransaction,
+} from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -15,12 +19,16 @@ import {
 import { isTursoCatalogSyncEnabled } from "@/lib/turso-catalog-config";
 
 async function resolveSeasonInvalidationAliases(
-  sql: Awaited<ReturnType<typeof getSql>>,
+  sql: Sql,
   animeId: string,
 ): Promise<string[]> {
   const aliases = new Set<string>([animeId]);
   try {
-    const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
+    const lookup = await findCanonicalCatalogAnime(
+      sql,
+      { id: animeId },
+      { includeUserSnapshotFallback: false },
+    );
     if (lookup.canonicalId) {
       aliases.add(lookup.canonicalId);
       const allAliases = await getAllAliasIdsForCanonical(sql, lookup.canonicalId);
@@ -50,7 +58,7 @@ const seasonPostSchema = z.object({
 export interface CatalogSeasonPostDeps {
   assertSameSite?: () => void;
   requireAdmin?: typeof requireAdminUser;
-  getSql?: typeof getSql;
+  getSql?: typeof getHikariAdminSql;
   triggerTursoSync?: typeof import("@/lib/turso-sync.server").triggerReliableTursoCatalogSync;
 }
 
@@ -76,8 +84,12 @@ export async function handlePostCatalogSeason(
     }
 
     const { animeId, seasonNumber, title, position } = parsed.data;
-    const sql = await (deps?.getSql ?? getSql)();
-    const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
+    const sql = await (deps?.getSql ?? getHikariAdminSql)();
+    const lookup = await findCanonicalCatalogAnime(
+      sql,
+      { id: animeId },
+      { includeUserSnapshotFallback: false },
+    );
     const targetAnimeId = lookup.canonicalId ?? animeId;
 
     const seasonTitle = title?.trim() || `Temporada ${seasonNumber}`;
@@ -163,12 +175,12 @@ export const Route = createFileRoute("/api/admin/catalog-season")({
 export interface CatalogSeasonDeleteDeps {
   assertSameSite?: () => void;
   requireAdmin?: typeof requireAdminUser;
-  getSql?: typeof getSql;
-  withTransaction?: typeof withTransaction;
+  getSql?: typeof getHikariAdminSql;
+  withTransaction?: typeof withHikariAdminTransaction;
   cleanupBlobs?: (
     urls: Array<string | null | undefined>,
     options?: {
-      sql?: Awaited<ReturnType<typeof getSql>>;
+      sql?: Sql;
       del?: (urlOrPathname: string | string[], opts?: { token?: string }) => Promise<void>;
       token?: string;
       reason?: string;
@@ -218,11 +230,15 @@ export async function handleDeleteCatalogSeason(
       );
     }
 
-    const sql = await (deps?.getSql ?? getSql)();
-    const lookup = await findCanonicalCatalogAnime(sql, { id: animeId });
+    const sql = await (deps?.getSql ?? getHikariAdminSql)();
+    const lookup = await findCanonicalCatalogAnime(
+      sql,
+      { id: animeId },
+      { includeUserSnapshotFallback: false },
+    );
     const targetAnimeId = lookup.canonicalId ?? animeId;
 
-    const { seasonResult, episodeResult } = await (deps?.withTransaction ?? withTransaction)(
+    const { seasonResult, episodeResult } = await (deps?.withTransaction ?? withHikariAdminTransaction)(
       async (tx: Sql) => {
         const seasonEpRows = await tx.query<{
           id: string;

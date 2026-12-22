@@ -1155,6 +1155,7 @@ export async function findMatchingTombstoneAliases(
 export async function findCanonicalCatalogAnime(
   sql: Sql,
   input: IdentityMatchInput,
+  options?: { includeUserSnapshotFallback?: boolean },
 ): Promise<CanonicalLookupResult> {
   const rawId = typeof input.id === "string" ? input.id.trim() : "";
   const numericRawId = parsePositiveIntId(rawId);
@@ -1270,7 +1271,7 @@ export async function findCanonicalCatalogAnime(
           year: archivedRows[0].year,
           isDubbed: rowIsDubbed(archivedRows[0]),
         };
-      } else {
+      } else if (options?.includeUserSnapshotFallback !== false) {
         // Last-resort metadata recovery for legacy hard-deleted IDs whose
         // references still preserve an animeSnapshot in user tables.
         const snapRows = await sql<{ animeSnapshot: unknown }>`
@@ -1682,6 +1683,7 @@ export function isTemporaryAnimeId(id: unknown): boolean {
 export async function resolveReregistrationTargetId(
   sql: Sql,
   input: IdentityMatchInput & { requestedId?: string },
+  options?: { includeUserSnapshotFallback?: boolean },
 ): Promise<ReregistrationTargetResolution> {
   const requestedId = (input.requestedId ?? input.id ?? "").trim();
   const isDubbed = Boolean(
@@ -1737,7 +1739,7 @@ export async function resolveReregistrationTargetId(
     ...input,
     id: requestedId,
     isDubbed,
-  });
+  }, options);
   const returnActiveCanonical = (): ReregistrationTargetResolution => {
     const matchedBy =
       activeCanonical.matchedBy === "id"

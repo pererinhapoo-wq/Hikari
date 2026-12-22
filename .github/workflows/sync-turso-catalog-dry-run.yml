@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   dry-run:
-    name: Dry-Run Audit (Neon CORE -> Turso Catalog)
+    name: Dry-Run Audit (HIKARI ADMIN -> Turso Catalog)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -30,14 +30,14 @@ jobs:
 
       - name: Validate Required Secrets Presence
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
         shell: bash
         run: |
           missing=0
-          if [[ -z "$DATABASE_URL" ]]; then
-            echo "::error::DATABASE_URL (Neon CORE) secret is missing."
+          if [[ -z "$HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::HIKARI_ADMIN_DATABASE_URL secret is missing."
             missing=1
           fi
           if [[ -z "$TURSO_CATALOG_DATABASE_URL" ]]; then
@@ -51,11 +51,12 @@ jobs:
           if [[ $missing -eq 1 ]]; then
             exit 1
           fi
-          echo "::notice::Required secrets (DATABASE_URL, TURSO_CATALOG_DATABASE_URL, TURSO_CATALOG_AUTH_TOKEN) are present."
+          echo "::notice::Required secrets (HIKARI_ADMIN_DATABASE_URL, TURSO_CATALOG_DATABASE_URL, TURSO_CATALOG_AUTH_TOKEN) are present."
 
-      - name: Run Neon CORE -> Turso Catalog Dry-Run
+      - name: Run HIKARI ADMIN -> Turso Catalog Dry-Run
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DB_ENABLED: 'true'
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
           UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}

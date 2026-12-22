@@ -1,4 +1,5 @@
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { invalidateHomePublicEpisodesCache } from "@/lib/home-episodes";
 import {
   getRedisCatalogBadges,
@@ -23,6 +24,7 @@ export interface StoredAnimeRecentBadgesRecord {
   novo: boolean;
   final: boolean;
   updatedAt?: number;
+  deleted?: boolean;
 }
 
 export interface AnimeRecentBadgesLookup {
@@ -85,6 +87,7 @@ function parseStoredRecord(
         typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
           ? parsed.updatedAt
           : undefined,
+      ...(parsed.deleted === true ? { deleted: true } : {}),
     };
   } catch {
     return null;
@@ -95,11 +98,24 @@ let cachedBadgesResult: { data: AnimeRecentBadgesLookup; timestamp: number } | n
 let badgesInFlightPromise: Promise<AnimeRecentBadgesLookup> | null = null;
 const BADGES_CACHE_TTL_MS = 3 * 60 * 1000; // 3 minutos
 
-function buildBadgesLookupFromRows(rows: Array<{ key: string; value: string }>): AnimeRecentBadgesLookup {
+export function mergeStoredAnimeRecentBadgesRows(
+  adminRows: Array<{ key: string; value: string }>,
+  legacyRows: Array<{ key: string; value: string }>,
+): Array<{ key: string; value: string }> {
+  const adminKeys = new Set(adminRows.map((row) => row.key));
+  return [
+    ...adminRows,
+    ...legacyRows.filter((row) => !adminKeys.has(row.key)),
+  ];
+}
+
+export function buildAnimeRecentBadgesLookupFromRows(
+  rows: Array<{ key: string; value: string }>,
+): AnimeRecentBadgesLookup {
   const lookup = createEmptyLookup();
   for (const row of rows ?? []) {
     const record = parseStoredRecord(row.key, row.value);
-    if (!record) continue;
+    if (!record || record.deleted) continue;
     const badges = normalizeAnimeRecentBadges(record);
     lookup.byId.set(record.animeId, badges);
     if (record.anilistId && record.anilistId > 0 && !lookup.byAnilistId.has(record.anilistId)) {
@@ -122,6 +138,18 @@ export function invalidateAnimeRecentBadgesCache(): void {
   void invalidateRedisCatalogBadges().catch(() => {});
 }
 
+async function readBadgeRows(
+  sql: Sql,
+  table: "catalog_anime_recent_badges" | "admin_settings",
+): Promise<Array<{ key: string; value: string }>> {
+  return sql.query<{ key: string; value: string }>(
+    `SELECT "key", "value"
+     FROM "${table}"
+     WHERE "key" LIKE $1;`,
+    [`${ANIME_RECENT_BADGES_KEY_PREFIX}%`],
+  );
+}
+
 export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadgesLookup> {
   const now = Date.now();
   if (cachedBadgesResult && now - cachedBadgesResult.timestamp < BADGES_CACHE_TTL_MS) {
@@ -137,7 +165,7 @@ export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadge
       // 1. Tentar consultar no Upstash Redis (cache compartilhado)
       const redisRows = await getRedisCatalogBadges();
       if (Array.isArray(redisRows) && redisRows.length > 0) {
-        const lookup = buildBadgesLookupFromRows(redisRows);
+        const lookup = buildAnimeRecentBadgesLookupFromRows(redisRows);
         cachedBadgesResult = {
           data: lookup,
           timestamp: Date.now(),
@@ -145,14 +173,45 @@ export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadge
         return lookup;
       }
 
-      // 2. Se miss no Redis, consultar o PostgreSQL
-      const sql = await getSql();
-      const rows = await sql.query<{ key: string; value: string }>(
-        `SELECT "key", "value"
-         FROM "admin_settings"
-         WHERE "key" LIKE $1;`,
-        [`${ANIME_RECENT_BADGES_KEY_PREFIX}%`],
-      );
+      // Read-through only: ADMIN wins per key; legacy rows are never backfilled
+      // into ADMIN or deleted from CORE, and ADMIN tombstones shadow old values.
+      let adminRows: Array<{ key: string; value: string }> = [];
+      let legacyRows: Array<{ key: string; value: string }> = [];
+      let adminReadError: unknown;
+      let legacyReadError: unknown;
+      try {
+        const adminSql = await getHikariAdminSql();
+        adminRows = await readBadgeRows(adminSql, "catalog_anime_recent_badges");
+      } catch (err) {
+        adminReadError = err;
+      }
+      try {
+        const legacySql = await getSql();
+        legacyRows = await readBadgeRows(legacySql, "admin_settings");
+      } catch (err) {
+        legacyReadError = err;
+      }
+      if (adminReadError) {
+        console.warn(
+          "[catalog-badges] HIKARI ADMIN indisponível para leitura:",
+          adminReadError,
+        );
+      }
+      if (legacyReadError) {
+        console.warn(
+          "[catalog-badges] Compatibilidade de selos em admin_settings indisponível:",
+          legacyReadError,
+        );
+      }
+      if (adminReadError && legacyReadError) {
+        throw new AggregateError(
+          [adminReadError, legacyReadError],
+          "Não foi possível consultar selos no HIKARI ADMIN nem no armazenamento histórico.",
+        );
+      }
+
+      // HIKARI ADMIN shadows matching legacy keys, including explicit deletion markers.
+      const rows = mergeStoredAnimeRecentBadgesRows(adminRows, legacyRows);
 
       const validRows = rows ?? [];
       // Salvar em segundo plano via waitUntil sem bloquear nem perder a escrita
@@ -161,7 +220,7 @@ export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadge
         "setRedisCatalogBadges",
       );
 
-      const lookup = buildBadgesLookupFromRows(validRows);
+      const lookup = buildAnimeRecentBadgesLookupFromRows(validRows);
       cachedBadgesResult = {
         data: lookup,
         timestamp: Date.now(),
@@ -237,7 +296,7 @@ export async function saveAnimeRecentBadgesToDb(input: {
   badges: Partial<AnimeRecentBadges>;
   previousAliasId?: string | null;
 }): Promise<AnimeRecentBadges> {
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
   const normalized = normalizeAnimeRecentBadges(input.badges);
   const cleanId = input.animeId.trim();
   const key = buildAnimeRecentBadgesKey(cleanId);
@@ -254,7 +313,7 @@ export async function saveAnimeRecentBadgesToDb(input: {
   };
 
   await sql.query(
-    `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
+    `INSERT INTO "catalog_anime_recent_badges" ("key", "value", "createdAt", "updatedAt")
      VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
      ON CONFLICT ("key") DO UPDATE
      SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
@@ -263,11 +322,7 @@ export async function saveAnimeRecentBadgesToDb(input: {
 
   const prevId = input.previousAliasId?.trim();
   if (prevId && prevId !== cleanId) {
-    await sql
-      .query(`DELETE FROM "admin_settings" WHERE "key" = $1;`, [
-        buildAnimeRecentBadgesKey(prevId),
-      ])
-      .catch(() => undefined);
+    await writeBadgeTombstone(sql, prevId);
   }
 
   invalidateAnimeRecentBadgesCache();
@@ -280,12 +335,30 @@ export async function deleteAnimeRecentBadgesFromDb(
   const cleanId = animeId?.trim();
   if (!cleanId) return;
   try {
-    const sql = await getSql();
-    await sql.query(`DELETE FROM "admin_settings" WHERE "key" = $1;`, [
-      buildAnimeRecentBadgesKey(cleanId),
-    ]);
+    const sql = await getHikariAdminSql();
+    await writeBadgeTombstone(sql, cleanId);
     invalidateAnimeRecentBadgesCache();
   } catch (err) {
-    console.warn("[catalog-badges] Falha ao remover selos de admin_settings:", err);
+    console.warn("[catalog-badges] Falha ao gravar tombstone de selos no HIKARI ADMIN:", err);
   }
+}
+
+async function writeBadgeTombstone(sql: Sql, animeId: string): Promise<void> {
+  const cleanId = animeId.trim();
+  if (!cleanId) return;
+  const record: StoredAnimeRecentBadgesRecord = {
+    animeId: cleanId,
+    lancamento: false,
+    novo: false,
+    final: false,
+    updatedAt: Date.now(),
+    deleted: true,
+  };
+  await sql.query(
+    `INSERT INTO "catalog_anime_recent_badges" ("key", "value", "createdAt", "updatedAt")
+     VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+     ON CONFLICT ("key") DO UPDATE
+     SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
+    [buildAnimeRecentBadgesKey(cleanId), JSON.stringify(record)],
+  );
 }

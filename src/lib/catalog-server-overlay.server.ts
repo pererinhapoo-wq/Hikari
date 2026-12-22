@@ -1,4 +1,5 @@
 import { getSql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   applyAuthoritativeEpisodeOverlay,
@@ -274,12 +275,16 @@ export async function invalidateCatalogIndexAsync(
 export async function loadCatalogIndex(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceOverride?: CatalogReadSource;
+  sqlOverride?: Sql;
 }): Promise<CatalogIndex | null> {
-  const activeSource = options?.sourceOverride ?? getConfiguredCatalogReadSource();
+  const sqlOverride = options?.sqlOverride;
+  const activeSource = sqlOverride
+    ? "neon"
+    : options?.sourceOverride ?? getConfiguredCatalogReadSource();
   const now = Date.now();
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
   const redisOverride = options?.redisOverride;
-  const l1Snapshot =
+  const l1Snapshot = !sqlOverride &&
     cachedCatalogIndex &&
     cachedCatalogIndex.source === activeSource &&
     cachedCatalogIndex.visEpoch === currentVisEpoch &&
@@ -293,7 +298,7 @@ export async function loadCatalogIndex(options?: {
     { status: "miss" }
   > | null = null;
 
-  if (l1Snapshot) {
+  if (!sqlOverride && l1Snapshot) {
     const l1StartMs = performance.now();
     try {
       const redisRead = await getRedisCatalogIndexWithFence({
@@ -382,7 +387,9 @@ export async function loadCatalogIndex(options?: {
     }
   }
 
-  const existingFlight = catalogIndexInFlightBySource.get(activeSource);
+  const existingFlight = sqlOverride
+    ? undefined
+    : catalogIndexInFlightBySource.get(activeSource);
   if (existingFlight) {
     return existingFlight;
   }
@@ -394,14 +401,15 @@ export async function loadCatalogIndex(options?: {
   const currentFlight = (async (): Promise<CatalogIndex | null> => {
     const startMs = performance.now();
     try {
-      const redisRead =
-        prefetchedRedisMiss ??
-        (await getRedisCatalogIndexWithFence({
-          redisOverride,
-          sourceScope: activeSource,
-        }));
+      const redisRead = sqlOverride
+        ? null
+        : prefetchedRedisMiss ??
+          (await getRedisCatalogIndexWithFence({
+            redisOverride,
+            sourceScope: activeSource,
+          }));
       if (
-        redisRead.status === "hit" &&
+        redisRead?.status === "hit" &&
         isValidCatalogIndexRedisPayload(redisRead.data)
       ) {
         const index = buildCatalogIndexFromRows(redisRead.data);
@@ -427,18 +435,20 @@ export async function loadCatalogIndex(options?: {
         return index;
       }
 
-      emitCacheDiagnostic({
-        domain: "catalog_index",
-        event: "miss",
-        status: resolveRedisReadDiagnosticStatus(redisRead),
-      });
+      if (redisRead) {
+        emitCacheDiagnostic({
+          domain: "catalog_index",
+          event: "miss",
+          status: resolveRedisReadDiagnosticStatus(redisRead),
+        });
+      }
 
       const dbStart = performance.now();
       let rows: DbCatalogAnimeRow[];
       let usedTursoSchemaFallback = false;
 
       const queryNeonCatalogIndexRows = async () => {
-        const sql = await getSql();
+        const sql = sqlOverride ?? (await getSql());
         const buildCatalogIndexQuery = (
           includeOriginCols: boolean,
           includeShowInRecent: boolean,
@@ -537,7 +547,7 @@ export async function loadCatalogIndex(options?: {
       } else {
         rows = await queryNeonCatalogIndexRows();
         // Disparar Shadow Read não bloqueante (fire-and-forget) se habilitado
-        void (async () => {
+        if (!sqlOverride) void (async () => {
           try {
             const { isTursoCatalogShadowReadEnabled, runTursoShadowReadComparison } = await import(
               "@/lib/turso-shadow.server"
@@ -592,7 +602,7 @@ export async function loadCatalogIndex(options?: {
         });
       }
 
-      if (!usedTursoSchemaFallback && redisRead.status === "miss" && redisRead.gens) {
+      if (!sqlOverride && !usedTursoSchemaFallback && redisRead?.status === "miss" && redisRead.gens) {
         scheduleRedisBackgroundWrite(
           setRedisCatalogIndexWithFence(rows, redisRead.gens, {
             redisOverride,
@@ -604,6 +614,7 @@ export async function loadCatalogIndex(options?: {
 
       const index = buildCatalogIndexFromRows(rows);
       if (
+        !sqlOverride &&
         !usedTursoSchemaFallback &&
         requestEpoch === catalogIndexCacheEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
@@ -613,7 +624,7 @@ export async function loadCatalogIndex(options?: {
           timestamp: Date.now(),
           visEpoch: visEpochBeforeRead,
           source: activeSource,
-          gens: redisRead.status === "miss" ? [...redisRead.gens] : null,
+          gens: redisRead?.status === "miss" ? [...redisRead.gens] : null,
           redisCachedAt: null,
         };
       }
@@ -633,21 +644,26 @@ export async function loadCatalogIndex(options?: {
       if (activeSource === "turso") {
         throw err;
       }
+      if (sqlOverride) {
+        throw err;
+      }
       console.warn("[catalog-server-overlay] Falha ao consultar catalog_anime:", err);
-      return cachedCatalogIndex &&
+      return !sqlOverride && cachedCatalogIndex &&
         cachedCatalogIndex.source === activeSource &&
         cachedCatalogIndex.visEpoch === getSharedPublicVisibilityEpoch()
         ? cachedCatalogIndex.data
         : null;
     } finally {
-      if (catalogIndexInFlightBySource.get(activeSource) === flightRef) {
+      if (!sqlOverride && catalogIndexInFlightBySource.get(activeSource) === flightRef) {
         catalogIndexInFlightBySource.delete(activeSource);
       }
     }
   })();
 
   flightRef = currentFlight;
-  catalogIndexInFlightBySource.set(activeSource, currentFlight);
+  if (!sqlOverride) {
+    catalogIndexInFlightBySource.set(activeSource, currentFlight);
+  }
   return currentFlight;
 }
 
@@ -1195,6 +1211,7 @@ export async function applyDbCatalogOverlayToSlimList(
     visCtx?: VisibilityIndexContext;
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
+    sqlOverride?: Sql;
   },
 ): Promise<SlimAnime[]> {
   if (!Array.isArray(items) || items.length === 0) {
@@ -1204,7 +1221,11 @@ export async function applyDbCatalogOverlayToSlimList(
   const [index, visCtx] = await Promise.all([
     options?.catalogIndex !== undefined
       ? Promise.resolve(options.catalogIndex)
-      : loadCatalogIndex({ redisOverride: options?.redisOverride }),
+      : loadCatalogIndex(
+          options?.sqlOverride
+            ? { sqlOverride: options.sqlOverride, sourceOverride: "neon" }
+            : { redisOverride: options?.redisOverride },
+        ),
     includeBlocked
       ? Promise.resolve(null)
       : options?.visCtx
@@ -1310,6 +1331,7 @@ export async function buildLocalAnimeFromDb(
     redisOverride?: RedisEvalClient | null;
     visitedDuplicateIds?: Set<string>;
     resolveExternalSource?: ((externalId: string) => Promise<Anime | null>) | null;
+    sqlOverride?: Sql;
   },
 ): Promise<Anime | null> {
   const trimmedRequestedId = animeId?.trim();
@@ -1318,7 +1340,9 @@ export async function buildLocalAnimeFromDb(
     return null;
   }
 
-  const activeSource = getConfiguredCatalogReadSource();
+  const activeSource = options?.sqlOverride
+    ? "neon"
+    : getConfiguredCatalogReadSource();
   let usedTursoSchemaFallback = false;
   if (activeSource === "turso") {
     try {
@@ -1364,7 +1388,7 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
-    const sql = await getSql();
+    const sql = options?.sqlOverride ?? (await getSql());
     let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
     if (!candidateLookup.row) {
       const refIds = extractOverlayExternalIds(animeId, null);
@@ -1373,13 +1397,17 @@ export async function buildLocalAnimeFromDb(
         refIds.requestedMalId !== null ||
         refIds.requestedKitsuId !== null
       ) {
-        const extFallback = await findCanonicalCatalogAnime(sql, {
-          id: refIds.strippedRequestedId || animeId,
-          anilistId: refIds.requestedAnilistId,
-          malId: refIds.requestedMalId,
-          kitsuId: refIds.requestedKitsuId,
-          isDubbed: refIds.expectedDubbed,
-        });
+        const extFallback = await findCanonicalCatalogAnime(
+          sql,
+          {
+            id: refIds.strippedRequestedId || animeId,
+            anilistId: refIds.requestedAnilistId,
+            malId: refIds.requestedMalId,
+            kitsuId: refIds.requestedKitsuId,
+            isDubbed: refIds.expectedDubbed,
+          },
+          { includeUserSnapshotFallback: !options?.sqlOverride },
+        );
         if (extFallback.canonicalId && extFallback.row) {
           const fallbackIds = new Set<string>([
             animeId,
@@ -1470,7 +1498,7 @@ export async function buildLocalAnimeFromDb(
       row = nextRow;
     }
 
-    if (!row) {
+    if (!row && !options?.sqlOverride) {
       try {
         const snapRows = await sql.query<{ animeSnapshot: unknown }>(
           `SELECT "animeSnapshot" FROM (
@@ -1801,6 +1829,7 @@ export async function buildLocalAnimeFromDb(
               redisOverride: options?.redisOverride,
               visitedDuplicateIds: nextVisited,
               resolveExternalSource: options?.resolveExternalSource,
+              sqlOverride: options?.sqlOverride,
             }),
           resolveExternalById:
             options?.resolveExternalSource !== undefined
@@ -1811,6 +1840,9 @@ export async function buildLocalAnimeFromDb(
                     allowBlocked: Boolean(options?.includeBlocked),
                     redisOverride: options?.redisOverride,
                     skipLocalDbFallback: true,
+                    ...(options?.sqlOverride
+                      ? { catalogSqlOverride: options.sqlOverride }
+                      : {}),
                   });
                 },
         })
@@ -1862,6 +1894,9 @@ export async function buildLocalAnimeFromDb(
       error: err instanceof Error ? err.message : String(err),
     });
     if (usedTursoSchemaFallback) {
+      throw err;
+    }
+    if (options?.sqlOverride) {
       throw err;
     }
     console.warn("[catalog-server-overlay] Falha ao montar anime local do banco:", err);
@@ -2164,6 +2199,7 @@ async function resolveNeonRowForDetailOverlay(
   sql: Awaited<ReturnType<typeof getSql>>,
   requestedId: string,
   detail: Anime,
+  includeUserSnapshotFallback = true,
 ): Promise<{ row: DbCatalogAnimeRow | null; aliasIds: string[] }> {
   const ref = extractOverlayExternalIds(requestedId, detail);
   const idCandidates = Array.from(
@@ -2207,14 +2243,18 @@ async function resolveNeonRowForDetailOverlay(
   }
 
   for (const plan of attemptPlans) {
-    const candidate = await findCanonicalCatalogAnime(sql, {
-      id: plan.lookupId,
-      serverCatalogId: plan.serverCatalogId,
-      anilistId: plan.anilistId,
-      malId: plan.malId,
-      kitsuId: plan.kitsuId,
-      isDubbed: ref.expectedDubbed,
-    });
+    const candidate = await findCanonicalCatalogAnime(
+      sql,
+      {
+        id: plan.lookupId,
+        serverCatalogId: plan.serverCatalogId,
+        anilistId: plan.anilistId,
+        malId: plan.malId,
+        kitsuId: plan.kitsuId,
+        isDubbed: ref.expectedDubbed,
+      },
+      { includeUserSnapshotFallback },
+    );
     if (!candidate.canonicalId || !candidate.row || candidate.matchedBy === "title") {
       continue;
     }
@@ -2365,6 +2405,7 @@ export async function applyDbCatalogOverlayToDetail(
     catalogIndex?: CatalogIndex | null;
     redisOverride?: RedisEvalClient | null;
     episodeSqlOverride?: Awaited<ReturnType<typeof getEpisodeSql>>;
+    sqlOverride?: Sql;
   },
 ): Promise<Anime | null> {
   const includeBlocked = Boolean(options?.includeBlocked);
@@ -2392,7 +2433,11 @@ export async function applyDbCatalogOverlayToDetail(
   const index =
     options?.catalogIndex !== undefined
       ? options.catalogIndex
-      : await loadCatalogIndex({ redisOverride: options?.redisOverride });
+      : await loadCatalogIndex(
+          options?.sqlOverride
+            ? { sqlOverride: options.sqlOverride, sourceOverride: "neon" }
+            : { redisOverride: options?.redisOverride },
+        );
   let match = index ? findMatchingRow(index, detail, requestedId) : undefined;
   if (!includeBlocked && match?.hidden) {
     match = undefined;
@@ -2400,7 +2445,9 @@ export async function applyDbCatalogOverlayToDetail(
   let resolvedAliasIds: string[] = [];
 
   if (!match && includeBlocked) {
-    const activeSource = getConfiguredCatalogReadSource();
+    const activeSource = options?.sqlOverride
+      ? "neon"
+      : getConfiguredCatalogReadSource();
     if (activeSource === "turso") {
       try {
         const resolved = await resolveTursoRowForDetailOverlay(requestedId, detail);
@@ -2413,8 +2460,13 @@ export async function applyDbCatalogOverlayToDetail(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-        const sql = await getSql();
-        const resolved = await resolveNeonRowForDetailOverlay(sql, requestedId, detail);
+        const sql = options?.sqlOverride ?? (await getSql());
+        const resolved = await resolveNeonRowForDetailOverlay(
+          sql,
+          requestedId,
+          detail,
+          !options?.sqlOverride,
+        );
         if (resolved.row) {
           match = resolved.row;
           resolvedAliasIds = resolved.aliasIds;
@@ -2422,8 +2474,13 @@ export async function applyDbCatalogOverlayToDetail(
       }
     } else {
       try {
-        const sql = await getSql();
-        const resolved = await resolveNeonRowForDetailOverlay(sql, requestedId, detail);
+        const sql = options?.sqlOverride ?? (await getSql());
+        const resolved = await resolveNeonRowForDetailOverlay(
+          sql,
+          requestedId,
+          detail,
+          !options?.sqlOverride,
+        );
         if (resolved.row) {
           match = resolved.row;
           resolvedAliasIds = resolved.aliasIds;
@@ -2441,7 +2498,9 @@ export async function applyDbCatalogOverlayToDetail(
         : [requestedId];
     }
     if (!match) {
-      const activeSource = getConfiguredCatalogReadSource();
+      const activeSource = options?.sqlOverride
+        ? "neon"
+        : getConfiguredCatalogReadSource();
       if (activeSource === "turso") {
         try {
           const { resolveTursoAnimeCandidateIds } = await import(
@@ -2461,7 +2520,7 @@ export async function applyDbCatalogOverlayToDetail(
             throw tursoErr;
           }
           logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-          const sql = await getSql();
+          const sql = options?.sqlOverride ?? (await getSql());
           const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
           resolvedAliasIds = candidateInfo.candidateIds.filter(
             (cid) => cid !== candidateInfo.canonicalId,
@@ -2472,7 +2531,7 @@ export async function applyDbCatalogOverlayToDetail(
         }
       } else {
         try {
-          const sql = await getSql();
+          const sql = options?.sqlOverride ?? (await getSql());
           const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
           resolvedAliasIds = candidateInfo.candidateIds.filter(
             (cid) => cid !== candidateInfo.canonicalId,
@@ -2491,9 +2550,12 @@ export async function applyDbCatalogOverlayToDetail(
   } else if (match) {
     if (visCtx) {
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
-    } else if (getConfiguredCatalogReadSource() !== "turso") {
+    } else if (
+      options?.sqlOverride ||
+      getConfiguredCatalogReadSource() !== "turso"
+    ) {
       try {
-        const sql = await getSql();
+        const sql = options?.sqlOverride ?? (await getSql());
         resolvedAliasIds = await getAllAliasIdsForCanonical(sql, match.id);
       } catch {
         // fail-open
@@ -2645,6 +2707,7 @@ export async function searchLocalCatalogAnime(
     searchModeOverride?: TursoSearchMode;
     clientOverride?: Client | null;
     connectionProfile?: TursoConnectionProfile;
+    sqlOverride?: Sql;
   },
 ): Promise<SlimAnime[]> {
   const clean = normalizeCatalogSearchQuery(query);
@@ -2654,7 +2717,9 @@ export async function searchLocalCatalogAnime(
     options?.connectionProfile,
   );
   const isStagingProfile = connectionProfile === "staging";
-  const activeSource: CatalogReadSource = isStagingProfile
+  const activeSource: CatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : isStagingProfile
     ? "turso"
     : getConfiguredCatalogReadSource();
   const searchMode =
@@ -2663,7 +2728,7 @@ export async function searchLocalCatalogAnime(
       : undefined;
   const includeBlocked = Boolean(options?.includeBlocked);
   const bypassCache = Boolean(options?.bypassCache) || isStagingProfile;
-  const skipCaches = includeBlocked || bypassCache;
+  const skipCaches = includeBlocked || bypassCache || Boolean(options?.sqlOverride);
   const safeLimit = Math.min(Math.max(1, Math.floor(limit) || 12), 50);
   const cacheKey =
     activeSource === "turso"
@@ -2781,7 +2846,7 @@ export async function searchLocalCatalogAnime(
       let usedTursoSchemaFallback = false;
 
       const queryNeonSearch = async (): Promise<SlimAnime[]> => {
-        const sql = await getSql();
+        const sql = options?.sqlOverride ?? (await getSql());
         const escaped = clean.replace(/[\\%_]/g, "\\$&");
         const pattern = `%${escaped}%`;
 
@@ -2946,6 +3011,9 @@ export async function searchLocalCatalogAnime(
         error: err instanceof Error ? err.message : String(err),
       });
       if (activeSource === "turso") {
+        throw err;
+      }
+      if (options?.sqlOverride) {
         throw err;
       }
       console.warn("[catalog-server-overlay] Erro na busca local otimizada de catalog_anime:", err);

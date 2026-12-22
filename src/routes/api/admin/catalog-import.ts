@@ -3,7 +3,7 @@ import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { sanitizePlayableVideoUrl } from "@/lib/published-episodes";
-import { withTransaction } from "@/lib/db";
+import { withHikariAdminTransaction } from "@/lib/hikari-admin-db.server";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -20,7 +20,6 @@ import { normalizeCountryOfOrigin } from "@/lib/public-visibility";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
 import { normalizeEpisodeAudio, type EpisodeAudio } from "@/lib/types";
 import {
-  discoverMatchingOrphanIdsFromUserTables,
   findMatchingTombstoneAliases,
   getAllAliasIdsForCanonical,
   inferIsDubbedFromTitles,
@@ -28,8 +27,6 @@ import {
   parseEpisodeHistoryArray,
   parsePositiveIntId,
   mergeEpisodeHistory,
-  reconcileAnimeIdentityReferences,
-  reconcileEpisodeIdentityReferences,
   resolveReregistrationTargetId,
   rowIsDubbed,
   upsertAliasMapping,
@@ -154,7 +151,7 @@ export async function handlePostCatalogImport(
 
           // 3. Execução transacional dedicada para integridade completa do lote
           try {
-            await withTransaction(async (tx) => {
+            await withHikariAdminTransaction(async (tx) => {
             for (const anime of animes) {
               const animeTitle =
                 anime.titleRomaji?.trim() ||
@@ -214,7 +211,7 @@ export async function handlePostCatalogImport(
                 year: anime.year,
                 isDubbed,
                 duplicateOfId: cleanDuplicateOfId,
-              });
+              }, { includeUserSnapshotFallback: false });
               const rawTargetId = reregResolution.targetId || anime.id;
               const isVolatileTarget =
                 !rawTargetId ||
@@ -312,22 +309,6 @@ export async function handlePostCatalogImport(
                 ? []
                 : await findMatchingTombstoneAliases(tx, {
                     id: anime.id,
-                    anilistId: resolvedAnilistId,
-                    malId: resolvedMalId,
-                    kitsuId: resolvedKitsuId,
-                    title: animeTitle,
-                    titleRomaji: anime.titleRomaji,
-                    titleEnglish: anime.titleEnglish,
-                    titleNative: anime.titleNative,
-                    format: anime.format,
-                    year: anime.year,
-                    isDubbed,
-                    duplicateOfId: cleanDuplicateOfId,
-                  });
-              const legacyOrphans = reregResolution.ambiguous
-                ? []
-                : await discoverMatchingOrphanIdsFromUserTables(tx, {
-                    canonicalId: targetAnimeId,
                     anilistId: resolvedAnilistId,
                     malId: resolvedMalId,
                     kitsuId: resolvedKitsuId,
@@ -492,9 +473,6 @@ export async function handlePostCatalogImport(
               for (const t of matchingTombstones) {
                 if (t.old_id !== targetAnimeId) oldIdsSet.add(t.old_id);
               }
-              for (const legacyId of legacyOrphans) {
-                if (legacyId !== targetAnimeId) oldIdsSet.add(legacyId);
-              }
               if (!reregResolution.ambiguous) {
                 for (const row of existingRows) {
                   if (row.id !== targetAnimeId && isExistingRowCompatibleArchived(row)) {
@@ -523,25 +501,6 @@ export async function handlePostCatalogImport(
                   archivedAt: null,
                 });
                 affectedAnimeIds.add(oldId);
-              }
-
-              const reconcileIds = new Set<string>(oldIds);
-              if (savedAnimeRow?.anilistId && !isDubbed) {
-                reconcileIds.add(String(savedAnimeRow.anilistId));
-              }
-              if (savedAnimeRow?.malId && !isDubbed) {
-                reconcileIds.add(`mal-${savedAnimeRow.malId}`);
-              }
-              if (savedAnimeRow?.kitsuId && !isDubbed) {
-                reconcileIds.add(`kitsu-${savedAnimeRow.kitsuId}`);
-              }
-
-              if (reconcileIds.size > 0) {
-                await reconcileAnimeIdentityReferences(tx, {
-                  canonicalId: targetAnimeId,
-                  oldIds: Array.from(reconcileIds),
-                  episodeHistory: mergedHistory,
-                });
               }
 
               animeProcessedCount++;
@@ -735,12 +694,6 @@ export async function handlePostCatalogImport(
                       slots: candidateSlots,
                     });
                   }
-                  await reconcileEpisodeIdentityReferences(tx, {
-                    animeId: targetAnimeId,
-                    episodeId: ep.id,
-                    seasonNumber: season.number,
-                    number: ep.number,
-                  });
                   episodeProcessedCount++;
                 }
               }
