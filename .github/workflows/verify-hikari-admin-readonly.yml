@@ -1,0 +1,238 @@
+name: HIKARI ADMIN — Verificação de Dados (Read-Only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-hikari-admin-readonly
+  cancel-in-progress: false
+
+jobs:
+  verify-readonly:
+    name: Consultar e validar HIKARI ADMIN (Read-Only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HIKARI_ADMIN_DB_ENABLED: 'false'
+    steps:
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar verificação read-only no HIKARI ADMIN
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          node --input-type=module - <<'EOF' > "$RUNNER_TEMP/hikari-admin-readonly-report.json"
+          import pg from "pg";
+
+          function sanitizeMessage(raw, secrets = []) {
+            if (!raw) return "Erro desconhecido";
+            let message = typeof raw === "string" ? raw : raw.message || String(raw);
+            for (const secret of secrets) {
+              if (typeof secret === "string" && secret.trim()) {
+                message = message.split(secret.trim()).join("***");
+              }
+            }
+            return message
+              .replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, "postgres://***")
+              .replace(/(password\s*=\s*)[^\s;&'"]+/gi, "$1***")
+              .replace(/(token\s*=\s*)[^\s;&'"]+/gi, "$1***")
+              .replace(/(api[_-]?key\s*=\s*)[^\s;&'"]+/gi, "$1***")
+              .replace(/(Bearer\s+)[a-zA-Z0-9_\-.]+/gi, "$1***")
+              .slice(0, 500);
+          }
+
+          const rawUrl = process.env.HIKARI_ADMIN_DATABASE_URL?.trim();
+
+          const expectedCounts = {
+            catalog_anime: 391,
+            catalog_season: 180,
+            catalog_episode: 61,
+            episode_sources: 0,
+            catalog_anime_id_alias: 14,
+            anime_alias: 0,
+          };
+
+          const requiredTables = [
+            "catalog_anime",
+            "catalog_season",
+            "catalog_episode",
+            "episode_sources",
+            "catalog_anime_id_alias",
+            "anime_alias",
+          ];
+
+          const report = {
+            timestamp: new Date().toISOString(),
+            mode: "read-only",
+            targetName: "HIKARI ADMIN",
+            counts: {},
+            differences: {},
+            additionalChecks: {
+              tablesExist: {},
+              orphans: {},
+              episodesWithoutSeason: 0,
+            },
+            status: "INCOMPLETE",
+          };
+
+          if (!rawUrl) {
+            console.error("::error::HIKARI_ADMIN_DATABASE_URL não está definida.");
+            report.error = "HIKARI_ADMIN_DATABASE_URL não está definida.";
+            console.log(JSON.stringify(report, null, 2));
+            process.exitCode = 1;
+          } else {
+            const pool = new pg.Pool({
+              connectionString: rawUrl,
+              max: 1,
+              connectionTimeoutMillis: 10000,
+            });
+
+            let client;
+            let inTransaction = false;
+            try {
+              client = await pool.connect();
+              await client.query("BEGIN READ ONLY");
+              inTransaction = true;
+
+              const tablesRes = await client.query(
+                `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+              );
+              const existingTables = new Set(tablesRes.rows.map((r) => r.table_name));
+
+              let allTablesExist = true;
+              for (const t of requiredTables) {
+                const exists = existingTables.has(t);
+                report.additionalChecks.tablesExist[t] = exists;
+                if (!exists) allTablesExist = false;
+              }
+
+              if (!allTablesExist) {
+                report.status = "INCOMPLETE";
+                report.error = "Uma ou mais tabelas obrigatórias não existem no schema public.";
+                await client.query("ROLLBACK");
+                inTransaction = false;
+                process.exitCode = 1;
+              } else {
+                let hasDivergence = false;
+                for (const [table, expected] of Object.entries(expectedCounts)) {
+                  const countRes = await client.query(`SELECT COUNT(*)::int AS total FROM public."${table}"`);
+                  const actual = Number(countRes.rows[0]?.total ?? 0);
+                  const diff = actual - expected;
+                  const status = diff === 0 ? "OK" : "DIVERGENT";
+                  if (status === "DIVERGENT") {
+                    hasDivergence = true;
+                    report.differences[table] = { expected, actual, diff };
+                  }
+
+                  report.counts[table] = {
+                    expected,
+                    actual,
+                    diff,
+                    status,
+                  };
+                }
+
+                const seasonOrphansRes = await client.query(
+                  `SELECT COUNT(*)::int AS total FROM public."catalog_season" s WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = s."animeId")`,
+                );
+                report.additionalChecks.orphans.catalog_season = Number(seasonOrphansRes.rows[0]?.total ?? 0);
+
+                const episodeOrphansRes = await client.query(
+                  `SELECT COUNT(*)::int AS total FROM public."catalog_episode" e WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = e."animeId")`,
+                );
+                report.additionalChecks.orphans.catalog_episode = Number(episodeOrphansRes.rows[0]?.total ?? 0);
+
+                const sourceOrphansRes = await client.query(
+                  `SELECT COUNT(*)::int AS total FROM public."episode_sources" es WHERE NOT EXISTS (SELECT 1 FROM public."catalog_episode" e WHERE e."id" = es."episode_id")`,
+                );
+                report.additionalChecks.orphans.episode_sources = Number(sourceOrphansRes.rows[0]?.total ?? 0);
+
+                const animeAliasOrphansRes = await client.query(
+                  `SELECT COUNT(*)::int AS total FROM public."anime_alias" aa WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = aa."anime_id")`,
+                );
+                report.additionalChecks.orphans.anime_alias = Number(animeAliasOrphansRes.rows[0]?.total ?? 0);
+
+                report.additionalChecks.orphans.catalog_anime_id_alias = "unavailable_no_strict_fk";
+
+                const episodesWithoutSeasonRes = await client.query(
+                  `SELECT COUNT(*)::int AS total FROM public."catalog_episode" e WHERE NOT EXISTS (SELECT 1 FROM public."catalog_season" s WHERE s."animeId" = e."animeId" AND s."number" = e."seasonNumber")`,
+                );
+                report.additionalChecks.episodesWithoutSeason = Number(episodesWithoutSeasonRes.rows[0]?.total ?? 0);
+
+                await client.query("ROLLBACK");
+                inTransaction = false;
+
+                const hasOrphans =
+                  Object.values(report.additionalChecks.orphans).some(
+                    (v) => typeof v === "number" && v > 0,
+                  ) || report.additionalChecks.episodesWithoutSeason > 0;
+
+                if (hasDivergence || hasOrphans) {
+                  report.status = "DIVERGENT";
+                  process.exitCode = 2;
+                } else {
+                  report.status = "VERIFIED";
+                  process.exitCode = 0;
+                }
+              }
+            } catch (err) {
+              if (client && inTransaction) {
+                try {
+                  await client.query("ROLLBACK");
+                } catch {
+                  // preserve original error
+                }
+              }
+              const safeErr = sanitizeMessage(err, [rawUrl]);
+              console.error("::error::Erro durante verificação read-only:", safeErr);
+              report.status = "INCOMPLETE";
+              report.error = safeErr;
+              process.exitCode = 1;
+            } finally {
+              if (client) {
+                try {
+                  client.release();
+                } catch {
+                  // ignore release failure
+                }
+              }
+              try {
+                await pool.end();
+              } catch {
+                // ignore pool end failure
+              }
+              console.log(JSON.stringify(report, null, 2));
+            }
+          }
+          EOF
+          exit_code=$?
+          set -e
+          if [[ -s "$RUNNER_TEMP/hikari-admin-readonly-report.json" ]]; then
+            cat "$RUNNER_TEMP/hikari-admin-readonly-report.json"
+          fi
+          exit "$exit_code"
+
+      - name: Salvar relatório como artefato
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-admin-readonly-report
+          path: ${{ runner.temp }}/hikari-admin-readonly-report.json
+          retention-days: 7
+          if-no-files-found: warn
