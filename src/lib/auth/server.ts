@@ -36,6 +36,7 @@ import { getCookie } from "@tanstack/react-start/server";
 import { randomBytes } from "node:crypto";
 import { Pool } from "pg";
 import { ensureDbReady, getPglite } from "../db";
+import { resolveCore2AuthDatabaseUrl } from "../core2-db";
 import { emailAndPasswordEnabled } from "./email-password";
 import { GATE_PROVIDER_ID, gateIdentitySessions } from "./gate-session.server";
 import { GROK_PROVIDERS } from "./providers";
@@ -52,8 +53,11 @@ import {
   PREVIEW_CLIENT_SECRET,
 } from "./preview";
 
-// Kick (and share) PGLite bootstrap as soon as the auth server module loads.
-void ensureDbReady();
+// Kick (and share) PGLite/legacy DB bootstrap only when Better Auth is not
+// explicitly bound to isolated HIKARI CORE 2.
+if (!resolveCore2AuthDatabaseUrl()) {
+  void ensureDbReady();
+}
 
 /** Read an env var, treating empty/whitespace as unset. */
 const env = (key: string): string | undefined => {
@@ -195,7 +199,8 @@ const trustedOrigins: string[] = [
   ...LOCAL_DEV_ORIGINS,
 ];
 
-const databaseUrl = env("DATABASE_URL");
+const core2AuthDatabaseUrl = resolveCore2AuthDatabaseUrl();
+const databaseUrl = core2AuthDatabaseUrl ?? env("DATABASE_URL");
 
 // Static broker OAuth endpoints (skip OIDC discovery on every sign-in / callback).
 // Discovery would cost an extra network hop to the broker before the popup can
@@ -240,8 +245,16 @@ const grokOAuthPlugin = hasGrokBroker
     })
   : null;
 
+const isProductionRuntime =
+  process.env.NODE_ENV?.trim().toLowerCase() === "production" ||
+  process.env.VERCEL_ENV?.trim().toLowerCase() === "production";
+
 const isDeployed =
-  !isWorkspacePreview() || Boolean(env("VERCEL")) || Boolean(env("DATABASE_URL"));
+  !isWorkspacePreview() ||
+  isProductionRuntime ||
+  Boolean(env("VERCEL")) ||
+  Boolean(env("DATABASE_URL")) ||
+  Boolean(core2AuthDatabaseUrl);
 
 const betterAuthSecret = env("BETTER_AUTH_SECRET");
 

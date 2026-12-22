@@ -927,7 +927,8 @@ export async function runSync(options = {}) {
       `[anilist-sync] Advisory Lock ${ADVISORY_LOCK_ID} adquirido com sucesso.`
     );
 
-    // 1. Verificar colunas disponíveis em catalog_anime (compatível antes e após migration 0037)
+    // 1. Verificar existência de catalog_anime (ausente no HIKARI CORE 2 seletivo) e colunas disponíveis
+    let hasCatalogAnimeTable = true;
     let hasTitleNormCol = true;
     let hasSearchBlobCol = true;
     let hasPopularityCol = true;
@@ -935,24 +936,35 @@ export async function runSync(options = {}) {
     let hasManualFieldsCol = true;
     let hasCountryOfOriginCol = true;
     try {
-      const colRes = await client.query(
-        `SELECT "column_name"
-         FROM "information_schema"."columns"
-         WHERE "table_name" = 'catalog_anime'
-           AND "column_name" IN ('title_norm', 'search_blob', 'popularity', 'trending', 'manual_fields', 'country_of_origin');`
+      const tblRes = await client.query(
+        `SELECT to_regclass('public.catalog_anime') IS NOT NULL AS exists_flag;`
       );
-      if (colRes.rows.length > 0) {
-        const present = new Set(colRes.rows.map((r) => r.column_name));
-        hasTitleNormCol = present.has("title_norm");
-        hasSearchBlobCol = present.has("search_blob");
-        hasPopularityCol = present.has("popularity");
-        hasTrendingCol = present.has("trending");
-        hasManualFieldsCol = present.has("manual_fields");
-        hasCountryOfOriginCol = present.has("country_of_origin");
-        if (!hasPopularityCol || !hasTrendingCol) {
-          console.warn(
-            "[anilist-sync] Aviso: Colunas 'popularity' e/ou 'trending' ausentes em catalog_anime (migration 0037 ainda não aplicada). Rankings serão ignorados até a migration."
-          );
+      if (tblRes.rows.length > 0 && tblRes.rows[0]?.exists_flag === false) {
+        hasCatalogAnimeTable = false;
+        console.log(
+          "[anilist-sync] Modo desacoplado detectado (sem catalog_anime): schedule gravará diretamente em catalog_airing_schedule."
+        );
+      }
+      if (hasCatalogAnimeTable) {
+        const colRes = await client.query(
+          `SELECT "column_name"
+           FROM "information_schema"."columns"
+           WHERE "table_name" = 'catalog_anime'
+             AND "column_name" IN ('title_norm', 'search_blob', 'popularity', 'trending', 'manual_fields', 'country_of_origin');`
+        );
+        if (colRes.rows.length > 0) {
+          const present = new Set(colRes.rows.map((r) => r.column_name));
+          hasTitleNormCol = present.has("title_norm");
+          hasSearchBlobCol = present.has("search_blob");
+          hasPopularityCol = present.has("popularity");
+          hasTrendingCol = present.has("trending");
+          hasManualFieldsCol = present.has("manual_fields");
+          hasCountryOfOriginCol = present.has("country_of_origin");
+          if (!hasPopularityCol || !hasTrendingCol) {
+            console.warn(
+              "[anilist-sync] Aviso: Colunas 'popularity' e/ou 'trending' ausentes em catalog_anime (migration 0037 ainda não aplicada). Rankings serão ignorados até a migration."
+            );
+          }
         }
       }
     } catch {
@@ -1830,7 +1842,9 @@ export async function runSync(options = {}) {
           try {
             for (const item of sPage.airingSchedules) {
               if (!item.media || !item.airingAt || !item.episode) continue;
-              const internalId = await upsertAnime(item.media);
+              const internalId = hasCatalogAnimeTable
+                ? await upsertAnime(item.media)
+                : String(item.media.id);
               await upsertScheduleEntry(item, internalId);
             }
             scheduleHasNext = Boolean(sPage.pageInfo?.hasNextPage);

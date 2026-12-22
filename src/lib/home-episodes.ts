@@ -1,5 +1,11 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
+import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
+import {
+  applyCore2RecentEpisodeHydration,
+  collectRecentEpisodeIdsNeedingHydration,
+  loadRecentEpisodePlayerIdsFromCore2,
+} from "@/lib/core2-recent-episodes.server";
 import {
   FIRST_PLAYABLE_VIDEO_URL_SQL,
   PLAYABLE_EPISODE_SQL_CONDITION,
@@ -613,42 +619,58 @@ export async function executeGetHomePublicEpisodes(options?: {
             }
           } else {
             if ((result.status === "success" || result.status === "empty") && Array.isArray(result.episodes)) {
-              // 1. Enriquecimento de hikariPlayerEpisodeId ausentes
-              const missingIds = Array.from(
-                new Set(
-                  result.episodes
-                    .filter((ep) => !ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "")
-                    .map((ep) => ep.id)
-                )
+              // 1. Enriquecimento de hikariPlayerEpisodeId (e thumbnail quando CORE 2 ativo) ausentes
+              const useCore2Recent =
+                !options?.sqlOverride && isCore2FeatureEnabled("recent_episodes");
+              const missingIds = collectRecentEpisodeIdsNeedingHydration(
+                result.episodes,
+                { includeMissingThumbnail: useCore2Recent },
               );
               if (missingIds.length > 0) {
                 try {
-                  const sql = options?.sqlOverride ?? (await getSql());
-                  const neonRows = await sql.query<{ id: string; hikari_player_episode_id: string | null }>(
-                    `SELECT "id", "hikari_player_episode_id"
-                     FROM "catalog_episode"
-                     WHERE "id" = ANY($1::text[]);`,
-                    [missingIds],
-                  );
-                  const neonIdMap = new Map<string, string>();
-                  for (const row of neonRows) {
-                    if (row.hikari_player_episode_id) {
-                      neonIdMap.set(row.id, row.hikari_player_episode_id);
+                  if (useCore2Recent) {
+                    const core2Sql = await getCore2Sql();
+                    const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
+                      core2Sql,
+                      missingIds,
+                    );
+                    if (core2Map.size > 0) {
+                      result = {
+                        ...result,
+                        episodes: applyCore2RecentEpisodeHydration(
+                          result.episodes,
+                          core2Map,
+                        ),
+                      };
                     }
-                  }
-                  if (neonIdMap.size > 0) {
-                    result = {
-                      ...result,
-                      episodes: result.episodes.map((ep) => {
-                        if (!ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "") {
-                          const foundNeonId = neonIdMap.get(ep.id);
-                          if (foundNeonId) {
-                            return { ...ep, hikariPlayerEpisodeId: foundNeonId };
+                  } else {
+                    const sql = options?.sqlOverride ?? (await getSql());
+                    const neonRows = await sql.query<{ id: string; hikari_player_episode_id: string | null }>(
+                      `SELECT "id", "hikari_player_episode_id"
+                       FROM "catalog_episode"
+                       WHERE "id" = ANY($1::text[]);`,
+                      [missingIds],
+                    );
+                    const neonIdMap = new Map<string, string>();
+                    for (const row of neonRows) {
+                      if (row.hikari_player_episode_id) {
+                        neonIdMap.set(row.id, row.hikari_player_episode_id);
+                      }
+                    }
+                    if (neonIdMap.size > 0) {
+                      result = {
+                        ...result,
+                        episodes: result.episodes.map((ep) => {
+                          if (!ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "") {
+                            const foundNeonId = neonIdMap.get(ep.id);
+                            if (foundNeonId) {
+                              return { ...ep, hikariPlayerEpisodeId: foundNeonId };
+                            }
                           }
-                        }
-                        return ep;
-                      }),
-                    };
+                          return ep;
+                        }),
+                      };
+                    }
                   }
                 } catch (enrichErr) {
                   console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
@@ -656,7 +678,8 @@ export async function executeGetHomePublicEpisodes(options?: {
               }
 
               // 2. Complementação de episódios publicados ausentes no Turso via leitura do Neon CORE em lote
-              try {
+              //    (ignorada em modo CORE 2 mínimo, onde não existe catalog_anime completo)
+              if (!useCore2Recent) try {
                 const resolveCanonicalGroup = (ep: HomeEpisodeRow): string => {
                   const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(ep.animeId);
                   if (ep.animeAnilistId) return `anilist:${ep.animeAnilistId}`;

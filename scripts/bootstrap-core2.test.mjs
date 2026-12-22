@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import {
@@ -7,6 +8,7 @@ import {
   validateCore2TargetEnv,
   runBootstrapCore2,
 } from "./bootstrap-core2.mjs";
+import { CORE2_MIGRATIONS_TABLE } from "./migration-plan.mjs";
 
 function createPgClientAdapter(pglite) {
   return {
@@ -49,11 +51,24 @@ test("parseBootstrapCore2Args enforces explicit confirmation for --apply", () =>
     () => parseBootstrapCore2Args(["--apply"]),
     /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
   );
-  assert.deepEqual(
-    parseBootstrapCore2Args(["--check"]).mode,
-    "check",
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target=DATABASE_URL"]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
   );
-  assert.deepEqual(
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target=database_url_core_2"]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--apply", "--confirm-target="]),
+    /BLOQUEIO.*--confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.throws(
+    () => parseBootstrapCore2Args(["--unknown"]),
+    /Argumento desconhecido/,
+  );
+  assert.equal(parseBootstrapCore2Args(["--check"]).mode, "check");
+  assert.equal(
     parseBootstrapCore2Args(["--apply", "--confirm-target=DATABASE_URL_CORE_2"]).mode,
     "apply",
   );
@@ -91,7 +106,7 @@ test("validateCore2TargetEnv blocks collision with legacy DATABASE_URL or isolat
   assert.equal(ok.databaseName, "hikari_core_2");
 });
 
-test("check + additive apply + idempotency + seed skip on PGlite", async () => {
+test("default bootstrap applies only selective migrations/core2 without catalog_anime and is idempotent", async () => {
   const pg = new PGlite({ extensions: { pg_trgm } });
   await pg.waitReady;
   try {
@@ -103,9 +118,16 @@ test("check + additive apply + idempotency + seed skip on PGlite", async () => {
       logger: noopLogger,
     });
     assert.equal(checkBefore.existingTableCount, 0);
+    assert.deepEqual(checkBefore.pendingMigrations, [
+      "0001_auth.sql",
+      "0002_calendar_schedule.sql",
+      "0003_recent_episodes_minimal.sql",
+    ]);
     assert.ok(checkBefore.missingByGroup.auth.includes("user"));
     assert.ok(checkBefore.missingByGroup.calendar.includes("catalog_airing_schedule"));
-    assert.ok(checkBefore.skippedSeeds.includes("0025_seed_pererinha.sql"));
+    assert.ok(checkBefore.missingByGroup.calendar.includes("catalog_weekly_recurrence"));
+    assert.ok(checkBefore.missingByGroup.calendar.includes("admin_settings"));
+    assert.ok(checkBefore.missingByGroup.recent_episodes.includes("catalog_episode"));
 
     const applyFirst = await runBootstrapCore2({
       argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
@@ -113,16 +135,32 @@ test("check + additive apply + idempotency + seed skip on PGlite", async () => {
       logger: noopLogger,
     });
     assert.deepEqual(applyFirst.missingByGroup, {});
+    assert.deepEqual(applyFirst.appliedNow, [
+      "0001_auth.sql",
+      "0002_calendar_schedule.sql",
+      "0003_recent_episodes_minimal.sql",
+    ]);
     assert.equal(applyFirst.counts.user, "0");
-    assert.equal(applyFirst.counts.session, "0");
     assert.equal(applyFirst.counts.catalog_airing_schedule, "0");
     assert.equal(applyFirst.counts.catalog_weekly_recurrence, "0");
-    assert.ok(!applyFirst.appliedNow.includes("0025_seed_pererinha.sql"));
+    assert.equal(applyFirst.counts.admin_settings, "0");
+    assert.equal(applyFirst.counts.catalog_episode, "0");
 
-    // Re-running --apply must be idempotent and preserve inserted data
+    // Ensure catalog_anime and legacy tables are NOT created in CORE 2
+    const tables = await pg.query(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;`,
+    );
+    const names = new Set(tables.rows.map((r) => r.table_name));
+    assert.equal(names.has("catalog_anime"), false);
+    assert.equal(names.has("catalog_season"), false);
+    assert.equal(names.has("episode_sources"), false);
+    assert.equal(names.has("profile"), false);
+    assert.equal(names.has(CORE2_MIGRATIONS_TABLE), true);
+
+    // Re-running --apply must be idempotent and preserve existing rows
     await pg.query(
       `INSERT INTO "user" ("id", "name", "email", "emailVerified") VALUES ($1, $2, $3, $4)`,
-      ["u1", "Test User", "test@example.com", true],
+      ["u1", "Admin User", "admin@example.com", true],
     );
     const applySecond = await runBootstrapCore2({
       argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
@@ -136,21 +174,13 @@ test("check + additive apply + idempotency + seed skip on PGlite", async () => {
   }
 });
 
-test("skips destructive DELETE migration when target table already has rows", async () => {
+test("legacy --migrations-dir skips seed and guards destructive 0023/0038 migrations", async () => {
   const pg = new PGlite({ extensions: { pg_trgm } });
   await pg.waitReady;
   try {
     const client = createPgClientAdapter(pg);
 
-    // Prepare minimal pre-existing notification table with duplicate-looking rows
     await pg.exec(`
-      CREATE TABLE "user" (
-        "id" text PRIMARY KEY,
-        "name" text NOT NULL,
-        "email" text NOT NULL UNIQUE,
-        "emailVerified" boolean NOT NULL
-      );
-      INSERT INTO "user" VALUES ('u1', 'Existing', 'existing@example.com', true);
       CREATE TABLE "notification" (
         "id" text PRIMARY KEY,
         "userId" text NOT NULL,
@@ -161,40 +191,6 @@ test("skips destructive DELETE migration when target table already has rows", as
         "createdAt" timestamptz NOT NULL DEFAULT now()
       );
       INSERT INTO "notification" ("id", "userId", "actorId", "type") VALUES ('n1', 'u1', 'u2', 'new_follower');
-      INSERT INTO "notification" ("id", "userId", "actorId", "type") VALUES ('n2', 'u1', 'u2', 'new_follower');
-      CREATE TABLE "_migrations" ("name" text PRIMARY KEY, "applied_at" timestamptz NOT NULL DEFAULT now());
-      INSERT INTO "_migrations" ("name") VALUES
-        ('0001_auth.sql'),
-        ('0009_notification.sql'),
-        ('0010_notification_fix.sql'),
-        ('0011_notification_recreate.sql'),
-        ('0012_notification_target.sql');
-    `);
-
-    const res = await runBootstrapCore2({
-      argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
-      clientOverride: client,
-      logger: noopLogger,
-    });
-
-    assert.ok(
-      res.skippedDueToExistingData.some(
-        (s) => s.migration === "0023_notification_dedup_key.sql",
-      ),
-    );
-    assert.equal(res.counts.notification, "2");
-  } finally {
-    await pg.close();
-  }
-});
-
-test("skips destructive 0038 migration when episode_sources already has rows", async () => {
-  const pg = new PGlite({ extensions: { pg_trgm } });
-  await pg.waitReady;
-  try {
-    const client = createPgClientAdapter(pg);
-
-    await pg.exec(`
       CREATE TABLE "episode_sources" (
         "id" text PRIMARY KEY,
         "episode_id" text NOT NULL,
@@ -210,35 +206,105 @@ test("skips destructive 0038 migration when episode_sources already has rows", a
         "id" text PRIMARY KEY,
         "videoUrl" text
       );
-      INSERT INTO "catalog_episode" ("id", "videoUrl")
-      VALUES ('e1', 'https://example.com/video.mp4');
-      CREATE TABLE "_migrations" ("name" text PRIMARY KEY, "applied_at" timestamptz NOT NULL DEFAULT now());
+      INSERT INTO "catalog_episode" ("id", "videoUrl") VALUES ('e1', 'https://example.com/video.mp4');
+      CREATE TABLE "${CORE2_MIGRATIONS_TABLE}" ("name" text PRIMARY KEY, "applied_at" timestamptz NOT NULL DEFAULT now());
     `);
 
-    const entries = (await import("node:fs/promises")).readdir("migrations");
-    const files = (await entries)
-      .filter((f) => f.endsWith(".sql") && f !== "0038_episode_sources_durable.sql")
+    const files = (await readdir("migrations"))
+      .filter(
+        (f) =>
+          f.endsWith(".sql") &&
+          f !== "0023_notification_dedup_key.sql" &&
+          f !== "0025_seed_pererinha.sql" &&
+          f !== "0038_episode_sources_durable.sql",
+      )
       .sort();
     for (const name of files) {
-      await pg.query(`INSERT INTO "_migrations" ("name") VALUES ($1)`, [name]);
+      await pg.query(
+        `INSERT INTO "${CORE2_MIGRATIONS_TABLE}" ("name") VALUES ($1)`,
+        [name],
+      );
     }
 
     const res = await runBootstrapCore2({
-      argv: ["--apply", "--confirm-target=DATABASE_URL_CORE_2"],
+      argv: [
+        "--apply",
+        "--confirm-target=DATABASE_URL_CORE_2",
+        "--migrations-dir",
+        "migrations",
+      ],
       clientOverride: client,
       logger: noopLogger,
     });
 
+    assert.ok(res.skippedSeeds.includes("0025_seed_pererinha.sql"));
+    assert.ok(
+      res.skippedDueToExistingData.some(
+        (s) => s.migration === "0023_notification_dedup_key.sql",
+      ),
+    );
     assert.ok(
       res.skippedDueToExistingData.some(
         (s) => s.migration === "0038_episode_sources_durable.sql",
       ),
     );
-    const epSources = await pg.query(`SELECT count(*)::bigint AS total FROM "episode_sources"`);
-    assert.equal(String(epSources.rows[0].total), "1");
-    const catEp = await pg.query(`SELECT "videoUrl" FROM "catalog_episode" WHERE "id" = 'e1'`);
-    assert.equal(catEp.rows[0].videoUrl, "https://example.com/video.mp4");
+    const notifCount = await pg.query(`SELECT count(*)::bigint AS total FROM "notification"`);
+    assert.equal(String(notifCount.rows[0].total), "1");
+    const epCount = await pg.query(`SELECT count(*)::bigint AS total FROM "episode_sources"`);
+    assert.equal(String(epCount.rows[0].total), "1");
   } finally {
     await pg.close();
+  }
+});
+
+test("validate-core2.yml workflow enforces read-only default, double confirmation, and strict isolation", async () => {
+  const workflowPath = new URL("../.github/workflows/validate-core2.yml", import.meta.url);
+  const content = await readFile(workflowPath, "utf8");
+
+  // Default read-only mode and explicit second confirmation
+  assert.match(content, /default:\s*check/);
+  assert.match(content, /confirm_apply:/);
+  assert.match(content, /permissions:\s*\n\s*contents:\s*read/);
+  assert.match(content, /node --test scripts\/bootstrap-core2\.test\.mjs/);
+  assert.match(content, /npm ci/);
+  assert.match(content, /node scripts\/bootstrap-core2\.mjs --check/);
+  assert.match(
+    content,
+    /node scripts\/bootstrap-core2\.mjs --apply --confirm-target=DATABASE_URL_CORE_2/,
+  );
+  assert.match(content, /"\$WORKFLOW_MODE"\s*!=\s*"apply"/);
+  assert.match(content, /"\$CONFIRM_APPLY"\s*!=\s*"true"/);
+  assert.match(
+    content,
+    /if:\s*needs\.validate-and-test\.result == 'success' && inputs\.mode == 'check'/,
+  );
+  assert.match(
+    content,
+    /if:\s*needs\.validate-and-test\.result == 'success' && inputs\.mode == 'apply' && inputs\.confirm_apply == 'true'/,
+  );
+
+  // Only DATABASE_URL_CORE_2 secret may be referenced, and validate-and-test never receives it
+  const secretRefs = [...content.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]);
+  assert.ok(secretRefs.length > 0);
+  assert.ok(
+    secretRefs.every((name) => name === "DATABASE_URL_CORE_2"),
+    `Unexpected secrets referenced: ${secretRefs.join(", ")}`,
+  );
+  const validateJobSection = content.split("\n  check:")[0];
+  assert.equal(validateJobSection.includes("secrets."), false);
+
+  // Forbidden scripts, flags, and services must never appear
+  assert.equal(content.includes("migrate-core-to-core2"), false);
+  assert.equal(content.includes("import-recent-episodes-to-core2"), false);
+  assert.equal(content.includes("anilist-sync"), false);
+  assert.equal(/CORE2_[A-Z_]*ENABLED/.test(content), false);
+  assert.equal(/UPSTASH_REDIS|TURSO_|DATABASE_URL_PROFILE|DATABASE_URL_SOCIAL|DATABASE_URL_COMMENTS|HIKARI_EPISODE_DATABASE_URL/.test(content), false);
+
+  // Prevent GitHub Actions expression injection inside shell run blocks
+  const runBlocks = [...content.matchAll(/run:\s*\|([\s\S]*?)(?=\n\s{6}-|\n\s{2}[a-z]|\s*$)/g)].map(
+    (m) => m[1],
+  );
+  for (const block of runBlocks) {
+    assert.equal(block.includes("${{"), false, "GitHub expression found directly in run block");
   }
 });

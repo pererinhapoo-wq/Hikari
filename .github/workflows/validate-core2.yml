@@ -2,6 +2,20 @@ name: HIKARI CORE 2 - Verificação
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de execução: "check" (padrão, somente leitura) ou "apply" (aplica as 3 migrations pendentes no CORE 2)'
+        type: choice
+        required: true
+        default: check
+        options:
+          - check
+          - apply
+      confirm_apply:
+        description: 'Segunda confirmação obrigatória para apply: digite exatamente true (ignorado no modo check)'
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -11,8 +25,54 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate-and-test:
+    name: Validar parâmetros e testes do bootstrap
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validar modo e dupla confirmação
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "check" && "$WORKFLOW_MODE" != "apply" ]]; then
+            echo "::error::Modo inválido. Permitidos: check ou apply."
+            exit 1
+          fi
+
+          if [[ "$WORKFLOW_MODE" == "apply" && "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: mode=apply exige confirm_apply=true."
+            exit 1
+          fi
+
+          if [[ "$WORKFLOW_MODE" == "check" && -n "$CONFIRM_APPLY" ]]; then
+            echo "::notice::Modo check selecionado: confirm_apply será ignorado (execução somente leitura)."
+          fi
+
+          echo "::notice::Parâmetros validados para o modo: $WORKFLOW_MODE"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar testes do bootstrap CORE 2
+        run: node --test scripts/bootstrap-core2.test.mjs
+
   check:
     name: Verificar CORE 2 (somente leitura)
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'check'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -41,4 +101,86 @@ jobs:
           fi
 
           echo "::notice::Secret DATABASE_URL_CORE_2 configurado (valor mascarado)."
+          node scripts/bootstrap-core2.mjs --check
+
+  apply:
+    name: Aplicar 3 migrations no CORE 2
+    needs: validate-and-test
+    if: needs.validate-and-test.result == 'success' && inputs.mode == 'apply' && inputs.confirm_apply == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Revalidar dupla confirmação antes de acessar o secret
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Pré-verificação somente leitura
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
+          echo "::notice::Secret DATABASE_URL_CORE_2 configurado (valor mascarado)."
+          node scripts/bootstrap-core2.mjs --check
+
+      - name: Aplicar migrations pendentes no CORE 2
+        env:
+          WORKFLOW_MODE: ${{ inputs.mode }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$WORKFLOW_MODE" != "apply" || "$CONFIRM_APPLY" != "true" ]]; then
+            echo "::error::Aplicação abortada antes de qualquer escrita: dupla confirmação ausente ou incorreta."
+            exit 1
+          fi
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
+          node scripts/bootstrap-core2.mjs --apply --confirm-target=DATABASE_URL_CORE_2
+
+      - name: Pós-verificação somente leitura
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${DATABASE_URL_CORE_2:-}" ]]; then
+            echo "::error::Secret DATABASE_URL_CORE_2 ausente."
+            exit 1
+          fi
+
           node scripts/bootstrap-core2.mjs --check

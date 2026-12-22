@@ -20,7 +20,11 @@ import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { pendingMigrations } from "./migration-plan.mjs";
+import {
+  CORE2_MIGRATIONS_DIR,
+  CORE2_MIGRATIONS_TABLE,
+  pendingMigrations,
+} from "./migration-plan.mjs";
 
 export class Core2BootstrapError extends Error {
   constructor(message) {
@@ -122,7 +126,7 @@ export function normalizePostgresConnection(rawUrl, label) {
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = join(SCRIPTS_DIR, "..");
-const DEFAULT_MIGRATIONS_DIR = join(ROOT_DIR, "migrations");
+const DEFAULT_MIGRATIONS_DIR = join(ROOT_DIR, CORE2_MIGRATIONS_DIR);
 
 export const CORE2_BOOTSTRAP_LOCK_ID = "884192038479";
 
@@ -149,29 +153,17 @@ const ISOLATED_ENV_GUARD_VARS = [
   "DATABASE_URL_COMMENTS",
 ];
 
+/**
+ * Escopo estrito das 4 funcionalidades do HIKARI CORE 2:
+ * 1. Login administrativo (Better Auth)
+ * 2. Calendário
+ * 3. Episódios de Hoje
+ * 4. Episódios Recentes (identificação mínima + hikari_player_episode_id)
+ */
 export const CORE2_REQUIRED_TABLE_GROUPS = {
   auth: ["user", "session", "account", "verification"],
-  calendar: ["catalog_airing_schedule", "catalog_weekly_recurrence"],
-  catalog_recent: [
-    "catalog_anime",
-    "catalog_season",
-    "catalog_episode",
-    "episode_sources",
-    "catalog_anime_id_alias",
-    "anime_alias",
-  ],
-  core_support: [
-    "profile",
-    "notification",
-    "progress",
-    "user_block",
-    "user_block_generations",
-    "core_social_outbox_events",
-    "admin_settings",
-    "feedback",
-    "profile_report",
-    "episode_report",
-  ],
+  calendar: ["catalog_airing_schedule", "catalog_weekly_recurrence", "admin_settings"],
+  recent_episodes: ["catalog_episode"],
 };
 
 function quoteIdent(ident) {
@@ -268,8 +260,10 @@ async function inspectSchemaState(client, tableSet) {
 }
 
 async function readAppliedMigrations(client, tableSet) {
-  if (!tableSet.has("_migrations")) return [];
-  const res = await client.query(`SELECT name FROM public."_migrations" ORDER BY name`);
+  if (!tableSet.has(CORE2_MIGRATIONS_TABLE)) return [];
+  const res = await client.query(
+    `SELECT name FROM public.${quoteIdent(CORE2_MIGRATIONS_TABLE)} ORDER BY name`,
+  );
   return res.rows.map((r) => r.name);
 }
 
@@ -375,7 +369,7 @@ export async function runBootstrapCore2({
     }
 
     await client.query(`
-      CREATE TABLE IF NOT EXISTS public."_migrations" (
+      CREATE TABLE IF NOT EXISTS public.${quoteIdent(CORE2_MIGRATIONS_TABLE)} (
         "name" text PRIMARY KEY,
         "applied_at" timestamptz NOT NULL DEFAULT now()
       )
@@ -413,7 +407,7 @@ export async function runBootstrapCore2({
         await client.query("BEGIN");
         await client.query(sqlText);
         await client.query(
-          `INSERT INTO public."_migrations" ("name") VALUES ($1) ON CONFLICT ("name") DO NOTHING`,
+          `INSERT INTO public.${quoteIdent(CORE2_MIGRATIONS_TABLE)} ("name") VALUES ($1) ON CONFLICT ("name") DO NOTHING`,
           [name],
         );
         await client.query("COMMIT");
