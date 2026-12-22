@@ -1,0 +1,411 @@
+name: HIKARI ADMIN - Aplicar Reconstrução Turso
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_apply:
+        description: 'Confirmação obrigatória para aplicar a reconstrução (selecione true; padrão false)'
+        type: boolean
+        required: true
+        default: false
+      confirm_target:
+        description: 'Confirmação de destino obrigatória: digite exatamente "HIKARI_ADMIN_DATABASE_URL"'
+        type: string
+        required: true
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-admin-rebuild-turso-apply
+  cancel-in-progress: false
+
+jobs:
+  validate-confirmation:
+    name: Validar confirmações e testes do script de reconstrução
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validar dupla confirmação antes de acessar secrets
+        env:
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::Aplicação abortada antes de conectar ou escrever em qualquer banco: exige confirm_apply=true e confirm_target=HIKARI_ADMIN_DATABASE_URL."
+            exit 1
+          fi
+          echo "::notice::Confirmações manuais validadas."
+
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Executar testes do script de reconstrução
+        env:
+          HIKARI_ADMIN_DB_ENABLED: 'false'
+        run: |
+          node --check scripts/rebuild-admin-from-turso.mjs
+          node --test scripts/rebuild-admin-from-turso.test.mjs
+
+  apply-rebuild:
+    name: Aplicar reconstrução controlada (Turso -> HIKARI ADMIN)
+    needs: validate-confirmation
+    if: needs.validate-confirmation.result == 'success' && inputs.confirm_apply == true && inputs.confirm_target == 'HIKARI_ADMIN_DATABASE_URL'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HIKARI_ADMIN_DB_ENABLED: 'false'
+    steps:
+      - name: Revalidar dupla confirmação antes de acessar secrets
+        env:
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::Aplicação abortada: confirmações obrigatórias ausentes ou incorretas."
+            exit 1
+          fi
+
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Validar presença dos Secrets obrigatórios (sem expor valores)
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [[ -z "${TURSO_CATALOG_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret TURSO_CATALOG_DATABASE_URL ausente."
+            missing=1
+          fi
+          if [[ -z "${TURSO_CATALOG_AUTH_TOKEN:-}" ]]; then
+            echo "::error::Secret TURSO_CATALOG_AUTH_TOKEN ausente."
+            missing=1
+          fi
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_ADMIN_DATABASE_URL ausente."
+            missing=1
+          fi
+          if [[ -z "${HIKARI_EPISODE_DATABASE_URL:-}" ]]; then
+            echo "::error::Secret HIKARI_EPISODE_DATABASE_URL ausente."
+            missing=1
+          fi
+          if [[ $missing -eq 1 ]]; then
+            exit 1
+          fi
+          echo "::notice::Secrets obrigatórios confirmados (valores mantidos mascarados)."
+
+      - name: Capturar snapshot somente leitura do HIKARI EPISODE STORAGE (pré-aplicação)
+        env:
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'EOF' > "$RUNNER_TEMP/episode-storage-before.json"
+          import { createHash } from "node:crypto";
+          import pg from "pg";
+          import { assertReadOnlyQuery } from "./scripts/audit-admin-migration.mjs";
+          import { sanitizeMessage } from "./scripts/bootstrap-admin-db.mjs";
+          import { validateRebuildEnv } from "./scripts/rebuild-admin-from-turso.mjs";
+
+          const env = validateRebuildEnv(process.env, { requireTurso: false, requireAdmin: true });
+          if (!env.episodeTarget) {
+            throw new Error("HIKARI_EPISODE_DATABASE_URL ausente.");
+          }
+
+          const pool = new pg.Pool({
+            connectionString: env.episodeTarget.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+            const animesRes = await client.query(
+              assertReadOnlyQuery(`SELECT "id", "show_in_recent" FROM "catalog_anime" ORDER BY "id" ASC`),
+            );
+            const episodesRes = await client.query(
+              assertReadOnlyQuery(`SELECT "id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail" FROM "catalog_episode" ORDER BY "id" ASC`),
+            );
+            const hashRows = (rows) =>
+              createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+
+            console.log(JSON.stringify({
+              animeCount: animesRes.rows.length,
+              animeSha256: hashRows(animesRes.rows),
+              episodeCount: episodesRes.rows.length,
+              episodeSha256: hashRows(episodesRes.rows),
+              episodesWithThumbnail: episodesRes.rows.filter((r) => Boolean(r.thumbnail)).length,
+              episodesWithPlayerId: episodesRes.rows.filter((r) => Boolean(r.hikari_player_episode_id)).length,
+            }, null, 2));
+          } catch (err) {
+            console.error(sanitizeMessage(err, [env.episodeTarget.trimmed, env.adminTarget.trimmed]));
+            process.exitCode = 1;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+          EOF
+          cat "$RUNNER_TEMP/episode-storage-before.json"
+
+      - name: Executar pré-verificação dry-run (somente leitura)
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/rebuild-admin-from-turso.mjs --dry-run > "$RUNNER_TEMP/pre-dry-run.json"
+          cat "$RUNNER_TEMP/pre-dry-run.json"
+
+      - name: Executar reconstrução em modo --apply (exclusivamente HIKARI_ADMIN_DATABASE_URL)
+        env:
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
+          CONFIRM_TARGET: ${{ inputs.confirm_target }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRM_APPLY" != "true" || "$CONFIRM_TARGET" != "HIKARI_ADMIN_DATABASE_URL" ]]; then
+            echo "::error::Aplicação abortada antes da escrita: dupla confirmação inválida."
+            exit 1
+          fi
+          node scripts/rebuild-admin-from-turso.mjs --apply --confirm-target=HIKARI_ADMIN_DATABASE_URL > "$RUNNER_TEMP/apply-report.json"
+          cat "$RUNNER_TEMP/apply-report.json"
+
+      - name: Validação pós-aplicação somente leitura (HIKARI ADMIN, Turso e HIKARI EPISODE STORAGE)
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/rebuild-admin-from-turso.mjs --dry-run > "$RUNNER_TEMP/post-dry-run.json"
+          cat "$RUNNER_TEMP/post-dry-run.json"
+
+          node --input-type=module - <<'EOF' > "$RUNNER_TEMP/episode-storage-after.json"
+          import { createHash } from "node:crypto";
+          import pg from "pg";
+          import { assertReadOnlyQuery } from "./scripts/audit-admin-migration.mjs";
+          import { sanitizeMessage } from "./scripts/bootstrap-admin-db.mjs";
+          import { validateRebuildEnv } from "./scripts/rebuild-admin-from-turso.mjs";
+
+          const env = validateRebuildEnv(process.env, { requireTurso: false, requireAdmin: true });
+          const pool = new pg.Pool({
+            connectionString: env.episodeTarget.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+            const animesRes = await client.query(
+              assertReadOnlyQuery(`SELECT "id", "show_in_recent" FROM "catalog_anime" ORDER BY "id" ASC`),
+            );
+            const episodesRes = await client.query(
+              assertReadOnlyQuery(`SELECT "id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail" FROM "catalog_episode" ORDER BY "id" ASC`),
+            );
+            const hashRows = (rows) =>
+              createHash("sha256").update(JSON.stringify(rows)).digest("hex");
+
+            console.log(JSON.stringify({
+              animeCount: animesRes.rows.length,
+              animeSha256: hashRows(animesRes.rows),
+              episodeCount: episodesRes.rows.length,
+              episodeSha256: hashRows(episodesRes.rows),
+              episodesWithThumbnail: episodesRes.rows.filter((r) => Boolean(r.thumbnail)).length,
+              episodesWithPlayerId: episodesRes.rows.filter((r) => Boolean(r.hikari_player_episode_id)).length,
+            }, null, 2));
+          } catch (err) {
+            console.error(sanitizeMessage(err, [env.episodeTarget.trimmed, env.adminTarget.trimmed]));
+            process.exitCode = 1;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+          EOF
+          cat "$RUNNER_TEMP/episode-storage-after.json"
+
+          node --input-type=module - <<'EOF'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import pg from "pg";
+          import { assertReadOnlyQuery } from "./scripts/audit-admin-migration.mjs";
+          import { sanitizeMessage } from "./scripts/bootstrap-admin-db.mjs";
+          import { validateRebuildEnv } from "./scripts/rebuild-admin-from-turso.mjs";
+
+          const tmp = process.env.RUNNER_TEMP;
+          const preDry = JSON.parse(readFileSync(`${tmp}/pre-dry-run.json`, "utf8"));
+          const applyReport = JSON.parse(readFileSync(`${tmp}/apply-report.json`, "utf8"));
+          const postDry = JSON.parse(readFileSync(`${tmp}/post-dry-run.json`, "utf8"));
+          const epBefore = JSON.parse(readFileSync(`${tmp}/episode-storage-before.json`, "utf8"));
+          const epAfter = JSON.parse(readFileSync(`${tmp}/episode-storage-after.json`, "utf8"));
+
+          assert.equal(applyReport.applied, true, "Relatório de apply deve indicar applied=true");
+          assert.equal(postDry.safeToRebuild, true, "Pós-verificação dry-run deve indicar safeToRebuild=true");
+          assert.equal(postDry.issues.schemaBlockers.length, 0, "schemaBlockers deve ser 0");
+          assert.equal(postDry.issues.idConflicts.length, 0, "idConflicts deve ser 0");
+          assert.equal(postDry.issues.uniqueConflicts.length, 0, "uniqueConflicts deve ser 0");
+          assert.equal(postDry.issues.brokenForeignKeys.length, 0, "brokenForeignKeys deve ser 0");
+          assert.equal(postDry.issues.invalidUuids.length, 0, "invalidUuids deve ser 0");
+          assert.equal(postDry.issues.aliasCycles.length, 0, "aliasCycles deve ser 0");
+          assert.equal(postDry.issues.conversionErrors.length, 0, "conversionErrors deve ser 0");
+
+          const expected = {
+            catalog_anime: 391,
+            catalog_season: 180,
+            catalog_episode: 61,
+            episode_sources: 0,
+            catalog_anime_id_alias: 14,
+          };
+
+          for (const [table, expectedTursoCount] of Object.entries(expected)) {
+            const st = postDry.stats[table];
+            assert.equal(st.tursoCount, expectedTursoCount, `${table}: tursoCount esperado ${expectedTursoCount}, obtido ${st.tursoCount}`);
+            assert.equal(st.plannedInserts, 0, `${table}: plannedInserts após apply deve ser 0`);
+            assert.equal(st.idConflicts, 0, `${table}: idConflicts deve ser 0`);
+            if (expectedTursoCount > 0) {
+              assert.equal(st.adminCountBefore, expectedTursoCount, `${table}: adminCountBefore esperado ${expectedTursoCount}, obtido ${st.adminCountBefore}`);
+              assert.equal(st.alreadyExisting, expectedTursoCount, `${table}: alreadyExisting esperado ${expectedTursoCount}, obtido ${st.alreadyExisting}`);
+            } else {
+              assert.equal(st.adminCountBefore, preDry.stats[table].adminCountBefore, `${table}: contagem no HIKARI ADMIN não deve alterar quando Turso tem 0 registros`);
+            }
+          }
+
+          const aliasStats = postDry.stats.anime_alias;
+          assert.equal(aliasStats.adminCountBefore, aliasStats.tursoCount, "anime_alias: contagem ADMIN deve igualar Turso");
+          assert.equal(aliasStats.alreadyExisting, aliasStats.tursoCount, "anime_alias: alreadyExisting deve igualar Turso");
+          assert.equal(aliasStats.plannedInserts, 0, "anime_alias: plannedInserts após apply deve ser 0");
+
+          // Confirmação criptográfica de zero escrita no HIKARI EPISODE STORAGE
+          assert.deepEqual(epAfter, epBefore, "HIKARI EPISODE STORAGE divergiu entre pré e pós-aplicação!");
+          assert.equal(postDry.episodeStorageComparison.checked, true, "Comparação com HIKARI EPISODE STORAGE deve estar ativa");
+
+          // Verificação read-only de órfãos e trigger no HIKARI ADMIN
+          const env = validateRebuildEnv(process.env, { requireTurso: false, requireAdmin: true });
+          const pool = new pg.Pool({
+            connectionString: env.adminTarget.trimmed,
+            max: 1,
+            connectionTimeoutMillis: 10000,
+          });
+          let client;
+          try {
+            client = await pool.connect();
+            await client.query("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+            const orphanChecks = [
+              ["catalog_season_orphans", `SELECT COUNT(*)::int AS total FROM public."catalog_season" s WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = s."animeId")`],
+              ["catalog_episode_orphans", `SELECT COUNT(*)::int AS total FROM public."catalog_episode" e WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = e."animeId")`],
+              ["episode_sources_orphans", `SELECT COUNT(*)::int AS total FROM public."episode_sources" es WHERE NOT EXISTS (SELECT 1 FROM public."catalog_episode" e WHERE e."id" = es."episode_id")`],
+              ["anime_alias_orphans", `SELECT COUNT(*)::int AS total FROM public."anime_alias" aa WHERE NOT EXISTS (SELECT 1 FROM public."catalog_anime" a WHERE a."id" = aa."anime_id")`],
+            ];
+            for (const [label, sql] of orphanChecks) {
+              const res = await client.query(assertReadOnlyQuery(sql));
+              assert.equal(res.rows[0]?.total, 0, `Encontrados registros órfãos em ${label}`);
+            }
+            const trgRes = await client.query(assertReadOnlyQuery(`
+              SELECT COUNT(*)::int AS total
+              FROM pg_trigger trg
+              JOIN pg_class rel ON rel.oid = trg.tgrelid
+              JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+              WHERE nsp.nspname = 'public'
+                AND rel.relname = 'catalog_anime_id_alias'
+                AND trg.tgname = 'trg_prevent_catalog_anime_alias_cycle'
+                AND NOT trg.tgisinternal
+            `));
+            assert.equal(trgRes.rows[0]?.total, 1, "Trigger anti-ciclo ausente em catalog_anime_id_alias");
+          } catch (err) {
+            console.error(sanitizeMessage(err, [env.adminTarget.trimmed]));
+            throw err;
+          } finally {
+            if (client) client.release();
+            await pool.end();
+          }
+
+          console.log(JSON.stringify({
+            postValidationOk: true,
+            verifiedCounts: {
+              catalog_anime: postDry.stats.catalog_anime.adminCountBefore,
+              catalog_season: postDry.stats.catalog_season.adminCountBefore,
+              catalog_episode: postDry.stats.catalog_episode.adminCountBefore,
+              episode_sources_turso: postDry.stats.episode_sources.tursoCount,
+              episode_sources_admin: postDry.stats.episode_sources.adminCountBefore,
+              catalog_anime_id_alias: postDry.stats.catalog_anime_id_alias.adminCountBefore,
+              anime_alias: postDry.stats.anime_alias.adminCountBefore,
+            },
+            episodeStoragePreserved: true,
+            episodeStorageSnapshot: epAfter,
+          }, null, 2));
+          EOF
+
+      - name: Limpar relatórios temporários
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$RUNNER_TEMP/episode-storage-before.json" \
+                "$RUNNER_TEMP/episode-storage-after.json" \
+                "$RUNNER_TEMP/pre-dry-run.json" \
+                "$RUNNER_TEMP/apply-report.json" \
+                "$RUNNER_TEMP/post-dry-run.json"
