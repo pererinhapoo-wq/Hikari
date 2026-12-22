@@ -1,0 +1,82 @@
+name: HIKARI ADMIN - Dry-Run Reconstrução Turso
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-admin-rebuild-turso-dry-run
+  cancel-in-progress: false
+
+jobs:
+  rebuild-dry-run:
+    name: Executar Dry-Run de Reconstrução do Turso para HIKARI ADMIN
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Validar presença dos Secrets obrigatórios (sem expor valores)
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          if [[ -z "${TURSO_CATALOG_DATABASE_URL:-}" ]]; then
+            echo "::error::TURSO_CATALOG_DATABASE_URL secret está ausente."
+            missing=1
+          fi
+          if [[ -z "${TURSO_CATALOG_AUTH_TOKEN:-}" ]]; then
+            echo "::error::TURSO_CATALOG_AUTH_TOKEN secret está ausente."
+            missing=1
+          fi
+          if [[ -z "${HIKARI_ADMIN_DATABASE_URL:-}" ]]; then
+            echo "::error::HIKARI_ADMIN_DATABASE_URL secret está ausente."
+            missing=1
+          fi
+          if [[ -z "${HIKARI_EPISODE_DATABASE_URL:-}" ]]; then
+            echo "::warning::HIKARI_EPISODE_DATABASE_URL não está definida (comparação com HIKARI EPISODE STORAGE será ignorada)."
+          fi
+          if [[ $missing -eq 1 ]]; then
+            exit 1
+          fi
+          echo "::notice::Secrets obrigatórios validados com sucesso (valores mantidos estritamente seguros)."
+
+      - name: Executar auditoria real dry-run de reconstrução Turso -> HIKARI ADMIN
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice::Iniciando auditoria dry-run (nenhuma escrita será realizada)..."
+          node scripts/rebuild-admin-from-turso.mjs --dry-run
+          echo "::notice::Auditoria dry-run concluída com sucesso."
