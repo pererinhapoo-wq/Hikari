@@ -19,7 +19,11 @@ import {
   invalidateHomePublicEpisodesCacheAsync,
   invalidateHomePublicEpisodesLocalCache,
 } from "@/lib/home-episodes";
-import { applyAuthoritativeEpisodeOverlay } from "@/lib/episode-persistence.server";
+import {
+  applyAuthoritativeEpisodeOverlay,
+  EPISODE_DB_LOOKUP_CHUNK_SIZE,
+  getEpisodesMetadataByIdsFromEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import {
   executeGetHomeRecentlyAdded,
   invalidateHomeRecentlyAddedCacheAsync,
@@ -2432,6 +2436,243 @@ describe("Episódios Recentes e Animes Recém-Adicionados com HIKARI ADMIN + HIK
     assert.deepEqual(
       l2Res.episodes.map((ep) => ep.id),
       ["ep-unsynced-legit-1"],
+    );
+  });
+
+  it("fatiamento em getEpisodesMetadataByIdsFromEpisodeDb e eliminação de full-scan no catálogo grande com poucos registros publicados no ADMIN", async () => {
+    const { admin, episodeStorage, tursoClient, mockRedis } = await setupDatabases();
+    const t = "2026-07-01T12:00:00.000Z";
+
+    // Espião SQL no Episode Storage
+    const queries: Array<{ sql: string; paramIds: string[] | null }> = [];
+    const trackedEpSql = Object.assign(
+      ((...args: Parameters<typeof episodeStorage.sql>) =>
+        episodeStorage.sql(...args)) as Sql,
+      {
+        query: async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
+          const first = params[0];
+          const paramIds =
+            Array.isArray(first) && first.every((x) => typeof x === "string")
+              ? (first as string[])
+              : null;
+          queries.push({ sql: text, paramIds });
+          return episodeStorage.sql.query<T>(text, params);
+        },
+        transaction: episodeStorage.sql.transaction,
+      },
+    );
+
+    // 1. Testa chunking direto com 2.350 IDs únicos + duplicatas
+    const bulkIds = Array.from({ length: 2_350 }, (_, i) => `chunk-ep-${i + 1}`);
+    bulkIds.push("chunk-ep-1", "chunk-ep-500", "   ");
+    const chunkRes = await getEpisodesMetadataByIdsFromEpisodeDb(trackedEpSql, bulkIds);
+    assert.equal(chunkRes.length, 0);
+    assert.deepEqual(
+      queries.map((q) => q.paramIds?.length ?? 0),
+      [EPISODE_DB_LOOKUP_CHUNK_SIZE, EPISODE_DB_LOOKUP_CHUNK_SIZE, 350],
+    );
+    queries.length = 0;
+
+    // 2. Popula HIKARI EPISODE STORAGE com 2.500 registros (maioria de outros/não publicados no ADMIN)
+    await episodeStorage.sql.query(
+      `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+       VALUES ('anime-scale-bulk', 'Bulk Anime', true),
+              ('anime-scale-pub', 'Pub Anime', true)`,
+    );
+    for (let start = 0; start < 2_500; start += 500) {
+      const vals: string[] = [];
+      const params: unknown[] = [];
+      for (let i = start; i < start + 500; i += 1) {
+        const idx = i + 1;
+        vals.push(
+          `($${params.length + 1}, 'anime-scale-bulk', 1, $${params.length + 2}, 'https://cdn.example/bulk-${idx}.jpg', $${params.length + 3}, 'sub', true)`,
+        );
+        params.push(`ep-bulk-store-${idx}`, idx, `hp_bulk_${idx}`);
+      }
+      await episodeStorage.sql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "thumbnail", "hikari_player_episode_id", "audio", "published")
+         VALUES ${vals.join(", ")}`,
+        params,
+      );
+    }
+
+    // No HIKARI ADMIN: apenas 4 episódios publicados/visíveis:
+    // - ep-pub-valid (Player ID válido + thumb autoritativa no storage)
+    // - ep-pub-invalid (Player ID inválido no storage + sem videoUrl -> descartado!)
+    // - ep-pub-absent-no-url (ausente no storage + sem videoUrl -> descartado!)
+    // - ep-pub-absent-with-url (ausente no storage + videoUrl jogável -> mantido com hikariPlayerEpisodeId=null!)
+    await admin.sql.query(
+      `INSERT INTO "catalog_anime" ("id", "title", "hidden", "show_in_recent", "createdAt", "updatedAt")
+       VALUES ('anime-scale-pub', 'Pub Anime', false, true, '${t}', '${t}')`,
+    );
+    await admin.sql.query(
+      `INSERT INTO "catalog_season" ("animeId", "number", "title", "position")
+       VALUES ('anime-scale-pub', 1, 'Temporada 1', 1)`,
+    );
+    await admin.sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "thumbnail", "videoUrl", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt", "updatedAt")
+       VALUES
+         ('ep-pub-valid', 'anime-scale-pub', 1, 1, 'Ep 1 Valid', 'https://cdn.example/stale.jpg', NULL, 'stale_admin_1', 'sub', true, '${t}', '${t}', '${t}'),
+         ('ep-pub-invalid', 'anime-scale-pub', 1, 2, 'Ep 2 Invalid', NULL, NULL, 'stale_admin_2', 'sub', true, '${t}', '${t}', '${t}'),
+         ('ep-pub-absent-no-url', 'anime-scale-pub', 1, 3, 'Ep 3 Absent No URL', NULL, NULL, 'stale_admin_3', 'sub', true, '${t}', '${t}', '${t}'),
+         ('ep-pub-absent-with-url', 'anime-scale-pub', 1, 4, 'Ep 4 Absent URL', 'https://cdn.example/fallback-thumb.jpg', 'https://cdn.example/video.mp4', 'stale_admin_4', 'sub', true, '${t}', '${t}', '${t}')`,
+    );
+    await episodeStorage.sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "thumbnail", "hikari_player_episode_id", "audio", "published")
+       VALUES
+         ('ep-pub-valid', 'anime-scale-pub', 1, 1, 'https://cdn.example/auth-thumb.jpg', 'hp_valid_1', 'sub', true),
+         ('ep-pub-invalid', 'anime-scale-pub', 1, 2, NULL, 'https://evil.example/not-an-id', 'sub', true)`,
+    );
+
+    const res = await executeGetHomePublicEpisodes({
+      limit: 20,
+      offset: 0,
+      redisOverride: mockRedis.redis,
+      episodeSqlOverride: trackedEpSql,
+    });
+
+    assert.equal(res.status, "success");
+    // Apenas 1ª (MIN=1: ep-pub-valid) e última (MAX=4: ep-pub-absent-with-url)
+    assert.deepEqual(
+      res.episodes.map((ep) => ep.id).sort(),
+      ["ep-pub-absent-with-url", "ep-pub-valid"],
+    );
+    const validEp = res.episodes.find((ep) => ep.id === "ep-pub-valid")!;
+    assert.equal(validEp.hikariPlayerEpisodeId, "hp_valid_1");
+    assert.equal(validEp.thumbnail, "https://cdn.example/auth-thumb.jpg");
+    const urlEp = res.episodes.find((ep) => ep.id === "ep-pub-absent-with-url")!;
+    assert.equal(urlEp.hikariPlayerEpisodeId, null);
+    assert.equal(urlEp.thumbnail, "https://cdn.example/fallback-thumb.jpg");
+
+    // Nenhuma varredura completa da tabela e apenas 1 query por PK com exatamente os 4 IDs do ADMIN!
+    assert.equal(
+      queries.some((q) => !/WHERE\s+"id"\s*=\s*ANY\(\$1::text\[\]\)/i.test(q.sql)),
+      false,
+      "Não pode haver varredura completa no HIKARI EPISODE STORAGE",
+    );
+    assert.equal(queries.length, 1, "Overlay final deve reaproveitar o cache do request sem 2ª ida ao Episode Storage");
+    assert.equal(queries[0]?.paramIds?.length, 4);
+    assert.equal(tursoClient !== undefined, true);
+  });
+
+  it("escala com 2.400 candidatos no Turso e poucos registros no Episode Storage sem full-scan, sem IDs duplicados e mantendo validação autoritativa", async () => {
+    const { admin, episodeStorage, tursoClient, mockRedis } = await setupDatabases();
+    const baseMs = Date.parse("2026-07-10T12:00:00.000Z");
+
+    await tursoClient.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "hidden", "show_in_recent", "createdAt", "updatedAt")
+            VALUES ('anime-many-turso', 'Many Turso', 0, 1, '2026-07-01T00:00:00.000Z', '2026-07-10T00:00:00.000Z'),
+                   ('anime-many-turso-dub', 'Many Turso (Dublado)', 0, 1, '2026-07-01T00:00:00.000Z', '2026-07-10T00:00:00.000Z')`,
+      args: [],
+    });
+
+    for (let start = 0; start < 2_400; start += 400) {
+      const placeholders: string[] = [];
+      const args: (string | number | null)[] = [];
+      for (let i = start; i < start + 400; i += 1) {
+        const idx = i + 1;
+        const iso = new Date(baseMs - i * 1000).toISOString();
+        const isDub = idx === 2_350;
+        placeholders.push("(?, ?, 1, ?, ?, ?, ?, ?, 1, ?, ?, ?)");
+        args.push(
+          `ep-many-t-${idx}`,
+          isDub ? "anime-many-turso-dub" : "anime-many-turso",
+          idx,
+          isDub ? `Ep ${idx} Dublado` : `Ep ${idx}`,
+          null,
+          `stale_t_${idx}`,
+          isDub ? "dub" : "sub",
+          iso,
+          iso,
+          iso,
+        );
+      }
+      await tursoClient.execute({
+        sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt", "updatedAt")
+              VALUES ${placeholders.join(", ")}`,
+        args,
+      });
+    }
+
+    // Episode Storage tem apenas 3 registros (2 válidos, 1 inválido) + ADMIN sobrepõe o ep 10 com thumb/player mais recentes
+    await episodeStorage.sql.query(
+      `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+       VALUES ('anime-many-turso', 'Many Turso', true),
+              ('anime-many-turso-dub', 'Many Turso (Dublado)', true)`,
+    );
+    await episodeStorage.sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "thumbnail", "hikari_player_episode_id", "audio", "published")
+       VALUES
+         ('ep-many-t-10', 'anime-many-turso', 1, 10, 'https://cdn.example/many-10-auth.jpg', 'hp_many_10_auth', 'sub', true),
+         ('ep-many-t-20', 'anime-many-turso', 1, 20, NULL, 'invalid.domain.com/x', 'sub', true),
+         ('ep-many-t-2350', 'anime-many-turso-dub', 1, 2350, 'https://cdn.example/many-dub-auth.jpg', 'hp_many_dub_auth', 'dub', true)`,
+    );
+
+    const adminIso = new Date(baseMs + 5_000).toISOString();
+    await admin.sql.query(
+      `INSERT INTO "catalog_anime" ("id", "title", "hidden", "show_in_recent", "createdAt", "updatedAt")
+       VALUES ('anime-many-turso', 'Many Turso', false, true, '2026-07-01T00:00:00Z', '${adminIso}')`,
+    );
+    await admin.sql.query(
+      `INSERT INTO "catalog_season" ("animeId", "number", "title", "position")
+       VALUES ('anime-many-turso', 1, 'Temporada 1', 1)`,
+    );
+    await admin.sql.query(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "thumbnail", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt", "updatedAt")
+       VALUES ('ep-many-t-10', 'anime-many-turso', 1, 10, 'Ep 10 Admin Priority', 'https://cdn.example/stale-admin.jpg', 'stale_admin', 'sub', true, '${adminIso}', '${adminIso}', '${adminIso}')`,
+    );
+
+    const queries: Array<{ sql: string; paramIds: string[] }> = [];
+    const seenQueriedIds = new Set<string>();
+    const duplicateQueriedIds: string[] = [];
+    const trackedEpSql = Object.assign(
+      ((...args: Parameters<typeof episodeStorage.sql>) =>
+        episodeStorage.sql(...args)) as Sql,
+      {
+        query: async <T = Record<string, unknown>>(text: string, params: unknown[] = []) => {
+          const ids = Array.isArray(params[0]) ? (params[0] as string[]) : [];
+          queries.push({ sql: text, paramIds: ids });
+          for (const id of ids) {
+            if (seenQueriedIds.has(id)) duplicateQueriedIds.push(id);
+            seenQueriedIds.add(id);
+          }
+          return episodeStorage.sql.query<T>(text, params);
+        },
+        transaction: episodeStorage.sql.transaction,
+      },
+    );
+
+    const res = await executeGetHomePublicEpisodes({
+      limit: 20,
+      offset: 0,
+      redisOverride: mockRedis.redis,
+      episodeSqlOverride: trackedEpSql,
+    });
+
+    assert.equal(res.status, "success");
+    assert.deepEqual(
+      res.episodes.map((ep) => ep.id),
+      ["ep-many-t-10", "ep-many-t-2350"],
+    );
+    assert.equal(res.episodes[0]?.title, "Ep 10 Admin Priority");
+    assert.equal(res.episodes[0]?.hikariPlayerEpisodeId, "hp_many_10_auth");
+    assert.equal(res.episodes[0]?.thumbnail, "https://cdn.example/many-10-auth.jpg");
+    assert.equal(res.episodes[1]?.hikariPlayerEpisodeId, "hp_many_dub_auth");
+    assert.equal(res.episodes[1]?.audio, "dub");
+
+    assert.equal(
+      queries.some((q) => !/WHERE\s+"id"\s*=\s*ANY\(\$1::text\[\]\)/i.test(q.sql)),
+      false,
+      "Nenhuma varredura completa permitida",
+    );
+    assert.ok(
+      queries.every((q) => q.paramIds.length <= EPISODE_DB_LOOKUP_CHUNK_SIZE),
+      "Todos os lotes SQL devem respeitar EPISODE_DB_LOOKUP_CHUNK_SIZE",
+    );
+    assert.equal(
+      duplicateQueriedIds.length,
+      0,
+      `IDs consultados mais de uma vez entre lotes/ADMIN: ${duplicateQueriedIds.slice(0, 5).join(", ")}`,
     );
   });
 });

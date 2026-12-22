@@ -3,8 +3,8 @@ import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   applyAuthoritativeEpisodeOverlay,
-  getEpisodeIdsWithHikariPlayerFromEpisodeDb,
   getEpisodesMetadataByIdsFromEpisodeDb,
+  type EpisodeDbMetadataRow,
 } from "@/lib/episode-persistence.server";
 import {
   getHikariAdminSql,
@@ -395,6 +395,54 @@ function isHomeEpisodeRowPlayable(ep: HomeEpisodeRow): boolean {
   return candidateUrls.some((url) => isHikariPlayableUrl(url));
 }
 
+async function loadEpisodeMetadataRowsWithRequestCache(
+  epSql: Sql,
+  episodeIds: ReadonlyArray<string>,
+  cache?: Map<string, EpisodeDbMetadataRow | null>,
+): Promise<EpisodeDbMetadataRow[]> {
+  const uniqueIds = Array.from(
+    new Set(
+      episodeIds
+        .map((id) => (typeof id === "string" ? id.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  if (uniqueIds.length === 0) return [];
+
+  if (!cache) {
+    return getEpisodesMetadataByIdsFromEpisodeDb(epSql, uniqueIds);
+  }
+
+  const missingIds: string[] = [];
+  const cachedRows: EpisodeDbMetadataRow[] = [];
+  for (const id of uniqueIds) {
+    if (cache.has(id)) {
+      const hit = cache.get(id);
+      if (hit) cachedRows.push(hit);
+    } else {
+      missingIds.push(id);
+    }
+  }
+
+  if (missingIds.length === 0) {
+    return cachedRows;
+  }
+
+  const fetchedRows = await getEpisodesMetadataByIdsFromEpisodeDb(
+    epSql,
+    missingIds,
+  );
+  const fetchedById = new Map<string, EpisodeDbMetadataRow>();
+  for (const row of fetchedRows) {
+    fetchedById.set(row.id, row);
+  }
+  for (const id of missingIds) {
+    cache.set(id, fetchedById.get(id) ?? null);
+  }
+
+  return [...cachedRows, ...fetchedRows];
+}
+
 async function queryHomePublicEpisodesFromDb(
   limit: number,
   offset: number,
@@ -403,6 +451,7 @@ async function queryHomePublicEpisodesFromDb(
     redisOverride?: RedisEvalClient | null;
     sqlOverride?: Sql;
     episodeSqlOverride?: Sql;
+    episodeAuthCache?: Map<string, EpisodeDbMetadataRow | null>;
   },
 ): Promise<HomeEpisodesResult> {
   try {
@@ -433,14 +482,6 @@ async function queryHomePublicEpisodesFromDb(
       }
     }
 
-    const episodePlayableIds = epSql
-      ? await getEpisodeIdsWithHikariPlayerFromEpisodeDb(epSql).catch((epErr) => {
-          throw new Error(
-            `EPISODE_DB_ERROR:${epErr instanceof Error ? epErr.message : String(epErr)}`,
-          );
-        })
-      : [];
-
     const sql = options?.sqlOverride ?? (await getHikariAdminSql());
     let visCtx = options?.visCtx;
     if (!visCtx) {
@@ -452,35 +493,16 @@ async function queryHomePublicEpisodesFromDb(
       });
     }
 
-    const canonicalAnimeGroupExpr = `COALESCE(
-      CASE WHEN a."anilistId" IS NOT NULL THEN 'anilist:' || a."anilistId"::text END,
-      CASE WHEN alias_id."anilist_id" IS NOT NULL THEN 'anilist:' || alias_id."anilist_id"::text END,
-      CASE WHEN a_alias."anilistId" IS NOT NULL THEN 'anilist:' || a_alias."anilistId"::text END,
-      alias_id."current_id",
-      CASE WHEN e."animeId" ~ '^[0-9]+$' THEN 'anilist:' || e."animeId" END,
-      e."animeId"
-    )`;
-    const seasonExpr = `COALESCE(NULLIF(e."seasonNumber", 0), 1)`;
-    const dubbedExpr = buildEpisodeDubbedSqlCondition("e", "s", "a");
+    const authOverlayCache =
+      options?.episodeAuthCache ??
+      (epSql !== null ? new Map<string, EpisodeDbMetadataRow | null>() : undefined);
 
-    const runQuery = async (
+    const buildVisibilitySqlState = (
       includeOriginCol: boolean,
-      includeAliasArchivedCol = includeOriginCol,
+      initialParams: unknown[] = [],
     ) => {
-      const params: unknown[] = [limit, offset];
+      const params: unknown[] = [...initialParams];
       const visConds: string[] = [];
-      let playableConditionSql = PLAYABLE_EPISODE_SQL_CONDITION;
-      if (epSql !== null) {
-        if (episodePlayableIds.length > 0) {
-          params.push(episodePlayableIds);
-          playableConditionSql = `(${PLAYABLE_VIDEO_URL_SQL_CONDITION} OR e."id" = ANY($${params.length}::text[]))`;
-        } else {
-          playableConditionSql = PLAYABLE_VIDEO_URL_SQL_CONDITION;
-        }
-      } else if (episodePlayableIds.length > 0) {
-        params.push(episodePlayableIds);
-        playableConditionSql = `(${PLAYABLE_EPISODE_SQL_CONDITION} OR e."id" = ANY($${params.length}::text[]))`;
-      }
       if (includeOriginCol) {
         visConds.push(`COALESCE(UPPER(BTRIM(a."country_of_origin")), '') <> 'CN'`);
         visConds.push(`COALESCE(UPPER(BTRIM(a_alias."country_of_origin")), '') <> 'CN'`);
@@ -527,7 +549,160 @@ async function queryHomePublicEpisodesFromDb(
           `(a_alias."kitsuId" IS NULL OR NOT (a_alias."kitsuId" = ANY($${params.length}::integer[])))`,
         );
       }
-      const visSql = visConds.length > 0 ? `AND ${visConds.join(" AND ")}` : "";
+      return {
+        params,
+        visSql: visConds.length > 0 ? `AND ${visConds.join(" AND ")}` : "",
+      };
+    };
+
+    const runWithSchemaFallback = async <T>(
+      runner: (includeOriginCol: boolean, includeAliasArchivedCol: boolean) => Promise<T>,
+    ): Promise<T> => {
+      try {
+        return await runner(true, true);
+      } catch (err: unknown) {
+        if ((err as { code?: string } | null)?.code !== "42703") {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const isMissingAliasArchived =
+          /\balias_id\b/i.test(msg) && /\barchived_at\b/i.test(msg);
+        const isMissingOriginOrDup =
+          /\bcountry_of_origin\b|\bduplicate_of_id\b/i.test(msg);
+
+        if (isMissingAliasArchived && !isMissingOriginOrDup) {
+          try {
+            return await runner(true, false);
+          } catch (err2: unknown) {
+            if ((err2 as { code?: string } | null)?.code === "42703") {
+              return runner(false, false);
+            }
+            throw err2;
+          }
+        }
+        return runner(false, false);
+      }
+    };
+
+    let resolvedSchemaFlags: [boolean, boolean] = [true, true];
+    let episodePlayableIds: string[] = [];
+    if (epSql !== null) {
+      const candidateRows = await runWithSchemaFallback(
+        async (includeOriginCol, includeAliasArchivedCol) => {
+          const { params, visSql } = buildVisibilitySqlState(includeOriginCol);
+          const res = await sql.query<{ id: string; hasPlayableUrl: boolean }>(
+            `SELECT
+               e."id",
+               (${PLAYABLE_VIDEO_URL_SQL_CONDITION}) AS "hasPlayableUrl"
+             FROM "catalog_episode" e
+             LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+             LEFT JOIN "catalog_anime_id_alias" alias_id ON alias_id."old_id" = e."animeId"
+             LEFT JOIN "catalog_anime" a_alias ON alias_id."current_id" IS NOT NULL AND a_alias."id" = alias_id."current_id"
+             ${
+               includeOriginCol
+                 ? `LEFT JOIN "catalog_anime" dup_a ON COALESCE(NULLIF(BTRIM(a."duplicate_of_id"), ''), NULLIF(BTRIM(a_alias."duplicate_of_id"), '')) IS NOT NULL AND dup_a."id" = COALESCE(NULLIF(BTRIM(a."duplicate_of_id"), ''), NULLIF(BTRIM(a_alias."duplicate_of_id"), ''))`
+                 : ""
+             }
+             WHERE e."published" = true
+               AND (a."id" IS NULL OR (a."archived_at" IS NULL AND COALESCE(a."hidden", false) = false))
+               AND (a_alias."id" IS NULL OR (a_alias."archived_at" IS NULL AND COALESCE(a_alias."hidden", false) = false))
+               AND ${
+                 includeAliasArchivedCol
+                   ? `(alias_id."old_id" IS NULL OR alias_id."current_id" IS NOT NULL OR alias_id."archived_at" IS NULL)`
+                   : `(alias_id."old_id" IS NULL OR alias_id."current_id" IS NOT NULL)`
+               }
+               ${visSql};`,
+            params,
+          );
+          resolvedSchemaFlags = [includeOriginCol, includeAliasArchivedCol];
+          return Array.isArray(res) ? res : [];
+        },
+      );
+
+      if (candidateRows.length === 0) {
+        // Mantém fail-closed mesmo com HIKARI ADMIN vazio se o EPISODE STORAGE estiver indisponível
+        await epSql.query(`SELECT 1;`).catch((epErr) => {
+          throw new Error(
+            `EPISODE_DB_ERROR:${epErr instanceof Error ? epErr.message : String(epErr)}`,
+          );
+        });
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "neon_query",
+          count: 0,
+          durationMs: performance.now() - dbStart,
+          meta: { limit, offset },
+        });
+        return { status: "empty", episodes: [], total: 0 };
+      }
+
+      // Consulta única e fatiada por PK apenas para os IDs publicados/visíveis do ADMIN
+      // (evita varredura completa da tabela no HIKARI EPISODE STORAGE e elimina segunda ida no overlay).
+      const authRows = await loadEpisodeMetadataRowsWithRequestCache(
+        epSql,
+        candidateRows.map((row) => row.id),
+        authOverlayCache,
+      ).catch((epErr) => {
+        throw new Error(
+          `EPISODE_DB_ERROR:${epErr instanceof Error ? epErr.message : String(epErr)}`,
+        );
+      });
+
+      const validPlayerIdSet = new Set<string>();
+      for (const auth of authRows) {
+        const validation = validateHikariPlayerEpisodeId(auth.hikariPlayerEpisodeId);
+        if (validation.valid && Boolean(validation.value)) {
+          validPlayerIdSet.add(auth.id);
+        }
+      }
+
+      episodePlayableIds = candidateRows
+        .filter((row) => !row.hasPlayableUrl && validPlayerIdSet.has(row.id))
+        .map((row) => row.id);
+
+      const hasAnyPlayable =
+        episodePlayableIds.length > 0 ||
+        candidateRows.some((row) => row.hasPlayableUrl);
+      if (!hasAnyPlayable) {
+        emitCacheDiagnostic({
+          domain: "home_episodes",
+          event: "neon_query",
+          count: 0,
+          durationMs: performance.now() - dbStart,
+          meta: { limit, offset },
+        });
+        return { status: "empty", episodes: [], total: 0 };
+      }
+    }
+
+    const canonicalAnimeGroupExpr = `COALESCE(
+      CASE WHEN a."anilistId" IS NOT NULL THEN 'anilist:' || a."anilistId"::text END,
+      CASE WHEN alias_id."anilist_id" IS NOT NULL THEN 'anilist:' || alias_id."anilist_id"::text END,
+      CASE WHEN a_alias."anilistId" IS NOT NULL THEN 'anilist:' || a_alias."anilistId"::text END,
+      alias_id."current_id",
+      CASE WHEN e."animeId" ~ '^[0-9]+$' THEN 'anilist:' || e."animeId" END,
+      e."animeId"
+    )`;
+    const seasonExpr = `COALESCE(NULLIF(e."seasonNumber", 0), 1)`;
+    const dubbedExpr = buildEpisodeDubbedSqlCondition("e", "s", "a");
+
+    const runQuery = async (
+      includeOriginCol: boolean,
+      includeAliasArchivedCol = includeOriginCol,
+    ) => {
+      const { params, visSql } = buildVisibilitySqlState(includeOriginCol, [
+        limit,
+        offset,
+      ]);
+      let playableConditionSql = PLAYABLE_EPISODE_SQL_CONDITION;
+      if (epSql !== null) {
+        if (episodePlayableIds.length > 0) {
+          params.push(episodePlayableIds);
+          playableConditionSql = `(${PLAYABLE_VIDEO_URL_SQL_CONDITION} OR e."id" = ANY($${params.length}::text[]))`;
+        } else {
+          playableConditionSql = PLAYABLE_VIDEO_URL_SQL_CONDITION;
+        }
+      }
 
       return sql.query<HomeEpisodeRow>(
         `WITH prepared_ranked AS (
@@ -666,33 +841,10 @@ async function queryHomePublicEpisodesFromDb(
       );
     };
 
-    let rows: HomeEpisodeRow[];
-    try {
-      rows = await runQuery(true, true);
-    } catch (err: unknown) {
-      if ((err as { code?: string } | null)?.code !== "42703") {
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      const isMissingAliasArchived =
-        /\balias_id\b/i.test(msg) && /\barchived_at\b/i.test(msg);
-      const isMissingOriginOrDup =
-        /\bcountry_of_origin\b|\bduplicate_of_id\b/i.test(msg);
-
-      if (isMissingAliasArchived && !isMissingOriginOrDup) {
-        try {
-          rows = await runQuery(true, false);
-        } catch (err2: unknown) {
-          if ((err2 as { code?: string } | null)?.code === "42703") {
-            rows = await runQuery(false, false);
-          } else {
-            throw err2;
-          }
-        }
-      } else {
-        rows = await runQuery(false, false);
-      }
-    }
+    const rows =
+      epSql !== null
+        ? await runQuery(resolvedSchemaFlags[0], resolvedSchemaFlags[1])
+        : await runWithSchemaFallback(runQuery);
 
     const mapped = (Array.isArray(rows) ? rows : []).map((row) => ({
       ...row,
@@ -709,9 +861,10 @@ async function queryHomePublicEpisodesFromDb(
     const filteredEpisodes = filterHomeEpisodeRows(mapped, visCtx);
     let episodes = filteredEpisodes;
     if (epSql && filteredEpisodes.length > 0) {
-      const authRows = await getEpisodesMetadataByIdsFromEpisodeDb(
+      const authRows = await loadEpisodeMetadataRowsWithRequestCache(
         epSql,
         filteredEpisodes.map((ep) => ep.id),
+        authOverlayCache,
       );
       episodes = applyAuthoritativeEpisodeOverlay(
         filteredEpisodes,
@@ -970,6 +1123,8 @@ export async function executeGetHomePublicEpisodes(options?: {
             // em lotes determinísticos a partir do offset 0 para não truncar em 10.000 itens
             // antes da validação de visibilidade, overlay, mesclagem e recálculo de MIN/MAX.
             let epSql: Sql | null = null;
+            const episodeAuthCache = new Map<string, EpisodeDbMetadataRow | null>();
+            const seenCandidateTursoEpIds = new Set<string>();
             let adminFullRes: HomeEpisodesResult | null = null;
             let tursoOffset = 0;
             let tursoLastRawTailMs: number | null = null;
@@ -1019,6 +1174,7 @@ export async function executeGetHomePublicEpisodes(options?: {
                     visCtx,
                     redisOverride,
                     episodeSqlOverride: options?.episodeSqlOverride,
+                    episodeAuthCache,
                   });
                 } else {
                   batchErrorResult = batchRes;
@@ -1051,10 +1207,16 @@ export async function executeGetHomePublicEpisodes(options?: {
                 }
               }
 
-              // 2. Valida registros do Turso deste lote contra o estado atual do HIKARI ADMIN
-              let batchVisibleEpisodes = Array.isArray(batchRes.episodes)
-                ? batchRes.episodes
-                : [];
+              // 2. Deduplica IDs já avaliados neste request antes de consultar ADMIN e EPISODE STORAGE
+              let batchVisibleEpisodes: HomeEpisodeRow[] = [];
+              if (Array.isArray(batchRes.episodes)) {
+                for (const ep of batchRes.episodes) {
+                  if (!seenCandidateTursoEpIds.has(ep.id)) {
+                    seenCandidateTursoEpIds.add(ep.id);
+                    batchVisibleEpisodes.push(ep);
+                  }
+                }
+              }
               if (batchVisibleEpisodes.length > 0) {
                 try {
                   const { resolveAdminEpisodeVisibilityBlocks } = await import(
@@ -1093,12 +1255,13 @@ export async function executeGetHomePublicEpisodes(options?: {
                 }
               }
 
-              // 3. Overlay autoritativo do HIKARI EPISODE STORAGE aplicado incondicionalmente
+              // 3. Overlay autoritativo do HIKARI EPISODE STORAGE aplicado incondicionalmente (reutilizando cache do request)
               if (batchVisibleEpisodes.length > 0) {
                 try {
-                  const authEpRows = await getEpisodesMetadataByIdsFromEpisodeDb(
+                  const authEpRows = await loadEpisodeMetadataRowsWithRequestCache(
                     epSql,
                     batchVisibleEpisodes.map((ep) => ep.id),
+                    episodeAuthCache,
                   );
                   const overlayedBatch = applyAuthoritativeEpisodeOverlay(
                     batchVisibleEpisodes,
@@ -1121,7 +1284,7 @@ export async function executeGetHomePublicEpisodes(options?: {
                 }
               }
 
-              // 4. Complementação com HIKARI ADMIN + HIKARI EPISODE STORAGE (executada uma única vez)
+              // 4. Complementação com HIKARI ADMIN + HIKARI EPISODE STORAGE (executada uma única vez, compartilhando episodeAuthCache)
               if (adminFullRes === null) {
                 adminFullRes = await queryHomePublicEpisodesFromDb(
                   HOME_RECENT_MERGE_FETCH_LIMIT,
@@ -1130,6 +1293,7 @@ export async function executeGetHomePublicEpisodes(options?: {
                     visCtx,
                     redisOverride,
                     episodeSqlOverride: options?.episodeSqlOverride ?? epSql,
+                    episodeAuthCache,
                   },
                 );
                 if (adminFullRes.status === "error") {

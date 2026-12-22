@@ -598,12 +598,16 @@ export async function getEpisodesMetadataForAnimeFromEpisodeDb(
   return rows.map(mapRawMetadataRow);
 }
 
+export const EPISODE_DB_LOOKUP_CHUNK_SIZE = 1000;
+
 /**
- * Lê os metadados autoritativos dos episódios no novo Neon a partir de uma lista de IDs.
+ * Lê os metadados autoritativos dos episódios no novo Neon a partir de uma lista de IDs,
+ * fatiando em lotes determinísticos para evitar limites de parâmetros/memória SQL.
  */
 export async function getEpisodesMetadataByIdsFromEpisodeDb(
   sql: Sql,
   episodeIds: ReadonlyArray<string>,
+  options?: { chunkSize?: number },
 ): Promise<EpisodeDbMetadataRow[]> {
   const ids = Array.from(
     new Set(
@@ -614,24 +618,39 @@ export async function getEpisodesMetadataByIdsFromEpisodeDb(
   );
   if (ids.length === 0) return [];
 
-  const rows = await sql.query<{
-    id: string;
-    animeId: string;
-    seasonNumber: number;
-    number: number;
-    audio: string | null;
-    hikariPlayerEpisodeId: string | null;
-    thumbnail: string | null;
-    updatedAt: string | Date | null;
-  }>(
-    `SELECT "id", "animeId", "seasonNumber", "number", "audio",
-            "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-            "thumbnail", "updatedAt"
-     FROM "catalog_episode"
-     WHERE "id" = ANY($1::text[]);`,
-    [ids],
-  );
-  return rows.map(mapRawMetadataRow);
+  const rawChunkSize = options?.chunkSize;
+  const chunkSize =
+    typeof rawChunkSize === "number" &&
+    Number.isFinite(rawChunkSize) &&
+    rawChunkSize > 0
+      ? Math.min(Math.trunc(rawChunkSize), 5000)
+      : EPISODE_DB_LOOKUP_CHUNK_SIZE;
+
+  const results: EpisodeDbMetadataRow[] = [];
+  for (let start = 0; start < ids.length; start += chunkSize) {
+    const chunk = ids.slice(start, start + chunkSize);
+    const rows = await sql.query<{
+      id: string;
+      animeId: string;
+      seasonNumber: number;
+      number: number;
+      audio: string | null;
+      hikariPlayerEpisodeId: string | null;
+      thumbnail: string | null;
+      updatedAt: string | Date | null;
+    }>(
+      `SELECT "id", "animeId", "seasonNumber", "number", "audio",
+              "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+              "thumbnail", "updatedAt"
+       FROM "catalog_episode"
+       WHERE "id" = ANY($1::text[]);`,
+      [chunk],
+    );
+    for (const row of rows) {
+      results.push(mapRawMetadataRow(row));
+    }
+  }
+  return results;
 }
 
 /**
