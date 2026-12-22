@@ -163,7 +163,7 @@ test("steps de reconstrução recebem todas as variáveis de isolamento e pós-v
   assert.doesNotMatch(postStep.run, /\b(DELETE|TRUNCATE|UPDATE|INSERT)\b/);
 });
 
-test("pré-validação obrigatória bloqueia quando safeToRebuild=false ou há schemaBlockers", () => {
+test("pré-validação obrigatória valida safeToRebuild, episodeStorageComparison, contagens (2 animes, 26 episódios) e zero divergências", () => {
   const { parsed } = loadWorkflow();
   const applyJob = parsed.jobs["apply-rebuild"];
   const preValStep = applyJob.steps.find((s) =>
@@ -179,31 +179,134 @@ test("pré-validação obrigatória bloqueia quando safeToRebuild=false ou há s
       cat <<'JSON' > "$RUNNER_TEMP/pre-dry-run.json"
 ${JSON.stringify(jsonObj)}
 JSON
-      node --input-type=module -e '
-        import { readFileSync } from "node:fs";
-        const preDry = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/pre-dry-run.json", "utf8"));
-        if (!preDry.safeToRebuild || (preDry.issues?.schemaBlockers?.length ?? 0) > 0) {
-          console.error("::error::Pré-validação falhou.");
-          process.exit(1);
-        }
-        console.log("OK");
-      '
+      ${preValStep.run}
     `], { encoding: "utf8" });
     return res;
   };
 
-  const failRes1 = runPreVal({ safeToRebuild: false, issues: { schemaBlockers: [] } });
-  assert.notEqual(failRes1.status, 0, "Deve falhar quando safeToRebuild é false");
+  const validReport = {
+    safeToRebuild: true,
+    issues: { schemaBlockers: [] },
+    episodeStorageComparison: {
+      checked: true,
+      missingInRebuild: {
+        animes: ["anime-1", "anime-2"],
+        episodes: Array.from({ length: 26 }, (_, i) => `ep-${i + 1}`),
+      },
+      divergences: {
+        showInRecent: [],
+        episodes: [],
+      },
+    },
+  };
 
-  const failRes2 = runPreVal({ safeToRebuild: true, issues: { schemaBlockers: ["Tabela ausente"] } });
-  assert.notEqual(failRes2.status, 0, "Deve falhar quando há schemaBlockers");
+  // 1. Cenário válido
+  const okRes = runPreVal(validReport);
+  assert.equal(okRes.status, 0, "Deve passar com 2 animes, 26 episódios e zero divergências");
 
-  const okRes = runPreVal({ safeToRebuild: true, issues: { schemaBlockers: [] } });
-  if (okRes.status !== 0) {
-    console.error("STDOUT:", okRes.stdout);
-    console.error("STDERR:", okRes.stderr);
-  }
-  assert.equal(okRes.status, 0, "Deve passar quando safeToRebuild é true e sem bloqueios");
+  // 2. safeToRebuild=false
+  assert.notEqual(runPreVal({ ...validReport, safeToRebuild: false }).status, 0);
+
+  // 3. Schema blockers presente
+  assert.notEqual(runPreVal({ ...validReport, issues: { schemaBlockers: ["Erro"] } }).status, 0);
+
+  // 4. episodeStorageComparison ausente ou checked=false
+  assert.notEqual(runPreVal({ ...validReport, episodeStorageComparison: null }).status, 0);
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: { ...validReport.episodeStorageComparison, checked: false },
+  }).status, 0);
+
+  // 5. missingInRebuild ausente ou não array
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: { ...validReport.episodeStorageComparison, missingInRebuild: null },
+  }).status, 0);
+
+  // 6. Quantidade inesperada de animes (ex: 1 ou 3)
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: { ...validReport.episodeStorageComparison.missingInRebuild, animes: ["anime-1"] },
+    },
+  }).status, 0);
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: {
+        ...validReport.episodeStorageComparison.missingInRebuild,
+        animes: ["a1", "a2", "a3"],
+      },
+    },
+  }).status, 0);
+
+  // 7. Quantidade inesperada de episódios (ex: 25 ou 27)
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: {
+        ...validReport.episodeStorageComparison.missingInRebuild,
+        episodes: Array.from({ length: 25 }, (_, i) => `ep-${i}`),
+      },
+    },
+  }).status, 0);
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: {
+        ...validReport.episodeStorageComparison.missingInRebuild,
+        episodes: Array.from({ length: 27 }, (_, i) => `ep-${i}`),
+      },
+    },
+  }).status, 0);
+
+  // 8. Divergência em showInRecent
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      divergences: {
+        ...validReport.episodeStorageComparison.divergences,
+        showInRecent: [{ id: "anime-1" }],
+      },
+    },
+  }).status, 0);
+
+  // 10. missingInRebuild.animes ausente ou não array
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: { episodes: validReport.episodeStorageComparison.missingInRebuild.episodes },
+    },
+  }).status, 0);
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: { ...validReport.episodeStorageComparison.missingInRebuild, animes: "not-an-array" },
+    },
+  }).status, 0);
+
+  // 11. missingInRebuild.episodes ausente ou não array
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: { animes: validReport.episodeStorageComparison.missingInRebuild.animes },
+    },
+  }).status, 0);
+  assert.notEqual(runPreVal({
+    ...validReport,
+    episodeStorageComparison: {
+      ...validReport.episodeStorageComparison,
+      missingInRebuild: { ...validReport.episodeStorageComparison.missingInRebuild, episodes: "not-an-array" },
+    },
+  }).status, 0);
 });
 
 test("limpeza de relatórios temporários ocorre apenas em caso de sucesso (preservando evidências na falha)", () => {
@@ -214,4 +317,19 @@ test("limpeza de relatórios temporários ocorre apenas em caso de sucesso (pres
   );
   assert.ok(cleanupStep, "Step de limpeza deve existir");
   assert.equal(cleanupStep.if, "success()", "Cleanup deve ser executado apenas em success() para preservar evidências na falha");
+});
+
+test("upload de relatórios de diagnóstico em caso de falha está configurado com actions/upload-artifact@v4", () => {
+  const { parsed } = loadWorkflow();
+  const applyJob = parsed.jobs["apply-rebuild"];
+  const uploadStep = applyJob.steps.find((s) =>
+    s.uses?.startsWith("actions/upload-artifact@v4"),
+  );
+  assert.ok(uploadStep, "Step actions/upload-artifact@v4 deve existir no job apply-rebuild");
+  assert.equal(uploadStep.if, "failure()", "Upload de diagnóstico deve ser executado em if: failure()");
+  assert.equal(uploadStep.with?.["name"], "hikari-admin-rebuild-diagnostics");
+  assert.equal(uploadStep.with?.["retention-days"], 7);
+  assert.equal(uploadStep.with?.["if-no-files-found"], "warn");
+  assert.ok(uploadStep.with?.["path"]?.includes("pre-dry-run.json"), "Path deve incluir pre-dry-run.json");
+  assert.ok(uploadStep.with?.["path"]?.includes("post-dry-run.json"), "Path deve incluir post-dry-run.json");
 });
