@@ -337,11 +337,20 @@ jobs:
           import { validateRebuildEnv } from "./scripts/rebuild-admin-from-turso.mjs";
 
           const tmp = process.env.RUNNER_TEMP;
-          const preDry = JSON.parse(readFileSync(`${tmp}/pre-dry-run.json`, "utf8"));
-          const applyReport = JSON.parse(readFileSync(`${tmp}/apply-report.json`, "utf8"));
-          const postDry = JSON.parse(readFileSync(`${tmp}/post-dry-run.json`, "utf8"));
-          const epBefore = JSON.parse(readFileSync(`${tmp}/episode-storage-before.json`, "utf8"));
-          const epAfter = JSON.parse(readFileSync(`${tmp}/episode-storage-after.json`, "utf8"));
+          const loadReport = (p) => {
+            const raw = readFileSync(p, "utf8");
+            const first = raw.indexOf("{");
+            const last = raw.lastIndexOf("}");
+            if (first !== -1 && last !== -1 && last > first) {
+              return JSON.parse(raw.slice(first, last + 1));
+            }
+            return JSON.parse(raw);
+          };
+          const preDry = loadReport(`${tmp}/pre-dry-run.json`);
+          const applyReport = loadReport(`${tmp}/apply-report.json`);
+          const postDry = loadReport(`${tmp}/post-dry-run.json`);
+          const epBefore = loadReport(`${tmp}/episode-storage-before.json`);
+          const epAfter = loadReport(`${tmp}/episode-storage-after.json`);
 
           assert.equal(applyReport.applied, true, "Relatório de apply deve indicar applied=true");
           assert.equal(postDry.safeToRebuild, true, "Pós-verificação dry-run deve indicar safeToRebuild=true");

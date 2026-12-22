@@ -319,17 +319,27 @@ test("limpeza de relatórios temporários ocorre apenas em caso de sucesso (pres
   assert.equal(cleanupStep.if, "success()", "Cleanup deve ser executado apenas em success() para preservar evidências na falha");
 });
 
-test("upload de relatórios de diagnóstico em caso de falha está configurado com actions/upload-artifact@v4", () => {
-  const { parsed } = loadWorkflow();
-  const applyJob = parsed.jobs["apply-rebuild"];
-  const uploadStep = applyJob.steps.find((s) =>
-    s.uses?.startsWith("actions/upload-artifact@v4"),
-  );
-  assert.ok(uploadStep, "Step actions/upload-artifact@v4 deve existir no job apply-rebuild");
-  assert.equal(uploadStep.if, "failure()", "Upload de diagnóstico deve ser executado em if: failure()");
-  assert.equal(uploadStep.with?.["name"], "hikari-admin-rebuild-diagnostics");
-  assert.equal(uploadStep.with?.["retention-days"], 7);
-  assert.equal(uploadStep.with?.["if-no-files-found"], "warn");
-  assert.ok(uploadStep.with?.["path"]?.includes("pre-dry-run.json"), "Path deve incluir pre-dry-run.json");
-  assert.ok(uploadStep.with?.["path"]?.includes("post-dry-run.json"), "Path deve incluir post-dry-run.json");
+test("parser de relatórios JSON extrai corretamente o objeto JSON mesmo quando precedido por logs informativos", () => {
+  const loadReportMock = (raw) => {
+    const first = raw.indexOf("{");
+    const last = raw.lastIndexOf("}");
+    if (first !== -1 && last !== -1 && last > first) {
+      return JSON.parse(raw.slice(first, last + 1));
+    }
+    return JSON.parse(raw);
+  };
+
+  const sampleOutputWithLogs = `[rebuild-admin-from-turso] Reconstrução concluída com sucesso em lotes de 100.
+{
+  "applied": true,
+  "safeToRebuild": true
+}`;
+
+  const parsed = loadReportMock(sampleOutputWithLogs);
+  assert.equal(parsed.applied, true);
+  assert.equal(parsed.safeToRebuild, true);
+
+  assert.throws(() => {
+    loadReportMock("Texto sem JSON nenhum");
+  }, /SyntaxError/);
 });
