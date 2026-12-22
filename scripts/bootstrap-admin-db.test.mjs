@@ -74,13 +74,38 @@ test("parseBootstrapAdminDbArgs exige confirmação explícita para --apply e as
   );
 });
 
-test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hikari", () => {
+test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hikari e exige todas as guard vars", () => {
+  // Test missing guard var (e.g. DATABASE_URL_SOCIAL missing)
+  assert.throws(
+    () =>
+      validateAdminTargetEnv({
+        HIKARI_ADMIN_DATABASE_URL:
+          "postgresql://u:p@ep-admin-1.us-east-2.aws.neon.tech/hikari_admin",
+        DATABASE_URL: "postgresql://u:p@ep-legacy.us-east-2.aws.neon.tech/neondb",
+        DATABASE_URL_CORE_2: "postgresql://u:p@ep-core2.us-east-2.aws.neon.tech/hikari_core_2",
+        HIKARI_EPISODE_DATABASE_URL:
+          "postgresql://u:p@ep-episode.us-east-2.aws.neon.tech/hikari_episode",
+        DATABASE_URL_PROFILE: "postgresql://u:p@ep-profile.us-east-2.aws.neon.tech/hikari_profile",
+        DATABASE_URL_COMMENTS:
+          "postgresql://u:p@ep-comments.us-east-2.aws.neon.tech/hikari_comments",
+        // DATABASE_URL_SOCIAL intentionally omitted
+      }),
+    /BLOQUEIO DE ISOLAMENTO.*DATABASE_URL_SOCIAL/,
+  );
+
   for (const guardVar of ISOLATED_ADMIN_GUARD_VARS) {
     assert.throws(
       () =>
         validateAdminTargetEnv({
           HIKARI_ADMIN_DATABASE_URL:
             "postgresql://u:p@ep-shared-1.us-east-2.aws.neon.tech/hikari_shared",
+          DATABASE_URL: "postgresql://u:p@ep-legacy.us-east-2.aws.neon.tech/neondb",
+          DATABASE_URL_CORE_2: "postgresql://u:p@ep-core2.us-east-2.aws.neon.tech/hikari_core_2",
+          HIKARI_EPISODE_DATABASE_URL:
+            "postgresql://u:p@ep-episode.us-east-2.aws.neon.tech/hikari_episode",
+          DATABASE_URL_PROFILE: "postgresql://u:p@ep-profile.us-east-2.aws.neon.tech/hikari_profile",
+          DATABASE_URL_SOCIAL: "postgresql://u:p@ep-social.us-east-2.aws.neon.tech/hikari_social",
+          DATABASE_URL_COMMENTS: "postgresql://u:p@ep-comments.us-east-2.aws.neon.tech/hikari_comments",
           [guardVar]:
             "postgresql://u2:p2@ep-shared-1-pooler.us-east-2.aws.neon.tech/hikari_shared",
         }),
@@ -101,6 +126,7 @@ test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hik
       "postgresql://u:p@ep-comments.us-east-2.aws.neon.tech/hikari_comments",
   });
   assert.equal(ok.databaseName, "hikari_admin");
+  assert.equal(ok.comparedGuards.length, 6);
   assert.deepEqual(ok.comparedGuards, ISOLATED_ADMIN_GUARD_VARS);
 });
 

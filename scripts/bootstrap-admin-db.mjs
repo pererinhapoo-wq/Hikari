@@ -347,7 +347,11 @@ export function validateAdminTargetEnv(envObj = process.env) {
   const comparedGuards = [];
   for (const guardVar of ISOLATED_ADMIN_GUARD_VARS) {
     const raw = envObj[guardVar];
-    if (!raw || !raw.trim()) continue;
+    if (!raw || !raw.trim()) {
+      throw new AdminDbBootstrapError(
+        `BLOQUEIO DE ISOLAMENTO: ${guardVar} não está definida ou está vazia. Todas as variáveis de guarda (${ISOLATED_ADMIN_GUARD_VARS.join(", ")}) são obrigatórias para validação de isolamento do HIKARI ADMIN.`,
+      );
+    }
     const other = normalizePostgresConnection(raw, guardVar);
     comparedGuards.push(guardVar);
     if (target.trimmed === other.trimmed || target.signature === other.signature) {
