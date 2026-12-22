@@ -21,7 +21,7 @@ import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveCatalogAnimeMediaWrite } from "@/lib/types";
 import {
   deleteAnimeRecentBadgesFromDb,
-  invalidateAnimeRecentBadgesCache,
+  invalidateAnimeRecentBadgesCacheAsync,
   saveAnimeRecentBadgesToDb,
 } from "@/lib/catalog-badges";
 import { invalidatePublicVisibilityCache } from "@/lib/public-visibility-server";
@@ -741,8 +741,11 @@ export async function executeAdminUpsertCatalogAnime(
     badgesUpdated,
   } = txResult;
 
+  let badgesCacheRes: Awaited<ReturnType<typeof invalidateAnimeRecentBadgesCacheAsync>> | undefined;
   if (badgesUpdated) {
-    invalidateAnimeRecentBadgesCache();
+    badgesCacheRes = await invalidateAnimeRecentBadgesCacheAsync(
+      options?.redisOverride,
+    );
   }
 
   const invalidationExtraIds: Array<string | number | null | undefined> = [
@@ -772,22 +775,19 @@ export async function executeAdminUpsertCatalogAnime(
         typeof v === "number" ? String(v) : v ?? undefined,
       ),
     ],
-    sourceScope: "neon",
     redisOverride: options?.redisOverride,
   });
   const homeEpRes = await invalidateHomePublicEpisodesCacheAsync({
     skipHeroAndTrending: true,
     redisOverride: options?.redisOverride,
-    sourceScope: "neon",
   });
   const recentRes = await invalidateHomeRecentlyAddedAllScopesAsync(
     options?.redisOverride,
   );
 
-  invalidatePublicVisibilityCache({ sourceScope: "neon" });
+  invalidatePublicVisibilityCache();
   const sitemapRes = await invalidateSitemapCacheAsync(
     options?.redisOverride,
-    "neon",
   );
 
   const baseInvalidation = await invalidateServerCatalogCachesAsync(
@@ -799,13 +799,16 @@ export async function executeAdminUpsertCatalogAnime(
       extraIds: invalidationExtraIds,
     },
     options?.redisOverride,
-    { sourceScope: "neon" },
+    { sourceScope: "all" },
   );
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
     { domain: "home_episodes", result: homeEpRes },
     { domain: "home_recently_added", result: recentRes },
     { domain: "sitemap", result: sitemapRes },
+    ...(badgesCacheRes
+      ? [{ domain: "catalog_badges", result: badgesCacheRes }]
+      : []),
   ]);
 
   const rawUpdatedAt = savedRow?.updatedAt;
@@ -1037,26 +1040,20 @@ export async function executeAdminArchiveCatalogAnime(
   ];
   const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
     animeIds: epInvalidationIds,
-    sourceScope: "neon",
     redisOverride: options?.redisOverride,
   });
   const homeEpRes = archiveResult.found
     ? await invalidateHomePublicEpisodesCacheAsync({
         skipHeroAndTrending: true,
         redisOverride: options?.redisOverride,
-        sourceScope: "neon",
       })
     : undefined;
   const recentRes = archiveResult.found
-    ? await invalidateHomeRecentlyAddedCacheAsync({
-        redisOverride: options?.redisOverride,
-        sourceScope: "neon",
-      })
+    ? await invalidateHomeRecentlyAddedAllScopesAsync(options?.redisOverride)
     : undefined;
-  invalidatePublicVisibilityCache({ sourceScope: "neon" });
+  invalidatePublicVisibilityCache();
   const sitemapRes = await invalidateSitemapCacheAsync(
     options?.redisOverride,
-    "neon",
   );
 
   const baseInvalidation = await invalidateServerCatalogCachesAsync(
@@ -1068,10 +1065,11 @@ export async function executeAdminArchiveCatalogAnime(
       extraIds: archiveResult.allAliases,
     },
     options?.redisOverride,
-    { sourceScope: "neon" },
+    { sourceScope: "all" },
   );
 
   await invalidateCatalogIndexAsync(options?.redisOverride, "neon");
+  await invalidateCatalogIndexAsync(options?.redisOverride, "turso");
   const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
     { domain: "catalog_episodes", result: epRes },
     { domain: "home_episodes", result: homeEpRes },

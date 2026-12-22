@@ -104,6 +104,11 @@ export interface TursoCatalogReadOptions {
   visitedDuplicateIds?: Set<string>;
   resolveExternalSource?: ((externalId: string) => Promise<Anime | null>) | null;
   allowedAnimeIds?: ReadonlyArray<string>;
+  onHomeEpisodesBatchCursor?: (meta: {
+    nextOffset: number;
+    hasMore: boolean;
+    tailEffectiveTimeMs: number | null;
+  }) => void;
 }
 
 export interface TursoPublicAnimeListInput {
@@ -1393,7 +1398,9 @@ export async function queryTursoPublicVisibilityRows(
          "malId",
          "kitsuId",
          "country_of_origin" AS "countryOfOrigin",
-         "duplicate_of_id" AS "duplicateOfId"
+         "duplicate_of_id" AS "duplicateOfId",
+         "hidden",
+         "archived_at" AS "archivedAt"
        FROM "catalog_anime"`,
       [],
       queryOpts,
@@ -1404,7 +1411,8 @@ export async function queryTursoPublicVisibilityRows(
          "current_id" AS "currentId",
          "anilist_id" AS "anilistId",
          "mal_id" AS "malId",
-         "kitsu_id" AS "kitsuId"
+         "kitsu_id" AS "kitsuId",
+         "archived_at" AS "archivedAt"
        FROM "catalog_anime_id_alias"`,
       [],
       queryOpts,
@@ -1420,6 +1428,8 @@ export async function queryTursoPublicVisibilityRows(
       kitsuId: toNullableInt(row.kitsuId),
       countryOfOrigin: toNullableString(row.countryOfOrigin),
       duplicateOfId: toNullableString(row.duplicateOfId),
+      hidden: row.hidden === true || Number(row.hidden) === 1,
+      archivedAt: toNullableString(row.archivedAt),
     };
   });
 
@@ -1431,6 +1441,7 @@ export async function queryTursoPublicVisibilityRows(
       anilistId: toNullableInt(row.anilistId),
       malId: toNullableInt(row.malId),
       kitsuId: toNullableInt(row.kitsuId),
+      archivedAt: toNullableString(row.archivedAt),
     };
   });
 
@@ -3728,13 +3739,18 @@ export async function getTursoHomeRecentlyAdded(
 
 /**
  * Consulta episódios públicos exibidos na Home no Turso:
- * seleciona somente o primeiro e o último episódio publicado e reproduzível
+ * por padrão, seleciona somente o primeiro e o último episódio publicado e reproduzível
  * de cada anime (deduplicados por grupo canônico do anime, temporada, dubbed
  * e número do episódio, sem duplicar quando houver apenas 1 episódio),
  * ordenados cronologicamente por data efetiva de publicação.
+ *
+ * Quando `params.includeAllCandidates` é `true`, preserva todos os candidatos
+ * publicados, visíveis e deduplicados antes da seleção de primeiro/último episódio
+ * (`MIN`/`MAX`), permitindo que o chamador valide `hikari_player_episode_id` no
+ * HIKARI EPISODE STORAGE e recalcule os limites apenas sobre episódios válidos.
  */
 export async function getTursoHomePublicEpisodes(
-  params?: { limit?: number; offset?: number },
+  params?: { limit?: number; offset?: number; includeAllCandidates?: boolean },
   options?: TursoCatalogReadOptions,
 ): Promise<HomeEpisodesResult> {
   try {
@@ -3746,6 +3762,7 @@ export async function getTursoHomePublicEpisodes(
       TURSO_READ_MAX_EPISODES_LIMIT,
     );
     const offset = clampInt(params?.offset, 0, 0, 1_000_000);
+    const includeAllCandidates = params?.includeAllCandidates === true;
     const visCtx = await resolveTursoVisibilityContext(options);
 
     const visFilter = buildTursoVisibilitySqlFilter(visCtx, {
@@ -3846,7 +3863,22 @@ export async function getTursoHomePublicEpisodes(
       GROUP BY "canonical_group", "seasonNumber", "is_dubbed_group"
     )`;
 
-    const selectedCte = `selected_episodes AS (
+    const selectedCte = includeAllCandidates
+      ? `selected_episodes AS (
+      SELECT
+        de."id",
+        de."seasonNumber",
+        de."effectivePublishedAt"
+      FROM deduped_episodes de
+      ORDER BY CASE WHEN de."effectivePublishedAt" IS NULL THEN 1 ELSE 0 END ASC,
+               de."effectivePublishedAt" DESC,
+               de."createdAt" DESC,
+               de."seasonNumber" DESC,
+               de."number" DESC,
+               de."id" ASC
+      LIMIT ? OFFSET ?
+    )`
+      : `selected_episodes AS (
       SELECT
         de."id",
         de."seasonNumber",
@@ -3872,7 +3904,7 @@ export async function getTursoHomePublicEpisodes(
       preparedCte,
       rankedCte,
       dedupedCte,
-      boundsCte,
+      ...(includeAllCandidates ? [] : [boundsCte]),
       selectedCte,
     ];
     const homeSql = `WITH ${allCtes.join(",\n")}
@@ -4011,6 +4043,8 @@ export async function getTursoHomePublicEpisodes(
 
     const initialMapped = res.rows.map(toHomeRow);
     const episodes: HomeEpisodeRow[] = initialMapped.filter(isAllowedHomeRow);
+    let lastRawRow: HomeEpisodeRow | null =
+      initialMapped.length > 0 ? initialMapped[initialMapped.length - 1]! : null;
 
     let nextLookaheadOffset = offset + initialMapped.length;
     let lastBatchLength = initialMapped.length;
@@ -4034,12 +4068,33 @@ export async function getTursoHomePublicEpisodes(
       lastBatchLength = extraMapped.length;
       nextLookaheadOffset += lastBatchLength;
       if (lastBatchLength === 0) break;
+      lastRawRow = extraMapped[extraMapped.length - 1]!;
       for (const row of extraMapped) {
         if (isAllowedHomeRow(row)) {
           episodes.push(row);
         }
       }
     }
+
+    const resolveRowEffectiveTimeMs = (row: HomeEpisodeRow): number => {
+      if (typeof row.publishedAt === "string" && row.publishedAt.trim()) {
+        const t = new Date(row.publishedAt).getTime();
+        if (Number.isFinite(t)) return t;
+      }
+      if (typeof row.createdAt === "string" && row.createdAt.trim()) {
+        const t = new Date(row.createdAt).getTime();
+        if (Number.isFinite(t)) return t;
+      }
+      return 0;
+    };
+
+    options?.onHomeEpisodesBatchCursor?.({
+      nextOffset: nextLookaheadOffset,
+      hasMore: lastBatchLength === lastFetchLimit,
+      tailEffectiveTimeMs: lastRawRow
+        ? resolveRowEffectiveTimeMs(lastRawRow)
+        : null,
+    });
 
     const finalEpisodes = episodes.slice(0, limit);
 

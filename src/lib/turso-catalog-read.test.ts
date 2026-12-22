@@ -25,6 +25,7 @@ import {
   invalidateHomePublicEpisodesCacheAsync,
   invalidateHomePublicEpisodesLocalCache,
 } from "@/lib/home-episodes";
+import { applyAuthoritativeEpisodeOverlay } from "@/lib/episode-persistence.server";
 import {
   executeGetHomeRecentlyAdded,
   invalidateHomeRecentlyAddedCacheAsync,
@@ -2660,6 +2661,193 @@ test("28. SQL visibility CTE prevents limit truncation when blocked/CN/duplicate
     );
   }
 });
+
+test("29. Home public episodes com includeAllCandidates evita que episódio mais recente com Player ID antigo esconda episódio anterior válido no pós-overlay", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
+
+  await client.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "createdAt", "updatedAt")
+          VALUES ('anime-stale-turso', 'Anime Stale Turso', 99801, 0, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'),
+                 ('anime-stale-alias', 'Anime Stale Turso Alias', NULL, 0, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'),
+                 ('anime-stale-hidden', 'Anime Hidden', 99802, 1, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'),
+                 ('anime-stale-cn', 'Anime CN', 99803, 0, 'CN', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'),
+                 ('anime-stale-mixed', 'Anime Mixed VideoUrl', 99804, 0, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z')`,
+  });
+  await client.execute({
+    sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
+          VALUES ('anime-stale-alias', 'anime-stale-turso', 99801)`,
+  });
+  await client.execute({
+    sql: `INSERT INTO "catalog_season" ("animeId", "number", "title", "position")
+          VALUES ('anime-stale-turso', 1, 'S1', 1),
+                 ('anime-stale-mixed', 1, 'S1', 1)`,
+  });
+
+  // Grupo Player ID only: ep 1 (válido no storage), ep 2 (válido no storage), ep 3 (ID antigo sem videoUrl -> inválido no pós-overlay)
+  // Também inclui duplicata de ep 2 via alias, rascunho ep 4, anime oculto e anime CN.
+  await client.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt")
+          VALUES ('ep-st-1', 'anime-stale-turso', 1, 1, 'Ep 1', NULL, 'hp_st_1', 'sub', 1, '2026-02-01T10:00:00.000Z', '2026-02-01T10:00:00.000Z'),
+                 ('ep-st-2', 'anime-stale-turso', 1, 2, 'Ep 2', NULL, 'hp_st_2', 'sub', 1, '2026-02-02T10:00:00.000Z', '2026-02-02T10:00:00.000Z'),
+                 ('ep-st-2-dup', 'anime-stale-alias', 1, 2, 'Ep 2 Dup', NULL, 'hp_st_2_dup', 'sub', 1, '2026-02-02T09:00:00.000Z', '2026-02-02T09:00:00.000Z'),
+                 ('ep-st-3-stale', 'anime-stale-turso', 1, 3, 'Ep 3 Stale', NULL, 'hp_st_3_stale', 'sub', 1, '2026-02-03T10:00:00.000Z', '2026-02-03T10:00:00.000Z'),
+                 ('ep-st-4-draft', 'anime-stale-turso', 1, 4, 'Ep 4 Draft', NULL, 'hp_st_4_draft', 'sub', 0, '2026-02-04T10:00:00.000Z', '2026-02-04T10:00:00.000Z'),
+                 ('ep-st-hidden', 'anime-stale-hidden', 1, 1, 'Hidden', NULL, 'hp_st_hid', 'sub', 1, '2026-02-05T10:00:00.000Z', '2026-02-05T10:00:00.000Z'),
+                 ('ep-st-cn', 'anime-stale-cn', 1, 1, 'CN', NULL, 'hp_st_cn', 'sub', 1, '2026-02-06T10:00:00.000Z', '2026-02-06T10:00:00.000Z'),
+                 ('ep-mx-1', 'anime-stale-mixed', 1, 1, 'Mixed 1', 'https://cdn.example/mx-1.mp4', NULL, 'sub', 1, '2026-02-10T10:00:00.000Z', '2026-02-10T10:00:00.000Z'),
+                 ('ep-mx-2', 'anime-stale-mixed', 1, 2, 'Mixed 2', 'https://cdn.example/mx-2.mp4', NULL, 'sub', 1, '2026-02-11T10:00:00.000Z', '2026-02-11T10:00:00.000Z'),
+                 ('ep-mx-3-stale', 'anime-stale-mixed', 1, 3, 'Mixed 3 Stale', NULL, 'hp_mx_3_stale', 'sub', 1, '2026-02-12T10:00:00.000Z', '2026-02-12T10:00:00.000Z')`,
+  });
+
+  // Comportamento padrão preserva contrato MIN/MAX atual (sem alterar chamadores existentes)
+  const boundedDefault = await getTursoHomePublicEpisodes(
+    { limit: 30, offset: 0 },
+    { clientOverride: client, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+  );
+  assert.equal(boundedDefault.status, "success");
+  assert.deepEqual(
+    boundedDefault.episodes.map((ep) => ep.id),
+    ["ep-mx-3-stale", "ep-mx-1", "ep-st-3-stale", "ep-st-1"],
+  );
+
+  // Com includeAllCandidates: true, todos os candidatos publicados, visíveis e deduplicados chegam ao pós-overlay
+  const allCandidates = await getTursoHomePublicEpisodes(
+    { limit: 30, offset: 0, includeAllCandidates: true },
+    { clientOverride: client, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+  );
+  assert.equal(allCandidates.status, "success");
+  assert.deepEqual(
+    allCandidates.episodes.map((ep) => ep.id),
+    [
+      "ep-mx-3-stale",
+      "ep-mx-2",
+      "ep-mx-1",
+      "ep-st-3-stale",
+      "ep-st-2",
+      "ep-st-1",
+    ],
+  );
+
+  // Simula overlay autoritativo do HIKARI EPISODE STORAGE (ep-st-3-stale e ep-mx-3-stale ausentes/inválidos)
+  const overlaid = applyAuthoritativeEpisodeOverlay(allCandidates.episodes, [
+    {
+      id: "ep-st-1",
+      animeId: "anime-stale-turso",
+      seasonNumber: 1,
+      number: 1,
+      audio: "sub",
+      hikariPlayerEpisodeId: "hp_st_1",
+      thumbnail: null,
+      updatedAt: "2026-02-01T10:00:00.000Z",
+    },
+    {
+      id: "ep-st-2",
+      animeId: "anime-stale-turso",
+      seasonNumber: 1,
+      number: 2,
+      audio: "sub",
+      hikariPlayerEpisodeId: "hp_st_2",
+      thumbnail: null,
+      updatedAt: "2026-02-02T10:00:00.000Z",
+    },
+  ]).filter((ep) => Boolean(ep.hikariPlayerEpisodeId) || Boolean(ep.videoUrl));
+
+  // Recalcula primeiro/último por grupo (animeId, seasonNumber, audio) após validação autoritativa
+  const byGroup = new Map<string, typeof overlaid>();
+  for (const ep of overlaid) {
+    const key = `${ep.animeId}::${ep.seasonNumber}::${ep.audio ?? "sub"}`;
+    const list = byGroup.get(key) ?? [];
+    list.push(ep);
+    byGroup.set(key, list);
+  }
+  const finalIds: string[] = [];
+  for (const group of byGroup.values()) {
+    const sorted = [...group].sort((a, b) => a.number - b.number);
+    finalIds.push(sorted[0]!.id);
+    if (sorted[sorted.length - 1]!.id !== sorted[0]!.id) {
+      finalIds.push(sorted[sorted.length - 1]!.id);
+    }
+  }
+  assert.deepEqual(finalIds.sort(), [
+    "ep-mx-1",
+    "ep-mx-2",
+    "ep-st-1",
+    "ep-st-2",
+  ]);
+});
+
+test("30. Comportamento padrão de getTursoHomePublicEpisodes (includeAllCandidates omitido ou false) permanece inalterado e onHomeEpisodesBatchCursor reflete lookahead com exatidão", async () => {
+  const client = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: client });
+
+  await client.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "createdAt", "updatedAt")
+          VALUES ('anime-def-1', 'Anime Default 1', 99901, 0, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z'),
+                 ('anime-def-blocked', 'Anime Blocked', 99902, 0, 'JP', '2026-01-01T00:00:00.000Z', '2026-02-01T00:00:00.000Z')`,
+  });
+
+  // Inserir 5 episódios para anime-def-1 (apenas MIN=1 e MAX=5 devem retornar no modo padrão)
+  await client.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "hikari_player_episode_id", "audio", "published", "publishedAt", "createdAt")
+          VALUES ('ep-def-1', 'anime-def-1', 1, 1, 'Ep 1', 'https://cdn.example/def-1.mp4', NULL, 'sub', 1, '2026-02-01T10:00:00.000Z', '2026-02-01T10:00:00.000Z'),
+                 ('ep-def-2', 'anime-def-1', 1, 2, 'Ep 2', 'https://cdn.example/def-2.mp4', NULL, 'sub', 1, '2026-02-02T10:00:00.000Z', '2026-02-02T10:00:00.000Z'),
+                 ('ep-def-3', 'anime-def-1', 1, 3, 'Ep 3', 'https://cdn.example/def-3.mp4', NULL, 'sub', 1, '2026-02-03T10:00:00.000Z', '2026-02-03T10:00:00.000Z'),
+                 ('ep-def-4', 'anime-def-1', 1, 4, 'Ep 4', 'https://cdn.example/def-4.mp4', NULL, 'sub', 1, '2026-02-04T10:00:00.000Z', '2026-02-04T10:00:00.000Z'),
+                 ('ep-def-5', 'anime-def-1', 1, 5, 'Ep 5', 'https://cdn.example/def-5.mp4', NULL, 'sub', 1, '2026-02-05T10:00:00.000Z', '2026-02-05T10:00:00.000Z'),
+                 ('ep-blk-1', 'anime-def-blocked', 1, 1, 'Blk 1', 'https://cdn.example/blk-1.mp4', NULL, 'sub', 1, '2026-02-06T10:00:00.000Z', '2026-02-06T10:00:00.000Z')`,
+  });
+
+  const omittedRes = await getTursoHomePublicEpisodes(
+    { limit: 10, offset: 0 },
+    { clientOverride: client, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+  );
+  const falseRes = await getTursoHomePublicEpisodes(
+    { limit: 10, offset: 0, includeAllCandidates: false },
+    { clientOverride: client, visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT },
+  );
+
+  assert.equal(omittedRes.status, "success");
+  assert.deepEqual(
+    omittedRes.episodes.map((ep) => ep.id),
+    ["ep-blk-1", "ep-def-5", "ep-def-1"],
+  );
+  assert.deepEqual(falseRes, omittedRes);
+
+  // Verifica cursor/lookahead contínuo em includeAllCandidates: true
+  const cursors: Array<{ nextOffset: number; hasMore: boolean; tailEffectiveTimeMs: number | null }> = [];
+  const batch1 = await getTursoHomePublicEpisodes(
+    { limit: 3, offset: 0, includeAllCandidates: true },
+    {
+      clientOverride: client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      onHomeEpisodesBatchCursor: (meta) => cursors.push(meta),
+    },
+  );
+  const batch2 = await getTursoHomePublicEpisodes(
+    { limit: 3, offset: cursors[0]!.nextOffset, includeAllCandidates: true },
+    {
+      clientOverride: client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      onHomeEpisodesBatchCursor: (meta) => cursors.push(meta),
+    },
+  );
+
+  assert.deepEqual(
+    batch1.episodes.map((ep) => ep.id),
+    ["ep-blk-1", "ep-def-5", "ep-def-4"],
+  );
+  assert.equal(cursors[0]?.nextOffset, 3);
+  assert.equal(cursors[0]?.hasMore, true);
+  assert.equal(cursors[0]?.tailEffectiveTimeMs, Date.parse("2026-02-04T10:00:00.000Z"));
+  assert.deepEqual(
+    batch2.episodes.map((ep) => ep.id),
+    ["ep-def-3", "ep-def-2", "ep-def-1"],
+  );
+  assert.equal(cursors[1]?.nextOffset, 6);
+});
+
+
 
 
 

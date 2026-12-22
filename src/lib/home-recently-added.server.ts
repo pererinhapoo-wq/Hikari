@@ -1,9 +1,15 @@
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
+  getEpisodeIdsWithHikariPlayerFromEpisodeDb,
   getShowInRecentStateFromEpisodeDb,
   type ShowInRecentAuthoritativeState,
 } from "@/lib/episode-persistence.server";
+import {
+  getHikariAdminSql,
+  HikariAdminDatabaseConfigurationError,
+  isHikariAdminDbActive,
+} from "@/lib/hikari-admin-db.server";
 import { PLAYABLE_EPISODE_SQL_CONDITION } from "@/lib/catalog-episodes.server";
 import { stripCatalogImageVersion } from "@/lib/image-utils";
 import { buildEpisodeDubbedSqlCondition } from "@/lib/published-episodes";
@@ -121,14 +127,18 @@ export function invalidateHomeRecentlyAddedCache(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceScope?: CatalogReadSource;
 }): void {
-  const activeSource = options?.sourceScope ?? "neon";
+  const targetSources: CatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : ["neon", "turso"];
   invalidateHomeRecentlyAddedLocalCache(
     options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
   );
-  scheduleRedisBackgroundWrite(
-    invalidateRedisHomeRecentlyAdded(options?.redisOverride, activeSource),
-    "invalidateRedisHomeRecentlyAdded",
-  );
+  for (const src of targetSources) {
+    scheduleRedisBackgroundWrite(
+      invalidateRedisHomeRecentlyAdded(options?.redisOverride, src),
+      `invalidateRedisHomeRecentlyAdded:${src}`,
+    );
+  }
 }
 
 export async function invalidateHomeRecentlyAddedCacheAsync(options?: {
@@ -271,7 +281,7 @@ async function resolveSafePublicVisibilityContext(
   try {
     return await getServerPublicVisibilityContext(sqlOverride, { redisOverride });
   } catch (err) {
-    if (activeSource === "turso") {
+    if (activeSource === "turso" || (!sqlOverride && isHikariAdminDbActive())) {
       throw err;
     }
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
@@ -350,7 +360,20 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
-    const sql = sqlOverride ?? (await getSql());
+    let episodePlayableIds: string[] = [];
+    if (episodeSqlOverride || !sqlOverride) {
+      const epSql = episodeSqlOverride ?? (await getEpisodeSql());
+      episodePlayableIds = await getEpisodeIdsWithHikariPlayerFromEpisodeDb(
+        epSql,
+        authState.enabledIds,
+      ).catch((epErr) => {
+        throw new Error(
+          `EPISODE_DB_ERROR:${epErr instanceof Error ? epErr.message : String(epErr)}`,
+        );
+      });
+    }
+
+    const sql = sqlOverride ?? (await getHikariAdminSql());
     const visCtx =
       visCtxOverride ??
       (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
@@ -364,6 +387,11 @@ export async function queryHomeRecentlyAddedFromDb(
     const runQuery = async (includeVisibilityCols: boolean) => {
       const params: unknown[] = [sqlFetchLimit, authState.enabledIds];
       const allowedIdsParam = "$2::text[]";
+      let playableConditionSql = PLAYABLE_EPISODE_SQL_CONDITION;
+      if (episodePlayableIds.length > 0) {
+        params.push(episodePlayableIds);
+        playableConditionSql = `(${PLAYABLE_EPISODE_SQL_CONDITION} OR e."id" = ANY($${params.length}::text[]))`;
+      }
       const visConds: string[] = [];
 
       if (includeVisibilityCols) {
@@ -443,7 +471,7 @@ export async function queryHomeRecentlyAddedFromDb(
                : ""
            }
            WHERE e."published" = true
-             AND ${PLAYABLE_EPISODE_SQL_CONDITION}
+             AND ${playableConditionSql}
              AND a."archived_at" IS NULL
              AND COALESCE(a."hidden", false) = false
              AND (a."id" = ANY(${allowedIdsParam}) OR e."animeId" = ANY(${allowedIdsParam}))
@@ -602,23 +630,209 @@ export async function queryHomeRecentlyAddedFromDb(
       total: items.length,
     };
   } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const isEpDbErr = rawMsg.startsWith("EPISODE_DB_ERROR:");
+    const errorMessage = isEpDbErr
+      ? rawMsg.slice("EPISODE_DB_ERROR:".length)
+      : rawMsg;
+    const errorCode = isEpDbErr
+      ? "EPISODE_DB_RECENT_ERROR"
+      : err instanceof HikariAdminDatabaseConfigurationError
+        ? "HIKARI_ADMIN_DB_UNCONFIGURED"
+        : "HIKARI_ADMIN_QUERY_ERROR";
+
     emitCacheDiagnostic({
       domain: "home_recently_added",
       event: "neon_query_error",
-      error: err instanceof Error ? err.message : String(err),
+      error: errorMessage,
     });
     console.warn(
-      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no PostgreSQL:",
-      err instanceof Error ? err.message : err,
+      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no HIKARI ADMIN / HIKARI EPISODE STORAGE:",
+      errorMessage,
     );
     return {
       status: "error",
       items: [],
       total: 0,
-      errorCode: "DB_QUERY_ERROR",
-      error: err instanceof Error ? err.message : String(err),
+      errorCode,
+      error: errorMessage,
     };
   }
+}
+
+function buildRecentlyAddedCanonicalKey(item: SlimAnime): string {
+  const externalKey =
+    (typeof item.anilistId === "number" && item.anilistId > 0
+      ? `anilist:${item.anilistId}`
+      : undefined) ||
+    (typeof item.malId === "number" && item.malId > 0
+      ? `mal:${item.malId}`
+      : undefined) ||
+    (typeof item.kitsuId === "number" && item.kitsuId > 0
+      ? `kitsu:${item.kitsuId}`
+      : undefined) ||
+    (typeof item.duplicateOfId === "string" && item.duplicateOfId.trim()
+      ? item.duplicateOfId.trim()
+      : undefined) ||
+    item.id;
+  return `${externalKey}::${Boolean(item.isDubbed) ? "dub" : "sub"}`;
+}
+
+async function loadTursoAndAdminHomeRecentlyAdded(params: {
+  visCtx?: VisibilityIndexContext;
+  authState: ShowInRecentAuthoritativeState;
+  redisOverride?: RedisEvalClient | null;
+  episodeSqlOverride?: Sql;
+  bypassCache?: boolean;
+}): Promise<{ result: HomeRecentlyAddedResult; usedTursoSchemaFallback: boolean }> {
+  const dbStart = performance.now();
+  let usedTursoSchemaFallback = false;
+  let tursoRes: HomeRecentlyAddedResult;
+  try {
+    const { getTursoHomeRecentlyAdded } = await import(
+      "@/lib/turso-catalog-read.server"
+    );
+    tursoRes = await getTursoHomeRecentlyAdded({
+      ...(params.bypassCache ? { bypassCache: true } : {}),
+      ...(params.visCtx ? { visCtx: params.visCtx } : {}),
+      allowedAnimeIds: params.authState.enabledIds,
+    });
+    emitCacheDiagnostic({
+      domain: "home_recently_added",
+      event: tursoRes.status === "error" ? "turso_query_error" : "turso_query",
+      count: tursoRes.total,
+      durationMs: performance.now() - dbStart,
+      ...(tursoRes.status === "error" && tursoRes.error ? { error: tursoRes.error } : {}),
+    });
+    if (tursoRes.status === "error") {
+      if (tursoRes.errorCode === "SCHEMA_NOT_READY") {
+        usedTursoSchemaFallback = true;
+        logTursoSchemaFallbackWarning("home_recently_added", tursoRes.error);
+        const adminFallback = await queryHomeRecentlyAddedFromDb(
+          undefined,
+          params.visCtx,
+          params.redisOverride,
+          params.episodeSqlOverride,
+          params.authState,
+        );
+        return { result: adminFallback, usedTursoSchemaFallback };
+      }
+      return { result: tursoRes, usedTursoSchemaFallback };
+    }
+  } catch (tursoErr: unknown) {
+    emitCacheDiagnostic({
+      domain: "home_recently_added",
+      event: "turso_query_error",
+      durationMs: performance.now() - dbStart,
+      error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+    });
+    if (isTursoSchemaNotReadyError(tursoErr)) {
+      usedTursoSchemaFallback = true;
+      logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
+      const adminFallback = await queryHomeRecentlyAddedFromDb(
+        undefined,
+        params.visCtx,
+        params.redisOverride,
+        params.episodeSqlOverride,
+        params.authState,
+      );
+      return { result: adminFallback, usedTursoSchemaFallback };
+    }
+    throw tursoErr;
+  }
+
+  // Complementa Turso com HIKARI ADMIN (animes novos/atualizados não sincronizados com o Turso)
+  const effectiveVisCtx =
+    params.visCtx ??
+    (await resolveSafePublicVisibilityContext(
+      undefined,
+      params.redisOverride,
+      "turso",
+    ));
+  const adminRes = await queryHomeRecentlyAddedFromDb(
+    undefined,
+    effectiveVisCtx,
+    params.redisOverride,
+    params.episodeSqlOverride,
+    params.authState,
+  );
+  if (adminRes.status === "error") {
+    return { result: adminRes, usedTursoSchemaFallback };
+  }
+
+  const adminIds = new Set(adminRes.items.map((item) => item.id));
+  const tursoOnlyIds = tursoRes.items
+    .map((item) => item.id)
+    .filter((id) => Boolean(id) && !adminIds.has(id));
+
+  let blockedByAdminSet = new Set<string>();
+  if (tursoOnlyIds.length > 0) {
+    try {
+      const adminSql = await getHikariAdminSql();
+      const hiddenOrArchivedRows = await adminSql.query<{ id: string }>(
+        `SELECT "id"
+         FROM "catalog_anime"
+         WHERE "id" = ANY($1::text[])
+           AND (
+             "archived_at" IS NOT NULL
+             OR COALESCE("hidden", false) = true
+             OR COALESCE(UPPER(BTRIM("country_of_origin")), '') = 'CN'
+           );`,
+        [tursoOnlyIds],
+      );
+      blockedByAdminSet = new Set(
+        hiddenOrArchivedRows.map((row) => row.id).filter(Boolean),
+      );
+    } catch (adminVisErr: unknown) {
+      return {
+        result: {
+          status: "error",
+          items: [],
+          total: 0,
+          errorCode:
+            adminVisErr instanceof HikariAdminDatabaseConfigurationError
+              ? "HIKARI_ADMIN_DB_UNCONFIGURED"
+              : "HIKARI_ADMIN_QUERY_ERROR",
+          error:
+            adminVisErr instanceof Error
+              ? adminVisErr.message
+              : String(adminVisErr),
+        },
+        usedTursoSchemaFallback,
+      };
+    }
+  }
+
+  const dedupedByCanonical = new Map<string, SlimAnime>();
+  const seenIds = new Set<string>();
+  for (const item of [...adminRes.items, ...tursoRes.items]) {
+    if (!item?.id || seenIds.has(item.id) || blockedByAdminSet.has(item.id)) {
+      continue;
+    }
+    const canonicalKey = buildRecentlyAddedCanonicalKey(item);
+    if (dedupedByCanonical.has(canonicalKey)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    dedupedByCanonical.set(canonicalKey, item);
+  }
+
+  const sortedMerged = Array.from(dedupedByCanonical.values()).sort((a, b) => {
+    const tA = typeof a.catalogUpdatedAt === "number" ? a.catalogUpdatedAt : 0;
+    const tB = typeof b.catalogUpdatedAt === "number" ? b.catalogUpdatedAt : 0;
+    if (tB !== tA) return tB - tA;
+    return a.id.localeCompare(b.id);
+  });
+
+  const finalItems = applyPublicVisibilityFilter(sortedMerged, effectiveVisCtx);
+  return {
+    result: {
+      status: finalItems.length > 0 ? "success" : "empty",
+      items: finalItems,
+      total: finalItems.length,
+    },
+    usedTursoSchemaFallback,
+  };
 }
 
 export async function executeGetHomeRecentlyAdded(options?: {
@@ -651,52 +865,13 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
   if (options?.bypassCache) {
     if (activeSource === "turso") {
-      const dbStart = performance.now();
-      try {
-        const { getTursoHomeRecentlyAdded } = await import(
-          "@/lib/turso-catalog-read.server"
-        );
-        const res = await getTursoHomeRecentlyAdded({
-          bypassCache: true,
-          allowedAnimeIds: authState.enabledIds,
-        });
-        emitCacheDiagnostic({
-          domain: "home_recently_added",
-          event: res.status === "error" ? "turso_query_error" : "turso_query",
-          count: res.total,
-          durationMs: performance.now() - dbStart,
-          ...(res.status === "error" && res.error ? { error: res.error } : {}),
-        });
-        if (res.status === "error" && res.errorCode === "SCHEMA_NOT_READY") {
-          logTursoSchemaFallbackWarning("home_recently_added", res.error);
-          return queryHomeRecentlyAddedFromDb(
-            options.sqlOverride,
-            undefined,
-            options.redisOverride,
-            options.episodeSqlOverride,
-            authState,
-          );
-        }
-        return res;
-      } catch (tursoErr: unknown) {
-        emitCacheDiagnostic({
-          domain: "home_recently_added",
-          event: "turso_query_error",
-          durationMs: performance.now() - dbStart,
-          error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
-        });
-        if (isTursoSchemaNotReadyError(tursoErr)) {
-          logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-          return queryHomeRecentlyAddedFromDb(
-            options.sqlOverride,
-            undefined,
-            options.redisOverride,
-            options.episodeSqlOverride,
-            authState,
-          );
-        }
-        throw tursoErr;
-      }
+      const { result } = await loadTursoAndAdminHomeRecentlyAdded({
+        authState,
+        redisOverride: options.redisOverride,
+        episodeSqlOverride: options.episodeSqlOverride,
+        bypassCache: true,
+      });
+      return result;
     }
     return queryHomeRecentlyAddedFromDb(
       options.sqlOverride,
@@ -860,54 +1035,14 @@ export async function executeGetHomeRecentlyAdded(options?: {
       let result: HomeRecentlyAddedResult;
       let usedTursoSchemaFallback = false;
       if (activeSource === "turso") {
-        const dbStart = performance.now();
-        try {
-          const { getTursoHomeRecentlyAdded } = await import(
-            "@/lib/turso-catalog-read.server"
-          );
-          result = await getTursoHomeRecentlyAdded({
-            visCtx,
-            allowedAnimeIds: authState.enabledIds,
-          });
-          emitCacheDiagnostic({
-            domain: "home_recently_added",
-            event: result.status === "error" ? "turso_query_error" : "turso_query",
-            count: result.total,
-            durationMs: performance.now() - dbStart,
-            ...(result.status === "error" && result.error ? { error: result.error } : {}),
-          });
-          if (result.status === "error" && result.errorCode === "SCHEMA_NOT_READY") {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_recently_added", result.error);
-            result = await queryHomeRecentlyAddedFromDb(
-              options?.sqlOverride,
-              visCtx,
-              options?.redisOverride,
-              options?.episodeSqlOverride,
-              authState,
-            );
-          }
-        } catch (tursoErr: unknown) {
-          emitCacheDiagnostic({
-            domain: "home_recently_added",
-            event: "turso_query_error",
-            durationMs: performance.now() - dbStart,
-            error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
-          });
-          if (isTursoSchemaNotReadyError(tursoErr)) {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-            result = await queryHomeRecentlyAddedFromDb(
-              options?.sqlOverride,
-              visCtx,
-              options?.redisOverride,
-              options?.episodeSqlOverride,
-              authState,
-            );
-          } else {
-            throw tursoErr;
-          }
-        }
+        const loaded = await loadTursoAndAdminHomeRecentlyAdded({
+          visCtx,
+          authState,
+          redisOverride: options?.redisOverride,
+          episodeSqlOverride: options?.episodeSqlOverride,
+        });
+        result = loaded.result;
+        usedTursoSchemaFallback = loaded.usedTursoSchemaFallback;
       } else {
         result = await queryHomeRecentlyAddedFromDb(
           options?.sqlOverride,

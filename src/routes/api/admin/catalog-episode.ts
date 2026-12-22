@@ -1024,6 +1024,9 @@ export async function handlePostCatalogEpisode(
           "[api/admin/catalog-episode] CORE indisponível após gravação confirmada no novo Neon:",
           coreErr instanceof Error ? coreErr.message : String(coreErr),
         );
+        await invalidateHomePublicEpisodesCacheAsync({
+          skipHeroAndTrending: true,
+        });
         return Response.json({
           ok: true,
           episodeDbConfirmed: true,
@@ -1540,6 +1543,9 @@ export async function handleDeleteCatalogEpisode(
     }
 
     if (!coreConfirmed || !sql) {
+      if (episodeDbDeleted) {
+        await invalidateHomePublicEpisodesCacheAsync();
+      }
       return Response.json({
         ok: true,
         episodeDbConfirmed: true,

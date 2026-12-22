@@ -45,6 +45,13 @@ export function setHikariAdminDatabaseTestAdapter(
   testAdapter = adapter;
 }
 
+export function isHikariAdminDbActive(
+  env: HikariAdminDatabaseEnv = typeof process !== "undefined" ? process.env : {},
+): boolean {
+  if (testAdapter) return true;
+  return env.HIKARI_ADMIN_DB_ENABLED?.trim().toLowerCase() === "true";
+}
+
 type AdminDatabaseGlobal = typeof globalThis & {
   __hikariAdminPool__?: import("pg").Pool;
   __hikariAdminPoolUrl__?: string;

@@ -1,17 +1,23 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import {
+  getHikariAdminSql,
+  isHikariAdminDbActive,
+} from "@/lib/hikari-admin-db.server";
+import {
   buildServerVisibilityContextFromRows,
   bumpSharedPublicVisibilityEpoch,
   EMPTY_PUBLIC_VISIBILITY_CONTEXT,
   filterPublicAnimes,
   isPubliclyBlockedAnime,
   isPubliclyBlockedId,
+  normalizeCountryOfOrigin,
   type VisibilityAnimeCandidate,
   type VisibilityDbAliasRow,
   type VisibilityDbCatalogRow,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
+import { parseEpisodeHistoryArray } from "@/lib/anime-identity";
 
 export {
   buildServerVisibilityContextFromRows,
@@ -84,8 +90,24 @@ export async function invalidatePublicVisibilityCacheAsync(
   sourceScope?: CatalogReadSource,
 ): Promise<RedisInvalidationResult> {
   invalidatePublicVisibilityCache(sourceScope ? { sourceScope } : undefined);
-  const activeSource = sourceScope ?? getConfiguredCatalogReadSource();
-  return invalidateRedisPublicVisibility(redisOverride, activeSource);
+  if (sourceScope) {
+    return invalidateRedisPublicVisibility(redisOverride, sourceScope);
+  }
+  const [neonRes, tursoRes] = await Promise.all([
+    invalidateRedisPublicVisibility(redisOverride, "neon"),
+    invalidateRedisPublicVisibility(redisOverride, "turso"),
+  ]);
+  if (neonRes.ok && tursoRes.ok) {
+    return {
+      ok: true,
+      ...(neonRes.skipped && tursoRes.skipped ? { skipped: true } : {}),
+    };
+  }
+  const errors = [
+    !neonRes.ok ? `neon: ${neonRes.error || "failed"}` : "",
+    !tursoRes.ok ? `turso: ${tursoRes.error || "failed"}` : "",
+  ].filter(Boolean);
+  return { ok: false, error: errors.join("; ") };
 }
 
 export function getPublicVisibilityEpoch(): number {
@@ -183,7 +205,10 @@ export function getAliasesForCanonicalFromVisibility(
   return Array.from(set);
 }
 
-async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
+async function queryVisibilityRowsFromSql(
+  sql: Sql,
+  options?: { strictAliasErrors?: boolean },
+): Promise<{
   catalogRows: VisibilityDbCatalogRow[];
   aliasRows: VisibilityDbAliasRow[];
 }> {
@@ -196,23 +221,42 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
          "malId",
          "kitsuId",
          "country_of_origin" AS "countryOfOrigin",
-         "duplicate_of_id" AS "duplicateOfId"
+         "duplicate_of_id" AS "duplicateOfId",
+         COALESCE("hidden", false) AS "hidden",
+         "archived_at" AS "archivedAt"
        FROM "catalog_anime";`,
     );
   } catch (err: unknown) {
     const code = (err as { code?: string } | null)?.code;
     if (code === "42703") {
-      // Compatibilidade pré-migration 0052
-      catalogRows = await sql.query<VisibilityDbCatalogRow>(
-        `SELECT
-           "id",
-           "anilistId",
-           "malId",
-           "kitsuId",
-           NULL::text AS "countryOfOrigin",
-           NULL::text AS "duplicateOfId"
-         FROM "catalog_anime";`,
-      );
+      try {
+        catalogRows = await sql.query<VisibilityDbCatalogRow>(
+          `SELECT
+             "id",
+             "anilistId",
+             "malId",
+             "kitsuId",
+             "country_of_origin" AS "countryOfOrigin",
+             "duplicate_of_id" AS "duplicateOfId"
+           FROM "catalog_anime";`,
+        );
+      } catch (err2: unknown) {
+        if ((err2 as { code?: string } | null)?.code === "42703") {
+          // Compatibilidade pré-migration 0052
+          catalogRows = await sql.query<VisibilityDbCatalogRow>(
+            `SELECT
+               "id",
+               "anilistId",
+               "malId",
+               "kitsuId",
+               NULL::text AS "countryOfOrigin",
+               NULL::text AS "duplicateOfId"
+             FROM "catalog_anime";`,
+          );
+        } else {
+          throw err2;
+        }
+      }
     } else {
       throw err;
     }
@@ -226,16 +270,79 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
          "current_id" AS "currentId",
          "anilist_id" AS "anilistId",
          "mal_id" AS "malId",
-         "kitsu_id" AS "kitsuId"
+         "kitsu_id" AS "kitsuId",
+         "archived_at" AS "archivedAt"
        FROM "catalog_anime_id_alias";`,
     );
-  } catch {
-    aliasRows = [];
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === "42703") {
+      try {
+        aliasRows = await sql.query<VisibilityDbAliasRow>(
+          `SELECT
+             "old_id" AS "oldId",
+             "current_id" AS "currentId",
+             "anilist_id" AS "anilistId",
+             "mal_id" AS "malId",
+             "kitsu_id" AS "kitsuId"
+           FROM "catalog_anime_id_alias";`,
+        );
+      } catch (err2: unknown) {
+        const code2 = (err2 as { code?: string } | null)?.code;
+        if (options?.strictAliasErrors && code2 !== "42P01") {
+          throw err2;
+        }
+        aliasRows = [];
+      }
+    } else if (options?.strictAliasErrors && code !== "42P01") {
+      throw err;
+    } else {
+      aliasRows = [];
+    }
   }
 
   return {
     catalogRows: Array.isArray(catalogRows) ? catalogRows : [],
     aliasRows: Array.isArray(aliasRows) ? aliasRows : [],
+  };
+}
+
+function mergeVisibilityRowsWithAdminPrecedence(
+  tursoRows: {
+    catalogRows: ReadonlyArray<VisibilityDbCatalogRow>;
+    aliasRows: ReadonlyArray<VisibilityDbAliasRow>;
+  },
+  adminRows: {
+    catalogRows: ReadonlyArray<VisibilityDbCatalogRow>;
+    aliasRows: ReadonlyArray<VisibilityDbAliasRow>;
+  },
+): {
+  catalogRows: VisibilityDbCatalogRow[];
+  aliasRows: VisibilityDbAliasRow[];
+} {
+  const catalogById = new Map<string, VisibilityDbCatalogRow>();
+  for (const row of tursoRows.catalogRows) {
+    const id = row.id?.trim();
+    if (id) catalogById.set(id, row);
+  }
+  for (const row of adminRows.catalogRows) {
+    const id = row.id?.trim();
+    if (id) catalogById.set(id, row);
+  }
+
+  const aliasByOldId = new Map<string, VisibilityDbAliasRow>();
+  for (const row of tursoRows.aliasRows) {
+    const oldId = row.oldId?.trim();
+    if (oldId) aliasByOldId.set(oldId, row);
+  }
+  for (const row of adminRows.aliasRows) {
+    const oldId = row.oldId?.trim();
+    if (oldId) aliasByOldId.set(oldId, row);
+  }
+
+  return {
+    catalogRows: Array.from(catalogById.values()),
+    aliasRows: Array.from(aliasByOldId.values()),
   };
 }
 
@@ -333,6 +440,7 @@ export async function getServerPublicVisibilityContext(
       });
 
       let usedTursoSchemaFallback = false;
+      let adminMergeFailed = false;
       const loadFromDb = async (): Promise<VisibilityIndexContext> => {
         const dbStart = performance.now();
         let catalogRows: VisibilityDbCatalogRow[];
@@ -349,6 +457,28 @@ export async function getServerPublicVisibilityContext(
               const tursoRows = await queryTursoPublicVisibilityRows();
               catalogRows = tursoRows.catalogRows;
               aliasRows = tursoRows.aliasRows;
+              if (isHikariAdminDbActive()) {
+                try {
+                  const adminSql = await getHikariAdminSql();
+                  const adminRows = await queryVisibilityRowsFromSql(adminSql, {
+                    strictAliasErrors: true,
+                  });
+                  const merged = mergeVisibilityRowsWithAdminPrecedence(
+                    { catalogRows, aliasRows },
+                    adminRows,
+                  );
+                  catalogRows = merged.catalogRows;
+                  aliasRows = merged.aliasRows;
+                } catch (adminErr) {
+                  // Evita envenenar L1/L2 com visCtx parcial sem aliases do ADMIN;
+                  // executeGetHomePublicEpisodes seguirá falhando fechado via HIKARI_ADMIN_QUERY_ERROR.
+                  adminMergeFailed = true;
+                  console.warn(
+                    "[public-visibility] Falha ao mesclar aliases/visibilidade do HIKARI ADMIN (ignorando cache desta leitura):",
+                    adminErr instanceof Error ? adminErr.message : adminErr,
+                  );
+                }
+              }
             } catch (tursoErr) {
               if (!isTursoSchemaNotReadyError(tursoErr)) {
                 throw tursoErr;
@@ -356,12 +486,18 @@ export async function getServerPublicVisibilityContext(
               usedTursoSchemaFallback = true;
               effectiveSource = "neon";
               logTursoSchemaFallbackWarning("public_visibility", tursoErr);
-              const neonRows = await queryVisibilityRowsFromSql(await getSql());
+              const pgSql = isHikariAdminDbActive()
+                ? await getHikariAdminSql()
+                : await getSql();
+              const neonRows = await queryVisibilityRowsFromSql(pgSql);
               catalogRows = neonRows.catalogRows;
               aliasRows = neonRows.aliasRows;
             }
           } else {
-            const neonRows = await queryVisibilityRowsFromSql(await getSql());
+            const pgSql = isHikariAdminDbActive()
+              ? await getHikariAdminSql()
+              : await getSql();
+            const neonRows = await queryVisibilityRowsFromSql(pgSql);
             catalogRows = neonRows.catalogRows;
             aliasRows = neonRows.aliasRows;
           }
@@ -419,7 +555,7 @@ export async function getServerPublicVisibilityContext(
           const expectedGens =
             doubleCheck.status === "miss" ? doubleCheck.gens : lock.generations;
           const ctx = await loadFromDb();
-          if (!usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
+          if (!usedTursoSchemaFallback && !adminMergeFailed && requestEpoch === visibilityCacheEpoch) {
             cachedVisibilityContext = {
               ctx,
               timestamp: Date.now(),
@@ -470,7 +606,7 @@ export async function getServerPublicVisibilityContext(
       }
 
       const ctx = await loadFromDb();
-      if (!bypassCache && !usedTursoSchemaFallback && requestEpoch === visibilityCacheEpoch) {
+      if (!bypassCache && !usedTursoSchemaFallback && !adminMergeFailed && requestEpoch === visibilityCacheEpoch) {
         cachedVisibilityContext = {
           ctx,
           timestamp: Date.now(),
@@ -543,4 +679,380 @@ export async function filterServerPublicAnimes<
   if (!Array.isArray(items) || items.length === 0) return [];
   const ctx = await getServerPublicVisibilityContext(sqlOverride);
   return filterPublicAnimes(items, ctx);
+}
+
+export interface AdminEpisodeVisibilityCheckInput {
+  id: string;
+  animeId: string;
+  animeDuplicateOfId?: string | null;
+}
+
+export interface AdminEpisodeVisibilityResult {
+  blockedEpisodeIds: Set<string>;
+  blockedAnimeIds: Set<string>;
+}
+
+const MAX_ADMIN_VISIBILITY_HOPS = 6;
+
+/**
+ * Valida episódios vindos do Turso contra o estado atual somente-leitura do HIKARI ADMIN.
+ * Bloqueia:
+ * - episódios existentes no ADMIN com `published = false`;
+ * - episódios ausentes em `catalog_episode` no ADMIN que constam explicitamente no histórico
+ *   de exclusão (`episode_history` em `catalog_anime` ou `catalog_anime_id_alias`);
+ * - animes (diretos, atribuídos ao episódio no ADMIN, ou resolvidos via `catalog_anime_id_alias`
+ *   e `duplicate_of_id` em cadeia) com `hidden = true`, `archived_at IS NOT NULL`, `country_of_origin = 'CN'`
+ *   ou alias tombstone arquivado (`current_id IS NULL AND archived_at IS NOT NULL`).
+ * Não bloqueia um episódio apenas por estar ausente em `catalog_episode` no ADMIN sem evidência de exclusão.
+ */
+export async function resolveAdminEpisodeVisibilityBlocks(
+  episodes: ReadonlyArray<AdminEpisodeVisibilityCheckInput>,
+  options?: { sqlOverride?: Sql },
+): Promise<AdminEpisodeVisibilityResult> {
+  const blockedEpisodeIds = new Set<string>();
+  const blockedAnimeIds = new Set<string>();
+  if (episodes.length === 0) {
+    return { blockedEpisodeIds, blockedAnimeIds };
+  }
+
+  const sql = options?.sqlOverride ?? (await getHikariAdminSql());
+  const episodeIds = Array.from(
+    new Set(
+      episodes
+        .map((ep) => (typeof ep.id === "string" ? ep.id.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  const initialAnimeIds = new Set<string>();
+  const epToAnimeIds = new Map<string, Set<string>>();
+  const existingAdminEpisodeIds = new Set<string>();
+
+  for (const ep of episodes) {
+    const epId = typeof ep.id === "string" ? ep.id.trim() : "";
+    const animeId = typeof ep.animeId === "string" ? ep.animeId.trim() : "";
+    const dupId =
+      typeof ep.animeDuplicateOfId === "string"
+        ? ep.animeDuplicateOfId.trim()
+        : "";
+    if (epId && !epToAnimeIds.has(epId)) {
+      epToAnimeIds.set(epId, new Set<string>());
+    }
+    if (animeId) {
+      initialAnimeIds.add(animeId);
+      if (epId) epToAnimeIds.get(epId)!.add(animeId);
+    }
+    if (dupId) {
+      initialAnimeIds.add(dupId);
+      if (epId) epToAnimeIds.get(epId)!.add(dupId);
+    }
+  }
+
+  if (episodeIds.length > 0) {
+    const adminEpRows = await sql.query<{
+      id: string;
+      animeId: string | null;
+      published: boolean;
+    }>(
+      `SELECT "id", "animeId", COALESCE("published", false) AS "published"
+       FROM "catalog_episode"
+       WHERE "id" = ANY($1::text[]);`,
+      [episodeIds],
+    );
+    for (const row of Array.isArray(adminEpRows) ? adminEpRows : []) {
+      const epId = typeof row.id === "string" ? row.id.trim() : "";
+      if (!epId) continue;
+      existingAdminEpisodeIds.add(epId);
+      if (!row.published) {
+        blockedEpisodeIds.add(epId);
+      }
+      const adminAnimeId =
+        typeof row.animeId === "string" ? row.animeId.trim() : "";
+      if (adminAnimeId) {
+        initialAnimeIds.add(adminAnimeId);
+        if (!epToAnimeIds.has(epId)) {
+          epToAnimeIds.set(epId, new Set<string>());
+        }
+        epToAnimeIds.get(epId)!.add(adminAnimeId);
+      }
+    }
+  }
+
+  const aliasMap = new Map<
+    string,
+    { currentId: string | null; archivedAt: unknown }
+  >();
+  const animeMap = new Map<
+    string,
+    {
+      hidden: boolean;
+      archivedAt: unknown;
+      countryOfOrigin: string | null;
+      duplicateOfId: string | null;
+    }
+  >();
+  const deletedEpisodeIdsByAnimeId = new Map<string, Set<string>>();
+  const recordHistoryForAnime = (
+    targetAnimeId: string | null | undefined,
+    rawHistory: unknown,
+  ) => {
+    const cleanTarget =
+      typeof targetAnimeId === "string" ? targetAnimeId.trim() : "";
+    if (!cleanTarget || rawHistory == null) return;
+    const entries = parseEpisodeHistoryArray(rawHistory);
+    if (entries.length === 0) return;
+    let set = deletedEpisodeIdsByAnimeId.get(cleanTarget);
+    if (!set) {
+      set = new Set<string>();
+      deletedEpisodeIdsByAnimeId.set(cleanTarget, set);
+    }
+    for (const entry of entries) {
+      if (entry.episodeId) {
+        set.add(entry.episodeId);
+      }
+    }
+  };
+
+  const inspectedIds = new Set<string>();
+  let frontier = new Set<string>(initialAnimeIds);
+  let supportsExtendedCols = true;
+  let supportsAnimeHistoryFallbackCol = true;
+  let supportsAliasHistoryCol = true;
+
+  for (let hop = 0; hop < MAX_ADMIN_VISIBILITY_HOPS && frontier.size > 0; hop += 1) {
+    const batch = Array.from(frontier).filter((id) => !inspectedIds.has(id));
+    if (batch.length === 0) break;
+    const batchSet = new Set<string>(batch);
+    for (const id of batch) inspectedIds.add(id);
+    frontier = new Set<string>();
+
+    const [aliasRows, animeRows] = await Promise.all([
+      (async () => {
+        if (supportsAliasHistoryCol) {
+          try {
+            return await sql.query<{
+              old_id: string;
+              current_id: string | null;
+              archived_at: unknown;
+              episode_history?: unknown;
+            }>(
+              `SELECT "old_id", "current_id", "archived_at", "episode_history"
+               FROM "catalog_anime_id_alias"
+               WHERE "old_id" = ANY($1::text[])
+                  OR "current_id" = ANY($1::text[]);`,
+              [batch],
+            );
+          } catch (err: unknown) {
+            if ((err as { code?: string } | null)?.code === "42703") {
+              supportsAliasHistoryCol = false;
+            } else {
+              throw err;
+            }
+          }
+        }
+        return sql.query<{
+          old_id: string;
+          current_id: string | null;
+          archived_at: unknown;
+          episode_history?: unknown;
+        }>(
+          `SELECT "old_id", "current_id", "archived_at"
+           FROM "catalog_anime_id_alias"
+           WHERE "old_id" = ANY($1::text[]);`,
+          [batch],
+        );
+      })(),
+      (async () => {
+        if (supportsExtendedCols) {
+          try {
+            return await sql.query<{
+              id: string;
+              hidden: boolean;
+              archived_at: unknown;
+              country_of_origin?: string | null;
+              duplicate_of_id?: string | null;
+              episode_history?: unknown;
+            }>(
+              `SELECT "id",
+                      COALESCE("hidden", false) AS "hidden",
+                      "archived_at",
+                      "country_of_origin",
+                      "duplicate_of_id",
+                      "episode_history"
+               FROM "catalog_anime"
+               WHERE "id" = ANY($1::text[]);`,
+              [batch],
+            );
+          } catch (err: unknown) {
+            if ((err as { code?: string } | null)?.code === "42703") {
+              supportsExtendedCols = false;
+            } else {
+              throw err;
+            }
+          }
+        }
+        if (supportsAnimeHistoryFallbackCol) {
+          try {
+            return await sql.query<{
+              id: string;
+              hidden: boolean;
+              archived_at: unknown;
+              country_of_origin?: string | null;
+              duplicate_of_id?: string | null;
+              episode_history?: unknown;
+            }>(
+              `SELECT "id",
+                      COALESCE("hidden", false) AS "hidden",
+                      "archived_at",
+                      "episode_history"
+               FROM "catalog_anime"
+               WHERE "id" = ANY($1::text[]);`,
+              [batch],
+            );
+          } catch (err: unknown) {
+            if ((err as { code?: string } | null)?.code === "42703") {
+              supportsAnimeHistoryFallbackCol = false;
+            } else {
+              throw err;
+            }
+          }
+        }
+        return sql.query<{
+          id: string;
+          hidden: boolean;
+          archived_at: unknown;
+          country_of_origin?: string | null;
+          duplicate_of_id?: string | null;
+          episode_history?: unknown;
+        }>(
+          `SELECT "id",
+                  COALESCE("hidden", false) AS "hidden",
+                  "archived_at"
+           FROM "catalog_anime"
+           WHERE "id" = ANY($1::text[]);`,
+          [batch],
+        );
+      })(),
+    ]);
+
+    for (const row of Array.isArray(aliasRows) ? aliasRows : []) {
+      const oldId = typeof row.old_id === "string" ? row.old_id.trim() : "";
+      if (!oldId) continue;
+      const currentId =
+        typeof row.current_id === "string" && row.current_id.trim()
+          ? row.current_id.trim()
+          : null;
+      if (batchSet.has(oldId)) {
+        aliasMap.set(oldId, { currentId, archivedAt: row.archived_at ?? null });
+        if (currentId && !inspectedIds.has(currentId)) {
+          frontier.add(currentId);
+        }
+        recordHistoryForAnime(oldId, row.episode_history);
+      }
+      if (currentId && batchSet.has(currentId)) {
+        recordHistoryForAnime(currentId, row.episode_history);
+      }
+    }
+
+    for (const row of Array.isArray(animeRows) ? animeRows : []) {
+      const id = typeof row.id === "string" ? row.id.trim() : "";
+      if (!id) continue;
+      const dupId =
+        typeof row.duplicate_of_id === "string" && row.duplicate_of_id.trim()
+          ? row.duplicate_of_id.trim()
+          : null;
+      animeMap.set(id, {
+        hidden: Boolean(row.hidden),
+        archivedAt: row.archived_at ?? null,
+        countryOfOrigin: normalizeCountryOfOrigin(row.country_of_origin),
+        duplicateOfId: dupId,
+      });
+      recordHistoryForAnime(id, row.episode_history);
+      if (dupId && !inspectedIds.has(dupId)) {
+        frontier.add(dupId);
+      }
+    }
+  }
+
+  const isAnimeChainBlocked = (startId: string): boolean => {
+    const visited = new Set<string>();
+    const stack = [startId];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+
+      const alias = aliasMap.get(cur);
+      if (alias) {
+        if (alias.currentId === null && alias.archivedAt != null) {
+          return true;
+        }
+        if (alias.currentId) {
+          stack.push(alias.currentId);
+        }
+      }
+
+      const anime = animeMap.get(cur);
+      if (anime) {
+        if (anime.hidden || anime.archivedAt != null) {
+          return true;
+        }
+        if (anime.countryOfOrigin === "CN") {
+          return true;
+        }
+        if (anime.duplicateOfId) {
+          stack.push(anime.duplicateOfId);
+        }
+      }
+    }
+    return false;
+  };
+
+  const isEpisodeExplicitlyDeletedInChain = (
+    epId: string,
+    startId: string,
+  ): boolean => {
+    const visited = new Set<string>();
+    const stack = [startId];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (!cur || visited.has(cur)) continue;
+      visited.add(cur);
+
+      if (deletedEpisodeIdsByAnimeId.get(cur)?.has(epId)) {
+        return true;
+      }
+
+      const alias = aliasMap.get(cur);
+      if (alias?.currentId) {
+        stack.push(alias.currentId);
+      }
+      const anime = animeMap.get(cur);
+      if (anime?.duplicateOfId) {
+        stack.push(anime.duplicateOfId);
+      }
+    }
+    return false;
+  };
+
+  for (const animeId of initialAnimeIds) {
+    if (isAnimeChainBlocked(animeId)) {
+      blockedAnimeIds.add(animeId);
+    }
+  }
+
+  for (const [epId, linkedAnimeIds] of epToAnimeIds.entries()) {
+    const isAbsentFromAdminCatalog = !existingAdminEpisodeIds.has(epId);
+    for (const animeId of linkedAnimeIds) {
+      if (
+        blockedAnimeIds.has(animeId) ||
+        (isAbsentFromAdminCatalog &&
+          isEpisodeExplicitlyDeletedInChain(epId, animeId))
+      ) {
+        blockedEpisodeIds.add(epId);
+        break;
+      }
+    }
+  }
+
+  return { blockedEpisodeIds, blockedAnimeIds };
 }

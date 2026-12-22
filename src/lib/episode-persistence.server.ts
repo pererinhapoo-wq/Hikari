@@ -635,6 +635,50 @@ export async function getEpisodesMetadataByIdsFromEpisodeDb(
 }
 
 /**
+ * Retorna os IDs de episódios no HIKARI EPISODE STORAGE que possuem `hikari_player_episode_id`
+ * válido (opcionalmente filtrando por `animeIds`).
+ */
+export async function getEpisodeIdsWithHikariPlayerFromEpisodeDb(
+  sql: Sql,
+  animeIds?: ReadonlyArray<string>,
+): Promise<string[]> {
+  let rows: Array<{ id: string; hikariPlayerEpisodeId: string | null }>;
+  if (Array.isArray(animeIds)) {
+    const cleanAnimeIds = Array.from(
+      new Set(
+        animeIds
+          .map((id) => (typeof id === "string" ? id.trim() : ""))
+          .filter(Boolean),
+      ),
+    );
+    if (cleanAnimeIds.length === 0) return [];
+    rows = await sql.query<{ id: string; hikariPlayerEpisodeId: string | null }>(
+      `SELECT "id", "hikari_player_episode_id" AS "hikariPlayerEpisodeId"
+       FROM "catalog_episode"
+       WHERE "animeId" = ANY($1::text[])
+         AND "hikari_player_episode_id" IS NOT NULL
+         AND BTRIM("hikari_player_episode_id") <> '';`,
+      [cleanAnimeIds],
+    );
+  } else {
+    rows = await sql.query<{ id: string; hikariPlayerEpisodeId: string | null }>(
+      `SELECT "id", "hikari_player_episode_id" AS "hikariPlayerEpisodeId"
+       FROM "catalog_episode"
+       WHERE "hikari_player_episode_id" IS NOT NULL
+         AND BTRIM("hikari_player_episode_id") <> '';`,
+    );
+  }
+
+  return rows
+    .filter((row) => {
+      const validation = validateHikariPlayerEpisodeId(row.hikariPlayerEpisodeId);
+      return validation.valid && Boolean(validation.value);
+    })
+    .map((row) => row.id)
+    .filter(Boolean);
+}
+
+/**
  * Persiste `show_in_recent` no novo Neon (propriedade do anime, nunca duplicada nos episódios).
  * Somente executa escrita quando `showInRecent` é estritamente boolean.
  */
@@ -773,9 +817,10 @@ export async function getShowInRecentStateFromEpisodeDb(
 }
 
 /**
- * Aplica overlay autoritativo do novo Neon sobre episódios vindos do CORE/Turso.
- * Dados vazios/nulos/antigos do CORE/Turso nunca sobrescrevem valores válidos do novo Neon.
- * Divergências entre valores não vazios são registradas sem expor credenciais e o novo Neon vence.
+ * Aplica overlay autoritativo do HIKARI EPISODE STORAGE sobre episódios vindos de Turso/HIKARI ADMIN.
+ * `hikariPlayerEpisodeId` nunca é preservado do registro antigo quando o EPISODE STORAGE não confirma
+ * um ID válido (validado via `validateHikariPlayerEpisodeId`).
+ * Thumbnail e áudio autoritativos têm prioridade sobre os valores recebidos.
  */
 export function applyAuthoritativeEpisodeOverlay<
   T extends {
@@ -791,10 +836,6 @@ export function applyAuthoritativeEpisodeOverlay<
   episodes: ReadonlyArray<T>,
   authoritativeRows: ReadonlyArray<EpisodeDbMetadataRow>,
 ): T[] {
-  if (!authoritativeRows.length) {
-    return [...episodes];
-  }
-
   const byId = new Map<string, EpisodeDbMetadataRow>();
   const bySlot = new Map<string, EpisodeDbMetadataRow>();
   for (const row of authoritativeRows) {
@@ -809,7 +850,6 @@ export function applyAuthoritativeEpisodeOverlay<
       ? `${ep.animeId}::${ep.seasonNumber ?? 1}::${ep.number}::${epAudioKey}`
       : "";
     const auth = byId.get(ep.id) ?? (slotKey ? bySlot.get(slotKey) : undefined);
-    if (!auth) return ep;
 
     const incomingHikari =
       typeof ep.hikariPlayerEpisodeId === "string" && ep.hikariPlayerEpisodeId.trim()
@@ -820,25 +860,35 @@ export function applyAuthoritativeEpisodeOverlay<
         ? ep.thumbnail.trim()
         : null;
 
-    if (
-      auth.hikariPlayerEpisodeId &&
-      incomingHikari &&
-      auth.hikariPlayerEpisodeId !== incomingHikari
-    ) {
+    if (!auth) {
+      return {
+        ...ep,
+        hikariPlayerEpisodeId: null,
+      };
+    }
+
+    const validation = validateHikariPlayerEpisodeId(auth.hikariPlayerEpisodeId);
+    let nextHikari: string | null = null;
+    if (!validation.valid) {
       console.warn(
-        `[episode-persistence] Conflito em hikariPlayerEpisodeId para episódio "${ep.id}": preservando valor autoritativo do novo Neon.`,
+        `[episode-persistence] hikariPlayerEpisodeId inválido no HIKARI EPISODE STORAGE para episódio "${ep.id}": descartando associação.`,
+      );
+      nextHikari = null;
+    } else {
+      nextHikari = validation.value;
+    }
+
+    if (nextHikari && incomingHikari && nextHikari !== incomingHikari) {
+      console.warn(
+        `[episode-persistence] Conflito em hikariPlayerEpisodeId para episódio "${ep.id}": preservando valor autoritativo do HIKARI EPISODE STORAGE.`,
       );
     }
     if (auth.thumbnail && incomingThumb && auth.thumbnail !== incomingThumb) {
       console.warn(
-        `[episode-persistence] Conflito em thumbnail para episódio "${ep.id}": preservando valor autoritativo do novo Neon.`,
+        `[episode-persistence] Conflito em thumbnail para episódio "${ep.id}": preservando valor autoritativo do HIKARI EPISODE STORAGE.`,
       );
     }
 
-    const nextHikari =
-      auth.hikariPlayerEpisodeId !== null
-        ? auth.hikariPlayerEpisodeId
-        : incomingHikari ?? null;
     const nextThumb =
       auth.thumbnail !== null
         ? auth.thumbnail

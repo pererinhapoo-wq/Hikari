@@ -1,11 +1,20 @@
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
-import { invalidateHomePublicEpisodesCache } from "@/lib/home-episodes";
+import {
+  invalidateHomePublicEpisodesCache,
+  invalidateHomePublicEpisodesCacheAsync,
+} from "@/lib/home-episodes";
+import {
+  invalidateHomeRecentlyAddedAllScopesAsync,
+  invalidateHomeRecentlyAddedCache,
+} from "@/lib/home-recently-added.server";
 import {
   getRedisCatalogBadges,
   setRedisCatalogBadges,
   invalidateRedisCatalogBadges,
   scheduleRedisBackgroundWrite,
+  type RedisEvalClient,
+  type RedisInvalidationResult,
 } from "@/lib/redis";
 import {
   normalizeAnimeRecentBadges,
@@ -38,15 +47,6 @@ export function buildAnimeRecentBadgesKey(animeId: string): string {
   const cleanId = animeId.trim();
   const full = `${ANIME_RECENT_BADGES_KEY_PREFIX}${cleanId}`;
   return full.length <= 128 ? full : full.slice(0, 128);
-}
-
-function createEmptyLookup(): AnimeRecentBadgesLookup {
-  return {
-    byId: new Map(),
-    byAnilistId: new Map(),
-    byMalId: new Map(),
-    byKitsuId: new Map(),
-  };
 }
 
 function parseStoredRecord(
@@ -112,7 +112,12 @@ export function mergeStoredAnimeRecentBadgesRows(
 export function buildAnimeRecentBadgesLookupFromRows(
   rows: Array<{ key: string; value: string }>,
 ): AnimeRecentBadgesLookup {
-  const lookup = createEmptyLookup();
+  const lookup: AnimeRecentBadgesLookup = {
+    byId: new Map(),
+    byAnilistId: new Map(),
+    byMalId: new Map(),
+    byKitsuId: new Map(),
+  };
   for (const row of rows ?? []) {
     const record = parseStoredRecord(row.key, row.value);
     if (!record || record.deleted) continue;
@@ -131,16 +136,43 @@ export function buildAnimeRecentBadgesLookupFromRows(
   return lookup;
 }
 
-export function invalidateAnimeRecentBadgesCache(): void {
+export function invalidateAnimeRecentBadgesCache(options?: {
+  redisOverride?: RedisEvalClient | null;
+}): void {
   cachedBadgesResult = null;
   badgesInFlightPromise = null;
   invalidateHomePublicEpisodesCache();
-  void invalidateRedisCatalogBadges().catch(() => {});
+  invalidateHomeRecentlyAddedCache({ redisOverride: options?.redisOverride });
+  void invalidateRedisCatalogBadges(options?.redisOverride).catch(() => {});
+}
+
+export async function invalidateAnimeRecentBadgesCacheAsync(
+  redisOverride?: RedisEvalClient | null,
+): Promise<RedisInvalidationResult> {
+  cachedBadgesResult = null;
+  badgesInFlightPromise = null;
+  const settled = await Promise.allSettled([
+    invalidateRedisCatalogBadges(redisOverride),
+    invalidateHomePublicEpisodesCacheAsync({
+      skipHeroAndTrending: false,
+      redisOverride,
+    }),
+    invalidateHomeRecentlyAddedAllScopesAsync(redisOverride),
+  ]);
+  const errors: string[] = [];
+  for (const res of settled) {
+    if (res.status === "rejected") {
+      errors.push(res.reason instanceof Error ? res.reason.message : String(res.reason));
+    } else if (res.value && !res.value.ok) {
+      errors.push(res.value.error || "Falha ao invalidar cache de selos");
+    }
+  }
+  return errors.length > 0 ? { ok: false, error: errors.join("; ") } : { ok: true };
 }
 
 async function readBadgeRows(
   sql: Sql,
-  table: "catalog_anime_recent_badges" | "admin_settings",
+  table: "catalog_anime_recent_badges",
 ): Promise<Array<{ key: string; value: string }>> {
   return sql.query<{ key: string; value: string }>(
     `SELECT "key", "value"
@@ -150,90 +182,75 @@ async function readBadgeRows(
   );
 }
 
-export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadgesLookup> {
+export async function loadAllAnimeRecentBadgesFromDb(options?: {
+  sqlOverride?: Sql;
+  skipCache?: boolean;
+}): Promise<AnimeRecentBadgesLookup> {
   const now = Date.now();
-  if (cachedBadgesResult && now - cachedBadgesResult.timestamp < BADGES_CACHE_TTL_MS) {
+  if (
+    !options?.skipCache &&
+    !options?.sqlOverride &&
+    cachedBadgesResult &&
+    now - cachedBadgesResult.timestamp < BADGES_CACHE_TTL_MS
+  ) {
     return cachedBadgesResult.data;
   }
 
-  if (badgesInFlightPromise) {
+  if (!options?.skipCache && !options?.sqlOverride && badgesInFlightPromise) {
     return badgesInFlightPromise;
   }
 
-  badgesInFlightPromise = (async () => {
+  const runLoad = async (): Promise<AnimeRecentBadgesLookup> => {
     try {
-      // 1. Tentar consultar no Upstash Redis (cache compartilhado)
-      const redisRows = await getRedisCatalogBadges();
-      if (Array.isArray(redisRows) && redisRows.length > 0) {
-        const lookup = buildAnimeRecentBadgesLookupFromRows(redisRows);
+      if (!options?.skipCache && !options?.sqlOverride) {
+        const redisRows = await getRedisCatalogBadges();
+        if (Array.isArray(redisRows)) {
+          const lookup = buildAnimeRecentBadgesLookupFromRows(redisRows);
+          cachedBadgesResult = {
+            data: lookup,
+            timestamp: Date.now(),
+          };
+          return lookup;
+        }
+      }
+
+      const adminSql = options?.sqlOverride ?? (await getHikariAdminSql());
+      const adminRows = await readBadgeRows(
+        adminSql,
+        "catalog_anime_recent_badges",
+      );
+      const validRows = Array.isArray(adminRows) ? adminRows : [];
+
+      if (!options?.sqlOverride) {
+        scheduleRedisBackgroundWrite(
+          setRedisCatalogBadges(validRows),
+          "setRedisCatalogBadges",
+        );
+      }
+
+      const lookup = buildAnimeRecentBadgesLookupFromRows(validRows);
+      if (!options?.sqlOverride) {
         cachedBadgesResult = {
           data: lookup,
           timestamp: Date.now(),
         };
-        return lookup;
       }
-
-      // Read-through only: ADMIN wins per key; legacy rows are never backfilled
-      // into ADMIN or deleted from CORE, and ADMIN tombstones shadow old values.
-      let adminRows: Array<{ key: string; value: string }> = [];
-      let legacyRows: Array<{ key: string; value: string }> = [];
-      let adminReadError: unknown;
-      let legacyReadError: unknown;
-      try {
-        const adminSql = await getHikariAdminSql();
-        adminRows = await readBadgeRows(adminSql, "catalog_anime_recent_badges");
-      } catch (err) {
-        adminReadError = err;
-      }
-      try {
-        const legacySql = await getSql();
-        legacyRows = await readBadgeRows(legacySql, "admin_settings");
-      } catch (err) {
-        legacyReadError = err;
-      }
-      if (adminReadError) {
-        console.warn(
-          "[catalog-badges] HIKARI ADMIN indisponível para leitura:",
-          adminReadError,
-        );
-      }
-      if (legacyReadError) {
-        console.warn(
-          "[catalog-badges] Compatibilidade de selos em admin_settings indisponível:",
-          legacyReadError,
-        );
-      }
-      if (adminReadError && legacyReadError) {
-        throw new AggregateError(
-          [adminReadError, legacyReadError],
-          "Não foi possível consultar selos no HIKARI ADMIN nem no armazenamento histórico.",
-        );
-      }
-
-      // HIKARI ADMIN shadows matching legacy keys, including explicit deletion markers.
-      const rows = mergeStoredAnimeRecentBadgesRows(adminRows, legacyRows);
-
-      const validRows = rows ?? [];
-      // Salvar em segundo plano via waitUntil sem bloquear nem perder a escrita
-      scheduleRedisBackgroundWrite(
-        setRedisCatalogBadges(validRows),
-        "setRedisCatalogBadges",
-      );
-
-      const lookup = buildAnimeRecentBadgesLookupFromRows(validRows);
-      cachedBadgesResult = {
-        data: lookup,
-        timestamp: Date.now(),
-      };
       return lookup;
     } catch (err) {
-      console.warn("[catalog-badges] Falha segura ao carregar selos:", err);
-      return cachedBadgesResult?.data ?? createEmptyLookup();
+      console.warn("[catalog-badges] Falha ao carregar selos do HIKARI ADMIN:", err);
+      throw err instanceof Error ? err : new Error(String(err));
     } finally {
-      badgesInFlightPromise = null;
+      if (!options?.skipCache && !options?.sqlOverride) {
+        badgesInFlightPromise = null;
+      }
     }
-  })();
+  };
 
+  if (options?.skipCache || options?.sqlOverride) {
+    return runLoad();
+  }
+
+  badgesInFlightPromise = runLoad();
   return badgesInFlightPromise;
 }
 
@@ -346,21 +363,10 @@ export async function deleteAnimeRecentBadgesFromDb(
 ): Promise<void> {
   const cleanId = animeId?.trim();
   if (!cleanId) return;
-  if (options?.sqlOverride) {
-    await writeBadgeTombstone(options.sqlOverride, cleanId);
-    if (!options.skipCacheInvalidation) {
-      invalidateAnimeRecentBadgesCache();
-    }
-    return;
-  }
-  try {
-    const sql = await getHikariAdminSql();
-    await writeBadgeTombstone(sql, cleanId);
-    if (!options?.skipCacheInvalidation) {
-      invalidateAnimeRecentBadgesCache();
-    }
-  } catch (err) {
-    console.warn("[catalog-badges] Falha ao gravar tombstone de selos no HIKARI ADMIN:", err);
+  const sql = options?.sqlOverride ?? (await getHikariAdminSql());
+  await writeBadgeTombstone(sql, cleanId);
+  if (!options?.skipCacheInvalidation) {
+    invalidateAnimeRecentBadgesCache();
   }
 }
 

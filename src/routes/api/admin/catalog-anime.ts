@@ -16,7 +16,6 @@ import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateCatalogIndexAsync } from "@/lib/catalog-server-overlay.server";
 import {
   invalidateHomeRecentlyAddedAllScopesAsync,
-  invalidateHomeRecentlyAddedCacheAsync,
 } from "@/lib/home-recently-added.server";
 import {
   animeAdminPostSchema,
@@ -495,22 +494,19 @@ export async function handleDeleteCatalogAnime(
 
       const epRes = await invalidateCatalogEpisodesCacheScopedAsync({
         animeIds: Array.from(seasonAliases),
-        sourceScope: "neon",
         redisOverride: deps?.redisOverride,
       });
       const homeEpRes =
         seasonResult.sRes.length > 0 || seasonResult.epRes.length > 0
           ? await invalidateHomePublicEpisodesCacheAsync({
               redisOverride: deps?.redisOverride,
-              sourceScope: "neon",
             })
           : undefined;
       const recentRes =
         seasonResult.sRes.length > 0 || seasonResult.epRes.length > 0
-          ? await invalidateHomeRecentlyAddedCacheAsync({
-              redisOverride: deps?.redisOverride,
-              sourceScope: "neon",
-            })
+          ? await invalidateHomeRecentlyAddedAllScopesAsync(
+              deps?.redisOverride,
+            )
           : undefined;
       const { invalidateSitemapCacheAsync } = await import("@/lib/seo");
       const {
@@ -519,7 +515,6 @@ export async function handleDeleteCatalogAnime(
       } = await import("@/lib/api");
       const sitemapRes = await invalidateSitemapCacheAsync(
         deps?.redisOverride,
-        "neon",
       );
       const baseInvalidation = await invalidateSelectiveCatalogCachesAsync(
         "episodes",
@@ -531,7 +526,7 @@ export async function handleDeleteCatalogAnime(
           extraIds: Array.from(seasonAliases),
         },
         deps?.redisOverride,
-        { sourceScope: "neon" },
+        { sourceScope: "all" },
       );
       const cacheInvalidation = mergeCacheInvalidationReports(baseInvalidation, [
         { domain: "catalog_episodes", result: epRes },

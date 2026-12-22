@@ -359,14 +359,21 @@ export function isPubliclyBlockedId(
   }
 
   if (ctx.aliasToCanonicalId) {
-    const target =
+    const visited = new Set<string>([parsed.raw, parsed.normalized]);
+    let cur =
       ctx.aliasToCanonicalId.get(parsed.raw) ??
       ctx.aliasToCanonicalId.get(parsed.normalized);
-    if (target && target !== parsed.raw && target !== parsed.normalized) {
-      return isPubliclyBlockedId(target, {
-        ...ctx,
-        aliasToCanonicalId: undefined,
-      });
+    while (cur && !visited.has(cur) && visited.size <= 16) {
+      visited.add(cur);
+      if (isPubliclyBlockedId(cur, { ...ctx, aliasToCanonicalId: undefined })) {
+        return true;
+      }
+      const curParsed = parseVisibilityIdentifier(cur);
+      const next =
+        ctx.aliasToCanonicalId.get(cur) ??
+        (curParsed ? ctx.aliasToCanonicalId.get(curParsed.normalized) : undefined);
+      if (!next || next === cur) break;
+      cur = next;
     }
   }
 
@@ -594,6 +601,8 @@ export interface VisibilityDbCatalogRow {
   kitsuId: number | null;
   countryOfOrigin: string | null;
   duplicateOfId: string | null;
+  hidden?: boolean | null;
+  archivedAt?: string | Date | null;
 }
 
 export interface VisibilityDbAliasRow {
@@ -602,6 +611,14 @@ export interface VisibilityDbAliasRow {
   anilistId: number | null;
   malId: number | null;
   kitsuId: number | null;
+  archivedAt?: string | Date | null;
+}
+
+function hasNonEmptyTimestamp(value: string | Date | null | undefined): boolean {
+  if (value == null) return false;
+  if (value instanceof Date) return !Number.isNaN(value.getTime());
+  if (typeof value === "string") return value.trim().length > 0;
+  return true;
 }
 
 function addCatalogRowToBlocked(
@@ -654,6 +671,10 @@ function isCatalogRowBlocked(
   blockedMalIds: ReadonlySet<number>,
   blockedKitsuIds: ReadonlySet<number>,
 ): boolean {
+  if (row.hidden === true || hasNonEmptyTimestamp(row.archivedAt)) {
+    return true;
+  }
+
   if (isConfirmedDonghuaOrigin(row.countryOfOrigin)) {
     return true;
   }
@@ -822,7 +843,9 @@ export function buildServerVisibilityContextFromRows(
       const oldParsed = parseVisibilityIdentifier(oldId);
       const currentParsed = parseVisibilityIdentifier(currentId);
 
+      const isTombstone = !currentId && hasNonEmptyTimestamp(alias.archivedAt);
       const aliasBlocked =
+        isTombstone ||
         (oldId ? blockedCatalogIds.has(oldId) : false) ||
         (oldParsed
           ? blockedCatalogIds.has(oldParsed.normalized) ||

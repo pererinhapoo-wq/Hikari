@@ -1931,8 +1931,7 @@ const IPV6_HOST_SQL_PATTERN =
   ")\\]";
 const URL_HOST_SQL_PATTERN = `(?:${IPV6_HOST_SQL_PATTERN}|${IPV4_ADDR_SQL}|[a-z0-9.-]+)`;
 
-export const PLAYABLE_EPISODE_SQL_CONDITION = `(
-  EXISTS (
+export const PLAYABLE_VIDEO_URL_SQL_CONDITION = `EXISTS (
     SELECT 1
     FROM unnest(ARRAY[e."videoUrl", e."videoUrl2", e."videoUrl3", e."videoUrl4", e."videoUrl5"]) AS u
     WHERE u IS NOT NULL
@@ -1944,7 +1943,10 @@ export const PLAYABLE_EPISODE_SQL_CONDITION = `(
         OR SUBSTRING(BTRIM(u, E' \\t\\r\\n') FROM '(?i)^https?://(?:[^/@#\\s]+@)?${URL_HOST_SQL_PATTERN}:([0-9]{1,5})(?:[/?#]|$)')::integer <= 65535
       )
       AND LOWER(SUBSTRING(BTRIM(u, E' \\t\\r\\n') FROM '(?i)^https?://(?:[^/@#\\s]+@)?(${URL_HOST_SQL_PATTERN})')) !~ '${BLOCKED_STREAMING_HOSTS_SQL_PATTERN}'
-  )
+  )`;
+
+export const PLAYABLE_EPISODE_SQL_CONDITION = `(
+  ${PLAYABLE_VIDEO_URL_SQL_CONDITION}
   OR (
     e."hikari_player_episode_id" IS NOT NULL
     AND BTRIM(e."hikari_player_episode_id", E' \\t\\r\\n') <> ''
