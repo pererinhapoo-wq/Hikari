@@ -1,0 +1,167 @@
+name: Provision Hikari CORE Hyperdrive
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate credentials and provision isolated Hyperdrive configs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_HYPERDRIVE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HYPERDRIVE_CORE_URL: ${{ secrets.HYPERDRIVE_CORE_URL }}
+          HYPERDRIVE_CORE2_URL: ${{ secrets.HYPERDRIVE_CORE2_URL }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+
+          const required = [
+            'CLOUDFLARE_API_TOKEN',
+            'CLOUDFLARE_ACCOUNT_ID',
+            'HYPERDRIVE_CORE_URL',
+            'HYPERDRIVE_CORE2_URL',
+          ];
+          const missing = required.filter((key) => !process.env[key]?.trim());
+          if (missing.length) {
+            console.error('Secrets obrigatórios ausentes: ' + missing.join(', '));
+            process.exit(1);
+          }
+
+          const accountId = process.env.CLOUDFLARE_ACCOUNT_ID.trim();
+          const token = process.env.CLOUDFLARE_API_TOKEN.trim();
+          const base = `https://api.cloudflare.com/client/v4/accounts/${accountId}/hyperdrive/configs`;
+
+          function parseConnectionString(raw, label) {
+            let url;
+            try {
+              url = new URL(raw);
+            } catch {
+              throw new Error(label + ': connection string inválida.');
+            }
+            if (!['postgres:', 'postgresql:'].includes(url.protocol)) {
+              throw new Error(label + ': somente PostgreSQL é aceito.');
+            }
+            if (/-pooler(?:\.|$)/i.test(url.hostname)) {
+              throw new Error(label + ': endpoint Neon com pooler detectado. Use a connection string direta (pooling desmarcado no Neon).');
+            }
+            const database = decodeURIComponent(url.pathname.replace(/^\//, ''));
+            const user = decodeURIComponent(url.username);
+            const password = decodeURIComponent(url.password);
+            if (!url.hostname || !database || !user || !password) {
+              throw new Error(label + ': host, database, usuário ou senha ausente.');
+            }
+            return {
+              scheme: 'postgres',
+              host: url.hostname,
+              port: Number(url.port || 5432),
+              database,
+              user,
+              password,
+            };
+          }
+
+          async function api(path, init = {}) {
+            const response = await fetch(base + path, {
+              ...init,
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': 'application/json',
+                ...(init.headers || {}),
+              },
+            });
+            const body = await response.json().catch(() => null);
+            if (!response.ok || !body?.success) {
+              const detail = (body?.errors || [])
+                .map((item) => item.message)
+                .filter(Boolean)
+                .join('; ');
+              throw new Error(`Cloudflare API (${response.status}): ${detail || 'falha sem detalhes'}`);
+            }
+            return body;
+          }
+
+          async function listAll() {
+            const items = [];
+            for (let page = 1; page <= 20; page += 1) {
+              const body = await api(`?page=${page}&per_page=100`);
+              items.push(...(body.result || []));
+              if (items.length >= Number(body.result_info?.total_count || 0) ||
+                  (body.result || []).length < 100) break;
+            }
+            return items;
+          }
+
+          async function ensureConfig(existing, name, raw, label) {
+            const origin = parseConnectionString(raw, label);
+            const matches = existing.filter((item) => item.name === name);
+            if (matches.length > 1) {
+              throw new Error(label + ': existem configurações duplicadas com o mesmo nome; nenhuma foi alterada.');
+            }
+            if (matches.length === 1) {
+              const current = matches[0].origin || {};
+              const same =
+                current.host === origin.host &&
+                Number(current.port) === origin.port &&
+                current.database === origin.database &&
+                current.user === origin.user;
+              if (!same) {
+                throw new Error(label + ': já existe uma configuração com esse nome apontando para outro destino. Nenhuma alteração foi feita.');
+              }
+              console.log(label + ': configuração já existe e o destino confere.');
+              return matches[0].id;
+            }
+
+            const created = await api('', {
+              method: 'POST',
+              body: JSON.stringify({
+                name,
+                origin,
+                caching: { disabled: true },
+              }),
+            });
+            console.log(label + ': configuração criada.');
+            return created.result.id;
+          }
+
+          (async () => {
+            const existing = await listAll();
+            const coreId = await ensureConfig(
+              existing,
+              'hikari-principal-core',
+              process.env.HYPERDRIVE_CORE_URL,
+              'CORE',
+            );
+            const core2Id = await ensureConfig(
+              existing,
+              'hikari-principal-core2',
+              process.env.HYPERDRIVE_CORE2_URL,
+              'CORE2',
+            );
+
+            const output = [
+              `core_id=${coreId}`,
+              `core2_id=${core2Id}`,
+            ].join('\n') + '\n';
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, output);
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
+                '## Hyperdrive Hikari Principal',
+                '',
+                '- CORE: configurado',
+                '- CORE2: configurado',
+                '',
+                'IDs salvos como outputs do job. Nenhuma credencial foi impressa.',
+              ].join('\n') + '\n',
+            );
+          })().catch((error) => {
+            console.error(error instanceof Error ? error.message : 'Falha inesperada.');
+            process.exit(1);
+          });
+          NODE
