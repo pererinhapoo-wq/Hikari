@@ -62,7 +62,7 @@ it("completes one PostgreSQL query with a per-request pg.Client", async () => {
   await expect(query("single")).resolves.toEqual({
     ok: true,
     requestId: "single",
-    closeError: "This socket has been closed",
+    closeError: "This socket has been closed.",
   });
 });
 
@@ -76,7 +76,7 @@ it("completes eight sequential PostgreSQL requests with separate pg.Client insta
     Array.from({ length: 8 }, (_, index) => ({
       ok: true,
       requestId: `sequential-${index}`,
-      closeError: "This socket has been closed",
+      closeError: "This socket has been closed.",
     })),
   );
 });
@@ -88,6 +88,6 @@ it("completes eight concurrent PostgreSQL requests with separate pg.Client insta
   expect(results).toEqual(ids.map((requestId) => ({
     ok: true,
     requestId,
-    closeError: "This socket has been closed",
+    closeError: "This socket has been closed.",
   })));
 });
