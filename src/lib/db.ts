@@ -101,9 +101,9 @@ export interface Sql {
  * `getSql()`). A failed init clears its slot so the next call retries.
  */
 const globalRef = globalThis as typeof globalThis & {
-  __pgSqlPromise__?: Promise<Sql>;
   __pgPool__?: import("pg").Pool;
   __pgPoolUrl__?: string;
+  __pgSql__?: Sql;
   __pgliteInstance__?: Promise<import("@electric-sql/pglite").PGlite>;
   __pgliteMigrateChain__?: Promise<void>;
 };
@@ -143,42 +143,53 @@ function toSql(run: Run): Sql {
   return sql;
 }
 
-function createNeonSql(connectionString: string): Promise<Sql> {
-  if (globalRef.__pgSqlPromise__ && globalRef.__pgPoolUrl__ === connectionString) {
-    return globalRef.__pgSqlPromise__;
+async function createNeonSql(connectionString: string): Promise<Sql> {
+  // Cache only the resolved Pool/Sql objects. Never keep an initialization
+  // Promise on globalThis: Cloudflare Workers may reuse an isolate across
+  // requests, but a pending Promise belongs to the request that created it.
+  if (
+    globalRef.__pgPool__ &&
+    globalRef.__pgPoolUrl__ === connectionString &&
+    globalRef.__pgSql__
+  ) {
+    return globalRef.__pgSql__;
   }
-  globalRef.__pgPoolUrl__ = connectionString;
-  globalRef.__pgSqlPromise__ = (async () => {
-    // Regular Postgres driver: node-postgres (`pg`) — works directly with Neon's
-    // pooled endpoint. One pool per process; warm serverless instances reuse it.
-    const { Pool, types } = await import("pg");
-    types.setTypeParser(OID_INT8, Number);
-    types.setTypeParser(OID_DATE, identity);
-    types.setTypeParser(OID_INTERVAL, identity);
-    const pool = new Pool({
-      connectionString,
-      max: 2,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-    });
-    pool.on("error", (err) => {
-      console.warn(
-        "[db] Erro inesperado em cliente ocioso do pool Neon:",
-        err?.message || err,
-      );
-    });
-    globalRef.__pgPool__ = pool;
-    return toSql(async <T>(text: string, params: unknown[]) => {
-      const res = await pool.query(text, params);
-      return res.rows as T[];
-    });
-  })().catch((err) => {
-    globalRef.__pgSqlPromise__ = undefined;
-    globalRef.__pgPool__ = undefined;
-    globalRef.__pgPoolUrl__ = undefined;
-    throw err;
+
+  const { Pool, types } = await import("pg");
+  // Another request may have completed initialization while this request
+  // awaited the module import. Reuse its resolved client instead of opening
+  // a second pool.
+  if (
+    globalRef.__pgPool__ &&
+    globalRef.__pgPoolUrl__ === connectionString &&
+    globalRef.__pgSql__
+  ) {
+    return globalRef.__pgSql__;
+  }
+
+  types.setTypeParser(OID_INT8, Number);
+  types.setTypeParser(OID_DATE, identity);
+  types.setTypeParser(OID_INTERVAL, identity);
+  const pool = new Pool({
+    connectionString,
+    max: 2,
+    connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 30000,
   });
-  return globalRef.__pgSqlPromise__;
+  pool.on("error", (err) => {
+    console.warn(
+      "[db] Erro inesperado em cliente ocioso do pool Neon:",
+      err?.message || err,
+    );
+  });
+  const sql = toSql(async <T>(text: string, params: unknown[]) => {
+    const res = await pool.query(text, params);
+    return res.rows as T[];
+  });
+  globalRef.__pgPool__ = pool;
+  globalRef.__pgPoolUrl__ = connectionString;
+  globalRef.__pgSql__ = sql;
+  return sql;
 }
 
 async function createPgliteSql(): Promise<Sql> {
@@ -318,16 +329,12 @@ async function createPgliteSql(): Promise<Sql> {
   });
 }
 
-let sqlPromise: Promise<Sql> | null = null;
-let sqlPromiseKey: string | null = null;
-
 async function createSql(
   backend: ReturnType<typeof resolveDbBackend>,
 ): Promise<Sql> {
-  const client = await (backend.source === "neon"
+  return backend.source === "neon"
     ? createNeonSql(backend.databaseUrl!)
-    : createPgliteSql());
-  return client;
+    : createPgliteSql();
 }
 
 /**
@@ -345,19 +352,7 @@ export async function getSql(): Promise<Sql> {
     );
   }
   const backend = resolveDbBackend();
-  const cacheKey =
-    backend.source === "neon" ? `neon:${backend.databaseUrl}` : "pglite";
-  if (!sqlPromise || sqlPromiseKey !== cacheKey) {
-    sqlPromiseKey = cacheKey;
-    sqlPromise = createSql(backend).catch((err) => {
-      if (sqlPromiseKey === cacheKey) {
-        sqlPromise = null; // don't memoize failures — let the next call retry
-        sqlPromiseKey = null;
-      }
-      throw err;
-    });
-  }
-  return sqlPromise;
+  return createSql(backend);
 }
 
 /**
