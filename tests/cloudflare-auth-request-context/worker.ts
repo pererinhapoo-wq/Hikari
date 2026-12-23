@@ -1,6 +1,6 @@
 import { env } from "cloudflare:workers";
 import { getMigrations } from "better-auth/db/migration";
-import { Pool } from "pg";
+import { Client, Pool } from "pg";
 import { createAuth } from "../../src/lib/auth/server";
 
 const testBindings = env as unknown as {
@@ -50,15 +50,24 @@ export default {
     if (url.pathname === "/__test/db-query") {
       try {
         const requestId = url.searchParams.get("request") ?? "missing";
-        const result = await testPool.query(
-          "SELECT pg_sleep(0.1), $1::text AS request_id",
-          [requestId],
-        );
-
-        return Response.json({
-          ok: true,
-          requestId: result.rows[0]?.request_id ?? null,
+        const client = new Client({
+          connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
         });
+
+        try {
+          await client.connect();
+          const result = await client.query(
+            "SELECT pg_sleep(0.1), $1::text AS request_id",
+            [requestId],
+          );
+
+          return Response.json({
+            ok: true,
+            requestId: result.rows[0]?.request_id ?? null,
+          });
+        } finally {
+          await client.end();
+        }
       } catch (error) {
         return Response.json(
           {
