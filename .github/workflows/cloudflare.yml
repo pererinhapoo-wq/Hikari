@@ -57,6 +57,24 @@ jobs:
           fi
           printf '%s' "$BETTER_AUTH_SECRET" | npx wrangler secret put BETTER_AUTH_SECRET --name hikari
 
+      - name: Sincronizar credenciais Google OAuth com Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          if [ -z "$GOOGLE_CLIENT_ID" ]; then
+            echo "::error::GitHub Variable GOOGLE_CLIENT_ID ausente ou vazio."
+            exit 1
+          fi
+          if [ -z "$GOOGLE_CLIENT_SECRET" ]; then
+            echo "::error::GitHub Secret GOOGLE_CLIENT_SECRET ausente ou vazio."
+            exit 1
+          fi
+          printf '%s' "$GOOGLE_CLIENT_ID" | npx wrangler secret put GOOGLE_CLIENT_ID --name hikari
+          printf '%s' "$GOOGLE_CLIENT_SECRET" | npx wrangler secret put GOOGLE_CLIENT_SECRET --name hikari
+
       - name: Deploy Cloudflare
         uses: cloudflare/wrangler-action@v4
         with:
