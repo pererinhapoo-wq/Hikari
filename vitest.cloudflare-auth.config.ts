@@ -20,7 +20,7 @@ export default defineConfig({
           DATABASE_URL:
             "postgres://unused:unused@127.0.0.1:1/hikari_unused",
           DATABASE_URL_CORE_2:
-            "postgres://unused:unused@127.0.0.1:1/hikari_unused",
+            "postgres://postgres:postgres@127.0.0.1:5432/hikari_auth_test",
         },
         hyperdrives: {
           HIKARI_AUTH_TEST_DB:
