@@ -9,7 +9,7 @@ const worker = exports.default as TestWorker;
 
 beforeAll(async () => {
   const response = await worker.fetch(
-    new Request("https://hikari.test/__test/migrate"),
+    new Request("http://localhost:8080/__test/migrate"),
   );
 
   if (!response.ok) {
@@ -25,7 +25,7 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
   const requests = Array.from({ length: 8 }, (_, index) =>
     worker.fetch(
       new Request(
-        `https://hikari.test/api/auth/get-session?request=${index}`,
+        `http://localhost:8080/api/auth/get-session?request=${index}`,
         {
           headers: {
             // Forces the session lookup path while avoiding real user data.
