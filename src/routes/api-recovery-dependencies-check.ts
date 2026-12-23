@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-type ProbeResult = { ok: boolean; code?: string };
+type ProbeResult = { ok: boolean; code?: string; detail?: string };
 
 function safeErrorCode(error: unknown): string {
   if (error && typeof error === "object") {
@@ -16,7 +16,7 @@ function safeErrorDetail(error: unknown): string | undefined {
   const message = error.message.slice(0, 240);
   // Only expose generic quota/resource status text, never connection details.
   return /quota|exceed|suspend|resource|compute/i.test(message)
-    ? message.replace(/postgres(?:ql)?:\\/\\/[^\\s]+/gi, "[connection redacted]")
+    ? message.replace(/postgres(?:ql)?:\/\/[^\s]+/gi, "[connection redacted]")
     : undefined;
 }
 
