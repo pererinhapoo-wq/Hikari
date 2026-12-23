@@ -20,7 +20,7 @@ import {
 } from "react";
 
 import { authClient } from "@/lib/auth/client";
-import { auth } from "@/lib/auth/server";
+import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { invalidateRouterRoutes } from "@/lib/router-invalidation";
 
@@ -28,10 +28,9 @@ const getAccountSession = createServerFn({
   method: "GET",
 }).handler(async () => {
   try {
-    const session =
-      await auth.api.getSession({
-        headers: getRequestHeaders(),
-      });
+    const session = await withRequestAuth((requestAuth) =>
+      requestAuth.api.getSession({ headers: getRequestHeaders() }),
+    );
 
     return {
       email:

@@ -159,7 +159,8 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
 
   const promise = (async (): Promise<AppUser | null> => {
     try {
-      const { auth, authConfigured } = await import("@/lib/auth/server");
+      const { authConfigured } = await import("@/lib/auth/server");
+      const { withRequestAuth } = await import("@/lib/auth/request-auth.server");
       const { gateIdentityEnabled } = await import(
         "@/lib/auth/gate-identity.server"
       );
@@ -184,7 +185,10 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
             "trackImplausibleSsrCredentials",
           );
         },
-        getSession: (headers) => auth.api.getSession({ headers }),
+        getSession: (headers) =>
+          withRequestAuth((requestAuth) =>
+            requestAuth.api.getSession({ headers }),
+          ),
         loadProfile: async (userId) => {
           const [coreRoleResult, profileIdentityResult] = await Promise.allSettled([
             (async () => {

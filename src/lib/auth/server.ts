@@ -31,7 +31,7 @@
  * components read the user via `@/lib/auth/use-current-user`; server functions get
  * a verified id via `@/lib/auth/middleware`.
  */
-import { betterAuth } from "better-auth";
+import { betterAuth, type BetterAuthPlugin } from "better-auth";
 import { bearer, genericOAuth } from "better-auth/plugins";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { getCookie } from "@tanstack/react-start/server";
@@ -266,7 +266,10 @@ const turnstilePlugin = resolveTurnstilePlugin({
     : undefined,
 });
 
-export const auth = betterAuth({
+export const createAuth = (
+  databaseOverride = database,
+  additionalPlugins: BetterAuthPlugin[] = [],
+) => betterAuth({
   baseURL,
 
   // Deployed apps inject BETTER_AUTH_SECRET.
@@ -274,7 +277,7 @@ export const auth = betterAuth({
   // Preview with auth enabled uses the process-stable random secret.
   secret: betterAuthSecret ?? previewAuthSecret(),
 
-  database,
+  database: databaseOverride,
 
   databaseHooks: {
     user: {
@@ -387,6 +390,7 @@ export const auth = betterAuth({
   },
 
   plugins: [
+    ...additionalPlugins,
     gateIdentitySessions(),
 
     ...(turnstilePlugin ? [turnstilePlugin] : []),
@@ -408,6 +412,8 @@ export const auth = betterAuth({
     tanstackStartCookies(),
   ],
 });
+
+export const auth = createAuth();
 
 export function readSessionToken(): string | null {
   return getCookie(SESSION_TOKEN_COOKIE) ?? null;

@@ -1,7 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSignedOutSetCookieHeader } from "@/lib/auth/auth-markers";
 import { GATE_SESSION_MARKER_COOKIE } from "@/lib/auth/gate-session-marker";
-import { auth } from "@/lib/auth/server";
+import { auth, createAuth } from "@/lib/auth/server";
+import { createRequestAuthDatabase } from "@/lib/auth/database.server";
+import { withRequestAuthScope } from "@/lib/auth/request-auth-scope.server";
 import {
   clearAuthFailureSignal,
   evaluateAdaptiveGate,
@@ -13,6 +15,20 @@ import {
   issueTrustToken,
 } from "@/lib/security/trust-cookie.server";
 import type { RedisEvalClient } from "@/lib/redis";
+
+/**
+ * Dispatches Better Auth with a database whose lifetime matches this request.
+ * PGLite preview keeps the existing shared auth instance; deployed PostgreSQL
+ * gets a fresh pool that is closed after Better Auth finishes the response.
+ */
+async function dispatchAuthRequest(request: Request): Promise<Response> {
+  return withRequestAuthScope({
+    createDatabase: createRequestAuthDatabase,
+    createAuth,
+    fallbackAuth: auth,
+    run: (requestAuth) => requestAuth.handler(request),
+  });
+}
 
 function isHttpsRequest(request: Request): boolean {
   const proto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
@@ -116,7 +132,7 @@ export async function handleAuthPostRequest(
 ): Promise<Response> {
   const url = new URL(request.url);
   const pathname = url.pathname;
-  const authHandler = deps?.handler ?? ((req: Request) => auth.handler(req));
+  const authHandler = deps?.handler ?? dispatchAuthRequest;
 
   if (!PROTECTED_EMAIL_AUTH_PATHS.has(pathname)) {
     const response = await authHandler(request);
@@ -246,8 +262,11 @@ export async function handleAuthPostRequest(
   return response;
 }
 
-export async function handleAuthGetRequest(request: Request): Promise<Response> {
-  const response = await auth.handler(request);
+export async function handleAuthGetRequest(
+  request: Request,
+  deps?: { handler?: (req: Request) => Promise<Response> },
+): Promise<Response> {
+  const response = await (deps?.handler ?? dispatchAuthRequest)(request);
   const pathname = new URL(request.url).pathname;
   if (
     response.status < 400 &&

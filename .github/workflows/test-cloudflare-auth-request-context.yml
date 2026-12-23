@@ -1,0 +1,104 @@
+name: Cloudflare Auth Request Context Test
+
+on:
+  push:
+    branches:
+      - fix/cloudflare-request-context-auth-db
+    paths:
+      - "src/lib/auth/server.ts"
+      - "src/lib/auth/database.server.ts"
+      - "src/lib/auth/request-auth-scope.server.ts"
+      - "src/lib/auth/request-auth.server.ts"
+      - "tsconfig.auth-check.json"
+      - "src/lib/auth/verify.server.ts"
+      - "src/lib/auth/admin-guard.ts"
+      - "src/lib/auth/admin.server.ts"
+      - "src/lib/auth/api-session.ts"
+      - "src/lib/ssr-root-session.server.ts"
+      - "src/routes/api/upload-image.ts"
+      - "src/routes/api/upload-comment-image.ts"
+      - "src/lib/storage/image-storage.ts"
+      - "src/routes/settings-account.tsx"
+      - "src/routes/api/auth/$.ts"
+      - "tests/cloudflare-auth-request-context/**"
+      - "vitest.cloudflare-auth.config.ts"
+      - ".github/workflows/test-cloudflare-auth-request-context.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  auth-request-context:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hikari_auth_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hikari_auth_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout isolated branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+
+      - name: Install repository dependencies
+        run: npm ci
+
+      - name: Verify PostgreSQL connection outside Workers
+        run: |
+          node --input-type=module <<'NODE'
+          import { Pool } from "pg";
+
+          const pool = new Pool({
+            connectionString: "postgres://postgres:postgres@127.0.0.1:5432/hikari_auth_test",
+            max: 1,
+            connectionTimeoutMillis: 5000,
+          });
+
+          try {
+            const result = await pool.query(
+              "SELECT current_database() AS database, 1::int AS result"
+            );
+            console.log("PostgreSQL direct connection:", result.rows[0]);
+          } finally {
+            await pool.end();
+          }
+          NODE
+
+      - name: Type-check session reader changes
+        shell: bash
+        run: |
+          set +e
+          npx tsc --noEmit --project tsconfig.auth-check.json --pretty false > /tmp/auth-typecheck.log 2>&1
+          tsc_status=$?
+          set -e
+          cat /tmp/auth-typecheck.log
+          if grep -E '^(src/lib/auth/(request-auth\.server|verify\.server|admin-guard|admin\.server|api-session)\.ts|src/lib/ssr-root-session\.server\.ts|src/routes/api/upload-(image|comment-image)\.ts|src/lib/storage/image-storage\.ts|src/routes/settings-account\.tsx)\(' /tmp/auth-typecheck.log; then
+            echo "TypeScript errors found in changed auth/session reader files."
+            exit 1
+          fi
+          if [ "$tsc_status" -ne 0 ]; then
+            echo "TypeScript reported errors only in transitive files outside this auth change scope."
+          fi
+          echo "Auth session reader TypeScript check passed."
+
+      - name: Install test-only tooling without changing lockfiles
+        run: npm install --no-save --package-lock=true vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
+
+      - name: Run Worker integration test
+        run: npx vitest run --config vitest.cloudflare-auth.config.ts

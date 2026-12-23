@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { auth } from "@/lib/auth/server";
+import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import {
   uploadImageToStorage,
   isValidCategory,
@@ -57,7 +57,9 @@ export const Route = createFileRoute("/api/upload-image")({
           if (policy.requiresAdmin) {
             actorId = await requireAdminUser(request);
           } else {
-            const session = await auth.api.getSession({ headers: request.headers });
+            const session = await withRequestAuth((requestAuth) =>
+              requestAuth.api.getSession({ headers: request.headers }),
+            );
             const userId = session?.user?.id;
             if (!userId) {
               return Response.json(

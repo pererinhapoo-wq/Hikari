@@ -1,4 +1,4 @@
-import { auth } from "./server";
+import { withRequestAuth } from "./request-auth.server";
 import { isHikariAdmin } from "./admin";
 import { getSql } from "@/lib/db";
 
@@ -191,9 +191,9 @@ async function resolveAdminSessionUncached(
     headers.set("Authorization", `Bearer ${bearerToken}`);
   }
 
-  const session = await auth.api.getSession({
-    headers,
-  });
+  const session = await withRequestAuth((requestAuth) =>
+    requestAuth.api.getSession({ headers }),
+  );
 
   const userId = session?.user?.id;
   const email = session?.user?.email ?? "";
