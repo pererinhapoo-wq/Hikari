@@ -187,7 +187,7 @@ test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigge
       [...ADMIN_REQUIRED_TABLES, ADMIN_MIGRATIONS_TABLE].sort(),
     );
 
-    // Conferir todas as colunas exigidas em cada uma das 8 tabelas
+    // Conferir todas as colunas exigidas nas tabelas administrativas
     for (const [table, expectedCols] of Object.entries(ADMIN_REQUIRED_COLUMNS)) {
       const colRes = await pg.query(
         `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1;`,
