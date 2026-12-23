@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   cloudflare-build:
@@ -20,8 +20,20 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Regenerate and commit synchronized npm lockfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          if ! git diff --quiet -- package-lock.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add package-lock.json
+            git commit -m "chore: sync Cloudflare recovery lockfile"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
       - name: Build for Cloudflare (no deployment)
         run: npm run build:cloudflare
       - name: Validate generated Worker package (dry run only)
@@ -61,4 +73,17 @@ jobs:
           wait_for_http http://127.0.0.1:8787/favicon.svg /tmp/hikari-worker-asset.svg
           wait_for_http http://127.0.0.1:8787/ /tmp/hikari-worker-home.html
           grep -qi "<html" /tmp/hikari-worker-home.html
-          echo "HTML SSR da página inicial confirmado."
+          grep -q 'rel="manifest" href="/__grok/manifest.webmanifest"' /tmp/hikari-worker-home.html
+          grep -q 'property="og:image"' /tmp/hikari-worker-home.html
+          echo "HTML SSR, manifesto PWA e metadados OG confirmados."
+
+          wait_for_http http://127.0.0.1:8787/__grok/manifest.webmanifest /tmp/hikari-worker-manifest.json
+          grep -q '"short_name": "HIKARI"' /tmp/hikari-worker-manifest.json
+          echo "Manifesto PWA confirmado."
+
+          curl --silent --show-error --fail -H 'Accept: text/html'             'http://127.0.0.1:8787/?install=1&platform=ios'             --output /tmp/hikari-worker-install.html
+          grep -q 'Add HIKARI to your' /tmp/hikari-worker-install.html
+          echo "Página de instalação iOS confirmada."
+
+          wait_for_http http://127.0.0.1:8787/__grok/icon-180.png /tmp/hikari-worker-icon.png
+          echo "Ícone PWA estático confirmado."
