@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql } from "@/lib/db";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
@@ -160,7 +161,6 @@ export interface CatalogIndex {
   byKitsuId: Map<number, DbCatalogAnimeRow>;
 }
 
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 
 let cachedCatalogIndex: {
   data: CatalogIndex;
