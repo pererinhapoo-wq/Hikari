@@ -269,7 +269,7 @@ async function resolveSafePublicVisibilityContext(
   activeSource: CatalogReadSource = "neon",
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(sqlOverride, { redisOverride });
+    return await getServerPublicVisibilityContext(sqlOverride, { redisOverride, sourceOverride: activeSource, allowNeonFallback: activeSource !== "turso" });
   } catch (err) {
     if (activeSource === "turso") {
       throw err;
@@ -649,6 +649,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
     ? "neon"
     : getConfiguredCatalogReadSource();
 
+  if (!options?.sqlOverride && activeSource !== "turso") {
+    return { status: "error", items: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Recém-adicionados está temporariamente isolado do Neon legado; configure a leitura pelo Turso." };
+  }
+
   if (options?.bypassCache) {
     if (activeSource === "turso") {
       const dbStart = performance.now();
@@ -669,13 +673,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
         });
         if (res.status === "error" && res.errorCode === "SCHEMA_NOT_READY") {
           logTursoSchemaFallbackWarning("home_recently_added", res.error);
-          return queryHomeRecentlyAddedFromDb(
-            options.sqlOverride,
-            undefined,
-            options.redisOverride,
-            options.episodeSqlOverride,
-            authState,
-          );
         }
         return res;
       } catch (tursoErr: unknown) {
@@ -685,16 +682,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
           durationMs: performance.now() - dbStart,
           error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
         });
-        if (isTursoSchemaNotReadyError(tursoErr)) {
-          logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-          return queryHomeRecentlyAddedFromDb(
-            options.sqlOverride,
-            undefined,
-            options.redisOverride,
-            options.episodeSqlOverride,
-            authState,
-          );
-        }
+        if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
         throw tursoErr;
       }
     }
@@ -858,7 +846,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeRecentlyAddedResult;
-      let usedTursoSchemaFallback = false;
       if (activeSource === "turso") {
         const dbStart = performance.now();
         try {
@@ -876,17 +863,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             durationMs: performance.now() - dbStart,
             ...(result.status === "error" && result.error ? { error: result.error } : {}),
           });
-          if (result.status === "error" && result.errorCode === "SCHEMA_NOT_READY") {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_recently_added", result.error);
-            result = await queryHomeRecentlyAddedFromDb(
-              options?.sqlOverride,
-              visCtx,
-              options?.redisOverride,
-              options?.episodeSqlOverride,
-              authState,
-            );
-          }
+          if (result.status === "error" && result.errorCode === "SCHEMA_NOT_READY") logTursoSchemaFallbackWarning("home_recently_added", result.error);
         } catch (tursoErr: unknown) {
           emitCacheDiagnostic({
             domain: "home_recently_added",
@@ -894,19 +871,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
             durationMs: performance.now() - dbStart,
             error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
           });
-          if (isTursoSchemaNotReadyError(tursoErr)) {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
-            result = await queryHomeRecentlyAddedFromDb(
-              options?.sqlOverride,
-              visCtx,
-              options?.redisOverride,
-              options?.episodeSqlOverride,
-              authState,
-            );
-          } else {
-            throw tursoErr;
-          }
+          if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
+          throw tursoErr;
         }
       } else {
         result = await queryHomeRecentlyAddedFromDb(
@@ -920,7 +886,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
 
       if (
         result.status !== "error" &&
-        !usedTursoSchemaFallback &&
         requestEpoch === homeRecentlyAddedCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {

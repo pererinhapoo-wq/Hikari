@@ -228,6 +228,8 @@ async function queryHomePublicEpisodesFromDb(
       );
       visCtx = await getServerPublicVisibilityContext(undefined, {
         redisOverride: options?.redisOverride,
+        sourceOverride: "turso",
+        allowNeonFallback: false,
       });
     }
 
@@ -475,6 +477,10 @@ export async function executeGetHomePublicEpisodes(options?: {
   const activeSource: RedisCatalogReadSource = options?.sqlOverride
     ? "neon"
     : getActiveRedisCatalogSource();
+
+  if (!options?.sqlOverride && activeSource !== "turso") {
+    return { status: "error", episodes: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Episódios recentes estão temporariamente isolados do Neon legado; configure a leitura pelo Turso." };
+  }
   const cacheKey = `${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -542,7 +548,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
@@ -590,11 +596,10 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
-      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const dbStart = performance.now();
         try {
@@ -608,14 +613,7 @@ export async function executeGetHomePublicEpisodes(options?: {
               durationMs: performance.now() - dbStart,
               error: result.error,
             });
-            if (result.errorCode === "SCHEMA_NOT_READY") {
-              usedTursoSchemaFallback = true;
-              logTursoSchemaFallbackWarning("home_episodes", result.error);
-              result = await queryHomePublicEpisodesFromDb(limit, offset, {
-                visCtx,
-                redisOverride,
-              });
-            }
+            if (result.errorCode === "SCHEMA_NOT_READY") logTursoSchemaFallbackWarning("home_episodes", result.error);
           } else {
             if ((result.status === "success" || result.status === "empty") && Array.isArray(result.episodes)) {
               // 1. Enriquecimento de hikariPlayerEpisodeId (e thumbnail quando CORE 2 ativo) ausentes
@@ -625,149 +623,28 @@ export async function executeGetHomePublicEpisodes(options?: {
                 result.episodes,
                 { includeMissingThumbnail: useCore2Recent },
               );
-              if (missingIds.length > 0) {
+              if (missingIds.length > 0 && useCore2Recent) {
                 try {
-                  if (useCore2Recent) {
-                    const core2Sql = await getCore2Sql();
-                    const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
-                      core2Sql,
-                      missingIds,
-                    );
-                    if (core2Map.size > 0) {
-                      result = {
-                        ...result,
-                        episodes: applyCore2RecentEpisodeHydration(
-                          result.episodes,
-                          core2Map,
-                        ),
-                      };
-                    }
-                  } else {
-                    const sql = options?.sqlOverride ?? (await getSql());
-                    const neonRows = await sql.query<{ id: string; hikari_player_episode_id: string | null }>(
-                      `SELECT "id", "hikari_player_episode_id"
-                       FROM "catalog_episode"
-                       WHERE "id" = ANY($1::text[]);`,
-                      [missingIds],
-                    );
-                    const neonIdMap = new Map<string, string>();
-                    for (const row of neonRows) {
-                      if (row.hikari_player_episode_id) {
-                        neonIdMap.set(row.id, row.hikari_player_episode_id);
-                      }
-                    }
-                    if (neonIdMap.size > 0) {
-                      result = {
-                        ...result,
-                        episodes: result.episodes.map((ep) => {
-                          if (!ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "") {
-                            const foundNeonId = neonIdMap.get(ep.id);
-                            if (foundNeonId) {
-                              return { ...ep, hikariPlayerEpisodeId: foundNeonId };
-                            }
-                          }
-                          return ep;
-                        }),
-                      };
-                    }
-                  }
-                } catch (enrichErr) {
-                  console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
-                }
-              }
-
-              // 2. Complementação de episódios publicados ausentes no Turso via leitura do Neon CORE em lote
-              //    (ignorada em modo CORE 2 mínimo, onde não existe catalog_anime completo)
-              if (!useCore2Recent) try {
-                const resolveCanonicalGroup = (ep: HomeEpisodeRow): string => {
-                  const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(ep.animeId);
-                  if (ep.animeAnilistId) return `anilist:${ep.animeAnilistId}`;
-                  if (canonicalFromAlias) return canonicalFromAlias;
-                  if (/^\d+$/.test(ep.animeId)) return `anilist:${ep.animeId}`;
-                  return ep.animeId;
-                };
-                const resolveSlotKey = (ep: HomeEpisodeRow): string => {
-                  const groupKey = resolveCanonicalGroup(ep);
-                  const sNum = ep.seasonNumber || 1;
-                  const audioKey = ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
-                  return `${groupKey}::s${sNum}::${audioKey}`;
-                };
-
-                const tursoIds = new Set(result.episodes.map((ep) => ep.id));
-                const tursoEpKeys = new Set(
-                  result.episodes.map((ep) => `${resolveSlotKey(ep)}::e${ep.number}`)
-                );
-
-                const neonFullRes = await queryHomePublicEpisodesFromDb(Math.max(limit * 2, 50), 0, {
-                  visCtx,
-                  redisOverride,
-                });
-
-                if (neonFullRes.status === "success" && Array.isArray(neonFullRes.episodes) && neonFullRes.episodes.length > 0) {
-                  const missingNeonEps = neonFullRes.episodes.filter((neonEp) => {
-                    if (tursoIds.has(neonEp.id)) return false;
-                    const epKey = `${resolveSlotKey(neonEp)}::e${neonEp.number}`;
-                    if (tursoEpKeys.has(epKey)) return false;
-                    return true;
-                  });
-
-                  if (missingNeonEps.length > 0) {
-                    // Mescla Turso + Neon e garante que apenas o primeiro e último episódio por (grupo canônico, temporada, áudio) permaneçam
-                    const mergedByEpSlot = new Map<string, HomeEpisodeRow>();
-                    for (const ep of [...result.episodes, ...missingNeonEps]) {
-                      const epKey = `${resolveSlotKey(ep)}::e${ep.number}`;
-                      if (!mergedByEpSlot.has(epKey)) {
-                        mergedByEpSlot.set(epKey, ep);
-                      }
-                    }
-
-                    const byAnimeSeasonAudio = new Map<string, HomeEpisodeRow[]>();
-                    for (const ep of mergedByEpSlot.values()) {
-                      const groupSlot = resolveSlotKey(ep);
-                      const arr = byAnimeSeasonAudio.get(groupSlot);
-                      if (arr) {
-                        arr.push(ep);
-                      } else {
-                        byAnimeSeasonAudio.set(groupSlot, [ep]);
-                      }
-                    }
-
-                    const combined: HomeEpisodeRow[] = [];
-                    for (const groupEps of byAnimeSeasonAudio.values()) {
-                      let firstEp = groupEps[0]!;
-                      let lastEp = groupEps[0]!;
-                      for (let i = 1; i < groupEps.length; i += 1) {
-                        const candidate = groupEps[i]!;
-                        if (candidate.number < firstEp.number) firstEp = candidate;
-                        if (candidate.number > lastEp.number) lastEp = candidate;
-                      }
-                      combined.push(firstEp);
-                      if (lastEp.id !== firstEp.id && lastEp.number !== firstEp.number) {
-                        combined.push(lastEp);
-                      }
-                    }
-
-                    combined.sort((a, b) => {
-                      const tA = a.publishedAt ? new Date(a.publishedAt).getTime() : new Date(a.createdAt || 0).getTime();
-                      const tB = b.publishedAt ? new Date(b.publishedAt).getTime() : new Date(b.createdAt || 0).getTime();
-                      if (tB !== tA) return tB - tA;
-                      if ((b.seasonNumber || 1) !== (a.seasonNumber || 1)) return (b.seasonNumber || 1) - (a.seasonNumber || 1);
-                      if (b.number !== a.number) return b.number - a.number;
-                      return a.id.localeCompare(b.id);
-                    });
-
-                    const sliced = combined.slice(offset, offset + limit);
+                  const core2Sql = await getCore2Sql();
+                  const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
+                    core2Sql,
+                    missingIds,
+                  );
+                  if (core2Map.size > 0) {
                     result = {
                       ...result,
-                      episodes: sliced,
-                      total: combined.length,
-                      status: sliced.length > 0 ? "success" : "empty",
+                      episodes: applyCore2RecentEpisodeHydration(
+                        result.episodes,
+                        core2Map,
+                      ),
                     };
                   }
+                } catch (enrichErr) {
+                  console.warn("[Hikari] Falha não crítica ao enriquecer IDs/miniaturas pelo CORE 2:", enrichErr);
                 }
-              } catch (compErr) {
-                console.warn("[Hikari] Falha não crítica ao complementar episódios do Neon:", compErr);
               }
+
+              // Turso é a fonte exclusiva desta seção; não complementar consultando o Neon legado.
             }
 
             emitCacheDiagnostic({
@@ -787,16 +664,8 @@ export async function executeGetHomePublicEpisodes(options?: {
             durationMs: performance.now() - dbStart,
             error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
           });
-          if (isTursoSchemaNotReadyError(tursoErr)) {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_episodes", tursoErr);
-            result = await queryHomePublicEpisodesFromDb(limit, offset, {
-              visCtx,
-              redisOverride,
-            });
-          } else {
-            throw tursoErr;
-          }
+          if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_episodes", tursoErr);
+          throw tursoErr;
         }
       } else {
         result = await queryHomePublicEpisodesFromDb(limit, offset, {
@@ -808,7 +677,6 @@ export async function executeGetHomePublicEpisodes(options?: {
 
       if (
         result.status !== "error" &&
-        !usedTursoSchemaFallback &&
         requestEpoch === homePublicEpisodesCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
