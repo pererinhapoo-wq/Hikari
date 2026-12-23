@@ -241,6 +241,7 @@ export interface PublicVisibilityServerOptions {
   redisOverride?: RedisEvalClient | null;
   sourceOverride?: CatalogReadSource;
   bypassCache?: boolean;
+  allowNeonFallback?: boolean;
   queryRows?: () => Promise<{
     catalogRows: VisibilityDbCatalogRow[];
     aliasRows: VisibilityDbAliasRow[];
@@ -348,7 +349,7 @@ export async function getServerPublicVisibilityContext(
               catalogRows = tursoRows.catalogRows;
               aliasRows = tursoRows.aliasRows;
             } catch (tursoErr) {
-              if (!isTursoSchemaNotReadyError(tursoErr)) {
+              if (!isTursoSchemaNotReadyError(tursoErr) || options?.allowNeonFallback === false) {
                 throw tursoErr;
               }
               usedTursoSchemaFallback = true;
