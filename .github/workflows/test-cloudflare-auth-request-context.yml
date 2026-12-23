@@ -1,0 +1,52 @@
+name: Cloudflare Auth Request Context Test
+
+on:
+  push:
+    branches:
+      - fix/cloudflare-request-context-auth-db
+    paths:
+      - "src/lib/auth/server.ts"
+      - "tests/cloudflare-auth-request-context/**"
+      - "vitest.cloudflare-auth.config.ts"
+      - ".github/workflows/test-cloudflare-auth-request-context.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  auth-request-context:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hikari_auth_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hikari_auth_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout isolated branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+
+      - name: Install repository dependencies
+        run: npm ci
+
+      - name: Install test-only tooling without changing lockfiles
+        run: npm install --no-save --package-lock=false vitest@5.0.0 @cloudflare/vitest-plugin@1.72.2
+
+      - name: Run Worker integration test
+        run: npx vitest run --config vitest.cloudflare-auth.config.ts
