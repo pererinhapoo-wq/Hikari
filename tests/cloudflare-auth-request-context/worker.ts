@@ -91,28 +91,6 @@ export default {
       }
     }
 
-    if (url.pathname === "/__test/pool-query") {
-      try {
-        const requestId = url.searchParams.get("request") ?? "missing";
-        const result = await testPool.query(
-          "SELECT $1::text AS request_id",
-          [requestId],
-        );
-        return Response.json({
-          ok: true,
-          requestId: result.rows[0]?.request_id ?? null,
-        });
-      } catch (error) {
-        return Response.json(
-          {
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          { status: 500 },
-        );
-      }
-    }
-
     if (url.pathname === "/__test/request-pool-query") {
       const requestId = url.searchParams.get("request") ?? "missing";
       const requestPool = new Pool({
