@@ -1,0 +1,62 @@
+name: Diagnose Neon GitHub Environments
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  production-core:
+    name: Inspect production-core
+    runs-on: ubuntu-latest
+    environment: production-core
+    steps:
+      - name: Show sanitized database destination
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          node <<'NODE'
+          const raw = process.env.DATABASE_URL;
+          if (!raw) {
+            console.log("DATABASE_URL: NOT CONFIGURED");
+            process.exit(0);
+          }
+          try {
+            const parsed = new URL(raw);
+            const database = parsed.pathname.replace(/^\//, "") || "(not specified)";
+            console.log("DATABASE_URL: CONFIGURED");
+            console.log("Host:", parsed.hostname);
+            console.log("Database:", database);
+          } catch {
+            console.log("DATABASE_URL: CONFIGURED, but URL format could not be parsed");
+            process.exitCode = 1;
+          }
+          NODE
+
+  production-core-dot:
+    name: Inspect production-core.
+    runs-on: ubuntu-latest
+    environment: production-core.
+    steps:
+      - name: Show sanitized database destination
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          node <<'NODE'
+          const raw = process.env.DATABASE_URL;
+          if (!raw) {
+            console.log("DATABASE_URL: NOT CONFIGURED");
+            process.exit(0);
+          }
+          try {
+            const parsed = new URL(raw);
+            const database = parsed.pathname.replace(/^\//, "") || "(not specified)";
+            console.log("DATABASE_URL: CONFIGURED");
+            console.log("Host:", parsed.hostname);
+            console.log("Database:", database);
+          } catch {
+            console.log("DATABASE_URL: CONFIGURED, but URL format could not be parsed");
+            process.exitCode = 1;
+          }
+          NODE
