@@ -1,5 +1,7 @@
 import { env } from "cloudflare:workers";
+import { createAuthEndpoint } from "better-auth/api";
 import { getMigrations } from "better-auth/db/migration";
+import type { BetterAuthPlugin } from "better-auth";
 import { Client, Pool } from "pg";
 import { createAuth } from "../../src/lib/auth/server";
 
@@ -18,7 +20,38 @@ const testPool = new Pool({
   idleTimeoutMillis: 30000,
 });
 
-const testAuth = createAuth(testPool);
+const validSessionProbePlugin = {
+  id: "cloudflare-auth-valid-session-probe",
+  endpoints: {
+    createValidSession: createAuthEndpoint(
+      "/__test/create-valid-session",
+      { method: "GET" },
+      async (ctx) => {
+        const user = await ctx.context.internalAdapter.createUser({
+          name: "Cloudflare Auth Context Test",
+          email: `auth-context-${crypto.randomUUID()}@example.test`,
+          emailVerified: true,
+        });
+        const session = await ctx.context.internalAdapter.createSession(user.id);
+        const cookie = ctx.context.createAuthCookie("session_token");
+
+        await ctx.setSignedCookie(
+          cookie.name,
+          session.token,
+          ctx.context.secret,
+          {
+            ...cookie.attributes,
+            maxAge: ctx.context.sessionConfig.expiresIn,
+          },
+        );
+
+        return ctx.json({ ok: true, userId: user.id });
+      },
+    ),
+  },
+} satisfies BetterAuthPlugin;
+
+const testAuth = createAuth(testPool, [validSessionProbePlugin]);
 
 export default {
   async fetch(request: Request): Promise<Response> {
