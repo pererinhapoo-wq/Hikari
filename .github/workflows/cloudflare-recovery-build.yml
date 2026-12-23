@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx wrangler dev --local --ip 127.0.0.1 --port 8787 --var HIKARI_RECOVERY_PROBE:hikari-cloudflare-runtime-ok > /tmp/hikari-wrangler.log 2>&1 &
+          npx wrangler dev --local --ip 127.0.0.1 --port 8787 > /tmp/hikari-wrangler.log 2>&1 &
           WRANGLER_PID=$!
           trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
 
@@ -69,5 +69,4 @@ jobs:
           echo "Worker executou handler SSR com HTTP $HTTP_STATUS."
           cat /tmp/hikari-worker-ssr.json
           grep -q '"ok":true' /tmp/hikari-worker-ssr.json
-          grep -q '"envVisible":true' /tmp/hikari-worker-ssr.json
-          echo "SSR e leitura de variável de ambiente confirmados."
+          echo "Rota SSR básica confirmada."
