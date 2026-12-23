@@ -70,3 +70,8 @@ jobs:
           cat /tmp/hikari-worker-ssr.json
           grep -q '"ok":true' /tmp/hikari-worker-ssr.json
           echo "Rota SSR básica confirmada."
+
+          wait_for_http http://127.0.0.1:8787/ /tmp/hikari-worker-home.html
+          echo "Página inicial respondeu com HTTP $HTTP_STATUS."
+          grep -qi "<html" /tmp/hikari-worker-home.html
+          echo "HTML SSR da página inicial confirmado."
