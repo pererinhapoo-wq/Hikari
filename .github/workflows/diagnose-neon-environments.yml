@@ -24,7 +24,7 @@ jobs:
           }
           try {
             const parsed = new URL(raw);
-            const database = parsed.pathname.replace(/^\//, "") || "(not specified)";
+            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
             console.log("DATABASE_URL: CONFIGURED");
             console.log("Host:", parsed.hostname);
             console.log("Database:", database);
@@ -51,12 +51,38 @@ jobs:
           }
           try {
             const parsed = new URL(raw);
-            const database = parsed.pathname.replace(/^\//, "") || "(not specified)";
+            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
             console.log("DATABASE_URL: CONFIGURED");
             console.log("Host:", parsed.hostname);
             console.log("Database:", database);
           } catch {
             console.log("DATABASE_URL: CONFIGURED, but URL format could not be parsed");
+            process.exitCode = 1;
+          }
+          NODE
+
+  core2-repository-secret:
+    name: Inspect DATABASE_URL_CORE_2 repository secret
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show sanitized Core 2 destination
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+        run: |
+          node <<'NODE'
+          const raw = process.env.DATABASE_URL_CORE_2;
+          if (!raw) {
+            console.log("DATABASE_URL_CORE_2: NOT CONFIGURED");
+            process.exit(0);
+          }
+          try {
+            const parsed = new URL(raw);
+            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
+            console.log("DATABASE_URL_CORE_2: CONFIGURED");
+            console.log("Host:", parsed.hostname);
+            console.log("Database:", database);
+          } catch {
+            console.log("DATABASE_URL_CORE_2: CONFIGURED, but URL format could not be parsed");
             process.exitCode = 1;
           }
           NODE
