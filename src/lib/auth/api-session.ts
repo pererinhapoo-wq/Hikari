@@ -1,4 +1,5 @@
-import { auth, authConfigured } from "@/lib/auth/server";
+import { authConfigured } from "@/lib/auth/server";
+import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import { gateIdentityEnabled } from "@/lib/auth/gate-identity.server";
 import { type Sql } from "@/lib/db";
 import { hasPlausibleHikariAuthCredential } from "@/lib/ssr-cache-policy";
@@ -26,9 +27,9 @@ export async function resolveApiUser(
     hasPlausibleHikariAuthCredential(request.headers)
   ) {
     try {
-      const session = await auth.api.getSession({
-        headers: request.headers,
-      });
+      const session = await withRequestAuth((requestAuth) =>
+        requestAuth.api.getSession({ headers: request.headers }),
+      );
       if (session?.user?.id) {
         return {
           id: session.user.id,
