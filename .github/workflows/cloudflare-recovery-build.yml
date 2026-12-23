@@ -80,7 +80,7 @@ jobs:
           echo "HTML SSR, manifesto PWA e metadados OG confirmados."
 
           wait_for_http http://127.0.0.1:8787/__grok/manifest.webmanifest /tmp/hikari-worker-manifest.json
-          grep -q '"short_name": "HIKARI"' /tmp/hikari-worker-manifest.json
+          grep -Eq '"short_name"[[:space:]]*:[[:space:]]*"HIKARI"' /tmp/hikari-worker-manifest.json
           echo "Manifesto PWA confirmado."
 
           curl --silent --show-error --fail -H 'Accept: text/html'             'http://127.0.0.1:8787/?install=1&platform=ios'             --output /tmp/hikari-worker-install.html
