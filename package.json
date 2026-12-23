@@ -49,7 +49,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "2.2.3",
+    "@cloudflare/vite-plugin": "1.72.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
