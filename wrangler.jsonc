@@ -6,7 +6,7 @@
     "nodejs_compat",
     "nodejs_compat_populate_process_env"
   ],
-  "main": "@tanstack/react-start/server-entry",
+  "main": "./src/server.ts",
   "observability": {
     "enabled": true
   }
