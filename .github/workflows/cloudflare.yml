@@ -12,6 +12,7 @@ permissions:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: production-core
 
     steps:
       - name: Baixar repositorio
@@ -28,9 +29,76 @@ jobs:
       - name: Instalar dependencias
         run: npm install
 
-      - name: Build Cloudflare
+      - name: Recuperar Configs legiveis do Vercel
         env:
-          VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          node <<'NODE'
+          const fs = require("node:fs");
+          const project = "grokhikari";
+          const teamSlug = "pererinhapoo-2486";
+          const required = [
+            "BETTER_AUTH_URL",
+            "VITE_AUTH_ENABLED",
+            "VITE_KLIPY_API_KEY",
+            "VITE_SENTRY_DSN",
+            "VITE_TURNSTILE_SITE_KEY"
+          ];
+          const headers = { Authorization: `Bearer ${process.env.VERCEL_TOKEN}` };
+
+          async function main() {
+            if (!process.env.VERCEL_TOKEN) throw new Error("VERCEL_TOKEN não configurado no ambiente production-core.");
+            const url = new URL(`https://api.vercel.com/v10/projects/${encodeURIComponent(project)}/env`);
+            url.searchParams.set("slug", teamSlug);
+            const response = await fetch(url, { headers });
+            const body = await response.text();
+            if (!response.ok) throw new Error(`Falha ao consultar Vercel API (${response.status}): ${body.slice(0, 300)}`);
+            const parsed = JSON.parse(body);
+            const rows = Array.isArray(parsed) ? parsed : parsed.envs;
+            if (!Array.isArray(rows)) throw new Error("Resposta inesperada da lista de variáveis do Vercel.");
+
+            const production = rows.filter(v =>
+              v && v.system !== true && v.system !== "true" &&
+              Array.isArray(v.target) && v.target.includes("production") && !v.gitBranch
+            );
+            const values = {};
+            for (const item of production) {
+              if (required.includes(item.key) && item.visibility === "config" &&
+                  typeof item.value === "string" && item.value.length > 0) {
+                values[item.key] = item.value;
+              }
+            }
+            const missing = required.filter(name => !values[name]);
+            if (missing.length) throw new Error("Configs legíveis ausentes no Vercel Production: " + missing.join(", ") + ". Nada foi enviado ao Cloudflare.");
+
+            // Only BETTER_AUTH_URL is a Worker runtime variable. The VITE_* values
+            // are build-time inputs and are inlined by Vite into the browser bundle.
+            fs.writeFileSync("/tmp/hikari-vercel-runtime-config.json",
+              JSON.stringify({ BETTER_AUTH_URL: values.BETTER_AUTH_URL }), { mode: 0o600 });
+
+            for (const name of required.filter(name => name.startsWith("VITE_"))) {
+              fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${values[name]}\n`);
+            }
+
+            console.log("Recovered 5 required Vercel Production Configs without printing values.");
+            console.log("Runtime config prepared: BETTER_AUTH_URL.");
+            console.log("Build-time configs prepared: " + required.filter(name => name.startsWith("VITE_")).join(", "));
+          }
+
+          main().catch(error => {
+            console.error(error.message);
+            process.exit(1);
+          });
+          NODE
+
+      - name: Registrar BETTER_AUTH_URL no Worker
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: secret bulk /tmp/hikari-vercel-runtime-config.json --name hikari
+
+      - name: Build Cloudflare
         run: npm run build:cloudflare
 
       - name: Deploy Cloudflare
