@@ -64,7 +64,7 @@ jobs:
             for (const item of production) {
               if (required.includes(item.key) && item.visibility === "config" &&
                   typeof item.value === "string" && item.value.length > 0) {
-                values[item.key] = item.value;
+                values[item.key] = item.value.trim();
               }
             }
             const missing = required.filter(name => !values[name]);
