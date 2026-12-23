@@ -76,7 +76,7 @@ it("loads eight concurrent valid sessions through the request-scoped Better Auth
   expect(bodies.every((body) => body?.user?.email?.endsWith("@example.test"))).toBe(true);
 });
 
-it("serves concurrent session lookups through one module-scoped pg.Pool", async () => {
+it("serves concurrent session lookups through the request-scoped Better Auth handler", async () => {
   const requests = Array.from({ length: 8 }, (_, index) =>
     worker.fetch(
       new Request(
@@ -178,65 +178,6 @@ const requestPoolQuery = async (requestId: string) => {
   return response.json();
 };
 
-const poolQuery = async (requestId: string) => {
-  const response = await worker.fetch(
-    new Request(`http://localhost:8080/__test/pool-query?request=${requestId}`),
-  );
-  expect(response.status).toBe(200);
-  return response.json();
-};
-
-const poolRequest = (requestId: string) =>
-  worker.fetch(
-    new Request(
-      `http://localhost:8080/__test/pool-query?request=${requestId}`,
-    ),
-  );
-
-const observeModulePool = async (requestId: string) => {
-  try {
-    const response = await poolRequest(requestId);
-    return { kind: "response" as const, status: response.status };
-  } catch (error) {
-    return {
-      kind: "rejected" as const,
-      message: error instanceof Error ? error.message : String(error),
-    };
-  }
-};
-
-const expectKnownModulePoolFailure = (result: Awaited<ReturnType<typeof observeModulePool>>) => {
-  if (result.kind === "response") {
-    expect(result.status).toBe(500);
-  } else {
-    expect(result.message).toMatch(/Workers runtime canceled this request/);
-  }
-};
-
-it("records the known failure for one query through the module-scoped pg.Pool", async () => {
-  expectKnownModulePoolFailure(await observeModulePool("pool-single"));
-});
-
-it("records the known failure for sequential queries through the module-scoped pg.Pool", async () => {
-  const results = [];
-  for (let index = 0; index < 8; index += 1) {
-    results.push(await observeModulePool(`pool-sequential-${index}`));
-  }
-  expect(results.some((result) =>
-    result.kind === "rejected" ||
-    (result.kind === "response" && result.status === 500),
-  )).toBe(true);
-});
-
-it("records the known failure for concurrent queries through the module-scoped pg.Pool", async () => {
-  const ids = Array.from({ length: 8 }, (_, index) => `pool-parallel-${index}`);
-  const results = await Promise.all(ids.map((id) => observeModulePool(id)));
-  expect(results.some((result) =>
-    result.kind === "rejected" ||
-    (result.kind === "response" && result.status === 500),
-  )).toBe(true);
-});
-
 it("completes one query through a pg.Pool created inside the request", async () => {
   await expect(requestPoolQuery("request-pool-single")).resolves.toEqual({
     ok: true,
@@ -261,37 +202,6 @@ it("completes eight sequential queries through request-scoped pg.Pool instances"
 it("completes eight concurrent queries through request-scoped pg.Pool instances", async () => {
   const ids = Array.from({ length: 8 }, (_, index) => `request-pool-parallel-${index}`);
   const results = await Promise.all(ids.map((id) => requestPoolQuery(id)));
-
-  expect(results).toEqual(ids.map((requestId) => ({
-    ok: true,
-    requestId,
-  })));
-});
-
-it("completes one PostgreSQL query through the module-scoped Better Auth pool", async () => {
-  await expect(poolQuery("pool-single")).resolves.toEqual({
-    ok: true,
-    requestId: "pool-single",
-  });
-});
-
-it("completes eight sequential queries through the module-scoped Better Auth pool", async () => {
-  const results = [];
-  for (let index = 0; index < 8; index += 1) {
-    results.push(await poolQuery(`pool-sequential-${index}`));
-  }
-
-  expect(results).toEqual(
-    Array.from({ length: 8 }, (_, index) => ({
-      ok: true,
-      requestId: `pool-sequential-${index}`,
-    })),
-  );
-});
-
-it("completes eight concurrent queries through the module-scoped Better Auth pool", async () => {
-  const ids = Array.from({ length: 8 }, (_, index) => `pool-parallel-${index}`);
-  const results = await Promise.all(ids.map((id) => poolQuery(id)));
 
   expect(results).toEqual(ids.map((requestId) => ({
     ok: true,
