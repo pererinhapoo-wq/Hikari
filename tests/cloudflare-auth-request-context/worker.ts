@@ -69,6 +69,40 @@ export default {
       }
     }
 
+    if (url.pathname === "/__test/request-pool-query") {
+      const requestId = url.searchParams.get("request") ?? "missing";
+      const requestPool = new Pool({
+        connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
+        max: 1,
+        connectionTimeoutMillis: 5000,
+        idleTimeoutMillis: 30000,
+      });
+      requestPool.on("error", (error) => {
+        console.warn("[test request pool] idle client error:", error.message);
+      });
+
+      try {
+        const result = await requestPool.query(
+          "SELECT $1::text AS request_id",
+          [requestId],
+        );
+        return Response.json({
+          ok: true,
+          requestId: result.rows[0]?.request_id ?? null,
+        });
+      } catch (error) {
+        return Response.json(
+          {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          { status: 500 },
+        );
+      } finally {
+        await requestPool.end();
+      }
+    }
+
     if (url.pathname === "/__test/db-query") {
       try {
         const requestId = url.searchParams.get("request") ?? "missing";
