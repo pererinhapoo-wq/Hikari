@@ -26,35 +26,44 @@ jobs:
         run: npm run build:cloudflare
       - name: Validate generated Worker package (dry run only)
         run: npx wrangler deploy --dry-run
-      - name: Smoke test Worker runtime locally (no deployment)
+      - name: Smoke test Worker static asset and SSR handler locally (no deployment)
         shell: bash
         run: |
           set -euo pipefail
-          npx wrangler dev --local --ip 127.0.0.1 --port 8787 > /tmp/hikari-wrangler.log 2>&1 &
+          npx wrangler dev --local --ip 127.0.0.1 --port 8787 --var HIKARI_RECOVERY_PROBE:hikari-cloudflare-runtime-ok > /tmp/hikari-wrangler.log 2>&1 &
           WRANGLER_PID=$!
           trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
 
-          STATUS=""
-          for attempt in $(seq 1 30); do
-            STATUS="$(curl --silent --show-error --output /tmp/hikari-worker-response.svg --write-out '%{http_code}' http://127.0.0.1:8787/favicon.svg || true)"
-            if [[ "$STATUS" =~ ^2[0-9][0-9]$ ]]; then
-              echo "Worker serviu um asset estático com HTTP $STATUS."
-              exit 0
-            fi
-            if [[ "$STATUS" =~ ^[45][0-9][0-9]$ ]]; then
-              echo "Worker respondeu com HTTP $STATUS."
-              echo "--- Corpo da resposta (até 12 KB) ---"
-              head -c 12000 /tmp/hikari-worker-response.svg || true
-              echo
-              sleep 2
-              echo "--- Log completo do Wrangler ---"
-              cat /tmp/hikari-wrangler.log
-              exit 1
-            fi
-            sleep 1
-          done
+          wait_for_http() {
+            local url="$1"
+            local output="$2"
+            local status=""
+            for attempt in $(seq 1 30); do
+              status="$(curl --silent --output "$output" --write-out '%{http_code}' "$url" || true)"
+              if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
+                echo "$status"
+                return 0
+              fi
+              if [[ "$status" =~ ^[45][0-9][0-9]$ ]]; then
+                echo "HTTP $status em $url"
+                head -c 12000 "$output" || true
+                echo
+                cat /tmp/hikari-wrangler.log
+                return 1
+              fi
+              sleep 1
+            done
+            echo "Timeout aguardando $url (último HTTP: ${status:-sem resposta})."
+            cat /tmp/hikari-wrangler.log
+            return 1
+          }
 
-          echo "Worker não ficou pronto dentro de 30 segundos (último HTTP: ${STATUS:-sem resposta})."
-          echo "--- Log completo do Wrangler ---"
-          cat /tmp/hikari-wrangler.log
-          exit 1
+          ASSET_STATUS="$(wait_for_http http://127.0.0.1:8787/favicon.svg /tmp/hikari-worker-asset.svg)"
+          echo "Worker serviu asset estático com HTTP $ASSET_STATUS."
+
+          SSR_STATUS="$(wait_for_http http://127.0.0.1:8787/api/recovery/runtime-check /tmp/hikari-worker-ssr.json)"
+          echo "Worker executou handler SSR com HTTP $SSR_STATUS."
+          cat /tmp/hikari-worker-ssr.json
+          grep -q '"ok":true' /tmp/hikari-worker-ssr.json
+          grep -q '"envVisible":true' /tmp/hikari-worker-ssr.json
+          echo "SSR e leitura de variável de ambiente confirmados."
