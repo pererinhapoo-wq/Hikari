@@ -7,6 +7,7 @@ on:
     paths:
       - "src/lib/auth/server.ts"
       - "src/lib/auth/database.server.ts"
+      - "src/lib/auth/request-auth-scope.server.ts"
       - "src/routes/api/auth/$.ts"
       - "tests/cloudflare-auth-request-context/**"
       - "vitest.cloudflare-auth.config.ts"
