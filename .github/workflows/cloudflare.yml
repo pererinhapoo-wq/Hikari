@@ -85,9 +85,9 @@ jobs:
                   throw new Error("VITE_AUTH_ENABLED não contém um booleano válido (true/false); abortando.");
                 }
               } else if (/[\r\n]/.test(value)) {
-                throw new Error(\`Config \${name} contém quebra de linha interna; abortando.\`);
+                throw new Error(`Config ${name} contém quebra de linha interna; abortando.`);
               }
-              fs.appendFileSync(process.env.GITHUB_ENV, \`\${name}=\${value}\n\`);
+              fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${value}\n`);
             }
 
             console.log("Recovered 4 required Vercel Production Configs without printing values.");
