@@ -11,6 +11,15 @@ function safeErrorCode(error: unknown): string {
   return "unknown";
 }
 
+function safeErrorDetail(error: unknown): string | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const message = error.message.slice(0, 240);
+  // Only expose generic quota/resource status text, never connection details.
+  return /quota|exceed|suspend|resource|compute/i.test(message)
+    ? message.replace(/postgres(?:ql)?:\\/\\/[^\\s]+/gi, "[connection redacted]")
+    : undefined;
+}
+
 // Temporary TanStack Start recovery probe. Runs read-only SELECT 1 checks; never returns
 // connection strings, tokens, or raw database error messages.
 export const Route = createFileRoute("/api-recovery-dependencies-check")({
@@ -25,7 +34,7 @@ export const Route = createFileRoute("/api-recovery-dependencies-check")({
           const rows = await sql.query<{ ok: number }>("SELECT 1 AS ok");
           checks.core = { ok: Number(rows[0]?.ok) === 1 };
         } catch (error) {
-          checks.core = { ok: false, code: safeErrorCode(error) };
+          checks.core = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
         }
 
         try {
@@ -35,7 +44,7 @@ export const Route = createFileRoute("/api-recovery-dependencies-check")({
           const firstRow = result.rows?.[0] as { ok?: unknown } | undefined;
           checks.core2 = { ok: Number(firstRow?.ok) === 1 };
         } catch (error) {
-          checks.core2 = { ok: false, code: safeErrorCode(error) };
+          checks.core2 = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
         }
 
         const ok = Object.values(checks).every((check) => check.ok);
