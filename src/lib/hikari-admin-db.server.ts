@@ -55,8 +55,6 @@ export function isHikariAdminDbActive(
 type AdminDatabaseGlobal = typeof globalThis & {
   __hikariAdminPool__?: import("pg").Pool;
   __hikariAdminPoolUrl__?: string;
-  __hikariAdminPoolPromise__?: Promise<import("pg").Pool>;
-  __hikariAdminPoolPromiseUrl__?: string;
   __hikariAdminSql__?: Sql;
 };
 
@@ -91,53 +89,45 @@ async function getPool(): Promise<import("pg").Pool> {
   ) {
     return globalRef.__hikariAdminPool__;
   }
+
+  const { Pool, types } = await import("pg");
+  // A concurrent request may have finished initialization during import().
   if (
-    globalRef.__hikariAdminPoolPromise__ &&
-    globalRef.__hikariAdminPoolPromiseUrl__ === connectionString
+    globalRef.__hikariAdminPool__ &&
+    globalRef.__hikariAdminPoolUrl__ === connectionString
   ) {
-    return globalRef.__hikariAdminPoolPromise__;
+    return globalRef.__hikariAdminPool__;
   }
 
-  globalRef.__hikariAdminPoolUrl__ = connectionString;
-  globalRef.__hikariAdminPoolPromiseUrl__ = connectionString;
-  globalRef.__hikariAdminPoolPromise__ = (async () => {
-    const { Pool, types } = await import("pg");
-    const pool = new Pool({
-      connectionString,
-      max: 2,
-      connectionTimeoutMillis: 5000,
-      idleTimeoutMillis: 30000,
-      types: {
-        getTypeParser(oid, format) {
-          if (oid === 20) return Number;
-          if (oid === 1082 || oid === 1186) return (value: string) => value;
-          return types.getTypeParser(oid, format);
-        },
+  const pool = new Pool({
+    connectionString,
+    max: 2,
+    connectionTimeoutMillis: 5000,
+    idleTimeoutMillis: 30000,
+    types: {
+      getTypeParser(oid, format) {
+        if (oid === 20) return Number;
+        if (oid === 1082 || oid === 1186) return (value: string) => value;
+        return types.getTypeParser(oid, format);
       },
-    });
-    pool.on("error", (err) => {
-      console.warn(
-        "[hikari-admin-db] Erro inesperado em cliente ocioso do pool:",
-        err?.message || err,
-      );
-    });
-    globalRef.__hikariAdminPool__ = pool;
-    globalRef.__hikariAdminSql__ = toSql(async <T>(
-      text: string,
-      params: unknown[],
-    ) => {
-      const result = await pool.query(text, params);
-      return result.rows as T[];
-    });
-    return pool;
-  })().catch((err) => {
-    globalRef.__hikariAdminPoolPromise__ = undefined;
-    globalRef.__hikariAdminPoolPromiseUrl__ = undefined;
-    globalRef.__hikariAdminPoolUrl__ = undefined;
-    globalRef.__hikariAdminSql__ = undefined;
-    throw err;
+    },
   });
-  return globalRef.__hikariAdminPoolPromise__;
+  pool.on("error", (err) => {
+    console.warn(
+      "[hikari-admin-db] Erro inesperado em cliente ocioso do pool:",
+      err?.message || err,
+    );
+  });
+  globalRef.__hikariAdminPool__ = pool;
+  globalRef.__hikariAdminPoolUrl__ = connectionString;
+  globalRef.__hikariAdminSql__ = toSql(async <T>(
+    text: string,
+    params: unknown[],
+  ) => {
+    const result = await pool.query(text, params);
+    return result.rows as T[];
+  });
+  return pool;
 }
 
 export async function getHikariAdminSql(): Promise<Sql> {
