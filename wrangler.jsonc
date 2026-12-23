@@ -3,7 +3,8 @@
   "name": "hikari",
   "compatibility_date": "2026-09-20",
   "compatibility_flags": [
-    "nodejs_compat"
+    "nodejs_compat",
+    "nodejs_compat_populate_process_env"
   ],
   "main": "@tanstack/react-start/server-entry",
   "observability": {
