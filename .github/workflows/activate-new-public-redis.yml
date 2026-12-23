@@ -36,6 +36,22 @@ jobs:
           console.log("Prepared exactly 2 PUBLIC Redis runtime secrets.");
           NODE
 
+      - name: Ping the new Upstash Redis
+        env:
+          NEW_REDIS_URL: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_NEW }}
+          NEW_REDIS_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW }}
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const response = await fetch(process.env.NEW_REDIS_URL.replace(/\/$/, "") + "/ping", {
+            headers: { Authorization: "Bearer " + process.env.NEW_REDIS_TOKEN }
+          });
+          if (!response.ok) throw new Error("Upstash PING returned HTTP " + response.status);
+          const body = await response.json();
+          if (body.result !== "PONG") throw new Error("Unexpected Upstash PING response");
+          console.log("New PUBLIC Redis PING: PONG");
+          NODE
+
       - name: Upload only PUBLIC Redis credentials
         uses: cloudflare/wrangler-action@v4
         with:
