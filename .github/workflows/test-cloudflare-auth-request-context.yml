@@ -79,6 +79,9 @@ jobs:
           }
           NODE
 
+      - name: Type-check session reader changes
+        run: npx tsc --noEmit
+
       - name: Install test-only tooling without changing lockfiles
         run: npm install --no-save --package-lock=true vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
 
