@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createHash, randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
@@ -1038,7 +1039,6 @@ export interface RefreshHomeTrendingCommentSignalsResult {
   recentAnimeIds: string[];
 }
 
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 
 const ramTrendingPayloadBySource = new Map<
   CatalogReadSource,
