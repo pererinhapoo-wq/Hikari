@@ -264,8 +264,11 @@ export async function handleAuthPostRequest(
   return response;
 }
 
-export async function handleAuthGetRequest(request: Request): Promise<Response> {
-  const response = await dispatchAuthRequest(request);
+export async function handleAuthGetRequest(
+  request: Request,
+  deps?: { handler?: (req: Request) => Promise<Response> },
+): Promise<Response> {
+  const response = await (deps?.handler ?? dispatchAuthRequest)(request);
   const pathname = new URL(request.url).pathname;
   if (
     response.status < 400 &&
