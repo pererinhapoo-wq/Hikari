@@ -38,7 +38,6 @@ jobs:
           const project = "grokhikari";
           const teamSlug = "pererinhapoo-2486";
           const required = [
-            "BETTER_AUTH_URL",
             "VITE_AUTH_ENABLED",
             "VITE_KLIPY_API_KEY",
             "VITE_SENTRY_DSN",
@@ -71,18 +70,21 @@ jobs:
             const missing = required.filter(name => !values[name]);
             if (missing.length) throw new Error("Configs legíveis ausentes no Vercel Production: " + missing.join(", ") + ". Nada foi enviado ao Cloudflare.");
 
-            // Only BETTER_AUTH_URL is a Worker runtime variable. The VITE_* values
-            // are build-time inputs and are inlined by Vite into the browser bundle.
+            // BETTER_AUTH_URL is the public production origin, not a value to
+            // retrieve from Vercel: the Vercel API returned an opaque encrypted
+            // payload for that key. Keep the canonical HIKARI origin explicit.
             fs.writeFileSync("/tmp/hikari-vercel-runtime-config.json",
-              JSON.stringify({ BETTER_AUTH_URL: values.BETTER_AUTH_URL }), { mode: 0o600 });
+              JSON.stringify({ BETTER_AUTH_URL: "https://hikaritv.cc.cd" }), { mode: 0o600 });
 
-            for (const name of required.filter(name => name.startsWith("VITE_"))) {
-              fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${values[name]}\n`);
+            for (const name of required) {
+              const value = values[name];
+              if (/[\\r\\n]/.test(value)) throw new Error(`Config ${name} contém quebra de linha; abortando.`);
+              fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${value}\n`);
             }
 
-            console.log("Recovered 5 required Vercel Production Configs without printing values.");
-            console.log("Runtime config prepared: BETTER_AUTH_URL.");
-            console.log("Build-time configs prepared: " + required.filter(name => name.startsWith("VITE_")).join(", "));
+            console.log("Recovered 4 required Vercel Production Configs without printing values.");
+            console.log("Runtime config prepared: BETTER_AUTH_URL=https://hikaritv.cc.cd.");
+            console.log("Build-time configs prepared: " + required.join(", "));
           }
 
           main().catch(error => {
