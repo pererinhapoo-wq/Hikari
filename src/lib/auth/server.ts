@@ -266,7 +266,8 @@ const turnstilePlugin = resolveTurnstilePlugin({
     : undefined,
 });
 
-export const auth = betterAuth({
+export function createAuth(databaseOverride = database) {
+  return betterAuth({
   baseURL,
 
   // Deployed apps inject BETTER_AUTH_SECRET.
@@ -274,7 +275,7 @@ export const auth = betterAuth({
   // Preview with auth enabled uses the process-stable random secret.
   secret: betterAuthSecret ?? previewAuthSecret(),
 
-  database,
+  database: databaseOverride,
 
   databaseHooks: {
     user: {
@@ -407,7 +408,10 @@ export const auth = betterAuth({
     // last so it runs after every other plugin's hooks.
     tanstackStartCookies(),
   ],
-});
+  });
+}
+
+export const auth = createAuth();
 
 export function readSessionToken(): string | null {
   return getCookie(SESSION_TOKEN_COOKIE) ?? null;
