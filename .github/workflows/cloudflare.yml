@@ -38,7 +38,6 @@ jobs:
           const project = "grokhikari";
           const teamSlug = "pererinhapoo-2486";
           const required = [
-            "VITE_AUTH_ENABLED",
             "VITE_KLIPY_API_KEY",
             "VITE_SENTRY_DSN",
             "VITE_TURNSTILE_SITE_KEY"
@@ -78,21 +77,19 @@ jobs:
 
             for (const name of required) {
               let value = values[name];
-              if (name === "VITE_AUTH_ENABLED") {
-                // Boolean flag: remove whitespace anywhere, then validate strictly.
-                value = value.replace(/\s+/g, "").toLowerCase();
-                if (!["true", "false"].includes(value)) {
-                  throw new Error("VITE_AUTH_ENABLED não contém um booleano válido (true/false); abortando.");
-                }
-              } else if (/[\r\n]/.test(value)) {
+              if (/[\r\n]/.test(value)) {
                 throw new Error(`Config ${name} contém quebra de linha interna; abortando.`);
               }
               fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${value}\n`);
             }
 
-            console.log("Recovered 4 required Vercel Production Configs without printing values.");
+            // Production authentication is enabled by design; do not rely on
+            // Vercel's API representation for this build-time boolean.
+            fs.appendFileSync(process.env.GITHUB_ENV, "VITE_AUTH_ENABLED=true\n");
+
+            console.log("Recovered 3 required Vercel Production Configs without printing values.");
             console.log("Runtime config prepared: BETTER_AUTH_URL=https://hikaritv.cc.cd.");
-            console.log("Build-time configs prepared: " + required.join(", "));
+            console.log("Build-time configs prepared: " + [...required, "VITE_AUTH_ENABLED"].join(", "));
           }
 
           main().catch(error => {
