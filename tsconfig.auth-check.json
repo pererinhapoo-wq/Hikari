@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "include": [
+    "src/routeTree.gen.ts",
     "src/lib/auth/request-auth.server.ts",
     "src/lib/auth/verify.server.ts",
     "src/lib/auth/admin-guard.ts",
