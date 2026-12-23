@@ -205,12 +205,14 @@ export class CalendarRecurrenceError extends Error {
   }
 }
 
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
+
 const LOCAL_TODAY_CACHE_TTL_MS = 60 * 1000;
 const LOCAL_WEEKLY_CACHE_TTL_MS = 60 * 1000;
 const localTodayCache = new Map<string, { at: number; data: SlimAnime[]; visEpoch: number }>();
 const localWeeklyCache = new Map<string, { at: number; data: WeeklyScheduleItem[]; visEpoch: number }>();
-const localTodayInFlight = new Map<string, Promise<SlimAnime[]>>();
-const localWeeklyInFlight = new Map<string, Promise<WeeklyScheduleItem[]>>();
+const localTodayInFlight = new RequestScopedPromiseCache<SlimAnime[]>();
+const localWeeklyInFlight = new RequestScopedPromiseCache<WeeklyScheduleItem[]>();
 let localTodayCacheEpoch = 0;
 
 export function invalidateLocalCalendarCaches(): void {
