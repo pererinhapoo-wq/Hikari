@@ -1,6 +1,9 @@
 name: HIKARI CORE 2 - Verificação
 
 on:
+  push:
+    branches:
+      - fix/core2-migrations-root-validation
   workflow_dispatch:
     inputs:
       mode:
