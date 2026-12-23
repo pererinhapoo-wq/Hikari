@@ -170,25 +170,38 @@ it("completes eight concurrent PostgreSQL requests with separate pg.Client insta
   })));
 });
 
-const poolQuery = async (requestId: string) => {
-  const response = await worker.fetch(
+const poolRequest = (requestId: string) =>
+  worker.fetch(
     new Request(
       `http://localhost:8080/__test/pool-query?request=${requestId}`,
     ),
   );
-  expect(response.status).toBe(200);
-  return response.json();
-};
 
-const requestPoolQuery = async (requestId: string) => {
-  const response = await worker.fetch(
-    new Request(
-      `http://localhost:8080/__test/request-pool-query?request=${requestId}`,
-    ),
+it("reproduces Worker cancellation for one query through the module-scoped pg.Pool", async () => {
+  await expect(poolRequest("pool-single")).rejects.toThrow(
+    /Workers runtime canceled this request/,
   );
-  expect(response.status).toBe(200);
-  return response.json();
-};
+});
+
+it("reproduces Worker cancellation for sequential queries through the module-scoped pg.Pool", async () => {
+  await expect(poolRequest("pool-sequential-0")).rejects.toThrow(
+    /Workers runtime canceled this request/,
+  );
+});
+
+it("returns an error response for concurrent queries through the module-scoped pg.Pool", async () => {
+  const ids = Array.from({ length: 8 }, (_, index) => `pool-parallel-${index}`);
+  const responses = await Promise.all(ids.map((id) => poolRequest(id)));
+
+  expect(responses.some((response) => response.status === 500)).toBe(true);
+
+  const failed = responses.find((response) => response.status === 500);
+  expect(failed).toBeDefined();
+  await expect(failed!.json()).resolves.toMatchObject({
+    ok: false,
+    error: expect.any(String),
+  });
+});
 
 it("completes one query through a pg.Pool created inside the request", async () => {
   await expect(requestPoolQuery("request-pool-single")).resolves.toEqual({
