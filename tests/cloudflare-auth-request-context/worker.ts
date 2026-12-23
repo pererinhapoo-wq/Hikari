@@ -4,6 +4,7 @@ import { getMigrations } from "better-auth/db/migration";
 import type { BetterAuthPlugin } from "better-auth";
 import { Client, Pool } from "pg";
 import { createAuth } from "../../src/lib/auth/server";
+import { handleAuthGetRequest } from "../../src/routes/api/auth/$";
 
 const testBindings = env as unknown as {
   HIKARI_AUTH_TEST_DB: {
@@ -56,6 +57,16 @@ const testAuth = createAuth(testPool, [validSessionProbePlugin]);
 export default {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/__test/route-get-session") {
+      const headers = new Headers();
+      const cookie = request.headers.get("cookie");
+      if (cookie) headers.set("cookie", cookie);
+
+      return handleAuthGetRequest(
+        new Request("https://hikari.test/api/auth/get-session", { headers }),
+      );
+    }
 
     if (url.pathname === "/__test/migrate") {
       try {
