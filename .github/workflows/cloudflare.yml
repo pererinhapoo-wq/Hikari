@@ -77,9 +77,17 @@ jobs:
               JSON.stringify({ BETTER_AUTH_URL: "https://hikaritv.cc.cd" }), { mode: 0o600 });
 
             for (const name of required) {
-              const value = values[name];
-              if (/[\\r\\n]/.test(value)) throw new Error(`Config ${name} contém quebra de linha; abortando.`);
-              fs.appendFileSync(process.env.GITHUB_ENV, `${name}=${value}\n`);
+              let value = values[name];
+              if (name === "VITE_AUTH_ENABLED") {
+                // Boolean flag: remove whitespace anywhere, then validate strictly.
+                value = value.replace(/\s+/g, "").toLowerCase();
+                if (!["true", "false"].includes(value)) {
+                  throw new Error("VITE_AUTH_ENABLED não contém um booleano válido (true/false); abortando.");
+                }
+              } else if (/[\r\n]/.test(value)) {
+                throw new Error(\`Config \${name} contém quebra de linha interna; abortando.\`);
+              }
+              fs.appendFileSync(process.env.GITHUB_ENV, \`\${name}=\${value}\n\`);
             }
 
             console.log("Recovered 4 required Vercel Production Configs without printing values.");
