@@ -2745,7 +2745,6 @@ export async function getHomeTrendingPayloadWithDeps(
       let badgesLookup: AnimeRecentBadgesLookup;
       let audienceSignals: TrendingUserAnimeSignalRow[];
       let hasDegradedNeonSignals = false;
-      let usedTursoSchemaFallback = false;
 
       try {
         if (isDefaultRuntimeDeps && activeSource === "turso") {
@@ -2795,19 +2794,11 @@ export async function getHomeTrendingPayloadWithDeps(
             if (!isTursoSchemaNotReadyError(tursoErr)) {
               throw tursoErr;
             }
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_trending", tursoErr);
+            console.warn(
+              "[home-trending] Esquema Turso indisponível; fallback para Neon Core desativado:",
+              tursoErr instanceof Error ? tursoErr.message : tursoErr,
+            );
             throw tursoErr;
-            catalogRows =
-              deps.queryCatalog === defaultHomeTrendingDeps.queryCatalog
-                ? await queryTrendingCatalogCandidatesFromNeon(
-                    options?.neonSqlOverride,
-                    {
-                      redisOverride: options?.redisOverride,
-                      recentCommentAnimeIds: commentRes.recentAnimeIds,
-                    },
-                  )
-                : await deps.queryCatalog();
           }
         } else if (isDefaultRuntimeDeps) {
           const commentRes = await getTrendingCommentSignalsFromCache({
@@ -2865,9 +2856,7 @@ export async function getHomeTrendingPayloadWithDeps(
         emitCacheDiagnostic({
           domain: "home_trending",
           event:
-            activeSource === "turso" && !usedTursoSchemaFallback
-              ? "turso_query"
-              : "neon_query",
+            activeSource === "turso" ? "turso_query" : "neon_query",
           count: catalogRows.length,
           durationMs: performance.now() - dbStart,
         });
@@ -2899,7 +2888,6 @@ export async function getHomeTrendingPayloadWithDeps(
         };
         if (
           !hasDegradedNeonSignals &&
-          !usedTursoSchemaFallback &&
           requestEpoch === trendingEpoch &&
           visEpochBeforeRead === getSharedPublicVisibilityEpoch()
         ) {
@@ -2921,7 +2909,6 @@ export async function getHomeTrendingPayloadWithDeps(
 
       if (
         !hasDegradedNeonSignals &&
-        !usedTursoSchemaFallback &&
         requestEpoch === trendingEpoch &&
         visEpochBeforeRead === getSharedPublicVisibilityEpoch()
       ) {
