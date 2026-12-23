@@ -1,5 +1,6 @@
 import { exports } from "cloudflare:workers";
 import { beforeAll, expect, it } from "vitest";
+import { handleAuthGetRequest } from "../../src/routes/api/auth/$";
 
 type TestWorker = {
   fetch(request: Request): Promise<Response>;
@@ -210,8 +211,29 @@ it("completes eight concurrent queries through request-scoped pg.Pool instances"
 });
 
 
-const simulateOAuthCallback = () =>
-  worker.fetch(new Request("http://localhost:8080/__test/oauth-callback"));
+const simulateOAuthCallback = async () => {
+  const callbackRequest = new Request(
+    "https://hikari.test/api/auth/oauth2/callback/grok-google",
+  );
+
+  return handleAuthGetRequest(callbackRequest, {
+    handler: async () => {
+      const databaseResponse = await requestPoolQuery("oauth-callback");
+      expect(databaseResponse).toMatchObject({
+        ok: true,
+        requestId: "oauth-callback",
+      });
+
+      return new Response(null, {
+        status: 302,
+        headers: [
+          ["Location", "https://hikari.test/"],
+          ["Set-Cookie", "__Host-grok-auth.session_token=simulated-oauth-session; Path=/; Secure; HttpOnly; SameSite=Lax"],
+        ],
+      });
+    },
+  });
+};
 
 it("preserves OAuth callback redirect and session cookies after request pool closure", async () => {
   const response = await simulateOAuthCallback();
