@@ -284,7 +284,7 @@ export async function validateOfficialMigrationRoot(repoRootPath, migrationsDirP
     );
   }
 
-  const expectedMigrationsDir = resolve(canonicalRepoRoot, "migrations");
+  const expectedMigrationsDir = resolve(canonicalRepoRoot, CORE2_MIGRATIONS_DIR);
   if (canonicalMigrationsDir !== expectedMigrationsDir) {
     throw new Core2BootstrapError(
       "O diretório migrations não corresponde ao diretório oficial do repositório.",
