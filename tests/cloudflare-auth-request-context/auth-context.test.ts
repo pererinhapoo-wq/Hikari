@@ -51,7 +51,7 @@ const getSessionWithCookie = (cookie: string) =>
     }),
   );
 
-it("loads a valid session through the module-scoped Better Auth pg.Pool", async () => {
+it("loads a valid session through the request-scoped Better Auth handler", async () => {
   const cookie = await createValidSessionCookie();
   const response = await getSessionWithCookie(cookie);
 
@@ -62,7 +62,7 @@ it("loads a valid session through the module-scoped Better Auth pg.Pool", async 
   expect(body.session.userId).toBe(body.user.id);
 });
 
-it("loads eight concurrent valid sessions through the module-scoped Better Auth pg.Pool", async () => {
+it("loads eight concurrent valid sessions through the request-scoped Better Auth handler", async () => {
   const cookie = await createValidSessionCookie();
   const responses = await Promise.all(
     Array.from({ length: 8 }, () => getSessionWithCookie(cookie)),
@@ -101,6 +101,39 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
     responses.map((response) => response.json()),
   );
   expect(bodies).toEqual(Array.from({ length: 8 }, () => null));
+});
+
+
+const getSessionThroughTanStackRoute = (cookie: string) =>
+  worker.fetch(
+    new Request("http://localhost:8080/__test/route-get-session", {
+      headers: { cookie },
+    }),
+  );
+
+it("loads a valid session through the TanStack Start auth GET handler", async () => {
+  const cookie = await createValidSessionCookie();
+  const response = await getSessionThroughTanStackRoute(cookie);
+
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body).not.toBeNull();
+  expect(body.user.email).toMatch(/^auth-context-.*@example[.]test$/);
+  expect(body.session.userId).toBe(body.user.id);
+});
+
+it("loads eight concurrent valid sessions through the TanStack Start auth GET handler", async () => {
+  const cookie = await createValidSessionCookie();
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => getSessionThroughTanStackRoute(cookie)),
+  );
+
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 8 }, () => 200),
+  );
+
+  const bodies = await Promise.all(responses.map((response) => response.json()));
+  expect(bodies.every((body) => body?.user?.email?.endsWith("@example.test"))).toBe(true);
 });
 
 it("completes one PostgreSQL query with a per-request pg.Client", async () => {
