@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
@@ -100,7 +101,6 @@ interface HomeEpisodesCacheEntry {
 }
 
 const clientHomeEpisodesCache = new Map<string, HomeEpisodesCacheEntry>();
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 const clientHomeEpisodesInFlight = new RequestScopedPromiseCache<HomeEpisodesResult>();
 let homePublicEpisodesCacheEpoch = 0;
 
