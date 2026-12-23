@@ -208,3 +208,40 @@ it("completes eight concurrent queries through request-scoped pg.Pool instances"
     requestId,
   })));
 });
+
+
+const simulateOAuthCallback = () =>
+  worker.fetch(new Request("http://localhost:8080/__test/oauth-callback"));
+
+it("preserves OAuth callback redirect and session cookies after request pool closure", async () => {
+  const response = await simulateOAuthCallback();
+
+  expect(response.status).toBe(302);
+  expect(response.headers.get("location")).toBe("https://hikari.test/");
+  const cookies = response.headers.getSetCookie();
+  expect(cookies.some((cookie) =>
+    cookie.includes("__Host-grok-auth.session_token=simulated-oauth-session"),
+  )).toBe(true);
+  expect(cookies.some((cookie) =>
+    cookie.includes("__Host-grok-auth.signed_out=") ||
+    cookie.includes("signed_out="),
+  )).toBe(true);
+});
+
+it("preserves OAuth callback redirects and cookies for eight concurrent requests", async () => {
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => simulateOAuthCallback()),
+  );
+
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 8 }, () => 302),
+  );
+  expect(responses.every((response) =>
+    response.headers.get("location") === "https://hikari.test/",
+  )).toBe(true);
+  expect(responses.every((response) =>
+    response.headers.getSetCookie().some((cookie) =>
+      cookie.includes("__Host-grok-auth.session_token=simulated-oauth-session"),
+    ),
+  )).toBe(true);
+});
