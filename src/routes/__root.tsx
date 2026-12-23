@@ -69,13 +69,20 @@ export const Route = createRootRoute({
   shouldReload: false,
   loader: async () => {
     let rootSessionFailed = false;
-    const [sessionState, publicSettings] = await Promise.all([
+    const [sessionStateResult, publicSettings] = await Promise.all([
       fetchRootSessionState().catch(() => {
         rootSessionFailed = true;
         return { sessionUser: null, isSignedOut: false };
       }),
       getPublicSettings(),
     ]);
+
+    // Fail closed if the server function unexpectedly returns no payload.
+    // Keep the response private so an authenticated page is never shared-cacheable.
+    const sessionState =
+      sessionStateResult ?? { sessionUser: null, isSignedOut: false };
+    if (!sessionStateResult) rootSessionFailed = true;
+
     const { sessionUser, isSignedOut } = sessionState;
     if (typeof window === "undefined") {
       if (rootSessionFailed || sessionUser !== null || isSignedOut) {
