@@ -3,6 +3,7 @@ import { getSignedOutSetCookieHeader } from "@/lib/auth/auth-markers";
 import { GATE_SESSION_MARKER_COOKIE } from "@/lib/auth/gate-session-marker";
 import { auth, createAuth } from "@/lib/auth/server";
 import { createRequestAuthDatabase } from "@/lib/auth/database.server";
+import { withRequestAuthScope } from "@/lib/auth/request-auth-scope.server";
 import {
   clearAuthFailureSignal,
   evaluateAdaptiveGate,
@@ -21,15 +22,12 @@ import type { RedisEvalClient } from "@/lib/redis";
  * gets a fresh pool that is closed after Better Auth finishes the response.
  */
 async function dispatchAuthRequest(request: Request): Promise<Response> {
-  const scoped = createRequestAuthDatabase();
-  if (!scoped) return auth.handler(request);
-
-  try {
-    const requestAuth = createAuth(scoped.database);
-    return await requestAuth.handler(request);
-  } finally {
-    await scoped.close();
-  }
+  return withRequestAuthScope({
+    createDatabase: createRequestAuthDatabase,
+    createAuth,
+    fallbackAuth: auth,
+    run: (requestAuth) => requestAuth.handler(request),
+  });
 }
 
 function isHttpsRequest(request: Request): boolean {
