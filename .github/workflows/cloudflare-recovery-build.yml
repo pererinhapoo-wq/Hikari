@@ -1,0 +1,26 @@
+name: Hikari Cloudflare recovery build check
+
+on:
+  push:
+    branches:
+      - recovery/cloudflare-minimal-2026-12-23
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cloudflare-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout recovery branch
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build for Cloudflare (no deployment)
+        run: npm run build:cloudflare
