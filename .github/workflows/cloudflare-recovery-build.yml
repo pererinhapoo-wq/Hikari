@@ -35,7 +35,8 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
       - name: Verify custom Worker entrypoint
-        run: grep -q '"main": "./src/server.ts"' wrangler.jsonc
+        run: |
+          grep -q '"main": "./src/server.ts"' wrangler.jsonc
       - name: Build for Cloudflare (no deployment)
         run: npm run build:cloudflare
       - name: Validate generated Worker package (dry run only)
