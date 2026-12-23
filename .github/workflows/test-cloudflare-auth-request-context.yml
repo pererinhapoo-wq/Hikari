@@ -45,6 +45,27 @@ jobs:
       - name: Install repository dependencies
         run: npm ci
 
+      - name: Verify PostgreSQL connection outside Workers
+        run: |
+          node --input-type=module <<'NODE'
+          import { Pool } from "pg";
+
+          const pool = new Pool({
+            connectionString: "postgres://postgres:postgres@127.0.0.1:5432/hikari_auth_test",
+            max: 1,
+            connectionTimeoutMillis: 5000,
+          });
+
+          try {
+            const result = await pool.query(
+              "SELECT current_database() AS database, 1::int AS result"
+            );
+            console.log("PostgreSQL direct connection:", result.rows[0]);
+          } finally {
+            await pool.end();
+          }
+          NODE
+
       - name: Install test-only tooling without changing lockfiles
         run: npm install --no-save --package-lock=false vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
 
