@@ -53,6 +53,13 @@ export default {
         const client = new Client({
           connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
         });
+        let closeError: string | null = null;
+        const closeErrorObserved = new Promise<void>((resolve) => {
+          client.once("error", (error: Error) => {
+            closeError = error.message;
+            resolve();
+          });
+        });
 
         try {
           await client.connect();
@@ -60,13 +67,20 @@ export default {
             "SELECT pg_sleep(0.1), $1::text AS request_id",
             [requestId],
           );
+          await client.end();
+          await Promise.race([
+            closeErrorObserved,
+            new Promise<void>((resolve) => setTimeout(resolve, 50)),
+          ]);
 
           return Response.json({
             ok: true,
             requestId: result.rows[0]?.request_id ?? null,
+            closeError,
           });
-        } finally {
-          await client.end();
+        } catch (error) {
+          await client.end().catch(() => undefined);
+          throw error;
         }
       } catch (error) {
         return Response.json(
