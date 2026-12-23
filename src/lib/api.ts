@@ -1927,14 +1927,19 @@ export function triggerBackgroundRevalidation<T>(
   options?: WithCacheOptions<T>,
   staleData?: T,
 ): void {
-  if (inFlight.has(key)) {
+  // No servidor, uma Promise global pode atravessar o limite entre duas
+  // requisições HTTP no Cloudflare Worker. O singleflight global fica restrito
+  // ao navegador; cada requisição SSR executa seu próprio trabalho.
+  const canShareInFlight = typeof window !== "undefined";
+  if (canShareInFlight && inFlight.has(key)) {
     return;
   }
 
   const bgRef: { current?: Promise<T> } = {};
   const bgCtx: CacheFlightContext = {
     isCurrentFlight: () =>
-      bgRef.current !== undefined && inFlight.get(key) === bgRef.current,
+      bgRef.current !== undefined &&
+      (!canShareInFlight || inFlight.get(key) === bgRef.current),
   };
   const bgPromise = (async () => {
     try {
@@ -1964,14 +1969,16 @@ export function triggerBackgroundRevalidation<T>(
       );
       return staleData as T;
     } finally {
-      if (inFlight.get(key) === bgRef.current) {
+      if (canShareInFlight && inFlight.get(key) === bgRef.current) {
         inFlight.delete(key);
       }
     }
   })();
   bgRef.current = bgPromise;
 
-  inFlight.set(key, bgPromise);
+  if (canShareInFlight) {
+    inFlight.set(key, bgPromise);
+  }
 }
 
 export function fromCache<T>(
@@ -2034,10 +2041,10 @@ export async function withCache<T>(
     }
   }
 
-  const existingFlight =
-    inFlight.get(key) as
-      | Promise<T>
-      | undefined;
+  const canShareInFlight = typeof window !== "undefined";
+  const existingFlight = canShareInFlight
+    ? (inFlight.get(key) as Promise<T> | undefined)
+    : undefined;
 
   if (existingFlight) {
     return existingFlight;
@@ -2046,7 +2053,8 @@ export async function withCache<T>(
   const flightRef: { current?: Promise<T> } = {};
   const flightCtx: CacheFlightContext = {
     isCurrentFlight: () =>
-      flightRef.current !== undefined && inFlight.get(key) === flightRef.current,
+      flightRef.current !== undefined &&
+      (!canShareInFlight || inFlight.get(key) === flightRef.current),
   };
   const flightPromise = (async (): Promise<T> => {
     try {
@@ -2086,17 +2094,19 @@ export async function withCache<T>(
       }
       throw err;
     } finally {
-      if (inFlight.get(key) === flightRef.current) {
+      if (canShareInFlight && inFlight.get(key) === flightRef.current) {
         inFlight.delete(key);
       }
     }
   })();
   flightRef.current = flightPromise;
 
-  inFlight.set(
-    key,
-    flightPromise,
-  );
+  if (canShareInFlight) {
+    inFlight.set(
+      key,
+      flightPromise,
+    );
+  }
 
   return flightPromise;
 }
