@@ -110,6 +110,19 @@ jobs:
           npx wrangler dev --local --ip 127.0.0.1 --port 8788 > /tmp/hikari-real-db-wrangler.log 2>&1 &
           PROBE_PID=$!
 
+          READY_STATUS=""
+          for attempt in $(seq 1 30); do
+            READY_STATUS="$(curl --silent --output /tmp/hikari-real-db-ready.json --write-out '%{http_code}' http://127.0.0.1:8788/api-recovery-runtime-check || true)"
+            if [[ "$READY_STATUS" == "200" ]]; then break; fi
+            sleep 1
+          done
+          if [[ "$READY_STATUS" != "200" ]]; then
+            echo "Worker local não ficou pronto (HTTP ${READY_STATUS:-sem resposta})."
+            sleep 1
+            tail -n 100 /tmp/hikari-real-db-wrangler.log || true
+            exit 1
+          fi
+
           STATUS=""
           for attempt in $(seq 1 45); do
             STATUS="$(curl --silent --output /tmp/hikari-real-db-check.json --write-out '%{http_code}' http://127.0.0.1:8788/api-recovery-dependencies-check || true)"
@@ -122,6 +135,7 @@ jobs:
           if [[ "$STATUS" != "200" ]]; then
             echo "Teste de conexão falhou (HTTP ${STATUS:-sem resposta})."
             echo "Trecho do log local com valores de Secrets removidos:"
+            sleep 1
             node <<'NODE'
           const fs = require("node:fs");
           let log = fs.existsSync("/tmp/hikari-real-db-wrangler.log")
