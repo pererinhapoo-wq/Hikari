@@ -19,16 +19,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verificar arquivo news
-        run: |
-          echo "COMMIT ATUAL:"
-          git rev-parse HEAD
-          echo ""
-
-          echo "ARQUIVO NEWS:"
-          test -f src/routes/news.tsx
-          echo "news.tsx encontrado no workspace."
-
       - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
@@ -48,9 +38,6 @@ jobs:
           test -f src/routes/adult.tsx
           echo "adult.tsx encontrado."
 
-          test -f src/routes/adult_.news.tsx
-          echo "adult_.news.tsx encontrado."
-
           echo ""
           echo "ARQUIVOS ADULT NA PASTA:"
           find src/routes -maxdepth 1 -type f -iname '*adult*' -print
@@ -61,7 +48,6 @@ jobs:
       - name: Verificar rotas geradas
         run: |
           grep -n 'adult' src/routeTree.gen.ts
-          grep -n 'news' src/routeTree.gen.ts
 
       - name: Build Cloudflare
         run: npm run build:cloudflare
