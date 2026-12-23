@@ -21,6 +21,16 @@ beforeAll(async () => {
   expect(await response.json()).toMatchObject({ ok: true });
 });
 
+const query = async (requestId: string) => {
+  const response = await worker.fetch(
+    new Request(
+      `http://localhost:8080/__test/db-query?request=${requestId}`,
+    ),
+  );
+  expect(response.status).toBe(200);
+  return response.json();
+};
+
 it("serves concurrent session lookups through one module-scoped pg.Pool", async () => {
   const requests = Array.from({ length: 8 }, (_, index) =>
     worker.fetch(
@@ -28,7 +38,6 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
         `http://localhost:8080/api/auth/get-session?request=${index}`,
         {
           headers: {
-            // Forces the session lookup path while avoiding real user data.
             cookie:
               "__Host-grok-auth.session_token=invalid-test-session-token",
           },
@@ -49,43 +58,33 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
   expect(bodies).toEqual(Array.from({ length: 8 }, () => null));
 });
 
-it("keeps concurrent and sequential PostgreSQL queries isolated per request", async () => {
-  const queryUrl = (requestId: string) =>
-    new Request(
-      `http://localhost:8080/__test/db-query?request=${requestId}`,
-    );
+it("completes one PostgreSQL query through the module-scoped pool", async () => {
+  await expect(query("single")).resolves.toEqual({
+    ok: true,
+    requestId: "single",
+  });
+});
 
-  const concurrentIds = Array.from({ length: 8 }, (_, index) =>
-    `parallel-${index}`,
-  );
-  const concurrentResponses = await Promise.all(
-    concurrentIds.map((id) => worker.fetch(queryUrl(id))),
-  );
-
-  expect(concurrentResponses.map((response) => response.status)).toEqual(
-    Array.from({ length: 8 }, () => 200),
-  );
-
-  const concurrentBodies = await Promise.all(
-    concurrentResponses.map((response) => response.json()),
-  );
-  expect(concurrentBodies).toEqual(
-    concurrentIds.map((requestId) => ({ ok: true, requestId })),
-  );
-
-  const sequentialBodies = [];
-  for (const id of Array.from({ length: 8 }, (_, index) =>
-    `sequential-${index}`,
-  )) {
-    const response = await worker.fetch(queryUrl(id));
-    expect(response.status).toBe(200);
-    sequentialBodies.push(await response.json());
+it("completes eight PostgreSQL queries sequentially through the same pool", async () => {
+  const results = [];
+  for (let index = 0; index < 8; index += 1) {
+    results.push(await query(`sequential-${index}`));
   }
 
-  expect(sequentialBodies).toEqual(
+  expect(results).toEqual(
     Array.from({ length: 8 }, (_, index) => ({
       ok: true,
       requestId: `sequential-${index}`,
     })),
   );
+});
+
+it("completes eight PostgreSQL queries concurrently through the same pool", async () => {
+  const ids = Array.from({ length: 8 }, (_, index) => `parallel-${index}`);
+  const results = await Promise.all(ids.map((id) => query(id)));
+
+  expect(results).toEqual(ids.map((requestId) => ({
+    ok: true,
+    requestId,
+  })));
 });
