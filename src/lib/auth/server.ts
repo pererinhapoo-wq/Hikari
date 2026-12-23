@@ -266,8 +266,7 @@ const turnstilePlugin = resolveTurnstilePlugin({
     : undefined,
 });
 
-export const createAuth = (databaseOverride = database) =>
-  betterAuth({
+export const createAuth = (databaseOverride = database) => betterAuth({
   baseURL,
 
   // Deployed apps inject BETTER_AUTH_SECRET.
@@ -408,7 +407,7 @@ export const createAuth = (databaseOverride = database) =>
     // last so it runs after every other plugin's hooks.
     tanstackStartCookies(),
   ],
-  });
+});
 
 export const auth = createAuth();
 
