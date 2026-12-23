@@ -1,0 +1,52 @@
+import { env } from "cloudflare:workers";
+import { getMigrations } from "better-auth/db/migration";
+import { Pool } from "pg";
+import { createAuth } from "../../src/lib/auth/server";
+
+const testBindings = env as unknown as {
+  HIKARI_AUTH_TEST_DB: {
+    connectionString: string;
+  };
+};
+
+// Deliberately module-scoped: this reproduces the pool lifetime used by the
+// current production auth module, while pointing only at the temporary test DB.
+const testPool = new Pool({
+  connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
+  max: 2,
+  connectionTimeoutMillis: 5000,
+  idleTimeoutMillis: 30000,
+});
+
+const testAuth = createAuth(testPool);
+
+export default {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/__test/migrate") {
+      try {
+        const { toBeCreated, toBeAdded, runMigrations } = await getMigrations(
+          testAuth.options,
+        );
+        await runMigrations();
+
+        return Response.json({
+          ok: true,
+          tablesCreated: toBeCreated.length,
+          columnsAdded: toBeAdded.length,
+        });
+      } catch (error) {
+        return Response.json(
+          {
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          { status: 500 },
+        );
+      }
+    }
+
+    return testAuth.handler(request);
+  },
+};
