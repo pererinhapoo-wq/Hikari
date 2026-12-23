@@ -31,23 +31,8 @@ jobs:
       - name: Verificar versao do tsr
         run: npx tsr --version
 
-      - name: Verificar arquivos de rotas
-        run: |
-          echo "ROTAS ADULT:"
-
-          test -f src/routes/adult.tsx
-          echo "adult.tsx encontrado."
-
-          echo ""
-          echo "ARQUIVOS ADULT NA PASTA:"
-          find src/routes -maxdepth 1 -type f -iname '*adult*' -print
-
       - name: Gerar rotas
         run: npm run generate-routes
-
-      - name: Verificar rotas geradas
-        run: |
-          grep -n 'adult' src/routeTree.gen.ts
 
       - name: Build Cloudflare
         run: npm run build:cloudflare
