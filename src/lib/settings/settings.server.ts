@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql } from "@/lib/db";
 import {
   emitCacheDiagnostic,
@@ -18,7 +19,6 @@ import {
   toPublicSettings,
 } from "./settings-types";
 
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 
 let cachedPublicSettings: HikariPublicSettings | null = null;
 let lastPublicCacheTime = 0;
