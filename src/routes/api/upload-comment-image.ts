@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
-import { auth } from "@/lib/auth/server";
+import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import { getSql, type Sql } from "@/lib/db";
 import {
@@ -43,7 +43,9 @@ export async function handlePostUploadCommentImage(
     (deps.assertSameSite ?? assertSameSiteRequest)();
 
     const session = await (
-      deps.getSession ?? ((headers) => auth.api.getSession({ headers }))
+      deps.getSession ?? ((headers) =>
+        withRequestAuth((requestAuth) => requestAuth.api.getSession({ headers }))
+      )
     )(request.headers);
     const userId = session?.user?.id?.trim();
 
