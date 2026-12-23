@@ -100,7 +100,8 @@ interface HomeEpisodesCacheEntry {
 }
 
 const clientHomeEpisodesCache = new Map<string, HomeEpisodesCacheEntry>();
-const clientHomeEpisodesInFlight = new Map<string, Promise<HomeEpisodesResult>>();
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
+const clientHomeEpisodesInFlight = new RequestScopedPromiseCache<HomeEpisodesResult>();
 let homePublicEpisodesCacheEpoch = 0;
 
 export function invalidateHomePublicEpisodesLocalCache(options?: {
@@ -112,9 +113,7 @@ export function invalidateHomePublicEpisodesLocalCache(options?: {
     for (const k of clientHomeEpisodesCache.keys()) {
       if (k.startsWith(prefix)) clientHomeEpisodesCache.delete(k);
     }
-    for (const k of clientHomeEpisodesInFlight.keys()) {
-      if (k.startsWith(prefix)) clientHomeEpisodesInFlight.delete(k);
-    }
+    clientHomeEpisodesInFlight.deletePrefix(prefix);
     return;
   }
   clientHomeEpisodesCache.clear();
