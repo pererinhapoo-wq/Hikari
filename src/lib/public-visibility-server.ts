@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
 import { getSql, type Sql } from "@/lib/db";
 import {
@@ -48,7 +49,6 @@ let cachedVisibilityContext: {
   timestamp: number;
   source: CatalogReadSource;
 } | null = null;
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 const inFlightVisibilityBySource = new RequestScopedPromiseCache<VisibilityIndexContext>();
 let visibilityCacheEpoch = 0;
 const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string[]>>();
