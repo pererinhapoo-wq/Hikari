@@ -182,6 +182,25 @@ export default {
       }
     }
 
-    return testAuth.handler(request);
+    // A/B control: Better Auth with a PostgreSQL pool whose lifetime is
+    // limited to this request. Production currently uses the module-scoped
+    // pool above; this path checks whether Better Auth itself works when the
+    // pool does not outlive the request context.
+    const requestPool = new Pool({
+      connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
+      max: 1,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30000,
+    });
+    requestPool.on("error", (error) => {
+      console.warn("[test Better Auth request pool] idle client error:", error.message);
+    });
+
+    try {
+      const requestAuth = createAuth(requestPool, [validSessionProbePlugin]);
+      return await requestAuth.handler(request);
+    } finally {
+      await requestPool.end();
+    }
   },
 };
