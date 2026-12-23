@@ -12,6 +12,10 @@ permissions:
 jobs:
   cloudflare-build:
     runs-on: ubuntu-latest
+    environment: production-core
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
     steps:
       - name: Checkout recovery branch
         uses: actions/checkout@v4
@@ -64,7 +68,7 @@ jobs:
           echo "Worker serviu asset estático com HTTP $HTTP_STATUS."
 
           echo "Entradas recovery no routeTree.gen.ts:"
-          grep -in "recovery\|api-recovery" src/routeTree.gen.ts || true
+          grep -in "recovery\\|api-recovery" src/routeTree.gen.ts || true
           wait_for_http http://127.0.0.1:8787/api-recovery-runtime-check /tmp/hikari-worker-ssr.json
           echo "Worker executou handler SSR com HTTP $HTTP_STATUS."
           cat /tmp/hikari-worker-ssr.json
@@ -75,3 +79,39 @@ jobs:
           echo "Página inicial respondeu com HTTP $HTTP_STATUS."
           grep -qi "<html" /tmp/hikari-worker-home.html
           echo "HTML SSR da página inicial confirmado."
+
+      - name: Smoke test Worker against real read-only database credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?Secret DATABASE_URL ausente no ambiente production-core}"
+          : "${DATABASE_URL_CORE_2:?Secret DATABASE_URL_CORE_2 ausente no ambiente production-core}"
+
+          printf 'DATABASE_URL=%s\\nDATABASE_URL_CORE_2=%s\\nNODE_ENV=production\\nVITE_AUTH_ENABLED=false\\n' "$DATABASE_URL" "$DATABASE_URL_CORE_2" > .dev.vars
+          chmod 600 .dev.vars
+          PROBE_PID=""
+          cleanup() {
+            if [[ -n "$PROBE_PID" ]]; then kill "$PROBE_PID" 2>/dev/null || true; fi
+            rm -f .dev.vars
+          }
+          trap cleanup EXIT
+
+          npx wrangler dev --local --ip 127.0.0.1 --port 8788 > /tmp/hikari-real-db-wrangler.log 2>&1 &
+          PROBE_PID=$!
+
+          STATUS=""
+          for attempt in $(seq 1 45); do
+            STATUS="$(curl --silent --output /tmp/hikari-real-db-check.json --write-out '%{http_code}' http://127.0.0.1:8788/api-recovery-dependencies-check || true)"
+            if [[ "$STATUS" == "200" || "$STATUS" == "503" ]]; then break; fi
+            sleep 1
+          done
+
+          echo "Resultado dos testes de conexão (sem exibir credenciais):"
+          cat /tmp/hikari-real-db-check.json 2>/dev/null || true
+          if [[ "$STATUS" != "200" ]]; then
+            echo "Teste de conexão falhou ou não respondeu (HTTP ${STATUS:-sem resposta})."
+            sed -E 's#(postgres(ql)?://)[^[:space:]]+#\\1[REDACTED]#g' /tmp/hikari-real-db-wrangler.log | tail -n 80
+            exit 1
+          fi
+          grep -q '"ok":true' /tmp/hikari-real-db-check.json
+          echo "Conexões CORE e CORE 2 confirmadas com SELECT 1."
