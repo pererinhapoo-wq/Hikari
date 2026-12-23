@@ -548,7 +548,7 @@ export async function executeGetHomePublicEpisodes(options?: {
         activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
@@ -596,11 +596,10 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
-      let usedTursoSchemaFallback = false;
       if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
         const dbStart = performance.now();
         try {
