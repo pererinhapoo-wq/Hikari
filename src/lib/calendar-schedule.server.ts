@@ -1,6 +1,6 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql, type Sql } from "@/lib/db";
-import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
+import { getCore2Sql, isCore2Configured } from "@/lib/core2-db";
 import {
   type LoadTursoAnimeMetadataFn,
   type TursoAnimeCalendarMetadata,
@@ -588,7 +588,7 @@ async function resolveSafeScheduleVisibilityContext(
   redisOverride?: RedisEvalClient | null,
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(undefined, { redisOverride });
+    return await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -709,10 +709,11 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const useCore2Calendar = !deps?.sql && isCore2FeatureEnabled("calendar");
-    const sql = useCore2Calendar
-      ? null
-      : (deps?.sql ?? (await getSql()));
+    const useCore2Calendar = !deps?.sql;
+    if (useCore2Calendar && !isCore2Configured()) {
+      throw new Error("CORE 2 não configurado para a agenda; Neon legado permanece desativado.");
+    }
+    const sql = useCore2Calendar ? null : deps?.sql ?? null;
 
   type CombinedTodayRow = DbTodayScheduleRow & {
     entryType: "specific" | "recurring";
@@ -1161,10 +1162,11 @@ export async function getWeeklyScheduleFromDbAndRedis(
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const useCore2CalendarWeekly = !deps?.sql && isCore2FeatureEnabled("calendar");
-    const sql = useCore2CalendarWeekly
-      ? null
-      : (deps?.sql ?? (await getSql()));
+    const useCore2CalendarWeekly = !deps?.sql;
+    if (useCore2CalendarWeekly && !isCore2Configured()) {
+      throw new Error("CORE 2 não configurado para a agenda semanal; Neon legado permanece desativado.");
+    }
+    const sql = useCore2CalendarWeekly ? null : deps?.sql ?? null;
 
   type CombinedWeeklyRow = {
     entryType: "specific" | "recurring";
