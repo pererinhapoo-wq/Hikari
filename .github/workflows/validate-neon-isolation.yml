@@ -1,9 +1,9 @@
 name: Validate Neon Legacy Isolation
 
 on:
-  pull_request:
+  push:
     branches:
-      - main
+      - fix/isolate-limited-neon-features
     paths:
       - "src/lib/calendar-schedule.server.ts"
       - "src/lib/home-episodes.ts"
