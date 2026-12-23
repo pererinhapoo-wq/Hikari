@@ -46,7 +46,7 @@ jobs:
         run: npm ci
 
       - name: Install test-only tooling without changing lockfiles
-        run: npm install --no-save --package-lock=false vitest@5.0.0 @cloudflare/vitest-plugin@1.72.2
+        run: npm install --no-save --package-lock=false vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
 
       - name: Run Worker integration test
         run: npx vitest run --config vitest.cloudflare-auth.config.ts
