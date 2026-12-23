@@ -24,7 +24,7 @@ jobs:
           }
           try {
             const parsed = new URL(raw);
-            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
+            const database = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : parsed.pathname || "(not specified)";
             console.log("DATABASE_URL: CONFIGURED");
             console.log("Host:", parsed.hostname);
             console.log("Database:", database);
@@ -51,7 +51,7 @@ jobs:
           }
           try {
             const parsed = new URL(raw);
-            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
+            const database = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : parsed.pathname || "(not specified)";
             console.log("DATABASE_URL: CONFIGURED");
             console.log("Host:", parsed.hostname);
             console.log("Database:", database);
@@ -77,7 +77,7 @@ jobs:
           }
           try {
             const parsed = new URL(raw);
-            const database = parsed.pathname.replace(/^\\//, "") || "(not specified)";
+            const database = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : parsed.pathname || "(not specified)";
             console.log("DATABASE_URL_CORE_2: CONFIGURED");
             console.log("Host:", parsed.hostname);
             console.log("Database:", database);
