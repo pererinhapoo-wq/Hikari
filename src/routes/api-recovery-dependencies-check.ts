@@ -11,7 +11,7 @@ function safeErrorCode(error: unknown): string {
   return "unknown";
 }
 
-// Temporary recovery-only probe. Runs read-only SELECT 1 checks; never returns
+// Temporary TanStack Start recovery probe. Runs read-only SELECT 1 checks; never returns
 // connection strings, tokens, or raw database error messages.
 export const Route = createFileRoute("/api-recovery-dependencies-check")({
   server: {
