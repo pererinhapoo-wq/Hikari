@@ -58,14 +58,14 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
   expect(bodies).toEqual(Array.from({ length: 8 }, () => null));
 });
 
-it("completes one PostgreSQL query through the module-scoped pool", async () => {
+it("completes one PostgreSQL query with a per-request pg.Client", async () => {
   await expect(query("single")).resolves.toEqual({
     ok: true,
     requestId: "single",
   });
 });
 
-it("completes eight PostgreSQL queries sequentially through the same pool", async () => {
+it("completes eight sequential PostgreSQL requests with separate pg.Client instances", async () => {
   const results = [];
   for (let index = 0; index < 8; index += 1) {
     results.push(await query(`sequential-${index}`));
@@ -79,7 +79,7 @@ it("completes eight PostgreSQL queries sequentially through the same pool", asyn
   );
 });
 
-it("completes eight PostgreSQL queries concurrently through the same pool", async () => {
+it("completes eight concurrent PostgreSQL requests with separate pg.Client instances", async () => {
   const ids = Array.from({ length: 8 }, (_, index) => `parallel-${index}`);
   const results = await Promise.all(ids.map((id) => query(id)));
 
