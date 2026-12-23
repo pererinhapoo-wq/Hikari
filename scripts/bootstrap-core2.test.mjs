@@ -623,7 +623,7 @@ test("validate-core2.yml workflow enforces read-only default, double confirmatio
   assert.match(content, /"\$CONFIRM_APPLY"\s*!=\s*"true"/);
   assert.match(
     content,
-    /if:\s*needs\.validate-and-test\.result == 'success' && \\(inputs\.mode == 'check' \\|\\| github\.event_name == 'push'\\)/,
+    /if:\s*needs\.validate-and-test\.result == 'success' && \(inputs\.mode == 'check' \|\| github\.event_name == 'push'\)/,
   );
   assert.match(
     content,
