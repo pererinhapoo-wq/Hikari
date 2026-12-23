@@ -264,7 +264,7 @@ test("parseBootstrapCore2Args rejects unapproved, path-based, and duplicate migr
 test("migration paths are restricted to official, existing regular files", async () => {
   const officialFile = await resolveCore2MigrationPath("0001_auth.sql");
   const expectedOfficialFile = await realpath(
-    fileURLToPath(new URL("../migrations/0001_auth.sql", import.meta.url)),
+    fileURLToPath(new URL("../migrations/core2/0001_auth.sql", import.meta.url)),
   );
   assert.equal(officialFile, expectedOfficialFile);
 
@@ -318,10 +318,11 @@ test("official migration root rejects an external directory symlink", async () =
   const testRoot = await mkdtemp(join(tmpdir(), "core2-bootstrap-root-"));
   try {
     const repoRoot = join(testRoot, "repository");
+    const officialMigrationsParent = join(repoRoot, "migrations");
     const externalMigrations = join(testRoot, "external-migrations");
-    await mkdir(repoRoot);
+    await mkdir(officialMigrationsParent, { recursive: true });
     await mkdir(externalMigrations);
-    const migrationLink = join(repoRoot, "migrations");
+    const migrationLink = join(officialMigrationsParent, "core2");
     await symlink(externalMigrations, migrationLink, "dir");
 
     await assert.rejects(
@@ -622,7 +623,7 @@ test("validate-core2.yml workflow enforces read-only default, double confirmatio
   assert.match(content, /"\$CONFIRM_APPLY"\s*!=\s*"true"/);
   assert.match(
     content,
-    /if:\s*needs\.validate-and-test\.result == 'success' && inputs\.mode == 'check'/,
+    /if:\s*needs\.validate-and-test\.result == 'success' && \\(inputs\.mode == 'check' \\|\\| github\.event_name == 'push'\\)/,
   );
   assert.match(
     content,
