@@ -2016,6 +2016,7 @@ export async function getTrendingAudienceSignalsWithCache(
     neonSqlOverride?: Sql;
     commentsSqlOverride?: Sql;
     queryAudienceSignalsOverride?: () => Promise<TrendingUserAnimeSignalRow[]>;
+    allowNeonFallback?: boolean;
     nowMs?: number;
     commentSignalsOverride?: ResolvedHomeTrendingCommentSignals;
   },
@@ -2070,6 +2071,14 @@ export async function getTrendingAudienceSignalsWithCache(
       }
 
       let rawResult: { ok: boolean; signals: TrendingUserAnimeSignalRow[] };
+      if (
+        options?.allowNeonFallback === false &&
+        !options?.queryAudienceSignalsOverride &&
+        !options?.neonSqlOverride
+      ) {
+        return { ok: true, signals: [] };
+      }
+
       if (options?.queryAudienceSignalsOverride) {
         try {
           const overridden = await options.queryAudienceSignalsOverride();
@@ -2321,6 +2330,7 @@ export async function resolveHomeCalendarSignalsWithCache(
     redisOverride?: RedisEvalClient | null;
     neonSqlOverride?: Sql;
     queryCalendarSignalsOverride?: () => Promise<HomeCalendarSignalEntry[]>;
+    allowNeonFallback?: boolean;
   },
 ): Promise<ResolvedHomeCalendarSignals> {
   const dayKey = getTodayRangeSaoPaulo(new Date(nowMs)).todayKey;
@@ -2370,6 +2380,14 @@ export async function resolveHomeCalendarSignalsWithCache(
         };
       }
       return { ok: true, dayKey, entries, byAnimeId };
+    }
+
+    if (
+      options?.allowNeonFallback === false &&
+      !options?.queryCalendarSignalsOverride &&
+      !options?.neonSqlOverride
+    ) {
+      return { ok: true, dayKey, entries: [], byAnimeId: new Map() };
     }
 
     let rawResult: { ok: boolean; entries: HomeCalendarSignalEntry[] };
@@ -2600,7 +2618,11 @@ async function resolveSafeTrendingVisibilityContext(
     if (activeSource === "turso" && tursoOptions?.visCtx) {
       return tursoOptions.visCtx;
     }
-    return await getServerPublicVisibilityContext(undefined, { redisOverride });
+    return await getServerPublicVisibilityContext(undefined, {
+      redisOverride,
+      sourceOverride: activeSource,
+      allowNeonFallback: activeSource !== "turso",
+    });
   } catch (err) {
     if (activeSource === "turso") {
       throw err;
@@ -2735,12 +2757,14 @@ export async function getHomeTrendingPayloadWithDeps(
               redisOverride: options?.redisOverride,
               neonSqlOverride: options?.neonSqlOverride,
               queryCalendarSignalsOverride: options?.queryCalendarSignalsOverride,
+              allowNeonFallback: false,
             }),
             getTrendingAudienceSignalsWithCache({
               redisOverride: options?.redisOverride,
               neonSqlOverride: options?.neonSqlOverride,
               commentsSqlOverride: options?.commentsSqlOverride,
               queryAudienceSignalsOverride: options?.queryAudienceSignalsOverride,
+              allowNeonFallback: false,
               nowMs,
               commentSignalsOverride: commentRes,
             }),
@@ -2773,6 +2797,7 @@ export async function getHomeTrendingPayloadWithDeps(
             }
             usedTursoSchemaFallback = true;
             logTursoSchemaFallbackWarning("home_trending", tursoErr);
+            throw tursoErr;
             catalogRows =
               deps.queryCatalog === defaultHomeTrendingDeps.queryCatalog
                 ? await queryTrendingCatalogCandidatesFromNeon(
