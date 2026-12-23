@@ -14,8 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: production-core
     env:
+      # Legacy CORE is diagnostic only; active stores are tested independently.
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
       DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+      TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+      TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+      HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+      HIKARI_CATALOG_READ_SOURCE: ${{ vars.HIKARI_CATALOG_READ_SOURCE }}
+      CORE2_RECENT_EPISODES_ENABLED: ${{ vars.CORE2_RECENT_EPISODES_ENABLED }}
+      CORE2_RUNTIME_ENABLED: ${{ vars.CORE2_RUNTIME_ENABLED }}
     steps:
       - name: Checkout recovery branch
         uses: actions/checkout@v4
@@ -84,10 +91,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          : "${DATABASE_URL:?Secret DATABASE_URL ausente no ambiente production-core}"
           : "${DATABASE_URL_CORE_2:?Secret DATABASE_URL_CORE_2 ausente no ambiente production-core}"
+          : "${TURSO_CATALOG_DATABASE_URL:?Secret TURSO_CATALOG_DATABASE_URL ausente no ambiente production-core}"
+          : "${TURSO_CATALOG_AUTH_TOKEN:?Secret TURSO_CATALOG_AUTH_TOKEN ausente no ambiente production-core}"
+          : "${HIKARI_EPISODE_DATABASE_URL:?Secret HIKARI_EPISODE_DATABASE_URL ausente no ambiente production-core}"
+          : "${HIKARI_CATALOG_READ_SOURCE:?Variable HIKARI_CATALOG_READ_SOURCE ausente no ambiente production-core}"
+          : "${CORE2_RECENT_EPISODES_ENABLED:?Variable CORE2_RECENT_EPISODES_ENABLED ausente no ambiente production-core}"
 
-          printf '%s\n' "DATABASE_URL=$DATABASE_URL" "DATABASE_URL_CORE_2=$DATABASE_URL_CORE_2" "NODE_ENV=production" "VITE_AUTH_ENABLED=false" > .dev.vars
+          printf '%s\n' "DATABASE_URL_CORE_2=$DATABASE_URL_CORE_2" "TURSO_CATALOG_DATABASE_URL=$TURSO_CATALOG_DATABASE_URL" "TURSO_CATALOG_AUTH_TOKEN=$TURSO_CATALOG_AUTH_TOKEN" "HIKARI_EPISODE_DATABASE_URL=$HIKARI_EPISODE_DATABASE_URL" "HIKARI_CATALOG_READ_SOURCE=$HIKARI_CATALOG_READ_SOURCE" "CORE2_RECENT_EPISODES_ENABLED=$CORE2_RECENT_EPISODES_ENABLED" "CORE2_RUNTIME_ENABLED=$CORE2_RUNTIME_ENABLED" "NODE_ENV=production" "VITE_AUTH_ENABLED=false" > .dev.vars
           chmod 600 .dev.vars
           PROBE_PID=""
           cleanup() {
@@ -114,4 +125,4 @@ jobs:
             exit 1
           fi
           grep -q '"ok":true' /tmp/hikari-real-db-check.json
-          echo "Conexões CORE e CORE 2 confirmadas com SELECT 1."
+          echo "CORE 2, Turso, Episode Storage e flags de roteamento confirmados."
