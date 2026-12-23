@@ -88,7 +88,7 @@ jobs:
           tsc_status=$?
           set -e
           cat /tmp/auth-typecheck.log
-          if grep -E '^(src/lib/auth/(request-auth|verify|admin-guard|admin|api-session)\\.server?\\.ts|src/lib/ssr-root-session\\.server\\.ts|src/routes/api/upload-(image|comment-image)\\.ts|src/lib/storage/image-storage\\.ts|src/routes/settings-account\\.tsx)\\(' /tmp/auth-typecheck.log; then
+          if grep -E '^(src/lib/auth/(request-auth\\.server|verify\\.server|admin-guard|admin\\.server|api-session)\\.ts|src/lib/ssr-root-session\\.server\\.ts|src/routes/api/upload-(image|comment-image)\\.ts|src/lib/storage/image-storage\\.ts|src/routes/settings-account\\.tsx)\\(' /tmp/auth-typecheck.log; then
             echo "TypeScript errors found in changed auth/session reader files."
             exit 1
           fi
