@@ -1109,21 +1109,21 @@ export function invalidateHomeTrendingLocalCache(options?: {
     trendingInFlightBySource.clear();
     calendarSignalsEpoch += 1;
     ramCalendarSignals = null;
-    calendarSignalsInFlight = null;
+    calendarSignalsInFlight.clear();
   }
 }
 
 export function invalidateHomeTrendingAudienceLocalCache(): void {
   audienceSignalsEpoch += 1;
   ramAudienceSignals = null;
-  audienceSignalsInFlight = null;
+  audienceSignalsInFlight.clear();
 }
 
 export function invalidateHomeTrendingCommentSignalsLocalCache(): void {
   commentSignalsEpoch += 1;
   ramCommentSignals = null;
-  commentSignalsReadInFlight = null;
-  commentSignalsRefreshInFlight = null;
+  commentSignalsReadInFlight.clear();
+  commentSignalsRefreshInFlight.clear();
 }
 
 export async function invalidateHomeTrendingCommentSignalsCacheAsync(
@@ -1216,7 +1216,7 @@ export async function invalidateHomeCalendarSignalsCacheAsync(
 ): Promise<RedisInvalidationResult> {
   calendarSignalsEpoch += 1;
   ramCalendarSignals = null;
-  calendarSignalsInFlight = null;
+  calendarSignalsInFlight.clear();
   return invalidateRedisHomeCalendarSignals(redisOverride);
 }
 
@@ -1337,16 +1337,16 @@ export function resetHomeTrendingTestState(): void {
   trendingInFlightBySource.clear();
   audienceSignalsEpoch = 0;
   ramAudienceSignals = null;
-  audienceSignalsInFlight = null;
+  audienceSignalsInFlight.clear();
   lastAudienceInvalidationAt = 0;
   commentSignalsEpoch = 0;
   ramCommentSignals = null;
-  commentSignalsReadInFlight = null;
-  commentSignalsRefreshInFlight = null;
+  commentSignalsReadInFlight.clear();
+  commentSignalsRefreshInFlight.clear();
   resetHomeTrendingCommentSignalsRedisCooldown();
   calendarSignalsEpoch = 0;
   ramCalendarSignals = null;
-  calendarSignalsInFlight = null;
+  calendarSignalsInFlight.clear();
 }
 
 function sanitizeCommentSignalsForRedis(
