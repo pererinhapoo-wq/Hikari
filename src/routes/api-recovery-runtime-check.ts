@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 
+// Temporary recovery-only runtime probe; remove before production merge.
 const PROBE_VALUE = "hikari-cloudflare-runtime-ok";
 
 export const Route = createFileRoute("/api-recovery-runtime-check")({
