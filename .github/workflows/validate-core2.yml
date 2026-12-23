@@ -1,6 +1,9 @@
 name: HIKARI CORE 2 - Verificação
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       mode:
@@ -32,7 +35,7 @@ jobs:
     steps:
       - name: Validar modo e dupla confirmação
         env:
-          WORKFLOW_MODE: ${{ inputs.mode }}
+          WORKFLOW_MODE: ${{ inputs.mode || 'check' }}
           CONFIRM_APPLY: ${{ inputs.confirm_apply }}
         shell: bash
         run: |
@@ -72,7 +75,7 @@ jobs:
   check:
     name: Verificar CORE 2 (somente leitura)
     needs: validate-and-test
-    if: needs.validate-and-test.result == 'success' && inputs.mode == 'check'
+    if: needs.validate-and-test.result == 'success' && (inputs.mode == 'check' || github.event_name == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
