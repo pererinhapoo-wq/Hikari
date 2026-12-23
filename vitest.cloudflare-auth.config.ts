@@ -13,8 +13,10 @@ export default defineConfig({
         bindings: {
           NODE_ENV: "test",
           VITE_AUTH_ENABLED: "false",
-          // Keeps the module's unused default auth instance out of PGLite.
-          // Requests in this suite use the explicit Hyperdrive test binding.
+          // Prevent db.ts from eagerly bootstrapping its unused PGLite fallback.
+          // Auth requests in this suite use only the explicit Hyperdrive test binding.
+          DATABASE_URL:
+            "postgres://unused:unused@127.0.0.1:1/hikari_unused",
           DATABASE_URL_CORE_2:
             "postgres://unused:unused@127.0.0.1:1/hikari_unused",
         },
