@@ -1,6 +1,6 @@
 import { put } from "@vercel/blob";
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
-import { auth } from "@/lib/auth/server";
+import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import { requireAdminUser } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import { getActiveUserBan } from "@/lib/moderation-bans.server";
@@ -369,7 +369,9 @@ export async function handleClientBlobUpload(
       request,
       onBeforeGenerateToken: async (pathname) => {
         // Validação de sessão do usuário
-        const session = await auth.api.getSession({ headers: request.headers });
+        const session = await withRequestAuth((requestAuth) =>
+          requestAuth.api.getSession({ headers: request.headers }),
+        );
         const userId = session?.user?.id;
 
         if (!userId) {
