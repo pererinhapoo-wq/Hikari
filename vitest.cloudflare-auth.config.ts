@@ -1,0 +1,31 @@
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [
+    cloudflareTest({
+      main: "./tests/cloudflare-auth-request-context/worker.ts",
+      miniflare: {
+        compatibilityDate: "2026-09-20",
+        compatibilityFlags: ["nodejs_compat"],
+        bindings: {
+          NODE_ENV: "test",
+          VITE_AUTH_ENABLED: "false",
+          // Keeps the module's unused default auth instance out of PGLite.
+          // Requests in this suite use the explicit Hyperdrive test binding.
+          DATABASE_URL_CORE_2:
+            "postgres://unused:unused@127.0.0.1:1/hikari_unused",
+        },
+        hyperdrives: {
+          HIKARI_AUTH_TEST_DB:
+            "postgres://postgres:postgres@127.0.0.1:5432/hikari_auth_test",
+        },
+      },
+    }),
+  ],
+  test: {
+    include: ["tests/cloudflare-auth-request-context/**/*.test.ts"],
+    testTimeout: 30000,
+    hookTimeout: 30000,
+  },
+});
