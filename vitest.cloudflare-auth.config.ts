@@ -1,9 +1,11 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
+import viteTsConfigPaths from "vite-tsconfig-paths";
 
 export default defineConfig({
   plugins: [
+    viteTsConfigPaths({ projects: ["./tsconfig.json"] }),
     tanstackStart(),
     cloudflareTest({
       main: "./tests/cloudflare-auth-request-context/worker.ts",
