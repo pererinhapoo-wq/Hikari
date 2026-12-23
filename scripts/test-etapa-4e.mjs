@@ -106,16 +106,42 @@ async function runEtapa4ETests() {
     return { data: "singleflight-success" };
   };
   const testKey = "detail:v5:singleflight-test";
-  const [res1, res2, res3] = await Promise.all([
-    withCache(testKey, slowFetcher),
-    withCache(testKey, slowFetcher),
-    withCache(testKey, slowFetcher),
-  ]);
-  assert.equal(fetchCount, 1, "Fetcher deve ser executado apenas 1 vez para 3 requisições simultâneas");
-  assert.equal(res1.data, "singleflight-success");
-  assert.equal(res2.data, "singleflight-success");
-  assert.equal(res3.data, "singleflight-success");
-  console.log("✓ Singleflight funcionou perfeitamente: 3 chamadas concorrentes resultaram em apenas 1 execução!");
+  const previousWindow = globalThis.window;
+  globalThis.window = {};
+  try {
+    const [res1, res2, res3] = await Promise.all([
+      withCache(testKey, slowFetcher),
+      withCache(testKey, slowFetcher),
+      withCache(testKey, slowFetcher),
+    ]);
+    assert.equal(fetchCount, 1, "Fetcher deve ser executado apenas 1 vez para 3 chamadas concorrentes no navegador");
+    assert.equal(res1.data, "singleflight-success");
+    assert.equal(res2.data, "singleflight-success");
+    assert.equal(res3.data, "singleflight-success");
+  } finally {
+    if (previousWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = previousWindow;
+    }
+  }
+  console.log("✓ Singleflight do navegador preservado: 3 chamadas concorrentes resultaram em apenas 1 execução!");
+
+  // 8b: Uma requisição SSR nunca deve reutilizar a Promise global de outra requisição.
+  console.log("\\n8b. Testando isolamento de Promises entre requisições SSR...");
+  const serverKey = "detail:v5:cross-request-isolation-test";
+  const endedRequestPromise = Promise.resolve({ data: "promise-from-ended-request" });
+  inFlight.set(serverKey, endedRequestPromise);
+  let serverFetchCount = 0;
+  const serverResult = await withCache(serverKey, async () => {
+    serverFetchCount++;
+    return { data: "current-request-result" };
+  });
+  assert.equal(serverFetchCount, 1, "SSR deve executar seu próprio fetcher sem aguardar Promise global antiga");
+  assert.equal(serverResult.data, "current-request-result");
+  assert.equal(inFlight.get(serverKey), endedRequestPromise, "SSR não deve substituir nem compartilhar o Map global do navegador");
+  inFlight.delete(serverKey);
+  console.log("✓ SSR isolado: Promise global antiga foi ignorada e a requisição atual executou seu próprio fetcher.");
 
   // 9: Falhas de revalidação preservam dados válidos em cache (SWR resilience)
   console.log("\n9. Testando tolerância a falhas na revalidação (preservação do cache SWR)...");
