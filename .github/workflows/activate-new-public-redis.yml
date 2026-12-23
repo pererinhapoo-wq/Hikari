@@ -12,23 +12,40 @@ jobs:
     runs-on: ubuntu-latest
     environment: production-core
     steps:
-      - name: Validate new Redis credentials
+      - name: Validate and prepare only the PUBLIC Redis pair
         env:
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_NEW }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW }}
+          NEW_REDIS_URL: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_NEW }}
+          NEW_REDIS_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW }}
         run: |
           set -euo pipefail
-          test -n "${UPSTASH_REDIS_REST_URL:-}" || { echo "::error::New PUBLIC Redis URL is missing"; exit 1; }
-          test -n "${UPSTASH_REDIS_REST_TOKEN:-}" || { echo "::error::New PUBLIC Redis token is missing"; exit 1; }
-          node -e 'const u = process.env.UPSTASH_REDIS_REST_URL; if (!/^https:\/\//.test(u)) process.exit(1); console.log("New PUBLIC Redis credential pair validated.")'
+          test -n "${NEW_REDIS_URL:-}" || { echo "::error::New PUBLIC Redis URL is missing"; exit 1; }
+          test -n "${NEW_REDIS_TOKEN:-}" || { echo "::error::New PUBLIC Redis token is missing"; exit 1; }
+          node <<'NODE'
+          const fs = require("node:fs");
+          const url = process.env.NEW_REDIS_URL.trim();
+          const token = process.env.NEW_REDIS_TOKEN.trim();
+          if (!url.startsWith("https://")) throw new Error("New PUBLIC Redis URL must use HTTPS");
+          fs.writeFileSync(
+            "/tmp/hikari-public-redis.json",
+            JSON.stringify({
+              UPSTASH_REDIS_REST_URL: url,
+              UPSTASH_REDIS_REST_TOKEN: token
+            }),
+            { mode: 0o600 }
+          );
+          console.log("Prepared exactly 2 PUBLIC Redis runtime secrets.");
+          NODE
 
       - name: Upload only PUBLIC Redis credentials
         uses: cloudflare/wrangler-action@v4
-        env:
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL_PUBLIC_NEW }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW }}
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: secret bulk --name hikari
-        # The two values are piped through a protected temporary file below.
+          command: secret bulk /tmp/hikari-public-redis.json --name hikari
+
+      - name: Verify registered secret names
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: secret list --name hikari
