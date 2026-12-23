@@ -51,7 +51,7 @@ export default {
       try {
         const requestId = url.searchParams.get("request") ?? "missing";
         const result = await testPool.query(
-          "SELECT pg_sleep(0.1), $1::text AS request_id",
+          "SELECT $1::text AS request_id",
           [requestId],
         );
         return Response.json({
