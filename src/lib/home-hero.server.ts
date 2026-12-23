@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import {
   CALENDAR_TIMEZONE,
   getDayKeySaoPaulo,
@@ -1412,16 +1413,14 @@ export function selectHeroSlidesForWindow(
   return selected.map((item) => item.anime);
 }
 
+
 // Estado do cache local em memória isolado por origem (processo Node / Serverless)
 const ramHeroPoolBySource = new Map<
   CatalogReadSource,
   { payload: HeroBannerPoolPayload; timestamp: number; visEpoch: number }
 >();
 const staleHeroPoolBySource = new Map<CatalogReadSource, HeroBannerPoolPayload>();
-const heroPoolInFlightBySource = new Map<
-  CatalogReadSource,
-  Promise<HeroBannerPoolPayload | null>
->();
+const heroPoolInFlightBySource = new RequestScopedPromiseCache<HeroBannerPoolPayload | null>();
 let heroPoolEpoch = 0;
 
 function resolveHeroActiveSource(

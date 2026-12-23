@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql } from "@/lib/db";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
@@ -160,6 +161,7 @@ export interface CatalogIndex {
   byKitsuId: Map<number, DbCatalogAnimeRow>;
 }
 
+
 let cachedCatalogIndex: {
   data: CatalogIndex;
   timestamp: number;
@@ -168,10 +170,7 @@ let cachedCatalogIndex: {
   gens: string[] | null;
   redisCachedAt: number | null;
 } | null = null;
-const catalogIndexInFlightBySource = new Map<
-  CatalogReadSource,
-  Promise<CatalogIndex | null>
->();
+const catalogIndexInFlightBySource = new RequestScopedPromiseCache<CatalogIndex | null>();
 let catalogIndexCacheEpoch = 0;
 const CATALOG_INDEX_TTL_MS = 3 * 60 * 1000; // 3 minutos
 
@@ -2667,7 +2666,7 @@ const LOCAL_SEARCH_CACHE_TTL_MS = 60 * 1000; // 60 segundos
 const MAX_LOCAL_SEARCH_ENTRIES = 200;
 
 const localSearchCache = new Map<string, LocalSearchCacheEntry>();
-const localSearchInFlightPromises = new Map<string, Promise<SlimAnime[]>>();
+const localSearchInFlightPromises = new RequestScopedPromiseCache<SlimAnime[]>();
 let localSearchCacheEpoch = 0;
 
 function pruneLocalSearchCache(): void {

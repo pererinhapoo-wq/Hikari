@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createHash, randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
@@ -1038,6 +1039,7 @@ export interface RefreshHomeTrendingCommentSignalsResult {
   recentAnimeIds: string[];
 }
 
+
 const ramTrendingPayloadBySource = new Map<
   CatalogReadSource,
   {
@@ -1050,20 +1052,17 @@ const staleTrendingPayloadBySource = new Map<
   CatalogReadSource,
   HomeTrendingPayload
 >();
-const trendingInFlightBySource = new Map<
-  CatalogReadSource,
-  Promise<HomeTrendingPayload | null>
->();
+const trendingInFlightBySource = new RequestScopedPromiseCache<HomeTrendingPayload | null>();
 let trendingEpoch = 0;
 
 let ramAudienceSignals: {
   signals: TrendingUserAnimeSignalRow[];
   timestamp: number;
 } | null = null;
-let audienceSignalsInFlight: Promise<{
+const audienceSignalsInFlight = new RequestScopedPromiseCache<{
   ok: boolean;
   signals: TrendingUserAnimeSignalRow[];
-}> | null = null;
+}>();
 let audienceSignalsEpoch = 0;
 let lastAudienceInvalidationAt = 0;
 
@@ -1072,10 +1071,8 @@ let ramCommentSignals: {
   recentAnimeIds: string[];
   timestamp: number;
 } | null = null;
-let commentSignalsReadInFlight: Promise<ResolvedHomeTrendingCommentSignals> | null =
-  null;
-let commentSignalsRefreshInFlight: Promise<RefreshHomeTrendingCommentSignalsResult> | null =
-  null;
+const commentSignalsReadInFlight = new RequestScopedPromiseCache<ResolvedHomeTrendingCommentSignals>();
+const commentSignalsRefreshInFlight = new RequestScopedPromiseCache<RefreshHomeTrendingCommentSignalsResult>();
 let commentSignalsEpoch = 0;
 
 let ramCalendarSignals: {
@@ -1084,7 +1081,7 @@ let ramCalendarSignals: {
   byAnimeId: Map<string, HomeCalendarSignalEntry>;
   timestamp: number;
 } | null = null;
-let calendarSignalsInFlight: Promise<ResolvedHomeCalendarSignals> | null = null;
+const calendarSignalsInFlight = new RequestScopedPromiseCache<ResolvedHomeCalendarSignals>();
 let calendarSignalsEpoch = 0;
 
 function resolveTrendingActiveSource(
@@ -1112,21 +1109,21 @@ export function invalidateHomeTrendingLocalCache(options?: {
     trendingInFlightBySource.clear();
     calendarSignalsEpoch += 1;
     ramCalendarSignals = null;
-    calendarSignalsInFlight = null;
+    calendarSignalsInFlight.clear();
   }
 }
 
 export function invalidateHomeTrendingAudienceLocalCache(): void {
   audienceSignalsEpoch += 1;
   ramAudienceSignals = null;
-  audienceSignalsInFlight = null;
+  audienceSignalsInFlight.clear();
 }
 
 export function invalidateHomeTrendingCommentSignalsLocalCache(): void {
   commentSignalsEpoch += 1;
   ramCommentSignals = null;
-  commentSignalsReadInFlight = null;
-  commentSignalsRefreshInFlight = null;
+  commentSignalsReadInFlight.clear();
+  commentSignalsRefreshInFlight.clear();
 }
 
 export async function invalidateHomeTrendingCommentSignalsCacheAsync(
@@ -1219,7 +1216,7 @@ export async function invalidateHomeCalendarSignalsCacheAsync(
 ): Promise<RedisInvalidationResult> {
   calendarSignalsEpoch += 1;
   ramCalendarSignals = null;
-  calendarSignalsInFlight = null;
+  calendarSignalsInFlight.clear();
   return invalidateRedisHomeCalendarSignals(redisOverride);
 }
 
@@ -1340,16 +1337,16 @@ export function resetHomeTrendingTestState(): void {
   trendingInFlightBySource.clear();
   audienceSignalsEpoch = 0;
   ramAudienceSignals = null;
-  audienceSignalsInFlight = null;
+  audienceSignalsInFlight.clear();
   lastAudienceInvalidationAt = 0;
   commentSignalsEpoch = 0;
   ramCommentSignals = null;
-  commentSignalsReadInFlight = null;
-  commentSignalsRefreshInFlight = null;
+  commentSignalsReadInFlight.clear();
+  commentSignalsRefreshInFlight.clear();
   resetHomeTrendingCommentSignalsRedisCooldown();
   calendarSignalsEpoch = 0;
   ramCalendarSignals = null;
-  calendarSignalsInFlight = null;
+  calendarSignalsInFlight.clear();
 }
 
 function sanitizeCommentSignalsForRedis(
@@ -1451,8 +1448,11 @@ export async function getTrendingCommentSignalsFromCache(options?: {
     };
   }
 
-  if (useRamCache && commentSignalsReadInFlight) {
-    return commentSignalsReadInFlight;
+  const existingCommentRead = useRamCache
+    ? commentSignalsReadInFlight.get("read")
+    : undefined;
+  if (existingCommentRead) {
+    return existingCommentRead;
   }
 
   const requestCommentEpoch = commentSignalsEpoch;
@@ -1502,12 +1502,12 @@ export async function getTrendingCommentSignalsFromCache(options?: {
     return runner;
   }
 
-  commentSignalsReadInFlight = runner;
+  commentSignalsReadInFlight.set("read", runner);
   try {
     return await runner;
   } finally {
-    if (commentSignalsReadInFlight === runner) {
-      commentSignalsReadInFlight = null;
+    if (commentSignalsReadInFlight.get("read") === runner) {
+      commentSignalsReadInFlight.delete("read");
     }
   }
 }
@@ -1523,8 +1523,11 @@ export async function refreshHomeTrendingCommentSignalsCache(options?: {
     options?.redisOverride !== undefined || options?.commentsSqlOverride,
   );
 
-  if (!hasCustomOverride && commentSignalsRefreshInFlight) {
-    return commentSignalsRefreshInFlight;
+  const existingCommentRefresh = hasCustomOverride
+    ? undefined
+    : commentSignalsRefreshInFlight.get("refresh");
+  if (existingCommentRefresh) {
+    return existingCommentRefresh;
   }
 
   const requestCommentEpoch = commentSignalsEpoch;
@@ -1673,12 +1676,12 @@ export async function refreshHomeTrendingCommentSignalsCache(options?: {
     return runner;
   }
 
-  commentSignalsRefreshInFlight = runner;
+  commentSignalsRefreshInFlight.set("refresh", runner);
   try {
     return await runner;
   } finally {
-    if (commentSignalsRefreshInFlight === runner) {
-      commentSignalsRefreshInFlight = null;
+    if (commentSignalsRefreshInFlight.get("refresh") === runner) {
+      commentSignalsRefreshInFlight.delete("refresh");
     }
   }
 }
@@ -2042,8 +2045,11 @@ export async function getTrendingAudienceSignalsWithCache(
       return { ok: true, signals: ramAudienceSignals.signals };
     }
 
-    if (!hasCustomOverride && audienceSignalsInFlight) {
-      return audienceSignalsInFlight;
+    const existingAudienceFlight = hasCustomOverride
+      ? undefined
+      : audienceSignalsInFlight.get("audience");
+    if (existingAudienceFlight) {
+      return existingAudienceFlight;
     }
 
     const requestAudEpoch = audienceSignalsEpoch;
@@ -2134,12 +2140,12 @@ export async function getTrendingAudienceSignalsWithCache(
       return runner;
     }
 
-    audienceSignalsInFlight = runner;
+    audienceSignalsInFlight.set("audience", runner);
     try {
       return await runner;
     } finally {
-      if (audienceSignalsInFlight === runner) {
-        audienceSignalsInFlight = null;
+      if (audienceSignalsInFlight.get("audience") === runner) {
+        audienceSignalsInFlight.delete("audience");
       }
     }
   };
@@ -2335,8 +2341,11 @@ export async function resolveHomeCalendarSignalsWithCache(
     };
   }
 
-  if (!hasCustomOverride && calendarSignalsInFlight) {
-    const inflightRes = await calendarSignalsInFlight;
+  const existingCalendarFlight = hasCustomOverride
+    ? undefined
+    : calendarSignalsInFlight.get("calendar");
+  if (existingCalendarFlight) {
+    const inflightRes = await existingCalendarFlight;
     if (inflightRes.dayKey === dayKey) {
       return inflightRes;
     }
@@ -2432,12 +2441,12 @@ export async function resolveHomeCalendarSignalsWithCache(
     return runner;
   }
 
-  calendarSignalsInFlight = runner;
+  calendarSignalsInFlight.set("calendar", runner);
   try {
     return await runner;
   } finally {
-    if (calendarSignalsInFlight === runner) {
-      calendarSignalsInFlight = null;
+    if (calendarSignalsInFlight.get("calendar") === runner) {
+      calendarSignalsInFlight.delete("calendar");
     }
   }
 }

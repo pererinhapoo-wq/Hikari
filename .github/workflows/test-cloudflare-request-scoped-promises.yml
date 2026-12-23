@@ -1,0 +1,45 @@
+name: Cloudflare Request-Scoped Promise Cache Test
+
+on:
+  push:
+    branches:
+      - fix/cloudflare-request-scoped-promises
+    paths:
+      - "src/lib/request-scoped-promise-cache.*"
+      - "src/lib/home-hero.server.ts"
+      - "src/lib/home-trending.server.ts"
+      - "src/lib/public-visibility-server.ts"
+      - "src/lib/catalog-server-overlay.server.ts"
+      - "src/lib/home-episodes.ts"
+      - "src/lib/calendar-schedule.server.ts"
+      - "src/lib/settings/settings.server.ts"
+      - "vitest.request-cache.config.ts"
+      - ".github/workflows/test-cloudflare-request-scoped-promises.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  request-scoped-promise-cache:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install repository dependencies
+        run: npm ci
+
+      - name: Install test-only Vitest tooling
+        run: npm install --no-save --package-lock=false vitest@5.1.2
+
+      - name: Test request isolation and same-request deduplication
+        run: npx vitest run --config vitest.request-cache.config.ts
+
+      - name: Build Cloudflare Worker
+        run: npm run build

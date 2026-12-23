@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql } from "@/lib/db";
 import {
   emitCacheDiagnostic,
@@ -18,9 +19,10 @@ import {
   toPublicSettings,
 } from "./settings-types";
 
+
 let cachedPublicSettings: HikariPublicSettings | null = null;
 let lastPublicCacheTime = 0;
-let publicSettingsInFlightPromise: Promise<HikariPublicSettings> | null = null;
+const publicSettingsInFlight = new RequestScopedPromiseCache<HikariPublicSettings>();
 let publicSettingsCacheEpoch = 0;
 const PUBLIC_CACHE_TTL_MS = 60 * 1000; // 60s cache
 
@@ -31,7 +33,7 @@ export function invalidatePublicSettingsCache(options?: {
   publicSettingsCacheEpoch += 1;
   cachedPublicSettings = null;
   lastPublicCacheTime = 0;
-  publicSettingsInFlightPromise = null;
+  publicSettingsInFlight.clear();
   if (!options?.skipRedis) {
     void invalidateRedisPublicSettings(options?.redisOverride).catch(() => {});
   }
@@ -203,8 +205,9 @@ export async function loadPublicSettingsFromDb(options?: {
       return cachedPublicSettings;
     }
 
-    if (publicSettingsInFlightPromise) {
-      return publicSettingsInFlightPromise;
+    const existingFlight = publicSettingsInFlight.get("public");
+    if (existingFlight) {
+      return existingFlight;
     }
 
     const requestEpoch = publicSettingsCacheEpoch;
@@ -270,14 +273,14 @@ export async function loadPublicSettingsFromDb(options?: {
         });
         return DEFAULT_PUBLIC_SETTINGS;
       } finally {
-        if (publicSettingsInFlightPromise === flightRef) {
-          publicSettingsInFlightPromise = null;
+        if (publicSettingsInFlight.get("public") === flightRef) {
+          publicSettingsInFlight.delete("public");
         }
       }
     })();
 
     flightRef = currentFlight;
-    publicSettingsInFlightPromise = currentFlight;
+    publicSettingsInFlight.set("public", currentFlight);
     return currentFlight;
   })();
 
