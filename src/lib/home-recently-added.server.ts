@@ -846,7 +846,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeRecentlyAddedResult;
-      let usedTursoSchemaFallback = false;
       if (activeSource === "turso") {
         const dbStart = performance.now();
         try {
