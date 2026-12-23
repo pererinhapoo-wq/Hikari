@@ -36,15 +36,15 @@ jobs:
 
           STATUS=""
           for attempt in $(seq 1 30); do
-            STATUS="$(curl --silent --show-error --output /tmp/hikari-worker-response.html --write-out '%{http_code}' http://127.0.0.1:8787/ || true)"
-            if [[ "$STATUS" =~ ^[23][0-9][0-9]$ ]]; then
-              echo "Worker respondeu com HTTP $STATUS."
+            STATUS="$(curl --silent --show-error --output /tmp/hikari-worker-response.svg --write-out '%{http_code}' http://127.0.0.1:8787/favicon.svg || true)"
+            if [[ "$STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "Worker serviu um asset estático com HTTP $STATUS."
               exit 0
             fi
             if [[ "$STATUS" =~ ^[45][0-9][0-9]$ ]]; then
               echo "Worker respondeu com HTTP $STATUS."
               echo "--- Corpo da resposta (até 12 KB) ---"
-              head -c 12000 /tmp/hikari-worker-response.html || true
+              head -c 12000 /tmp/hikari-worker-response.svg || true
               echo
               sleep 2
               echo "--- Log completo do Wrangler ---"
