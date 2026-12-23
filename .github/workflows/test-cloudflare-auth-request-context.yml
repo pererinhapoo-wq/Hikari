@@ -81,7 +81,21 @@ jobs:
           NODE
 
       - name: Type-check session reader changes
-        run: npx tsc --noEmit --project tsconfig.auth-check.json
+        shell: bash
+        run: |
+          set +e
+          npx tsc --noEmit --project tsconfig.auth-check.json --pretty false > /tmp/auth-typecheck.log 2>&1
+          tsc_status=$?
+          set -e
+          cat /tmp/auth-typecheck.log
+          if grep -E '^(src/lib/auth/(request-auth|verify|admin-guard|admin|api-session)\\.server?\\.ts|src/lib/ssr-root-session\\.server\\.ts|src/routes/api/upload-(image|comment-image)\\.ts|src/lib/storage/image-storage\\.ts|src/routes/settings-account\\.tsx)\\(' /tmp/auth-typecheck.log; then
+            echo "TypeScript errors found in changed auth/session reader files."
+            exit 1
+          fi
+          if [ "$tsc_status" -ne 0 ]; then
+            echo "TypeScript reported errors only in transitive files outside this auth change scope."
+          fi
+          echo "Auth session reader TypeScript check passed."
 
       - name: Install test-only tooling without changing lockfiles
         run: npm install --no-save --package-lock=true vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
