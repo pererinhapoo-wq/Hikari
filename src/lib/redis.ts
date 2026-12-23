@@ -21,11 +21,13 @@ export interface RedisRoleConfigStatus {
   hasUrl: boolean;
   hasToken: boolean;
   urlEnvVar:
+    | "UPSTASH_REDIS_REST_URL_PUBLIC_NEW"
     | "UPSTASH_REDIS_REST_URL"
     | "UPSTASH_REDIS_REST_URL_PUBLIC_2"
     | "UPSTASH_REDIS_REST_URL_PUBLIC_3"
     | "UPSTASH_REDIS_REST_URL_INTERNAL";
   tokenEnvVar:
+    | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW"
     | "UPSTASH_REDIS_REST_TOKEN"
     | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_2"
     | "UPSTASH_REDIS_REST_TOKEN_PUBLIC_3"
@@ -56,8 +58,8 @@ interface CachedRoleRedisClient {
 
 const REDIS_ROLE_ENV_VARS = {
   public: {
-    url: "UPSTASH_REDIS_REST_URL",
-    token: "UPSTASH_REDIS_REST_TOKEN",
+    url: "UPSTASH_REDIS_REST_URL_PUBLIC_NEW",
+    token: "UPSTASH_REDIS_REST_TOKEN_PUBLIC_NEW",
   },
   public_2: {
     url: "UPSTASH_REDIS_REST_URL_PUBLIC_2",
