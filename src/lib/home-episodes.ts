@@ -623,26 +623,24 @@ export async function executeGetHomePublicEpisodes(options?: {
                 result.episodes,
                 { includeMissingThumbnail: useCore2Recent },
               );
-              if (missingIds.length > 0) {
+              if (missingIds.length > 0 && useCore2Recent) {
                 try {
-                  if (useCore2Recent) {
-                    const core2Sql = await getCore2Sql();
-                    const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
-                      core2Sql,
-                      missingIds,
-                    );
-                    if (core2Map.size > 0) {
-                      result = {
-                        ...result,
-                        episodes: applyCore2RecentEpisodeHydration(
-                          result.episodes,
-                          core2Map,
-                        ),
-                      };
-                    }
+                  const core2Sql = await getCore2Sql();
+                  const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
+                    core2Sql,
+                    missingIds,
+                  );
+                  if (core2Map.size > 0) {
+                    result = {
+                      ...result,
+                      episodes: applyCore2RecentEpisodeHydration(
+                        result.episodes,
+                        core2Map,
+                      ),
+                    };
                   }
-
-                  console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
+                } catch (enrichErr) {
+                  console.warn("[Hikari] Falha não crítica ao enriquecer IDs/miniaturas pelo CORE 2:", enrichErr);
                 }
               }
 
