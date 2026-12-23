@@ -5,6 +5,9 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
+  "vars": {
+    "HIKARI_ADMIN_DB_ENABLED": "true"
+  },
   "main": "@tanstack/react-start/server-entry",
   "observability": {
     "enabled": true
