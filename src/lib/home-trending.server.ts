@@ -65,7 +65,6 @@ import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server
 import {
   getConfiguredCatalogReadSource,
   isTursoSchemaNotReadyError,
-  logTursoSchemaFallbackWarning,
   type CatalogReadSource,
 } from "@/lib/turso-catalog-config";
 import {
