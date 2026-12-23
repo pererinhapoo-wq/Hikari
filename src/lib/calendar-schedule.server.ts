@@ -1,3 +1,4 @@
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql, type Sql } from "@/lib/db";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import {
@@ -205,7 +206,6 @@ export class CalendarRecurrenceError extends Error {
   }
 }
 
-import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 
 const LOCAL_TODAY_CACHE_TTL_MS = 60 * 1000;
 const LOCAL_WEEKLY_CACHE_TTL_MS = 60 * 1000;
