@@ -1,7 +1,8 @@
 import { getRequest } from "@tanstack/react-start/server";
 import { resolveCore2AuthDatabaseUrl } from "../core2-db";
 import { gateIdentityEnabled } from "./gate-identity.server";
-import { auth, authConfigured } from "./server";
+import { authConfigured } from "./server";
+import { withRequestAuth } from "./request-auth.server";
 
 /**
  * Server-side session resolution (server-only).
@@ -74,7 +75,9 @@ export async function getSessionUser(
     headers = new Headers(request.headers);
     headers.set("Authorization", `Bearer ${bearerToken}`);
   }
-  const session = await auth.api.getSession({ headers });
+  const session = await withRequestAuth((requestAuth) =>
+    requestAuth.api.getSession({ headers }),
+  );
   if (!session?.user) return null;
   return { id: session.user.id, email: session.user.email ?? null };
 }
