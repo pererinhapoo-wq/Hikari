@@ -3633,6 +3633,11 @@ export async function getTursoHomeRecentlyAdded(
     )`;
 
     const publicAnimesCte = buildPublicAnimesCte(true);
+    // When the episode database supplies the authoritative allowed IDs, the
+    // Turso catalog column is not required and may be absent in older schemas.
+    const selectedAnimeColumns = hasAllowedAnimeIds
+      ? TURSO_PUBLIC_ANIME_COLUMNS.replace('  a."show_in_recent",\n', '  NULL AS "show_in_recent",\n')
+      : TURSO_PUBLIC_ANIME_COLUMNS;
     const allCtes = [
       ...visFilter.cteClauses,
       publicAnimesCte,
@@ -3644,7 +3649,7 @@ export async function getTursoHomeRecentlyAdded(
     const res = await executeTursoCatalogQuery(
       `WITH ${allCtes.join(",\n")}
        SELECT
-         ${TURSO_PUBLIC_ANIME_COLUMNS},
+         ${selectedAnimeColumns},
          sel."lastPublishedAt",
          sel."hasDubbedEpisode",
          sel."hasDirectEpisode"
