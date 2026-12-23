@@ -68,37 +68,6 @@ export default {
       );
     }
 
-    if (url.pathname === "/__test/oauth-callback") {
-      const requestPool = new Pool({
-        connectionString: testBindings.HIKARI_AUTH_TEST_DB.connectionString,
-        max: 1,
-        connectionTimeoutMillis: 5000,
-        idleTimeoutMillis: 30000,
-      });
-      requestPool.on("error", (error) => {
-        console.warn("[test OAuth callback pool] idle client error:", error.message);
-      });
-
-      try {
-        await requestPool.query("SELECT 1");
-        const callbackRequest = new Request(
-          "https://hikari.test/api/auth/oauth2/callback/grok-google",
-          { headers: request.headers },
-        );
-        return await handleAuthGetRequest(callbackRequest, {
-          handler: async () => new Response(null, {
-            status: 302,
-            headers: [
-              ["Location", "https://hikari.test/"],
-              ["Set-Cookie", "__Host-grok-auth.session_token=simulated-oauth-session; Path=/; Secure; HttpOnly; SameSite=Lax"],
-            ],
-          }),
-        });
-      } finally {
-        await requestPool.end();
-      }
-    }
-
     if (url.pathname === "/__test/migrate") {
       try {
         const { toBeCreated, toBeAdded, runMigrations } = await getMigrations(
