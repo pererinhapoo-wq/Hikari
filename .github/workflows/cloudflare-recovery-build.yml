@@ -113,15 +113,29 @@ jobs:
           STATUS=""
           for attempt in $(seq 1 45); do
             STATUS="$(curl --silent --output /tmp/hikari-real-db-check.json --write-out '%{http_code}' http://127.0.0.1:8788/api-recovery-dependencies-check || true)"
-            if [[ "$STATUS" == "200" || "$STATUS" == "503" ]]; then break; fi
+            if [[ "$STATUS" =~ ^[2-5][0-9][0-9]$ ]]; then break; fi
             sleep 1
           done
 
           echo "Resultado dos testes de conexão (sem exibir credenciais):"
           cat /tmp/hikari-real-db-check.json 2>/dev/null || true
           if [[ "$STATUS" != "200" ]]; then
-            echo "Teste de conexão falhou ou não respondeu (HTTP ${STATUS:-sem resposta})."
-            echo "Logs locais omitidos para evitar qualquer exposição acidental de configuração."
+            echo "Teste de conexão falhou (HTTP ${STATUS:-sem resposta})."
+            echo "Trecho do log local com valores de Secrets removidos:"
+            node <<'NODE'
+          const fs = require("node:fs");
+          let log = fs.existsSync("/tmp/hikari-real-db-wrangler.log")
+            ? fs.readFileSync("/tmp/hikari-real-db-wrangler.log", "utf8")
+            : "";
+          for (const [key, value] of Object.entries(process.env)) {
+            if (/(DATABASE_URL|AUTH_TOKEN|SECRET|PASSWORD|PRIVATE_KEY|API_TOKEN)/i.test(key) && value) {
+              log = log.split(value).join("[REDACTED]");
+            }
+          }
+          log = log.replace(/(?:postgres(?:ql)?|libsql|https?):\/\/[^\s]+/gi, "[URL REDACTED]")
+            .replace(/\bBearer\s+[^\s]+/gi, "Bearer [REDACTED]");
+          process.stdout.write(log.split("\n").slice(-100).join("\n") + "\n");
+          NODE
             exit 1
           fi
           grep -q '"ok":true' /tmp/hikari-real-db-check.json
