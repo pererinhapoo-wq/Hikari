@@ -31,6 +31,51 @@ const query = async (requestId: string) => {
   return response.json();
 };
 
+
+const createValidSessionCookie = async () => {
+  const response = await worker.fetch(
+    new Request("http://localhost:8080/api/auth/__test/create-valid-session"),
+  );
+  expect(response.status).toBe(200);
+
+  const setCookie = response.headers.get("set-cookie");
+  expect(setCookie).toContain("__Host-grok-auth.session_token=");
+
+  return setCookie!.split(";")[0];
+};
+
+const getSessionWithCookie = (cookie: string) =>
+  worker.fetch(
+    new Request("http://localhost:8080/api/auth/get-session", {
+      headers: { cookie },
+    }),
+  );
+
+it("loads a valid session through the module-scoped Better Auth pg.Pool", async () => {
+  const cookie = await createValidSessionCookie();
+  const response = await getSessionWithCookie(cookie);
+
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body).not.toBeNull();
+  expect(body.user.email).toMatch(/^auth-context-.*@example\.test$/);
+  expect(body.session.userId).toBe(body.user.id);
+});
+
+it("loads eight concurrent valid sessions through the module-scoped Better Auth pg.Pool", async () => {
+  const cookie = await createValidSessionCookie();
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, () => getSessionWithCookie(cookie)),
+  );
+
+  expect(responses.map((response) => response.status)).toEqual(
+    Array.from({ length: 8 }, () => 200),
+  );
+
+  const bodies = await Promise.all(responses.map((response) => response.json()));
+  expect(bodies.every((body) => body?.user?.email?.endsWith("@example.test"))).toBe(true);
+});
+
 it("serves concurrent session lookups through one module-scoped pg.Pool", async () => {
   const requests = Array.from({ length: 8 }, (_, index) =>
     worker.fetch(
