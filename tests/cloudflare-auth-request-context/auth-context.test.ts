@@ -46,5 +46,5 @@ it("serves concurrent session lookups through one module-scoped pg.Pool", async 
   const bodies = await Promise.all(
     responses.map((response) => response.json()),
   );
-  expect(bodies).toHaveLength(8);
+  expect(bodies).toEqual(Array.from({ length: 8 }, () => null));
 });
