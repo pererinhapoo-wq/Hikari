@@ -623,6 +623,10 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
   skipLocalCache?: boolean;
 }): Promise<SlimAnime[]> {
   const { todayKey, startTimestamp, endTimestamp } = getTodayRangeSaoPaulo(deps?.now);
+  if (!deps?.sql && !isCore2Configured()) {
+    throw new Error("CORE 2 não configurado para a agenda; Neon legado permanece desativado.");
+  }
+  const redisTodayKey = `core2:${todayKey}`;
   const todayWeekday = getWeekdaySaoPaulo(todayKey);
   const useLocalCache = !deps?.skipLocalCache && !deps?.sql && !deps?.redisGet;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -675,7 +679,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
         return sortedHit;
       }
     } else {
-      const fencedRead = await getRedisCalendarTodayWithFence<SlimAnime[]>(todayKey, {
+      const fencedRead = await getRedisCalendarTodayWithFence<SlimAnime[]>(redisTodayKey, {
         redisOverride: deps?.redisOverride,
       }).catch(() => null);
       if (fencedRead?.status === "hit" && Array.isArray(fencedRead.data)) {
@@ -1029,7 +1033,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
     if (deps?.redisSet) {
       await deps.redisSet(todayKey, items).catch(() => {});
     } else if (fencedGens) {
-      await setRedisCalendarTodayWithFence(todayKey, items, fencedGens, {
+      await setRedisCalendarTodayWithFence(redisTodayKey, items, fencedGens, {
         redisOverride: deps?.redisOverride,
       }).catch(() => {});
     }
@@ -1075,6 +1079,10 @@ export async function getWeeklyScheduleFromDbAndRedis(
   const effectiveWeekKey = weekKey
     ? `${weekKey}:${startTimestamp}:${endTimestamp}`
     : `${startTimestamp}:${endTimestamp}`;
+  if (!deps?.sql && !isCore2Configured()) {
+    throw new Error("CORE 2 não configurado para a agenda semanal; Neon legado permanece desativado.");
+  }
+  const redisWeekKey = `core2:${effectiveWeekKey}`;
 
   const useLocalCache = !deps?.skipLocalCache && !deps?.sql && !deps?.redisGet;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -1128,7 +1136,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
       }
     } else {
       const fencedRead = await getRedisCalendarScheduleWithFence<WeeklyScheduleItem[]>(
-        effectiveWeekKey,
+        redisWeekKey,
         { redisOverride: deps?.redisOverride },
       ).catch(() => null);
       if (fencedRead?.status === "hit" && Array.isArray(fencedRead.data)) {
@@ -1482,7 +1490,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
     if (deps?.redisSet) {
       await deps.redisSet(effectiveWeekKey, combined).catch(() => {});
     } else if (fencedGens) {
-      await setRedisCalendarScheduleWithFence(effectiveWeekKey, combined, fencedGens, {
+      await setRedisCalendarScheduleWithFence(redisWeekKey, combined, fencedGens, {
         redisOverride: deps?.redisOverride,
       }).catch(() => {});
     }
