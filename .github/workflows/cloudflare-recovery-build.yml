@@ -30,7 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npx wrangler dev --local --ip 127.0.0.1 --port 8787 --var NODE_ENV:production --var VITE_AUTH_ENABLED:false --var DATABASE_URL_CORE_2:postgres://smoke:smoke@127.0.0.1:5432/smoke > /tmp/hikari-wrangler.log 2>&1 &
+          npx wrangler dev --local --ip 127.0.0.1 --port 8787 --var NODE_ENV:production --var VITE_AUTH_ENABLED:false --var DATABASE_URL_CORE_2:postgres://smoke:smoke@127.0.0.1:5432/smoke --var DATABASE_URL:postgres://smoke:smoke@127.0.0.1:5432/smoke > /tmp/hikari-wrangler.log 2>&1 &
           WRANGLER_PID=$!
           trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
 
