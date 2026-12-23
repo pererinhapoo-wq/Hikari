@@ -91,3 +91,44 @@ it("completes eight concurrent PostgreSQL requests with separate pg.Client insta
     closeError: "This socket has been closed.",
   })));
 });
+
+const poolQuery = async (requestId: string) => {
+  const response = await worker.fetch(
+    new Request(
+      `http://localhost:8080/__test/pool-query?request=${requestId}`,
+    ),
+  );
+  expect(response.status).toBe(200);
+  return response.json();
+};
+
+it("completes one PostgreSQL query through the module-scoped Better Auth pool", async () => {
+  await expect(poolQuery("pool-single")).resolves.toEqual({
+    ok: true,
+    requestId: "pool-single",
+  });
+});
+
+it("completes eight sequential queries through the module-scoped Better Auth pool", async () => {
+  const results = [];
+  for (let index = 0; index < 8; index += 1) {
+    results.push(await poolQuery(`pool-sequential-${index}`));
+  }
+
+  expect(results).toEqual(
+    Array.from({ length: 8 }, (_, index) => ({
+      ok: true,
+      requestId: `pool-sequential-${index}`,
+    })),
+  );
+});
+
+it("completes eight concurrent queries through the module-scoped Better Auth pool", async () => {
+  const ids = Array.from({ length: 8 }, (_, index) => `pool-parallel-${index}`);
+  const results = await Promise.all(ids.map((id) => poolQuery(id)));
+
+  expect(results).toEqual(ids.map((requestId) => ({
+    ok: true,
+    requestId,
+  })));
+});
