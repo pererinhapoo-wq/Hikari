@@ -26,3 +26,29 @@ jobs:
         run: npm run build:cloudflare
       - name: Validate generated Worker package (dry run only)
         run: npx wrangler deploy --dry-run
+      - name: Smoke test Worker runtime locally (no deployment)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx wrangler dev --local --ip 127.0.0.1 --port 8787 > /tmp/hikari-wrangler.log 2>&1 &
+          WRANGLER_PID=$!
+          trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
+
+          STATUS=""
+          for attempt in $(seq 1 30); do
+            STATUS="$(curl --silent --output /tmp/hikari-worker-response.html --write-out '%{http_code}' http://127.0.0.1:8787/ || true)"
+            if [[ "$STATUS" =~ ^[23][0-9][0-9]$ ]]; then
+              echo "Worker respondeu com HTTP $STATUS."
+              exit 0
+            fi
+            if [[ "$STATUS" =~ ^[45][0-9][0-9]$ ]]; then
+              echo "Worker respondeu com HTTP $STATUS."
+              cat /tmp/hikari-wrangler.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          echo "Worker não ficou pronto dentro de 30 segundos (último HTTP: ${STATUS:-sem resposta})."
+          cat /tmp/hikari-wrangler.log
+          exit 1
