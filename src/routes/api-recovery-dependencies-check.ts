@@ -20,14 +20,14 @@ function safeErrorDetail(error: unknown): string | undefined {
     : undefined;
 }
 
-// Temporary TanStack Start recovery probe. Runs read-only SELECT 1 checks; never returns
-// connection strings, tokens, or raw database error messages.
+// Temporary recovery probe. Uses read-only SELECT 1 and never returns credentials.
 export const Route = createFileRoute("/api-recovery-dependencies-check")({
   server: {
     handlers: {
       GET: async () => {
         const checks: Record<string, ProbeResult> = {};
 
+        // Legacy CORE is informational only: it is known to be quota-limited.
         try {
           const { getSql } = await import("@/lib/db");
           const sql = await getSql();
@@ -47,7 +47,26 @@ export const Route = createFileRoute("/api-recovery-dependencies-check")({
           checks.core2 = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
         }
 
-        const ok = Object.values(checks).every((check) => check.ok);
+        try {
+          const { executeTursoCatalogQuery } = await import("@/lib/turso-catalog");
+          const result = await executeTursoCatalogQuery("SELECT 1 AS ok");
+          checks.turso = { ok: Number(result.rows[0]?.ok) === 1 };
+        } catch (error) {
+          checks.turso = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
+        }
+
+        try {
+          const { getEpisodeSql } = await import("@/lib/episode-db");
+          const sql = await getEpisodeSql();
+          const rows = await sql.query<{ ok: number }>("SELECT 1 AS ok");
+          checks.episodeStorage = { ok: Number(rows[0]?.ok) === 1 };
+        } catch (error) {
+          checks.episodeStorage = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
+        }
+
+        // The retired CORE must not block recovery when the three active stores work.
+        const required = [checks.core2, checks.turso, checks.episodeStorage];
+        const ok = required.every((check) => check?.ok === true);
         return new Response(JSON.stringify({ ok, checks }), {
           status: ok ? 200 : 503,
           headers: {
