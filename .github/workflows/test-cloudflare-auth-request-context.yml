@@ -9,6 +9,7 @@ on:
       - "src/lib/auth/database.server.ts"
       - "src/lib/auth/request-auth-scope.server.ts"
       - "src/lib/auth/request-auth.server.ts"
+      - "tsconfig.auth-check.json"
       - "src/lib/auth/verify.server.ts"
       - "src/lib/auth/admin-guard.ts"
       - "src/lib/auth/admin.server.ts"
@@ -80,7 +81,7 @@ jobs:
           NODE
 
       - name: Type-check session reader changes
-        run: npx tsc --noEmit
+        run: npx tsc --noEmit --project tsconfig.auth-check.json
 
       - name: Install test-only tooling without changing lockfiles
         run: npm install --no-save --package-lock=true vitest@5.1.2 @cloudflare/vitest-plugin@1.13.2
