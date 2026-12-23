@@ -165,7 +165,9 @@ export async function handleDeleteUploadCommentImage(
     (deps.assertSameSite ?? assertSameSiteRequest)();
 
     const session = await (
-      deps.getSession ?? ((headers) => auth.api.getSession({ headers }))
+      deps.getSession ?? ((headers) =>
+        withRequestAuth((requestAuth) => requestAuth.api.getSession({ headers }))
+      )
     )(request.headers);
     const userId = session?.user?.id?.trim();
 
