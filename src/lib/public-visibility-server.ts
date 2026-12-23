@@ -48,10 +48,8 @@ let cachedVisibilityContext: {
   timestamp: number;
   source: CatalogReadSource;
 } | null = null;
-const inFlightVisibilityBySource = new Map<
-  CatalogReadSource,
-  Promise<VisibilityIndexContext>
->();
+import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
+const inFlightVisibilityBySource = new RequestScopedPromiseCache<VisibilityIndexContext>();
 let visibilityCacheEpoch = 0;
 const reverseAliasCache = new WeakMap<VisibilityIndexContext, Map<string, string[]>>();
 
