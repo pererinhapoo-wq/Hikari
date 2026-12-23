@@ -2,10 +2,20 @@ name: Provision Turso Catalog
 
 on:
   workflow_dispatch:
+    inputs:
+      apply_schema:
+        description: "Aplicar migrations somente depois de revisar a inspeção de uma execução anterior"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   provision-catalog:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,9 +29,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run Turso Catalog Provisioning Schema
+      - name: Inspect Turso schema (read-only)
         env:
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
-        run: |
-          npx tsx scripts/provision-turso-catalog.ts --apply-schema --confirm
+        run: npx tsx scripts/provision-turso-catalog.ts
+
+      - name: Apply existing versioned schema migrations
+        if: ${{ inputs.apply_schema }}
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+        run: npx tsx scripts/provision-turso-catalog.ts --apply-schema --confirm
