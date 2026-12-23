@@ -29,6 +29,8 @@ jobs:
         run: npm install
 
       - name: Build Cloudflare
+        env:
+          VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
         run: npm run build
 
       - name: Sincronizar Turnstile Secret com Cloudflare
