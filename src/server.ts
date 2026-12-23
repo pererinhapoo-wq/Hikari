@@ -4,7 +4,6 @@ import installPageTemplate from "../scripts/install-page.html?raw";
 const APP_NAME = "HIKARI";
 const EXTENSIONS_SCRIPT = "https://grok.com/grok-app-builder/extensions.js";
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
@@ -100,6 +99,7 @@ function injectHtmlResponse(response: Response, host: string): Response {
 
   let pending = "";
   let injected = false;
+  const decoder = new TextDecoder();
   const transform = new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
       const text = decoder.decode(chunk, { stream: true });
