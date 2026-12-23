@@ -102,6 +102,47 @@ const poolQuery = async (requestId: string) => {
   return response.json();
 };
 
+const requestPoolQuery = async (requestId: string) => {
+  const response = await worker.fetch(
+    new Request(
+      `http://localhost:8080/__test/request-pool-query?request=${requestId}`,
+    ),
+  );
+  expect(response.status).toBe(200);
+  return response.json();
+};
+
+it("completes one query through a pg.Pool created inside the request", async () => {
+  await expect(requestPoolQuery("request-pool-single")).resolves.toEqual({
+    ok: true,
+    requestId: "request-pool-single",
+  });
+});
+
+it("completes eight sequential queries through request-scoped pg.Pool instances", async () => {
+  const results = [];
+  for (let index = 0; index < 8; index += 1) {
+    results.push(await requestPoolQuery(`request-pool-sequential-${index}`));
+  }
+
+  expect(results).toEqual(
+    Array.from({ length: 8 }, (_, index) => ({
+      ok: true,
+      requestId: `request-pool-sequential-${index}`,
+    })),
+  );
+});
+
+it("completes eight concurrent queries through request-scoped pg.Pool instances", async () => {
+  const ids = Array.from({ length: 8 }, (_, index) => `request-pool-parallel-${index}`);
+  const results = await Promise.all(ids.map((id) => requestPoolQuery(id)));
+
+  expect(results).toEqual(ids.map((requestId) => ({
+    ok: true,
+    requestId,
+  })));
+});
+
 it("completes one PostgreSQL query through the module-scoped Better Auth pool", async () => {
   await expect(poolQuery("pool-single")).resolves.toEqual({
     ok: true,
