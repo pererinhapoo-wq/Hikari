@@ -34,6 +34,8 @@ jobs:
           WRANGLER_PID=$!
           trap 'kill "$WRANGLER_PID" 2>/dev/null || true' EXIT
 
+          HTTP_STATUS=""
+
           wait_for_http() {
             local url="$1"
             local output="$2"
@@ -41,7 +43,7 @@ jobs:
             for attempt in $(seq 1 30); do
               status="$(curl --silent --output "$output" --write-out '%{http_code}' "$url" || true)"
               if [[ "$status" =~ ^2[0-9][0-9]$ ]]; then
-                echo "$status"
+                HTTP_STATUS="$status"
                 return 0
               fi
               if [[ "$status" =~ ^[45][0-9][0-9]$ ]]; then
@@ -58,11 +60,11 @@ jobs:
             return 1
           }
 
-          ASSET_STATUS="$(wait_for_http http://127.0.0.1:8787/favicon.svg /tmp/hikari-worker-asset.svg)"
-          echo "Worker serviu asset estático com HTTP $ASSET_STATUS."
+          wait_for_http http://127.0.0.1:8787/favicon.svg /tmp/hikari-worker-asset.svg
+          echo "Worker serviu asset estático com HTTP $HTTP_STATUS."
 
-          SSR_STATUS="$(wait_for_http http://127.0.0.1:8787/api/recovery/runtime-check /tmp/hikari-worker-ssr.json)"
-          echo "Worker executou handler SSR com HTTP $SSR_STATUS."
+          wait_for_http http://127.0.0.1:8787/api/recovery/runtime-check /tmp/hikari-worker-ssr.json
+          echo "Worker executou handler SSR com HTTP $HTTP_STATUS."
           cat /tmp/hikari-worker-ssr.json
           grep -q '"ok":true' /tmp/hikari-worker-ssr.json
           grep -q '"envVisible":true' /tmp/hikari-worker-ssr.json
