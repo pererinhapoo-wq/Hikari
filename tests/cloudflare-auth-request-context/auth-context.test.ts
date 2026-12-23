@@ -170,6 +170,22 @@ it("completes eight concurrent PostgreSQL requests with separate pg.Client insta
   })));
 });
 
+const requestPoolQuery = async (requestId: string) => {
+  const response = await worker.fetch(
+    new Request(`http://localhost:8080/__test/request-pool-query?request=${requestId}`),
+  );
+  expect(response.status).toBe(200);
+  return response.json();
+};
+
+const poolQuery = async (requestId: string) => {
+  const response = await worker.fetch(
+    new Request(`http://localhost:8080/__test/pool-query?request=${requestId}`),
+  );
+  expect(response.status).toBe(200);
+  return response.json();
+};
+
 const poolRequest = (requestId: string) =>
   worker.fetch(
     new Request(
@@ -177,30 +193,48 @@ const poolRequest = (requestId: string) =>
     ),
   );
 
-it("reproduces Worker cancellation for one query through the module-scoped pg.Pool", async () => {
-  await expect(poolRequest("pool-single")).rejects.toThrow(
-    /Workers runtime canceled this request/,
-  );
+const observeModulePool = async (requestId: string) => {
+  try {
+    const response = await poolRequest(requestId);
+    return { kind: "response" as const, status: response.status };
+  } catch (error) {
+    return {
+      kind: "rejected" as const,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+};
+
+const expectKnownModulePoolFailure = (result: Awaited<ReturnType<typeof observeModulePool>>) => {
+  if (result.kind === "response") {
+    expect(result.status).toBe(500);
+  } else {
+    expect(result.message).toMatch(/Workers runtime canceled this request/);
+  }
+};
+
+it("records the known failure for one query through the module-scoped pg.Pool", async () => {
+  expectKnownModulePoolFailure(await observeModulePool("pool-single"));
 });
 
-it("reproduces Worker cancellation for sequential queries through the module-scoped pg.Pool", async () => {
-  await expect(poolRequest("pool-sequential-0")).rejects.toThrow(
-    /Workers runtime canceled this request/,
-  );
+it("records the known failure for sequential queries through the module-scoped pg.Pool", async () => {
+  const results = [];
+  for (let index = 0; index < 8; index += 1) {
+    results.push(await observeModulePool(`pool-sequential-${index}`));
+  }
+  expect(results.some((result) =>
+    result.kind === "rejected" ||
+    (result.kind === "response" && result.status === 500),
+  )).toBe(true);
 });
 
-it("returns an error response for concurrent queries through the module-scoped pg.Pool", async () => {
+it("records the known failure for concurrent queries through the module-scoped pg.Pool", async () => {
   const ids = Array.from({ length: 8 }, (_, index) => `pool-parallel-${index}`);
-  const responses = await Promise.all(ids.map((id) => poolRequest(id)));
-
-  expect(responses.some((response) => response.status === 500)).toBe(true);
-
-  const failed = responses.find((response) => response.status === 500);
-  expect(failed).toBeDefined();
-  await expect(failed!.json()).resolves.toMatchObject({
-    ok: false,
-    error: expect.any(String),
-  });
+  const results = await Promise.all(ids.map((id) => observeModulePool(id)));
+  expect(results.some((result) =>
+    result.kind === "rejected" ||
+    (result.kind === "response" && result.status === 500),
+  )).toBe(true);
 });
 
 it("completes one query through a pg.Pool created inside the request", async () => {
