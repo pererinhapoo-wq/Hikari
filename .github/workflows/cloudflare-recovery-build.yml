@@ -63,7 +63,9 @@ jobs:
           wait_for_http http://127.0.0.1:8787/favicon.svg /tmp/hikari-worker-asset.svg
           echo "Worker serviu asset estático com HTTP $HTTP_STATUS."
 
-          wait_for_http http://127.0.0.1:8787/api/recovery/runtime-check /tmp/hikari-worker-ssr.json
+          grep -q "ApiRecoveryRuntimeCheck" src/routeTree.gen.ts
+          echo "Rota de diagnóstico registrada no routeTree.gen.ts."
+          wait_for_http http://127.0.0.1:8787/api-recovery-runtime-check /tmp/hikari-worker-ssr.json
           echo "Worker executou handler SSR com HTTP $HTTP_STATUS."
           cat /tmp/hikari-worker-ssr.json
           grep -q '"ok":true' /tmp/hikari-worker-ssr.json
