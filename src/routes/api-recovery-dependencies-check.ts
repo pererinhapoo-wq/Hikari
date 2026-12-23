@@ -64,8 +64,30 @@ export const Route = createFileRoute("/api-recovery-dependencies-check")({
           checks.episodeStorage = { ok: false, code: safeErrorCode(error), detail: safeErrorDetail(error) };
         }
 
-        // The retired CORE must not block recovery when the three active stores work.
-        const required = [checks.core2, checks.turso, checks.episodeStorage];
+        try {
+          const { getConfiguredCatalogReadSource } = await import("@/lib/turso-errors");
+          const source = getConfiguredCatalogReadSource();
+          checks.catalogReadSource = { ok: source === "turso", code: source };
+        } catch (error) {
+          checks.catalogReadSource = { ok: false, code: safeErrorCode(error) };
+        }
+
+        try {
+          const { isCore2FeatureEnabled } = await import("@/lib/core2-db");
+          const enabled = isCore2FeatureEnabled("recent_episodes");
+          checks.core2RecentEpisodes = { ok: enabled, code: enabled ? "enabled" : "disabled" };
+        } catch (error) {
+          checks.core2RecentEpisodes = { ok: false, code: safeErrorCode(error) };
+        }
+
+        // The retired CORE must not block recovery when active stores and routing flags work.
+        const required = [
+          checks.core2,
+          checks.turso,
+          checks.episodeStorage,
+          checks.catalogReadSource,
+          checks.core2RecentEpisodes,
+        ];
         const ok = required.every((check) => check?.ok === true);
         return new Response(JSON.stringify({ ok, checks }), {
           status: ok ? 200 : 503,
