@@ -1,5 +1,5 @@
 import { getRequest } from "@tanstack/react-start/server";
-import { auth } from "./server";
+import { withRequestAuth } from "./request-auth.server";
 import {
   AdminGuardError,
   isAuthorizedAdminAccount,
@@ -72,7 +72,9 @@ export async function getAdminStatusFromRequest(
   }
 
   try {
-    const session = await auth.api.getSession({ headers });
+    const session = await withRequestAuth((requestAuth) =>
+      requestAuth.api.getSession({ headers }),
+    );
     const userId = session?.user?.id ?? null;
     if (!userId || userId === "dev-user") {
       return { authenticated: false, isAdmin: false, userId: null };
