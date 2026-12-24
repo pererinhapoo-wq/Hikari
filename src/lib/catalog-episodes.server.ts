@@ -573,6 +573,8 @@ export async function executeGetCatalogEpisodes(
     redisOverride?: RedisEvalClient | null;
     sqlOverride?: Sql;
     episodeSqlOverride?: Sql;
+    /** Test seam for observing the optional Core enrichment query without opening a real connection. */
+    coreSqlOverride?: () => Promise<Sql>;
   },
 ): Promise<CatalogEpisodesResult> {
   const cleanId = animeId?.trim();
@@ -700,7 +702,9 @@ export async function executeGetCatalogEpisodes(
 
           let result = tursoResult;
           try {
-            const sql = options?.sqlOverride ?? (await getSql());
+            const sql = options?.coreSqlOverride
+              ? await options.coreSqlOverride()
+              : await getSql();
             const candidateIdsForComp = Array.from(
               new Set([cleanId, ...knownAliasIds, ...tursoResult.episodes.map((ep) => ep.animeId)])
             );
