@@ -75,6 +75,18 @@ jobs:
           printf '%s' "$GOOGLE_CLIENT_ID" | npx wrangler secret put GOOGLE_CLIENT_ID --name hikari
           printf '%s' "$GOOGLE_CLIENT_SECRET" | npx wrangler secret put GOOGLE_CLIENT_SECRET --name hikari
 
+      - name: Sincronizar flag Hikari Admin DB com Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HIKARI_ADMIN_DB_ENABLED: ${{ secrets.HIKARI_ADMIN_DB_ENABLED }}
+        run: |
+          if [ "$HIKARI_ADMIN_DB_ENABLED" != "true" ]; then
+            echo "::error::GitHub Secret HIKARI_ADMIN_DB_ENABLED deve estar definido como true."
+            exit 1
+          fi
+          printf '%s' "$HIKARI_ADMIN_DB_ENABLED" | npx wrangler secret put HIKARI_ADMIN_DB_ENABLED --name hikari
+
       - name: Sincronizar bancos adicionais com Cloudflare
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
