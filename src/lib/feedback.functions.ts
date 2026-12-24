@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { optionalAuthMiddleware, adminMiddleware } from "@/lib/auth/middleware";
 
 export const feedbackCategorySchema = z.enum([
@@ -199,12 +199,15 @@ export const listAdminFeedbacks = createServerFn({ method: "POST" })
     return schema.parse(data ?? {});
   })
   .handler(async ({ data }) => {
-    const [{ getHikariAdminSql }, coreSql] = await Promise.all([
+    const [{ getHikariAdminSql }, { getCore2Sql }] = await Promise.all([
       import("@/lib/hikari-admin-db.server"),
-      getSql(),
+      import("@/lib/core2-db"),
     ]);
-    const adminSql = await getHikariAdminSql();
-    return executeListAdminFeedbacks(adminSql, coreSql, data);
+    const [adminSql, core2Sql] = await Promise.all([
+      getHikariAdminSql(),
+      getCore2Sql(),
+    ]);
+    return executeListAdminFeedbacks(adminSql, core2Sql, data);
   });
 
 export const updateFeedbackStatus = createServerFn({ method: "POST" })
