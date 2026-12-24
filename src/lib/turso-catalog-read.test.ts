@@ -58,11 +58,14 @@ import {
   getTursoCatalogClient,
   getTursoCatalogPrimaryClient,
   getTursoEpisodesClient,
+  getTursoPublicReadClient,
   resetTursoCatalogClientForTests,
   resetTursoCatalogPrimaryClientForTests,
   resetTursoEpisodesClientForTests,
+  resetTursoPublicReadClientForTests,
 } from "@/lib/turso-catalog";
 import {
+  LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
   TURSO_CATALOG_READINESS_CACHE_TTL_MS,
   assertTursoCatalogReadReady,
   assertTursoCatalogSchemaAndReady,
@@ -114,6 +117,8 @@ const ORIGINAL_ENV = {
   TURSO_CATALOG_PRIMARY_AUTH_TOKEN: process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN,
   TURSO_EPISODES_DATABASE_URL: process.env.TURSO_EPISODES_DATABASE_URL,
   TURSO_EPISODES_AUTH_TOKEN: process.env.TURSO_EPISODES_AUTH_TOKEN,
+  TURSO_PUBLIC_READ_DATABASE_URL: process.env.TURSO_PUBLIC_READ_DATABASE_URL,
+  TURSO_PUBLIC_READ_AUTH_TOKEN: process.env.TURSO_PUBLIC_READ_AUTH_TOKEN,
   TURSO_DATABASE_URL: process.env.TURSO_DATABASE_URL,
   TURSO_AUTH_TOKEN: process.env.TURSO_AUTH_TOKEN,
   DATABASE_URL: process.env.DATABASE_URL,
@@ -132,6 +137,8 @@ function restoreEnv(): void {
     "TURSO_CATALOG_PRIMARY_AUTH_TOKEN",
     "TURSO_EPISODES_DATABASE_URL",
     "TURSO_EPISODES_AUTH_TOKEN",
+    "TURSO_PUBLIC_READ_DATABASE_URL",
+    "TURSO_PUBLIC_READ_AUTH_TOKEN",
     "TURSO_DATABASE_URL",
     "TURSO_AUTH_TOKEN",
     "DATABASE_URL",
@@ -186,6 +193,18 @@ function installGlobalTursoEpisodesMemoryClient(client: Client): void {
   };
   assert.ok(ref.__hikariTursoEpisodesClientEntry__);
   ref.__hikariTursoEpisodesClientEntry__.client = client;
+}
+
+function installGlobalTursoPublicReadMemoryClient(client: Client): void {
+  process.env.TURSO_PUBLIC_READ_DATABASE_URL = "https://unit-public-read.turso.io";
+  process.env.TURSO_PUBLIC_READ_AUTH_TOKEN = "unit-public-read-token-not-real";
+  const placeholder = getTursoPublicReadClient();
+  assert.ok(placeholder, "Expected placeholder Turso public-read singleton entry");
+  const ref = globalThis as unknown as {
+    __hikariTursoPublicReadClientEntry__?: { fingerprint: string; client: Client };
+  };
+  assert.ok(ref.__hikariTursoPublicReadClientEntry__);
+  ref.__hikariTursoPublicReadClientEntry__.client = client;
 }
 
 class MockRedis implements RedisEvalClient {
@@ -983,6 +1002,7 @@ beforeEach(() => {
   resetTursoCatalogClientForTests();
   resetTursoCatalogPrimaryClientForTests();
   resetTursoEpisodesClientForTests();
+  resetTursoPublicReadClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
 });
@@ -992,6 +1012,7 @@ afterEach(() => {
   resetTursoCatalogClientForTests();
   resetTursoCatalogPrimaryClientForTests();
   resetTursoEpisodesClientForTests();
+  resetTursoPublicReadClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
   while (openClients.length > 0) {
@@ -2900,6 +2921,201 @@ test("29. Readiness adapters reuse 30s TTL cache across consecutive calls, refre
     installGlobalTursoEpisodesMemoryClient(episodesSpy.client);
     await listTursoEpisodeSources("missing-ep-cache-check");
     assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+async function seedPublicReadMemorySchema(db: Client): Promise<void> {
+  const statements = [
+    `CREATE TABLE "_turso_migrations" (
+      "version" INTEGER NOT NULL PRIMARY KEY,
+      "name" TEXT NOT NULL,
+      "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`,
+    `CREATE TABLE "public_anime_projection" (
+      "anime_id" TEXT NOT NULL PRIMARY KEY,
+      "title" TEXT NOT NULL,
+      "title_romaji" TEXT,
+      "title_english" TEXT,
+      "title_native" TEXT,
+      "cover" TEXT,
+      "banner" TEXT,
+      "synopsis" TEXT,
+      "format" TEXT,
+      "status" TEXT,
+      "episodes_count" INTEGER,
+      "year" INTEGER,
+      "season" TEXT,
+      "genres" TEXT NOT NULL DEFAULT '[]',
+      "score" INTEGER,
+      "popularity" INTEGER,
+      "trending" INTEGER,
+      "hidden" INTEGER NOT NULL DEFAULT 0 CHECK ("hidden" IN (0, 1)),
+      "archived_at" TEXT,
+      "country_of_origin" TEXT,
+      "duplicate_of_id" TEXT,
+      "published_episode_count" INTEGER NOT NULL DEFAULT 0,
+      "first_episode_published_at" TEXT,
+      "latest_episode_published_at" TEXT,
+      "updated_at" TEXT
+    )`,
+    `CREATE TABLE "public_episode_projection" (
+      "episode_id" TEXT NOT NULL PRIMARY KEY,
+      "anime_id" TEXT NOT NULL,
+      "season_number" INTEGER NOT NULL DEFAULT 1,
+      "episode_number" INTEGER NOT NULL,
+      "title" TEXT,
+      "audio" TEXT CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub')),
+      "published" INTEGER NOT NULL DEFAULT 1 CHECK ("published" IN (0, 1)),
+      "published_at" TEXT,
+      "badge_lancamento" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_lancamento" IN (0, 1)),
+      "badge_novo" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_novo" IN (0, 1)),
+      "badge_final" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_final" IN (0, 1)),
+      "source_count" INTEGER NOT NULL DEFAULT 0,
+      "has_playable_source" INTEGER NOT NULL DEFAULT 0 CHECK ("has_playable_source" IN (0, 1)),
+      "updated_at" TEXT
+    )`,
+    `CREATE TABLE "public_anime_alias_projection" (
+      "old_id" TEXT NOT NULL PRIMARY KEY,
+      "current_id" TEXT,
+      "anilist_id" INTEGER,
+      "mal_id" INTEGER,
+      "kitsu_id" INTEGER,
+      "title_norm" TEXT,
+      "format" TEXT,
+      "year" INTEGER,
+      "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1))
+    )`,
+    `CREATE INDEX "public_anime_projection_popularity_idx" ON "public_anime_projection" ("popularity" DESC)`,
+    `CREATE INDEX "public_anime_projection_trending_idx" ON "public_anime_projection" ("trending" DESC)`,
+    `CREATE INDEX "public_anime_projection_season_year_idx" ON "public_anime_projection" ("season", "year")`,
+    `CREATE INDEX "public_anime_projection_updated_idx" ON "public_anime_projection" ("updated_at" DESC)`,
+    `CREATE INDEX "public_episode_projection_anime_order_idx" ON "public_episode_projection" ("anime_id", "season_number", "episode_number")`,
+    `CREATE INDEX "public_episode_projection_recent_idx" ON "public_episode_projection" ("published", "published_at" DESC)`,
+    `CREATE INDEX "public_episode_projection_playable_idx" ON "public_episode_projection" ("published", "has_playable_source", "published_at" DESC)`,
+    `CREATE INDEX "public_anime_alias_projection_current_idx" ON "public_anime_alias_projection" ("current_id")`,
+    `CREATE INDEX "public_anime_alias_projection_anilist_idx" ON "public_anime_alias_projection" ("anilist_id")`,
+    `CREATE INDEX "public_anime_alias_projection_mal_idx" ON "public_anime_alias_projection" ("mal_id")`,
+    `CREATE INDEX "public_anime_alias_projection_kitsu_idx" ON "public_anime_alias_projection" ("kitsu_id")`,
+  ];
+  for (const sql of statements) {
+    await db.execute(sql);
+  }
+  await db.execute({
+    sql: `INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)`,
+    args: [LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION, "0001_turso_public_read_projection"],
+  });
+  await db.execute({
+    sql: `INSERT INTO "public_anime_projection" (
+      "anime_id", "title", "genres", "hidden", "country_of_origin", "published_episode_count", "updated_at"
+    ) VALUES (?, ?, ?, 0, 'JP', 1, '2026-06-01T12:00:00.000Z')`,
+    args: ["pub-cache-anime-1", "Frieren Cache Check", "[]"],
+  });
+  await db.execute({
+    sql: `INSERT INTO "public_episode_projection" (
+      "episode_id", "anime_id", "season_number", "episode_number", "title",
+      "audio", "published", "published_at", "source_count", "has_playable_source", "updated_at"
+    ) VALUES (?, ?, 1, 1, 'Ep 1', 'sub', 1, '2026-06-01T12:00:00.000Z', 1, 1, '2026-06-01T12:00:00.000Z')`,
+    args: ["pub-cache-ep-1", "pub-cache-anime-1"],
+  });
+}
+
+test("30. Public-read readiness adapter reuses 30s TTL cache, refreshes after expiration, honors bypassCache, never caches failures, and deduplicates nested calls", async () => {
+  const realDateNow = Date.now;
+  let fakeNow = 1_760_000_000_000;
+  Date.now = () => fakeNow;
+
+  try {
+    resetTursoCatalogReadinessCacheForTests();
+    const publicDb = createMemoryClient();
+    await seedPublicReadMemorySchema(publicDb);
+    const publicSpy = wrapClientWithReadinessCounter(publicDb);
+
+    process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+    process.env.TURSO_SPLIT_MODE = "split";
+    process.env.TURSO_PUBLIC_READ_SPLIT_ENABLED = "true";
+    installGlobalTursoPublicReadMemoryClient(publicSpy.client);
+
+    // 1) Nested call path: buildTursoLocalAnimeById -> resolveTursoAnimeCandidateIds -> resolvePublicReadAnimeCandidateIds
+    //    must probe sqlite_master and _turso_migrations only ONCE within the 30s TTL.
+    const anime = await buildTursoLocalAnimeById("pub-cache-anime-1", {
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    });
+    assert.ok(anime);
+    assert.equal(anime.id, "pub-cache-anime-1");
+    assert.deepEqual(publicSpy.getProbeCounts(), {
+      sqliteMaster: 1,
+      migrations: 1,
+      total: publicSpy.getProbeCounts().total,
+    });
+
+    // 2) Repeated calls (including nested getTursoPublishedEpisodes and queryTursoPublicVisibilityRows)
+    //    within the 30s TTL must reuse cache without repeating readiness SQL queries.
+    fakeNow += 10_000;
+    const eps = await getTursoPublishedEpisodes("pub-cache-anime-1", {
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+    });
+    assert.equal(eps.episodes.length, 1);
+
+    fakeNow += 19_999; // +29,999ms total (< 30,000ms)
+    const visRows = await queryTursoPublicVisibilityRows();
+    assert.equal(visRows.catalogRows.length, 1);
+    assert.equal(publicSpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(publicSpy.getProbeCounts().migrations, 1);
+
+    // 3) bypassCache: true must force a fresh readiness validation even within TTL.
+    await queryTursoPublicVisibilityRows({ bypassCache: true });
+    assert.equal(publicSpy.getProbeCounts().sqliteMaster, 2);
+    assert.equal(publicSpy.getProbeCounts().migrations, 2);
+
+    // 4) After TTL expiration (+30,000ms from the initial cached entry), next call validates again.
+    fakeNow += 1;
+    await queryTursoPublicVisibilityRows();
+    assert.equal(publicSpy.getProbeCounts().sqliteMaster, 3);
+    assert.equal(publicSpy.getProbeCounts().migrations, 3);
+    assert.equal(TURSO_CATALOG_READINESS_CACHE_TTL_MS, 30_000);
+
+    // 5) Connection/query failure must NOT be cached and must still throw 503 TursoError.
+    resetTursoCatalogReadinessCacheForTests();
+    let failingAttempts = 0;
+    const failingPublicClient = {
+      protocol: "http",
+      closed: false,
+      close: () => {},
+      execute: async () => {
+        failingAttempts += 1;
+        throw new Error("ECONNREFUSED hikari-public-read edge");
+      },
+    } as unknown as Client;
+    installGlobalTursoPublicReadMemoryClient(failingPublicClient);
+
+    await assert.rejects(
+      queryTursoPublicVisibilityRows(),
+      (err: unknown) =>
+        err instanceof TursoError &&
+        err.statusCode === 503 &&
+        err.detailCode === "QUERY_ERROR",
+    );
+    assert.equal(failingAttempts, 1);
+
+    fakeNow += 1_000;
+    await assert.rejects(
+      queryTursoPublicVisibilityRows(),
+      (err: unknown) =>
+        err instanceof TursoError &&
+        err.statusCode === 503 &&
+        err.detailCode === "QUERY_ERROR",
+    );
+    assert.equal(failingAttempts, 2);
+
+    // Immediate recovery when healthy client is restored (no negative caching).
+    publicSpy.resetCounts();
+    installGlobalTursoPublicReadMemoryClient(publicSpy.client);
+    const recovered = await queryTursoPublicVisibilityRows();
+    assert.equal(recovered.catalogRows.length, 1);
+    assert.equal(publicSpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(publicSpy.getProbeCounts().migrations, 1);
   } finally {
     Date.now = realDateNow;
   }

@@ -479,7 +479,6 @@ async function assertTursoPublicReadAdapterReady(
     envOverride: options?.envOverride,
     timeoutMs: options?.timeoutMs,
     bypassCache: options?.bypassCache,
-    forceCheck: true,
   });
   if (!readiness.ready) {
     throw new TursoError(
