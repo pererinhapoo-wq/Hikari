@@ -5,6 +5,7 @@ import {
   assertReadOnlyQuery,
   compareIdSets,
   compareMetadataCopy,
+  compareVideoSlotsByEpisodeId,
   summarizeAliasIntegrity,
   summarizeEpisodeMetadata,
   summarizeVideoSlots,
@@ -40,6 +41,41 @@ testCase("video URL report counts filled, empty and malformed/non-HTTP values wi
   assert.deepEqual(result.slots.player2, { field: "videoUrl2", filled: 1, empty: 1, invalidFormat: 0 });
   assert.equal(result.slots.player4.invalidFormat, 1);
   assert.equal(JSON.stringify(result).includes("cdn.example"), false);
+});
+
+testCase("legacy Turso video slots are compared by episode ID without exposing URL values", () => {
+  const result = compareVideoSlotsByEpisodeId(
+    [
+      { id: "ep-a", videoUrl: "https://admin.example/a.m3u8", videoUrl2: null },
+      { id: "ep-b", videoUrl: null, videoUrl2: "https://admin.example/b.m3u8" },
+      { id: "admin-only", videoUrl3: "https://admin.example/c.m3u8" },
+    ],
+    [
+      { id: "ep-a", videoUrl: "https://admin.example/a.m3u8", videoUrl2: "https://legacy.example/b.m3u8" },
+      { id: "ep-b", videoUrl: "https://legacy.example/other.m3u8", videoUrl2: null },
+      { id: "legacy-only", videoUrl3: "https://legacy.example/c.m3u8" },
+    ],
+  );
+  assert.equal(result.matchedEpisodeIds, 2);
+  assert.equal(result.adminOnlyEpisodeIds, 1);
+  assert.equal(result.legacyOnlyEpisodeIds, 1);
+  assert.deepEqual(result.slots.player1, {
+    field: "videoUrl",
+    adminFilled: 1,
+    legacyTursoFilled: 2,
+    legacyOnlyFilled: 1,
+    adminOnlyFilled: 0,
+    valueMismatches: 0,
+  });
+  assert.deepEqual(result.slots.player2, {
+    field: "videoUrl2",
+    adminFilled: 1,
+    legacyTursoFilled: 1,
+    legacyOnlyFilled: 1,
+    adminOnlyFilled: 1,
+    valueMismatches: 0,
+  });
+  assert.equal(JSON.stringify(result).includes("example"), false);
 });
 
 testCase("metadata report counts Player IDs, thumbnails, matching and orphan identities", () => {
