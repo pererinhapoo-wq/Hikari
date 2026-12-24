@@ -28,7 +28,7 @@ jobs:
         run: npm ci
 
       - name: Verify read-only audit guards
-        run: node --test scripts/audit-databases.test.mjs
+        run: node --test scripts/audit-databases.test.mjs scripts/audit-turso-split-data.test.mjs
 
       - name: Audit database state (read-only)
         env:
@@ -40,4 +40,20 @@ jobs:
           DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
         run: node scripts/audit-admin-migration.mjs
+
+      - name: Detailed split data audit (read-only)
+        if: always()
+        env:
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+        run: node scripts/audit-turso-split-data.mjs
