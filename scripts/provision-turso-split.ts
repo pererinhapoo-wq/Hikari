@@ -133,11 +133,11 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
 
 function statementObjectName(sql: string): string | null {
   const createMatch = sql.match(
-    /^\\s*CREATE\\s+(?:UNIQUE\\s+)?(?:VIRTUAL\\s+)?(?:TABLE|INDEX)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']([^"']+)["']/i,
+    /^\s*CREATE\s+(?:UNIQUE\s+)?(?:VIRTUAL\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i,
   );
   if (createMatch?.[1]) return createMatch[1];
 
-  const tableMatch = sql.match(/\\bON\\s+["']([^"']+)["']/i);
+  const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
   if (tableMatch?.[1]) return tableMatch[1];
 
   return null;
@@ -152,7 +152,7 @@ function belongsToEpisodeStore(sql: string): boolean {
 function sanitizeCatalogStatement(sql: string): string {
   // This flag belongs to Neon HIKARI_EPISODE_DATABASE_URL, not Turso.
   return sql.replace(
-    /^\\s*"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK \\("show_in_recent" IN \\(0, 1\\)\\),\\s*\\r?\\n/gm,
+    /^\s*"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK \("show_in_recent" IN \(0, 1\)\),\s*\r?\n/gm,
     "",
   );
 }
@@ -161,12 +161,12 @@ function sanitizeEpisodeStatement(sql: string): string {
   let statement = sql;
 
   // These fields belong to the dedicated Neon CORE database.
-  statement = statement.replace(/^\\s*"thumbnail" TEXT,\\s*\\r?\\n/gm, "");
-  statement = statement.replace(/^\\s*"hikari_player_episode_id" TEXT,\\s*\\r?\\n/gm, "");
+  statement = statement.replace(/^\s*"thumbnail" TEXT,\s*\r?\n/gm, "");
+  statement = statement.replace(/^\s*"hikari_player_episode_id" TEXT,\s*\r?\n/gm, "");
 
   // A Turso database cannot enforce a foreign key into another Turso database.
   statement = statement.replace(
-    /"animeId" TEXT NOT NULL REFERENCES "catalog_anime" \\("id"\\) ON DELETE CASCADE/g,
+    /"animeId" TEXT NOT NULL REFERENCES "catalog_anime" \("id"\) ON DELETE CASCADE/g,
     '"animeId" TEXT NOT NULL',
   );
 
@@ -222,7 +222,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
 
   if (!url || !authToken) {
     throw new Error(
-      \`\${target.name}: credenciais ausentes (\${target.urlEnv}, \${target.tokenEnv}).\`,
+      \`${target.name}: credenciais ausentes (${target.urlEnv}, ${target.tokenEnv}).\`,
     );
   }
 
@@ -230,7 +230,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
   try {
     const ping = await client.execute("SELECT 1 AS ok");
     if (Number(ping.rows[0]?.ok) !== 1) {
-      throw new Error(\`\${target.name}: SELECT 1 não retornou 1.\`);
+      throw new Error(\`${target.name}: SELECT 1 não retornou 1.\`);
     }
 
     if (apply) {
@@ -274,7 +274,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
         });
         appliedNow += 1;
         console.log(
-          \`[turso-split:provision] \${target.name}: migration \${migration.version} aplicada (\${migration.name}).\`,
+          \`[turso-split:provision] ${target.name}: migration ${migration.version} aplicada (${migration.name}).\`,
         );
       }
     }
@@ -292,10 +292,10 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     const versions = finalMigrationResult?.rows.map((row) => Number(row.version)) ?? [];
 
     console.log(
-      \`[turso-split:provision] \${target.name}: conectado; tabelas=\${tables.length}; versões=[\${versions.join(",")}]; novas_migrations=\${appliedNow}; modo=\${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.\`,
+      \`[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.\`,
     );
     if (tables.length > 0) {
-      console.log(\`[turso-split:provision] \${target.name}: \${tables.join(", ")}\`);
+      console.log(\`[turso-split:provision] ${target.name}: ${tables.join(", ")}\`);
     }
   } finally {
     await client.close();
@@ -318,7 +318,7 @@ async function main(): Promise<void> {
       0,
     );
     console.log(
-      \`[turso-split:plan] \${target.name}: \${migrations.length} migrations; \${statements} statements; tabelas previstas: \${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.\`,
+      \`[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.\`,
     );
   }
 
