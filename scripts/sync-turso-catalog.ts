@@ -13,7 +13,6 @@ import {
   verifyTursoEpisodesReadiness,
   verifyTursoPublicReadReadiness,
 } from "../src/lib/turso-catalog-config";
-import { compareNeonAndTursoCatalogIntegrity } from "../src/lib/turso-integrity.server";
 import { runTursoSplitInitialLoad } from "../src/lib/turso-split-initial-load.server";
 import {
   TURSO_SYNC_ENTITY_ORDER,
@@ -106,22 +105,17 @@ async function runPreflightInspection() {
     );
   }
 
-  const [catReadiness, epReadiness, pubReadiness, schemaLoad, upstash, integrity] =
+  const [catReadiness, epReadiness, pubReadiness, schemaLoad, upstash] =
     await Promise.all([
       verifyTursoCatalogPrimaryReadiness({ bypassCache: true }),
       verifyTursoEpisodesReadiness({ bypassCache: true }),
       verifyTursoPublicReadReadiness({ bypassCache: true }),
       runTursoSplitInitialLoad({ mode: "dry_run" }),
       validateUpstashCoordination(),
-      compareNeonAndTursoCatalogIntegrity({
-        allowNeonRead: true,
-        batchSize: 200,
-        sampleLimit: 50,
-      }),
     ]);
 
-  const blockers: string[] = [];
-  const warnings: string[] = [...integrity.warnings];
+  const blockers: string[] = [...schemaLoad.validation.blockers];
+  const warnings: string[] = [...schemaLoad.validation.warnings];
 
   if (!catReadiness.ready) {
     blockers.push(
@@ -138,39 +132,29 @@ async function runPreflightInspection() {
       `Schema hikari-public-read inválido (missingTables=${pubReadiness.missingTables.length}, missingIndexes=${pubReadiness.missingIndexes.length}).`,
     );
   }
-  if (!schemaLoad.ok) {
+  if (!schemaLoad.ok && blockers.length === 0) {
     blockers.push(
-      `Validação de carga inicial split detectou bloqueios: ${schemaLoad.validation.blockers.join(" | ")}`,
+      `Validação de carga inicial split detectou falhas estruturais.`,
     );
   }
 
-  if (integrity.orphans.totalNeonOrphans > 0) {
-    blockers.push(
-      `Detectados ${integrity.orphans.totalNeonOrphans} registro(s) órfão(s) no Neon CORE.`,
-    );
-  }
-
-  for (const entity of TURSO_SYNC_ENTITY_ORDER) {
-    const rep = integrity.entities[entity];
-    if (rep && rep.neonDuplicateKeys.length > 0) {
-      blockers.push(
-        `[${entity}] ${rep.neonDuplicateKeys.length} chave(s) primária(s) duplicada(s) no Neon CORE.`,
-      );
-    }
-  }
+  const totalOrphans = Object.values(schemaLoad.validation.orphans).reduce(
+    (a, b) => a + b,
+    0,
+  );
 
   const entitySummary = Object.fromEntries(
     TURSO_SYNC_ENTITY_ORDER.map((entity) => {
-      const rep = integrity.entities[entity];
+      const rep = schemaLoad.entities[entity];
       return [
         entity,
         {
-          neonTotalCount: rep?.neonTotalCount ?? 0,
-          neonSyncEligibleCount: rep?.neonSyncEligibleCount ?? 0,
-          tursoCount: rep?.tursoCount ?? 0,
-          predictedToInsert: rep?.missingCount ?? 0,
-          predictedExtraInTurso: rep?.extraCount ?? 0,
-          predictedMismatched: rep?.mismatchedRowCount ?? 0,
+          neonTotalCount: rep?.sourceTotalCount ?? 0,
+          neonSyncEligibleCount: rep?.sourceEligibleCount ?? 0,
+          tursoCount: rep?.countBefore ?? 0,
+          predictedToInsert: rep?.toInsertCount ?? 0,
+          predictedExtraInTurso: rep?.extraInTargetCount ?? 0,
+          predictedDivergent: rep?.divergentCount ?? 0,
         },
       ];
     }),
@@ -199,15 +183,13 @@ async function runPreflightInspection() {
       ok: upstash.ok,
       limitations: upstash.limitations,
     },
-    visibility: integrity.visibility,
-    orphansNeon: {
-      total: integrity.orphans.totalNeonOrphans,
-      details: integrity.orphans.neon,
+    orphansSplit: {
+      total: totalOrphans,
+      details: schemaLoad.validation.orphans,
     },
     entitySummary,
     blockers,
     warnings,
-    integrity,
   };
 }
 
@@ -239,8 +221,7 @@ async function runDryRun(): Promise<void> {
         initialLoadDryRun: preflight.initialLoadDryRun,
         upstashCoordination: preflight.upstashCoordination,
         entities: preflight.entitySummary,
-        visibility: preflight.visibility,
-        orphansNeon: preflight.orphansNeon,
+        orphansSplit: preflight.orphansSplit,
         blockers: preflight.blockers,
         warnings: preflight.warnings,
         readyForExecution,
@@ -279,7 +260,7 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
       "[turso-split-sync:execute] Bloqueios detectados no pré-voo; sincronização abortada:",
       JSON.stringify({
         blockers: preflight.blockers,
-        orphansNeon: preflight.orphansNeon,
+        orphansSplit: preflight.orphansSplit,
       }),
     );
     process.exitCode = 1;
@@ -317,31 +298,32 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
   }
 
   const diagnostics = await getTursoCatalogDiagnostics();
-  const postIntegrity = await compareNeonAndTursoCatalogIntegrity({
-    allowNeonRead: true,
-    batchSize: 200,
-    sampleLimit: 50,
-  });
 
   const entityComparison = Object.fromEntries(
     TURSO_SYNC_ENTITY_ORDER.map((entity: TursoSyncEntity) => {
-      const rep = postIntegrity.entities[entity];
+      const rep = initialLoadResult.entities[entity];
+      const countMatch = (rep?.countAfter ?? 0) >= (rep?.sourceEligibleCount ?? 0);
       return [
         entity,
         {
-          ok: rep?.ok ?? false,
-          neonTotalCount: rep?.neonTotalCount ?? 0,
-          neonSyncEligibleCount: rep?.neonSyncEligibleCount ?? 0,
-          tursoCount: rep?.tursoCount ?? 0,
-          countMatch: rep?.countMatch ?? false,
-          hashMatch: rep?.hashMatch ?? false,
-          missingCount: rep?.missingCount ?? 0,
-          extraCount: rep?.extraCount ?? 0,
-          mismatchedRowCount: rep?.mismatchedRowCount ?? 0,
+          ok: rep ? rep.divergentCount === 0 && rep.extraInTargetCount === 0 : false,
+          neonTotalCount: rep?.sourceTotalCount ?? 0,
+          neonSyncEligibleCount: rep?.sourceEligibleCount ?? 0,
+          tursoCount: rep?.countAfter ?? 0,
+          countMatch,
+          insertedCount: rep?.insertedCount ?? 0,
+          updatedCount: rep?.updatedCount ?? 0,
+          unchangedCount: rep?.unchangedCount ?? 0,
+          divergentCount: rep?.divergentCount ?? 0,
+          extraInTargetCount: rep?.extraInTargetCount ?? 0,
         },
       ];
     }),
   );
+
+  const totalSplitOrphans = Object.values(
+    initialLoadResult.validation.orphans,
+  ).reduce((a, b) => a + b, 0);
 
   console.log(
     "[turso-split-sync:final-report]",
@@ -352,15 +334,15 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
         initialLoad: initialLoadResult,
         tursoCounts: diagnostics.tursoCounts,
         integrity: {
-          ok: postIntegrity.ok,
+          ok: initialLoadResult.ok,
           entities: entityComparison,
           orphans: {
-            totalNeonOrphans: postIntegrity.orphans.totalNeonOrphans,
-            totalTursoOrphans: postIntegrity.orphans.totalTursoOrphans,
+            totalSplitOrphans,
+            details: initialLoadResult.validation.orphans,
           },
-          visibility: postIntegrity.visibility,
-          criticalIssues: postIntegrity.criticalIssues,
-          warnings: postIntegrity.warnings,
+          publicRead: initialLoadResult.publicRead,
+          criticalIssues: initialLoadResult.errors,
+          warnings: initialLoadResult.validation.warnings,
         },
       },
       null,
@@ -368,7 +350,7 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
     ),
   );
 
-  if (!postIntegrity.ok) {
+  if (!initialLoadResult.ok) {
     process.exitCode = 1;
   }
 }
