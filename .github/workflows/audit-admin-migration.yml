@@ -1,4 +1,4 @@
-name: Hikari Admin Migration Audit (Read-Only)
+name: Hikari Database Audit (Read-Only)
 
 on:
   workflow_dispatch:
@@ -7,12 +7,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: audit-admin-migration-read-only
+  group: hikari-database-audit-read-only
   cancel-in-progress: false
 
 jobs:
   audit:
-    name: Audit Admin Migration (Read-Only)
+    name: Audit isolated database targets
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -27,11 +27,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify read-only audit guards
+        run: node --test scripts/audit-databases.test.mjs
+
       - name: Audit database state (read-only)
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
           HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
           HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_SOCIAL: ${{ secrets.DATABASE_URL_SOCIAL }}
+          DATABASE_URL_COMMENTS: ${{ secrets.DATABASE_URL_COMMENTS }}
+          DATABASE_URL_PROFILE: ${{ secrets.DATABASE_URL_PROFILE }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
         run: node scripts/audit-admin-migration.mjs
