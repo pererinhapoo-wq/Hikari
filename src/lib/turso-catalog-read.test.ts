@@ -282,17 +282,23 @@ class MockRedis implements RedisEvalClient {
   }
 }
 
-function createThrowingMockNeonSql(): { sql: Sql; getCallCount: () => number } {
-  let calls = 0;
-  const sql = (async () => {
-    calls += 1;
-    throw new Error("NEON_SHOULD_NOT_BE_CALLED_WHEN_TURSO_IS_ACTIVE");
-  }) as unknown as Sql;
+function createCountingMockCoreSql(): { sql: Sql; getQueryCount: () => number } {
+  let queries = 0;
+  const sql = (async () => []) as unknown as Sql;
   sql.query = async () => {
-    calls += 1;
-    throw new Error("NEON_SHOULD_NOT_BE_CALLED_WHEN_TURSO_IS_ACTIVE");
+    queries += 1;
+    return [];
   };
-  return { sql, getCallCount: () => calls };
+  return { sql, getQueryCount: () => queries };
+}
+
+function createMockEpisodeRecentSql(): Sql {
+  const sql = (async () => []) as unknown as Sql;
+  sql.query = async () => [
+    { id: "anime-frieren", showInRecent: 1 },
+    { id: "anime-solo-dub", showInRecent: 1 },
+  ];
+  return sql;
 }
 
 function resetAllLocalCaches(): void {
@@ -1500,7 +1506,11 @@ test("15. Failed Turso queries and status:'error' results are NEVER cached in L1
     await seedRichPublicCatalog(goodClient);
     installGlobalTursoMemoryClient(goodClient);
 
-    const okRecent = await executeGetHomeRecentlyAdded({ redisOverride: redis });
+    const episodeSql = createMockEpisodeRecentSql();
+    const okRecent = await executeGetHomeRecentlyAdded({
+      redisOverride: redis,
+      episodeSqlOverride: episodeSql,
+    });
     assert.equal(okRecent.status, "success");
     assert.ok(okRecent.items.length >= 2);
 
@@ -1565,13 +1575,13 @@ test("16. Home recently added, Home public episodes (dubbed + chronological), an
   assert.equal(resolvedDirect.iframeUrl, "https://player.example/solo-1");
 });
 
-test("17. End-to-end public wrapper orchestration routes exclusively to Turso when active with zero Neon calls", async () => {
+test("17. End-to-end public wrapper orchestration uses Turso when active and observes the optional Core enrichment query", async () => {
   const client = createMemoryClient();
   await seedRichPublicCatalog(client);
   installGlobalTursoMemoryClient(client);
 
   process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
-  delete process.env.DATABASE_URL; // Any accidental getSql() call fails cleanly
+  delete process.env.DATABASE_URL; // Keep the test independent of external Neon credentials; Core enrichment is injected below.
   const redis = new MockRedis();
 
   const vis = await getServerPublicVisibilityContext(undefined, { redisOverride: redis });
@@ -1590,10 +1600,18 @@ test("17. End-to-end public wrapper orchestration routes exclusively to Turso wh
   assert.equal(searchRes.length, 1);
   assert.equal(searchRes[0].id, "anime-frieren");
 
+  const coreSql = createCountingMockCoreSql();
+  let coreProviderCalls = 0;
   const catEps = await executeGetCatalogEpisodes("anime-frieren", {
     redisOverride: redis,
+    coreSqlOverride: async () => {
+      coreProviderCalls += 1;
+      return coreSql.sql;
+    },
   });
   assert.equal(catEps.episodes.length, 3);
+  assert.equal(coreProviderCalls, 1, "Expected the optional Core provider to be requested once");
+  assert.equal(coreSql.getQueryCount(), 1, "Expected one complementary Core query");
 
   const pubEps = await executeGetPublicCatalogEpisodes({ redisOverride: redis });
   assert.equal(pubEps.status, "success");
@@ -1613,7 +1631,10 @@ test("17. End-to-end public wrapper orchestration routes exclusively to Turso wh
   });
   assert.equal(optionsList.length, 2);
 
-  const recent = await executeGetHomeRecentlyAdded({ redisOverride: redis });
+  const recent = await executeGetHomeRecentlyAdded({
+    redisOverride: redis,
+    episodeSqlOverride: createMockEpisodeRecentSql(),
+  });
   assert.equal(recent.status, "success");
 
   const homeEps = await executeGetHomePublicEpisodes({ redisOverride: redis });
@@ -1628,11 +1649,6 @@ test("17. End-to-end public wrapper orchestration routes exclusively to Turso wh
     resolvedSource.directUrl,
     `/api/hls?u=${encodeURIComponent("https://cdn.example/solo-1/master.m3u8")}`,
   );
-
-  // Confirm throwing Neon mock is never invoked when sqlOverride isn't forced
-  const { sql, getCallCount } = createThrowingMockNeonSql();
-  assert.equal(getCallCount(), 0);
-  void sql;
 
   // Invalidate cleanups work cleanly under turso scope
   await invalidateHomeRecentlyAddedCacheAsync({ redisOverride: redis, sourceScope: "turso" });
@@ -2571,8 +2587,8 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
     ],
   });
   const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
-  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5]);
-  assert.equal(upgradeRes.currentVersion, 5);
+  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5, 6]);
+  assert.equal(upgradeRes.currentVersion, 6);
   const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
   assert.deepEqual(rerunRes.appliedVersions, []);
   assert.equal(rerunRes.alreadyUpToDate, true);

@@ -1,0 +1,43 @@
+name: Validate Turso catalog read tests
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/lib/catalog-episodes.server.ts"
+      - "src/lib/turso-catalog-read.test.ts"
+      - ".github/workflows/validate-turso-catalog-read.yml"
+  push:
+    branches:
+      - test/turso-core-query-observer
+    paths:
+      - "src/lib/catalog-episodes.server.ts"
+      - "src/lib/turso-catalog-read.test.ts"
+      - ".github/workflows/validate-turso-catalog-read.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-turso-catalog-read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run focused Turso catalog tests
+        run: npx tsx --test src/lib/turso-catalog-read.test.ts
+
+      - name: Build application
+        run: npm run build
