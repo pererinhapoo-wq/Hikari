@@ -43,6 +43,10 @@ export interface CatalogFeatureFlagEnv {
   TURSO_CATALOG_PRIMARY_SPLIT_ENABLED?: string;
   TURSO_EPISODES_SPLIT_ENABLED?: string;
   TURSO_PUBLIC_READ_SPLIT_ENABLED?: string;
+  TURSO_SPLIT_MODE?: string;
+  TURSO_CATALOG_PRIMARY_SPLIT_ENABLED?: string;
+  TURSO_EPISODES_SPLIT_ENABLED?: string;
+  TURSO_PUBLIC_READ_SPLIT_ENABLED?: string;
   TURSO_CATALOG_SYNC_ENABLED?: string;
   HIKARI_CATALOG_WRITE_SYNC?: string;
   HIKARI_ENABLE_TURSO_SYNC?: string;
@@ -58,6 +62,15 @@ export interface CatalogFeatureFlagEnv {
 }
 
 export type TursoSearchMode = "legacy" | "fts5_hybrid";
+export type TursoSplitMode = "legacy" | "validation" | "split";
+
+export interface TursoSplitActivationState {
+  mode: TursoSplitMode;
+  validationMode: boolean;
+  catalogPrimaryEnabled: boolean;
+  episodesEnabled: boolean;
+  publicReadEnabled: boolean;
+}
 export type TursoSplitMode = "legacy" | "validation" | "split";
 
 export interface TursoSplitActivationState {
@@ -580,6 +593,8 @@ export function isTursoPublicReadSplitEnabled(
 ): boolean {
   return getTursoSplitActivationState(envOverride).publicReadEnabled;
 }
+
+
 
 /**
  * Determina se a sincronização/escrita Neon -> Turso está explicitamente habilitada.
