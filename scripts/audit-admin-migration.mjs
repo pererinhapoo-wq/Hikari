@@ -367,16 +367,16 @@ export async function runDatabaseAudit({
         ? "Tabelas obrigatórias: todas presentes"
         : `Tabelas ausentes: ${report.missingTables.join(", ")}`,
     );
-    for (const [table, count] of Object.entries(report.rowCounts)) {
+    for (const [table, count] of Object.entries(report.rowCounts ?? {})) {
       logger.log(`Linhas — ${table}: ${count}`);
     }
-    if (Object.keys(report.breakdowns).length > 0) {
-      logger.log(`Detalhamento: ${JSON.stringify(report.breakdowns)}`);
+    if (Object.keys(report.breakdowns ?? {}).length > 0) {
+      logger.log(`Detalhamento: ${JSON.stringify(report.breakdowns ?? {})}`);
     }
     if (report.migrations !== "não aplicável") {
       logger.log(`Migrations: ${report.migrations}; registradas: ${report.migrationCount ?? "indisponível"}`);
-      if (report.migrationVersions.length > 0) {
-        logger.log(`Versões: ${report.migrationVersions.map((m) => m.version).join(", ")}`);
+      if ((report.migrationVersions ?? []).length > 0) {
+        logger.log(`Versões: ${(report.migrationVersions ?? []).map((m) => m.version).join(", ")}`);
       }
     }
     for (const error of report.errors) logger.log(`Aviso: ${error}`);
