@@ -97,7 +97,7 @@ test("o guard aceita SELECT e rejeita comandos de escrita/DDL", () => {
   }
 });
 
-test("o relatório usa apenas clientes simulados e cobre os sete destinos", async () => {
+test("o relatório usa apenas clientes simulados e cobre os dez destinos", async () => {
   const calls = [];
   const logger = { log: (line) => calls.push(String(line)) };
   const result = await runDatabaseAudit({
