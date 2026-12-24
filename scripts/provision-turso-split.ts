@@ -38,20 +38,20 @@ const EPISODE_TABLES = new Set([
 ]);
 const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
 
-const MIGRATIONS_TABLE_SQL = \`
+const MIGRATIONS_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS "_turso_migrations" (
     "version" INTEGER NOT NULL PRIMARY KEY,
     "name" TEXT NOT NULL,
     "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )
-\`;
+`;
 
 const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
     name: "0001_public_read_projection",
     statements: [
-      \`CREATE TABLE IF NOT EXISTS "public_anime_projection" (
+      `CREATE TABLE IF NOT EXISTS "public_anime_projection" (
         "anime_id" TEXT NOT NULL PRIMARY KEY,
         "title" TEXT NOT NULL,
         "title_romaji" TEXT,
@@ -77,16 +77,16 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
         "first_episode_published_at" TEXT,
         "latest_episode_published_at" TEXT,
         "updated_at" TEXT
-      )\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_projection_popularity_idx"
-        ON "public_anime_projection" ("hidden", "archived_at", "popularity" DESC)\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_projection_trending_idx"
-        ON "public_anime_projection" ("hidden", "archived_at", "trending" DESC)\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_projection_season_year_idx"
-        ON "public_anime_projection" ("season", "year")\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_projection_updated_idx"
-        ON "public_anime_projection" ("updated_at" DESC)\`,
-      \`CREATE TABLE IF NOT EXISTS "public_episode_projection" (
+      )`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_projection_popularity_idx"
+        ON "public_anime_projection" ("hidden", "archived_at", "popularity" DESC)`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_projection_trending_idx"
+        ON "public_anime_projection" ("hidden", "archived_at", "trending" DESC)`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_projection_season_year_idx"
+        ON "public_anime_projection" ("season", "year")`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_projection_updated_idx"
+        ON "public_anime_projection" ("updated_at" DESC)`,
+      `CREATE TABLE IF NOT EXISTS "public_episode_projection" (
         "episode_id" TEXT NOT NULL PRIMARY KEY,
         "anime_id" TEXT NOT NULL,
         "season_number" INTEGER NOT NULL DEFAULT 1,
@@ -101,14 +101,14 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
         "source_count" INTEGER NOT NULL DEFAULT 0,
         "has_playable_source" INTEGER NOT NULL DEFAULT 0 CHECK ("has_playable_source" IN (0, 1)),
         "updated_at" TEXT
-      )\`,
-      \`CREATE INDEX IF NOT EXISTS "public_episode_projection_anime_order_idx"
-        ON "public_episode_projection" ("anime_id", "published", "season_number", "episode_number")\`,
-      \`CREATE INDEX IF NOT EXISTS "public_episode_projection_recent_idx"
-        ON "public_episode_projection" ("published", "published_at" DESC)\`,
-      \`CREATE INDEX IF NOT EXISTS "public_episode_projection_playable_idx"
-        ON "public_episode_projection" ("published", "has_playable_source", "published_at" DESC)\`,
-      \`CREATE TABLE IF NOT EXISTS "public_anime_alias_projection" (
+      )`,
+      `CREATE INDEX IF NOT EXISTS "public_episode_projection_anime_order_idx"
+        ON "public_episode_projection" ("anime_id", "published", "season_number", "episode_number")`,
+      `CREATE INDEX IF NOT EXISTS "public_episode_projection_recent_idx"
+        ON "public_episode_projection" ("published", "published_at" DESC)`,
+      `CREATE INDEX IF NOT EXISTS "public_episode_projection_playable_idx"
+        ON "public_episode_projection" ("published", "has_playable_source", "published_at" DESC)`,
+      `CREATE TABLE IF NOT EXISTS "public_anime_alias_projection" (
         "old_id" TEXT NOT NULL PRIMARY KEY,
         "current_id" TEXT,
         "anilist_id" INTEGER,
@@ -118,15 +118,15 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
         "format" TEXT,
         "year" INTEGER,
         "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1))
-      )\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_current_idx"
-        ON "public_anime_alias_projection" ("current_id")\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_anilist_idx"
-        ON "public_anime_alias_projection" ("anilist_id", "is_dubbed")\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_mal_idx"
-        ON "public_anime_alias_projection" ("mal_id", "is_dubbed")\`,
-      \`CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_kitsu_idx"
-        ON "public_anime_alias_projection" ("kitsu_id", "is_dubbed")\`,
+      )`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_current_idx"
+        ON "public_anime_alias_projection" ("current_id")`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_anilist_idx"
+        ON "public_anime_alias_projection" ("anilist_id", "is_dubbed")`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_mal_idx"
+        ON "public_anime_alias_projection" ("mal_id", "is_dubbed")`,
+      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_kitsu_idx"
+        ON "public_anime_alias_projection" ("kitsu_id", "is_dubbed")`,
     ],
   },
 ];
@@ -222,7 +222,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
 
   if (!url || !authToken) {
     throw new Error(
-      \`${target.name}: credenciais ausentes (${target.urlEnv}, ${target.tokenEnv}).\`,
+      `${target.name}: credenciais ausentes (${target.urlEnv}, ${target.tokenEnv}).`,
     );
   }
 
@@ -230,7 +230,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
   try {
     const ping = await client.execute("SELECT 1 AS ok");
     if (Number(ping.rows[0]?.ok) !== 1) {
-      throw new Error(\`${target.name}: SELECT 1 não retornou 1.\`);
+      throw new Error(`${target.name}: SELECT 1 não retornou 1.`);
     }
 
     if (apply) {
@@ -247,7 +247,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       );
     } else {
       const migrationTable = await client.execute(
-        \`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_turso_migrations'\`,
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_turso_migrations'`,
       );
       if (migrationTable.rows.length > 0) {
         const migrationRows = await client.execute(
@@ -274,7 +274,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
         });
         appliedNow += 1;
         console.log(
-          \`[turso-split:provision] ${target.name}: migration ${migration.version} aplicada (${migration.name}).\`,
+          `[turso-split:provision] ${target.name}: migration ${migration.version} aplicada (${migration.name}).`,
         );
       }
     }
@@ -292,10 +292,10 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     const versions = finalMigrationResult?.rows.map((row) => Number(row.version)) ?? [];
 
     console.log(
-      \`[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.\`,
+      `[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.`,
     );
     if (tables.length > 0) {
-      console.log(\`[turso-split:provision] ${target.name}: ${tables.join(", ")}\`);
+      console.log(`[turso-split:provision] ${target.name}: ${tables.join(", ")}`);
     }
   } finally {
     await client.close();
@@ -318,7 +318,7 @@ async function main(): Promise<void> {
       0,
     );
     console.log(
-      \`[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.\`,
+      `[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.`,
     );
   }
 
