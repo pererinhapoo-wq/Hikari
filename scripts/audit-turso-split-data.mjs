@@ -13,18 +13,18 @@ const VIDEO_FIELDS = [
   ["player5", "videoUrl5"],
 ];
 
-const PLAYER_ID_SCHEME_OR_PREFIX = /^(?:[a-z][a-z0-9+.-]*:|\\/\\/)/i;
+const PLAYER_ID_SCHEME_OR_PREFIX = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const PLAYER_ID_LIKELY_DOMAIN =
-  /(?:hikari-player|hikariplayer|\\.(?:vercel\\.app|cc\\.cd|com|net|org|io|dev|app|tv|br|me|co|xyz)(?:$|[:/?#]))/i;
+  /(?:hikari-player|hikariplayer|\.(?:vercel\.app|cc\.cd|com|net|org|io|dev|app|tv|br|me|co|xyz)(?:$|[:/?#]))/i;
 const SAFE_DATA_IMAGE_THUMB =
-  /^data:image\\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=]+$/i;
+  /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=]+$/i;
 
 export function assertReadOnlyQuery(sql) {
   if (
     typeof sql !== "string" ||
-    !/^\\s*SELECT\\b/i.test(sql) ||
-    /\\b(?:INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|CALL|COPY|VACUUM|ANALYZE|PRAGMA|ATTACH|DETACH|REPLACE)\\b/i.test(sql) ||
-    /;\\s*\\S/.test(sql)
+    !/^\s*SELECT\b/i.test(sql) ||
+    /\b(?:INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|CALL|COPY|VACUUM|ANALYZE|PRAGMA|ATTACH|DETACH|REPLACE)\b/i.test(sql) ||
+    /;\s*\S/.test(sql)
   ) {
     throw new Error("Blocked non-read-only or multi-statement SQL.");
   }
@@ -55,7 +55,7 @@ function isValidPlayerId(value) {
     trimmed.includes(":") ||
     trimmed.includes("@") ||
     PLAYER_ID_LIKELY_DOMAIN.test(trimmed) ||
-    /\\s/.test(trimmed) ||
+    /\s/.test(trimmed) ||
     trimmed === "." ||
     trimmed === ".." ||
     trimmed.includes("..")
