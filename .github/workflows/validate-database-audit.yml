@@ -7,6 +7,14 @@ on:
       - "scripts/audit-databases.test.mjs"
       - ".github/workflows/audit-admin-migration.yml"
       - ".github/workflows/validate-database-audit.yml"
+  push:
+    branches:
+      - fix/read-only-database-audit
+    paths:
+      - "scripts/audit-admin-migration.mjs"
+      - "scripts/audit-databases.test.mjs"
+      - ".github/workflows/audit-admin-migration.yml"
+      - ".github/workflows/validate-database-audit.yml"
 
 permissions:
   contents: read
@@ -21,6 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
 
       - run: npm ci
 
