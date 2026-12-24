@@ -106,6 +106,67 @@ test("admin feedback list reads records from Admin and resolves identities in CO
   assert.equal(rows[0].id, 7);
 });
 
+test("admin feedback list remains available when the CORE 2 identity query fails", async () => {
+  const admin = createSqlMock(() => [{
+    id: 8,
+    userId: "user-456",
+    category: "suggestion",
+    title: "Melhorar filtros",
+    description: "Os filtros poderiam ser mais claros.",
+    animeName: null,
+    episodeNumber: null,
+    referenceLink: null,
+    pageUrl: null,
+    status: "pending",
+    createdAt: "2026-12-23T12:00:00.000Z",
+    updatedAt: "2026-12-23T12:00:00.000Z",
+  }]);
+  const core2 = createSqlMock(() => {
+    throw new Error("CORE 2 unavailable");
+  });
+
+  const rows = await executeListAdminFeedbacks(admin.sql, core2.sql, {
+    limit: 50,
+    offset: 0,
+  });
+
+  assert.equal(admin.calls.length, 1);
+  assert.equal(core2.calls.length, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 8);
+  assert.equal(rows[0].userId, "user-456");
+  assert.equal(rows[0].userName, null);
+  assert.equal(rows[0].userEmail, null);
+});
+
+test("admin feedback list remains available when the CORE 2 client cannot be created", async () => {
+  const admin = createSqlMock(() => [{
+    id: 9,
+    userId: "user-789",
+    category: "bug",
+    title: "Erro no formulário",
+    description: "O formulário apresentou um erro.",
+    animeName: null,
+    episodeNumber: null,
+    referenceLink: null,
+    pageUrl: null,
+    status: "pending",
+    createdAt: "2026-12-23T12:00:00.000Z",
+    updatedAt: "2026-12-23T12:00:00.000Z",
+  }]);
+
+  const rows = await executeListAdminFeedbacks(admin.sql, null, {
+    limit: 50,
+    offset: 0,
+  });
+
+  assert.equal(admin.calls.length, 1);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 9);
+  assert.equal(rows[0].userName, null);
+  assert.equal(rows[0].userEmail, null);
+});
+
 test("feedback status updates only in Admin", async () => {
   const admin = createSqlMock(() => []);
 

@@ -111,7 +111,7 @@ export async function executeSubmitFeedback(
 
 export async function executeListAdminFeedbacks(
   adminSql: Sql,
-  coreSql: Sql,
+  coreSql: Sql | null,
   data: FeedbackListInput,
 ): Promise<FeedbackItem[]> {
   const categoryFilter = data.category && data.category !== "all" ? data.category : null;
@@ -145,12 +145,17 @@ export async function executeListAdminFeedbacks(
   const userIds = Array.from(
     new Set(rows.map((row) => row.userId).filter((id): id is string => Boolean(id))),
   );
-  const users = userIds.length
-    ? await coreSql.query<{ id: string; name: string | null; email: string | null }>(
+  let users: Array<{ id: string; name: string | null; email: string | null }> = [];
+  if (userIds.length && coreSql) {
+    try {
+      users = await coreSql.query<{ id: string; name: string | null; email: string | null }>(
         'select "id", "name", "email" from "user" where "id" = any($1::text[])',
         [userIds],
-      )
-    : [];
+      );
+    } catch {
+      console.warn("[feedback] Falha ao buscar identidades no CORE 2; mantendo feedbacks sem nome/e-mail.");
+    }
+  }
   const usersById = new Map(users.map((user) => [user.id, user]));
 
   return rows.map((row) => {
@@ -208,10 +213,13 @@ export const listAdminFeedbacks = createServerFn({ method: "POST" })
       import("@/lib/hikari-admin-db.server"),
       import("@/lib/core2-db"),
     ]);
-    const [adminSql, core2Sql] = await Promise.all([
-      getHikariAdminSql(),
-      getCore2Sql(),
-    ]);
+    const adminSql = await getHikariAdminSql();
+    let core2Sql: Sql | null = null;
+    try {
+      core2Sql = await getCore2Sql();
+    } catch {
+      console.warn("[feedback] CORE 2 indisponível; listando feedbacks sem nome/e-mail.");
+    }
     return executeListAdminFeedbacks(adminSql, core2Sql, data);
   });
 
