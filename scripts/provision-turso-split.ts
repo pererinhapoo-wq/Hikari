@@ -163,6 +163,7 @@ function statementObjectName(sql: string): string | null {
 
   // For indexes and triggers, classify by the table they target, not their object name.
   const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
+  if (tableMatch?.[1]) return tableMatch[1];
 
   return null;
 }
