@@ -230,15 +230,15 @@ function buildPlans(): Record<string, readonly Migration[]> {
     }
   }
 
-  const catalogCreateSql = catalogSql.filter((statement) => /^\\s*CREATE\\s+TABLE/i.test(statement)).join("\\n");
-  const episodeCreateSql = episodeSql.filter((statement) => /^\\s*CREATE\\s+TABLE/i.test(statement)).join("\\n");
+  const catalogCreateSql = catalogSql.filter((statement) => /^\s*CREATE\s+TABLE/i.test(statement)).join("\n");
+  const episodeCreateSql = episodeSql.filter((statement) => /^\s*CREATE\s+TABLE/i.test(statement)).join("\n");
   if (/show_in_recent/i.test(catalogCreateSql)) {
     throw new Error("show_in_recent não pode ser armazenado no Turso; pertence ao Neon de episódios.");
   }
-  if (/\\b(?:thumbnail|hikari_player_episode_id)\\b/i.test(episodeCreateSql)) {
+  if (/\b(?:thumbnail|hikari_player_episode_id)\b/i.test(episodeCreateSql)) {
     throw new Error("Thumbnail e Hikari Player ID pertencem ao Neon CORE e não podem ser duplicados no Turso.");
   }
-  if (/REFERENCES\\s+"catalog_anime"/i.test(episodeCreateSql)) {
+  if (/REFERENCES\s+"catalog_anime"/i.test(episodeCreateSql)) {
     throw new Error("O schema de episódios não pode declarar FK para uma tabela do banco de catálogo.");
   }
 
