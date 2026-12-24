@@ -133,7 +133,7 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
 
 function statementObjectName(sql: string): string | null {
   const createMatch = sql.match(
-    /^\\s*CREATE\\s+(?:VIRTUAL\\s+)?(?:TABLE|INDEX)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']([^"']+)["']/i,
+    /^\\s*CREATE\\s+(?:UNIQUE\\s+)?(?:VIRTUAL\\s+)?(?:TABLE|INDEX)\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']([^"']+)["']/i,
   );
   if (createMatch?.[1]) return createMatch[1];
 
