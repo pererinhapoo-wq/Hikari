@@ -38,6 +38,30 @@ const EPISODE_TABLES = new Set([
 ]);
 const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
 
+const EXPECTED_TABLES: Record<string, readonly string[]> = {
+  "hikari-catalog": [
+    "_turso_migrations",
+    "catalog_anime",
+    "catalog_anime_id_alias",
+    "anime_alias",
+    "catalog_anime_fts",
+    "turso_sync_state",
+  ],
+  "hikari-episodes": [
+    "_turso_migrations",
+    "catalog_season",
+    "catalog_episode",
+    "episode_sources",
+    "turso_sync_state",
+  ],
+  "hikari-public-read": [
+    "_turso_migrations",
+    "public_anime_projection",
+    "public_episode_projection",
+    "public_anime_alias_projection",
+  ],
+};
+
 const MIGRATIONS_TABLE_SQL = `
   CREATE TABLE IF NOT EXISTS "_turso_migrations" (
     "version" INTEGER NOT NULL PRIMARY KEY,
@@ -323,13 +347,28 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       .map((row) => String(row.name))
       .filter(Boolean);
 
+    if (apply) {
+      const expectedTables = EXPECTED_TABLES[target.name] ?? [];
+      const missingTables = expectedTables.filter((table) => !tables.includes(table));
+      if (missingTables.length > 0) {
+        throw new Error(
+          `${target.name}: schema incompleto; tabelas ausentes: ${missingTables.join(", ")}.`,
+        );
+      }
+    }
+
+    const indexResult = await client.execute(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+    );
+    const indexCount = Number(indexResult.rows[0]?.count ?? 0);
+
     const finalMigrationResult = tables.includes("_turso_migrations")
       ? await client.execute('SELECT "version" FROM "_turso_migrations" ORDER BY "version"')
       : null;
     const versions = finalMigrationResult?.rows.map((row) => Number(row.version)) ?? [];
 
     console.log(
-      `[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.`,
+      `[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; índices=${indexCount}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.`,
     );
     if (tables.length > 0) {
       console.log(`[turso-split:provision] ${target.name}: ${tables.join(", ")}`);
