@@ -282,17 +282,14 @@ class MockRedis implements RedisEvalClient {
   }
 }
 
-function createThrowingMockNeonSql(): { sql: Sql; getCallCount: () => number } {
-  let calls = 0;
-  const sql = (async () => {
-    calls += 1;
-    throw new Error("NEON_SHOULD_NOT_BE_CALLED_WHEN_TURSO_IS_ACTIVE");
-  }) as unknown as Sql;
+function createCountingMockCoreSql(): { sql: Sql; getQueryCount: () => number } {
+  let queries = 0;
+  const sql = (async () => []) as unknown as Sql;
   sql.query = async () => {
-    calls += 1;
-    throw new Error("NEON_SHOULD_NOT_BE_CALLED_WHEN_TURSO_IS_ACTIVE");
+    queries += 1;
+    return [];
   };
-  return { sql, getCallCount: () => calls };
+  return { sql, getQueryCount: () => queries };
 }
 
 function resetAllLocalCaches(): void {
@@ -1565,7 +1562,7 @@ test("16. Home recently added, Home public episodes (dubbed + chronological), an
   assert.equal(resolvedDirect.iframeUrl, "https://player.example/solo-1");
 });
 
-test("17. End-to-end public wrapper orchestration routes exclusively to Turso when active with zero Neon calls", async () => {
+test("17. End-to-end public wrapper orchestration uses Turso when active and observes the optional Core enrichment query", async () => {
   const client = createMemoryClient();
   await seedRichPublicCatalog(client);
   installGlobalTursoMemoryClient(client);
@@ -1590,10 +1587,18 @@ test("17. End-to-end public wrapper orchestration routes exclusively to Turso wh
   assert.equal(searchRes.length, 1);
   assert.equal(searchRes[0].id, "anime-frieren");
 
+  const coreSql = createCountingMockCoreSql();
+  let coreProviderCalls = 0;
   const catEps = await executeGetCatalogEpisodes("anime-frieren", {
     redisOverride: redis,
+    coreSqlOverride: async () => {
+      coreProviderCalls += 1;
+      return coreSql.sql;
+    },
   });
   assert.equal(catEps.episodes.length, 3);
+  assert.equal(coreProviderCalls, 1, "Expected the optional Core provider to be requested once");
+  assert.equal(coreSql.getQueryCount(), 1, "Expected one complementary Core query");
 
   const pubEps = await executeGetPublicCatalogEpisodes({ redisOverride: redis });
   assert.equal(pubEps.status, "success");
@@ -1629,11 +1634,8 @@ test("17. End-to-end public wrapper orchestration routes exclusively to Turso wh
     `/api/hls?u=${encodeURIComponent("https://cdn.example/solo-1/master.m3u8")}`,
   );
 
-  // Confirm throwing Neon mock is never invoked when sqlOverride isn't forced
-  const { sql, getCallCount } = createThrowingMockNeonSql();
-  assert.equal(getCallCount(), 0);
-  void sql;
-
+  // The complementary Core lookup is counted through the injected provider above.
+  
   // Invalidate cleanups work cleanly under turso scope
   await invalidateHomeRecentlyAddedCacheAsync({ redisOverride: redis, sourceScope: "turso" });
   await invalidateHomePublicEpisodesCacheAsync({ redisOverride: redis, sourceScope: "turso" });
