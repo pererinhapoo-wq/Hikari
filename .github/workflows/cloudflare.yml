@@ -92,16 +92,18 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DATABASE_URL_OPERATIONS: ${{ secrets.DATABASE_URL_OPERATIONS }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
           TURSO_PUBLIC_CATALOG_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_CATALOG_DATABASE_URL }}
           TURSO_PUBLIC_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_CATALOG_AUTH_TOKEN }}
         run: |
-          for secret_name in DATABASE_URL_OPERATIONS TURSO_PUBLIC_CATALOG_DATABASE_URL TURSO_PUBLIC_CATALOG_AUTH_TOKEN; do
+          for secret_name in DATABASE_URL_OPERATIONS DATABASE_URL_CORE_2 TURSO_PUBLIC_CATALOG_DATABASE_URL TURSO_PUBLIC_CATALOG_AUTH_TOKEN; do
             if [ -z "${!secret_name}" ]; then
               echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
               exit 1
             fi
           done
           printf '%s' "$DATABASE_URL_OPERATIONS" | npx wrangler secret put DATABASE_URL_OPERATIONS --name hikari
+          printf '%s' "$DATABASE_URL_CORE_2" | npx wrangler secret put DATABASE_URL_CORE_2 --name hikari
           printf '%s' "$TURSO_PUBLIC_CATALOG_DATABASE_URL" | npx wrangler secret put TURSO_CATALOG_DATABASE_URL --name hikari
           printf '%s' "$TURSO_PUBLIC_CATALOG_AUTH_TOKEN" | npx wrangler secret put TURSO_CATALOG_AUTH_TOKEN --name hikari
 
