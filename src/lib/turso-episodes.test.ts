@@ -691,6 +691,7 @@ test("syncCatalogNeonToTurso bloqueia sem fallback quando TURSO_EPISODES_* está
     redisClient: createFakeRedis(),
     envOverride: {
       TURSO_CATALOG_SYNC_ENABLED: "true",
+      TURSO_EPISODES_SPLIT_ENABLED: "true",
       TURSO_CATALOG_DATABASE_URL: "libsql://old-legacy.turso.io",
       TURSO_CATALOG_AUTH_TOKEN: "old-legacy-token",
       TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog.turso.io",

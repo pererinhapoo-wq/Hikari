@@ -14,8 +14,10 @@ import {
   executeTursoEpisodesBatch,
   executeTursoEpisodesQuery,
   getTursoCatalogConfigStatus,
+  isTursoCatalogConfigured,
   isTursoCatalogPrimaryConfigured,
   isTursoEpisodesConfigured,
+  isTursoPublicReadConfigured,
   pingTursoCatalog,
   sanitizeTursoCatalogErrorMessage,
   type TursoConfigReason,
@@ -27,8 +29,10 @@ import {
   getConfiguredCatalogReadSource,
   getConfiguredTursoSearchMode,
   getRequiredTursoSchemaVersion,
+  isTursoCatalogPrimarySplitEnabled,
   isTursoCatalogReadEnabled,
   isTursoCatalogSyncEnabled,
+  isTursoEpisodesSplitEnabled,
   verifyTursoCatalogPrimaryReadiness,
   verifyTursoEpisodesReadiness,
   type CatalogFeatureFlagEnv,
@@ -102,7 +106,7 @@ function shouldUsePrimaryCatalogSync(tursoOpts: TursoSyncClientOpts): boolean {
   if (tursoOpts.clientOverride !== undefined) {
     return false;
   }
-  return true;
+  return isTursoCatalogPrimarySplitEnabled(tursoOpts.envOverride);
 }
 
 function shouldUseEpisodesSplitSync(tursoOpts: TursoSyncClientOpts): boolean {
@@ -112,7 +116,7 @@ function shouldUseEpisodesSplitSync(tursoOpts: TursoSyncClientOpts): boolean {
   if (tursoOpts.clientOverride !== undefined) {
     return false;
   }
-  return true;
+  return isTursoEpisodesSplitEnabled(tursoOpts.envOverride);
 }
 
 function resolveSyncStateEntity(stateKey: string): TursoSyncEntity | null {
@@ -4364,13 +4368,15 @@ export async function syncCatalogNeonToTurso(
     (usePrimarySplitForSync
       ? Boolean(options?.catalogClientOverride) ||
         isTursoCatalogPrimaryConfigured(options?.envOverride)
-      : Boolean(options?.clientOverride));
+      : Boolean(options?.clientOverride) ||
+        isTursoCatalogConfigured(options?.envOverride));
   const hasEpisodeClient =
     !needsEpisodeDb ||
     (useEpisodesSplitForSync
       ? Boolean(options?.episodesClientOverride) ||
         isTursoEpisodesConfigured(options?.envOverride)
-      : Boolean(options?.clientOverride));
+      : Boolean(options?.clientOverride) ||
+        isTursoCatalogConfigured(options?.envOverride));
   const hasTursoClient = hasCatalogPrimaryClient && hasEpisodeClient;
   if (!hasTursoClient) {
     return {
@@ -5540,8 +5546,7 @@ export async function syncCatalogNeonToTurso(
       const publicReadMissingOrDisabled =
         options?.publicReadClientOverride === null ||
         (options?.publicReadClientOverride === undefined &&
-          !options?.envOverride?.TURSO_PUBLIC_READ_DATABASE_URL &&
-          !process.env.TURSO_PUBLIC_READ_DATABASE_URL);
+          !isTursoPublicReadConfigured(options?.envOverride));
       const hasCommittedChanges =
         inserted + updated + deleted > 0 || changedAnimeIdsList.length > 0;
       if (publicReadMissingOrDisabled || hasCommittedChanges) {
@@ -6202,11 +6207,16 @@ export async function runTursoCatalogRecoverySync(
     envOverride: options?.syncOptions?.envOverride,
   });
   const hasTursoClient =
-    Boolean(options?.syncOptions?.clientOverride) ||
-    Boolean(options?.syncOptions?.catalogClientOverride) ||
-    Boolean(options?.syncOptions?.episodesClientOverride) ||
-    isTursoCatalogPrimaryConfigured(options?.syncOptions?.envOverride) ||
-    isTursoEpisodesConfigured(options?.syncOptions?.envOverride);
+    (recoveryUsePrimarySplit
+      ? Boolean(options?.syncOptions?.catalogClientOverride) ||
+        isTursoCatalogPrimaryConfigured(options?.syncOptions?.envOverride)
+      : Boolean(options?.syncOptions?.clientOverride) ||
+        isTursoCatalogConfigured(options?.syncOptions?.envOverride)) ||
+    (recoveryUseEpisodesSplit
+      ? Boolean(options?.syncOptions?.episodesClientOverride) ||
+        isTursoEpisodesConfigured(options?.syncOptions?.envOverride)
+      : Boolean(options?.syncOptions?.clientOverride) ||
+        isTursoCatalogConfigured(options?.syncOptions?.envOverride));
   if (!hasTursoClient) {
     return {
       ok: false,
@@ -6250,7 +6260,9 @@ export async function runTursoCatalogRecoverySync(
     (recoveryUseEpisodesSplit &&
       isTursoEpisodesConfigured(options?.syncOptions?.envOverride));
   const checkLegacyState =
-    !recoveryUseEpisodesSplit && Boolean(options?.syncOptions?.clientOverride);
+    !recoveryUseEpisodesSplit &&
+    (Boolean(options?.syncOptions?.clientOverride) ||
+      isTursoCatalogConfigured(options?.syncOptions?.envOverride));
   if (checkPrimaryState) {
     try {
       const primaryStateRes = await executeTursoCatalogPrimaryQuery(

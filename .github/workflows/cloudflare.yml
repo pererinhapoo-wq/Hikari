@@ -111,6 +111,36 @@ jobs:
           printf '%s' "$UPSTASH_REDIS_REST_URL_SYNC" | npx wrangler secret put UPSTASH_REDIS_REST_URL_INTERNAL --name hikari
           printf '%s' "$UPSTASH_REDIS_REST_TOKEN_SYNC" | npx wrangler secret put UPSTASH_REDIS_REST_TOKEN_INTERNAL --name hikari
 
+      - name: Sincronizar secrets do split Turso com Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        run: |
+          for secret_name in \
+            TURSO_CATALOG_PRIMARY_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
+            TURSO_EPISODES_DATABASE_URL \
+            TURSO_EPISODES_AUTH_TOKEN \
+            TURSO_PUBLIC_READ_DATABASE_URL \
+            TURSO_PUBLIC_READ_AUTH_TOKEN; do
+            if [ -z "${!secret_name}" ]; then
+              echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
+              exit 1
+            fi
+          done
+          printf '%s' "$TURSO_CATALOG_PRIMARY_DATABASE_URL" | npx wrangler secret put TURSO_CATALOG_PRIMARY_DATABASE_URL --name hikari
+          printf '%s' "$TURSO_CATALOG_PRIMARY_AUTH_TOKEN" | npx wrangler secret put TURSO_CATALOG_PRIMARY_AUTH_TOKEN --name hikari
+          printf '%s' "$TURSO_EPISODES_DATABASE_URL" | npx wrangler secret put TURSO_EPISODES_DATABASE_URL --name hikari
+          printf '%s' "$TURSO_EPISODES_AUTH_TOKEN" | npx wrangler secret put TURSO_EPISODES_AUTH_TOKEN --name hikari
+          printf '%s' "$TURSO_PUBLIC_READ_DATABASE_URL" | npx wrangler secret put TURSO_PUBLIC_READ_DATABASE_URL --name hikari
+          printf '%s' "$TURSO_PUBLIC_READ_AUTH_TOKEN" | npx wrangler secret put TURSO_PUBLIC_READ_AUTH_TOKEN --name hikari
+
       - name: Deploy Cloudflare
         uses: cloudflare/wrangler-action@v4
         with:

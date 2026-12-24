@@ -39,6 +39,10 @@ export {
 export interface CatalogFeatureFlagEnv {
   HIKARI_CATALOG_READ_SOURCE?: string;
   HIKARI_TURSO_SEARCH_MODE?: string;
+  TURSO_SPLIT_MODE?: string;
+  TURSO_CATALOG_PRIMARY_SPLIT_ENABLED?: string;
+  TURSO_EPISODES_SPLIT_ENABLED?: string;
+  TURSO_PUBLIC_READ_SPLIT_ENABLED?: string;
   TURSO_CATALOG_SYNC_ENABLED?: string;
   HIKARI_CATALOG_WRITE_SYNC?: string;
   HIKARI_ENABLE_TURSO_SYNC?: string;
@@ -54,6 +58,15 @@ export interface CatalogFeatureFlagEnv {
 }
 
 export type TursoSearchMode = "legacy" | "fts5_hybrid";
+export type TursoSplitMode = "legacy" | "validation" | "split";
+
+export interface TursoSplitActivationState {
+  mode: TursoSplitMode;
+  validationMode: boolean;
+  catalogPrimaryEnabled: boolean;
+  episodesEnabled: boolean;
+  publicReadEnabled: boolean;
+}
 
 export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
@@ -478,6 +491,94 @@ function parseSyncFlagValue(raw: string | undefined): boolean | null {
   if (SYNC_FALSY_VALUES.has(normalized)) return false;
   // Qualquer valor explícito não reconhecido falha fechado (desabilitado)
   return false;
+}
+
+/**
+ * Resolve o modo de operação do split Turso:
+ * - "legacy" (padrão): mantém o comportamento legado; splits só ligam se a flag individual for "true".
+ * - "validation": modo exclusivo de inspeção/carga/comparação; nunca redireciona tráfego de produção.
+ * - "split": habilita os 3 alvos do split por padrão, salvo flag individual explícita como "false".
+ *
+ * Qualquer valor desconhecido falha fechado para "legacy".
+ */
+export function getConfiguredTursoSplitMode(
+  envOverride?: CatalogFeatureFlagEnv,
+): TursoSplitMode {
+  if (typeof window !== "undefined" && !envOverride) {
+    return "legacy";
+  }
+  const env = resolveEnv(envOverride);
+  const raw =
+    typeof env.TURSO_SPLIT_MODE === "string"
+      ? env.TURSO_SPLIT_MODE.trim().toLowerCase()
+      : "";
+  if (raw === "validation") return "validation";
+  if (raw === "split") return "split";
+  return "legacy";
+}
+
+export function getTursoSplitActivationState(
+  envOverride?: CatalogFeatureFlagEnv,
+): TursoSplitActivationState {
+  if (typeof window !== "undefined" && !envOverride) {
+    return {
+      mode: "legacy",
+      validationMode: false,
+      catalogPrimaryEnabled: false,
+      episodesEnabled: false,
+      publicReadEnabled: false,
+    };
+  }
+  const env = resolveEnv(envOverride);
+  const mode = getConfiguredTursoSplitMode(env);
+
+  if (mode === "validation") {
+    return {
+      mode,
+      validationMode: true,
+      catalogPrimaryEnabled: false,
+      episodesEnabled: false,
+      publicReadEnabled: false,
+    };
+  }
+
+  const defaultForMode = mode === "split";
+  const resolveTarget = (raw: string | undefined): boolean => {
+    const parsed = parseSyncFlagValue(raw);
+    return parsed === null ? defaultForMode : parsed;
+  };
+
+  return {
+    mode,
+    validationMode: false,
+    catalogPrimaryEnabled: resolveTarget(env.TURSO_CATALOG_PRIMARY_SPLIT_ENABLED),
+    episodesEnabled: resolveTarget(env.TURSO_EPISODES_SPLIT_ENABLED),
+    publicReadEnabled: resolveTarget(env.TURSO_PUBLIC_READ_SPLIT_ENABLED),
+  };
+}
+
+export function isTursoSplitValidationMode(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  return getTursoSplitActivationState(envOverride).validationMode;
+}
+
+export function isTursoCatalogPrimarySplitEnabled(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  return getTursoSplitActivationState(envOverride).catalogPrimaryEnabled;
+}
+
+export function isTursoEpisodesSplitEnabled(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  return getTursoSplitActivationState(envOverride).episodesEnabled;
+}
+
+export function isTursoPublicReadSplitEnabled(
+  envOverride?: CatalogFeatureFlagEnv,
+): boolean {
+  return getTursoSplitActivationState(envOverride).publicReadEnabled;
 }
 
 /**

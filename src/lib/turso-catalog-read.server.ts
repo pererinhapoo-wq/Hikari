@@ -75,6 +75,8 @@ import {
   assertTursoCatalogSchemaAndReady,
   assertTursoEpisodesReadReady,
   getConfiguredTursoSearchMode,
+  isTursoCatalogPrimarySplitEnabled,
+  isTursoEpisodesSplitEnabled,
   isTursoSchemaNotReadyError,
   resolveTursoConnectionProfile,
   verifyTursoCatalogPrimaryReadiness,
@@ -358,6 +360,7 @@ function shouldUsePrimaryCatalogSplit(options?: {
   clientOverride?: Client | null;
   catalogClientOverride?: Client | null;
   episodesClientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
   connectionProfile?: TursoConnectionProfile;
 }): boolean {
   const connectionProfile = resolveTursoConnectionProfile(
@@ -372,13 +375,14 @@ function shouldUsePrimaryCatalogSplit(options?: {
   if (options?.clientOverride !== undefined) {
     return false;
   }
-  return true;
+  return isTursoCatalogPrimarySplitEnabled(options?.envOverride);
 }
 
 function shouldUseEpisodesSplit(options?: {
   clientOverride?: Client | null;
   catalogClientOverride?: Client | null;
   episodesClientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
   connectionProfile?: TursoConnectionProfile;
 }): boolean {
   const connectionProfile = resolveTursoConnectionProfile(
@@ -393,13 +397,14 @@ function shouldUseEpisodesSplit(options?: {
   if (options?.clientOverride !== undefined) {
     return false;
   }
-  return true;
+  return isTursoEpisodesSplitEnabled(options?.envOverride);
 }
 
 function getCatalogAnimeColumnsForQuery(options?: {
   clientOverride?: Client | null;
   catalogClientOverride?: Client | null;
   episodesClientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
   connectionProfile?: TursoConnectionProfile;
 }): string {
   return shouldUsePrimaryCatalogSplit(options)
@@ -485,6 +490,12 @@ async function executeTursoCatalogPrimaryReadQuery(
       timeoutMs: options?.timeoutMs,
     });
   }
+  if (!shouldUsePrimaryCatalogSplit(options)) {
+    return executeProductionTursoCatalogQuery(sql, args, {
+      envOverride: options?.envOverride,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
   return executeProductionTursoCatalogPrimaryQuery(sql, args, {
     envOverride: options?.envOverride,
     timeoutMs: options?.timeoutMs,
@@ -524,6 +535,12 @@ async function executeTursoEpisodesReadQuery(
   if (options?.clientOverride !== undefined) {
     return executeProductionTursoCatalogQuery(sql, args, {
       clientOverride: options.clientOverride,
+      envOverride: options?.envOverride,
+      timeoutMs: options?.timeoutMs,
+    });
+  }
+  if (!shouldUseEpisodesSplit(options)) {
+    return executeProductionTursoCatalogQuery(sql, args, {
       envOverride: options?.envOverride,
       timeoutMs: options?.timeoutMs,
     });
@@ -1050,6 +1067,7 @@ function isSplitMode(options?: {
   clientOverride?: Client | null;
   catalogClientOverride?: Client | null;
   episodesClientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
   connectionProfile?: TursoConnectionProfile;
 }): boolean {
   return (
