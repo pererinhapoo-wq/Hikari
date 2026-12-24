@@ -846,7 +846,7 @@ export async function runTursoSplitInitialLoad(
     }
 
     // 3) Lê exclusivamente da fonte oficial: Neon Hikari Admin (sem show_in_recent, thumbnail, hikari_player_episode_id)
-    const neonSql = options?.neonSql ?? getHikariAdminSql();
+    const neonSql = options?.neonSql ?? (await getHikariAdminSql());
     const [
       rawAnimes,
       rawAliases,
