@@ -56,9 +56,14 @@ import { listEpisodeSources, resolveEpisode } from "@/lib/sources";
 import {
   TursoError,
   getTursoCatalogClient,
+  getTursoCatalogPrimaryClient,
+  getTursoEpisodesClient,
   resetTursoCatalogClientForTests,
+  resetTursoCatalogPrimaryClientForTests,
+  resetTursoEpisodesClientForTests,
 } from "@/lib/turso-catalog";
 import {
+  TURSO_CATALOG_READINESS_CACHE_TTL_MS,
   assertTursoCatalogReadReady,
   assertTursoCatalogSchemaAndReady,
   getConfiguredCatalogReadSource,
@@ -90,6 +95,7 @@ import {
   getTursoPublishedEpisodes,
   listTursoEpisodeSources,
   listTursoPublicCatalogAnimes,
+  queryTursoPublicVisibilityRows,
   resolveTursoEpisodeSource,
   searchTursoCatalogAnimes,
 } from "@/lib/turso-catalog-read.server";
@@ -98,8 +104,16 @@ const openClients: Client[] = [];
 
 const ORIGINAL_ENV = {
   HIKARI_CATALOG_READ_SOURCE: process.env.HIKARI_CATALOG_READ_SOURCE,
+  TURSO_SPLIT_MODE: process.env.TURSO_SPLIT_MODE,
+  TURSO_CATALOG_PRIMARY_SPLIT_ENABLED: process.env.TURSO_CATALOG_PRIMARY_SPLIT_ENABLED,
+  TURSO_EPISODES_SPLIT_ENABLED: process.env.TURSO_EPISODES_SPLIT_ENABLED,
+  TURSO_PUBLIC_READ_SPLIT_ENABLED: process.env.TURSO_PUBLIC_READ_SPLIT_ENABLED,
   TURSO_CATALOG_DATABASE_URL: process.env.TURSO_CATALOG_DATABASE_URL,
   TURSO_CATALOG_AUTH_TOKEN: process.env.TURSO_CATALOG_AUTH_TOKEN,
+  TURSO_CATALOG_PRIMARY_DATABASE_URL: process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL,
+  TURSO_CATALOG_PRIMARY_AUTH_TOKEN: process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN,
+  TURSO_EPISODES_DATABASE_URL: process.env.TURSO_EPISODES_DATABASE_URL,
+  TURSO_EPISODES_AUTH_TOKEN: process.env.TURSO_EPISODES_AUTH_TOKEN,
   TURSO_DATABASE_URL: process.env.TURSO_DATABASE_URL,
   TURSO_AUTH_TOKEN: process.env.TURSO_AUTH_TOKEN,
   DATABASE_URL: process.env.DATABASE_URL,
@@ -108,8 +122,16 @@ const ORIGINAL_ENV = {
 function restoreEnv(): void {
   const keys = [
     "HIKARI_CATALOG_READ_SOURCE",
+    "TURSO_SPLIT_MODE",
+    "TURSO_CATALOG_PRIMARY_SPLIT_ENABLED",
+    "TURSO_EPISODES_SPLIT_ENABLED",
+    "TURSO_PUBLIC_READ_SPLIT_ENABLED",
     "TURSO_CATALOG_DATABASE_URL",
     "TURSO_CATALOG_AUTH_TOKEN",
+    "TURSO_CATALOG_PRIMARY_DATABASE_URL",
+    "TURSO_CATALOG_PRIMARY_AUTH_TOKEN",
+    "TURSO_EPISODES_DATABASE_URL",
+    "TURSO_EPISODES_AUTH_TOKEN",
     "TURSO_DATABASE_URL",
     "TURSO_AUTH_TOKEN",
     "DATABASE_URL",
@@ -140,6 +162,30 @@ function installGlobalTursoMemoryClient(client: Client): void {
   };
   assert.ok(ref.__hikariTursoCatalogClientEntry__);
   ref.__hikariTursoCatalogClientEntry__.client = client;
+}
+
+function installGlobalTursoPrimaryMemoryClient(client: Client): void {
+  process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL = "https://unit-primary.turso.io";
+  process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN = "unit-primary-token-not-real";
+  const placeholder = getTursoCatalogPrimaryClient();
+  assert.ok(placeholder, "Expected placeholder Turso primary singleton entry");
+  const ref = globalThis as unknown as {
+    __hikariTursoCatalogPrimaryClientEntry__?: { fingerprint: string; client: Client };
+  };
+  assert.ok(ref.__hikariTursoCatalogPrimaryClientEntry__);
+  ref.__hikariTursoCatalogPrimaryClientEntry__.client = client;
+}
+
+function installGlobalTursoEpisodesMemoryClient(client: Client): void {
+  process.env.TURSO_EPISODES_DATABASE_URL = "https://unit-episodes.turso.io";
+  process.env.TURSO_EPISODES_AUTH_TOKEN = "unit-episodes-token-not-real";
+  const placeholder = getTursoEpisodesClient();
+  assert.ok(placeholder, "Expected placeholder Turso episodes singleton entry");
+  const ref = globalThis as unknown as {
+    __hikariTursoEpisodesClientEntry__?: { fingerprint: string; client: Client };
+  };
+  assert.ok(ref.__hikariTursoEpisodesClientEntry__);
+  ref.__hikariTursoEpisodesClientEntry__.client = client;
 }
 
 class MockRedis implements RedisEvalClient {
@@ -935,6 +981,8 @@ async function seedRichPublicCatalog(client: Client): Promise<void> {
 
 beforeEach(() => {
   resetTursoCatalogClientForTests();
+  resetTursoCatalogPrimaryClientForTests();
+  resetTursoEpisodesClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
 });
@@ -942,6 +990,8 @@ beforeEach(() => {
 afterEach(() => {
   restoreEnv();
   resetTursoCatalogClientForTests();
+  resetTursoCatalogPrimaryClientForTests();
+  resetTursoEpisodesClientForTests();
   resetTursoCatalogReadinessCacheForTests();
   resetAllLocalCaches();
   while (openClients.length > 0) {
@@ -2676,6 +2726,185 @@ test("28. SQL visibility CTE prevents limit truncation when blocked/CN/duplicate
     );
   }
 });
+
+function wrapClientWithReadinessCounter(inner: Client): {
+  client: Client;
+  getProbeCounts: () => { sqliteMaster: number; migrations: number; total: number };
+  resetCounts: () => void;
+} {
+  let sqliteMaster = 0;
+  let migrations = 0;
+  let total = 0;
+  const client = {
+    protocol: inner.protocol,
+    closed: inner.closed,
+    close: () => inner.close(),
+    execute: async (stmt: InStatement | string, args?: unknown[]) => {
+      const sqlText = typeof stmt === "string" ? stmt : stmt.sql;
+      total += 1;
+      if (/\bFROM\s+"?sqlite_master"?\b/i.test(sqlText)) {
+        sqliteMaster += 1;
+      }
+      if (/\bFROM\s+"?_turso_migrations"?\b/i.test(sqlText)) {
+        migrations += 1;
+      }
+      return args !== undefined
+        ? await (inner.execute as unknown as (s: unknown, a?: unknown[]) => Promise<ResultSet>)(
+            stmt,
+            args,
+          )
+        : await inner.execute(stmt as InStatement);
+    },
+    batch: inner.batch?.bind(inner),
+  } as unknown as Client;
+  return {
+    client,
+    getProbeCounts: () => ({ sqliteMaster, migrations, total }),
+    resetCounts: () => {
+      sqliteMaster = 0;
+      migrations = 0;
+      total = 0;
+    },
+  };
+}
+
+test("29. Readiness adapters reuse 30s TTL cache across consecutive calls, refresh after TTL expiration, and never cache failures", async () => {
+  const realDateNow = Date.now;
+  let fakeNow = 1_750_000_000_000;
+  Date.now = () => fakeNow;
+
+  try {
+    // 1) Legacy catalog adapter (assertTursoCatalogReadAdapterReady)
+    const legacyDb = createMemoryClient();
+    await ensureTursoCatalogSchema({ clientOverride: legacyDb });
+    const legacySpy = wrapClientWithReadinessCounter(legacyDb);
+    process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+    installGlobalTursoMemoryClient(legacySpy.client);
+
+    await assertTursoCatalogReadAdapterReady();
+    assert.deepEqual(legacySpy.getProbeCounts(), {
+      sqliteMaster: 1,
+      migrations: 1,
+      total: 2,
+    });
+
+    // Consecutive calls within 30s TTL must reuse cache without querying sqlite_master/_turso_migrations
+    fakeNow += 10_000;
+    await assertTursoCatalogReadAdapterReady();
+    fakeNow += 19_999; // +29,999ms total (< 30,000ms)
+    await assertTursoCatalogReadAdapterReady();
+    assert.deepEqual(legacySpy.getProbeCounts(), {
+      sqliteMaster: 1,
+      migrations: 1,
+      total: 2,
+    });
+
+    // At +30,000ms TTL expires -> next call triggers a fresh verification
+    fakeNow += 1;
+    await assertTursoCatalogReadAdapterReady();
+    assert.deepEqual(legacySpy.getProbeCounts(), {
+      sqliteMaster: 2,
+      migrations: 2,
+      total: 4,
+    });
+    assert.equal(TURSO_CATALOG_READINESS_CACHE_TTL_MS, 30_000);
+
+    // 2) Split adapters: assertTursoCatalogPrimaryReadAdapterReady & assertTursoEpisodesReadAdapterReady
+    resetTursoCatalogReadinessCacheForTests();
+    const primaryDb = createMemoryClient();
+    const episodesDb = createMemoryClient();
+    await ensureTursoCatalogSchema({ clientOverride: primaryDb });
+    await ensureTursoCatalogSchema({ clientOverride: episodesDb });
+
+    const primarySpy = wrapClientWithReadinessCounter(primaryDb);
+    const episodesSpy = wrapClientWithReadinessCounter(episodesDb);
+
+    process.env.TURSO_SPLIT_MODE = "split";
+    process.env.TURSO_CATALOG_PRIMARY_SPLIT_ENABLED = "true";
+    process.env.TURSO_EPISODES_SPLIT_ENABLED = "true";
+    process.env.TURSO_PUBLIC_READ_SPLIT_ENABLED = "false";
+    installGlobalTursoPrimaryMemoryClient(primarySpy.client);
+    installGlobalTursoEpisodesMemoryClient(episodesSpy.client);
+
+    // Primary-only read path (queryTursoPublicVisibilityRows -> assertTursoCatalogPrimaryReadAdapterReady)
+    await queryTursoPublicVisibilityRows();
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(primarySpy.getProbeCounts().migrations, 1);
+
+    fakeNow += 5_000;
+    await queryTursoPublicVisibilityRows();
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(primarySpy.getProbeCounts().migrations, 1);
+
+    // Split episodes+primary read path (listTursoEpisodeSources -> assertTursoSplitAdaptersReady)
+    // Primary cache is still warm (+5s < 30s), Episodes is cold -> only Episodes probes now
+    await listTursoEpisodeSources("missing-ep-cache-check");
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(primarySpy.getProbeCounts().migrations, 1);
+    assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(episodesSpy.getProbeCounts().migrations, 1);
+
+    // Consecutive call while both are within TTL -> neither re-probes sqlite_master/_turso_migrations
+    fakeNow += 10_000; // +15s from primary initial check, +10s from episodes initial check
+    await listTursoEpisodeSources("missing-ep-cache-check");
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(primarySpy.getProbeCounts().migrations, 1);
+    assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(episodesSpy.getProbeCounts().migrations, 1);
+
+    // Advance past primary TTL (+15s => +30s total for primary, +25s for episodes)
+    fakeNow += 15_000;
+    await listTursoEpisodeSources("missing-ep-cache-check");
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 2);
+    assert.equal(primarySpy.getProbeCounts().migrations, 2);
+    assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 1);
+    assert.equal(episodesSpy.getProbeCounts().migrations, 1);
+
+    // Advance +5s => episodes reaches 30s TTL and refreshes while primary stays cached
+    fakeNow += 5_000;
+    await listTursoEpisodeSources("missing-ep-cache-check");
+    assert.equal(primarySpy.getProbeCounts().sqliteMaster, 2);
+    assert.equal(primarySpy.getProbeCounts().migrations, 2);
+    assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 2);
+    assert.equal(episodesSpy.getProbeCounts().migrations, 2);
+
+    // 3) Connection/query failure must NOT be cached and recovers immediately once healthy
+    resetTursoCatalogReadinessCacheForTests();
+    let failingAttempts = 0;
+    const failingEpisodesClient = {
+      protocol: "http",
+      closed: false,
+      close: () => {},
+      execute: async () => {
+        failingAttempts += 1;
+        throw new Error("ECONNREFUSED hikari-episodes edge");
+      },
+    } as unknown as Client;
+    installGlobalTursoEpisodesMemoryClient(failingEpisodesClient);
+
+    await assert.rejects(
+      listTursoEpisodeSources("missing-ep-cache-check"),
+      (err: unknown) => err instanceof TursoError && err.detailCode === "QUERY_ERROR",
+    );
+    assert.equal(failingAttempts, 1);
+
+    fakeNow += 1_000;
+    await assert.rejects(
+      listTursoEpisodeSources("missing-ep-cache-check"),
+      (err: unknown) => err instanceof TursoError && err.detailCode === "QUERY_ERROR",
+    );
+    assert.equal(failingAttempts, 2);
+
+    // Immediate recovery when healthy client is restored (no negative TTL lockout)
+    episodesSpy.resetCounts();
+    installGlobalTursoEpisodesMemoryClient(episodesSpy.client);
+    await listTursoEpisodeSources("missing-ep-cache-check");
+    assert.equal(episodesSpy.getProbeCounts().sqliteMaster, 1);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
 
 
 

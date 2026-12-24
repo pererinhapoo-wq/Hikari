@@ -849,7 +849,6 @@ async function assertTursoEpisodesReadAdapterReady(
     envOverride: options?.envOverride,
     timeoutMs: options?.timeoutMs,
     bypassCache: options?.bypassCache,
-    forceCheck: true,
   });
   if (!readiness.ready) {
     throw new TursoError(
@@ -880,7 +879,6 @@ async function assertTursoCatalogPrimaryReadAdapterReady(
     searchModeOverride: options?.searchModeOverride,
     timeoutMs: options?.timeoutMs,
     bypassCache: options?.bypassCache,
-    forceCheck: true,
   });
   if (!readiness.ready) {
     throw new TursoError(
@@ -905,7 +903,6 @@ export async function assertTursoCatalogReadAdapterReady(
     connectionProfile: options?.connectionProfile,
     timeoutMs: options?.timeoutMs,
     bypassCache: options?.bypassCache,
-    forceCheck: true,
   });
 }
 
