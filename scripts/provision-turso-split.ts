@@ -70,6 +70,23 @@ const MIGRATIONS_TABLE_SQL = `
   )
 `;
 
+const CATALOG_SYNC_STATE_SQL = `
+  CREATE TABLE IF NOT EXISTS "turso_sync_state" (
+    "entity" TEXT NOT NULL PRIMARY KEY,
+    "cursor_ts" TEXT,
+    "cursor_id" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'idle',
+    "last_run_started_at" TEXT,
+    "last_run_finished_at" TEXT,
+    "total_inserted" INTEGER NOT NULL DEFAULT 0,
+    "total_updated" INTEGER NOT NULL DEFAULT 0,
+    "total_skipped" INTEGER NOT NULL DEFAULT 0,
+    "total_failed" INTEGER NOT NULL DEFAULT 0,
+    "last_error" TEXT,
+    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )
+`;
+
 const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -297,6 +314,12 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
 
     if (apply) {
       await client.execute(MIGRATIONS_TABLE_SQL);
+
+      // Catalog FTS backfill/sync also persists its cursor in this database.
+      // Keep the operational state local to each store; it is not shared across databases.
+      if (target.name === "hikari-catalog") {
+        await client.execute(CATALOG_SYNC_STATE_SQL);
+      }
     }
 
     let appliedVersions = new Set<number>();
