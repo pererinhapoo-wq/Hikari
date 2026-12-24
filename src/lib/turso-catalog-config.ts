@@ -1,9 +1,18 @@
 import { createHash } from "node:crypto";
 import type { Client } from "@libsql/client/web";
 import {
+  executeTursoCatalogPrimaryQuery,
   executeTursoCatalogQuery,
+  executeTursoEpisodesQuery,
+  executeTursoPublicReadQuery,
   getTursoCatalogClient,
+  getTursoCatalogPrimaryClient,
+  getTursoEpisodesClient,
+  getTursoPublicReadClient,
   readTursoCatalogConfig,
+  readTursoCatalogPrimaryConfig,
+  readTursoEpisodesConfig,
+  readTursoPublicReadConfig,
   sanitizeTursoCatalogErrorMessage,
 } from "./turso-catalog";
 import {
@@ -35,6 +44,12 @@ export interface CatalogFeatureFlagEnv {
   HIKARI_ENABLE_TURSO_SYNC?: string;
   TURSO_CATALOG_DATABASE_URL?: string;
   TURSO_CATALOG_AUTH_TOKEN?: string;
+  TURSO_CATALOG_PRIMARY_DATABASE_URL?: string;
+  TURSO_CATALOG_PRIMARY_AUTH_TOKEN?: string;
+  TURSO_EPISODES_DATABASE_URL?: string;
+  TURSO_EPISODES_AUTH_TOKEN?: string;
+  TURSO_PUBLIC_READ_DATABASE_URL?: string;
+  TURSO_PUBLIC_READ_AUTH_TOKEN?: string;
   [key: string]: string | undefined;
 }
 
@@ -44,6 +59,9 @@ export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
 export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
+export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 5;
+export const LATEST_TURSO_EPISODES_SCHEMA_VERSION = 3;
+export const LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION = 1;
 
 export const TURSO_PUBLIC_CATALOG_TABLES = [
   "catalog_anime",
@@ -52,6 +70,24 @@ export const TURSO_PUBLIC_CATALOG_TABLES = [
   "episode_sources",
   "catalog_anime_id_alias",
   "anime_alias",
+] as const;
+
+export const TURSO_CATALOG_PRIMARY_TABLES = [
+  "catalog_anime",
+  "catalog_anime_id_alias",
+  "anime_alias",
+] as const;
+
+export const TURSO_EPISODES_TABLES = [
+  "catalog_season",
+  "catalog_episode",
+  "episode_sources",
+] as const;
+
+export const TURSO_PUBLIC_READ_TABLES = [
+  "public_anime_projection",
+  "public_episode_projection",
+  "public_anime_alias_projection",
 ] as const;
 
 export const TURSO_CONTROL_TABLES = [
@@ -226,9 +262,74 @@ export const TURSO_EXPECTED_CATALOG_INDEXES = [
   "anime_alias_norm_idx",
 ] as const;
 
+export const TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES = [
+  "catalog_anime_anilist_idx",
+  "catalog_anime_mal_idx",
+  "catalog_anime_kitsu_idx",
+  "catalog_anime_title_norm_idx",
+  "idx_catalog_anime_hidden",
+  "catalog_anime_active_idx",
+  "idx_catalog_anime_popularity",
+  "idx_catalog_anime_trending",
+  "idx_catalog_anime_score",
+  "idx_catalog_anime_season_year",
+  "catalog_anime_year_upper_season_active_idx",
+  "catalog_anime_country_of_origin_idx",
+  "catalog_anime_duplicate_of_id_idx",
+  "catalog_anime_updated_id_idx",
+  "idx_catalog_anime_id_alias_current_id",
+  "idx_catalog_anime_id_alias_anilist_dub",
+  "idx_catalog_anime_id_alias_mal_dub",
+  "idx_catalog_anime_id_alias_kitsu_dub",
+  "idx_catalog_anime_id_alias_identity_attr",
+  "anime_alias_norm_idx",
+] as const;
+
+export const TURSO_EPISODES_EXPECTED_INDEXES = [
+  "catalog_season_anime_position_idx",
+  "catalog_episode_animeId_idx",
+  "catalog_episode_published_recent_idx",
+  "catalog_episode_updated_id_idx",
+  "catalog_episode_pub_anime_order_idx",
+  "catalog_episode_pub_jday_anime_idx",
+  "episode_sources_ep",
+  "episode_sources_ep_lang_prio_idx",
+  "episode_sources_ep_prov_lang_url_uidx",
+  "episode_sources_ep_lang_status_idx",
+] as const;
+
+export const TURSO_PUBLIC_READ_EXPECTED_INDEXES = [
+  "public_anime_projection_popularity_idx",
+  "public_anime_projection_trending_idx",
+  "public_anime_projection_season_year_idx",
+  "public_anime_projection_updated_idx",
+  "public_episode_projection_anime_order_idx",
+  "public_episode_projection_recent_idx",
+  "public_episode_projection_playable_idx",
+  "public_anime_alias_projection_current_idx",
+  "public_anime_alias_projection_anilist_idx",
+  "public_anime_alias_projection_mal_idx",
+  "public_anime_alias_projection_kitsu_idx",
+] as const;
+
 export const TURSO_CATALOG_REQUIRED_TABLES = [
   ...TURSO_PUBLIC_CATALOG_TABLES,
   ...TURSO_CONTROL_TABLES,
+] as const;
+
+export const TURSO_CATALOG_PRIMARY_REQUIRED_TABLES = [
+  ...TURSO_CATALOG_PRIMARY_TABLES,
+  ...TURSO_CONTROL_TABLES,
+] as const;
+
+export const TURSO_EPISODES_REQUIRED_TABLES = [
+  ...TURSO_EPISODES_TABLES,
+  ...TURSO_CONTROL_TABLES,
+] as const;
+
+export const TURSO_PUBLIC_READ_REQUIRED_TABLES = [
+  "_turso_migrations",
+  ...TURSO_PUBLIC_READ_TABLES,
 ] as const;
 
 export interface TursoPendingMigrationInfo {
@@ -244,6 +345,19 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
     { version: 4, name: "0004_turso_catalog_search_fts5" },
     { version: 5, name: "0005_turso_catalog_fts5_trigger_repair" },
   ];
+
+export const TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
+  TURSO_CATALOG_MIGRATION_MANIFEST;
+
+export const TURSO_EPISODES_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
+  [
+    { version: 1, name: "0001_turso_public_catalog_core" },
+    { version: 2, name: "0002_turso_public_catalog_indexes" },
+    { version: 3, name: "0003_turso_catalog_additional_indexes" },
+  ];
+
+export const TURSO_PUBLIC_READ_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
+  [{ version: 1, name: "0001_public_read_projection" }];
 
 export interface TursoCatalogReadinessResult {
   ready: boolean;
@@ -276,6 +390,24 @@ let cachedReadiness: {
   expiresAt: number;
 } | null = null;
 
+let cachedPrimaryReadiness: {
+  key: string;
+  result: TursoCatalogReadinessResult;
+  expiresAt: number;
+} | null = null;
+
+let cachedEpisodesReadiness: {
+  key: string;
+  result: TursoCatalogReadinessResult;
+  expiresAt: number;
+} | null = null;
+
+let cachedPublicReadReadiness: {
+  key: string;
+  result: TursoCatalogReadinessResult;
+  expiresAt: number;
+} | null = null;
+
 let cachedStagingReadiness: {
   key: string;
   result: TursoCatalogReadinessResult;
@@ -284,6 +416,9 @@ let cachedStagingReadiness: {
 
 export function resetTursoCatalogReadinessCacheForTests(): void {
   cachedReadiness = null;
+  cachedPrimaryReadiness = null;
+  cachedEpisodesReadiness = null;
+  cachedPublicReadReadiness = null;
   cachedStagingReadiness = null;
 }
 
@@ -396,6 +531,58 @@ export function assertTursoCatalogReadReady(
       reason: cfg.reason,
       statusCode: 503,
     });
+  }
+}
+
+export function assertTursoCatalogPrimaryReadReady(
+  envOverride?: CatalogFeatureFlagEnv,
+): void {
+  if (typeof window !== "undefined") {
+    throw new TursoError("Turso hikari-catalog read is server-only", {
+      code: "SERVER_ONLY",
+      statusCode: 403,
+    });
+  }
+  const source = getConfiguredCatalogReadSource(envOverride);
+  if (source !== "turso") {
+    return;
+  }
+  const cfg = readTursoCatalogPrimaryConfig(envOverride);
+  if (!cfg.configured) {
+    throw new TursoError(
+      `Turso hikari-catalog is not configured (${cfg.reason})`,
+      {
+        code: "CONFIG_ERROR",
+        reason: cfg.reason,
+        statusCode: 503,
+      },
+    );
+  }
+}
+
+export function assertTursoEpisodesReadReady(
+  envOverride?: CatalogFeatureFlagEnv,
+): void {
+  if (typeof window !== "undefined") {
+    throw new TursoError("Turso hikari-episodes read is server-only", {
+      code: "SERVER_ONLY",
+      statusCode: 403,
+    });
+  }
+  const source = getConfiguredCatalogReadSource(envOverride);
+  if (source !== "turso") {
+    return;
+  }
+  const cfg = readTursoEpisodesConfig(envOverride);
+  if (!cfg.configured) {
+    throw new TursoError(
+      `Turso hikari-episodes is not configured (${cfg.reason})`,
+      {
+        code: "CONFIG_ERROR",
+        reason: cfg.reason,
+        statusCode: 503,
+      },
+    );
   }
 }
 
@@ -924,6 +1111,757 @@ export async function verifyTursoCatalogReadiness(options?: {
       missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
       invalidTriggers: [],
       pendingMigrations: [...TURSO_CATALOG_MIGRATION_MANIFEST],
+      errorCode:
+        err instanceof TursoError
+          ? err.code === "TIMEOUT" || err.code === "timeout"
+            ? "timeout"
+            : err.code
+          : "QUERY_ERROR",
+      errorMessage: sanitized.errorMessage,
+      checkedAt: now,
+    };
+  }
+}
+
+export async function verifyTursoCatalogPrimaryReadiness(options?: {
+  clientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  searchModeOverride?: TursoSearchMode;
+  timeoutMs?: number;
+  bypassCache?: boolean;
+  forceCheck?: boolean;
+}): Promise<TursoCatalogReadinessResult> {
+  const now = Date.now();
+  const searchMode =
+    options?.searchModeOverride ??
+    getConfiguredTursoSearchMode(options?.envOverride);
+  const expectedVersion = getRequiredTursoSchemaVersion(searchMode);
+  const baseMissing = {
+    hasRequiredTables: false,
+    missingTables: [...TURSO_CATALOG_PRIMARY_REQUIRED_TABLES],
+    missingIndexes: [...TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES],
+    missingSearchTables: [...TURSO_SEARCH_INDEX_TABLES],
+    invalidSearchTables: [] as string[],
+    missingTriggers: [...TURSO_EXPECTED_SEARCH_TRIGGERS],
+    invalidTriggers: [] as string[],
+    pendingMigrations: [...TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST],
+  };
+
+  if (typeof window !== "undefined") {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode: "SERVER_ONLY",
+      errorMessage: "Turso hikari-catalog read is server-only",
+      checkedAt: now,
+    };
+  }
+
+  const bypass = Boolean(options?.bypassCache || options?.forceCheck);
+  const useCache = !bypass && !options?.clientOverride;
+  const cfg = options?.clientOverride
+    ? null
+    : readTursoCatalogPrimaryConfig(options?.envOverride);
+  const tokenHash = cfg?.authToken
+    ? createHash("sha256").update(cfg.authToken).digest("hex").slice(0, 12)
+    : "none";
+  const cacheKey = `primary:${cfg?.hostHash ?? "default"}:${tokenHash}:${searchMode}`;
+
+  if (
+    useCache &&
+    cachedPrimaryReadiness &&
+    cachedPrimaryReadiness.key === cacheKey &&
+    cachedPrimaryReadiness.expiresAt > now
+  ) {
+    return cachedPrimaryReadiness.result;
+  }
+
+  const client =
+    options?.clientOverride ??
+    getTursoCatalogPrimaryClient({ envOverride: options?.envOverride });
+  if (!client) {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode: "CONFIG_ERROR",
+      errorMessage: "Turso hikari-catalog primary client not configured",
+      checkedAt: now,
+    };
+  }
+
+  try {
+    const masterRes = await executeTursoCatalogPrimaryQuery(
+      `SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`,
+      [],
+      {
+        clientOverride: client,
+        envOverride: options?.envOverride,
+        timeoutMs: options?.timeoutMs,
+      },
+    );
+
+    const existingTables = new Set<string>();
+    const existingTableSql = new Map<string, string>();
+    const existingIndexes = new Set<string>();
+    const existingTriggers = new Set<string>();
+    const existingTriggerSql = new Map<string, string>();
+    for (const r of masterRes.rows ?? []) {
+      const row = r as Record<string, unknown>;
+      const kind = String(row.type ?? "");
+      const name = String(row.name ?? "");
+      const rawSql = typeof row.sql === "string" ? row.sql : "";
+      if (!name) continue;
+      if (kind === "table") {
+        existingTables.add(name);
+        if (rawSql) existingTableSql.set(name, rawSql);
+      }
+      if (kind === "index") existingIndexes.add(name);
+      if (kind === "trigger") {
+        existingTriggers.add(name);
+        if (rawSql) existingTriggerSql.set(name, rawSql);
+      }
+    }
+
+    const missingTables = TURSO_CATALOG_PRIMARY_REQUIRED_TABLES.filter(
+      (t) => !existingTables.has(t),
+    );
+    const missingIndexes = TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.filter(
+      (idx) => !existingIndexes.has(idx),
+    );
+    const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
+      (t) => !existingTables.has(t),
+    );
+    const invalidSearchTables = TURSO_SEARCH_INDEX_TABLES.filter((t) => {
+      if (!existingTables.has(t)) return false;
+      const actualSql = existingTableSql.get(t) ?? "";
+      return (
+        normalizeSqliteObjectSql(actualSql) !==
+        NORMALIZED_EXPECTED_FTS5_TABLE_SQL
+      );
+    });
+    const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
+      (trg) => !existingTriggers.has(trg),
+    );
+    const invalidTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((trg) => {
+      if (!existingTriggers.has(trg)) return false;
+      const actualSql = existingTriggerSql.get(trg) ?? "";
+      return (
+        normalizeSqliteObjectSql(actualSql) !==
+        NORMALIZED_EXPECTED_TRIGGER_SQL[trg]
+      );
+    });
+    const hasRequiredTables = missingTables.length === 0;
+
+    let appliedVersions = new Set<number>();
+    let currentVersion = 0;
+    if (existingTables.has("_turso_migrations")) {
+      try {
+        const verRes = await executeTursoCatalogPrimaryQuery(
+          `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+          [],
+          {
+            clientOverride: client,
+            envOverride: options?.envOverride,
+            timeoutMs: options?.timeoutMs,
+          },
+        );
+        for (const r of verRes.rows ?? []) {
+          const v = Number((r as Record<string, unknown>).version);
+          if (Number.isInteger(v) && v > 0) {
+            appliedVersions.add(v);
+            if (v > currentVersion) currentVersion = v;
+          }
+        }
+      } catch {
+        appliedVersions = new Set<number>();
+        currentVersion = 0;
+      }
+    }
+
+    const pendingMigrations = TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST.filter(
+      (m) => !appliedVersions.has(m.version),
+    );
+    const requiredPendingMigrations = pendingMigrations.filter(
+      (m) => m.version <= expectedVersion,
+    );
+    const ftsRequiredAndInvalid =
+      searchMode === "fts5_hybrid" &&
+      (missingSearchTables.length > 0 ||
+        invalidSearchTables.length > 0 ||
+        missingTriggers.length > 0 ||
+        invalidTriggers.length > 0);
+
+    const schemaValid =
+      hasRequiredTables &&
+      missingIndexes.length === 0 &&
+      requiredPendingMigrations.length === 0 &&
+      currentVersion >= expectedVersion &&
+      !ftsRequiredAndInvalid;
+
+    const result: TursoCatalogReadinessResult = {
+      ready: schemaValid,
+      configured: true,
+      reachable: true,
+      schemaValid,
+      connectionProfile: "production",
+      searchMode,
+      schemaVersion: currentVersion,
+      currentVersion,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
+      hasRequiredTables,
+      missingTables,
+      missingIndexes,
+      missingSearchTables,
+      invalidSearchTables,
+      missingTriggers,
+      invalidTriggers,
+      pendingMigrations,
+      ...(schemaValid
+        ? {}
+        : {
+            errorCode: "SCHEMA_NOT_READY",
+            errorMessage:
+              missingTables.length > 0
+                ? `Missing tables: ${missingTables.join(", ")}`
+                : missingIndexes.length > 0
+                  ? `Missing indexes: ${missingIndexes.join(", ")}`
+                  : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
+                    ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
+                    : searchMode === "fts5_hybrid" && invalidSearchTables.length > 0
+                      ? `Invalid search FTS table definitions (fts5_hybrid requires canonical v4 schema): ${invalidSearchTables.join(", ")}`
+                      : searchMode === "fts5_hybrid" && missingTriggers.length > 0
+                        ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
+                        : searchMode === "fts5_hybrid" && invalidTriggers.length > 0
+                          ? `Invalid search trigger definitions (fts5_hybrid requires canonical v4 triggers): ${invalidTriggers.join(", ")}`
+                          : `Schema version ${currentVersion} < ${expectedVersion}`,
+          }),
+      checkedAt: now,
+    };
+
+    if (useCache) {
+      cachedPrimaryReadiness = {
+        key: cacheKey,
+        result,
+        expiresAt: now + TURSO_CATALOG_READINESS_CACHE_TTL_MS,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    const sanitized = sanitizeTursoCatalogErrorMessage(err, {
+      url: cfg?.url ?? options?.envOverride?.TURSO_CATALOG_PRIMARY_DATABASE_URL,
+      authToken:
+        cfg?.authToken ?? options?.envOverride?.TURSO_CATALOG_PRIMARY_AUTH_TOKEN,
+    });
+    return {
+      ready: false,
+      configured: true,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode,
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode:
+        err instanceof TursoError
+          ? err.code === "TIMEOUT" || err.code === "timeout"
+            ? "timeout"
+            : err.code
+          : "QUERY_ERROR",
+      errorMessage: sanitized.errorMessage,
+      checkedAt: now,
+    };
+  }
+}
+
+export async function verifyTursoEpisodesReadiness(options?: {
+  clientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  timeoutMs?: number;
+  bypassCache?: boolean;
+  forceCheck?: boolean;
+}): Promise<TursoCatalogReadinessResult> {
+  const now = Date.now();
+  const expectedVersion = LATEST_TURSO_EPISODES_SCHEMA_VERSION;
+  const baseMissing = {
+    hasRequiredTables: false,
+    missingTables: [...TURSO_EPISODES_REQUIRED_TABLES],
+    missingIndexes: [...TURSO_EPISODES_EXPECTED_INDEXES],
+    missingSearchTables: [] as string[],
+    invalidSearchTables: [] as string[],
+    missingTriggers: [] as string[],
+    invalidTriggers: [] as string[],
+    pendingMigrations: [...TURSO_EPISODES_MIGRATION_MANIFEST],
+  };
+
+  if (typeof window !== "undefined") {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode: "SERVER_ONLY",
+      errorMessage: "Turso hikari-episodes read is server-only",
+      checkedAt: now,
+    };
+  }
+
+  const bypass = Boolean(options?.bypassCache || options?.forceCheck);
+  const useCache = !bypass && !options?.clientOverride;
+  const cfg = options?.clientOverride
+    ? null
+    : readTursoEpisodesConfig(options?.envOverride);
+  const episodesTokenHash = cfg?.authToken
+    ? createHash("sha256").update(cfg.authToken).digest("hex").slice(0, 12)
+    : "none";
+  const cacheKey = `episodes:${cfg?.hostHash ?? "default"}:${episodesTokenHash}`;
+
+  if (
+    useCache &&
+    cachedEpisodesReadiness &&
+    cachedEpisodesReadiness.key === cacheKey &&
+    cachedEpisodesReadiness.expiresAt > now
+  ) {
+    return cachedEpisodesReadiness.result;
+  }
+
+  if (!options?.clientOverride) {
+    if (!cfg || !cfg.configured) {
+      return {
+        ready: false,
+        configured: false,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "production",
+        searchMode: "legacy",
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+        ...baseMissing,
+        errorCode: cfg?.reason ?? "missing_both",
+        errorMessage: `Turso hikari-episodes is not configured (${cfg?.reason ?? "missing_both"})`,
+        checkedAt: now,
+      };
+    }
+    const client = getTursoEpisodesClient({
+      envOverride: options?.envOverride,
+    });
+    if (!client) {
+      return {
+        ready: false,
+        configured: false,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "production",
+        searchMode: "legacy",
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+        ...baseMissing,
+        errorCode: "CONFIG_ERROR",
+        errorMessage: "Failed to initialize Turso hikari-episodes client",
+        checkedAt: now,
+      };
+    }
+  }
+
+  try {
+    const masterRes = await executeTursoEpisodesQuery(
+      `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%'`,
+      [],
+      {
+        clientOverride: options?.clientOverride,
+        envOverride: options?.envOverride,
+        timeoutMs: options?.timeoutMs,
+      },
+    );
+
+    const tableNames = new Set<string>();
+    const indexNames = new Set<string>();
+    for (const r of masterRes.rows) {
+      const rec = r as Record<string, unknown>;
+      const kind = String(rec.type ?? "");
+      const name = String(rec.name ?? "");
+      if (!name) continue;
+      if (kind === "table") tableNames.add(name);
+      if (kind === "index") indexNames.add(name);
+    }
+
+    const missingTables = TURSO_EPISODES_REQUIRED_TABLES.filter(
+      (t) => !tableNames.has(t),
+    );
+    const missingIndexes = TURSO_EPISODES_EXPECTED_INDEXES.filter(
+      (idx) => !indexNames.has(idx),
+    );
+
+    let currentVersion = 0;
+    const appliedVersions = new Set<number>();
+    if (tableNames.has("_turso_migrations")) {
+      const verRes = await executeTursoEpisodesQuery(
+        `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+        [],
+        {
+          clientOverride: options?.clientOverride,
+          envOverride: options?.envOverride,
+          timeoutMs: options?.timeoutMs,
+        },
+      );
+      for (const r of verRes.rows) {
+        const v = Number((r as Record<string, unknown>).version ?? 0);
+        if (Number.isInteger(v) && v > 0) {
+          appliedVersions.add(v);
+          if (v > currentVersion) currentVersion = v;
+        }
+      }
+    }
+
+    const pendingMigrations = TURSO_EPISODES_MIGRATION_MANIFEST.filter(
+      (m) => !appliedVersions.has(m.version),
+    );
+    const hasRequiredTables = missingTables.length === 0;
+    const schemaValid =
+      hasRequiredTables &&
+      missingIndexes.length === 0 &&
+      currentVersion >= expectedVersion;
+
+    const result: TursoCatalogReadinessResult = {
+      ready: schemaValid,
+      configured: true,
+      reachable: true,
+      schemaValid,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: currentVersion,
+      currentVersion,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+      hasRequiredTables,
+      missingTables,
+      missingIndexes,
+      missingSearchTables: [],
+      invalidSearchTables: [],
+      missingTriggers: [],
+      invalidTriggers: [],
+      pendingMigrations,
+      ...(schemaValid
+        ? {}
+        : {
+            errorCode: "SCHEMA_NOT_READY",
+            errorMessage:
+              missingTables.length > 0
+                ? `Missing tables: ${missingTables.join(", ")}`
+                : missingIndexes.length > 0
+                  ? `Missing indexes: ${missingIndexes.join(", ")}`
+                  : `Schema version ${currentVersion} < ${expectedVersion}`,
+          }),
+      checkedAt: now,
+    };
+
+    if (useCache) {
+      cachedEpisodesReadiness = {
+        key: cacheKey,
+        result,
+        expiresAt: now + TURSO_CATALOG_READINESS_CACHE_TTL_MS,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    const sanitized = sanitizeTursoCatalogErrorMessage(err, {
+      url: cfg?.url ?? options?.envOverride?.TURSO_EPISODES_DATABASE_URL,
+      authToken:
+        cfg?.authToken ?? options?.envOverride?.TURSO_EPISODES_AUTH_TOKEN,
+    });
+    return {
+      ready: false,
+      configured: true,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode:
+        err instanceof TursoError
+          ? err.code === "TIMEOUT" || err.code === "timeout"
+            ? "timeout"
+            : err.code
+          : "QUERY_ERROR",
+      errorMessage: sanitized.errorMessage,
+      checkedAt: now,
+    };
+  }
+}
+
+export function assertTursoPublicReadReady(
+  envOverride?: CatalogFeatureFlagEnv,
+): void {
+  const cfg = readTursoPublicReadConfig(envOverride);
+  if (!cfg.configured) {
+    throw new TursoError(
+      `Turso hikari-public-read is not configured (${cfg.reason})`,
+      {
+        code: "CONFIG_ERROR",
+        reason: cfg.reason,
+        statusCode: 503,
+      },
+    );
+  }
+}
+
+export async function verifyTursoPublicReadReadiness(options?: {
+  clientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  timeoutMs?: number;
+  bypassCache?: boolean;
+  forceCheck?: boolean;
+}): Promise<TursoCatalogReadinessResult> {
+  const now = Date.now();
+  const expectedVersion = LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION;
+  const baseMissing = {
+    hasRequiredTables: false,
+    missingTables: [...TURSO_PUBLIC_READ_REQUIRED_TABLES],
+    missingIndexes: [...TURSO_PUBLIC_READ_EXPECTED_INDEXES],
+    missingSearchTables: [] as string[],
+    invalidSearchTables: [] as string[],
+    missingTriggers: [] as string[],
+    invalidTriggers: [] as string[],
+    pendingMigrations: [...TURSO_PUBLIC_READ_MIGRATION_MANIFEST],
+  };
+
+  if (typeof window !== "undefined") {
+    return {
+      ready: false,
+      configured: false,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
+      ...baseMissing,
+      errorCode: "SERVER_ONLY",
+      errorMessage: "Turso hikari-public-read is server-only",
+      checkedAt: now,
+    };
+  }
+
+  const bypass = Boolean(options?.bypassCache || options?.forceCheck);
+  const useCache = !bypass && !options?.clientOverride;
+  const cfg = options?.clientOverride
+    ? null
+    : readTursoPublicReadConfig(options?.envOverride);
+  const tokenHash = cfg?.authToken
+    ? createHash("sha256").update(cfg.authToken).digest("hex").slice(0, 12)
+    : "none";
+  const cacheKey = `public_read:${cfg?.hostHash ?? "default"}:${tokenHash}`;
+
+  if (
+    useCache &&
+    cachedPublicReadReadiness &&
+    cachedPublicReadReadiness.key === cacheKey &&
+    cachedPublicReadReadiness.expiresAt > now
+  ) {
+    return cachedPublicReadReadiness.result;
+  }
+
+  if (!options?.clientOverride) {
+    if (!cfg || !cfg.configured) {
+      return {
+        ready: false,
+        configured: false,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "production",
+        searchMode: "legacy",
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
+        ...baseMissing,
+        errorCode: cfg?.reason ?? "missing_both",
+        errorMessage: `Turso hikari-public-read is not configured (${cfg?.reason ?? "missing_both"})`,
+        checkedAt: now,
+      };
+    }
+    const client = getTursoPublicReadClient({
+      envOverride: options?.envOverride,
+    });
+    if (!client) {
+      return {
+        ready: false,
+        configured: false,
+        reachable: false,
+        schemaValid: false,
+        connectionProfile: "production",
+        searchMode: "legacy",
+        schemaVersion: 0,
+        currentVersion: 0,
+        expectedVersion,
+        latestVersion: LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
+        ...baseMissing,
+        errorCode: "CONFIG_ERROR",
+        errorMessage: "Failed to initialize Turso hikari-public-read client",
+        checkedAt: now,
+      };
+    }
+  }
+
+  try {
+    const masterRes = await executeTursoPublicReadQuery(
+      `SELECT "type", "name" FROM "sqlite_master" WHERE "type" IN ('table', 'index') AND "name" NOT LIKE 'sqlite_%'`,
+      [],
+      {
+        clientOverride: options?.clientOverride,
+        envOverride: options?.envOverride,
+        timeoutMs: options?.timeoutMs,
+      },
+    );
+
+    const tableNames = new Set<string>();
+    const indexNames = new Set<string>();
+    for (const r of masterRes.rows) {
+      const rec = r as Record<string, unknown>;
+      const kind = String(rec.type ?? "");
+      const name = String(rec.name ?? "");
+      if (!name) continue;
+      if (kind === "table") tableNames.add(name);
+      if (kind === "index") indexNames.add(name);
+    }
+
+    const missingTables = TURSO_PUBLIC_READ_REQUIRED_TABLES.filter(
+      (t) => !tableNames.has(t),
+    );
+    const missingIndexes = TURSO_PUBLIC_READ_EXPECTED_INDEXES.filter(
+      (idx) => !indexNames.has(idx),
+    );
+
+    let currentVersion = 0;
+    const appliedVersions = new Set<number>();
+    if (tableNames.has("_turso_migrations")) {
+      const verRes = await executeTursoPublicReadQuery(
+        `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+        [],
+        {
+          clientOverride: options?.clientOverride,
+          envOverride: options?.envOverride,
+          timeoutMs: options?.timeoutMs,
+        },
+      );
+      for (const r of verRes.rows) {
+        const v = Number((r as Record<string, unknown>).version ?? 0);
+        if (Number.isInteger(v) && v > 0) {
+          appliedVersions.add(v);
+          if (v > currentVersion) currentVersion = v;
+        }
+      }
+    }
+
+    const pendingMigrations = TURSO_PUBLIC_READ_MIGRATION_MANIFEST.filter(
+      (m) => !appliedVersions.has(m.version),
+    );
+    const hasRequiredTables = missingTables.length === 0;
+    const schemaValid =
+      hasRequiredTables &&
+      missingIndexes.length === 0 &&
+      currentVersion >= expectedVersion;
+
+    const result: TursoCatalogReadinessResult = {
+      ready: schemaValid,
+      configured: true,
+      reachable: true,
+      schemaValid,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: currentVersion,
+      currentVersion,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
+      hasRequiredTables,
+      missingTables,
+      missingIndexes,
+      missingSearchTables: [],
+      invalidSearchTables: [],
+      missingTriggers: [],
+      invalidTriggers: [],
+      pendingMigrations,
+      ...(schemaValid
+        ? {}
+        : {
+            errorCode: "SCHEMA_NOT_READY",
+            errorMessage:
+              missingTables.length > 0
+                ? `Missing tables: ${missingTables.join(", ")}`
+                : missingIndexes.length > 0
+                  ? `Missing indexes: ${missingIndexes.join(", ")}`
+                  : `Schema version ${currentVersion} < ${expectedVersion}`,
+          }),
+      checkedAt: now,
+    };
+
+    if (useCache) {
+      cachedPublicReadReadiness = {
+        key: cacheKey,
+        result,
+        expiresAt: now + TURSO_CATALOG_READINESS_CACHE_TTL_MS,
+      };
+    }
+
+    return result;
+  } catch (err) {
+    const sanitized = sanitizeTursoCatalogErrorMessage(err, {
+      url: cfg?.url ?? options?.envOverride?.TURSO_PUBLIC_READ_DATABASE_URL,
+      authToken:
+        cfg?.authToken ?? options?.envOverride?.TURSO_PUBLIC_READ_AUTH_TOKEN,
+    });
+    return {
+      ready: false,
+      configured: true,
+      reachable: false,
+      schemaValid: false,
+      connectionProfile: "production",
+      searchMode: "legacy",
+      schemaVersion: 0,
+      currentVersion: 0,
+      expectedVersion,
+      latestVersion: LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION,
+      ...baseMissing,
       errorCode:
         err instanceof TursoError
           ? err.code === "TIMEOUT" || err.code === "timeout"

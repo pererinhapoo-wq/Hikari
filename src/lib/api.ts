@@ -256,9 +256,9 @@ async function findDubbedSeasonIds(ids: string[]): Promise<Set<string>> {
   }
 
   try {
-    const { executeTursoCatalogQuery } = await import("@/lib/turso-catalog");
+    const { executeTursoCatalogPrimaryQuery } = await import("@/lib/turso-catalog");
     const placeholders = cleanedIds.map(() => '?').join(', ');
-    const res = await executeTursoCatalogQuery(
+    const res = await executeTursoCatalogPrimaryQuery(
       `SELECT DISTINCT "duplicate_of_id" FROM "catalog_anime" WHERE "duplicate_of_id" IN (${placeholders}) AND "duplicate_of_id" IS NOT NULL AND TRIM("duplicate_of_id") <> ''`,
       cleanedIds
     );
