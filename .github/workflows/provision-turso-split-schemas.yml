@@ -31,14 +31,14 @@ jobs:
 
       - name: Plan or provision isolated schemas
         env:
-          TURSO_CATALOG_PRIMARY_DATABASE_URL: \${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
-          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: \${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
-          TURSO_EPISODES_DATABASE_URL: \${{ secrets.TURSO_EPISODES_DATABASE_URL }}
-          TURSO_EPISODES_AUTH_TOKEN: \${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
-          TURSO_PUBLIC_READ_DATABASE_URL: \${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
-          TURSO_PUBLIC_READ_AUTH_TOKEN: \${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
         run: |
-          if [ "\${{ inputs.apply_schema }}" = "true" ]; then
+          if [ "${{ inputs.apply_schema }}" = "true" ]; then
             npx tsx scripts/provision-turso-split.ts --apply --confirm
           else
             npx tsx scripts/provision-turso-split.ts --plan
