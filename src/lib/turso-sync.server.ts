@@ -4,7 +4,7 @@ import type { Sql } from "@/lib/db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import { getAnimesShowInRecentMapFromEpisodeDb } from "@/lib/episode-persistence.server";
-import { getRedisClient, type RedisEvalClient } from "@/lib/redis";
+import { getRedisInternalClient, type RedisEvalClient } from "@/lib/redis";
 import type { AdminUserSession } from "@/lib/auth/admin.server";
 import {
   executeTursoCatalogBatch,
@@ -348,11 +348,11 @@ export function sanitizeSyncError(
       : "";
   const redisToken =
     typeof process !== "undefined"
-      ? process.env.UPSTASH_REDIS_REST_TOKEN?.trim()
+      ? process.env.UPSTASH_REDIS_REST_TOKEN_INTERNAL?.trim()
       : "";
   const redisUrl =
     typeof process !== "undefined"
-      ? process.env.UPSTASH_REDIS_REST_URL?.trim()
+      ? process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim()
       : "";
 
   let cleaned = errorMessage;
@@ -956,7 +956,7 @@ function recordsEqual(
 function resolveSyncRedisClient(
   override?: TursoSyncRedisLike | null,
 ): TursoSyncRedisLike | null {
-  const raw = override !== undefined ? override : getRedisClient();
+  const raw = override !== undefined ? override : getRedisInternalClient();
   if (!raw || typeof raw !== "object") return null;
   const candidate = raw as Partial<TursoSyncRedisLike>;
   if (
@@ -6035,10 +6035,10 @@ export async function validateUpstashCoordination(options?: {
   envOverride?: CatalogFeatureFlagEnv;
 }): Promise<UpstashCoordinationValidationResult> {
   const urlPresent = Boolean(
-    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_URL?.trim(),
+    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_URL_INTERNAL?.trim(),
   );
   const tokenPresent = Boolean(
-    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_TOKEN?.trim(),
+    typeof process !== "undefined" && process.env.UPSTASH_REDIS_REST_TOKEN_INTERNAL?.trim(),
   );
   const redis = resolveSyncRedisClient(options?.redisClient);
   const configured = Boolean(options?.redisClient) || (urlPresent && tokenPresent);
@@ -6065,7 +6065,7 @@ export async function validateUpstashCoordination(options?: {
       limitations: [
         configured
           ? "Cliente Redis não inicializado ou incompatível."
-          : "Variáveis UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN ausentes no ambiente.",
+          : "Variáveis UPSTASH_REDIS_REST_URL_INTERNAL / UPSTASH_REDIS_REST_TOKEN_INTERNAL ausentes no ambiente.",
       ],
     };
   }
