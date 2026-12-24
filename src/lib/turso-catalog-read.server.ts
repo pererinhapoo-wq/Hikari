@@ -3765,7 +3765,11 @@ export async function getTursoCatalogAnimeByExternalId(
     return null;
   }
 
-  await assertTursoCatalogReadAdapterReady(options);
+  if (shouldUsePrimaryCatalogSplit(options)) {
+    await assertTursoCatalogPrimaryReadAdapterReady(options);
+  } else {
+    await assertTursoCatalogReadAdapterReady(options);
+  }
 
   const conds: string[] = [];
   const args: InValue[] = [];

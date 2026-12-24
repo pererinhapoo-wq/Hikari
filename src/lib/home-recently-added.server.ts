@@ -628,12 +628,71 @@ export async function executeGetHomeRecentlyAdded(options?: {
   episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
+  const activeSource: CatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getConfiguredCatalogReadSource();
+
   // Passo 1 obrigatório: consultar sempre o estado autoritativo no novo Neon
   // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
   const authRes = await resolveAuthoritativeShowInRecentState(
     options?.episodeSqlOverride,
   );
   if (!authRes.ok) {
+    if (!options?.bypassCache) {
+      const currentVisEpoch = getSharedPublicVisibilityEpoch();
+      const staleL1 = cachedHomeRecentlyAddedResultBySource.get(activeSource);
+      if (
+        staleL1 &&
+        staleL1.visEpoch === currentVisEpoch &&
+        staleL1.data.status !== "error"
+      ) {
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "l1_hit",
+          status:
+            authRes.result.status === "error" && authRes.result.errorCode
+              ? `stale_fallback_${authRes.result.errorCode}`
+              : "stale_fallback_episode_db_error",
+        });
+        return staleL1.data;
+      }
+
+      try {
+        const redisRead = await getRedisHomeRecentlyAddedWithFence(
+          options?.redisOverride,
+          activeSource,
+        );
+        if (redisRead.status === "hit" && redisRead.data) {
+          const visCtx = await resolveSafePublicVisibilityContext(
+            options?.sqlOverride,
+            options?.redisOverride,
+            activeSource,
+          );
+          const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: "l2_hit",
+            status:
+              authRes.result.status === "error" && authRes.result.errorCode
+                ? `stale_fallback_${authRes.result.errorCode}`
+                : "stale_fallback_episode_db_error",
+          });
+          return filtered.length === redisRead.data.items.length
+            ? {
+                status: redisRead.data.status,
+                items: redisRead.data.items,
+                total: redisRead.data.total,
+              }
+            : {
+                status: filtered.length > 0 ? "success" : "empty",
+                items: filtered,
+                total: filtered.length,
+              };
+        }
+      } catch {
+        // Falha no cache L2 durante indisponibilidade do Episode DB mantém fail-closed abaixo.
+      }
+    }
     return authRes.result;
   }
   const authState = authRes.state;
@@ -644,10 +703,6 @@ export async function executeGetHomeRecentlyAdded(options?: {
       total: 0,
     };
   }
-
-  const activeSource: CatalogReadSource = options?.sqlOverride
-    ? "neon"
-    : getConfiguredCatalogReadSource();
 
   if (!options?.sqlOverride && activeSource !== "turso") {
     return { status: "error", items: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Recém-adicionados está temporariamente isolado do Neon legado; configure a leitura pelo Turso." };

@@ -927,4 +927,52 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
       ),
     );
   });
+
+  it("17. Home usa snapshot já validado em L1/L2 quando Episode DB falha transitoriamente (sem bypassCache) e mantém fail-closed em cache frio", async () => {
+    resetHomeRecentlyAddedTestState();
+    const core = createMockCoreHomeSql([
+      { id: "anime-warm", title: "Anime Warm", coreShowInRecent: true },
+    ]);
+    const okEp = createMockEpisodeSql({ "anime-warm": true });
+    const failingEp = createMockEpisodeSql({}, { shouldThrow: new Error("quota exceeded") });
+    const redis = new ScopedMockRedis();
+
+    // 1) Cache frio + falha no Episode DB -> fail-closed
+    const coldRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(coldRes.status, "error");
+    assert.equal(coldRes.errorCode, "EPISODE_DB_RECENT_ERROR");
+    assert.equal(coldRes.items.length, 0);
+
+    // 2) Popula L1 + L2 com snapshot validado pelo Episode DB
+    const warmRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: okEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(warmRes.status, "success");
+    assert.deepEqual(warmRes.items.map((a) => a.id), ["anime-warm"]);
+
+    // 3) Falha transitória com L1 quente -> retorna snapshot validado em vez de bloquear Home
+    const l1Fallback = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(l1Fallback.status, "success");
+    assert.deepEqual(l1Fallback.items.map((a) => a.id), ["anime-warm"]);
+
+    // 4) Falha transitória com bypassCache: true -> mantém fail-closed
+    const bypassRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+      bypassCache: true,
+    });
+    assert.equal(bypassRes.status, "error");
+    assert.equal(bypassRes.errorCode, "EPISODE_DB_RECENT_ERROR");
+  });
 });

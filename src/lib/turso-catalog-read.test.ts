@@ -3121,6 +3121,67 @@ test("30. Public-read readiness adapter reuses 30s TTL cache, refreshes after ex
   }
 });
 
+test("31. getTursoCatalogAnimeByExternalId checks hikari-catalog readiness (not legacy Turso) when primary split is enabled and public-read split is disabled", async () => {
+  resetTursoCatalogReadinessCacheForTests();
+  const primaryDb = createMemoryClient();
+  const episodesDb = createMemoryClient();
+  await ensureTursoCatalogSchema({ clientOverride: primaryDb });
+  await ensureTursoCatalogSchema({ clientOverride: episodesDb });
+
+  await primaryDb.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres", "updatedAt")
+          VALUES (?, ?, ?, 0, 'JP', '[]', '2026-06-01T12:00:00.000Z')`,
+    args: ["split-ext-1", "Split External Test", 777123],
+  });
+  await episodesDb.execute({
+    sql: `INSERT INTO "catalog_anime" ("id", "title", "anilistId", "hidden", "country_of_origin", "genres", "updatedAt")
+          VALUES (?, ?, ?, 0, 'JP', '[]', '2026-06-01T12:00:00.000Z')`,
+    args: ["split-ext-1", "Split External Test", 777123],
+  });
+  await episodesDb.execute({
+    sql: `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "audio", "published", "publishedAt", "createdAt")
+          VALUES (?, ?, 1, 1, 'Ep 1', 'https://cdn.example/split-ext-1.m3u8', 'sub', 1, '2026-06-01T12:00:00.000Z', '2026-06-01T12:00:00.000Z')`,
+    args: ["split-ext-ep-1", "split-ext-1"],
+  });
+
+  let legacyCalls = 0;
+  const legacyFailSpy = {
+    protocol: "http",
+    closed: false,
+    close: () => {},
+    execute: async () => {
+      legacyCalls += 1;
+      throw new Error("Legacy Turso must NOT be called when primary split is enabled");
+    },
+  } as unknown as Client;
+
+  const primarySpy = wrapClientWithReadinessCounter(primaryDb);
+  const episodesSpy = wrapClientWithReadinessCounter(episodesDb);
+
+  process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
+  process.env.TURSO_SPLIT_MODE = "split";
+  process.env.TURSO_PUBLIC_READ_SPLIT_ENABLED = "false";
+  process.env.TURSO_CATALOG_DATABASE_URL = "libsql://legacy-turso.example";
+  process.env.TURSO_CATALOG_AUTH_TOKEN = "legacy-token";
+  process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL = "libsql://hikari-catalog.example";
+  process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN = "primary-token";
+  process.env.TURSO_EPISODES_DATABASE_URL = "libsql://hikari-episodes.example";
+  process.env.TURSO_EPISODES_AUTH_TOKEN = "episodes-token";
+
+  installGlobalTursoMemoryClient(legacyFailSpy);
+  installGlobalTursoPrimaryMemoryClient(primarySpy.client);
+  installGlobalTursoEpisodesMemoryClient(episodesSpy.client);
+
+  const anime = await getTursoCatalogAnimeByExternalId({ anilistId: 777123 });
+  assert.ok(anime);
+  assert.equal(anime.id, "split-ext-1");
+  assert.equal(legacyCalls, 0, "Legacy Turso must not be probed in primary split mode");
+  assert.ok(
+    primarySpy.getProbeCounts().sqliteMaster >= 1,
+    "hikari-catalog readiness probe must run",
+  );
+});
+
 
 
 
