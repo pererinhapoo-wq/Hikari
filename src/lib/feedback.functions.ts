@@ -101,7 +101,12 @@ export async function executeSubmitFeedback(
     returning "id"
   `;
 
-  return { success: true, id: Number(rows[0]?.id ?? 1) };
+  const insertedId = Number(rows[0]?.id);
+  if (!Number.isSafeInteger(insertedId) || insertedId <= 0) {
+    throw new Error("Não foi possível confirmar a gravação do feedback no Hikari Admin.");
+  }
+
+  return { success: true, id: insertedId };
 }
 
 export async function executeListAdminFeedbacks(
