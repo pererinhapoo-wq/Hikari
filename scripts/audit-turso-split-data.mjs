@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import pg from "pg";
+import { createHash } from "node:crypto";
 import { createClient as createLibsqlClient } from "@libsql/client/web";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
@@ -129,6 +130,50 @@ export function summarizeVideoSlots(rows) {
     summary.slots[label] = { field, filled, empty, invalidFormat };
   }
   return summary;
+}
+
+export function compareVideoSlotsByEpisodeId(adminRows, legacyRows) {
+  const adminById = new Map(adminRows.map((row) => [String(row.id), row]));
+  const legacyById = new Map(legacyRows.map((row) => [String(row.id), row]));
+  const ids = new Set([...adminById.keys(), ...legacyById.keys()]);
+  const result = {
+    adminEpisodes: adminById.size,
+    legacyTursoEpisodes: legacyById.size,
+    matchedEpisodeIds: [...adminById.keys()].filter((id) => legacyById.has(id)).length,
+    adminOnlyEpisodeIds: [...adminById.keys()].filter((id) => !legacyById.has(id)).length,
+    legacyOnlyEpisodeIds: [...legacyById.keys()].filter((id) => !adminById.has(id)).length,
+    slots: {},
+  };
+
+  for (const [label, field] of VIDEO_FIELDS) {
+    let adminFilled = 0;
+    let legacyFilled = 0;
+    let legacyOnlyFilled = 0;
+    let adminOnlyFilled = 0;
+    let valueMismatches = 0;
+    for (const id of ids) {
+      const adminValue = clean(adminById.get(id)?.[field]);
+      const legacyValue = clean(legacyById.get(id)?.[field]);
+      if (adminValue) adminFilled += 1;
+      if (legacyValue) legacyFilled += 1;
+      if (legacyValue && !adminValue) legacyOnlyFilled += 1;
+      if (adminValue && !legacyValue) adminOnlyFilled += 1;
+      if (adminValue && legacyValue) {
+        const adminHash = createHash("sha256").update(adminValue).digest("hex");
+        const legacyHash = createHash("sha256").update(legacyValue).digest("hex");
+        if (adminHash !== legacyHash) valueMismatches += 1;
+      }
+    }
+    result.slots[label] = {
+      field,
+      adminFilled,
+      legacyTursoFilled: legacyFilled,
+      legacyOnlyFilled,
+      adminOnlyFilled,
+      valueMismatches,
+    };
+  }
+  return result;
 }
 
 export function summarizeEpisodeMetadata(rows, adminRows, episodeAnimeIds) {
@@ -392,12 +437,13 @@ export async function runSplitDataAudit({
       "TURSO_CATALOG_AUTH_TOKEN",
       async (query) => {
         const [episodeRows, animeRows, aliases, searchAliases] = await Promise.all([
-          query('SELECT "id" FROM "catalog_episode"'),
+          query('SELECT "id", "videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5" FROM "catalog_episode"'),
           query('SELECT "id" FROM "catalog_anime"'),
           query('SELECT "old_id", "current_id" FROM "catalog_anime_id_alias"'),
           query('SELECT "anime_id", "alias_norm" FROM "anime_alias"'),
         ]);
         return {
+          episodes: episodeRows,
           episodeIds: episodeRows.map((row) => String(row.id)),
           animeIds: animeRows.map((row) => String(row.id)),
           aliases,
@@ -435,6 +481,11 @@ export async function runSplitDataAudit({
       report.publishedEpisodeIdsVsLegacyTurso = compareIdSets(
         publishedIds,
         legacyTurso.episodeIds,
+      );
+      report.legacyTursoVideoUrls = summarizeVideoSlots(legacyTurso.episodes);
+      report.videoUrlParityAdminVsLegacyTurso = compareVideoSlotsByEpisodeId(
+        admin.episodes,
+        legacyTurso.episodes,
       );
       report.unpublishedEpisodes = unpublishedIds.length;
       report.legacyAliasIntegrity = summarizeAliasIntegrity({
