@@ -68,8 +68,8 @@ export const SOCIAL_DATABASE_SPEC: DatabaseSpec = {
     "user_follow",
     "user_follow_request",
     "social_outbox_events",
-    "social_ledger",
-    "social_ledger_checkpoints",
+    "social_ledger_events",
+    "social_checkpoints",
   ],
   poolMax: 10,
 };
