@@ -61,7 +61,7 @@ test("submit feedback rejects the sixth hourly submission before inserting", asy
   assert.match(admin.calls[0].query, /count\(\*\)/);
 });
 
-test("admin feedback list reads records from Admin and resolves identities in Core", async () => {
+test("admin feedback list reads records from Admin and resolves identities in CORE 2", async () => {
   const admin = createSqlMock(() => [{
     id: 7,
     userId: "user-123",
@@ -76,20 +76,20 @@ test("admin feedback list reads records from Admin and resolves identities in Co
     createdAt: "2026-12-23T12:00:00.000Z",
     updatedAt: "2026-12-23T12:00:00.000Z",
   }]);
-  const core = createSqlMock((query, values) => {
+  const core2 = createSqlMock((query, values) => {
     assert.match(query, /from "user"/);
     assert.deepEqual(values, [["user-123"]]);
     return [{ id: "user-123", name: "Hikari User", email: "user@example.com" }];
   });
 
-  const rows = await executeListAdminFeedbacks(admin.sql, core.sql, {
+  const rows = await executeListAdminFeedbacks(admin.sql, core2.sql, {
     limit: 50,
     offset: 0,
   });
 
   assert.equal(admin.calls.length, 1);
   assert.doesNotMatch(admin.calls[0].query, /join\s+"user"/i);
-  assert.equal(core.calls.length, 1);
+  assert.equal(core2.calls.length, 1);
   assert.equal(rows[0].userName, "Hikari User");
   assert.equal(rows[0].userEmail, "user@example.com");
   assert.equal(rows[0].id, 7);
