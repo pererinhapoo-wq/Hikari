@@ -33,6 +33,10 @@ export const DATABASE_AUDIT_TARGETS = [
       "profile_report", "episode_report", "feedback", "_admin_migrations",
     ],
     migrationsTable: "_admin_migrations",
+    countTables: [
+      "catalog_anime", "catalog_season", "catalog_episode",
+      "episode_sources", "catalog_anime_id_alias", "anime_alias",
+    ],
   },
   {
     id: "episodes",
@@ -41,6 +45,7 @@ export const DATABASE_AUDIT_TARGETS = [
     kind: "postgres",
     requiredTables: ["catalog_anime", "catalog_episode"],
     migrationsTable: null,
+    countTables: ["catalog_anime", "catalog_episode"],
   },
   {
     id: "social",
@@ -84,12 +89,56 @@ export const DATABASE_AUDIT_TARGETS = [
       "episode_sources", "catalog_anime_id_alias", "anime_alias",
     ],
     migrationsTable: null,
+    countTables: [
+      "catalog_anime", "catalog_season", "catalog_episode",
+      "episode_sources", "catalog_anime_id_alias", "anime_alias",
+    ],
+  },
+  {
+    id: "turso-catalog-split",
+    label: "Turso hikari-catalog (novo)",
+    envVars: ["TURSO_CATALOG_PRIMARY_DATABASE_URL", "TURSO_CATALOG_PRIMARY_AUTH_TOKEN"],
+    kind: "turso",
+    requiredTables: [
+      "_turso_migrations", "catalog_anime", "catalog_anime_id_alias",
+      "anime_alias", "catalog_anime_fts", "turso_sync_state",
+    ],
+    migrationsTable: "_turso_migrations",
+    countTables: ["catalog_anime", "catalog_anime_id_alias", "anime_alias", "turso_sync_state"],
+  },
+  {
+    id: "turso-episodes-split",
+    label: "Turso hikari-episodes (novo)",
+    envVars: ["TURSO_EPISODES_DATABASE_URL", "TURSO_EPISODES_AUTH_TOKEN"],
+    kind: "turso",
+    requiredTables: [
+      "_turso_migrations", "catalog_season", "catalog_episode",
+      "episode_sources", "turso_sync_state",
+    ],
+    migrationsTable: "_turso_migrations",
+    countTables: ["catalog_season", "catalog_episode", "episode_sources", "turso_sync_state"],
+  },
+  {
+    id: "turso-public-read-split",
+    label: "Turso hikari-public-read (novo)",
+    envVars: ["TURSO_PUBLIC_READ_DATABASE_URL", "TURSO_PUBLIC_READ_AUTH_TOKEN"],
+    kind: "turso",
+    requiredTables: [
+      "_turso_migrations", "public_anime_projection",
+      "public_episode_projection", "public_anime_alias_projection",
+    ],
+    migrationsTable: "_turso_migrations",
+    countTables: [
+      "public_anime_projection", "public_episode_projection",
+      "public_anime_alias_projection",
+    ],
   },
 ];
 
 const IDENTIFIER_ALLOWLIST = new Set(
   DATABASE_AUDIT_TARGETS.flatMap((target) => [
     ...target.requiredTables,
+    ...(target.countTables ?? []),
     ...(target.migrationsTable ? [target.migrationsTable] : []),
   ]),
 );
@@ -120,6 +169,9 @@ function emptyReport(target) {
     missingTables: [],
     migrations: "não aplicável",
     migrationCount: null,
+    migrationVersions: [],
+    rowCounts: {},
+    breakdowns: {},
     errors: [],
   };
 }
@@ -159,6 +211,61 @@ async function auditPostgresTarget(target, envObj) {
     const existing = new Set(tablesResult.rows.map((row) => row.table_name));
     report.missingTables = target.requiredTables.filter((name) => !existing.has(name));
 
+    for (const tableName of target.countTables ?? []) {
+      if (!existing.has(tableName)) continue;
+      const table = quoteIdentifier(tableName);
+      const result = await pool.query(
+        assertReadOnlyQuery(`SELECT COUNT(*)::text AS count FROM public.${table}`),
+      );
+      report.rowCounts[tableName] = Number(result.rows[0]?.count ?? 0);
+    }
+
+    if (target.id === "admin" && existing.has("catalog_episode")) {
+      const result = await pool.query(
+        assertReadOnlyQuery(
+          'SELECT COUNT(*) FILTER (WHERE "published" IS TRUE)::text AS published, COUNT(*) FILTER (WHERE "published" IS NOT TRUE)::text AS unpublished FROM public."catalog_episode"',
+        ),
+      );
+      report.breakdowns.catalog_episode = {
+        published: Number(result.rows[0]?.published ?? 0),
+        unpublished: Number(result.rows[0]?.unpublished ?? 0),
+      };
+    }
+
+    if (target.id === "admin" && existing.has("episode_sources") && existing.has("catalog_episode")) {
+      const result = await pool.query(
+        assertReadOnlyQuery(
+          'SELECT COUNT(*) FILTER (WHERE ce."published" IS TRUE)::text AS attached_to_published, COUNT(*) FILTER (WHERE ce."published" IS NOT TRUE)::text AS attached_to_unpublished FROM public."episode_sources" es INNER JOIN public."catalog_episode" ce ON ce."id" = es."episode_id"',
+        ),
+      );
+      report.breakdowns.episode_sources = {
+        attachedToPublishedEpisodes: Number(result.rows[0]?.attached_to_published ?? 0),
+        attachedToUnpublishedEpisodes: Number(result.rows[0]?.attached_to_unpublished ?? 0),
+      };
+    }
+
+    if (target.id === "episodes" && existing.has("catalog_anime")) {
+      const columnResult = await pool.query(
+        assertReadOnlyQuery(
+          "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'catalog_anime' AND column_name = 'show_in_recent'",
+        ),
+      );
+      if (columnResult.rows.length > 0) {
+        const result = await pool.query(
+          assertReadOnlyQuery(
+            'SELECT COUNT(*) FILTER (WHERE "show_in_recent" IS TRUE)::text AS enabled, COUNT(*) FILTER (WHERE "show_in_recent" IS FALSE)::text AS disabled, COUNT(*) FILTER (WHERE "show_in_recent" IS NULL)::text AS unset FROM public."catalog_anime"',
+          ),
+        );
+        report.breakdowns.show_in_recent = {
+          enabled: Number(result.rows[0]?.enabled ?? 0),
+          disabled: Number(result.rows[0]?.disabled ?? 0),
+          unset: Number(result.rows[0]?.unset ?? 0),
+        };
+      } else {
+        report.breakdowns.show_in_recent = "coluna ausente";
+      }
+    }
+
     if (target.migrationsTable && existing.has(target.migrationsTable)) {
       const table = quoteIdentifier(target.migrationsTable);
       const result = await pool.query(
@@ -180,11 +287,11 @@ async function auditPostgresTarget(target, envObj) {
 
 async function auditTursoTarget(target, envObj) {
   const report = emptyReport(target);
-  const url = envObj.TURSO_CATALOG_DATABASE_URL?.trim();
-  const authToken = envObj.TURSO_CATALOG_AUTH_TOKEN?.trim();
+  const url = envObj[target.envVars[0]]?.trim();
+  const authToken = envObj[target.envVars[1]]?.trim();
   if (!url || !authToken) {
     report.connectivity = "indisponível: variável ausente";
-    report.errors.push("Configure TURSO_CATALOG_DATABASE_URL e TURSO_CATALOG_AUTH_TOKEN.");
+    report.errors.push(`Configure os secrets ${target.envVars.join(" e ")}.`);
     return report;
   }
 
@@ -202,6 +309,32 @@ async function auditTursoTarget(target, envObj) {
     });
     const existing = new Set(result.rows.map((row) => String(row.name)));
     report.missingTables = target.requiredTables.filter((name) => !existing.has(name));
+
+    for (const tableName of target.countTables ?? []) {
+      if (!existing.has(tableName)) continue;
+      const table = quoteIdentifier(tableName);
+      const countResult = await client.execute({
+        sql: assertReadOnlyQuery(`SELECT COUNT(*) AS count FROM ${table}`),
+      });
+      report.rowCounts[tableName] = Number(countResult.rows[0]?.count ?? 0);
+    }
+
+    if (target.migrationsTable && existing.has(target.migrationsTable)) {
+      const migrationsTable = quoteIdentifier(target.migrationsTable);
+      const migrationResult = await client.execute({
+        sql: assertReadOnlyQuery(
+          `SELECT "version", "name" FROM ${migrationsTable} ORDER BY "version"`,
+        ),
+      });
+      report.migrationCount = migrationResult.rows.length;
+      report.migrationVersions = migrationResult.rows.map((row) => ({
+        version: Number(row.version),
+        name: String(row.name),
+      }));
+      report.migrations = "tabela de controle presente";
+    } else if (target.migrationsTable) {
+      report.migrations = "tabela de controle ausente";
+    }
   } catch {
     report.errors.push("Falha ao consultar Turso ou seus metadados (detalhes omitidos).");
   } finally {
@@ -234,8 +367,17 @@ export async function runDatabaseAudit({
         ? "Tabelas obrigatórias: todas presentes"
         : `Tabelas ausentes: ${report.missingTables.join(", ")}`,
     );
+    for (const [table, count] of Object.entries(report.rowCounts)) {
+      logger.log(`Linhas — ${table}: ${count}`);
+    }
+    if (Object.keys(report.breakdowns).length > 0) {
+      logger.log(`Detalhamento: ${JSON.stringify(report.breakdowns)}`);
+    }
     if (report.migrations !== "não aplicável") {
       logger.log(`Migrations: ${report.migrations}; registradas: ${report.migrationCount ?? "indisponível"}`);
+      if (report.migrationVersions.length > 0) {
+        logger.log(`Versões: ${report.migrationVersions.map((m) => m.version).join(", ")}`);
+      }
     }
     for (const error of report.errors) logger.log(`Aviso: ${error}`);
   }
