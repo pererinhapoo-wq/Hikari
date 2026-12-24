@@ -106,7 +106,6 @@ test("admin feedback list reads records from Admin and resolves identities in CO
   assert.equal(rows[0].id, 7);
 });
 
-
 test("admin feedback list remains available when the CORE 2 identity query fails", async () => {
   const admin = createSqlMock(() => [{
     id: 8,
