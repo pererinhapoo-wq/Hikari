@@ -292,6 +292,15 @@ function createCountingMockCoreSql(): { sql: Sql; getQueryCount: () => number } 
   return { sql, getQueryCount: () => queries };
 }
 
+function createMockEpisodeRecentSql(): Sql {
+  const sql = (async () => []) as unknown as Sql;
+  sql.query = async () => [
+    { id: "anime-frieren", showInRecent: 1 },
+    { id: "anime-solo-dub", showInRecent: 1 },
+  ];
+  return sql;
+}
+
 function resetAllLocalCaches(): void {
   visibilityRedisCooldownState.cooldownUntil = 0;
   catalogIndexRedisCooldownState.cooldownUntil = 0;
@@ -1497,7 +1506,11 @@ test("15. Failed Turso queries and status:'error' results are NEVER cached in L1
     await seedRichPublicCatalog(goodClient);
     installGlobalTursoMemoryClient(goodClient);
 
-    const okRecent = await executeGetHomeRecentlyAdded({ redisOverride: redis });
+    const episodeSql = createMockEpisodeRecentSql();
+    const okRecent = await executeGetHomeRecentlyAdded({
+      redisOverride: redis,
+      episodeSqlOverride: episodeSql,
+    });
     assert.equal(okRecent.status, "success");
     assert.ok(okRecent.items.length >= 2);
 
@@ -1618,7 +1631,10 @@ test("17. End-to-end public wrapper orchestration uses Turso when active and obs
   });
   assert.equal(optionsList.length, 2);
 
-  const recent = await executeGetHomeRecentlyAdded({ redisOverride: redis });
+  const recent = await executeGetHomeRecentlyAdded({
+    redisOverride: redis,
+    episodeSqlOverride: createMockEpisodeRecentSql(),
+  });
   assert.equal(recent.status, "success");
 
   const homeEps = await executeGetHomePublicEpisodes({ redisOverride: redis });
@@ -2571,8 +2587,8 @@ test("27. Incremental Turso migration 0003 adds the 4 Home/catalog indexes idemp
     ],
   });
   const upgradeRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
-  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5]);
-  assert.equal(upgradeRes.currentVersion, 5);
+  assert.deepEqual(upgradeRes.appliedVersions, [3, 4, 5, 6]);
+  assert.equal(upgradeRes.currentVersion, 6);
   const rerunRes = await ensureTursoCatalogSchema({ clientOverride: v2Client });
   assert.deepEqual(rerunRes.appliedVersions, []);
   assert.equal(rerunRes.alreadyUpToDate, true);
