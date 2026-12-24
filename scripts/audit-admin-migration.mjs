@@ -97,9 +97,9 @@ const IDENTIFIER_ALLOWLIST = new Set(
 export function assertReadOnlyQuery(sql) {
   if (
     typeof sql !== "string" ||
-    !/^\\s*SELECT\\b/i.test(sql) ||
-    /\\b(?:INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|CALL|COPY|VACUUM|ANALYZE|PRAGMA|ATTACH|DETACH|REPLACE)\\b/i.test(sql) ||
-    /;\\s*\\S/.test(sql)
+    !/^\s*SELECT\b/i.test(sql) ||
+    /\b(?:INSERT|UPDATE|DELETE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|CALL|COPY|VACUUM|ANALYZE|PRAGMA|ATTACH|DETACH|REPLACE)\b/i.test(sql) ||
+    /;\s*\S/.test(sql)
   ) {
     throw new Error("Blocked non-read-only or multi-statement SQL.");
   }
@@ -227,7 +227,7 @@ export async function runDatabaseAudit({
   logger.log("HIKARI — Auditoria independente de bancos (somente leitura)");
   logger.log("Nenhuma migration, escrita, cópia ou comparação de contagens entre bancos foi executada.");
   for (const report of reports) {
-    logger.log(`\\n### ${report.database}`);
+    logger.log(`\n### ${report.database}`);
     logger.log(`Conectividade: ${report.connectivity}`);
     logger.log(
       report.missingTables.length === 0
@@ -247,7 +247,7 @@ export async function runDatabaseAudit({
       report.errors.length > 0 ||
       (report.migrations === "tabela de controle ausente"),
   );
-  logger.log(`\\nResultado: ${failed.length === 0 ? "todos os destinos verificados" : `${failed.length} destino(s) com pendências; veja os detalhes acima`}`);
+  logger.log(`\nResultado: ${failed.length === 0 ? "todos os destinos verificados" : `${failed.length} destino(s) com pendências; veja os detalhes acima`}`);
   return { ok: failed.length === 0, reports };
 }
 
