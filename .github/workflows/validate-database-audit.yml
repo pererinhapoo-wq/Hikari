@@ -5,6 +5,8 @@ on:
     paths:
       - "scripts/audit-admin-migration.mjs"
       - "scripts/audit-databases.test.mjs"
+      - "scripts/audit-turso-split-data.mjs"
+      - "scripts/audit-turso-split-data.test.mjs"
       - ".github/workflows/audit-admin-migration.yml"
       - ".github/workflows/validate-database-audit.yml"
   push:
@@ -34,7 +36,7 @@ jobs:
       - run: npm ci
 
       - name: Test read-only database audit
-        run: node --test scripts/audit-databases.test.mjs
+        run: node --test scripts/audit-databases.test.mjs scripts/audit-turso-split-data.test.mjs
 
       - name: Build
         run: npm run build
