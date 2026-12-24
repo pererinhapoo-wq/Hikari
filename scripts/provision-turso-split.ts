@@ -156,13 +156,13 @@ const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
 ];
 
 function statementObjectName(sql: string): string | null {
-  const createMatch = sql.match(
-    /^\s*CREATE\s+(?:UNIQUE\s+)?(?:VIRTUAL\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i,
+  const createTableMatch = sql.match(
+    /^\s*CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i,
   );
-  if (createMatch?.[1]) return createMatch[1];
+  if (createTableMatch?.[1]) return createTableMatch[1];
 
+  // For indexes and triggers, classify by the table they target, not their object name.
   const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
-  if (tableMatch?.[1]) return tableMatch[1];
 
   return null;
 }
