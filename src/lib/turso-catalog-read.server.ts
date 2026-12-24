@@ -66,9 +66,20 @@ import {
   executeTursoCatalogPrimaryQuery as executeProductionTursoCatalogPrimaryQuery,
   executeTursoCatalogQuery as executeProductionTursoCatalogQuery,
   executeTursoEpisodesQuery as executeProductionTursoEpisodesQuery,
+  executeTursoPublicReadQuery as executeProductionTursoPublicReadQuery,
   sanitizeTursoCatalogErrorMessage,
   TursoError,
 } from "@/lib/turso-catalog";
+import {
+  findPublicAnimeAliasesByExternalId,
+  getPublicAnimeProjectionById,
+  getPublicAnimeProjectionsByIds,
+  getPublicEpisodeProjectionsByAnime,
+  resolvePublicAnimeAliasProjection,
+  type PublicAnimeProjectionRow,
+  type PublicEpisodeProjectionRow,
+  type TursoPublicReadOptions,
+} from "@/lib/turso-public-read.server";
 import { executeTursoStagingQuery } from "@/lib/turso-staging.server";
 import {
   assertTursoCatalogPrimaryReadReady,
@@ -77,10 +88,12 @@ import {
   getConfiguredTursoSearchMode,
   isTursoCatalogPrimarySplitEnabled,
   isTursoEpisodesSplitEnabled,
+  isTursoPublicReadSplitEnabled,
   isTursoSchemaNotReadyError,
   resolveTursoConnectionProfile,
   verifyTursoCatalogPrimaryReadiness,
   verifyTursoEpisodesReadiness,
+  verifyTursoPublicReadReadiness,
   type CatalogFeatureFlagEnv,
   type TursoConnectionProfile,
   type TursoSearchMode,
@@ -104,6 +117,7 @@ export interface TursoCatalogReadOptions {
   clientOverride?: Client | null;
   catalogClientOverride?: Client | null;
   episodesClientOverride?: Client | null;
+  publicReadClientOverride?: Client | null;
   envOverride?: CatalogFeatureFlagEnv;
   timeoutMs?: number;
   bypassCache?: boolean;
@@ -398,6 +412,274 @@ function shouldUseEpisodesSplit(options?: {
     return false;
   }
   return isTursoEpisodesSplitEnabled(options?.envOverride);
+}
+
+function shouldUsePublicReadSplit(options?: {
+  clientOverride?: Client | null;
+  catalogClientOverride?: Client | null;
+  episodesClientOverride?: Client | null;
+  publicReadClientOverride?: Client | null;
+  envOverride?: CatalogFeatureFlagEnv;
+  connectionProfile?: TursoConnectionProfile;
+}): boolean {
+  const connectionProfile = resolveTursoConnectionProfile(
+    options?.connectionProfile,
+  );
+  if (connectionProfile === "staging") {
+    return false;
+  }
+  if (options?.publicReadClientOverride !== undefined) {
+    return true;
+  }
+  if (
+    options?.clientOverride !== undefined ||
+    options?.catalogClientOverride !== undefined ||
+    options?.episodesClientOverride !== undefined
+  ) {
+    return false;
+  }
+  return isTursoPublicReadSplitEnabled(options?.envOverride);
+}
+
+function toPublicReadOpts(
+  options?: TursoCatalogReadOptions,
+): TursoPublicReadOptions {
+  return {
+    publicReadClientOverride: options?.publicReadClientOverride,
+    envOverride: options?.envOverride,
+    timeoutMs: options?.timeoutMs,
+    bypassReadinessCache: options?.bypassCache,
+  };
+}
+
+function toPublicReadQueryOpts(options?: TursoCatalogReadOptions) {
+  return {
+    clientOverride: options?.publicReadClientOverride,
+    envOverride: options?.envOverride,
+    timeoutMs: options?.timeoutMs,
+  };
+}
+
+async function assertTursoPublicReadAdapterReady(
+  options?: TursoCatalogReadOptions,
+): Promise<void> {
+  assertServerOnly("assertTursoPublicReadAdapterReady");
+  if (options?.publicReadClientOverride === null) {
+    throw new TursoError(
+      "Turso hikari-public-read client is explicitly disabled",
+      {
+        code: "CONFIG_ERROR",
+        reason: "missing_both",
+        statusCode: 503,
+      },
+    );
+  }
+  const readiness = await verifyTursoPublicReadReadiness({
+    clientOverride: options?.publicReadClientOverride,
+    envOverride: options?.envOverride,
+    timeoutMs: options?.timeoutMs,
+    bypassCache: options?.bypassCache,
+    forceCheck: true,
+  });
+  if (!readiness.ready) {
+    throw new TursoError(
+      readiness.errorMessage || "Turso hikari-public-read schema is not ready",
+      {
+        code: readiness.configured ? "SCHEMA_NOT_READY" : "CONFIG_ERROR",
+        detailCode: readiness.errorCode || "SCHEMA_NOT_READY",
+        statusCode: 503,
+      },
+    );
+  }
+}
+
+function mapPublicAnimeProjectionToRawRow(
+  proj: PublicAnimeProjectionRow,
+): RawTursoAnimeRow {
+  return {
+    id: proj.animeId,
+    title: proj.title,
+    anilistId: null,
+    malId: null,
+    kitsuId: null,
+    titleRomaji: proj.titleRomaji,
+    titleEnglish: proj.titleEnglish,
+    titleNative: proj.titleNative,
+    cover: proj.cover,
+    banner: proj.banner,
+    synopsis: proj.synopsis,
+    format: proj.format,
+    status: proj.status,
+    episodesCount: proj.episodesCount,
+    year: proj.year,
+    season: proj.season,
+    genres: JSON.stringify(proj.genres),
+    trailerId: null,
+    title_norm: null,
+    search_blob: null,
+    hidden: proj.hidden ? 1 : 0,
+    show_in_recent: null,
+    score: proj.score,
+    popularity: proj.popularity,
+    trending: proj.trending,
+    archived_at: proj.archivedAt,
+    episode_history: "[]",
+    country_of_origin: proj.countryOfOrigin,
+    duplicate_of_id: proj.duplicateOfId,
+    createdAt: null,
+    updatedAt: proj.updatedAt,
+  };
+}
+
+function mapRawProjectionSqlRowToPublicAnime(
+  raw: Record<string, unknown>,
+): PublicAnimeProjectionRow {
+  return {
+    animeId: toStringOrEmpty(raw.anime_id),
+    title: toStringOrEmpty(raw.title),
+    titleRomaji: toNullableString(raw.title_romaji),
+    titleEnglish: toNullableString(raw.title_english),
+    titleNative: toNullableString(raw.title_native),
+    cover: toNullableString(raw.cover),
+    banner: toNullableString(raw.banner),
+    synopsis: toNullableString(raw.synopsis),
+    format: toNullableString(raw.format),
+    status: toNullableString(raw.status),
+    episodesCount: toNullableInt(raw.episodes_count),
+    year: toNullableInt(raw.year),
+    season: toNullableString(raw.season),
+    genres: parseJsonStringArray(raw.genres),
+    score: toNullableInt(raw.score),
+    popularity: toNullableInt(raw.popularity),
+    trending: toNullableInt(raw.trending),
+    hidden: toBool(raw.hidden),
+    archivedAt: toNullableString(raw.archived_at),
+    countryOfOrigin: toNullableString(raw.country_of_origin),
+    duplicateOfId: toNullableString(raw.duplicate_of_id),
+    publishedEpisodeCount: toNumberOr(raw.published_episode_count, 0),
+    firstEpisodePublishedAt: toNullableString(raw.first_episode_published_at),
+    latestEpisodePublishedAt: toNullableString(raw.latest_episode_published_at),
+    updatedAt: toNullableString(raw.updated_at),
+  };
+}
+
+function mapPublicEpisodeProjectionToCatalogItem(
+  ep: PublicEpisodeProjectionRow,
+): CatalogEpisodeItem {
+  return {
+    id: ep.episodeId,
+    animeId: ep.animeId,
+    seasonNumber: ep.seasonNumber,
+    number: ep.episodeNumber,
+    title: ep.title,
+    thumbnail: null,
+    duration: null,
+    synopsis: null,
+    videoUrl: null,
+    videoUrl2: null,
+    videoUrl3: null,
+    videoUrl4: null,
+    videoUrl5: null,
+    hikariPlayerEpisodeId: null,
+    audio: ep.audio,
+    hasValidDubSource: false,
+    openingStartSeconds: null,
+    openingEndSeconds: null,
+    published: ep.published,
+    publishedAt: ep.publishedAt,
+    createdAt: undefined,
+    updatedAt: ep.updatedAt ?? undefined,
+    badgeLancamento: ep.badgeLancamento,
+    badgeNovo: ep.badgeNovo,
+    badgeFinal: ep.badgeFinal,
+  };
+}
+
+function mapPublicEpisodeProjectionToPublicRow(
+  ep: PublicEpisodeProjectionRow,
+  anime: PublicAnimeProjectionRow,
+): PublicEpisodeRow {
+  return {
+    id: ep.episodeId,
+    animeId: ep.animeId,
+    seasonNumber: ep.seasonNumber,
+    number: ep.episodeNumber,
+    title: ep.title,
+    thumbnail: null,
+    duration: null,
+    synopsis: null,
+    videoUrl: null,
+    videoUrl2: null,
+    videoUrl3: null,
+    videoUrl4: null,
+    videoUrl5: null,
+    hikariPlayerEpisodeId: null,
+    audio: ep.audio,
+    hasValidDubSource: false,
+    openingStartSeconds: null,
+    openingEndSeconds: null,
+    published: ep.published,
+    publishedAt: ep.publishedAt,
+    createdAt: "",
+    updatedAt: ep.updatedAt ?? "",
+    badgeLancamento: ep.badgeLancamento,
+    badgeNovo: ep.badgeNovo,
+    badgeFinal: ep.badgeFinal,
+    animeTitle: anime.title || anime.titleRomaji || anime.titleEnglish || "Anime",
+    animeTitleRomaji: anime.titleRomaji,
+    animeTitleEnglish: anime.titleEnglish,
+    animeTitleNative: anime.titleNative,
+    animeCover: anime.cover,
+    animeBanner: anime.banner,
+    animeStatus: anime.status,
+    animeEpisodesCount: anime.episodesCount,
+    animeCreatedAt: null,
+    animeUpdatedAt: anime.updatedAt,
+    animeAnilistId: null,
+    animeMalId: null,
+    animeKitsuId: null,
+    animeCountryOfOrigin: normalizeCountryOfOrigin(anime.countryOfOrigin),
+    animeDuplicateOfId: anime.duplicateOfId,
+    seasonTitle: null,
+  };
+}
+
+const PUBLIC_ANIME_PROJ_SQL_COLUMNS = `
+  a."anime_id", a."title", a."title_romaji", a."title_english", a."title_native",
+  a."cover", a."banner", a."synopsis", a."format", a."status", a."episodes_count",
+  a."year", a."season", a."genres", a."score", a."popularity", a."trending",
+  a."hidden", a."archived_at", a."country_of_origin", a."duplicate_of_id",
+  a."published_episode_count", a."first_episode_published_at",
+  a."latest_episode_published_at", a."updated_at"
+`;
+
+const PUBLIC_EPISODE_PROJ_SQL_COLUMNS = `
+  e."episode_id", e."anime_id", e."season_number", e."episode_number",
+  e."title", e."audio", e."published", e."published_at",
+  e."badge_lancamento", e."badge_novo", e."badge_final",
+  e."source_count", e."has_playable_source", e."updated_at"
+`;
+
+function mapRawProjectionSqlRowToPublicEpisode(
+  raw: Record<string, unknown>,
+): PublicEpisodeProjectionRow {
+  const audioRaw = toNullableString(raw.audio)?.toLowerCase();
+  return {
+    episodeId: toStringOrEmpty(raw.episode_id),
+    animeId: toStringOrEmpty(raw.anime_id),
+    seasonNumber: toNumberOr(raw.season_number, 1),
+    episodeNumber: toNumberOr(raw.episode_number, 0),
+    title: toNullableString(raw.title),
+    audio: audioRaw === "sub" || audioRaw === "dub" ? audioRaw : null,
+    published: toBool(raw.published),
+    publishedAt: toNullableString(raw.published_at),
+    badgeLancamento: toBool(raw.badge_lancamento),
+    badgeNovo: toBool(raw.badge_novo),
+    badgeFinal: toBool(raw.badge_final),
+    sourceCount: toNumberOr(raw.source_count, 0),
+    hasPlayableSource: toBool(raw.has_playable_source),
+    updatedAt: toNullableString(raw.updated_at),
+  };
 }
 
 function getCatalogAnimeColumnsForQuery(options?: {
@@ -1736,6 +2018,58 @@ export async function queryTursoPublicVisibilityRows(
   catalogRows: VisibilityDbCatalogRow[];
   aliasRows: VisibilityDbAliasRow[];
 }> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+    const [catalogRes, aliasRes] = await Promise.all([
+      executeProductionTursoPublicReadQuery(
+        `SELECT
+           "anime_id" AS "id",
+           "country_of_origin" AS "countryOfOrigin",
+           "duplicate_of_id" AS "duplicateOfId"
+         FROM "public_anime_projection"`,
+        [],
+        pubQueryOpts,
+      ),
+      executeProductionTursoPublicReadQuery(
+        `SELECT
+           "old_id" AS "oldId",
+           "current_id" AS "currentId",
+           "anilist_id" AS "anilistId",
+           "mal_id" AS "malId",
+           "kitsu_id" AS "kitsuId"
+         FROM "public_anime_alias_projection"`,
+        [],
+        pubQueryOpts,
+      ),
+    ]);
+
+    const catalogRows: VisibilityDbCatalogRow[] = catalogRes.rows.map((r) => {
+      const row = r as Record<string, unknown>;
+      return {
+        id: toStringOrEmpty(row.id),
+        anilistId: null,
+        malId: null,
+        kitsuId: null,
+        countryOfOrigin: toNullableString(row.countryOfOrigin),
+        duplicateOfId: toNullableString(row.duplicateOfId),
+      };
+    });
+
+    const aliasRows: VisibilityDbAliasRow[] = aliasRes.rows.map((r) => {
+      const row = r as Record<string, unknown>;
+      return {
+        oldId: toStringOrEmpty(row.oldId),
+        currentId: toNullableString(row.currentId),
+        anilistId: toNullableInt(row.anilistId),
+        malId: toNullableInt(row.malId),
+        kitsuId: toNullableInt(row.kitsuId),
+      };
+    });
+
+    return { catalogRows, aliasRows };
+  }
+
   await assertTursoCatalogPrimaryReadAdapterReady(options);
   const queryOpts = toQueryOpts(options);
 
@@ -1815,6 +2149,7 @@ async function resolveTursoVisibilityContext(
     !options?.clientOverride &&
     !options?.catalogClientOverride &&
     !options?.episodesClientOverride &&
+    options?.publicReadClientOverride === undefined &&
     !options?.envOverride &&
     !options?.bypassCache
   ) {
@@ -1961,6 +2296,169 @@ async function getTursoAllAliasIdsForCanonical(
  * Resolve ID canônico e aliases exclusivamente nas tabelas públicas do Turso
  * (nunca acessa user_anime_tracking / user_custom_list_item / user_favorite).
  */
+async function getPublicReadAllAliasIdsForCanonical(
+  canonicalId: string,
+  options?: TursoCatalogReadOptions,
+): Promise<string[]> {
+  const clean = canonicalId.trim();
+  if (!clean) return [];
+  const pubQueryOpts = toPublicReadQueryOpts(options);
+  const found = new Set<string>();
+  const frontier = [clean];
+
+  for (let hop = 0; hop < 10 && frontier.length > 0; hop++) {
+    const batch = frontier.splice(0, frontier.length);
+    for (const chunk of chunkArray(batch, SQLITE_IN_CHUNK_SIZE)) {
+      const { sql, args } = buildInClause(`"current_id"`, chunk);
+      const res = await executeProductionTursoPublicReadQuery(
+        `SELECT "old_id" FROM "public_anime_alias_projection" WHERE ${sql}`,
+        args,
+        pubQueryOpts,
+      );
+      for (const r of res.rows) {
+        const oldId = toNullableString((r as Record<string, unknown>).old_id);
+        if (oldId && !found.has(oldId) && oldId !== clean) {
+          found.add(oldId);
+          frontier.push(oldId);
+        }
+      }
+    }
+  }
+  return Array.from(found);
+}
+
+async function computePublicReadDubFlagsByAnimeIds(
+  animes: ReadonlyArray<PublicAnimeProjectionRow>,
+  options?: TursoCatalogReadOptions,
+): Promise<Map<string, { hasEpisode: boolean; hasDubbedEpisode: boolean }>> {
+  const result = new Map<
+    string,
+    { hasEpisode: boolean; hasDubbedEpisode: boolean }
+  >();
+  if (animes.length === 0) return result;
+
+  const animeById = new Map<string, PublicAnimeProjectionRow>();
+  for (const a of animes) {
+    animeById.set(a.animeId, a);
+    result.set(a.animeId, {
+      hasEpisode: a.publishedEpisodeCount > 0,
+      hasDubbedEpisode: false,
+    });
+  }
+
+  const pubQueryOpts = toPublicReadQueryOpts(options);
+  const animeIds = Array.from(animeById.keys());
+  const chunks = await Promise.all(
+    chunkArray(animeIds, SQLITE_IN_CHUNK_SIZE).map((chunk) => {
+      const { sql: inSql, args } = buildInClause(`"anime_id"`, chunk);
+      return executeProductionTursoPublicReadQuery(
+        `SELECT "anime_id", "title", "audio"
+         FROM "public_episode_projection"
+         WHERE "published" = 1
+           AND ${inSql}`,
+        args,
+        pubQueryOpts,
+      );
+    }),
+  );
+
+  for (const res of chunks) {
+    for (const raw of res.rows) {
+      const r = raw as Record<string, unknown>;
+      const animeId = toStringOrEmpty(r.anime_id);
+      const entry = result.get(animeId);
+      const anime = animeById.get(animeId);
+      if (!entry || !anime) continue;
+      entry.hasEpisode = true;
+      if (!entry.hasDubbedEpisode) {
+        entry.hasDubbedEpisode = evaluateRowIsDubbed({
+          audio: toNullableString(r.audio),
+          hasValidDubSource: false,
+          episodeTitle: toNullableString(r.title),
+          seasonTitle: null,
+          animeTitle: anime.title,
+          animeTitleRomaji: anime.titleRomaji,
+          animeTitleEnglish: anime.titleEnglish,
+          animeTitleNative: anime.titleNative,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+async function resolvePublicReadAnimeCandidateIds(
+  cleanId: string,
+  options?: TursoCatalogReadOptions,
+): Promise<{
+  canonicalId: string;
+  candidateIds: string[];
+  resolvedFromAliasId?: string;
+  row: RawTursoAnimeRow | null;
+}> {
+  await assertTursoPublicReadAdapterReady(options);
+  const pubOpts = toPublicReadOpts(options);
+  const ids = new Set<string>([cleanId]);
+
+  // 1. Direct active match in public_anime_projection
+  const directProj = await getPublicAnimeProjectionById(cleanId, pubOpts);
+  if (directProj && !directProj.archivedAt) {
+    const aliases = await getPublicReadAllAliasIdsForCanonical(
+      directProj.animeId,
+      options,
+    );
+    for (const a of aliases) ids.add(a);
+    return {
+      canonicalId: directProj.animeId,
+      candidateIds: Array.from(ids),
+      row: mapPublicAnimeProjectionToRawRow(directProj),
+    };
+  }
+
+  // 2. Multi-hop alias chain in public_anime_alias_projection
+  const visited = new Set<string>();
+  let cursor: string | null = cleanId;
+  for (let hop = 0; hop < 20 && cursor; hop++) {
+    if (visited.has(cursor)) break;
+    visited.add(cursor);
+    ids.add(cursor);
+
+    const aliasRow = await resolvePublicAnimeAliasProjection(cursor, pubOpts);
+    if (!aliasRow) break;
+    if (aliasRow.anilistId) ids.add(String(aliasRow.anilistId));
+    if (aliasRow.malId) ids.add(`mal-${aliasRow.malId}`);
+    if (aliasRow.kitsuId) ids.add(`kitsu-${aliasRow.kitsuId}`);
+    if (!aliasRow.currentId) break;
+
+    const targetProj = await getPublicAnimeProjectionById(
+      aliasRow.currentId,
+      pubOpts,
+    );
+    if (targetProj && !targetProj.archivedAt) {
+      const reverseAliases = await getPublicReadAllAliasIdsForCanonical(
+        targetProj.animeId,
+        options,
+      );
+      ids.add(targetProj.animeId);
+      for (const a of reverseAliases) ids.add(a);
+      return {
+        canonicalId: targetProj.animeId,
+        candidateIds: Array.from(ids),
+        resolvedFromAliasId:
+          targetProj.animeId !== cleanId ? cleanId : undefined,
+        row: mapPublicAnimeProjectionToRawRow(targetProj),
+      };
+    }
+    cursor = aliasRow.currentId;
+  }
+
+  return {
+    canonicalId: cleanId,
+    candidateIds: Array.from(ids),
+    row: null,
+  };
+}
+
 export async function resolveTursoAnimeCandidateIds(
   inputId: string,
   options?: TursoCatalogReadOptions,
@@ -1970,11 +2468,14 @@ export async function resolveTursoAnimeCandidateIds(
   resolvedFromAliasId?: string;
   row: RawTursoAnimeRow | null;
 }> {
-  await assertTursoCatalogPrimaryReadAdapterReady(options);
   const cleanId = inputId?.trim() ?? "";
   if (!cleanId) {
     return { canonicalId: "", candidateIds: [], row: null };
   }
+  if (shouldUsePublicReadSplit(options)) {
+    return resolvePublicReadAnimeCandidateIds(cleanId, options);
+  }
+  await assertTursoCatalogPrimaryReadAdapterReady(options);
 
   const queryOpts = toQueryOpts(options);
   const animeCols = getCatalogAnimeColumnsForQuery(queryOpts);
@@ -2454,6 +2955,37 @@ async function computeEpisodeFlagsByAnimeIds(
 export async function loadTursoCatalogIndexRows(
   options?: TursoCatalogReadOptions,
 ): Promise<DbCatalogAnimeRow[]> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const res = await executeProductionTursoPublicReadQuery(
+      `SELECT ${PUBLIC_ANIME_PROJ_SQL_COLUMNS}
+       FROM "public_anime_projection" a
+       WHERE a."archived_at" IS NULL
+       ORDER BY CASE WHEN a."updated_at" IS NULL THEN 1 ELSE 0 END ASC,
+                a."updated_at" DESC,
+                a."anime_id" ASC`,
+      [],
+      toPublicReadQueryOpts(options),
+    );
+    const projections = res.rows.map((r) =>
+      mapRawProjectionSqlRowToPublicAnime(r as Record<string, unknown>),
+    );
+    const flagsById = await computePublicReadDubFlagsByAnimeIds(
+      projections,
+      options,
+    );
+    return projections.map((proj) => {
+      const flags = flagsById.get(proj.animeId) ?? {
+        hasEpisode: proj.publishedEpisodeCount > 0,
+        hasDubbedEpisode: false,
+      };
+      return mapRawAnimeRowToDbCatalogRow(
+        mapPublicAnimeProjectionToRawRow(proj),
+        flags,
+      );
+    });
+  }
+
   await assertTursoCatalogPrimaryReadAdapterReady(options);
   const queryOpts = toQueryOpts(options);
   const res = await executeTursoCatalogPrimaryReadQuery(
@@ -2541,6 +3073,108 @@ export async function listTursoPublicCatalogAnimes(
   input?: TursoPublicAnimeListInput,
   options?: TursoCatalogReadOptions,
 ): Promise<TursoPublicAnimeListResult> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const page = clampInt(input?.page, 1, 1, 100_000);
+    const pageSize = clampInt(
+      input?.pageSize,
+      TURSO_READ_DEFAULT_PAGE_SIZE,
+      1,
+      TURSO_READ_MAX_PAGE_SIZE,
+    );
+    const visCtx = await resolveTursoVisibilityContext(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+
+    const conds: string[] = [
+      `a."archived_at" IS NULL`,
+      `COALESCE(a."hidden", 0) = 0`,
+      `UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`,
+    ];
+    const args: InValue[] = [];
+
+    if (input?.format?.trim()) {
+      conds.push(`UPPER(TRIM(COALESCE(a."format", ''))) = ?`);
+      args.push(input.format.trim().toUpperCase());
+    }
+    if (input?.status?.trim()) {
+      conds.push(`UPPER(TRIM(COALESCE(a."status", ''))) = ?`);
+      args.push(input.status.trim().toUpperCase());
+    }
+    if (input?.season?.trim()) {
+      conds.push(`UPPER(TRIM(COALESCE(a."season", ''))) = ?`);
+      args.push(input.season.trim().toUpperCase());
+    }
+    if (typeof input?.year === "number" && Number.isFinite(input.year)) {
+      conds.push(`a."year" = ?`);
+      args.push(Math.trunc(input.year));
+    }
+    if (input?.onlyWithEpisodes) {
+      conds.push(`a."published_episode_count" > 0`);
+    }
+    const genreFilter = input?.genre?.trim().toLowerCase();
+    if (genreFilter) {
+      conds.push(`LOWER(COALESCE(a."genres", '')) LIKE ? ESCAPE '\\'`);
+      args.push(`%${escapeSqlLike(genreFilter)}%`);
+    }
+
+    const res = await executeProductionTursoPublicReadQuery(
+      `SELECT ${PUBLIC_ANIME_PROJ_SQL_COLUMNS}
+       FROM "public_anime_projection" a
+       WHERE ${conds.join(" AND ")}
+       ORDER BY COALESCE(a."popularity", 0) DESC,
+                CASE WHEN a."updated_at" IS NULL THEN 1 ELSE 0 END ASC,
+                a."updated_at" DESC,
+                a."anime_id" ASC`,
+      args,
+      pubQueryOpts,
+    );
+
+    const visibleProjections = res.rows
+      .map((r) =>
+        mapRawProjectionSqlRowToPublicAnime(r as Record<string, unknown>),
+      )
+      .filter((proj) => {
+        const origin = normalizeCountryOfOrigin(proj.countryOfOrigin);
+        if (isConfirmedDonghuaOrigin(origin)) return false;
+        return !isPubliclyBlockedAnime(
+          {
+            id: proj.animeId,
+            countryOfOrigin: origin,
+            duplicateOfId: proj.duplicateOfId,
+          },
+          visCtx,
+        );
+      });
+
+    const totalCount = visibleProjections.length;
+    const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 1;
+    const offset = (page - 1) * pageSize;
+    const pageProjections = visibleProjections.slice(offset, offset + pageSize);
+    const flagsById = await computePublicReadDubFlagsByAnimeIds(
+      pageProjections,
+      options,
+    );
+
+    const items = pageProjections.map((proj) => {
+      const flags = flagsById.get(proj.animeId) ?? {
+        hasEpisode: proj.publishedEpisodeCount > 0,
+        hasDubbedEpisode: false,
+      };
+      return mapRawAnimeRowToSlim(mapPublicAnimeProjectionToRawRow(proj), {
+        hasEpisode: flags.hasEpisode,
+        isDubbed: flags.hasDubbedEpisode,
+      });
+    });
+
+    return {
+      items,
+      totalCount,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
   await assertTursoCatalogPrimaryReadAdapterReady(options);
   const page = clampInt(input?.page, 1, 1, 100_000);
   const pageSize = clampInt(
@@ -2755,7 +3389,12 @@ export async function buildTursoLocalAnimeById(
   animeId: string,
   options?: TursoCatalogReadOptions,
 ): Promise<Anime | null> {
-  await assertTursoSplitAdaptersReady(options);
+  const usePublicRead = shouldUsePublicReadSplit(options);
+  if (usePublicRead) {
+    await assertTursoPublicReadAdapterReady(options);
+  } else {
+    await assertTursoSplitAdaptersReady(options);
+  }
   const cleanId = animeId?.trim();
   if (!cleanId) return null;
   if (options?.visitedDuplicateIds?.has(cleanId)) {
@@ -2794,6 +3433,126 @@ export async function buildTursoLocalAnimeById(
     ) {
       return null;
     }
+  }
+
+  if (usePublicRead) {
+    const pubEpisodes = await getPublicEpisodeProjectionsByAnime(
+      canonicalId,
+      toPublicReadOpts(options),
+    );
+    const seasonOrder: number[] = [];
+    const seasonMap = new Map<number, Season>();
+    for (const ep of pubEpisodes) {
+      let targetSeason = seasonMap.get(ep.seasonNumber);
+      if (!targetSeason) {
+        targetSeason = {
+          id: `s-${canonicalId}-${ep.seasonNumber}`,
+          number: ep.seasonNumber,
+          title: `Temporada ${ep.seasonNumber}`,
+          episodes: [],
+        };
+        seasonMap.set(ep.seasonNumber, targetSeason);
+        seasonOrder.push(ep.seasonNumber);
+      }
+      targetSeason.episodes.push({
+        id: ep.episodeId,
+        number: ep.episodeNumber,
+        title: ep.title?.trim() || `Episódio ${ep.episodeNumber}`,
+        audio: normalizeEpisodeAudio(ep.audio) ?? undefined,
+        published: true,
+        publishedAt: ep.publishedAt ?? null,
+        createdAt: null,
+        recentBadges: normalizeAnimeRecentBadges({
+          lancamento: ep.badgeLancamento,
+          novo: ep.badgeNovo,
+          final: ep.badgeFinal,
+        }),
+        aired: ep.publishedAt
+          ? new Date(ep.publishedAt).toLocaleDateString("pt-BR")
+          : undefined,
+      });
+    }
+
+    const orderedSeasons = seasonOrder
+      .sort((a, b) => a - b)
+      .map((num) => seasonMap.get(num))
+      .filter((s): s is Season => Boolean(s));
+
+    const slim = mapRawAnimeRowToSlim(row, {
+      hasEpisode: pubEpisodes.length > 0,
+      isDubbed: pubEpisodes.some((ep) =>
+        evaluateRowIsDubbed({
+          audio: ep.audio,
+          hasValidDubSource: false,
+          episodeTitle: ep.title,
+          seasonTitle: null,
+          animeTitle: toNullableString(row.title),
+          animeTitleRomaji: toNullableString(row.titleRomaji),
+          animeTitleEnglish: toNullableString(row.titleEnglish),
+          animeTitleNative: toNullableString(row.titleNative),
+        }),
+      ),
+    });
+
+    const cleanLocalBanner = slim.banner?.trim() || "";
+    const rawFormat = toNullableString(row.format) || "";
+    const rawStatus = toNullableString(row.status) || "";
+
+    const rawAnimeResult: Anime = {
+      ...slim,
+      format: rawFormat,
+      status: rawStatus,
+      studios: [],
+      streamingEpisodes: [],
+      seasons:
+        orderedSeasons.length > 0
+          ? orderedSeasons
+          : [{ id: `s-${canonicalId}-1`, number: 1, title: "Temporada 1", episodes: [] }],
+      recommendations: [],
+      characters: [],
+      staff: [],
+      resolvedFromAliasId:
+        candidateLookup.resolvedFromAliasId ??
+        (cleanId !== canonicalId ? cleanId : undefined),
+      resolvedAliasIds: candidateLookup.candidateIds,
+      ...(cleanLocalBanner
+        ? {
+            resolvedMobileBanner: {
+              url: cleanLocalBanner,
+              isAlternative: false,
+              source: "admin" as const,
+              initialObjectPosition: "50% 24%",
+            },
+          }
+        : {}),
+    };
+
+    const resolvedAnime = rawAnimeResult.duplicateOfId?.trim()
+      ? await resolveDuplicateOfInheritance(rawAnimeResult, {
+          visitedDuplicateIds: options?.visitedDuplicateIds,
+          readLocalById: (dupId, nextVisited) =>
+            buildTursoLocalAnimeById(dupId, {
+              ...options,
+              visitedDuplicateIds: nextVisited,
+            }),
+          resolveExternalById:
+            options?.resolveExternalSource !== undefined
+              ? options.resolveExternalSource
+              : async (externalId) => {
+                  const { executeFetchAnimeDetail } = await import("@/lib/api");
+                  return await executeFetchAnimeDetail(externalId, {
+                    allowBlocked: Boolean(options?.includeBlocked),
+                    skipLocalDbFallback: true,
+                  });
+                },
+        })
+      : rawAnimeResult;
+
+    return {
+      ...resolvedAnime,
+      format: resolvedAnime.format?.trim() || "TV",
+      status: resolvedAnime.status?.trim() || "FINISHED",
+    };
   }
 
   const queryOpts = toQueryOpts(options);
@@ -2988,11 +3747,29 @@ export async function getTursoCatalogAnimeByExternalId(
   },
   options?: TursoCatalogReadOptions,
 ): Promise<Anime | null> {
-  await assertTursoCatalogReadAdapterReady(options);
   const ani = parsePositiveIntId(externalIds.anilistId);
   const mal = parsePositiveIntId(externalIds.malId);
   const kitsu = parsePositiveIntId(externalIds.kitsuId);
   if (!ani && !mal && !kitsu) return null;
+
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const aliases = await findPublicAnimeAliasesByExternalId(
+      { anilistId: ani, malId: mal, kitsuId: kitsu },
+      toPublicReadOpts(options),
+    );
+    const checked = new Set<string>();
+    for (const alias of aliases) {
+      const targetId = alias.currentId?.trim();
+      if (!targetId || checked.has(targetId)) continue;
+      checked.add(targetId);
+      const anime = await buildTursoLocalAnimeById(targetId, options);
+      if (anime) return anime;
+    }
+    return null;
+  }
+
+  await assertTursoCatalogReadAdapterReady(options);
 
   const conds: string[] = [];
   const args: InValue[] = [];
@@ -3037,7 +3814,12 @@ export async function getTursoAnimeSeasons(
   animeId: string,
   options?: TursoCatalogReadOptions,
 ): Promise<CatalogSeasonItem[]> {
-  await assertTursoSplitAdaptersReady(options);
+  const usePublicRead = shouldUsePublicReadSplit(options);
+  if (usePublicRead) {
+    await assertTursoPublicReadAdapterReady(options);
+  } else {
+    await assertTursoSplitAdaptersReady(options);
+  }
   const cleanId = animeId?.trim();
   if (!cleanId) return [];
 
@@ -3073,6 +3855,26 @@ export async function getTursoAnimeSeasons(
       ))
   ) {
     return [];
+  }
+
+  if (usePublicRead) {
+    if (!candidateInfo.row) {
+      return [];
+    }
+    const canonicalId = toStringOrEmpty(candidateInfo.row.id);
+    const episodes = await getPublicEpisodeProjectionsByAnime(
+      canonicalId,
+      toPublicReadOpts(options),
+    );
+    const seasonNumbers = Array.from(
+      new Set(episodes.map((ep) => ep.seasonNumber)),
+    ).sort((a, b) => a - b);
+    return seasonNumbers.map((num, idx) => ({
+      animeId: canonicalId,
+      number: num,
+      title: `Temporada ${num}`,
+      position: idx,
+    }));
   }
 
   const queryOpts = toQueryOpts(options);
@@ -3132,7 +3934,12 @@ export async function getTursoPublishedEpisodes(
     );
   }
 
-  await assertTursoSplitAdaptersReady(options);
+  const usePublicRead = shouldUsePublicReadSplit(options);
+  if (usePublicRead) {
+    await assertTursoPublicReadAdapterReady(options);
+  } else {
+    await assertTursoSplitAdaptersReady(options);
+  }
   const cleanId = animeId?.trim();
   if (!cleanId) {
     return { animeId: "", seasons: [], episodes: [] };
@@ -3172,6 +3979,30 @@ export async function getTursoPublishedEpisodes(
       ))
   ) {
     return { animeId: cleanId, seasons: [], episodes: [] };
+  }
+
+  if (usePublicRead) {
+    if (!candidateInfo.row) {
+      return { animeId: cleanId, seasons: [], episodes: [] };
+    }
+    const canonicalId = toStringOrEmpty(candidateInfo.row.id);
+    const pubEpisodes = await getPublicEpisodeProjectionsByAnime(
+      canonicalId,
+      toPublicReadOpts(options),
+    );
+    const seasonNumbers = Array.from(
+      new Set(pubEpisodes.map((ep) => ep.seasonNumber)),
+    ).sort((a, b) => a - b);
+    return {
+      animeId: cleanId,
+      seasons: seasonNumbers.map((num, idx) => ({
+        animeId: canonicalId,
+        number: num,
+        title: `Temporada ${num}`,
+        position: idx,
+      })),
+      episodes: pubEpisodes.map(mapPublicEpisodeProjectionToCatalogItem),
+    };
   }
 
   const queryOpts = toQueryOpts(options);
@@ -3328,6 +4159,84 @@ export async function getTursoPublicCatalogEpisodes(
   params?: { limit?: number; offset?: number },
   options?: TursoCatalogReadOptions,
 ): Promise<PublicEpisodesResult> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const limit = clampInt(
+      params?.limit,
+      TURSO_READ_MAX_EPISODES_LIMIT,
+      1,
+      TURSO_READ_MAX_EPISODES_LIMIT,
+    );
+    const offset = clampInt(params?.offset, 0, 0, 1_000_000);
+    const visCtx = await resolveTursoVisibilityContext(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+
+    const [epRes, animeRes] = await Promise.all([
+      executeProductionTursoPublicReadQuery(
+        `SELECT ${PUBLIC_EPISODE_PROJ_SQL_COLUMNS}
+         FROM "public_episode_projection" e
+         WHERE e."published" = 1
+         ORDER BY CASE WHEN e."published_at" IS NULL THEN 1 ELSE 0 END ASC,
+                  e."published_at" DESC,
+                  e."season_number" DESC,
+                  e."episode_number" DESC,
+                  e."episode_id" ASC`,
+        [],
+        pubQueryOpts,
+      ),
+      executeProductionTursoPublicReadQuery(
+        `SELECT ${PUBLIC_ANIME_PROJ_SQL_COLUMNS}
+         FROM "public_anime_projection" a
+         WHERE a."archived_at" IS NULL
+           AND COALESCE(a."hidden", 0) = 0
+           AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`,
+        [],
+        pubQueryOpts,
+      ),
+    ]);
+
+    const animeById = new Map<string, PublicAnimeProjectionRow>();
+    for (const raw of animeRes.rows) {
+      const anime = mapRawProjectionSqlRowToPublicAnime(
+        raw as Record<string, unknown>,
+      );
+      if (!anime.animeId) continue;
+      const origin = normalizeCountryOfOrigin(anime.countryOfOrigin);
+      if (isConfirmedDonghuaOrigin(origin)) continue;
+      if (
+        isPubliclyBlockedAnime(
+          {
+            id: anime.animeId,
+            animeId: anime.animeId,
+            animeCountryOfOrigin: origin,
+            duplicateOfId: anime.duplicateOfId,
+          },
+          visCtx,
+        )
+      ) {
+        continue;
+      }
+      animeById.set(anime.animeId, anime);
+    }
+
+    const visibleRows: PublicEpisodeRow[] = [];
+    for (const raw of epRes.rows) {
+      const ep = mapRawProjectionSqlRowToPublicEpisode(
+        raw as Record<string, unknown>,
+      );
+      const anime = animeById.get(ep.animeId);
+      if (!anime) continue;
+      visibleRows.push(mapPublicEpisodeProjectionToPublicRow(ep, anime));
+    }
+
+    const episodes = visibleRows.slice(offset, offset + limit);
+    return {
+      status: episodes.length > 0 ? "success" : "empty",
+      episodes,
+      total: episodes.length,
+    };
+  }
+
   await assertTursoSplitAdaptersReady(options);
   const limit = clampInt(
     params?.limit,
@@ -3569,6 +4478,191 @@ export async function getTursoPaginatedPublicEpisodes(
     1,
     TURSO_READ_MAX_PAGE_SIZE,
   );
+
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const visCtx = await resolveTursoVisibilityContext(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+    const cleanAnimeId =
+      typeof input?.animeId === "string" ? input.animeId.trim() : "";
+    const parsedSearch = parseEpisodeSearchQuery(input?.q);
+
+    const animeConds: string[] = [
+      `a."archived_at" IS NULL`,
+      `COALESCE(a."hidden", 0) = 0`,
+      `UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'`,
+    ];
+    const animeArgs: InValue[] = [];
+    if (cleanAnimeId && cleanAnimeId.toLowerCase() !== "all") {
+      animeConds.push(`a."anime_id" = ?`);
+      animeArgs.push(cleanAnimeId);
+    }
+
+    const animeRes = await executeProductionTursoPublicReadQuery(
+      `SELECT ${PUBLIC_ANIME_PROJ_SQL_COLUMNS}
+       FROM "public_anime_projection" a
+       WHERE ${animeConds.join(" AND ")}`,
+      animeArgs,
+      pubQueryOpts,
+    );
+
+    const visibleAnimeById = new Map<string, PublicAnimeProjectionRow>();
+    for (const raw of animeRes.rows) {
+      const anime = mapRawProjectionSqlRowToPublicAnime(
+        raw as Record<string, unknown>,
+      );
+      if (!anime.animeId) continue;
+      const origin = normalizeCountryOfOrigin(anime.countryOfOrigin);
+      if (isConfirmedDonghuaOrigin(origin)) continue;
+      if (
+        isPubliclyBlockedAnime(
+          {
+            id: anime.animeId,
+            animeId: anime.animeId,
+            animeCountryOfOrigin: origin,
+            duplicateOfId: anime.duplicateOfId,
+          },
+          visCtx,
+        )
+      ) {
+        continue;
+      }
+      visibleAnimeById.set(anime.animeId, anime);
+    }
+
+    if (visibleAnimeById.size === 0) {
+      return {
+        status: "empty",
+        episodes: [],
+        totalCount: 0,
+        page,
+        pageSize,
+        totalPages: 0,
+      };
+    }
+
+    let matchedAnimeIdsBySearch: Set<string> | null = null;
+    if (parsedSearch.hasQuery && parsedSearch.likePattern) {
+      const needle = parsedSearch.likePattern.replace(/^%|%$/g, "").toLowerCase();
+      matchedAnimeIdsBySearch = new Set<string>();
+      for (const [id, a] of visibleAnimeById.entries()) {
+        const fields = [a.title, a.titleRomaji, a.titleEnglish, a.titleNative];
+        if (fields.some((f) => (f ?? "").toLowerCase().includes(needle))) {
+          matchedAnimeIdsBySearch.add(id);
+        }
+      }
+      const aliasRes = await executeProductionTursoPublicReadQuery(
+        `SELECT DISTINCT "current_id"
+         FROM "public_anime_alias_projection"
+         WHERE "current_id" IS NOT NULL
+           AND LOWER(COALESCE("title_norm", '')) LIKE ? ESCAPE '\\'`,
+        [parsedSearch.likePattern.toLowerCase()],
+        pubQueryOpts,
+      );
+      const visitedAliasIds = new Set<string>();
+      let frontier = aliasRes.rows
+        .map((r) => toNullableString((r as Record<string, unknown>).current_id))
+        .filter((id): id is string => Boolean(id));
+      for (let hop = 0; hop < 10 && frontier.length > 0; hop++) {
+        const pending = frontier.filter((id) => !visitedAliasIds.has(id));
+        if (pending.length === 0) break;
+        const unresolved: string[] = [];
+        for (const id of pending) {
+          visitedAliasIds.add(id);
+          if (visibleAnimeById.has(id)) {
+            matchedAnimeIdsBySearch.add(id);
+          } else {
+            unresolved.push(id);
+          }
+        }
+        const nextFrontier: string[] = [];
+        for (const chunk of chunkArray(unresolved, SQLITE_IN_CHUNK_SIZE)) {
+          const { sql: inSql, args } = buildInClause(`"old_id"`, chunk);
+          const nextRes = await executeProductionTursoPublicReadQuery(
+            `SELECT "current_id"
+             FROM "public_anime_alias_projection"
+             WHERE ${inSql}
+               AND "current_id" IS NOT NULL`,
+            args,
+            pubQueryOpts,
+          );
+          for (const nr of nextRes.rows) {
+            const nextId = toNullableString(
+              (nr as Record<string, unknown>).current_id,
+            );
+            if (nextId && !visitedAliasIds.has(nextId)) {
+              nextFrontier.push(nextId);
+            }
+          }
+        }
+        frontier = nextFrontier;
+      }
+    }
+
+    const epConds: string[] = [
+      `e."published" = 1`,
+      `e."has_playable_source" = 1`,
+    ];
+    const epArgs: InValue[] = [];
+    if (cleanAnimeId && cleanAnimeId.toLowerCase() !== "all") {
+      epConds.push(`e."anime_id" = ?`);
+      epArgs.push(cleanAnimeId);
+    }
+
+    const epRes = await executeProductionTursoPublicReadQuery(
+      `SELECT ${PUBLIC_EPISODE_PROJ_SQL_COLUMNS}
+       FROM "public_episode_projection" e
+       WHERE ${epConds.join(" AND ")}
+       ORDER BY CASE WHEN e."published_at" IS NULL THEN 1 ELSE 0 END ASC,
+                e."published_at" DESC,
+                e."season_number" DESC,
+                e."episode_number" DESC,
+                e."episode_id" DESC`,
+      epArgs,
+      pubQueryOpts,
+    );
+
+    const searchNeedle =
+      parsedSearch.hasQuery && parsedSearch.likePattern
+        ? parsedSearch.likePattern.replace(/^%|%$/g, "").toLowerCase()
+        : null;
+
+    const allMatched: PublicEpisodeRow[] = [];
+    for (const raw of epRes.rows) {
+      const ep = mapRawProjectionSqlRowToPublicEpisode(
+        raw as Record<string, unknown>,
+      );
+      const anime = visibleAnimeById.get(ep.animeId);
+      if (!anime) continue;
+
+      if (searchNeedle !== null) {
+        const epTitleMatches = (ep.title ?? "").toLowerCase().includes(searchNeedle);
+        const epNumMatches =
+          parsedSearch.exactEpisodeNumber !== null &&
+          ep.episodeNumber === parsedSearch.exactEpisodeNumber;
+        const animeMatches = matchedAnimeIdsBySearch?.has(ep.animeId) ?? false;
+        if (!animeMatches && !epTitleMatches && !epNumMatches) {
+          continue;
+        }
+      }
+
+      allMatched.push(mapPublicEpisodeProjectionToPublicRow(ep, anime));
+    }
+
+    const totalCount = allMatched.length;
+    const totalPages = totalCount > 0 ? Math.ceil(totalCount / pageSize) : 0;
+    const start = (page - 1) * pageSize;
+    const episodes = allMatched.slice(start, start + pageSize);
+
+    return {
+      status: episodes.length > 0 ? "success" : "empty",
+      episodes,
+      totalCount,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
 
   await assertTursoSplitAdaptersReady(options);
   const visCtx = await resolveTursoVisibilityContext(options);
@@ -4099,6 +5193,70 @@ export async function getTursoPaginatedPublicEpisodes(
 export async function getTursoPublicCatalogAnimeOptions(
   options?: TursoCatalogReadOptions,
 ): Promise<PublicCatalogAnimeOption[]> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const visCtx = await resolveTursoVisibilityContext(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+    const resolvedTitleSql = `COALESCE(
+      NULLIF(TRIM(a."title"), ''),
+      NULLIF(TRIM(a."title_romaji"), ''),
+      NULLIF(TRIM(a."title_english"), ''),
+      NULLIF(TRIM(a."title_native"), ''),
+      'Anime'
+    )`;
+    const res = await executeProductionTursoPublicReadQuery(
+      `SELECT
+         a."anime_id" AS "id",
+         a."country_of_origin" AS "countryOfOrigin",
+         a."duplicate_of_id" AS "duplicateOfId",
+         ${resolvedTitleSql} AS "resolvedTitle"
+       FROM "public_anime_projection" a
+       WHERE a."archived_at" IS NULL
+         AND COALESCE(a."hidden", 0) = 0
+         AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN'
+         AND a."published_episode_count" > 0
+         AND EXISTS (
+           SELECT 1
+           FROM "public_episode_projection" e
+           WHERE e."anime_id" = a."anime_id"
+             AND e."published" = 1
+             AND e."has_playable_source" = 1
+         )
+       ORDER BY LOWER(${resolvedTitleSql}) ASC, a."anime_id" ASC`,
+      [],
+      pubQueryOpts,
+    );
+
+    const optionsList: PublicCatalogAnimeOption[] = [];
+    const seenIds = new Set<string>();
+    for (const raw of res.rows) {
+      const r = raw as Record<string, unknown>;
+      const id = toStringOrEmpty(r.id);
+      if (!id || seenIds.has(id)) continue;
+      if (
+        isPubliclyBlockedAnime(
+          {
+            id,
+            countryOfOrigin: toNullableString(r.countryOfOrigin),
+            duplicateOfId: toNullableString(r.duplicateOfId),
+          },
+          visCtx,
+        )
+      ) {
+        continue;
+      }
+      seenIds.add(id);
+      optionsList.push({
+        id,
+        title: toNullableString(r.resolvedTitle) || "Anime",
+      });
+    }
+    return optionsList.sort((a, b) => {
+      const cmp = a.title.toLowerCase().localeCompare(b.title.toLowerCase());
+      return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+    });
+  }
+
   await assertTursoSplitAdaptersReady(options);
   const visCtx = await resolveTursoVisibilityContext(options);
   const queryOpts = toQueryOpts(options);
@@ -4360,6 +5518,154 @@ export async function searchTursoCatalogAnimes(
   limit = 12,
   options?: TursoCatalogReadOptions,
 ): Promise<SlimAnime[]> {
+  if (shouldUsePublicReadSplit(options)) {
+    await assertTursoPublicReadAdapterReady(options);
+    const clean = normalizeSearchText(query);
+    const unicodeCharCount = Array.from(clean).length;
+    if (!clean || unicodeCharCount < 2) return [];
+
+    const safeLimit = clampInt(limit, 12, 1, TURSO_READ_MAX_SEARCH_LIMIT);
+    const includeBlocked = Boolean(options?.includeBlocked);
+    const visCtx = await resolveTursoVisibilityContext(options);
+    const pubQueryOpts = toPublicReadQueryOpts(options);
+    const likeRaw = `%${escapeSqlLike(query.trim())}%`;
+    const likeNorm = `%${escapeSqlLike(clean)}%`;
+    const candidateLimit = Math.max(safeLimit * 4, 100);
+
+    const visCond = includeBlocked
+      ? ""
+      : `COALESCE(a."hidden", 0) = 0 AND UPPER(TRIM(COALESCE(a."country_of_origin", ''))) <> 'CN' AND `;
+
+    const [directRes, aliasRes] = await Promise.all([
+      executeProductionTursoPublicReadQuery(
+        `SELECT ${PUBLIC_ANIME_PROJ_SQL_COLUMNS}
+         FROM "public_anime_projection" a
+         WHERE ${visCond}a."archived_at" IS NULL
+           AND (
+             LOWER(COALESCE(a."title", '')) LIKE ? ESCAPE '\\'
+             OR LOWER(COALESCE(a."title_romaji", '')) LIKE ? ESCAPE '\\'
+             OR LOWER(COALESCE(a."title_english", '')) LIKE ? ESCAPE '\\'
+             OR LOWER(COALESCE(a."title_native", '')) LIKE ? ESCAPE '\\'
+           )
+         ORDER BY (CASE WHEN a."published_episode_count" > 0 THEN 1 ELSE 0 END) DESC,
+                  CASE WHEN a."updated_at" IS NULL THEN 1 ELSE 0 END ASC,
+                  a."updated_at" DESC,
+                  a."anime_id" ASC
+         LIMIT ?`,
+        [likeRaw.toLowerCase(), likeRaw.toLowerCase(), likeRaw.toLowerCase(), likeRaw.toLowerCase(), candidateLimit],
+        pubQueryOpts,
+      ),
+      executeProductionTursoPublicReadQuery(
+        `SELECT DISTINCT "current_id"
+         FROM "public_anime_alias_projection"
+         WHERE "current_id" IS NOT NULL
+           AND LOWER(COALESCE("title_norm", '')) LIKE ? ESCAPE '\\'
+         LIMIT ?`,
+        [likeNorm, candidateLimit],
+        pubQueryOpts,
+      ),
+    ]);
+
+    const byId = new Map<string, PublicAnimeProjectionRow>();
+    for (const raw of directRes.rows) {
+      const proj = mapRawProjectionSqlRowToPublicAnime(
+        raw as Record<string, unknown>,
+      );
+      if (proj.animeId) byId.set(proj.animeId, proj);
+    }
+
+    const missingAliasTargetIds = aliasRes.rows
+      .map((r) => toNullableString((r as Record<string, unknown>).current_id))
+      .filter((id): id is string => Boolean(id && !byId.has(id)));
+
+    if (missingAliasTargetIds.length > 0) {
+      const pubOpts = toPublicReadOpts(options);
+      const visitedAliasIds = new Set<string>();
+      let frontier = [...missingAliasTargetIds];
+      for (let hop = 0; hop < 10 && frontier.length > 0; hop++) {
+        const pending = frontier.filter(
+          (id) => !byId.has(id) && !visitedAliasIds.has(id),
+        );
+        if (pending.length === 0) break;
+        for (const id of pending) visitedAliasIds.add(id);
+
+        const extraMap = await getPublicAnimeProjectionsByIds(pending, pubOpts);
+        const unresolved: string[] = [];
+        for (const id of pending) {
+          const proj = extraMap.get(id);
+          if (!proj) {
+            unresolved.push(id);
+            continue;
+          }
+          if (proj.archivedAt) continue;
+          if (!includeBlocked) {
+            if (proj.hidden) continue;
+            if (
+              isConfirmedDonghuaOrigin(
+                normalizeCountryOfOrigin(proj.countryOfOrigin),
+              )
+            ) {
+              continue;
+            }
+          }
+          byId.set(proj.animeId, proj);
+        }
+
+        const nextFrontier: string[] = [];
+        for (const chunk of chunkArray(unresolved, SQLITE_IN_CHUNK_SIZE)) {
+          const { sql: inSql, args } = buildInClause(`"old_id"`, chunk);
+          const nextRes = await executeProductionTursoPublicReadQuery(
+            `SELECT "current_id" FROM "public_anime_alias_projection" WHERE ${inSql} AND "current_id" IS NOT NULL`,
+            args,
+            pubQueryOpts,
+          );
+          for (const nr of nextRes.rows) {
+            const nextId = toNullableString(
+              (nr as Record<string, unknown>).current_id,
+            );
+            if (nextId && !byId.has(nextId) && !visitedAliasIds.has(nextId)) {
+              nextFrontier.push(nextId);
+            }
+          }
+        }
+        frontier = nextFrontier;
+      }
+    }
+
+    const orderedCandidates = Array.from(byId.values()).sort((a, b) => {
+      const aHas = a.publishedEpisodeCount > 0 ? 1 : 0;
+      const bHas = b.publishedEpisodeCount > 0 ? 1 : 0;
+      if (aHas !== bHas) return bHas - aHas;
+      if (a.updatedAt && b.updatedAt && a.updatedAt !== b.updatedAt) {
+        return b.updatedAt.localeCompare(a.updatedAt);
+      }
+      if (a.updatedAt && !b.updatedAt) return -1;
+      if (!a.updatedAt && b.updatedAt) return 1;
+      return a.animeId.localeCompare(b.animeId);
+    });
+
+    const flagsById = await computePublicReadDubFlagsByAnimeIds(
+      orderedCandidates,
+      options,
+    );
+
+    const slimList = orderedCandidates.map((proj) => {
+      const flags = flagsById.get(proj.animeId) ?? {
+        hasEpisode: proj.publishedEpisodeCount > 0,
+        hasDubbedEpisode: false,
+      };
+      return mapRawAnimeRowToSlim(mapPublicAnimeProjectionToRawRow(proj), {
+        hasEpisode: flags.hasEpisode,
+        isDubbed: flags.hasDubbedEpisode,
+      });
+    });
+
+    if (includeBlocked) {
+      return slimList.slice(0, safeLimit);
+    }
+    return filterPublicAnimes(slimList, visCtx).slice(0, safeLimit);
+  }
+
   await assertTursoCatalogPrimaryReadAdapterReady(options);
   const clean = normalizeSearchText(query);
   const unicodeCharCount = Array.from(clean).length;

@@ -33,6 +33,7 @@ import {
   isTursoCatalogReadEnabled,
   isTursoCatalogSyncEnabled,
   isTursoEpisodesSplitEnabled,
+  isTursoPublicReadSplitEnabled,
   verifyTursoCatalogPrimaryReadiness,
   verifyTursoEpisodesReadiness,
   type CatalogFeatureFlagEnv,
@@ -6338,11 +6339,20 @@ export async function runTursoCatalogRecoverySync(
         }
       : options?.syncOptions?.deleteHints;
 
+  const publicReadSplitEnabled = isTursoPublicReadSplitEnabled(
+    options?.syncOptions?.envOverride,
+  );
+  const shouldSyncPublicReadInRecovery =
+    options?.syncOptions?.syncPublicReadProjections ?? publicReadSplitEnabled;
+
   const recoverySyncOpts: TursoSyncOptions = {
     maxBatches: 100,
     maxDurationMs: 25_000,
     reconcileMaxBatchesPerEntity: 10,
     ...options?.syncOptions,
+    ...(shouldSyncPublicReadInRecovery
+      ? { syncPublicReadProjections: true }
+      : {}),
     ...(deleteHints ? { deleteHints } : {}),
   };
 
@@ -6398,12 +6408,55 @@ export async function runTursoCatalogRecoverySync(
   }
 
   if (
+    shouldSyncPublicReadInRecovery &&
+    finalResult.ok &&
+    !finalResult.hasMorePending &&
+    pendingMarker?.reason === "public_read_projection_sync_failed" &&
+    finalResult.inserted + finalResult.updated + finalResult.deleted === 0 &&
+    (finalResult.changedAnimeIds?.length ?? 0) === 0
+  ) {
+    try {
+      const { reconcilePublicReadProjections } = await import(
+        "@/lib/turso-public-read.server"
+      );
+      await reconcilePublicReadProjections({
+        catalogClientOverride: options?.syncOptions?.catalogClientOverride,
+        episodesClientOverride: options?.syncOptions?.episodesClientOverride,
+        publicReadClientOverride:
+          options?.syncOptions?.publicReadClientOverride,
+        envOverride: options?.syncOptions?.envOverride,
+      });
+    } catch (projErr) {
+      const sanitizedProjErr = sanitizeSyncError(
+        projErr,
+        options?.syncOptions?.envOverride,
+      );
+      finalResult = {
+        ...finalResult,
+        ok: false,
+        failed: finalResult.failed + 1,
+        hasMorePending: true,
+        errors: [
+          ...finalResult.errors,
+          `[hikari-public-read] ${sanitizedProjErr}`,
+        ],
+      };
+    }
+  }
+
+  if (
     !finalResult.ok ||
     finalResult.hasMorePending ||
     finalResult.cacheInvalidation?.ok === false
   ) {
+    const hasPublicReadError = finalResult.errors.some((e) =>
+      e.includes("[hikari-public-read]"),
+    );
     const reason = !finalResult.ok
-      ? finalResult.reason ?? "recovery_failed"
+      ? finalResult.reason ??
+        (hasPublicReadError
+          ? "public_read_projection_sync_failed"
+          : "recovery_failed")
       : finalResult.cacheInvalidation?.ok === false
         ? "cache_invalidation_failed"
         : "recovery_partial";

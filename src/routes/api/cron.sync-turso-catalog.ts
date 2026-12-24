@@ -1,5 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { createFileRoute } from "@tanstack/react-router";
+import { isTursoPublicReadSplitEnabled } from "@/lib/turso-catalog-config";
 import {
   emitTursoSyncLog,
   runTursoCatalogRecoverySync,
@@ -76,7 +77,11 @@ export async function handleCronSyncTursoCatalog(
   const runRecovery = deps?.runRecoverySync ?? runTursoCatalogRecoverySync;
 
   try {
-    const recovery = await runRecovery();
+    const recovery = await runRecovery(
+      isTursoPublicReadSplitEnabled()
+        ? { syncOptions: { syncPublicReadProjections: true } }
+        : undefined,
+    );
     const status = recovery.ok
       ? 200
       : recovery.blocked && recovery.reason === "lock_already_held"
