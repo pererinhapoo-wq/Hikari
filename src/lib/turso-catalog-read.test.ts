@@ -1568,7 +1568,7 @@ test("17. End-to-end public wrapper orchestration uses Turso when active and obs
   installGlobalTursoMemoryClient(client);
 
   process.env.HIKARI_CATALOG_READ_SOURCE = "turso";
-  delete process.env.DATABASE_URL; // Any accidental getSql() call fails cleanly
+  delete process.env.DATABASE_URL; // Keep the test independent of external Neon credentials; Core enrichment is injected below.
   const redis = new MockRedis();
 
   const vis = await getServerPublicVisibilityContext(undefined, { redisOverride: redis });
@@ -1634,8 +1634,6 @@ test("17. End-to-end public wrapper orchestration uses Turso when active and obs
     `/api/hls?u=${encodeURIComponent("https://cdn.example/solo-1/master.m3u8")}`,
   );
 
-  // The complementary Core lookup is counted through the injected provider above.
-  
   // Invalidate cleanups work cleanly under turso scope
   await invalidateHomeRecentlyAddedCacheAsync({ redisOverride: redis, sourceScope: "turso" });
   await invalidateHomePublicEpisodesCacheAsync({ redisOverride: redis, sourceScope: "turso" });
