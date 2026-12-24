@@ -205,6 +205,43 @@ function buildCanonicalMigrations(): {
 
 function buildPlans(): Record<string, readonly Migration[]> {
   const canonical = buildCanonicalMigrations();
+  const catalogSql = canonical.catalog.flatMap((migration) => migration.statements);
+  const episodeSql = canonical.episodes.flatMap((migration) => migration.statements);
+  const catalogObjects = new Set(
+    catalogSql.map(statementObjectName).filter((name): name is string => Boolean(name)),
+  );
+  const episodeObjects = new Set(
+    episodeSql.map(statementObjectName).filter((name): name is string => Boolean(name)),
+  );
+
+  for (const table of EPISODE_TABLES) {
+    if (catalogObjects.has(table)) {
+      throw new Error(`Tabela exclusiva de episódios apareceu no plano de catálogo: ${table}`);
+    }
+  }
+  for (const table of ["catalog_anime", "catalog_anime_id_alias", "anime_alias"]) {
+    if (!catalogObjects.has(table)) {
+      throw new Error(`Tabela obrigatória ausente no plano de catálogo: ${table}`);
+    }
+  }
+  for (const table of EPISODE_TABLES) {
+    if (!episodeObjects.has(table)) {
+      throw new Error(`Tabela obrigatória ausente no plano de episódios: ${table}`);
+    }
+  }
+
+  const catalogCreateSql = catalogSql.filter((statement) => /^\\s*CREATE\\s+TABLE/i.test(statement)).join("\\n");
+  const episodeCreateSql = episodeSql.filter((statement) => /^\\s*CREATE\\s+TABLE/i.test(statement)).join("\\n");
+  if (/show_in_recent/i.test(catalogCreateSql)) {
+    throw new Error("show_in_recent não pode ser armazenado no Turso; pertence ao Neon de episódios.");
+  }
+  if (/\\b(?:thumbnail|hikari_player_episode_id)\\b/i.test(episodeCreateSql)) {
+    throw new Error("Thumbnail e Hikari Player ID pertencem ao Neon CORE e não podem ser duplicados no Turso.");
+  }
+  if (/REFERENCES\\s+"catalog_anime"/i.test(episodeCreateSql)) {
+    throw new Error("O schema de episódios não pode declarar FK para uma tabela do banco de catálogo.");
+  }
+
   return {
     "hikari-catalog": canonical.catalog,
     "hikari-episodes": canonical.episodes,
