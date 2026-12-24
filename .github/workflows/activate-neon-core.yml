@@ -1,0 +1,118 @@
+name: HIKARI - Ativar Neon Core principal
+
+on:
+  push:
+    branches:
+      - ops/activate-neon-core-20261224
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-neon-core-activation
+  cancel-in-progress: false
+
+jobs:
+  activate:
+    name: Iniciar e verificar compute do Neon Core
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+      CORE2_EXPECTED_HOST: ${{ secrets.CORE2_EXPECTED_HOST }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar dependências de produção
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: Iniciar compute e verificar o destino (somente leitura)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${DATABASE_URL_CORE_2:-}" || -z "${CORE2_EXPECTED_HOST:-}" ]]; then
+            echo "::error::Secrets DATABASE_URL_CORE_2 ou CORE2_EXPECTED_HOST ausentes."
+            exit 1
+          fi
+
+          node --input-type=module <<'EOF'
+          import { createHash } from "node:crypto";
+          import {
+            sanitizeMessage,
+            validateCore2TargetEnv,
+            runBootstrapCore2,
+          } from "./scripts/bootstrap-core2.mjs";
+
+          const envObj = {
+            DATABASE_URL_CORE_2: process.env.DATABASE_URL_CORE_2,
+          };
+          const secrets = [
+            process.env.DATABASE_URL_CORE_2,
+            process.env.CORE2_EXPECTED_HOST,
+          ].filter(Boolean);
+
+          const target = validateCore2TargetEnv(envObj);
+          const expectedHost = process.env.CORE2_EXPECTED_HOST.trim().toLowerCase();
+          const hostMatches = expectedHost.includes(".")
+            ? target.hostname === expectedHost
+            : target.endpointId === expectedHost;
+
+          if (!target.isNeon || !target.endpointId || !hostMatches) {
+            throw new Error("BLOQUEIO: DATABASE_URL_CORE_2 não corresponde ao endpoint Neon autorizado por CORE2_EXPECTED_HOST.");
+          }
+          if (target.databaseName !== "neondb") {
+            throw new Error("BLOQUEIO: o destino não é o banco neondb.");
+          }
+
+          const hostHash = createHash("sha256")
+            .update(target.hostname)
+            .digest("hex")
+            .slice(0, 12);
+          const endpointHash = createHash("sha256")
+            .update(target.endpointId)
+            .digest("hex")
+            .slice(0, 12);
+
+          let report;
+          for (let attempt = 1; attempt <= 6; attempt += 1) {
+            try {
+              // O modo --check abre conexão e consulta o schema, sem escrever ou aplicar migrations.
+              report = await runBootstrapCore2({
+                argv: ["--check"],
+                envObj,
+              });
+              if (!report.connected || report.database !== "neondb") {
+                throw new Error("A conexão não confirmou o banco neondb.");
+              }
+              console.log(JSON.stringify({
+                activation: "verified",
+                computeResponding: true,
+                readOnly: true,
+                database: report.database,
+                hostHash,
+                endpointHash,
+                existingTableCount: report.existingTableCount,
+                missingByGroup: report.missingByGroup,
+                counts: report.counts,
+                appliedCount: report.appliedCount,
+              }, null, 2));
+              process.exit(0);
+            } catch (error) {
+              console.error(
+                "[neon-core-activation]",
+                "tentativa",
+                attempt,
+                "de 6:",
+                sanitizeMessage(error, secrets),
+              );
+              if (attempt === 6) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 10000));
+            }
+          }
+          EOF
