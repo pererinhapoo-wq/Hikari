@@ -1,0 +1,71 @@
+name: HIKARI - Carga Inicial Turso Split
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_target:
+        description: "Digite hikari-split para autorizar a carga inicial"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-turso-split-initial-load
+  cancel-in-progress: false
+
+jobs:
+  initial-load:
+    if: ${{ inputs.confirm_target == 'hikari-split' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate required secrets
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          for secret_name in \
+            HIKARI_ADMIN_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
+            TURSO_EPISODES_DATABASE_URL \
+            TURSO_EPISODES_AUTH_TOKEN \
+            TURSO_PUBLIC_READ_DATABASE_URL \
+            TURSO_PUBLIC_READ_AUTH_TOKEN; do
+            if [ -z "${!secret_name}" ]; then
+              echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
+              exit 1
+            fi
+          done
+
+      - name: Load initial data into the three new Turso databases
+        env:
+          HIKARI_ADMIN_DB_ENABLED: "true"
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        run: npx tsx scripts/load-turso-split-initial.ts --execute --confirm-target=hikari-split
