@@ -33,6 +33,8 @@ jobs:
           HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL_SYNC: ${{ secrets.UPSTASH_REDIS_REST_URL_SYNC }}
+          UPSTASH_REDIS_REST_TOKEN_SYNC: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_SYNC }}
         shell: bash
         run: |
           missing=0
@@ -48,6 +50,14 @@ jobs:
             echo "::error::TURSO_CATALOG_AUTH_TOKEN secret is missing."
             missing=1
           fi
+          if [[ -z "$UPSTASH_REDIS_REST_URL_SYNC" ]]; then
+            echo "::error::UPSTASH_REDIS_REST_URL_SYNC secret is missing."
+            missing=1
+          fi
+          if [[ -z "$UPSTASH_REDIS_REST_TOKEN_SYNC" ]]; then
+            echo "::error::UPSTASH_REDIS_REST_TOKEN_SYNC secret is missing."
+            missing=1
+          fi
           if [[ $missing -eq 1 ]]; then
             exit 1
           fi
@@ -59,8 +69,8 @@ jobs:
           HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
           TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
           TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_SYNC }}
+          UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_SYNC }}
           HIKARI_CATALOG_READ_SOURCE: neon
           VITE_AUTH_ENABLED: 'false'
         run: npx tsx scripts/sync-turso-catalog.ts --dry-run
