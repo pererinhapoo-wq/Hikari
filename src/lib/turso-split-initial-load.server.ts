@@ -736,18 +736,34 @@ export async function runTursoSplitInitialLoad(
   };
 
   const finish = (): TursoSplitInitialLoadReport => {
+    const requiredSchemasReady =
+      schemas.catalogPrimaryReady &&
+      schemas.episodesReady &&
+      (!includePublicRead || schemas.publicReadReady);
+
+    const ownerDivergencesOk = Object.values(entities).every((e) => {
+      if (e.divergentCount === 0) return true;
+      if (mode !== "execute" || !updateDivergent) return false;
+      return e.updatedCount === e.divergentCount;
+    });
+
+    const ownerExtrasOk = Object.values(entities).every(
+      (e) => e.extraInTargetCount === 0,
+    );
+
     const publicReadOk =
       !includePublicRead ||
-      !schemas.publicReadReady ||
-      (publicReadReport.consistencyAfter?.ok === true);
-    const ownerDivergencesOk =
-      updateDivergent ||
-      Object.values(entities).every((e) => e.divergentCount === 0);
+      (schemas.publicReadReady &&
+        publicReadReport.consistencyAfter?.ok === true &&
+        (!publicReadReport.syncResult || publicReadReport.syncResult.ok === true));
 
     validation.ok =
+      errors.length === 0 &&
+      requiredSchemasReady &&
       validation.blockers.length === 0 &&
-      publicReadOk &&
-      ownerDivergencesOk;
+      ownerDivergencesOk &&
+      ownerExtrasOk &&
+      publicReadOk;
 
     return {
       ok: validation.ok && errors.length === 0,
@@ -1213,7 +1229,12 @@ export async function runTursoSplitInitialLoad(
 
       if (diff.divergentCount > 0 && !updateDivergent) {
         validation.blockers.push(
-          `[${plan.entity}] ${diff.divergentCount} registro(s) divergente(s) encontrado(s) no destino sem updateDivergent habilitado.`,
+          `[${plan.targetDb} / ${plan.entity}] ${diff.divergentCount} registro(s) divergente(s) encontrado(s) no destino sem updateDivergent habilitado.`,
+        );
+      }
+      if (diff.extraInTargetCount > 0) {
+        validation.blockers.push(
+          `[${plan.targetDb} / ${plan.entity}] ${diff.extraInTargetCount} registro(s) extra(s) encontrado(s) no destino; registros extras não são removidos automaticamente e bloqueiam a validação.`,
         );
       }
       return { plan, diff };
@@ -1290,24 +1311,48 @@ export async function runTursoSplitInitialLoad(
         await verifyPublicReadProjectionConsistency(projOpts);
 
       if (mode === "execute" && errors.length === 0) {
-        if (totalOwnerDivergences > 0 && !updateDivergent) {
-          validation.warnings.push(
-            `Projeções em hikari-public-read não atualizadas automaticamente porque há ${totalOwnerDivergences} divergência(s) entre origem e bancos proprietários.`,
-          );
-        } else {
-          // Reconcilia apenas a partir de hikari-catalog + hikari-episodes
-          // Se houver órfãos em hikari-public-read e reconcilePublicRead=false, falha sem apagar
-          const hasProjectionOrphans =
-            publicReadReport.consistencyBefore.orphanAnimeIds.length > 0 ||
-            publicReadReport.consistencyBefore.orphanEpisodeIds.length > 0 ||
-            publicReadReport.consistencyBefore.orphanAliasOldIds.length > 0;
-          if (hasProjectionOrphans && !reconcilePublicRead) {
+        if (!publicReadReport.consistencyBefore.ok) {
+          if (totalOwnerDivergences > 0 && !updateDivergent) {
             validation.warnings.push(
-              "Órfãos detectados em hikari-public-read; execute com reconcilePublicRead=true após revisar para removê-los.",
+              `Projeções em hikari-public-read não atualizadas automaticamente porque há ${totalOwnerDivergences} divergência(s) entre origem e bancos proprietários.`,
+            );
+          } else if (!reconcilePublicRead) {
+            const before = publicReadReport.consistencyBefore;
+            const reasons: string[] = [];
+            if (
+              before.missingAnimeIds.length > 0 ||
+              before.missingEpisodeIds.length > 0 ||
+              before.missingAliasOldIds.length > 0
+            ) {
+              reasons.push("ausentes");
+            }
+            if (
+              before.staleAnimeIds.length > 0 ||
+              before.staleEpisodeIds.length > 0 ||
+              before.staleAliasOldIds.length > 0
+            ) {
+              reasons.push("divergentes");
+            }
+            if (
+              before.orphanAnimeIds.length > 0 ||
+              before.orphanEpisodeIds.length > 0 ||
+              before.orphanAliasOldIds.length > 0
+            ) {
+              reasons.push("órfãos");
+            }
+            validation.warnings.push(
+              `Inconsistências detectadas em hikari-public-read (${reasons.join(", ")}); reconciliação não executada porque reconcilePublicRead=false. Registros preservados intactos.`,
             );
           } else {
-            publicReadReport.syncResult = await reconcilePublicReadProjections(projOpts);
+            // Reconcilia exclusivamente a partir de hikari-catalog + hikari-episodes
+            publicReadReport.syncResult =
+              await reconcilePublicReadProjections(projOpts);
             publicReadReport.synced = publicReadReport.syncResult.ok;
+            if (!publicReadReport.syncResult.ok) {
+              validation.blockers.push(
+                "Reconciliação de projeções em hikari-public-read falhou (syncResult.ok=false).",
+              );
+            }
           }
         }
       }
@@ -1316,8 +1361,9 @@ export async function runTursoSplitInitialLoad(
         await verifyPublicReadProjectionConsistency(projOpts);
 
       if (!publicReadReport.consistencyAfter.ok) {
+        const after = publicReadReport.consistencyAfter;
         validation.blockers.push(
-          `Projeções em hikari-public-read inconsistentes após sincronização (missingAnime=${publicReadReport.consistencyAfter.missingAnimeIds.length}, staleAnime=${publicReadReport.consistencyAfter.staleAnimeIds.length}, orphanAnime=${publicReadReport.consistencyAfter.orphanAnimeIds.length}).`,
+          `Projeções em hikari-public-read inconsistentes após execução (missingAnime=${after.missingAnimeIds.length}, staleAnime=${after.staleAnimeIds.length}, orphanAnime=${after.orphanAnimeIds.length}, missingEpisode=${after.missingEpisodeIds.length}, staleEpisode=${after.staleEpisodeIds.length}, orphanEpisode=${after.orphanEpisodeIds.length}, missingAlias=${after.missingAliasOldIds.length}, staleAlias=${after.staleAliasOldIds.length}, orphanAlias=${after.orphanAliasOldIds.length}).`,
         );
       }
     }

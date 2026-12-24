@@ -652,10 +652,11 @@ test("carga inicial: dry-run não grava; execute é idempotente, preserva campos
     assert.equal((await episodesDb.execute(`SELECT COUNT(*) AS c FROM "catalog_episode"`)).rows[0]?.c, 0);
     assert.equal((await publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection"`)).rows[0]?.c, 0);
 
-    // 2) Execute inicial
+    // 2) Execute inicial (autoriza reconciliação de hikari-public-read vazio)
     const firstExec = await runTursoSplitInitialLoad({
       ...baseOpts,
       mode: "execute",
+      reconcilePublicRead: true,
     });
     assert.equal(firstExec.ok, true, firstExec.errors.join(" | "));
     assert.equal(firstExec.entities.catalog_anime.countBefore, 0);
@@ -729,6 +730,7 @@ test("carga inicial: compara antes de gravar, não sobrescreve divergências nem
     const fake = makeFakeNeonSource();
     await runTursoSplitInitialLoad({
       mode: "execute",
+      reconcilePublicRead: true,
       neonSql: fake.sql,
       catalogClientOverride: catalogDb,
       episodesClientOverride: episodesDb,
@@ -770,6 +772,13 @@ test("carga inicial: compara antes de gravar, não sobrescreve divergências nem
     );
     // Nenhuma URL vazou no diff
     assert.equal(JSON.stringify(compareRun).includes("other-secret-url"), false);
+    assert.equal(compareRun.ok, false);
+    assert.equal(compareRun.validation.ok, false);
+    assert.ok(
+      compareRun.validation.blockers.some(
+        (b) => b.includes("hikari-catalog") && b.includes("catalog_anime") && b.includes("extra"),
+      ),
+    );
     // Valor local divergente e registro extra foram preservados intactos
     const localAnime = await catalogDb.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anime-1'`);
     assert.equal(String(localAnime.rows[0]?.title), "Manual Local Title");
@@ -805,96 +814,603 @@ test("workflow cloudflare.yml inclui os 6 secrets novos, preserva os legados, n�
   assert.equal(/SPLIT_ENABLED\s*[:=]\s*["']?true/i.test(workflow), false);
 });
 
-test("Correção 1B: Validação rigorosa de integridade dos três bancos Turso Split", async () => {
+async function createSeededSplitFixture() {
   resetTursoCatalogReadinessCacheForTests();
   const catalogDb = await createPureHikariCatalogDb();
   const episodesDb = await createPureHikariEpisodesDb();
   const publicReadDb = await createPureHikariPublicReadDb();
+  const fake = makeFakeNeonSource();
+  const baseOpts = {
+    neonSql: fake.sql,
+    catalogClientOverride: catalogDb,
+    episodesClientOverride: episodesDb,
+    publicReadClientOverride: publicReadDb,
+    bypassReadinessCache: true,
+  };
+  const seed = await runTursoSplitInitialLoad({
+    ...baseOpts,
+    mode: "execute",
+    reconcilePublicRead: true,
+  });
+  assert.equal(seed.ok, true, seed.errors.join(" | "));
+  return {
+    catalogDb,
+    episodesDb,
+    publicReadDb,
+    fake,
+    baseOpts,
+    close() {
+      catalogDb.close();
+      episodesDb.close();
+      publicReadDb.close();
+    },
+  };
+}
+
+function extractSqlText(stmt: unknown): string {
+  if (typeof stmt === "string") return stmt;
+  if (Array.isArray(stmt)) return typeof stmt[0] === "string" ? stmt[0] : "";
+  if (stmt && typeof stmt === "object" && "sql" in stmt) {
+    const sqlVal = (stmt as { sql?: unknown }).sql;
+    return typeof sqlVal === "string" ? sqlVal : "";
+  }
+  return "";
+}
+
+function wrapClientIgnoringSql(
+  inner: Client,
+  shouldSkip: (sql: string) => boolean,
+): Client {
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === "execute") {
+        return async (stmt: unknown) => {
+          const sqlText = extractSqlText(stmt);
+          if (shouldSkip(sqlText)) {
+            return {
+              columns: [],
+              columnTypes: [],
+              rows: [],
+              rowsAffected: 0,
+              lastInsertRowid: undefined,
+            };
+          }
+          return target.execute(stmt as Parameters<Client["execute"]>[0]);
+        };
+      }
+      if (prop === "batch") {
+        return async (
+          stmts: Parameters<Client["batch"]>[0],
+          mode?: Parameters<Client["batch"]>[1],
+        ) => {
+          const kept = [];
+          for (const stmt of stmts) {
+            const sqlText = extractSqlText(stmt);
+            if (!shouldSkip(sqlText)) kept.push(stmt);
+          }
+          if (kept.length === 0) return [];
+          return target.batch(kept, mode);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function createFailingClient(inner: Client, errorMessage: string): Client {
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === "execute" || prop === "batch") {
+        return async () => {
+          throw new Error(errorMessage);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+test("Correção 1B.2 (01): três bancos consistentes resultam em ok: true", async () => {
+  const fx = await createSeededSplitFixture();
   try {
-    const fake = makeFakeNeonSource();
-    const baseOpts = {
-      neonSql: fake.sql,
-      catalogClientOverride: catalogDb,
-      episodesClientOverride: episodesDb,
-      publicReadClientOverride: publicReadDb,
-      bypassReadinessCache: true,
-    };
-
-    // 5) Três bancos consistentes produzem resultado positivo (ok: true)
-    const successRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
     });
-    assert.equal(successRun.ok, true, successRun.errors.join(" | "));
-    assert.equal(successRun.validation.ok, true);
-    assert.equal(successRun.publicRead.consistencyAfter?.ok, true);
+    assert.equal(run.ok, true, run.errors.join(" | "));
+    assert.equal(run.validation.ok, true);
+    assert.equal(run.errors.length, 0);
+    assert.equal(run.validation.blockers.length, 0);
+    assert.equal(run.publicRead.consistencyBefore?.ok, true);
+    assert.equal(run.publicRead.consistencyAfter?.ok, true);
+    assert.equal(run.entities.catalog_anime.divergentCount, 0);
+    assert.equal(run.entities.catalog_anime.extraInTargetCount, 0);
+    assert.equal(run.entities.catalog_episode.divergentCount, 0);
+    assert.equal(run.entities.catalog_episode.extraInTargetCount, 0);
+    assert.equal(
+      String(
+        (await fx.catalogDb.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Frieren",
+    );
+    assert.equal(
+      String(
+        (await fx.episodesDb.execute(`SELECT "title" FROM "catalog_episode" WHERE "id" = 'ep-1'`)).rows[0]?.title,
+      ),
+      "Episode 1",
+    );
+    assert.equal(
+      String(
+        (await fx.publicReadDb.execute(`SELECT "title" FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Frieren",
+    );
+  } finally {
+    fx.close();
+  }
+});
 
-    // 1) Divergência em hikari-catalog bloqueia o resultado (ok: false)
-    await catalogDb.execute({
-      sql: `UPDATE "catalog_anime" SET "title" = 'Divergent Catalog Title' WHERE "id" = 'anime-1'`,
-    });
-    const catDivRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+test("Correção 1B.2 (02): divergência em catalog resulta em ok: false e preserva registro", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.catalogDb.execute(
+      `UPDATE "catalog_anime" SET "title" = 'Divergent Catalog Title' WHERE "id" = 'anime-1'`,
+    );
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
     });
-    assert.equal(catDivRun.ok, false);
-    assert.ok(catDivRun.validation.blockers.some((b) => b.includes("catalog_anime")));
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.entities.catalog_anime.divergentCount, 1);
+    assert.equal(run.entities.catalog_anime.updatedCount, 0);
+    assert.ok(
+      run.validation.blockers.some(
+        (b) => b.includes("hikari-catalog") && b.includes("catalog_anime"),
+      ),
+    );
+    assert.equal(
+      String(
+        (await fx.catalogDb.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Divergent Catalog Title",
+    );
+  } finally {
+    fx.close();
+  }
+});
 
-    // Reverte catalog e testa hikari-episodes
-    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true });
-
-    // 2) Divergência em hikari-episodes bloqueia o resultado (ok: false)
-    await episodesDb.execute({
-      sql: `UPDATE "catalog_episode" SET "title" = 'Divergent Episode Title' WHERE "id" = 'ep-1'`,
-    });
-    const epDivRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+test("Correção 1B.2 (03): divergência em episodes resulta em ok: false e preserva registro", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.episodesDb.execute(
+      `UPDATE "catalog_episode" SET "title" = 'Divergent Episode Title' WHERE "id" = 'ep-1'`,
+    );
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
     });
-    assert.equal(epDivRun.ok, false);
-    assert.ok(epDivRun.validation.blockers.some((b) => b.includes("catalog_episode")));
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.entities.catalog_episode.divergentCount, 1);
+    assert.equal(run.entities.catalog_episode.updatedCount, 0);
+    assert.ok(
+      run.validation.blockers.some(
+        (b) => b.includes("hikari-episodes") && b.includes("catalog_episode"),
+      ),
+    );
+    assert.equal(
+      String(
+        (await fx.episodesDb.execute(`SELECT "title" FROM "catalog_episode" WHERE "id" = 'ep-1'`)).rows[0]?.title,
+      ),
+      "Divergent Episode Title",
+    );
+  } finally {
+    fx.close();
+  }
+});
 
-    // Reverte episodes
-    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true });
-
-    // 3) Projeção ausente ou divergente após sincronização reprova integrity.ok (ok: false)
-    await publicReadDb.execute({
-      sql: `UPDATE "public_anime_projection" SET "title" = 'Tampered Proj Title' WHERE "anime_id" = 'anime-1'`,
-    });
-    const projDivRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+test("Correção 1B.2 (04): extra em catalog bloqueia, identifica banco/entidade e permanece intacto", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.catalogDb.execute(
+      `INSERT INTO "catalog_anime" ("id", "title", "genres", "hidden", "episode_history") VALUES ('extra-cat', 'Extra Catalog', '[]', 0, '[]')`,
+    );
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
     });
-    assert.equal(projDivRun.ok, false);
-    assert.equal(projDivRun.publicRead.consistencyAfter?.ok, false);
-    assert.ok(projDivRun.validation.blockers.some((b) => b.includes("hikari-public-read")));
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.entities.catalog_anime.targetDb, "hikari-catalog");
+    assert.equal(run.entities.catalog_anime.extraInTargetCount, 1);
+    assert.ok(
+      run.validation.blockers.some(
+        (b) =>
+          b.includes("hikari-catalog") &&
+          b.includes("catalog_anime") &&
+          b.includes("extra"),
+      ),
+    );
+    const extraRow = await fx.catalogDb.execute(
+      `SELECT "id", "title" FROM "catalog_anime" WHERE "id" = 'extra-cat'`,
+    );
+    assert.equal(extraRow.rows.length, 1);
+    assert.equal(String(extraRow.rows[0]?.title), "Extra Catalog");
+  } finally {
+    fx.close();
+  }
+});
 
-    // Reverte projeção
-    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true, reconcilePublicRead: true });
-
-    // 4) Projeção órfã após sincronização reprova integrity.ok (ok: false)
-    await publicReadDb.execute({
-      sql: `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('orphan-proj', 'Orphan')`,
+test("Correção 1B.2 (05): extra em episodes bloqueia, identifica banco/entidade e permanece intacto", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.episodesDb.execute(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published") VALUES ('extra-ep', 'anime-1', 1, 99, 'Extra Episode', 1)`,
+    );
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
     });
-    const orphanProjRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.entities.catalog_episode.targetDb, "hikari-episodes");
+    assert.equal(run.entities.catalog_episode.extraInTargetCount, 1);
+    assert.ok(
+      run.validation.blockers.some(
+        (b) =>
+          b.includes("hikari-episodes") &&
+          b.includes("catalog_episode") &&
+          b.includes("extra"),
+      ),
+    );
+    const extraRow = await fx.episodesDb.execute(
+      `SELECT "id", "title" FROM "catalog_episode" WHERE "id" = 'extra-ep'`,
+    );
+    assert.equal(extraRow.rows.length, 1);
+    assert.equal(String(extraRow.rows[0]?.title), "Extra Episode");
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (06): updateDivergent: true não apaga extras nem aprova a execução", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.catalogDb.execute(
+      `UPDATE "catalog_anime" SET "title" = 'Local Divergent' WHERE "id" = 'anime-1'`,
+    );
+    await fx.catalogDb.execute(
+      `INSERT INTO "catalog_anime" ("id", "title", "genres", "hidden", "episode_history") VALUES ('extra-cat-upd', 'Extra Cat Keep', '[]', 0, '[]')`,
+    );
+    await fx.episodesDb.execute(
+      `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published") VALUES ('extra-ep-upd', 'anime-1', 1, 98, 'Extra Ep Keep', 1)`,
+    );
+
+    const blockedWithFlag = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      updateDivergent: true,
+      reconcilePublicRead: true,
+    });
+    assert.equal(blockedWithFlag.ok, false);
+    assert.equal(blockedWithFlag.validation.ok, false);
+    assert.equal(blockedWithFlag.entities.catalog_anime.extraInTargetCount, 1);
+    assert.equal(blockedWithFlag.entities.catalog_episode.extraInTargetCount, 1);
+    assert.ok(
+      blockedWithFlag.validation.blockers.some(
+        (b) => b.includes("hikari-catalog") && b.includes("catalog_anime") && b.includes("extra"),
+      ),
+    );
+    assert.ok(
+      blockedWithFlag.validation.blockers.some(
+        (b) => b.includes("hikari-episodes") && b.includes("catalog_episode") && b.includes("extra"),
+      ),
+    );
+    // Extras permanecem intactos e nada foi gravado enquanto há bloqueio
+    assert.equal(
+      (await fx.catalogDb.execute(`SELECT COUNT(*) AS c FROM "catalog_anime" WHERE "id" = 'extra-cat-upd'`)).rows[0]?.c,
+      1,
+    );
+    assert.equal(
+      (await fx.episodesDb.execute(`SELECT COUNT(*) AS c FROM "catalog_episode" WHERE "id" = 'extra-ep-upd'`)).rows[0]?.c,
+      1,
+    );
+    assert.equal(
+      String(
+        (await fx.catalogDb.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Local Divergent",
+    );
+
+    // Sem extras, updateDivergent: true atualiza exclusivamente o divergente
+    await fx.catalogDb.execute(`DELETE FROM "catalog_anime" WHERE "id" = 'extra-cat-upd'`);
+    await fx.episodesDb.execute(`DELETE FROM "catalog_episode" WHERE "id" = 'extra-ep-upd'`);
+
+    const resolved = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      updateDivergent: true,
+      reconcilePublicRead: true,
+    });
+    assert.equal(resolved.ok, true, resolved.errors.join(" | "));
+    assert.equal(resolved.entities.catalog_anime.divergentCount, 1);
+    assert.equal(resolved.entities.catalog_anime.updatedCount, 1);
+    assert.equal(resolved.entities.catalog_episode.updatedCount, 0);
+    assert.equal(
+      String(
+        (await fx.catalogDb.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Frieren",
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (07): reconciliação autorizada corrige projeções divergentes", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `UPDATE "public_anime_projection" SET "title" = 'Outdated Proj Title' WHERE "anime_id" = 'anime-1'`,
+    );
+    await fx.publicReadDb.execute(
+      `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('stale-orphan', 'Orphan')`,
+    );
+
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      reconcilePublicRead: true,
+    });
+    assert.equal(run.ok, true, run.errors.join(" | "));
+    assert.equal(run.validation.ok, true);
+    assert.equal(run.publicRead.consistencyBefore?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyBefore?.staleAnimeIds, ["anime-1"]);
+    assert.deepEqual(run.publicRead.consistencyBefore?.orphanAnimeIds, ["stale-orphan"]);
+    assert.equal(run.publicRead.synced, true);
+    assert.equal(run.publicRead.consistencyAfter?.ok, true);
+
+    assert.equal(
+      String(
+        (await fx.publicReadDb.execute(`SELECT "title" FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Frieren",
+    );
+    assert.equal(
+      (await fx.publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection" WHERE "anime_id" = 'stale-orphan'`)).rows[0]?.c,
+      0,
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (08): divergência sem autorização permanece intacta e reprova", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `UPDATE "public_anime_projection" SET "title" = 'Tampered Proj Title' WHERE "anime_id" = 'anime-1'`,
+    );
+
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
       reconcilePublicRead: false,
     });
-    assert.equal(orphanProjRun.ok, false);
-    assert.equal(orphanProjRun.publicRead.consistencyAfter?.ok, false);
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.publicRead.synced, false);
+    assert.equal(run.publicRead.consistencyBefore?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyBefore?.staleAnimeIds, ["anime-1"]);
+    assert.equal(run.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyAfter?.staleAnimeIds, ["anime-1"]);
+    assert.ok(run.validation.blockers.some((b) => b.includes("hikari-public-read")));
+    assert.equal(
+      String(
+        (await fx.publicReadDb.execute(`SELECT "title" FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Tampered Proj Title",
+    );
+  } finally {
+    fx.close();
+  }
+});
 
-    // 6) Falha em qualquer banco produz resultado geral negativo (ok: false)
-    // Se passarmos um cliente nulo para episodes, falha geral
-    const failAnyRun = await runTursoSplitInitialLoad({
-      ...baseOpts,
+test("Correção 1B.2 (09): órfão sem autorização permanece intacto e reprova", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('orphan-proj', 'Orphan')`,
+    );
+
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      reconcilePublicRead: false,
+    });
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.publicRead.synced, false);
+    assert.equal(run.publicRead.consistencyBefore?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyBefore?.orphanAnimeIds, ["orphan-proj"]);
+    assert.equal(run.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyAfter?.orphanAnimeIds, ["orphan-proj"]);
+    assert.ok(run.validation.blockers.some((b) => b.includes("hikari-public-read")));
+    assert.equal(
+      (await fx.publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection" WHERE "anime_id" = 'orphan-proj'`)).rows[0]?.c,
+      1,
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (10): projeção ausente após execução reprova", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `DELETE FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`,
+    );
+
+    // Sem autorização: não insere e reprova
+    const unauthorizedRun = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      reconcilePublicRead: false,
+    });
+    assert.equal(unauthorizedRun.ok, false);
+    assert.equal(unauthorizedRun.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(unauthorizedRun.publicRead.consistencyAfter?.missingAnimeIds, ["anime-1"]);
+    assert.equal(
+      (await fx.publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.c,
+      0,
+    );
+
+    // Mesmo com autorização, se a projeção permanecer ausente após execução, reprova
+    const stubbornClient = wrapClientIgnoringSql(fx.publicReadDb, (sql) =>
+      /INSERT\s+INTO\s+"public_anime_projection"/i.test(sql),
+    );
+    const failedPersistRun = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      publicReadClientOverride: stubbornClient,
+      mode: "execute",
+      reconcilePublicRead: true,
+    });
+    assert.equal(failedPersistRun.ok, false);
+    assert.equal(failedPersistRun.validation.ok, false);
+    assert.equal(failedPersistRun.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(failedPersistRun.publicRead.consistencyAfter?.missingAnimeIds, ["anime-1"]);
+    assert.equal(
+      (await fx.publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.c,
+      0,
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (11): projeção divergente após execução reprova", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `UPDATE "public_anime_projection" SET "title" = 'Still Divergent' WHERE "anime_id" = 'anime-1'`,
+    );
+    const stubbornClient = wrapClientIgnoringSql(fx.publicReadDb, (sql) =>
+      /INSERT\s+INTO\s+"public_anime_projection"/i.test(sql),
+    );
+
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      publicReadClientOverride: stubbornClient,
+      mode: "execute",
+      reconcilePublicRead: true,
+    });
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyAfter?.staleAnimeIds, ["anime-1"]);
+    assert.ok(run.validation.blockers.some((b) => b.includes("staleAnime=1")));
+    assert.equal(
+      String(
+        (await fx.publicReadDb.execute(`SELECT "title" FROM "public_anime_projection" WHERE "anime_id" = 'anime-1'`)).rows[0]?.title,
+      ),
+      "Still Divergent",
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (12): projeção órfã após execução reprova", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    await fx.publicReadDb.execute(
+      `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('orphan-still-there', 'Orphan')`,
+    );
+    const stubbornClient = wrapClientIgnoringSql(fx.publicReadDb, (sql) =>
+      /DELETE\s+FROM\s+"public_anime_projection"/i.test(sql),
+    );
+
+    const run = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      publicReadClientOverride: stubbornClient,
+      mode: "execute",
+      reconcilePublicRead: true,
+    });
+    assert.equal(run.ok, false);
+    assert.equal(run.validation.ok, false);
+    assert.equal(run.publicRead.consistencyAfter?.ok, false);
+    assert.deepEqual(run.publicRead.consistencyAfter?.orphanAnimeIds, [
+      "orphan-still-there",
+    ]);
+    assert.ok(run.validation.blockers.some((b) => b.includes("orphanAnime=1")));
+    assert.equal(
+      (await fx.publicReadDb.execute(`SELECT COUNT(*) AS c FROM "public_anime_projection" WHERE "anime_id" = 'orphan-still-there'`)).rows[0]?.c,
+      1,
+    );
+  } finally {
+    fx.close();
+  }
+});
+
+test("Correção 1B.2 (13): falha em qualquer banco resulta em ok: false", async () => {
+  const fx = await createSeededSplitFixture();
+  try {
+    const nullCat = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      catalogClientOverride: null,
+    });
+    assert.equal(nullCat.ok, false);
+    assert.equal(nullCat.validation.ok, false);
+
+    const nullEp = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
       mode: "execute",
       episodesClientOverride: null,
     });
-    assert.equal(failAnyRun.ok, false);
+    assert.equal(nullEp.ok, false);
+    assert.equal(nullEp.validation.ok, false);
+
+    const nullPub = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      publicReadClientOverride: null,
+    });
+    assert.equal(nullPub.ok, false);
+    assert.equal(nullPub.validation.ok, false);
+
+    const errCat = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      catalogClientOverride: createFailingClient(fx.catalogDb, "catalog offline"),
+    });
+    assert.equal(errCat.ok, false);
+    assert.equal(errCat.validation.ok, false);
+
+    const errEp = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      episodesClientOverride: createFailingClient(fx.episodesDb, "episodes offline"),
+    });
+    assert.equal(errEp.ok, false);
+    assert.equal(errEp.validation.ok, false);
+
+    const errPub = await runTursoSplitInitialLoad({
+      ...fx.baseOpts,
+      mode: "execute",
+      publicReadClientOverride: createFailingClient(
+        fx.publicReadDb,
+        "public read offline",
+      ),
+    });
+    assert.equal(errPub.ok, false);
+    assert.equal(errPub.validation.ok, false);
   } finally {
-    catalogDb.close();
-    episodesDb.close();
-    publicReadDb.close();
+    fx.close();
   }
 });
+
