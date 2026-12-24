@@ -13,8 +13,64 @@ test("a auditoria não depende do DATABASE_URL legado", () => {
   );
   assert.deepEqual(
     DATABASE_AUDIT_TARGETS.map((target) => target.id),
-    ["core2", "admin", "episodes", "social", "comments", "profile", "turso"],
+    ["core2", "admin", "episodes", "social", "comments", "profile", "turso", "turso-catalog-split", "turso-episodes-split", "turso-public-read-split"],
   );
+});
+
+
+test("os três bancos Turso separados são auditados com suas tabelas e secrets exclusivos", () => {
+  const catalog = DATABASE_AUDIT_TARGETS.find((target) => target.id === "turso-catalog-split");
+  const episodes = DATABASE_AUDIT_TARGETS.find((target) => target.id === "turso-episodes-split");
+  const publicRead = DATABASE_AUDIT_TARGETS.find((target) => target.id === "turso-public-read-split");
+
+  assert.deepEqual(catalog.envVars, [
+    "TURSO_CATALOG_PRIMARY_DATABASE_URL",
+    "TURSO_CATALOG_PRIMARY_AUTH_TOKEN",
+  ]);
+  assert.ok(catalog.requiredTables.includes("catalog_anime"));
+  assert.ok(catalog.requiredTables.includes("catalog_anime_fts"));
+  assert.ok(catalog.countTables.includes("catalog_anime"));
+
+  assert.deepEqual(episodes.envVars, [
+    "TURSO_EPISODES_DATABASE_URL",
+    "TURSO_EPISODES_AUTH_TOKEN",
+  ]);
+  assert.deepEqual(episodes.countTables, [
+    "catalog_season",
+    "catalog_episode",
+    "episode_sources",
+    "turso_sync_state",
+  ]);
+
+  assert.deepEqual(publicRead.envVars, [
+    "TURSO_PUBLIC_READ_DATABASE_URL",
+    "TURSO_PUBLIC_READ_AUTH_TOKEN",
+  ]);
+  assert.deepEqual(publicRead.countTables, [
+    "public_anime_projection",
+    "public_episode_projection",
+    "public_anime_alias_projection",
+  ]);
+  assert.equal(catalog.migrationsTable, "_turso_migrations");
+  assert.equal(episodes.migrationsTable, "_turso_migrations");
+  assert.equal(publicRead.migrationsTable, "_turso_migrations");
+});
+
+test("o diagnóstico preserva a separação das fontes HIKARI ADMIN e EPISODE", () => {
+  const admin = DATABASE_AUDIT_TARGETS.find((target) => target.id === "admin");
+  const episodes = DATABASE_AUDIT_TARGETS.find((target) => target.id === "episodes");
+
+  assert.deepEqual(admin.countTables, [
+    "catalog_anime",
+    "catalog_season",
+    "catalog_episode",
+    "episode_sources",
+    "catalog_anime_id_alias",
+    "anime_alias",
+  ]);
+  assert.deepEqual(episodes.countTables, ["catalog_anime", "catalog_episode"]);
+  assert.equal(admin.envVars[0], "HIKARI_ADMIN_DATABASE_URL");
+  assert.equal(episodes.envVars[0], "HIKARI_EPISODE_DATABASE_URL");
 });
 
 test("Social e Comments refletem os nomes reais das migrations", () => {
@@ -65,6 +121,6 @@ test("o relatório usa apenas clientes simulados e cobre os sete destinos", asyn
     logger,
   });
   assert.equal(result.ok, true);
-  assert.equal(result.reports.length, 7);
+  assert.equal(result.reports.length, 10);
   assert.match(calls.join("\n"), /Nenhuma migration, escrita, cópia/);
 });
