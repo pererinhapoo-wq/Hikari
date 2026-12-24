@@ -135,7 +135,7 @@ testCase("workflow runs detailed audit with only the existing isolated database 
     assert.match(workflow, new RegExp(name + ": \\$\\{\\{ secrets\\." + name + " \\}\\}"));
   }
   assert.match(workflow, /node scripts\/audit-turso-split-data\.mjs/);
-  assert.doesNotMatch(workflow, /DATABASE_URL: \\$\\{\\{ secrets\.DATABASE_URL/);
+  assert.doesNotMatch(workflow, /^\s+DATABASE_URL:\s+\$\{\{\s*secrets\.DATABASE_URL\s*\}\}/m);
   assert.doesNotMatch(workflow, /--apply|INSERT INTO|UPDATE public|DELETE FROM/i);
   assert.match(source, /default_transaction_read_only=on/);
   assert.match(source, /assertReadOnlyQuery\(sql\)/);
