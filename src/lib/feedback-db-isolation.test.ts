@@ -50,6 +50,17 @@ test("submit feedback checks the hourly limit and inserts only in Admin", async 
   assert.equal(admin.calls[1].values[0], "user-123");
 });
 
+test("submit feedback fails when Admin does not return the inserted id", async () => {
+  const admin = createSqlMock(() => []);
+
+  await assert.rejects(
+    executeSubmitFeedback(admin.sql, input, null),
+    /Não foi possível confirmar a gravação do feedback no Hikari Admin/,
+  );
+  assert.equal(admin.calls.length, 1);
+  assert.match(admin.calls[0].query, /returning "id"/);
+});
+
 test("submit feedback rejects the sixth hourly submission before inserting", async () => {
   const admin = createSqlMock(() => [{ cnt: 5 }]);
 
