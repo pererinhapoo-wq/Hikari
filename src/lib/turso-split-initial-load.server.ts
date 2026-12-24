@@ -736,7 +736,19 @@ export async function runTursoSplitInitialLoad(
   };
 
   const finish = (): TursoSplitInitialLoadReport => {
-    validation.ok = validation.blockers.length === 0;
+    const publicReadOk =
+      !includePublicRead ||
+      !schemas.publicReadReady ||
+      (publicReadReport.consistencyAfter?.ok === true);
+    const ownerDivergencesOk =
+      updateDivergent ||
+      Object.values(entities).every((e) => e.divergentCount === 0);
+
+    validation.ok =
+      validation.blockers.length === 0 &&
+      publicReadOk &&
+      ownerDivergencesOk;
+
     return {
       ok: validation.ok && errors.length === 0,
       mode,
@@ -1198,6 +1210,12 @@ export async function runTursoSplitInitialLoad(
       rep.divergentCount = diff.divergentCount;
       rep.extraInTargetCount = diff.extraInTargetCount;
       rep.divergenceSamples = diff.divergenceSamples;
+
+      if (diff.divergentCount > 0 && !updateDivergent) {
+        validation.blockers.push(
+          `[${plan.entity}] ${diff.divergentCount} registro(s) divergente(s) encontrado(s) no destino sem updateDivergent habilitado.`,
+        );
+      }
       return { plan, diff };
     });
 
@@ -1296,6 +1314,12 @@ export async function runTursoSplitInitialLoad(
 
       publicReadReport.consistencyAfter =
         await verifyPublicReadProjectionConsistency(projOpts);
+
+      if (!publicReadReport.consistencyAfter.ok) {
+        validation.blockers.push(
+          `Projeções em hikari-public-read inconsistentes após sincronização (missingAnime=${publicReadReport.consistencyAfter.missingAnimeIds.length}, staleAnime=${publicReadReport.consistencyAfter.staleAnimeIds.length}, orphanAnime=${publicReadReport.consistencyAfter.orphanAnimeIds.length}).`,
+        );
+      }
     }
 
     return finish();

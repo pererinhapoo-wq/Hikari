@@ -804,3 +804,97 @@ test("workflow cloudflare.yml inclui os 6 secrets novos, preserva os legados, n�
   assert.equal(/TURSO_SPLIT_MODE\s*[:=]\s*["']?split/i.test(workflow), false);
   assert.equal(/SPLIT_ENABLED\s*[:=]\s*["']?true/i.test(workflow), false);
 });
+
+test("Correção 1B: Validação rigorosa de integridade dos três bancos Turso Split", async () => {
+  resetTursoCatalogReadinessCacheForTests();
+  const catalogDb = await createPureHikariCatalogDb();
+  const episodesDb = await createPureHikariEpisodesDb();
+  const publicReadDb = await createPureHikariPublicReadDb();
+  try {
+    const fake = makeFakeNeonSource();
+    const baseOpts = {
+      neonSql: fake.sql,
+      catalogClientOverride: catalogDb,
+      episodesClientOverride: episodesDb,
+      publicReadClientOverride: publicReadDb,
+      bypassReadinessCache: true,
+    };
+
+    // 5) Três bancos consistentes produzem resultado positivo (ok: true)
+    const successRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+    });
+    assert.equal(successRun.ok, true, successRun.errors.join(" | "));
+    assert.equal(successRun.validation.ok, true);
+    assert.equal(successRun.publicRead.consistencyAfter?.ok, true);
+
+    // 1) Divergência em hikari-catalog bloqueia o resultado (ok: false)
+    await catalogDb.execute({
+      sql: `UPDATE "catalog_anime" SET "title" = 'Divergent Catalog Title' WHERE "id" = 'anime-1'`,
+    });
+    const catDivRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+    });
+    assert.equal(catDivRun.ok, false);
+    assert.ok(catDivRun.validation.blockers.some((b) => b.includes("catalog_anime")));
+
+    // Reverte catalog e testa hikari-episodes
+    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true });
+
+    // 2) Divergência em hikari-episodes bloqueia o resultado (ok: false)
+    await episodesDb.execute({
+      sql: `UPDATE "catalog_episode" SET "title" = 'Divergent Episode Title' WHERE "id" = 'ep-1'`,
+    });
+    const epDivRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+    });
+    assert.equal(epDivRun.ok, false);
+    assert.ok(epDivRun.validation.blockers.some((b) => b.includes("catalog_episode")));
+
+    // Reverte episodes
+    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true });
+
+    // 3) Projeção ausente ou divergente após sincronização reprova integrity.ok (ok: false)
+    await publicReadDb.execute({
+      sql: `UPDATE "public_anime_projection" SET "title" = 'Tampered Proj Title' WHERE "anime_id" = 'anime-1'`,
+    });
+    const projDivRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+    });
+    assert.equal(projDivRun.ok, false);
+    assert.equal(projDivRun.publicRead.consistencyAfter?.ok, false);
+    assert.ok(projDivRun.validation.blockers.some((b) => b.includes("hikari-public-read")));
+
+    // Reverte projeção
+    await runTursoSplitInitialLoad({ ...baseOpts, mode: "execute", updateDivergent: true, reconcilePublicRead: true });
+
+    // 4) Projeção órfã após sincronização reprova integrity.ok (ok: false)
+    await publicReadDb.execute({
+      sql: `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('orphan-proj', 'Orphan')`,
+    });
+    const orphanProjRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+      reconcilePublicRead: false,
+    });
+    assert.equal(orphanProjRun.ok, false);
+    assert.equal(orphanProjRun.publicRead.consistencyAfter?.ok, false);
+
+    // 6) Falha em qualquer banco produz resultado geral negativo (ok: false)
+    // Se passarmos um cliente nulo para episodes, falha geral
+    const failAnyRun = await runTursoSplitInitialLoad({
+      ...baseOpts,
+      mode: "execute",
+      episodesClientOverride: null,
+    });
+    assert.equal(failAnyRun.ok, false);
+  } finally {
+    catalogDb.close();
+    episodesDb.close();
+    publicReadDb.close();
+  }
+});
