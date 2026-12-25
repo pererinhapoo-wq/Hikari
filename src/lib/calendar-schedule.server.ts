@@ -1,6 +1,6 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql, type Sql } from "@/lib/db";
-import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
+import { getCore2Sql } from "@/lib/core2-db";
 import {
   type LoadTursoAnimeMetadataFn,
   type TursoAnimeCalendarMetadata,
@@ -709,7 +709,8 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const useCore2Calendar = !deps?.sql && isCore2FeatureEnabled("calendar");
+    // O calendário pertence ao HIKARI CORE 2. Sem SQL injetado em testes, nunca consultar o CORE legado.
+    const useCore2Calendar = !deps?.sql;
     const sql = useCore2Calendar
       ? null
       : (deps?.sql ?? (await getSql()));
@@ -1161,7 +1162,8 @@ export async function getWeeklyScheduleFromDbAndRedis(
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    const useCore2CalendarWeekly = !deps?.sql && isCore2FeatureEnabled("calendar");
+    // A agenda semanal compartilha a mesma fonte exclusiva do calendário: HIKARI CORE 2.
+    const useCore2CalendarWeekly = !deps?.sql;
     const sql = useCore2CalendarWeekly
       ? null
       : (deps?.sql ?? (await getSql()));
