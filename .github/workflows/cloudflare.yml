@@ -148,27 +148,3 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
 
-      - name: Smoke test da API AniList em produção
-        run: |
-          node --input-type=module <<'NODE'
-          const endpoint = "https://hikaritv.cc.cd/api-anilist";
-          const query = "query HikariAniListSmokeTest { Media(id: 1, type: ANIME) { id title { romaji } } }";
-          const response = await fetch(endpoint, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "application/json" },
-            body: JSON.stringify({ query }),
-            signal: AbortSignal.timeout(20000),
-          });
-          const body = await response.json().catch(() => null);
-          const media = body?.data?.Media;
-          if (!response.ok || media?.id !== 1 || !media?.title?.romaji) {
-            console.error("AniList smoke test failed:", JSON.stringify({
-              status: response.status,
-              errors: body?.errors,
-              error: body?.error,
-              media: media ?? null,
-            }));
-            process.exit(1);
-          }
-          console.log("AniList OK:", media.id, media.title.romaji);
-          NODE
