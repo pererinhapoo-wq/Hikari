@@ -1,0 +1,70 @@
+name: Hikari — Comparação Neon CORE vs bancos destino (READ-ONLY)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-neon-core-catalog-readonly
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Comparar catálogo e integridade sem escrever nos bancos
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Validar presença dos GitHub Secrets sem exibir valores
+        shell: bash
+        env:
+          DATABASE_URL: \${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: \${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: \${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_CORE_2: \${{ secrets.DATABASE_URL_CORE_2 }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in DATABASE_URL HIKARI_ADMIN_DATABASE_URL HIKARI_EPISODE_DATABASE_URL DATABASE_URL_CORE_2; do
+            if [[ -z "\${!name:-}" ]]; then
+              echo "::error::GitHub Secret obrigatório ausente: \${name}"
+              missing=1
+            else
+              echo "::notice::Secret \${name}: configurado"
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            echo "Configure os quatro secrets do Hikari Principal antes de executar a auditoria."
+            exit 1
+          fi
+
+      - name: Executar comparação read-only
+        env:
+          DATABASE_URL: \${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: \${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: \${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_CORE_2: \${{ secrets.DATABASE_URL_CORE_2 }}
+          GITHUB_OUTPUT_FILE: \${{ runner.temp }}/hikari-neon-core-comparison.json
+        run: node scripts/audit-neon-core-catalog.mjs
+
+      - name: Publicar relatório JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-neon-core-catalog-readonly-report
+          path: \${{ runner.temp }}/hikari-neon-core-comparison.json
+          if-no-files-found: warn
+          retention-days: 7
