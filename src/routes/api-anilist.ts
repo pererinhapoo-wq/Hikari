@@ -806,14 +806,19 @@ export async function executeAniListFetch(
 
   try {
     await waitForAniListRequestSlot();
+  } catch (error) {
+    release();
+    throw error;
+  }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort(
-        new Error("Tempo limite de 15 segundos excedido ao consultar o AniList"),
-      );
-    }, TIMEOUT_MS);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort(
+      new Error("Tempo limite de 15 segundos excedido ao consultar o AniList"),
+    );
+  }, TIMEOUT_MS);
 
+  try {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
@@ -856,6 +861,7 @@ export async function executeAniListFetch(
       hasErrors,
     };
   } finally {
+    clearTimeout(timeoutId);
     release();
   }
 }
