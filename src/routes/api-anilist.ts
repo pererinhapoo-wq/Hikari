@@ -804,15 +804,15 @@ export async function executeAniListFetch(
 ): Promise<ProxyResult> {
   const release = await anilistLimiter.acquire(QUEUE_TIMEOUT_MS);
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => {
-    controller.abort(
-      new Error("Tempo limite de 10 segundos excedido ao consultar o AniList"),
-    );
-  }, TIMEOUT_MS);
-
   try {
     await waitForAniListRequestSlot();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort(
+        new Error("Tempo limite de 15 segundos excedido ao consultar o AniList"),
+      );
+    }, TIMEOUT_MS);
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -856,7 +856,6 @@ export async function executeAniListFetch(
       hasErrors,
     };
   } finally {
-    clearTimeout(timeoutId);
     release();
   }
 }
@@ -1016,7 +1015,7 @@ export async function handleProxyRequest(
           errors: [
             {
               message:
-                "Tempo limite de 10 segundos excedido ao consultar o AniList.",
+                "Tempo limite de 15 segundos excedido ao consultar o AniList.",
             },
           ],
           error: "Gateway Timeout (10s)",
