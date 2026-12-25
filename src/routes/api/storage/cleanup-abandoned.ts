@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { resolveApiUser, type ApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
@@ -129,7 +129,7 @@ export async function handlePostCleanupAbandoned(
     console.error("[api/storage/cleanup-abandoned] Erro ao limpar uploads:", err);
     return Response.json(
       { error: "Erro interno ao processar limpeza de uploads." },
-      { status: 500 },
+      { status: err instanceof LegacyCoreDisabledError ? 503 : 500 },
     );
   }
 }
