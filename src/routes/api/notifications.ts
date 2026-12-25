@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   executeGetNotifications,
@@ -178,7 +178,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível carregar as notificações." },
             {
-              status: 500,
+              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
