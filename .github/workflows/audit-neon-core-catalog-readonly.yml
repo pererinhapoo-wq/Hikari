@@ -28,6 +28,9 @@ jobs:
       - name: Instalar dependências
         run: npm ci
 
+      - name: Validar sintaxe do script de auditoria
+        run: node --check scripts/audit-neon-core-catalog.mjs
+
       - name: Validar presença dos GitHub Secrets sem exibir valores
         shell: bash
         env:
