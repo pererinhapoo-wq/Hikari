@@ -10,6 +10,7 @@ import {
   type ActiveUserBan,
   type BanDurationPreset,
   type BanHistoryEntry,
+  type BanTombstone,
   type EnrichedActiveUserBan,
 } from "@/lib/moderation-ban-types";
 import { executeCreateNotification } from "@/lib/notification-create.server";
@@ -108,13 +109,70 @@ function buildBanLogKey(timestampMs: number): string {
   return key.length <= 128 ? key : key.slice(0, 128);
 }
 
-function parseActiveBanJson(rawValue: string): ActiveUserBan | null {
+export type ParsedBanRecord =
+  | { kind: "active"; ban: ActiveUserBan }
+  | { kind: "tombstone"; tombstone: BanTombstone }
+  | { kind: "invalid" };
+
+function buildBanTombstone(params: {
+  ban: ActiveUserBan;
+  status: "revoked" | "expired";
+  endedAt: number;
+  endedBy: string;
+  endedByName: string | null;
+  revokeReason?: string | null;
+}): BanTombstone {
+  const endedAt = Math.floor(params.endedAt);
+  const permanent = isPermanentBan(params.ban);
+  return {
+    status: params.status,
+    tombstone: true,
+    banId: params.ban.banId,
+    userId: params.ban.userId,
+    reason: params.ban.reason,
+    ...(params.revokeReason !== undefined ? { revokeReason: params.revokeReason } : {}),
+    durationPreset: params.ban.durationPreset,
+    durationLabel: params.ban.durationLabel,
+    durationMs: params.ban.durationMs,
+    isPermanent: permanent,
+    bannedAt: params.ban.bannedAt,
+    expiresAt: permanent ? null : params.ban.expiresAt,
+    bannedBy: params.ban.bannedBy,
+    bannedByName: params.ban.bannedByName,
+    endedAt,
+    endedBy: params.endedBy,
+    endedByName: params.endedByName,
+    revokedAt: params.status === "revoked" ? endedAt : null,
+    expiredAt: params.status === "expired" ? endedAt : null,
+    updatedAt: endedAt,
+  };
+}
+
+/**
+ * Interpreta registros armazenados em `comment_ban:*`, suportando:
+ * - Registros ativos legados (sem campo `status` / `tombstone`).
+ * - Registros ativos novos (`status: "active"`).
+ * - Tombstones persistidos (`tombstone: true` ou `status: "revoked" | "expired"`).
+ */
+export function parseBanRecordJson(rawValue: string): ParsedBanRecord {
   try {
-    const parsed = JSON.parse(rawValue) as Partial<ActiveUserBan>;
-    if (!parsed || typeof parsed !== "object") return null;
+    const parsed = JSON.parse(rawValue) as Partial<
+      Omit<ActiveUserBan, "status" | "updatedAt"> &
+        Omit<BanTombstone, "status" | "updatedAt"> & {
+          status?: string;
+          updatedAt?: number;
+        }
+    >;
+    if (!parsed || typeof parsed !== "object") return { kind: "invalid" };
     if (typeof parsed.userId !== "string" || !parsed.userId.trim()) {
-      return null;
+      return { kind: "invalid" };
     }
+
+    const userId = parsed.userId.trim();
+    const isTombstone =
+      parsed.tombstone === true ||
+      parsed.status === "revoked" ||
+      parsed.status === "expired";
 
     const permanent =
       parsed.isPermanent === true ||
@@ -124,8 +182,85 @@ function parseActiveBanJson(rawValue: string): ActiveUserBan | null {
     const hasFiniteExpiry =
       typeof parsed.expiresAt === "number" && Number.isFinite(parsed.expiresAt);
 
+    if (isTombstone) {
+      const tombstoneStatus: "revoked" | "expired" =
+        parsed.status === "expired" ? "expired" : "revoked";
+      const endedAt =
+        typeof parsed.endedAt === "number" && Number.isFinite(parsed.endedAt)
+          ? parsed.endedAt
+          : typeof parsed.revokedAt === "number" && Number.isFinite(parsed.revokedAt)
+            ? parsed.revokedAt
+            : typeof parsed.expiredAt === "number" && Number.isFinite(parsed.expiredAt)
+              ? parsed.expiredAt
+              : typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+                ? parsed.updatedAt
+                : Date.now();
+      const bannedAt =
+        typeof parsed.bannedAt === "number" && Number.isFinite(parsed.bannedAt)
+          ? parsed.bannedAt
+          : endedAt;
+      const expiresAt = permanent ? null : hasFiniteExpiry ? (parsed.expiresAt as number) : null;
+
+      return {
+        kind: "tombstone",
+        tombstone: {
+          status: tombstoneStatus,
+          tombstone: true,
+          banId:
+            typeof parsed.banId === "string" && parsed.banId.trim()
+              ? parsed.banId.trim()
+              : `ban-${userId}`,
+          userId,
+          reason:
+            typeof parsed.reason === "string" && parsed.reason.trim()
+              ? parsed.reason.trim()
+              : "Violação das diretrizes da comunidade.",
+          revokeReason:
+            typeof parsed.revokeReason === "string" ? parsed.revokeReason.trim() : null,
+          durationPreset: permanent
+            ? "permanent"
+            : (parsed.durationPreset as BanDurationPreset) || "custom",
+          durationLabel:
+            typeof parsed.durationLabel === "string" && parsed.durationLabel.trim()
+              ? parsed.durationLabel.trim()
+              : permanent
+                ? "Permanente"
+                : "Temporário",
+          durationMs: permanent
+            ? null
+            : typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs)
+              ? parsed.durationMs
+              : null,
+          isPermanent: permanent,
+          bannedAt,
+          expiresAt,
+          bannedBy:
+            typeof parsed.bannedBy === "string" ? parsed.bannedBy.trim() : "",
+          bannedByName:
+            typeof parsed.bannedByName === "string" ? parsed.bannedByName.trim() : null,
+          endedAt,
+          endedBy:
+            typeof parsed.endedBy === "string" ? parsed.endedBy.trim() : "",
+          endedByName:
+            typeof parsed.endedByName === "string" ? parsed.endedByName.trim() : null,
+          revokedAt:
+            tombstoneStatus === "revoked"
+              ? (typeof parsed.revokedAt === "number" ? parsed.revokedAt : endedAt)
+              : null,
+          expiredAt:
+            tombstoneStatus === "expired"
+              ? (typeof parsed.expiredAt === "number" ? parsed.expiredAt : endedAt)
+              : null,
+          updatedAt:
+            typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+              ? parsed.updatedAt
+              : endedAt,
+        },
+      };
+    }
+
     if (!permanent && !hasFiniteExpiry) {
-      return null;
+      return { kind: "invalid" };
     }
 
     const expiresAt = permanent ? null : (parsed.expiresAt as number);
@@ -135,40 +270,52 @@ function parseActiveBanJson(rawValue: string): ActiveUserBan | null {
         : expiresAt ?? Date.now();
 
     return {
-      banId:
-        typeof parsed.banId === "string" && parsed.banId.trim()
-          ? parsed.banId.trim()
-          : `ban-${parsed.userId.trim()}`,
-      userId: parsed.userId.trim(),
-      reason:
-        typeof parsed.reason === "string" && parsed.reason.trim()
-          ? parsed.reason.trim()
-          : "Violação das diretrizes da comunidade.",
-      durationPreset: permanent
-        ? "permanent"
-        : (parsed.durationPreset as BanDurationPreset) || "custom",
-      durationLabel:
-        typeof parsed.durationLabel === "string" && parsed.durationLabel.trim()
-          ? parsed.durationLabel.trim()
-          : permanent
-            ? "Permanente"
-            : "Temporário",
-      durationMs: permanent
-        ? null
-        : typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs)
-          ? parsed.durationMs
-          : Math.max(0, (expiresAt ?? bannedAt) - bannedAt),
-      isPermanent: permanent,
-      bannedAt,
-      expiresAt,
-      bannedBy:
-        typeof parsed.bannedBy === "string" ? parsed.bannedBy.trim() : "",
-      bannedByName:
-        typeof parsed.bannedByName === "string" ? parsed.bannedByName.trim() : null,
+      kind: "active",
+      ban: {
+        ...(parsed.status === "active" ? { status: "active" as const } : {}),
+        banId:
+          typeof parsed.banId === "string" && parsed.banId.trim()
+            ? parsed.banId.trim()
+            : `ban-${userId}`,
+        userId,
+        reason:
+          typeof parsed.reason === "string" && parsed.reason.trim()
+            ? parsed.reason.trim()
+            : "Violação das diretrizes da comunidade.",
+        durationPreset: permanent
+          ? "permanent"
+          : (parsed.durationPreset as BanDurationPreset) || "custom",
+        durationLabel:
+          typeof parsed.durationLabel === "string" && parsed.durationLabel.trim()
+            ? parsed.durationLabel.trim()
+            : permanent
+              ? "Permanente"
+              : "Temporário",
+        durationMs: permanent
+          ? null
+          : typeof parsed.durationMs === "number" && Number.isFinite(parsed.durationMs)
+            ? parsed.durationMs
+            : Math.max(0, (expiresAt ?? bannedAt) - bannedAt),
+        isPermanent: permanent,
+        bannedAt,
+        expiresAt,
+        bannedBy:
+          typeof parsed.bannedBy === "string" ? parsed.bannedBy.trim() : "",
+        bannedByName:
+          typeof parsed.bannedByName === "string" ? parsed.bannedByName.trim() : null,
+        ...(typeof parsed.updatedAt === "number" && Number.isFinite(parsed.updatedAt)
+          ? { updatedAt: parsed.updatedAt }
+          : {}),
+      },
     };
   } catch {
-    return null;
+    return { kind: "invalid" };
   }
+}
+
+export function parseActiveBanJson(rawValue: string): ActiveUserBan | null {
+  const record = parseBanRecordJson(rawValue);
+  return record.kind === "active" ? record.ban : null;
 }
 
 function parseBanHistoryJson(rawValue: string): BanHistoryEntry | null {
@@ -293,7 +440,7 @@ async function notifyBanEndedIfNoOtherActiveBan(
 
 /**
  * Transiciona atomicamente um banimento temporário expirado:
- * remove a chave somente se o JSON ainda for exatamente o mesmo,
+ * substitui a chave por um tombstone `status: "expired"` somente se o JSON ainda for exatamente o mesmo,
  * grava no histórico e notifica o usuário apenas uma vez.
  */
 async function expireBanRowAtomically(
@@ -311,16 +458,25 @@ async function expireBanRowAtomically(
     return false;
   }
 
-  const deletedRows = await operationsSql
+  const tombstone = buildBanTombstone({
+    ban: parsed,
+    status: "expired",
+    endedAt: nowMs,
+    endedBy: "system",
+    endedByName: "Expiração automática",
+  });
+
+  const updatedRows = await operationsSql
     .query<{ key: string }>(
-      `DELETE FROM "admin_settings"
+      `UPDATE "admin_settings"
+       SET "value" = $3, "updatedAt" = CURRENT_TIMESTAMP
        WHERE "key" = $1 AND "value" = $2
        RETURNING "key";`,
-      [key, rawValue],
+      [key, rawValue, JSON.stringify(tombstone)],
     )
     .catch(() => [] as Array<{ key: string }>);
 
-  if (!deletedRows || deletedRows.length === 0) {
+  if (!updatedRows || updatedRows.length === 0) {
     return false;
   }
 
@@ -352,9 +508,9 @@ async function expireBanRowAtomically(
 
 /**
  * Obtém o banimento ativo de um usuário no banco Hikari OPERATIONS.
- * Se o prazo temporário já tiver expirado, remove o registro vencido atomicamente no OPERATIONS,
+ * Se o prazo temporário já tiver expirado, converte o registro vencido atomicamente em tombstone `expired` no OPERATIONS,
  * notifica o usuário uma única vez no CORE (caso haja conexão CORE e nenhum outro banimento ativo)
- * e retorna null.
+ * e retorna null. Tombstones nunca são retornados como banimento ativo.
  */
 export async function getActiveUserBan(
   sql: Sql | null,
@@ -621,7 +777,7 @@ export async function applyTemporaryUserBan(
 
   const nowMs =
     typeof input.nowMs === "number" && Number.isFinite(input.nowMs)
-      ? input.nowMs
+      ? Math.floor(input.nowMs)
       : Date.now();
   const expiresAt = resolvedDuration.isPermanent
     ? null
@@ -629,6 +785,7 @@ export async function applyTemporaryUserBan(
   const banId = `ban-${nowMs}-${Math.random().toString(36).slice(2, 8)}`;
 
   const banRecord: ActiveUserBan = {
+    status: "active",
     banId,
     userId: target.id,
     reason,
@@ -640,16 +797,54 @@ export async function applyTemporaryUserBan(
     expiresAt,
     bannedBy: input.actorId,
     bannedByName: input.actorName?.trim() || input.actorEmail || "Administrador",
+    updatedAt: nowMs,
   };
 
   const key = buildActiveBanKey(target.id);
-  await operationsSql.query(
+  const upsertedRows = await operationsSql.query<{ key: string }>(
     `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
      VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
      ON CONFLICT ("key") DO UPDATE
-     SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
-    [key, JSON.stringify(banRecord)],
+     SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP
+     WHERE
+       CASE
+         WHEN "admin_settings"."value" ~ '^\\s*\\{' THEN
+           CASE
+             WHEN ("admin_settings"."value"::jsonb)->>'updatedAt' ~ '^[0-9]+(\\.[0-9]+)?$'
+               THEN (("admin_settings"."value"::jsonb)->>'updatedAt')::numeric
+             WHEN ("admin_settings"."value"::jsonb)->>'endedAt' ~ '^[0-9]+(\\.[0-9]+)?$'
+               THEN (("admin_settings"."value"::jsonb)->>'endedAt')::numeric
+             WHEN ("admin_settings"."value"::jsonb)->>'revokedAt' ~ '^[0-9]+(\\.[0-9]+)?$'
+               THEN (("admin_settings"."value"::jsonb)->>'revokedAt')::numeric
+             WHEN ("admin_settings"."value"::jsonb)->>'expiredAt' ~ '^[0-9]+(\\.[0-9]+)?$'
+               THEN (("admin_settings"."value"::jsonb)->>'expiredAt')::numeric
+             WHEN ("admin_settings"."value"::jsonb)->>'bannedAt' ~ '^[0-9]+(\\.[0-9]+)?$'
+               THEN (("admin_settings"."value"::jsonb)->>'bannedAt')::numeric
+             ELSE 0::numeric
+           END
+         ELSE 0::numeric
+       END <= $3::numeric
+       AND CASE
+         WHEN "admin_settings"."value" ~ '^\\s*\\{' THEN
+           NOT (
+             COALESCE(("admin_settings"."value"::jsonb)->>'banId', '') = $4::text
+             AND (
+               COALESCE(("admin_settings"."value"::jsonb)->>'tombstone', 'false') = 'true'
+               OR COALESCE(("admin_settings"."value"::jsonb)->>'status', '') IN ('revoked', 'expired')
+             )
+           )
+         ELSE true
+       END
+     RETURNING "key";`,
+    [key, JSON.stringify(banRecord), nowMs, banId],
   );
+
+  if (!upsertedRows || upsertedRows.length === 0) {
+    throw new ModerationBanError(
+      "Não foi possível aplicar o banimento: já existe um registro mais recente ou encerrado para este usuário.",
+      409,
+    );
+  }
 
   await appendBanHistoryEntry(operationsSql, {
     id: `log-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
@@ -720,7 +915,8 @@ export async function revokeUserBan(
     );
 
     const rawValue = existingRows[0]?.value;
-    const activeBan = rawValue ? parseActiveBanJson(rawValue) : null;
+    const record = rawValue ? parseBanRecordJson(rawValue) : { kind: "invalid" as const };
+    const activeBan = record.kind === "active" ? record.ban : null;
 
     if (!activeBan || !isBanActiveAt(activeBan, nowMs)) {
       if (activeBan && rawValue && !isPermanentBan(activeBan)) {
@@ -732,14 +928,28 @@ export async function revokeUserBan(
       );
     }
 
-    const deletedRows = await operationsSql.query<{ key: string }>(
-      `DELETE FROM "admin_settings"
+    const actorName = input.actorName?.trim() || input.actorEmail || "Administrador";
+    const revokeReason =
+      input.revokeReason?.trim() ||
+      `Banimento encerrado antecipadamente (motivo original: ${activeBan.reason})`;
+    const tombstone = buildBanTombstone({
+      ban: activeBan,
+      status: "revoked",
+      endedAt: nowMs,
+      endedBy: input.actorId,
+      endedByName: actorName,
+      revokeReason,
+    });
+
+    const updatedRows = await operationsSql.query<{ key: string }>(
+      `UPDATE "admin_settings"
+       SET "value" = $3, "updatedAt" = CURRENT_TIMESTAMP
        WHERE "key" = $1 AND "value" = $2
        RETURNING "key";`,
-      [key, rawValue],
+      [key, rawValue, JSON.stringify(tombstone)],
     );
 
-    if (!deletedRows || deletedRows.length === 0) {
+    if (!updatedRows || updatedRows.length === 0) {
       throw new ModerationBanError(
         "Este usuário não possui um banimento ativo.",
         404,

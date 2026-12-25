@@ -485,7 +485,7 @@ describe(`Notificações de Banimento, Liberação e Autoria de Episódios (${db
 
   it("7. Usuário com outro banimento ativo (sobreposição / ban secundário) NÃO recebe notificação de conta liberada", async () => {
     const sql = await getSql();
-    const now = Date.now();
+    const now = Date.now() + 10_000;
 
     // Aplica banimento 1 em userA
     const ban1 = await applyTemporaryUserBan(sql, {

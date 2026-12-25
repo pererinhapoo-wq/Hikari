@@ -12,6 +12,7 @@ import {
   saveSettingsWithInvalidation,
   invalidatePublicSettingsCacheAsync,
 } from "@/lib/settings/settings.server";
+import { OPERATIONS_UNAVAILABLE_MAINTENANCE_MESSAGE } from "@/lib/settings/settings-types";
 import { invalidateCatalogEpisodesCacheAsync } from "@/lib/catalog-episodes.server";
 import { invalidateHomePublicEpisodesCacheAsync } from "@/lib/home-episodes";
 import { invalidateHomeRecentlyAddedCacheAsync } from "@/lib/home-recently-added.server";
@@ -350,15 +351,17 @@ export async function collectMaintenanceDiagnostics(
   });
 
   let maintenanceError: string | undefined;
+  let maintenanceUnavailable = false;
   const settingsPromise = loadMaintenanceSettingsFromOperations(
     operationsSqlOverride ?? undefined,
   ).catch((err) => {
+    maintenanceUnavailable = true;
     maintenanceError =
       err instanceof Error ? err.message : "Falha ao consultar manutenção no OPERATIONS.";
     console.error("[maintenance] Erro ao consultar manutenção no OPERATIONS:", err);
     return {
-      maintenance_mode: false,
-      maintenance_message: "",
+      maintenance_mode: true,
+      maintenance_message: OPERATIONS_UNAVAILABLE_MAINTENANCE_MESSAGE,
       maintenance_allow_admin_bypass: true,
     };
   });
@@ -424,6 +427,7 @@ export async function collectMaintenanceDiagnostics(
       mode: Boolean(settings.maintenance_mode),
       message: settings.maintenance_message || "",
       allowAdminBypass: settings.maintenance_allow_admin_bypass !== false,
+      unavailable: maintenanceUnavailable,
     },
     database: {
       status,

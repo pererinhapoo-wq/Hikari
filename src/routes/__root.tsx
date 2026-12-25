@@ -10,6 +10,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { AuthProvider } from "@/lib/auth/provider";
 import type { AppUser } from "@/lib/auth/use-current-user";
 import { getPublicSettings } from "@/lib/settings/settings.functions";
+import { buildUnavailablePublicSettings } from "@/lib/settings/settings-types";
 import { PublicSettingsProvider } from "@/lib/settings/use-public-settings";
 
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
@@ -69,23 +70,37 @@ export const Route = createRootRoute({
   shouldReload: false,
   loader: async () => {
     let rootSessionFailed = false;
-    const [sessionStateResult, publicSettings] = await Promise.all([
+    let publicSettingsFailed = false;
+    const [sessionStateResult, publicSettingsResult] = await Promise.all([
       fetchRootSessionState().catch(() => {
         rootSessionFailed = true;
         return { sessionUser: null, isSignedOut: false };
       }),
-      getPublicSettings(),
+      getPublicSettings().catch(() => {
+        publicSettingsFailed = true;
+        return buildUnavailablePublicSettings();
+      }),
     ]);
 
     // Fail closed if the server function unexpectedly returns no payload.
-    // Keep the response private so an authenticated page is never shared-cacheable.
+    // Keep the response private so an authenticated or degraded page is never shared-cacheable.
     const sessionState =
       sessionStateResult ?? { sessionUser: null, isSignedOut: false };
     if (!sessionStateResult) rootSessionFailed = true;
 
+    const publicSettings = publicSettingsResult ?? buildUnavailablePublicSettings();
+    if (!publicSettingsResult || publicSettings.maintenance?.unavailable) {
+      publicSettingsFailed = true;
+    }
+
     const { sessionUser, isSignedOut } = sessionState;
     if (typeof window === "undefined") {
-      if (rootSessionFailed || sessionUser !== null || isSignedOut) {
+      if (
+        rootSessionFailed ||
+        publicSettingsFailed ||
+        sessionUser !== null ||
+        isSignedOut
+      ) {
         await markSsrPrivateOnServer();
       } else {
         await markSsrRootAnonymousOnServer();

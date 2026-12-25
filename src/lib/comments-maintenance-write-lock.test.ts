@@ -165,12 +165,32 @@ async function createIsolatedCommentsDatabase(): Promise<{
   };
 }
 
-async function setCoreMaintenanceMode(
-  coreSql: Sql,
+async function createIsolatedOperationsDatabase(): Promise<{
+  opsPg: PGlite;
+  opsSql: Sql;
+}> {
+  const opsPg = new PGlite();
+  await opsPg.exec(
+    fs.readFileSync(
+      path.join(
+        process.cwd(),
+        "migrations",
+        "operations",
+        "0001_admin_settings.sql",
+      ),
+      "utf8",
+    ),
+  );
+  const { sql } = wrapPGliteWithSpy(opsPg);
+  return { opsPg, opsSql: sql };
+}
+
+async function setOperationsMaintenanceMode(
+  opsSql: Sql,
   enabled: boolean,
   message?: string,
 ): Promise<void> {
-  await coreSql.query(
+  await opsSql.query(
     `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
      VALUES ('maintenance_mode', $1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
      ON CONFLICT ("key") DO UPDATE
@@ -178,7 +198,7 @@ async function setCoreMaintenanceMode(
     [JSON.stringify(enabled)],
   );
   if (message !== undefined) {
-    await coreSql.query(
+    await opsSql.query(
       `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
        VALUES ('maintenance_message', $1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT ("key") DO UPDATE
@@ -228,13 +248,14 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   const oldEpisodeId = `cmaint-old-ep-${runTag}`;
 
   let prevAdminIds: string | undefined;
-  let prevMaintenanceRow: { value: string } | null = null;
   let commentsPg: PGlite;
   let commentsSql: Sql;
   let commentQueries: string[];
   let resetCommentQueries: () => void;
   let profilePg: PGlite;
   let profileSql: Sql;
+  let opsPg: PGlite;
+  let opsSql: Sql;
 
   before(async () => {
     const coreSql = await getSql();
@@ -243,11 +264,10 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ? `${prevAdminIds},${adminUserId}`
       : adminUserId;
 
-    const existingMode = await coreSql.query<{ value: string }>(
-      `SELECT "value" FROM "admin_settings" WHERE "key" = 'maintenance_mode' LIMIT 1;`,
-    );
-    prevMaintenanceRow = existingMode[0] ?? null;
-    await setCoreMaintenanceMode(coreSql, false);
+    const isolatedOps = await createIsolatedOperationsDatabase();
+    opsPg = isolatedOps.opsPg;
+    opsSql = isolatedOps.opsSql;
+    await setOperationsMaintenanceMode(opsSql, false);
 
     const isolated = await createIsolatedCommentsDatabase();
     commentsPg = isolated.commentsPg;
@@ -305,7 +325,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       );
     }
 
-    await coreSql.query(
+    await opsSql.query(
       `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
        VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
        ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value";`,
@@ -345,29 +365,12 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   });
 
   afterEach(async () => {
-    const coreSql = await getSql();
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
   });
 
   after(async () => {
     process.env.ADMIN_USER_IDS = prevAdminIds;
     const coreSql = await getSql();
-    if (prevMaintenanceRow) {
-      await coreSql.query(
-        `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
-         VALUES ('maintenance_mode', $1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-         ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value";`,
-        [prevMaintenanceRow.value],
-      );
-    } else {
-      await coreSql.query(
-        `DELETE FROM "admin_settings" WHERE "key" = 'maintenance_mode';`,
-      );
-    }
-    await coreSql.query(
-      `DELETE FROM "admin_settings" WHERE "key" = $1;`,
-      [`comment_ban:${bannedUserId}`],
-    );
     await coreSql.query(
       `DELETE FROM "notification" WHERE "userId" = ANY($1::text[]) OR "actorId" = ANY($1::text[]);`,
       [[userId, otherUserId, adminUserId, bannedUserId, "actor_hinata", "actor_naruto"]],
@@ -387,6 +390,9 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       `DELETE FROM "user" WHERE "id" = ANY($1::text[]);`,
       [[userId, otherUserId, adminUserId, bannedUserId]],
     );
+    if (opsPg) {
+      await opsPg.close();
+    }
     if (commentsPg) {
       await commentsPg.close();
     }
@@ -397,7 +403,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
 
   it("1. Manutenção desligada -> escritas normais em comentários, likes, moderação/denúncias e typing funcionam", async () => {
     const coreSql = await getSql();
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
 
     // 1a. POST comment
     const createRes = await handlePostComments(
@@ -415,6 +421,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -440,6 +447,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -458,6 +466,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -481,6 +490,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -498,6 +508,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -512,8 +523,8 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
 
   it("2. Manutenção ativada -> POST /api/comments retorna 503 e não insere comentário nem notificação", async () => {
     const coreSql = await getSql();
-    await setCoreMaintenanceMode(
-      coreSql,
+    await setOperationsMaintenanceMode(
+      opsSql,
       true,
       "Manutenção programada nos comentários.",
     );
@@ -541,6 +552,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -568,7 +580,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     const targetId = existing[0]!.id;
     const originalContent = existing[0]!.content;
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     const editRes = await handlePostCommentsEdit(
@@ -586,6 +598,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -606,6 +619,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -632,7 +646,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     const { spyCoreSql, coreQueries, resetCoreQueries } =
       wrapCoreSqlWithSpy(coreSql);
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
     resetCoreQueries();
 
@@ -649,6 +663,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
         }),
         {
           getSql: async () => spyCoreSql,
+          getOperationsSql: async () => opsSql,
           getCommentsSql: async () => commentsSql,
           getProfileSql: async () => profileSql,
           evaluateGate: async () => ALLOW_GATE,
@@ -677,7 +692,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     const targetId = existing[0]!.id;
     const originalSpoiler = existing[0]!.isSpoiler;
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     const adminSpoilerRes = await handlePostCommentsModeration(
@@ -695,6 +710,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -714,6 +730,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -736,7 +753,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       [animeId, expiredRoomEp, userId, otherUserId],
     );
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     // 6a. POST /api/comments/typing bloqueado com 503
@@ -751,6 +768,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -766,6 +784,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -806,7 +825,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     assert.equal(remainingExpired.length, 2);
 
     // 6d. Quando manutenção volta para false, limpeza automática volta a ocorrer normalmente
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
     const cleanedView = await getTypingViewForViewer(
       async () => commentsSql,
       {
@@ -832,7 +851,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     `;
     const targetId = existing[0]!.id;
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     for (const action of ["delete", "resolve_reports", "toggle_spoiler"] as const) {
@@ -849,6 +868,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
             email: `${adminUserId}@hikaritv.test`,
           }),
           getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
           getCommentsSql: async () => commentsSql,
         },
       );
@@ -869,6 +889,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
             email: `${adminUserId}@hikaritv.test`,
           }),
           getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
           getCommentsSql: async () => commentsSql,
         },
       );
@@ -898,7 +919,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       [oldAnimeId, oldEpisodeId, userId],
     );
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     // 8a. deleteCommentTreeAndCleanupBlobs bloqueia antes de deletar comentário ou chamar blob del()
@@ -906,7 +927,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     await assert.rejects(
       () =>
         deleteCommentTreeAndCleanupBlobs(commentsSql, targetId, {
-          coreSql,
+          operationsSql: opsSql,
           del: async () => {
             blobDeleteCalled = true;
           },
@@ -923,7 +944,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
           episodeId,
           userId,
           active: true,
-          coreSql,
+          operationsSql: opsSql,
         }),
       (err: unknown) => err instanceof CommentsMaintenanceBlockedError && err.status === 503,
     );
@@ -935,6 +956,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
           canonicalId: animeId,
           oldIds: [oldAnimeId],
           commentsSql,
+          operationsSql: opsSql,
         }),
       (err: unknown) => err instanceof CommentsMaintenanceBlockedError && err.status === 503,
     );
@@ -959,6 +981,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
             seasonNumber: 1,
             number: 1,
             commentsSql,
+            operationsSql: opsSql,
           }),
         (err: unknown) =>
           err instanceof CommentsMaintenanceBlockedError && err.status === 503,
@@ -986,7 +1009,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
 
   it("9. Leituras públicas e listagens administrativas continuam funcionando normalmente durante manutenção", async () => {
     const coreSql = await getSql();
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
 
     const getCommentsRes = await handleGetComments(
       new Request(
@@ -994,6 +1017,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       ),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1023,6 +1047,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       { animeIdFilter: animeId, page: 1, limit: 20 },
       commentsSql,
       profileSql,
+      opsSql,
     );
     assert.ok(adminList.comments.length >= 1);
   });
@@ -1030,20 +1055,20 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   it("10. Fail-closed, transição imediata sem cache obsoleto e preservação de auth/ban/validações", async () => {
     const coreSql = await getSql();
 
-    // 10a. Fail-closed quando consulta ao CORE falha
-    const brokenCoreSql = {
+    // 10a. Fail-closed quando consulta ao OPERATIONS falha
+    const brokenOpsSql = {
       query: async () => {
-        throw new Error("CORE database unreachable");
+        throw new Error("OPERATIONS database unreachable");
       },
     } as unknown as Sql;
 
-    const brokenState = await readCommentsMaintenanceState(brokenCoreSql);
+    const brokenState = await readCommentsMaintenanceState(brokenOpsSql);
     assert.equal(brokenState.blocked, true);
     assert.equal(brokenState.failClosed, true);
-    assert.equal(brokenState.reason, "core_query_failed");
-    assert.equal(await isCommentsWritesBlocked(brokenCoreSql), true);
+    assert.equal(brokenState.reason, "operations_query_failed");
+    assert.equal(await isCommentsWritesBlocked(brokenOpsSql), true);
     await assert.rejects(
-      () => assertCommentsWritesAllowed(brokenCoreSql),
+      () => assertCommentsWritesAllowed(brokenOpsSql),
       (err: unknown) =>
         err instanceof CommentsMaintenanceBlockedError &&
         err.failClosed === true &&
@@ -1051,15 +1076,15 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     );
 
     // 10b. Fail-closed quando valor em admin_settings está corrompido
-    const corruptCoreSql = {
+    const corruptOpsSql = {
       query: async () => [{ key: "maintenance_mode", value: "{corrupted" }],
     } as unknown as Sql;
-    const corruptState = await readCommentsMaintenanceState(corruptCoreSql);
+    const corruptState = await readCommentsMaintenanceState(corruptOpsSql);
     assert.equal(corruptState.blocked, true);
     assert.equal(corruptState.failClosed, true);
     assert.equal(corruptState.reason, "invalid_maintenance_value");
 
-    // 10c. Fail-closed quando CORE falha durante chamada direta a setTypingStatus e deleteCommentTreeAndCleanupBlobs
+    // 10c. Fail-closed quando OPERATIONS falha durante chamada direta a setTypingStatus e deleteCommentTreeAndCleanupBlobs
     resetCommentQueries();
     await assert.rejects(
       () =>
@@ -1068,21 +1093,21 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
           episodeId,
           userId,
           active: true,
-          coreSql: brokenCoreSql,
+          operationsSql: brokenOpsSql,
         }),
       CommentsMaintenanceBlockedError,
     );
     await assert.rejects(
       () =>
         deleteCommentTreeAndCleanupBlobs(commentsSql, "non-existent", {
-          coreSql: brokenCoreSql,
+          operationsSql: brokenOpsSql,
         }),
       CommentsMaintenanceBlockedError,
     );
     assert.equal(hasCommentsWriteQuery(commentQueries), false);
 
     // 10d. Transição imediata sem cache obsoleto (false -> true -> false)
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
     const allowedRes = await handlePostComments(
       new Request("https://hikaritv.cc.cd/api/comments", {
         method: "POST",
@@ -1098,6 +1123,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1105,7 +1131,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     );
     assert.equal(allowedRes.status, 201);
 
-    await setCoreMaintenanceMode(coreSql, true);
+    await setOperationsMaintenanceMode(opsSql, true);
     const blockedImmediatelyRes = await handlePostComments(
       new Request("https://hikaritv.cc.cd/api/comments", {
         method: "POST",
@@ -1121,6 +1147,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1137,6 +1164,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
         resolveUser: async () => null,
@@ -1156,6 +1184,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       {
         assertSameSite: () => {},
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
       },
     );
@@ -1172,6 +1201,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         evaluateGate: async () => ALLOW_GATE,
       },
@@ -1189,6 +1219,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1197,7 +1228,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     assert.equal(invalidRes.status, 400);
 
     // Desativa manutenção -> libera imediatamente
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
     const reEnabledRes = await handlePostComments(
       new Request("https://hikaritv.cc.cd/api/comments", {
         method: "POST",
@@ -1213,6 +1244,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
       }),
       {
         getSql: async () => coreSql,
+        getOperationsSql: async () => opsSql,
         getCommentsSql: async () => commentsSql,
         getProfileSql: async () => profileSql,
         evaluateGate: async () => ALLOW_GATE,
@@ -1222,21 +1254,20 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
   });
 
   it("11. Testes determinísticos rigorosos para CommentsMaintenancePermit e coalescência in-flight", async () => {
-    const coreSql = await getSql();
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
 
     // 1. Permit válido dentro dos 5 segundos
-    const permit1 = await assertCommentsWritesAllowed(coreSql);
+    const permit1 = await assertCommentsWritesAllowed(opsSql);
     assert.ok(isValidCommentsMaintenancePermit(permit1));
 
     // 2 & 3. Permit expirado após 5 segundos (simulado com ajuste em checkedAt e revalidação)
     const expiredPermit = { checkedAt: Date.now() - 6_000 };
     assert.equal(isValidCommentsMaintenancePermit(expiredPermit), false);
 
-    await setCoreMaintenanceMode(coreSql, true);
-    // Como o permit expirou, assertCommentsWritesAllowed força nova consulta ao CORE e lança 503
+    await setOperationsMaintenanceMode(opsSql, true);
+    // Como o permit expirou, assertCommentsWritesAllowed força nova consulta ao OPERATIONS e lança 503
     await assert.rejects(
-      () => assertCommentsWritesAllowed(coreSql, { permit: expiredPermit }),
+      () => assertCommentsWritesAllowed(opsSql, { permit: expiredPermit }),
       CommentsMaintenanceBlockedError,
     );
 
@@ -1244,55 +1275,55 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
     const fakePermit = { checkedAt: Date.now() };
     // Ativa manutenção e passa permit falsificado -> deve falhar e bloquear
     await assert.rejects(
-      () => assertCommentsWritesAllowed(coreSql, { permit: fakePermit }),
+      () => assertCommentsWritesAllowed(opsSql, { permit: fakePermit }),
       CommentsMaintenanceBlockedError,
     );
 
-    await setCoreMaintenanceMode(coreSql, false);
+    await setOperationsMaintenanceMode(opsSql, false);
 
-    // 5 & 6. Duas chamadas simultâneas com a mesma referência 'coreSql' compartilham apenas a consulta in-flight; após conclusão, nova consulta ocorre
+    // 5 & 6. Duas chamadas simultâneas com a mesma referência 'opsSql' compartilham apenas a consulta in-flight; após conclusão, nova consulta ocorre
     let queryCount = 0;
-    const trackedCoreSql = {
+    const trackedOpsSql = {
       query: async (text: string, params?: unknown[]) => {
         queryCount++;
         // Simula latência de rede leve
         await new Promise((r) => setTimeout(r, 20));
-        return coreSql.query(text, params);
+        return opsSql.query(text, params);
       },
     } as unknown as Sql;
 
-    const p1 = assertCommentsWritesAllowed(trackedCoreSql);
-    const p2 = assertCommentsWritesAllowed(trackedCoreSql);
+    const p1 = assertCommentsWritesAllowed(trackedOpsSql);
+    const p2 = assertCommentsWritesAllowed(trackedOpsSql);
     const [resP1, resP2] = await Promise.all([p1, p2]);
     assert.ok(isValidCommentsMaintenancePermit(resP1));
     assert.ok(isValidCommentsMaintenancePermit(resP2));
-    assert.equal(queryCount, 1, "Chamadas simultâneas com a mesma referência coreSql devem compartilhar a consulta in-flight");
+    assert.equal(queryCount, 1, "Chamadas simultâneas com a mesma referência opsSql devem compartilhar a consulta in-flight");
 
-    // Nova chamada após conclusão da anterior dispara nova consulta ao CORE
-    const p3 = await assertCommentsWritesAllowed(trackedCoreSql);
+    // Nova chamada após conclusão da anterior dispara nova consulta ao OPERATIONS
+    const p3 = await assertCommentsWritesAllowed(trackedOpsSql);
     assert.ok(isValidCommentsMaintenancePermit(p3));
-    assert.equal(queryCount, 2, "Nova chamada após término da in-flight deve consultar novamente o CORE");
+    assert.equal(queryCount, 2, "Nova chamada após término da in-flight deve consultar novamente o OPERATIONS");
 
-    // 7. Duas referências 'coreSql' diferentes não compartilham indevidamente o resultado
-    const trackedCoreSqlA = {
-      query: async (text: string, params?: unknown[]) => coreSql.query(text, params),
+    // 7. Duas referências 'opsSql' diferentes não compartilham indevidamente o resultado
+    const trackedOpsSqlA = {
+      query: async (text: string, params?: unknown[]) => opsSql.query(text, params),
     } as unknown as Sql;
-    const trackedCoreSqlB = {
-      query: async (text: string, params?: unknown[]) => coreSql.query(text, params),
+    const trackedOpsSqlB = {
+      query: async (text: string, params?: unknown[]) => opsSql.query(text, params),
     } as unknown as Sql;
 
-    const resA = await assertCommentsWritesAllowed(trackedCoreSqlA);
-    const resB = await assertCommentsWritesAllowed(trackedCoreSqlB);
+    const resA = await assertCommentsWritesAllowed(trackedOpsSqlA);
+    const resB = await assertCommentsWritesAllowed(trackedOpsSqlB);
     assert.ok(isValidCommentsMaintenancePermit(resA));
     assert.ok(isValidCommentsMaintenancePermit(resB));
 
     // 8. Ativação de manutenção entre verificações impede o sub-helper de escrever quando a verificação é refeita
-    await setCoreMaintenanceMode(coreSql, false);
-    const permitFresh = await assertCommentsWritesAllowed(coreSql);
+    await setOperationsMaintenanceMode(opsSql, false);
+    const permitFresh = await assertCommentsWritesAllowed(opsSql);
     assert.ok(isValidCommentsMaintenancePermit(permitFresh));
 
-    // Ativa manutenção no CORE no meio do fluxo
-    await setCoreMaintenanceMode(coreSql, true);
+    // Ativa manutenção no OPERATIONS no meio do fluxo
+    await setOperationsMaintenanceMode(opsSql, true);
     resetCommentQueries();
 
     // Simula expiração do permit (> 5s), forçando revalidação que detecta manutenção ativa e bloqueia
@@ -1304,7 +1335,7 @@ describe("COMMENTS Write Maintenance Lock (Centralized Server Guard)", () => {
           episodeId,
           userId,
           active: true,
-          coreSql,
+          operationsSql: opsSql,
           maintenancePermit: expiredFresh,
         }),
       CommentsMaintenanceBlockedError,

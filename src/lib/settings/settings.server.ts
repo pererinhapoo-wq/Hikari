@@ -20,8 +20,19 @@ import {
   DEFAULT_ADMIN_SETTINGS,
   DEFAULT_PUBLIC_SETTINGS,
   adminSettingsSchema,
+  buildUnavailablePublicSettings,
   toPublicSettings,
 } from "./settings-types";
+
+export class OperationsMaintenanceUnavailableError extends Error {
+  readonly cause?: unknown;
+
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message);
+    this.name = "OperationsMaintenanceUnavailableError";
+    this.cause = options?.cause;
+  }
+}
 
 export interface SettingsDbOverrides {
   coreSqlOverride?: Sql;
@@ -36,9 +47,9 @@ const CORE_SETTING_KEYS = ALL_ADMIN_SETTING_KEYS.filter(
   (k) => !isOperationsMaintenanceKey(k),
 );
 
-let cachedPublicSettings: HikariPublicSettings | null = null;
+let cachedCorePublicSettings: HikariPublicSettings | null = null;
 let lastPublicCacheTime = 0;
-const publicSettingsInFlight = new RequestScopedPromiseCache<HikariPublicSettings>();
+const corePublicSettingsInFlight = new RequestScopedPromiseCache<HikariPublicSettings>();
 let publicSettingsCacheEpoch = 0;
 const PUBLIC_CACHE_TTL_MS = 60 * 1000; // 60s cache
 
@@ -47,9 +58,9 @@ export function invalidatePublicSettingsCache(options?: {
   redisOverride?: RedisEvalClient | null;
 }): void {
   publicSettingsCacheEpoch += 1;
-  cachedPublicSettings = null;
+  cachedCorePublicSettings = null;
   lastPublicCacheTime = 0;
-  publicSettingsInFlight.clear();
+  corePublicSettingsInFlight.clear();
   if (!options?.skipRedis) {
     void invalidateRedisPublicSettings(options?.redisOverride).catch(() => {});
   }
@@ -94,6 +105,78 @@ function parseSettingRows(
   return dbMap;
 }
 
+function parseMaintenanceModeStrict(rawValue: unknown): boolean {
+  if (typeof rawValue === "boolean") {
+    return rawValue;
+  }
+  if (typeof rawValue === "string") {
+    const normalized = rawValue.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+  }
+  throw new OperationsMaintenanceUnavailableError(
+    "Valor inválido para maintenance_mode no OPERATIONS.",
+  );
+}
+
+function parseMaintenanceBypassStrict(rawValue: unknown): boolean {
+  if (rawValue === undefined || rawValue === null) {
+    return DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass;
+  }
+  if (typeof rawValue === "boolean") {
+    return rawValue;
+  }
+  if (typeof rawValue === "string") {
+    const normalized = rawValue.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+  }
+  throw new OperationsMaintenanceUnavailableError(
+    "Valor inválido para maintenance_allow_admin_bypass no OPERATIONS.",
+  );
+}
+
+function extractMaintenanceSettingsFromRows(
+  rows: Array<{ key: string; value: string }>,
+): {
+  maintenance_mode: boolean;
+  maintenance_message: string;
+  maintenance_allow_admin_bypass: boolean;
+} {
+  const dbMap = parseSettingRows(rows, isOperationsMaintenanceKey);
+  const modeRaw = dbMap.get("maintenance_mode");
+  const messageRaw = dbMap.get("maintenance_message");
+  const bypassRaw = dbMap.get("maintenance_allow_admin_bypass");
+
+  return {
+    maintenance_mode:
+      modeRaw === undefined || modeRaw === null
+        ? DEFAULT_ADMIN_SETTINGS.maintenance_mode
+        : parseMaintenanceModeStrict(modeRaw),
+    maintenance_message:
+      typeof messageRaw === "string"
+        ? messageRaw
+        : DEFAULT_ADMIN_SETTINGS.maintenance_message,
+    maintenance_allow_admin_bypass: parseMaintenanceBypassStrict(bypassRaw),
+  };
+}
+
+function neutralizeMaintenanceFields(
+  settings: HikariPublicSettings,
+): HikariPublicSettings {
+  return {
+    ...settings,
+    maintenance: {
+      active: DEFAULT_PUBLIC_SETTINGS.maintenance.active,
+      message: DEFAULT_PUBLIC_SETTINGS.maintenance.message,
+      allow_admin_bypass: DEFAULT_PUBLIC_SETTINGS.maintenance.allow_admin_bypass,
+      unavailable: false,
+      failClosed: false,
+      status: "ok",
+    },
+  };
+}
+
 async function upsertAdminSettingsEntries(
   sql: Sql,
   entries: Array<[string, unknown]>,
@@ -131,30 +214,94 @@ export async function loadMaintenanceSettingsFromOperations(
   maintenance_message: string;
   maintenance_allow_admin_bypass: boolean;
 }> {
-  const operationsSql = operationsSqlOverride ?? (await getOperationsSql());
-  const rows = await operationsSql.query<{ key: string; value: string }>(
-    `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-    [OPERATIONS_SETTING_KEYS],
+  try {
+    const operationsSql = operationsSqlOverride ?? (await getOperationsSql());
+    const rows = await operationsSql.query<{ key: string; value: string }>(
+      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+      [OPERATIONS_SETTING_KEYS],
+    );
+    if (!Array.isArray(rows)) {
+      throw new OperationsMaintenanceUnavailableError(
+        "Resposta inválida ao consultar manutenção no OPERATIONS.",
+      );
+    }
+    return extractMaintenanceSettingsFromRows(rows);
+  } catch (err) {
+    if (err instanceof OperationsMaintenanceUnavailableError) {
+      throw err;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new OperationsMaintenanceUnavailableError(
+      `OPERATIONS indisponível ao consultar manutenção: ${detail}`,
+      { cause: err },
+    );
+  }
+}
+
+async function fetchCoreSettingRowsSafe(
+  coreSqlOverride?: Sql,
+  dbStart = performance.now(),
+): Promise<Array<{ key: string; value: string }>> {
+  try {
+    const coreSql = coreSqlOverride ?? (await getSql());
+    const rows = await coreSql.query<{ key: string; value: string }>(
+      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+      [CORE_SETTING_KEYS],
+    );
+    return Array.isArray(rows) ? rows : [];
+  } catch (err) {
+    console.warn(
+      "[settings.server] CORE indisponível ao consultar chaves não-OPERATIONS; mantendo defaults do CORE e valores reais do OPERATIONS:",
+      err,
+    );
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "neon_query_error",
+      durationMs: performance.now() - dbStart,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return [];
+  }
+}
+
+function mergeCoreRowsWithMaintenance(
+  coreRows: Array<{ key: string; value: string }>,
+  maintenance: {
+    maintenance_mode: boolean;
+    maintenance_message: string;
+    maintenance_allow_admin_bypass: boolean;
+  },
+): HikariAdminSettings {
+  const mergedCore: Record<string, unknown> = {
+    ...DEFAULT_ADMIN_SETTINGS,
+  };
+  const coreMap = parseSettingRows(
+    coreRows,
+    (k) => k in DEFAULT_ADMIN_SETTINGS && !isOperationsMaintenanceKey(k),
   );
-  const dbMap = parseSettingRows(rows ?? [], isOperationsMaintenanceKey);
+  for (const [k, v] of coreMap.entries()) {
+    if (v !== undefined && v !== null) {
+      mergedCore[k] = v;
+    }
+  }
 
-  const modeRaw = dbMap.get("maintenance_mode");
-  const messageRaw = dbMap.get("maintenance_message");
-  const bypassRaw = dbMap.get("maintenance_allow_admin_bypass");
+  const candidate: Record<string, unknown> = {
+    ...mergedCore,
+    ...maintenance,
+  };
 
+  const parseResult = adminSettingsSchema.safeParse(candidate);
+  if (parseResult.success) {
+    return parseResult.data;
+  }
+
+  console.warn(
+    "[settings.server] Schema validation fallback apenas para campos CORE; preservando estado real de manutenção do OPERATIONS:",
+    parseResult.error,
+  );
   return {
-    maintenance_mode:
-      modeRaw === undefined || modeRaw === null
-        ? DEFAULT_ADMIN_SETTINGS.maintenance_mode
-        : Boolean(modeRaw),
-    maintenance_message:
-      typeof messageRaw === "string"
-        ? messageRaw
-        : DEFAULT_ADMIN_SETTINGS.maintenance_message,
-    maintenance_allow_admin_bypass:
-      bypassRaw === undefined || bypassRaw === null
-        ? DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass
-        : bypassRaw !== false,
+    ...DEFAULT_ADMIN_SETTINGS,
+    ...maintenance,
   };
 }
 
@@ -163,26 +310,9 @@ export async function fetchAllSettingsFromDbStrict(
 ): Promise<HikariAdminSettings> {
   const dbStart = performance.now();
 
-  const corePromise = (async () => {
-    const coreSql = options?.coreSqlOverride ?? (await getSql());
-    return coreSql.query<{ key: string; value: string }>(
-      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-      [CORE_SETTING_KEYS],
-    );
-  })();
-
-  const opsPromise = (async () => {
-    const operationsSql =
-      options?.operationsSqlOverride ?? (await getOperationsSql());
-    return operationsSql.query<{ key: string; value: string }>(
-      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-      [OPERATIONS_SETTING_KEYS],
-    );
-  })();
-
   const [coreResult, opsResult] = await Promise.allSettled([
-    corePromise,
-    opsPromise,
+    fetchCoreSettingRowsSafe(options?.coreSqlOverride, dbStart),
+    loadMaintenanceSettingsFromOperations(options?.operationsSqlOverride),
   ]);
 
   if (opsResult.status === "rejected") {
@@ -198,73 +328,25 @@ export async function fetchAllSettingsFromDbStrict(
     throw opsResult.reason;
   }
 
-  let coreRows: Array<{ key: string; value: string }> = [];
-  if (coreResult.status === "fulfilled") {
-    coreRows = coreResult.value ?? [];
-  } else {
-    console.warn(
-      "[settings.server] CORE indisponível ao consultar chaves não-OPERATIONS; mantendo defaults do CORE e valores reais do OPERATIONS:",
-      coreResult.reason,
-    );
-    emitCacheDiagnostic({
-      domain: "public_settings",
-      event: "neon_query_error",
-      durationMs: performance.now() - dbStart,
-      error:
-        coreResult.reason instanceof Error
-          ? coreResult.reason.message
-          : String(coreResult.reason),
-    });
-  }
-
-  const opsRows = opsResult.value ?? [];
+  const coreRows = coreResult.status === "fulfilled" ? coreResult.value : [];
   emitCacheDiagnostic({
     domain: "public_settings",
     event: "neon_query",
-    count: coreRows.length + opsRows.length,
+    count: coreRows.length,
     durationMs: performance.now() - dbStart,
   });
 
-  const merged: Record<string, unknown> = { ...DEFAULT_ADMIN_SETTINGS };
-
-  const coreMap = parseSettingRows(
-    coreRows,
-    (k) => k in DEFAULT_ADMIN_SETTINGS && !isOperationsMaintenanceKey(k),
-  );
-  for (const [k, v] of coreMap.entries()) {
-    if (v !== undefined && v !== null) {
-      merged[k] = v;
-    }
-  }
-
-  const opsMap = parseSettingRows(opsRows, isOperationsMaintenanceKey);
-  for (const [k, v] of opsMap.entries()) {
-    if (v !== undefined && v !== null) {
-      merged[k] = v;
-    }
-  }
-
-  const parseResult = adminSettingsSchema.safeParse(merged);
-  if (parseResult.success) {
-    return parseResult.data;
-  }
-
-  console.warn(
-    "[settings.server] Schema validation fallback na leitura de admin_settings:",
-    parseResult.error,
-  );
-  return DEFAULT_ADMIN_SETTINGS;
+  return mergeCoreRowsWithMaintenance(coreRows, opsResult.value);
 }
 
+/**
+ * Carrega todas as configurações mesclando CORE (com fallback para defaults caso o CORE esteja indisponível)
+ * e OPERATIONS (fail-closed: nunca mascara indisponibilidade do OPERATIONS como maintenance_mode = false).
+ */
 export async function loadAllSettingsFromDb(
   options?: SettingsDbOverrides,
 ): Promise<HikariAdminSettings> {
-  try {
-    return await fetchAllSettingsFromDbStrict(options);
-  } catch (err) {
-    console.warn("[settings.server] Erro ao consultar admin_settings do PostgreSQL:", err);
-    return DEFAULT_ADMIN_SETTINGS;
-  }
+  return fetchAllSettingsFromDbStrict(options);
 }
 
 export async function saveSettingsWithInvalidation(
@@ -322,34 +404,36 @@ export async function saveSettingsToDb(
   return settings;
 }
 
-const publicSettingsRequestCache = new WeakMap<Request, Promise<HikariPublicSettings>>();
+const corePublicSettingsRequestCache = new WeakMap<
+  Request,
+  Promise<HikariPublicSettings>
+>();
 
-export async function loadPublicSettingsFromDb(
+async function loadCorePublicSettingsCached(
   options?: {
     redisOverride?: RedisEvalClient | null;
-  } & SettingsDbOverrides,
+  } & Pick<SettingsDbOverrides, "coreSqlOverride">,
 ): Promise<HikariPublicSettings> {
-  const hasDbOverride = Boolean(
-    options?.coreSqlOverride || options?.operationsSqlOverride,
-  );
-
-  if (hasDbOverride) {
-    try {
-      const all = await fetchAllSettingsFromDbStrict(options);
-      return toPublicSettings(all);
-    } catch (err) {
-      console.warn(
-        "[settings.server] Falha ao montar configurações públicas com override de banco:",
-        err,
-      );
-      return DEFAULT_PUBLIC_SETTINGS;
-    }
+  // Quando coreSqlOverride é fornecido sem redisOverride, consulta diretamente o override do CORE
+  // sem ler/poluir os caches globais L1/L2/request.
+  if (options?.coreSqlOverride && options.redisOverride === undefined) {
+    const coreRows = await fetchCoreSettingRowsSafe(options.coreSqlOverride);
+    return neutralizeMaintenanceFields(
+      toPublicSettings(
+        mergeCoreRowsWithMaintenance(coreRows, {
+          maintenance_mode: DEFAULT_ADMIN_SETTINGS.maintenance_mode,
+          maintenance_message: DEFAULT_ADMIN_SETTINGS.maintenance_message,
+          maintenance_allow_admin_bypass:
+            DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass,
+        }),
+      ),
+    );
   }
 
   const { getCurrentRequestSafe } = await import("@/lib/ssr-cache-headers.server");
   const req = getCurrentRequestSafe();
   if (req && !options?.redisOverride) {
-    const cached = publicSettingsRequestCache.get(req);
+    const cached = corePublicSettingsRequestCache.get(req);
     if (cached) {
       return cached;
     }
@@ -357,16 +441,16 @@ export async function loadPublicSettingsFromDb(
 
   const promise = (async (): Promise<HikariPublicSettings> => {
     const now = Date.now();
-    if (cachedPublicSettings && now - lastPublicCacheTime < PUBLIC_CACHE_TTL_MS) {
+    if (cachedCorePublicSettings && now - lastPublicCacheTime < PUBLIC_CACHE_TTL_MS) {
       emitCacheDiagnostic({
         domain: "public_settings",
         event: "l1_hit",
         status: "l1_hit",
       });
-      return cachedPublicSettings;
+      return cachedCorePublicSettings;
     }
 
-    const existingFlight = publicSettingsInFlight.get("public");
+    const existingFlight = corePublicSettingsInFlight.get("public");
     if (existingFlight) {
       return existingFlight;
     }
@@ -379,8 +463,9 @@ export async function loadPublicSettingsFromDb(
       try {
         const redisRead = await getRedisPublicSettingsWithFence(options?.redisOverride);
         if (redisRead.status === "hit" && redisRead.data) {
+          const coreSnapshot = neutralizeMaintenanceFields(redisRead.data);
           if (requestEpoch === publicSettingsCacheEpoch) {
-            cachedPublicSettings = redisRead.data;
+            cachedCorePublicSettings = coreSnapshot;
             lastPublicCacheTime = Date.now();
           }
           emitCacheDiagnostic({
@@ -389,7 +474,7 @@ export async function loadPublicSettingsFromDb(
             status: "redis_hit",
             durationMs: performance.now() - startedAt,
           });
-          return redisRead.data;
+          return coreSnapshot;
         }
 
         emitCacheDiagnostic({
@@ -399,16 +484,28 @@ export async function loadPublicSettingsFromDb(
         });
 
         const fetchStartedAt = Date.now();
-        const all = await fetchAllSettingsFromDbStrict(options);
-        const publicSettings = toPublicSettings(all);
+        const coreRows = await fetchCoreSettingRowsSafe(
+          options?.coreSqlOverride,
+          startedAt,
+        );
+        const coreSnapshot = neutralizeMaintenanceFields(
+          toPublicSettings(
+            mergeCoreRowsWithMaintenance(coreRows, {
+              maintenance_mode: DEFAULT_ADMIN_SETTINGS.maintenance_mode,
+              maintenance_message: DEFAULT_ADMIN_SETTINGS.maintenance_message,
+              maintenance_allow_admin_bypass:
+                DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass,
+            }),
+          ),
+        );
 
         if (requestEpoch === publicSettingsCacheEpoch) {
-          cachedPublicSettings = publicSettings;
+          cachedCorePublicSettings = coreSnapshot;
           lastPublicCacheTime = Date.now();
           if (redisRead.fence) {
             scheduleRedisBackgroundWrite(
               setRedisPublicSettings(
-                publicSettings,
+                coreSnapshot,
                 redisRead.fence,
                 fetchStartedAt,
                 options?.redisOverride,
@@ -423,9 +520,12 @@ export async function loadPublicSettingsFromDb(
           status: "ok",
           durationMs: performance.now() - startedAt,
         });
-        return publicSettings;
+        return coreSnapshot;
       } catch (err) {
-        console.warn("[settings.server] Falha ao montar configurações públicas:", err);
+        console.warn(
+          "[settings.server] Falha ao carregar configurações CORE; usando defaults CORE:",
+          err,
+        );
         emitCacheDiagnostic({
           domain: "public_settings",
           event: "rebuild_failure",
@@ -434,20 +534,75 @@ export async function loadPublicSettingsFromDb(
         });
         return DEFAULT_PUBLIC_SETTINGS;
       } finally {
-        if (publicSettingsInFlight.get("public") === flightRef) {
-          publicSettingsInFlight.delete("public");
+        if (corePublicSettingsInFlight.get("public") === flightRef) {
+          corePublicSettingsInFlight.delete("public");
         }
       }
     })();
 
     flightRef = currentFlight;
-    publicSettingsInFlight.set("public", currentFlight);
+    corePublicSettingsInFlight.set("public", currentFlight);
     return currentFlight;
   })();
 
   if (req && !options?.redisOverride) {
-    publicSettingsRequestCache.set(req, promise);
+    corePublicSettingsRequestCache.set(req, promise);
   }
 
   return promise;
+}
+
+/**
+ * Carrega configurações públicas combinando:
+ * - Configurações CORE via cache L1 / Redis L2 / request-scoped (com defaults seguros se o CORE cair).
+ * - Estado de manutenção SEMPRE consultado diretamente no OPERATIONS (zero cache L1/L2/request),
+ *   falhando fechado com `unavailable: true, failClosed: true, status: "unavailable", active: true`
+ *   caso o OPERATIONS esteja indisponível ou retorne valor inválido.
+ */
+export async function loadPublicSettingsFromDb(
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+  } & SettingsDbOverrides,
+): Promise<HikariPublicSettings> {
+  const startedAt = performance.now();
+  const [corePublic, maintenanceResult] = await Promise.all([
+    loadCorePublicSettingsCached(options),
+    loadMaintenanceSettingsFromOperations(options?.operationsSqlOverride).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    ),
+  ]);
+
+  if (!maintenanceResult.ok) {
+    console.warn(
+      "[settings.server] OPERATIONS indisponível ao carregar configurações públicas (fail-closed ativo):",
+      maintenanceResult.error instanceof Error
+        ? maintenanceResult.error.message
+        : String(maintenanceResult.error),
+    );
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "rebuild_failure",
+      error:
+        maintenanceResult.error instanceof Error
+          ? maintenanceResult.error.message
+          : String(maintenanceResult.error),
+      durationMs: performance.now() - startedAt,
+    });
+    return buildUnavailablePublicSettings(corePublic);
+  }
+
+  const m = maintenanceResult.value;
+  return {
+    ...corePublic,
+    maintenance: {
+      active: Boolean(m.maintenance_mode),
+      message:
+        m.maintenance_message || DEFAULT_PUBLIC_SETTINGS.maintenance.message,
+      allow_admin_bypass: m.maintenance_allow_admin_bypass !== false,
+      unavailable: false,
+      failClosed: false,
+      status: "ok",
+    },
+  };
 }

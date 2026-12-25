@@ -59,6 +59,9 @@ export interface HikariPublicSettings {
     active: boolean;
     message: string;
     allow_admin_bypass: boolean;
+    unavailable?: boolean;
+    failClosed?: boolean;
+    status?: "ok" | "unavailable";
   };
 }
 
@@ -119,8 +122,45 @@ export const DEFAULT_PUBLIC_SETTINGS: HikariPublicSettings = {
     active: DEFAULT_ADMIN_SETTINGS.maintenance_mode,
     message: DEFAULT_ADMIN_SETTINGS.maintenance_message,
     allow_admin_bypass: DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass,
+    unavailable: false,
+    failClosed: false,
+    status: "ok",
   },
 };
+
+export const OPERATIONS_UNAVAILABLE_MAINTENANCE_MESSAGE =
+  "Não foi possível verificar o estado de manutenção no momento. O acesso público foi temporariamente restrito por segurança; tente novamente em instantes.";
+
+export function buildUnavailablePublicSettings(
+  base?: Partial<HikariPublicSettings> | null,
+  message: string = OPERATIONS_UNAVAILABLE_MAINTENANCE_MESSAGE,
+): HikariPublicSettings {
+  return {
+    site_name: base?.site_name || DEFAULT_PUBLIC_SETTINGS.site_name,
+    site_description:
+      base?.site_description || DEFAULT_PUBLIC_SETTINGS.site_description,
+    site_slogan: base?.site_slogan || DEFAULT_PUBLIC_SETTINGS.site_slogan,
+    site_contact_email:
+      base?.site_contact_email || DEFAULT_PUBLIC_SETTINGS.site_contact_email,
+    site_favicon_url:
+      base?.site_favicon_url || DEFAULT_PUBLIC_SETTINGS.site_favicon_url,
+    default_language:
+      base?.default_language || DEFAULT_PUBLIC_SETTINGS.default_language,
+    preferred_title_language:
+      base?.preferred_title_language ||
+      DEFAULT_PUBLIC_SETTINGS.preferred_title_language,
+    notice: base?.notice ?? DEFAULT_PUBLIC_SETTINGS.notice,
+    modules: base?.modules ?? DEFAULT_PUBLIC_SETTINGS.modules,
+    maintenance: {
+      active: true,
+      message,
+      allow_admin_bypass: true,
+      unavailable: true,
+      failClosed: true,
+      status: "unavailable",
+    },
+  };
+}
 
 export function toPublicSettings(
   all: HikariAdminSettings,
@@ -154,6 +194,9 @@ export function toPublicSettings(
       message:
         all.maintenance_message || DEFAULT_PUBLIC_SETTINGS.maintenance.message,
       allow_admin_bypass: all.maintenance_allow_admin_bypass !== false,
+      unavailable: false,
+      failClosed: false,
+      status: "ok",
     },
   };
 }

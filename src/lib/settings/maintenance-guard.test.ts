@@ -181,4 +181,76 @@ describe("resolveMaintenanceViewMode", () => {
       false,
     );
   });
+
+  it("Cenário 10: indisponibilidade do OPERATIONS (maintenanceUnavailable) falha fechado como 'unavailable' preservando /admin, /login e bypass admin", () => {
+    for (const pathname of ["/", "/anime/1", "/watch/1/1", "/account"]) {
+      assert.equal(
+        resolveMaintenanceViewMode({
+          pathname,
+          maintenanceActive: false,
+          maintenanceUnavailable: true,
+          allowAdminBypass: true,
+          isServerVerifiedAdmin: false,
+          isCheckingAdmin: false,
+        }),
+        "unavailable",
+      );
+      assert.equal(
+        resolveMaintenanceViewMode({
+          pathname,
+          maintenanceActive: true,
+          maintenanceUnavailable: true,
+          allowAdminBypass: true,
+          isServerVerifiedAdmin: false,
+          isCheckingAdmin: false,
+        }),
+        "unavailable",
+      );
+      assert.equal(
+        resolveMaintenanceViewMode({
+          pathname,
+          maintenanceActive: true,
+          maintenanceUnavailable: true,
+          allowAdminBypass: true,
+          isServerVerifiedAdmin: true,
+          isCheckingAdmin: false,
+        }),
+        "allowed",
+      );
+      assert.equal(
+        resolveMaintenanceViewMode({
+          pathname,
+          maintenanceActive: true,
+          maintenanceUnavailable: true,
+          allowAdminBypass: true,
+          isServerVerifiedAdmin: false,
+          isCheckingAdmin: true,
+        }),
+        "checking_admin",
+      );
+    }
+
+    assert.equal(
+      resolveMaintenanceViewMode({
+        pathname: "/login",
+        maintenanceActive: true,
+        maintenanceUnavailable: true,
+        allowAdminBypass: true,
+        isServerVerifiedAdmin: false,
+        isCheckingAdmin: false,
+      }),
+      "login_isolated",
+    );
+    assert.equal(
+      resolveMaintenanceViewMode({
+        pathname: "/admin/maintenance",
+        maintenanceActive: true,
+        maintenanceUnavailable: true,
+        allowAdminBypass: false,
+        isServerVerifiedAdmin: false,
+        isCheckingAdmin: false,
+      }),
+      "admin_route",
+    );
+  });
 });

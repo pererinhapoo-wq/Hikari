@@ -11,10 +11,20 @@ import {
 } from "./operations-db";
 import {
   fetchAllSettingsFromDbStrict,
+  invalidatePublicSettingsCache,
+  loadAllSettingsFromDb,
   loadMaintenanceSettingsFromOperations,
   loadPublicSettingsFromDb,
+  OperationsMaintenanceUnavailableError,
   saveSettingsWithInvalidation,
 } from "./settings/settings.server";
+import { DEFAULT_PUBLIC_SETTINGS } from "./settings/settings-types";
+import {
+  getRedisPublicSettingsWithFence,
+  setRedisPublicSettings,
+  type RedisEvalClient,
+} from "./redis";
+import { runWithStartContext } from "@tanstack/start-storage-context";
 import {
   assertCommentsWritesAllowed,
   CommentsMaintenanceBlockedError,
@@ -25,6 +35,9 @@ import {
   buildActiveBanKey,
   getActiveUserBan,
   listActiveBansMap,
+  ModerationBanError,
+  parseActiveBanJson,
+  parseBanRecordJson,
   revokeUserBan,
 } from "./moderation-bans.server";
 import { executeSetBlueVerified } from "./verified-badge.server";
@@ -460,5 +473,378 @@ describe("Hikari OPERATIONS — separação exclusiva de admin_settings (CORE �
     );
     assert.equal(coreLogs.length, 1);
     assert.equal(opsLogs.length, 0);
+  });
+
+  it("7. Manutenção fail-closed: OPERATIONS disponível + desativada, disponível + ativada, indisponível e CORE indisponível + OPERATIONS disponível", async () => {
+    const failingCoreSql = {
+      query: async () => {
+        throw new Error("CORE quota exceeded");
+      },
+    } as unknown as Sql;
+    const failingOpsSql = {
+      query: async () => {
+        throw new Error("OPERATIONS unreachable");
+      },
+    } as unknown as Sql;
+    const corruptOpsSql = {
+      query: async () => [{ key: "maintenance_mode", value: "{corrupted" }],
+    } as unknown as Sql;
+
+    // 7.1 OPERATIONS disponível e manutenção desativada
+    await opsSql.query(
+      `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
+       VALUES ('maintenance_mode', 'false', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value";`,
+    );
+    const offPub = await loadPublicSettingsFromDb({
+      coreSqlOverride: coreSql,
+      operationsSqlOverride: opsSql,
+    });
+    assert.equal(offPub.maintenance.active, false);
+    assert.equal(offPub.maintenance.unavailable, false);
+    assert.equal(offPub.maintenance.failClosed, false);
+    assert.equal(offPub.maintenance.status, "ok");
+
+    // 7.2 OPERATIONS disponível e manutenção ativada
+    await opsSql.query(
+      `UPDATE "admin_settings" SET "value" = 'true' WHERE "key" = 'maintenance_mode';`,
+    );
+    const onPub = await loadPublicSettingsFromDb({
+      coreSqlOverride: coreSql,
+      operationsSqlOverride: opsSql,
+    });
+    assert.equal(onPub.maintenance.active, true);
+    assert.equal(onPub.maintenance.unavailable, false);
+    assert.equal(onPub.maintenance.failClosed, false);
+    assert.equal(onPub.maintenance.status, "ok");
+
+    // 7.3 OPERATIONS indisponível -> falha fechado (nunca active=false silencioso!)
+    const downPub = await loadPublicSettingsFromDb({
+      coreSqlOverride: coreSql,
+      operationsSqlOverride: failingOpsSql,
+    });
+    assert.equal(downPub.maintenance.active, true);
+    assert.equal(downPub.maintenance.unavailable, true);
+    assert.equal(downPub.maintenance.failClosed, true);
+    assert.equal(downPub.maintenance.status, "unavailable");
+
+    await assert.rejects(
+      () =>
+        loadAllSettingsFromDb({
+          coreSqlOverride: coreSql,
+          operationsSqlOverride: failingOpsSql,
+        }),
+      (err: unknown) =>
+        err instanceof OperationsMaintenanceUnavailableError &&
+        /OPERATIONS unreachable/.test(err.message),
+    );
+
+    // Valor corrompido em maintenance_mode também falha fechado
+    const corruptPub = await loadPublicSettingsFromDb({
+      coreSqlOverride: coreSql,
+      operationsSqlOverride: corruptOpsSql,
+    });
+    assert.equal(corruptPub.maintenance.active, true);
+    assert.equal(corruptPub.maintenance.unavailable, true);
+    assert.equal(corruptPub.maintenance.failClosed, true);
+    assert.equal(corruptPub.maintenance.status, "unavailable");
+
+    // 7.4 CORE indisponível, mas OPERATIONS disponível -> preserva defaults CORE + estado real do OPERATIONS
+    const coreDownPub = await loadPublicSettingsFromDb({
+      coreSqlOverride: failingCoreSql,
+      operationsSqlOverride: opsSql,
+    });
+    assert.equal(coreDownPub.site_name, DEFAULT_PUBLIC_SETTINGS.site_name);
+    assert.equal(coreDownPub.maintenance.active, true);
+    assert.equal(coreDownPub.maintenance.unavailable, false);
+    assert.equal(coreDownPub.maintenance.failClosed, false);
+    assert.equal(coreDownPub.maintenance.status, "ok");
+
+    const coreDownAll = await loadAllSettingsFromDb({
+      coreSqlOverride: failingCoreSql,
+      operationsSqlOverride: opsSql,
+    });
+    assert.equal(coreDownAll.site_name, DEFAULT_PUBLIC_SETTINGS.site_name);
+    assert.equal(coreDownAll.maintenance_mode, true);
+  });
+
+  it("8. Cache L1, Redis e cache por request NÃO ocultam falha de OPERATIONS nem servem manutenção desatualizada", async () => {
+    const store = new Map<string, string>();
+    const mockRedis: RedisEvalClient = {
+      eval: async <TArgs extends unknown[], TData = unknown>(
+        script: string,
+        keys: string[],
+        args: TArgs,
+      ): Promise<TData> => {
+        const strArgs = (args ?? []).map((a) => String(a));
+        if (
+          script.includes('redis.call("GET", KEYS[1])') &&
+          script.includes("out = { v")
+        ) {
+          const v = store.get(keys[0]) ?? null;
+          const out: string[] = [v ? `:${v}` : ""];
+          for (let i = 1; i < keys.length; i += 1) {
+            out.push(`:${store.get(keys[i]) ?? "0"}`);
+          }
+          return out as TData;
+        }
+        if (script.includes("currentGen ~= tostring(ARGV[i + 1])")) {
+          for (let i = 1; i < keys.length; i += 1) {
+            if ((store.get(keys[i]) ?? "0") !== strArgs[i + 1]) {
+              return ["fenced"] as TData;
+            }
+          }
+          store.set(keys[0], strArgs[0]);
+          return ["inserted"] as TData;
+        }
+        if (script.includes('string.match(v, "^v1|(%d+)|")')) {
+          const curGen = store.get(keys[1]) ?? "0";
+          const v = store.get(keys[0]);
+          if (v && new RegExp(`^v1\\|${curGen}\\|`).test(v)) {
+            return ["hit", `:${v}`] as TData;
+          }
+          return ["miss", `:${curGen}`] as TData;
+        }
+        if (script.includes("local curGenInVal, curTsStr = string.match")) {
+          const curGen = store.get(keys[1]) ?? "0";
+          if (curGen !== strArgs[1]) return ["fenced"] as TData;
+          store.set(keys[0], strArgs[0]);
+          return ["inserted"] as TData;
+        }
+        return [store.get(keys[1] ?? "") ?? "0", store.get(keys[0] ?? "") ?? null] as TData;
+      },
+      del: async (...keys: string[]): Promise<number> => {
+        let deleted = 0;
+        for (const key of keys) {
+          if (store.delete(key)) deleted += 1;
+        }
+        return deleted;
+      },
+    };
+
+    invalidatePublicSettingsCache({ skipRedis: true });
+
+    // Aquece Redis L2 e L1 com snapshot desatualizado contendo maintenance.active = false
+    const fence = await getRedisPublicSettingsWithFence(mockRedis);
+    await setRedisPublicSettings(
+      {
+        ...DEFAULT_PUBLIC_SETTINGS,
+        site_name: "Hikari Cache Core",
+        maintenance: {
+          active: false,
+          message: "stale off",
+          allow_admin_bypass: true,
+        },
+      },
+      fence.fence,
+      Date.now(),
+      mockRedis,
+    );
+
+    // OPERATIONS está com manutenção LIGADA -> não pode servir false do L1/Redis!
+    await opsSql.query(
+      `UPDATE "admin_settings" SET "value" = 'true' WHERE "key" = 'maintenance_mode';`,
+    );
+
+    const req = new Request("https://hikaritv.test/");
+    await runWithStartContext(
+      {
+        request: req,
+        contextAfterGlobalMiddlewares: {},
+        executedRequestMiddlewares: new Set(),
+      } as never,
+      async () => {
+        // Primeira leitura (Redis L2 hit para CORE, leitura viva para OPERATIONS)
+        const fromL2 = await loadPublicSettingsFromDb({
+          redisOverride: mockRedis,
+          operationsSqlOverride: opsSql,
+        });
+        assert.equal(fromL2.site_name, "Hikari Cache Core");
+        assert.equal(fromL2.maintenance.active, true);
+        assert.equal(fromL2.maintenance.unavailable, false);
+        assert.equal(fromL2.maintenance.status, "ok");
+
+        // Segunda leitura no mesmo request (sem redisOverride -> usa corePublicSettingsRequestCache + L1)
+        const sameReqWhileOn = await loadPublicSettingsFromDb({
+          operationsSqlOverride: opsSql,
+        });
+        assert.equal(sameReqWhileOn.site_name, "Hikari Cache Core");
+        assert.equal(sameReqWhileOn.maintenance.active, true);
+        assert.equal(sameReqWhileOn.maintenance.status, "ok");
+
+        // Terceira leitura no mesmo request enquanto OPERATIONS cai -> falha fechado (não oculta queda!)
+        const failingOpsSql = {
+          query: async () => {
+            throw new Error("OPERATIONS dropped mid-request");
+          },
+        } as unknown as Sql;
+
+        const duringOutage = await loadPublicSettingsFromDb({
+          operationsSqlOverride: failingOpsSql,
+        });
+        assert.equal(duringOutage.site_name, "Hikari Cache Core");
+        assert.equal(duringOutage.maintenance.active, true);
+        assert.equal(duringOutage.maintenance.unavailable, true);
+        assert.equal(duringOutage.maintenance.failClosed, true);
+        assert.equal(duringOutage.maintenance.status, "unavailable");
+
+        // Quarta leitura no mesmo request após OPERATIONS voltar com manutenção DESLIGADA
+        await opsSql.query(
+          `UPDATE "admin_settings" SET "value" = 'false' WHERE "key" = 'maintenance_mode';`,
+        );
+        const afterRecovery = await loadPublicSettingsFromDb({
+          operationsSqlOverride: opsSql,
+        });
+        assert.equal(afterRecovery.site_name, "Hikari Cache Core");
+        assert.equal(afterRecovery.maintenance.active, false);
+        assert.equal(afterRecovery.maintenance.unavailable, false);
+        assert.equal(afterRecovery.maintenance.status, "ok");
+      },
+    );
+
+    invalidatePublicSettingsCache({ skipRedis: true });
+  });
+
+  it("9. Tombstones de banimento: revogação e expiração persistem tombstones, suportam registros legados e bloqueiam ressurreição concorrente", async () => {
+    const t0 = Date.now() + 100_000;
+    const targetId = "ops-user-1";
+    const banKey = buildActiveBanKey(targetId);
+
+    // 9.1 Registro legado (sem status/tombstone) continua compatível como banimento ativo
+    const legacyActive = {
+      banId: "ban-legacy-active",
+      userId: targetId,
+      reason: "Ban legado",
+      durationPreset: "1h",
+      durationLabel: "1 hora",
+      durationMs: 3_600_000,
+      bannedAt: t0,
+      expiresAt: t0 + 3_600_000,
+      bannedBy: "ops-admin-1",
+      bannedByName: "Admin Ops",
+    };
+    await opsSql.query(
+      `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
+       VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("key") DO UPDATE SET "value" = EXCLUDED."value";`,
+      [banKey, JSON.stringify(legacyActive)],
+    );
+    const loadedLegacy = await getActiveUserBan(coreSql, targetId, t0 + 1000, opsSql);
+    assert.equal(loadedLegacy?.banId, "ban-legacy-active");
+
+    // 9.2 Revogação grava tombstone persistente `status: "revoked"` em vez de DELETE físico
+    const revokeAt = t0 + 5_000;
+    const revoked = await revokeUserBan(
+      coreSql,
+      {
+        targetUserId: targetId,
+        actorId: "ops-admin-1",
+        revokeReason: "Revisão administrativa",
+        nowMs: revokeAt,
+      },
+      profileSql,
+      opsSql,
+    );
+    assert.equal(revoked.ok, true);
+
+    const rawAfterRevoke = await opsSql.query<{ value: string }>(
+      `SELECT "value" FROM "admin_settings" WHERE "key" = $1;`,
+      [banKey],
+    );
+    assert.equal(rawAfterRevoke.length, 1, "Tombstone deve permanecer persistido na chave");
+    const parsedTombstone = parseBanRecordJson(rawAfterRevoke[0]!.value);
+    assert.equal(parsedTombstone.kind, "tombstone");
+    if (parsedTombstone.kind === "tombstone") {
+      assert.equal(parsedTombstone.tombstone.status, "revoked");
+      assert.equal(parsedTombstone.tombstone.tombstone, true);
+      assert.equal(parsedTombstone.tombstone.banId, "ban-legacy-active");
+      assert.equal(parsedTombstone.tombstone.userId, targetId);
+      assert.equal(parsedTombstone.tombstone.endedAt, Math.floor(revokeAt));
+      assert.equal(parsedTombstone.tombstone.revokedAt, Math.floor(revokeAt));
+      assert.equal(parsedTombstone.tombstone.endedBy, "ops-admin-1");
+    }
+    assert.equal(parseActiveBanJson(rawAfterRevoke[0]!.value), null);
+
+    // Tombstone nunca aparece como ban ativo
+    assert.equal(await getActiveUserBan(coreSql, targetId, revokeAt + 1000, opsSql), null);
+    assert.equal((await listActiveBansMap(opsSql, revokeAt + 1000)).has(targetId), false);
+    await assert.rejects(
+      () =>
+        revokeUserBan(
+          coreSql,
+          { targetUserId: targetId, actorId: "ops-admin-1", nowMs: revokeAt + 1000 },
+          profileSql,
+          opsSql,
+        ),
+      (err: unknown) => err instanceof ModerationBanError && err.status === 404,
+    );
+
+    // 9.3 Escrita atrasada (nowMs anterior ao tombstone) NÃO ressuscita ban revogado
+    await assert.rejects(
+      () =>
+        applyTemporaryUserBan(
+          coreSql,
+          {
+            targetUserId: targetId,
+            preset: "24h",
+            reason: "Escrita atrasada stale",
+            actorId: "ops-admin-1",
+            nowMs: t0 + 2_000,
+          },
+          profileSql,
+          opsSql,
+        ),
+      (err: unknown) => err instanceof ModerationBanError && err.status === 409,
+    );
+    const stillTombstone = await opsSql.query<{ value: string }>(
+      `SELECT "value" FROM "admin_settings" WHERE "key" = $1;`,
+      [banKey],
+    );
+    assert.equal(parseBanRecordJson(stillTombstone[0]!.value).kind, "tombstone");
+
+    // 9.4 Novo banimento legítimo posterior (nowMs > endedAt) substitui o tombstone
+    const rebanAt = revokeAt + 10_000;
+    const reban = await applyTemporaryUserBan(
+      coreSql,
+      {
+        targetUserId: targetId,
+        preset: "1h",
+        reason: "Novo banimento válido",
+        actorId: "ops-admin-1",
+        nowMs: rebanAt,
+      },
+      profileSql,
+      opsSql,
+    );
+    assert.equal(reban.status, "active");
+    assert.equal((await getActiveUserBan(coreSql, targetId, rebanAt + 100, opsSql))?.banId, reban.banId);
+
+    // 9.5 Expiração concorrente grava exatamente 1 tombstone `status: "expired"` e 1 notificação deduplicada
+    const expiredAt = rebanAt + 2 * 60 * 60 * 1000;
+    const [e1, e2] = await Promise.all([
+      getActiveUserBan(coreSql, targetId, expiredAt, opsSql),
+      getActiveUserBan(coreSql, targetId, expiredAt, opsSql),
+    ]);
+    assert.equal(e1, null);
+    assert.equal(e2, null);
+
+    const rawAfterExpire = await opsSql.query<{ value: string }>(
+      `SELECT "value" FROM "admin_settings" WHERE "key" = $1;`,
+      [banKey],
+    );
+    assert.equal(rawAfterExpire.length, 1);
+    const parsedExpired = parseBanRecordJson(rawAfterExpire[0]!.value);
+    assert.equal(parsedExpired.kind, "tombstone");
+    if (parsedExpired.kind === "tombstone") {
+      assert.equal(parsedExpired.tombstone.status, "expired");
+      assert.equal(parsedExpired.tombstone.banId, reban.banId);
+      assert.equal(parsedExpired.tombstone.expiredAt, Math.floor(expiredAt));
+    }
+
+    const dedupNotifs = await coreSql.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM "notification" WHERE "userId" = $1 AND "dedupKey" = $2;`,
+      [targetId, `ban_ended:${targetId}:${reban.banId}`],
+    );
+    assert.equal(Number(dedupNotifs[0]?.count ?? "0"), 1);
   });
 });

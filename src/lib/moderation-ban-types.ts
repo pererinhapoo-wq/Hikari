@@ -80,7 +80,10 @@ export const BAN_DURATION_PRESETS: readonly BanPresetOption[] = [
 export const MIN_BAN_DURATION_MS = 60 * 1000; // 1 minuto
 export const MAX_BAN_DURATION_MS = 365 * 24 * 60 * 60 * 1000; // 365 dias
 
+export type BanRecordStatus = "active" | "revoked" | "expired";
+
 export interface ActiveUserBan {
+  status?: "active";
   banId: string;
   userId: string;
   reason: string;
@@ -92,6 +95,30 @@ export interface ActiveUserBan {
   expiresAt: number | null;
   bannedBy: string;
   bannedByName: string | null;
+  updatedAt?: number;
+}
+
+export interface BanTombstone {
+  status: "revoked" | "expired";
+  tombstone: true;
+  banId: string;
+  userId: string;
+  reason: string;
+  revokeReason?: string | null;
+  durationPreset: BanDurationPreset;
+  durationLabel: string;
+  durationMs: number | null;
+  isPermanent?: boolean;
+  bannedAt: number;
+  expiresAt: number | null;
+  bannedBy: string;
+  bannedByName: string | null;
+  endedAt: number;
+  endedBy: string;
+  endedByName: string | null;
+  revokedAt?: number | null;
+  expiredAt?: number | null;
+  updatedAt: number;
 }
 
 export interface EnrichedActiveUserBan extends ActiveUserBan {

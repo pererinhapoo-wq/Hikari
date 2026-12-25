@@ -1663,6 +1663,11 @@ export function Shell() {
   const maintenanceViewMode = resolveMaintenanceViewMode({
     pathname: resolvedPathname,
     maintenanceActive: settings.maintenance.active,
+    maintenanceUnavailable: Boolean(
+      settings.maintenance.unavailable ||
+        settings.maintenance.failClosed ||
+        settings.maintenance.status === "unavailable",
+    ),
     allowAdminBypass: settings.maintenance.allow_admin_bypass,
     isServerVerifiedAdmin,
     isCheckingAdmin,
@@ -1725,7 +1730,8 @@ export function Shell() {
     );
   }
 
-  if (maintenanceViewMode === "blocked") {
+  if (maintenanceViewMode === "blocked" || maintenanceViewMode === "unavailable") {
+    const isUnavailable = maintenanceViewMode === "unavailable";
     return renderNavigationShell(
       <div className="flex min-h-dvh flex-col items-center justify-center bg-[#08070d] px-4 py-12 text-center text-fg selection:bg-purple-600/30 selection:text-white">
         <div className="mx-auto max-w-lg space-y-6 rounded-3xl border border-rose-500/35 bg-gradient-to-b from-rose-950/30 to-[#0e0c17] p-8 shadow-2xl backdrop-blur-xl">
@@ -1735,14 +1741,22 @@ export function Shell() {
 
           <div className="space-y-2">
             <div className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/30 bg-rose-500/10 px-3 py-1 text-xs font-semibold text-rose-300 uppercase tracking-widest">
-              <span>Manutenção Programada</span>
+              <span>
+                {isUnavailable
+                  ? "Verificação Indisponível"
+                  : "Manutenção Programada"}
+              </span>
             </div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
-              {settings.site_name || "Hikari"} em Manutenção
+              {isUnavailable
+                ? `${settings.site_name || "Hikari"} Temporariamente Indisponível`
+                : `${settings.site_name || "Hikari"} em Manutenção`}
             </h1>
             <p className="text-sm text-[var(--color-muted)] leading-relaxed">
               {settings.maintenance.message ||
-                "O Hikari está passando por manutenções preventivas e atualizações no momento. Retornaremos em breve!"}
+                (isUnavailable
+                  ? "Não foi possível verificar o estado de manutenção no momento. O acesso público foi temporariamente restrito por segurança; tente novamente em instantes."
+                  : "O Hikari está passando por manutenções preventivas e atualizações no momento. Retornaremos em breve!")}
             </p>
           </div>
         </div>

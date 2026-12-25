@@ -3,11 +3,13 @@ export type MaintenanceViewMode =
   | "login_isolated"
   | "checking_admin"
   | "blocked"
+  | "unavailable"
   | "allowed";
 
 export interface ResolveMaintenanceViewInput {
   pathname: string;
   maintenanceActive: boolean;
+  maintenanceUnavailable?: boolean;
   allowAdminBypass: boolean;
   isServerVerifiedAdmin: boolean;
   isCheckingAdmin: boolean;
@@ -26,7 +28,9 @@ export function isMaintenanceAdminRoute(pathname: string): boolean {
  *
  * Regras de segurança:
  * - Rotas `/admin/*` sempre seguem para o AdminGuard (que exige sessão admin verificada no servidor).
- * - A rota `/login` permanece acessível durante a manutenção para permitir autenticação.
+ * - A rota `/login` permanece acessível durante a manutenção ou indisponibilidade para permitir autenticação.
+ * - Falha ao ler OPERATIONS (`maintenanceUnavailable === true`) falha fechado: visitantes e usuários comuns
+ *   veem o modo `"unavailable"` em vez de `"allowed"`.
  * - Visitantes não autenticados e usuários comuns autenticados veem a tela de manutenção quando ativa.
  * - Somente contas verificadas no servidor (`isServerVerifiedAdmin === true`) recebem bypass.
  */
@@ -37,7 +41,8 @@ export function resolveMaintenanceViewMode(
     return "admin_route";
   }
 
-  if (!input.maintenanceActive) {
+  const isUnavailable = Boolean(input.maintenanceUnavailable);
+  if (!input.maintenanceActive && !isUnavailable) {
     return "allowed";
   }
 
@@ -53,6 +58,10 @@ export function resolveMaintenanceViewMode(
 
   if (input.isCheckingAdmin) {
     return "checking_admin";
+  }
+
+  if (isUnavailable) {
+    return "unavailable";
   }
 
   return "blocked";

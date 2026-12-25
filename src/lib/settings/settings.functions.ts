@@ -3,7 +3,7 @@ import { adminMiddleware } from "@/lib/auth/middleware";
 import {
   type HikariAdminSettings,
   type HikariPublicSettings,
-  DEFAULT_PUBLIC_SETTINGS,
+  buildUnavailablePublicSettings,
   updateAdminSettingsSchema,
 } from "./settings-types";
 
@@ -18,8 +18,8 @@ export const getPublicSettings = createServerFn({
     const { loadPublicSettingsFromDb } = await import("./settings.server");
     return await loadPublicSettingsFromDb();
   } catch (err) {
-    console.warn("[settings.functions] Falha segura ao carregar public settings:", err);
-    return DEFAULT_PUBLIC_SETTINGS;
+    console.warn("[settings.functions] Falha segura (fail-closed) ao carregar public settings:", err);
+    return buildUnavailablePublicSettings();
   }
 });
 
