@@ -35,58 +35,6 @@ export interface TursoCatalogConfigStatus {
   hostHash?: string;
 }
 
-type TursoCatalogTargetDescriptor = {
-  id: "legacy" | "primary" | "episodes" | "public_read";
-  label: string;
-  urlEnvKey:
-    | "TURSO_CATALOG_DATABASE_URL"
-    | "TURSO_CATALOG_PRIMARY_DATABASE_URL"
-    | "TURSO_EPISODES_DATABASE_URL"
-    | "TURSO_PUBLIC_READ_DATABASE_URL";
-  tokenEnvKey:
-    | "TURSO_CATALOG_AUTH_TOKEN"
-    | "TURSO_CATALOG_PRIMARY_AUTH_TOKEN"
-    | "TURSO_EPISODES_AUTH_TOKEN"
-    | "TURSO_PUBLIC_READ_AUTH_TOKEN";
-  storeKey:
-    | "__hikariTursoCatalogClientEntry__"
-    | "__hikariTursoCatalogPrimaryClientEntry__"
-    | "__hikariTursoEpisodesClientEntry__"
-    | "__hikariTursoPublicReadClientEntry__";
-};
-
-const LEGACY_CATALOG_TARGET: TursoCatalogTargetDescriptor = {
-  id: "legacy",
-  label: "Turso catalog",
-  urlEnvKey: "TURSO_CATALOG_DATABASE_URL",
-  tokenEnvKey: "TURSO_CATALOG_AUTH_TOKEN",
-  storeKey: "__hikariTursoCatalogClientEntry__",
-};
-
-const PRIMARY_CATALOG_TARGET: TursoCatalogTargetDescriptor = {
-  id: "primary",
-  label: "Turso hikari-catalog primary",
-  urlEnvKey: "TURSO_CATALOG_PRIMARY_DATABASE_URL",
-  tokenEnvKey: "TURSO_CATALOG_PRIMARY_AUTH_TOKEN",
-  storeKey: "__hikariTursoCatalogPrimaryClientEntry__",
-};
-
-const EPISODES_TARGET: TursoCatalogTargetDescriptor = {
-  id: "episodes",
-  label: "Turso hikari-episodes",
-  urlEnvKey: "TURSO_EPISODES_DATABASE_URL",
-  tokenEnvKey: "TURSO_EPISODES_AUTH_TOKEN",
-  storeKey: "__hikariTursoEpisodesClientEntry__",
-};
-
-const PUBLIC_READ_TARGET: TursoCatalogTargetDescriptor = {
-  id: "public_read",
-  label: "Turso hikari-public-read",
-  urlEnvKey: "TURSO_PUBLIC_READ_DATABASE_URL",
-  tokenEnvKey: "TURSO_PUBLIC_READ_AUTH_TOKEN",
-  storeKey: "__hikariTursoPublicReadClientEntry__",
-};
-
 export function sanitizeTursoCatalogErrorMessage(
   err: unknown,
   secrets?: { url?: string; authToken?: string },
@@ -105,50 +53,14 @@ export function sanitizeTursoCatalogErrorMessage(
     typeof process !== "undefined"
       ? process.env.TURSO_CATALOG_AUTH_TOKEN?.trim()
       : undefined;
-  const primaryEnvUrl =
-    typeof process !== "undefined"
-      ? process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL?.trim()
-      : undefined;
-  const primaryEnvToken =
-    typeof process !== "undefined"
-      ? process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN?.trim()
-      : undefined;
-  const episodesEnvUrl =
-    typeof process !== "undefined"
-      ? process.env.TURSO_EPISODES_DATABASE_URL?.trim()
-      : undefined;
-  const episodesEnvToken =
-    typeof process !== "undefined"
-      ? process.env.TURSO_EPISODES_AUTH_TOKEN?.trim()
-      : undefined;
-  const publicReadEnvUrl =
-    typeof process !== "undefined"
-      ? process.env.TURSO_PUBLIC_READ_DATABASE_URL?.trim()
-      : undefined;
-  const publicReadEnvToken =
-    typeof process !== "undefined"
-      ? process.env.TURSO_PUBLIC_READ_AUTH_TOKEN?.trim()
-      : undefined;
 
-  for (const token of [
-    secrets?.authToken?.trim(),
-    envToken,
-    primaryEnvToken,
-    episodesEnvToken,
-    publicReadEnvToken,
-  ]) {
+  for (const token of [secrets?.authToken?.trim(), envToken]) {
     if (token) {
       msg = msg.split(token).join("[REDACTED]");
     }
   }
 
-  for (const rawUrl of [
-    secrets?.url?.trim(),
-    envUrl,
-    primaryEnvUrl,
-    episodesEnvUrl,
-    publicReadEnvUrl,
-  ]) {
+  for (const rawUrl of [secrets?.url?.trim(), envUrl]) {
     if (!rawUrl) continue;
     msg = msg.split(rawUrl).join("[REDACTED]");
     try {
@@ -202,8 +114,14 @@ export function sanitizeTursoCatalogErrorMessage(
   };
 }
 
-function readTursoConfigForTarget(
-  target: TursoCatalogTargetDescriptor,
+/**
+ * Lê exclusivamente as credenciais do banco Turso dedicado ao catálogo ("hikari-catalog"):
+ * - TURSO_CATALOG_DATABASE_URL
+ * - TURSO_CATALOG_AUTH_TOKEN
+ *
+ * Nunca realiza fallback silencioso para credenciais de outro banco Turso.
+ */
+export function readTursoCatalogConfig(
   envOverride?: TursoCatalogEnvInput,
 ): TursoCatalogConfigResult {
   if (typeof window !== "undefined" && !envOverride) {
@@ -212,12 +130,12 @@ function readTursoConfigForTarget(
 
   const env = envOverride ?? (typeof process !== "undefined" ? process.env : {});
   const rawUrl =
-    typeof env[target.urlEnvKey] === "string"
-      ? env[target.urlEnvKey]!.trim()
+    typeof env.TURSO_CATALOG_DATABASE_URL === "string"
+      ? env.TURSO_CATALOG_DATABASE_URL.trim()
       : "";
   const rawToken =
-    typeof env[target.tokenEnvKey] === "string"
-      ? env[target.tokenEnvKey]!.trim()
+    typeof env.TURSO_CATALOG_AUTH_TOKEN === "string"
+      ? env.TURSO_CATALOG_AUTH_TOKEN.trim()
       : "";
 
   if (!rawUrl && !rawToken) {
@@ -261,118 +179,22 @@ function readTursoConfigForTarget(
   };
 }
 
-/**
- * Lê exclusivamente as credenciais do banco Turso legado compartilhado:
- * - TURSO_CATALOG_DATABASE_URL
- * - TURSO_CATALOG_AUTH_TOKEN
- *
- * Mantido apenas para operações ainda não migradas (ex.: episódios/temporadas/fontes).
- * Nunca realiza fallback silencioso para credenciais de outro banco Turso.
- */
-export function readTursoCatalogConfig(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigResult {
-  return readTursoConfigForTarget(LEGACY_CATALOG_TARGET, envOverride);
-}
-
-/**
- * Lê exclusivamente as credenciais do novo banco Turso split "hikari-catalog":
- * - TURSO_CATALOG_PRIMARY_DATABASE_URL
- * - TURSO_CATALOG_PRIMARY_AUTH_TOKEN
- *
- * Nunca realiza fallback para o Turso antigo ou para o banco legado de autenticação/usuários.
- */
-export function readTursoCatalogPrimaryConfig(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigResult {
-  return readTursoConfigForTarget(PRIMARY_CATALOG_TARGET, envOverride);
-}
-
-/**
- * Lê exclusivamente as credenciais do novo banco Turso split "hikari-episodes":
- * - TURSO_EPISODES_DATABASE_URL
- * - TURSO_EPISODES_AUTH_TOKEN
- *
- * Nunca realiza fallback para o Turso antigo ou para "hikari-catalog".
- */
-export function readTursoEpisodesConfig(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigResult {
-  return readTursoConfigForTarget(EPISODES_TARGET, envOverride);
-}
-
-/**
- * Lê exclusivamente as credenciais do novo banco Turso split "hikari-public-read":
- * - TURSO_PUBLIC_READ_DATABASE_URL
- * - TURSO_PUBLIC_READ_AUTH_TOKEN
- *
- * Nunca realiza fallback para o Turso antigo, "hikari-catalog" ou "hikari-episodes".
- */
-export function readTursoPublicReadConfig(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigResult {
-  return readTursoConfigForTarget(PUBLIC_READ_TARGET, envOverride);
-}
-
 export function isTursoCatalogConfigured(
   envOverride?: TursoCatalogEnvInput,
 ): boolean {
   return readTursoCatalogConfig(envOverride).configured;
 }
 
-export function isTursoCatalogPrimaryConfigured(
-  envOverride?: TursoCatalogEnvInput,
-): boolean {
-  return readTursoCatalogPrimaryConfig(envOverride).configured;
-}
-
-export function isTursoEpisodesConfigured(
-  envOverride?: TursoCatalogEnvInput,
-): boolean {
-  return readTursoEpisodesConfig(envOverride).configured;
-}
-
-export function isTursoPublicReadConfigured(
-  envOverride?: TursoCatalogEnvInput,
-): boolean {
-  return readTursoPublicReadConfig(envOverride).configured;
-}
-
-function getConfigStatusForTarget(
-  target: TursoCatalogTargetDescriptor,
+export function getTursoCatalogConfigStatus(
   envOverride?: TursoCatalogEnvInput,
 ): TursoCatalogConfigStatus {
-  const cfg = readTursoConfigForTarget(target, envOverride);
+  const cfg = readTursoCatalogConfig(envOverride);
   return {
     configured: cfg.configured,
     reason: cfg.reason,
     ...(cfg.protocol ? { protocol: cfg.protocol } : {}),
     ...(cfg.hostHash ? { hostHash: cfg.hostHash } : {}),
   };
-}
-
-export function getTursoCatalogConfigStatus(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigStatus {
-  return getConfigStatusForTarget(LEGACY_CATALOG_TARGET, envOverride);
-}
-
-export function getTursoCatalogPrimaryConfigStatus(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigStatus {
-  return getConfigStatusForTarget(PRIMARY_CATALOG_TARGET, envOverride);
-}
-
-export function getTursoEpisodesConfigStatus(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigStatus {
-  return getConfigStatusForTarget(EPISODES_TARGET, envOverride);
-}
-
-export function getTursoPublicReadConfigStatus(
-  envOverride?: TursoCatalogEnvInput,
-): TursoCatalogConfigStatus {
-  return getConfigStatusForTarget(PUBLIC_READ_TARGET, envOverride);
 }
 
 export function resolveTursoCatalogTimeoutMs(
@@ -417,20 +239,17 @@ type GlobalTursoCatalogClientEntry = {
   client: Client;
 };
 
-type GlobalTursoCatalogStore = {
+function getGlobalTursoCatalogStore(): {
   __hikariTursoCatalogClientEntry__?: GlobalTursoCatalogClientEntry;
-  __hikariTursoCatalogPrimaryClientEntry__?: GlobalTursoCatalogClientEntry;
-  __hikariTursoEpisodesClientEntry__?: GlobalTursoCatalogClientEntry;
-  __hikariTursoPublicReadClientEntry__?: GlobalTursoCatalogClientEntry;
-};
-
-function getGlobalTursoCatalogStore(): GlobalTursoCatalogStore {
-  return globalThis as unknown as GlobalTursoCatalogStore;
+} {
+  return globalThis as unknown as {
+    __hikariTursoCatalogClientEntry__?: GlobalTursoCatalogClientEntry;
+  };
 }
 
-function resetClientForTarget(target: TursoCatalogTargetDescriptor): void {
+export function resetTursoCatalogClientForTests(): void {
   const store = getGlobalTursoCatalogStore();
-  const entry = store[target.storeKey];
+  const entry = store.__hikariTursoCatalogClientEntry__;
   if (entry?.client && typeof entry.client.close === "function") {
     try {
       entry.client.close();
@@ -438,36 +257,17 @@ function resetClientForTarget(target: TursoCatalogTargetDescriptor): void {
       // ignore close errors in tests
     }
   }
-  delete store[target.storeKey];
+  delete store.__hikariTursoCatalogClientEntry__;
 }
 
-export function resetTursoCatalogClientForTests(): void {
-  resetClientForTarget(LEGACY_CATALOG_TARGET);
-}
-
-export function resetTursoCatalogPrimaryClientForTests(): void {
-  resetClientForTarget(PRIMARY_CATALOG_TARGET);
-}
-
-export function resetTursoEpisodesClientForTests(): void {
-  resetClientForTarget(EPISODES_TARGET);
-}
-
-export function resetTursoPublicReadClientForTests(): void {
-  resetClientForTarget(PUBLIC_READ_TARGET);
-}
-
-function getClientForTarget(
-  target: TursoCatalogTargetDescriptor,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-  },
-): Client | null {
+export function getTursoCatalogClient(options?: {
+  envOverride?: TursoCatalogEnvInput;
+  clientOverride?: Client | null;
+}): Client | null {
   if (options?.clientOverride !== undefined) {
     return options.clientOverride;
   }
-  const cfg = readTursoConfigForTarget(target, options?.envOverride);
+  const cfg = readTursoCatalogConfig(options?.envOverride);
   if (!cfg.configured || !cfg.url || !cfg.authToken) {
     return null;
   }
@@ -478,9 +278,12 @@ function getClientForTarget(
 
   const fingerprint = `${normalizedUrl}::${cfg.hostHash ?? ""}`;
   const store = getGlobalTursoCatalogStore();
-  const existing = store[target.storeKey];
-  if (!options?.envOverride && existing && existing.fingerprint === fingerprint) {
-    return existing.client;
+  if (
+    !options?.envOverride &&
+    store.__hikariTursoCatalogClientEntry__ &&
+    store.__hikariTursoCatalogClientEntry__.fingerprint === fingerprint
+  ) {
+    return store.__hikariTursoCatalogClientEntry__.client;
   }
 
   const client = createClient({
@@ -489,69 +292,9 @@ function getClientForTarget(
   });
 
   if (!options?.envOverride) {
-    store[target.storeKey] = { fingerprint, client };
+    store.__hikariTursoCatalogClientEntry__ = { fingerprint, client };
   }
 
-  return client;
-}
-
-export function getTursoCatalogClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client | null {
-  return getClientForTarget(LEGACY_CATALOG_TARGET, options);
-}
-
-export function getTursoCatalogPrimaryClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client | null {
-  return getClientForTarget(PRIMARY_CATALOG_TARGET, options);
-}
-
-export function getTursoEpisodesClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client | null {
-  return getClientForTarget(EPISODES_TARGET, options);
-}
-
-export function getTursoPublicReadClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client | null {
-  return getClientForTarget(PUBLIC_READ_TARGET, options);
-}
-
-function requireClientForTarget(
-  target: TursoCatalogTargetDescriptor,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-  },
-): Client {
-  if (options?.clientOverride) {
-    return options.clientOverride;
-  }
-  const cfg = readTursoConfigForTarget(target, options?.envOverride);
-  if (!cfg.configured) {
-    throw new TursoError(
-      `${target.label} client is not configured (${cfg.reason})`,
-      {
-        code: "CONFIG_ERROR",
-        reason: cfg.reason,
-        statusCode: 503,
-      },
-    );
-  }
-  const client = getClientForTarget(target, options);
-  if (!client) {
-    throw new TursoError(`Failed to initialize ${target.label} client`, {
-      code: "CONFIG_ERROR",
-      reason: cfg.reason,
-      statusCode: 503,
-    });
-  }
   return client;
 }
 
@@ -559,28 +302,29 @@ export function requireTursoCatalogClient(options?: {
   envOverride?: TursoCatalogEnvInput;
   clientOverride?: Client | null;
 }): Client {
-  return requireClientForTarget(LEGACY_CATALOG_TARGET, options);
-}
-
-export function requireTursoCatalogPrimaryClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client {
-  return requireClientForTarget(PRIMARY_CATALOG_TARGET, options);
-}
-
-export function requireTursoEpisodesClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client {
-  return requireClientForTarget(EPISODES_TARGET, options);
-}
-
-export function requireTursoPublicReadClient(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-}): Client {
-  return requireClientForTarget(PUBLIC_READ_TARGET, options);
+  if (options?.clientOverride) {
+    return options.clientOverride;
+  }
+  const cfg = readTursoCatalogConfig(options?.envOverride);
+  if (!cfg.configured) {
+    throw new TursoError(
+      `Turso catalog client is not configured (${cfg.reason})`,
+      {
+        code: "CONFIG_ERROR",
+        reason: cfg.reason,
+        statusCode: 503,
+      },
+    );
+  }
+  const client = getTursoCatalogClient(options);
+  if (!client) {
+    throw new TursoError("Failed to initialize Turso catalog client", {
+      code: "CONFIG_ERROR",
+      reason: cfg.reason,
+      statusCode: 503,
+    });
+  }
+  return client;
 }
 
 function isUnauthorizedError(
@@ -605,7 +349,6 @@ function isUnauthorizedError(
 async function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
-  label = "Turso catalog",
 ): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -615,7 +358,7 @@ async function withTimeout<T>(
         timer = setTimeout(() => {
           reject(
             new TursoError(
-              `${label} operation timed out after ${timeoutMs}ms`,
+              `Turso catalog operation timed out after ${timeoutMs}ms`,
               {
                 code: "timeout",
                 statusCode: 504,
@@ -632,8 +375,7 @@ async function withTimeout<T>(
   }
 }
 
-async function executeQueryForTarget(
-  target: TursoCatalogTargetDescriptor,
+export async function executeTursoCatalogQuery(
   sql: string,
   args: InArgs = [],
   options?: {
@@ -642,20 +384,13 @@ async function executeQueryForTarget(
     timeoutMs?: number;
   },
 ): Promise<ResultSet> {
-  const client = requireClientForTarget(target, options);
-  const timeoutMs = resolveTursoCatalogTimeoutMs(
-    options?.timeoutMs,
-    options?.envOverride,
-  );
-  const cfg = readTursoConfigForTarget(target, options?.envOverride);
+  const client = requireTursoCatalogClient(options);
+  const timeoutMs = resolveTursoCatalogTimeoutMs(options?.timeoutMs);
+  const cfg = readTursoCatalogConfig(options?.envOverride);
   const secrets = { url: cfg.url, authToken: cfg.authToken };
 
   try {
-    return await withTimeout(
-      client.execute({ sql, args }),
-      timeoutMs,
-      target.label,
-    );
+    return await withTimeout(client.execute({ sql, args }), timeoutMs);
   } catch (err) {
     if (err instanceof TursoError) {
       throw err;
@@ -676,56 +411,7 @@ async function executeQueryForTarget(
   }
 }
 
-export async function executeTursoCatalogQuery(
-  sql: string,
-  args: InArgs = [],
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-  },
-): Promise<ResultSet> {
-  return executeQueryForTarget(LEGACY_CATALOG_TARGET, sql, args, options);
-}
-
-export async function executeTursoCatalogPrimaryQuery(
-  sql: string,
-  args: InArgs = [],
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-  },
-): Promise<ResultSet> {
-  return executeQueryForTarget(PRIMARY_CATALOG_TARGET, sql, args, options);
-}
-
-export async function executeTursoEpisodesQuery(
-  sql: string,
-  args: InArgs = [],
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-  },
-): Promise<ResultSet> {
-  return executeQueryForTarget(EPISODES_TARGET, sql, args, options);
-}
-
-export async function executeTursoPublicReadQuery(
-  sql: string,
-  args: InArgs = [],
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-  },
-): Promise<ResultSet> {
-  return executeQueryForTarget(PUBLIC_READ_TARGET, sql, args, options);
-}
-
-async function executeBatchForTarget(
-  target: TursoCatalogTargetDescriptor,
+export async function executeTursoCatalogBatch(
   statements: ReadonlyArray<InStatement>,
   options?: {
     envOverride?: TursoCatalogEnvInput;
@@ -734,12 +420,9 @@ async function executeBatchForTarget(
     mode?: "write" | "read" | "deferred";
   },
 ): Promise<ResultSet[]> {
-  const client = requireClientForTarget(target, options);
-  const timeoutMs = resolveTursoCatalogTimeoutMs(
-    options?.timeoutMs,
-    options?.envOverride,
-  );
-  const cfg = readTursoConfigForTarget(target, options?.envOverride);
+  const client = requireTursoCatalogClient(options);
+  const timeoutMs = resolveTursoCatalogTimeoutMs(options?.timeoutMs);
+  const cfg = readTursoCatalogConfig(options?.envOverride);
   const secrets = { url: cfg.url, authToken: cfg.authToken };
   const mode = options?.mode ?? "write";
 
@@ -754,7 +437,6 @@ async function executeBatchForTarget(
         mode,
       ),
       timeoutMs,
-      target.label,
     );
   } catch (err) {
     if (err instanceof TursoError) {
@@ -776,54 +458,6 @@ async function executeBatchForTarget(
   }
 }
 
-export async function executeTursoCatalogBatch(
-  statements: ReadonlyArray<InStatement>,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-    mode?: "write" | "read" | "deferred";
-  },
-): Promise<ResultSet[]> {
-  return executeBatchForTarget(LEGACY_CATALOG_TARGET, statements, options);
-}
-
-export async function executeTursoCatalogPrimaryBatch(
-  statements: ReadonlyArray<InStatement>,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-    mode?: "write" | "read" | "deferred";
-  },
-): Promise<ResultSet[]> {
-  return executeBatchForTarget(PRIMARY_CATALOG_TARGET, statements, options);
-}
-
-export async function executeTursoEpisodesBatch(
-  statements: ReadonlyArray<InStatement>,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-    mode?: "write" | "read" | "deferred";
-  },
-): Promise<ResultSet[]> {
-  return executeBatchForTarget(EPISODES_TARGET, statements, options);
-}
-
-export async function executeTursoPublicReadBatch(
-  statements: ReadonlyArray<InStatement>,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-    mode?: "write" | "read" | "deferred";
-  },
-): Promise<ResultSet[]> {
-  return executeBatchForTarget(PUBLIC_READ_TARGET, statements, options);
-}
-
 export type TursoCatalogPingStatus =
   | "ok"
   | "unconfigured"
@@ -842,18 +476,15 @@ export interface TursoCatalogPingResult {
   errorMessage?: string;
 }
 
-async function pingTursoTarget(
-  target: TursoCatalogTargetDescriptor,
-  options?: {
-    envOverride?: TursoCatalogEnvInput;
-    clientOverride?: Client | null;
-    timeoutMs?: number;
-  },
-): Promise<TursoCatalogPingResult> {
+export async function pingTursoCatalog(options?: {
+  envOverride?: TursoCatalogEnvInput;
+  clientOverride?: Client | null;
+  timeoutMs?: number;
+}): Promise<TursoCatalogPingResult> {
   const start = Date.now();
 
   if (!options?.clientOverride) {
-    const cfg = readTursoConfigForTarget(target, options?.envOverride);
+    const cfg = readTursoCatalogConfig(options?.envOverride);
     if (!cfg.configured) {
       const status: TursoCatalogPingStatus =
         cfg.reason === "invalid_url" || cfg.reason === "unsupported_protocol"
@@ -869,7 +500,7 @@ async function pingTursoTarget(
   }
 
   try {
-    const res = await executeQueryForTarget(target, "SELECT 1 AS ok", [], options);
+    const res = await executeTursoCatalogQuery("SELECT 1 AS ok", [], options);
     const firstRow = res.rows?.[0] as Record<string, unknown> | undefined;
     const rawVal =
       firstRow?.ok ?? (Array.isArray(firstRow) ? firstRow[0] : undefined);
@@ -925,7 +556,7 @@ async function pingTursoTarget(
         };
       }
     }
-    console.warn(`[${target.label} ping error]`, message);
+    console.warn("[Turso catalog ping error]", message);
     return {
       ok: false,
       status: "connection_error",
@@ -934,36 +565,4 @@ async function pingTursoTarget(
       errorMessage: message,
     };
   }
-}
-
-export async function pingTursoCatalog(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-  timeoutMs?: number;
-}): Promise<TursoCatalogPingResult> {
-  return pingTursoTarget(LEGACY_CATALOG_TARGET, options);
-}
-
-export async function pingTursoCatalogPrimary(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-  timeoutMs?: number;
-}): Promise<TursoCatalogPingResult> {
-  return pingTursoTarget(PRIMARY_CATALOG_TARGET, options);
-}
-
-export async function pingTursoEpisodes(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-  timeoutMs?: number;
-}): Promise<TursoCatalogPingResult> {
-  return pingTursoTarget(EPISODES_TARGET, options);
-}
-
-export async function pingTursoPublicRead(options?: {
-  envOverride?: TursoCatalogEnvInput;
-  clientOverride?: Client | null;
-  timeoutMs?: number;
-}): Promise<TursoCatalogPingResult> {
-  return pingTursoTarget(PUBLIC_READ_TARGET, options);
 }

@@ -1,12 +1,22 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, type Sql } from "@/lib/db";
+import type { Client } from "@libsql/client/web";
+import type { Sql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import {
+  applyAuthoritativeEpisodeOverlay,
+  getEpisodesMetadataByIdsFromEpisodeDb,
+} from "@/lib/episode-persistence.server";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import {
   applyCore2RecentEpisodeHydration,
   collectRecentEpisodeIdsNeedingHydration,
   loadRecentEpisodePlayerIdsFromCore2,
 } from "@/lib/core2-recent-episodes.server";
+import {
+  buildHikariPlayerEpisodeUrl,
+  normalizeHikariPlayerEpisodeId,
+} from "@/lib/hikari-player";
 import {
   FIRST_PLAYABLE_VIDEO_URL_SQL,
   PLAYABLE_EPISODE_SQL_CONDITION,
@@ -32,10 +42,7 @@ import {
   normalizeCountryOfOrigin,
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
-import {
-  isTursoSchemaNotReadyError,
-  logTursoSchemaFallbackWarning,
-} from "@/lib/turso-errors";
+import { isTursoSchemaNotReadyError } from "@/lib/turso-errors";
 
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
@@ -123,11 +130,15 @@ export function invalidateHomePublicEpisodesLocalCache(options?: {
 export function invalidateHomePublicEpisodesCache(
   sourceScope?: RedisCatalogReadSource,
 ): void {
-  const activeSource = sourceScope ?? getActiveRedisCatalogSource();
+  const scopesToClear: RedisCatalogReadSource[] = sourceScope
+    ? [sourceScope]
+    : Array.from(new Set([getActiveRedisCatalogSource(), "turso" as const]));
   invalidateHomePublicEpisodesLocalCache(
     sourceScope ? { sourceScope } : undefined,
   );
-  void invalidateRedisHomePublicEpisodes(undefined, activeSource).catch(() => {});
+  for (const scope of scopesToClear) {
+    void invalidateRedisHomePublicEpisodes(undefined, scope).catch(() => {});
+  }
   invalidatePublicCatalogEpisodesCache(undefined, sourceScope);
   import("@/lib/home-hero.server")
     .then((m) =>
@@ -149,13 +160,17 @@ export async function invalidateHomePublicEpisodesCacheAsync(options?: {
   redisOverride?: RedisEvalClient | null;
   sourceScope?: RedisCatalogReadSource;
 }): Promise<RedisInvalidationResult> {
-  const activeSource = options?.sourceScope ?? getActiveRedisCatalogSource();
+  const scopesToClear: RedisCatalogReadSource[] = options?.sourceScope
+    ? [options.sourceScope]
+    : Array.from(new Set([getActiveRedisCatalogSource(), "turso" as const]));
   invalidateHomePublicEpisodesLocalCache(
     options?.sourceScope ? { sourceScope: options.sourceScope } : undefined,
   );
 
   const settled = await Promise.allSettled([
-    invalidateRedisHomePublicEpisodes(options?.redisOverride, activeSource),
+    ...scopesToClear.map((scope) =>
+      invalidateRedisHomePublicEpisodes(options?.redisOverride, scope),
+    ),
     invalidatePublicCatalogEpisodesCacheAsync(
       options?.redisOverride,
       options?.sourceScope,
@@ -209,24 +224,151 @@ function filterHomeEpisodeRows(
   );
 }
 
+interface EpisodeStorageRecentRow {
+  id: string;
+  animeId: string;
+  seasonNumber: number;
+  number: number;
+  audio: string | null;
+  hikariPlayerEpisodeId: string | null;
+  thumbnail: string | null;
+  published: boolean;
+  createdAt: string | Date | null;
+  updatedAt: string | Date | null;
+}
+
+function toIsoTimestampString(val: string | Date | null | undefined): string | null {
+  if (!val) return null;
+  if (val instanceof Date) {
+    return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+  }
+  const trimmed = String(val).trim();
+  return trimmed ? trimmed : null;
+}
+
+function isPlayableHikariEpisodeId(raw: string | null | undefined): boolean {
+  const normalized = normalizeHikariPlayerEpisodeId(raw);
+  return buildHikariPlayerEpisodeUrl(normalized) !== null;
+}
+
+async function loadPublishedRecentEpisodesFromEpisodeStorage(
+  epSql: Sql,
+  limit: number,
+): Promise<EpisodeStorageRecentRow[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 500);
+  const rows = await epSql.query<EpisodeStorageRecentRow>(
+    `SELECT
+       "id",
+       "animeId",
+       "seasonNumber",
+       "number",
+       "audio",
+       "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+       "thumbnail",
+       "published",
+       "createdAt",
+       "updatedAt"
+     FROM "catalog_episode"
+     WHERE "published" = true
+     ORDER BY "updatedAt" DESC NULLS LAST, "createdAt" DESC NULLS LAST, "id" ASC
+     LIMIT $1;`,
+    [safeLimit],
+  );
+  return Array.isArray(rows) ? rows : [];
+}
+
+function mergeAndRankHomeEpisodes(
+  episodes: ReadonlyArray<HomeEpisodeRow>,
+  visCtx: VisibilityIndexContext,
+  limit: number,
+  offset: number,
+): { sliced: HomeEpisodeRow[]; total: number } {
+  const resolveCanonicalGroup = (ep: HomeEpisodeRow): string => {
+    const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(ep.animeId);
+    if (ep.animeAnilistId) return `anilist:${ep.animeAnilistId}`;
+    if (canonicalFromAlias) return canonicalFromAlias;
+    if (/^\d+$/.test(ep.animeId)) return `anilist:${ep.animeId}`;
+    return ep.animeId;
+  };
+  const resolveSlotKey = (ep: HomeEpisodeRow): string => {
+    const groupKey = resolveCanonicalGroup(ep);
+    const sNum = ep.seasonNumber || 1;
+    const audioKey =
+      ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
+    return `${groupKey}::s${sNum}::${audioKey}`;
+  };
+
+  const mergedByEpSlot = new Map<string, HomeEpisodeRow>();
+  for (const ep of episodes) {
+    const epKey = `${resolveSlotKey(ep)}::e${ep.number}`;
+    if (!mergedByEpSlot.has(epKey)) {
+      mergedByEpSlot.set(epKey, ep);
+    }
+  }
+
+  const byAnimeSeasonAudio = new Map<string, HomeEpisodeRow[]>();
+  for (const ep of mergedByEpSlot.values()) {
+    const groupSlot = resolveSlotKey(ep);
+    const arr = byAnimeSeasonAudio.get(groupSlot);
+    if (arr) {
+      arr.push(ep);
+    } else {
+      byAnimeSeasonAudio.set(groupSlot, [ep]);
+    }
+  }
+
+  const combined: HomeEpisodeRow[] = [];
+  for (const groupEps of byAnimeSeasonAudio.values()) {
+    let firstEp = groupEps[0]!;
+    let lastEp = groupEps[0]!;
+    for (let i = 1; i < groupEps.length; i += 1) {
+      const candidate = groupEps[i]!;
+      if (candidate.number < firstEp.number) firstEp = candidate;
+      if (candidate.number > lastEp.number) lastEp = candidate;
+    }
+    combined.push(firstEp);
+    if (lastEp.id !== firstEp.id && lastEp.number !== firstEp.number) {
+      combined.push(lastEp);
+    }
+  }
+
+  combined.sort((a, b) => {
+    const tA = a.publishedAt
+      ? new Date(a.publishedAt).getTime()
+      : new Date(a.createdAt || 0).getTime();
+    const tB = b.publishedAt
+      ? new Date(b.publishedAt).getTime()
+      : new Date(b.createdAt || 0).getTime();
+    if (tB !== tA) return tB - tA;
+    if ((b.seasonNumber || 1) !== (a.seasonNumber || 1)) {
+      return (b.seasonNumber || 1) - (a.seasonNumber || 1);
+    }
+    if (b.number !== a.number) return b.number - a.number;
+    return a.id.localeCompare(b.id);
+  });
+
+  const filtered = filterHomeEpisodeRows(combined, visCtx);
+  const sliced = filtered.slice(offset, offset + limit);
+  return { sliced, total: filtered.length };
+}
+
 async function queryHomePublicEpisodesFromDb(
+  sql: Sql,
   limit: number,
   offset: number,
   options?: {
     visCtx?: VisibilityIndexContext;
     redisOverride?: RedisEvalClient | null;
-    sqlOverride?: Sql;
   },
 ): Promise<HomeEpisodesResult> {
   try {
     const dbStart = performance.now();
-    const sql = options?.sqlOverride ?? (await getSql());
     let visCtx = options?.visCtx;
     if (!visCtx) {
       const { getServerPublicVisibilityContext } = await import(
         "@/lib/public-visibility-server"
       );
-      visCtx = await getServerPublicVisibilityContext(undefined, {
+      visCtx = await getServerPublicVisibilityContext(sql, {
         redisOverride: options?.redisOverride,
       });
     }
@@ -462,6 +604,9 @@ export async function executeGetHomePublicEpisodes(options?: {
   offset?: number;
   redisOverride?: RedisEvalClient | null;
   sqlOverride?: Sql;
+  episodeSqlOverride?: Sql;
+  core2SqlOverride?: Sql;
+  tursoClientOverride?: Client | null;
 }): Promise<HomeEpisodesResult> {
   const limit =
     typeof options?.limit === "number" && options.limit > 0
@@ -472,9 +617,11 @@ export async function executeGetHomePublicEpisodes(options?: {
       ? Math.floor(options.offset)
       : 0;
 
+  // Episódios Recentes é desacoplado do Neon CORE antigo (DATABASE_URL):
+  // em execução normal usa exclusivamente Turso Catalog + HIKARI Episode Storage (+ CORE 2 opcional).
   const activeSource: RedisCatalogReadSource = options?.sqlOverride
     ? "neon"
-    : getActiveRedisCatalogSource();
+    : "turso";
   const cacheKey = `${activeSource}:${limit}:${offset}`;
   const redisOverride = options?.redisOverride;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -542,7 +689,15 @@ export async function executeGetHomePublicEpisodes(options?: {
         activeSource,
       );
       if (redisRead.status === "hit" && redisRead.data) {
-        const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+        const visCtx = await getServerPublicVisibilityContext(
+          options?.sqlOverride,
+          {
+            redisOverride,
+            ...(activeSource === "turso"
+              ? { sourceOverride: "turso" as const, disableNeonFallback: true }
+              : {}),
+          },
+        );
         const visEpochAfterRead = getSharedPublicVisibilityEpoch();
         const filtered = filterHomeEpisodeRows(redisRead.data.episodes, visCtx);
         const normalizedHit: HomeEpisodesResult =
@@ -590,16 +745,42 @@ export async function executeGetHomePublicEpisodes(options?: {
         status: resolveRedisReadDiagnosticStatus(redisRead),
       });
 
-      const visCtx = await getServerPublicVisibilityContext(undefined, { redisOverride });
+      const visCtx = await getServerPublicVisibilityContext(
+        options?.sqlOverride,
+        {
+          redisOverride,
+          ...(activeSource === "turso"
+            ? { sourceOverride: "turso" as const, disableNeonFallback: true }
+            : {}),
+        },
+      );
       const visEpochOnRebuild = getSharedPublicVisibilityEpoch();
       const fetchStartedAt = Date.now();
       let result: HomeEpisodesResult;
-      let usedTursoSchemaFallback = false;
-      if (!options?.sqlOverride && typeof window === "undefined" && activeSource === "turso") {
+      if (options?.sqlOverride) {
+        result = await queryHomePublicEpisodesFromDb(
+          options.sqlOverride,
+          limit,
+          offset,
+          {
+            visCtx,
+            redisOverride,
+          },
+        );
+      } else if (typeof window === "undefined") {
         const dbStart = performance.now();
         try {
-          const { getTursoHomePublicEpisodes } = await loadTursoCatalogRead();
-          result = await getTursoHomePublicEpisodes({ limit, offset }, { visCtx });
+          const {
+            getTursoHomePublicEpisodes,
+            getTursoAnimeMetadataByIds,
+          } = await loadTursoCatalogRead();
+          result = await getTursoHomePublicEpisodes(
+            { limit, offset },
+            {
+              visCtx,
+              clientOverride: options?.tursoClientOverride,
+            },
+          );
           if (result.status === "error") {
             emitCacheDiagnostic({
               domain: "home_episodes",
@@ -608,27 +789,200 @@ export async function executeGetHomePublicEpisodes(options?: {
               durationMs: performance.now() - dbStart,
               error: result.error,
             });
-            if (result.errorCode === "SCHEMA_NOT_READY") {
-              usedTursoSchemaFallback = true;
-              logTursoSchemaFallbackWarning("home_episodes", result.error);
-              result = await queryHomePublicEpisodesFromDb(limit, offset, {
-                visCtx,
-                redisOverride,
+            console.warn(
+              "[Hikari] Episódios Recentes indisponível no Turso Catalog (sem fallback para Neon CORE):",
+              result.error,
+            );
+          } else if (
+            (result.status === "success" || result.status === "empty") &&
+            Array.isArray(result.episodes)
+          ) {
+            // 1. HIKARI Episode Storage (HIKARI_EPISODE_DATABASE_URL):
+            //    fonte autoritativa de hikari_player_episode_id, thumbnail, audio
+            //    e episódios publicados; metadados de anime vêm exclusivamente do Turso Catalog.
+            const hasEpisodeDb =
+              Boolean(options?.episodeSqlOverride) ||
+              isEpisodeDatabaseConfigured();
+            if (hasEpisodeDb) {
+              try {
+                const epSql =
+                  options?.episodeSqlOverride ?? (await getEpisodeSql());
+                const tursoIds = result.episodes.map((ep) => ep.id);
+                if (tursoIds.length > 0) {
+                  const authRows = await getEpisodesMetadataByIdsFromEpisodeDb(
+                    epSql,
+                    tursoIds,
+                  );
+                  if (authRows.length > 0) {
+                    result = {
+                      ...result,
+                      episodes: applyAuthoritativeEpisodeOverlay(
+                        result.episodes,
+                        authRows,
+                      ),
+                    };
+                  }
+                }
+
+                const epStorageRows =
+                  await loadPublishedRecentEpisodesFromEpisodeStorage(
+                    epSql,
+                    Math.max(limit * 2, 60),
+                  );
+                const existingEpIds = new Set(
+                  result.episodes.map((ep) => ep.id),
+                );
+                const missingPlayableRows = epStorageRows.filter(
+                  (row) =>
+                    row.published === true &&
+                    !existingEpIds.has(row.id) &&
+                    isPlayableHikariEpisodeId(row.hikariPlayerEpisodeId),
+                );
+
+                if (missingPlayableRows.length > 0) {
+                  const missingAnimeIds = Array.from(
+                    new Set(
+                      missingPlayableRows
+                        .map((row) => row.animeId)
+                        .filter(Boolean),
+                    ),
+                  );
+                  const animeMetaMap = await getTursoAnimeMetadataByIds(
+                    missingAnimeIds,
+                    {
+                      visCtx,
+                      clientOverride: options?.tursoClientOverride,
+                    },
+                  );
+
+                  const enrichedFromStorage: HomeEpisodeRow[] = [];
+                  for (const epRow of missingPlayableRows) {
+                    const anime = animeMetaMap.get(epRow.animeId);
+                    if (!anime) continue;
+                    const createdIso =
+                      toIsoTimestampString(epRow.createdAt) ??
+                      toIsoTimestampString(epRow.updatedAt) ??
+                      "";
+                    const updatedIso =
+                      toIsoTimestampString(epRow.updatedAt) ?? createdIso;
+                    const seasonNumber =
+                      typeof epRow.seasonNumber === "number" &&
+                      epRow.seasonNumber > 0
+                        ? epRow.seasonNumber
+                        : 1;
+                    enrichedFromStorage.push({
+                      id: epRow.id,
+                      animeId: anime.id,
+                      seasonNumber,
+                      number: Number(epRow.number),
+                      title: null,
+                      thumbnail: epRow.thumbnail?.trim() || null,
+                      duration: null,
+                      synopsis: null,
+                      videoUrl: null,
+                      videoUrl2: null,
+                      videoUrl3: null,
+                      videoUrl4: null,
+                      videoUrl5: null,
+                      hikariPlayerEpisodeId:
+                        normalizeHikariPlayerEpisodeId(
+                          epRow.hikariPlayerEpisodeId,
+                        ) ?? null,
+                      audio: epRow.audio ?? null,
+                      hasValidDubSource: false,
+                      published: true,
+                      publishedAt: null,
+                      createdAt: createdIso,
+                      updatedAt: updatedIso,
+                      badgeLancamento: false,
+                      badgeNovo: false,
+                      badgeFinal: false,
+                      animeTitle:
+                        anime.title ||
+                        anime.titleRomaji ||
+                        anime.titleEnglish ||
+                        anime.titleNative ||
+                        null,
+                      animeTitleRomaji: anime.titleRomaji,
+                      animeTitleEnglish: anime.titleEnglish,
+                      animeTitleNative: anime.titleNative,
+                      animeCover: anime.cover,
+                      animeBanner: anime.banner,
+                      animeStatus: anime.status,
+                      animeEpisodesCount: anime.episodesCount,
+                      animeCreatedAt: null,
+                      animeUpdatedAt: null,
+                      animeAnilistId: anime.anilistId,
+                      animeMalId: anime.malId,
+                      animeKitsuId: anime.kitsuId,
+                      animeCountryOfOrigin: normalizeCountryOfOrigin(
+                        anime.countryOfOrigin,
+                      ),
+                      animeDuplicateOfId: anime.duplicateOfId,
+                      seasonTitle: null,
+                    });
+                  }
+
+                  if (enrichedFromStorage.length > 0) {
+                    const { sliced } = mergeAndRankHomeEpisodes(
+                      [...result.episodes, ...enrichedFromStorage],
+                      visCtx,
+                      limit,
+                      offset,
+                    );
+                    result = {
+                      status: sliced.length > 0 ? "success" : "empty",
+                      episodes: sliced,
+                      total: sliced.length,
+                    };
+                  }
+                }
+              } catch (epErr: unknown) {
+                const msg =
+                  epErr instanceof Error ? epErr.message : String(epErr);
+                emitCacheDiagnostic({
+                  domain: "home_episodes",
+                  event: "db_query_error",
+                  status: "episode_db_error",
+                  key: cacheKey,
+                  durationMs: performance.now() - dbStart,
+                  error: msg,
+                });
+                console.warn(
+                  "[Hikari] Falha ao consultar HIKARI Episode Storage em Episódios Recentes (sem fallback para Neon CORE):",
+                  msg,
+                );
+                result = {
+                  status: "error",
+                  episodes: [],
+                  total: 0,
+                  errorCode: "EPISODE_DB_ERROR",
+                  error: msg,
+                };
+              }
+            } else {
+              emitCacheDiagnostic({
+                domain: "home_episodes",
+                event: "miss",
+                status: "episode_db_unconfigured",
+                key: cacheKey,
               });
             }
-          } else {
-            if ((result.status === "success" || result.status === "empty") && Array.isArray(result.episodes)) {
-              // 1. Enriquecimento de hikariPlayerEpisodeId (e thumbnail quando CORE 2 ativo) ausentes
+
+            // 2. Hidratação complementar opcional pelo CORE 2 (apenas se habilitado; nunca Neon CORE).
+            if (result.status !== "error") {
               const useCore2Recent =
-                !options?.sqlOverride && isCore2FeatureEnabled("recent_episodes");
-              const missingIds = collectRecentEpisodeIdsNeedingHydration(
-                result.episodes,
-                { includeMissingThumbnail: useCore2Recent },
-              );
-              if (missingIds.length > 0) {
-                try {
-                  if (useCore2Recent) {
-                    const core2Sql = await getCore2Sql();
+                Boolean(options?.core2SqlOverride) ||
+                isCore2FeatureEnabled("recent_episodes");
+              if (useCore2Recent) {
+                const missingIds = collectRecentEpisodeIdsNeedingHydration(
+                  result.episodes,
+                  { includeMissingThumbnail: true },
+                );
+                if (missingIds.length > 0) {
+                  try {
+                    const core2Sql =
+                      options?.core2SqlOverride ?? (await getCore2Sql());
                     const core2Map = await loadRecentEpisodePlayerIdsFromCore2(
                       core2Sql,
                       missingIds,
@@ -642,173 +996,74 @@ export async function executeGetHomePublicEpisodes(options?: {
                         ),
                       };
                     }
-                  } else {
-                    const sql = options?.sqlOverride ?? (await getSql());
-                    const neonRows = await sql.query<{ id: string; hikari_player_episode_id: string | null }>(
-                      `SELECT "id", "hikari_player_episode_id"
-                       FROM "catalog_episode"
-                       WHERE "id" = ANY($1::text[]);`,
-                      [missingIds],
-                    );
-                    const neonIdMap = new Map<string, string>();
-                    for (const row of neonRows) {
-                      if (row.hikari_player_episode_id) {
-                        neonIdMap.set(row.id, row.hikari_player_episode_id);
-                      }
-                    }
-                    if (neonIdMap.size > 0) {
-                      result = {
-                        ...result,
-                        episodes: result.episodes.map((ep) => {
-                          if (!ep.hikariPlayerEpisodeId || ep.hikariPlayerEpisodeId.trim() === "") {
-                            const foundNeonId = neonIdMap.get(ep.id);
-                            if (foundNeonId) {
-                              return { ...ep, hikariPlayerEpisodeId: foundNeonId };
-                            }
-                          }
-                          return ep;
-                        }),
-                      };
-                    }
-                  }
-                } catch (enrichErr) {
-                  console.warn("[Hikari] Falha não crítica ao enriquecer hikariPlayerEpisodeId do Neon:", enrichErr);
-                }
-              }
-
-              // 2. Complementação de episódios publicados ausentes no Turso via leitura do Neon CORE em lote
-              //    (ignorada em modo CORE 2 mínimo, onde não existe catalog_anime completo)
-              if (!useCore2Recent) try {
-                const resolveCanonicalGroup = (ep: HomeEpisodeRow): string => {
-                  const canonicalFromAlias = visCtx.aliasToCanonicalId?.get(ep.animeId);
-                  if (ep.animeAnilistId) return `anilist:${ep.animeAnilistId}`;
-                  if (canonicalFromAlias) return canonicalFromAlias;
-                  if (/^\d+$/.test(ep.animeId)) return `anilist:${ep.animeId}`;
-                  return ep.animeId;
-                };
-                const resolveSlotKey = (ep: HomeEpisodeRow): string => {
-                  const groupKey = resolveCanonicalGroup(ep);
-                  const sNum = ep.seasonNumber || 1;
-                  const audioKey = ep.audio === "dub" || (ep.hasValidDubSource && !ep.audio) ? "dub" : "sub";
-                  return `${groupKey}::s${sNum}::${audioKey}`;
-                };
-
-                const tursoIds = new Set(result.episodes.map((ep) => ep.id));
-                const tursoEpKeys = new Set(
-                  result.episodes.map((ep) => `${resolveSlotKey(ep)}::e${ep.number}`)
-                );
-
-                const neonFullRes = await queryHomePublicEpisodesFromDb(Math.max(limit * 2, 50), 0, {
-                  visCtx,
-                  redisOverride,
-                });
-
-                if (neonFullRes.status === "success" && Array.isArray(neonFullRes.episodes) && neonFullRes.episodes.length > 0) {
-                  const missingNeonEps = neonFullRes.episodes.filter((neonEp) => {
-                    if (tursoIds.has(neonEp.id)) return false;
-                    const epKey = `${resolveSlotKey(neonEp)}::e${neonEp.number}`;
-                    if (tursoEpKeys.has(epKey)) return false;
-                    return true;
-                  });
-
-                  if (missingNeonEps.length > 0) {
-                    // Mescla Turso + Neon e garante que apenas o primeiro e último episódio por (grupo canônico, temporada, áudio) permaneçam
-                    const mergedByEpSlot = new Map<string, HomeEpisodeRow>();
-                    for (const ep of [...result.episodes, ...missingNeonEps]) {
-                      const epKey = `${resolveSlotKey(ep)}::e${ep.number}`;
-                      if (!mergedByEpSlot.has(epKey)) {
-                        mergedByEpSlot.set(epKey, ep);
-                      }
-                    }
-
-                    const byAnimeSeasonAudio = new Map<string, HomeEpisodeRow[]>();
-                    for (const ep of mergedByEpSlot.values()) {
-                      const groupSlot = resolveSlotKey(ep);
-                      const arr = byAnimeSeasonAudio.get(groupSlot);
-                      if (arr) {
-                        arr.push(ep);
-                      } else {
-                        byAnimeSeasonAudio.set(groupSlot, [ep]);
-                      }
-                    }
-
-                    const combined: HomeEpisodeRow[] = [];
-                    for (const groupEps of byAnimeSeasonAudio.values()) {
-                      let firstEp = groupEps[0]!;
-                      let lastEp = groupEps[0]!;
-                      for (let i = 1; i < groupEps.length; i += 1) {
-                        const candidate = groupEps[i]!;
-                        if (candidate.number < firstEp.number) firstEp = candidate;
-                        if (candidate.number > lastEp.number) lastEp = candidate;
-                      }
-                      combined.push(firstEp);
-                      if (lastEp.id !== firstEp.id && lastEp.number !== firstEp.number) {
-                        combined.push(lastEp);
-                      }
-                    }
-
-                    combined.sort((a, b) => {
-                      const tA = a.publishedAt ? new Date(a.publishedAt).getTime() : new Date(a.createdAt || 0).getTime();
-                      const tB = b.publishedAt ? new Date(b.publishedAt).getTime() : new Date(b.createdAt || 0).getTime();
-                      if (tB !== tA) return tB - tA;
-                      if ((b.seasonNumber || 1) !== (a.seasonNumber || 1)) return (b.seasonNumber || 1) - (a.seasonNumber || 1);
-                      if (b.number !== a.number) return b.number - a.number;
-                      return a.id.localeCompare(b.id);
+                  } catch (core2Err: unknown) {
+                    const msg =
+                      core2Err instanceof Error
+                        ? core2Err.message
+                        : String(core2Err);
+                    emitCacheDiagnostic({
+                      domain: "home_episodes",
+                      event: "db_query_error",
+                      status: "core2_hydration_error",
+                      key: cacheKey,
+                      error: msg,
                     });
-
-                    const sliced = combined.slice(offset, offset + limit);
-                    result = {
-                      ...result,
-                      episodes: sliced,
-                      total: combined.length,
-                      status: sliced.length > 0 ? "success" : "empty",
-                    };
+                    console.warn(
+                      "[Hikari] Falha não crítica ao enriquecer Episódios Recentes no CORE 2 (sem fallback para Neon CORE):",
+                      msg,
+                    );
                   }
                 }
-              } catch (compErr) {
-                console.warn("[Hikari] Falha não crítica ao complementar episódios do Neon:", compErr);
               }
             }
 
-            emitCacheDiagnostic({
-              domain: "home_episodes",
-              event: "turso_query",
-              key: cacheKey,
-              count: result.total,
-              durationMs: performance.now() - dbStart,
-              meta: { limit, offset },
-            });
+            if (result.status !== "error") {
+              emitCacheDiagnostic({
+                domain: "home_episodes",
+                event: "turso_query",
+                key: cacheKey,
+                count: result.total,
+                durationMs: performance.now() - dbStart,
+                meta: { limit, offset },
+              });
+            }
           }
         } catch (tursoErr: unknown) {
+          const msg =
+            tursoErr instanceof Error ? tursoErr.message : String(tursoErr);
           emitCacheDiagnostic({
             domain: "home_episodes",
             event: "turso_query_error",
             key: cacheKey,
             durationMs: performance.now() - dbStart,
-            error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
+            error: msg,
           });
-          if (isTursoSchemaNotReadyError(tursoErr)) {
-            usedTursoSchemaFallback = true;
-            logTursoSchemaFallbackWarning("home_episodes", tursoErr);
-            result = await queryHomePublicEpisodesFromDb(limit, offset, {
-              visCtx,
-              redisOverride,
-            });
-          } else {
-            throw tursoErr;
-          }
+          console.warn(
+            "[Hikari] Erro ao carregar Episódios Recentes no Turso Catalog (sem fallback para Neon CORE):",
+            msg,
+          );
+          result = {
+            status: "error",
+            episodes: [],
+            total: 0,
+            errorCode: isTursoSchemaNotReadyError(tursoErr)
+              ? "SCHEMA_NOT_READY"
+              : "TURSO_QUERY_ERROR",
+            error: msg,
+          };
         }
       } else {
-        result = await queryHomePublicEpisodesFromDb(limit, offset, {
-          visCtx,
-          redisOverride,
-          sqlOverride: options?.sqlOverride,
-        });
+        result = {
+          status: "error",
+          episodes: [],
+          total: 0,
+          errorCode: "SERVER_ONLY",
+          error: "Episódios Recentes deve ser consultado no servidor.",
+        };
       }
 
       if (
         result.status !== "error" &&
-        !usedTursoSchemaFallback &&
         requestEpoch === homePublicEpisodesCacheEpoch &&
         visEpochOnRebuild === getSharedPublicVisibilityEpoch()
       ) {
