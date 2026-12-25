@@ -1,5 +1,5 @@
-import { getSql, type Sql } from "@/lib/db";
-import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import {
   getShowInRecentStateFromEpisodeDb,
   type ShowInRecentAuthoritativeState,
@@ -278,36 +278,24 @@ async function resolveSafePublicVisibilityContext(
 }
 
 async function resolveAuthoritativeShowInRecentState(
-  episodeSqlOverride?: Sql,
+  catalogSqlOverride?: Sql,
 ): Promise<
   | { ok: true; state: ShowInRecentAuthoritativeState }
   | { ok: false; result: HomeRecentlyAddedResult }
 > {
-  if (!episodeSqlOverride && !isEpisodeDatabaseConfigured()) {
-    return {
-      ok: false,
-      result: {
-        status: "error",
-        items: [],
-        total: 0,
-        errorCode: "EPISODE_DB_UNCONFIGURED",
-        error: "HIKARI_EPISODE_DATABASE_URL não está configurada.",
-      },
-    };
-  }
   try {
-    const epSql = episodeSqlOverride ?? (await getEpisodeSql());
-    const state = await getShowInRecentStateFromEpisodeDb(epSql);
+    const catalogSql = catalogSqlOverride ?? (await getHikariAdminSql());
+    const state = await getShowInRecentStateFromEpisodeDb(catalogSql);
     return { ok: true, state };
-  } catch (epErr: unknown) {
-    const msg = epErr instanceof Error ? epErr.message : String(epErr);
+  } catch (adminErr: unknown) {
+    const msg = adminErr instanceof Error ? adminErr.message : String(adminErr);
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "episode_db_error",
+      event: "admin_db_error",
       error: msg,
     });
     console.warn(
-      "[home-recently-added] Falha ao consultar show_in_recent no novo Neon:",
+      "[home-recently-added] Falha ao consultar show_in_recent no HIKARI ADMIN:",
       msg,
     );
     return {
@@ -316,7 +304,7 @@ async function resolveAuthoritativeShowInRecentState(
         status: "error",
         items: [],
         total: 0,
-        errorCode: "EPISODE_DB_RECENT_ERROR",
+        errorCode: "ADMIN_DB_RECENT_ERROR",
         error: msg,
       },
     };
@@ -334,7 +322,7 @@ export async function queryHomeRecentlyAddedFromDb(
     const dbStart = performance.now();
     let authState = preloadedAuthState;
     if (!authState) {
-      const authRes = await resolveAuthoritativeShowInRecentState(episodeSqlOverride);
+      const authRes = await resolveAuthoritativeShowInRecentState(sqlOverride ?? episodeSqlOverride);
       if (!authRes.ok) {
         return authRes.result;
       }
@@ -349,10 +337,10 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
-    const sql = sqlOverride ?? (await getSql());
+    const sql = sqlOverride ?? (await getHikariAdminSql());
     const visCtx =
       visCtxOverride ??
-      (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
+      (await resolveSafePublicVisibilityContext(sql, redisOverride, "neon"));
 
     const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 3;
     const dubbedCondition = buildEpisodeDubbedSqlCondition("e", "cs", "a");
@@ -590,7 +578,7 @@ export async function queryHomeRecentlyAddedFromDb(
     const items = applyPublicVisibilityFilter(mapped, visCtx);
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "neon_query",
+      event: "hikari_admin_query",
       count: items.length,
       durationMs: performance.now() - dbStart,
     });
@@ -603,11 +591,11 @@ export async function queryHomeRecentlyAddedFromDb(
   } catch (err: unknown) {
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "neon_query_error",
+      event: "hikari_admin_query_error",
       error: err instanceof Error ? err.message : String(err),
     });
     console.warn(
-      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no PostgreSQL:",
+      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no HIKARI ADMIN:",
       err instanceof Error ? err.message : err,
     );
     return {
@@ -627,11 +615,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
   episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
-  // Passo 1 obrigatório: consultar sempre o estado autoritativo no novo Neon
-  // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
-  const authRes = await resolveAuthoritativeShowInRecentState(
-    options?.episodeSqlOverride,
-  );
+  // Passo 1 obrigatório: consultar o estado autoritativo no HIKARI ADMIN
+  // antes de aceitar L1 ou Redis. CORE antigo e Turso não participam desta seção.
+  const catalogSql = options?.sqlOverride ?? (await getHikariAdminSql());
+  const authRes = await resolveAuthoritativeShowInRecentState(catalogSql);
   if (!authRes.ok) {
     return authRes.result;
   }
@@ -644,9 +631,8 @@ export async function executeGetHomeRecentlyAdded(options?: {
     };
   }
 
-  // A Home "Recém-Adicionados" usa exclusivamente o catálogo Turso.
-  // Neon só pode ser injetado explicitamente em testes via sqlOverride.
-  const activeSource: CatalogReadSource = options?.sqlOverride ? "neon" : "turso";
+  // Recém-Adicionados pertence ao HIKARI ADMIN. Não consultar Turso nem CORE antigo.
+  const activeSource: CatalogReadSource = "neon";
 
   if (options?.bypassCache) {
     if (activeSource === "turso") {
@@ -734,7 +720,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       }
     } else {
       const visCtx = await resolveSafePublicVisibilityContext(
-        options.sqlOverride,
+        catalogSql,
         options.redisOverride,
         activeSource,
       );
@@ -783,7 +769,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         redisRead.data.enabledIdsKey === authState.enabledIdsKey
       ) {
         const visCtx = await resolveSafePublicVisibilityContext(
-          options?.sqlOverride,
+          catalogSql,
           options?.redisOverride,
           activeSource,
         );
@@ -830,7 +816,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       });
 
       const visCtx = await resolveSafePublicVisibilityContext(
-        options?.sqlOverride,
+        catalogSql,
         options?.redisOverride,
         activeSource,
       );
@@ -866,10 +852,10 @@ export async function executeGetHomeRecentlyAdded(options?: {
         }
       } else {
         result = await queryHomeRecentlyAddedFromDb(
-          options?.sqlOverride,
+          catalogSql,
           visCtx,
           options?.redisOverride,
-          options?.episodeSqlOverride,
+          catalogSql,
           authState,
         );
       }
