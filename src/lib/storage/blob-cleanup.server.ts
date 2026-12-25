@@ -2,6 +2,7 @@ import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getProfileSql } from "@/lib/profile-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   assertCommentsWritesAllowed,
   type CommentsMaintenancePermit,
@@ -575,6 +576,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   options: Omit<BlobCleanupOptions, "sql" | "commentsSql"> & {
     coreSql?: SqlExecutor;
     profileSql?: SqlExecutor | null;
+    operationsSql?: SqlExecutor | (() => Promise<SqlExecutor>);
     maintenancePermit?: CommentsMaintenancePermit | null;
   } = {},
 ): Promise<{
@@ -583,7 +585,7 @@ export async function deleteCommentTreeAndCleanupBlobs(
   imageUrls: string[];
   cleanup: BlobCleanupResult;
 }> {
-  await assertCommentsWritesAllowed(options.coreSql ?? getSql, {
+  await assertCommentsWritesAllowed(options.operationsSql ?? getOperationsSql, {
     permit: options.maintenancePermit,
   });
 

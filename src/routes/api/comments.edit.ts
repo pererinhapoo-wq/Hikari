@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import {
@@ -26,6 +27,7 @@ export interface CommentsEditDeps {
   evaluateGate?: typeof evaluateAdaptiveGate;
   getSql?: typeof getSql;
   getCommentsSql?: typeof getCommentsSql;
+  getOperationsSql?: typeof getOperationsSql;
   resolveUser?: typeof resolveApiUser;
   isAdmin?: typeof isAuthorizedAdminAccount;
   getActiveBan?: typeof getActiveUserBan;
@@ -126,8 +128,16 @@ export async function handlePostCommentsEdit(
       );
     }
 
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+
     if (!isAdmin) {
-      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(coreSql, apiUser.id);
+      const opsSql = await operationsSqlLoader();
+      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(
+        coreSql,
+        apiUser.id,
+        undefined,
+        opsSql,
+      );
       if (activeBan) {
         return buildBannedCommentResponse(activeBan);
       }
@@ -181,7 +191,7 @@ export async function handlePostCommentsEdit(
         );
       }
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(operationsSqlLoader);
 
       const updateResult = await commentsSql.query(
         `
@@ -245,7 +255,7 @@ export async function handlePostCommentsEdit(
     }
 
     if (action === "delete") {
-      const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+      const maintenancePermit = await assertCommentsWritesAllowed(operationsSqlLoader);
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(
           commentsSql as Sql,
@@ -258,6 +268,7 @@ export async function handlePostCommentsEdit(
           commentId,
           {
             coreSql: coreSql as Sql,
+            operationsSql: operationsSqlLoader,
             del: deps?.del,
             token: deps?.token,
             maintenancePermit,

@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   fetchProfileIdentityByUserId,
   fetchProfileMapByUserIds,
@@ -50,6 +51,7 @@ export async function handlePostCommentLike(
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    getOperationsSql?: () => Promise<Sql>;
     evaluateGate?: typeof evaluateAdaptiveGate;
   },
 ): Promise<Response> {
@@ -72,7 +74,13 @@ export async function handlePostCommentLike(
       );
     }
 
-    const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+    const activeBan = await getActiveUserBan(
+      coreSql,
+      apiUser.id,
+      undefined,
+      await operationsSqlLoader(),
+    );
     if (activeBan) {
       return buildBannedCommentResponse(activeBan);
     }
@@ -183,7 +191,7 @@ export async function handlePostCommentLike(
       }
     }
 
-    await assertCommentsWritesAllowed(coreSql);
+    await assertCommentsWritesAllowed(operationsSqlLoader);
 
     let userReaction: "like" | "dislike" | null = null;
 

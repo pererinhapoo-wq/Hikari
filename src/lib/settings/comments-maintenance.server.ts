@@ -1,4 +1,5 @@
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   CommentsMaintenanceBlockedError,
   DEFAULT_COMMENTS_MAINTENANCE_MESSAGE,
@@ -16,7 +17,10 @@ export {
 };
 
 export type SqlQueryClient = Pick<Sql, "query">;
-export type CoreSqlOrLoader = SqlQueryClient | (() => Promise<SqlQueryClient>);
+export type OperationsSqlOrLoader =
+  | SqlQueryClient
+  | (() => Promise<SqlQueryClient>);
+export type CoreSqlOrLoader = OperationsSqlOrLoader;
 
 export interface CommentsMaintenancePermit {
   readonly checkedAt: number;
@@ -117,11 +121,11 @@ function buildFailClosedState(
   };
 }
 
-async function queryMaintenanceStateFromCoreSql(
-  coreSql: SqlQueryClient,
+async function queryMaintenanceStateFromOperationsSql(
+  operationsSql: SqlQueryClient,
 ): Promise<CommentsMaintenanceState> {
   try {
-    const rawResult = await coreSql.query<{ key: string; value: unknown }>(
+    const rawResult = await operationsSql.query<{ key: string; value: unknown }>(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
       [["maintenance_mode", "maintenance_message"]],
     );
@@ -136,7 +140,7 @@ async function queryMaintenanceStateFromCoreSql(
           : null;
 
     if (!rows) {
-      return buildFailClosedState("core_query_failed");
+      return buildFailClosedState("operations_query_failed");
     }
 
     let hasModeRow = false;
@@ -191,45 +195,47 @@ async function queryMaintenanceStateFromCoreSql(
     };
   } catch (err) {
     console.warn(
-      "[comments-maintenance] Falha ao consultar maintenance_mode no CORE (fail-closed ativo):",
+      "[comments-maintenance] Falha ao consultar maintenance_mode no OPERATIONS (fail-closed ativo):",
       err instanceof Error ? err.message : String(err),
     );
-    return buildFailClosedState("core_query_failed");
+    return buildFailClosedState("operations_query_failed");
   }
 }
 
 /**
- * Consulta diretamente no CORE (`admin_settings.maintenance_mode`) se as escritas
- * nas 4 tabelas do domínio COMMENTS devem ser bloqueadas.
+ * Consulta diretamente no banco Hikari OPERATIONS (`admin_settings.maintenance_mode`)
+ * se as escritas nas 4 tabelas do domínio COMMENTS devem ser bloqueadas.
  *
- * - Fail-closed: qualquer falha ao resolver ou consultar o CORE bloqueia escritas.
+ * - Fail-closed: qualquer falha ao resolver ou consultar o OPERATIONS bloqueia escritas.
+ * - Zero fallback para o CORE.
  * - Zero cache TTL entre requisições: mudanças de `maintenance_mode` entram em vigor
  *   imediatamente, usando apenas coalescência in-flight para chamadas simultâneas
  *   na mesma instância `Sql`.
  */
 export async function readCommentsMaintenanceState(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  operationsSqlOrLoader: OperationsSqlOrLoader = getOperationsSql,
 ): Promise<CommentsMaintenanceState> {
-  let coreSql: SqlQueryClient;
+  let operationsSql: SqlQueryClient;
   try {
-    coreSql =
-      typeof coreSqlOrLoader === "function" && !("query" in coreSqlOrLoader)
-        ? await coreSqlOrLoader()
-        : (coreSqlOrLoader as SqlQueryClient);
+    operationsSql =
+      typeof operationsSqlOrLoader === "function" &&
+      !("query" in operationsSqlOrLoader)
+        ? await operationsSqlOrLoader()
+        : (operationsSqlOrLoader as SqlQueryClient);
   } catch (err) {
     console.warn(
-      "[comments-maintenance] Falha ao obter conexão do CORE (fail-closed ativo):",
+      "[comments-maintenance] Falha ao obter conexão do OPERATIONS (fail-closed ativo):",
       err instanceof Error ? err.message : String(err),
     );
-    return buildFailClosedState("core_unavailable");
+    return buildFailClosedState("operations_unavailable");
   }
 
-  if (!coreSql || typeof coreSql.query !== "function") {
-    return buildFailClosedState("core_unavailable");
+  if (!operationsSql || typeof operationsSql.query !== "function") {
+    return buildFailClosedState("operations_unavailable");
   }
 
-  if (isWeakKey(coreSql)) {
-    const existingFlight = inFlightBySql.get(coreSql);
+  if (isWeakKey(operationsSql)) {
+    const existingFlight = inFlightBySql.get(operationsSql);
     if (existingFlight) {
       return existingFlight;
     }
@@ -238,24 +244,24 @@ export async function readCommentsMaintenanceState(
   let flightRef: Promise<CommentsMaintenanceState> | null = null;
   const flight = (async () => {
     try {
-      return await queryMaintenanceStateFromCoreSql(coreSql);
+      return await queryMaintenanceStateFromOperationsSql(operationsSql);
     } finally {
-      if (isWeakKey(coreSql) && inFlightBySql.get(coreSql) === flightRef) {
-        inFlightBySql.delete(coreSql);
+      if (isWeakKey(operationsSql) && inFlightBySql.get(operationsSql) === flightRef) {
+        inFlightBySql.delete(operationsSql);
       }
     }
   })();
 
   flightRef = flight;
-  if (isWeakKey(coreSql)) {
-    inFlightBySql.set(coreSql, flight);
+  if (isWeakKey(operationsSql)) {
+    inFlightBySql.set(operationsSql, flight);
   }
 
   return flight;
 }
 
 export async function assertCommentsWritesAllowed(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  operationsSqlOrLoader: OperationsSqlOrLoader = getOperationsSql,
   options?: {
     permit?: CommentsMaintenancePermit | null;
   },
@@ -264,7 +270,7 @@ export async function assertCommentsWritesAllowed(
     return options.permit;
   }
 
-  const state = await readCommentsMaintenanceState(coreSqlOrLoader);
+  const state = await readCommentsMaintenanceState(operationsSqlOrLoader);
   if (state.blocked) {
     throw new CommentsMaintenanceBlockedError(state.message, {
       failClosed: state.failClosed,
@@ -276,7 +282,7 @@ export async function assertCommentsWritesAllowed(
 }
 
 export async function isCommentsWritesBlocked(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  operationsSqlOrLoader: OperationsSqlOrLoader = getOperationsSql,
   options?: {
     permit?: CommentsMaintenancePermit | null;
   },
@@ -285,6 +291,6 @@ export async function isCommentsWritesBlocked(
     return false;
   }
 
-  const state = await readCommentsMaintenanceState(coreSqlOrLoader);
+  const state = await readCommentsMaintenanceState(operationsSqlOrLoader);
   return state.blocked;
 }

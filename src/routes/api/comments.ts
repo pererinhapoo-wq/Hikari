@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   fetchProfileIdentityByUserId,
   fetchProfileMapByUserIds,
@@ -132,6 +133,7 @@ export async function handleGetComments(
     getAuthSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    getOperationsSql?: () => Promise<Sql>;
     catalogReadSourceOverride?: "neon" | "turso";
     resolveAnimeCandidates?: (
       animeId: string,
@@ -427,8 +429,13 @@ export async function handleGetComments(
       const currentUserId = apiUser?.id ?? null;
       const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
       const currentUserBan = currentUserId
-        ? await ensureCoreSql()
-            .then((sql) => getActiveUserBan(sql, currentUserId))
+        ? await Promise.all([
+            ensureCoreSql(),
+            (deps?.getOperationsSql ?? getOperationsSql)(),
+          ])
+            .then(([sql, opsSql]) =>
+              getActiveUserBan(sql, currentUserId, undefined, opsSql),
+            )
             .catch(() => null)
         : null;
 
@@ -1159,6 +1166,7 @@ export async function handlePostComments(
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    getOperationsSql?: () => Promise<Sql>;
     catalogReadSourceOverride?: "neon" | "turso";
     resolveAnimeCandidates?: (
       animeId: string,
@@ -1195,7 +1203,13 @@ export async function handlePostComments(
             );
           }
 
-          const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+          const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+          const activeBan = await getActiveUserBan(
+            coreSql,
+            apiUser.id,
+            undefined,
+            await operationsSqlLoader(),
+          );
           if (activeBan) {
             return buildBannedCommentResponse(activeBan);
           }
@@ -1289,7 +1303,7 @@ export async function handlePostComments(
             );
           }
 
-          const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+          const maintenancePermit = await assertCommentsWritesAllowed(operationsSqlLoader);
           const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
           const postIdentityDeps = {
@@ -1420,7 +1434,7 @@ export async function handlePostComments(
             episodeId: targetEpisodeId,
             userId: apiUser.id,
             active: false,
-            coreSql,
+            operationsSql: operationsSqlLoader,
             maintenancePermit,
           }).catch(() => {});
 

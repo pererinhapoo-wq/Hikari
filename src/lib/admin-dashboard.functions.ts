@@ -39,19 +39,22 @@ function parseSettingJson(raw: string): unknown {
 
 /**
  * Consulta consolidada do estado do sistema administrativo.
- * Mantém exatamente consultas paralelas no CORE e COMMENTS.
+ * Mantém consultas paralelas no CATALOG, CORE, COMMENTS e OPERATIONS.
  */
 export async function fetchAdminSystemStatusFromDb(
   catalogSql: Sql,
   dbSource: string,
   commentsSqlOverride?: Sql,
   coreSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<AdminSystemStatus> {
   const { listActiveBansMap } = await import("@/lib/moderation-bans.server");
   const { getCommentsSql } = await import("@/lib/comments-db");
+  const { getOperationsSql } = await import("@/lib/operations-db");
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
   const coreSql =
     coreSqlOverride ?? (await (await import("@/lib/db")).getSql());
+  const operationsSql = operationsSqlOverride ?? (await getOperationsSql());
 
   const [
     catalogCountsRows,
@@ -86,8 +89,8 @@ export async function fetchAdminSystemStatusFromDb(
       FROM "user" u
       LEFT JOIN "profile" p ON p."userId" = u."id";
     `),
-    listActiveBansMap(coreSql),
-    coreSql.query<{ key: string; value: string }>(
+    listActiveBansMap(operationsSql),
+    operationsSql.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
       [[...MAINTENANCE_STATUS_KEYS]],
     ),
@@ -163,20 +166,24 @@ export const getAdminSystemStatus = createServerFn({
 
     const { getSql, dbSource } = await import("@/lib/db");
     const { getCommentsSql } = await import("@/lib/comments-db");
+    const { getOperationsSql } = await import("@/lib/operations-db");
 
     let flightPromise: Promise<AdminSystemStatus> | null = null;
     const promise = (async (): Promise<AdminSystemStatus> => {
       try {
-        const [catalogSql, coreSql, commentsSql] = await Promise.all([
-          (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
-          getSql(),
-          getCommentsSql(),
-        ]);
+        const [catalogSql, coreSql, commentsSql, operationsSql] =
+          await Promise.all([
+            (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
+            getSql(),
+            getCommentsSql(),
+            getOperationsSql(),
+          ]);
         return await fetchAdminSystemStatusFromDb(
           catalogSql,
           dbSource,
           commentsSql,
           coreSql,
+          operationsSql,
         );
       } catch (err: unknown) {
         return {

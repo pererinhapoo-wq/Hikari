@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import {
   assertSameSiteRequest,
   CrossSiteRequestError,
@@ -184,11 +185,13 @@ export interface AdminCommentReportsPostDeps {
   verifyAdmin?: typeof verifyAdminRequest;
   getSql?: typeof getSql;
   getCommentsSql?: typeof getCommentsSql;
+  getOperationsSql?: typeof getOperationsSql;
   deleteCommentTree?: (
     sql: Awaited<ReturnType<typeof getCommentsSql>>,
     commentId: string,
     options?: {
       coreSql?: Awaited<ReturnType<typeof getSql>>;
+      operationsSql?: Awaited<ReturnType<typeof getOperationsSql>>;
       del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
       token?: string;
     },
@@ -274,8 +277,8 @@ export async function handlePostAdminCommentReports(
       );
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+    const maintenancePermit = await assertCommentsWritesAllowed(operationsSqlLoader);
 
     if (action === "resolve") {
       await commentsSql.query(
@@ -298,9 +301,11 @@ export async function handlePostAdminCommentReports(
     }
 
     if (action === "delete") {
+      const coreSql = deps?.getSql ? await deps.getSql() : undefined;
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
           coreSql,
+          operationsSql: await operationsSqlLoader(),
           del: deps.del,
           token: deps.token,
         });
@@ -310,6 +315,7 @@ export async function handlePostAdminCommentReports(
         );
         await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
           coreSql,
+          operationsSql: operationsSqlLoader,
           del: deps?.del,
           token: deps?.token,
           maintenancePermit,

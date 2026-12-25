@@ -73,6 +73,8 @@ export const DEFAULT_COMMENTS_MAINTENANCE_MESSAGE =
 export type CommentsMaintenanceReason =
   | "ok"
   | "maintenance_mode"
+  | "operations_unavailable"
+  | "operations_query_failed"
   | "core_unavailable"
   | "core_query_failed"
   | "invalid_maintenance_value";

@@ -5,9 +5,10 @@ import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import { getSql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
+import { getOperationsSql, readOperationsDatabaseUrl } from "@/lib/operations-db";
 import { verifyAllDatabasesIntegrity } from "@/lib/db-registry";
 import {
-  loadAllSettingsFromDb,
+  loadMaintenanceSettingsFromOperations,
   saveSettingsWithInvalidation,
   invalidatePublicSettingsCacheAsync,
 } from "@/lib/settings/settings.server";
@@ -73,6 +74,9 @@ const MAINTENANCE_CORE_TABLES = [
   "catalog_airing_schedule",
   "catalog_weekly_recurrence",
   "user",
+] as const;
+
+const MAINTENANCE_OPERATIONS_TABLES = [
   "admin_settings",
 ] as const;
 
@@ -195,11 +199,44 @@ async function collectMaintenanceTableStats(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
   profileSqlOverride?: SqlClient | null,
+  operationsSqlOverride?: SqlClient | null,
 ): Promise<{
   tables: MaintenanceTableStat[];
   hasTableError: boolean;
 }> {
   const corePromise = collectTableGroupStats(sql, MAINTENANCE_CORE_TABLES);
+  const operationsPromise = (async () => {
+    let resolvedOperationsSql: SqlClient | null = operationsSqlOverride ?? null;
+    let operationsError: string | undefined;
+
+    if (operationsSqlOverride === undefined) {
+      if (!readOperationsDatabaseUrl()) {
+        operationsError = "DATABASE_URL_OPERATIONS não configurada (zero fallback para o CORE).";
+      } else {
+        try {
+          resolvedOperationsSql = await getOperationsSql();
+        } catch (err) {
+          operationsError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    if (!resolvedOperationsSql) {
+      const errorMap = new Map<string, MaintenanceTableStat>();
+      for (const name of MAINTENANCE_OPERATIONS_TABLES) {
+        errorMap.set(name, {
+          tableName: name,
+          rowCount: 0,
+          status: "error",
+          error: operationsError || "Banco OPERATIONS indisponível.",
+        });
+      }
+      return errorMap;
+    }
+
+    return collectTableGroupStats(resolvedOperationsSql, MAINTENANCE_OPERATIONS_TABLES);
+  })();
+
   const commentsPromise = (async () => {
     let resolvedCommentsSql: SqlClient | null = commentsSqlOverride ?? null;
     let commentsError: string | undefined;
@@ -264,8 +301,9 @@ async function collectMaintenanceTableStats(
     return collectTableGroupStats(resolvedProfileSql, MAINTENANCE_PROFILE_TABLES);
   })();
 
-  const [coreMap, commentsMap, profileMap] = await Promise.all([
+  const [coreMap, operationsMap, commentsMap, profileMap] = await Promise.all([
     corePromise,
+    operationsPromise,
     commentsPromise,
     profilePromise,
   ]);
@@ -274,6 +312,7 @@ async function collectMaintenanceTableStats(
   const tables: MaintenanceTableStat[] = MAINTENANCE_TABLE_NAMES.map((name) => {
     const stat =
       coreMap.get(name) ??
+      operationsMap.get(name) ??
       commentsMap.get(name) ??
       profileMap.get(name) ?? {
         tableName: name,
@@ -294,6 +333,7 @@ export async function collectMaintenanceDiagnostics(
   sql: SqlClient,
   commentsSqlOverride?: SqlClient | null,
   profileSqlOverride?: SqlClient | null,
+  operationsSqlOverride?: SqlClient | null,
 ) {
   let pingLatencyMs = 0;
   let dbPingStatus = "online" as "online" | "offline";
@@ -309,7 +349,19 @@ export async function collectMaintenanceDiagnostics(
     console.error("[maintenance] Erro no ping do banco:", err);
   });
 
-  const settingsPromise = loadAllSettingsFromDb();
+  let maintenanceError: string | undefined;
+  const settingsPromise = loadMaintenanceSettingsFromOperations(
+    operationsSqlOverride ?? undefined,
+  ).catch((err) => {
+    maintenanceError =
+      err instanceof Error ? err.message : "Falha ao consultar manutenção no OPERATIONS.";
+    console.error("[maintenance] Erro ao consultar manutenção no OPERATIONS:", err);
+    return {
+      maintenance_mode: false,
+      maintenance_message: "",
+      maintenance_allow_admin_bypass: true,
+    };
+  });
 
   const sizePromise = sql
     .query<{
@@ -333,9 +385,12 @@ export async function collectMaintenanceDiagnostics(
     sql,
     commentsSqlOverride,
     profileSqlOverride,
+    operationsSqlOverride,
   );
   const integrityPromise =
-    commentsSqlOverride === undefined && profileSqlOverride === undefined
+    commentsSqlOverride === undefined &&
+    profileSqlOverride === undefined &&
+    operationsSqlOverride === undefined
       ? verifyAllDatabasesIntegrity().catch(() => ({ ok: false, checkedAt: new Date().toISOString(), databases: [] }))
       : Promise.resolve({ ok: true, checkedAt: new Date().toISOString(), databases: [] });
 
@@ -350,7 +405,7 @@ export async function collectMaintenanceDiagnostics(
   const status =
     dbPingStatus === "offline"
       ? "offline"
-      : tableResult.hasTableError
+      : tableResult.hasTableError || maintenanceError
         ? "degraded"
         : "online";
 
@@ -359,6 +414,9 @@ export async function collectMaintenanceDiagnostics(
       .filter((t) => t.status === "error")
       .map((t) => t.tableName);
     dbError = `Falha ao consultar tabela(s): ${failed.join(", ")}`;
+  }
+  if (!dbError && maintenanceError) {
+    dbError = maintenanceError;
   }
 
   return {

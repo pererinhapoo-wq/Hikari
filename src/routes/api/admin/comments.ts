@@ -6,6 +6,10 @@ import {
   resolveProfileSql,
 } from "@/lib/profile-db";
 import {
+  getOperationsSql,
+  resolveOperationsSql,
+} from "@/lib/operations-db";
+import {
   assertSameSiteRequest,
   CrossSiteRequestError,
 } from "@/lib/auth/isolation.server";
@@ -256,9 +260,11 @@ export async function queryAdminCommentsFromDb(
   },
   commentsSqlOverride?: Sql,
   profileSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<AdminCommentsQueryResult> {
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
   const profileSql = await resolveProfileSql(profileSqlOverride);
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
   const search = (options.search || "").trim().toLowerCase();
   const filter = (options.filter || "all").trim().toLowerCase();
   const animeIdFilter = (options.animeIdFilter || "").trim();
@@ -270,7 +276,7 @@ export async function queryAdminCommentsFromDb(
     filter === "reported" || filter === "pending_reports";
 
   const [activeBansMap, statsRows, matchedAnimeIds, matchedUserIds] = await Promise.all([
-    listActiveBansMap(sql),
+    listActiveBansMap(operationsSql),
     commentsSql.query<{
       total_comments: number;
       total_roots: number;
@@ -673,9 +679,10 @@ export const Route = createFileRoute("/api/admin/comments")({
             Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20),
           );
 
-          const [sql, commentsSql] = await Promise.all([
+          const [sql, commentsSql, operationsSql] = await Promise.all([
             getSql(),
             getCommentsSql(),
+            getOperationsSql(),
           ]);
           const result = await queryAdminCommentsFromDb(
             sql,
@@ -688,6 +695,8 @@ export const Route = createFileRoute("/api/admin/comments")({
               limit,
             },
             commentsSql,
+            undefined,
+            operationsSql,
           );
 
           return Response.json(
@@ -725,11 +734,13 @@ export interface AdminCommentsPostDeps {
   verifyAdmin?: typeof verifyAdminRequest;
   getSql?: typeof getSql;
   getCommentsSql?: typeof getCommentsSql;
+  getOperationsSql?: typeof getOperationsSql;
   deleteCommentTree?: (
     sql: Awaited<ReturnType<typeof getCommentsSql>>,
     commentId: string,
     options?: {
       coreSql?: Awaited<ReturnType<typeof getSql>>;
+      operationsSql?: Awaited<ReturnType<typeof getOperationsSql>>;
       del?: (urlOrPathname: string | string[], options?: { token?: string }) => Promise<void>;
       token?: string;
     },
@@ -800,13 +811,15 @@ export async function handlePostAdminComments(
       );
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+    const maintenancePermit = await assertCommentsWritesAllowed(operationsSqlLoader);
 
     if (action === "delete") {
+      const coreSql = deps?.getSql ? await deps.getSql() : undefined;
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
           coreSql,
+          operationsSql: await operationsSqlLoader(),
           del: deps.del,
           token: deps.token,
         });
@@ -816,6 +829,7 @@ export async function handlePostAdminComments(
         );
         await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
           coreSql,
+          operationsSql: operationsSqlLoader,
           del: deps?.del,
           token: deps?.token,
           maintenancePermit,

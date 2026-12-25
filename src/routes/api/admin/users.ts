@@ -11,6 +11,7 @@ import {
 import { isHikariAdmin } from "@/lib/auth/admin";
 import { getSql, type Sql } from "@/lib/db";
 import { fetchProfileMapByUserIds, resolveProfileSql } from "@/lib/profile-db";
+import { resolveOperationsSql } from "@/lib/operations-db";
 import { PERERINHA_USER_ID } from "@/lib/identity/pererinha";
 import {
   BlueVerifiedError,
@@ -69,8 +70,10 @@ export async function queryAdminUsersFromDb(
     envAdminIds?: string[];
   } = {},
   profileSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<AdminUsersQueryResult> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
   const search = (options.search || "").trim();
   const roleFilter = (options.roleFilter || "all").trim().toLowerCase();
   const page = Math.max(1, options.page ?? 1);
@@ -147,7 +150,7 @@ export async function queryAdminUsersFromDb(
   const offsetIdx = params.length + 2;
 
   const [activeBansMap, statsRows, rows] = await Promise.all([
-    listActiveBansMap(sql),
+    listActiveBansMap(operationsSql),
     sql.query<{
       total_users: string;
       total_admins: string;

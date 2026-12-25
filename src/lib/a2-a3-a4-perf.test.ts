@@ -179,9 +179,44 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
   let commentsSql: Sql;
   let profilePg: PGlite | null = null;
   let profileSql: Sql;
+  let opsPg: PGlite | null = null;
+  let opsSql: Sql;
 
   before(async () => {
     const sql = await getSql();
+    opsPg = new PGlite();
+    await opsPg.exec(
+      fs.readFileSync(
+        path.join(process.cwd(), "migrations", "operations", "0001_admin_settings.sql"),
+        "utf8",
+      ),
+    );
+    const wrapOps = (exec: Pick<PGlite, "query">): Sql => {
+      const fn = (async <T = Record<string, unknown>>(
+        strings: TemplateStringsArray,
+        ...values: unknown[]
+      ): Promise<T[]> => {
+        let query = strings[0];
+        const params: unknown[] = [];
+        for (let i = 0; i < values.length; i++) {
+          params.push(values[i]);
+          query += `$${params.length}${strings[i + 1]}`;
+        }
+        const res = await exec.query<T>(query, params);
+        return res.rows;
+      }) as unknown as Sql;
+      fn.query = async <T = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = [],
+      ): Promise<T[]> => {
+        const res = await exec.query<T>(text, params);
+        return res.rows;
+      };
+      fn.transaction = <T>(cb: (tx: Sql) => Promise<T>) =>
+        opsPg!.transaction((tx) => cb(wrapOps(tx)));
+      return fn;
+    };
+    opsSql = wrapOps(opsPg);
     commentsPg = new PGlite();
     const migrationsDir = path.join(process.cwd(), "migrations", "comments");
     for (const file of fs
@@ -383,14 +418,14 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       ],
     );
 
-    // Banimento ativo para userIds[0] e setting não relacionado
+    // Banimento ativo para userIds[0] no OPERATIONS e setting não relacionado no CORE
     await applyTemporaryUserBan(sql, {
       targetUserId: userIds[0],
       preset: "24h",
       reason: "Teste A4 banimento ativo",
       actorId: userIds[2],
       nowMs: Date.now(),
-    }, profileSql);
+    }, profileSql, opsSql);
     await sql.query(
       `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
        VALUES ($1, '"ignored-value"', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -413,28 +448,50 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
     await sql.query(`DELETE FROM "catalog_episode" WHERE "id" = ANY($1::text[]);`, [episodeIds]);
     await sql.query(`DELETE FROM "catalog_season" WHERE "animeId" = ANY($1::text[]);`, [animeIds]);
     await sql.query(`DELETE FROM "catalog_anime" WHERE "id" = ANY($1::text[]);`, [animeIds]);
-    await sql.query(`DELETE FROM "admin_settings" WHERE "key" = ANY($1::text[]) OR "key" LIKE 'comment_ban_log:%';`, [settingKeys]);
+    await sql.query(`DELETE FROM "admin_settings" WHERE "key" = $1;`, [settingKeys[0]]);
+    await opsSql.query(`DELETE FROM "admin_settings" WHERE "key" = ANY($1::text[]) OR "key" LIKE 'comment_ban_log:%';`, [settingKeys]);
     await sql.query(`DELETE FROM "profile" WHERE "userId" = ANY($1::text[]);`, [userIds]);
     await sql.query(`DELETE FROM "user" WHERE "id" = ANY($1::text[]);`, [userIds]);
     if (profilePg) {
       await profilePg.close();
       profilePg = null;
     }
+    if (opsPg) {
+      await opsPg.close();
+      opsPg = null;
+    }
     invalidateAdminDashboardCache("all");
   });
 
-  it("A2.1 — fetchAdminSystemStatusFromDb elimina SELECT 1 e consolida contagens em 3 queries paralelas no CORE + 1 no COMMENTS", async () => {
+  it("A2.1 — fetchAdminSystemStatusFromDb elimina SELECT 1 e consolida contagens em 3 queries no CATALOG/CORE + 2 no OPERATIONS + 1 no COMMENTS", async () => {
     const sql = await getSql();
     const { spySql, queries } = createSqlSpy(sql);
+    const { spySql: opsSpySql, queries: opsQueries } = createSqlSpy(opsSql);
 
-    const status = await fetchAdminSystemStatusFromDb(spySql, dbSource, commentsSql);
+    const status = await fetchAdminSystemStatusFromDb(
+      spySql,
+      dbSource,
+      commentsSql,
+      spySql,
+      opsSpySql,
+    );
 
     assert.equal(status.connected, true);
     assert.equal(status.dbSource, dbSource);
     assert.equal(
       queries.length,
       3,
-      `Esperava exatamente 3 queries paralelas no CORE (counts + activeBans + maintenanceKeys), recebeu ${queries.length}`,
+      `Esperava exatamente 3 queries paralelas no CATALOG/CORE (catalogCounts + userCounts + episodeReportCounts), recebeu ${queries.length}`,
+    );
+    assert.equal(
+      queries.some((q) => /"admin_settings"/i.test(q.text)),
+      false,
+      "CORE não deve consultar admin_settings (chaves de manutenção/banimento pertencem ao OPERATIONS)",
+    );
+    assert.equal(
+      opsQueries.length,
+      2,
+      `Esperava exatamente 2 queries paralelas no OPERATIONS (activeBans + maintenanceKeys), recebeu ${opsQueries.length}`,
     );
     assert.equal(
       queries.some((q) => /"comment"|"comment_report"/i.test(q.text)),
@@ -476,12 +533,12 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       (status.serverActiveBansCount ?? 0) >= 1,
       "Deve contar bans ativos",
     );
-    const settingsQuery = queries.find((q) =>
+    const settingsQuery = opsQueries.find((q) =>
       q.text.includes('"admin_settings"') && q.text.includes("ANY($1::text[])"),
     );
     assert.ok(
       settingsQuery,
-      "Deve consultar apenas as 3 chaves de manutenção via ANY($1::text[])",
+      "Deve consultar apenas as 3 chaves de manutenção via ANY($1::text[]) no OPERATIONS",
     );
   });
 
@@ -904,14 +961,16 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       },
       commentsSql,
       profileSql,
+      opsSql,
     );
 
-    assert.ok(queries.length <= 4, `Esperava <= 4 queries no CORE (bans + batch users + batch anime), recebeu ${queries.length}`);
+    assert.ok(queries.length <= 3, `Esperava <= 3 queries no CORE (batch users + batch anime), recebeu ${queries.length}`);
     for (const q of queries) {
       assert.equal(/\bLATERAL\b/i.test(q.text), false, "SQL não deve conter LATERAL");
       assert.equal(/"anilistId"::text/i.test(q.text), false, "SQL não deve conter anilistId::text");
       assert.equal(/"kitsuId"::text/i.test(q.text), false, "SQL não deve conter kitsuId::text");
       assert.equal(/"comment"|"comment_like"|"comment_report"/i.test(q.text), false, "CORE não deve consultar tabelas COMMENTS");
+      assert.equal(/"admin_settings"/i.test(q.text), false, "CORE não deve consultar admin_settings (bans pertencem ao OPERATIONS)");
     }
 
     assert.ok(allRes.summary.totalComments >= 4);
@@ -951,6 +1010,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       },
       commentsSql,
       profileSql,
+      opsSql,
     );
     const idxC1 = reportedRes.comments.findIndex((c) => c.id === commentIds[0]);
     const idxC2 = reportedRes.comments.findIndex((c) => c.id === commentIds[1]);
@@ -972,6 +1032,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       },
       commentsSql,
       profileSql,
+      opsSql,
     );
     assert.ok(searchAnimeRes.comments.some((c) => c.id === commentIds[1]));
     for (const q of queries) {
@@ -991,6 +1052,7 @@ describe(`Bloco 2 — Otimizações A2, A3 e A4 (${dbSource})`, () => {
       },
       commentsSql,
       profileSql,
+      opsSql,
     );
     assert.equal(spoilerRes.comments.length, 1);
     assert.equal(spoilerRes.comments[0]?.id, commentIds[1]);

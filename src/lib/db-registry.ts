@@ -146,7 +146,9 @@ const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   episodes: "episodes",
   progress: "core",
   admin: "core",
-  // admin_settings não tem FKs; permanece em core até migrations/operations/0001_admin_settings.sql ser aplicada e populada.
+  // admin_settings tem divisão por chave: configurações gerais, verified_blue_log:* e anilist_sync_*
+  // permanecem em CORE; maintenance_mode, maintenance_message, maintenance_allow_admin_bypass,
+  // comment_ban:* e comment_ban_log:* pertencem exclusivamente ao banco OPERATIONS (DATABASE_URL_OPERATIONS).
   settings: "core",
   social: "social",
   comments: "comments",

@@ -1,5 +1,9 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getSql } from "@/lib/db";
+import { getSql, type Sql } from "@/lib/db";
+import {
+  getOperationsSql,
+  isOperationsMaintenanceKey,
+} from "@/lib/operations-db";
 import {
   emitCacheDiagnostic,
   getRedisPublicSettingsWithFence,
@@ -19,6 +23,18 @@ import {
   toPublicSettings,
 } from "./settings-types";
 
+export interface SettingsDbOverrides {
+  coreSqlOverride?: Sql;
+  operationsSqlOverride?: Sql;
+}
+
+const ALL_ADMIN_SETTING_KEYS = Object.keys(DEFAULT_ADMIN_SETTINGS);
+const OPERATIONS_SETTING_KEYS = ALL_ADMIN_SETTING_KEYS.filter((k) =>
+  isOperationsMaintenanceKey(k),
+);
+const CORE_SETTING_KEYS = ALL_ADMIN_SETTING_KEYS.filter(
+  (k) => !isOperationsMaintenanceKey(k),
+);
 
 let cachedPublicSettings: HikariPublicSettings | null = null;
 let lastPublicCacheTime = 0;
@@ -62,45 +78,168 @@ export async function invalidatePublicSettingsCacheAsync(options?: {
   return res;
 }
 
-async function fetchAllSettingsFromDbStrict(): Promise<HikariAdminSettings> {
-  const dbStart = performance.now();
-  const sql = await getSql();
-
-  const allowedKeys = Object.keys(DEFAULT_ADMIN_SETTINGS);
-  let rows: Array<{ key: string; value: string }>;
-  try {
-    rows = await sql.query<{ key: string; value: string }>(
-      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-      [allowedKeys],
-    );
-    emitCacheDiagnostic({
-      domain: "public_settings",
-      event: "neon_query",
-      count: Array.isArray(rows) ? rows.length : 0,
-      durationMs: performance.now() - dbStart,
-    });
-  } catch (err) {
-    emitCacheDiagnostic({
-      domain: "public_settings",
-      event: "neon_query_error",
-      durationMs: performance.now() - dbStart,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
-  }
-
+function parseSettingRows(
+  rows: Array<{ key: string; value: string }>,
+  allowedKeyFilter: (key: string) => boolean,
+): Map<string, unknown> {
   const dbMap = new Map<string, unknown>();
   for (const r of rows) {
+    if (!allowedKeyFilter(r.key)) continue;
     try {
       dbMap.set(r.key, JSON.parse(r.value));
     } catch {
       dbMap.set(r.key, r.value);
     }
   }
+  return dbMap;
+}
+
+async function upsertAdminSettingsEntries(
+  sql: Sql,
+  entries: Array<[string, unknown]>,
+): Promise<void> {
+  if (entries.length === 0) return;
+
+  if (entries.length === 1) {
+    const [key, value] = entries[0];
+    await sql.query(
+      `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
+       VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+       ON CONFLICT ("key") DO UPDATE
+       SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
+      [key, JSON.stringify(value)],
+    );
+    return;
+  }
+
+  const keys = entries.map(([k]) => k);
+  const values = entries.map(([, v]) => JSON.stringify(v));
+  await sql.query(
+    `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
+     SELECT k, v, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+     FROM UNNEST($1::text[], $2::text[]) AS t(k, v)
+     ON CONFLICT ("key") DO UPDATE
+     SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
+    [keys, values],
+  );
+}
+
+export async function loadMaintenanceSettingsFromOperations(
+  operationsSqlOverride?: Sql,
+): Promise<{
+  maintenance_mode: boolean;
+  maintenance_message: string;
+  maintenance_allow_admin_bypass: boolean;
+}> {
+  const operationsSql = operationsSqlOverride ?? (await getOperationsSql());
+  const rows = await operationsSql.query<{ key: string; value: string }>(
+    `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+    [OPERATIONS_SETTING_KEYS],
+  );
+  const dbMap = parseSettingRows(rows ?? [], isOperationsMaintenanceKey);
+
+  const modeRaw = dbMap.get("maintenance_mode");
+  const messageRaw = dbMap.get("maintenance_message");
+  const bypassRaw = dbMap.get("maintenance_allow_admin_bypass");
+
+  return {
+    maintenance_mode:
+      modeRaw === undefined || modeRaw === null
+        ? DEFAULT_ADMIN_SETTINGS.maintenance_mode
+        : Boolean(modeRaw),
+    maintenance_message:
+      typeof messageRaw === "string"
+        ? messageRaw
+        : DEFAULT_ADMIN_SETTINGS.maintenance_message,
+    maintenance_allow_admin_bypass:
+      bypassRaw === undefined || bypassRaw === null
+        ? DEFAULT_ADMIN_SETTINGS.maintenance_allow_admin_bypass
+        : bypassRaw !== false,
+  };
+}
+
+export async function fetchAllSettingsFromDbStrict(
+  options?: SettingsDbOverrides,
+): Promise<HikariAdminSettings> {
+  const dbStart = performance.now();
+
+  const corePromise = (async () => {
+    const coreSql = options?.coreSqlOverride ?? (await getSql());
+    return coreSql.query<{ key: string; value: string }>(
+      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+      [CORE_SETTING_KEYS],
+    );
+  })();
+
+  const opsPromise = (async () => {
+    const operationsSql =
+      options?.operationsSqlOverride ?? (await getOperationsSql());
+    return operationsSql.query<{ key: string; value: string }>(
+      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+      [OPERATIONS_SETTING_KEYS],
+    );
+  })();
+
+  const [coreResult, opsResult] = await Promise.allSettled([
+    corePromise,
+    opsPromise,
+  ]);
+
+  if (opsResult.status === "rejected") {
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "neon_query_error",
+      durationMs: performance.now() - dbStart,
+      error:
+        opsResult.reason instanceof Error
+          ? opsResult.reason.message
+          : String(opsResult.reason),
+    });
+    throw opsResult.reason;
+  }
+
+  let coreRows: Array<{ key: string; value: string }> = [];
+  if (coreResult.status === "fulfilled") {
+    coreRows = coreResult.value ?? [];
+  } else {
+    console.warn(
+      "[settings.server] CORE indisponível ao consultar chaves não-OPERATIONS; mantendo defaults do CORE e valores reais do OPERATIONS:",
+      coreResult.reason,
+    );
+    emitCacheDiagnostic({
+      domain: "public_settings",
+      event: "neon_query_error",
+      durationMs: performance.now() - dbStart,
+      error:
+        coreResult.reason instanceof Error
+          ? coreResult.reason.message
+          : String(coreResult.reason),
+    });
+  }
+
+  const opsRows = opsResult.value ?? [];
+  emitCacheDiagnostic({
+    domain: "public_settings",
+    event: "neon_query",
+    count: coreRows.length + opsRows.length,
+    durationMs: performance.now() - dbStart,
+  });
 
   const merged: Record<string, unknown> = { ...DEFAULT_ADMIN_SETTINGS };
-  for (const [k, v] of dbMap.entries()) {
-    if (k in DEFAULT_ADMIN_SETTINGS && v !== undefined && v !== null) {
+
+  const coreMap = parseSettingRows(
+    coreRows,
+    (k) => k in DEFAULT_ADMIN_SETTINGS && !isOperationsMaintenanceKey(k),
+  );
+  for (const [k, v] of coreMap.entries()) {
+    if (v !== undefined && v !== null) {
+      merged[k] = v;
+    }
+  }
+
+  const opsMap = parseSettingRows(opsRows, isOperationsMaintenanceKey);
+  for (const [k, v] of opsMap.entries()) {
+    if (v !== undefined && v !== null) {
       merged[k] = v;
     }
   }
@@ -117,9 +256,11 @@ async function fetchAllSettingsFromDbStrict(): Promise<HikariAdminSettings> {
   return DEFAULT_ADMIN_SETTINGS;
 }
 
-export async function loadAllSettingsFromDb(): Promise<HikariAdminSettings> {
+export async function loadAllSettingsFromDb(
+  options?: SettingsDbOverrides,
+): Promise<HikariAdminSettings> {
   try {
-    return await fetchAllSettingsFromDbStrict();
+    return await fetchAllSettingsFromDbStrict(options);
   } catch (err) {
     console.warn("[settings.server] Erro ao consultar admin_settings do PostgreSQL:", err);
     return DEFAULT_ADMIN_SETTINGS;
@@ -128,63 +269,83 @@ export async function loadAllSettingsFromDb(): Promise<HikariAdminSettings> {
 
 export async function saveSettingsWithInvalidation(
   updates: Partial<HikariAdminSettings>,
-  options?: { redisOverride?: RedisEvalClient | null },
+  options?: { redisOverride?: RedisEvalClient | null } & SettingsDbOverrides,
 ): Promise<{
   settings: HikariAdminSettings;
   cacheInvalidation: RedisInvalidationResult;
 }> {
-  const sql = await getSql();
-
   const entries = Object.entries(updates).filter(
     ([k, v]) => k in DEFAULT_ADMIN_SETTINGS && v !== undefined,
   );
 
-  if (entries.length === 0) {
-    const settings = await loadAllSettingsFromDb();
+  const coreEntries = entries.filter(([k]) => !isOperationsMaintenanceKey(k));
+  const operationsEntries = entries.filter(([k]) => isOperationsMaintenanceKey(k));
+
+  if (coreEntries.length === 0 && operationsEntries.length === 0) {
+    const settings = await loadAllSettingsFromDb(options);
     return { settings, cacheInvalidation: { ok: true, skipped: true } };
   }
 
-  if (entries.length === 1) {
-    const [key, value] = entries[0];
-    await sql.query(
-      `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
-       VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-       ON CONFLICT ("key") DO UPDATE
-       SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
-      [key, JSON.stringify(value)],
-    );
-  } else {
-    const keys = entries.map(([k]) => k);
-    const values = entries.map(([, v]) => JSON.stringify(v));
-    await sql.query(
-      `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
-       SELECT k, v, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-       FROM UNNEST($1::text[], $2::text[]) AS t(k, v)
-       ON CONFLICT ("key") DO UPDATE
-       SET "value" = EXCLUDED."value", "updatedAt" = CURRENT_TIMESTAMP;`,
-      [keys, values],
+  const writeTasks: Array<Promise<void>> = [];
+  if (coreEntries.length > 0) {
+    writeTasks.push(
+      (async () => {
+        const coreSql = options?.coreSqlOverride ?? (await getSql());
+        await upsertAdminSettingsEntries(coreSql, coreEntries);
+      })(),
     );
   }
+  if (operationsEntries.length > 0) {
+    writeTasks.push(
+      (async () => {
+        const operationsSql =
+          options?.operationsSqlOverride ?? (await getOperationsSql());
+        await upsertAdminSettingsEntries(operationsSql, operationsEntries);
+      })(),
+    );
+  }
+
+  await Promise.all(writeTasks);
 
   const cacheInvalidation = await invalidatePublicSettingsCacheAsync({
     redisOverride: options?.redisOverride,
   });
-  const settings = await loadAllSettingsFromDb();
+  const settings = await loadAllSettingsFromDb(options);
   return { settings, cacheInvalidation };
 }
 
 export async function saveSettingsToDb(
   updates: Partial<HikariAdminSettings>,
+  options?: SettingsDbOverrides,
 ): Promise<HikariAdminSettings> {
-  const { settings } = await saveSettingsWithInvalidation(updates);
+  const { settings } = await saveSettingsWithInvalidation(updates, options);
   return settings;
 }
 
 const publicSettingsRequestCache = new WeakMap<Request, Promise<HikariPublicSettings>>();
 
-export async function loadPublicSettingsFromDb(options?: {
-  redisOverride?: RedisEvalClient | null;
-}): Promise<HikariPublicSettings> {
+export async function loadPublicSettingsFromDb(
+  options?: {
+    redisOverride?: RedisEvalClient | null;
+  } & SettingsDbOverrides,
+): Promise<HikariPublicSettings> {
+  const hasDbOverride = Boolean(
+    options?.coreSqlOverride || options?.operationsSqlOverride,
+  );
+
+  if (hasDbOverride) {
+    try {
+      const all = await fetchAllSettingsFromDbStrict(options);
+      return toPublicSettings(all);
+    } catch (err) {
+      console.warn(
+        "[settings.server] Falha ao montar configurações públicas com override de banco:",
+        err,
+      );
+      return DEFAULT_PUBLIC_SETTINGS;
+    }
+  }
+
   const { getCurrentRequestSafe } = await import("@/lib/ssr-cache-headers.server");
   const req = getCurrentRequestSafe();
   if (req && !options?.redisOverride) {
@@ -238,7 +399,7 @@ export async function loadPublicSettingsFromDb(options?: {
         });
 
         const fetchStartedAt = Date.now();
-        const all = await fetchAllSettingsFromDbStrict();
+        const all = await fetchAllSettingsFromDbStrict(options);
         const publicSettings = toPublicSettings(all);
 
         if (requestEpoch === publicSettingsCacheEpoch) {

@@ -8,6 +8,7 @@ import {
   isCommentsWritesBlocked,
   type CommentsMaintenancePermit,
   type CoreSqlOrLoader,
+  type OperationsSqlOrLoader,
 } from "@/lib/settings/comments-maintenance.server";
 
 export const TYPING_TTL_MS = 4500;
@@ -77,7 +78,7 @@ async function queryRoomTypers(
   sql: Sql,
   animeId: string,
   episodeId: string,
-  coreSqlOrLoader?: CoreSqlOrLoader,
+  operationsSqlOrLoader?: OperationsSqlOrLoader,
 ): Promise<ActiveTyper[]> {
   const rawRows = await sql.query<{
     userId: string;
@@ -124,7 +125,7 @@ async function queryRoomTypers(
   }
 
   // Only issue a DELETE when expired records are present and COMMENTS writes are allowed
-  if (hasExpired && !(await isCommentsWritesBlocked(coreSqlOrLoader))) {
+  if (hasExpired && !(await isCommentsWritesBlocked(operationsSqlOrLoader))) {
     await sql
       .query(
         `
@@ -149,6 +150,7 @@ export async function getTypingViewForViewer(
     animeId: string;
     episodeId: string;
     viewerUserId: string | null;
+    operationsSql?: OperationsSqlOrLoader;
     coreSql?: CoreSqlOrLoader;
   },
 ): Promise<TypingViewPayload> {
@@ -169,7 +171,7 @@ export async function getTypingViewForViewer(
     commentsSql,
     room.animeId,
     room.episodeId,
-    params.coreSql,
+    params.operationsSql ?? params.coreSql,
   );
   return computeTypingView(typers, params.viewerUserId);
 }
@@ -181,6 +183,7 @@ export async function setTypingStatus(
     episodeId: string;
     userId: string;
     active: boolean;
+    operationsSql?: OperationsSqlOrLoader;
     coreSql?: CoreSqlOrLoader;
     maintenancePermit?: CommentsMaintenancePermit | null;
   },
@@ -189,7 +192,7 @@ export async function setTypingStatus(
   const room = normalizeTypingRoom(animeId, episodeId);
   if (!room) return;
 
-  await assertCommentsWritesAllowed(params.coreSql, {
+  await assertCommentsWritesAllowed(params.operationsSql ?? params.coreSql, {
     permit: params.maintenancePermit,
   });
 

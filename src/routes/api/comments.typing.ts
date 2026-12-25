@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import {
   getTypingViewForViewer,
@@ -29,6 +30,7 @@ const NO_STORE_HEADERS = {
 export interface CommentsTypingDeps {
   getSql?: () => Promise<Sql>;
   getCommentsSql?: () => Promise<Sql>;
+  getOperationsSql?: () => Promise<Sql>;
   evaluateGate?: typeof evaluateAdaptiveGate;
 }
 
@@ -78,7 +80,7 @@ export async function handleGetCommentsTyping(
       animeId: room.animeId,
       episodeId: room.episodeId,
       viewerUserId,
-      coreSql: ensureCoreSql,
+      operationsSql: deps?.getOperationsSql ?? getOperationsSql,
     });
 
     return Response.json(view, { headers: NO_STORE_HEADERS });
@@ -114,7 +116,13 @@ export async function handlePostCommentsTyping(
       );
     }
 
-    const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
+    const activeBan = await getActiveUserBan(
+      coreSql,
+      apiUser.id,
+      undefined,
+      await operationsSqlLoader(),
+    );
     if (activeBan) {
       return buildBannedCommentResponse(activeBan);
     }
@@ -138,14 +146,14 @@ export async function handlePostCommentsTyping(
       );
     }
 
-    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+    const maintenancePermit = await assertCommentsWritesAllowed(operationsSqlLoader);
 
     await setTypingStatus(deps?.getCommentsSql ?? getCommentsSql, {
       animeId: room.animeId,
       episodeId: room.episodeId,
       userId: apiUser.id,
       active: Boolean(body?.active),
-      coreSql,
+      operationsSql: operationsSqlLoader,
       maintenancePermit,
     });
 

@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
 import {
@@ -34,6 +35,7 @@ export async function handlePostCommentsModeration(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    getOperationsSql?: () => Promise<Sql>;
     catalogReadSourceOverride?: "neon" | "turso";
     resolveAnimeCandidates?: (
       animeId: string,
@@ -61,8 +63,14 @@ export async function handlePostCommentsModeration(
       userId: apiUser.id,
       email: apiUser.email,
     });
+    const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
     if (!isAdmin) {
-      const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+      const activeBan = await getActiveUserBan(
+        coreSql,
+        apiUser.id,
+        undefined,
+        await operationsSqlLoader(),
+      );
       if (activeBan) {
         return buildBannedCommentResponse(activeBan);
       }
@@ -168,7 +176,7 @@ export async function handlePostCommentsModeration(
       const canonicalEpisodeId =
         resolvedEpisode.canonicalEpisodeId || targetComment.episodeId;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(operationsSqlLoader);
 
       if (action === "pin") {
         const prevPinned = await commentsSql.query(
@@ -242,7 +250,7 @@ export async function handlePostCommentsModeration(
       const targetSpoilerState =
         typeof body?.isSpoiler === "boolean" ? body.isSpoiler : true;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(operationsSqlLoader);
 
       await commentsSql.query(
         `
@@ -284,7 +292,7 @@ export async function handlePostCommentsModeration(
 
       const reportId = `cr-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(operationsSqlLoader);
 
       await commentsSql.query(
         `

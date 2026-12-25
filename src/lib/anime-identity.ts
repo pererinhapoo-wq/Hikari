@@ -2356,6 +2356,7 @@ export async function reconcileAnimeIdentityReferences(
     canonicalSnapshot?: Record<string, unknown> | null;
     episodeHistory?: EpisodeHistoryEntry[];
     commentsSql?: Sql | null;
+    operationsSql?: Sql | null;
   },
 ): Promise<{
   migratedTrackingUsers: number;
@@ -3072,7 +3073,7 @@ export async function reconcileAnimeIdentityReferences(
       const { assertCommentsWritesAllowed } = await import(
         "@/lib/settings/comments-maintenance.server"
       );
-      await assertCommentsWritesAllowed(sql);
+      await assertCommentsWritesAllowed(params.operationsSql ?? undefined);
     }
 
     for (const c of commentsToUpdate) {
@@ -3371,6 +3372,7 @@ export async function reconcileEpisodeIdentityReferences(
     seasonNumber: number;
     number: number;
     commentsSql?: Sql | null;
+    operationsSql?: Sql | null;
   },
 ): Promise<{ remappedOldEpisodeIds: string[] }> {
   const animeId = params.animeId.trim();
@@ -3642,7 +3644,7 @@ export async function reconcileEpisodeIdentityReferences(
     const { assertCommentsWritesAllowed } = await import(
       "@/lib/settings/comments-maintenance.server"
     );
-    await assertCommentsWritesAllowed(sql);
+    await assertCommentsWritesAllowed(params.operationsSql ?? undefined);
 
     await resolvedCommentsSql`
       UPDATE "comment"

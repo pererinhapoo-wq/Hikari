@@ -17,9 +17,14 @@ import {
   fetchProfileIdentityByUserId,
   fetchProfileMapByUserIds,
 } from "@/lib/profile-db";
+import {
+  OPERATIONS_COMMENT_BAN_LOG_PREFIX,
+  OPERATIONS_COMMENT_BAN_PREFIX,
+  resolveOperationsSql,
+} from "@/lib/operations-db";
 
-export const COMMENT_BAN_KEY_PREFIX = "comment_ban:";
-export const COMMENT_BAN_LOG_KEY_PREFIX = "comment_ban_log:";
+export const COMMENT_BAN_KEY_PREFIX = OPERATIONS_COMMENT_BAN_PREFIX;
+export const COMMENT_BAN_LOG_KEY_PREFIX = OPERATIONS_COMMENT_BAN_LOG_PREFIX;
 
 const userBanTransitionLocks = new Map<string, Promise<unknown>>();
 
@@ -208,9 +213,12 @@ function parseBanHistoryJson(rawValue: string): BanHistoryEntry | null {
   }
 }
 
-async function appendBanHistoryEntry(sql: Sql, entry: BanHistoryEntry): Promise<void> {
+async function appendBanHistoryEntry(
+  operationsSql: Sql,
+  entry: BanHistoryEntry,
+): Promise<void> {
   const key = buildBanLogKey(entry.createdAt);
-  await sql.query(
+  await operationsSql.query(
     `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
      VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
      ON CONFLICT ("key") DO UPDATE
@@ -220,17 +228,17 @@ async function appendBanHistoryEntry(sql: Sql, entry: BanHistoryEntry): Promise<
 }
 
 /**
- * Verifica sem mutações se ainda existe algum banimento ativo para o usuário no banco.
+ * Verifica sem mutações se ainda existe algum banimento ativo para o usuário no banco OPERATIONS.
  */
 async function hasAnyActiveBanForUser(
-  sql: Sql,
+  operationsSql: Sql,
   userId: string,
   nowMs = Date.now(),
 ): Promise<boolean> {
   const cleanUserId = userId.trim();
   if (!cleanUserId) return false;
 
-  const rows = await sql.query<{ key: string; value: string }>(
+  const rows = await operationsSql.query<{ key: string; value: string }>(
     `SELECT "key", "value" FROM "admin_settings" WHERE "key" LIKE $1;`,
     [`${COMMENT_BAN_KEY_PREFIX}%`],
   );
@@ -246,22 +254,29 @@ async function hasAnyActiveBanForUser(
 }
 
 /**
- * Envia a notificação de encerramento de banimento somente se não houver nenhum outro ban ativo.
- * Usa dedupKey único por (userId, banId) com ON CONFLICT DO NOTHING para garantir unicidade absoluta.
+ * Envia a notificação de encerramento de banimento somente se não houver nenhum outro ban ativo no OPERATIONS.
+ * Usa dedupKey único por (userId, banId) com ON CONFLICT DO NOTHING no CORE para garantir unicidade absoluta.
  */
 async function notifyBanEndedIfNoOtherActiveBan(
-  sql: Sql,
+  operationsSql: Sql,
+  notificationSql: Sql | null,
   ban: ActiveUserBan,
   nowMs: number,
 ): Promise<boolean> {
-  const stillBanned = await hasAnyActiveBanForUser(sql, ban.userId, nowMs).catch(
-    () => true,
-  );
+  if (!notificationSql) {
+    return false;
+  }
+
+  const stillBanned = await hasAnyActiveBanForUser(
+    operationsSql,
+    ban.userId,
+    nowMs,
+  ).catch(() => true);
   if (stillBanned) {
     return false;
   }
 
-  const result = await executeCreateNotification(sql, {
+  const result = await executeCreateNotification(notificationSql, {
     userId: ban.userId,
     actorId: null,
     type: "account_unbanned",
@@ -282,7 +297,8 @@ async function notifyBanEndedIfNoOtherActiveBan(
  * grava no histórico e notifica o usuário apenas uma vez.
  */
 async function expireBanRowAtomically(
-  sql: Sql,
+  operationsSql: Sql,
+  notificationSql: Sql | null,
   key: string,
   rawValue: string,
   parsed: ActiveUserBan,
@@ -295,7 +311,7 @@ async function expireBanRowAtomically(
     return false;
   }
 
-  const deletedRows = await sql
+  const deletedRows = await operationsSql
     .query<{ key: string }>(
       `DELETE FROM "admin_settings"
        WHERE "key" = $1 AND "value" = $2
@@ -308,7 +324,7 @@ async function expireBanRowAtomically(
     return false;
   }
 
-  await appendBanHistoryEntry(sql, {
+  await appendBanHistoryEntry(operationsSql, {
     id: `log-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
     banId: parsed.banId,
     action: "expired",
@@ -325,26 +341,35 @@ async function expireBanRowAtomically(
     createdAt: nowMs,
   }).catch(() => undefined);
 
-  await notifyBanEndedIfNoOtherActiveBan(sql, parsed, nowMs);
+  await notifyBanEndedIfNoOtherActiveBan(
+    operationsSql,
+    notificationSql,
+    parsed,
+    nowMs,
+  );
   return true;
 }
 
 /**
- * Obtém o banimento ativo de um usuário no PostgreSQL.
- * Se o prazo temporário já tiver expirado, remove o registro vencido atomicamente,
- * notifica o usuário uma única vez (caso não haja outro banimento ativo) e retorna null.
+ * Obtém o banimento ativo de um usuário no banco Hikari OPERATIONS.
+ * Se o prazo temporário já tiver expirado, remove o registro vencido atomicamente no OPERATIONS,
+ * notifica o usuário uma única vez no CORE (caso haja conexão CORE e nenhum outro banimento ativo)
+ * e retorna null.
  */
 export async function getActiveUserBan(
-  sql: Sql,
+  sql: Sql | null,
   userId: string | null | undefined,
   nowMs = Date.now(),
+  operationsSqlOverride?: Sql,
 ): Promise<ActiveUserBan | null> {
   const cleanUserId = typeof userId === "string" ? userId.trim() : "";
   if (!cleanUserId) return null;
 
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
+
   return withUserBanLock(cleanUserId, async () => {
     const key = buildActiveBanKey(cleanUserId);
-    const rows = await sql.query<{ key: string; value: string }>(
+    const rows = await operationsSql.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = $1 LIMIT 1;`,
       [key],
     );
@@ -364,7 +389,7 @@ export async function getActiveUserBan(
     }
 
     if (!isBanActiveAt(parsed, nowMs)) {
-      await expireBanRowAtomically(sql, key, rawValue, parsed, nowMs);
+      await expireBanRowAtomically(operationsSql, sql, key, rawValue, parsed, nowMs);
       return null;
     }
 
@@ -373,13 +398,15 @@ export async function getActiveUserBan(
 }
 
 /**
- * Reconcilia em lote todos os banimentos temporários expirados em admin_settings.
+ * Reconcilia em lote todos os banimentos temporários expirados em admin_settings (OPERATIONS).
  */
 export async function reconcileExpiredUserBans(
-  sql: Sql,
+  sql: Sql | null,
   nowMs = Date.now(),
+  operationsSqlOverride?: Sql,
 ): Promise<number> {
-  const rows = await sql.query<{ key: string; value: string }>(
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
+  const rows = await operationsSql.query<{ key: string; value: string }>(
     `SELECT "key", "value" FROM "admin_settings" WHERE "key" LIKE $1;`,
     [`${COMMENT_BAN_KEY_PREFIX}%`],
   );
@@ -391,7 +418,7 @@ export async function reconcileExpiredUserBans(
     if (isPermanentBan(parsed)) continue;
     if (!isBanActiveAt(parsed, nowMs)) {
       const transitioned = await withUserBanLock(parsed.userId, () =>
-        expireBanRowAtomically(sql, row.key, row.value, parsed, nowMs),
+        expireBanRowAtomically(operationsSql, sql, row.key, row.value, parsed, nowMs),
       );
       if (transitioned) {
         expiredCount++;
@@ -448,14 +475,15 @@ export function buildBannedCommentResponse(
 }
 
 /**
- * Carrega mapa de banimentos ativos (somente leitura, sem DELETE síncrono na listagem).
+ * Carrega mapa de banimentos ativos do banco OPERATIONS (somente leitura, sem DELETE síncrono na listagem).
  */
 export async function listActiveBansMap(
-  sql: Sql,
+  operationsSqlOverride?: Sql,
   nowMs = Date.now(),
 ): Promise<Map<string, ActiveUserBan>> {
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
   const map = new Map<string, ActiveUserBan>();
-  const rows = await sql.query<{ key: string; value: string }>(
+  const rows = await operationsSql.query<{ key: string; value: string }>(
     `SELECT "key", "value" FROM "admin_settings" WHERE "key" LIKE $1;`,
     [`${COMMENT_BAN_KEY_PREFIX}%`],
   );
@@ -498,7 +526,9 @@ export async function applyTemporaryUserBan(
     nowMs?: number;
   },
   profileSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<ActiveUserBan> {
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
   const targetUserId = input.targetUserId.trim();
   if (!targetUserId) {
     throw new ModerationBanError("ID do usuário é obrigatório.", 400);
@@ -613,7 +643,7 @@ export async function applyTemporaryUserBan(
   };
 
   const key = buildActiveBanKey(target.id);
-  await sql.query(
+  await operationsSql.query(
     `INSERT INTO "admin_settings" ("key", "value", "createdAt", "updatedAt")
      VALUES ($1, $2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
      ON CONFLICT ("key") DO UPDATE
@@ -621,7 +651,7 @@ export async function applyTemporaryUserBan(
     [key, JSON.stringify(banRecord)],
   );
 
-  await appendBanHistoryEntry(sql, {
+  await appendBanHistoryEntry(operationsSql, {
     id: `log-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
     banId,
     action: "ban",
@@ -669,7 +699,9 @@ export async function revokeUserBan(
     nowMs?: number;
   },
   profileSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<{ ok: true; revokedBan: ActiveUserBan }> {
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
   const targetUserId = input.targetUserId.trim();
   if (!targetUserId) {
     throw new ModerationBanError("ID do usuário é obrigatório.", 400);
@@ -682,7 +714,7 @@ export async function revokeUserBan(
   const key = buildActiveBanKey(targetUserId);
 
   return withUserBanLock(targetUserId, async () => {
-    const existingRows = await sql.query<{ key: string; value: string }>(
+    const existingRows = await operationsSql.query<{ key: string; value: string }>(
       `SELECT "key", "value" FROM "admin_settings" WHERE "key" = $1 LIMIT 1;`,
       [key],
     );
@@ -692,7 +724,7 @@ export async function revokeUserBan(
 
     if (!activeBan || !isBanActiveAt(activeBan, nowMs)) {
       if (activeBan && rawValue && !isPermanentBan(activeBan)) {
-        await expireBanRowAtomically(sql, key, rawValue, activeBan, nowMs);
+        await expireBanRowAtomically(operationsSql, sql, key, rawValue, activeBan, nowMs);
       }
       throw new ModerationBanError(
         "Este usuário não possui um banimento ativo.",
@@ -700,7 +732,7 @@ export async function revokeUserBan(
       );
     }
 
-    const deletedRows = await sql.query<{ key: string }>(
+    const deletedRows = await operationsSql.query<{ key: string }>(
       `DELETE FROM "admin_settings"
        WHERE "key" = $1 AND "value" = $2
        RETURNING "key";`,
@@ -715,23 +747,25 @@ export async function revokeUserBan(
     }
 
     const [userRows, profileIdentity] = await Promise.all([
-      sql.query<{
-        id: string;
-        name: string | null;
-        email: string | null;
-      }>(
-        `SELECT u."id", u."name", u."email"
-         FROM "user" u
-         WHERE u."id" = $1
-         LIMIT 1;`,
-        [targetUserId],
-      ),
-      fetchProfileIdentityByUserId(targetUserId, profileSqlOverride),
+      sql
+        .query<{
+          id: string;
+          name: string | null;
+          email: string | null;
+        }>(
+          `SELECT u."id", u."name", u."email"
+           FROM "user" u
+           WHERE u."id" = $1
+           LIMIT 1;`,
+          [targetUserId],
+        )
+        .catch(() => [] as Array<{ id: string; name: string | null; email: string | null }>),
+      fetchProfileIdentityByUserId(targetUserId, profileSqlOverride).catch(() => null),
     ]);
     const target = userRows[0];
     const targetNick = profileIdentity?.nick ?? null;
 
-    await appendBanHistoryEntry(sql, {
+    await appendBanHistoryEntry(operationsSql, {
       id: `log-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
       banId: activeBan.banId,
       action: "unban",
@@ -753,7 +787,7 @@ export async function revokeUserBan(
       createdAt: nowMs,
     });
 
-    await notifyBanEndedIfNoOtherActiveBan(sql, activeBan, nowMs);
+    await notifyBanEndedIfNoOtherActiveBan(operationsSql, sql, activeBan, nowMs);
 
     return { ok: true, revokedBan: activeBan };
   });
@@ -763,18 +797,20 @@ export async function listBansAndHistory(
   sql: Sql,
   nowMs = Date.now(),
   profileSqlOverride?: Sql,
+  operationsSqlOverride?: Sql,
 ): Promise<{
   activeBans: EnrichedActiveUserBan[];
   history: BanHistoryEntry[];
 }> {
-  await reconcileExpiredUserBans(sql, nowMs).catch(() => 0);
+  const operationsSql = await resolveOperationsSql(operationsSqlOverride);
+  await reconcileExpiredUserBans(sql, nowMs, operationsSql).catch(() => 0);
 
-  const activeMap = await listActiveBansMap(sql, nowMs);
+  const activeMap = await listActiveBansMap(operationsSql, nowMs);
   const activeList = Array.from(activeMap.values()).sort(
     (a, b) => b.bannedAt - a.bannedAt,
   );
 
-  const historyRows = await sql.query<{ key: string; value: string }>(
+  const historyRows = await operationsSql.query<{ key: string; value: string }>(
     `SELECT "key", "value"
      FROM "admin_settings"
      WHERE "key" LIKE $1
