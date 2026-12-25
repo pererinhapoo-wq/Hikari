@@ -31,19 +31,19 @@ jobs:
       - name: Validar presença dos GitHub Secrets sem exibir valores
         shell: bash
         env:
-          DATABASE_URL: \${{ secrets.DATABASE_URL }}
-          HIKARI_ADMIN_DATABASE_URL: \${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
-          HIKARI_EPISODE_DATABASE_URL: \${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
-          DATABASE_URL_CORE_2: \${{ secrets.DATABASE_URL_CORE_2 }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
         run: |
           set -euo pipefail
           missing=0
           for name in DATABASE_URL HIKARI_ADMIN_DATABASE_URL HIKARI_EPISODE_DATABASE_URL DATABASE_URL_CORE_2; do
-            if [[ -z "\${!name:-}" ]]; then
-              echo "::error::GitHub Secret obrigatório ausente: \${name}"
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::GitHub Secret obrigatório ausente: ${name}"
               missing=1
             else
-              echo "::notice::Secret \${name}: configurado"
+              echo "::notice::Secret ${name}: configurado"
             fi
           done
           if [[ "$missing" -ne 0 ]]; then
@@ -53,11 +53,11 @@ jobs:
 
       - name: Executar comparação read-only
         env:
-          DATABASE_URL: \${{ secrets.DATABASE_URL }}
-          HIKARI_ADMIN_DATABASE_URL: \${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
-          HIKARI_EPISODE_DATABASE_URL: \${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
-          DATABASE_URL_CORE_2: \${{ secrets.DATABASE_URL_CORE_2 }}
-          GITHUB_OUTPUT_FILE: \${{ runner.temp }}/hikari-neon-core-comparison.json
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          HIKARI_EPISODE_DATABASE_URL: ${{ secrets.HIKARI_EPISODE_DATABASE_URL }}
+          DATABASE_URL_CORE_2: ${{ secrets.DATABASE_URL_CORE_2 }}
+          GITHUB_OUTPUT_FILE: ${{ runner.temp }}/hikari-neon-core-comparison.json
         run: node scripts/audit-neon-core-catalog.mjs
 
       - name: Publicar relatório JSON
@@ -65,6 +65,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hikari-neon-core-catalog-readonly-report
-          path: \${{ runner.temp }}/hikari-neon-core-comparison.json
+          path: ${{ runner.temp }}/hikari-neon-core-comparison.json
           if-no-files-found: warn
           retention-days: 7
