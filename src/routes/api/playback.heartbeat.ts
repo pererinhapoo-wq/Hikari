@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, LegacyCoreDisabledError } from "@/lib/db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { assertSameSiteRequest } from "@/lib/auth/isolation.server";
 import { executeHeartbeatEpisodeProgress } from "@/lib/profile-playback.functions";
@@ -42,7 +42,7 @@ export const Route = createFileRoute("/api/playback/heartbeat")({
           return Response.json(result);
         } catch (err: unknown) {
           const message = err instanceof Error ? err.message : "Internal error";
-          const status = (err as { status?: number })?.status || 500;
+          const status = err instanceof LegacyCoreDisabledError ? 503 : (err as { status?: number })?.status || 500;
           return Response.json(
             { error: message },
             { status }
