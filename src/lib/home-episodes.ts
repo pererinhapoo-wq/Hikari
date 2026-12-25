@@ -1,6 +1,6 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import {
   applyCore2RecentEpisodeHydration,
@@ -220,6 +220,9 @@ async function queryHomePublicEpisodesFromDb(
 ): Promise<HomeEpisodesResult> {
   try {
     const dbStart = performance.now();
+    if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+      return { status: "empty", episodes: [], total: 0 };
+    }
     const sql = options?.sqlOverride ?? (await getSql());
     let visCtx = options?.visCtx;
     if (!visCtx) {

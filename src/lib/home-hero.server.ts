@@ -5,7 +5,7 @@ import {
   getTodayRangeSaoPaulo,
   getWeekdaySaoPaulo,
 } from "@/lib/calendar-timezone";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { buildHikariPlayerEpisodeUrl } from "@/lib/hikari-player";
 import {
   getHomeTrendingItems,
@@ -1519,6 +1519,9 @@ export async function queryCatalogCandidatesFromNeon(
   nowMs = Date.now(),
   sqlOverride?: Sql,
 ): Promise<HeroCatalogAnimeCandidateRow[]> {
+  if (!sqlOverride && isLegacyCoreDisabled()) {
+    return [];
+  }
   const sql = sqlOverride ?? (await getSql());
   const todayRange = getTodayRangeSaoPaulo(new Date(nowMs));
   const todayWeekday = getWeekdaySaoPaulo(todayRange.todayKey);

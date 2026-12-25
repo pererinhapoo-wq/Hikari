@@ -1,6 +1,6 @@
 import { withRequestAuth } from "./request-auth.server";
 import { isHikariAdmin } from "./admin";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, LegacyCoreDisabledError } from "@/lib/db";
 
 export class AdminGuardError extends Error {
   readonly status: 401 | 403;
@@ -93,7 +93,18 @@ async function resolveProfileRoleCached(userId: string): Promise<string | null> 
   const startUserEpoch = roleInvalidationEpochs.get(userId) ?? 0;
 
   const lookupPromise = (async (): Promise<string | null> => {
-    const sql = await getSql();
+    if (isLegacyCoreDisabled()) {
+      return null;
+    }
+    let sql;
+    try {
+      sql = await getSql();
+    } catch (err) {
+      if (err instanceof LegacyCoreDisabledError) {
+        return null;
+      }
+      throw err;
+    }
     const rows = await sql.query<{ role: string | null }>(
       `SELECT "role" FROM "profile" WHERE "userId" = $1 LIMIT 1;`,
       [userId],

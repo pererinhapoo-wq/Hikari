@@ -59,7 +59,7 @@ export async function evaluateVisitorTrustStatus(
       vercelEnv: process.env.VERCEL_ENV?.trim(),
       isDeployed:
         Boolean(process.env.VERCEL?.trim()) ||
-        Boolean(process.env.DATABASE_URL?.trim()),
+        Boolean(process.env.DATABASE_URL_CORE_2?.trim()),
       authDisabled: process.env.VITE_AUTH_ENABLED === "false",
       nodeEnv: process.env.NODE_ENV?.trim(),
     });

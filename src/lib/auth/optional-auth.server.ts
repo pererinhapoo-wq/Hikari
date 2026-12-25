@@ -70,7 +70,7 @@ export async function resolveOptionalAuthFromRequest(
       getSessionUser: verify.getSessionUser,
       isAuthConfigured: () => verify.authConfigured,
       isViteAuthDisabled: () => process.env.VITE_AUTH_ENABLED === "false",
-      hasDatabaseUrl: () => Boolean(process.env.DATABASE_URL?.trim()),
+      hasDatabaseUrl: () => Boolean(process.env.DATABASE_URL_CORE_2?.trim()),
       devUserId: verify.DEV_USER_ID,
     },
   );

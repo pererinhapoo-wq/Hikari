@@ -50,8 +50,7 @@ export async function fetchAdminSystemStatusFromDb(
   const { listActiveBansMap } = await import("@/lib/moderation-bans.server");
   const { getCommentsSql } = await import("@/lib/comments-db");
   const commentsSql = commentsSqlOverride ?? (await getCommentsSql());
-  const coreSql =
-    coreSqlOverride ?? (await (await import("@/lib/db")).getSql());
+  const coreSql = coreSqlOverride ?? null;
 
   const [
     catalogCountsRows,
@@ -79,18 +78,23 @@ export async function fetchAdminSystemStatusFromDb(
         FROM "catalog_episode"
       ) ep;
     `),
-    coreSql.query<{ usersCount: number; adminsCount: number }>(`
-      SELECT
-        count(u."id")::int AS "usersCount",
-        count(*) FILTER (WHERE COALESCE(p."role", 'user') = 'admin')::int AS "adminsCount"
-      FROM "user" u
-      LEFT JOIN "profile" p ON p."userId" = u."id";
-    `),
-    listActiveBansMap(coreSql),
-    coreSql.query<{ key: string; value: string }>(
-      `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
-      [[...MAINTENANCE_STATUS_KEYS]],
-    ),
+    coreSql
+      ? coreSql
+          .query<{ usersCount: number; adminsCount: number }>(`
+            SELECT count(u."id")::int AS "usersCount", 0::int AS "adminsCount"
+            FROM "user" u;
+          `)
+          .catch(() => [{ usersCount: 0, adminsCount: 0 }])
+      : Promise.resolve([{ usersCount: 0, adminsCount: 0 }]),
+    coreSql
+      ? listActiveBansMap(coreSql).catch(() => new Map())
+      : Promise.resolve(new Map()),
+    catalogSql
+      .query<{ key: string; value: string }>(
+        `SELECT "key", "value" FROM "admin_settings" WHERE "key" = ANY($1::text[]);`,
+        [[...MAINTENANCE_STATUS_KEYS]],
+      )
+      .catch(() => [] as Array<{ key: string; value: string }>),
     commentsSql.query<{
       pendingReportsCount: number;
       commentsCount: number;
@@ -161,27 +165,31 @@ export const getAdminSystemStatus = createServerFn({
       return inFlightSystemStatus;
     }
 
-    const { getSql, dbSource } = await import("@/lib/db");
     const { getCommentsSql } = await import("@/lib/comments-db");
+    const { getCore2Sql, isCore2FeatureEnabled } = await import("@/lib/core2-db");
+    const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
+    const activeDbSource = "hikari_admin+core2";
 
     let flightPromise: Promise<AdminSystemStatus> | null = null;
     const promise = (async (): Promise<AdminSystemStatus> => {
       try {
-        const [catalogSql, coreSql, commentsSql] = await Promise.all([
-          (await import("@/lib/hikari-admin-db.server")).getHikariAdminSql(),
-          getSql(),
+        const [catalogSql, core2Sql, commentsSql] = await Promise.all([
+          getHikariAdminSql(),
+          isCore2FeatureEnabled("auth")
+            ? getCore2Sql().catch(() => null)
+            : Promise.resolve(null),
           getCommentsSql(),
         ]);
         return await fetchAdminSystemStatusFromDb(
           catalogSql,
-          dbSource,
+          activeDbSource,
           commentsSql,
-          coreSql,
+          core2Sql ?? undefined,
         );
       } catch (err: unknown) {
         return {
           connected: false,
-          dbSource: dbSource || "unknown",
+          dbSource: activeDbSource,
           checkedAt: Date.now(),
           error: err instanceof Error ? err.message : String(err),
         };

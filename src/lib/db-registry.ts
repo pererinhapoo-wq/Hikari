@@ -1,7 +1,7 @@
 import {
   DatabaseConfigurationError,
   getSql,
-  readDatabaseUrl,
+  isLegacyCoreDisabled,
   withTransaction,
   type DbSource,
   type Sql,
@@ -265,7 +265,7 @@ export function readDatabaseEnvUrl(
 ): string | undefined {
   const spec = getDatabaseSpec(id);
   if (id === "core") {
-    return readDatabaseUrl(envObj);
+    return undefined;
   }
   const raw = envObj[spec.envVar];
   return raw && raw.trim() ? raw.trim() : undefined;
@@ -430,6 +430,24 @@ export async function verifyDatabaseIntegrity(
   const envUrl = readDatabaseEnvUrl(id, options?.envObj);
   const hasOverride = Boolean(options?.sqlOverride);
 
+  if (!hasOverride && id === "core" && isLegacyCoreDisabled(options?.envObj)) {
+    return {
+      id,
+      label: spec.label,
+      envVar: spec.envVar,
+      configured: false,
+      backend: "disabled",
+      connected: false,
+      status: "degraded",
+      latencyMs: 0,
+      missingTables: [],
+      checkedTables: [...spec.requiredTables],
+      migrationsTablePresent: null,
+      appliedMigrationsCount: null,
+      error: "Neon CORE legado (DATABASE_URL) desativado operacionalmente.",
+    };
+  }
+
   if (!hasOverride && id !== "core" && !envUrl) {
     return {
       id,
@@ -449,7 +467,15 @@ export async function verifyDatabaseIntegrity(
   }
 
   const backend: DbSource =
-    id === "core" ? (envUrl ? "neon" : "pglite") : envUrl ? "neon" : "pglite";
+    id === "core"
+      ? hasOverride
+        ? "pglite"
+        : isLegacyCoreDisabled(options?.envObj)
+          ? "disabled"
+          : "pglite"
+      : envUrl
+        ? "neon"
+        : "pglite";
 
   const startedAt = Date.now();
   try {

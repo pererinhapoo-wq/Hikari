@@ -1,5 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getSql, type Sql } from "@/lib/db";
+import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
 import { getCore2Sql, isCore2Configured } from "@/lib/core2-db";
 import {
   type LoadTursoAnimeMetadataFn,
@@ -1678,7 +1678,12 @@ export async function listCalendarRecurrences(
       });
   }
 
-  const sql = sqlOverride ?? (await getSql());
+  if (!sqlOverride) {
+    throw new LegacyCoreDisabledError(
+      "Recorrências do calendário requerem HIKARI CORE 2. O Neon CORE legado foi desativado.",
+    );
+  }
+  const sql = sqlOverride;
   const rows = await sql.query<DbWeeklyRecurrenceJoinedRow>(
     `SELECT ${RECURRENCE_SELECT_COLS}
      FROM "catalog_weekly_recurrence" r
@@ -1706,7 +1711,10 @@ export async function searchCatalogAnimesForRecurrence(
     return searchCalendarAnimeOptionsFromTurso(query);
   }
 
-  const sql = sqlOverride ?? (await getSql());
+  if (!sqlOverride) {
+    return [];
+  }
+  const sql = sqlOverride;
   const clean = query.trim();
 
   if (!clean) {
@@ -1797,7 +1805,13 @@ export async function createCalendarRecurrence(
 
   const useCore2 =
     deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
-  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
+  if (!deps?.sql && !useCore2) {
+    throw new CalendarRecurrenceError(
+      "Recorrências do calendário requerem HIKARI CORE 2. O Neon CORE legado foi desativado.",
+      503,
+    );
+  }
+  const sql = deps?.sql ?? (await getCore2Sql());
   let core2Meta: TursoAnimeCalendarMetadata | undefined;
 
   if (useCore2) {
@@ -1920,7 +1934,13 @@ export async function updateCalendarRecurrence(
 
   const useCore2 =
     deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
-  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
+  if (!deps?.sql && !useCore2) {
+    throw new CalendarRecurrenceError(
+      "Recorrências do calendário requerem HIKARI CORE 2. O Neon CORE legado foi desativado.",
+      503,
+    );
+  }
+  const sql = deps?.sql ?? (await getCore2Sql());
 
   const [current] = await sql.query<{
     id: string;
@@ -2027,7 +2047,13 @@ export async function deleteCalendarRecurrence(
 
   const useCore2 =
     deps?.useCore2 ?? (!deps?.sql && isCore2FeatureEnabled("calendar"));
-  const sql = deps?.sql ?? (useCore2 ? await getCore2Sql() : await getSql());
+  if (!deps?.sql && !useCore2) {
+    throw new CalendarRecurrenceError(
+      "Recorrências do calendário requerem HIKARI CORE 2. O Neon CORE legado foi desativado.",
+      503,
+    );
+  }
+  const sql = deps?.sql ?? (await getCore2Sql());
   const deletedRows = await sql.query<{
     id: string;
     animeId: string;

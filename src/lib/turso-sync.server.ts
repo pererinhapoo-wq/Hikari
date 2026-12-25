@@ -483,8 +483,8 @@ export function sanitizeSyncError(
     authToken: env?.TURSO_PUBLIC_READ_AUTH_TOKEN,
   }).errorMessage;
 
-  const dbUrl =
-    typeof process !== "undefined" ? process.env.DATABASE_URL?.trim() : "";
+  const core2Url =
+    typeof process !== "undefined" ? process.env.DATABASE_URL_CORE_2?.trim() : "";
   const adminDbUrl =
     typeof process !== "undefined"
       ? process.env.HIKARI_ADMIN_DATABASE_URL?.trim()
@@ -499,7 +499,7 @@ export function sanitizeSyncError(
       : "";
 
   let cleaned = afterPublicRead;
-  for (const secret of [adminDbUrl, dbUrl, redisToken, redisUrl]) {
+  for (const secret of [adminDbUrl, core2Url, redisToken, redisUrl]) {
     if (secret) {
       cleaned = cleaned.split(secret).join("[REDACTED]");
     }

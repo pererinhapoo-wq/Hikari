@@ -2,7 +2,7 @@ import { put } from "@vercel/blob";
 import { handleUpload, type HandleUploadBody } from "@vercel/blob/client";
 import { withRequestAuth } from "@/lib/auth/request-auth.server";
 import { requireAdminUser } from "@/lib/auth/admin-guard";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled } from "@/lib/db";
 import { getActiveUserBan } from "@/lib/moderation-bans.server";
 import { formatBanDateTime, isPermanentBan } from "@/lib/moderation-ban-types";
 import { uploadToImageKit } from "./imagekit.server";
@@ -378,7 +378,7 @@ export async function handleClientBlobUpload(
           throw new StorageValidationError("Não autenticado. Faça login para enviar imagens.", 401);
         }
 
-        if (allowedCategory === "comment-images") {
+        if (allowedCategory === "comment-images" && !isLegacyCoreDisabled()) {
           const activeBan = await getActiveUserBan(await getSql(), userId);
           if (activeBan) {
             throw new StorageValidationError(

@@ -61,7 +61,7 @@ export const optionalAuthMiddleware = createMiddleware({ type: "function" })
       } else if (
         !authConfigured &&
         process.env.VITE_AUTH_ENABLED === "false" &&
-        !process.env.DATABASE_URL?.trim()
+        !process.env.DATABASE_URL_CORE_2?.trim()
       ) {
         userId = DEV_USER_ID;
       }

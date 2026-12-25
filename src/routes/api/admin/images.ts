@@ -73,9 +73,7 @@ export async function queryAdminImagesFromDb(
   const profileSql = await resolveProfileSql(profileSqlOverride);
   const coreSql =
     coreSqlOverride ??
-    (isCore2FeatureEnabled("auth")
-      ? await getCore2Sql()
-      : await (await import("@/lib/db")).getSql());
+    (isCore2FeatureEnabled("auth") ? await getCore2Sql() : null);
   const typeParam = (options.typeParam || "all").trim().toLowerCase();
   const search = (options.search || "").trim().toLowerCase();
   const page = Math.max(1, options.page || 1);
@@ -129,12 +127,14 @@ export async function queryAdminImagesFromDb(
        (SELECT COUNT(*)::int FROM "catalog_anime" WHERE "archived_at" IS NULL AND "banner" IS NOT NULL AND "banner" != '') AS banners_count,
        (SELECT COUNT(*)::int FROM "catalog_episode" e INNER JOIN "catalog_anime" a ON a."id" = e."animeId" WHERE a."archived_at" IS NULL AND e."thumbnail" IS NOT NULL AND e."thumbnail" != '') AS thumbnails_count;`,
   );
-  const [avatarStatsRow] = await coreSql.query<{ avatars_count: number }>(
-    `SELECT COUNT(*)::int AS avatars_count
-     FROM "user" u
-     WHERE (u."image" IS NOT NULL AND u."image" != '') OR u."id" = ANY($1::text[]);`,
-    [profileAvatarUserIds],
-  );
+  const [avatarStatsRow] = coreSql
+    ? await coreSql.query<{ avatars_count: number }>(
+        `SELECT COUNT(*)::int AS avatars_count
+         FROM "user" u
+         WHERE (u."image" IS NOT NULL AND u."image" != '') OR u."id" = ANY($1::text[]);`,
+        [profileAvatarUserIds],
+      )
+    : [{ avatars_count: profileAvatarUserIds.length }];
 
   const totalCovers = Number(catalogStatsRow?.covers_count || 0);
   const totalBanners = Number(catalogStatsRow?.banners_count || 0);
@@ -304,7 +304,7 @@ export async function queryAdminImagesFromDb(
           );
   }
 
-  if (includeAvatars) {
+  if (includeAvatars && coreSql) {
     const avatarSourceSql = `SELECT
          ('avatar_' || u."id") AS "id",
          'avatar' AS "type",

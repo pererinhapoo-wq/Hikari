@@ -673,8 +673,9 @@ export const Route = createFileRoute("/api/admin/comments")({
             Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20),
           );
 
+          const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
           const [sql, commentsSql] = await Promise.all([
-            getSql(),
+            getHikariAdminSql(),
             getCommentsSql(),
           ]);
           const result = await queryAdminCommentsFromDb(
@@ -800,7 +801,8 @@ export async function handlePostAdminComments(
       );
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
+    const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
+    const coreSql = await (deps?.getSql ?? getHikariAdminSql)();
     const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
 
     if (action === "delete") {

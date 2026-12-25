@@ -7,7 +7,8 @@
  * 4. Proteção contra execuções simultâneas (Singleflight in-flight e lock distribuído atômico via Lua).
  * 5. Reconciliação de exclusões em modo exclusivamente de diagnóstico (zero DELETE automático de órfãos).
  */
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getCore2Sql, isCore2FeatureEnabled, readCore2DatabaseUrl } from "@/lib/core2-db";
 import {
   getSupabaseSql,
   getSupabaseConfigStatus,
@@ -557,7 +558,10 @@ export async function mirrorCalendarToSupabase(options?: {
       let supabaseSql: Sql;
 
       try {
-        neonSql = options?.neonSql ?? (await getSql());
+        if (!options?.neonSql && !isCore2FeatureEnabled("calendar")) {
+          throw new Error("Calendário requer HIKARI CORE 2 (DATABASE_URL_CORE_2). Neon CORE legado desativado.");
+        }
+        neonSql = options?.neonSql ?? (await getCore2Sql());
       } catch (err) {
         return {
           ok: false,
@@ -775,7 +779,7 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
   redisClient?: unknown;
 }): Promise<SupabaseCalendarDiagnostics> {
   const config = getSupabaseConfigStatus();
-  const dbConfigured = typeof process !== "undefined" && Boolean(process.env.DATABASE_URL?.trim());
+  const dbConfigured = Boolean(readCore2DatabaseUrl()) && isCore2FeatureEnabled("calendar");
   const internalRedisStatus = getRedisInternalConfigStatus();
   const redisConfigured = internalRedisStatus.configured;
 
@@ -794,7 +798,7 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
   };
 
   if (!dbConfigured) {
-    diagnostics.errors.push("DATABASE_URL não está configurada no runtime.");
+    diagnostics.errors.push("HIKARI CORE 2 (DATABASE_URL_CORE_2 + calendário) não está configurado no runtime.");
   }
   if (!config.configured) {
     diagnostics.errors.push("SUPABASE_DB_URL não está configurada no runtime.");
@@ -845,7 +849,10 @@ export async function getSupabaseMirrorDiagnostics(deps?: {
   // 2. Testa conexão com Neon
   let neonSql: Sql | null = null;
   try {
-    neonSql = deps?.neonSql ?? (await getSql());
+    if (!deps?.neonSql && !isCore2FeatureEnabled("calendar")) {
+      throw new Error("Neon CORE legado desativado; configure HIKARI CORE 2 para diagnóstico do calendário.");
+    }
+    neonSql = deps?.neonSql ?? (await getCore2Sql());
     await neonSql.query("SELECT 1;");
     diagnostics.neonConnected = true;
 

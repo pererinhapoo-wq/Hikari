@@ -14,13 +14,11 @@ import { withRequestAuth } from "./request-auth.server";
  * client-supplied user id — only the result of this verification.
  */
 
-/** True when a real auth database (CORE 2 opt-in or legacy DATABASE_URL) is configured server-side. */
+/** True when a real auth database (HIKARI CORE 2) is configured server-side. */
 export function isAuthDatabaseConfigured(
   envObj: Record<string, string | undefined> = process.env,
 ): boolean {
-  return Boolean(
-    resolveCore2AuthDatabaseUrl(envObj) || envObj.DATABASE_URL?.trim(),
-  );
+  return Boolean(resolveCore2AuthDatabaseUrl(envObj));
 }
 
 const databaseConfigured = isAuthDatabaseConfigured();
@@ -30,7 +28,7 @@ export { authConfigured };
 
 if (databaseConfigured && !authConfigured) {
   console.error(
-    "[auth] A real auth database (DATABASE_URL_CORE_2/DATABASE_URL) is set but auth is disabled (VITE_AUTH_ENABLED=false) " +
+    "[auth] A real auth database (DATABASE_URL_CORE_2) is set but auth is disabled (VITE_AUTH_ENABLED=false) " +
       "— requireUserId() will reject every request (fail closed) rather than " +
       "share one dev user on a real database.",
   );
@@ -97,7 +95,7 @@ export async function requireUserId(bearerToken?: string): Promise<string> {
   if (!authConfigured && !gateIdentityEnabled()) {
     if (isAuthDatabaseConfigured()) {
       throw new Error(
-        "Auth is disabled (VITE_AUTH_ENABLED=false) but a real auth database (DATABASE_URL_CORE_2/DATABASE_URL) is set — " +
+        "Auth is disabled (VITE_AUTH_ENABLED=false) but a real auth database (DATABASE_URL_CORE_2) is set — " +
           "refusing to fall back to the shared dev user against a real database.",
       );
     }

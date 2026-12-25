@@ -203,7 +203,7 @@ export function InfrastructurePanel({
 
           <p className="text-[11px] text-[#9CA3AF] font-sans leading-relaxed">
             {diagnostics?.database.detail ??
-              "Configuração em src/lib/db.ts: Pool(max: 2), connectionTimeoutMillis: 5000ms, idleTimeoutMillis: 30000ms, com fallback local PGlite quando DATABASE_URL não está presente."}
+              "Sonda do banco administrativo (HIKARI ADMIN) com timeout de 4000ms. O Neon CORE legado (DATABASE_URL) foi desativado operacionalmente."}
           </p>
         </div>
 

@@ -2,7 +2,8 @@ import { createFileRoute } from "@tanstack/react-router";
 import { z } from "zod";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import { verifyAllDatabasesIntegrity } from "@/lib/db-registry";
@@ -387,6 +388,25 @@ export const Route = createFileRoute("/api/admin/maintenance")({
           assertSameSiteRequest();
           const adminId = await requireAdminUser(request);
 
+          if (isLegacyCoreDisabled()) {
+            const { verifyAllDatabasesIntegrity } = await import("@/lib/db-registry");
+            const integrity = await verifyAllDatabasesIntegrity();
+            return Response.json({
+              ok: true,
+              adminId,
+              database: {
+                status: "disabled",
+                latencyMs: 0,
+                sizeBytes: 0,
+                sizePretty: "0 B",
+                tables: [],
+                error: "Neon CORE legado (DATABASE_URL) desativado operacionalmente.",
+              },
+              databases: integrity.databases,
+              serverTime: new Date().toISOString(),
+            });
+          }
+
           const sql = await getSql();
           const diagnostics = await collectMaintenanceDiagnostics(sql);
 
@@ -518,7 +538,7 @@ export const Route = createFileRoute("/api/admin/maintenance")({
           }
 
           if (payload.action === "ping_db") {
-            const sql = await getSql();
+            const sql = await getHikariAdminSql();
             const start = performance.now();
             await sql.query("SELECT 1;");
             const latencyMs = Math.round(performance.now() - start);

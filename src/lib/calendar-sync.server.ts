@@ -1,4 +1,4 @@
-import { dbSource, getSql, type DbSource, type Sql } from "@/lib/db";
+import { LegacyCoreDisabledError, type DbSource, type Sql } from "@/lib/db";
 import {
   getCore2Sql,
   isCore2FeatureEnabled,
@@ -103,8 +103,12 @@ export async function getCalendarSyncStatus(deps?: {
   sql?: Sql;
 }): Promise<CalendarSyncStatus> {
   const useCore2Calendar = !deps?.sql && isCore2FeatureEnabled("calendar");
-  const sql =
-    deps?.sql ?? (useCore2Calendar ? await getCore2Sql() : await getSql());
+  if (!deps?.sql && !useCore2Calendar) {
+    throw new LegacyCoreDisabledError(
+      "Sincronização do calendário requer HIKARI CORE 2 (DATABASE_URL_CORE_2 + CORE2_CALENDAR_ENABLED). O Neon CORE legado foi desativado.",
+    );
+  }
+  const sql = deps?.sql ?? (await getCore2Sql());
 
   const [
     [scheduleRow],
@@ -161,7 +165,7 @@ export async function getCalendarSyncStatus(deps?: {
   const rawSummary = settingsMap.get("anilist_sync_last_summary");
 
   return {
-    dbSource: useCore2Calendar ? "neon" : dbSource,
+    dbSource: useCore2Calendar ? "neon" : "disabled",
     counts: {
       scheduleCount: parseInt(scheduleRow?.count || "0", 10) || 0,
       animeCount: parseInt(animeRow?.count || "0", 10) || 0,
@@ -225,17 +229,12 @@ export async function runAdminCalendarSync(options?: {
         connectionTimeoutMillis: 8000,
       });
       ownsPool = true;
-    } else if (!options?.sql && dbSource === "neon" && process.env.DATABASE_URL) {
-      const { default: pg } = await import("pg");
-      poolToUse = new pg.Pool({
-        connectionString: process.env.DATABASE_URL,
-        max: 2,
-        connectionTimeoutMillis: 8000,
-      });
-      ownsPool = true;
+    } else if (options?.sql) {
+      poolToUse = createSqlPoolAdapter(options.sql);
     } else {
-      const sql = options?.sql ?? (await getSql());
-      poolToUse = createSqlPoolAdapter(sql);
+      throw new LegacyCoreDisabledError(
+        "Sincronização do calendário requer HIKARI CORE 2 (DATABASE_URL_CORE_2 + CORE2_CALENDAR_ENABLED). O Neon CORE legado foi desativado.",
+      );
     }
   }
 

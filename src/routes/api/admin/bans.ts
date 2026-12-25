@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, LegacyCoreDisabledError } from "@/lib/db";
 import {
   assertSameSiteRequest,
   CrossSiteRequestError,
@@ -29,6 +29,24 @@ export const Route = createFileRoute("/api/admin/bans")({
               return Response.json({ error: err.message }, { status: err.status });
             }
             return Response.json({ error: "Acesso não autorizado." }, { status: 403 });
+          }
+
+          if (isLegacyCoreDisabled()) {
+            return Response.json(
+              {
+                ok: true,
+                activeBans: [],
+                history: [],
+                presets: BAN_DURATION_PRESETS,
+                unavailable: true,
+                message: "Banimentos temporariamente indisponíveis (Neon CORE legado desativado).",
+              },
+              {
+                headers: {
+                  "Cache-Control": "private, no-cache, no-store, must-revalidate",
+                },
+              },
+            );
           }
 
           const sql = await getSql();
@@ -95,6 +113,12 @@ export const Route = createFileRoute("/api/admin/bans")({
           const isPermanent =
             body.isPermanent === true || preset.toLowerCase() === "permanent";
 
+          if (isLegacyCoreDisabled()) {
+            return Response.json(
+              { error: "Banimentos temporariamente indisponíveis (Neon CORE legado desativado)." },
+              { status: 503 },
+            );
+          }
           const sql = await getSql();
           const ban = await applyTemporaryUserBan(sql, {
             targetUserId: userId,
@@ -165,6 +189,12 @@ export const Route = createFileRoute("/api/admin/bans")({
             }
           }
 
+          if (isLegacyCoreDisabled()) {
+            return Response.json(
+              { error: "Banimentos temporariamente indisponíveis (Neon CORE legado desativado)." },
+              { status: 503 },
+            );
+          }
           const sql = await getSql();
           const result = await revokeUserBan(sql, {
             targetUserId: userId,

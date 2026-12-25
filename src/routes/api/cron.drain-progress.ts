@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, LegacyCoreDisabledError } from "@/lib/db";
 import {
   remapSimpleProgressEpisodeIds,
   resolveCanonicalProgressEpisodeIdsBatch,
@@ -62,6 +62,13 @@ export async function handleDrainProgressRequest(
   const ackFn = deps?.ackDrainedProgress ?? ackDrainedProgress;
   const requeueFn = deps?.requeueProgressItems ?? requeueProgressItems;
   const getSqlFn = deps?.getSql ?? getSql;
+
+  if (!deps?.getSql && isLegacyCoreDisabled()) {
+    return Response.json(
+      { error: "Dreno de progresso temporariamente indisponível (Neon CORE legado desativado)." },
+      { status: 503 },
+    );
+  }
 
   let batch: DrainProgressResult | null = null;
   let stage: "drain" | "db" | "ack" = "drain";
@@ -254,6 +261,9 @@ export async function handleDrainProgressRequest(
         { error: "Serviço de fila Redis obrigatório indisponível ou não configurado" },
         { status: 503 },
       );
+    }
+    if (err instanceof LegacyCoreDisabledError) {
+      return Response.json({ error: err.message }, { status: 503 });
     }
     return Response.json(
       { error: "Falha ao drenar progresso para Postgres" },

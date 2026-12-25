@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import { getProfileSql, readProfileDatabaseUrl } from "@/lib/profile-db";
 import {
@@ -443,6 +443,34 @@ export const Route = createFileRoute("/api/admin/health")({
               anilist,
               runtime,
               adminId,
+            });
+          }
+
+          if (isLegacyCoreDisabled()) {
+            const integrity = await verifyAllDatabasesIntegrity();
+            const anilist: SystemHealthReport["externalServices"]["anilist"] =
+              scope === "core"
+                ? { status: "skipped", latencyMs: 0, checked: false }
+                : await checkAniListHealth();
+            return Response.json({
+              ok: true,
+              overallStatus: "degraded",
+              coreStatus: "offline",
+              scope,
+              timestamp,
+              database: {
+                status: "offline",
+                latencyMs: 0,
+                version: "disabled",
+                databaseName: "legacy-core-disabled",
+                serverTime: timestamp,
+                sizePretty: "0 B",
+                error: "Neon CORE legado (DATABASE_URL) desativado operacionalmente.",
+              },
+              databases: integrity.databases,
+              tables: [],
+              externalServices: { anilist },
+              runtime,
             });
           }
 

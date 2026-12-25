@@ -1,6 +1,6 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createHash, randomUUID } from "node:crypto";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getCommentsSql, readCommentsDatabaseUrl } from "@/lib/comments-db";
 import {
   CALENDAR_TIMEZONE,
@@ -1692,6 +1692,9 @@ async function queryTrendingCatalogCandidatesFromNeon(
     recentCommentAnimeIds?: readonly string[];
   },
 ): Promise<TrendingCatalogAnimeCandidateRow[]> {
+  if (!sqlOverride && isLegacyCoreDisabled()) {
+    return [];
+  }
   const sql = sqlOverride ?? (await getSql());
   const todayRange = getTodayRangeSaoPaulo();
   const todayWeekday = getWeekdaySaoPaulo(todayRange.todayKey);
@@ -1955,6 +1958,9 @@ async function queryTrendingAudienceSignalsFromNeonWithStatus(
   sqlOverride?: Sql,
 ): Promise<{ ok: boolean; signals: TrendingUserAnimeSignalRow[] }> {
   try {
+    if (!sqlOverride && isLegacyCoreDisabled()) {
+      return { ok: false, signals: [] };
+    }
     const sql = sqlOverride ?? (await getSql());
     const coreRows = await sql.query<TrendingUserAnimeSignalRow>(
       `WITH raw_signals AS (
@@ -2259,6 +2265,9 @@ async function queryCalendarSignalsFromNeonWithStatus(
   sqlOverride?: Sql,
 ): Promise<{ ok: boolean; entries: HomeCalendarSignalEntry[] }> {
   try {
+    if (!sqlOverride && isLegacyCoreDisabled()) {
+      return { ok: false, entries: [] };
+    }
     const sql = sqlOverride ?? (await getSql());
     const todayRange = getTodayRangeSaoPaulo(new Date(nowMs));
     const todayWeekday = getWeekdaySaoPaulo(todayRange.todayKey);

@@ -64,7 +64,7 @@ interface MaintenanceData {
 }
 
 interface CalendarSyncStatusData {
-  dbSource: "neon" | "pglite";
+  dbSource: "neon" | "pglite" | "disabled";
   counts: {
     scheduleCount: number;
     animeCount: number;
@@ -650,12 +650,16 @@ function AdminMaintenancePage() {
               label: "Banco Conectado",
               value:
                 calendarSync?.dbSource === "neon"
-                  ? "Neon PostgreSQL"
-                  : "PGLite Local",
+                  ? "HIKARI CORE 2"
+                  : calendarSync?.dbSource === "disabled"
+                    ? "Desativado"
+                    : "PGLite Local",
               detail:
                 calendarSync?.dbSource === "neon"
-                  ? "Persistência remota via DATABASE_URL"
-                  : "Banco embutido local (preview/sandbox)",
+                  ? "Persistência remota via DATABASE_URL_CORE_2"
+                  : calendarSync?.dbSource === "disabled"
+                    ? "Neon CORE legado desativado operacionalmente"
+                    : "Banco embutido local (preview/sandbox)",
               accent: calendarSync?.dbSource === "neon" ? "emerald" : "amber",
             },
             {

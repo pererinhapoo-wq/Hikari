@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, LegacyCoreDisabledError } from "@/lib/db";
 
 export function verifyCleanupCronSecret(request: Request): boolean {
   const cronSecret = process.env.CRON_SECRET?.trim();
@@ -40,6 +40,13 @@ export async function handleCleanupProgressRequest(
   const verifyFn = deps?.verifyCronSecret ?? verifyCleanupCronSecret;
   if (!verifyFn(request)) {
     return new Response("Unauthorized", { status: 401 });
+  }
+
+  if (!deps?.getSql && isLegacyCoreDisabled()) {
+    return Response.json(
+      { error: "Limpeza de progresso temporariamente indisponível (Neon CORE legado desativado)." },
+      { status: 503 },
+    );
   }
 
   try {
@@ -95,6 +102,9 @@ export async function handleCleanupProgressRequest(
       skippedHeavyScan: false,
     });
   } catch (err) {
+    if (err instanceof LegacyCoreDisabledError) {
+      return Response.json({ error: err.message }, { status: 503 });
+    }
     console.error("[cron/cleanup-progress] Erro ao limpar progresso antigo:", err);
     return Response.json(
       { error: "Falha ao executar limpeza diária de progresso" },

@@ -350,15 +350,15 @@ function sanitizeLoadError(
     typeof process !== "undefined"
       ? process.env.HIKARI_ADMIN_DATABASE_URL?.trim()
       : "";
-  const dbUrl =
-    typeof process !== "undefined" ? process.env.DATABASE_URL?.trim() : "";
+  const core2Url =
+    typeof process !== "undefined" ? process.env.DATABASE_URL_CORE_2?.trim() : "";
   const epDbUrl =
     typeof process !== "undefined"
       ? process.env.HIKARI_EPISODE_DATABASE_URL?.trim()
       : "";
 
   let cleaned = step3;
-  for (const secret of [adminUrl, dbUrl, epDbUrl]) {
+  for (const secret of [adminUrl, core2Url, epDbUrl]) {
     if (secret) cleaned = cleaned.split(secret).join("[REDACTED]");
   }
   return cleaned

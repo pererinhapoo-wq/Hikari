@@ -9,7 +9,7 @@ import {
   AdminGuardError,
 } from "@/lib/auth/admin-guard";
 import { isHikariAdmin } from "@/lib/auth/admin";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, LegacyCoreDisabledError, type Sql } from "@/lib/db";
 import { fetchProfileMapByUserIds, resolveProfileSql } from "@/lib/profile-db";
 import { PERERINHA_USER_ID } from "@/lib/identity/pererinha";
 import {
@@ -312,6 +312,12 @@ export async function handleAdminUsersPatch(
         return Response.json({ error: msg }, { status: 400 });
       }
 
+      if (!deps?.getSql && isLegacyCoreDisabled()) {
+        return Response.json(
+          { error: "Atualização de verificado azul temporariamente indisponível (Neon CORE legado desativado)." },
+          { status: 503 },
+        );
+      }
       const sql = await (deps?.getSql ?? getSql)();
       const profileSql = deps?.getProfileSql
         ? await deps.getProfileSql()
@@ -355,6 +361,12 @@ export async function handleAdminUsersPatch(
       );
     }
 
+    if (!deps?.getSql && isLegacyCoreDisabled()) {
+      return Response.json(
+        { error: "Alteração de papel administrativo temporariamente indisponível (Neon CORE legado desativado)." },
+        { status: 503 },
+      );
+    }
     const sql = await (deps?.getSql ?? getSql)();
 
     // 2. Consulta o usuário de destino
@@ -430,6 +442,18 @@ export const Route = createFileRoute("/api/admin/users")({
             Math.max(1, parseInt(url.searchParams.get("limit") || "20", 10) || 20),
           );
 
+          if (isLegacyCoreDisabled()) {
+            return Response.json(
+              {
+                error: "Listagem completa de usuários com papéis legados temporariamente indisponível (Neon CORE legado desativado).",
+                users: [],
+                pagination: { page, limit, total: 0, totalPages: 1 },
+                callerAdminId,
+              },
+              { status: 503 },
+            );
+          }
+
           const sql = await getSql();
           const result = await queryAdminUsersFromDb(sql, {
             search,
@@ -445,6 +469,9 @@ export const Route = createFileRoute("/api/admin/users")({
             callerAdminId,
           });
         } catch (err) {
+          if (err instanceof LegacyCoreDisabledError) {
+            return Response.json({ error: err.message }, { status: 503 });
+          }
           if (err instanceof CrossSiteRequestError) {
             return Response.json({ error: "Origem cruzada não permitida." }, { status: err.status });
           }

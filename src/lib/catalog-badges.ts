@@ -1,4 +1,4 @@
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { invalidateHomePublicEpisodesCache } from "@/lib/home-episodes";
 import {
@@ -173,45 +173,10 @@ export async function loadAllAnimeRecentBadgesFromDb(): Promise<AnimeRecentBadge
         return lookup;
       }
 
-      // Read-through only: ADMIN wins per key; legacy rows are never backfilled
-      // into ADMIN or deleted from CORE, and ADMIN tombstones shadow old values.
-      let adminRows: Array<{ key: string; value: string }> = [];
-      let legacyRows: Array<{ key: string; value: string }> = [];
-      let adminReadError: unknown;
-      let legacyReadError: unknown;
-      try {
-        const adminSql = await getHikariAdminSql();
-        adminRows = await readBadgeRows(adminSql, "catalog_anime_recent_badges");
-      } catch (err) {
-        adminReadError = err;
-      }
-      try {
-        const legacySql = await getSql();
-        legacyRows = await readBadgeRows(legacySql, "admin_settings");
-      } catch (err) {
-        legacyReadError = err;
-      }
-      if (adminReadError) {
-        console.warn(
-          "[catalog-badges] HIKARI ADMIN indisponível para leitura:",
-          adminReadError,
-        );
-      }
-      if (legacyReadError) {
-        console.warn(
-          "[catalog-badges] Compatibilidade de selos em admin_settings indisponível:",
-          legacyReadError,
-        );
-      }
-      if (adminReadError && legacyReadError) {
-        throw new AggregateError(
-          [adminReadError, legacyReadError],
-          "Não foi possível consultar selos no HIKARI ADMIN nem no armazenamento histórico.",
-        );
-      }
-
-      // HIKARI ADMIN shadows matching legacy keys, including explicit deletion markers.
-      const rows = mergeStoredAnimeRecentBadgesRows(adminRows, legacyRows);
+      // CORE legado desativado: ler exclusivamente do HIKARI ADMIN.
+      const adminSql = await getHikariAdminSql();
+      const adminRows = await readBadgeRows(adminSql, "catalog_anime_recent_badges");
+      const rows = mergeStoredAnimeRecentBadgesRows(adminRows, []);
 
       const validRows = rows ?? [];
       // Salvar em segundo plano via waitUntil sem bloquear nem perder a escrita

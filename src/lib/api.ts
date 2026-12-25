@@ -243,8 +243,8 @@ async function findDubbedSeasonIds(ids: string[]): Promise<Set<string>> {
   const dubbed = new Set<string>();
 
   try {
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
+    const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
+    const sql = await getHikariAdminSql();
     const rows = await sql.query<{ duplicate_of_id: string }>(
       `SELECT DISTINCT "duplicate_of_id" FROM "catalog_anime" WHERE "duplicate_of_id" = ANY($1) AND "duplicate_of_id" IS NOT NULL AND BTRIM("duplicate_of_id") <> ''`,
       [cleanedIds]

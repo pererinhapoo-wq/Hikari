@@ -1,4 +1,4 @@
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   getShowInRecentStateFromEpisodeDb,
@@ -350,6 +350,9 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
+    if (!sqlOverride && isLegacyCoreDisabled()) {
+      return { status: "empty", items: [], total: 0 };
+    }
     const sql = sqlOverride ?? (await getSql());
     const visCtx =
       visCtxOverride ??

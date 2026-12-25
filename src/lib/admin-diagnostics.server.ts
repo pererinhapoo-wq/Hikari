@@ -1,4 +1,5 @@
 import { dbSource, getSql } from "@/lib/db";
+import { getHikariAdminSql, resolveHikariAdminDatabaseUrl } from "@/lib/hikari-admin-db.server";
 import { pingRedisHealth } from "@/lib/redis";
 import { getCacheMetricsSnapshot } from "@/lib/cache-metrics";
 import type {
@@ -32,7 +33,8 @@ export function sanitizeDiagnosticError(
 
   const envSecrets = [
     process.env.DATABASE_URL_CORE_2,
-    process.env.DATABASE_URL,
+    process.env.HIKARI_ADMIN_DATABASE_URL,
+    process.env.HIKARI_EPISODE_DATABASE_URL,
     process.env.UPSTASH_REDIS_REST_URL,
     process.env.UPSTASH_REDIS_REST_TOKEN,
     process.env.BETTER_AUTH_SECRET,
@@ -76,14 +78,30 @@ export function collectSafeRuntimeSnapshot(): RuntimeDiagnosticSnapshot {
 }
 
 export async function probeDatabaseHealth(): Promise<DatabaseDiagnosticProbe> {
-  const backend = dbSource;
-  const backendLabel =
-    backend === "neon" ? "Neon PostgreSQL" : "PGlite (Fallback Local)";
+  const useAdminDb = Boolean(resolveHikariAdminDatabaseUrl());
+  const backend = useAdminDb ? "neon" : dbSource;
+  const backendLabel = useAdminDb
+    ? "HIKARI ADMIN (PostgreSQL)"
+    : backend === "disabled"
+      ? "CORE legado desativado"
+      : "PGlite (Local Dev)";
+
+  if (!useAdminDb && backend === "disabled") {
+    return {
+      status: "INDISPONÍVEL",
+      backend: "disabled",
+      backendLabel,
+      connected: false,
+      latencyMs: null,
+      summary: "Neon CORE legado desativado",
+      detail: "O Neon CORE antigo foi desativado operacionalmente. Configure HIKARI_ADMIN_DATABASE_URL para sondar o banco administrativo.",
+    };
+  }
 
   let timerId: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const sql = await getSql();
+    const sql = useAdminDb ? await getHikariAdminSql() : await getSql();
     const start = performance.now();
 
     await Promise.race([
@@ -105,7 +123,7 @@ export async function probeDatabaseHealth(): Promise<DatabaseDiagnosticProbe> {
         connected: true,
         latencyMs,
         summary: "Fallback local PGlite ativo (Preview)",
-        detail: `DATABASE_URL ausente; operando com PGlite local (não é Neon). SELECT 1 em ${latencyMs} ms.`,
+        detail: `Modo de desenvolvimento local com PGlite. SELECT 1 em ${latencyMs} ms.`,
       };
     }
 

@@ -14,7 +14,7 @@ export type DiagnosticStatus =
 
 export interface DatabaseDiagnosticProbe {
   status: DiagnosticStatus;
-  backend: "neon" | "pglite";
+  backend: "neon" | "pglite" | "disabled";
   backendLabel: string;
   connected: boolean;
   latencyMs: number | null;

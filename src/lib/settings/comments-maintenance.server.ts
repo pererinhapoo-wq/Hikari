@@ -1,4 +1,5 @@
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import {
   CommentsMaintenanceBlockedError,
   DEFAULT_COMMENTS_MAINTENANCE_MESSAGE,
@@ -208,7 +209,7 @@ async function queryMaintenanceStateFromCoreSql(
  *   na mesma instância `Sql`.
  */
 export async function readCommentsMaintenanceState(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  coreSqlOrLoader: CoreSqlOrLoader = getHikariAdminSql,
 ): Promise<CommentsMaintenanceState> {
   let coreSql: SqlQueryClient;
   try {
@@ -255,7 +256,7 @@ export async function readCommentsMaintenanceState(
 }
 
 export async function assertCommentsWritesAllowed(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  coreSqlOrLoader: CoreSqlOrLoader = getHikariAdminSql,
   options?: {
     permit?: CommentsMaintenancePermit | null;
   },
@@ -276,7 +277,7 @@ export async function assertCommentsWritesAllowed(
 }
 
 export async function isCommentsWritesBlocked(
-  coreSqlOrLoader: CoreSqlOrLoader = getSql,
+  coreSqlOrLoader: CoreSqlOrLoader = getHikariAdminSql,
   options?: {
     permit?: CommentsMaintenancePermit | null;
   },

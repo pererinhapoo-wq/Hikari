@@ -1,6 +1,7 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import {
   buildServerVisibilityContextFromRows,
   bumpSharedPublicVisibilityEpoch,
@@ -355,14 +356,14 @@ export async function getServerPublicVisibilityContext(
               usedTursoSchemaFallback = true;
               effectiveSource = "neon";
               logTursoSchemaFallbackWarning("public_visibility", tursoErr);
-              const neonRows = await queryVisibilityRowsFromSql(await getSql());
-              catalogRows = neonRows.catalogRows;
-              aliasRows = neonRows.aliasRows;
+              const adminRows = await queryVisibilityRowsFromSql(await getHikariAdminSql());
+              catalogRows = adminRows.catalogRows;
+              aliasRows = adminRows.aliasRows;
             }
           } else {
-            const neonRows = await queryVisibilityRowsFromSql(await getSql());
-            catalogRows = neonRows.catalogRows;
-            aliasRows = neonRows.aliasRows;
+            const adminRows = await queryVisibilityRowsFromSql(await getHikariAdminSql());
+            catalogRows = adminRows.catalogRows;
+            aliasRows = adminRows.aliasRows;
           }
           emitCacheDiagnostic({
             domain: "visibility",

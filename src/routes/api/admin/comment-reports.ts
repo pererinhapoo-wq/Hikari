@@ -104,10 +104,8 @@ export const Route = createFileRoute(
             { name: string; email: string | null; image: string | null }
           >();
 
-          if (userIds.length > 0) {
-            const sql = isCore2FeatureEnabled("auth")
-              ? await getCore2Sql()
-              : await getSql();
+          if (userIds.length > 0 && isCore2FeatureEnabled("auth")) {
+            const sql = await getCore2Sql();
             const userRows = await sql.query<{
               id: string;
               name: string | null;
@@ -277,8 +275,9 @@ export async function handlePostAdminCommentReports(
       );
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+    const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
+    const maintenanceSql = await (deps?.getSql ?? getHikariAdminSql)();
+    const maintenancePermit = await assertCommentsWritesAllowed(maintenanceSql);
 
     if (action === "resolve") {
       await commentsSql.query(

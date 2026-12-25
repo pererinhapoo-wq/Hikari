@@ -164,7 +164,7 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
       const { gateIdentityEnabled } = await import(
         "@/lib/auth/gate-identity.server"
       );
-      const { getSql } = await import("@/lib/db");
+      const { getSql, isLegacyCoreDisabled } = await import("@/lib/db");
       const { fetchProfileIdentityByUserId } = await import("@/lib/profile-db");
       const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
       const { scheduleRedisBackgroundWrite } = await import("@/lib/redis");
@@ -192,6 +192,9 @@ export async function resolveCurrentRootSessionUser(): Promise<AppUser | null> {
         loadProfile: async (userId) => {
           const [coreRoleResult, profileIdentityResult] = await Promise.allSettled([
             (async () => {
+              if (isLegacyCoreDisabled()) {
+                return null;
+              }
               const sql = await getSql();
               const roleRows = await sql<{ role: string | null }>`
                 select "role"

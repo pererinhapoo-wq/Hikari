@@ -240,7 +240,6 @@ const isDeployed =
   !isWorkspacePreview() ||
   isProductionRuntime ||
   Boolean(env("VERCEL")) ||
-  Boolean(env("DATABASE_URL")) ||
   Boolean(env("DATABASE_URL_CORE_2"));
 
 const betterAuthSecret = env("BETTER_AUTH_SECRET");

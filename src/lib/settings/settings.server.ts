@@ -1,5 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getSql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import {
   emitCacheDiagnostic,
   getRedisPublicSettingsWithFence,
@@ -64,7 +64,7 @@ export async function invalidatePublicSettingsCacheAsync(options?: {
 
 async function fetchAllSettingsFromDbStrict(): Promise<HikariAdminSettings> {
   const dbStart = performance.now();
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
 
   const allowedKeys = Object.keys(DEFAULT_ADMIN_SETTINGS);
   let rows: Array<{ key: string; value: string }>;
@@ -133,7 +133,7 @@ export async function saveSettingsWithInvalidation(
   settings: HikariAdminSettings;
   cacheInvalidation: RedisInvalidationResult;
 }> {
-  const sql = await getSql();
+  const sql = await getHikariAdminSql();
 
   const entries = Object.entries(updates).filter(
     ([k, v]) => k in DEFAULT_ADMIN_SETTINGS && v !== undefined,
