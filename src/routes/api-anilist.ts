@@ -906,8 +906,20 @@ export async function handleProxyRequest(
       async () => {
         const fresh = await executeAniListFetch(effectivePayload, authHeader);
         if (fresh.hasErrors || fresh.status >= 400) {
+          let upstreamMessage = "";
+          try {
+            const payload = JSON.parse(fresh.body);
+            upstreamMessage = Array.isArray(payload?.errors)
+              ? payload.errors
+                  .map((item: { message?: string }) => item?.message)
+                  .filter(Boolean)
+                  .join("; ")
+              : "";
+          } catch {
+            upstreamMessage = fresh.body.slice(0, 300);
+          }
           throw new Error(
-            `AniList retornou status ${fresh.status} com erros`,
+            `AniList retornou status ${fresh.status}${upstreamMessage ? `: ${upstreamMessage}` : " com erros"}`,
           );
         }
         const visCtx = await resolveSafeProxyVisibilityContext();
