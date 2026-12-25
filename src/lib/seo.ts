@@ -414,12 +414,15 @@ export async function getSitemapAnimeCatalog(
             const pagesToFetch = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
             const results = await Promise.allSettled(
               pagesToFetch.map(async (page) => {
-                const res = await fetch("https://graphql.anilist.co", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json", Accept: "application/json" },
-                  body: JSON.stringify({ query, variables: { page } }),
-                  signal: AbortSignal.timeout(8000),
-                });
+                const { handleProxyRequest } = await import("@/routes/api-anilist");
+                const res = await handleProxyRequest(
+                  new Request("https://hikari.internal/api-anilist", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Accept: "application/json" },
+                    body: JSON.stringify({ query, variables: { page } }),
+                  }),
+                  { query, variables: { page } },
+                );
                 if (!res.ok) return [];
                 const json = (await res.json()) as {
                   data?: {
