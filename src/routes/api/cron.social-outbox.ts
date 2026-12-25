@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, LegacyCoreDisabledError, type Sql } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
 import { verifyCleanupCronSecret } from "@/routes/api/cron.cleanup-progress";
 import {
@@ -209,7 +209,7 @@ export async function handleSocialOutboxCron(
         detail: sanitizedError,
       },
       {
-        status: 500,
+        status: err instanceof LegacyCoreDisabledError ? 503 : 500,
         headers: {
           "Cache-Control": "no-store",
           "CDN-Cache-Control": "no-store",
