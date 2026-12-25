@@ -24,9 +24,12 @@ import {
   hasPotentialAuthCredentials,
 } from "@/lib/ssr-cache-policy";
 import {
-  resolveAnimeCandidateIdsFromDb,
-  resolveEquivalentEpisodeIdsFromDb,
-} from "@/lib/anime-identity";
+  resolveCommentAnimeCandidateIds,
+  resolveCommentAuthUserSql,
+  resolveCommentEquivalentEpisodeIds,
+  type ResolvedCommentAnimeCandidates,
+  type ResolvedCommentEpisodeCandidates,
+} from "@/lib/comments-identity.server";
 
 const NO_STORE_HEADERS = {
   "Cache-Control": "private, no-cache, no-store, must-revalidate",
@@ -103,8 +106,17 @@ export async function handleGetCommentUpdates(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getAuthSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    catalogReadSourceOverride?: "neon" | "turso";
+    resolveAnimeCandidates?: (
+      animeId: string,
+    ) => Promise<ResolvedCommentAnimeCandidates>;
+    resolveEquivalentEpisodeIds?: (
+      candidateAnimeIds: string[],
+      episodeId: string,
+    ) => Promise<ResolvedCommentEpisodeCandidates>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     getSyncState?: typeof getRedisRoomSyncState;
     getTyping?: typeof getTypingViewForViewer;
@@ -324,22 +336,28 @@ export async function handleGetCommentUpdates(
       typing: Awaited<ReturnType<typeof getTypingViewForViewer>> | null;
     }> => {
       const commentsSql = await loadCommentsSql();
-      const coreSql = await ensureCoreSql();
-
-      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
-        coreSql,
+      const identityDeps = {
+        ensureCoreSql,
+        catalogReadSourceOverride: deps?.catalogReadSourceOverride,
+        resolveAnimeCandidates: deps?.resolveAnimeCandidates,
+        resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,
+      };
+      const resolvedIdentity = await resolveCommentAnimeCandidateIds(
         animeId,
+        identityDeps,
       );
+      const canonicalAnimeId = resolvedIdentity.canonicalId || animeId;
       const candidateAnimeIds =
         resolvedIdentity.candidateIds.length > 0
           ? resolvedIdentity.candidateIds
           : [animeId];
 
       const resolvedEpisode = episodeId
-        ? await resolveEquivalentEpisodeIdsFromDb(
-            coreSql,
+        ? await resolveCommentEquivalentEpisodeIds(
+            canonicalAnimeId,
             candidateAnimeIds,
             episodeId,
+            identityDeps,
           )
         : null;
       const candidateEpisodeIds = resolvedEpisode
@@ -533,7 +551,11 @@ export async function handleGetCommentUpdates(
       const authorsMap =
         authorIds.length > 0
           ? await fetchCoreAuthorsByUserIds(
-              await ensureCoreSql(),
+              await resolveCommentAuthUserSql({
+                getAuthSql: deps?.getAuthSql,
+                hasExplicitCoreSqlOverride: Boolean(deps?.getSql),
+                ensureCoreSql,
+              }),
               authorIds,
               deps?.getProfileSql ? await deps.getProfileSql() : undefined,
             )

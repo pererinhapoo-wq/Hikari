@@ -14,9 +14,11 @@ import {
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
 import {
-  resolveAnimeCandidateIdsFromDb,
-  resolveEquivalentEpisodeIdsFromDb,
-} from "@/lib/anime-identity";
+  resolveCommentAnimeCandidateIds,
+  resolveCommentEquivalentEpisodeIds,
+  type ResolvedCommentAnimeCandidates,
+  type ResolvedCommentEpisodeCandidates,
+} from "@/lib/comments-identity.server";
 
 const ALLOWED_REPORT_REASONS = new Set([
   "spam",
@@ -32,11 +34,21 @@ export async function handlePostCommentsModeration(
   deps?: {
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
+    catalogReadSourceOverride?: "neon" | "turso";
+    resolveAnimeCandidates?: (
+      animeId: string,
+    ) => Promise<ResolvedCommentAnimeCandidates>;
+    resolveEquivalentEpisodeIds?: (
+      candidateAnimeIds: string[],
+      episodeId: string,
+    ) => Promise<ResolvedCommentEpisodeCandidates>;
+    resolveUser?: typeof resolveApiUser;
+    isAdmin?: typeof isAuthorizedAdminAccount;
   },
 ): Promise<Response> {
   try {
     const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await resolveApiUser(request, coreSql);
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -45,7 +57,7 @@ export async function handlePostCommentsModeration(
       );
     }
 
-    const isAdmin = await isAuthorizedAdminAccount({
+    const isAdmin = await (deps?.isAdmin ?? isAuthorizedAdminAccount)({
       userId: apiUser.id,
       email: apiUser.email,
     });
@@ -131,12 +143,30 @@ export async function handlePostCommentsModeration(
         );
       }
 
-      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(coreSql, targetComment.animeId);
-      const candidateAnimeIds = resolvedIdentity.candidateIds.length > 0 ? resolvedIdentity.candidateIds : [targetComment.animeId];
+      const moderationIdentityDeps = {
+        ensureCoreSql: async () => coreSql,
+        catalogReadSourceOverride: deps?.catalogReadSourceOverride,
+        resolveAnimeCandidates: deps?.resolveAnimeCandidates,
+        resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,
+      };
+      const resolvedIdentity = await resolveCommentAnimeCandidateIds(
+        targetComment.animeId,
+        moderationIdentityDeps,
+      );
       const canonicalAnimeId = resolvedIdentity.canonicalId || targetComment.animeId;
+      const candidateAnimeIds =
+        resolvedIdentity.candidateIds.length > 0
+          ? resolvedIdentity.candidateIds
+          : [targetComment.animeId];
 
-      const resolvedEpisode = await resolveEquivalentEpisodeIdsFromDb(coreSql, candidateAnimeIds, targetComment.episodeId);
-      const canonicalEpisodeId = resolvedEpisode.canonicalEpisodeId || targetComment.episodeId;
+      const resolvedEpisode = await resolveCommentEquivalentEpisodeIds(
+        canonicalAnimeId,
+        candidateAnimeIds,
+        targetComment.episodeId,
+        moderationIdentityDeps,
+      );
+      const canonicalEpisodeId =
+        resolvedEpisode.canonicalEpisodeId || targetComment.episodeId;
 
       await assertCommentsWritesAllowed(coreSql);
 

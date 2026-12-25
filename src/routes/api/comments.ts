@@ -15,9 +15,12 @@ import {
   getActiveUserBan,
 } from "@/lib/moderation-bans.server";
 import {
-  resolveAnimeCandidateIdsFromDb,
-  resolveEquivalentEpisodeIdsFromDb,
-} from "@/lib/anime-identity";
+  resolveCommentAnimeCandidateIds,
+  resolveCommentAuthUserSql,
+  resolveCommentEquivalentEpisodeIds,
+  type ResolvedCommentAnimeCandidates,
+  type ResolvedCommentEpisodeCandidates,
+} from "@/lib/comments-identity.server";
 import {
   buildPublicCommentsListRedisKey,
   bumpRedisRoomVersion,
@@ -126,8 +129,17 @@ export async function handleGetComments(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getAuthSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    catalogReadSourceOverride?: "neon" | "turso";
+    resolveAnimeCandidates?: (
+      animeId: string,
+    ) => Promise<ResolvedCommentAnimeCandidates>;
+    resolveEquivalentEpisodeIds?: (
+      candidateAnimeIds: string[],
+      episodeId: string,
+    ) => Promise<ResolvedCommentEpisodeCandidates>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     resolveUser?: (
       request: Request,
@@ -391,24 +403,46 @@ export async function handleGetComments(
         }
       | { kind: "error"; status: number; error: string }
     > => {
-      const coreSql = await (deps?.getSql ?? getSql)();
+      let coreSqlInstance: Sql | null = null;
+      const ensureCoreSql = async (): Promise<Sql> => {
+        if (!coreSqlInstance) {
+          coreSqlInstance = await (deps?.getSql ?? getSql)();
+        }
+        return coreSqlInstance;
+      };
       const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
       let apiUser = preResolvedUser;
       if (!canUsePublicCache) {
-        apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+        const sessionSql =
+          isExplicitDevAuthBypass || deps?.getSql
+            ? await ensureCoreSql()
+            : undefined;
+        apiUser = await (deps?.resolveUser ?? resolveApiUser)(
+          request,
+          sessionSql,
+        );
       }
 
       const currentUserId = apiUser?.id ?? null;
       const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
       const currentUserBan = currentUserId
-        ? await getActiveUserBan(coreSql, currentUserId).catch(() => null)
+        ? await ensureCoreSql()
+            .then((sql) => getActiveUserBan(sql, currentUserId))
+            .catch(() => null)
         : null;
 
-      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
-        coreSql,
+      const identityDeps = {
+        ensureCoreSql,
+        catalogReadSourceOverride: deps?.catalogReadSourceOverride,
+        resolveAnimeCandidates: deps?.resolveAnimeCandidates,
+        resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,
+      };
+      const resolvedIdentity = await resolveCommentAnimeCandidateIds(
         animeId,
+        identityDeps,
       );
+      const canonicalAnimeId = resolvedIdentity.canonicalId || animeId;
       const candidateAnimeIds =
         resolvedIdentity.candidateIds.length > 0
           ? resolvedIdentity.candidateIds
@@ -416,10 +450,11 @@ export async function handleGetComments(
       const candidateAnimeIdSet = new Set(candidateAnimeIds);
 
       const resolvedEpisode = episodeId
-        ? await resolveEquivalentEpisodeIdsFromDb(
-            coreSql,
+        ? await resolveCommentEquivalentEpisodeIds(
+            canonicalAnimeId,
             candidateAnimeIds,
             episodeId,
+            identityDeps,
           )
         : null;
       const candidateEpisodeIds = resolvedEpisode
@@ -837,11 +872,20 @@ export async function handleGetComments(
         authorIds.length > 0 && deps?.getProfileSql
           ? await deps.getProfileSql()
           : undefined;
-      const authorsMap = await fetchCoreCommentAuthors(
-        coreSql,
-        authorIds,
-        profileSql,
-      );
+      const authUserSql =
+        authorIds.length > 0
+          ? await resolveCommentAuthUserSql({
+              getAuthSql: deps?.getAuthSql,
+              hasExplicitCoreSqlOverride: Boolean(deps?.getSql),
+              ensureCoreSql,
+            })
+          : null;
+      const authorsMap = authUserSql
+        ? await fetchCoreCommentAuthors(authUserSql, authorIds, profileSql)
+        : new Map<
+            string,
+            { userName: string; userImage: string | null; userNick: string | null }
+          >();
 
       const comments = rows.map((row) => {
         const uid = String(row.userId);
@@ -1115,6 +1159,14 @@ export async function handlePostComments(
     getSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    catalogReadSourceOverride?: "neon" | "turso";
+    resolveAnimeCandidates?: (
+      animeId: string,
+    ) => Promise<ResolvedCommentAnimeCandidates>;
+    resolveEquivalentEpisodeIds?: (
+      candidateAnimeIds: string[],
+      episodeId: string,
+    ) => Promise<ResolvedCommentEpisodeCandidates>;
     evaluateGate?: typeof evaluateAdaptiveGate;
     resolveUser?: typeof resolveApiUser;
     isAllowedImageUrl?: (url: string) => boolean;
@@ -1240,9 +1292,15 @@ export async function handlePostComments(
           const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
           const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
-          const resolvedPostAnime = await resolveAnimeCandidateIdsFromDb(
-            coreSql,
+          const postIdentityDeps = {
+            ensureCoreSql: async () => coreSql,
+            catalogReadSourceOverride: deps?.catalogReadSourceOverride,
+            resolveAnimeCandidates: deps?.resolveAnimeCandidates,
+            resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,
+          };
+          const resolvedPostAnime = await resolveCommentAnimeCandidateIds(
             animeId,
+            postIdentityDeps,
           );
           const targetAnimeId = resolvedPostAnime.canonicalId || animeId;
           const postAnimeCandidates =
@@ -1251,14 +1309,12 @@ export async function handlePostComments(
               : [animeId];
           const postAnimeIdSet = new Set(postAnimeCandidates);
 
-          const resolvedPostEp =
-            episodeId === "anime"
-              ? { canonicalEpisodeId: "anime", candidateEpisodeIds: ["anime"] }
-              : await resolveEquivalentEpisodeIdsFromDb(
-                  coreSql,
-                  postAnimeCandidates,
-                  episodeId,
-                );
+          const resolvedPostEp = await resolveCommentEquivalentEpisodeIds(
+            targetAnimeId,
+            postAnimeCandidates,
+            episodeId,
+            postIdentityDeps,
+          );
           const targetEpisodeId =
             resolvedPostEp.canonicalEpisodeId || episodeId;
           const postEpIdSet = new Set(resolvedPostEp.candidateEpisodeIds);

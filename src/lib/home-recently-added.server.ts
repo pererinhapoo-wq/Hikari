@@ -280,11 +280,48 @@ async function resolveSafePublicVisibilityContext(
 
 async function resolveAuthoritativeShowInRecentState(
   episodeSqlOverride?: Sql,
+  fallbackSql?: Sql,
 ): Promise<
   | { ok: true; state: ShowInRecentAuthoritativeState }
   | { ok: false; result: HomeRecentlyAddedResult }
 > {
   if (!episodeSqlOverride && !isEpisodeDatabaseConfigured()) {
+    if (fallbackSql) {
+      try {
+        const rows = await fallbackSql.query<{ id: string; show_in_recent?: unknown }>(
+          `SELECT "id", "show_in_recent" FROM "catalog_anime" WHERE "archived_at" IS NULL`,
+        );
+        const enabledIds: string[] = [];
+        const disabledIds: string[] = [];
+        for (const r of rows) {
+          const val = r.show_in_recent;
+          const isEnabled =
+            val === undefined ||
+            val === null ||
+            val === true ||
+            val === 1 ||
+            val === "1" ||
+            val === "true";
+          if (isEnabled) {
+            enabledIds.push(r.id);
+          } else {
+            disabledIds.push(r.id);
+          }
+        }
+        const enabledIdsKey = enabledIds.slice().sort().join(",");
+        return {
+          ok: true,
+          state: {
+            enabledIds,
+            disabledIds,
+            enabledIdsKey,
+            totalCount: rows.length,
+          },
+        };
+      } catch (err) {
+        throw err;
+      }
+    }
     return {
       ok: false,
       result: {
@@ -636,6 +673,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
   // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
   const authRes = await resolveAuthoritativeShowInRecentState(
     options?.episodeSqlOverride,
+    options?.sqlOverride,
   );
   if (!authRes.ok) {
     if (!options?.bypassCache) {
