@@ -11,9 +11,41 @@ import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server
 const ANILIST_GRAPHQL_URL = "https://graphql.anilist.co";
 // Desativação temporária solicitada: altere para true quando o AniList puder ser reativado.
 const ANILIST_EXTERNAL_ENABLED = true;
-const TIMEOUT_MS = 10000; // Timeout de 10 segundos para chamadas externas
-const MAX_CONCURRENT_CALLS = 8; // Limite de concorrência para o AniList
-const MAX_QUEUE_LENGTH = 30; // Limite da fila de espera para evitar acúmulo descontrolado
+const TIMEOUT_MS = 15000; // Timeout da chamada externa
+const QUEUE_TIMEOUT_MS = 90000; // A fila pode aguardar o espaçamento global entre chamadas
+const MAX_CONCURRENT_CALLS = 1; // Serializa chamadas para evitar rajadas
+const MAX_QUEUE_LENGTH = 30;
+const MIN_REQUEST_INTERVAL_MS = 2200; // Mantém o consumo abaixo de 30 req/min durante degradação
+let nextAniListRequestAt = 0;
+let aniListBlockedUntil = 0;
+
+async function waitForAniListRequestSlot(): Promise<void> {
+  const now = Date.now();
+  const waitUntil = Math.max(nextAniListRequestAt, aniListBlockedUntil);
+  const delay = waitUntil - now;
+  if (delay > 0) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  nextAniListRequestAt = Date.now() + MIN_REQUEST_INTERVAL_MS;
+}
+
+function updateAniListCooldown(response: Response): void {
+  if (response.status !== 429) return;
+
+  const retryAfter = Number(response.headers.get("retry-after"));
+  const resetAt = Number(response.headers.get("x-ratelimit-reset"));
+  const retryDelayMs =
+    Number.isFinite(retryAfter) && retryAfter > 0
+      ? retryAfter * 1000
+      : Number.isFinite(resetAt) && resetAt > 0
+        ? Math.max(0, resetAt * 1000 - Date.now())
+        : 60_000;
+
+  aniListBlockedUntil = Math.max(
+    aniListBlockedUntil,
+    Date.now() + retryDelayMs,
+  );
+}
 
 /* =========================================================
    LIMITADOR DE CONCORRÊNCIA (SEMAPHORE COM FILA LIMITADA)
@@ -37,7 +69,7 @@ export class ConcurrencyLimiter {
     this.maxQueueLength = maxQueueLength;
   }
 
-  async acquire(timeoutMs = TIMEOUT_MS): Promise<() => void> {
+  async acquire(timeoutMs = QUEUE_TIMEOUT_MS): Promise<() => void> {
     if (this.activeCount < this.maxConcurrent) {
       this.activeCount++;
       return () => this.release();
@@ -770,7 +802,7 @@ export async function executeAniListFetch(
   body: { query: string; variables?: Record<string, unknown> },
   authHeader: string | null,
 ): Promise<ProxyResult> {
-  const release = await anilistLimiter.acquire(TIMEOUT_MS);
+  const release = await anilistLimiter.acquire(QUEUE_TIMEOUT_MS);
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => {
@@ -780,11 +812,13 @@ export async function executeAniListFetch(
   }, TIMEOUT_MS);
 
   try {
+    await waitForAniListRequestSlot();
+
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent":
-        "Hikari/1.0 (anime streaming platform; +https://hikari.app)",
+        "Hikari/1.0 (unofficial anime catalog; +https://hikaritv.cc.cd)",
     };
 
     if (authHeader) {
@@ -798,6 +832,7 @@ export async function executeAniListFetch(
       signal: controller.signal,
     });
 
+    updateAniListCooldown(res);
     const text = await res.text();
     let hasErrors = !res.ok;
 
