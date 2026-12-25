@@ -8,7 +8,7 @@ import {
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
 
-const ANILIST_ENDPOINT = "https://graphql.anilist.co";
+const ANILIST_ENDPOINT = "/api-anilist";
 export const ENTITY_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutos
 const MAX_ENTITY_CACHE_ENTRIES = 100;
 
@@ -152,7 +152,6 @@ export async function searchCharacters(
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
-          "User-Agent": "Hikari/1.0 (anime streaming platform; +https://hikari.app)",
         },
         body: JSON.stringify({
           query: CHARACTERS_QUERY,
