@@ -1,5 +1,5 @@
 import { createServerOnlyFn } from "@tanstack/react-start";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   applyAuthoritativeEpisodeOverlay,
@@ -701,7 +701,7 @@ export async function executeGetCatalogEpisodes(
           });
 
           let result = tursoResult;
-          try {
+          if (options?.coreSqlOverride || !isLegacyCoreDisabled()) try {
             const sql = options?.coreSqlOverride
               ? await options.coreSqlOverride()
               : await getSql();
@@ -880,6 +880,9 @@ export async function executeGetCatalogEpisodes(
       }
 
       const dbStart = performance.now();
+      if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+        return { animeId: cleanId, seasons: [], episodes: [] };
+      }
       const sql = options?.sqlOverride ?? (await getSql());
 
       const candidateIds = [...knownAliasIds];
@@ -1270,6 +1273,9 @@ export async function executeGetWatchCatalogEpisodes(
 
     try {
       const dbStart = performance.now();
+      if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+        return { animeId: cleanId, seasons: [], episodes: [] };
+      }
       const sql = options?.sqlOverride ?? (await getSql());
       const candidateIds = [...knownAliasIds];
       let canonicalAnimeId = cleanId;
@@ -1560,6 +1566,9 @@ async function queryPublicCatalogEpisodesFromDb(
 ): Promise<PublicEpisodesResult> {
   try {
     const dbStart = performance.now();
+    if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+      return { status: "empty", episodes: [], total: 0 };
+    }
     const sql = options?.sqlOverride ?? (await getSql());
     let visCtx = options?.visCtx;
     if (!visCtx) {
@@ -2252,6 +2261,16 @@ export async function executeGetPaginatedPublicCatalogEpisodes(
         }
       }
 
+      if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+        return {
+          status: "empty",
+          episodes: [],
+          totalCount: 0,
+          page,
+          pageSize,
+          totalPages: 0,
+        };
+      }
       const sql = options?.sqlOverride ?? (await getSql());
 
       const runPaginatedQuery = async (includeOriginCol: boolean) => {
@@ -2603,6 +2622,9 @@ export async function executeGetPublicCatalogAnimeOptions(options?: {
         }
       }
       if (validRows === null) {
+        if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+          return [];
+        }
         const sql = options?.sqlOverride ?? (await getSql());
 
         const runOptionsQuery = async (includeOriginCol: boolean) => {

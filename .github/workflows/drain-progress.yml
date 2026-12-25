@@ -1,8 +1,9 @@
 name: Hikari Drain Progress
 
 on:
-  schedule:
-    - cron: '*/15 * * * *'
+  # Pausado temporariamente enquanto o Neon CORE legado (tabela progress) está desativado.
+  # schedule:
+  #   - cron: '*/15 * * * *'
   workflow_dispatch:
 
 concurrency:

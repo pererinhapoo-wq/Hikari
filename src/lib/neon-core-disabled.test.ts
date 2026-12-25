@@ -11,7 +11,13 @@ import {
 } from "./db";
 import { resolveAuthDatabaseBackend } from "./auth/database-config.server";
 import { isAuthDatabaseConfigured } from "./auth/verify.server";
-import { verifyDatabaseIntegrity } from "./db-registry";
+import {
+  getDatabaseSql,
+  getNeonDatabaseSql,
+  readDatabaseEnvUrl,
+  verifyDatabaseIntegrity,
+  withDatabaseTransaction,
+} from "./db-registry";
 
 test("resolveDbBackend returns disabled in production even when DATABASE_URL is set", () => {
   const withoutUrl = resolveDbBackend({ NODE_ENV: "production" });
@@ -111,4 +117,30 @@ test("verifyDatabaseIntegrity reports core as disabled in production without con
   assert.equal(report.backend, "disabled");
   assert.equal(report.connected, false);
   assert.equal(report.configured, false);
+});
+
+test("db-registry never reads legacy DATABASE_URL or connects to old CORE in production", async () => {
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevDatabaseUrl = process.env.DATABASE_URL;
+  process.env.NODE_ENV = "production";
+  process.env.DATABASE_URL = "postgresql://old-core.example.com/hikari";
+  try {
+    assert.equal(
+      readDatabaseEnvUrl("core", {
+        DATABASE_URL: "postgresql://old-core.example.com/hikari",
+      }),
+      undefined,
+    );
+    await assert.rejects(() => getNeonDatabaseSql("core"), /DATABASE_URL/);
+    await assert.rejects(() => getDatabaseSql("core"), LegacyCoreDisabledError);
+    await assert.rejects(
+      () => withDatabaseTransaction("core", async () => "ok"),
+      LegacyCoreDisabledError,
+    );
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDatabaseUrl;
+  }
 });

@@ -1,5 +1,5 @@
 import type { Sql } from "@/lib/db";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled } from "@/lib/db";
 import {
   assertTransactionalSocialOverride,
   getSocialSql,
@@ -121,6 +121,15 @@ export async function executeProfileFollowHttpRequest(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
+    if (!deps.coreSqlOverride && isLegacyCoreDisabled()) {
+      return Response.json(
+        {
+          error:
+            "Operações de seguir temporariamente indisponíveis (Neon CORE legado desativado).",
+        },
+        { status: 503 },
+      );
+    }
     const coreSql = deps.coreSqlOverride ?? (await getSql());
     const resolveUserFn = deps.resolveUser ?? resolveApiUser;
     const apiUser = await resolveUserFn(request, coreSql);

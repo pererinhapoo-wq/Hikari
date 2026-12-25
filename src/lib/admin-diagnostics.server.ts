@@ -78,7 +78,12 @@ export function collectSafeRuntimeSnapshot(): RuntimeDiagnosticSnapshot {
 }
 
 export async function probeDatabaseHealth(): Promise<DatabaseDiagnosticProbe> {
-  const useAdminDb = Boolean(resolveHikariAdminDatabaseUrl());
+  let useAdminDb = false;
+  try {
+    useAdminDb = Boolean(resolveHikariAdminDatabaseUrl());
+  } catch {
+    useAdminDb = false;
+  }
   const backend = useAdminDb ? "neon" : dbSource;
   const backendLabel = useAdminDb
     ? "HIKARI ADMIN (PostgreSQL)"
@@ -261,6 +266,15 @@ function summarizeOverallDiagnostics(
       overallStatus: "CRÍTICO",
       overallTitle: "FALHA CRÍTICA DETECTADA",
       overallMessage: `Sonda falhou em ${failedParts.join(" e ")}. Verifique os detalhes dos subsistemas abaixo.`,
+    };
+  }
+
+  if (database.backend === "disabled") {
+    return {
+      overallStatus: "ATENÇÃO",
+      overallTitle: "CORE LEGADO DESATIVADO",
+      overallMessage:
+        "O Neon CORE legado (DATABASE_URL) foi desativado operacionalmente. Os bancos separados permanecem preservados.",
     };
   }
 

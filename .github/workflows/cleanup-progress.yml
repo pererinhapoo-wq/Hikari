@@ -1,8 +1,9 @@
 name: Hikari Cleanup Progress
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
+  # Pausado temporariamente enquanto o Neon CORE legado (tabela progress) está desativado.
+  # schedule:
+  #   - cron: '0 3 * * *'
   workflow_dispatch:
 
 concurrency:

@@ -1,5 +1,5 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
-import { getSql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled } from "@/lib/db";
 import type { Sql } from "@/lib/db";
 import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
@@ -447,6 +447,9 @@ export async function loadCatalogIndex(options?: {
       let usedTursoSchemaFallback = false;
 
       const queryNeonCatalogIndexRows = async () => {
+        if (!sqlOverride && isLegacyCoreDisabled()) {
+          return [];
+        }
         const sql = sqlOverride ?? (await getSql());
         const buildCatalogIndexQuery = (
           includeOriginCols: boolean,
@@ -855,9 +858,23 @@ export async function resolveCatalogDetailAliasesForId(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_aliases", tursoErr);
-        const sql = await getSql();
-        candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
+        if (isLegacyCoreDisabled()) {
+          candidateInfo = {
+            canonicalId: lookupCleanId,
+            candidateIds: [lookupCleanId],
+            row: null,
+          };
+        } else {
+          const sql = await getSql();
+          candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
+        }
       }
+    } else if (isLegacyCoreDisabled()) {
+      candidateInfo = {
+        canonicalId: lookupCleanId,
+        candidateIds: [lookupCleanId],
+        row: null,
+      };
     } else {
       const sql = await getSql();
       candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, lookupCleanId);
@@ -1387,6 +1404,9 @@ export async function buildLocalAnimeFromDb(
       return null;
     }
 
+    if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+      return null;
+    }
     const sql = options?.sqlOverride ?? (await getSql());
     let candidateLookup = await resolveAnimeCandidateIdsFromDb(sql, animeId);
     if (!candidateLookup.row) {
@@ -2459,19 +2479,21 @@ export async function applyDbCatalogOverlayToDetail(
           throw tursoErr;
         }
         logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-        const sql = options?.sqlOverride ?? (await getSql());
-        const resolved = await resolveNeonRowForDetailOverlay(
-          sql,
-          requestedId,
-          detail,
-          !options?.sqlOverride,
-        );
-        if (resolved.row) {
-          match = resolved.row;
-          resolvedAliasIds = resolved.aliasIds;
+        if (options?.sqlOverride || !isLegacyCoreDisabled()) {
+          const sql = options?.sqlOverride ?? (await getSql());
+          const resolved = await resolveNeonRowForDetailOverlay(
+            sql,
+            requestedId,
+            detail,
+            !options?.sqlOverride,
+          );
+          if (resolved.row) {
+            match = resolved.row;
+            resolvedAliasIds = resolved.aliasIds;
+          }
         }
       }
-    } else {
+    } else if (options?.sqlOverride || !isLegacyCoreDisabled()) {
       try {
         const sql = options?.sqlOverride ?? (await getSql());
         const resolved = await resolveNeonRowForDetailOverlay(
@@ -2519,16 +2541,18 @@ export async function applyDbCatalogOverlayToDetail(
             throw tursoErr;
           }
           logTursoSchemaFallbackWarning("catalog_detail_overlay", tursoErr);
-          const sql = options?.sqlOverride ?? (await getSql());
-          const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
-          resolvedAliasIds = candidateInfo.candidateIds.filter(
-            (cid) => cid !== candidateInfo.canonicalId,
-          );
-          if (candidateInfo.canonicalId) {
-            match = index?.byId.get(candidateInfo.canonicalId);
+          if (options?.sqlOverride || !isLegacyCoreDisabled()) {
+            const sql = options?.sqlOverride ?? (await getSql());
+            const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
+            resolvedAliasIds = candidateInfo.candidateIds.filter(
+              (cid) => cid !== candidateInfo.canonicalId,
+            );
+            if (candidateInfo.canonicalId) {
+              match = index?.byId.get(candidateInfo.canonicalId);
+            }
           }
         }
-      } else {
+      } else if (options?.sqlOverride || !isLegacyCoreDisabled()) {
         try {
           const sql = options?.sqlOverride ?? (await getSql());
           const candidateInfo = await resolveAnimeCandidateIdsFromDb(sql, requestedId);
@@ -2551,7 +2575,7 @@ export async function applyDbCatalogOverlayToDetail(
       resolvedAliasIds = getAliasesForCanonicalFromVisibility(visCtx, match.id);
     } else if (
       options?.sqlOverride ||
-      getConfiguredCatalogReadSource() !== "turso"
+      (getConfiguredCatalogReadSource() !== "turso" && !isLegacyCoreDisabled())
     ) {
       try {
         const sql = options?.sqlOverride ?? (await getSql());
@@ -2845,6 +2869,9 @@ export async function searchLocalCatalogAnime(
       let usedTursoSchemaFallback = false;
 
       const queryNeonSearch = async (): Promise<SlimAnime[]> => {
+        if (!options?.sqlOverride && isLegacyCoreDisabled()) {
+          return [];
+        }
         const sql = options?.sqlOverride ?? (await getSql());
         const escaped = clean.replace(/[\\%_]/g, "\\$&");
         const pattern = `%${escaped}%`;

@@ -1,5 +1,5 @@
 import { del as vercelBlobDel, list as vercelBlobList } from "@vercel/blob";
-import { getSql, type Sql } from "@/lib/db";
+import { getSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getProfileSql } from "@/lib/profile-db";
 import {
@@ -431,6 +431,20 @@ export async function deleteUnreferencedBlobsSafely(
   }
 
   let referencedSet: Set<string>;
+  if (!options.sql && isLegacyCoreDisabled()) {
+    return {
+      ok: false,
+      aborted: true,
+      reason: options.reason,
+      deleted: [],
+      skippedReferenced: [],
+      skippedUnmanaged,
+      skippedNoToken: [],
+      failed: [],
+      abortError:
+        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; limpeza abortada para preservar imagens existentes.",
+    };
+  }
   try {
     const sql = options.sql ?? (await getSql());
     referencedSet = await findActiveImageReferences(
@@ -729,6 +743,11 @@ export async function auditVercelBlobOrphans(
   let dbAuditError: string | undefined;
 
   try {
+    if (!options.sql && isLegacyCoreDisabled()) {
+      throw new Error(
+        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; auditoria parcial.",
+      );
+    }
     const sql = options.sql ?? (await getSql());
     const resolvedCommentsSql =
       options.commentsSql !== undefined ? options.commentsSql : await getCommentsSql();
