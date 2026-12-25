@@ -200,6 +200,7 @@ async function createEpisodeStoragePg(): Promise<{ pg: PGlite; sql: Sql }> {
       "hikari_player_episode_id" text,
       "thumbnail" text,
       "published" boolean NOT NULL DEFAULT false,
+      "publishedAt" timestamptz,
       "createdAt" timestamptz NOT NULL DEFAULT now(),
       "updatedAt" timestamptz NOT NULL DEFAULT now(),
       CONSTRAINT "catalog_episode_audio_check"
@@ -281,17 +282,17 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
                 ('anime-inexistente', 'Sem Metadado Stub', true);`,
       );
       await epSql.query(
-        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "createdAt", "updatedAt")
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "publishedAt", "createdAt", "updatedAt")
          VALUES
-           ('ep-frieren-1', 'anime-frieren', 1, 1, 'sub', 'hp_episode_db_f1', 'https://epdb.example.com/thumbs/frieren-auth.jpg', true, '2026-12-20T12:00:00.000Z', '2026-12-22T12:00:00.000Z'),
-           ('ep-dandadan-1', 'alias-dandadan-old', 1, 1, 'sub', 'hp_dandadan_1', 'https://epdb.example.com/thumbs/ddd-1.jpg', true, '2026-12-21T10:00:00.000Z', '2026-12-21T10:00:00.000Z'),
-           ('ep-dandadan-2', 'alias-dandadan-old', 1, 2, 'sub', 'hp_dandadan_2', 'https://epdb.example.com/thumbs/ddd-2.jpg', true, '2026-12-22T10:00:00.000Z', '2026-12-22T10:00:00.000Z'),
-           ('ep-dandadan-3', 'alias-dandadan-old', 1, 3, 'sub', 'hp_dandadan_3', 'https://epdb.example.com/thumbs/ddd-3.jpg', true, '2026-12-23T10:00:00.000Z', '2026-12-23T10:00:00.000Z'),
-           ('ep-dandadan-draft', 'alias-dandadan-old', 1, 4, 'sub', 'hp_dandadan_draft', NULL, false, '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z'),
-           ('ep-cn-1', 'anime-donghua', 1, 1, 'sub', 'hp_cn_1', NULL, true, '2026-12-24T11:00:00.000Z', '2026-12-24T11:00:00.000Z'),
-           ('ep-hidden-1', 'anime-hidden', 1, 1, 'sub', 'hp_hidden_1', NULL, true, '2026-12-24T11:10:00.000Z', '2026-12-24T11:10:00.000Z'),
-           ('ep-archived-1', 'anime-archived', 1, 1, 'sub', 'hp_archived_1', NULL, true, '2026-12-24T11:20:00.000Z', '2026-12-24T11:20:00.000Z'),
-           ('ep-orphan-1', 'anime-inexistente', 1, 1, 'sub', 'hp_orphan_1', NULL, true, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z');`,
+           ('ep-frieren-1', 'anime-frieren', 1, 1, 'sub', 'hp_episode_db_f1', 'https://epdb.example.com/thumbs/frieren-auth.jpg', true, '2026-12-20T12:00:00.000Z', '2026-12-20T12:00:00.000Z', '2026-12-22T12:00:00.000Z'),
+           ('ep-dandadan-1', 'alias-dandadan-old', 1, 1, 'sub', 'hp_dandadan_1', 'https://epdb.example.com/thumbs/ddd-1.jpg', true, '2026-12-21T10:00:00.000Z', '2026-12-21T10:00:00.000Z', '2026-12-21T10:00:00.000Z'),
+           ('ep-dandadan-2', 'alias-dandadan-old', 1, 2, 'sub', 'hp_dandadan_2', 'https://epdb.example.com/thumbs/ddd-2.jpg', true, '2026-12-22T10:00:00.000Z', '2026-12-22T10:00:00.000Z', '2026-12-22T10:00:00.000Z'),
+           ('ep-dandadan-3', 'alias-dandadan-old', 1, 3, 'sub', 'hp_dandadan_3', 'https://epdb.example.com/thumbs/ddd-3.jpg', true, '2026-12-23T10:00:00.000Z', '2026-12-23T10:00:00.000Z', '2026-12-23T10:00:00.000Z'),
+           ('ep-dandadan-draft', 'alias-dandadan-old', 1, 4, 'sub', 'hp_dandadan_draft', NULL, false, NULL, '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z'),
+           ('ep-cn-1', 'anime-donghua', 1, 1, 'sub', 'hp_cn_1', NULL, true, '2026-12-24T11:00:00.000Z', '2026-12-24T11:00:00.000Z', '2026-12-24T11:00:00.000Z'),
+           ('ep-hidden-1', 'anime-hidden', 1, 1, 'sub', 'hp_hidden_1', NULL, true, '2026-12-24T11:10:00.000Z', '2026-12-24T11:10:00.000Z', '2026-12-24T11:10:00.000Z'),
+           ('ep-archived-1', 'anime-archived', 1, 1, 'sub', 'hp_archived_1', NULL, true, '2026-12-24T11:20:00.000Z', '2026-12-24T11:20:00.000Z', '2026-12-24T11:20:00.000Z'),
+           ('ep-orphan-1', 'anime-inexistente', 1, 1, 'sub', 'hp_orphan_1', NULL, true, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z');`,
       );
 
       // Intercepta queries do Turso para confirmar que catalog_episode nunca é consultada.
@@ -427,6 +428,154 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
       assert.equal(ep.animeCover, "https://cdn.example.com/covers/dandadan.jpg");
     } finally {
       await c2Pg.close();
+      await epPg.close();
+      turso.close();
+    }
+  });
+
+  it("7. Respeita show_in_recent = true vs show_in_recent = false no Episode Storage e no Turso Catalog", async () => {
+    const turso = await createClient({ url: ":memory:" }) as unknown as Client;
+    await ensureTursoCatalogSchema({ clientOverride: turso });
+    const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
+    try {
+      await turso.batch([
+        {
+          sql: `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent", "createdAt", "updatedAt") VALUES ('anime-recent-on', 'Recente ON', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+          args: [],
+        },
+        {
+          sql: `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent", "createdAt", "updatedAt") VALUES ('anime-recent-off-both', 'Recente OFF Both', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+          args: [],
+        },
+        {
+          sql: `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent", "createdAt", "updatedAt") VALUES ('anime-recent-off-ep', 'Recente OFF EpDb', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+          args: [],
+        },
+        {
+          sql: `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent", "createdAt", "updatedAt") VALUES ('anime-recent-off-turso', 'Recente OFF Turso', 0, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+          args: [],
+        },
+      ], "write");
+
+      await epSql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+         VALUES ('anime-recent-on', 'ON', true),
+                ('anime-recent-off-both', 'OFF Both', false),
+                ('anime-recent-off-ep', 'OFF EpDb', false),
+                ('anime-recent-off-turso', 'OFF Turso', true);`,
+      );
+      await epSql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "publishedAt", "createdAt", "updatedAt")
+         VALUES
+           ('ep-on-1', 'anime-recent-on', 1, 1, 'sub', 'hp_on_1', NULL, true, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z'),
+           ('ep-off-both-1', 'anime-recent-off-both', 1, 1, 'sub', 'hp_off_b', NULL, true, '2026-12-24T13:00:00.000Z', '2026-12-24T13:00:00.000Z', '2026-12-24T13:00:00.000Z'),
+           ('ep-off-ep-1', 'anime-recent-off-ep', 1, 1, 'sub', 'hp_off_e', NULL, true, '2026-12-24T14:00:00.000Z', '2026-12-24T14:00:00.000Z', '2026-12-24T14:00:00.000Z'),
+           ('ep-off-turso-1', 'anime-recent-off-turso', 1, 1, 'sub', 'hp_off_t', NULL, true, '2026-12-24T15:00:00.000Z', '2026-12-24T15:00:00.000Z', '2026-12-24T15:00:00.000Z');`,
+      );
+
+      installGlobalTursoClient(turso);
+      const res = await executeGetHomePublicEpisodes({
+        limit: 10,
+        episodeSqlOverride: epSql,
+        tursoClientOverride: turso,
+        redisOverride: null,
+      });
+
+      assert.equal(res.status, "success");
+      assert.equal(res.episodes.length, 1);
+      assert.equal(res.episodes[0]!.id, "ep-on-1");
+      assert.equal(res.episodes[0]!.animeId, "anime-recent-on");
+    } finally {
+      await epPg.close();
+      turso.close();
+    }
+  });
+
+  it("8. Preserva ordenação por publishedAt (ou createdAt se publishedAt não existir): atualizar updatedAt não sobe episódio antigo", async () => {
+    const turso = await createClient({ url: ":memory:" }) as unknown as Client;
+    await ensureTursoCatalogSchema({ clientOverride: turso });
+    const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
+    const minPg = new PGlite();
+    await minPg.waitReady;
+    await minPg.exec(`
+      CREATE TABLE "catalog_anime" (
+        "id" text PRIMARY KEY,
+        "title" text NOT NULL,
+        "show_in_recent" boolean NOT NULL DEFAULT true,
+        "createdAt" timestamptz NOT NULL DEFAULT now(),
+        "updatedAt" timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE TABLE "catalog_episode" (
+        "id" text PRIMARY KEY,
+        "animeId" text NOT NULL REFERENCES "catalog_anime"("id") ON DELETE CASCADE,
+        "seasonNumber" integer NOT NULL DEFAULT 1,
+        "number" integer NOT NULL,
+        "audio" text,
+        "hikari_player_episode_id" text,
+        "thumbnail" text,
+        "published" boolean NOT NULL DEFAULT false,
+        "createdAt" timestamptz NOT NULL DEFAULT now(),
+        "updatedAt" timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+    const minEpSql = createPgliteSql(minPg);
+    try {
+      await turso.batch([
+        {
+          sql: `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent", "createdAt", "updatedAt") VALUES ('anime-ord', 'Anime Ord', 1, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+          args: [],
+        },
+      ], "write");
+
+      await epSql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+         VALUES ('anime-ord', 'Ord', true);`,
+      );
+      await epSql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "publishedAt", "createdAt", "updatedAt")
+         VALUES
+           ('ep-old-updated', 'anime-ord', 1, 1, 'sub', 'hp_old', NULL, true, '2026-12-20T10:00:00.000Z', '2026-12-20T10:00:00.000Z', '2026-12-25T12:00:00.000Z'),
+           ('ep-new-pub', 'anime-ord', 1, 2, 'sub', 'hp_new', NULL, true, '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z');`,
+      );
+
+      installGlobalTursoClient(turso);
+      const res = await executeGetHomePublicEpisodes({
+        limit: 10,
+        episodeSqlOverride: epSql,
+        tursoClientOverride: turso,
+        redisOverride: null,
+      });
+
+      assert.equal(res.status, "success");
+      assert.equal(res.episodes.length, 2);
+      assert.equal(res.episodes[0]!.id, "ep-new-pub");
+      assert.equal(res.episodes[1]!.id, "ep-old-updated");
+
+      // Verifica fallback quando a coluna publishedAt não existe no Episode Storage (schema mínimo)
+      await minEpSql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+         VALUES ('anime-ord', 'Ord', true);`,
+      );
+      await minEpSql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "createdAt", "updatedAt")
+         VALUES
+           ('ep-min-old', 'anime-ord', 1, 1, 'sub', 'hp_old', NULL, true, '2026-12-20T10:00:00.000Z', '2026-12-25T12:00:00.000Z'),
+           ('ep-min-new', 'anime-ord', 1, 2, 'sub', 'hp_new', NULL, true, '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z');`,
+      );
+      invalidateHomePublicEpisodesLocalCache();
+      const minRes = await executeGetHomePublicEpisodes({
+        limit: 10,
+        episodeSqlOverride: minEpSql,
+        tursoClientOverride: turso,
+        redisOverride: null,
+      });
+      assert.equal(minRes.status, "success");
+      assert.deepEqual(
+        minRes.episodes.map((e) => e.id),
+        ["ep-min-new", "ep-min-old"],
+      );
+    } finally {
+      await minPg.close();
       await epPg.close();
       turso.close();
     }

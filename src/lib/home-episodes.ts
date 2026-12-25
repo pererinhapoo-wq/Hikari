@@ -229,6 +229,7 @@ interface EpisodeStorageRecentRow {
   hikariPlayerEpisodeId: string | null;
   thumbnail: string | null;
   published: boolean;
+  publishedAt: string | Date | null;
   createdAt: string | Date | null;
   updatedAt: string | Date | null;
 }
@@ -252,25 +253,56 @@ async function loadPublishedRecentEpisodesFromEpisodeStorage(
   limit: number,
 ): Promise<EpisodeStorageRecentRow[]> {
   const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 5000);
-  const rows = await epSql.query<EpisodeStorageRecentRow>(
-    `SELECT
-       "id",
-       "animeId",
-       "seasonNumber",
-       "number",
-       "audio",
-       "hikari_player_episode_id" AS "hikariPlayerEpisodeId",
-       "thumbnail",
-       "published",
-       "createdAt",
-       "updatedAt"
-     FROM "catalog_episode"
-     WHERE "published" = true
-     ORDER BY "updatedAt" DESC NULLS LAST, "createdAt" DESC NULLS LAST, "id" ASC
-     LIMIT $1;`,
-    [safeLimit],
-  );
-  return Array.isArray(rows) ? rows : [];
+  try {
+    const rows = await epSql.query<EpisodeStorageRecentRow>(
+      `SELECT
+         e."id",
+         e."animeId",
+         e."seasonNumber",
+         e."number",
+         e."audio",
+         e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+         e."thumbnail",
+         e."published",
+         e."publishedAt",
+         e."createdAt",
+         e."updatedAt"
+       FROM "catalog_episode" e
+       LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+       WHERE e."published" = true
+         AND COALESCE(a."show_in_recent", true) = true
+       ORDER BY COALESCE(e."publishedAt", e."createdAt") DESC NULLS LAST, e."updatedAt" DESC NULLS LAST, e."id" ASC
+       LIMIT $1;`,
+      [safeLimit],
+    );
+    return Array.isArray(rows) ? rows : [];
+  } catch (err: unknown) {
+    if ((err as { code?: string } | null)?.code === "42703") {
+      const rows = await epSql.query<EpisodeStorageRecentRow>(
+        `SELECT
+           e."id",
+           e."animeId",
+           e."seasonNumber",
+           e."number",
+           e."audio",
+           e."hikari_player_episode_id" AS "hikariPlayerEpisodeId",
+           e."thumbnail",
+           e."published",
+           NULL::timestamptz AS "publishedAt",
+           e."createdAt",
+           e."updatedAt"
+         FROM "catalog_episode" e
+         LEFT JOIN "catalog_anime" a ON a."id" = e."animeId"
+         WHERE e."published" = true
+           AND COALESCE(a."show_in_recent", true) = true
+         ORDER BY e."createdAt" DESC NULLS LAST, e."updatedAt" DESC NULLS LAST, e."id" ASC
+         LIMIT $1;`,
+        [safeLimit],
+      );
+      return Array.isArray(rows) ? rows : [];
+    }
+    throw err;
+  }
 }
 
 function mergeAndRankHomeEpisodes(
@@ -878,12 +910,15 @@ export async function executeGetHomePublicEpisodes(options?: {
                   const anime = animeMetaMap.get(epRow.animeId.trim());
                   if (!anime) continue;
 
+                  if (anime.showInRecent === false) continue;
+
                   const createdIso =
                     toIsoTimestampString(epRow.createdAt) ??
                     toIsoTimestampString(epRow.updatedAt) ??
                     "";
                   const updatedIso =
                     toIsoTimestampString(epRow.updatedAt) ?? createdIso;
+                  const publishedIso = toIsoTimestampString(epRow.publishedAt);
                   const seasonNumber =
                     typeof epRow.seasonNumber === "number" &&
                     epRow.seasonNumber > 0
@@ -910,7 +945,7 @@ export async function executeGetHomePublicEpisodes(options?: {
                     audio: epRow.audio ?? null,
                     hasValidDubSource: false,
                     published: true,
-                    publishedAt: null,
+                    publishedAt: publishedIso,
                     createdAt: createdIso,
                     updatedAt: updatedIso,
                     badgeLancamento: false,

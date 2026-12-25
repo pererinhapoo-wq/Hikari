@@ -4077,6 +4077,7 @@ export interface TursoAnimeMetadataForRecent {
   kitsuId: number | null;
   countryOfOrigin: string | null;
   duplicateOfId: string | null;
+  showInRecent: boolean;
 }
 
 /**
@@ -4148,7 +4149,8 @@ export async function getTursoAnimeMetadataByIds(
          a."malId",
          a."kitsuId",
          a."country_of_origin" AS "countryOfOrigin",
-         a."duplicate_of_id" AS "duplicateOfId"
+         a."duplicate_of_id" AS "duplicateOfId",
+         COALESCE(a."show_in_recent", 1) AS "showInRecent"
        FROM "catalog_anime" a
        WHERE a."id" IN (${placeholders})
          AND a."archived_at" IS NULL
@@ -4178,6 +4180,7 @@ export async function getTursoAnimeMetadataByIds(
           toNullableString(row.countryOfOrigin),
         ),
         duplicateOfId: toNullableString(row.duplicateOfId),
+        showInRecent: toOptionalBool(row.showInRecent) ?? true,
       };
       byCanonicalId.set(id, meta);
     }
