@@ -5,7 +5,7 @@ import { writeFile } from "node:fs/promises";
 const CORE_TABLES = [
   "catalog_anime", "catalog_season", "catalog_episode", "episode_sources",
   "catalog_anime_id_alias", "anime_alias", "catalog_anime_recent_badges",
-  "catalog_airing_schedule", "catalog_weekly_recurrence",
+  "catalog_airing_schedule", "catalog_weekly_recurrence", "admin_settings",
   "catalog_character", "catalog_studio", "catalog_company", "catalog_person",
   "anime_character", "character_voice_actor", "anime_studio", "anime_company", "anime_staff",
 ];
@@ -258,11 +258,24 @@ async function main() {
     const aliases = await getRows(core.db, core.schema, "catalog_anime_id_alias", ["old_id", "current_id"]);
     if (aliases) report.integrity.aliasGraph = inspectAliasGraph(aliases);
     const searchAliases = await getRows(core.db, core.schema, "anime_alias", ["anime_id", "alias_norm"]);
+    const badgeSettings = core.schema.has("admin_settings")
+      ? await core.db.query('SELECT "key" FROM public."admin_settings" WHERE "key" LIKE $1', ["anime_recent_badges:%"])
+      : null;
+    report.integrity.legacyBadgeSettings = { tableExists: core.schema.has("admin_settings"), matchingKeys: badgeSettings?.length ?? null };
+    if (aliases && animeSource) {
+      const animeIds = new Set(animeSource.map((r) => String(r.id)));
+      const aliasIds = new Set(aliases.map((r) => String(r.old_id)));
+      report.integrity.aliasTargetsUnresolved = aliases.filter((r) => r.current_id && !animeIds.has(String(r.current_id)) && !aliasIds.has(String(r.current_id))).length;
+    }
     if (searchAliases && animeSource) {
       const animeIds = new Set(animeSource.map((r) => String(r.id)));
       report.integrity.animeAliasOrphans = searchAliases.filter((r) => !animeIds.has(String(r.anime_id))).length;
     }
 
+    if (core.schema.has("character_voice_actor") && core.schema.has("anime_character")) {
+      const rows = await core.db.query('SELECT COUNT(*)::text AS total FROM public."character_voice_actor" v WHERE NOT EXISTS (SELECT 1 FROM public."anime_character" ac WHERE ac."animeId" = v."animeId" AND ac."characterId" = v."characterId")');
+      report.integrity.characterVoiceActorAnimeCharacter = { orphanRows: countNumber(rows[0]?.total) };
+    }
     for (const [table, relations] of Object.entries(RELATION_TABLES)) {
       report.integrity[table] = {};
       for (const [column, parent, parentColumn] of relations) {
@@ -274,7 +287,10 @@ async function main() {
     }
     if (core.schema.has("catalog_episode")) {
       report.integrity.episodeAnime = await orphanCount(core.db, core.schema, "catalog_episode", "animeId", "catalog_anime", "id");
-      report.integrity.episodeSeason = await orphanCount(core.db, core.schema, "catalog_episode", "seasonNumber", "catalog_season", "number");
+      if (core.schema.has("catalog_season") && core.schema.get("catalog_episode").has("animeId") && core.schema.get("catalog_episode").has("seasonNumber") && core.schema.get("catalog_season").has("animeId") && core.schema.get("catalog_season").has("number")) {
+        const rows = await core.db.query('SELECT COUNT(*)::text AS total FROM public."catalog_episode" e WHERE NOT EXISTS (SELECT 1 FROM public."catalog_season" s WHERE s."animeId" = e."animeId" AND s."number" = e."seasonNumber")');
+        report.integrity.episodeSeason = { orphanRows: countNumber(rows[0]?.total) };
+      } else report.integrity.episodeSeason = { status: "not_checked_missing_table_or_column" };
     }
     if (core.schema.has("catalog_season")) {
       report.integrity.seasonAnime = await orphanCount(core.db, core.schema, "catalog_season", "animeId", "catalog_anime", "id");
@@ -311,6 +327,7 @@ async function main() {
       adminCatalogAnime: report.counts.admin.catalog_anime,
       catalogAnimeComparison: report.comparisons.catalogAnime?.ids ?? null,
       catalogEpisodeComparison: report.comparisons.catalogEpisode?.ids ?? null,
+      legacyBadgeSettings: report.integrity.legacyBadgeSettings,
       entityTablesMissingInAdmin: ENTITY_TABLES.filter((t) => !admin.schema.has(t)),
       issues: report.issues,
       reportFile: outputPath,
