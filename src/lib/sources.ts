@@ -34,10 +34,6 @@ import {
 const loadTursoCatalogRead = createServerOnlyFn(() =>
   import("@/lib/turso-catalog-read.server"),
 );
-const loadCoreSql = createServerOnlyFn(async () => {
-  const { getSql } = await import("@/lib/db");
-  return getSql();
-});
 const loadPublicVisibilityServer = createServerOnlyFn(() =>
   import("@/lib/public-visibility-server"),
 );
@@ -218,9 +214,7 @@ export async function listEpisodeSources(
     }
   }
 
-  const sql = options?.catalogAdmin
-    ? await getHikariAdminSql()
-    : await loadCoreSql();
+  const sql = await getHikariAdminSql();
   const conditions: string[] = [`"episode_id" = $1`];
   const params: unknown[] = [cleanEpId];
 

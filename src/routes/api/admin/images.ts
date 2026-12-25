@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolation.server";
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import type { Sql } from "@/lib/db";
+import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { resolveProfileSql } from "@/lib/profile-db";
 
@@ -71,7 +72,10 @@ export async function queryAdminImagesFromDb(
 ): Promise<AdminImagesQueryResult> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
   const coreSql =
-    coreSqlOverride ?? (await (await import("@/lib/db")).getSql());
+    coreSqlOverride ??
+    (isCore2FeatureEnabled("auth")
+      ? await getCore2Sql()
+      : await (await import("@/lib/db")).getSql());
   const typeParam = (options.typeParam || "all").trim().toLowerCase();
   const search = (options.search || "").trim().toLowerCase();
   const page = Math.max(1, options.page || 1);

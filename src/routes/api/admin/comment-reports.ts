@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql } from "@/lib/db";
+import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
   assertSameSiteRequest,
@@ -104,7 +105,9 @@ export const Route = createFileRoute(
           >();
 
           if (userIds.length > 0) {
-            const sql = await getSql();
+            const sql = isCore2FeatureEnabled("auth")
+              ? await getCore2Sql()
+              : await getSql();
             const userRows = await sql.query<{
               id: string;
               name: string | null;

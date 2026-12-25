@@ -99,7 +99,7 @@ export async function fetchAdminSystemStatusFromDb(
         (SELECT count(*)::int FROM "comment_report" WHERE "status" = 'pending') AS "pendingReportsCount",
         (SELECT count(*)::int FROM "comment") AS "commentsCount";
     `),
-    coreSql.query<{ pendingEpisodeReportsCount: number }>(`
+    catalogSql.query<{ pendingEpisodeReportsCount: number }>(`
       SELECT count(*)::int AS "pendingEpisodeReportsCount"
       FROM "episode_report"
       WHERE "status" = 'pending';

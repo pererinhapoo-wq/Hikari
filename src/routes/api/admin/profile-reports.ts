@@ -1,5 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import type { Sql } from "@/lib/db";
+import { getCore2Sql } from "@/lib/core2-db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { fetchProfileMapByUserIds } from "@/lib/profile-db";
 import {
   assertSameSiteRequest,
@@ -36,6 +38,7 @@ export async function queryAdminProfileReportsFromDb(
     limit?: number;
   } = {},
   profileSqlOverride?: Sql,
+  coreSqlOverride?: Sql | null,
 ) {
   const rawStatus = (options.statusFilter || "pending").trim().toLowerCase();
   const statusFilter = ALLOWED_STATUS_FILTERS.has(rawStatus)
@@ -89,19 +92,8 @@ export async function queryAdminProfileReportsFromDb(
       pr."adminNotes",
       pr."resolvedBy",
       pr."createdAt",
-      pr."updatedAt",
-
-      nullif(trim(ru."name"), '') as "reportedUserName",
-      ru."id" as "reportedUserRowId",
-      ru."email" as "reportedEmail",
-      nullif(trim(ru."image"), '') as "reportedUserImage",
-
-      nullif(trim(rep."name"), '') as "reporterUserName",
-      rep."email" as "reporterEmail"
-
+      pr."updatedAt"
     from "profile_report" pr
-    left join "user" ru on ru."id" = pr."reportedUserId"
-    left join "user" rep on rep."id" = pr."reporterUserId"
     ${whereClause}
     order by pr."createdAt" desc, pr."id" desc
     limit $${limitIdx} offset $${offsetIdx}
@@ -112,18 +104,82 @@ export async function queryAdminProfileReportsFromDb(
     ? result
     : (result as any)?.rows ?? [];
 
-  const allUserIds = rows.flatMap((row: any) => [
-    String(row?.reportedUserId || "").trim(),
-    String(row?.reporterUserId || "").trim(),
-  ]);
-  const profileMap = await fetchProfileMapByUserIds(
-    allUserIds,
-    profileSqlOverride,
+  const allUserIds = Array.from(
+    new Set(
+      rows
+        .flatMap((row: any) => [
+          String(row?.reportedUserId || "").trim(),
+          String(row?.reporterUserId || "").trim(),
+        ])
+        .filter(Boolean),
+    ),
   );
 
+  const fetchCore2Users = async () => {
+    if (allUserIds.length === 0) {
+      return new Map<
+        string,
+        { id: string; name: string | null; email: string | null; image: string | null }
+      >();
+    }
+    let coreSql: Sql | null = null;
+    if (coreSqlOverride !== undefined) {
+      coreSql = coreSqlOverride;
+    } else {
+      try {
+        coreSql = await getCore2Sql();
+      } catch {
+        console.warn(
+          "[api/admin/profile-reports] CORE 2 indisponível; listando denúncias sem identidade de conta.",
+        );
+      }
+    }
+    if (!coreSql) {
+      return new Map<
+        string,
+        { id: string; name: string | null; email: string | null; image: string | null }
+      >();
+    }
+    try {
+      const userRows = await coreSql.query<{
+        id: string;
+        name: string | null;
+        email: string | null;
+        image: string | null;
+      }>(
+        `select
+           "id",
+           nullif(trim("name"), '') as "name",
+           "email",
+           nullif(trim("image"), '') as "image"
+         from "user"
+         where "id" = any($1::text[])`,
+        [allUserIds],
+      );
+      return new Map((userRows ?? []).map((u) => [String(u.id), u]));
+    } catch {
+      console.warn(
+        "[api/admin/profile-reports] Falha ao buscar identidades no CORE 2; mantendo denúncias sem dados de conta.",
+      );
+      return new Map<
+        string,
+        { id: string; name: string | null; email: string | null; image: string | null }
+      >();
+    }
+  };
+
+  const [profileMap, userMap] = await Promise.all([
+    fetchProfileMapByUserIds(allUserIds, profileSqlOverride),
+    fetchCore2Users(),
+  ]);
+
   const reports = rows.map((row: any) => {
-    const reportedProfile = profileMap.get(String(row.reportedUserId || ""));
-    const reporterProfile = profileMap.get(String(row.reporterUserId || ""));
+    const reportedId = String(row.reportedUserId || "");
+    const reporterId = String(row.reporterUserId || "");
+    const reportedProfile = profileMap.get(reportedId);
+    const reporterProfile = profileMap.get(reporterId);
+    const reportedUser = userMap.get(reportedId);
+    const reporterUser = userMap.get(reporterId);
     const reportedDisplayName = reportedProfile?.displayName?.trim() || null;
     const reportedNick = reportedProfile?.nick?.trim() || null;
     const reportedAvatar = reportedProfile?.avatarUrl?.trim() || null;
@@ -146,22 +202,22 @@ export async function queryAdminProfileReportsFromDb(
         id: row.reportedUserId,
         name:
           reportedDisplayName ||
-          row.reportedUserName ||
+          reportedUser?.name ||
           reportedNick ||
           "Usuário",
-        nick: reportedNick || row.reportedUserRowId || row.reportedUserId,
-        email: row.reportedEmail ?? null,
-        image: reportedAvatar || row.reportedUserImage || null,
+        nick: reportedNick || reportedUser?.id || row.reportedUserId,
+        email: reportedUser?.email ?? null,
+        image: reportedAvatar || reportedUser?.image || null,
       },
       reporterUser: {
         id: row.reporterUserId,
         name:
           reporterDisplayName ||
-          row.reporterUserName ||
+          reporterUser?.name ||
           reporterNick ||
           "Denunciante",
         nick: reporterNick ?? null,
-        email: row.reporterEmail ?? null,
+        email: reporterUser?.email ?? null,
       },
     };
   });
@@ -187,7 +243,7 @@ export const Route = createFileRoute("/api/admin/profile-reports")({
           const authError = await assertAdminResponse(request);
           if (authError) return authError;
 
-          const sql = await getSql();
+          const sql = await getHikariAdminSql();
           const url = new URL(request.url);
           const payload = await queryAdminProfileReportsFromDb(sql, {
             statusFilter: url.searchParams.get("status") || "pending",
@@ -253,7 +309,7 @@ export const Route = createFileRoute("/api/admin/profile-reports")({
             return Response.json({ error: "Status inválido." }, { status: 400 });
           }
 
-          const sql = await getSql();
+          const sql = await getHikariAdminSql();
 
           const updatedRes = await sql.query<{ id: string; status: string }>(
             `
