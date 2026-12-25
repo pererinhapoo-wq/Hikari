@@ -143,11 +143,11 @@ export async function loadCalendarAnimeMetadataFromHikariAdmin(keys: {
   const args: unknown[] = [];
   if (cleanIds.length > 0) {
     args.push(cleanIds);
-    conditions.push(`"id" = ANY(${args.length}::text[])`);
+    conditions.push(`"id" = ANY($${args.length}::text[])`);
   }
   if (cleanAnilistIds.length > 0) {
     args.push(cleanAnilistIds);
-    conditions.push(`"anilistId" = ANY(${args.length}::int[])`);
+    conditions.push(`"anilistId" = ANY($${args.length}::int[])`);
   }
 
   const rows = await sql.query<Record<string, unknown>>(
