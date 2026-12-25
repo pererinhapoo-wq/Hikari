@@ -134,28 +134,43 @@ async function createSeededTursoClient(): Promise<Client> {
         ],
       },
       {
+        sql: `INSERT INTO "catalog_anime" (
+                "id", "title", "cover", "banner", "country_of_origin",
+                "hidden", "archived_at", "createdAt", "updatedAt"
+              ) VALUES ('anime-hidden', 'Anime Oculto', 'https://cdn.example.com/covers/hidden.jpg', NULL, 'JP', 1, NULL, '2026-12-01T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+        args: [],
+      },
+      {
+        sql: `INSERT INTO "catalog_anime" (
+                "id", "title", "cover", "banner", "country_of_origin",
+                "hidden", "archived_at", "createdAt", "updatedAt"
+              ) VALUES ('anime-archived', 'Anime Arquivado', 'https://cdn.example.com/covers/arch.jpg', NULL, 'JP', 0, '2026-12-10T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '2026-12-20T00:00:00.000Z')`,
+        args: [],
+      },
+      {
         sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "anilist_id")
               VALUES (?, ?, ?)`,
         args: ["alias-dandadan-old", "anime-dandadan", 171018],
       },
+      // Episódio presente SOMENTE no catalog_episode do Turso: NÃO deve aparecer.
       {
         sql: `INSERT INTO "catalog_episode" (
                 "id", "animeId", "seasonNumber", "number", "title",
                 "thumbnail", "duration", "videoUrl", "hikari_player_episode_id",
                 "audio", "published", "publishedAt", "createdAt", "updatedAt",
                 "badge_lancamento", "badge_novo", "badge_final"
-              ) VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, 'sub', 1, ?, ?, ?, 1, 0, 0)`,
+              ) VALUES (?, ?, 1, 9, ?, ?, ?, ?, ?, 'sub', 1, ?, ?, ?, 1, 0, 0)`,
         args: [
-          "ep-frieren-1",
+          "ep-turso-only-should-not-appear",
           "anime-frieren",
-          "The Journey's End",
-          "https://turso.example.com/thumbs/frieren-old.jpg",
+          "Somente no Turso",
+          "https://turso.example.com/thumbs/turso-only.jpg",
           "24:00",
-          "https://cdn.example.com/frieren/1.m3u8",
-          "hp_turso_stale_f1",
-          "2026-12-20T12:00:00.000Z",
-          "2026-12-20T12:00:00.000Z",
-          "2026-12-20T12:00:00.000Z",
+          "https://cdn.example.com/frieren/9.m3u8",
+          "hp_turso_only_f9",
+          "2026-12-25T12:00:00.000Z",
+          "2026-12-25T12:00:00.000Z",
+          "2026-12-25T12:00:00.000Z",
         ],
       },
     ],
@@ -252,7 +267,7 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
     installGlobalTursoClient(null);
   });
 
-  it("1 e 2. Carrega episódios do Episode Storage (overlay + publicados ausentes no Turso) e metadados do Turso Catalog sem DATABASE_URL", async () => {
+  it("1 e 2. Episode Storage é a fonte principal (ignora catalog_episode do Turso) e enriquece metadados/aliases via Turso Catalog", async () => {
     const turso = await createSeededTursoClient();
     const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
     try {
@@ -261,6 +276,8 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
          VALUES ('anime-frieren', 'Frieren Stub', true),
                 ('alias-dandadan-old', 'Dandadan Stub', true),
                 ('anime-donghua', 'Donghua Stub', true),
+                ('anime-hidden', 'Oculto Stub', true),
+                ('anime-archived', 'Arquivado Stub', true),
                 ('anime-inexistente', 'Sem Metadado Stub', true);`,
       );
       await epSql.query(
@@ -272,19 +289,47 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
            ('ep-dandadan-3', 'alias-dandadan-old', 1, 3, 'sub', 'hp_dandadan_3', 'https://epdb.example.com/thumbs/ddd-3.jpg', true, '2026-12-23T10:00:00.000Z', '2026-12-23T10:00:00.000Z'),
            ('ep-dandadan-draft', 'alias-dandadan-old', 1, 4, 'sub', 'hp_dandadan_draft', NULL, false, '2026-12-24T10:00:00.000Z', '2026-12-24T10:00:00.000Z'),
            ('ep-cn-1', 'anime-donghua', 1, 1, 'sub', 'hp_cn_1', NULL, true, '2026-12-24T11:00:00.000Z', '2026-12-24T11:00:00.000Z'),
+           ('ep-hidden-1', 'anime-hidden', 1, 1, 'sub', 'hp_hidden_1', NULL, true, '2026-12-24T11:10:00.000Z', '2026-12-24T11:10:00.000Z'),
+           ('ep-archived-1', 'anime-archived', 1, 1, 'sub', 'hp_archived_1', NULL, true, '2026-12-24T11:20:00.000Z', '2026-12-24T11:20:00.000Z'),
            ('ep-orphan-1', 'anime-inexistente', 1, 1, 'sub', 'hp_orphan_1', NULL, true, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z');`,
       );
 
-      installGlobalTursoClient(turso);
+      // Intercepta queries do Turso para confirmar que catalog_episode nunca é consultada.
+      const tursoSqlSeen: string[] = [];
+      const wrappedTurso = {
+        execute: async (stmt: unknown) => {
+          const sqlText =
+            typeof stmt === "string"
+              ? stmt
+              : ((stmt as { sql?: string })?.sql ?? "");
+          tursoSqlSeen.push(sqlText);
+          return turso.execute(stmt as Parameters<Client["execute"]>[0]);
+        },
+        batch: (...args: Parameters<Client["batch"]>) => turso.batch(...args),
+        close: () => turso.close(),
+      } as unknown as Client;
+
+      installGlobalTursoClient(wrappedTurso);
       const res = await executeGetHomePublicEpisodes({
         limit: 33,
         offset: 0,
         episodeSqlOverride: epSql,
-        tursoClientOverride: turso,
+        tursoClientOverride: wrappedTurso,
         redisOverride: null,
       });
 
       assert.equal(res.status, "success");
+      // Episódio presente somente no Turso NÃO pode aparecer
+      assert.equal(
+        res.episodes.some((e) => e.id === "ep-turso-only-should-not-appear"),
+        false,
+      );
+      // Nenhuma query em catalog_episode do Turso deve ser executada
+      assert.equal(
+        tursoSqlSeen.some((q) => /FROM\s+["']?catalog_episode["']?/i.test(q)),
+        false,
+      );
+
       const frieren = res.episodes.find((e) => e.id === "ep-frieren-1");
       assert.ok(frieren);
       assert.equal(frieren.hikariPlayerEpisodeId, "hp_episode_db_f1");
@@ -306,6 +351,8 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
       assert.equal(ddd[0]!.animeBanner, "https://cdn.example.com/banners/dandadan.jpg");
       assert.equal(res.episodes.some((e) => e.id === "ep-dandadan-draft"), false);
       assert.equal(res.episodes.some((e) => e.animeId === "anime-donghua"), false);
+      assert.equal(res.episodes.some((e) => e.animeId === "anime-hidden"), false);
+      assert.equal(res.episodes.some((e) => e.animeId === "anime-archived"), false);
       assert.equal(res.episodes.some((e) => e.animeId === "anime-inexistente"), false);
 
       assert.deepEqual(
@@ -324,19 +371,39 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
     }
   });
 
-  it("3. Hidratação opcional pelo CORE 2 preenche campos ausentes sem Neon CORE", async () => {
+  it("3. Episode Storage vazio retorna empty mesmo quando Turso possui episódios em catalog_episode", async () => {
+    const turso = await createSeededTursoClient();
+    const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
+    try {
+      installGlobalTursoClient(turso);
+      const res = await executeGetHomePublicEpisodes({
+        limit: 10,
+        episodeSqlOverride: epSql,
+        tursoClientOverride: turso,
+        redisOverride: null,
+      });
+      assert.equal(res.status, "empty");
+      assert.equal(res.episodes.length, 0);
+      assert.equal(res.total, 0);
+    } finally {
+      await epPg.close();
+      turso.close();
+    }
+  });
+
+  it("4. Hidratação opcional pelo CORE 2 preenche campos ausentes de episódio publicado no Episode Storage sem Neon CORE", async () => {
     const turso = await createSeededTursoClient();
     const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
     const { pg: c2Pg, sql: c2Sql } = await createCore2Pg();
     try {
-      await turso.execute({
-        sql: `INSERT INTO "catalog_episode" (
-                "id", "animeId", "seasonNumber", "number", "title",
-                "thumbnail", "videoUrl", "hikari_player_episode_id",
-                "audio", "published", "publishedAt", "createdAt", "updatedAt"
-              ) VALUES ('ep-dandadan-c2', 'anime-dandadan', 1, 1, 'Ep C2', NULL, 'https://cdn.example.com/ddd/1.m3u8', NULL, 'sub', 1, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z')`,
-        args: [],
-      });
+      await epSql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+         VALUES ('anime-dandadan', 'Dandadan Stub', true);`,
+      );
+      await epSql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published", "createdAt", "updatedAt")
+         VALUES ('ep-dandadan-c2', 'anime-dandadan', 1, 1, 'sub', NULL, NULL, true, '2026-12-24T12:00:00.000Z', '2026-12-24T12:00:00.000Z');`,
+      );
       await c2Sql.query(
         `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published")
          VALUES ('ep-dandadan-c2', 'anime-dandadan', 1, 1, 'sub', 'hp_from_core2', 'https://core2.example.com/ddd-1.jpg', true);`,
@@ -356,6 +423,8 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
       assert.ok(ep);
       assert.equal(ep.hikariPlayerEpisodeId, "hp_from_core2");
       assert.equal(ep.thumbnail, "https://core2.example.com/ddd-1.jpg");
+      assert.equal(ep.animeTitle, "Dandadan");
+      assert.equal(ep.animeCover, "https://cdn.example.com/covers/dandadan.jpg");
     } finally {
       await c2Pg.close();
       await epPg.close();
@@ -363,15 +432,18 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
     }
   });
 
-  it("4. src/lib/home-episodes.ts não importa getSql nem faz referência a DATABASE_URL em runtime", async () => {
+  it("5. src/lib/home-episodes.ts não importa getSql, não chama getTursoHomePublicEpisodes nem referencia DATABASE_URL em runtime", async () => {
     const src = await readFile("src/lib/home-episodes.ts", "utf8");
     assert.doesNotMatch(src, /\bgetSql\s*\(/);
     assert.doesNotMatch(src, /import\s*\{[^}]*\bgetSql\b[^}]*\}\s*from/);
     assert.doesNotMatch(src, /process\.env\.DATABASE_URL\b/);
+    assert.doesNotMatch(src, /\bgetTursoHomePublicEpisodes\b/);
+    assert.doesNotMatch(src, /\bapplyAuthoritativeEpisodeOverlay\b/);
   });
 
-  it("5. Indisponibilidade do Episode Storage e do Turso retorna erro controlado sem fallback para Neon CORE", async () => {
+  it("6. Episode Storage não configurado, Episode Storage fora do ar e Turso fora do ar retornam erro controlado sem fallback", async () => {
     const turso = await createSeededTursoClient();
+    const { pg: epPg, sql: epSql } = await createEpisodeStoragePg();
     const brokenEpisodeSql = {
       query: async () => {
         throw new Error("Episode Storage indisponível");
@@ -381,7 +453,28 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
     const origWarn = console.warn;
     console.warn = () => {};
     try {
+      await epSql.query(
+        `INSERT INTO "catalog_anime" ("id", "title", "show_in_recent")
+         VALUES ('anime-frieren', 'Frieren Stub', true);`,
+      );
+      await epSql.query(
+        `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "audio", "hikari_player_episode_id", "thumbnail", "published")
+         VALUES ('ep-frieren-1', 'anime-frieren', 1, 1, 'sub', 'hp_f1', NULL, true);`,
+      );
+
+      // (a) Sem HIKARI_EPISODE_DATABASE_URL e sem override
       installGlobalTursoClient(turso);
+      const unconfigured = await executeGetHomePublicEpisodes({
+        limit: 10,
+        tursoClientOverride: turso,
+        redisOverride: null,
+      });
+      assert.equal(unconfigured.status, "error");
+      assert.equal(unconfigured.errorCode, "EPISODE_DB_UNCONFIGURED");
+      assert.equal(unconfigured.episodes.length, 0);
+
+      // (b) Episode Storage indisponível
+      invalidateHomePublicEpisodesLocalCache();
       const epDown = await executeGetHomePublicEpisodes({
         limit: 10,
         episodeSqlOverride: brokenEpisodeSql,
@@ -392,6 +485,7 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
       assert.equal(epDown.errorCode, "EPISODE_DB_ERROR");
       assert.equal(epDown.episodes.length, 0);
 
+      // (c) Turso indisponível ao enriquecer episódios do Episode Storage
       invalidateHomePublicEpisodesLocalCache();
       invalidatePublicVisibilityCache();
       resetTursoCatalogReadinessCacheForTests();
@@ -408,12 +502,14 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
 
       const tursoDown = await executeGetHomePublicEpisodes({
         limit: 10,
+        episodeSqlOverride: epSql,
         tursoClientOverride: brokenTurso,
         redisOverride: null,
       });
       assert.equal(tursoDown.status, "error");
       assert.equal(tursoDown.episodes.length, 0);
 
+      // (d) Turso com schema ausente ao enriquecer episódios do Episode Storage
       invalidateHomePublicEpisodesLocalCache();
       invalidatePublicVisibilityCache();
       resetTursoCatalogReadinessCacheForTests();
@@ -422,6 +518,7 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
         installGlobalTursoClient(emptyTurso);
         const schemaDown = await executeGetHomePublicEpisodes({
           limit: 10,
+          episodeSqlOverride: epSql,
           tursoClientOverride: emptyTurso,
           redisOverride: null,
         });
@@ -432,6 +529,7 @@ describe("CORREÇÃO 1 — Episódios Recentes desacoplado do Neon CORE antigo",
       }
     } finally {
       console.warn = origWarn;
+      await epPg.close();
       turso.close();
     }
   });
