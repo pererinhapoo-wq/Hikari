@@ -7297,18 +7297,24 @@ async function searchDirectFast(
     if (missingMalIds.length > 0) {
       prefixResolvedItems = await resolveMalIdsViaAniList(missingMalIds, params, options);
 
-      // Se o AniList não resolveu os itens e não há filtros estruturais incompatíveis,
-      // usa os próprios itens do prefixo MAL para nunca perder a correspondência parcial.
-      if (
-        prefixResolvedItems.length === 0 &&
-        !params.genre &&
-        !params.year &&
-        !params.format &&
-        !params.status
-      ) {
-        prefixResolvedItems = malPrefixItems
-          .filter((item) => missingMalIds.includes(item.id))
+      // Mantém os resultados diretos do MAL para IDs que o AniList não conseguiu
+      // resolver. A pesquisa do MyAnimeList não pode depender da disponibilidade do AniList.
+      const resolvedMalIds = new Set(
+        prefixResolvedItems
+          .map((item) => item.malId)
+          .filter((id): id is number => typeof id === "number" && id > 0),
+      );
+      const unresolvedMalIds = missingMalIds.filter(
+        (id) => !resolvedMalIds.has(id),
+      );
+      if (unresolvedMalIds.length > 0) {
+        const directMalItems = malPrefixItems
+          .filter((item) => unresolvedMalIds.includes(item.id))
           .map(mapMalPrefixFallback);
+        prefixResolvedItems = mergeSearchItems(
+          prefixResolvedItems,
+          directMalItems,
+        );
       }
     }
   }
