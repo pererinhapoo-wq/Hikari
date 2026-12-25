@@ -144,7 +144,6 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 
-const ANILIST = "https://graphql.anilist.co";
 const JIKAN = "https://api.jikan.moe/v4";
 const KITSU = "https://kitsu.io/api/edge";
 
@@ -154,6 +153,10 @@ const loadPublicVisibilityServer = createServerOnlyFn(() =>
 
 const loadHomeEpisodesServer = createServerOnlyFn(() =>
   import("@/lib/home-episodes"),
+);
+
+const loadAniListProxyServer = createServerOnlyFn(() =>
+  import("@/routes/api-anilist"),
 );
 
 async function getSafePublicVisibilityCtx(
@@ -2113,169 +2116,44 @@ export async function withCache<T>(
 
 async function anilistGraphQL<T>(
   query: string,
-  variables?: Record<
-    string,
-    unknown
-  >,
+  variables?: Record<string, unknown>,
 ): Promise<T> {
-  let lastError: unknown;
+  const { handleProxyRequest } = await loadAniListProxyServer();
+  const response = await handleProxyRequest(
+    new Request("https://hikari.internal/api-anilist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ query, variables }),
+    }),
+    { query, variables },
+  );
 
-  // O AniList pode ficar temporariamente lento ou retornar 5xx/429.
-  // Fazemos até 3 tentativas, com espera progressiva, para evitar
-  // que uma falha momentânea derrube a página inteira.
-  for (
-    let attempt = 0;
-    attempt < 3;
-    attempt++
-  ) {
-    try {
-      const res = await fetch(
-        ANILIST,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type":
-              "application/json",
-            Accept:
-              "application/json",
-            "User-Agent":
-              "Hikari/1.0 (anime streaming platform; +https://hikari.app)",
-          },
-          body: JSON.stringify({
-            query,
-            variables,
-          }),
-          signal:
-            AbortSignal.timeout(
-              6000,
-            ),
-        },
-      );
+  const json = (await response.json()) as {
+    data?: T;
+    errors?: { message?: string }[];
+  };
+  const hasUsableData =
+    json.data != null &&
+    Object.values(json.data as Record<string, unknown>).some(
+      (value) => value !== null && value !== undefined,
+    );
 
-      if (!res.ok) {
-        if (
-          res.status === 403 ||
-          res.status === 401 ||
-          res.status === 400 ||
-          res.status === 404
-        ) {
-          const nonRetryErr = new Error(
-            `AniList indisponível (${res.status})`,
-          );
-          (nonRetryErr as unknown as { nonRetryable?: boolean }).nonRetryable = true;
-          throw nonRetryErr;
-        }
-
-        const retryable =
-          res.status === 429 ||
-          res.status === 500 ||
-          res.status === 502 ||
-          res.status === 503 ||
-          res.status === 504;
-
-        if (
-          retryable &&
-          attempt < 2
-        ) {
-          const retryAfter = Number(
-            res.headers.get(
-              "Retry-After",
-            ),
-          );
-
-          const waitMs =
-            Number.isFinite(
-              retryAfter,
-            ) &&
-            retryAfter > 0
-              ? Math.min(
-                  retryAfter * 1000,
-                  6000,
-                )
-              : 800 *
-                (attempt + 1);
-
-          await new Promise(
-            (resolve) =>
-              setTimeout(
-                resolve,
-                waitMs,
-              ),
-          );
-
-          continue;
-        }
-
-        throw new Error(
-          `AniList indisponível (${res.status})`,
-        );
-      }
-
-      const json =
-        (await res.json()) as {
-          data?: T;
-          errors?: {
-            message: string;
-          }[];
-        };
-
-      const hasUsableData =
-        json.data != null &&
-        Object.values(
-          json.data as Record<string, unknown>,
-        ).some(
-          (value) =>
-            value !== null &&
-            value !== undefined,
-        );
-
-      if (
-        json.errors?.length &&
-        !hasUsableData
-      ) {
-        throw new Error(
-          json.errors[0]?.message ??
-            "AniList error",
-        );
-      }
-
-      if (!json.data || !hasUsableData) {
-        throw new Error(
-          "AniList sem dados",
-        );
-      }
-
-      return json.data;
-    } catch (error) {
-      lastError = error;
-
-      if ((error as unknown as { nonRetryable?: boolean })?.nonRetryable) {
-        throw error;
-      }
-
-      if (attempt < 1) {
-        await new Promise(
-          (resolve) =>
-            setTimeout(
-              resolve,
-              800 *
-                (attempt + 1),
-            ),
-        );
-        continue;
-      }
-
-      throw error;
+  if (!response.ok || !hasUsableData) {
+    const message =
+      json.errors?.[0]?.message ??
+      `AniList indisponível (${response.status})`;
+    const error = new Error(message) as Error & {
+      nonRetryable?: boolean;
+      status?: number;
+    };
+    error.status = response.status;
+    if ([400, 401, 403, 404].includes(response.status)) {
+      error.nonRetryable = true;
     }
+    throw error;
   }
 
-  throw (
-    lastError instanceof Error
-      ? lastError
-      : new Error(
-          "AniList indisponível",
-        )
-  );
+  return json.data as T;
 }
 
 async function jikanFetch<T>(
