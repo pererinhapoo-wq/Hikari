@@ -3,7 +3,7 @@ import {
   isPubliclyBlockedId,
 } from "@/lib/public-visibility";
 
-const ANILIST_ENDPOINT = "https://graphql.anilist.co";
+const ANILIST_ENDPOINT = "/api-anilist";
 
 export interface StudioWorkAnime {
   id: string;
