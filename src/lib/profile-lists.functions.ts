@@ -1,6 +1,6 @@
 import { createMiddleware, createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getSql, type Sql } from "@/lib/db";
+import { getLegacyCoreSql, type Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import {
   extractIdentityFromSnapshot,
@@ -208,7 +208,7 @@ export const createProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(createProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListRecord> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
     return executeCreateProfileList(sql, context.userId, data);
   });
 
@@ -225,7 +225,7 @@ export const updateProfileList = createServerFn({
     const userId = context.userId;
     const { listId, title, description, isPublic } = data;
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
 
     // 1. Atualização atômica apenas se a lista pertencer ao context.userId
     const updateQuery = `
@@ -304,7 +304,7 @@ export const deleteProfileList = createServerFn({
       const userId = context.userId;
       const { listId } = data;
 
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Listas do perfil");
 
       const deleteQuery = `
       DELETE FROM "user_custom_list"
@@ -453,7 +453,7 @@ export const getMyProfileLists = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyProfileListsSchema)
   .handler(async ({ context }): Promise<ProfileListSummary[]> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
     return executeGetMyProfileLists(sql, context.userId);
   });
 
@@ -508,7 +508,7 @@ export const getPublicProfileLists = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
     return executeGetPublicProfileLists(sql, targetUserId, viewerId);
   });
 
@@ -801,7 +801,7 @@ export const getProfileListDetails = createServerFn({
   .validator(getProfileListDetailsSchema)
   .handler(async ({ context, data }): Promise<ProfileListDetails> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
     return executeGetProfileListDetails(sql, data.listId, viewerId);
   });
 
@@ -993,7 +993,7 @@ export const addAnimeToProfileList = createServerFn({
   .middleware([authMiddleware])
   .validator(addAnimeToProfileListSchema)
   .handler(async ({ context, data }): Promise<ProfileListItem> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Listas do perfil");
     return executeAddAnimeToProfileList(sql, context.userId, data);
   });
 
@@ -1076,7 +1076,7 @@ export const removeAnimeFromProfileList = createServerFn({
       listId: string;
       removedAnimeId: string;
     }> => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Listas do perfil");
       return executeRemoveAnimeFromProfileList(sql, context.userId, data);
     },
   );
@@ -1311,7 +1311,7 @@ export const reorderProfileListItems = createServerFn({
       listId: string;
       updatedCount: number;
     }> => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Listas do perfil");
       return executeReorderProfileListItems(sql, context.userId, data);
     },
   );

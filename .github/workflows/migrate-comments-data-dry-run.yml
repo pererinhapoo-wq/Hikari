@@ -16,6 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Bloqueio operacional — Neon CORE antigo desativado
+        shell: bash
+        run: |
+          echo "::error::BLOQUEADO: O Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Este workflow não pode consultar, auditar, migrar ou modificar o CORE antigo."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@v4
 

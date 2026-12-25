@@ -1,6 +1,8 @@
 import { authConfigured, DEV_USER_ID, getSessionUser } from "@/lib/auth/verify.server";
 import { getSql } from "@/lib/db";
 
+console.error("[debug-followers-test] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+process.exit(1);
 async function check() {
   console.log("authConfigured:", authConfigured);
   console.log("DEV_USER_ID:", DEV_USER_ID);

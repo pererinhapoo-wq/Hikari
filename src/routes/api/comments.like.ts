@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
+import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
   fetchProfileIdentityByUserId,
@@ -62,8 +63,9 @@ export async function handlePostCommentLike(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await resolveApiUser(request, coreSql);
+    const { legacyCoreSql, adminSql, authSql } =
+      await resolveCommentsAuxClients(deps?.getSql);
+    const apiUser = await resolveApiUser(request, authSql ?? undefined);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -72,7 +74,9 @@ export async function handlePostCommentLike(
       );
     }
 
-    const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+    const activeBan = adminSql
+      ? await getActiveUserBan(adminSql, apiUser.id)
+      : null;
     if (activeBan) {
       return buildBannedCommentResponse(activeBan);
     }
@@ -157,9 +161,9 @@ export async function handlePostCommentLike(
     const existingType = targetComment?.existingReactionType || (hasExisting ? "like" : null);
     const wasLikedBefore = Boolean(hasExisting && existingType === "like");
 
-    // Bloqueio mútuo (CORE DB): impede reações se houver bloqueio entre o usuário e o autor do comentário
-    if (commentAuthorId && commentAuthorId !== apiUser.id) {
-      const blockCheck = await coreSql.query(
+    // Bloqueio mútuo (CORE legado): verificado apenas quando legacyCoreSql está disponível (dev/testes)
+    if (legacyCoreSql && commentAuthorId && commentAuthorId !== apiUser.id) {
+      const blockCheck = await legacyCoreSql.query(
         `
           select 1 from "user_block"
           where ("blockerId" = $1 and "blockedId" = $2)
@@ -183,7 +187,15 @@ export async function handlePostCommentLike(
       }
     }
 
-    await assertCommentsWritesAllowed(coreSql);
+    await assertCommentsWritesAllowed(
+      adminSql ??
+        (async () => {
+          const { getHikariAdminSql } = await import(
+            "@/lib/hikari-admin-db.server"
+          );
+          return getHikariAdminSql();
+        }),
+    );
 
     let userReaction: "like" | "dislike" | null = null;
 
@@ -232,15 +244,15 @@ export async function handlePostCommentLike(
       dislikes: 0,
     };
 
-    // 4. Sincronização de notificação no CORE DB (apenas se o autor for outro usuário)
-    if (commentAuthorId && commentAuthorId !== apiUser.id) {
+    // 4. Sincronização de notificação no CORE legado apenas quando disponível (sem fallback para Neon CORE desativado)
+    if (legacyCoreSql && commentAuthorId && commentAuthorId !== apiUser.id) {
       try {
         const profileSql = deps?.getProfileSql
           ? await deps.getProfileSql()
           : undefined;
         if (userReaction === "like") {
           const actorName = await resolveCoreActorDisplayName(
-            coreSql,
+            legacyCoreSql,
             apiUser.id,
             apiUser.name || "Usuário",
             profileSql,
@@ -248,7 +260,7 @@ export async function handlePostCommentLike(
           const likeMessage = `${actorName} curtiu seu comentário.`;
 
           // Busca notificação existente no CORE DB
-          const existingNotifResult = await coreSql.query(
+          const existingNotifResult = await legacyCoreSql.query(
             `
               select "id", "actorId"
               from "notification"
@@ -267,7 +279,7 @@ export async function handlePostCommentLike(
             const keepId = String(existingNotifRows[0].id);
 
             if (existingNotifRows.length > 1) {
-              await coreSql.query(
+              await legacyCoreSql.query(
                 `
                   delete from "notification"
                   where "userId" = $1
@@ -280,7 +292,7 @@ export async function handlePostCommentLike(
             }
 
             if (String(existingNotifRows[0].actorId ?? "") !== apiUser.id) {
-              await coreSql.query(
+              await legacyCoreSql.query(
                 `
                   update "notification"
                   set
@@ -301,7 +313,7 @@ export async function handlePostCommentLike(
                 ],
               );
             } else {
-              await coreSql.query(
+              await legacyCoreSql.query(
                 `
                   update "notification"
                   set
@@ -316,7 +328,7 @@ export async function handlePostCommentLike(
           } else {
             const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
             const dedupKey = `comment_like:${commentAuthorId}:${commentId}`;
-            await coreSql.query(
+            await legacyCoreSql.query(
               `
                 insert into "notification" (
                   "id",
@@ -389,7 +401,7 @@ export async function handlePostCommentLike(
           let remainingLiker: { userId: string; actorName: string } | null = null;
           if (candidateUserIds.length > 0) {
             const [coreUsersRes, profileMap] = await Promise.all([
-              coreSql.query(
+              legacyCoreSql.query(
                 `
                   select
                     u."id" as "userId",
@@ -423,7 +435,7 @@ export async function handlePostCommentLike(
 
           if (remainingLiker?.userId) {
             const remainingMessage = `${remainingLiker.actorName} curtiu seu comentário.`;
-            await coreSql.query(
+            await legacyCoreSql.query(
               `
                 update "notification"
                 set
@@ -441,7 +453,7 @@ export async function handlePostCommentLike(
               ],
             );
           } else {
-            await coreSql.query(
+            await legacyCoreSql.query(
               `
                 delete from "notification"
                 where "userId" = $1
@@ -470,6 +482,9 @@ export async function handlePostCommentLike(
   } catch (error) {
     if (error instanceof CommentsMaintenanceBlockedError) {
       return buildCommentsMaintenanceResponse(error);
+    }
+    if (error instanceof LegacyCoreDisabledError) {
+      return Response.json({ error: error.message }, { status: 503 });
     }
     console.error("[api/comments/like] Erro ao registrar reação:", error);
     return Response.json(

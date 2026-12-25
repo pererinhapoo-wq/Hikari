@@ -6,7 +6,7 @@ import {
   authMiddleware,
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
-import { getSql, type Sql } from "@/lib/db";
+import { getLegacyCoreSql, type Sql } from "@/lib/db";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
 import {
@@ -870,7 +870,7 @@ export const getProfile =
   })
     .middleware([authMiddleware])
     .handler(async ({ context }) => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       return executeGetProfile(sql, context.userId);
     });
 
@@ -1381,7 +1381,7 @@ export const getPublicProfile =
     .validator((d: { nick: string }) => d)
     .handler(async ({ context, data }) => {
       const viewerUserId = context?.userId ?? null;
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       return executeGetPublicProfile(sql, data?.nick, viewerUserId);
     });
 
@@ -1580,7 +1580,7 @@ export const getPublicProfileBundle = createServerFn({
   .handler(async ({ context, data }): Promise<PublicProfileBundle> => {
     // Nunca aceitar viewerUserId enviado pelo cliente: somente context.userId verificado no servidor
     const viewerUserId = context?.userId ?? null;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetPublicProfileBundle(sql, data.nick, viewerUserId);
   });
 
@@ -1680,7 +1680,7 @@ export const getAccountProfileBundle = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<AccountProfileBundle> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetAccountProfileBundle(sql, context.userId);
   });
 
@@ -1782,7 +1782,7 @@ export const getProfileFollowers =
       context,
       data,
     }): Promise<PaginatedProfileUsers> => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       return executeGetProfileFollowers(sql, context?.userId ?? null, data);
     });
 
@@ -1883,7 +1883,7 @@ export const getProfileFollowing =
       context,
       data,
     }): Promise<PaginatedProfileUsers> => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       return executeGetProfileFollowing(sql, context?.userId ?? null, data);
     });
 
@@ -2097,7 +2097,7 @@ export const getMyComments = createServerFn({
   .middleware([authMiddleware])
   .validator((d?: { page?: number; limit?: number }) => d)
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetComments(
       sql,
       context.userId,
@@ -2124,7 +2124,7 @@ export const getPublicComments = createServerFn({
       throw new Error("Usuário não informado.");
     }
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const privacy = await evaluateUserPrivacy(sql, userId, viewerUserId);
     if (!privacy.canViewComments) {
       throw new Error("Os comentários deste perfil são privados.");
@@ -2597,7 +2597,7 @@ export const getMyActivities = createServerFn({
   .middleware([authMiddleware])
   .validator((d?: { page?: number; limit?: number; includeCount?: boolean; preview?: boolean; cursor?: string }) => d)
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetUserActivities(
       sql,
       context.userId,
@@ -2628,7 +2628,7 @@ export const getPublicActivities = createServerFn({
       throw new Error("Usuário não informado.");
     }
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const privacy = await evaluateUserPrivacy(sql, userId, viewerUserId);
     if (!privacy.canViewHistory) {
       throw new Error("A atividade deste perfil é privada.");
@@ -2765,7 +2765,7 @@ export const getPublicProfileFollowers =
       const targetUserId = (data?.userId || "").trim();
       if (!targetUserId) throw new Error("Usuário não informado.");
 
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       const res = await executeGetPublicProfileFollowers(sql, targetUserId, viewerUserId, {
         page: data?.page,
         limit: data?.limit,
@@ -2892,7 +2892,7 @@ export const getPublicProfileFollowing =
       const targetUserId = (data?.userId || "").trim();
       if (!targetUserId) throw new Error("Usuário não informado.");
 
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       const res = await executeGetPublicProfileFollowing(sql, targetUserId, viewerUserId, {
         page: data?.page,
         limit: data?.limit,
@@ -3315,7 +3315,7 @@ export const updateProfile =
     .middleware([authMiddleware])
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
     .handler(async ({ context, data }) => {
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Perfil (CORE legado)");
       return executeUpdateProfile(sql, context.userId, data);
     });
 
@@ -3567,7 +3567,7 @@ export const followUser = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeFollowUser(
       sql,
       context.userId,
@@ -3588,7 +3588,7 @@ export const unfollowUser = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeUnfollowUser(
       sql,
       context.userId,
@@ -3609,7 +3609,7 @@ export const cancelFollowRequest = createServerFn({
     followTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeCancelFollowRequest(
       sql,
       context.userId,
@@ -3631,7 +3631,7 @@ export const acceptFollowRequest = createServerFn({
     followRequestActionSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeAcceptFollowRequest(
       sql,
       context.userId,
@@ -3678,7 +3678,7 @@ export const rejectFollowRequest = createServerFn({
     followRequestActionSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeRejectFollowRequest(
       sql,
       context.userId,
@@ -3700,7 +3700,7 @@ export const removeFollower = createServerFn({
     removeFollowerSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeRemoveFollower(
       sql,
       context.userId,
@@ -3719,7 +3719,7 @@ export const getReceivedFollowRequests = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     const ownerId = context.userId;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const socialSql = await getSocialSql();
 
     const blockedIds = await getBlockedUserIds(sql, ownerId);
@@ -3760,7 +3760,7 @@ export const getSentFollowRequests = createServerFn({
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     const viewerId = context.userId;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const socialSql = await getSocialSql();
 
     const blockedIds = await getBlockedUserIds(sql, viewerId);
@@ -3802,7 +3802,7 @@ export const getUserRelationship = createServerFn({
   .validator((d: { targetUserId: string }) => followTargetSchema.parse(d))
   .handler(async ({ context, data }): Promise<UserRelationship> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetUserRelationship(sql, viewerId, data.targetUserId);
   });
 
@@ -4031,7 +4031,7 @@ export const blockUser = createServerFn({
     blockTargetSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeBlockUser(
       sql,
       context.userId,
@@ -4051,7 +4051,7 @@ export const unblockUser = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { targetUserId: string }) => blockTargetSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeUnblockUser(sql, context.userId, data.targetUserId);
   });
 
@@ -4064,7 +4064,7 @@ export const getMyBlockedUsers = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<BlockedUserItem[]> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetMyBlockedUsers(sql, context.userId);
   });
 
@@ -4078,7 +4078,7 @@ export const getUserBlockStatus = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { targetUserId: string }) => blockTargetSchema.parse(d))
   .handler(async ({ context, data }): Promise<UserBlockStatus> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetUserBlockStatus(sql, context.userId, data.targetUserId);
   });
 
@@ -4303,7 +4303,7 @@ export const searchUsers = createServerFn({
       }
     }
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     const viewerUserId = context?.userId ?? null;
     return executeSearchUsers(sql, viewerUserId, data);
   });
@@ -4470,7 +4470,7 @@ export const setUserBadge = createServerFn({
     setUserBadgeSchema.parse(d),
   )
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeSetUserBadge(
       sql,
       {
@@ -4515,7 +4515,7 @@ export const getReceivedFollowRequestsCount = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Perfil (CORE legado)");
     return executeGetReceivedFollowRequestsCount(sql, context.userId);
   });
 

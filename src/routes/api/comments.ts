@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import { LegacyCoreDisabledError } from "@/lib/db";
+import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
   fetchProfileIdentityByUserId,
@@ -73,7 +74,7 @@ const publicCommentsListInFlight = new Map<
 >();
 
 async function fetchCoreCommentAuthors(
-  coreSql: Sql,
+  authSql: Sql | null,
   rawUserIds: string[],
   profileSqlOverride?: Sql,
 ): Promise<Map<string, { userName: string; userImage: string | null; userNick: string | null }>> {
@@ -89,18 +90,22 @@ async function fetchCoreCommentAuthors(
   }
 
   const [rawRows, profileMap] = await Promise.all([
-    coreSql.query(
-      `
-        select
-          u."id" as "userId",
-          u."name" as "userName",
-          u."image" as "userImage"
-        from "user" u
-        where u."id" = any($1::text[])
-      `,
-      [uniqueIds],
-    ),
-    fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
+    authSql
+      ? authSql
+          .query(
+            `
+              select
+                u."id" as "userId",
+                u."name" as "userName",
+                u."image" as "userImage"
+              from "user" u
+              where u."id" = any($1::text[])
+            `,
+            [uniqueIds],
+          )
+          .catch(() => [])
+      : Promise.resolve([]),
+    fetchProfileMapByUserIds(uniqueIds, profileSqlOverride).catch(() => new Map()),
   ]);
   const rows: any[] = Array.isArray(rawRows)
     ? rawRows
@@ -116,6 +121,17 @@ async function fetchCoreCommentAuthors(
     map.set(uid, {
       userName: userNick || coreName || "Usuário",
       userImage: profile?.avatarUrl || coreImage,
+      userNick,
+    });
+  }
+  for (const uid of uniqueIds) {
+    if (map.has(uid)) continue;
+    const profile = profileMap.get(uid);
+    if (!profile) continue;
+    const userNick = profile.nick ? String(profile.nick).trim() || null : null;
+    map.set(uid, {
+      userName: userNick || profile.displayName || "Usuário",
+      userImage: profile.avatarUrl || null,
       userNick,
     });
   }
@@ -391,24 +407,27 @@ export async function handleGetComments(
         }
       | { kind: "error"; status: number; error: string }
     > => {
-      const coreSql = await (deps?.getSql ?? getSql)();
+      const { adminSql, authSql } = await resolveCommentsAuxClients(deps?.getSql);
       const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
       let apiUser = preResolvedUser;
       if (!canUsePublicCache) {
-        apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+        apiUser = await (deps?.resolveUser ?? resolveApiUser)(
+          request,
+          authSql ?? undefined,
+        );
       }
 
       const currentUserId = apiUser?.id ?? null;
       const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
-      const currentUserBan = currentUserId
-        ? await getActiveUserBan(coreSql, currentUserId).catch(() => null)
-        : null;
+      const currentUserBan =
+        currentUserId && adminSql
+          ? await getActiveUserBan(adminSql, currentUserId).catch(() => null)
+          : null;
 
-      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(
-        coreSql,
-        animeId,
-      );
+      const resolvedIdentity = adminSql
+        ? await resolveAnimeCandidateIdsFromDb(adminSql, animeId)
+        : { canonicalId: animeId, candidateIds: [animeId] };
       const candidateAnimeIds =
         resolvedIdentity.candidateIds.length > 0
           ? resolvedIdentity.candidateIds
@@ -416,11 +435,13 @@ export async function handleGetComments(
       const candidateAnimeIdSet = new Set(candidateAnimeIds);
 
       const resolvedEpisode = episodeId
-        ? await resolveEquivalentEpisodeIdsFromDb(
-            coreSql,
-            candidateAnimeIds,
-            episodeId,
-          )
+        ? adminSql
+          ? await resolveEquivalentEpisodeIdsFromDb(
+              adminSql,
+              candidateAnimeIds,
+              episodeId,
+            )
+          : { canonicalEpisodeId: episodeId, candidateEpisodeIds: [episodeId] }
         : null;
       const candidateEpisodeIds = resolvedEpisode
         ? resolvedEpisode.candidateEpisodeIds
@@ -838,7 +859,7 @@ export async function handleGetComments(
           ? await deps.getProfileSql()
           : undefined;
       const authorsMap = await fetchCoreCommentAuthors(
-        coreSql,
+        authSql,
         authorIds,
         profileSql,
       );
@@ -998,6 +1019,12 @@ export async function handleGetComments(
       headers: GET_COMMENTS_NO_STORE_HEADERS,
     });
   } catch (error: any) {
+    if (error instanceof LegacyCoreDisabledError) {
+      return Response.json(
+        { error: error.message },
+        { status: 503, headers: GET_COMMENTS_NO_STORE_HEADERS },
+      );
+    }
     console.error("[api/comments] Erro no GET:", error);
     const errorMsg = String(error?.message || error || "").toLowerCase();
     const isTimeout =
@@ -1130,10 +1157,11 @@ export async function handlePostComments(
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const coreSql = await (deps?.getSql ?? getSql)();
+          const { legacyCoreSql, adminSql, authSql } =
+            await resolveCommentsAuxClients(deps?.getSql);
           const apiUser = await (deps?.resolveUser ?? resolveApiUser)(
             request,
-            coreSql,
+            authSql ?? undefined,
           );
 
           if (!apiUser?.id) {
@@ -1143,7 +1171,9 @@ export async function handlePostComments(
             );
           }
 
-          const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+          const activeBan = adminSql
+            ? await getActiveUserBan(adminSql, apiUser.id)
+            : null;
           if (activeBan) {
             return buildBannedCommentResponse(activeBan);
           }
@@ -1237,13 +1267,20 @@ export async function handlePostComments(
             );
           }
 
-          const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+          const maintenancePermit = await assertCommentsWritesAllowed(
+            adminSql ??
+              (async () => {
+                const { getHikariAdminSql } = await import(
+                  "@/lib/hikari-admin-db.server"
+                );
+                return getHikariAdminSql();
+              }),
+          );
           const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
-          const resolvedPostAnime = await resolveAnimeCandidateIdsFromDb(
-            coreSql,
-            animeId,
-          );
+          const resolvedPostAnime = adminSql
+            ? await resolveAnimeCandidateIdsFromDb(adminSql, animeId)
+            : { canonicalId: animeId, candidateIds: [animeId] };
           const targetAnimeId = resolvedPostAnime.canonicalId || animeId;
           const postAnimeCandidates =
             resolvedPostAnime.candidateIds.length > 0
@@ -1254,11 +1291,16 @@ export async function handlePostComments(
           const resolvedPostEp =
             episodeId === "anime"
               ? { canonicalEpisodeId: "anime", candidateEpisodeIds: ["anime"] }
-              : await resolveEquivalentEpisodeIdsFromDb(
-                  coreSql,
-                  postAnimeCandidates,
-                  episodeId,
-                );
+              : adminSql
+                ? await resolveEquivalentEpisodeIdsFromDb(
+                    adminSql,
+                    postAnimeCandidates,
+                    episodeId,
+                  )
+                : {
+                    canonicalEpisodeId: episodeId,
+                    candidateEpisodeIds: [episodeId],
+                  };
           const targetEpisodeId =
             resolvedPostEp.canonicalEpisodeId || episodeId;
           const postEpIdSet = new Set(resolvedPostEp.candidateEpisodeIds);
@@ -1303,9 +1345,9 @@ export async function handlePostComments(
 
             parentAuthorId = parent.userId ? String(parent.userId) : null;
 
-            // Bloqueio mútuo (CORE DB): impede resposta se houver bloqueio em qualquer direção
-            if (parentAuthorId && parentAuthorId !== apiUser.id) {
-              const blockCheck = await coreSql.query(
+            // Bloqueio mútuo (CORE legado): verificado apenas quando legacyCoreSql está disponível (dev/testes)
+            if (legacyCoreSql && parentAuthorId && parentAuthorId !== apiUser.id) {
+              const blockCheck = await legacyCoreSql.query(
                 `
                   select 1 from "user_block"
                   where ("blockerId" = $1 and "blockedId" = $2)
@@ -1364,7 +1406,7 @@ export async function handlePostComments(
             episodeId: targetEpisodeId,
             userId: apiUser.id,
             active: false,
-            coreSql,
+            coreSql: adminSql ?? undefined,
             maintenancePermit,
           }).catch(() => {});
 
@@ -1386,11 +1428,11 @@ export async function handlePostComments(
 
           const resolvedAuthorName = userNick || apiUser.name || "Usuário";
 
-          // Gera notificação no CORE DB para o autor do comentário respondido (nunca auto-notificação)
-          if (parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
+          // Gera notificação no CORE legado apenas quando disponível (nunca fallback para Neon CORE desativado)
+          if (legacyCoreSql && parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
               const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
-              await executeCreateNotification(coreSql, {
+              await executeCreateNotification(legacyCoreSql, {
                 userId: parentAuthorId,
                 actorId: apiUser.id,
                 type: "comment_reply",
@@ -1418,7 +1460,7 @@ export async function handlePostComments(
               ),
             ).slice(0, 3);
 
-            if (mentionedNicks.length > 0) {
+            if (legacyCoreSql && mentionedNicks.length > 0) {
               try {
                 const mentionedMap = await fetchProfileUserIdsByNicks(
                   mentionedNicks,
@@ -1434,7 +1476,7 @@ export async function handlePostComments(
 
                 let blockedIdSet = new Set<string>();
                 if (candidateTargetIds.length > 0) {
-                  const blockRes = await coreSql.query<{
+                  const blockRes = await legacyCoreSql.query<{
                     blockerId: string;
                     blockedId: string;
                   }>(
@@ -1491,7 +1533,7 @@ export async function handlePostComments(
                     paramIndex += 8;
                   }
 
-                  await coreSql.query(
+                  await legacyCoreSql.query(
                     `
                       insert into "notification" (
                         "id",
@@ -1551,6 +1593,9 @@ export async function handlePostComments(
         } catch (error) {
           if (error instanceof CommentsMaintenanceBlockedError) {
             return buildCommentsMaintenanceResponse(error);
+          }
+          if (error instanceof LegacyCoreDisabledError) {
+            return Response.json({ error: error.message }, { status: 503 });
           }
           console.error("[api/comments] Erro no POST:", error);
           return Response.json(

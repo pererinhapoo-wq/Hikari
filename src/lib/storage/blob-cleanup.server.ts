@@ -597,9 +597,16 @@ export async function deleteCommentTreeAndCleanupBlobs(
   imageUrls: string[];
   cleanup: BlobCleanupResult;
 }> {
-  await assertCommentsWritesAllowed(options.coreSql ?? getSql, {
-    permit: options.maintenancePermit,
-  });
+  await assertCommentsWritesAllowed(
+    options.coreSql ??
+      (async () => {
+        const { getHikariAdminSql } = await import("@/lib/hikari-admin-db.server");
+        return getHikariAdminSql();
+      }),
+    {
+      permit: options.maintenancePermit,
+    },
+  );
 
   const { commentIds, imageUrls } = await collectCommentTreeImageUrls(commentsSql, commentId);
 

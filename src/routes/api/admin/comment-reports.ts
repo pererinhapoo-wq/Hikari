@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql } from "@/lib/db";
+import type { getSql } from "@/lib/db";
 import { getCore2Sql, isCore2FeatureEnabled } from "@/lib/core2-db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
@@ -302,7 +302,7 @@ export async function handlePostAdminCommentReports(
     if (action === "delete") {
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(commentsSql, commentId, {
-          coreSql,
+          coreSql: maintenanceSql,
           del: deps.del,
           token: deps.token,
         });
@@ -311,7 +311,7 @@ export async function handlePostAdminCommentReports(
           "@/lib/storage/blob-cleanup.server"
         );
         await deleteCommentTreeAndCleanupBlobs(commentsSql, commentId, {
-          coreSql,
+          coreSql: maintenanceSql,
           del: deps?.del,
           token: deps?.token,
           maintenancePermit,

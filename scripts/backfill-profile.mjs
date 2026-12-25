@@ -1163,6 +1163,8 @@ function isMainModule(moduleUrl) {
 }
 
 if (isMainModule(import.meta.url)) {
+  console.error("[profile-backfill] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+  process.exit(1);
   try {
     const { mode } = parseProfileBackfillCliArgs(process.argv.slice(2));
     runProfileBackfill({ mode }).catch((err) => {

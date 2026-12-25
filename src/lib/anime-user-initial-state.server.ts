@@ -58,8 +58,11 @@ export async function executeFetchAnimeUserInitialState(
     return null;
   }
 
-  const getSqlFn =
-    depsOverride?.getSql ?? (await import("@/lib/db")).getSql;
+  const dbMod = await import("@/lib/db");
+  if (!depsOverride?.getSql && dbMod.isLegacyCoreDisabled()) {
+    return null;
+  }
+  const getSqlFn = depsOverride?.getSql ?? dbMod.getSql;
   const resolveCandidateIdsFn =
     depsOverride?.resolveAnimeCandidateIdsFromDb ??
     resolveAnimeCandidateIdsFromDb;

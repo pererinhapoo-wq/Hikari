@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import type { getSql, Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import {
   fetchProfileMapByUserIds,

@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
-import { getSql, withTransaction, type Sql } from "@/lib/db";
+import { assertLegacyCoreEnabled, getLegacyCoreSql, withTransaction, type Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
@@ -232,7 +232,7 @@ export async function assertCatalogEntityExists(
   },
   sqlClient?: Sql,
 ): Promise<{ canonicalId: string }> {
-  const sql = sqlClient ?? (await getSql());
+  const sql = sqlClient ?? (await getLegacyCoreSql("Favoritos do perfil"));
   const cleanTargetId = targetId.trim();
 
   let canonicalId = cleanTargetId;
@@ -959,6 +959,7 @@ export async function executeAddProfileFavorite(
     personSnapshot,
   } = data;
 
+  assertLegacyCoreEnabled("Favoritos do perfil");
   return withTransaction(async (tx) => {
     const sql = tx;
 
@@ -1459,7 +1460,7 @@ export const removeProfileFavorite = createServerFn({
   .validator(removeFavoriteSchema)
   .handler(async ({ context, data }) => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Favoritos do perfil");
     return executeRemoveProfileFavorite(sql, userId, {
       favoriteId: data.favoriteId,
       targetType: data.targetType,
@@ -1978,7 +1979,7 @@ export const getMyProfileFavorites = createServerFn({
   .validator(getFavoritesSchema)
   .handler(async ({ context, data }): Promise<ProfileFavoritesResponse> => {
     const userId = assertAuthenticatedFavoriteUserId(context?.userId);
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Favoritos do perfil");
     return executeGetMyProfileFavorites(sql, userId, {
       targetType: data?.targetType ?? null,
       targetId: data?.targetId ?? null,
@@ -2033,7 +2034,7 @@ export const getPublicProfileFavorites = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Favoritos do perfil");
     return executeGetPublicProfileFavorites(sql, targetUserId, viewerId, {
       targetType: data?.targetType ?? null,
     });
@@ -2059,7 +2060,7 @@ export const reorderProfileFavorites = createServerFn({
       throw new Error("A lista de reordenação contém IDs duplicados.");
     }
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Favoritos do perfil");
 
     // 2. Executa bloqueio da linha do usuário (SELECT ... FOR UPDATE), validação da lista
     // e atualização sequencial das posições (de zero em diante) em uma única instrução SQL atômica.

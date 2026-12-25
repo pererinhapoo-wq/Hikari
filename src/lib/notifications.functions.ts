@@ -2,7 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 
 import { authMiddleware } from "@/lib/auth/middleware";
-import { getSql, type Sql } from "@/lib/db";
+import { getLegacyCoreSql, isLegacyCoreDisabled, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getSocialSql } from "@/lib/social-db";
 import {
@@ -237,7 +237,7 @@ export async function resolveAnimeMetadataMap(
 
   // 1. Consulta prioritária no catálogo local do PostgreSQL (ativos + aliases + tombstones)
   try {
-    const dbSql = sqlOverride !== undefined ? sqlOverride : await getSql();
+    const dbSql = sqlOverride !== undefined ? sqlOverride : await getLegacyCoreSql("Notificações");
     if (dbSql) {
       const dbMetaMap = await resolveCatalogMetadataMap(dbSql, cleanIds);
       for (const reqId of cleanIds) {
@@ -1232,7 +1232,18 @@ export const getNotifications = createServerFn({
     getNotificationsSchema.optional().parse(d),
   )
   .handler(async ({ context, data }): Promise<GetNotificationsResult> => {
-    const sql = await getSql();
+    if (isLegacyCoreDisabled()) {
+      return {
+        notifications: [],
+        unreadCount: 0,
+        totalCount: 0,
+        hasMore: false,
+        limit: data?.limit ?? 20,
+        offset: data?.offset ?? 0,
+        nextOffset: data?.offset ?? 0,
+      };
+    }
+    const sql = await getLegacyCoreSql("Notificações");
     return executeGetNotifications(sql, context.userId, data);
   });
 
@@ -1244,7 +1255,10 @@ export const getUnreadNotificationCount = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<{ unreadCount: number }> => {
-    const sql = await getSql();
+    if (isLegacyCoreDisabled()) {
+      return { unreadCount: 0 };
+    }
+    const sql = await getLegacyCoreSql("Notificações");
     return executeGetUnreadNotificationCount(sql, context.userId);
   });
 
@@ -1257,7 +1271,7 @@ export const markNotificationAsRead = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { id: string }) => singleNotificationSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Notificações");
     return executeMarkNotificationAsRead(sql, context.userId, data.id);
   });
 
@@ -1269,7 +1283,7 @@ export const markAllNotificationsAsRead = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Notificações");
     return executeMarkAllNotificationsAsRead(sql, context.userId);
   });
 
@@ -1282,7 +1296,7 @@ export const deleteNotification = createServerFn({
   .middleware([authMiddleware])
   .validator((d: { id: string }) => singleNotificationSchema.parse(d))
   .handler(async ({ context, data }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Notificações");
     return executeDeleteNotification(sql, context.userId, data.id);
   });
 
@@ -1294,6 +1308,6 @@ export const deleteAllNotifications = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Notificações");
     return executeDeleteAllNotifications(sql, context.userId);
   });

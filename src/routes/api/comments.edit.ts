@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import { LegacyCoreDisabledError, type getSql, type Sql } from "@/lib/db";
+import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getCommentsSql } from "@/lib/comments-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
@@ -49,8 +50,11 @@ export async function handlePostCommentsEdit(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+    const { adminSql, authSql } = await resolveCommentsAuxClients(deps?.getSql);
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(
+      request,
+      authSql ?? undefined,
+    );
 
     if (!apiUser?.id) {
       return Response.json(
@@ -126,8 +130,8 @@ export async function handlePostCommentsEdit(
       );
     }
 
-    if (!isAdmin) {
-      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(coreSql, apiUser.id);
+    if (!isAdmin && adminSql) {
+      const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(adminSql, apiUser.id);
       if (activeBan) {
         return buildBannedCommentResponse(activeBan);
       }
@@ -181,7 +185,15 @@ export async function handlePostCommentsEdit(
         );
       }
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(
+        adminSql ??
+          (async () => {
+            const { getHikariAdminSql } = await import(
+              "@/lib/hikari-admin-db.server"
+            );
+            return getHikariAdminSql();
+          }),
+      );
 
       const updateResult = await commentsSql.query(
         `
@@ -245,19 +257,27 @@ export async function handlePostCommentsEdit(
     }
 
     if (action === "delete") {
-      const maintenancePermit = await assertCommentsWritesAllowed(coreSql);
+      const maintenancePermit = await assertCommentsWritesAllowed(
+        adminSql ??
+          (async () => {
+            const { getHikariAdminSql } = await import(
+              "@/lib/hikari-admin-db.server"
+            );
+            return getHikariAdminSql();
+          }),
+      );
       if (deps?.deleteCommentTree) {
         await deps.deleteCommentTree(
           commentsSql as Sql,
           commentId,
-          { coreSql: coreSql as Sql, del: deps.del, token: deps.token },
+          { coreSql: (adminSql ?? undefined) as Sql, del: deps.del, token: deps.token },
         );
       } else {
         await deleteCommentTreeAndCleanupBlobs(
           commentsSql as Sql,
           commentId,
           {
-            coreSql: coreSql as Sql,
+            coreSql: adminSql ?? undefined,
             del: deps?.del,
             token: deps?.token,
             maintenancePermit,
@@ -282,6 +302,9 @@ export async function handlePostCommentsEdit(
   } catch (error) {
     if (error instanceof CommentsMaintenanceBlockedError) {
       return buildCommentsMaintenanceResponse(error);
+    }
+    if (error instanceof LegacyCoreDisabledError) {
+      return Response.json({ error: error.message }, { status: 503 });
     }
     console.error("[api/comments/edit] Erro ao editar/excluir comentário:", error);
     return Response.json(

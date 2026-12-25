@@ -189,6 +189,9 @@ async function auditDatabase(envName, label, tableNames) {
 }
 
 async function main() {
+  console.error("[audit-neon-core-catalog] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+  process.exitCode = 1;
+  return;
   const report = {
     generatedAt: new Date().toISOString(),
     mode: "READ ONLY — BEGIN READ ONLY em cada sessão PostgreSQL",

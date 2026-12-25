@@ -440,6 +440,8 @@ function isMainModule(moduleUrl) {
 }
 
 if (isMainModule(import.meta.url)) {
+  console.error("[migrate] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+  process.exit(1);
   const migrationsDir = join(
     dirname(fileURLToPath(import.meta.url)),
     "..",

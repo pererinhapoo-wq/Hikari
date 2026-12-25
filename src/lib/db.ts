@@ -73,6 +73,32 @@ export function isLegacyCoreDisabled(
   return resolveDbBackend(envObj).source === "disabled";
 }
 
+/**
+ * Guard controlado para módulos que ainda não possuem banco separado.
+ * Impede qualquer tentativa de acesso ao Neon CORE antigo e retorna uma
+ * indisponibilidade explícita sem derrubar o restante da aplicação.
+ */
+export function assertLegacyCoreEnabled(
+  featureLabel?: string,
+  envObj: DbRuntimeEnv | NodeJS.ProcessEnv = typeof process !== "undefined"
+    ? process.env
+    : {},
+): void {
+  if (isLegacyCoreDisabled(envObj)) {
+    const label = featureLabel?.trim();
+    throw new LegacyCoreDisabledError(
+      label
+        ? `${label} temporariamente indisponível: o banco Neon CORE legado (DATABASE_URL) foi desativado operacionalmente e os dados permanecem preservados.`
+        : undefined,
+    );
+  }
+}
+
+export async function getLegacyCoreSql(featureLabel?: string): Promise<Sql> {
+  assertLegacyCoreEnabled(featureLabel);
+  return getSql();
+}
+
 const initialDbConfig =
   typeof window === "undefined"
     ? resolveDbBackend()

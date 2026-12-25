@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { Sql } from "@/lib/db";
-import { getSql } from "@/lib/db";
+import { getLegacyCoreSql, isLegacyCoreDisabled } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
 import {
   sanitizeSocialErrorMessage,
@@ -649,7 +649,16 @@ export async function dispatchCoreBlockOutboxEventById(
   status: CoreSocialOutboxStatus | "missing";
   socialResult?: Record<string, unknown>;
 }> {
-  const coreSql = options.coreSqlOverride ?? (await getSql());
+  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
+    return {
+      dispatched: false,
+      skippedObsolete: false,
+      status: "missing",
+    };
+  }
+  const coreSql =
+    options.coreSqlOverride ??
+    (await getLegacyCoreSql("Outbox de bloqueios"));
   const leaseToken = createSocialOperationId();
 
   const locked = await coreSql<CoreSocialOutboxEvent>`
@@ -828,7 +837,20 @@ export async function processCoreBlockOutboxBatch(
   errors: string[];
 }> {
   const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
-  const coreSql = options.coreSqlOverride ?? (await getSql());
+  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
+    return {
+      processed: 0,
+      failed: 0,
+      skippedObsolete: 0,
+      leaseLostCount: 0,
+      errors: [
+        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; outbox de bloqueios pausada.",
+      ],
+    };
+  }
+  const coreSql =
+    options.coreSqlOverride ??
+    (await getLegacyCoreSql("Outbox de bloqueios"));
 
   const lockedEvents = await coreSql<CoreSocialOutboxEvent>`
     UPDATE "core_social_outbox_events"
@@ -955,7 +977,11 @@ export async function recoverStaleCoreBlockOutboxLocks(
   maxAgeMinutes = 5,
   coreSqlOverride?: Sql,
 ): Promise<number> {
-  const coreSql = coreSqlOverride ?? (await getSql());
+  if (!coreSqlOverride && isLegacyCoreDisabled()) {
+    return 0;
+  }
+  const coreSql =
+    coreSqlOverride ?? (await getLegacyCoreSql("Outbox de bloqueios"));
   const rows = await coreSql<{ count: string }>`
     WITH recovered AS (
       UPDATE "core_social_outbox_events"
@@ -980,7 +1006,16 @@ export async function getCoreBlockOutboxMetrics(
   failed: number;
   processed: number;
 }> {
-  const coreSql = coreSqlOverride ?? (await getSql());
+  if (!coreSqlOverride && isLegacyCoreDisabled()) {
+    return {
+      pending: 0,
+      processing: 0,
+      failed: 0,
+      processed: 0,
+    };
+  }
+  const coreSql =
+    coreSqlOverride ?? (await getLegacyCoreSql("Outbox de bloqueios"));
   const rows = await coreSql<{ status: string; count: string }>`
     SELECT "status", count(*)::text AS count
     FROM "core_social_outbox_events"
@@ -1257,7 +1292,22 @@ export async function reconcileCoreBlockOutbox(
   lingeringRacedFollowsCount: number;
   repairedCount: number;
 }> {
-  const coreSql = options.coreSqlOverride ?? (await getSql());
+  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
+    return {
+      inSync: false,
+      skippedConcurrentRun: false,
+      recoveredLocks: 0,
+      pendingOutboxCount: 0,
+      failedOutboxCount: 0,
+      activeBlocksMissingProcessedCleanup: [],
+      lingeringSocialRequestsCount: 0,
+      lingeringRacedFollowsCount: 0,
+      repairedCount: 0,
+    };
+  }
+  const coreSql =
+    options.coreSqlOverride ??
+    (await getLegacyCoreSql("Reconciliação de bloqueios"));
   const socialSql = options.socialSqlOverride ?? (await getSocialSql());
   const staleLockMinutes = options.staleLockMinutes ?? 5;
   const autoRepair = Boolean(options.autoRepair);

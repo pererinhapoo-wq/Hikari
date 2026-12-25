@@ -137,16 +137,20 @@ const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
 };
 
 const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
+  // Better Auth já opera em HIKARI CORE 2 (DATABASE_URL_CORE_2) via auth/database-config.server.ts.
+  // Mantido em "core" apenas como referência legada deste registry até migração formal de DatabaseSpec.
   auth: "core",
   profile: "profile",
-  // notification e user_block possuem FKs para user(id) e transações atômicas com core_social_outbox_events no CORE.
+  // Pendentes (sem banco separado compatível): notification, user_block e core_social_outbox_events possuem FKs para user(id).
   blocks: "core",
   notifications: "core",
+  // Leituras públicas de catálogo operam via Turso; escrita/admin via HIKARI ADMIN (hikari-admin-db.server.ts).
   catalog: "core",
   episodes: "episodes",
+  // Pendente: user_episode_progress / user_watched_episode / user_anime_tracking / user_favorite / profile lists ainda sem banco separado.
   progress: "core",
+  // Operações administrativas e admin_settings usam HIKARI ADMIN via getHikariAdminSql() (sem fallback para CORE antigo).
   admin: "core",
-  // admin_settings não tem FKs; permanece em core até migrations/operations/0001_admin_settings.sql ser aplicada e populada.
   settings: "core",
   social: "social",
   comments: "comments",

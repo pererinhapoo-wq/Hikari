@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware, optionalAuthMiddleware } from "@/lib/auth/middleware";
-import { getSql, type Sql } from "@/lib/db";
+import { getLegacyCoreSql, type Sql } from "@/lib/db";
 import type { EvaluatedPrivacy } from "@/lib/profile.functions";
 import {
   upsertAnimeTrackingSchema,
@@ -59,7 +59,7 @@ export const upsertAnimeTracking = createServerFn({
     const userId = context.userId;
     const { animeId, status = "planning", score, episodesWatched, animeSnapshot, startedAt, completedAt } = data;
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
 
     // 1. Resolve ID canônico e consolida duplicatas pré-existentes do mesmo anime
     const resolved = await resolveAndConsolidateTrackingTarget(
@@ -855,7 +855,7 @@ export const getMyAnimeTracking = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyAnimeTrackingSchema)
   .handler(async ({ context, data }): Promise<UserAnimeTrackingItem[]> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetMyAnimeTracking(sql, context.userId, {
       status: data?.status,
       animeId: data?.animeId,
@@ -937,7 +937,7 @@ export const getPublicAnimeTracking = createServerFn({
   .validator(getPublicAnimeTrackingSchema)
   .handler(async ({ context, data }): Promise<UserAnimeTrackingItem[]> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetPublicAnimeTracking(sql, data.userId, viewerId, {
       status: data.status,
       animeId: data.animeId,
@@ -1016,7 +1016,7 @@ export const getMyTrackingStatsSummary = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<AnimeTrackingStatsSummary> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetMyTrackingStatsSummary(sql, context.userId);
   });
 
@@ -1094,7 +1094,7 @@ export const getMyAnimeTrackingPaginated = createServerFn({
   .middleware([authMiddleware])
   .validator(getMyAnimeTrackingPaginatedSchema)
   .handler(async ({ context, data }): Promise<PaginatedAnimeTrackingResponse> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetMyAnimeTrackingPaginated(sql, context.userId, {
       status: data?.status,
       page: data?.page,
@@ -1163,7 +1163,7 @@ export const getPublicAnimeTrackingPaginated = createServerFn({
   .validator(getPublicAnimeTrackingPaginatedSchema)
   .handler(async ({ context, data }): Promise<PaginatedAnimeTrackingResponse> => {
     const viewerId = context?.userId ?? null;
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetPublicAnimeTrackingPaginated(sql, data.userId, viewerId, {
       status: data.status,
       page: data.page,
@@ -1192,7 +1192,7 @@ export const getAnimeTrackingByStatus = createServerFn({
   .middleware([authMiddleware])
   .validator(getAnimeTrackingByStatusSchema)
   .handler(async ({ context, data }): Promise<UserAnimeTrackingItem[]> => {
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     return executeGetAnimeTrackingByStatus(sql, context.userId, data.status);
   });
 
@@ -1208,7 +1208,7 @@ export const removeAnimeTracking = createServerFn({
     const userId = context.userId;
     const { animeId } = data;
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId);
 
     const query = `
@@ -1244,7 +1244,7 @@ export const getMyWatchedEpisodes = createServerFn({
     const limit = data?.limit ?? 15;
     const offset = (page - 1) * limit;
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     const candidateAnimeIds = animeId
       ? (await resolveAnimeCandidateIdsFromDb(sql, animeId)).candidateIds
       : null;
@@ -1334,7 +1334,7 @@ export const getPublicWatchedEpisodes = createServerFn({
     const targetUserId = (data?.userId || "").trim();
     if (!targetUserId) throw new Error("Usuário não informado.");
 
-    const sql = await getSql();
+    const sql = await getLegacyCoreSql("Tracking do perfil");
     const { evaluateUserPrivacy } = await import("@/lib/profile.functions");
     const privacy = await evaluateUserPrivacy(sql, targetUserId, viewerId);
     if (!privacy.canViewHistory) {
@@ -1452,7 +1452,7 @@ export const markEpisodeWatched = createServerFn({
       const userId = context.userId;
       const { animeId, episodeId, episodeNumber, animeSnapshot } = data;
 
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Tracking do perfil");
 
       // Resolve animeId canônico e consolida duplicatas antes de registrar episódio
       const resolved = await resolveAndConsolidateTrackingTarget(
@@ -1601,7 +1601,7 @@ export const unmarkEpisodeWatched = createServerFn({
       const userId = context.userId;
       const { animeId, episodeId } = data;
 
-      const sql = await getSql();
+      const sql = await getLegacyCoreSql("Tracking do perfil");
       const resolved = await resolveAndConsolidateTrackingTarget(sql, userId, animeId);
       const targetAnimeId = resolved.canonicalAnimeId;
       const { candidateEpisodeIds } = await resolveEquivalentEpisodeIdsFromDb(

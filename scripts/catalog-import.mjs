@@ -17,6 +17,8 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import pg from "pg";
 
+console.error("[catalog-import] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+process.exit(1);
 const databaseUrl = process.env.DATABASE_URL;
 
 if (!databaseUrl) {

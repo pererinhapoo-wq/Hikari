@@ -1,5 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
+import { resolveCommentsAuxClients } from "@/lib/comments-compat.server";
 import { getCommentsSql } from "@/lib/comments-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { isAuthorizedAdminAccount } from "@/lib/auth/admin-guard";
@@ -35,8 +36,8 @@ export async function handlePostCommentsModeration(
   },
 ): Promise<Response> {
   try {
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await resolveApiUser(request, coreSql);
+    const { adminSql, authSql } = await resolveCommentsAuxClients(deps?.getSql);
+    const apiUser = await resolveApiUser(request, authSql ?? undefined);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -49,8 +50,8 @@ export async function handlePostCommentsModeration(
       userId: apiUser.id,
       email: apiUser.email,
     });
-    if (!isAdmin) {
-      const activeBan = await getActiveUserBan(coreSql, apiUser.id);
+    if (!isAdmin && adminSql) {
+      const activeBan = await getActiveUserBan(adminSql, apiUser.id);
       if (activeBan) {
         return buildBannedCommentResponse(activeBan);
       }
@@ -131,14 +132,26 @@ export async function handlePostCommentsModeration(
         );
       }
 
-      const resolvedIdentity = await resolveAnimeCandidateIdsFromDb(coreSql, targetComment.animeId);
+      const resolvedIdentity = adminSql
+        ? await resolveAnimeCandidateIdsFromDb(adminSql, targetComment.animeId)
+        : { canonicalId: targetComment.animeId, candidateIds: [targetComment.animeId] };
       const candidateAnimeIds = resolvedIdentity.candidateIds.length > 0 ? resolvedIdentity.candidateIds : [targetComment.animeId];
       const canonicalAnimeId = resolvedIdentity.canonicalId || targetComment.animeId;
 
-      const resolvedEpisode = await resolveEquivalentEpisodeIdsFromDb(coreSql, candidateAnimeIds, targetComment.episodeId);
+      const resolvedEpisode = adminSql
+        ? await resolveEquivalentEpisodeIdsFromDb(adminSql, candidateAnimeIds, targetComment.episodeId)
+        : { canonicalEpisodeId: targetComment.episodeId, candidateEpisodeIds: [targetComment.episodeId] };
       const canonicalEpisodeId = resolvedEpisode.canonicalEpisodeId || targetComment.episodeId;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(
+        adminSql ??
+          (async () => {
+            const { getHikariAdminSql } = await import(
+              "@/lib/hikari-admin-db.server"
+            );
+            return getHikariAdminSql();
+          }),
+      );
 
       if (action === "pin") {
         const prevPinned = await commentsSql.query(
@@ -212,7 +225,15 @@ export async function handlePostCommentsModeration(
       const targetSpoilerState =
         typeof body?.isSpoiler === "boolean" ? body.isSpoiler : true;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(
+        adminSql ??
+          (async () => {
+            const { getHikariAdminSql } = await import(
+              "@/lib/hikari-admin-db.server"
+            );
+            return getHikariAdminSql();
+          }),
+      );
 
       await commentsSql.query(
         `
@@ -254,7 +275,15 @@ export async function handlePostCommentsModeration(
 
       const reportId = `cr-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 
-      await assertCommentsWritesAllowed(coreSql);
+      await assertCommentsWritesAllowed(
+        adminSql ??
+          (async () => {
+            const { getHikariAdminSql } = await import(
+              "@/lib/hikari-admin-db.server"
+            );
+            return getHikariAdminSql();
+          }),
+      );
 
       await commentsSql.query(
         `
@@ -288,6 +317,9 @@ export async function handlePostCommentsModeration(
   } catch (error) {
     if (error instanceof CommentsMaintenanceBlockedError) {
       return buildCommentsMaintenanceResponse(error);
+    }
+    if (error instanceof LegacyCoreDisabledError) {
+      return Response.json({ error: error.message }, { status: 503 });
     }
     console.error("[api/comments/moderation] Erro ao moderar comentário:", error);
     return Response.json(

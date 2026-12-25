@@ -2270,6 +2270,8 @@ const isDirectRun =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isDirectRun) {
+  console.error("[anilist-sync] BLOQUEADO: O banco Neon CORE antigo (DATABASE_URL) foi desativado operacionalmente. Nenhuma conexão, consulta, migration, backfill ou sincronização é permitida.");
+  process.exit(1);
   runSync()
     .then(() => {
       process.exit(0);

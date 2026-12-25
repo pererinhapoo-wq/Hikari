@@ -1,5 +1,5 @@
 import type { Sql } from "@/lib/db";
-import { getSql } from "@/lib/db";
+import { getLegacyCoreSql, isLegacyCoreDisabled } from "@/lib/db";
 import { getSocialSql } from "@/lib/social-db";
 
 export type SocialOutboxEventType =
@@ -452,7 +452,19 @@ export async function processSocialOutboxBatch(options: {
   errors: string[];
 }> {
   const limit = Math.max(1, Math.min(options.limit ?? 50, 100));
-  const coreSql = options.coreSqlOverride ?? (await getSql());
+  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
+    return {
+      processed: 0,
+      failed: 0,
+      skippedObsolete: 0,
+      errors: [
+        "Neon CORE legado (DATABASE_URL) desativado operacionalmente; fila social-outbox pausada sem tentativa de conexão.",
+      ],
+    };
+  }
+  const coreSql =
+    options.coreSqlOverride ??
+    (await getLegacyCoreSql("Fila social-outbox"));
   const socialSql = options.socialSqlOverride ?? (await getSocialSql());
 
   // 1. Lock candidate events for processing
@@ -556,8 +568,13 @@ export async function dispatchSocialOutboxEventImmediately(
     socialSqlOverride?: Sql;
   } = {},
 ): Promise<boolean> {
+  if (!options.coreSqlOverride && isLegacyCoreDisabled()) {
+    return false;
+  }
   const socialSql = options.socialSqlOverride ?? (await getSocialSql());
-  const coreSql = options.coreSqlOverride ?? (await getSql());
+  const coreSql =
+    options.coreSqlOverride ??
+    (await getLegacyCoreSql("Fila social-outbox"));
 
   // Try to lock single event
   const rows = await socialSql<SocialOutboxEvent>`
