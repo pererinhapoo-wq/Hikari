@@ -265,7 +265,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível atualizar a notificação." },
             {
-              status: 500,
+              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
@@ -351,7 +351,7 @@ export const Route = createFileRoute("/api/notifications")({
           return Response.json(
             { error: "Não foi possível excluir a notificação." },
             {
-              status: 500,
+              status: error instanceof LegacyCoreDisabledError ? 503 : 500,
               headers: {
                 "Cache-Control": "private, no-cache, no-store, must-revalidate",
               },
