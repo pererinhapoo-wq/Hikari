@@ -51,8 +51,7 @@ export async function handlePostCommentsEdit(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -133,7 +132,7 @@ export async function handlePostCommentsEdit(
     if (!isAdmin) {
       const opsSql = await operationsSqlLoader();
       const activeBan = await (deps?.getActiveBan ?? getActiveUserBan)(
-        coreSql,
+        null,
         apiUser.id,
         undefined,
         opsSql,
@@ -260,14 +259,13 @@ export async function handlePostCommentsEdit(
         await deps.deleteCommentTree(
           commentsSql as Sql,
           commentId,
-          { coreSql: coreSql as Sql, del: deps.del, token: deps.token },
+          { del: deps.del, token: deps.token },
         );
       } else {
         await deleteCommentTreeAndCleanupBlobs(
           commentsSql as Sql,
           commentId,
           {
-            coreSql: coreSql as Sql,
             operationsSql: operationsSqlLoader,
             del: deps?.del,
             token: deps?.token,

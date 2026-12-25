@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { getSql, type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
+import { getOperationsSql } from "@/lib/operations-db";
 import { fetchProfileMapByUserIds } from "@/lib/profile-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
 import { getTypingViewForViewer } from "@/lib/comment-typing.server";
@@ -68,23 +69,45 @@ async function fetchCoreAuthorsByUserIds(
     return map;
   }
 
-  const [rawRows, profileMap] = await Promise.all([
-    coreSql.query(
-      `
-        select
-          u."id" as "userId",
-          u."name" as "userName",
-          u."image" as "userImage"
-        from "user" u
-        where u."id" = any($1::text[])
-      `,
-      [uniqueIds],
-    ),
+  let rows: any[] = [];
+  let userQueryFailed = false;
+  const [userRes, profileMap] = await Promise.all([
+    coreSql
+      .query(
+        `
+          select
+            u."id" as "userId",
+            u."name" as "userName",
+            u."image" as "userImage"
+          from "user" u
+          where u."id" = any($1::text[])
+        `,
+        [uniqueIds],
+      )
+      .catch((err) => {
+        userQueryFailed = true;
+        console.warn(
+          "[api/comments/updates] Falha ao consultar tabela user para autores (fallback para PROFILE):",
+          err instanceof Error ? err.message : err,
+        );
+        return [];
+      }),
     fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
   ]);
-  const rows: any[] = Array.isArray(rawRows)
-    ? rawRows
-    : (rawRows as any)?.rows ?? [];
+  rows = Array.isArray(userRes) ? userRes : (userRes as any)?.rows ?? [];
+
+  if (userQueryFailed) {
+    for (const uid of uniqueIds) {
+      const profile = profileMap.get(uid);
+      const userNick = profile?.nick ? String(profile.nick).trim() || null : null;
+      map.set(uid, {
+        userName: userNick || "Usuário",
+        userImage: profile?.avatarUrl ?? null,
+        userNick,
+      });
+    }
+    return map;
+  }
 
   for (const row of rows) {
     const uid = String(row?.userId || "").trim();
@@ -109,6 +132,7 @@ export async function handleGetCommentUpdates(
     getAuthSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
+    getOperationsSql?: () => Promise<Sql>;
     catalogReadSourceOverride?: "neon" | "turso";
     resolveAnimeCandidates?: (
       animeId: string,
@@ -245,6 +269,7 @@ export async function handleGetCommentUpdates(
     }
 
     const loadCommentsSql = deps?.getCommentsSql ?? getCommentsSql;
+    const loadOperationsSql = deps?.getOperationsSql ?? getOperationsSql;
 
     let coreSql: Sql | null = null;
     const ensureCoreSql = async (): Promise<Sql> => {
@@ -256,16 +281,13 @@ export async function handleGetCommentUpdates(
 
     let currentUserId: string | null = preResolvedUser?.id ?? null;
     if (hasAuthCredential || (!canUsePublicCache && hasPotentialAuth)) {
-      const sql = await ensureCoreSql();
-      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
+      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
       currentUserId = apiUser?.id ?? null;
     } else if (!canUsePublicCache && deps?.resolveUser && !preResolvedUser) {
-      const sql = await ensureCoreSql();
-      const apiUser = await deps.resolveUser(request, sql);
+      const apiUser = await deps.resolveUser(request);
       currentUserId = apiUser?.id ?? null;
     } else if (!canUsePublicCache && isExplicitDevAuthBypass) {
-      const sql = await ensureCoreSql();
-      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, sql);
+      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
       currentUserId = apiUser?.id ?? null;
     }
 
@@ -275,7 +297,7 @@ export async function handleGetCommentUpdates(
             animeId,
             episodeId,
             viewerUserId: currentUserId,
-            coreSql: ensureCoreSql,
+            operationsSql: loadOperationsSql,
           })
         : null;
       const serverTime = new Date().toISOString();
@@ -313,7 +335,7 @@ export async function handleGetCommentUpdates(
               animeId,
               episodeId,
               viewerUserId: null,
-              coreSql: ensureCoreSql,
+              operationsSql: loadOperationsSql,
             })
           : null;
         return Response.json(
@@ -399,7 +421,7 @@ export async function handleGetCommentUpdates(
               animeId,
               episodeId,
               viewerUserId: effectiveUserId,
-              coreSql: ensureCoreSql,
+              operationsSql: loadOperationsSql,
             })
           : Promise.resolve(null),
       ]);
@@ -618,7 +640,9 @@ export async function handleGetCommentUpdates(
       canUsePublicCache &&
       currentUserId === null &&
       !deps?.getSql &&
+      !deps?.getAuthSql &&
       !deps?.getCommentsSql &&
+      !deps?.getOperationsSql &&
       !deps?.getProfileSql &&
       !deps?.resolveUser &&
       !deps?.getTyping &&
@@ -651,7 +675,7 @@ export async function handleGetCommentUpdates(
             animeId,
             episodeId,
             viewerUserId: null,
-            coreSql: ensureCoreSql,
+            operationsSql: loadOperationsSql,
           });
         }
       }

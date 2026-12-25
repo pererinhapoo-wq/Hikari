@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { getSql, type Sql } from "@/lib/db";
+import { type Sql } from "@/lib/db";
 import { getCommentsSql } from "@/lib/comments-db";
 import { getOperationsSql } from "@/lib/operations-db";
 import { resolveApiUser } from "@/lib/auth/api-session";
@@ -31,6 +31,7 @@ export interface CommentsTypingDeps {
   getSql?: () => Promise<Sql>;
   getCommentsSql?: () => Promise<Sql>;
   getOperationsSql?: () => Promise<Sql>;
+  resolveUser?: typeof resolveApiUser;
   evaluateGate?: typeof evaluateAdaptiveGate;
 }
 
@@ -60,19 +61,9 @@ export async function handleGetCommentsTyping(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const loadCoreSql = deps?.getSql ?? getSql;
-    let resolvedCoreSql: Sql | null = null;
-    const ensureCoreSql = async (): Promise<Sql> => {
-      if (!resolvedCoreSql) {
-        resolvedCoreSql = await loadCoreSql();
-      }
-      return resolvedCoreSql;
-    };
-
     let viewerUserId: string | null = null;
     if (hasPlausibleHikariAuthCredential(request.headers)) {
-      const coreSql = await ensureCoreSql();
-      const apiUser = await resolveApiUser(request, coreSql);
+      const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
       viewerUserId = apiUser?.id ?? null;
     }
 
@@ -106,8 +97,7 @@ export async function handlePostCommentsTyping(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await resolveApiUser(request, coreSql);
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -118,7 +108,7 @@ export async function handlePostCommentsTyping(
 
     const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
     const activeBan = await getActiveUserBan(
-      coreSql,
+      null,
       apiUser.id,
       undefined,
       await operationsSqlLoader(),

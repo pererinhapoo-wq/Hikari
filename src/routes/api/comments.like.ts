@@ -20,6 +20,7 @@ import {
   buildCommentsMaintenanceResponse,
   CommentsMaintenanceBlockedError,
 } from "@/lib/settings/comments-maintenance.server";
+import { resolveCommentAuthUserSql } from "@/lib/comments-identity.server";
 
 async function resolveCoreActorDisplayName(
   coreSql: Sql,
@@ -49,9 +50,11 @@ export async function handlePostCommentLike(
   request: Request,
   deps?: {
     getSql?: () => Promise<Sql>;
+    getAuthSql?: () => Promise<Sql>;
     getCommentsSql?: () => Promise<Sql>;
     getProfileSql?: () => Promise<Sql>;
     getOperationsSql?: () => Promise<Sql>;
+    resolveUser?: typeof resolveApiUser;
     evaluateGate?: typeof evaluateAdaptiveGate;
   },
 ): Promise<Response> {
@@ -64,8 +67,21 @@ export async function handlePostCommentLike(
       return buildAdaptiveGateErrorResponse(gate);
     }
 
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await resolveApiUser(request, coreSql);
+    let coreSqlInstance: Sql | null = null;
+    let coreSqlUnavailable = false;
+    const tryGetCoreSql = async (): Promise<Sql | null> => {
+      if (coreSqlInstance) return coreSqlInstance;
+      if (coreSqlUnavailable) return null;
+      try {
+        coreSqlInstance = await (deps?.getSql ?? getSql)();
+        return coreSqlInstance;
+      } catch {
+        coreSqlUnavailable = true;
+        return null;
+      }
+    };
+
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -76,7 +92,7 @@ export async function handlePostCommentLike(
 
     const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
     const activeBan = await getActiveUserBan(
-      coreSql,
+      null,
       apiUser.id,
       undefined,
       await operationsSqlLoader(),
@@ -167,27 +183,38 @@ export async function handlePostCommentLike(
 
     // Bloqueio mútuo (CORE DB): impede reações se houver bloqueio entre o usuário e o autor do comentário
     if (commentAuthorId && commentAuthorId !== apiUser.id) {
-      const blockCheck = await coreSql.query(
-        `
-          select 1 from "user_block"
-          where ("blockerId" = $1 and "blockedId" = $2)
-             or ("blockerId" = $2 and "blockedId" = $1)
-          limit 1
-        `,
-        [apiUser.id, commentAuthorId],
-      );
-      const blockRows: any[] = Array.isArray(blockCheck)
-        ? blockCheck
-        : (blockCheck as any)?.rows ?? [];
+      const blockSql = await tryGetCoreSql();
+      if (blockSql) {
+        let blockRows: any[] = [];
+        try {
+          const blockCheck = await blockSql.query(
+            `
+              select 1 from "user_block"
+              where ("blockerId" = $1 and "blockedId" = $2)
+                 or ("blockerId" = $2 and "blockedId" = $1)
+              limit 1
+            `,
+            [apiUser.id, commentAuthorId],
+          );
+          blockRows = Array.isArray(blockCheck)
+            ? blockCheck
+            : (blockCheck as any)?.rows ?? [];
+        } catch (blockError) {
+          console.warn(
+            "[api/comments/like] Aviso: falha ao verificar user_block no CORE (fail-open):",
+            blockError instanceof Error ? blockError.message : blockError,
+          );
+        }
 
-      if (blockRows.length > 0) {
-        return Response.json(
-          {
-            error:
-              "Não é possível reagir a este comentário devido a um bloqueio ativo entre os usuários.",
-          },
-          { status: 403 },
-        );
+        if (blockRows.length > 0) {
+          return Response.json(
+            {
+              error:
+                "Não é possível reagir a este comentário devido a um bloqueio ativo entre os usuários.",
+            },
+            { status: 403 },
+          );
+        }
       }
     }
 
@@ -240,224 +267,232 @@ export async function handlePostCommentLike(
       dislikes: 0,
     };
 
-    // 4. Sincronização de notificação no CORE DB (apenas se o autor for outro usuário)
+    // 4. Sincronização de notificação no CORE DB (apenas se o autor for outro usuário e CORE estiver disponível)
     if (commentAuthorId && commentAuthorId !== apiUser.id) {
       try {
-        const profileSql = deps?.getProfileSql
-          ? await deps.getProfileSql()
-          : undefined;
-        if (userReaction === "like") {
-          const actorName = await resolveCoreActorDisplayName(
-            coreSql,
-            apiUser.id,
-            apiUser.name || "Usuário",
-            profileSql,
-          );
-          const likeMessage = `${actorName} curtiu seu comentário.`;
+        const notifSql = await tryGetCoreSql();
+        if (notifSql) {
+          const profileSql = deps?.getProfileSql
+            ? await deps.getProfileSql()
+            : undefined;
+          const authUserSql = await resolveCommentAuthUserSql({
+            getAuthSql: deps?.getAuthSql,
+            hasExplicitCoreSqlOverride: Boolean(deps?.getSql),
+            ensureCoreSql: async () => notifSql,
+          });
+          if (userReaction === "like") {
+            const actorName = await resolveCoreActorDisplayName(
+              authUserSql,
+              apiUser.id,
+              apiUser.name || "Usuário",
+              profileSql,
+            );
+            const likeMessage = `${actorName} curtiu seu comentário.`;
 
-          // Busca notificação existente no CORE DB
-          const existingNotifResult = await coreSql.query(
-            `
-              select "id", "actorId"
-              from "notification"
-              where "userId" = $1
-                and "type" = 'comment_like'
-                and "commentId" = $2
-              order by "createdAt" desc
-            `,
-            [commentAuthorId, commentId],
-          );
+            // Busca notificação existente no CORE DB
+            const existingNotifResult = await notifSql.query(
+              `
+                select "id", "actorId"
+                from "notification"
+                where "userId" = $1
+                  and "type" = 'comment_like'
+                  and "commentId" = $2
+                order by "createdAt" desc
+              `,
+              [commentAuthorId, commentId],
+            );
           const existingNotifRows: any[] = Array.isArray(existingNotifResult)
             ? existingNotifResult
             : (existingNotifResult as any)?.rows ?? [];
 
-          if (existingNotifRows.length > 0) {
-            const keepId = String(existingNotifRows[0].id);
+            if (existingNotifRows.length > 0) {
+              const keepId = String(existingNotifRows[0].id);
 
-            if (existingNotifRows.length > 1) {
-              await coreSql.query(
+              if (existingNotifRows.length > 1) {
+                await notifSql.query(
+                  `
+                    delete from "notification"
+                    where "userId" = $1
+                      and "type" = 'comment_like'
+                      and "commentId" = $2
+                      and "id" <> $3
+                  `,
+                  [commentAuthorId, commentId, keepId],
+                );
+              }
+
+              if (String(existingNotifRows[0].actorId ?? "") !== apiUser.id) {
+                await notifSql.query(
+                  `
+                    update "notification"
+                    set
+                      "actorId" = $1,
+                      "message" = $2,
+                      "read" = false,
+                      "createdAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+                      "animeId" = $3,
+                      "episodeId" = $4
+                    where "id" = $5
+                  `,
+                  [
+                    apiUser.id,
+                    likeMessage,
+                    targetAnimeId,
+                    targetEpisodeId,
+                    keepId,
+                  ],
+                );
+              } else {
+                await notifSql.query(
+                  `
+                    update "notification"
+                    set
+                      "message" = $1,
+                      "animeId" = $2,
+                      "episodeId" = $3
+                    where "id" = $4
+                  `,
+                  [likeMessage, targetAnimeId, targetEpisodeId, keepId],
+                );
+              }
+            } else {
+              const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+              const dedupKey = `comment_like:${commentAuthorId}:${commentId}`;
+              await notifSql.query(
+                `
+                  insert into "notification" (
+                    "id",
+                    "userId",
+                    "actorId",
+                    "type",
+                    "message",
+                    "read",
+                    "createdAt",
+                    "commentId",
+                    "animeId",
+                    "episodeId",
+                    "dedupKey"
+                  )
+                  values (
+                    $1,
+                    $2,
+                    $3,
+                    'comment_like',
+                    $4,
+                    false,
+                    (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+                    $5,
+                    $6,
+                    $7,
+                    $8
+                  )
+                  on conflict ("dedupKey") do update
+                  set
+                    "actorId" = excluded."actorId",
+                    "message" = excluded."message",
+                    "read" = false,
+                    "createdAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+                    "animeId" = coalesce(excluded."animeId", "notification"."animeId"),
+                    "episodeId" = coalesce(excluded."episodeId", "notification"."episodeId")
+                `,
+                [
+                  notificationId,
+                  commentAuthorId,
+                  apiUser.id,
+                  likeMessage,
+                  commentId,
+                  targetAnimeId,
+                  targetEpisodeId,
+                  dedupKey,
+                ],
+              );
+            }
+          } else if (wasLikedBefore) {
+            // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no CORE2/CORE + PROFILE DB
+            const remainingCandidatesResult = await commentsSql.query(
+              `
+                select cl."userId"
+                from "comment_like" cl
+                where cl."commentId" = $1
+                  and (cl."type" = 'like' or cl."type" is null)
+                  and cl."userId" <> $2
+                order by cl."createdAt" desc
+                limit 10
+              `,
+              [commentId, commentAuthorId],
+            );
+            const candidateRows: any[] = Array.isArray(remainingCandidatesResult)
+              ? remainingCandidatesResult
+              : (remainingCandidatesResult as any)?.rows ?? [];
+            const candidateUserIds = candidateRows
+              .map((r) => String(r?.userId || "").trim())
+              .filter(Boolean);
+
+            let remainingLiker: { userId: string; actorName: string } | null = null;
+            if (candidateUserIds.length > 0) {
+              const [coreUsersRes, profileMap] = await Promise.all([
+                authUserSql.query(
+                  `
+                    select
+                      u."id" as "userId",
+                      nullif(trim(u."name"), '') as "userName"
+                    from "user" u
+                    where u."id" = any($1::text[])
+                  `,
+                  [candidateUserIds],
+                ),
+                fetchProfileMapByUserIds(candidateUserIds, profileSql),
+              ]);
+              const coreUsersRows: any[] = Array.isArray(coreUsersRes)
+                ? coreUsersRes
+                : (coreUsersRes as any)?.rows ?? [];
+              const nameById = new Map<string, string>();
+              for (const row of coreUsersRows) {
+                const uid = String(row?.userId || "").trim();
+                if (!uid) continue;
+                const profileNick = profileMap.get(uid)?.nick?.trim() || "";
+                const coreName = row?.userName ? String(row.userName).trim() : "";
+                nameById.set(uid, profileNick || coreName || "Usuário");
+              }
+              for (const cid of candidateUserIds) {
+                const actorName = nameById.get(cid);
+                if (actorName !== undefined) {
+                  remainingLiker = { userId: cid, actorName };
+                  break;
+                }
+              }
+            }
+
+            if (remainingLiker?.userId) {
+              const remainingMessage = `${remainingLiker.actorName} curtiu seu comentário.`;
+              await notifSql.query(
+                `
+                  update "notification"
+                  set
+                    "actorId" = $1,
+                    "message" = $2
+                  where "userId" = $3
+                    and "type" = 'comment_like'
+                    and "commentId" = $4
+                `,
+                [
+                  remainingLiker.userId,
+                  remainingMessage,
+                  commentAuthorId,
+                  commentId,
+                ],
+              );
+            } else {
+              await notifSql.query(
                 `
                   delete from "notification"
                   where "userId" = $1
                     and "type" = 'comment_like'
                     and "commentId" = $2
-                    and "id" <> $3
                 `,
-                [commentAuthorId, commentId, keepId],
+                [commentAuthorId, commentId],
               );
             }
-
-            if (String(existingNotifRows[0].actorId ?? "") !== apiUser.id) {
-              await coreSql.query(
-                `
-                  update "notification"
-                  set
-                    "actorId" = $1,
-                    "message" = $2,
-                    "read" = false,
-                    "createdAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
-                    "animeId" = $3,
-                    "episodeId" = $4
-                  where "id" = $5
-                `,
-                [
-                  apiUser.id,
-                  likeMessage,
-                  targetAnimeId,
-                  targetEpisodeId,
-                  keepId,
-                ],
-              );
-            } else {
-              await coreSql.query(
-                `
-                  update "notification"
-                  set
-                    "message" = $1,
-                    "animeId" = $2,
-                    "episodeId" = $3
-                  where "id" = $4
-                `,
-                [likeMessage, targetAnimeId, targetEpisodeId, keepId],
-              );
-            }
-          } else {
-            const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-            const dedupKey = `comment_like:${commentAuthorId}:${commentId}`;
-            await coreSql.query(
-              `
-                insert into "notification" (
-                  "id",
-                  "userId",
-                  "actorId",
-                  "type",
-                  "message",
-                  "read",
-                  "createdAt",
-                  "commentId",
-                  "animeId",
-                  "episodeId",
-                  "dedupKey"
-                )
-                values (
-                  $1,
-                  $2,
-                  $3,
-                  'comment_like',
-                  $4,
-                  false,
-                  (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
-                  $5,
-                  $6,
-                  $7,
-                  $8
-                )
-                on conflict ("dedupKey") do update
-                set
-                  "actorId" = excluded."actorId",
-                  "message" = excluded."message",
-                  "read" = false,
-                  "createdAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
-                  "animeId" = coalesce(excluded."animeId", "notification"."animeId"),
-                  "episodeId" = coalesce(excluded."episodeId", "notification"."episodeId")
-              `,
-              [
-                notificationId,
-                commentAuthorId,
-                apiUser.id,
-                likeMessage,
-                commentId,
-                targetAnimeId,
-                targetEpisodeId,
-                dedupKey,
-              ],
-            );
-          }
-        } else if (wasLikedBefore) {
-          // Busca no COMMENTS DB o próximo liker recente e hidrata o nome no CORE DB
-          const remainingCandidatesResult = await commentsSql.query(
-            `
-              select cl."userId"
-              from "comment_like" cl
-              where cl."commentId" = $1
-                and (cl."type" = 'like' or cl."type" is null)
-                and cl."userId" <> $2
-              order by cl."createdAt" desc
-              limit 10
-            `,
-            [commentId, commentAuthorId],
-          );
-          const candidateRows: any[] = Array.isArray(remainingCandidatesResult)
-            ? remainingCandidatesResult
-            : (remainingCandidatesResult as any)?.rows ?? [];
-          const candidateUserIds = candidateRows
-            .map((r) => String(r?.userId || "").trim())
-            .filter(Boolean);
-
-          let remainingLiker: { userId: string; actorName: string } | null = null;
-          if (candidateUserIds.length > 0) {
-            const [coreUsersRes, profileMap] = await Promise.all([
-              coreSql.query(
-                `
-                  select
-                    u."id" as "userId",
-                    nullif(trim(u."name"), '') as "userName"
-                  from "user" u
-                  where u."id" = any($1::text[])
-                `,
-                [candidateUserIds],
-              ),
-              fetchProfileMapByUserIds(candidateUserIds, profileSql),
-            ]);
-            const coreUsersRows: any[] = Array.isArray(coreUsersRes)
-              ? coreUsersRes
-              : (coreUsersRes as any)?.rows ?? [];
-            const nameById = new Map<string, string>();
-            for (const row of coreUsersRows) {
-              const uid = String(row?.userId || "").trim();
-              if (!uid) continue;
-              const profileNick = profileMap.get(uid)?.nick?.trim() || "";
-              const coreName = row?.userName ? String(row.userName).trim() : "";
-              nameById.set(uid, profileNick || coreName || "Usuário");
-            }
-            for (const cid of candidateUserIds) {
-              const actorName = nameById.get(cid);
-              if (actorName !== undefined) {
-                remainingLiker = { userId: cid, actorName };
-                break;
-              }
-            }
-          }
-
-          if (remainingLiker?.userId) {
-            const remainingMessage = `${remainingLiker.actorName} curtiu seu comentário.`;
-            await coreSql.query(
-              `
-                update "notification"
-                set
-                  "actorId" = $1,
-                  "message" = $2
-                where "userId" = $3
-                  and "type" = 'comment_like'
-                  and "commentId" = $4
-              `,
-              [
-                remainingLiker.userId,
-                remainingMessage,
-                commentAuthorId,
-                commentId,
-              ],
-            );
-          } else {
-            await coreSql.query(
-              `
-                delete from "notification"
-                where "userId" = $1
-                  and "type" = 'comment_like'
-                  and "commentId" = $2
-              `,
-              [commentAuthorId, commentId],
-            );
           }
         }
       } catch (notifError) {

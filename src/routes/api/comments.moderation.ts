@@ -49,8 +49,15 @@ export async function handlePostCommentsModeration(
   },
 ): Promise<Response> {
   try {
-    const coreSql = await (deps?.getSql ?? getSql)();
-    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request, coreSql);
+    let coreSqlInstance: Sql | null = null;
+    const ensureCoreSql = async (): Promise<Sql> => {
+      if (!coreSqlInstance) {
+        coreSqlInstance = await (deps?.getSql ?? getSql)();
+      }
+      return coreSqlInstance;
+    };
+
+    const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
 
     if (!apiUser?.id) {
       return Response.json(
@@ -66,7 +73,7 @@ export async function handlePostCommentsModeration(
     const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
     if (!isAdmin) {
       const activeBan = await getActiveUserBan(
-        coreSql,
+        null,
         apiUser.id,
         undefined,
         await operationsSqlLoader(),
@@ -152,7 +159,7 @@ export async function handlePostCommentsModeration(
       }
 
       const moderationIdentityDeps = {
-        ensureCoreSql: async () => coreSql,
+        ensureCoreSql,
         catalogReadSourceOverride: deps?.catalogReadSourceOverride,
         resolveAnimeCandidates: deps?.resolveAnimeCandidates,
         resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,

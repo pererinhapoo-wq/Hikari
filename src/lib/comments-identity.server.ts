@@ -71,14 +71,22 @@ export async function resolveCommentAnimeCandidateIds(
     };
   }
 
-  const coreSql = await deps.ensureCoreSql();
-  const dbInfo = await resolveAnimeCandidateIdsFromDb(coreSql, cleanId);
-  return {
-    canonicalId: dbInfo.canonicalId || cleanId,
-    candidateIds:
-      dbInfo.candidateIds.length > 0 ? dbInfo.candidateIds : [cleanId],
-    resolvedFromAliasId: dbInfo.resolvedFromAliasId,
-  };
+  try {
+    const coreSql = await deps.ensureCoreSql();
+    const dbInfo = await resolveAnimeCandidateIdsFromDb(coreSql, cleanId);
+    return {
+      canonicalId: dbInfo.canonicalId || cleanId,
+      candidateIds:
+        dbInfo.candidateIds.length > 0 ? dbInfo.candidateIds : [cleanId],
+      resolvedFromAliasId: dbInfo.resolvedFromAliasId,
+    };
+  } catch (err) {
+    console.warn(
+      "[comments-identity] Catálogo CORE indisponível no modo neon; usando animeId direto:",
+      err instanceof Error ? err.message : err,
+    );
+    return { canonicalId: cleanId, candidateIds: [cleanId] };
+  }
 }
 
 /**
@@ -145,12 +153,20 @@ export async function resolveCommentEquivalentEpisodeIds(
     };
   }
 
-  const coreSql = await deps.ensureCoreSql();
-  return resolveEquivalentEpisodeIdsFromDb(
-    coreSql,
-    candidateAnimeIds,
-    cleanEpId,
-  );
+  try {
+    const coreSql = await deps.ensureCoreSql();
+    return await resolveEquivalentEpisodeIdsFromDb(
+      coreSql,
+      candidateAnimeIds,
+      cleanEpId,
+    );
+  } catch (err) {
+    console.warn(
+      "[comments-identity] Catálogo CORE indisponível no modo neon; usando episodeId direto:",
+      err instanceof Error ? err.message : err,
+    );
+    return { canonicalEpisodeId: cleanEpId, candidateEpisodeIds: [cleanEpId] };
+  }
 }
 
 /**

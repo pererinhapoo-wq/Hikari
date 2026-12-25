@@ -92,23 +92,45 @@ async function fetchCoreCommentAuthors(
     return map;
   }
 
-  const [rawRows, profileMap] = await Promise.all([
-    coreSql.query(
-      `
-        select
-          u."id" as "userId",
-          u."name" as "userName",
-          u."image" as "userImage"
-        from "user" u
-        where u."id" = any($1::text[])
-      `,
-      [uniqueIds],
-    ),
+  let rows: any[] = [];
+  let userQueryFailed = false;
+  const [userRes, profileMap] = await Promise.all([
+    coreSql
+      .query(
+        `
+          select
+            u."id" as "userId",
+            u."name" as "userName",
+            u."image" as "userImage"
+          from "user" u
+          where u."id" = any($1::text[])
+        `,
+        [uniqueIds],
+      )
+      .catch((err) => {
+        userQueryFailed = true;
+        console.warn(
+          "[api/comments] Falha ao consultar tabela user para autores (fallback para PROFILE):",
+          err instanceof Error ? err.message : err,
+        );
+        return [];
+      }),
     fetchProfileMapByUserIds(uniqueIds, profileSqlOverride),
   ]);
-  const rows: any[] = Array.isArray(rawRows)
-    ? rawRows
-    : (rawRows as any)?.rows ?? [];
+  rows = Array.isArray(userRes) ? userRes : (userRes as any)?.rows ?? [];
+
+  if (userQueryFailed) {
+    for (const uid of uniqueIds) {
+      const profile = profileMap.get(uid);
+      const userNick = profile?.nick ? String(profile.nick).trim() || null : null;
+      map.set(uid, {
+        userName: userNick || "Usuário",
+        userImage: profile?.avatarUrl ?? null,
+        userNick,
+      });
+    }
+    return map;
+  }
 
   for (const row of rows) {
     const uid = String(row?.userId || "").trim();
@@ -416,25 +438,15 @@ export async function handleGetComments(
 
       let apiUser = preResolvedUser;
       if (!canUsePublicCache) {
-        const sessionSql =
-          isExplicitDevAuthBypass || deps?.getSql
-            ? await ensureCoreSql()
-            : undefined;
-        apiUser = await (deps?.resolveUser ?? resolveApiUser)(
-          request,
-          sessionSql,
-        );
+        apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
       }
 
       const currentUserId = apiUser?.id ?? null;
       const isAdmin = Boolean(apiUser?.email && isHikariAdmin(apiUser.email));
       const currentUserBan = currentUserId
-        ? await Promise.all([
-            ensureCoreSql(),
-            (deps?.getOperationsSql ?? getOperationsSql)(),
-          ])
-            .then(([sql, opsSql]) =>
-              getActiveUserBan(sql, currentUserId, undefined, opsSql),
+        ? await (deps?.getOperationsSql ?? getOperationsSql)()
+            .then((opsSql) =>
+              getActiveUserBan(null, currentUserId, undefined, opsSql),
             )
             .catch(() => null)
         : null;
@@ -965,7 +977,9 @@ export async function handleGetComments(
     const canUseInFlightCoalescing =
       canUsePublicCache &&
       !deps?.getSql &&
+      !deps?.getAuthSql &&
       !deps?.getCommentsSql &&
+      !deps?.getOperationsSql &&
       !deps?.getProfileSql &&
       !deps?.resolveUser &&
       deps?.redisOverride === undefined;
@@ -1190,11 +1204,26 @@ export async function handlePostComments(
             return buildAdaptiveGateErrorResponse(gate);
           }
 
-          const coreSql = await (deps?.getSql ?? getSql)();
-          const apiUser = await (deps?.resolveUser ?? resolveApiUser)(
-            request,
-            coreSql,
-          );
+          let coreSqlInstance: Sql | null = null;
+          let coreSqlUnavailable = false;
+          const ensureCoreSql = async (): Promise<Sql> => {
+            if (!coreSqlInstance) {
+              coreSqlInstance = await (deps?.getSql ?? getSql)();
+            }
+            return coreSqlInstance;
+          };
+          const tryGetCoreSql = async (): Promise<Sql | null> => {
+            if (coreSqlInstance) return coreSqlInstance;
+            if (coreSqlUnavailable) return null;
+            try {
+              return await ensureCoreSql();
+            } catch {
+              coreSqlUnavailable = true;
+              return null;
+            }
+          };
+
+          const apiUser = await (deps?.resolveUser ?? resolveApiUser)(request);
 
           if (!apiUser?.id) {
             return Response.json(
@@ -1205,7 +1234,7 @@ export async function handlePostComments(
 
           const operationsSqlLoader = deps?.getOperationsSql ?? getOperationsSql;
           const activeBan = await getActiveUserBan(
-            coreSql,
+            null,
             apiUser.id,
             undefined,
             await operationsSqlLoader(),
@@ -1307,7 +1336,7 @@ export async function handlePostComments(
           const commentsSql = await (deps?.getCommentsSql ?? getCommentsSql)();
 
           const postIdentityDeps = {
-            ensureCoreSql: async () => coreSql,
+            ensureCoreSql,
             catalogReadSourceOverride: deps?.catalogReadSourceOverride,
             resolveAnimeCandidates: deps?.resolveAnimeCandidates,
             resolveEquivalentEpisodeIds: deps?.resolveEquivalentEpisodeIds,
@@ -1375,27 +1404,38 @@ export async function handlePostComments(
 
             // Bloqueio mútuo (CORE DB): impede resposta se houver bloqueio em qualquer direção
             if (parentAuthorId && parentAuthorId !== apiUser.id) {
-              const blockCheck = await coreSql.query(
-                `
-                  select 1 from "user_block"
-                  where ("blockerId" = $1 and "blockedId" = $2)
-                     or ("blockerId" = $2 and "blockedId" = $1)
-                  limit 1
-                `,
-                [apiUser.id, parentAuthorId],
-              );
-              const blockRows: any[] = Array.isArray(blockCheck)
-                ? blockCheck
-                : (blockCheck as any)?.rows ?? [];
+              const blockSql = await tryGetCoreSql();
+              if (blockSql) {
+                let blockRows: any[] = [];
+                try {
+                  const blockCheck = await blockSql.query(
+                    `
+                      select 1 from "user_block"
+                      where ("blockerId" = $1 and "blockedId" = $2)
+                         or ("blockerId" = $2 and "blockedId" = $1)
+                      limit 1
+                    `,
+                    [apiUser.id, parentAuthorId],
+                  );
+                  blockRows = Array.isArray(blockCheck)
+                    ? blockCheck
+                    : (blockCheck as any)?.rows ?? [];
+                } catch (blockError) {
+                  console.warn(
+                    "[api/comments] Aviso: falha ao verificar user_block no CORE (fail-open):",
+                    blockError instanceof Error ? blockError.message : blockError,
+                  );
+                }
 
-              if (blockRows.length > 0) {
-                return Response.json(
-                  {
-                    error:
-                      "Não é possível interagir ou responder a este comentário devido a um bloqueio ativo entre os usuários.",
-                  },
-                  { status: 403 },
-                );
+                if (blockRows.length > 0) {
+                  return Response.json(
+                    {
+                      error:
+                        "Não é possível interagir ou responder a este comentário devido a um bloqueio ativo entre os usuários.",
+                    },
+                    { status: 403 },
+                  );
+                }
               }
             }
           }
@@ -1459,16 +1499,19 @@ export async function handlePostComments(
           // Gera notificação no CORE DB para o autor do comentário respondido (nunca auto-notificação)
           if (parentId && parentAuthorId && parentAuthorId !== apiUser.id) {
             try {
-              const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
-              await executeCreateNotification(coreSql, {
-                userId: parentAuthorId,
-                actorId: apiUser.id,
-                type: "comment_reply",
-                message: replyMessage,
-                commentId,
-                animeId: targetAnimeId,
-                episodeId: targetEpisodeId,
-              });
+              const notifSql = await tryGetCoreSql();
+              if (notifSql) {
+                const replyMessage = `${resolvedAuthorName} respondeu ao seu comentário.`;
+                await executeCreateNotification(notifSql, {
+                  userId: parentAuthorId,
+                  actorId: apiUser.id,
+                  type: "comment_reply",
+                  message: replyMessage,
+                  commentId,
+                  animeId: targetAnimeId,
+                  episodeId: targetEpisodeId,
+                });
+              }
             } catch (notifError) {
               console.error(
                 "[api/comments] Erro ao criar notificação de resposta:",
@@ -1490,97 +1533,100 @@ export async function handlePostComments(
 
             if (mentionedNicks.length > 0) {
               try {
-                const mentionedMap = await fetchProfileUserIdsByNicks(
-                  mentionedNicks,
-                  profileSql,
-                );
-                const candidateTargetIds = Array.from(
-                  new Set<string>(
-                    Array.from(mentionedMap.values()).filter(
-                      (uid: string) => Boolean(uid) && uid !== apiUser.id,
+                const coreNotifSql = await tryGetCoreSql();
+                if (coreNotifSql) {
+                  const mentionedMap = await fetchProfileUserIdsByNicks(
+                    mentionedNicks,
+                    profileSql,
+                  );
+                  const candidateTargetIds = Array.from(
+                    new Set<string>(
+                      Array.from(mentionedMap.values()).filter(
+                        (uid: string) => Boolean(uid) && uid !== apiUser.id,
+                      ),
                     ),
-                  ),
-                );
-
-                let blockedIdSet = new Set<string>();
-                if (candidateTargetIds.length > 0) {
-                  const blockRes = await coreSql.query<{
-                    blockerId: string;
-                    blockedId: string;
-                  }>(
-                    `
-                      select "blockerId", "blockedId"
-                      from "user_block"
-                      where ("blockerId" = $1 and "blockedId" = any($2::text[]))
-                         or ("blockedId" = $1 and "blockerId" = any($2::text[]))
-                    `,
-                    [apiUser.id, candidateTargetIds],
                   );
-                  const blockRows: Array<{
-                    blockerId?: string;
-                    blockedId?: string;
-                  }> = Array.isArray(blockRes)
-                    ? blockRes
-                    : (blockRes as any)?.rows ?? [];
-                  blockedIdSet = new Set(
-                    blockRows
-                      .flatMap((row) => [
-                        String(row?.blockerId || ""),
-                        String(row?.blockedId || ""),
-                      ])
-                      .filter((uid) => Boolean(uid) && uid !== apiUser.id),
-                  );
-                }
 
-                const targetUserIds = candidateTargetIds.filter(
-                  (uid) => !blockedIdSet.has(uid),
-                );
-
-                if (targetUserIds.length > 0) {
-                  const commentMessage = `${resolvedAuthorName} mencionou você em um comentário.`;
-                  const valuePlaceholders: string[] = [];
-                  const insertParams: unknown[] = [];
-                  let paramIndex = 1;
-
-                  for (const targetUserId of targetUserIds) {
-                    const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-                    const dedupKey = `comment:${targetUserId}:${apiUser.id}:${commentId}`;
-                    valuePlaceholders.push(
-                      `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, 'comment', $${paramIndex + 3}, false, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7})`,
+                  let blockedIdSet = new Set<string>();
+                  if (candidateTargetIds.length > 0) {
+                    const blockRes = await coreNotifSql.query<{
+                      blockerId: string;
+                      blockedId: string;
+                    }>(
+                      `
+                        select "blockerId", "blockedId"
+                        from "user_block"
+                        where ("blockerId" = $1 and "blockedId" = any($2::text[]))
+                           or ("blockedId" = $1 and "blockerId" = any($2::text[]))
+                      `,
+                      [apiUser.id, candidateTargetIds],
                     );
-                    insertParams.push(
-                      notificationId,
-                      targetUserId,
-                      apiUser.id,
-                      commentMessage,
-                      commentId,
-                      targetAnimeId,
-                      targetEpisodeId,
-                      dedupKey,
+                    const blockRows: Array<{
+                      blockerId?: string;
+                      blockedId?: string;
+                    }> = Array.isArray(blockRes)
+                      ? blockRes
+                      : (blockRes as any)?.rows ?? [];
+                    blockedIdSet = new Set(
+                      blockRows
+                        .flatMap((row) => [
+                          String(row?.blockerId || ""),
+                          String(row?.blockedId || ""),
+                        ])
+                        .filter((uid) => Boolean(uid) && uid !== apiUser.id),
                     );
-                    paramIndex += 8;
                   }
 
-                  await coreSql.query(
-                    `
-                      insert into "notification" (
-                        "id",
-                        "userId",
-                        "actorId",
-                        "type",
-                        "message",
-                        "read",
-                        "createdAt",
-                        "commentId",
-                        "animeId",
-                        "episodeId",
-                        "dedupKey"
-                      )
-                      values ${valuePlaceholders.join(", ")}
-                      on conflict ("dedupKey") do nothing
-                    `,
-                    insertParams,
+                  const targetUserIds = candidateTargetIds.filter(
+                    (uid) => !blockedIdSet.has(uid),
                   );
+
+                  if (targetUserIds.length > 0) {
+                    const commentMessage = `${resolvedAuthorName} mencionou você em um comentário.`;
+                    const valuePlaceholders: string[] = [];
+                    const insertParams: unknown[] = [];
+                    let paramIndex = 1;
+
+                    for (const targetUserId of targetUserIds) {
+                      const notificationId = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+                      const dedupKey = `comment:${targetUserId}:${apiUser.id}:${commentId}`;
+                      valuePlaceholders.push(
+                        `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, 'comment', $${paramIndex + 3}, false, (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7})`,
+                      );
+                      insertParams.push(
+                        notificationId,
+                        targetUserId,
+                        apiUser.id,
+                        commentMessage,
+                        commentId,
+                        targetAnimeId,
+                        targetEpisodeId,
+                        dedupKey,
+                      );
+                      paramIndex += 8;
+                    }
+
+                    await coreNotifSql.query(
+                      `
+                        insert into "notification" (
+                          "id",
+                          "userId",
+                          "actorId",
+                          "type",
+                          "message",
+                          "read",
+                          "createdAt",
+                          "commentId",
+                          "animeId",
+                          "episodeId",
+                          "dedupKey"
+                        )
+                        values ${valuePlaceholders.join(", ")}
+                        on conflict ("dedupKey") do nothing
+                      `,
+                      insertParams,
+                    );
+                  }
                 }
               } catch (mentionError) {
                 console.error(
