@@ -7,6 +7,7 @@ import {
   optionalAuthMiddleware,
 } from "@/lib/auth/middleware";
 import { getSql, type Sql } from "@/lib/db";
+import { getCore2Sql, isCore2Configured } from "@/lib/core2-db";
 import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { ensureUserProfile } from "@/lib/profile-provision";
 import {
@@ -461,12 +462,39 @@ function isValidNick(
   );
 }
 
+async function resolveProfileAuthUserSql(options?: {
+  authSqlOverride?: Sql | null;
+}): Promise<Sql | null> {
+  if (options?.authSqlOverride !== undefined) {
+    return options.authSqlOverride;
+  }
+  if (isCore2Configured()) {
+    return getCore2Sql();
+  }
+  return null;
+}
+
+function createLazyCoreSqlResolver(
+  explicitCoreSql: Sql | null | undefined,
+): () => Promise<Sql> {
+  let pending: Promise<Sql> | null = null;
+  return () => {
+    if (explicitCoreSql) {
+      return Promise.resolve(explicitCoreSql);
+    }
+    if (!pending) {
+      pending = getSql();
+    }
+    return pending;
+  };
+}
+
 /**
  * Avaliador central de privacidade e visibilidade de seções do perfil (Migration 0020).
  * Executado estritamente no servidor.
  */
 export async function evaluateUserPrivacy(
-  sql: Sql,
+  sql: Sql | null,
   ownerUserId: string,
   viewerUserId: string | null,
   preloadedProfile?: PreloadedProfilePrivacyRow,
@@ -522,7 +550,8 @@ export async function evaluateUserPrivacy(
   let isBlockedByTarget = false;
 
   if (viewerUserId) {
-    const blockRows = await sql<{
+    const coreSql = sql ?? (await getSql());
+    const blockRows = await coreSql<{
       isBlockedByOwner: boolean;
       isBlockedByViewer: boolean;
     }>`
@@ -680,27 +709,31 @@ type ExecuteGetProfileRefreshedRow = {
   createdAt?: string | Date | null;
 };
 
-async function queryMainUserProfileRow(
-  sql: Sql,
+export async function queryMainUserProfileRow(
+  _sql: Sql | null,
   userId: string,
   profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<ExecuteGetProfileMainRow | undefined> {
+  const authSql = await resolveProfileAuthUserSql({ authSqlOverride });
   const [userRows, profile] = await Promise.all([
-    sql<{
-      userName: string | null;
-      email: string | null;
-      userImage: string | null;
-      userCreatedAt: string | Date | null;
-    }>`
-      select
-        u."name" as "userName",
-        u."email",
-        u."image" as "userImage",
-        u."createdAt" as "userCreatedAt"
-      from "user" u
-      where u."id" = ${userId}
-      limit 1
-    `,
+    authSql
+      ? authSql<{
+          userName: string | null;
+          email: string | null;
+          userImage: string | null;
+          userCreatedAt: string | Date | null;
+        }>`
+          select
+            u."name" as "userName",
+            u."email",
+            u."image" as "userImage",
+            u."createdAt" as "userCreatedAt"
+          from "user" u
+          where u."id" = ${userId}
+          limit 1
+        `
+      : Promise.resolve([]),
     fetchProfileByUserId(userId, profileSqlOverride),
   ]);
 
@@ -781,23 +814,28 @@ async function getSafeUserCommentCount(
 }
 
 export async function executeGetProfile(
-  sql: Sql,
+  sql: Sql | null,
   userId: string,
   socialSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
   profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<UserProfile> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
-  const [initialRow, commentCount, blockedSet] = await Promise.all([
-    queryMainUserProfileRow(sql, userId, profileSql),
+  const [initialRow, commentCount] = await Promise.all([
+    queryMainUserProfileRow(sql, userId, profileSql, authSqlOverride),
     getSafeUserCommentCount(userId, commentsSqlOverride),
-    getBlockedUserIds(sql, userId),
   ]);
 
   let followersCount: number;
   let followingCount: number;
   try {
-    const socialSql = socialSqlOverride ?? (await getSocialSql());
+    const resolveCoreSql = createLazyCoreSqlResolver(sql);
+    const [socialSql, coreSql] = await Promise.all([
+      socialSqlOverride ? Promise.resolve(socialSqlOverride) : getSocialSql(),
+      resolveCoreSql(),
+    ]);
+    const blockedSet = await getBlockedUserIds(coreSql, userId);
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
@@ -870,8 +908,7 @@ export const getProfile =
   })
     .middleware([authMiddleware])
     .handler(async ({ context }) => {
-      const sql = await getSql();
-      return executeGetProfile(sql, context.userId);
+      return executeGetProfile(null, context.userId);
     });
 
 /* ============================================================ */
@@ -941,10 +978,11 @@ function buildPublicProfileLookupRow(
   };
 }
 
-async function queryPublicProfileByNick(
-  sql: Sql,
+export async function queryPublicProfileByNick(
+  _sql: Sql | null,
   nick: string,
   profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<PublicProfileLookupRow | undefined> {
   const profileSql = await resolveProfileSql(profileSqlOverride);
   let profileRow:
@@ -1067,53 +1105,16 @@ async function queryPublicProfileByNick(
     return undefined;
   }
 
-  const userRows = await sql<{
+  const authSql = await resolveProfileAuthUserSql({ authSqlOverride });
+  let user: {
     id: string;
     name: string | null;
     image: string | null;
     createdAt: string | Date | null;
-  }>`
-    select "id", "name", "image", "createdAt"
-    from "user"
-    where "id" = ${profileRow.userId}
-    limit 1
-  `;
-  const user = userRows[0];
-  if (!user) {
-    return undefined;
-  }
+  } | undefined;
 
-  return buildPublicProfileLookupRow(user, {
-    userId: profileRow.userId,
-    nick: profileRow.nick,
-    displayName: profileRow.displayName,
-    bio: profileRow.bio,
-    favorites: profileRow.favorites,
-    avatarUrl: profileRow.avatarUrl,
-    bannerUrl: profileRow.bannerUrl,
-    accountType: profileRow.accountType === "private" ? "private" : "public",
-    allowFollowers: profileRow.allowFollowers !== false,
-    privacyLists: (profileRow.privacyLists as SectionPrivacyLevel) || "public",
-    privacyFavorites: (profileRow.privacyFavorites as SectionPrivacyLevel) || "public",
-    privacyHistory: (profileRow.privacyHistory as SectionPrivacyLevel) || "public",
-    privacyComments: (profileRow.privacyComments as SectionPrivacyLevel) || "public",
-    privacyFollowers: (profileRow.privacyFollowers as SectionPrivacyLevel) || "public",
-    isVerified: Boolean(profileRow.isVerified),
-    verifiedBlue: Boolean(profileRow.verifiedBlue),
-    badgeH: Boolean(profileRow.badgeH),
-    badgeAdmin: Boolean(profileRow.badgeAdmin),
-    badgeNexus: Boolean(profileRow.badgeNexus),
-    createdAt: profileRow.createdAt,
-  });
-}
-
-async function queryPublicProfileByUserId(
-  sql: Sql,
-  targetUserId: string,
-  profileSqlOverride?: Sql,
-): Promise<PublicProfileLookupRow | undefined> {
-  const [userRows, profile] = await Promise.all([
-    sql<{
+  if (authSql) {
+    const userRows = await authSql<{
       id: string;
       name: string | null;
       image: string | null;
@@ -1121,24 +1122,89 @@ async function queryPublicProfileByUserId(
     }>`
       select "id", "name", "image", "createdAt"
       from "user"
-      where "id" = ${targetUserId}
+      where "id" = ${profileRow.userId}
       limit 1
-    `,
+    `;
+    user = userRows[0];
+  }
+
+  return buildPublicProfileLookupRow(
+    user ?? {
+      id: profileRow.userId,
+      name: profileRow.displayName,
+      image: profileRow.avatarUrl,
+      createdAt: profileRow.createdAt,
+    },
+    {
+      userId: profileRow.userId,
+      nick: profileRow.nick,
+      displayName: profileRow.displayName,
+      bio: profileRow.bio,
+      favorites: profileRow.favorites,
+      avatarUrl: profileRow.avatarUrl,
+      bannerUrl: profileRow.bannerUrl,
+      accountType: profileRow.accountType === "private" ? "private" : "public",
+      allowFollowers: profileRow.allowFollowers !== false,
+      privacyLists: (profileRow.privacyLists as SectionPrivacyLevel) || "public",
+      privacyFavorites: (profileRow.privacyFavorites as SectionPrivacyLevel) || "public",
+      privacyHistory: (profileRow.privacyHistory as SectionPrivacyLevel) || "public",
+      privacyComments: (profileRow.privacyComments as SectionPrivacyLevel) || "public",
+      privacyFollowers: (profileRow.privacyFollowers as SectionPrivacyLevel) || "public",
+      isVerified: Boolean(profileRow.isVerified),
+      verifiedBlue: Boolean(profileRow.verifiedBlue),
+      badgeH: Boolean(profileRow.badgeH),
+      badgeAdmin: Boolean(profileRow.badgeAdmin),
+      badgeNexus: Boolean(profileRow.badgeNexus),
+      createdAt: profileRow.createdAt,
+    },
+  );
+}
+
+async function queryPublicProfileByUserId(
+  _sql: Sql | null,
+  targetUserId: string,
+  profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
+): Promise<PublicProfileLookupRow | undefined> {
+  const authSql = await resolveProfileAuthUserSql({ authSqlOverride });
+  const [userRows, profile] = await Promise.all([
+    authSql
+      ? authSql<{
+          id: string;
+          name: string | null;
+          image: string | null;
+          createdAt: string | Date | null;
+        }>`
+          select "id", "name", "image", "createdAt"
+          from "user"
+          where "id" = ${targetUserId}
+          limit 1
+        `
+      : Promise.resolve([]),
     fetchProfileByUserId(targetUserId, profileSqlOverride),
   ]);
 
   const user = userRows[0];
-  if (!user) {
+  if (!user && !profile) {
     return undefined;
   }
 
-  return buildPublicProfileLookupRow(user, profile);
+  return buildPublicProfileLookupRow(
+    user ?? {
+      id: profile!.userId,
+      name: profile!.displayName,
+      image: profile!.avatarUrl,
+      createdAt: profile!.createdAt ?? null,
+    },
+    profile ?? undefined,
+  );
 }
 
 async function resolvePublicProfileRow(
-  sql: Sql,
+  sql: Sql | null,
   rawNick: unknown,
   profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<PublicProfileLookupRow> {
   const nick = normalizeNick(rawNick);
   if (!nick) {
@@ -1150,16 +1216,16 @@ async function resolvePublicProfileRow(
     typeof rawNick === "string" ? rawNick.trim().replace(/^@+/, "") : "";
 
   // 1. Busca prioritária por nick utilizando o índice "profile_nick_unique_idx" no banco PROFILE
-  let row = await queryPublicProfileByNick(sql, nick, profileSql);
+  let row = await queryPublicProfileByNick(sql, nick, profileSql, authSqlOverride);
 
-  // 2. Se não encontrado por nick, buscar por ID exato na tabela "user" (CORE) + PROFILE
+  // 2. Se não encontrado por nick, buscar por userId no PROFILE (+ auth CORE2 se disponível)
   if (!row && rawInput) {
-    row = await queryPublicProfileByUserId(sql, rawInput, profileSql);
+    row = await queryPublicProfileByUserId(sql, rawInput, profileSql, authSqlOverride);
   }
 
   // 3. Fallback adicional para IDs normalizados caso rawInput divirja
   if (!row && nick && nick !== rawInput) {
-    row = await queryPublicProfileByUserId(sql, nick, profileSql);
+    row = await queryPublicProfileByUserId(sql, nick, profileSql, authSqlOverride);
   }
 
   if (!row) {
@@ -1259,15 +1325,84 @@ function buildPublicUserProfile(params: {
   };
 }
 
+async function resolveViewerAdminMeta(options: {
+  viewerUserId: string | null;
+  checkViewerAdmin: boolean;
+  explicitCoreSql: Sql | null;
+  authSqlOverride?: Sql | null;
+}): Promise<{ viewerEmail: string | null; viewerRole: string | null }> {
+  const { viewerUserId, checkViewerAdmin, explicitCoreSql, authSqlOverride } = options;
+  if (!checkViewerAdmin || !viewerUserId) {
+    return { viewerEmail: null, viewerRole: null };
+  }
+
+  const authSql = await resolveProfileAuthUserSql({ authSqlOverride });
+  const [viewerEmail, viewerRole] = await Promise.all([
+    (async () => {
+      if (authSql) {
+        try {
+          const rows = await authSql<{ email: string | null }>`
+            select u."email"
+            from "user" u
+            where u."id" = ${viewerUserId}
+            limit 1
+          `;
+          return rows[0]?.email ?? null;
+        } catch {
+          return null;
+        }
+      }
+      if (explicitCoreSql) {
+        try {
+          const rows = await explicitCoreSql<{ email: string | null }>`
+            select u."email"
+            from "user" u
+            where u."id" = ${viewerUserId}
+            limit 1
+          `;
+          return rows[0]?.email ?? null;
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    })(),
+    (async () => {
+      if (!explicitCoreSql) {
+        return null;
+      }
+      try {
+        const rows = await explicitCoreSql<{ role: string | null }>`
+          select p."role"
+          from "profile" p
+          where p."userId" = ${viewerUserId}
+          limit 1
+        `;
+        return rows[0]?.role ?? null;
+      } catch {
+        return null;
+      }
+    })(),
+  ]);
+
+  return { viewerEmail, viewerRole };
+}
+
 export async function executeGetPublicProfile(
-  sql: Sql,
+  sql: Sql | null,
   rawNick: unknown,
   viewerUserId: string | null,
   socialSqlOverride?: Sql,
   profileSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<PublicUserProfile> {
-  const row = await resolvePublicProfileRow(sql, rawNick, profileSqlOverride);
+  const row = await resolvePublicProfileRow(
+    sql,
+    rawNick,
+    profileSqlOverride,
+    authSqlOverride,
+  );
 
   // Avaliação estrita de privacidade no servidor reutilizando os campos já carregados
   const privacy = await evaluateUserPrivacy(
@@ -1286,38 +1421,18 @@ export async function executeGetPublicProfile(
     viewerUserId && !privacy.isOwner && !privacy.isBlocked,
   );
   const checkViewerAdmin = Boolean(viewerUserId && !privacy.isOwner);
+  const resolveCoreSql = createLazyCoreSqlResolver(sql);
 
-  const [coreMetaRows, commentCount, blockedSet] = await Promise.all([
-    sql<{
-      viewerEmail: string | null;
-      viewerRole: string | null;
-    }>`
-      select
-        case
-          when ${checkViewerAdmin}
-            then (
-              select u."email"
-              from "user" u
-              where u."id" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerEmail",
-        case
-          when ${checkViewerAdmin}
-            then (
-              select p."role"
-              from "profile" p
-              where p."userId" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerRole"
-    `,
+  const [viewerAdminMeta, commentCount] = await Promise.all([
+    resolveViewerAdminMeta({
+      viewerUserId,
+      checkViewerAdmin,
+      explicitCoreSql: sql,
+      authSqlOverride,
+    }),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
   ]);
 
   let followersCount = 0;
@@ -1327,7 +1442,16 @@ export async function executeGetPublicProfile(
 
   try {
     const socialSql = socialSqlOverride ?? (await getSocialSql());
-    const blockedList = Array.from(blockedSet);
+    const blockedList =
+      privacy.canViewFollowers
+        ? Array.from(
+            await getMutualBlockedUserIds(
+              await resolveCoreSql(),
+              row.userId,
+              viewerUserId,
+            ),
+          )
+        : [];
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
         ? socialCountFollowers(socialSql, row.userId, blockedList)
@@ -1347,17 +1471,18 @@ export async function executeGetPublicProfile(
     hasPendingRequest = pendingReq;
     isFollowedBy = followed;
   } catch {
-    // Fail-open default
+    // Fail-closed default
   }
 
-  const meta = coreMetaRows[0];
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
     canManageBadges = await isAuthorizedAdminAccount({
       userId: viewerUserId,
-      email: meta?.viewerEmail ?? null,
-      profileRole: meta?.viewerRole ?? null,
+      email: viewerAdminMeta.viewerEmail ?? null,
+      ...(viewerAdminMeta.viewerRole !== null
+        ? { profileRole: viewerAdminMeta.viewerRole }
+        : {}),
     });
   }
 
@@ -1381,8 +1506,7 @@ export const getPublicProfile =
     .validator((d: { nick: string }) => d)
     .handler(async ({ context, data }) => {
       const viewerUserId = context?.userId ?? null;
-      const sql = await getSql();
-      return executeGetPublicProfile(sql, data?.nick, viewerUserId);
+      return executeGetPublicProfile(null, data?.nick, viewerUserId);
     });
 
 /**
@@ -1393,14 +1517,20 @@ export const getPublicProfile =
  * 4) Busca em paralelo contagens sociais, acompanhamento mínimo e favoritos agrupados somente quando permitido.
  */
 export async function executeGetPublicProfileBundle(
-  sql: Sql,
+  sql: Sql | null,
   rawNick: unknown,
   viewerUserId: string | null,
   socialSqlOverride?: Sql,
   profileSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<PublicProfileBundle> {
-  const row = await resolvePublicProfileRow(sql, rawNick, profileSqlOverride);
+  const row = await resolvePublicProfileRow(
+    sql,
+    rawNick,
+    profileSqlOverride,
+    authSqlOverride,
+  );
   const privacy = await evaluateUserPrivacy(
     sql,
     row.userId,
@@ -1437,64 +1567,52 @@ export async function executeGetPublicProfileBundle(
   const checkPending = Boolean(viewerUserId && !privacy.isFollower && !privacy.isBlocked);
   const checkFollowedBy = Boolean(viewerUserId && !privacy.isBlocked);
   const checkViewerAdmin = Boolean(viewerUserId);
+  const resolveCoreSql = createLazyCoreSqlResolver(sql);
 
   let trackingStatsFailed = false;
   let favoritesFailed = false;
 
-  const [coreMetaRows, bundleCommentCount, blockedSet, trackingStats, favoritesRes] = await Promise.all([
-    sql<{
-      viewerEmail: string | null;
-      viewerRole: string | null;
-    }>`
-      select
-        case
-          when ${checkViewerAdmin}
-            then (
-              select u."email"
-              from "user" u
-              where u."id" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerEmail",
-        case
-          when ${checkViewerAdmin}
-            then (
-              select p."role"
-              from "profile" p
-              where p."userId" = ${viewerUserId}
-              limit 1
-            )
-          else null
-        end as "viewerRole"
-    `,
+  const [viewerAdminMeta, bundleCommentCount, trackingStats, favoritesRes] = await Promise.all([
+    resolveViewerAdminMeta({
+      viewerUserId,
+      checkViewerAdmin,
+      explicitCoreSql: sql,
+      authSqlOverride,
+    }),
     privacy.canViewComments
       ? getSafeUserCommentCount(row.userId, commentsSqlOverride)
       : Promise.resolve(0),
-    getMutualBlockedUserIds(sql, row.userId, viewerUserId),
     canFetchTracking
-      ? executeGetPublicTrackingStatsSummary(sql, row.userId, viewerUserId, {
-          privacy,
-        }).catch((err) => {
-          trackingStatsFailed = true;
-          console.warn(
-            "[profile] Falha parcial ao carregar Anime Stats no perfil público:",
-            err instanceof Error ? err.message : err,
-          );
-          return createEmptyTrackingStatsSummary();
-        })
+      ? resolveCoreSql()
+          .then((coreSql) =>
+            executeGetPublicTrackingStatsSummary(coreSql, row.userId, viewerUserId, {
+              privacy,
+            }),
+          )
+          .catch((err) => {
+            trackingStatsFailed = true;
+            console.warn(
+              "[profile] Falha parcial ao carregar Anime Stats no perfil público:",
+              err instanceof Error ? err.message : err,
+            );
+            return createEmptyTrackingStatsSummary();
+          })
       : Promise.resolve(createEmptyTrackingStatsSummary()),
     canFetchFavorites
-      ? executeGetPublicProfileFavorites(sql, row.userId, viewerUserId, {
-          privacy,
-        }).catch((err) => {
-          favoritesFailed = true;
-          console.warn(
-            "[profile] Falha parcial ao carregar favoritos no perfil público:",
-            err instanceof Error ? err.message : err,
-          );
-          return { items: [], grouped: createEmptyFavoritesGrouped() };
-        })
+      ? resolveCoreSql()
+          .then((coreSql) =>
+            executeGetPublicProfileFavorites(coreSql, row.userId, viewerUserId, {
+              privacy,
+            }),
+          )
+          .catch((err) => {
+            favoritesFailed = true;
+            console.warn(
+              "[profile] Falha parcial ao carregar favoritos no perfil público:",
+              err instanceof Error ? err.message : err,
+            );
+            return { items: [], grouped: createEmptyFavoritesGrouped() };
+          })
       : Promise.resolve({ items: [], grouped: createEmptyFavoritesGrouped() }),
   ]);
 
@@ -1505,7 +1623,16 @@ export async function executeGetPublicProfileBundle(
 
   try {
     const socialSql = socialSqlOverride ?? (await getSocialSql());
-    const blockedList = Array.from(blockedSet);
+    const blockedList =
+      privacy.canViewFollowers
+        ? Array.from(
+            await getMutualBlockedUserIds(
+              await resolveCoreSql(),
+              row.userId,
+              viewerUserId,
+            ),
+          )
+        : [];
     const [fCount, ingCount, pendingReq, followed] = await Promise.all([
       privacy.canViewFollowers
         ? socialCountFollowers(socialSql, row.userId, blockedList)
@@ -1525,17 +1652,18 @@ export async function executeGetPublicProfileBundle(
     hasPendingRequest = pendingReq;
     isFollowedBy = followed;
   } catch {
-    // Fail-open default
+    // Fail-closed default
   }
 
-  const meta = coreMetaRows[0];
   let canManageBadges = false;
   if (checkViewerAdmin && viewerUserId) {
     const { isAuthorizedAdminAccount } = await import("@/lib/auth/admin-guard");
     canManageBadges = await isAuthorizedAdminAccount({
       userId: viewerUserId,
-      email: meta?.viewerEmail ?? null,
-      profileRole: meta?.viewerRole ?? null,
+      email: viewerAdminMeta.viewerEmail ?? null,
+      ...(viewerAdminMeta.viewerRole !== null
+        ? { profileRole: viewerAdminMeta.viewerRole }
+        : {}),
     });
   }
 
@@ -1580,8 +1708,7 @@ export const getPublicProfileBundle = createServerFn({
   .handler(async ({ context, data }): Promise<PublicProfileBundle> => {
     // Nunca aceitar viewerUserId enviado pelo cliente: somente context.userId verificado no servidor
     const viewerUserId = context?.userId ?? null;
-    const sql = await getSql();
-    return executeGetPublicProfileBundle(sql, data.nick, viewerUserId);
+    return executeGetPublicProfileBundle(null, data.nick, viewerUserId);
   });
 
 /**
@@ -1591,16 +1718,19 @@ export const getPublicProfileBundle = createServerFn({
  * com isolamento de falhas parciais nas seções auxiliares.
  */
 export async function executeGetAccountProfileBundle(
-  sql: Sql,
+  sql: Sql | null,
   userId: string,
   socialSqlOverride?: Sql,
   commentsSqlOverride?: Sql,
   profileSqlOverride?: Sql,
+  authSqlOverride?: Sql | null,
 ): Promise<AccountProfileBundle> {
   const cleanUserId = (userId || "").trim();
   if (!cleanUserId) {
     throw new Error("Usuário não autenticado.");
   }
+
+  const resolveCoreSql = createLazyCoreSqlResolver(sql);
 
   const [profileSettled, requestsSettled, trackingSettled, favoritesSettled] =
     await Promise.allSettled([
@@ -1610,10 +1740,17 @@ export async function executeGetAccountProfileBundle(
         socialSqlOverride,
         commentsSqlOverride,
         profileSqlOverride,
+        authSqlOverride,
       ),
-      executeGetReceivedFollowRequestsCount(sql, cleanUserId, socialSqlOverride),
-      executeGetMyTrackingStatsSummary(sql, cleanUserId),
-      executeGetMyProfileFavorites(sql, cleanUserId, {}),
+      resolveCoreSql().then((coreSql) =>
+        executeGetReceivedFollowRequestsCount(coreSql, cleanUserId, socialSqlOverride),
+      ),
+      resolveCoreSql().then((coreSql) =>
+        executeGetMyTrackingStatsSummary(coreSql, cleanUserId),
+      ),
+      resolveCoreSql().then((coreSql) =>
+        executeGetMyProfileFavorites(coreSql, cleanUserId, {}),
+      ),
     ]);
 
   if (profileSettled.status === "rejected") {
@@ -1680,8 +1817,7 @@ export const getAccountProfileBundle = createServerFn({
 })
   .middleware([authMiddleware])
   .handler(async ({ context }): Promise<AccountProfileBundle> => {
-    const sql = await getSql();
-    return executeGetAccountProfileBundle(sql, context.userId);
+    return executeGetAccountProfileBundle(null, context.userId);
   });
 
 /* ============================================================ */
@@ -2938,18 +3074,22 @@ export const updateProfileInputSchema = z.object({
 export type UpdateProfileInput = z.infer<typeof updateProfileInputSchema>;
 
 export async function executeUpdateProfile(
-  sql: Sql,
+  sql: Sql | null,
   userId: string,
   data: UpdateProfileInput,
   options?: {
+    authSqlOverride?: Sql | null;
     profileSqlOverride?: Sql;
     socialSqlOverride?: Sql;
     commentsSqlOverride?: Sql;
   },
 ): Promise<UserProfile> {
-  const profileSql = await resolveProfileSql(options?.profileSqlOverride);
+  const [profileSql, authSql] = await Promise.all([
+    resolveProfileSql(options?.profileSqlOverride),
+    resolveProfileAuthUserSql({ authSqlOverride: options?.authSqlOverride }),
+  ]);
 
-  // 1. Obter perfil (PROFILE) e usuário (CORE) existentes para preservar campos não modificados
+  // 1. Obter perfil (PROFILE) e identidade auth (CORE2 quando configurado) sem exigir consulta ao CORE antigo
   const [profileRows, userRows] = await Promise.all([
     profileSql<{
       nick: string | null;
@@ -2984,16 +3124,18 @@ export async function executeUpdateProfile(
       where "userId" = ${userId}
       limit 1
     `,
-    sql<{
-      name: string | null;
-      email: string | null;
-      image: string | null;
-    }>`
-      select "name", "email", "image"
-      from "user"
-      where "id" = ${userId}
-      limit 1
-    `,
+    authSql
+      ? authSql<{
+          name: string | null;
+          email: string | null;
+          image: string | null;
+        }>`
+          select "name", "email", "image"
+          from "user"
+          where "id" = ${userId}
+          limit 1
+        `
+      : Promise.resolve([]),
   ]);
 
   const existingProfile = profileRows[0];
@@ -3174,17 +3316,7 @@ export async function executeUpdateProfile(
     finalPrivacyFollowers = data.privacyFollowers;
   }
 
-  // 9. Sincronizar na tabela "user" (CORE / Better Auth) para consistência no sistema
-  await sql`
-    update "user"
-    set
-      "name" = ${finalName || "Membro"},
-      "image" = ${finalAvatar},
-      "updatedAt" = CURRENT_TIMESTAMP
-    where "id" = ${userId}
-  `;
-
-  // 10. Salvar na tabela "profile" do banco PROFILE com upsert no userId autenticado
+  // 9. Salvar na tabela "profile" do banco PROFILE com upsert no userId autenticado (fonte autoritativa do perfil)
   await profileSql`
     insert into "profile" (
       "userId",
@@ -3236,6 +3368,18 @@ export async function executeUpdateProfile(
       "updatedAt" = CURRENT_TIMESTAMP
   `;
 
+  // 10. Sincronizar na tabela "user" (CORE2 / Better Auth) quando configurada, sem depender do CORE antigo
+  if (authSql) {
+    await authSql`
+      update "user"
+      set
+        "name" = ${finalName || "Membro"},
+        "image" = ${finalAvatar},
+        "updatedAt" = CURRENT_TIMESTAMP
+      where "id" = ${userId}
+    `;
+  }
+
   const replacedMediaUrls = Array.from(
     new Set(
       [
@@ -3253,11 +3397,13 @@ export async function executeUpdateProfile(
   );
   if (replacedMediaUrls.length > 0) {
     try {
-      const { deleteUnreferencedBlobsSafely } = await import(
-        "@/lib/storage/blob-cleanup.server"
-      );
+      const resolveCoreSql = createLazyCoreSqlResolver(sql);
+      const [{ deleteUnreferencedBlobsSafely }, coreSql] = await Promise.all([
+        import("@/lib/storage/blob-cleanup.server"),
+        resolveCoreSql(),
+      ]);
       await deleteUnreferencedBlobsSafely(replacedMediaUrls, {
-        sql,
+        sql: coreSql,
         profileSql,
         reason: "profile_update",
       });
@@ -3266,15 +3412,22 @@ export async function executeUpdateProfile(
     }
   }
 
-  const [commentCount, blockedSet] = await Promise.all([
-    getSafeUserCommentCount(userId, options?.commentsSqlOverride),
-    getBlockedUserIds(sql, userId),
-  ]);
+  const commentCount = await getSafeUserCommentCount(
+    userId,
+    options?.commentsSqlOverride,
+  );
 
   let followersCount = 0;
   let followingCount = 0;
   try {
-    const socialSql = options?.socialSqlOverride ?? (await getSocialSql());
+    const resolveCoreSql = createLazyCoreSqlResolver(sql);
+    const [socialSql, coreSql] = await Promise.all([
+      options?.socialSqlOverride
+        ? Promise.resolve(options.socialSqlOverride)
+        : getSocialSql(),
+      resolveCoreSql(),
+    ]);
+    const blockedSet = await getBlockedUserIds(coreSql, userId);
     const blockedList = Array.from(blockedSet);
     const [fCount, ingCount] = await Promise.all([
       socialCountFollowers(socialSql, userId, blockedList),
@@ -3283,7 +3436,7 @@ export async function executeUpdateProfile(
     followersCount = fCount;
     followingCount = ingCount;
   } catch {
-    // Fail-open
+    // Fail-closed / fail-safe: devolve 0 se SOCIAL ou user_block do CORE estiverem indisponíveis
   }
 
   return {
@@ -3315,8 +3468,7 @@ export const updateProfile =
     .middleware([authMiddleware])
     .validator((d: unknown) => updateProfileInputSchema.parse(d))
     .handler(async ({ context, data }) => {
-      const sql = await getSql();
-      return executeUpdateProfile(sql, context.userId, data);
+      return executeUpdateProfile(null, context.userId, data);
     });
 
 /* ============================================================ */

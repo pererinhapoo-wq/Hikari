@@ -602,31 +602,58 @@ describe("Hikari Profile Badges System (H, ADMIN, HIKARI NEXUS)", () => {
       assert.equal(pubPartial.profile.badgeH, true);
       assert.equal(pubPartial.sectionErrors?.favorites, true);
 
-      // 5. Erro real de conexão continua propagando em vez de virar "Perfil não encontrado"
+      // 5. Falha do CORE isola apenas seções auxiliares; erro real de conexão no PROFILE continua propagando
       const brokenConnSql = (() =>
         Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }))) as unknown as Sql;
       brokenConnSql.query = () =>
         Promise.reject(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }));
 
+      const coreDownPublic = await executeGetPublicProfileBundle(
+        brokenConnSql,
+        "resilience_user",
+        null,
+        realSql,
+        realProfileSql,
+      );
+      assert.equal(coreDownPublic.profile.nick, "resilience_user");
+      assert.equal(coreDownPublic.profile.bio, "Bio preservada no fallback.");
+      assert.equal(coreDownPublic.profile.badgeH, true);
+      assert.equal(coreDownPublic.sectionErrors?.trackingStats, true);
+      assert.equal(coreDownPublic.sectionErrors?.favorites, true);
+
+      const coreDownAccount = await executeGetAccountProfileBundle(
+        brokenConnSql,
+        targetId,
+        realSql,
+        undefined,
+        realProfileSql,
+      );
+      assert.equal(coreDownAccount.profile.nick, "resilience_user");
+      assert.equal(coreDownAccount.profile.bio, "Bio preservada no fallback.");
+      assert.equal(coreDownAccount.profile.badgeH, true);
+      assert.equal(coreDownAccount.sectionErrors?.requests, true);
+      assert.equal(coreDownAccount.sectionErrors?.trackingStats, true);
+      assert.equal(coreDownAccount.sectionErrors?.favorites, true);
+
       await assert.rejects(
         () =>
           executeGetPublicProfileBundle(
-            brokenConnSql,
+            null,
             "resilience_user",
             null,
             realSql,
-            realProfileSql,
+            brokenConnSql,
           ),
         /ECONNREFUSED/,
       );
       await assert.rejects(
         () =>
           executeGetAccountProfileBundle(
-            brokenConnSql,
+            null,
             targetId,
             realSql,
             undefined,
-            realProfileSql,
+            brokenConnSql,
           ),
         /ECONNREFUSED/,
       );
