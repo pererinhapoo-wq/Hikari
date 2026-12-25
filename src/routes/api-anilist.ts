@@ -9,6 +9,8 @@ import {
 import { getServerPublicVisibilityContext } from "@/lib/public-visibility-server";
 
 const ANILIST_GRAPHQL_URL = "https://graphql.anilist.co";
+// Desativação temporária solicitada: altere para true quando o AniList puder ser reativado.
+const ANILIST_EXTERNAL_ENABLED = false;
 const TIMEOUT_MS = 10000; // Timeout de 10 segundos para chamadas externas
 const MAX_CONCURRENT_CALLS = 8; // Limite de concorrência para o AniList
 const MAX_QUEUE_LENGTH = 30; // Limite da fila de espera para evitar acúmulo descontrolado
@@ -834,6 +836,16 @@ export async function handleProxyRequest(
     variables?: Record<string, unknown>;
   } | null,
 ): Promise<Response> {
+  if (!ANILIST_EXTERNAL_ENABLED) {
+    return Response.json(
+      {
+        errors: [{ message: "A integração externa com AniList está temporariamente desativada." }],
+        error: "AniList temporariamente desativado",
+      },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
   if (
     !queryPayload ||
     typeof queryPayload !== "object" ||
