@@ -5,6 +5,8 @@ import {
   getHomeTrendingPayloadWithDeps,
   getHomeTrendingResult,
   getTrendingCommentSignalsFromCache,
+  getTrendingAudienceSignalsWithCache,
+  resolveHomeCalendarSignalsWithCache,
   invalidateHomeTrendingAudienceSignalsCacheAsync,
   invalidateHomeTrendingCacheAsync,
   invalidateHomeTrendingLocalCache,
@@ -1314,6 +1316,38 @@ describe("home-trending Neon COMMENTS isolation & independent 60m Redis cache", 
     );
     const stillHit = await getRedisHomeTrendingCommentSignalsWithFence(mockRedis);
     assert.equal(stillHit.status, "hit");
+  });
+
+  it("não consulta Neon Core quando os sinais de audiência estão sem cache e fallback está desativado", async () => {
+    const redis = new MockTrendingRedis();
+    const result = await getTrendingAudienceSignalsWithCache({
+      redisOverride: redis,
+      allowNeonFallback: false,
+      commentSignalsOverride: {
+        ok: true,
+        status: "miss",
+        signals: [],
+        recentAnimeIds: [],
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.signals, []);
+  });
+
+  it("não consulta Neon Core quando os sinais de calendário estão sem cache e fallback está desativado", async () => {
+    const redis = new MockTrendingRedis();
+    const result = await resolveHomeCalendarSignalsWithCache(
+      Date.UTC(2026, 4, 15, 12, 0, 0),
+      {
+        redisOverride: redis,
+        allowNeonFallback: false,
+      },
+    );
+
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.entries, []);
+    assert.equal(result.byAnimeId.size, 0);
   });
 
   it("8. Não há regressão nos locks ou na proteção contra concorrência", async () => {

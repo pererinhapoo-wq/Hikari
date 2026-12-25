@@ -303,6 +303,13 @@ describe("Multi-DB Registry, COMMENTS Separation, and CORE CU Reduction", () => 
     assert.equal(CORE_DATABASE_SPEC.envVar, "DATABASE_URL");
     assert.equal(SOCIAL_DATABASE_SPEC.envVar, "DATABASE_URL_SOCIAL");
     assert.equal(SOCIAL_DATABASE_SPEC.allowPgliteFallbackInDev, false);
+    assert.deepEqual(SOCIAL_DATABASE_SPEC.requiredTables, [
+      "user_follow",
+      "user_follow_request",
+      "social_outbox_events",
+      "social_ledger_events",
+      "social_checkpoints",
+    ]);
     assert.equal(COMMENTS_DATABASE_SPEC.envVar, "DATABASE_URL_COMMENTS");
     assert.equal(COMMENTS_DATABASE_SPEC.allowPgliteFallbackInDev, false);
 

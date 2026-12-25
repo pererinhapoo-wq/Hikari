@@ -1,0 +1,35 @@
+name: Test catalog cross-request Promise isolation
+
+on:
+  push:
+    branches:
+      - fix/catalog-cross-request-promise
+    paths:
+      - "src/lib/api.ts"
+      - "scripts/test-etapa-4e.mjs"
+      - ".github/workflows/test-catalog-cross-request-promise.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  catalog-promise-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Test cache behavior and request isolation
+        run: npx tsx scripts/test-etapa-4e.mjs
+
+      - name: Build Cloudflare Worker
+        run: npm run build

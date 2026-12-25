@@ -240,8 +240,8 @@ async function queryVisibilityRowsFromSql(sql: Sql): Promise<{
 export interface PublicVisibilityServerOptions {
   redisOverride?: RedisEvalClient | null;
   sourceOverride?: CatalogReadSource;
-  disableNeonFallback?: boolean;
   bypassCache?: boolean;
+  allowNeonFallback?: boolean;
   queryRows?: () => Promise<{
     catalogRows: VisibilityDbCatalogRow[];
     aliasRows: VisibilityDbAliasRow[];
@@ -349,7 +349,7 @@ export async function getServerPublicVisibilityContext(
               catalogRows = tursoRows.catalogRows;
               aliasRows = tursoRows.aliasRows;
             } catch (tursoErr) {
-              if (options?.disableNeonFallback || !isTursoSchemaNotReadyError(tursoErr)) {
+              if (!isTursoSchemaNotReadyError(tursoErr) || options?.allowNeonFallback === false) {
                 throw tursoErr;
               }
               usedTursoSchemaFallback = true;

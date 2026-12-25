@@ -130,7 +130,7 @@ test("validateAdminTargetEnv bloqueia colisão com TODOS os outros bancos do Hik
   assert.deepEqual(ok.comparedGuards, ISOLATED_ADMIN_GUARD_VARS);
 });
 
-test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
+test("migrations/admin/ cria exatamente as 11 tabelas, extensão pg_trgm, trigger anti-ciclo e constraints de forma idempotente", async () => {
   const pg = new PGlite({ extensions: { pg_trgm } });
   await pg.waitReady;
   try {
@@ -151,6 +151,8 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
       "0003_episode_sources.sql",
       "0004_aliases_and_admin_settings.sql",
       "0005_catalog_anime_recent_badges.sql",
+      "0006_admin_reports.sql",
+      "0007_feedback.sql",
     ]);
 
     const applyFirst = await runBootstrapAdminDb({
@@ -171,9 +173,11 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
       "0003_episode_sources.sql",
       "0004_aliases_and_admin_settings.sql",
       "0005_catalog_anime_recent_badges.sql",
+      "0006_admin_reports.sql",
+      "0007_feedback.sql",
     ]);
 
-    // Apenas as 8 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
+    // Apenas as 11 tabelas administrativas + _admin_migrations (sem tabelas de auth/social/calendário)
     const tablesRes = await pg.query(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;`,
     );
@@ -183,7 +187,7 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
       [...ADMIN_REQUIRED_TABLES, ADMIN_MIGRATIONS_TABLE].sort(),
     );
 
-    // Conferir todas as colunas exigidas em cada uma das 8 tabelas
+    // Conferir todas as colunas exigidas nas tabelas administrativas
     for (const [table, expectedCols] of Object.entries(ADMIN_REQUIRED_COLUMNS)) {
       const colRes = await pg.query(
         `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1;`,
@@ -194,6 +198,31 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
         assert.equal(actualCols.has(col), true, `Coluna ausente em ${table}: ${col}`);
       }
     }
+
+    // As tabelas administrativas preservam IDs lógicos sem depender de FKs em outros bancos.
+    await pg.query(
+      `INSERT INTO "profile_report" ("id", "reporterUserId", "reportedUserId", "reason")
+       VALUES ('pr-1', 'user-in-profile-db', 'reported-user-in-profile-db', 'abuse');`,
+    );
+    await pg.query(
+      `INSERT INTO "episode_report" ("id", "animeId", "episodeNumber", "episodeKey", "reason", "reporterKey")
+       VALUES ('er-1', 'anime-in-turso', 2, 'anime-in-turso:2', 'playback', 'anon-key');`,
+    );
+    await pg.query(
+      `INSERT INTO "feedback" ("user_id", "category", "title", "description")
+       VALUES ('user-in-core-db', 'bug', 'Teste', 'Feedback sem FK entre bancos');`,
+    );
+    const isolatedRows = await pg.query(
+      `SELECT
+         (SELECT COUNT(*)::int FROM "profile_report") AS profile_reports,
+         (SELECT COUNT(*)::int FROM "episode_report") AS episode_reports,
+         (SELECT COUNT(*)::int FROM "feedback") AS feedback_count;`,
+    );
+    assert.deepEqual(isolatedRows.rows[0], {
+      profile_reports: 1,
+      episode_reports: 1,
+      feedback_count: 1,
+    });
 
     // Validar FK ON DELETE CASCADE e constraints de catalog_episode
     await pg.query(
@@ -268,6 +297,9 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
     assert.deepEqual(checkAfter.pendingMigrations, []);
     assert.equal(checkAfter.counts.catalog_anime, "1");
     assert.equal(checkAfter.counts.catalog_episode, "1");
+    assert.equal(checkAfter.counts.profile_report, "1");
+    assert.equal(checkAfter.counts.episode_report, "1");
+    assert.equal(checkAfter.counts.feedback, "1");
 
     const applySecond = await runBootstrapAdminDb({
       argv: ["--apply", "--confirm-target=HIKARI_ADMIN_DATABASE_URL"],
@@ -276,6 +308,9 @@ test("migrations/admin/ cria exatamente as 8 tabelas, extensão pg_trgm, trigger
     });
     assert.equal(applySecond.appliedNow.length, 0);
     assert.equal(applySecond.counts.catalog_anime, "1");
+    assert.equal(applySecond.counts.profile_report, "1");
+    assert.equal(applySecond.counts.episode_report, "1");
+    assert.equal(applySecond.counts.feedback, "1");
   } finally {
     await pg.close();
   }

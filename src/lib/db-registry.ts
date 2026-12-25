@@ -68,8 +68,8 @@ export const SOCIAL_DATABASE_SPEC: DatabaseSpec = {
     "user_follow",
     "user_follow_request",
     "social_outbox_events",
-    "social_ledger",
-    "social_ledger_checkpoints",
+    "social_ledger_events",
+    "social_checkpoints",
   ],
   poolMax: 10,
 };
@@ -115,23 +115,39 @@ export const EPISODES_DATABASE_SPEC: DatabaseSpec = {
   poolMax: 2,
 };
 
+export const OPERATIONS_DATABASE_SPEC: DatabaseSpec = {
+  id: "operations",
+  label: "Hikari OPERATIONS",
+  envVar: "DATABASE_URL_OPERATIONS",
+  allowPgliteFallbackInDev: false,
+  migrationsDir: "migrations/operations",
+  migrationsTable: "_operations_migrations",
+  advisoryLockId: "884192038476",
+  requiredTables: ["admin_settings"],
+  poolMax: 2,
+};
+
 const BUILTIN_DATABASE_SPECS: Record<string, DatabaseSpec> = {
   core: CORE_DATABASE_SPEC,
   social: SOCIAL_DATABASE_SPEC,
   comments: COMMENTS_DATABASE_SPEC,
   profile: PROFILE_DATABASE_SPEC,
   episodes: EPISODES_DATABASE_SPEC,
+  operations: OPERATIONS_DATABASE_SPEC,
 };
 
 const BUILTIN_MODULE_DATABASE_MAP: Record<string, DatabaseId> = {
   auth: "core",
   profile: "profile",
+  // notification e user_block possuem FKs para user(id) e transações atômicas com core_social_outbox_events no CORE.
   blocks: "core",
   notifications: "core",
   catalog: "core",
   episodes: "episodes",
   progress: "core",
   admin: "core",
+  // admin_settings não tem FKs; permanece em core até migrations/operations/0001_admin_settings.sql ser aplicada e populada.
+  settings: "core",
   social: "social",
   comments: "comments",
 };

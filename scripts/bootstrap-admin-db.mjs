@@ -149,6 +149,9 @@ export const ADMIN_REQUIRED_TABLES = [
   "anime_alias",
   "admin_settings",
   "catalog_anime_recent_badges",
+  "profile_report",
+  "episode_report",
+  "feedback",
 ];
 
 export const ADMIN_REQUIRED_COLUMNS = {
@@ -251,6 +254,21 @@ export const ADMIN_REQUIRED_COLUMNS = {
   anime_alias: ["anime_id", "alias", "alias_norm"],
   admin_settings: ["key", "value", "createdAt", "updatedAt"],
   catalog_anime_recent_badges: ["key", "value", "createdAt", "updatedAt"],
+  profile_report: [
+    "id", "reporterUserId", "reportedUserId", "reason", "description",
+    "status", "adminNotes", "resolvedBy", "createdAt", "updatedAt",
+  ],
+  episode_report: [
+    "id", "animeId", "internalAnimeId", "animeTitle", "episodeId",
+    "episodeNumber", "hikariPlayerEpisodeId", "episodeKey", "reason",
+    "description", "reporterUserId", "reporterKey", "status", "adminNotes",
+    "resolvedBy", "createdAt", "updatedAt",
+  ],
+  feedback: [
+    "id", "user_id", "category", "title", "description", "anime_name",
+    "episode_number", "reference_link", "page_url", "status", "created_at",
+    "updated_at",
+  ],
 };
 
 export const ADMIN_REQUIRED_INDEXES = [
@@ -285,6 +303,16 @@ export const ADMIN_REQUIRED_INDEXES = [
   "idx_catalog_anime_id_alias_kitsu_dub",
   "idx_catalog_anime_id_alias_identity_attr",
   "anime_alias_norm_idx",
+  "idx_profile_report_reported_user",
+  "idx_profile_report_status",
+  "idx_profile_report_created",
+  "idx_episode_report_status_created",
+  "idx_episode_report_anime_ep",
+  "idx_episode_report_dedup_window",
+  "idx_episode_report_hikari_player_id",
+  "feedback_category_idx",
+  "feedback_status_idx",
+  "feedback_created_at_idx",
 ];
 
 export const ADMIN_REQUIRED_CONSTRAINTS = [

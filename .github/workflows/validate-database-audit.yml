@@ -1,0 +1,42 @@
+name: Validate Read-Only Database Audit
+
+on:
+  pull_request:
+    paths:
+      - "scripts/audit-admin-migration.mjs"
+      - "scripts/audit-databases.test.mjs"
+      - "scripts/audit-turso-split-data.mjs"
+      - "scripts/audit-turso-split-data.test.mjs"
+      - ".github/workflows/audit-admin-migration.yml"
+      - ".github/workflows/validate-database-audit.yml"
+  push:
+    branches:
+      - fix/read-only-database-audit
+    paths:
+      - "scripts/audit-admin-migration.mjs"
+      - "scripts/audit-databases.test.mjs"
+      - ".github/workflows/audit-admin-migration.yml"
+      - ".github/workflows/validate-database-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Test read-only database audit
+        run: node --test scripts/audit-databases.test.mjs scripts/audit-turso-split-data.test.mjs
+
+      - name: Build
+        run: npm run build

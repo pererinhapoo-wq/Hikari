@@ -1,0 +1,50 @@
+name: Provision Turso Split Schemas
+
+on:
+  pull_request:
+    paths:
+      - "scripts/provision-turso-split.ts"
+      - ".github/workflows/provision-turso-split-schemas.yml"
+  workflow_dispatch:
+    inputs:
+      apply_schema:
+        description: "Criar somente as tabelas/índices nos três bancos novos (sem copiar dados)"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Plan or provision isolated schemas
+        env:
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        run: |
+          if [ "${{ inputs.apply_schema }}" = "true" ]; then
+            npx tsx scripts/provision-turso-split.ts --apply --confirm
+          else
+            npx tsx scripts/provision-turso-split.ts --plan
+          fi

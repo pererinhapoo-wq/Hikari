@@ -1,0 +1,45 @@
+name: Validate Admin feedback isolation
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/lib/feedback.functions.ts"
+      - "src/lib/feedback-db-isolation.test.ts"
+      - "src/lib/hikari-admin-db.server.ts"
+      - ".github/workflows/validate-admin-feedback-isolation.yml"
+  push:
+    branches:
+      - admin-db-feedback-isolation
+    paths:
+      - "src/lib/feedback.functions.ts"
+      - "src/lib/feedback-db-isolation.test.ts"
+      - "src/lib/hikari-admin-db.server.ts"
+      - ".github/workflows/validate-admin-feedback-isolation.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  validate-admin-feedback-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run focused feedback isolation tests
+        run: npx tsx --test src/lib/feedback-db-isolation.test.ts
+
+      - name: Build application
+        run: npm run build

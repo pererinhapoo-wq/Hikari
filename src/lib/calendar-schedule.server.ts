@@ -1,11 +1,10 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { getSql, type Sql } from "@/lib/db";
-import { getCore2Sql } from "@/lib/core2-db";
-import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { getCore2Sql, isCore2Configured } from "@/lib/core2-db";
 import {
   type LoadTursoAnimeMetadataFn,
   type TursoAnimeCalendarMetadata,
-  loadCalendarAnimeMetadataFromHikariAdmin,
+  loadCalendarAnimeMetadataFromTurso,
   queryDecoupledCalendarEntriesFromCore2,
   resolveMetadataForEntry,
   searchCalendarAnimeOptionsFromTurso,
@@ -589,7 +588,7 @@ async function resolveSafeScheduleVisibilityContext(
   redisOverride?: RedisEvalClient | null,
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(await getHikariAdminSql(), { redisOverride });
+    return await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -624,6 +623,10 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
   skipLocalCache?: boolean;
 }): Promise<SlimAnime[]> {
   const { todayKey, startTimestamp, endTimestamp } = getTodayRangeSaoPaulo(deps?.now);
+  if (!deps?.sql && !isCore2Configured()) {
+    throw new Error("CORE 2 não configurado para a agenda; Neon legado permanece desativado.");
+  }
+  const redisTodayKey = `core2:${todayKey}`;
   const todayWeekday = getWeekdaySaoPaulo(todayKey);
   const useLocalCache = !deps?.skipLocalCache && !deps?.sql && !deps?.redisGet;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -676,7 +679,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
         return sortedHit;
       }
     } else {
-      const fencedRead = await getRedisCalendarTodayWithFence<SlimAnime[]>(todayKey, {
+      const fencedRead = await getRedisCalendarTodayWithFence<SlimAnime[]>(redisTodayKey, {
         redisOverride: deps?.redisOverride,
       }).catch(() => null);
       if (fencedRead?.status === "hit" && Array.isArray(fencedRead.data)) {
@@ -710,11 +713,11 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    // O calendário pertence ao HIKARI CORE 2. Sem SQL injetado em testes, nunca consultar o CORE legado.
     const useCore2Calendar = !deps?.sql;
-    const sql = useCore2Calendar
-      ? null
-      : (deps?.sql ?? (await getSql()));
+    if (useCore2Calendar && !isCore2Configured()) {
+      throw new Error("CORE 2 não configurado para a agenda; Neon legado permanece desativado.");
+    }
+    const sql = useCore2Calendar ? null : deps?.sql ?? null;
 
   type CombinedTodayRow = DbTodayScheduleRow & {
     entryType: "specific" | "recurring";
@@ -876,7 +879,6 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
         endTimestamp,
         timezone: CALENDAR_TIMEZONE,
         weekdayFilter: todayWeekday,
-        loadMetadata: loadCalendarAnimeMetadataFromHikariAdmin,
       });
       combinedRows = decoupled.map((item) => ({
         entryType: item.entryType,
@@ -1031,7 +1033,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
     if (deps?.redisSet) {
       await deps.redisSet(todayKey, items).catch(() => {});
     } else if (fencedGens) {
-      await setRedisCalendarTodayWithFence(todayKey, items, fencedGens, {
+      await setRedisCalendarTodayWithFence(redisTodayKey, items, fencedGens, {
         redisOverride: deps?.redisOverride,
       }).catch(() => {});
     }
@@ -1077,6 +1079,10 @@ export async function getWeeklyScheduleFromDbAndRedis(
   const effectiveWeekKey = weekKey
     ? `${weekKey}:${startTimestamp}:${endTimestamp}`
     : `${startTimestamp}:${endTimestamp}`;
+  if (!deps?.sql && !isCore2Configured()) {
+    throw new Error("CORE 2 não configurado para a agenda semanal; Neon legado permanece desativado.");
+  }
+  const redisWeekKey = `core2:${effectiveWeekKey}`;
 
   const useLocalCache = !deps?.skipLocalCache && !deps?.sql && !deps?.redisGet;
   const currentVisEpoch = getSharedPublicVisibilityEpoch();
@@ -1130,7 +1136,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
       }
     } else {
       const fencedRead = await getRedisCalendarScheduleWithFence<WeeklyScheduleItem[]>(
-        effectiveWeekKey,
+        redisWeekKey,
         { redisOverride: deps?.redisOverride },
       ).catch(() => null);
       if (fencedRead?.status === "hit" && Array.isArray(fencedRead.data)) {
@@ -1164,11 +1170,11 @@ export async function getWeeklyScheduleFromDbAndRedis(
 
     const epochBeforeDb = localTodayCacheEpoch;
     const dbStart = performance.now();
-    // A agenda semanal compartilha a mesma fonte exclusiva do calendário: HIKARI CORE 2.
     const useCore2CalendarWeekly = !deps?.sql;
-    const sql = useCore2CalendarWeekly
-      ? null
-      : (deps?.sql ?? (await getSql()));
+    if (useCore2CalendarWeekly && !isCore2Configured()) {
+      throw new Error("CORE 2 não configurado para a agenda semanal; Neon legado permanece desativado.");
+    }
+    const sql = useCore2CalendarWeekly ? null : deps?.sql ?? null;
 
   type CombinedWeeklyRow = {
     entryType: "specific" | "recurring";
@@ -1311,7 +1317,6 @@ export async function getWeeklyScheduleFromDbAndRedis(
         startTimestamp,
         endTimestamp,
         timezone: CALENDAR_TIMEZONE,
-        loadMetadata: loadCalendarAnimeMetadataFromHikariAdmin,
       });
       combinedRows = decoupled.map((item) => ({
         entryType: item.entryType,
@@ -1485,7 +1490,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
     if (deps?.redisSet) {
       await deps.redisSet(effectiveWeekKey, combined).catch(() => {});
     } else if (fencedGens) {
-      await setRedisCalendarScheduleWithFence(effectiveWeekKey, combined, fencedGens, {
+      await setRedisCalendarScheduleWithFence(redisWeekKey, combined, fencedGens, {
         redisOverride: deps?.redisOverride,
       }).catch(() => {});
     }

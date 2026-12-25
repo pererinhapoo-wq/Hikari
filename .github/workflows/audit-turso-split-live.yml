@@ -1,0 +1,54 @@
+name: Auditoria Live do Split Turso (Dry-Run)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-live:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependencias
+        run: npm install
+
+      - name: Executar Auditoria Live Dry-Run do Split Turso
+        env:
+          HIKARI_ADMIN_DB_ENABLED: "true"
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        run: |
+          for secret_name in \
+            HIKARI_ADMIN_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
+            TURSO_EPISODES_DATABASE_URL \
+            TURSO_EPISODES_AUTH_TOKEN \
+            TURSO_PUBLIC_READ_DATABASE_URL \
+            TURSO_PUBLIC_READ_AUTH_TOKEN; do
+            if [ -z "${!secret_name}" ]; then
+              echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
+              exit 1
+            fi
+          done
+
+          echo "::notice::Iniciando auditoria live somente leitura (dry-run) do split Turso..."
+          npx tsx scripts/load-turso-split-initial.ts --dry-run

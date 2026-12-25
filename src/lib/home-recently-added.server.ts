@@ -1,5 +1,5 @@
-import type { Sql } from "@/lib/db";
-import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
+import { getSql, type Sql } from "@/lib/db";
+import { getEpisodeSql, isEpisodeDatabaseConfigured } from "@/lib/episode-db";
 import {
   getShowInRecentStateFromEpisodeDb,
   type ShowInRecentAuthoritativeState,
@@ -27,7 +27,12 @@ import {
   type RedisEvalClient,
   type RedisInvalidationResult,
 } from "@/lib/redis";
-import type { CatalogReadSource } from "@/lib/turso-catalog-config";
+import {
+  getConfiguredCatalogReadSource,
+  isTursoSchemaNotReadyError,
+  logTursoSchemaFallbackWarning,
+  type CatalogReadSource,
+} from "@/lib/turso-catalog-config";
 import type { SlimAnime } from "@/lib/types";
 
 export const MAX_HOME_RECENTLY_ADDED_ITEMS = 18;
@@ -264,11 +269,7 @@ async function resolveSafePublicVisibilityContext(
   activeSource: CatalogReadSource = "neon",
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(sqlOverride, {
-      redisOverride,
-      sourceOverride: activeSource,
-      disableNeonFallback: activeSource === "turso",
-    });
+    return await getServerPublicVisibilityContext(sqlOverride, { redisOverride, sourceOverride: activeSource, allowNeonFallback: activeSource !== "turso" });
   } catch (err) {
     if (activeSource === "turso") {
       throw err;
@@ -278,24 +279,36 @@ async function resolveSafePublicVisibilityContext(
 }
 
 async function resolveAuthoritativeShowInRecentState(
-  catalogSqlOverride?: Sql,
+  episodeSqlOverride?: Sql,
 ): Promise<
   | { ok: true; state: ShowInRecentAuthoritativeState }
   | { ok: false; result: HomeRecentlyAddedResult }
 > {
+  if (!episodeSqlOverride && !isEpisodeDatabaseConfigured()) {
+    return {
+      ok: false,
+      result: {
+        status: "error",
+        items: [],
+        total: 0,
+        errorCode: "EPISODE_DB_UNCONFIGURED",
+        error: "HIKARI_EPISODE_DATABASE_URL não está configurada.",
+      },
+    };
+  }
   try {
-    const catalogSql = catalogSqlOverride ?? (await getHikariAdminSql());
-    const state = await getShowInRecentStateFromEpisodeDb(catalogSql);
+    const epSql = episodeSqlOverride ?? (await getEpisodeSql());
+    const state = await getShowInRecentStateFromEpisodeDb(epSql);
     return { ok: true, state };
-  } catch (adminErr: unknown) {
-    const msg = adminErr instanceof Error ? adminErr.message : String(adminErr);
+  } catch (epErr: unknown) {
+    const msg = epErr instanceof Error ? epErr.message : String(epErr);
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "admin_db_error",
+      event: "episode_db_error",
       error: msg,
     });
     console.warn(
-      "[home-recently-added] Falha ao consultar show_in_recent no HIKARI ADMIN:",
+      "[home-recently-added] Falha ao consultar show_in_recent no novo Neon:",
       msg,
     );
     return {
@@ -304,7 +317,7 @@ async function resolveAuthoritativeShowInRecentState(
         status: "error",
         items: [],
         total: 0,
-        errorCode: "ADMIN_DB_RECENT_ERROR",
+        errorCode: "EPISODE_DB_RECENT_ERROR",
         error: msg,
       },
     };
@@ -322,7 +335,7 @@ export async function queryHomeRecentlyAddedFromDb(
     const dbStart = performance.now();
     let authState = preloadedAuthState;
     if (!authState) {
-      const authRes = await resolveAuthoritativeShowInRecentState(sqlOverride ?? episodeSqlOverride);
+      const authRes = await resolveAuthoritativeShowInRecentState(episodeSqlOverride);
       if (!authRes.ok) {
         return authRes.result;
       }
@@ -337,10 +350,10 @@ export async function queryHomeRecentlyAddedFromDb(
       };
     }
 
-    const sql = sqlOverride ?? (await getHikariAdminSql());
+    const sql = sqlOverride ?? (await getSql());
     const visCtx =
       visCtxOverride ??
-      (await resolveSafePublicVisibilityContext(sql, redisOverride, "neon"));
+      (await resolveSafePublicVisibilityContext(sqlOverride, redisOverride));
 
     const sqlFetchLimit = MAX_HOME_RECENTLY_ADDED_ITEMS * 3;
     const dubbedCondition = buildEpisodeDubbedSqlCondition("e", "cs", "a");
@@ -578,7 +591,7 @@ export async function queryHomeRecentlyAddedFromDb(
     const items = applyPublicVisibilityFilter(mapped, visCtx);
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "hikari_admin_query",
+      event: "neon_query",
       count: items.length,
       durationMs: performance.now() - dbStart,
     });
@@ -591,11 +604,11 @@ export async function queryHomeRecentlyAddedFromDb(
   } catch (err: unknown) {
     emitCacheDiagnostic({
       domain: "home_recently_added",
-      event: "hikari_admin_query_error",
+      event: "neon_query_error",
       error: err instanceof Error ? err.message : String(err),
     });
     console.warn(
-      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no HIKARI ADMIN:",
+      "[home-recently-added] Falha segura ao consultar Animes Recém-Adicionados no PostgreSQL:",
       err instanceof Error ? err.message : err,
     );
     return {
@@ -615,11 +628,71 @@ export async function executeGetHomeRecentlyAdded(options?: {
   episodeSqlOverride?: Sql;
   scheduleWrite?: (promise: Promise<unknown>, operation?: string) => void;
 }): Promise<HomeRecentlyAddedResult> {
-  // Passo 1 obrigatório: consultar o estado autoritativo no HIKARI ADMIN
-  // antes de aceitar L1 ou Redis. CORE antigo e Turso não participam desta seção.
-  const catalogSql = options?.sqlOverride ?? (await getHikariAdminSql());
-  const authRes = await resolveAuthoritativeShowInRecentState(catalogSql);
+  const activeSource: CatalogReadSource = options?.sqlOverride
+    ? "neon"
+    : getConfiguredCatalogReadSource();
+
+  // Passo 1 obrigatório: consultar sempre o estado autoritativo no novo Neon
+  // antes de aceitar L1, L2/Redis, CORE antigo ou Turso.
+  const authRes = await resolveAuthoritativeShowInRecentState(
+    options?.episodeSqlOverride,
+  );
   if (!authRes.ok) {
+    if (!options?.bypassCache) {
+      const currentVisEpoch = getSharedPublicVisibilityEpoch();
+      const staleL1 = cachedHomeRecentlyAddedResultBySource.get(activeSource);
+      if (
+        staleL1 &&
+        staleL1.visEpoch === currentVisEpoch &&
+        staleL1.data.status !== "error"
+      ) {
+        emitCacheDiagnostic({
+          domain: "home_recently_added",
+          event: "l1_hit",
+          status:
+            authRes.result.status === "error" && authRes.result.errorCode
+              ? `stale_fallback_${authRes.result.errorCode}`
+              : "stale_fallback_episode_db_error",
+        });
+        return staleL1.data;
+      }
+
+      try {
+        const redisRead = await getRedisHomeRecentlyAddedWithFence(
+          options?.redisOverride,
+          activeSource,
+        );
+        if (redisRead.status === "hit" && redisRead.data) {
+          const visCtx = await resolveSafePublicVisibilityContext(
+            options?.sqlOverride,
+            options?.redisOverride,
+            activeSource,
+          );
+          const filtered = applyPublicVisibilityFilter(redisRead.data.items, visCtx);
+          emitCacheDiagnostic({
+            domain: "home_recently_added",
+            event: "l2_hit",
+            status:
+              authRes.result.status === "error" && authRes.result.errorCode
+                ? `stale_fallback_${authRes.result.errorCode}`
+                : "stale_fallback_episode_db_error",
+          });
+          return filtered.length === redisRead.data.items.length
+            ? {
+                status: redisRead.data.status,
+                items: redisRead.data.items,
+                total: redisRead.data.total,
+              }
+            : {
+                status: filtered.length > 0 ? "success" : "empty",
+                items: filtered,
+                total: filtered.length,
+              };
+        }
+      } catch {
+        // Falha no cache L2 durante indisponibilidade do Episode DB mantém fail-closed abaixo.
+      }
+    }
     return authRes.result;
   }
   const authState = authRes.state;
@@ -631,8 +704,9 @@ export async function executeGetHomeRecentlyAdded(options?: {
     };
   }
 
-  // Recém-Adicionados pertence ao HIKARI ADMIN. Não consultar Turso nem CORE antigo.
-  const activeSource: CatalogReadSource = "neon";
+  if (!options?.sqlOverride && activeSource !== "turso") {
+    return { status: "error", items: [], total: 0, errorCode: "LEGACY_NEON_DISABLED", error: "Recém-adicionados está temporariamente isolado do Neon legado; configure a leitura pelo Turso." };
+  }
 
   if (options?.bypassCache) {
     if (activeSource === "turso") {
@@ -652,6 +726,9 @@ export async function executeGetHomeRecentlyAdded(options?: {
           durationMs: performance.now() - dbStart,
           ...(res.status === "error" && res.error ? { error: res.error } : {}),
         });
+        if (res.status === "error" && res.errorCode === "SCHEMA_NOT_READY") {
+          logTursoSchemaFallbackWarning("home_recently_added", res.error);
+        }
         return res;
       } catch (tursoErr: unknown) {
         emitCacheDiagnostic({
@@ -660,6 +737,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
           durationMs: performance.now() - dbStart,
           error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
         });
+        if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
         throw tursoErr;
       }
     }
@@ -720,7 +798,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       }
     } else {
       const visCtx = await resolveSafePublicVisibilityContext(
-        catalogSql,
+        options.sqlOverride,
         options.redisOverride,
         activeSource,
       );
@@ -769,7 +847,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
         redisRead.data.enabledIdsKey === authState.enabledIdsKey
       ) {
         const visCtx = await resolveSafePublicVisibilityContext(
-          catalogSql,
+          options?.sqlOverride,
           options?.redisOverride,
           activeSource,
         );
@@ -816,7 +894,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
       });
 
       const visCtx = await resolveSafePublicVisibilityContext(
-        catalogSql,
+        options?.sqlOverride,
         options?.redisOverride,
         activeSource,
       );
@@ -840,7 +918,7 @@ export async function executeGetHomeRecentlyAdded(options?: {
             durationMs: performance.now() - dbStart,
             ...(result.status === "error" && result.error ? { error: result.error } : {}),
           });
-
+          if (result.status === "error" && result.errorCode === "SCHEMA_NOT_READY") logTursoSchemaFallbackWarning("home_recently_added", result.error);
         } catch (tursoErr: unknown) {
           emitCacheDiagnostic({
             domain: "home_recently_added",
@@ -848,14 +926,15 @@ export async function executeGetHomeRecentlyAdded(options?: {
             durationMs: performance.now() - dbStart,
             error: tursoErr instanceof Error ? tursoErr.message : String(tursoErr),
           });
+          if (isTursoSchemaNotReadyError(tursoErr)) logTursoSchemaFallbackWarning("home_recently_added", tursoErr);
           throw tursoErr;
         }
       } else {
         result = await queryHomeRecentlyAddedFromDb(
-          catalogSql,
+          options?.sqlOverride,
           visCtx,
           options?.redisOverride,
-          catalogSql,
+          options?.episodeSqlOverride,
           authState,
         );
       }

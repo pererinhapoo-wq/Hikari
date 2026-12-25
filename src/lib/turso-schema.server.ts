@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import type { Client, InArgs, InStatement, ResultSet } from "@libsql/client/web";
 import {
   executeTursoCatalogBatch,
+  executeTursoCatalogPrimaryBatch,
+  executeTursoCatalogPrimaryQuery,
   executeTursoCatalogQuery,
+  executeTursoEpisodesBatch,
+  executeTursoEpisodesQuery,
   type TursoCatalogEnvInput,
 } from "@/lib/turso-catalog";
 import { TursoError } from "@/lib/turso-errors";
@@ -13,9 +17,13 @@ import {
 } from "@/lib/turso-staging.server";
 import {
   TURSO_PUBLIC_CATALOG_TABLES,
+  TURSO_CATALOG_PRIMARY_TABLES,
+  TURSO_EPISODES_TABLES,
   TURSO_CONTROL_TABLES,
   TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_CATALOG_INDEXES,
+  TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES,
+  TURSO_EPISODES_EXPECTED_INDEXES,
   TURSO_EXPECTED_SEARCH_TRIGGERS,
   TURSO_EXPECTED_FTS5_TABLE_SQL,
   TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
@@ -23,6 +31,8 @@ import {
   TURSO_LEGACY_MIN_SCHEMA_VERSION,
   TURSO_FTS5_MIN_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+  LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
+  LATEST_TURSO_EPISODES_SCHEMA_VERSION,
   getConfiguredTursoSearchMode,
   getRequiredTursoSchemaVersion,
   normalizeSqliteObjectSql,
@@ -345,6 +355,8 @@ export interface TursoSchemaClientOptions {
   envOverride?: TursoCatalogEnvInput;
   searchModeOverride?: TursoSearchMode;
   connectionProfile?: TursoConnectionProfile;
+  catalogPrimary?: boolean;
+  episodesSplit?: boolean;
   timeoutMs?: number;
 }
 
@@ -356,6 +368,8 @@ type SchemaInternalQueryOptions = {
   clientOverride?: Client | null;
   envOverride?: TursoCatalogEnvInput;
   connectionProfile: TursoConnectionProfile;
+  catalogPrimary: boolean;
+  episodesSplit: boolean;
   timeoutMs?: number;
 };
 
@@ -366,6 +380,8 @@ function toSchemaQueryOpts(
     clientOverride: options?.clientOverride,
     envOverride: options?.envOverride,
     connectionProfile: resolveTursoConnectionProfile(options?.connectionProfile),
+    catalogPrimary: options?.catalogPrimary === true,
+    episodesSplit: options?.episodesSplit === true,
     timeoutMs: options?.timeoutMs,
   };
 }
@@ -381,6 +397,22 @@ async function runSchemaQuery(
       envOverride: opts.envOverride,
       timeoutMs: opts.timeoutMs,
       connectionProfile: "staging",
+    });
+  }
+
+  if (opts.catalogPrimary) {
+    return executeTursoCatalogPrimaryQuery(sql, args, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
+    });
+  }
+
+  if (opts.episodesSplit) {
+    return executeTursoEpisodesQuery(sql, args, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
     });
   }
 
@@ -401,6 +433,22 @@ async function runSchemaBatch(
       envOverride: opts.envOverride,
       timeoutMs: opts.timeoutMs,
       connectionProfile: "staging",
+    });
+  }
+
+  if (opts.catalogPrimary) {
+    return executeTursoCatalogPrimaryBatch(statements, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
+    });
+  }
+
+  if (opts.episodesSplit) {
+    return executeTursoEpisodesBatch(statements, {
+      clientOverride: opts.clientOverride,
+      envOverride: opts.envOverride,
+      timeoutMs: opts.timeoutMs,
     });
   }
 
@@ -556,46 +604,72 @@ export async function inspectTursoCatalogSchema(
   const indexSet = new Set(existingIndexes);
   const triggerSet = new Set(existingTriggers);
 
+  const isPrimarySplit =
+    queryOpts.catalogPrimary && queryOpts.connectionProfile !== "staging";
+  const isEpisodesSplit =
+    !isPrimarySplit &&
+    queryOpts.episodesSplit &&
+    queryOpts.connectionProfile !== "staging";
+  const expectedPublicTables = isPrimarySplit
+    ? TURSO_CATALOG_PRIMARY_TABLES
+    : isEpisodesSplit
+      ? TURSO_EPISODES_TABLES
+      : TURSO_PUBLIC_CATALOG_TABLES;
+  const expectedIndexesList = isPrimarySplit
+    ? TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES
+    : isEpisodesSplit
+      ? TURSO_EPISODES_EXPECTED_INDEXES
+      : TURSO_EXPECTED_CATALOG_INDEXES;
+  const latestSchemaVersion = isPrimarySplit
+    ? LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION
+    : isEpisodesSplit
+      ? LATEST_TURSO_EPISODES_SCHEMA_VERSION
+      : LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+
   const expectedAll = [
-    ...TURSO_PUBLIC_CATALOG_TABLES,
+    ...expectedPublicTables,
     ...TURSO_CONTROL_TABLES,
   ];
 
   const missingTables = expectedAll.filter((name) => !tableSet.has(name));
 
-  const missingIndexes = TURSO_EXPECTED_CATALOG_INDEXES.filter(
+  const missingIndexes = expectedIndexesList.filter(
     (name) => !indexSet.has(name),
   );
 
-  const missingSearchTables = TURSO_SEARCH_INDEX_TABLES.filter(
-    (name) => !tableSet.has(name),
-  );
+  const missingSearchTables = isEpisodesSplit
+    ? []
+    : TURSO_SEARCH_INDEX_TABLES.filter((name) => !tableSet.has(name));
 
-  const invalidSearchTables = TURSO_SEARCH_INDEX_TABLES.filter((name) => {
-    if (!tableSet.has(name)) return false;
+  const invalidSearchTables = isEpisodesSplit
+    ? []
+    : TURSO_SEARCH_INDEX_TABLES.filter((name) => {
+        if (!tableSet.has(name)) return false;
 
-    const actualSql = existingTableSql.get(name) ?? "";
+        const actualSql = existingTableSql.get(name) ?? "";
 
-    return (
-      normalizeSqliteObjectSql(actualSql) !==
-      NORMALIZED_EXPECTED_FTS5_TABLE_SQL
-    );
-  });
+        return (
+          normalizeSqliteObjectSql(actualSql) !==
+          NORMALIZED_EXPECTED_FTS5_TABLE_SQL
+        );
+      });
 
-  const missingTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter(
-    (name) => !triggerSet.has(name),
-  );
+  const missingTriggers = isEpisodesSplit
+    ? []
+    : TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => !triggerSet.has(name));
 
-  const invalidTriggers = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
-    if (!triggerSet.has(name)) return false;
+  const invalidTriggers = isEpisodesSplit
+    ? []
+    : TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
+        if (!triggerSet.has(name)) return false;
 
-    const actualSql = existingTriggerSql.get(name) ?? "";
+        const actualSql = existingTriggerSql.get(name) ?? "";
 
-    return (
-      normalizeSqliteObjectSql(actualSql) !==
-      NORMALIZED_EXPECTED_TRIGGER_SQL[name]
-    );
-  });
+        return (
+          normalizeSqliteObjectSql(actualSql) !==
+          NORMALIZED_EXPECTED_TRIGGER_SQL[name]
+        );
+      });
 
   let appliedMigrations: Array<{
     version: number;
@@ -629,7 +703,11 @@ export async function inspectTursoCatalogSchema(
 
   const pendingMigrations: TursoPendingMigrationInfo[] =
     TURSO_CATALOG_MIGRATIONS
-      .filter((migration) => !appliedVersionSet.has(migration.version))
+      .filter(
+        (migration) =>
+          migration.version <= latestSchemaVersion &&
+          !appliedVersionSet.has(migration.version),
+      )
       .map((migration) => ({
         version: migration.version,
         name: migration.name,
@@ -649,7 +727,7 @@ export async function inspectTursoCatalogSchema(
     anime_alias: 0,
   } satisfies Record<TursoPublicCatalogTable, number>;
 
-  for (const table of TURSO_PUBLIC_CATALOG_TABLES) {
+  for (const table of expectedPublicTables) {
     if (!tableSet.has(table)) continue;
 
     const countRes = await runSchemaQuery(
@@ -665,17 +743,21 @@ export async function inspectTursoCatalogSchema(
     counts[table] = Number(totalVal ?? 0) || 0;
   }
 
-  const searchMode =
-    options?.searchModeOverride ??
-    getConfiguredTursoSearchMode(options?.envOverride);
+  const searchMode = isEpisodesSplit
+    ? "legacy"
+    : options?.searchModeOverride ??
+      getConfiguredTursoSearchMode(options?.envOverride);
 
-  const expectedVersion = getRequiredTursoSchemaVersion(searchMode);
+  const expectedVersion = isEpisodesSplit
+    ? LATEST_TURSO_EPISODES_SCHEMA_VERSION
+    : getRequiredTursoSchemaVersion(searchMode);
 
   const requiredPendingMigrations = pendingMigrations.filter(
     (migration) => migration.version <= expectedVersion,
   );
 
   const ftsRequiredAndInvalid =
+    !isEpisodesSplit &&
     searchMode === "fts5_hybrid" &&
     (missingSearchTables.length > 0 ||
       invalidSearchTables.length > 0 ||
@@ -695,7 +777,7 @@ export async function inspectTursoCatalogSchema(
     searchMode,
     currentVersion,
     expectedVersion,
-    latestVersion: LATEST_TURSO_CATALOG_SCHEMA_VERSION,
+    latestVersion: latestSchemaVersion,
     appliedMigrations,
     pendingMigrations,
     existingTables,

@@ -290,7 +290,10 @@ class ScopedMockRedis implements RedisEvalClient {
   }
 }
 
-function createMockTursoHomeClient(rows: Array<{ id: string; title: string; tursoShowInRecent: number }>): {
+function createMockTursoHomeClient(
+  rows: Array<{ id: string; title: string; tursoShowInRecent: number }>,
+  options?: { omitShowInRecentColumn?: boolean },
+): {
   client: Client;
   capturedQueries: Array<{ sql: string; args: unknown[] }>;
 } {
@@ -331,7 +334,9 @@ function createMockTursoHomeClient(rows: Array<{ id: string; title: string; turs
       if (sql.includes("PRAGMA table_info")) {
         return {
           rows: [
-            { name: "show_in_recent" },
+            ...(!options?.omitShowInRecentColumn
+              ? [{ name: "show_in_recent" }]
+              : []),
             { name: "country_of_origin" },
             { name: "duplicate_of_id" },
           ],
@@ -868,7 +873,30 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
     assert.equal(mainQuery?.sql.includes("COALESCE(a.\"show_in_recent\""), false);
   });
 
-  it("15. Sync Turso mapeia true->1, false->0 e ausente->0 (nunca 1) e invalidação cobre neon+turso", async () => {
+  it("15. Recém-adicionados não consulta show_in_recent quando o ID vem do banco autoritativo", async () => {
+    const tursoMock = createMockTursoHomeClient(
+      [{ id: "anime-without-column", title: "Anime sem coluna", tursoShowInRecent: 0 }],
+      { omitShowInRecentColumn: true },
+    );
+
+    const res = await getTursoHomeRecentlyAdded({
+      clientOverride: tursoMock.client,
+      visCtx: EMPTY_PUBLIC_VISIBILITY_CONTEXT,
+      allowedAnimeIds: ["anime-without-column"],
+    });
+
+    assert.equal(res.status, "success");
+    assert.deepEqual(res.items.map((a) => a.id), ["anime-without-column"]);
+    assert.equal(res.items[0]?.showInRecent, true);
+    const mainQuery = tursoMock.capturedQueries.find((q) =>
+      q.sql.includes("public_animes AS MATERIALIZED"),
+    );
+    assert.ok(mainQuery);
+    assert.ok(mainQuery.sql.includes('NULL AS "show_in_recent"'));
+    assert.equal(mainQuery.sql.includes('a."show_in_recent"'), false);
+  });
+
+  it("16. Sync Turso mapeia true->1, false->0 e ausente->0 (nunca 1) e invalidação cobre neon+turso", async () => {
     const epMock = createMockEpisodeSql({
       "anime-true": true,
       "anime-false": false,
@@ -898,5 +926,53 @@ describe("Hikari Episode Storage (showInRecent) — integração isolada com moc
         resolveCatalogScopedRedisKey(HOME_RECENTLY_ADDED_REDIS_KEY, "turso"),
       ),
     );
+  });
+
+  it("17. Home usa snapshot já validado em L1/L2 quando Episode DB falha transitoriamente (sem bypassCache) e mantém fail-closed em cache frio", async () => {
+    resetHomeRecentlyAddedTestState();
+    const core = createMockCoreHomeSql([
+      { id: "anime-warm", title: "Anime Warm", coreShowInRecent: true },
+    ]);
+    const okEp = createMockEpisodeSql({ "anime-warm": true });
+    const failingEp = createMockEpisodeSql({}, { shouldThrow: new Error("quota exceeded") });
+    const redis = new ScopedMockRedis();
+
+    // 1) Cache frio + falha no Episode DB -> fail-closed
+    const coldRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(coldRes.status, "error");
+    assert.equal(coldRes.errorCode, "EPISODE_DB_RECENT_ERROR");
+    assert.equal(coldRes.items.length, 0);
+
+    // 2) Popula L1 + L2 com snapshot validado pelo Episode DB
+    const warmRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: okEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(warmRes.status, "success");
+    assert.deepEqual(warmRes.items.map((a) => a.id), ["anime-warm"]);
+
+    // 3) Falha transitória com L1 quente -> retorna snapshot validado em vez de bloquear Home
+    const l1Fallback = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+    });
+    assert.equal(l1Fallback.status, "success");
+    assert.deepEqual(l1Fallback.items.map((a) => a.id), ["anime-warm"]);
+
+    // 4) Falha transitória com bypassCache: true -> mantém fail-closed
+    const bypassRes = await executeGetHomeRecentlyAdded({
+      sqlOverride: core.sql,
+      episodeSqlOverride: failingEp.sql,
+      redisOverride: redis,
+      bypassCache: true,
+    });
+    assert.equal(bypassRes.status, "error");
+    assert.equal(bypassRes.errorCode, "EPISODE_DB_RECENT_ERROR");
   });
 });

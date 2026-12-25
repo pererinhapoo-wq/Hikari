@@ -135,29 +135,41 @@ jobs:
       - name: Validate Required Secrets Presence
         env:
           HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
-          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
-          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL_SYNC: ${{ secrets.UPSTASH_REDIS_REST_URL_SYNC }}
+          UPSTASH_REDIS_REST_TOKEN_SYNC: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_SYNC }}
         shell: bash
         run: |
           missing=0
           if [[ -z "$HIKARI_ADMIN_DATABASE_URL" ]]; then echo "::error::HIKARI_ADMIN_DATABASE_URL secret is missing."; missing=1; fi
-          if [[ -z "$TURSO_CATALOG_DATABASE_URL" ]]; then echo "::error::TURSO_CATALOG_DATABASE_URL secret is missing."; missing=1; fi
-          if [[ -z "$TURSO_CATALOG_AUTH_TOKEN" ]]; then echo "::error::TURSO_CATALOG_AUTH_TOKEN secret is missing."; missing=1; fi
-          if [[ -z "$UPSTASH_REDIS_REST_URL" ]]; then echo "::error::UPSTASH_REDIS_REST_URL secret is missing (required for distributed lock)."; missing=1; fi
-          if [[ -z "$UPSTASH_REDIS_REST_TOKEN" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN secret is missing (required for distributed lock)."; missing=1; fi
+          if [[ -z "$TURSO_CATALOG_PRIMARY_DATABASE_URL" ]]; then echo "::error::TURSO_CATALOG_PRIMARY_DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_CATALOG_PRIMARY_AUTH_TOKEN" ]]; then echo "::error::TURSO_CATALOG_PRIMARY_AUTH_TOKEN secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_EPISODES_DATABASE_URL" ]]; then echo "::error::TURSO_EPISODES_DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_EPISODES_AUTH_TOKEN" ]]; then echo "::error::TURSO_EPISODES_AUTH_TOKEN secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_PUBLIC_READ_DATABASE_URL" ]]; then echo "::error::TURSO_PUBLIC_READ_DATABASE_URL secret is missing."; missing=1; fi
+          if [[ -z "$TURSO_PUBLIC_READ_AUTH_TOKEN" ]]; then echo "::error::TURSO_PUBLIC_READ_AUTH_TOKEN secret is missing."; missing=1; fi
+          if [[ -z "$UPSTASH_REDIS_REST_URL_SYNC" ]]; then echo "::error::UPSTASH_REDIS_REST_URL_SYNC secret is missing (required for distributed lock)."; missing=1; fi
+          if [[ -z "$UPSTASH_REDIS_REST_TOKEN_SYNC" ]]; then echo "::error::UPSTASH_REDIS_REST_TOKEN_SYNC secret is missing (required for distributed lock)."; missing=1; fi
           if [[ $missing -eq 1 ]]; then exit 1; fi
-          echo "::notice::All required secrets present."
+          echo "::notice::All required split Turso and Admin secrets present."
 
       - name: Execute Initial Full Sync & Mandatory Integrity Check
         env:
           HIKARI_ADMIN_DB_ENABLED: 'true'
           HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
-          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_CATALOG_DATABASE_URL }}
-          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_AUTH_TOKEN }}
-          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
-          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+          UPSTASH_REDIS_REST_URL_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_URL_SYNC }}
+          UPSTASH_REDIS_REST_TOKEN_INTERNAL: ${{ secrets.UPSTASH_REDIS_REST_TOKEN_SYNC }}
           TURSO_CATALOG_SYNC_ENABLED: 'true'
           HIKARI_CATALOG_READ_SOURCE: neon
           VITE_AUTH_ENABLED: 'false'

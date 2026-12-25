@@ -1,19 +1,23 @@
 import {
-  getTursoCatalogConfigStatus,
-  pingTursoCatalog,
+  getTursoCatalogPrimaryConfigStatus,
+  getTursoEpisodesConfigStatus,
+  getTursoPublicReadConfigStatus,
+  pingTursoCatalogPrimary,
+  pingTursoEpisodes,
+  pingTursoPublicRead,
 } from "../src/lib/turso-catalog";
 import {
   getConfiguredCatalogReadSource,
   isTursoCatalogSyncEnabled,
+  verifyTursoCatalogPrimaryReadiness,
+  verifyTursoEpisodesReadiness,
+  verifyTursoPublicReadReadiness,
 } from "../src/lib/turso-catalog-config";
-import { compareNeonAndTursoCatalogIntegrity } from "../src/lib/turso-integrity.server";
-import { inspectTursoCatalogSchema } from "../src/lib/turso-schema.server";
+import { runTursoSplitInitialLoad } from "../src/lib/turso-split-initial-load.server";
 import {
   TURSO_SYNC_ENTITY_ORDER,
   getTursoCatalogDiagnostics,
-  getTursoConservativeInitialSyncOptions,
   sanitizeSyncError,
-  syncCatalogNeonToTurso,
   validateUpstashCoordination,
   type TursoSyncEntity,
 } from "../src/lib/turso-sync.server";
@@ -29,7 +33,7 @@ function readIntFlag(args: readonly string[], prefix: string): number | undefine
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined;
 }
 
-function assertSafeEnvForHikariAdminAndTurso(): {
+function assertSafeEnvForHikariAdminAndSplitTurso(): {
   hasHikariAdminDatabaseUrl: boolean;
   readSource: string;
 } {
@@ -51,10 +55,24 @@ function assertSafeEnvForHikariAdminAndTurso(): {
     );
   }
 
-  const tursoStatus = getTursoCatalogConfigStatus();
-  if (!tursoStatus.configured) {
+  const catalogStatus = getTursoCatalogPrimaryConfigStatus();
+  if (!catalogStatus.configured) {
     throw new Error(
-      `Credenciais dedicadas do Turso Catalog ausentes ou inválidas (${tursoStatus.reason}). Defina TURSO_CATALOG_DATABASE_URL e TURSO_CATALOG_AUTH_TOKEN.`,
+      `Credenciais de hikari-catalog ausentes ou inválidas (${catalogStatus.reason}). Defina TURSO_CATALOG_PRIMARY_DATABASE_URL e TURSO_CATALOG_PRIMARY_AUTH_TOKEN.`,
+    );
+  }
+
+  const episodesStatus = getTursoEpisodesConfigStatus();
+  if (!episodesStatus.configured) {
+    throw new Error(
+      `Credenciais de hikari-episodes ausentes ou inválidas (${episodesStatus.reason}). Defina TURSO_EPISODES_DATABASE_URL e TURSO_EPISODES_AUTH_TOKEN.`,
+    );
+  }
+
+  const publicReadStatus = getTursoPublicReadConfigStatus();
+  if (!publicReadStatus.configured) {
+    throw new Error(
+      `Credenciais de hikari-public-read ausentes ou inválidas (${publicReadStatus.reason}). Defina TURSO_PUBLIC_READ_DATABASE_URL e TURSO_PUBLIC_READ_AUTH_TOKEN.`,
     );
   }
 
@@ -63,82 +81,80 @@ function assertSafeEnvForHikariAdminAndTurso(): {
 }
 
 async function runPreflightInspection() {
-  const envCheck = assertSafeEnvForHikariAdminAndTurso();
+  const envCheck = assertSafeEnvForHikariAdminAndSplitTurso();
 
-  const ping = await pingTursoCatalog();
-  if (!ping.ok) {
+  const [pingCatalog, pingEpisodes, pingPublicRead] = await Promise.all([
+    pingTursoCatalogPrimary(),
+    pingTursoEpisodes(),
+    pingTursoPublicRead(),
+  ]);
+
+  if (!pingCatalog.ok) {
     throw new Error(
-      `Falha ao conectar no Turso Catalog (${ping.status}): ${ping.errorMessage ?? "sem detalhes"}`,
+      `Falha ao conectar no Turso hikari-catalog (${pingCatalog.status}): ${pingCatalog.errorMessage ?? "sem detalhes"}`,
+    );
+  }
+  if (!pingEpisodes.ok) {
+    throw new Error(
+      `Falha ao conectar no Turso hikari-episodes (${pingEpisodes.status}): ${pingEpisodes.errorMessage ?? "sem detalhes"}`,
+    );
+  }
+  if (!pingPublicRead.ok) {
+    throw new Error(
+      `Falha ao conectar no Turso hikari-public-read (${pingPublicRead.status}): ${pingPublicRead.errorMessage ?? "sem detalhes"}`,
     );
   }
 
-  const schema = await inspectTursoCatalogSchema();
-  const upstash = await validateUpstashCoordination();
-  const integrity = await compareNeonAndTursoCatalogIntegrity({
-    allowNeonRead: true,
-    batchSize: 200,
-    sampleLimit: 50,
-  });
+  const [catReadiness, epReadiness, pubReadiness, schemaLoad, upstash] =
+    await Promise.all([
+      verifyTursoCatalogPrimaryReadiness({ bypassCache: true }),
+      verifyTursoEpisodesReadiness({ bypassCache: true }),
+      verifyTursoPublicReadReadiness({ bypassCache: true }),
+      runTursoSplitInitialLoad({ mode: "dry_run" }),
+      validateUpstashCoordination(),
+    ]);
 
-  const blockers: string[] = [];
-  const warnings: string[] = [...integrity.warnings];
+  const blockers: string[] = [...schemaLoad.validation.blockers];
+  const warnings: string[] = [...schemaLoad.validation.warnings];
 
-  if (!schema.schemaValid) {
+  if (!catReadiness.ready) {
     blockers.push(
-      `Schema Turso Catalog inválido (versão=${schema.currentVersion}/${schema.expectedVersion}, tabelas ausentes=${schema.missingTables.length}, índices ausentes=${schema.missingIndexes.length}).`,
+      `Schema hikari-catalog inválido (missingTables=${catReadiness.missingTables.length}, missingIndexes=${catReadiness.missingIndexes.length}).`,
+    );
+  }
+  if (!epReadiness.ready) {
+    blockers.push(
+      `Schema hikari-episodes inválido (missingTables=${epReadiness.missingTables.length}, missingIndexes=${epReadiness.missingIndexes.length}).`,
+    );
+  }
+  if (!pubReadiness.ready) {
+    blockers.push(
+      `Schema hikari-public-read inválido (missingTables=${pubReadiness.missingTables.length}, missingIndexes=${pubReadiness.missingIndexes.length}).`,
+    );
+  }
+  if (!schemaLoad.ok && blockers.length === 0) {
+    blockers.push(
+      `Validação de carga inicial split detectou falhas estruturais.`,
     );
   }
 
-  if (integrity.orphans.totalNeonOrphans > 0) {
-    blockers.push(
-      `Detectados ${integrity.orphans.totalNeonOrphans} registro(s) órfão(s) no Neon CORE (necessário corrigir/auditar antes de sincronizar devido às chaves estrangeiras).`,
-    );
-  }
-
-  for (const entity of TURSO_SYNC_ENTITY_ORDER) {
-    const rep = integrity.entities[entity];
-    if (rep.neonDuplicateKeys.length > 0) {
-      blockers.push(
-        `[${entity}] ${rep.neonDuplicateKeys.length} chave(s) primária(s) duplicada(s) no Neon CORE.`,
-      );
-    }
-    if (rep.tursoDuplicateKeys.length > 0) {
-      blockers.push(
-        `[${entity}] ${rep.tursoDuplicateKeys.length} chave(s) primária(s) duplicada(s) no Turso Catalog.`,
-      );
-    }
-  }
-
-  if (integrity.externalIds.neonDuplicates.anilistId.length > 0) {
-    blockers.push(
-      `Duplicidade de anilistId no Neon CORE (${integrity.externalIds.neonDuplicates.anilistId.length} amostra(s)) colidiria com índice UNIQUE no Turso.`,
-    );
-  }
-  if (integrity.externalIds.neonDuplicates.malId.length > 0) {
-    blockers.push(
-      `Duplicidade de malId no Neon CORE (${integrity.externalIds.neonDuplicates.malId.length} amostra(s)) colidiria com índice UNIQUE no Turso.`,
-    );
-  }
-  if (integrity.externalIds.neonDuplicates.kitsuId.length > 0) {
-    blockers.push(
-      `Duplicidade de kitsuId no Neon CORE (${integrity.externalIds.neonDuplicates.kitsuId.length} amostra(s)) colidiria com índice UNIQUE no Turso.`,
-    );
-  }
+  const totalOrphans = Object.values(schemaLoad.validation.orphans).reduce(
+    (a, b) => a + b,
+    0,
+  );
 
   const entitySummary = Object.fromEntries(
     TURSO_SYNC_ENTITY_ORDER.map((entity) => {
-      const rep = integrity.entities[entity];
+      const rep = schemaLoad.entities[entity];
       return [
         entity,
         {
-          neonTotalCount: rep.neonTotalCount,
-          neonSyncEligibleCount: rep.neonSyncEligibleCount,
-          tursoCurrentCount: rep.tursoCount,
-          predictedToInsert: rep.missingCount,
-          predictedExtraInTurso: rep.extraCount,
-          predictedMismatched: rep.mismatchedRowCount,
-          omittedUnpublishedOrIneligible:
-            rep.neonTotalCount - rep.neonSyncEligibleCount,
+          neonTotalCount: rep?.sourceTotalCount ?? 0,
+          neonSyncEligibleCount: rep?.sourceEligibleCount ?? 0,
+          tursoCount: rep?.countBefore ?? 0,
+          predictedToInsert: rep?.toInsertCount ?? 0,
+          predictedExtraInTurso: rep?.extraInTargetCount ?? 0,
+          predictedDivergent: rep?.divergentCount ?? 0,
         },
       ];
     }),
@@ -146,34 +162,34 @@ async function runPreflightInspection() {
 
   return {
     envCheck,
-    ping,
-    schema: {
-      schemaValid: schema.schemaValid,
-      currentVersion: schema.currentVersion,
-      expectedVersion: schema.expectedVersion,
-      existingTablesCount: schema.existingTables.length,
-      existingIndexesCount: schema.existingIndexes.length,
-      missingTables: schema.missingTables,
-      missingIndexes: schema.missingIndexes,
+    pings: {
+      catalog: pingCatalog,
+      episodes: pingEpisodes,
+      publicRead: pingPublicRead,
+    },
+    readiness: {
+      catalog: { ready: catReadiness.ready, version: catReadiness.schemaVersion },
+      episodes: { ready: epReadiness.ready, version: epReadiness.schemaVersion },
+      publicRead: { ready: pubReadiness.ready, version: pubReadiness.schemaVersion },
+    },
+    initialLoadDryRun: {
+      ok: schemaLoad.ok,
+      validation: schemaLoad.validation,
+      entities: schemaLoad.entities,
+      publicRead: schemaLoad.publicRead,
     },
     upstashCoordination: {
       configured: upstash.configured,
       ok: upstash.ok,
       limitations: upstash.limitations,
     },
-    visibility: integrity.visibility,
-    externalIdsNeon: {
-      counts: integrity.externalIds.neonCounts,
-      duplicates: integrity.externalIds.neonDuplicates,
-    },
-    orphansNeon: {
-      total: integrity.orphans.totalNeonOrphans,
-      details: integrity.orphans.neon,
+    orphansSplit: {
+      total: totalOrphans,
+      details: schemaLoad.validation.orphans,
     },
     entitySummary,
     blockers,
     warnings,
-    integrity,
   };
 }
 
@@ -189,20 +205,23 @@ async function runDryRun(): Promise<void> {
   }
 
   console.log(
-    "[turso-sync:dry-run]",
+    "[turso-split-sync:dry-run]",
     JSON.stringify(
       {
         mode: "dry-run",
         sourceOrigin: "HIKARI_ADMIN_DATABASE_URL",
-        destinationTarget: "TURSO_CATALOG_DATABASE_URL + TURSO_CATALOG_AUTH_TOKEN",
+        destinations: {
+          catalog: "TURSO_CATALOG_PRIMARY_DATABASE_URL",
+          episodes: "TURSO_EPISODES_DATABASE_URL",
+          publicRead: "TURSO_PUBLIC_READ_DATABASE_URL",
+        },
         readSource: preflight.envCheck.readSource,
         syncFlagEnabled: isTursoCatalogSyncEnabled(),
-        schema: preflight.schema,
+        readiness: preflight.readiness,
+        initialLoadDryRun: preflight.initialLoadDryRun,
         upstashCoordination: preflight.upstashCoordination,
         entities: preflight.entitySummary,
-        visibility: preflight.visibility,
-        externalIdsNeon: preflight.externalIdsNeon,
-        orphansNeon: preflight.orphansNeon,
+        orphansSplit: preflight.orphansSplit,
         blockers: preflight.blockers,
         warnings: preflight.warnings,
         readyForExecution,
@@ -220,7 +239,7 @@ async function runDryRun(): Promise<void> {
 async function runExecute(args: readonly string[], confirmed: boolean): Promise<void> {
   if (!confirmed) {
     console.error(
-      "[turso-sync:execute] Modo de execução exige --confirm explícito. Execute --dry-run primeiro para inspecionar as quantidades.",
+      "[turso-split-sync:execute] Modo de execução exige --confirm explícito. Execute --dry-run primeiro para inspecionar as quantidades.",
     );
     process.exitCode = 1;
     return;
@@ -228,7 +247,7 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
 
   if (!isTursoCatalogSyncEnabled()) {
     console.error(
-      "[turso-sync:execute] TURSO_CATALOG_SYNC_ENABLED=true é obrigatório durante a execução controlada.",
+      "[turso-split-sync:execute] TURSO_CATALOG_SYNC_ENABLED=true é obrigatório durante a execução controlada.",
     );
     process.exitCode = 1;
     return;
@@ -238,11 +257,10 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
 
   if (preflight.blockers.length > 0) {
     console.error(
-      "[turso-sync:execute] Divergências/bloqueios detectados no pré-voo; sincronização abortada antes de gravar no Turso:",
+      "[turso-split-sync:execute] Bloqueios detectados no pré-voo; sincronização abortada:",
       JSON.stringify({
         blockers: preflight.blockers,
-        orphansNeon: preflight.orphansNeon,
-        externalIdsNeon: preflight.externalIdsNeon,
+        orphansSplit: preflight.orphansSplit,
       }),
     );
     process.exitCode = 1;
@@ -251,151 +269,80 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
 
   if (!preflight.upstashCoordination.ok) {
     console.error(
-      "[turso-sync:execute] Coordenação distribuída no Upstash Redis indisponível:",
+      "[turso-split-sync:execute] Coordenação distribuída no Upstash Redis indisponível:",
       JSON.stringify(preflight.upstashCoordination),
     );
     process.exitCode = 1;
     return;
   }
 
-  const batchSize = readIntFlag(args, "--batch-size=") ?? 50;
-  const maxBatchesPerPass = readIntFlag(args, "--max-batches=") ?? 100;
-  const maxDurationMsPerPass = readIntFlag(args, "--max-duration-ms=") ?? 45_000;
-  const reconcileMaxBatchesPerEntity =
-    readIntFlag(args, "--reconcile-max-batches=") ?? 25;
-  const maxPasses = readIntFlag(args, "--max-passes=") ?? 200;
-  const resetCursor = hasFlag(args, "--reset-cursor");
+  console.log(
+    "[turso-split-sync:execute] Iniciando carga inicial idempotente e atualização de projeções públicas (hikari-catalog + hikari-episodes + hikari-public-read)...",
+  );
 
-  const totals = {
-    passes: 0,
-    batchesProcessed: 0,
-    reconcileBatchesProcessed: 0,
-    inserted: 0,
-    updated: 0,
-    deleted: 0,
-    skipped: 0,
-    failed: 0,
-    transientRetries: 0,
-    lockRenewals: 0,
-  };
+  const initialLoadResult = await runTursoSplitInitialLoad({
+    mode: "execute",
+    includeUnpublishedEpisodes: false,
+    includePublicRead: true,
+    reconcilePublicRead: true,
+    updateDivergent: true,
+  });
 
-  let hasMorePending = true;
-
-  for (let pass = 1; pass <= maxPasses; pass++) {
-    const opts = getTursoConservativeInitialSyncOptions({
-      batchSize,
-      maxBatches: maxBatchesPerPass,
-      maxDurationMs: maxDurationMsPerPass,
-      reconcileMaxBatchesPerEntity,
-      resetCursor: pass === 1 ? resetCursor : false,
-      reconcileUpdates: true,
-      reconcileDeletes: true,
-    });
-
-    const result = await syncCatalogNeonToTurso(opts);
-    totals.passes += 1;
-    totals.batchesProcessed += result.batchesProcessed;
-    totals.reconcileBatchesProcessed += result.reconcileBatchesProcessed ?? 0;
-    totals.inserted += result.inserted;
-    totals.updated += result.updated;
-    totals.deleted += result.deleted;
-    totals.skipped += result.skipped;
-    totals.failed += result.failed;
-    totals.transientRetries += result.transientRetries ?? 0;
-    totals.lockRenewals += result.lockRenewals;
-
-    const passSummary = {
-      pass,
-      ok: result.ok,
-      blocked: result.blocked,
-      reason: result.reason,
-      hasMorePending: result.hasMorePending,
-      nextResumeEntity: result.nextResumeEntity,
-      batchesProcessed: result.batchesProcessed,
-      inserted: result.inserted,
-      updated: result.updated,
-      deleted: result.deleted,
-      skipped: result.skipped,
-      failed: result.failed,
-      errors: result.errors,
-    };
-
-    console.log("[turso-sync:pass]", JSON.stringify(passSummary));
-
-    if (result.blocked || !result.ok || result.failed > 0) {
-      console.error(
-        "[turso-sync:execute] Passagem interrompida por erro ou bloqueio.",
-      );
-      process.exitCode = 1;
-      return;
-    }
-
-    hasMorePending = Boolean(result.hasMorePending);
-    if (!hasMorePending) {
-      break;
-    }
-
-    const pauseMs = result.pauseRecommendedMs ?? 1500;
-    await new Promise((resolve) => setTimeout(resolve, pauseMs));
-  }
-
-  if (hasMorePending) {
+  if (!initialLoadResult.ok) {
     console.error(
-      `[turso-sync:execute] Limite de ${maxPasses} passagens atingido com pendências restantes.`,
+      "[turso-split-sync:execute] Falha na carga inicial dos três bancos Turso split:",
+      JSON.stringify(initialLoadResult.errors),
     );
     process.exitCode = 1;
     return;
   }
 
   const diagnostics = await getTursoCatalogDiagnostics();
-  const postIntegrity = await compareNeonAndTursoCatalogIntegrity({
-    allowNeonRead: true,
-    batchSize: 200,
-    sampleLimit: 50,
-  });
 
   const entityComparison = Object.fromEntries(
     TURSO_SYNC_ENTITY_ORDER.map((entity: TursoSyncEntity) => {
-      const rep = postIntegrity.entities[entity];
+      const rep = initialLoadResult.entities[entity];
+      const countMatch = (rep?.countAfter ?? 0) >= (rep?.sourceEligibleCount ?? 0);
       return [
         entity,
         {
-          ok: rep.ok,
-          neonTotalCount: rep.neonTotalCount,
-          neonSyncEligibleCount: rep.neonSyncEligibleCount,
-          tursoCount: rep.tursoCount,
-          countMatch: rep.countMatch,
-          hashMatch: rep.hashMatch,
-          missingCount: rep.missingCount,
-          extraCount: rep.extraCount,
-          mismatchedRowCount: rep.mismatchedRowCount,
-          errors: rep.errors,
-          warnings: rep.warnings,
+          ok: rep ? rep.divergentCount === 0 && rep.extraInTargetCount === 0 : false,
+          neonTotalCount: rep?.sourceTotalCount ?? 0,
+          neonSyncEligibleCount: rep?.sourceEligibleCount ?? 0,
+          tursoCount: rep?.countAfter ?? 0,
+          countMatch,
+          insertedCount: rep?.insertedCount ?? 0,
+          updatedCount: rep?.updatedCount ?? 0,
+          unchangedCount: rep?.unchangedCount ?? 0,
+          divergentCount: rep?.divergentCount ?? 0,
+          extraInTargetCount: rep?.extraInTargetCount ?? 0,
         },
       ];
     }),
   );
 
+  const totalSplitOrphans = Object.values(
+    initialLoadResult.validation.orphans,
+  ).reduce((a, b) => a + b, 0);
+
   console.log(
-    "[turso-sync:final-report]",
+    "[turso-split-sync:final-report]",
     JSON.stringify(
       {
         mode: "execute",
         readSourceAfterSync: getConfiguredCatalogReadSource(),
-        totals,
+        initialLoad: initialLoadResult,
         tursoCounts: diagnostics.tursoCounts,
-        syncStates: diagnostics.syncStates,
         integrity: {
-          ok: postIntegrity.ok,
+          ok: initialLoadResult.ok,
           entities: entityComparison,
           orphans: {
-            totalNeonOrphans: postIntegrity.orphans.totalNeonOrphans,
-            totalTursoOrphans: postIntegrity.orphans.totalTursoOrphans,
+            totalSplitOrphans,
+            details: initialLoadResult.validation.orphans,
           },
-          visibility: postIntegrity.visibility,
-          externalIds: postIntegrity.externalIds,
-          criticalIssues: postIntegrity.criticalIssues,
-          warnings: postIntegrity.warnings,
+          publicRead: initialLoadResult.publicRead,
+          criticalIssues: initialLoadResult.errors,
+          warnings: initialLoadResult.validation.warnings,
         },
       },
       null,
@@ -403,7 +350,7 @@ async function runExecute(args: readonly string[], confirmed: boolean): Promise<
     ),
   );
 
-  if (!postIntegrity.ok) {
+  if (!initialLoadResult.ok) {
     process.exitCode = 1;
   }
 }
@@ -422,6 +369,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("[turso-sync] erro inesperado:", sanitizeSyncError(err));
+  console.error("[turso-split-sync] erro inesperado:", sanitizeSyncError(err));
   process.exit(1);
 });
