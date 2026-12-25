@@ -15,6 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Bloqueio operacional — Neon CORE antigo desativado
+        shell: bash
+        run: |
+          echo "::error::BLOQUEADO: O Neon CORE antigo foi desativado. A limpeza de progresso não pode ser executada até a migração para o banco independente."
+          exit 1
+
       - name: Executar limpeza de progresso antigo
         env:
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
