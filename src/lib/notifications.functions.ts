@@ -145,7 +145,6 @@ import { FALLBACK_ANIMES } from "@/lib/fallback-catalog";
 import { resolveCatalogMetadataMap } from "@/lib/anime-identity";
 import { displayTitle } from "@/lib/types";
 
-const ANILIST_ENDPOINT = "https://graphql.anilist.co";
 const ANIME_META_TTL_MS = 1000 * 60 * 30;
 
 type CachedAnimeMeta = {
@@ -315,13 +314,45 @@ export async function resolveAnimeMetadataMap(
   if (numericToFetch.length > 0) {
     try {
       const uniqueNumeric = Array.from(new Set(numericToFetch)).slice(0, 50);
-      const response = await fetch(ANILIST_ENDPOINT, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
+      const { handleProxyRequest } = await import("@/routes/api-anilist");
+      const response = await handleProxyRequest(
+        new Request("https://hikari.internal/api-anilist", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            query: `
+            query ($ids: [Int]) {
+              Page(perPage: 50) {
+                media(id_in: $ids, type: ANIME) {
+                  id
+                  format
+                  title {
+                    english
+                    romaji
+                    native
+                  }
+                  coverImage {
+                    extraLarge
+                    large
+                  }
+                  relations {
+                    edges {
+                      relationType(version: 2)
+                      node {
+                        id
+                        type
+                        format
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          `,
+            variables: { ids: uniqueNumeric },
+          }),
+        }),
+        {
           query: `
             query ($ids: [Int]) {
               Page(perPage: 50) {
@@ -352,9 +383,8 @@ export async function resolveAnimeMetadataMap(
             }
           `,
           variables: { ids: uniqueNumeric },
-        }),
-        signal: AbortSignal.timeout(2500),
-      });
+        },
+      );
 
       if (response.ok) {
         const json = (await response.json()) as {
