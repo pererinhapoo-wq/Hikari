@@ -1021,7 +1021,7 @@ describe("home-hero Calendar + Em Alta composition, daily rollover, rotation & c
     assert.deepEqual(items.map((i) => i.id), ["300001"]);
 
     const apiSource = readFileSync(resolve(process.cwd(), "src/lib/api.ts"), "utf8");
-    assert.match(apiSource, /getHomeHeroItems\(Date\.now\(\),\s*\{\s*trendingItems\s*\}\)/);
+    assert.match(apiSource, /getHomeHeroItems\(Date\.now\(\),\s*\{\s*trendingItems,\s*calendarItems\s*\}\)/);
   });
 
   describe("12. environment isolation (preview vs production) and Redis v4/v2 & v3 preservation", () => {

@@ -610,16 +610,19 @@ export function scoreAndDeduplicateHeroCandidates(
 
     // Prefere a imagem Kitsu do mesmo registro aberto pelos cards e detalhes.
     // A capa armazenada no catálogo pode estar antiga ou vir de outra fonte.
+    const hasKitsuMatch = matchedCalendar !== null || matchedTrending !== null;
     const cleanCover = isValidHeroImageUrl(calendarCover)
       ? calendarCover
       : isValidHeroImageUrl(trendingCover)
         ? trendingCover
-        : rowCover;
-    const cleanBanner = isValidHeroImageUrl(rowBanner)
-      ? rowBanner
+        : hasKitsuMatch
+          ? ""
+          : rowCover;
+    const cleanBanner = isValidHeroImageUrl(calendarBanner)
+      ? calendarBanner
       : isValidHeroImageUrl(trendingBanner)
         ? trendingBanner
-        : calendarBanner;
+        : rowBanner;
     if (!isValidHeroImageUrl(cleanBanner) && !isValidHeroImageUrl(cleanCover)) {
       continue;
     }
@@ -2307,7 +2310,35 @@ export async function getHomeHeroItemsWithDeps(
         }
       : deps;
   const pool = await getHomeHeroPoolWithDeps(effectiveDeps, nowMs, options);
-  return selectHeroSlidesForWindow(pool, nowMs, MAX_HERO_SLIDES);
+  const selected = selectHeroSlidesForWindow(pool, nowMs, MAX_HERO_SLIDES);
+
+  // Atualiza imagens mesmo quando o pool veio do Redis, usando a imagem Kitsu
+  // do mesmo ID que será aberto no detalhe. Evita servir capas antigas do cache.
+  const calendarByKey = new Map<string, SlimAnime>();
+  for (const item of options?.calendarItems ?? []) {
+    for (const key of collectMatchKeysFromIds(item)) {
+      if (!calendarByKey.has(key)) calendarByKey.set(key, item);
+    }
+  }
+  const trendingByKey = new Map<string, SlimAnime>();
+  for (const item of options?.trendingItems ?? []) {
+    for (const key of collectMatchKeysFromIds(item)) {
+      if (!trendingByKey.has(key)) trendingByKey.set(key, item);
+    }
+  }
+
+  return selected.map((anime) => {
+    const keys = collectMatchKeysFromIds(anime);
+    const matched =
+      keys.map((key) => calendarByKey.get(key)).find(Boolean) ??
+      keys.map((key) => trendingByKey.get(key)).find(Boolean);
+    if (!matched) return anime;
+    return {
+      ...anime,
+      cover: matched.cover || "",
+      banner: matched.banner || anime.banner,
+    };
+  });
 }
 
 export async function getHomeHeroItems(
