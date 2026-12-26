@@ -4256,8 +4256,8 @@ export async function fetchCachedAnimeCreditsWithDeps(
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
 
-  const cacheKey = `credits:v2:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
-  const redisScopeKey = `v2:${buildCreditsRedisScopeKey(input)}`;
+  const cacheKey = `credits:v1:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
+  const redisScopeKey = buildCreditsRedisScopeKey(input);
   const fenceAliasIds = collectCatalogInvalidationTargetIds(input.animeId, {
     anilistId: input.anilistId,
     malId: input.malId,
