@@ -68,14 +68,10 @@ export type AiringScheduleItem = {
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
   .validator((d: { start: number; end: number; weekKey?: string }) => d)
   .handler(async ({ data }): Promise<AiringScheduleItem[]> => {
-    const { getWeeklyScheduleFromDbAndRedis } = await import(
-      "@/lib/calendar-schedule.server"
+    const { fetchWeeklyScheduleFromKitsu } = await import(
+      "@/lib/kitsu-calendar.server"
     );
-    return getWeeklyScheduleFromDbAndRedis({
-      startTimestamp: data.start,
-      endTimestamp: data.end,
-      weekKey: data.weekKey,
-    });
+    return fetchWeeklyScheduleFromKitsu(data.start, data.end);
   });
 
 /* =========================================================
@@ -166,7 +162,7 @@ export const Route = createFileRoute("/calendar")({
   head: () => {
     const title = "Calendário de lançamentos da semana — HIKARI";
     const description =
-      "Confira os dias e horários de transmissão dos novos episódios de animes da semana no calendário oficial do HIKARI.";
+      "Confira os dias e as datas de exibição dos novos episódios de animes da semana no calendário do HIKARI.";
     const url = buildCleanCanonical("/calendar");
     const image = DEFAULT_OG_IMAGE;
 
