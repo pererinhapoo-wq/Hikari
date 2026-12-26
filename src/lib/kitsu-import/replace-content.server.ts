@@ -209,6 +209,8 @@ export interface ReplaceContentOptions {
   incomingBundles?: MappedAnimeBundle[];
   /** Manifesto obrigatório de backup validado dos quatro bancos para dryRun=false. */
   backupManifest?: FourDbBackupManifest | null;
+  /** true somente após o CLI recalcular os hashes dos dumps e evidências de restauração. */
+  backupFilesVerified?: boolean;
   /** Hook opcional antes de reconciliar uma tabela dentro da transação. */
   onBeforeDeleteTable?: (
     db: ManagedTursoDbName,
@@ -1635,8 +1637,11 @@ export async function replaceFourDbContent(
         'Limpeza real bloqueada: exige dryRun=false, confirm=true e targetConfirm="FOUR_DBS".',
       );
     }
-    if (!backupValidation.valid) {
-      throw new BackupRequiredError(backupValidation.errors);
+    if (!backupValidation.valid || options.backupFilesVerified !== true) {
+      throw new BackupRequiredError([
+        ...backupValidation.errors,
+        ...(options.backupFilesVerified === true ? [] : ["arquivos de backup/evidência não verificados pelo CLI"]),
+      ]);
     }
   }
 
