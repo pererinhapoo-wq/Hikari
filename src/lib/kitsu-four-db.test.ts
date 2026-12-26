@@ -5,8 +5,11 @@ import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
 import {
   DryRunMutationBlockedError,
   assertMutationAllowed,
+  createReadOnlyClientProxy,
+  isExplicitlyAllowedReadOnlySql,
   runKitsuFourDbImport,
 } from "@/lib/kitsu-import/importer.server";
+import { resolveLocalEntityWorksFirst } from "@/lib/entity-works";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import {
   parseAndValidateTargetDbs,
@@ -706,8 +709,14 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   });
   assert.equal(resumedRun.animesSkippedFromCheckpoint, 1);
   assert.equal(resumedRun.animesProcessed, 1);
+  assert.equal(resumedRun.publicReadReconciled, true);
+  assert.equal(resumedRun.publicReadConsistent, true);
 
-  // Verify Public Read dry-run plan detects updatedAt drift from resumedRun (no rebuild)
+  // Verify Public Read dry-run plan detects manual drift before reconciling
+  await catalog.execute({
+    sql: `UPDATE "catalog_anime" SET "updatedAt" = '2099-01-01T00:00:00.000Z' WHERE "id" = 'kitsu-2'`,
+    args: [],
+  });
   const prPlanBefore = await planPublicReadReconcile({
     catalogClientOverride: catalog,
     episodesClientOverride: episodes,
@@ -1131,4 +1140,408 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
     publicRead.close(),
     badDb.close(),
   ]);
+});
+
+test("Correction 1: cleanup protects episodes with exclusively audio, opening_start/end, badges, or hikari_player_episode_id", async () => {
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+
+  // Add hikari_player_episode_id to test full-schema dynamic detection too
+  await episodes.execute(
+    `ALTER TABLE "catalog_episode" ADD COLUMN "hikari_player_episode_id" TEXT`,
+  );
+
+  const inserts = [
+    // Empty episode (MUST be deleted)
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title") VALUES ('ep-empty', 'kitsu-1', 1, 1, 'Empty')`,
+    // Exclusively audio
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "audio") VALUES ('ep-audio', 'kitsu-1', 1, 2, 'Audio only', 'dub')`,
+    // Exclusively opening_start_seconds
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "opening_start_seconds") VALUES ('ep-op-start', 'kitsu-1', 1, 3, 'OpStart only', 88)`,
+    // Exclusively opening_end_seconds
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "opening_end_seconds") VALUES ('ep-op-end', 'kitsu-1', 1, 4, 'OpEnd only', 178)`,
+    // Exclusively badge_lancamento
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "badge_lancamento") VALUES ('ep-badge-l', 'kitsu-1', 1, 5, 'Badge L', 1)`,
+    // Exclusively badge_novo
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "badge_novo") VALUES ('ep-badge-n', 'kitsu-1', 1, 6, 'Badge N', 1)`,
+    // Exclusively badge_final
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "badge_final") VALUES ('ep-badge-f', 'kitsu-1', 1, 7, 'Badge F', 1)`,
+    // Exclusively hikari_player_episode_id
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "hikari_player_episode_id") VALUES ('ep-player-id', 'kitsu-1', 1, 8, 'Player ID only', 'hp-999')`,
+  ];
+  for (const sql of inserts) await episodes.execute(sql);
+
+  const dry = await replaceFourDbContent(
+    { catalog, entities, episodes, publicRead },
+    { only: ["hikari-episodes"], preservePlaybackSources: true },
+  );
+  const dryEpTable = dry.tables.find((t) => t.table === "catalog_episode");
+  assert.equal(dryEpTable?.rowsBefore, 8);
+  assert.equal(dryEpTable?.rowsPreserved, 7);
+
+  await replaceFourDbContent(
+    { catalog, entities, episodes, publicRead },
+    {
+      dryRun: false,
+      confirm: true,
+      targetConfirm: "FOUR_DBS",
+      only: ["hikari-episodes"],
+      preservePlaybackSources: true,
+    },
+  );
+
+  const remaining = await episodes.execute(
+    `SELECT "id" FROM "catalog_episode" ORDER BY "number"`,
+  );
+  const ids = remaining.rows.map((r) => String(r.id));
+  assert.deepEqual(ids, [
+    "ep-audio",
+    "ep-op-start",
+    "ep-op-end",
+    "ep-badge-l",
+    "ep-badge-n",
+    "ep-badge-f",
+    "ep-player-id",
+  ]);
+
+  await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+test("Corrections 2 & 3: canonical reassociation beats stale ID, detects ambiguity & missing catalog anime, and idempotently recreates deleted episode_sources with all 17 columns", async () => {
+  const catalog = await createHikariCatalogDb();
+  const episodes = await createHikariEpisodesDb();
+
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-10', 'Canon Anime', 10, '[]')`,
+  );
+  // Seed legacy episode + FULL 17-column episode_sources row
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "audio", "opening_start_seconds", "opening_end_seconds", "badge_novo", "published")
+     VALUES ('legacy-ep-10-1', 'legacy-10', 1, 1, 'Legacy Ep', 'https://hikari.cdn/10-1.m3u8', 'dub', 42, 132, 1, 1)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "episode_sources" (
+       "id", "episode_id", "provider", "external_id", "lang", "quality", "priority", "status",
+       "fail_count", "last_checked_at", "name_path", "url_path", "img_url", "page_url", "direct_url", "resolved_at", "created_at"
+     ) VALUES (
+       'src-full-17', 'legacy-ep-10-1', 'hikari-hls', 'ext-10-1', 'dub', '1080p', 10, 'active',
+       2, '2026-01-01T00:00:00.000Z', 'canon/ep1', '/10-1.m3u8', 'https://img/1.jpg', 'https://page/1', 'https://direct/1.m3u8', '2026-01-02T00:00:00.000Z', '2025-12-31T00:00:00.000Z'
+     )`,
+  );
+  // Seed an episode whose anime does NOT exist in hikari-catalog
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+     VALUES ('ghost-ep-1', 'missing-anime-999', 1, 1, 'Ghost Ep', 'https://hikari.cdn/ghost.m3u8', 1)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "url_path", "status")
+     VALUES ('src-ghost', 'ghost-ep-1', 'hikari', 'sub', '/ghost.m3u8', 'active')`,
+  );
+
+  // Capture snapshot while legacy-ep-10-1 belongs to kitsuId=10 (via temporary catalog row)
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('legacy-10', 'Legacy Anime', 99910, '[]')`,
+  );
+  await catalog.execute(`DELETE FROM "catalog_anime" WHERE "id" = 'legacy-10'`);
+  // Insert canonical episode kitsu-ep-10-1 while legacy-ep-10-1 STILL exists!
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published")
+     VALUES ('kitsu-ep-10-1', 'kitsu-10', 1, 1, 'Canonical Ep 1', 1)`,
+  );
+  // Take snapshot with kitsuId=10 explicitly set on legacy-ep-10-1
+  const snapshot = await snapshotPlaybackData(episodes, catalog);
+  const legacyEpSnap = snapshot.episodes.find((e) => e.id === "legacy-ep-10-1")!;
+  legacyEpSnap.kitsuId = 10;
+
+  // Simulate DELETION of src-full-17 from episode_sources before restore
+  await episodes.execute(`DELETE FROM "episode_sources" WHERE "id" = 'src-full-17'`);
+  const beforeRestore = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-full-17'`,
+  );
+  assert.equal(Number(beforeRestore.rows[0]?.c), 0);
+
+  // Restore with canonicalEpisodeIds containing kitsu-ep-10-1 (NOT legacy-ep-10-1!)
+  const restore1 = await reassociatePlaybackSnapshot(snapshot, {
+    episodesClient: episodes,
+    catalogClient: catalog,
+    canonicalEpisodeIds: new Set(["kitsu-ep-10-1"]),
+    dryRun: false,
+  });
+
+  // MUST prefer canonical kitsu-ep-10-1 over stale existing legacy-ep-10-1
+  assert.equal(restore1.matchedByKitsuIdSeasonNumber, 1);
+  assert.equal(restore1.sourcesRecreated, 1);
+  assert.equal(restore1.sourcesReassociated, 1);
+  assert.equal(restore1.ok, false); // ghost source belongs to missing anime in catalog
+
+  // Verify ALL 17 columns were recreated and reassociated onto kitsu-ep-10-1
+  const recreated = await episodes.execute(
+    `SELECT * FROM "episode_sources" WHERE "id" = 'src-full-17'`,
+  );
+  assert.equal(recreated.rows.length, 1);
+  const r = recreated.rows[0] as Record<string, unknown>;
+  assert.equal(r.episode_id, "kitsu-ep-10-1");
+  assert.equal(r.provider, "hikari-hls");
+  assert.equal(r.external_id, "ext-10-1");
+  assert.equal(r.lang, "dub");
+  assert.equal(r.quality, "1080p");
+  assert.equal(Number(r.priority), 10);
+  assert.equal(r.status, "active");
+  assert.equal(Number(r.fail_count), 2);
+  assert.equal(r.last_checked_at, "2026-01-01T00:00:00.000Z");
+  assert.equal(r.name_path, "canon/ep1");
+  assert.equal(r.url_path, "/10-1.m3u8");
+  assert.equal(r.img_url, "https://img/1.jpg");
+  assert.equal(r.page_url, "https://page/1");
+  assert.equal(r.direct_url, "https://direct/1.m3u8");
+  assert.equal(r.resolved_at, "2026-01-02T00:00:00.000Z");
+  assert.equal(r.created_at, "2025-12-31T00:00:00.000Z");
+
+  // Verify ghost episode/source is reported as anime_missing_in_catalog & orphan
+  assert.ok(
+    restore1.pendingReassociation.some(
+      (p) => p.id === "ghost-ep-1" && p.reason === "anime_missing_in_catalog",
+    ),
+  );
+  assert.ok(restore1.orphanEpisodeSourceIds.includes("src-ghost"));
+
+  // Idempotency: running restore a second time creates 0 duplicates
+  const restore2 = await reassociatePlaybackSnapshot(snapshot, {
+    episodesClient: episodes,
+    catalogClient: catalog,
+    canonicalEpisodeIds: new Set(["kitsu-ep-10-1"]),
+    dryRun: false,
+  });
+  assert.equal(restore2.sourcesRecreated, 0);
+  const countAfterTwice = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-full-17'`,
+  );
+  assert.equal(Number(countAfterTwice.rows[0]?.c), 1);
+
+  // Ambiguity detection: two canonical episodes matching the same (kitsuId, seasonNumber, number)
+  // (simulate a legacy/unindexed catalog returning two candidate anime IDs for kitsuId=10)
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published")
+     VALUES ('kitsu-ep-10-dup-1', 'kitsu-10-dup', 1, 1, 'Dup Canonical', 1)`,
+  );
+  const ambiguousCatalogClient = {
+    execute: async () => ({
+      columns: ["id", "kitsuId"],
+      columnTypes: ["TEXT", "INTEGER"],
+      rows: [
+        { id: "kitsu-10", kitsuId: 10 },
+        { id: "kitsu-10-dup", kitsuId: 10 },
+      ],
+      rowsAffected: 0,
+      lastInsertRowid: undefined,
+    }),
+  } as unknown as Client;
+  const ambigReport = await reassociatePlaybackSnapshot(snapshot, {
+    episodesClient: episodes,
+    catalogClient: ambiguousCatalogClient,
+    canonicalEpisodeIds: new Set(["kitsu-ep-10-1", "kitsu-ep-10-dup-1"]),
+    dryRun: true,
+  });
+  assert.ok(ambigReport.ambiguousMatches.length >= 1);
+  assert.equal(ambigReport.ok, false);
+
+  await Promise.all([catalog.close(), episodes.close()]);
+});
+
+test("Correction 4: Entity Works fails closed with zero external fallback when 4-DB runtime errors", async () => {
+  const prevFetch = globalThis.fetch;
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error("External Tenrai/Kitsu HTTP forbidden");
+  }) as typeof fetch;
+
+  try {
+    // Case A: Server fn throws AND config check reports configured: true → handled with error, ZERO external fallback
+    const resConfigured = await resolveLocalEntityWorksFirst(
+      async () => {
+        throw new Error("Simulated Turso outage");
+      },
+      { kind: "studio", name: "Sunrise", studioAnimes: [] },
+      {
+        forceBrowserCheck: true,
+        bridgeLoader: async () => ({
+          fetchStudioWorksFromDb: async () => {
+            throw new Error("Simulated Turso outage");
+          },
+          fetchPersonWorksFromDb: async () => {
+            throw new Error("Simulated Turso outage");
+          },
+          fetchEntitiesRuntimeConfigured: async () => ({ configured: true }),
+        }),
+      },
+    );
+    assert.equal(resConfigured.handled, true);
+    if (resConfigured.handled) {
+      assert.ok(resConfigured.data.error);
+      assert.deepEqual(resConfigured.data.studioAnimes, []);
+    }
+    assert.equal(fetchCalled, false);
+
+    // Case B: Both server fn AND config check throw → fail closed (ZERO external fallback)
+    const resUnknown = await resolveLocalEntityWorksFirst(
+      async () => {
+        throw new Error("Network failure");
+      },
+      { kind: "dublador", name: "Koichi Yamadera", dubladorWorks: [] },
+      {
+        forceBrowserCheck: true,
+        bridgeLoader: async () => ({
+          fetchStudioWorksFromDb: async () => {
+            throw new Error("Network failure");
+          },
+          fetchPersonWorksFromDb: async () => {
+            throw new Error("Network failure");
+          },
+          fetchEntitiesRuntimeConfigured: async () => {
+            throw new Error("Status unavailable");
+          },
+        }),
+      },
+    );
+    assert.equal(resUnknown.handled, true);
+    if (resUnknown.handled) {
+      assert.ok(resUnknown.data.error);
+    }
+    assert.equal(fetchCalled, false);
+
+    // Case C: Server fn throws AND server explicitly confirms { configured: false } → legacy path permitted
+    const resNotConfigured = await resolveLocalEntityWorksFirst(
+      async () => {
+        throw new Error("No 4-DB");
+      },
+      { kind: "studio", name: "Sunrise", studioAnimes: [] },
+      {
+        forceBrowserCheck: true,
+        bridgeLoader: async () => ({
+          fetchStudioWorksFromDb: async () => {
+            throw new Error("No 4-DB");
+          },
+          fetchPersonWorksFromDb: async () => {
+            throw new Error("No 4-DB");
+          },
+          fetchEntitiesRuntimeConfigured: async () => ({ configured: false }),
+        }),
+      },
+    );
+    assert.equal(resNotConfigured.handled, false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Correction 5: DRY-RUN is structurally read-only (blocks CTE writes, multi-statement, ATTACH, PRAGMA write, batch, transaction)", async () => {
+  // Explicit allowlist passes valid reads
+  assert.equal(isExplicitlyAllowedReadOnlySql(`SELECT COUNT(*) FROM "catalog_anime"`), true);
+  assert.equal(isExplicitlyAllowedReadOnlySql(`PRAGMA table_info("catalog_episode")`), true);
+  assert.equal(isExplicitlyAllowedReadOnlySql(`PRAGMA index_list("episode_sources")`), true);
+  assert.equal(
+    isExplicitlyAllowedReadOnlySql(`WITH x AS (SELECT 1 AS n) SELECT n FROM x`),
+    true,
+  );
+  assert.equal(
+    isExplicitlyAllowedReadOnlySql(`SELECT 'DELETE FROM fake; -- ok' AS label FROM "catalog_anime"`),
+    true,
+  );
+
+  // Structural guard blocks tricky write/DDL/multi-statement payloads
+  const blockedPayloads = [
+    `INSERT INTO catalog_anime VALUES (1)`,
+    `UPDATE catalog_anime SET title='x'`,
+    `DELETE FROM catalog_anime`,
+    `DROP TABLE catalog_anime`,
+    `ALTER TABLE catalog_anime ADD COLUMN x TEXT`,
+    `REPLACE INTO catalog_anime VALUES (1)`,
+    `WITH x AS (SELECT 1) DELETE FROM catalog_anime`,
+    `WITH x AS (SELECT 1) INSERT INTO catalog_anime VALUES (1)`,
+    `SELECT 1; DELETE FROM catalog_anime`,
+    `ATTACH DATABASE ':memory:' AS other`,
+    `PRAGMA writable_schema = ON`,
+    `VACUUM`,
+    `BEGIN IMMEDIATE`,
+    `/* comment */ DELETE FROM catalog_anime`,
+  ];
+  for (const sql of blockedPayloads) {
+    assert.equal(isExplicitlyAllowedReadOnlySql(sql), false, `Should block: ${sql}`);
+    assert.throws(() => assertMutationAllowed(true, sql), DryRunMutationBlockedError);
+  }
+
+  const realDb = await createHikariCatalogDb();
+  const readOnlyProxy = createReadOnlyClientProxy(realDb);
+
+  // Read works
+  const okRes = await readOnlyProxy.execute(`SELECT COUNT(*) AS c FROM "catalog_anime"`);
+  assert.equal(Number(okRes.rows[0]?.c), 0);
+
+  // Structural write ports throw unconditionally
+  assert.throws(
+    () => readOnlyProxy.execute(`WITH x AS (SELECT 1) DELETE FROM catalog_anime`),
+    DryRunMutationBlockedError,
+  );
+  assert.throws(
+    () => readOnlyProxy.execute(`SELECT 1; DELETE FROM catalog_anime`),
+    DryRunMutationBlockedError,
+  );
+  assert.throws(
+    () => readOnlyProxy.batch([`SELECT 1`], "write"),
+    DryRunMutationBlockedError,
+  );
+  assert.throws(
+    () => readOnlyProxy.transaction("write"),
+    DryRunMutationBlockedError,
+  );
+  assert.throws(
+    () => readOnlyProxy.executeMultiple(`SELECT 1; SELECT 2`),
+    DryRunMutationBlockedError,
+  );
+
+  realDb.close();
+});
+
+test("Correction 6: hikari-public-read rebuild & validation is mandatory on real import without rebuildPublicRead flag", async () => {
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+  resetTursoCatalogReadinessCacheForTests();
+
+  const { mockFetch } = createMockKitsuFetch();
+  const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
+
+  // Omitting publicRead on real execution MUST throw before any write
+  await assert.rejects(
+    () =>
+      runKitsuFourDbImport({
+        dryRun: false,
+        confirm: true,
+        kitsuClient,
+        dbClients: { catalog, entities, episodes },
+      }),
+    /hikari-public-read/,
+  );
+
+  // Real execution WITHOUT rebuildPublicRead flag MUST automatically rebuild & validate Public Read
+  const report = await runKitsuFourDbImport({
+    dryRun: false,
+    confirm: true,
+    kitsuClient,
+    dbClients: { catalog, entities, episodes, publicRead },
+  });
+  assert.equal(report.publicReadReconciled, true);
+  assert.equal(report.publicReadConsistent, true);
+  assert.deepEqual(report.publicReadConsistencyIssues, []);
+
+  const prCount = await publicRead.execute(
+    `SELECT COUNT(*) AS c FROM "public_anime_projection"`,
+  );
+  assert.equal(Number(prCount.rows[0]?.c), 2);
+
+  await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
 });

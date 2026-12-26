@@ -221,18 +221,66 @@ async function countTableRows(exec: SqlExecutor, table: string): Promise<number>
   return Number((res.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0);
 }
 
-const EPISODE_HAS_PLAYBACK_SQL = `(
-  (COALESCE(trim("videoUrl"), '') <> '') OR
-  (COALESCE(trim("videoUrl2"), '') <> '') OR
-  (COALESCE(trim("videoUrl3"), '') <> '') OR
-  (COALESCE(trim("videoUrl4"), '') <> '') OR
-  (COALESCE(trim("videoUrl5"), '') <> '') OR
-  EXISTS (SELECT 1 FROM "episode_sources" es WHERE es."episode_id" = "catalog_episode"."id")
-)`;
+async function getTableColumns(
+  exec: SqlExecutor,
+  table: string,
+): Promise<Set<string>> {
+  const safe = assertSafeIdentifier(table);
+  const res = await exec.execute(`PRAGMA table_info(${safe})`);
+  return new Set(
+    res.rows.map((row) => String((row as Record<string, unknown>).name ?? "")),
+  );
+}
 
-async function countPreservedEpisodes(exec: SqlExecutor): Promise<number> {
+/**
+ * Constrói a cláusula SQL de proteção para catalog_episode verificando as colunas
+ * reais existentes no banco (suporta schema completo e split sem hikari_player_episode_id).
+ * Protege episódios com: videoUrl..videoUrl5, audio, opening_start_seconds,
+ * opening_end_seconds, badges (lancamento/novo/final), hikari_player_episode_id (se existir)
+ * ou qualquer vínculo em episode_sources.
+ */
+function buildEpisodeHasImportantDataSql(epCols: ReadonlySet<string>): string {
+  const clauses: string[] = [];
+  for (const col of ["videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5"]) {
+    if (epCols.has(col)) {
+      clauses.push(`(COALESCE(trim("${col}"), '') <> '')`);
+    }
+  }
+  if (epCols.has("audio")) {
+    clauses.push(`(COALESCE(trim("audio"), '') <> '')`);
+  }
+  if (epCols.has("opening_start_seconds")) {
+    clauses.push(`("opening_start_seconds" IS NOT NULL)`);
+  }
+  if (epCols.has("opening_end_seconds")) {
+    clauses.push(`("opening_end_seconds" IS NOT NULL)`);
+  }
+  for (const badge of ["badge_lancamento", "badge_novo", "badge_final"]) {
+    if (epCols.has(badge)) {
+      clauses.push(`(COALESCE("${badge}", 0) = 1)`);
+    }
+  }
+  if (epCols.has("hikari_player_episode_id")) {
+    clauses.push(`(COALESCE(trim("hikari_player_episode_id"), '') <> '')`);
+  }
+  clauses.push(
+    `EXISTS (SELECT 1 FROM "episode_sources" es WHERE es."episode_id" = "catalog_episode"."id")`,
+  );
+  if (clauses.length === 0) {
+    throw new Error(
+      "Schema incompatível em catalog_episode: nenhuma coluna de proteção encontrada.",
+    );
+  }
+  return `(\n  ${clauses.join(" OR\n  ")}\n)`;
+}
+
+async function countPreservedEpisodes(
+  exec: SqlExecutor,
+  epCols: ReadonlySet<string>,
+): Promise<number> {
+  const protectionSql = buildEpisodeHasImportantDataSql(epCols);
   const res = await exec.execute(
-    `SELECT COUNT(*) AS cnt FROM "catalog_episode" WHERE ${EPISODE_HAS_PLAYBACK_SQL}`,
+    `SELECT COUNT(*) AS cnt FROM "catalog_episode" WHERE ${protectionSql}`,
   );
   return Number((res.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0);
 }
@@ -422,10 +470,11 @@ export async function replaceFourDbContent(
           if (table === "episode_sources") {
             reason = "fontes_de_reproducao_hikari_preservadas";
           } else if (table === "catalog_episode") {
-            rowsPreserved = await countPreservedEpisodes(client);
+            const epCols = await getTableColumns(client, "catalog_episode");
+            rowsPreserved = await countPreservedEpisodes(client, epCols);
             reason =
               rowsPreserved > 0
-                ? "dry_run_episodios_com_videoUrl_ou_fontes_serao_preservados"
+                ? "dry_run_episodios_com_video_audio_opening_badges_ou_fontes_serao_preservados"
                 : reason;
           } else if (table === "catalog_season") {
             reason =
@@ -519,8 +568,10 @@ export async function replaceFourDbContent(
 
         if (dbName === "hikari-episodes" && preservePlaybackSources && table === "catalog_episode") {
           if (rowsBefore > 0) {
+            const epCols = await getTableColumns(exec, "catalog_episode");
+            const protectionSql = buildEpisodeHasImportantDataSql(epCols);
             await exec.execute(
-              `DELETE FROM "catalog_episode" WHERE NOT ${EPISODE_HAS_PLAYBACK_SQL}`,
+              `DELETE FROM "catalog_episode" WHERE NOT ${protectionSql}`,
             );
           }
           const rowsAfter = await countTableRows(exec, table);
@@ -535,7 +586,7 @@ export async function replaceFourDbContent(
             rowsAfter,
             preserved: rowsAfter > 0,
             ...(rowsAfter > 0
-              ? { reason: "episodios_com_videoUrl_ou_fontes_preservados" }
+              ? { reason: "episodios_com_video_audio_opening_badges_ou_fontes_preservados" }
               : {}),
           });
           continue;
@@ -684,7 +735,7 @@ export async function replaceFourDbContent(
       ...(preservePlaybackSources
         ? [
             "episode_sources (conteúdo preservado)",
-            "catalog_episode com videoUrl..videoUrl5 ou fontes vinculadas",
+            "catalog_episode com videoUrl..videoUrl5, audio, opening_start/end, badges, hikari_player_episode_id (se presente) ou fontes vinculadas",
           ]
         : []),
     ],

@@ -140,11 +140,13 @@ async function main(): Promise<void> {
     if (!skipEntities && !entitiesCfg.configured) {
       throw new Error(`hikari-entities não configurado (${entitiesCfg.reason}).`);
     }
-    if (!skipEpisodes && !episodesCfg.configured) {
+    if (!episodesCfg.configured) {
       throw new Error(`hikari-episodes não configurado (${episodesCfg.reason}).`);
     }
-    if (rebuildPublicRead && !publicReadCfg.configured) {
-      throw new Error(`hikari-public-read não configurado (${publicReadCfg.reason}).`);
+    if (!publicReadCfg.configured) {
+      throw new Error(
+        `hikari-public-read não configurado (${publicReadCfg.reason}). A reconstrução e validação são obrigatórias.`,
+      );
     }
   }
 
@@ -231,6 +233,8 @@ async function main(): Promise<void> {
           orphanEpisodeSourceIds: report.orphanEpisodeSourceIds,
           publicReadPlanned: report.publicReadPlanned,
           publicReadReconciled: report.publicReadReconciled,
+          publicReadConsistent: report.publicReadConsistent,
+          publicReadConsistencyIssues: report.publicReadConsistencyIssues,
           completed: report.completed,
         },
         null,

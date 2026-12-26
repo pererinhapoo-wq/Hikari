@@ -2,6 +2,8 @@ import type { Client, InStatement } from "@libsql/client/web";
 import {
   planPublicReadReconcile,
   reconcilePublicReadProjections,
+  verifyPublicReadProjectionConsistency,
+  type PublicReadConsistencyReport,
 } from "@/lib/turso-public-read.server";
 import {
   KitsuApiClient,
@@ -26,20 +28,198 @@ import type {
   MappedAnimeBundle,
 } from "./types";
 
-const MUTATION_SQL_REGEX = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|TRUNCATE|CREATE)\b/i;
+const WRITE_OR_CONTROL_KEYWORD_REGEX =
+  /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|TRUNCATE|CREATE|ATTACH|DETACH|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|ANALYZE|GRANT|REVOKE|MERGE)\b/i;
+
+const ALLOWED_SINGLE_READ_STATEMENT_REGEX =
+  /^(?:SELECT\b|WITH\s+(?:RECURSIVE\s+)?[a-zA-Z0-9_"`\[\]]+\s+AS\s*\(|PRAGMA\s+(?:table_info|index_list|index_info)\s*\()/i;
 
 export class DryRunMutationBlockedError extends Error {
-  constructor(sql: string) {
-    const verb = sql.trim().split(/\s+/)[0] ?? "SQL";
-    super(`DRY-RUN bloqueou tentativa de mutação SQL (${verb.toUpperCase()}).`);
+  constructor(sqlOrOp: string) {
+    const label = sqlOrOp.trim().split(/\s+/)[0] ?? "SQL";
+    super(`DRY-RUN bloqueou operação não autorizada (${label.toUpperCase()}).`);
     this.name = "DryRunMutationBlockedError";
   }
 }
 
-export function assertMutationAllowed(dryRun: boolean, sql: string): void {
-  if (dryRun && MUTATION_SQL_REGEX.test(sql)) {
+/**
+ * Remove comentários SQL (-- e /* *\/) e mascara literais de string/identificador
+ * para validação estrutural de comandos somente leitura.
+ */
+function sanitizeSqlForReadOnlyCheck(sql: string): string {
+  let out = "";
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+
+    // Line comment --
+    if (ch === "-" && next === "-") {
+      while (i < len && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    // Block comment /* ... */
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < len && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    // Single-quoted string literal
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+      continue;
+    }
+    // Double-quoted identifier
+    if (ch === '"') {
+      let ident = '"';
+      i += 1;
+      while (i < len) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          ident += '""';
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '"') {
+          ident += '"';
+          i += 1;
+          break;
+        }
+        ident += sql[i];
+        i += 1;
+      }
+      out += ident;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out.trim();
+}
+
+/**
+ * Permite exclusivamente UMA única instrução pertencente à allowlist de leitura
+ * (SELECT, WITH ... SELECT, PRAGMA table_info/index_list/index_info), rejeitando
+ * múltiplas instruções (;) e qualquer palavra-chave de escrita/DDL/controle.
+ */
+export function isExplicitlyAllowedReadOnlySql(sql: string): boolean {
+  if (typeof sql !== "string") return false;
+  const cleaned = sanitizeSqlForReadOnlyCheck(sql);
+  if (!cleaned) return false;
+
+  // Reject multi-statement payloads (allow at most a single trailing semicolon)
+  const withoutTrailingSemicolon = cleaned.replace(/;\s*$/, "").trim();
+  if (!withoutTrailingSemicolon || withoutTrailingSemicolon.includes(";")) {
+    return false;
+  }
+
+  if (!ALLOWED_SINGLE_READ_STATEMENT_REGEX.test(withoutTrailingSemicolon)) {
+    return false;
+  }
+
+  // Mask double-quoted identifiers before scanning for write keywords
+  const withoutQuotedIdents = withoutTrailingSemicolon.replace(/"(?:""|[^"])*"/g, " _ident_ ");
+  if (WRITE_OR_CONTROL_KEYWORD_REGEX.test(withoutQuotedIdents)) {
+    return false;
+  }
+
+  if (/^WITH\b/i.test(withoutQuotedIdents) && !/\bSELECT\b/i.test(withoutQuotedIdents)) {
+    return false;
+  }
+
+  return true;
+}
+
+export function assertReadOnlySql(sql: string): void {
+  if (!isExplicitlyAllowedReadOnlySql(sql)) {
     throw new DryRunMutationBlockedError(sql);
   }
+}
+
+export function assertMutationAllowed(dryRun: boolean, sql: string): void {
+  if (dryRun) {
+    assertReadOnlySql(sql);
+  }
+}
+
+/**
+ * Porta estrutural somente leitura para DRY-RUN:
+ * - execute(): aceita exclusivamente instruções aprovadas por isExplicitlyAllowedReadOnlySql().
+ * - batch(), executeMultiple(), transaction(), migrate(): sempre bloqueados com erro.
+ */
+export function createReadOnlyClientProxy(client: Client): Client {
+  const blocked = (op: string) => () => {
+    throw new DryRunMutationBlockedError(op);
+  };
+  return {
+    get closed() {
+      return client.closed;
+    },
+    get protocol() {
+      return client.protocol;
+    },
+    execute: (stmt: InStatement) => {
+      const sql = typeof stmt === "string" ? stmt : stmt.sql;
+      assertReadOnlySql(sql);
+      return client.execute(stmt);
+    },
+    executeMultiple: blocked("EXECUTE_MULTIPLE"),
+    batch: blocked("BATCH"),
+    transaction: blocked("TRANSACTION"),
+    migrate: blocked("MIGRATE"),
+    sync: blocked("SYNC"),
+    reconnect: () => client.reconnect(),
+    close: () => client.close(),
+  } as unknown as Client;
+}
+
+function summarizePublicReadIssues(
+  report: PublicReadConsistencyReport,
+): string[] {
+  const issues: string[] = [];
+  if (report.missingAnimeIds.length > 0) {
+    issues.push(`missing_anime:${report.missingAnimeIds.length}`);
+  }
+  if (report.staleAnimeIds.length > 0) {
+    issues.push(`stale_anime:${report.staleAnimeIds.length}`);
+  }
+  if (report.orphanAnimeIds.length > 0) {
+    issues.push(`orphan_anime:${report.orphanAnimeIds.length}`);
+  }
+  if (report.missingEpisodeIds.length > 0) {
+    issues.push(`missing_episode:${report.missingEpisodeIds.length}`);
+  }
+  if (report.staleEpisodeIds.length > 0) {
+    issues.push(`stale_episode:${report.staleEpisodeIds.length}`);
+  }
+  if (report.orphanEpisodeIds.length > 0) {
+    issues.push(`orphan_episode:${report.orphanEpisodeIds.length}`);
+  }
+  if (report.missingAliasOldIds.length > 0) {
+    issues.push(`missing_alias:${report.missingAliasOldIds.length}`);
+  }
+  if (report.staleAliasOldIds.length > 0) {
+    issues.push(`stale_alias:${report.staleAliasOldIds.length}`);
+  }
+  if (report.orphanAliasOldIds.length > 0) {
+    issues.push(`orphan_alias:${report.orphanAliasOldIds.length}`);
+  }
+  return issues;
 }
 
 export interface KitsuFourDbImportOptions {
@@ -59,7 +239,10 @@ export interface KitsuFourDbImportOptions {
   skipEntities?: boolean;
   /** Pula importação de episódios/temporadas (hikari-episodes). */
   skipEpisodes?: boolean;
-  /** Reconcilia (ou planeja em DRY-RUN) hikari-public-read após importar. */
+  /**
+   * @deprecated A reconstrução e validação de hikari-public-read agora é obrigatória
+   * e automática em toda execução real (e planejada automaticamente em DRY-RUN quando os clientes estiverem disponíveis).
+   */
   rebuildPublicRead?: boolean;
   /** Checkpoint inicial para retomada. */
   initialCheckpoint?: KitsuImportCheckpoint | null;
@@ -481,7 +664,17 @@ export async function runKitsuFourDbImport(
     );
   }
 
-  const clients = options.dbClients ?? {};
+  const rawClients = options.dbClients ?? {};
+  // Separação estrutural: em DRY-RUN TODOS os clientes são encapsulados em proxy somente leitura.
+  const clients: Partial<FourDbClients> = dryRun
+    ? {
+        ...(rawClients.catalog ? { catalog: createReadOnlyClientProxy(rawClients.catalog) } : {}),
+        ...(rawClients.entities ? { entities: createReadOnlyClientProxy(rawClients.entities) } : {}),
+        ...(rawClients.episodes ? { episodes: createReadOnlyClientProxy(rawClients.episodes) } : {}),
+        ...(rawClients.publicRead ? { publicRead: createReadOnlyClientProxy(rawClients.publicRead) } : {}),
+      }
+    : rawClients;
+
   if (!dryRun) {
     if (!clients.catalog) {
       throw new Error("Execução real exige cliente configurado para hikari-catalog.");
@@ -489,11 +682,15 @@ export async function runKitsuFourDbImport(
     if (!options.skipEntities && !clients.entities) {
       throw new Error("Execução real exige cliente configurado para hikari-entities.");
     }
-    if (!options.skipEpisodes && !clients.episodes) {
-      throw new Error("Execução real exige cliente configurado para hikari-episodes.");
+    if (!clients.episodes) {
+      throw new Error(
+        "Execução real exige cliente configurado para hikari-episodes (necessário também para reconstruir hikari-public-read).",
+      );
     }
-    if (options.rebuildPublicRead && !clients.publicRead) {
-      throw new Error("Execução real com rebuildPublicRead exige cliente para hikari-public-read.");
+    if (!clients.publicRead) {
+      throw new Error(
+        "Execução real exige cliente configurado para hikari-public-read (reconstrução e validação são obrigatórias).",
+      );
     }
   }
 
@@ -532,6 +729,7 @@ export async function runKitsuFourDbImport(
   const seenPersonIds = new Set<string>();
   const seenStudioNames = new Set<string>();
   const seenCompanyNames = new Set<string>();
+  const canonicalEpisodeIds = new Set<string>();
 
   const checkpoint: KitsuImportCheckpoint = options.initialCheckpoint
     ? {
@@ -612,6 +810,10 @@ export async function runKitsuFourDbImport(
         productionsIncluded: prodRes?.included ?? [],
         episodesData: epsRes?.episodes ?? [],
       });
+
+      for (const ep of bundle.episodes) {
+        canonicalEpisodeIds.add(ep.id);
+      }
 
       const nowIso = new Date().toISOString();
       const catalogStmts = buildCatalogStatements(bundle, nowIso);
@@ -742,6 +944,8 @@ export async function runKitsuFourDbImport(
 
   let publicReadPlanned: KitsuImportReport["publicReadPlanned"] = null;
   let publicReadReconciled = false;
+  let publicReadConsistent = false;
+  let publicReadConsistencyIssues: string[] = [];
   let playbackReassociation: KitsuImportReport["playbackReassociation"] = null;
   let orphanEpisodeSourceIds: string[] = [];
 
@@ -750,6 +954,8 @@ export async function runKitsuFourDbImport(
       const reReport = await reassociatePlaybackSnapshot(options.playbackSnapshot, {
         episodesClient: clients.episodes,
         catalogClient: clients.catalog ?? null,
+        canonicalEpisodeIds:
+          canonicalEpisodeIds.size > 0 ? canonicalEpisodeIds : undefined,
         dryRun,
       });
       playbackReassociation = {
@@ -757,7 +963,11 @@ export async function runKitsuFourDbImport(
         matchedByAnimeSeasonNumber: reReport.matchedByAnimeSeasonNumber,
         matchedByKitsuIdSeasonNumber: reReport.matchedByKitsuIdSeasonNumber,
         sourcesReassociated: reReport.sourcesReassociated,
+        sourcesRecreated: reReport.sourcesRecreated,
+        sourcesMaintained: reReport.sourcesMaintained,
         episodesRestored: reReport.episodesRestored,
+        ambiguousCount: reReport.ambiguousMatches.length,
+        ambiguous: reReport.ambiguousMatches,
         pendingCount: reReport.pendingReassociation.length,
         pending: reReport.pendingReassociation,
       };
@@ -768,7 +978,10 @@ export async function runKitsuFourDbImport(
         );
       }
     } else {
-      orphanEpisodeSourceIds = await findOrphanEpisodeSources(clients.episodes);
+      orphanEpisodeSourceIds = await findOrphanEpisodeSources(
+        clients.episodes,
+        clients.catalog ?? null,
+      );
     }
 
     if (orphanEpisodeSourceIds.length > 0) {
@@ -778,7 +991,8 @@ export async function runKitsuFourDbImport(
     }
   }
 
-  if (options.rebuildPublicRead && clients.catalog && clients.episodes && clients.publicRead) {
+  // Reconstrução e validação OBRIGATÓRIA de hikari-public-read (automática em EXECUTE e planejada em DRY-RUN)
+  if (clients.catalog && clients.episodes && clients.publicRead) {
     if (dryRun) {
       const plan = await planPublicReadReconcile({
         catalogClientOverride: clients.catalog,
@@ -797,6 +1011,8 @@ export async function runKitsuFourDbImport(
         aliasUpdates: plan.aliasUpdates,
         aliasDeletes: plan.aliasDeletes,
       };
+      publicReadConsistent = plan.consistency.ok;
+      publicReadConsistencyIssues = summarizePublicReadIssues(plan.consistency);
     } else {
       await reconcilePublicReadProjections({
         catalogClientOverride: clients.catalog,
@@ -805,6 +1021,19 @@ export async function runKitsuFourDbImport(
         bypassReadinessCache: true,
       });
       publicReadReconciled = true;
+      const consistency = await verifyPublicReadProjectionConsistency({
+        catalogClientOverride: clients.catalog,
+        episodesClientOverride: clients.episodes,
+        publicReadClientOverride: clients.publicRead,
+        bypassReadinessCache: true,
+      });
+      publicReadConsistent = consistency.ok;
+      publicReadConsistencyIssues = summarizePublicReadIssues(consistency);
+      if (!consistency.ok) {
+        throw new Error(
+          `Validação pós-reconstrução de hikari-public-read falhou (${publicReadConsistencyIssues.join(", ")}).`,
+        );
+      }
     }
   }
 
@@ -828,6 +1057,8 @@ export async function runKitsuFourDbImport(
     completed: checkpoint.completed,
     publicReadPlanned,
     publicReadReconciled,
+    publicReadConsistent,
+    publicReadConsistencyIssues,
     playbackReassociation,
     orphanEpisodeSourceIds,
   };

@@ -18,6 +18,12 @@ const entityWorkInputSchema = z.object({
   id: z.union([z.string(), z.number()]).nullable().optional(),
 });
 
+export const fetchEntitiesRuntimeConfigured = createServerFn({ method: "GET" }).handler(
+  async (): Promise<{ configured: boolean }> => ({
+    configured: isFourDbEntitiesRuntimeReady(),
+  }),
+);
+
 export const fetchStudioWorksFromDb = createServerFn({ method: "GET" })
   .validator(entityWorkInputSchema)
   .handler(async ({ data }): Promise<EntityWorksServerResponse> => {

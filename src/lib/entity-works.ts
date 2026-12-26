@@ -155,26 +155,24 @@ export async function getStudioWorks(
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
 
-  // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo).
-  if (typeof window !== "undefined") {
-    try {
-      const { fetchStudioWorksFromDb } = await import("@/lib/entity-works.server");
-      const response = await fetchStudioWorksFromDb({
+  // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo em caso de erro).
+  const localAttempt = await resolveLocalEntityWorksFirst(
+    (mod) =>
+      mod.fetchStudioWorksFromDb({
         data: { name: cleanName, id: studioId ?? null },
-      });
-      if (response?.configured) {
-        const localData: EntityWorksData = response.data ?? {
-          kind: "studio",
-          name: cleanName,
-          subtitle: "Estúdio de animação",
-          studioAnimes: [],
-        };
-        cache.set(cacheKey, { data: localData, timestamp: Date.now() });
-        return localData;
-      }
-    } catch {
-      // Sem erro silencioso: se a server fn falhar fora de runtime configurado, mantém compatibilidade legada.
+      }),
+    {
+      kind: "studio",
+      name: cleanName,
+      subtitle: "Estúdio de animação",
+      studioAnimes: [],
+    },
+  );
+  if (localAttempt.handled) {
+    if (!localAttempt.data.error) {
+      cache.set(cacheKey, { data: localAttempt.data, timestamp: Date.now() });
     }
+    return localAttempt.data;
   }
 
   try {
@@ -244,6 +242,87 @@ export async function getStudioWorks(
 const personWorksCache = new Map<string, { data: EntityWorksData; timestamp: number }>();
 const personWorksInFlight = new Map<string, Promise<EntityWorksData>>();
 const PERSON_WORKS_TTL = 1000 * 60 * 15;
+
+export interface EntityWorksServerBridge {
+  fetchStudioWorksFromDb: (args: {
+    data: { name: string; id: string | number | null };
+  }) => Promise<{ configured: boolean; data: EntityWorksData | null }>;
+  fetchPersonWorksFromDb: (args: {
+    data: { name: string; id: string | number | null; prefer: "dublador" | "staff" };
+  }) => Promise<{ configured: boolean; data: EntityWorksData | null }>;
+  fetchEntitiesRuntimeConfigured: () => Promise<{ configured: boolean }>;
+}
+
+/**
+ * Consulta o runtime 4-DB (hikari-entities + hikari-catalog) com falha fechada:
+ * - Se configured=true, retorna sempre os dados locais (ou vazio) sem chamadas externas.
+ * - Se a server function lançar erro, NUNCA faz fallback para Tenrai/Kitsu a menos
+ *   que o servidor confirme explicitamente configured=false.
+ */
+export async function resolveLocalEntityWorksFirst(
+  invoke: (
+    mod: EntityWorksServerBridge,
+  ) => Promise<{ configured: boolean; data: EntityWorksData | null }>,
+  emptyLocalData: EntityWorksData,
+  options?: {
+    bridgeLoader?: () => Promise<EntityWorksServerBridge>;
+    forceBrowserCheck?: boolean;
+  },
+): Promise<{ handled: true; data: EntityWorksData } | { handled: false }> {
+  if (!options?.forceBrowserCheck && typeof window === "undefined") {
+    return { handled: false };
+  }
+
+  let mod: EntityWorksServerBridge;
+  try {
+    mod = options?.bridgeLoader
+      ? await options.bridgeLoader()
+      : await import("@/lib/entity-works.server");
+  } catch (error) {
+    console.warn(
+      "[entity-works] Falha ao carregar bridge local (bloqueando fallback externo):",
+      error instanceof Error ? error.message : String(error),
+    );
+    return {
+      handled: true,
+      data: {
+        ...emptyLocalData,
+        error: "Não foi possível carregar os dados do catálogo local. Tente novamente.",
+      },
+    };
+  }
+
+  try {
+    const response = await invoke(mod);
+    if (response?.configured) {
+      return {
+        handled: true,
+        data: response.data ?? emptyLocalData,
+      };
+    }
+    return { handled: false };
+  } catch (error) {
+    console.warn(
+      "[entity-works] Erro ao consultar hikari-entities (verificando configuração 4-DB):",
+      error instanceof Error ? error.message : String(error),
+    );
+    try {
+      const status = await mod.fetchEntitiesRuntimeConfigured();
+      if (status && status.configured === false) {
+        return { handled: false };
+      }
+    } catch {
+      // Falha fechada: se não for possível confirmar configured=false, ZERO fallback externo.
+    }
+    return {
+      handled: true,
+      data: {
+        ...emptyLocalData,
+        error: "Não foi possível carregar os dados do catálogo local. Tente novamente.",
+      },
+    };
+  }
+}
 
 function normalizeEntityName(value: string): string {
   return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -361,30 +440,25 @@ export async function getPersonWorks(
   if (pending) return pending;
 
   const request = (async (): Promise<EntityWorksData> => {
-    // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo).
-    if (typeof window !== "undefined") {
-      try {
-        const { fetchPersonWorksFromDb } = await import("@/lib/entity-works.server");
-        const response = await fetchPersonWorksFromDb({
+    // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo em caso de erro).
+    const localAttempt = await resolveLocalEntityWorksFirst(
+      (mod) =>
+        mod.fetchPersonWorksFromDb({
           data: { name: cleanName, id: personId ?? null, prefer },
-        });
-        if (response?.configured) {
-          return (
-            response.data ?? {
-              kind: prefer,
-              name: cleanName,
-              subtitle:
-                prefer === "dublador"
-                  ? "Dublador(a) / Ator de voz"
-                  : "Direção e equipe técnica",
-              dubladorWorks: [],
-              staffWorks: [],
-            }
-          );
-        }
-      } catch {
-        // Sem erro silencioso: se a server fn falhar fora de runtime configurado, mantém compatibilidade legada.
-      }
+        }),
+      {
+        kind: prefer,
+        name: cleanName,
+        subtitle:
+          prefer === "dublador"
+            ? "Dublador(a) / Ator de voz"
+            : "Direção e equipe técnica",
+        dubladorWorks: [],
+        staffWorks: [],
+      },
+    );
+    if (localAttempt.handled) {
+      return localAttempt.data;
     }
 
     try {

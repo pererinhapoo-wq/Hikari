@@ -338,12 +338,27 @@ export interface KitsuImportReport {
     aliasDeletes: number;
   } | null;
   publicReadReconciled?: boolean;
+  publicReadConsistent?: boolean;
+  publicReadConsistencyIssues?: string[];
   playbackReassociation?: {
     matchedByExactId: number;
     matchedByAnimeSeasonNumber: number;
     matchedByKitsuIdSeasonNumber: number;
     sourcesReassociated: number;
+    sourcesRecreated: number;
+    sourcesMaintained: number;
     episodesRestored: number;
+    ambiguousCount: number;
+    ambiguous: Array<{
+      kind: "episode_playback" | "episode_source";
+      id: string;
+      animeId: string | null;
+      seasonNumber: number | null;
+      number: number | null;
+      kitsuId: number | null;
+      reason: string;
+      candidateIds?: string[];
+    }>;
     pendingCount: number;
     pending: Array<{
       kind: "episode_playback" | "episode_source";
@@ -353,6 +368,7 @@ export interface KitsuImportReport {
       number: number | null;
       kitsuId: number | null;
       reason: string;
+      candidateIds?: string[];
     }>;
   } | null;
   orphanEpisodeSourceIds?: string[];
