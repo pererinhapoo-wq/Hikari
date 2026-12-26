@@ -145,6 +145,22 @@ jobs:
           printf '%s' "$TURSO_PUBLIC_READ_DATABASE_URL" | npx wrangler versions secret put TURSO_PUBLIC_READ_DATABASE_URL --name hikari
           printf '%s' "$TURSO_PUBLIC_READ_AUTH_TOKEN" | npx wrangler versions secret put TURSO_PUBLIC_READ_AUTH_TOKEN --name hikari
 
+      - name: Sincronizar secrets do hikari-entities com Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: |
+          for secret_name in TURSO_ENTITIES_DATABASE_URL TURSO_ENTITIES_AUTH_TOKEN; do
+            if [ -z "${!secret_name}" ]; then
+              echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
+              exit 1
+            fi
+          done
+          printf '%s' "$TURSO_ENTITIES_DATABASE_URL" | npx wrangler versions secret put TURSO_ENTITIES_DATABASE_URL --name hikari
+          printf '%s' "$TURSO_ENTITIES_AUTH_TOKEN" | npx wrangler versions secret put TURSO_ENTITIES_AUTH_TOKEN --name hikari
+
       - name: Deploy Cloudflare
         uses: cloudflare/wrangler-action@v4
         with:
