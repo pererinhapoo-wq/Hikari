@@ -14,7 +14,7 @@ import {
   KITSU_UNRECONSTRUCTABLE_RELATIONS,
   mapKitsuAnimeBundle,
 } from "./mapper";
-import type { FourDbClients } from "./replace-content.server";
+import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "./replace-content.server";
 import {
   findOrphanEpisodeSources,
   reassociatePlaybackSnapshot,
@@ -191,6 +191,58 @@ export function assertMutationAllowed(dryRun: boolean, sql: string): void {
  * - execute(): aceita exclusivamente instruções aprovadas por isExplicitlyAllowedReadOnlySql().
  * - batch(), executeMultiple(), transaction(), migrate(): sempre bloqueados com erro.
  */
+function isWriteSql(sql: string): boolean {
+  const normalized = sql.replace(/--[^\\n]*/g, " ").replace(/\\/\\*[\\s\\S]*?\\*\\//g, " ").trim();
+  return /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|REINDEX|VACUUM|WITH\\b)/i.test(normalized);
+}
+
+/** Every write is executed inside a real libSQL write transaction; there is no direct fallback. */
+export function createTransactionalClientProxy(client: Client): Client {
+  async function executeInTransaction<T>(work: (tx: Awaited<ReturnType<Client["transaction"]>>) => Promise<T>): Promise<T> {
+    if (typeof client.transaction !== "function") {
+      throw new Error("Escrita bloqueada: client.transaction indisponível.");
+    }
+    const tx = await client.transaction("write");
+    try {
+      const result = await work(tx);
+      await tx.commit();
+      return result;
+    } catch (error) {
+      try { await tx.rollback(); } catch { /* rollback failure is surfaced by the original error */ }
+      throw error;
+    }
+  }
+
+  return {
+    get closed() { return client.closed; },
+    get protocol() { return client.protocol; },
+    execute: async (stmt: InStatement) => {
+      const sql = typeof stmt === "string" ? stmt : stmt.sql;
+      if (!isWriteSql(sql)) return client.execute(stmt);
+      return executeInTransaction((tx) => tx.execute(stmt));
+    },
+    batch: async (statements: InStatement[]) =>
+      executeInTransaction(async (tx) => {
+        const results = [];
+        for (const statement of statements) results.push(await tx.execute(statement));
+        return results;
+      }),
+    executeMultiple: async (sql: string) =>
+      executeInTransaction(async (tx) => {
+        const txWithMultiple = tx as unknown as { executeMultiple?: (query: string) => Promise<void> };
+        if (typeof txWithMultiple.executeMultiple !== "function") {
+          throw new Error("Escrita bloqueada: a transação não oferece executeMultiple.");
+        }
+        await txWithMultiple.executeMultiple(sql);
+      }),
+    transaction: (...args: Parameters<Client["transaction"]>) => client.transaction(...args),
+    migrate: async () => { throw new Error("Migrações não são permitidas durante importação Kitsu."); },
+    sync: async () => { throw new Error("SYNC não é permitido durante importação Kitsu."); },
+    reconnect: () => client.reconnect(),
+    close: () => client.close(),
+  } as unknown as Client;
+}
+
 export function createReadOnlyClientProxy(client: Client): Client {
   const blocked = (op: string) => () => {
     throw new DryRunMutationBlockedError(op);
@@ -287,6 +339,10 @@ export interface KitsuFourDbImportOptions {
   dbClients?: Partial<FourDbClients>;
   /** Snapshot prévio de fontes e URLs de reprodução do Hikari para reassociação segura. */
   playbackSnapshot?: PlaybackSnapshot | null;
+  /** Manifesto obrigatório dos quatro backups; os arquivos devem ter sido verificados pelo CLI. */
+  backupManifest?: FourDbBackupManifest | null;
+  /** Sinal interno do CLI após recalcular SHA-256 dos quatro arquivos de backup. */
+  backupFilesVerified?: boolean;
 }
 
 function emptyCounts(): KitsuImportTableCounts {
@@ -705,24 +761,40 @@ export async function runKitsuFourDbImport(
         ...(rawClients.episodes ? { episodes: createReadOnlyClientProxy(rawClients.episodes) } : {}),
         ...(rawClients.publicRead ? { publicRead: createReadOnlyClientProxy(rawClients.publicRead) } : {}),
       }
-    : rawClients;
+    : {
+        ...(rawClients.catalog ? { catalog: createTransactionalClientProxy(rawClients.catalog) } : {}),
+        ...(rawClients.entities ? { entities: createTransactionalClientProxy(rawClients.entities) } : {}),
+        ...(rawClients.episodes ? { episodes: createTransactionalClientProxy(rawClients.episodes) } : {}),
+        ...(rawClients.publicRead ? { publicRead: createTransactionalClientProxy(rawClients.publicRead) } : {}),
+      };
 
   if (!dryRun) {
-    if (!clients.catalog) {
-      throw new Error("Execução real exige cliente configurado para hikari-catalog.");
-    }
-    if (!options.skipEntities && !clients.entities) {
-      throw new Error("Execução real exige cliente configurado para hikari-entities.");
-    }
-    if (!clients.episodes) {
+    const backupValidation = validateFourDbBackupManifest(options.backupManifest);
+    if (!backupValidation.valid || options.backupFilesVerified !== true) {
       throw new Error(
-        "Execução real exige cliente configurado para hikari-episodes (necessário também para reconstruir hikari-public-read).",
+        `Importação bloqueada antes de qualquer escrita: manifesto/arquivos de backup não verificados. ${[
+          ...backupValidation.errors,
+          ...(options.backupFilesVerified === true ? [] : ["SHA-256 dos quatro arquivos não foi verificado pelo CLI"]),
+        ].join("; ")}`,
       );
     }
-    if (!clients.publicRead) {
-      throw new Error(
-        "Execução real exige cliente configurado para hikari-public-read (reconstrução e validação são obrigatórias).",
-      );
+    const requiredClients: Array<[keyof FourDbClients, Client | undefined]> = [
+      ["catalog", rawClients.catalog],
+      ["entities", rawClients.entities],
+      ["episodes", rawClients.episodes],
+      ["publicRead", rawClients.publicRead],
+    ];
+    for (const [db, client] of requiredClients) {
+      if (!client) throw new Error(`Importação bloqueada: cliente ausente para ${db}.`);
+      if (typeof client.transaction !== "function") {
+        throw new Error(`Importação bloqueada: ${db} não oferece client.transaction.`);
+      }
+      const probe = await client.transaction("write");
+      if (typeof probe.commit !== "function" || typeof probe.rollback !== "function" || typeof probe.execute !== "function") {
+        try { await probe.rollback(); } catch { /* ignore probe cleanup */ }
+        throw new Error(`Importação bloqueada: transação inválida em ${db}.`);
+      }
+      await probe.rollback();
     }
   }
 
@@ -1310,25 +1382,54 @@ export async function runKitsuFourDbImport(
       publicReadConsistent = plan.consistency.ok;
       publicReadConsistencyIssues = summarizePublicReadIssues(plan.consistency);
     } else {
-      await reconcilePublicReadProjections({
-        catalogClientOverride: clients.catalog,
-        episodesClientOverride: clients.episodes,
-        publicReadClientOverride: clients.publicRead,
-        bypassReadinessCache: true,
-      });
-      publicReadReconciled = true;
-      const consistency = await verifyPublicReadProjectionConsistency({
-        catalogClientOverride: clients.catalog,
-        episodesClientOverride: clients.episodes,
-        publicReadClientOverride: clients.publicRead,
-        bypassReadinessCache: true,
-      });
-      publicReadConsistent = consistency.ok;
-      publicReadConsistencyIssues = summarizePublicReadIssues(consistency);
-      if (!consistency.ok) {
-        throw new Error(
-          `Validação pós-reconstrução de hikari-public-read falhou (${publicReadConsistencyIssues.join(", ")}).`,
-        );
+      const publicReadRaw = rawClients.publicRead;
+      if (!publicReadRaw || typeof publicReadRaw.transaction !== "function") {
+        throw new Error("Public Read bloqueado: transação real indisponível.");
+      }
+      const publicReadTx = await publicReadRaw.transaction("write");
+      const publicReadTxClient = {
+        get closed() { return publicReadRaw.closed; },
+        get protocol() { return publicReadRaw.protocol; },
+        execute: (stmt: InStatement) => publicReadTx.execute(stmt),
+        batch: async (statements: InStatement[]) => {
+          const results = [];
+          for (const statement of statements) results.push(await publicReadTx.execute(statement));
+          return results;
+        },
+        executeMultiple: async (sql: string) => {
+          const txWithMultiple = publicReadTx as unknown as { executeMultiple?: (query: string) => Promise<void> };
+          if (typeof txWithMultiple.executeMultiple !== "function") {
+            throw new Error("Public Read bloqueado: transação sem executeMultiple.");
+          }
+          await txWithMultiple.executeMultiple(sql);
+        },
+        close: () => publicReadRaw.close(),
+      } as unknown as Client;
+      try {
+        await reconcilePublicReadProjections({
+          catalogClientOverride: clients.catalog,
+          episodesClientOverride: clients.episodes,
+          publicReadClientOverride: publicReadTxClient,
+          bypassReadinessCache: true,
+        });
+        const consistency = await verifyPublicReadProjectionConsistency({
+          catalogClientOverride: clients.catalog,
+          episodesClientOverride: clients.episodes,
+          publicReadClientOverride: publicReadTxClient,
+          bypassReadinessCache: true,
+        });
+        publicReadConsistent = consistency.ok;
+        publicReadConsistencyIssues = summarizePublicReadIssues(consistency);
+        if (!consistency.ok) {
+          throw new Error(
+            `Validação pós-reconstrução de hikari-public-read falhou (${publicReadConsistencyIssues.join(", ")}).`,
+          );
+        }
+        await publicReadTx.commit();
+        publicReadReconciled = true;
+      } catch (error) {
+        try { await publicReadTx.rollback(); } catch { /* preserve original error */ }
+        throw error;
       }
     }
   }
