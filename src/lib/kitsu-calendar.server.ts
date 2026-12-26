@@ -8,7 +8,7 @@ type KitsuEpisode = {
   type: string;
   attributes?: {
     number?: number | null;
-    airDate?: string | null;
+    airdate?: string | null;
     titles?: { en?: string | null; en_jp?: string | null; ja_jp?: string | null };
     canonicalTitle?: string | null;
   };
@@ -86,7 +86,7 @@ function mapKitsuAnime(anime: KitsuAnime): SlimAnime {
 
 async function fetchKitsuEpisodesForDate(dateKey: string): Promise<Array<{ anime: SlimAnime; episode: TodayEpisodeInfo }>> {
   const params = new URLSearchParams();
-  params.set("filter[airDate]", dateKey);
+  params.set("filter[airdate]", dateKey);
   params.set("include", "media");
   params.set("page[limit]", "20");
   params.set("sort", "number");
