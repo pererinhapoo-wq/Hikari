@@ -91,6 +91,7 @@ function runKitsuFourDbImportWithVerifiedTestBackup(
     ...options,
     backupManifest: makeValidBackupManifest(),
       backupFilesVerified: true,
+      backupFilesVerified: true,
     backupFilesVerified: true,
   });
 }
@@ -631,7 +632,7 @@ test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async 
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
 
-  const report = await runKitsuFourDbImport({
+  const report = await runKitsuFourDbImportWithVerifiedTestBackup({
     kitsuClient,
     dbClients: { catalog, entities, episodes, publicRead },
     rebuildPublicRead: true,
@@ -655,7 +656,7 @@ test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async 
   assert.equal(Number(pubCount.rows[0]?.c), 0);
 
   await assert.rejects(
-    () => runKitsuFourDbImport({ dryRun: false, confirm: false, kitsuClient, dbClients: { catalog, entities, episodes } }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ dryRun: false, confirm: false, kitsuClient, dbClients: { catalog, entities, episodes } }),
     /Importação real bloqueada/,
   );
 
@@ -685,7 +686,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
   const savedCheckpoints: KitsuImportCheckpoint[] = [];
 
-  const firstRun = await runKitsuFourDbImport({
+  const firstRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -730,7 +731,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   assert.equal(Number(epRow.rows[0]?.opening_start_seconds), 90);
 
   // Verify idempotent re-run produces identical counts
-  const secondRun = await runKitsuFourDbImport({
+  const secondRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -744,7 +745,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   assert.equal(afterSecond.counts.episodes.catalog_episode, 2);
 
   // Verify checkpoint resume skips already processed IDs
-  const resumedRun = await runKitsuFourDbImport({
+  const resumedRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -903,6 +904,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
       preservePlaybackSources: true,
       clearLegacyCatalogEntities: true,
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(replaceExec.mode, "EXECUTE");
@@ -1020,6 +1022,7 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
       only: ["hikari-episodes"],
       preservePlaybackSources: true,
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(report.crossDatabaseAtomicity, false);
@@ -1144,6 +1147,7 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
       confirm: true,
       targetConfirm: "FOUR_DBS",
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
       onBeforeDeleteTable: (db, table) => {
         if (db === "hikari-entities" && table === "catalog_character") {
           throw new Error("Simulated libSQL failure mid-transaction");
@@ -1175,15 +1179,15 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
 
   // Test invalid importer parameters are rejected
   await assert.rejects(
-    () => runKitsuFourDbImport({ maxPages: 0 }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ maxPages: 0 }),
     /maxPages inválido/,
   );
   await assert.rejects(
-    () => runKitsuFourDbImport({ animeIds: [] }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ animeIds: [] }),
     /animeIds inválido/,
   );
   await assert.rejects(
-    () => runKitsuFourDbImport({ animeIds: [-5] }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ animeIds: [-5] }),
     /animeIds inválido/,
   );
 
@@ -1244,6 +1248,7 @@ test("Correction 1: cleanup protects episodes with exclusively audio, opening_st
       only: ["hikari-episodes"],
       preservePlaybackSources: true,
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
 
@@ -1692,7 +1697,7 @@ test("Audit follow-up #2 & #3: deleted sources without valid target are NOT recr
   // Full importer DRY-RUN check: completed=false, ok=false, blockingIssues non-empty
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
-  const dryBlocked = await runKitsuFourDbImport({
+  const dryBlocked = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: true,
     kitsuClient,
     dbClients: { catalog, entities, episodes, publicRead },
@@ -1707,7 +1712,7 @@ test("Audit follow-up #2 & #3: deleted sources without valid target are NOT recr
   let lastCheckpointCompleted = true;
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,
@@ -1825,7 +1830,7 @@ test("Correction 6: hikari-public-read rebuild & validation is mandatory on real
   // Omitting publicRead on real execution MUST throw before any write
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,
@@ -1835,7 +1840,7 @@ test("Correction 6: hikari-public-read rebuild & validation is mandatory on real
   );
 
   // Real execution WITHOUT rebuildPublicRead flag MUST automatically rebuild & validate Public Read
-  const report = await runKitsuFourDbImport({
+  const report = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -2086,7 +2091,7 @@ test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, preven
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
 
-  const dryBlocked = await runKitsuFourDbImport({
+  const dryBlocked = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: true,
     kitsuClient,
     dbClients: { catalog: ambiguousCatalogProxy, entities, episodes, publicRead },
@@ -2101,7 +2106,7 @@ test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, preven
   let checkpointCompleted = true;
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,
