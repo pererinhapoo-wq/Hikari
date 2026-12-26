@@ -10,7 +10,7 @@ import {
 } from "../src/lib/turso-catalog";
 import { runKitsuFourDbImport } from "../src/lib/kitsu-import/importer.server";
 import type { PlaybackSnapshot } from "../src/lib/kitsu-import/playback-preservation.server";
-import type { FourDbBackupManifest, FourDbClients } from "../src/lib/kitsu-import/replace-content.server";
+import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "../src/lib/kitsu-import/replace-content.server";
 import type { KitsuImportCheckpoint } from "../src/lib/kitsu-import/types";
 
 const ALLOWED_FLAGS = new Set([
@@ -119,6 +119,10 @@ async function main(): Promise<void> {
       throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
     }
     const backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
+    const manifestValidation = validateFourDbBackupManifest(backupManifest);
+    if (!manifestValidation.valid) {
+      throw new Error(`Manifesto de backup inválido: ${manifestValidation.errors.join("; ")}`);
+    }
     const requiredDbs = ["hikari-catalog", "hikari-entities", "hikari-episodes", "hikari-public-read"];
     const entries = new Map((backupManifest.entries ?? []).map((entry) => [entry.db, entry]));
     const verificationErrors: string[] = [];
@@ -137,8 +141,14 @@ async function main(): Promise<void> {
       if (actualSha256.toLowerCase() !== entry.checksum.trim().toLowerCase()) {
         verificationErrors.push(`${db}: SHA-256 divergente (${entry.location})`);
       }
-      if (entry.integrityVerified !== true) {
-        verificationErrors.push(`${db}: restauração/integridade não marcada como verificada`);
+      const evidencePath = resolve(dirname(absoluteManifestPath), entry.restoreEvidenceLocation);
+      if (!existsSync(evidencePath) || !statSync(evidencePath).isFile() || statSync(evidencePath).size <= 0) {
+        verificationErrors.push(`${db}: evidência de restauração ausente ou vazia (${entry.restoreEvidenceLocation})`);
+        continue;
+      }
+      const evidenceSha256 = await sha256File(evidencePath);
+      if (evidenceSha256.toLowerCase() !== entry.restoreEvidenceChecksum.trim().toLowerCase()) {
+        verificationErrors.push(`${db}: SHA-256 divergente na evidência de restauração (${entry.restoreEvidenceLocation})`);
       }
     }
     if (verificationErrors.length > 0) {
