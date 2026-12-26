@@ -403,14 +403,20 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       .map((row) => String(row.name))
       .filter(Boolean);
 
-    if (apply) {
-      const expectedTables = EXPECTED_TABLES[target.name] ?? [];
-      const missingTables = expectedTables.filter((table) => !tables.includes(table));
-      if (missingTables.length > 0) {
-        throw new Error(
-          `${target.name}: schema incompleto; tabelas ausentes: ${missingTables.join(", ")}.`,
-        );
-      }
+    const expectedTables = EXPECTED_TABLES[target.name] ?? [];
+    const missingTables = expectedTables.filter((table) => !tables.includes(table));
+    const missingMigrations = migrations.filter(
+      (migration) => appliedMigrations.get(migration.version) !== migration.name,
+    );
+
+    if (missingTables.length > 0 || missingMigrations.length > 0) {
+      const details = [
+        missingTables.length > 0 ? `tabelas ausentes: ${missingTables.join(", ")}` : null,
+        missingMigrations.length > 0
+          ? `migrations pendentes: ${missingMigrations.map((migration) => `v${migration.version}=${migration.name}`).join(", ")}`
+          : null,
+      ].filter(Boolean).join("; ");
+      throw new Error(`${target.name}: schema incompleto; ${details}.`);
     }
 
     const indexResult = await client.execute(
@@ -424,7 +430,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     const versions = finalMigrationResult?.rows.map((row) => Number(row.version)) ?? [];
 
     console.log(
-      `[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; índices=${indexCount}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.`,
+      `[turso-split:provision] ${target.name}: conectado; tabelas=${tables.length}; índices=${indexCount}; versões=[${versions.join(",")}]; novas_migrations=${appliedNow}; pendentes=0; modo=${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}.`,
     );
     if (tables.length > 0) {
       console.log(`[turso-split:provision] ${target.name}: ${tables.join(", ")}`);
