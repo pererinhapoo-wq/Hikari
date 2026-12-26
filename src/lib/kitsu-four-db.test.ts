@@ -2,14 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createClient, type Client } from "@libsql/client/node";
 import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
+import { readFileSync } from "node:fs";
 import {
   DryRunMutationBlockedError,
+  PlaybackReassociationPendingError,
   assertMutationAllowed,
   createReadOnlyClientProxy,
   isExplicitlyAllowedReadOnlySql,
   runKitsuFourDbImport,
 } from "@/lib/kitsu-import/importer.server";
-import { resolveLocalEntityWorksFirst } from "@/lib/entity-works";
+import {
+  clearEntityWorksCachesForTests,
+  getPersonWorks,
+  getStudioWorks,
+  resolveLocalEntityWorksFirst,
+  seedLegacyExternalCacheForTests,
+  setEntityWorksBridgeForTests,
+} from "@/lib/entity-works";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import {
   parseAndValidateTargetDbs,
@@ -1366,7 +1375,6 @@ test("Correction 4: Entity Works fails closed with zero external fallback when 4
       },
       { kind: "studio", name: "Sunrise", studioAnimes: [] },
       {
-        forceBrowserCheck: true,
         bridgeLoader: async () => ({
           fetchStudioWorksFromDb: async () => {
             throw new Error("Simulated Turso outage");
@@ -1392,7 +1400,6 @@ test("Correction 4: Entity Works fails closed with zero external fallback when 4
       },
       { kind: "dublador", name: "Koichi Yamadera", dubladorWorks: [] },
       {
-        forceBrowserCheck: true,
         bridgeLoader: async () => ({
           fetchStudioWorksFromDb: async () => {
             throw new Error("Network failure");
@@ -1419,7 +1426,6 @@ test("Correction 4: Entity Works fails closed with zero external fallback when 4
       },
       { kind: "studio", name: "Sunrise", studioAnimes: [] },
       {
-        forceBrowserCheck: true,
         bridgeLoader: async () => ({
           fetchStudioWorksFromDb: async () => {
             throw new Error("No 4-DB");
@@ -1435,6 +1441,261 @@ test("Correction 4: Entity Works fails closed with zero external fallback when 4
   } finally {
     globalThis.fetch = prevFetch;
   }
+});
+
+test("Audit follow-up #1 & #4: zero .server imports in entity-works.ts; real getStudioWorks/getPersonWorks check 4-DB before external cache, on SSR, and on RPC failure", async () => {
+  // 1. Static client-bundle safety check (TanStack Start build requirement)
+  const entityWorksSrc = readFileSync("src/lib/entity-works.ts", "utf8");
+  assert.equal(
+    /\.server\b/.test(entityWorksSrc),
+    false,
+    "src/lib/entity-works.ts must NOT import or reference any *.server.* module",
+  );
+  const fnBridgeSrc = readFileSync("src/lib/entity-works.functions.ts", "utf8");
+  const topImports = (fnBridgeSrc.split("export const")[0] ?? "").replace(
+    /\/\*[\s\S]*?\*\/|\/\/.*$/gm,
+    "",
+  );
+  assert.equal(
+    /\.server\b/.test(topImports),
+    false,
+    "src/lib/entity-works.functions.ts must NOT import *.server.* at top level",
+  );
+
+  // Confirm we are running in SSR/Node (window === undefined)
+  assert.equal(typeof (globalThis as { window?: unknown }).window, "undefined");
+
+  const prevFetch = globalThis.fetch;
+  let fetchCalled = 0;
+  globalThis.fetch = (async () => {
+    fetchCalled += 1;
+    throw new Error("External HTTP must not be called");
+  }) as typeof fetch;
+
+  try {
+    clearEntityWorksCachesForTests();
+
+    // Seed stale legacy_external cache BEFORE verifying 4-DB runtime
+    seedLegacyExternalCacheForTests("studio", "Sunrise", {
+      kind: "studio",
+      name: "Sunrise",
+      studioAnimes: [{ id: "legacy-mal-1", title: "Stale External" }],
+    });
+    seedLegacyExternalCacheForTests("person", "Koichi Yamadera", {
+      kind: "dublador",
+      name: "Koichi Yamadera",
+      dubladorWorks: [
+        {
+          id: "legacy-va-1",
+          anime: { id: "legacy-mal-1", title: "Stale External VA" },
+          character: { name: "Old Spike" },
+        },
+      ],
+    });
+
+    // Bridge returns 4-DB configured data — MUST ignore stale legacy_external cache even on SSR!
+    setEntityWorksBridgeForTests({
+      fetchStudioWorksFromDb: async () => ({
+        configured: true,
+        data: {
+          kind: "studio",
+          name: "Sunrise",
+          studioAnimes: [{ id: "kitsu-1", title: "Local 4-DB Bebop" }],
+        },
+      }),
+      fetchPersonWorksFromDb: async () => ({
+        configured: true,
+        data: {
+          kind: "dublador",
+          name: "Koichi Yamadera",
+          dubladorWorks: [
+            {
+              id: "kitsu-va-1",
+              anime: { id: "kitsu-1", title: "Local 4-DB Bebop" },
+              character: { name: "Spike Spiegel" },
+            },
+          ],
+        },
+      }),
+      fetchEntitiesRuntimeConfigured: async () => ({ configured: true }),
+    });
+
+    const studioLocal = await getStudioWorks("Sunrise");
+    assert.equal(studioLocal.studioAnimes?.[0]?.id, "kitsu-1");
+    assert.equal(fetchCalled, 0);
+
+    const personLocal = await getPersonWorks("Koichi Yamadera", null, "dublador");
+    assert.equal(personLocal.dubladorWorks?.[0]?.anime.id, "kitsu-1");
+    assert.equal(fetchCalled, 0);
+
+    // Clear caches and simulate RPC failure while 4-DB IS configured (SSR)
+    clearEntityWorksCachesForTests();
+    seedLegacyExternalCacheForTests("studio", "Bones", {
+      kind: "studio",
+      name: "Bones",
+      studioAnimes: [{ id: "legacy-bones", title: "Stale Bones" }],
+    });
+    setEntityWorksBridgeForTests({
+      fetchStudioWorksFromDb: async () => {
+        throw new Error("RPC failure");
+      },
+      fetchPersonWorksFromDb: async () => {
+        throw new Error("RPC failure");
+      },
+      fetchEntitiesRuntimeConfigured: async () => ({ configured: true }),
+    });
+
+    const studioErr = await getStudioWorks("Bones");
+    assert.ok(studioErr.error);
+    assert.deepEqual(studioErr.studioAnimes, []);
+    assert.equal(fetchCalled, 0);
+
+    const personErr = await getPersonWorks("Yutaka Nakamura", null, "staff");
+    assert.ok(personErr.error);
+    assert.deepEqual(personErr.staffWorks, []);
+    assert.equal(fetchCalled, 0);
+
+    // Only when server explicitly confirms { configured: false } is legacy cache permitted
+    setEntityWorksBridgeForTests({
+      fetchStudioWorksFromDb: async () => ({ configured: false, data: null }),
+      fetchPersonWorksFromDb: async () => ({ configured: false, data: null }),
+      fetchEntitiesRuntimeConfigured: async () => ({ configured: false }),
+    });
+    const studioLegacyCache = await getStudioWorks("Bones");
+    assert.equal(studioLegacyCache.studioAnimes?.[0]?.id, "legacy-bones");
+    assert.equal(fetchCalled, 0);
+  } finally {
+    setEntityWorksBridgeForTests(null);
+    clearEntityWorksCachesForTests();
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("Audit follow-up #2 & #3: deleted sources without valid target are NOT recreated, and pending reassociation blocks import completion & Public Read rebuild", async () => {
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+  resetTursoCatalogReadinessCacheForTests();
+
+  // Backup snapshot containing a source pointing to an episode whose anime does NOT exist
+  const unresolvedSnapshot = {
+    capturedAt: new Date().toISOString(),
+    episodes: [
+      {
+        id: "old-unresolved-ep",
+        animeId: "missing-anime-404",
+        seasonNumber: 1,
+        number: 1,
+        title: "Missing Anime Ep",
+        videoUrl: "https://hikari.cdn/missing.m3u8",
+        videoUrl2: null,
+        videoUrl3: null,
+        videoUrl4: null,
+        videoUrl5: null,
+        audio: "sub",
+        opening_start_seconds: null,
+        opening_end_seconds: null,
+        badge_lancamento: 0,
+        badge_novo: 0,
+        badge_final: 0,
+        published: 1,
+        publishedAt: null,
+        kitsuId: null,
+        malId: null,
+        anilistId: null,
+      },
+    ],
+    sources: [
+      {
+        id: "src-must-not-recreate",
+        episode_id: "old-unresolved-ep",
+        provider: "hikari",
+        external_id: "ext-missing",
+        lang: "sub",
+        quality: "1080p",
+        priority: 1,
+        status: "active",
+        url_path: "/missing.m3u8",
+        page_url: null,
+        direct_url: null,
+      },
+    ],
+    totalPlayableUrls: 1,
+  };
+
+  // Direct reassociatePlaybackSnapshot check: MUST NOT recreate src-must-not-recreate!
+  const reReport = await reassociatePlaybackSnapshot(unresolvedSnapshot, {
+    episodesClient: episodes,
+    catalogClient: catalog,
+    dryRun: false,
+  });
+  assert.equal(reReport.sourcesRecreated, 0);
+  assert.equal(reReport.sourcesSkippedUnresolved, 1);
+  assert.equal(reReport.ok, false);
+  assert.ok(
+    reReport.pendingReassociation.some(
+      (p) => p.kind === "episode_source" && p.id === "src-must-not-recreate",
+    ),
+  );
+  const recreatedRows = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-must-not-recreate'`,
+  );
+  assert.equal(Number(recreatedRows.rows[0]?.c), 0);
+
+  // Full importer DRY-RUN check: completed=false, ok=false, blockingIssues non-empty
+  const { mockFetch } = createMockKitsuFetch();
+  const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
+  const dryBlocked = await runKitsuFourDbImport({
+    dryRun: true,
+    kitsuClient,
+    dbClients: { catalog, entities, episodes, publicRead },
+    playbackSnapshot: unresolvedSnapshot,
+  });
+  assert.equal(dryBlocked.completed, false);
+  assert.equal(dryBlocked.ok, false);
+  assert.ok(dryBlocked.blockingIssues.length > 0);
+  assert.equal(dryBlocked.publicReadReconciled, false);
+
+  // Full importer EXECUTE check: MUST throw PlaybackReassociationPendingError, keep checkpoint.completed=false, and NOT rebuild Public Read!
+  let lastCheckpointCompleted = true;
+  await assert.rejects(
+    () =>
+      runKitsuFourDbImport({
+        dryRun: false,
+        confirm: true,
+        kitsuClient,
+        dbClients: { catalog, entities, episodes, publicRead },
+        playbackSnapshot: unresolvedSnapshot,
+        onCheckpoint: (cp) => {
+          lastCheckpointCompleted = cp.completed;
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlaybackReassociationPendingError);
+      assert.equal(err.report.completed, false);
+      assert.equal(err.report.ok, false);
+      assert.equal(err.report.publicReadReconciled, false);
+      assert.ok(err.blockingIssues.includes("reassociation_not_ok"));
+      assert.ok(err.blockingIssues.some((b) => b.startsWith("skipped_unresolved_sources:")));
+      return true;
+    },
+  );
+  assert.equal(lastCheckpointCompleted, false);
+
+  // Public Read MUST remain empty (reconciliation blocked because import had pending issues!)
+  const prCount = await publicRead.execute(
+    `SELECT COUNT(*) AS c FROM "public_anime_projection"`,
+  );
+  assert.equal(Number(prCount.rows[0]?.c), 0);
+
+  // Verify unresolved source was NEVER inserted into episode_sources
+  const srcCount = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-must-not-recreate'`,
+  );
+  assert.equal(Number(srcCount.rows[0]?.c), 0);
+
+  await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
 });
 
 test("Correction 5: DRY-RUN is structurally read-only (blocks CTE writes, multi-statement, ATTACH, PRAGMA write, batch, transaction)", async () => {

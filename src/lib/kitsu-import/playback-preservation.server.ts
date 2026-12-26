@@ -77,6 +77,7 @@ export interface PlaybackReassociationReport {
   sourcesReassociated: number;
   sourcesRecreated: number;
   sourcesMaintained: number;
+  sourcesSkippedUnresolved: number;
   episodesRestored: number;
   ambiguousMatches: PendingPlaybackReassociation[];
   pendingReassociation: PendingPlaybackReassociation[];
@@ -497,6 +498,7 @@ export async function reassociatePlaybackSnapshot(
   let sourcesReassociated = 0;
   let sourcesRecreated = 0;
   let sourcesMaintained = 0;
+  let sourcesSkippedUnresolved = 0;
   let episodesRestored = 0;
   const ambiguousMatches: PendingPlaybackReassociation[] = [];
   const pendingReassociation: PendingPlaybackReassociation[] = [];
@@ -721,10 +723,35 @@ export async function reassociatePlaybackSnapshot(
     const existing = existingSrcById.get(src.id);
 
     if (!existing) {
-      // Linha de episode_sources não existe mais no banco: recriar integralmente de forma idempotente!
-      const insertEpisodeId = resolvedTargetId ?? src.episode_id;
+      // NUNCA recriar fonte usando src.episode_id como destino alternativo sem episódio validado!
+      // Só recria quando resolvedTargetId foi validado (episódio existe e anime existe em hikari-catalog).
+      if (!resolvedTargetId) {
+        sourcesSkippedUnresolved += 1;
+        const inheritedReason = pendingEpisodeReason.get(src.episode_id);
+        const reason: PendingReassociationReason =
+          inheritedReason ??
+          (directEp && !directEpValid
+            ? "anime_missing_in_catalog"
+            : oldEp
+              ? "no_matching_episode"
+              : "missing_verified_anime_identity");
+        recordPending({
+          kind: "episode_source",
+          id: src.id,
+          animeId: oldEp?.animeId ?? directEp?.animeId ?? null,
+          seasonNumber: oldEp?.seasonNumber ?? directEp?.seasonNumber ?? null,
+          number: oldEp?.number ?? directEp?.number ?? null,
+          kitsuId: oldEp?.kitsuId ?? null,
+          reason,
+          ...(pendingEpisodeCandidates.get(src.episode_id)
+            ? { candidateIds: pendingEpisodeCandidates.get(src.episode_id) }
+            : {}),
+        });
+        continue;
+      }
+
       const uKey = sourceUniqueKey(
-        insertEpisodeId,
+        resolvedTargetId,
         src.provider,
         src.lang,
         src.url_path,
@@ -735,7 +762,7 @@ export async function reassociatePlaybackSnapshot(
         if (!dryRun && epTables.has("episode_sources")) {
           const recordMap: Record<string, string | number | null> = {
             id: src.id,
-            episode_id: insertEpisodeId,
+            episode_id: resolvedTargetId,
             provider: src.provider,
             external_id: src.external_id ?? "",
             lang: src.lang || "sub",
@@ -765,39 +792,16 @@ export async function reassociatePlaybackSnapshot(
         }
         existingSrcById.set(src.id, {
           id: src.id,
-          episode_id: insertEpisodeId,
+          episode_id: resolvedTargetId,
           provider: src.provider,
           lang: src.lang,
           url_path: src.url_path,
         });
         if (uKey) existingUniqueKeys.add(uKey);
         sourcesRecreated += 1;
-        if (resolvedTargetId && resolvedTargetId !== src.episode_id) {
+        if (resolvedTargetId !== src.episode_id) {
           sourcesReassociated += 1;
         }
-      }
-
-      if (!resolvedTargetId) {
-        const inheritedReason = pendingEpisodeReason.get(src.episode_id);
-        const reason: PendingReassociationReason =
-          inheritedReason ??
-          (directEp && !directEpValid
-            ? "anime_missing_in_catalog"
-            : oldEp
-              ? "no_matching_episode"
-              : "missing_verified_anime_identity");
-        recordPending({
-          kind: "episode_source",
-          id: src.id,
-          animeId: oldEp?.animeId ?? directEp?.animeId ?? null,
-          seasonNumber: oldEp?.seasonNumber ?? directEp?.seasonNumber ?? null,
-          number: oldEp?.number ?? directEp?.number ?? null,
-          kitsuId: oldEp?.kitsuId ?? null,
-          reason,
-          ...(pendingEpisodeCandidates.get(src.episode_id)
-            ? { candidateIds: pendingEpisodeCandidates.get(src.episode_id) }
-            : {}),
-        });
       }
       continue;
     }
@@ -884,6 +888,7 @@ export async function reassociatePlaybackSnapshot(
     sourcesReassociated,
     sourcesRecreated,
     sourcesMaintained,
+    sourcesSkippedUnresolved,
     episodesRestored,
     ambiguousMatches,
     pendingReassociation,

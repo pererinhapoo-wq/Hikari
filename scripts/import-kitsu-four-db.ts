@@ -235,6 +235,8 @@ async function main(): Promise<void> {
           publicReadReconciled: report.publicReadReconciled,
           publicReadConsistent: report.publicReadConsistent,
           publicReadConsistencyIssues: report.publicReadConsistencyIssues,
+          ok: report.ok,
+          blockingIssues: report.blockingIssues,
           completed: report.completed,
         },
         null,

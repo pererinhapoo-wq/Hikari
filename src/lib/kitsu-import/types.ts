@@ -326,6 +326,8 @@ export interface KitsuImportReport {
   anomalies: string[];
   checkpointPath: string | null;
   completed: boolean;
+  ok: boolean;
+  blockingIssues: string[];
   publicReadPlanned?: {
     animeInserts: number;
     animeUpdates: number;
@@ -347,6 +349,7 @@ export interface KitsuImportReport {
     sourcesReassociated: number;
     sourcesRecreated: number;
     sourcesMaintained: number;
+    sourcesSkippedUnresolved: number;
     episodesRestored: number;
     ambiguousCount: number;
     ambiguous: Array<{

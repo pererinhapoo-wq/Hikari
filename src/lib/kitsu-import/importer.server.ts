@@ -42,6 +42,20 @@ export class DryRunMutationBlockedError extends Error {
   }
 }
 
+export class PlaybackReassociationPendingError extends Error {
+  public readonly blockingIssues: string[];
+  public readonly report: KitsuImportReport;
+
+  constructor(blockingIssues: string[], report: KitsuImportReport) {
+    super(
+      `Importação não concluída devido a pendências de reassociação/fontes (${blockingIssues.join(", ")}). Reconstrução de hikari-public-read bloqueada.`,
+    );
+    this.name = "PlaybackReassociationPendingError";
+    this.blockingIssues = blockingIssues;
+    this.report = report;
+  }
+}
+
 /**
  * Remove comentários SQL (-- e /* *\/) e mascara literais de string/identificador
  * para validação estrutural de comandos somente leitura.
@@ -948,6 +962,7 @@ export async function runKitsuFourDbImport(
   let publicReadConsistencyIssues: string[] = [];
   let playbackReassociation: KitsuImportReport["playbackReassociation"] = null;
   let orphanEpisodeSourceIds: string[] = [];
+  const blockingIssues: string[] = [];
 
   if (clients.episodes && !options.skipEpisodes) {
     if (options.playbackSnapshot) {
@@ -965,6 +980,7 @@ export async function runKitsuFourDbImport(
         sourcesReassociated: reReport.sourcesReassociated,
         sourcesRecreated: reReport.sourcesRecreated,
         sourcesMaintained: reReport.sourcesMaintained,
+        sourcesSkippedUnresolved: reReport.sourcesSkippedUnresolved,
         episodesRestored: reReport.episodesRestored,
         ambiguousCount: reReport.ambiguousMatches.length,
         ambiguous: reReport.ambiguousMatches,
@@ -977,6 +993,20 @@ export async function runKitsuFourDbImport(
           `Pendência de reassociação (${p.kind} ${p.id}): ${p.reason}`,
         );
       }
+      if (!reReport.ok) blockingIssues.push("reassociation_not_ok");
+      if (reReport.ambiguousMatches.length > 0) {
+        blockingIssues.push(`ambiguous_matches:${reReport.ambiguousMatches.length}`);
+      }
+      if (reReport.pendingReassociation.length > 0) {
+        blockingIssues.push(
+          `pending_reassociation:${reReport.pendingReassociation.length}`,
+        );
+      }
+      if (reReport.sourcesSkippedUnresolved > 0) {
+        blockingIssues.push(
+          `skipped_unresolved_sources:${reReport.sourcesSkippedUnresolved}`,
+        );
+      }
     } else {
       orphanEpisodeSourceIds = await findOrphanEpisodeSources(
         clients.episodes,
@@ -985,10 +1015,52 @@ export async function runKitsuFourDbImport(
     }
 
     if (orphanEpisodeSourceIds.length > 0) {
+      blockingIssues.push(
+        `orphan_episode_sources:${orphanEpisodeSourceIds.length}`,
+      );
       anomalies.push(
         `Fontes órfãs detectadas em episode_sources: ${orphanEpisodeSourceIds.length} (${orphanEpisodeSourceIds.slice(0, 10).join(", ")})`,
       );
     }
+  }
+
+  const hasPlaybackBlockingIssues = blockingIssues.length > 0;
+
+  // Em EXECUTE com qualquer pendência de reassociação/órfão/ambiguidade:
+  // NÃO promover Public Read e NÃO declarar a importação concluída!
+  if (!dryRun && hasPlaybackBlockingIssues) {
+    checkpoint.completed = false;
+    checkpoint.updatedAt = new Date().toISOString();
+    await options.onCheckpoint?.(checkpoint);
+
+    const finishedAtMs = Date.now();
+    const blockedReport: KitsuImportReport = {
+      mode: "EXECUTE",
+      startedAt,
+      finishedAt: new Date(finishedAtMs).toISOString(),
+      durationMs: finishedAtMs - startedAtMs,
+      source: "https://kitsu.io/api/edge",
+      pagesFetched,
+      animesProcessed,
+      animesSkippedFromCheckpoint,
+      failedAnimes,
+      mutationsAttempted,
+      mutationsExecuted,
+      counts,
+      coverage,
+      anomalies,
+      checkpointPath: options.checkpointPath ?? null,
+      completed: false,
+      ok: false,
+      blockingIssues,
+      publicReadPlanned: null,
+      publicReadReconciled: false,
+      publicReadConsistent: false,
+      publicReadConsistencyIssues: ["blocked_by_playback_pending_issues"],
+      playbackReassociation,
+      orphanEpisodeSourceIds,
+    };
+    throw new PlaybackReassociationPendingError(blockingIssues, blockedReport);
   }
 
   // Reconstrução e validação OBRIGATÓRIA de hikari-public-read (automática em EXECUTE e planejada em DRY-RUN)
@@ -1038,6 +1110,15 @@ export async function runKitsuFourDbImport(
   }
 
   const finishedAtMs = Date.now();
+  const isCompleted =
+    checkpoint.completed &&
+    !hasPlaybackBlockingIssues &&
+    failedAnimes.length === 0;
+  const isOk =
+    !hasPlaybackBlockingIssues &&
+    failedAnimes.length === 0 &&
+    (dryRun ? true : publicReadConsistent);
+
   return {
     mode: dryRun ? "DRY_RUN" : "EXECUTE",
     startedAt,
@@ -1054,7 +1135,9 @@ export async function runKitsuFourDbImport(
     coverage,
     anomalies,
     checkpointPath: options.checkpointPath ?? null,
-    completed: checkpoint.completed,
+    completed: isCompleted,
+    ok: isOk,
+    blockingIssues,
     publicReadPlanned,
     publicReadReconciled,
     publicReadConsistent,

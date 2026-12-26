@@ -1,3 +1,9 @@
+import {
+  fetchEntitiesRuntimeConfigured,
+  fetchPersonWorksFromDb,
+  fetchStudioWorksFromDb,
+} from "@/lib/entity-works.functions";
+
 const TENRAI_API = "https://api.tenrai.org/v1";
 const KITSU_API = "https://kitsu.io/api/edge";
 
@@ -45,7 +51,15 @@ export interface EntityWorksData {
   error?: string;
 }
 
-const cache = new Map<string, { data: EntityWorksData; timestamp: number }>();
+type EntityWorksCacheSource = "local_4db" | "legacy_external";
+
+interface EntityWorksCacheEntry {
+  data: EntityWorksData;
+  timestamp: number;
+  source: EntityWorksCacheSource;
+}
+
+const cache = new Map<string, EntityWorksCacheEntry>();
 const CACHE_TTL = 1000 * 60 * 15; // 15 minutos
 
 const STUDIO_QUERY = `
@@ -153,9 +167,16 @@ export async function getStudioWorks(
   const normalizedStudioName = normalizeEntityName(cleanName).replace(/^(?:the )?(?:animation )?studio /, "").trim();
   const cacheKey = `kitsu-studio:${normalizedStudioName}`;
   const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
+  if (
+    cached &&
+    cached.source === "local_4db" &&
+    Date.now() - cached.timestamp < CACHE_TTL
+  ) {
+    return cached.data;
+  }
 
-  // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo em caso de erro).
+  // Verifica SEMPRE o runtime 4-DB via Server Function ANTES de retornar cache externo
+  // ou fazer fallback legado (tanto no navegador quanto em SSR/servidor).
   const localAttempt = await resolveLocalEntityWorksFirst(
     (mod) =>
       mod.fetchStudioWorksFromDb({
@@ -170,9 +191,22 @@ export async function getStudioWorks(
   );
   if (localAttempt.handled) {
     if (!localAttempt.data.error) {
-      cache.set(cacheKey, { data: localAttempt.data, timestamp: Date.now() });
+      cache.set(cacheKey, {
+        data: localAttempt.data,
+        timestamp: Date.now(),
+        source: "local_4db",
+      });
     }
     return localAttempt.data;
+  }
+
+  // Somente após o servidor confirmar explicitamente configured=false:
+  if (
+    cached &&
+    cached.source === "legacy_external" &&
+    Date.now() - cached.timestamp < CACHE_TTL
+  ) {
+    return cached.data;
   }
 
   try {
@@ -224,7 +258,11 @@ export async function getStudioWorks(
       subtitle: "Estúdio de animação",
       studioAnimes,
     };
-    cache.set(cacheKey, { data: result, timestamp: Date.now() });
+    cache.set(cacheKey, {
+      data: result,
+      timestamp: Date.now(),
+      source: "legacy_external",
+    });
     return result;
   } catch (error) {
     console.warn("[getStudioWorks] Falha ao consultar Tenrai/Kitsu:", error);
@@ -239,7 +277,7 @@ export async function getStudioWorks(
 }
 
 
-const personWorksCache = new Map<string, { data: EntityWorksData; timestamp: number }>();
+const personWorksCache = new Map<string, EntityWorksCacheEntry>();
 const personWorksInFlight = new Map<string, Promise<EntityWorksData>>();
 const PERSON_WORKS_TTL = 1000 * 60 * 15;
 
@@ -253,11 +291,55 @@ export interface EntityWorksServerBridge {
   fetchEntitiesRuntimeConfigured: () => Promise<{ configured: boolean }>;
 }
 
+const DEFAULT_RPC_BRIDGE: EntityWorksServerBridge = {
+  fetchStudioWorksFromDb: (args) => fetchStudioWorksFromDb(args),
+  fetchPersonWorksFromDb: (args) => fetchPersonWorksFromDb(args),
+  fetchEntitiesRuntimeConfigured: () => fetchEntitiesRuntimeConfigured(),
+};
+
+let customEntityWorksBridgeForTests: EntityWorksServerBridge | null = null;
+
+export function setEntityWorksBridgeForTests(
+  bridge: EntityWorksServerBridge | null,
+): void {
+  customEntityWorksBridgeForTests = bridge;
+}
+
+export function clearEntityWorksCachesForTests(): void {
+  cache.clear();
+  personWorksCache.clear();
+  personWorksInFlight.clear();
+}
+
+export function seedLegacyExternalCacheForTests(
+  kind: "studio" | "person",
+  keyName: string,
+  data: EntityWorksData,
+  prefer: "dublador" | "staff" = "dublador",
+): void {
+  const normalized = normalizeEntityName(keyName);
+  if (kind === "studio") {
+    const clean = normalized.replace(/^(?:the )?(?:animation )?studio /, "").trim();
+    cache.set(`kitsu-studio:${clean}`, {
+      data,
+      timestamp: Date.now(),
+      source: "legacy_external",
+    });
+  } else {
+    personWorksCache.set(`kitsu-person:${prefer}:${normalized}`, {
+      data,
+      timestamp: Date.now(),
+      source: "legacy_external",
+    });
+  }
+}
+
 /**
- * Consulta o runtime 4-DB (hikari-entities + hikari-catalog) com falha fechada:
+ * Consulta o runtime 4-DB (hikari-entities + hikari-catalog) exclusivamente pela
+ * Server Function ponte (`entity-works.functions.ts`), tanto no navegador quanto em SSR:
  * - Se configured=true, retorna sempre os dados locais (ou vazio) sem chamadas externas.
- * - Se a server function lançar erro, NUNCA faz fallback para Tenrai/Kitsu a menos
- *   que o servidor confirme explicitamente configured=false.
+ * - Se a chamada falhar, NUNCA faz fallback para Tenrai/Kitsu a menos que o servidor
+ *   confirme explicitamente configured=false.
  */
 export async function resolveLocalEntityWorksFirst(
   invoke: (
@@ -266,21 +348,20 @@ export async function resolveLocalEntityWorksFirst(
   emptyLocalData: EntityWorksData,
   options?: {
     bridgeLoader?: () => Promise<EntityWorksServerBridge>;
-    forceBrowserCheck?: boolean;
   },
 ): Promise<{ handled: true; data: EntityWorksData } | { handled: false }> {
-  if (!options?.forceBrowserCheck && typeof window === "undefined") {
-    return { handled: false };
-  }
-
   let mod: EntityWorksServerBridge;
   try {
-    mod = options?.bridgeLoader
-      ? await options.bridgeLoader()
-      : await import("@/lib/entity-works.server");
+    if (options?.bridgeLoader) {
+      mod = await options.bridgeLoader();
+    } else if (customEntityWorksBridgeForTests) {
+      mod = customEntityWorksBridgeForTests;
+    } else {
+      mod = DEFAULT_RPC_BRIDGE;
+    }
   } catch (error) {
     console.warn(
-      "[entity-works] Falha ao carregar bridge local (bloqueando fallback externo):",
+      "[entity-works] Falha ao obter ponte RPC local (bloqueando fallback externo):",
       error instanceof Error ? error.message : String(error),
     );
     return {
@@ -303,7 +384,7 @@ export async function resolveLocalEntityWorksFirst(
     return { handled: false };
   } catch (error) {
     console.warn(
-      "[entity-works] Erro ao consultar hikari-entities (verificando configuração 4-DB):",
+      "[entity-works] Erro ao consultar hikari-entities via Server Function (verificando configuração 4-DB):",
       error instanceof Error ? error.message : String(error),
     );
     try {
@@ -435,12 +516,22 @@ export async function getPersonWorks(
   void personId;
   const cacheKey = `kitsu-person:${prefer}:${normalizeEntityName(cleanName)}`;
   const cached = personWorksCache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < PERSON_WORKS_TTL) return cached.data;
+  if (
+    cached &&
+    cached.source === "local_4db" &&
+    Date.now() - cached.timestamp < PERSON_WORKS_TTL
+  ) {
+    return cached.data;
+  }
   const pending = personWorksInFlight.get(cacheKey);
   if (pending) return pending;
 
-  const request = (async (): Promise<EntityWorksData> => {
-    // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo em caso de erro).
+  const request = (async (): Promise<{
+    data: EntityWorksData;
+    source: EntityWorksCacheSource;
+  }> => {
+    // Verifica SEMPRE o runtime 4-DB via Server Function ANTES de retornar cache externo
+    // ou fazer fallback legado (tanto no navegador quanto em SSR/servidor).
     const localAttempt = await resolveLocalEntityWorksFirst(
       (mod) =>
         mod.fetchPersonWorksFromDb({
@@ -458,18 +549,30 @@ export async function getPersonWorks(
       },
     );
     if (localAttempt.handled) {
-      return localAttempt.data;
+      return { data: localAttempt.data, source: "local_4db" };
+    }
+
+    // Somente após o servidor confirmar explicitamente configured=false:
+    if (
+      cached &&
+      cached.source === "legacy_external" &&
+      Date.now() - cached.timestamp < PERSON_WORKS_TTL
+    ) {
+      return { data: cached.data, source: "legacy_external" };
     }
 
     try {
       const malPersonId = await resolveTenraiPersonId(cleanName);
       if (!malPersonId) {
         return {
-          kind: prefer,
-          name: cleanName,
-          subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
-          dubladorWorks: [],
-          staffWorks: [],
+          data: {
+            kind: prefer,
+            name: cleanName,
+            subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
+            dubladorWorks: [],
+            staffWorks: [],
+          },
+          source: "legacy_external",
         };
       }
 
@@ -502,10 +605,13 @@ export async function getPersonWorks(
         }
         const unique = Array.from(new Map(dubladorWorks.map((work) => [work.id, work])).values());
         return {
-          kind: "dublador",
-          name: cleanName,
-          subtitle: "Dublador(a) / Ator de voz",
-          dubladorWorks: unique,
+          data: {
+            kind: "dublador",
+            name: cleanName,
+            subtitle: "Dublador(a) / Ator de voz",
+            dubladorWorks: unique,
+          },
+          source: "legacy_external",
         };
       }
 
@@ -528,29 +634,44 @@ export async function getPersonWorks(
       }
       const unique = Array.from(new Map(staffWorks.map((work) => [work.anime.id, work])).values());
       return {
-        kind: "staff",
-        name: cleanName,
-        subtitle: "Direção e equipe técnica",
-        staffWorks: unique,
+        data: {
+          kind: "staff",
+          name: cleanName,
+          subtitle: "Direção e equipe técnica",
+          staffWorks: unique,
+        },
+        source: "legacy_external",
       };
     } catch (error) {
       console.warn("[getPersonWorks] Falha ao consultar Tenrai/Kitsu:", error);
       return {
-        kind: prefer,
-        name: cleanName,
-        subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
-        dubladorWorks: [],
-        staffWorks: [],
-        error: "Não foi possível carregar os animes relacionados. Tente novamente.",
+        data: {
+          kind: prefer,
+          name: cleanName,
+          subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
+          dubladorWorks: [],
+          staffWorks: [],
+          error: "Não foi possível carregar os animes relacionados. Tente novamente.",
+        },
+        source: "legacy_external",
       };
     }
   })();
 
-  personWorksInFlight.set(cacheKey, request);
+  const dataPromise = request.then((resolved) => {
+    if (!resolved.data.error) {
+      personWorksCache.set(cacheKey, {
+        data: resolved.data,
+        timestamp: Date.now(),
+        source: resolved.source,
+      });
+    }
+    return resolved.data;
+  });
+
+  personWorksInFlight.set(cacheKey, dataPromise);
   try {
-    const result = await request;
-    personWorksCache.set(cacheKey, { data: result, timestamp: Date.now() });
-    return result;
+    return await dataPromise;
   } finally {
     personWorksInFlight.delete(cacheKey);
   }
