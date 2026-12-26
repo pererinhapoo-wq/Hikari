@@ -292,6 +292,17 @@ function makeSampleBundle(kitsuId: number, opts?: { title?: string; cover?: stri
   });
 }
 
+function runKitsuFourDbImportWithVerifiedTestBackup(
+  options: Parameters<typeof runKitsuFourDbImport>[0],
+) {
+  return runKitsuFourDbImport({
+    ...options,
+    backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
+    backupFilesVerified: true,
+  });
+}
+
 test("Bloqueio 1: reconciliação preserva registros, aliases, personagens, relações e fontes exclusivas do Hikari e não sobrescreve campos próprios com null", async () => {
   const catalog = await createCatalogDb();
   const entities = await createEntitiesDb();
@@ -384,6 +395,7 @@ test("Bloqueio 1: reconciliação preserva registros, aliases, personagens, rela
       targetConfirm: "FOUR_DBS",
       incomingBundles: [incoming10, incoming20],
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(execReport.mode, "EXECUTE");
@@ -472,6 +484,7 @@ test("Bloqueio 1: conflito de identificadores e episódio ambíguo bloqueiam ope
           targetConfirm: "FOUR_DBS",
           incomingBundles: [conflictingBundle],
           backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
         },
       ),
     (err: unknown) => {
@@ -635,7 +648,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   });
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient: truncClient,
@@ -675,7 +688,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   });
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient: failClient,
@@ -705,7 +718,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
     baseBackoffMs: 1,
     sleepImpl: async () => {},
   });
-  const resumed = await runKitsuFourDbImport({
+  const resumed = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient: retryClient,
@@ -791,6 +804,7 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
           confirm: true,
           targetConfirm: "FOUR_DBS",
           backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
           onBeforeReconcileTable: () => {
             touchedAnyDb = true;
           },
@@ -814,6 +828,7 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
       targetConfirm: "FOUR_DBS",
       incomingBundles: [bundle1],
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
       onBeforeCommit: (db) => {
         if (db === "hikari-episodes") {
           throw new Error("Simulated commit failure in hikari-episodes");
