@@ -107,6 +107,11 @@ export interface PerDbBackupManifestEntry {
   /** SHA-256 hex (64 caracteres) verificável do backup/dump do banco. */
   checksum: string;
   integrityVerified: boolean;
+  /** Evidência exportada da restauração de teste do dump em ambiente isolado. */
+  restoreEvidenceLocation: string;
+  restoreEvidenceChecksum: string;
+  restoreVerifiedAt: string;
+  restoreValidationId: string;
   rowCounts: Record<string, number>;
   restoreCommandOrProcedure: string;
 }
@@ -488,7 +493,23 @@ export function validateFourDbBackupManifest(
       errors.push(`${dbName}: integridade do backup não verificada (integrityVerified !== true)`);
       entryOk = false;
     }
-    if (!entry.rowCounts || typeof entry.rowCounts !== "object") {
+    if (!entry.restoreEvidenceLocation || entry.restoreEvidenceLocation.trim().length === 0) {
+      errors.push(`${dbName}: evidência de restauração ausente`);
+      entryOk = false;
+    }
+    if (!entry.restoreEvidenceChecksum || !SHA256_HEX_REGEX.test(entry.restoreEvidenceChecksum.trim())) {
+      errors.push(`${dbName}: checksum SHA-256 da evidência de restauração inválido`);
+      entryOk = false;
+    }
+    if (!entry.restoreVerifiedAt || Number.isNaN(Date.parse(entry.restoreVerifiedAt))) {
+      errors.push(`${dbName}: restoreVerifiedAt ausente ou inválido`);
+      entryOk = false;
+    }
+    if (!entry.restoreValidationId || entry.restoreValidationId.trim().length === 0) {
+      errors.push(`${dbName}: restoreValidationId ausente`);
+      entryOk = false;
+    }
+    if (!entry.rowCounts || typeof entry.rowCounts !== "object" || Object.keys(entry.rowCounts).length === 0) {
       errors.push(`${dbName}: rowCounts ausente`);
       entryOk = false;
     } else {
