@@ -54,7 +54,13 @@ async function main(): Promise<void> {
     const foreignKeyIssues: string[] = [];
     for (const [table, expectedTargets] of Object.entries(EXPECTED_FOREIGN_KEYS)) {
       const result = await client.execute(`PRAGMA foreign_key_list("${table}")`);
-      const actualTargets = result.rows.map((row) => String(row.table)).sort();
+      // SQLite returns one row per column in a composite FK. Group by FK id
+      // so a two-column constraint is counted once, not as duplicate FKs.
+      const foreignKeys = new Map<number, string>();
+      for (const row of result.rows) {
+        foreignKeys.set(Number(row.id), String(row.table));
+      }
+      const actualTargets = [...foreignKeys.values()].sort();
       const expected = [...expectedTargets].sort();
       if (JSON.stringify(actualTargets) !== JSON.stringify(expected)) {
         foreignKeyIssues.push(`${table}: esperado=${expected.join(",")}; encontrado=${actualTargets.join(",")}`);
