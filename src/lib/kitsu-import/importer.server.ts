@@ -748,6 +748,27 @@ export async function runKitsuFourDbImport(
     );
   }
 
+  if (options.maxPages !== undefined) {
+    if (!Number.isSafeInteger(options.maxPages) || options.maxPages <= 0) {
+      throw new Error(`Parâmetro maxPages inválido: ${String(options.maxPages)}.`);
+    }
+  }
+  if (options.batchSize !== undefined) {
+    if (!Number.isSafeInteger(options.batchSize) || options.batchSize <= 0) {
+      throw new Error(`Parâmetro batchSize inválido: ${String(options.batchSize)}.`);
+    }
+  }
+  if (options.animeIds !== undefined) {
+    if (options.animeIds.length === 0) {
+      throw new Error("Parâmetro animeIds inválido: lista vazia.");
+    }
+    for (const id of options.animeIds) {
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error(`Parâmetro animeIds inválido: "${String(id)}" não é um ID Kitsu positivo.`);
+      }
+    }
+  }
+
   const rawClients = options.dbClients ?? {};
   // Separação estrutural: em DRY-RUN TODOS os clientes são encapsulados em proxy somente leitura.
   const clients: Partial<FourDbClients> = dryRun
@@ -791,27 +812,6 @@ export async function runKitsuFourDbImport(
         throw new Error(`Importação bloqueada: transação inválida em ${db}.`);
       }
       await probe.rollback();
-    }
-  }
-
-  if (options.maxPages !== undefined) {
-    if (!Number.isSafeInteger(options.maxPages) || options.maxPages <= 0) {
-      throw new Error(`Parâmetro maxPages inválido: ${String(options.maxPages)}.`);
-    }
-  }
-  if (options.batchSize !== undefined) {
-    if (!Number.isSafeInteger(options.batchSize) || options.batchSize <= 0) {
-      throw new Error(`Parâmetro batchSize inválido: ${String(options.batchSize)}.`);
-    }
-  }
-  if (options.animeIds !== undefined) {
-    if (options.animeIds.length === 0) {
-      throw new Error("Parâmetro animeIds inválido: lista vazia.");
-    }
-    for (const id of options.animeIds) {
-      if (!Number.isSafeInteger(id) || id <= 0) {
-        throw new Error(`Parâmetro animeIds inválido: "${String(id)}" não é um ID Kitsu positivo.`);
-      }
     }
   }
 
