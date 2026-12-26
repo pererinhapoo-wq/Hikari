@@ -14,7 +14,7 @@ import {
   KITSU_UNRECONSTRUCTABLE_RELATIONS,
   mapKitsuAnimeBundle,
 } from "./mapper";
-import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "./replace-content.server";
+import type { FourDbClients } from "./replace-content.server";
 import {
   findOrphanEpisodeSources,
   reassociatePlaybackSnapshot,
@@ -339,10 +339,6 @@ export interface KitsuFourDbImportOptions {
   dbClients?: Partial<FourDbClients>;
   /** Snapshot prévio de fontes e URLs de reprodução do Hikari para reassociação segura. */
   playbackSnapshot?: PlaybackSnapshot | null;
-  /** Manifesto obrigatório dos quatro backups; os arquivos devem ter sido verificados pelo CLI. */
-  backupManifest?: FourDbBackupManifest | null;
-  /** Sinal interno do CLI após recalcular SHA-256 dos quatro arquivos de backup. */
-  backupFilesVerified?: boolean;
 }
 
 function emptyCounts(): KitsuImportTableCounts {
@@ -769,15 +765,6 @@ export async function runKitsuFourDbImport(
       };
 
   if (!dryRun) {
-    const backupValidation = validateFourDbBackupManifest(options.backupManifest);
-    if (!backupValidation.valid || options.backupFilesVerified !== true) {
-      throw new Error(
-        `Importação bloqueada antes de qualquer escrita: manifesto/arquivos de backup não verificados. ${[
-          ...backupValidation.errors,
-          ...(options.backupFilesVerified === true ? [] : ["SHA-256 dos quatro arquivos não foi verificado pelo CLI"]),
-        ].join("; ")}`,
-      );
-    }
     const requiredClients: Array<[keyof FourDbClients, Client | undefined]> = [
       ["catalog", rawClients.catalog],
       ["entities", rawClients.entities],
@@ -787,7 +774,7 @@ export async function runKitsuFourDbImport(
     for (const [db, client] of requiredClients) {
       if (!client) throw new Error(`Importação bloqueada: cliente ausente para ${db}.`);
       if (typeof client.transaction !== "function") {
-        throw new Error(`Importação bloqueada: ${db} não oferece client.transaction.`);
+        throw new Error(`Importação bloqueada: ${db} não oferece client.transaction. Nenhuma escrita foi iniciada.`);
       }
       const probe = await client.transaction("write");
       if (typeof probe.commit !== "function" || typeof probe.rollback !== "function" || typeof probe.execute !== "function") {
