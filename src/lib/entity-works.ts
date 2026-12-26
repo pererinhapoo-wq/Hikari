@@ -355,7 +355,20 @@ export async function getPersonWorks(
       const params = new URLSearchParams({ sfw: "true" });
       const json = await fetchPublicJson(`${TENRAI_API}/people/${malPersonId}/${endpoint}?${params}`);
       const rows = Array.isArray(json?.data) ? json.data : [];
+      console.info("[getPersonWorks] Resposta Tenrai", {
+        type: prefer,
+        endpoint,
+        personId: malPersonId,
+        rows: rows.length,
+      });
       const mapped = await mapMalAnimeList(rows, (row: any) => row?.anime?.mal_id);
+      if (rows.length > 0 && mapped.size === 0) {
+        console.warn("[getPersonWorks] Tenrai retornou trabalhos, mas nenhum anime foi mapeado no Kitsu", {
+          type: prefer,
+          personId: malPersonId,
+          rows: rows.length,
+        });
+      }
 
       if (prefer === "dublador") {
         const dubladorWorks: DubladorWorkItem[] = [];
