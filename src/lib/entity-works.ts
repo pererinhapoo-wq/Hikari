@@ -216,8 +216,7 @@ export async function getStudioWorks(
   }
 }
 
-const TENRAI_API = "https://api.tenrai.org/v1";
-const KITSU_API = "https://kitsu.io/api/edge";
+
 const personWorksCache = new Map<string, { data: EntityWorksData; timestamp: number }>();
 const personWorksInFlight = new Map<string, Promise<EntityWorksData>>();
 const PERSON_WORKS_TTL = 1000 * 60 * 15;
