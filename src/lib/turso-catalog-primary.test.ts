@@ -270,7 +270,10 @@ test("schema primary aplica v1..v6 sem criar tabelas de episódios ou show_in_re
     const migrationRows = await db.execute(
       'SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version"',
     );
-    assert.equal(String(migrationRows.rows.at(-1)?.name), "0006_turso_catalog_entities");
+    assert.equal(
+      String(migrationRows.rows[migrationRows.rows.length - 1]?.name),
+      "0006_turso_catalog_entities",
+    );
   } finally {
     db.close();
   }
