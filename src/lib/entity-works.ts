@@ -318,8 +318,10 @@ export async function getPersonWorks(
   prefer: "dublador" | "staff" = "dublador",
 ): Promise<EntityWorksData> {
   const cleanName = personName.trim();
-  const numericId = Number(personId);
-  const cacheKey = `kitsu-person:${prefer}:${Number.isSafeInteger(numericId) && numericId > 0 ? numericId : normalizeEntityName(cleanName)}`;
+  // IDs recebidos pela tela vêm do Kitsu; não são MAL People IDs.
+  // Resolve sempre pelo nome exato na Tenrai para evitar consultar a pessoa errada.
+  void personId;
+  const cacheKey = `kitsu-person:${prefer}:${normalizeEntityName(cleanName)}`;
   const cached = personWorksCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < PERSON_WORKS_TTL) return cached.data;
   const pending = personWorksInFlight.get(cacheKey);
@@ -327,10 +329,7 @@ export async function getPersonWorks(
 
   const request = (async (): Promise<EntityWorksData> => {
     try {
-      const malPersonId =
-        Number.isSafeInteger(numericId) && numericId > 0
-          ? numericId
-          : await resolveTenraiPersonId(cleanName);
+      const malPersonId = await resolveTenraiPersonId(cleanName);
       if (!malPersonId) {
         return {
           kind: prefer,
