@@ -56,16 +56,16 @@ export type AiringScheduleItem = {
 };
 
 /* =========================================================
-   SERVER FUNCTION COM CACHE (UPSTASH REDIS E NEON/FALLBACK)
+   SERVER FUNCTION — CONSULTA DIRETA À TAI​ZEN
 ========================================================= */
 
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
   .validator((d: { start: number; end: number; weekKey?: string }) => d)
   .handler(async ({ data }): Promise<AiringScheduleItem[]> => {
-    const { fetchWeeklyScheduleFromKitsu } = await import(
-      "@/lib/kitsu-calendar.server"
+    const { fetchWeeklyScheduleFromTaizen } = await import(
+      "@/lib/taizen-calendar.server"
     );
-    return fetchWeeklyScheduleFromKitsu(data.start, data.end);
+    return fetchWeeklyScheduleFromTaizen(data.start, data.end);
   });
 
 /* =========================================================
@@ -231,6 +231,12 @@ function CalendarHeader({
         </h1>
         <p className="font-inter text-xs sm:text-sm text-muted">
           Acompanhe a agenda semanal de episódios com destaques da temporada atual.
+        </p>
+        <p className="font-inter text-[11px] text-muted">
+          Dados de programação:{" "}
+          <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="text-purple-300 hover:text-purple-200 underline underline-offset-2">
+            Taizen
+          </a>.
         </p>
       </div>
 
