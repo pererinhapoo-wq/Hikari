@@ -1,15 +1,19 @@
 name: Auditar bancos novos Hikari (somente leitura)
 
 on:
+  pull_request:
+    paths:
+      - "scripts/audit-hikari-new-turso-inventory.mjs"
+      - "scripts/audit-hikari-new-turso-inventory.test.mjs"
+      - ".github/workflows/audit-hikari-new-turso-inventory.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  inventory:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -27,6 +31,24 @@ jobs:
         run: |
           node --check scripts/audit-hikari-new-turso-inventory.mjs
           node --test scripts/audit-hikari-new-turso-inventory.test.mjs
+
+  inventory:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
 
       - name: Validate required secrets
         env:
