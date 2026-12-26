@@ -364,18 +364,21 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       }
     }
 
+    // Detecta colisão de identidade da migration também no plano somente leitura.
+    for (const migration of migrations) {
+      if (!appliedMigrations.has(migration.version)) continue;
+      const recordedName = appliedMigrations.get(migration.version);
+      if (recordedName !== migration.name) {
+        throw new Error(
+          `${target.name}: conflito de migration v${migration.version}; encontrada "${recordedName}", esperada "${migration.name}".`,
+        );
+      }
+    }
+
     let appliedNow = 0;
     if (apply) {
       for (const migration of migrations) {
-        if (appliedMigrations.has(migration.version)) {
-          const recordedName = appliedMigrations.get(migration.version);
-          if (recordedName !== migration.name) {
-            throw new Error(
-              `${target.name}: conflito de migration v${migration.version}; encontrada "${recordedName}", esperada "${migration.name}".`,
-            );
-          }
-          continue;
-        }
+        if (appliedMigrations.has(migration.version)) continue;
 
         for (const statement of migration.statements) {
           await client.execute(statement);
