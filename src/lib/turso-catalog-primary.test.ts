@@ -20,6 +20,7 @@ import {
   verifyTursoCatalogPrimaryReadiness,
 } from "@/lib/turso-catalog-config";
 import {
+  ensureTursoCatalogSchema,
   inspectTursoCatalogSchema,
   verifyTursoCatalogSearchFts5Integrity,
 } from "@/lib/turso-schema.server";
@@ -193,6 +194,7 @@ async function createPureHikariCatalogDb(): Promise<Client> {
       args: [version, name],
     });
   }
+  await ensureTursoCatalogSchema({ clientOverride: db, catalogPrimary: true });
   return db;
 }
 
@@ -334,12 +336,12 @@ test("hikari-catalog split (v1..v5 sem show_in_recent e sem tabelas de episódio
       bypassCache: true,
     });
     assert.equal(readinessLegacy.ready, true);
-    assert.equal(readinessLegacy.currentVersion, 5);
+    assert.equal(readinessLegacy.currentVersion, 6);
     assert.equal(readinessLegacy.latestVersion, LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION);
     assert.deepEqual(readinessLegacy.missingTables, []);
     assert.deepEqual(readinessLegacy.missingIndexes, []);
-    assert.equal(TURSO_CATALOG_PRIMARY_REQUIRED_TABLES.length, 5);
-    assert.equal(TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.length, 20);
+    assert.equal(TURSO_CATALOG_PRIMARY_REQUIRED_TABLES.length, 14);
+    assert.equal(TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.length, 26);
 
     const readinessFts = await verifyTursoCatalogPrimaryReadiness({
       clientOverride: catalogDb,
@@ -356,6 +358,8 @@ test("hikari-catalog split (v1..v5 sem show_in_recent e sem tabelas de episódio
     assert.equal(inspection.schemaValid, true);
     assert.deepEqual(inspection.missingTables, []);
     assert.deepEqual(inspection.missingIndexes, []);
+    assert.equal(inspection.existingTables.includes("catalog_character"), true);
+    assert.equal(inspection.existingTables.includes("character_voice_actor"), true);
     assert.deepEqual(inspection.pendingMigrations, []);
     assert.equal(inspection.counts.catalog_anime, 1);
     assert.equal(inspection.counts.anime_alias, 1);
