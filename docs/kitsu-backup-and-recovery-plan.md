@@ -43,6 +43,20 @@ O manifesto (`FourDbBackupManifest`) é validado programaticamente por `validate
 - **`hikari-episodes`:** restaurar dump/snapshot verificado em `hikari-episodes` e conferir `_turso_migrations`, `catalog_season`, `catalog_episode` e integridade completa de `episode_sources`.
 - **`hikari-public-read`:** restaurar dump/snapshot verificado em `hikari-public-read`, ou reconstruir somente depois que os 3 bancos primários estiverem integralmente consistentes e validados.
 
+## 4.1. Gate obrigatório do importador Kitsu
+
+O comando `scripts/import-kitsu-four-db.ts --execute --confirm` exige também `--backup-manifest=<caminho>` antes de abrir conexões com os bancos. O CLI resolve cada `entries[].location` relativo ao diretório do manifesto (ou usa caminho absoluto), exige os quatro arquivos regulares e não vazios e recalcula SHA-256 em streaming. Qualquer arquivo ausente, vazio ou com digest divergente interrompe o processo antes da conexão com Turso.
+
+Depois da validação do manifesto, o importador exige `client.transaction` funcional nos quatro clientes: abre uma transação de verificação e executa rollback antes de começar. Não existe fallback de escrita direta. Cada lote SQL dos três bancos primários é executado em uma transação local; em falha, o lote corrente sofre rollback e a importação para sem reconstruir Public Read. Como lotes anteriores podem já ter sido confirmados, isso **não** é atomicidade da importação completa nem atomicidade distribuída: em caso de falha parcial, siga a seção 6 e restaure os bancos primários já confirmados a partir do manifesto validado.
+
+A reconciliação de `hikari-public-read` usa uma única transação de escrita que engloba a reconstrução e a verificação de consistência. O commit só ocorre se a verificação terminar sem divergências; caso contrário, o rollback mantém a projeção anterior.
+
+Exemplo de chamada (somente depois de gerar e validar os quatro dumps):
+
+```sh
+npm run kitsu:import -- --execute --confirm --backup-manifest=./backups/manifest.json
+```
+
 ## 5. Como evitar inconsistência entre os quatro bancos
 
 - Executar sempre em modo **reconciliação segura não destrutiva**: nenhum registro exclusivo do Hikari é apagado automaticamente.
