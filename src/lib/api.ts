@@ -6206,7 +6206,11 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     genres: [],
   };
 
-  if (catalog.trending.length === 0 && catalog.popular.length === 0) {
+  if (
+    catalog.trending.length === 0 &&
+    catalog.popular.length === 0 &&
+    catalog.season.length === 0
+  ) {
     throw new Error("Kitsu sem dados");
   }
 
