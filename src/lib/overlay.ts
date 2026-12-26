@@ -3,6 +3,7 @@ import {
   isKitsuImageUrl,
   isRemoteDefaultCdn,
   localToAnime,
+  normalizeAnimeGenres,
   normalizeAnimeRecentBadges,
   normalizeEpisodeAudio,
   normalizeImageUrl,
@@ -50,10 +51,17 @@ export function overlayList(
   options?: OverlaySlimOptions<SlimAnime>,
 ): SlimAnime[] {
   const visCtx = buildClientVisibilityContext(locals);
-  return filterPublicAnimes(
-    overlaySlim(remote, locals, (l) => localToAnime(l), options),
-    visCtx,
-  );
+  const overlaid = overlaySlim(
+    remote,
+    locals,
+    (l) => localToAnime(l),
+    options,
+  ).map((anime) => ({
+    ...anime,
+    genres: normalizeAnimeGenres(anime.genres),
+  }));
+
+  return filterPublicAnimes(overlaid, visCtx);
 }
 
 export function doesLocalAnimeMatchSeason(
