@@ -142,7 +142,7 @@ import {
   type VisibilityIndexContext,
 } from "@/lib/public-visibility";
 
-const JIKAN = "https://api.jikan.moe/v4";
+const TENRAI = "https://api.tenrai.org/v1";
 const KITSU = "https://kitsu.io/api/edge";
 
 const loadPublicVisibilityServer = createServerOnlyFn(() =>
@@ -2168,7 +2168,7 @@ async function jikanFetch<T>(
     }
 
     const res = await fetch(
-      `${JIKAN}${path}`,
+      `${TENRAI}${path}`,
       {
         headers,
         signal:
@@ -2206,7 +2206,7 @@ async function jikanFetch<T>(
 
     if (!res.ok) {
       throw new Error(
-        `MyAnimeList indisponível (${res.status})`,
+        `Tenrai indisponível (${res.status})`,
       );
     }
 
@@ -3570,49 +3570,30 @@ async function fetchAniCreditsByTitle(
 async function fetchKitsuMappings(
   kitsuId: number,
 ): Promise<{ anilistId?: number; malId?: number }> {
-  if (!Number.isFinite(kitsuId) || kitsuId <= 0) {
-    return {};
+  if (!Number.isFinite(kitsuId) || kitsuId <= 0) return {};
+
+  // Direct public Kitsu API request. No shared cache or persistence.
+  const json = await kitsuFetch<{
+    data?: {
+      attributes?: {
+        externalSite?: string | null;
+        externalId?: string | null;
+      };
+    }[];
+  }>(`/anime/${kitsuId}/mappings`);
+
+  let anilistId: number | undefined;
+  let malId: number | undefined;
+  for (const item of json.data ?? []) {
+    const site = (item.attributes?.externalSite ?? "").toLowerCase();
+    const rawId = String(item.attributes?.externalId ?? "").trim();
+    const match = rawId.match(/(\\d+)$/);
+    const id = match ? Number(match[1]) : NaN;
+    if (!Number.isFinite(id) || id <= 0) continue;
+    if (site === "anilist/anime" || site === "anilist") anilistId ??= id;
+    if (site === "myanimelist/anime" || site === "myanimelist") malId ??= id;
   }
-
-  const cacheKey = `kitsu-map:v1:${kitsuId}`;
-
-  return withCache<{ anilistId?: number; malId?: number }>(
-    cacheKey,
-    async () => {
-      const json = await kitsuFetch<{
-        data?: {
-          attributes?: {
-            externalSite?: string | null;
-            externalId?: string | null;
-          };
-        }[];
-      }>(`/anime/${kitsuId}/mappings`);
-
-      let anilistId: number | undefined;
-      let malId: number | undefined;
-
-      for (const item of json.data ?? []) {
-        const site = (item.attributes?.externalSite ?? "").toLowerCase();
-        const rawId = String(item.attributes?.externalId ?? "").trim();
-        const match = rawId.match(/(\d+)$/);
-        const numId = match ? Number(match[1]) : NaN;
-        if (!Number.isFinite(numId) || numId <= 0) continue;
-
-        if (site === "anilist/anime" || site === "anilist") {
-          anilistId = anilistId ?? numId;
-        } else if (site === "myanimelist/anime") {
-          malId = malId ?? numId;
-        }
-      }
-
-      return { anilistId, malId };
-    },
-    {
-      shouldCache: (mapped) =>
-        Boolean(mapped.anilistId || mapped.malId),
-      fallback: () => ({}),
-    },
-  );
+  return { anilistId, malId };
 }
 
 async function fetchKitsuIdByExternal(
@@ -4470,7 +4451,7 @@ async function resolveAnimeCredits(input: {
           studios.length === 0 ||
           !hasVoiceActors
         ) {
-          const mapped = await fetchKitsuMappings(resolvedKitsuId);
+          const mapped = await fetchKitsuMappings(resolvedKitsuId).catch(() => ({}));
           resolvedMalId = resolvedMalId ?? mapped.malId;
 
           if (resolvedMalId) {
