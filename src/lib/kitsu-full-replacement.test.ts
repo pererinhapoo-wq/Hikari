@@ -1100,6 +1100,23 @@ test("CLI guardrails: reject partial import/cleanup flags on --execute and repor
   }
   assert.ok(importErr, "Expected import CLI to fail with --execute --max-pages=1");
 
+  // --skip-episodes é permitido; sem manifesto, a execução avança até o gate de backup.
+  let skipEpisodesErr: string | null = null;
+  try {
+    execFileSync(
+      "npx",
+      ["tsx", "--tsconfig", "tsconfig.kitsu-test.json", "scripts/import-kitsu-four-db.ts", "--execute", "--confirm", "--skip-episodes"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; status?: number };
+    assert.notEqual(e.status, 0);
+    skipEpisodesErr = `${e.stdout ?? ""}\\n${e.stderr ?? ""}`;
+  }
+  assert.ok(skipEpisodesErr);
+  assert.match(skipEpisodesErr, /backup-manifest/i);
+  assert.doesNotMatch(skipEpisodesErr, /flags parciais|skip-episodes.*não são permitidas/i);
+
   // 2. replace CLI rejects --execute --only=hikari-catalog
   let replaceErr: string | null = null;
   try {
