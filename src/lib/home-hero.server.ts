@@ -622,7 +622,9 @@ export function scoreAndDeduplicateHeroCandidates(
       ? calendarBanner
       : isValidHeroImageUrl(trendingBanner)
         ? trendingBanner
-        : rowBanner;
+        : hasKitsuMatch
+          ? ""
+          : rowBanner;
     if (!isValidHeroImageUrl(cleanBanner) && !isValidHeroImageUrl(cleanCover)) {
       continue;
     }
@@ -2336,7 +2338,7 @@ export async function getHomeHeroItemsWithDeps(
     return {
       ...anime,
       cover: matched.cover || "",
-      banner: matched.banner || anime.banner,
+      banner: matched.banner || "",
     };
   });
 }

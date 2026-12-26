@@ -64,6 +64,10 @@ async function fetchKitsuImageVariants(kitsuId: number): Promise<KitsuImageVaria
         original: poster?.original || large,
         banner: cover?.large || cover?.original || cover?.small || "",
       };
+      if (kitsuImageCache.size >= 500) {
+        const oldestKey = kitsuImageCache.keys().next().value;
+        if (oldestKey !== undefined) kitsuImageCache.delete(oldestKey);
+      }
       kitsuImageCache.set(kitsuId, {
         value: variants,
         expiresAt: Date.now() + KITSU_IMAGE_CACHE_TTL_MS,
