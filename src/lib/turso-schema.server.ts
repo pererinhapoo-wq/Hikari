@@ -18,6 +18,7 @@ import {
 import {
   TURSO_PUBLIC_CATALOG_TABLES,
   TURSO_CATALOG_PRIMARY_TABLES,
+  TURSO_CATALOG_PRIMARY_REQUIRED_TABLES,
   TURSO_EPISODES_TABLES,
   TURSO_CONTROL_TABLES,
   TURSO_SEARCH_INDEX_TABLES,
@@ -315,6 +316,103 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
   },
 ] as const;
 
+export const TURSO_CATALOG_PRIMARY_MIGRATIONS: readonly TursoSchemaMigration[] = [
+  ...TURSO_CATALOG_MIGRATIONS.filter((item) => item.version <= 5),
+  {
+    version: 6,
+    name: "0006_turso_catalog_entities",
+    statements: [
+      `CREATE TABLE IF NOT EXISTS "catalog_character" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "name" TEXT NOT NULL,
+        "nativeName" TEXT,
+        "imageUrl" TEXT,
+        "description" TEXT,
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`,
+      `CREATE TABLE IF NOT EXISTS "catalog_studio" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "name" TEXT NOT NULL UNIQUE,
+        "logoUrl" TEXT,
+        "establishedYear" INTEGER,
+        "description" TEXT,
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`,
+      `CREATE TABLE IF NOT EXISTS "catalog_company" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "name" TEXT NOT NULL UNIQUE,
+        "logoUrl" TEXT,
+        "website" TEXT,
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`,
+      `CREATE TABLE IF NOT EXISTS "catalog_person" (
+        "id" TEXT NOT NULL PRIMARY KEY,
+        "name" TEXT NOT NULL,
+        "nativeName" TEXT,
+        "imageUrl" TEXT,
+        "biography" TEXT,
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )`,
+      `CREATE TABLE IF NOT EXISTS "anime_character" (
+        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
+        "characterId" TEXT NOT NULL REFERENCES "catalog_character" ("id") ON DELETE CASCADE,
+        "role" TEXT NOT NULL DEFAULT 'main'
+          CHECK ("role" IN ('main', 'supporting', 'background')),
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY ("animeId", "characterId")
+      )`,
+      `CREATE TABLE IF NOT EXISTS "character_voice_actor" (
+        "animeId" TEXT NOT NULL,
+        "characterId" TEXT NOT NULL,
+        "personId" TEXT NOT NULL REFERENCES "catalog_person" ("id") ON DELETE CASCADE,
+        "language" TEXT NOT NULL DEFAULT 'Japanese',
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY ("animeId", "characterId", "personId", "language"),
+        FOREIGN KEY ("animeId", "characterId")
+          REFERENCES "anime_character" ("animeId", "characterId") ON DELETE CASCADE
+      )`,
+      `CREATE TABLE IF NOT EXISTS "anime_studio" (
+        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
+        "studioId" TEXT NOT NULL REFERENCES "catalog_studio" ("id") ON DELETE CASCADE,
+        "isMain" INTEGER NOT NULL DEFAULT 1 CHECK ("isMain" IN (0, 1)),
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY ("animeId", "studioId")
+      )`,
+      `CREATE TABLE IF NOT EXISTS "anime_company" (
+        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
+        "companyId" TEXT NOT NULL REFERENCES "catalog_company" ("id") ON DELETE CASCADE,
+        "role" TEXT NOT NULL DEFAULT 'producer'
+          CHECK ("role" IN ('producer', 'licensor', 'distributor')),
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY ("animeId", "companyId", "role")
+      )`,
+      `CREATE TABLE IF NOT EXISTS "anime_staff" (
+        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
+        "personId" TEXT NOT NULL REFERENCES "catalog_person" ("id") ON DELETE CASCADE,
+        "role" TEXT NOT NULL,
+        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        PRIMARY KEY ("animeId", "personId", "role")
+      )`,
+      `CREATE INDEX IF NOT EXISTS "anime_character_characterId_idx"
+        ON "anime_character" ("characterId")`,
+      `CREATE INDEX IF NOT EXISTS "character_voice_actor_personId_idx"
+        ON "character_voice_actor" ("personId")`,
+      `CREATE INDEX IF NOT EXISTS "character_voice_actor_lookup_idx"
+        ON "character_voice_actor" ("animeId", "characterId")`,
+      `CREATE INDEX IF NOT EXISTS "anime_studio_studioId_idx"
+        ON "anime_studio" ("studioId")`,
+      `CREATE INDEX IF NOT EXISTS "anime_company_companyId_idx"
+        ON "anime_company" ("companyId")`,
+      `CREATE INDEX IF NOT EXISTS "anime_staff_personId_idx"
+        ON "anime_staff" ("personId")`,
+    ],
+  },
+];
+
 export interface TursoSchemaEnsureResult {
   appliedVersions: number[];
   currentVersion: number;
@@ -467,31 +565,48 @@ export async function ensureTursoCatalogSchema(
 ): Promise<TursoSchemaEnsureResult> {
   const queryOpts = toSchemaQueryOpts(options);
 
+  const migrations = queryOpts.catalogPrimary
+    ? TURSO_CATALOG_PRIMARY_MIGRATIONS
+    : TURSO_CATALOG_MIGRATIONS;
+  const latestSchemaVersion = queryOpts.catalogPrimary
+    ? LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION
+    : LATEST_TURSO_CATALOG_SCHEMA_VERSION;
   const maxVersion =
     typeof options?.maxVersion === "number" &&
     Number.isFinite(options.maxVersion)
       ? Math.max(1, Math.floor(options.maxVersion))
-      : LATEST_TURSO_CATALOG_SCHEMA_VERSION;
+      : latestSchemaVersion;
 
   await runSchemaQuery(CREATE_MIGRATIONS_TABLE_SQL, [], queryOpts);
 
   const existingRows = await runSchemaQuery(
-    `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+    `SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version" ASC`,
     [],
     queryOpts,
   );
 
-  const appliedSet = new Set<number>(
-    existingRows.rows
-      .map((row) => Number((row as Record<string, unknown>).version))
-      .filter((version) => Number.isInteger(version) && version > 0),
-  );
+  const appliedMigrationNames = new Map<number, string>();
+  for (const row of existingRows.rows) {
+    const record = row as Record<string, unknown>;
+    const version = Number(record.version);
+    if (Number.isInteger(version) && version > 0) {
+      appliedMigrationNames.set(version, String(record.name ?? ""));
+    }
+  }
 
   const appliedVersions: number[] = [];
 
-  for (const migration of TURSO_CATALOG_MIGRATIONS) {
+  for (const migration of migrations) {
     if (migration.version > maxVersion) continue;
-    if (appliedSet.has(migration.version)) continue;
+    if (appliedMigrationNames.has(migration.version)) {
+      const recordedName = appliedMigrationNames.get(migration.version);
+      if (recordedName !== migration.name) {
+        throw new Error(
+          `Conflito de migration Turso: versão ${migration.version} está registrada como "${recordedName}", mas este schema exige "${migration.name}".`,
+        );
+      }
+      continue;
+    }
 
     const filteredStatements: InStatement[] = [];
     for (const stmt of migration.statements) {
@@ -538,11 +653,13 @@ export async function ensureTursoCatalogSchema(
 
     await runSchemaBatch(statements, queryOpts);
     appliedVersions.push(migration.version);
-    appliedSet.add(migration.version);
+    appliedMigrationNames.set(migration.version, migration.name);
   }
 
   const currentVersion =
-    appliedSet.size > 0 ? Math.max(...Array.from(appliedSet)) : 0;
+    appliedMigrationNames.size > 0
+      ? Math.max(...Array.from(appliedMigrationNames.keys()))
+      : 0;
 
   return {
     appliedVersions,
@@ -626,10 +743,9 @@ export async function inspectTursoCatalogSchema(
       ? LATEST_TURSO_EPISODES_SCHEMA_VERSION
       : LATEST_TURSO_CATALOG_SCHEMA_VERSION;
 
-  const expectedAll = [
-    ...expectedPublicTables,
-    ...TURSO_CONTROL_TABLES,
-  ];
+  const expectedAll = isPrimarySplit
+    ? TURSO_CATALOG_PRIMARY_REQUIRED_TABLES
+    : [...expectedPublicTables, ...TURSO_CONTROL_TABLES];
 
   const missingTables = expectedAll.filter((name) => !tableSet.has(name));
 
@@ -701,17 +817,22 @@ export async function inspectTursoCatalogSchema(
       .filter((version) => Number.isInteger(version) && version > 0),
   );
 
-  const pendingMigrations: TursoPendingMigrationInfo[] =
-    TURSO_CATALOG_MIGRATIONS
-      .filter(
-        (migration) =>
-          migration.version <= latestSchemaVersion &&
-          !appliedVersionSet.has(migration.version),
-      )
-      .map((migration) => ({
-        version: migration.version,
-        name: migration.name,
-      }));
+  const schemaMigrations = isPrimarySplit
+    ? TURSO_CATALOG_PRIMARY_MIGRATIONS
+    : TURSO_CATALOG_MIGRATIONS;
+  const appliedMigrationNames = new Map(
+    appliedMigrations.map((migration) => [migration.version, migration.name]),
+  );
+  const pendingMigrations: TursoPendingMigrationInfo[] = schemaMigrations
+    .filter(
+      (migration) =>
+        migration.version <= latestSchemaVersion &&
+        appliedMigrationNames.get(migration.version) !== migration.name,
+    )
+    .map((migration) => ({
+      version: migration.version,
+      name: migration.name,
+    }));
 
   const currentVersion =
     appliedMigrations.length > 0
@@ -748,9 +869,11 @@ export async function inspectTursoCatalogSchema(
     : options?.searchModeOverride ??
       getConfiguredTursoSearchMode(options?.envOverride);
 
-  const expectedVersion = isEpisodesSplit
-    ? LATEST_TURSO_EPISODES_SCHEMA_VERSION
-    : getRequiredTursoSchemaVersion(searchMode);
+  const expectedVersion = isPrimarySplit
+    ? LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION
+    : isEpisodesSplit
+      ? LATEST_TURSO_EPISODES_SCHEMA_VERSION
+      : getRequiredTursoSchemaVersion(searchMode);
 
   const requiredPendingMigrations = pendingMigrations.filter(
     (migration) => migration.version <= expectedVersion,
