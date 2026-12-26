@@ -1,7 +1,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { memo, useEffect, useRef, useState } from "react";
-import { getPersonWorksFromServer } from "@/lib/entity-works.functions";
 import {
+  getPersonWorks,
   getStudioWorks,
   type DubladorWorkItem,
   type EntityWorksData,
@@ -454,9 +454,7 @@ export const EntityWorksExpansion = memo(function EntityWorksExpansion({
           result = await getStudioWorks(entity.name, entity.id);
         } else {
           const prefer = isDublador ? "dublador" : ("staff" as const);
-          result = await getPersonWorksFromServer({
-            data: { personName: entity.name, prefer },
-          });
+          result = await getPersonWorks(entity.name, entity.id, prefer);
         }
 
         if (!isCancelled) {
@@ -601,9 +599,7 @@ export const DubladorWorksView = memo(function DubladorWorksView({
     let active = true;
     setLoading(true);
 
-    getPersonWorksFromServer({
-      data: { personName: dubladorName, prefer: "dublador" },
-    })
+    getPersonWorks(dubladorName, dubladorId, "dublador")
       .then((res) => {
         if (!active) return;
         setWorks(res.dubladorWorks ?? []);
@@ -711,9 +707,7 @@ export const StaffWorksView = memo(function StaffWorksView({
     let active = true;
     setLoading(true);
 
-    getPersonWorksFromServer({
-      data: { personName: staffName, prefer: "staff" },
-    })
+    getPersonWorks(staffName, staffId, "staff")
       .then((res) => {
         if (!active) return;
         setWorks(res.staffWorks ?? []);
