@@ -14,12 +14,6 @@ import {
   type WeekDayInfo,
 } from "@/lib/calendar-timezone";
 import { buildCleanCanonical, DEFAULT_OG_IMAGE } from "@/lib/seo";
-import { useHikariStore } from "@/lib/store";
-import {
-  buildClientVisibilityContext,
-  isPubliclyBlockedAnime,
-  isPubliclyBlockedId,
-} from "@/lib/public-visibility";
 import { AnimeCard } from "@/components/anime-card";
 import type { SlimAnime } from "@/lib/types";
 
@@ -521,27 +515,9 @@ function CalendarPage() {
     });
   };
 
-  const locals = useHikariStore((s) => s.animes);
-  const visibleSchedules = useMemo(() => {
-    const visCtx = buildClientVisibilityContext(locals);
-    return schedules.filter((item) => {
-      const candidateId = item.media.animeId || String(item.media.id);
-      if (isPubliclyBlockedId(candidateId, visCtx)) {
-        return false;
-      }
-      return !isPubliclyBlockedAnime(
-        {
-          id: candidateId,
-          anilistId: item.media.id > 0 ? item.media.id : null,
-          malId: item.media.idMal ?? null,
-          countryOfOrigin:
-            (item.media as { countryOfOrigin?: string | null })
-              .countryOfOrigin ?? null,
-        },
-        visCtx,
-      );
-    });
-  }, [schedules, locals]);
+  // A agenda do calendário é exibida diretamente como veio do Kitsu.
+  // Não consultar catálogo local para filtrar ou completar a programação.
+  const visibleSchedules = schedules;
 
   const episodesByDay = useMemo(() => {
     const map = new Map<string, AiringScheduleItem[]>();
