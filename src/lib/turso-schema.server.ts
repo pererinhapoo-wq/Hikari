@@ -316,8 +316,43 @@ export const TURSO_CATALOG_MIGRATIONS: readonly TursoSchemaMigration[] = [
   },
 ] as const;
 
+const TURSO_EPISODE_SCHEMA_TABLES = new Set([
+  "catalog_season",
+  "catalog_episode",
+  "episode_sources",
+]);
+
+function getMigrationStatementTable(sql: string): string | null {
+  const createTableMatch = sql.match(
+    /^\s*CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i,
+  );
+  if (createTableMatch?.[1]) return createTableMatch[1];
+
+  const targetMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
+  return targetMatch?.[1] ?? null;
+}
+
+function buildPrimaryCatalogBaseMigrations(): TursoSchemaMigration[] {
+  return TURSO_CATALOG_MIGRATIONS
+    .filter((migration) => migration.version <= 5)
+    .map((migration) => ({
+      ...migration,
+      statements: migration.statements
+        .filter((statement) => {
+          const table = getMigrationStatementTable(statement);
+          return !table || !TURSO_EPISODE_SCHEMA_TABLES.has(table);
+        })
+        .map((statement) =>
+          statement.replace(
+            /^\s*"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK \("show_in_recent" IN \(0, 1\)\),\s*\r?\n/gm,
+            "",
+          ),
+        ),
+    }));
+}
+
 export const TURSO_CATALOG_PRIMARY_MIGRATIONS: readonly TursoSchemaMigration[] = [
-  ...TURSO_CATALOG_MIGRATIONS.filter((item) => item.version <= 5),
+  ...buildPrimaryCatalogBaseMigrations(),
   {
     version: 6,
     name: "0006_turso_catalog_entities",
