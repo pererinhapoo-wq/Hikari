@@ -4,28 +4,20 @@ export interface RecentAnimeCandidate {
 }
 
 /**
- * Keeps Kitsu's current trending order but excludes releases older than the
- * previous calendar year. Recent popularity fills any remaining slots.
+ * Preserves Kitsu's trending order and fills remaining slots with popular
+ * titles, regardless of release year. Older classics and current releases
+ * can appear together, as in the original Home behavior.
  */
 export function selectRecentKitsuTrending<T extends RecentAnimeCandidate>(
   trending: readonly T[],
   popular: readonly T[],
-  currentYear: number,
+  _currentYear: number,
   limit = 18,
 ): T[] {
-  const minimumYear = currentYear - 1;
   const selected: T[] = [];
   const seen = new Set<string>();
 
   for (const anime of [...trending, ...popular]) {
-    if (
-      !Number.isInteger(anime.year) ||
-      anime.year! < minimumYear ||
-      anime.year! > currentYear
-    ) {
-      continue;
-    }
-
     const id = anime.id.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
