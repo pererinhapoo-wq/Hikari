@@ -4430,7 +4430,10 @@ async function resolveAnimeCredits(input: {
 
       // Páginas abertas diretamente por ID do Kitsu usam o Kitsu como fonte
       // principal dos créditos, sem depender de AniList ou Jikan.
-      const isKitsuDetail = Boolean(input.animeId?.startsWith("kitsu-"));
+      const isKitsuDetail = Boolean(
+        input.animeId?.startsWith("kitsu-") ||
+          (resolvedKitsuId && !resolvedAniId && !resolvedMalId),
+      );
       if (isKitsuDetail && resolvedKitsuId) {
         mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
         return {
