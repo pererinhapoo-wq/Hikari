@@ -846,12 +846,6 @@ export async function inspectTursoCatalogSchema(
     });
   }
 
-  const appliedVersionSet = new Set(
-    appliedMigrations
-      .map((migration) => migration.version)
-      .filter((version) => Number.isInteger(version) && version > 0),
-  );
-
   const schemaMigrations = isPrimarySplit
     ? TURSO_CATALOG_PRIMARY_MIGRATIONS
     : TURSO_CATALOG_MIGRATIONS;
