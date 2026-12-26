@@ -6963,102 +6963,27 @@ async function searchRelaxed(
   options?: { allowBlocked?: boolean; catalogSqlOverride?: Sql },
 ): Promise<SlimAnime[]> {
   const original = params.q?.trim() ?? "";
-  const lowerOriginal = original.toLowerCase();
   const normalized = normalizeSearchText(original);
-
-  if (normalized.length < 2) {
-    return [];
-  }
+  if (normalized.length < 2) return [];
 
   const compact = normalized.replace(/\s/g, "");
-  const candidates: string[] = [];
-
-  // 0. Alias curado (ex.: "narto" -> "naruto", "bnha" -> "boku no hero academia")
   const aliasTarget = CURATED_ALIASES[compact]?.[0];
-  if (aliasTarget && aliasTarget !== lowerOriginal) {
-    candidates.push(aliasTarget);
-  }
+  const additionalVariant =
+    aliasTarget && aliasTarget !== original.toLowerCase()
+      ? aliasTarget
+      : normalized.length >= 3 && normalized !== original.toLowerCase()
+        ? normalized
+        : normalized.length >= 4
+          ? normalized.slice(0, -1).trim()
+          : compact;
 
-  // 1. Variante sem acentos/pontuação (quando difere do texto original)
-  if (
-    normalized.length >= 3 &&
-    normalized !== lowerOriginal &&
-    !candidates.includes(normalized)
-  ) {
-    candidates.push(normalized);
-  }
+  if (!additionalVariant || additionalVariant === normalized) return [];
 
-  // 2. Redução de 1 caractere final para recuperar erros de digitação
-  if (normalized.length >= 4) {
-    const trimmedOne = normalized
-      .slice(0, -1)
-      .trim();
-    if (
-      trimmedOne.length >= 3 &&
-      trimmedOne !== lowerOriginal &&
-      !candidates.includes(trimmedOne)
-    ) {
-      candidates.push(trimmedOne);
-    }
-  }
-
-  // 3. Variante compacta sem espaços (se ainda não houver candidata)
-  if (
-    compact.length >= 3 &&
-    compact !== lowerOriginal &&
-    !candidates.includes(compact)
-  ) {
-    candidates.push(compact);
-  }
-
-  // Limita estritamente a no máximo 1 variante adicional (nunca repete a busca original)
-  const additionalVariant = candidates[0];
-  if (!additionalVariant) {
-    return [];
-  }
-
-  const searchParams: SearchRequestParams = {
-    ...params,
-    q: additionalVariant,
-    page: 1,
-  };
-
-  let aniItems: SlimAnime[] = [];
-  try {
-    const aniRes = await searchAni(searchParams, options);
-    aniItems = aniRes.items;
-    if (aniItems.length >= 3) {
-      const ranked = rankSearchResults(aniItems, original);
-      return options?.allowBlocked
-        ? ranked
-        : filterPublicAnimes(ranked, await getSafePublicVisibilityCtx());
-    }
-  } catch {
-    aniItems = [];
-  }
-
-  const fallbackResults = await Promise.allSettled([
-    searchJikan(searchParams, options),
-    searchKitsu(searchParams, options),
-  ]);
-
-  const jikanItems =
-    fallbackResults[0].status === "fulfilled"
-      ? fallbackResults[0].value.items
-      : [];
-
-  const kitsuItems =
-    fallbackResults[1].status === "fulfilled"
-      ? fallbackResults[1].value.items
-      : [];
-
-  const ranked = rankSearchResults(
-    mergeSearchItems(
-      mergeSearchItems(aniItems, jikanItems),
-      kitsuItems,
-    ),
-    original,
+  const result = await searchKitsu(
+    { ...params, q: additionalVariant, page: 1 },
+    options,
   );
+  const ranked = rankSearchResults(result.items, original);
   return options?.allowBlocked
     ? ranked
     : filterPublicAnimes(ranked, await getSafePublicVisibilityCtx());
@@ -7246,22 +7171,10 @@ async function searchDirectFast(
   source: "anilist" | "jikan" | "kitsu";
   aniCount: number;
 }> {
-  const isFirstPageTextSearch =
-    Boolean(params.q?.trim()) && (params.page ?? 1) === 1 && !params.adult;
-  const shouldRankByRelevance =
-    !params.sort || params.sort === "SEARCH_MATCH";
   const allowBlocked = Boolean(options?.allowBlocked);
-
-  // 1. Consulta prioritariamente o AniList em paralelo com busca de prefixo MAL e catálogo local na página 1
-  const [aniSettled, malPrefixItems, localCatalogItems] = await Promise.all([
-    searchAni(params, options).then(
-      (value) => ({ ok: true as const, value }),
-      () => ({ ok: false as const, value: null }),
-    ),
-    isFirstPageTextSearch
-      ? fetchMalPrefixItems(params.q!)
-      : Promise.resolve([] as MalPrefixItem[]),
-    isFirstPageTextSearch && params.q
+  const [kitsuResult, localCatalogItems] = await Promise.all([
+    searchKitsu(params, options),
+    params.q?.trim() && (params.page ?? 1) === 1 && !params.adult
       ? import("@/lib/catalog-server-overlay.server")
           .then((m) =>
             m.searchLocalCatalogAnime(params.q!, 12, {
@@ -7273,122 +7186,23 @@ async function searchDirectFast(
           )
           .catch((err) => {
             if (options?.catalogSqlOverride) throw err;
-            return [];
+            return [] as SlimAnime[];
           })
       : Promise.resolve([] as SlimAnime[]),
   ]);
 
-  const aniResult = aniSettled.ok ? aniSettled.value : null;
-  const existingAniItems = mergeSearchItems(aniResult?.items ?? [], localCatalogItems);
-
-  // 2. Se o prefixo encontrou títulos ausentes no AniList (ex.: busca parcial "naru" -> "Naruto"),
-  // resolve seus metadados completos e popularidade no AniList via idMal_in
-  let prefixResolvedItems: SlimAnime[] = [];
-  if (malPrefixItems.length > 0) {
-    const existingMalIds = new Set(
-      existingAniItems
-        .map((item) => item.malId)
-        .filter((id): id is number => typeof id === "number" && id > 0),
-    );
-    const missingMalIds = malPrefixItems
-      .map((item) => item.id)
-      .filter((id) => !existingMalIds.has(id));
-
-    if (missingMalIds.length > 0) {
-      prefixResolvedItems = await resolveMalIdsViaAniList(missingMalIds, params, options);
-
-      // Mantém os resultados diretos do MAL para IDs que o AniList não conseguiu
-      // resolver. A pesquisa do MyAnimeList não pode depender da disponibilidade do AniList.
-      const resolvedMalIds = new Set(
-        prefixResolvedItems
-          .map((item) => item.malId)
-          .filter((id): id is number => typeof id === "number" && id > 0),
-      );
-      const unresolvedMalIds = missingMalIds.filter(
-        (id) => !resolvedMalIds.has(id),
-      );
-      if (unresolvedMalIds.length > 0) {
-        const directMalItems = malPrefixItems
-          .filter((item) => unresolvedMalIds.includes(item.id))
-          .map(mapMalPrefixFallback);
-        prefixResolvedItems = mergeSearchItems(
-          prefixResolvedItems,
-          directMalItems,
-        );
-      }
-    }
-  }
-
-  const visCtx = allowBlocked
-    ? EMPTY_PUBLIC_VISIBILITY_CONTEXT
-    : await getSafePublicVisibilityCtx();
-
-  const rawCombinedAni = mergeSearchItems(existingAniItems, prefixResolvedItems);
-  const combinedAni = allowBlocked
-    ? rawCombinedAni
-    : filterPublicAnimes(rawCombinedAni, visCtx);
-
-  // Se já há resultados suficientes do AniList/prefixo, ordena por relevância + popularidade
-  if (combinedAni.length >= 3) {
-    return {
-      items: shouldRankByRelevance
-        ? rankSearchResults(combinedAni, params.q)
-        : sortByExplicitSearchOption(combinedAni, params.sort!),
-      hasNext: aniResult?.hasNext ?? false,
-      source: "anilist",
-      aniCount: combinedAni.length,
-    };
-  }
-
-  // 3. Fallback Jikan + Kitsu apenas quando AniList + prefixo retornaram menos de 3 resultados
-  const fallbackSettled = await Promise.allSettled([
-    searchJikan(params, options),
-    searchKitsu(params, options),
-  ]);
-
-  const results: SearchResult[] = [];
-  if (combinedAni.length > 0) {
-    results.push({
-      items: combinedAni,
-      page: params.page ?? 1,
-      hasNext: aniResult?.hasNext ?? false,
-      source: "anilist",
-    });
-  } else if (aniResult) {
-    results.push(aniResult);
-  }
-  if (fallbackSettled[0].status === "fulfilled") {
-    results.push(fallbackSettled[0].value);
-  }
-  if (fallbackSettled[1].status === "fulfilled") {
-    results.push(fallbackSettled[1].value);
-  }
-
-  if (results.length === 0) {
-    throw new Error("Todas as fontes de pesquisa falharam");
-  }
-
-  const rawMerged = results.reduce(
-    (accumulated, current) =>
-      mergeSearchItems(accumulated, current.items),
-    [] as SlimAnime[],
-  );
-  const merged = allowBlocked
-    ? rawMerged
-    : filterPublicAnimes(rawMerged, visCtx);
-
-  const primaryWithItems = results.find((r) => r.items.length > 0);
+  const rawItems = mergeSearchItems(kitsuResult.items, localCatalogItems);
+  const items = allowBlocked
+    ? rawItems
+    : filterPublicAnimes(rawItems, await getSafePublicVisibilityCtx());
 
   return {
-    items: shouldRankByRelevance
-      ? rankSearchResults(merged, params.q)
-      : sortByExplicitSearchOption(merged, params.sort!),
-    hasNext: results.some((result) => result.hasNext),
-    source:
-      primaryWithItems?.source ??
-      results[0]?.source ??
-      "anilist",
-    aniCount: combinedAni.length,
+    items: params.q && (!params.sort || params.sort === "SEARCH_MATCH")
+      ? rankSearchResults(items, params.q)
+      : sortByExplicitSearchOption(items, params.sort ?? "SEARCH_MATCH"),
+    hasNext: kitsuResult.hasNext,
+    source: "kitsu",
+    aniCount: 0,
   };
 }
 
@@ -7399,83 +7213,31 @@ async function runSearchCatalogQuery(
   const allowBlocked = Boolean(options?.allowBlocked);
   const q = normalizedData.q ?? "";
 
-  if (q) {
-    const direct = await searchDirectFast(normalizedData, options);
-    let items = direct.items;
-
-    // Se o AniList já retornou 3 ou mais resultados válidos,
-    // não executa busca alternativa (searchRelaxed).
-    if (direct.aniCount < 3) {
-      const hasStrongMatch = isStrongSearchResult(items, q);
-
-      if (!hasStrongMatch) {
-        try {
-          const relaxed = await searchRelaxed(normalizedData, options);
-          items = rankSearchResults(mergeSearchItems(items, relaxed), q);
-        } catch {
-          // Mantém os resultados diretos já encontrados.
-        }
-      }
-    }
-
-    const finalItems = allowBlocked
-      ? items.slice(0, 24)
-      : filterPublicAnimes(items, await getSafePublicVisibilityCtx()).slice(0, 24);
-
-    return {
-      items: finalItems,
-      page: normalizedData.page ?? 1,
-      hasNext: direct.hasNext,
-      source: direct.source,
-    };
+  if (!q) {
+    return searchKitsu(normalizedData, options);
   }
 
-  try {
-    const aniResult = await searchAni(normalizedData, options);
-
-    if (aniResult.items.length >= 3 || normalizedData.adult) {
-      return aniResult;
-    }
-
-    const [jikanRes, kitsuRes] = await Promise.allSettled([
-      searchJikan(normalizedData, options),
-      searchKitsu(normalizedData, options),
-    ]);
-
-    const jikanItems =
-      jikanRes.status === "fulfilled" ? jikanRes.value.items : [];
-    const kitsuItems =
-      kitsuRes.status === "fulfilled" ? kitsuRes.value.items : [];
-
-    const rawMerged = mergeSearchItems(
-      mergeSearchItems(aniResult.items, jikanItems),
-      kitsuItems,
-    );
-    const merged = allowBlocked
-      ? rawMerged
-      : filterPublicAnimes(rawMerged, await getSafePublicVisibilityCtx());
-
-    return {
-      items: merged.slice(0, 24),
-      page: normalizedData.page ?? 1,
-      hasNext:
-        aniResult.hasNext ||
-        (jikanRes.status === "fulfilled" && jikanRes.value.hasNext) ||
-        (kitsuRes.status === "fulfilled" && kitsuRes.value.hasNext),
-      source:
-        aniResult.items.length > 0
-          ? "anilist"
-          : jikanItems.length > 0
-            ? "jikan"
-            : "kitsu",
-    };
-  } catch {
+  const direct = await searchDirectFast(normalizedData, options);
+  let items = direct.items;
+  if (!isStrongSearchResult(items, q)) {
     try {
-      return await searchJikan(normalizedData, options);
+      const relaxed = await searchRelaxed(normalizedData, options);
+      items = rankSearchResults(mergeSearchItems(items, relaxed), q);
     } catch {
-      return await searchKitsu(normalizedData, options);
+      // Preserva os resultados diretos do Kitsu.
     }
   }
+
+  const finalItems = allowBlocked
+    ? items.slice(0, 24)
+    : filterPublicAnimes(items, await getSafePublicVisibilityCtx()).slice(0, 24);
+
+  return {
+    items: finalItems,
+    page: normalizedData.page ?? 1,
+    hasNext: direct.hasNext,
+    source: "kitsu",
+  };
 }
 
 const ADAPTIVE_GATE_ERROR_PREFIX_RE =
