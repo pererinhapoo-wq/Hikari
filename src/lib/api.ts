@@ -4246,12 +4246,18 @@ export async function fetchCachedAnimeCreditsWithDeps(
     redis?: RedisEvalClient | null;
   },
 ): Promise<AnimeCreditsResult> {
+  // Kitsu detail credits must come only from external APIs. Do not read or
+  // write Redis, CORE, or any catalog persistence for this request.
+  if (input.animeId?.startsWith("kitsu-")) {
+    return upstreamFetcher(() => undefined);
+  }
+
   const cleanTitles = (input.titles ?? [])
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
 
-  const cacheKey = `credits:v2:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
-  const redisScopeKey = `v2:${buildCreditsRedisScopeKey(input)}`;
+  const cacheKey = `credits:v1:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
+  const redisScopeKey = buildCreditsRedisScopeKey(input);
   const fenceAliasIds = collectCatalogInvalidationTargetIds(input.animeId, {
     anilistId: input.anilistId,
     malId: input.malId,
@@ -4455,7 +4461,15 @@ async function resolveAnimeCredits(input: {
       if (isKitsuDetail && resolvedKitsuId) {
         mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
 
-        if (characters.length === 0 || staff.length === 0 || studios.length === 0) {
+        const hasVoiceActors = characters.some(
+          (character) => character.voiceActors.length > 0,
+        );
+        if (
+          characters.length === 0 ||
+          staff.length === 0 ||
+          studios.length === 0 ||
+          !hasVoiceActors
+        ) {
           const mapped = await fetchKitsuMappings(resolvedKitsuId);
           resolvedMalId = resolvedMalId ?? mapped.malId;
 
@@ -4474,7 +4488,25 @@ async function resolveAnimeCredits(input: {
               );
               for (const character of jikanPart.characters) {
                 const key = normalizeSearchText(character.name.full);
-                if (key && !characterKeys.has(key)) {
+                const existing = characters.find(
+                  (item) => normalizeSearchText(item.name.full) === key,
+                );
+                if (existing) {
+                  const voiceActorKeys = new Set(
+                    existing.voiceActors.map(
+                      (voiceActor) =>
+                        `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language)}`,
+                    ),
+                  );
+                  for (const voiceActor of character.voiceActors) {
+                    const voiceActorKey =
+                      `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language)}`;
+                    if (!voiceActorKeys.has(voiceActorKey)) {
+                      existing.voiceActors.push(voiceActor);
+                      voiceActorKeys.add(voiceActorKey);
+                    }
+                  }
+                } else if (key && !characterKeys.has(key)) {
                   characters.push(character);
                   characterKeys.add(key);
                 }
@@ -4628,6 +4660,13 @@ export const fetchAnimeCredits = createServerFn({
     traceServerFn("fetchAnimeCredits", async () => {
       const credits = await resolveAnimeCredits(data);
       const cleanAnimeId = data.animeId?.trim();
+
+      // Kitsu detail credits are returned directly from Kitsu/Jikan.
+      // Never persist them to Redis or catalog detail caches.
+      if (cleanAnimeId?.startsWith("kitsu-")) {
+        return credits;
+      }
+
       if (
         cleanAnimeId &&
         credits &&
