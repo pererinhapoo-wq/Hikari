@@ -108,7 +108,7 @@ async function main(): Promise<void> {
   // Carga definitiva exige o catálogo completo do Kitsu (bloqueia flags parciais em --execute)
   const partialFlags: string[] = [];
   if (skipEntities) partialFlags.push("--skip-entities");
-  if (skipEpisodes) partialFlags.push("--skip-episodes");
+  // --skip-episodes mantém a varredura completa do catálogo e é permitido em EXECUTE.
   if (maxPages !== undefined) partialFlags.push(`--max-pages=${maxPages}`);
   if (animeIds !== undefined) partialFlags.push("--anime-ids");
 
