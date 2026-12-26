@@ -80,7 +80,7 @@ export function optimizeHeroImageUrl(
   if (!rawClean) return PLACEHOLDER_COVER_FALLBACK;
 
   if (rawClean.includes("media.kitsu.app/anime/poster_images/")) {
-    const variant = width > 768 ? "original" : "large";
+    const variant = width > 480 ? "original" : "large";
     return rawClean.replace(
       /\/(?:tiny|small|medium|large|original)\.(jpe?g|png|webp)(\?.*)?$/i,
       `/${variant}.$1$2`,

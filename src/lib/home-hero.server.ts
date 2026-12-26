@@ -608,11 +608,13 @@ export function scoreAndDeduplicateHeroCandidates(
     const calendarCover = matchedCalendar ? stripCatalogImageVersion(matchedCalendar.item.cover) : "";
     const calendarBanner = matchedCalendar ? stripCatalogImageVersion(matchedCalendar.item.banner) : "";
 
-    const cleanCover = isValidHeroImageUrl(rowCover)
-      ? rowCover
+    // Prefere a imagem Kitsu do mesmo registro aberto pelos cards e detalhes.
+    // A capa armazenada no catálogo pode estar antiga ou vir de outra fonte.
+    const cleanCover = isValidHeroImageUrl(calendarCover)
+      ? calendarCover
       : isValidHeroImageUrl(trendingCover)
         ? trendingCover
-        : calendarCover;
+        : rowCover;
     const cleanBanner = isValidHeroImageUrl(rowBanner)
       ? rowBanner
       : isValidHeroImageUrl(trendingBanner)

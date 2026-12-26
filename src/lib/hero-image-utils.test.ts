@@ -10,6 +10,10 @@ describe("imagens do banner automático", () => {
       "https://media.kitsu.app/anime/poster_images/123/large.jpg",
     );
     assert.equal(
+      optimizeHeroImageUrl(url, 768),
+      "https://media.kitsu.app/anime/poster_images/123/original.jpg",
+    );
+    assert.equal(
       optimizeHeroImageUrl(url, 1600),
       "https://media.kitsu.app/anime/poster_images/123/original.jpg",
     );

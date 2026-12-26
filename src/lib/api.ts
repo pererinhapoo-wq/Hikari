@@ -6488,16 +6488,29 @@ export const fetchHomeCatalog =
           return [] as SlimAnime[];
         });
 
-      const heroPromise = emAltaPromise.then((trendingItems) =>
-        import("@/lib/home-hero.server")
-          .then((m) => m.getHomeHeroItems(Date.now(), { trendingItems }))
-          .catch((err) => {
-            console.warn(
-              "[Hikari] Falha segura ao selecionar destaques do banner Hero (fallback para catálogo):",
-              err instanceof Error ? err.message : err,
-            );
-            return [] as SlimAnime[];
-          }),
+      const taizenTodayPromise = import("@/lib/taizen-calendar.server")
+        .then((m) => m.fetchTodayScheduleFromTaizen())
+        .catch((err) => {
+          console.warn(
+            "[Hikari] Falha ao consultar episódios de hoje na Taizen:",
+            err instanceof Error ? err.message : err,
+          );
+          return [] as SlimAnime[];
+        });
+
+      const heroPromise = Promise.all([emAltaPromise, taizenTodayPromise]).then(
+        ([trendingItems, calendarItems]) =>
+          import("@/lib/home-hero.server")
+            .then((m) =>
+              m.getHomeHeroItems(Date.now(), { trendingItems, calendarItems }),
+            )
+            .catch((err) => {
+              console.warn(
+                "[Hikari] Falha segura ao selecionar destaques do banner Hero (fallback para catálogo):",
+                err instanceof Error ? err.message : err,
+              );
+              return [] as SlimAnime[];
+            }),
       );
 
       const [rawCatalog, taizenTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
@@ -6535,15 +6548,7 @@ export const fetchHomeCatalog =
             cacheFallback: false,
           },
         ),
-        import("@/lib/taizen-calendar.server")
-          .then((m) => m.fetchTodayScheduleFromTaizen())
-          .catch((err) => {
-            console.warn(
-              "[Hikari] Falha ao consultar episódios de hoje na Taizen:",
-              err instanceof Error ? err.message : err,
-            );
-            return [] as SlimAnime[];
-          }),
+        taizenTodayPromise,
         heroPromise,
         emAltaPromise,
         visCtxPromise,
