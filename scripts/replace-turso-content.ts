@@ -1,5 +1,6 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
 import {
@@ -10,6 +11,7 @@ import {
 import {
   parseAndValidateTargetDbs,
   replaceFourDbContent,
+  validateFourDbBackupManifest,
   type FourDbBackupManifest,
   type FourDbClients,
   type ManagedTursoDbName,
@@ -45,6 +47,12 @@ function parseArgValue(args: string[], prefix: string): string | undefined {
   const hit = args.find((arg) => arg.startsWith(`${prefix}=`));
   if (hit === undefined) return undefined;
   return hit.slice(prefix.length + 1).trim();
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("hex");
 }
 
 function toHttpLibsqlUrl(url: string): string {
@@ -85,12 +93,40 @@ async function main(): Promise<void> {
   }
 
   let backupManifest: FourDbBackupManifest | null = null;
+  if (execute && !backupManifestPath) {
+    throw new Error("Execução real bloqueada: informe --backup-manifest=<arquivo>.");
+  }
   if (backupManifestPath) {
     const absManifest = resolve(backupManifestPath);
     if (!existsSync(absManifest)) {
       throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
     }
     backupManifest = JSON.parse(readFileSync(absManifest, "utf8")) as FourDbBackupManifest;
+    const validation = validateFourDbBackupManifest(backupManifest);
+    if (!validation.valid) throw new Error(`Manifesto de backup inválido: ${validation.errors.join("; ")}`);
+    if (execute) {
+      const verificationErrors: string[] = [];
+      for (const entry of backupManifest.entries) {
+        const dumpPath = resolve(dirname(absManifest), entry.location);
+        const evidencePath = resolve(dirname(absManifest), entry.restoreEvidenceLocation);
+        for (const [kind, filePath, expected] of [
+          ["dump", dumpPath, entry.checksum],
+          ["restore evidence", evidencePath, entry.restoreEvidenceChecksum],
+        ] as const) {
+          if (!existsSync(filePath) || !statSync(filePath).isFile() || statSync(filePath).size <= 0) {
+            verificationErrors.push(`${entry.db}: ${kind} ausente/vazio (${filePath})`);
+            continue;
+          }
+          const actual = await sha256File(filePath);
+          if (actual.toLowerCase() !== expected.trim().toLowerCase()) {
+            verificationErrors.push(`${entry.db}: SHA-256 divergente para ${kind} (${filePath})`);
+          }
+        }
+      }
+      if (verificationErrors.length > 0) {
+        throw new Error(`Execução bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
+      }
+    }
   }
 
   // Rejeita --only vazio ou com qualquer banco inválido (NUNCA interpreta como "todos os bancos").
