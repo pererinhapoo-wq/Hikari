@@ -16,16 +16,7 @@ import {
   getDayKeySaoPaulo,
   getMsUntilNextSaoPauloMidnight,
 } from "@/lib/calendar-timezone";
-import { useHikariStore } from "@/lib/store";
-import {
-  hasLocalPublishedEpisodes,
-  localToAnime,
-  type SlimAnime,
-} from "@/lib/types";
-import {
-  buildClientVisibilityContext,
-  isPubliclyBlockedAnime,
-} from "@/lib/public-visibility";
+import type { SlimAnime } from "@/lib/types";
 
 const DRAG_THRESHOLD_PX = 6;
 
@@ -37,7 +28,6 @@ export const TodayEpisodesSection = memo(
     homeWithEpisodeCount?: number;
   }) {
     const router = useRouter();
-    const locals = useHikariStore((s) => s.animes);
 
     const railRef = useRef<HTMLDivElement>(null);
     const [scheduleSource, setScheduleSource] = useState<SlimAnime[]>(initialItems);
@@ -87,32 +77,9 @@ export const TodayEpisodesSection = memo(
   // Seleciona todos os animes previstos para o dia atual em America/Sao_Paulo,
   // mantendo consistência integral com a guia "Hoje" da página /calendar.
   const activeItems = useMemo(() => {
-    if (scheduleSource.length === 0) return [];
-
-    const visCtx = buildClientVisibilityContext(locals);
-
-    const hiddenAnilist = new Set(
-      locals
-        .filter((a) => a.hidden && a.anilistId)
-        .map((a) => a.anilistId as number),
-    );
-
-    const localByAnilist = new Map(
-      locals
-        .filter((a) => !a.hidden && a.anilistId)
-        .map((a) => [a.anilistId as number, a]),
-    );
-
     const result: SlimAnime[] = [];
 
     for (const item of scheduleSource) {
-      if (item.anilistId && hiddenAnilist.has(item.anilistId)) {
-        continue;
-      }
-      if (isPubliclyBlockedAnime(item, visCtx)) {
-        continue;
-      }
-
       const rawEpisodes =
         item.todayUpcomingEpisodes && item.todayUpcomingEpisodes.length > 0
           ? item.todayUpcomingEpisodes
@@ -130,62 +97,23 @@ export const TodayEpisodesSection = memo(
         )
         .sort((a, b) => a.airingAt - b.airingAt);
 
-      if (todayEpisodes.length === 0) {
-        continue;
-      }
+      if (todayEpisodes.length === 0) continue;
 
-      const firstTodayEpisode = todayEpisodes[0];
-      const localOverride = item.anilistId
-        ? localByAnilist.get(item.anilistId)
-        : undefined;
-      if (localOverride && isPubliclyBlockedAnime(localOverride, visCtx)) {
-        continue;
-      }
-
-      const hasEpisodes =
-        item.hasEpisode === true ||
-        Boolean(
-          localOverride &&
-            (localOverride.hasEpisode === true ||
-              hasLocalPublishedEpisodes(localOverride.seasons)),
-        );
-
-      if (!localOverride) {
-        result.push({
-          ...item,
-          hasEpisode: hasEpisodes,
-          todayEpisode: firstTodayEpisode,
-          todayUpcomingEpisodes: todayEpisodes,
-        });
-        continue;
-      }
-
-      const mappedLocal = localToAnime(localOverride);
-      const localHasTitle = Boolean(mappedLocal.titles.english || mappedLocal.titles.romaji);
       result.push({
         ...item,
-        hasEpisode: hasEpisodes,
-        titles: {
-          romaji: mappedLocal.titles.romaji || item.titles.romaji,
-          english: mappedLocal.titles.english || (localHasTitle ? "" : item.titles.english),
-          native: mappedLocal.titles.native || item.titles.native,
-        },
-        cover: mappedLocal.cover || item.cover,
-        banner: mappedLocal.banner || item.banner,
-        todayEpisode: firstTodayEpisode,
+        todayEpisode: todayEpisodes[0],
         todayUpcomingEpisodes: todayEpisodes,
       });
     }
 
     result.sort(
       (a, b) =>
-        Number(b.hasEpisode === true) - Number(a.hasEpisode === true) ||
         (a.todayEpisode?.airingAt ?? Number.MAX_SAFE_INTEGER) -
-          (b.todayEpisode?.airingAt ?? Number.MAX_SAFE_INTEGER),
+        (b.todayEpisode?.airingAt ?? Number.MAX_SAFE_INTEGER),
     );
 
     return result;
-  }, [scheduleSource, locals, activeDayKey]);
+  }, [scheduleSource, activeDayKey]);
 
   // Virada automática de meia-noite no fuso America/Sao_Paulo
   useEffect(() => {
