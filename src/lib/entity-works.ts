@@ -220,116 +220,205 @@ export async function getStudioWorks(
   }
 }
 
+const TENRAI_API = "https://api.tenrai.org/v1";
+const KITSU_API = "https://kitsu.io/api/edge";
+const personWorksCache = new Map<string, { data: EntityWorksData; timestamp: number }>();
+const personWorksInFlight = new Map<string, Promise<EntityWorksData>>();
+const PERSON_WORKS_TTL = 1000 * 60 * 15;
+
+function normalizeEntityName(value: string): string {
+  return value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+async function fetchPublicJson(url: string): Promise<any> {
+  const response = await fetch(url, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status} em ${new URL(url).pathname}`);
+  return response.json();
+}
+
+async function resolveTenraiPersonId(name: string): Promise<number | null> {
+  const params = new URLSearchParams({ q: name });
+  const json = await fetchPublicJson(`${TENRAI_API}/people?${params}`);
+  const rows = Array.isArray(json?.data) ? json.data : [];
+  const exact = rows.find((row: any) =>
+    normalizeEntityName(String(row?.name ?? "")) === normalizeEntityName(name),
+  );
+  const id = Number(exact?.mal_id);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+async function mapMalAnimeToKitsu(malId: number): Promise<StudioWorkAnime | null> {
+  const params = new URLSearchParams({
+    "filter[externalSite]": "myanimelist/anime",
+    "filter[externalId]": String(malId),
+    include: "item",
+  });
+  const json = await fetchPublicJson(`${KITSU_API}/mappings?${params}`);
+  const mapping = Array.isArray(json?.data) ? json.data.find((row: any) =>
+    row?.attributes?.externalSite === "myanimelist/anime" &&
+    String(row?.attributes?.externalId) === String(malId) &&
+    row?.relationships?.item?.data?.type === "anime",
+  ) : null;
+  const kitsuId = String(mapping?.relationships?.item?.data?.id ?? "");
+  if (!kitsuId) return null;
+
+  const included = Array.isArray(json?.included) ? json.included : [];
+  const anime = included.find((row: any) =>
+    row?.type === "anime" && String(row?.id) === kitsuId,
+  );
+  if (!anime) return null;
+
+  const attrs = anime.attributes ?? {};
+  const titles = attrs.titles ?? {};
+  const poster = attrs.posterImage ?? {};
+  const title = String(
+    attrs.canonicalTitle || titles.en || titles.en_jp || titles.ja_jp || "Anime",
+  ).trim();
+  const yearValue = attrs.startDate ? Number(String(attrs.startDate).slice(0, 4)) : null;
+
+  return {
+    id: kitsuId,
+    title,
+    cover: poster.large || poster.medium || poster.small || poster.original || null,
+    format: attrs.subtype || "Anime",
+    year: Number.isFinite(yearValue) && yearValue! > 0 ? yearValue : null,
+  };
+}
+
+async function mapMalAnimeList<T>(
+  rows: T[],
+  getMalId: (row: T) => unknown,
+): Promise<Map<number, StudioWorkAnime>> {
+  const ids = Array.from(new Set(rows.map((row) => Number(getMalId(row))).filter(
+    (id) => Number.isSafeInteger(id) && id > 0,
+  )));
+  const mapped = new Map<number, StudioWorkAnime>();
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      try {
+        const anime = await mapMalAnimeToKitsu(id);
+        if (anime) mapped.set(id, anime);
+      } catch (error) {
+        console.warn("[entity-works] Falha ao mapear anime MAL para Kitsu:", id, error);
+      }
+    }
+  });
+  await Promise.all(workers);
+  return mapped;
+}
+
 export async function getPersonWorks(
   personName: string,
   personId?: string | number | null,
   prefer: "dublador" | "staff" = "dublador",
 ): Promise<EntityWorksData> {
-  const cacheKey = `person:${prefer}:${personId || personName.trim().toLowerCase()}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-    return cached.data;
-  }
-
   const cleanName = personName.trim();
-  const numericId = personId ? Number(personId) : undefined;
-  const variables = Number.isFinite(numericId) && numericId! > 0
-    ? { id: numericId }
-    : { search: cleanName };
+  // IDs recebidos pela tela vêm do Kitsu; não são MAL People IDs.
+  // Resolve sempre pelo nome exato na Tenrai para evitar consultar a pessoa errada.
+  void personId;
+  const cacheKey = `kitsu-person:${prefer}:${normalizeEntityName(cleanName)}`;
+  const cached = personWorksCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < PERSON_WORKS_TTL) return cached.data;
+  const pending = personWorksInFlight.get(cacheKey);
+  if (pending) return pending;
 
+  const request = (async (): Promise<EntityWorksData> => {
+    try {
+      const malPersonId = await resolveTenraiPersonId(cleanName);
+      if (!malPersonId) {
+        return {
+          kind: prefer,
+          name: cleanName,
+          subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
+          dubladorWorks: [],
+          staffWorks: [],
+        };
+      }
+
+      const endpoint = prefer === "dublador" ? "voices" : "anime";
+      const params = new URLSearchParams({ sfw: "true" });
+      const json = await fetchPublicJson(`${TENRAI_API}/people/${malPersonId}/${endpoint}?${params}`);
+      const rows = Array.isArray(json?.data) ? json.data : [];
+      const mapped = await mapMalAnimeList(rows, (row: any) => row?.anime?.mal_id);
+
+      if (prefer === "dublador") {
+        const dubladorWorks: DubladorWorkItem[] = [];
+        for (let index = 0; index < rows.length; index++) {
+          const row: any = rows[index];
+          const malAnimeId = Number(row?.anime?.mal_id);
+          const anime = mapped.get(malAnimeId);
+          if (!anime) continue;
+          dubladorWorks.push({
+            id: `${anime.id}-${row?.character?.mal_id ?? index}`,
+            anime: {
+              id: anime.id,
+              title: anime.title,
+              cover: anime.cover,
+              year: anime.year,
+            },
+            character: {
+              name: String(row?.character?.name || "Personagem"),
+              role: String(row?.role || "Secundário"),
+            },
+          });
+        }
+        const unique = Array.from(new Map(dubladorWorks.map((work) => [work.id, work])).values());
+        return {
+          kind: "dublador",
+          name: cleanName,
+          subtitle: "Dublador(a) / Ator de voz",
+          dubladorWorks: unique,
+        };
+      }
+
+      const staffWorks: StaffWorkItem[] = [];
+      for (let index = 0; index < rows.length; index++) {
+        const row: any = rows[index];
+        const malAnimeId = Number(row?.anime?.mal_id);
+        const anime = mapped.get(malAnimeId);
+        if (!anime) continue;
+        staffWorks.push({
+          id: `${anime.id}-${index}`,
+          roleLabel: String(row?.position || "Equipe técnica"),
+          anime: {
+            id: anime.id,
+            title: anime.title,
+            cover: anime.cover,
+            year: anime.year,
+          },
+        });
+      }
+      const unique = Array.from(new Map(staffWorks.map((work) => [work.anime.id, work])).values());
+      return {
+        kind: "staff",
+        name: cleanName,
+        subtitle: "Direção e equipe técnica",
+        staffWorks: unique,
+      };
+    } catch (error) {
+      console.warn("[getPersonWorks] Falha ao consultar Tenrai/Kitsu:", error);
+      return {
+        kind: prefer,
+        name: cleanName,
+        subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
+        dubladorWorks: [],
+        staffWorks: [],
+        error: "Não foi possível carregar os animes relacionados. Tente novamente.",
+      };
+    }
+  })();
+
+  personWorksInFlight.set(cacheKey, request);
   try {
-    const res = await fetch(ANILIST_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        query: PERSON_WORKS_QUERY,
-        variables,
-      }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-
-    const json = await res.json();
-    const staff = json?.data?.Staff;
-    const resolvedName = staff?.name?.full || staff?.name?.userPreferred || cleanName;
-    const personImage = staff?.image?.large || staff?.image?.medium || null;
-
-    const dubladorWorks: DubladorWorkItem[] = [];
-    const charEdges: any[] = staff?.characterMedia?.edges ?? [];
-    for (let i = 0; i < charEdges.length; i++) {
-      const edge = charEdges[i];
-      const node = edge?.node;
-      if (!node) continue;
-      if (
-        isConfirmedDonghuaOrigin(node.countryOfOrigin) ||
-        isPubliclyBlockedId(node.id)
-      ) {
-        continue;
-      }
-      const char = edge?.characters?.[0];
-      dubladorWorks.push({
-        id: `${node.id}-${char?.id || i}`,
-        anime: {
-          id: String(node.id),
-          title: node.title?.romaji || node.title?.userPreferred || node.title?.english || "Anime",
-          cover: node.coverImage?.large || node.coverImage?.extraLarge || null,
-          year: node.startDate?.year ?? null,
-        },
-        character: {
-          name: char?.name?.full || char?.name?.userPreferred || "Personagem",
-          role: edge?.characterRole || "Secundário",
-        },
-      });
-    }
-
-    const staffWorks: StaffWorkItem[] = [];
-    const staffEdges: any[] = staff?.staffMedia?.edges ?? [];
-    for (let i = 0; i < staffEdges.length; i++) {
-      const edge = staffEdges[i];
-      const node = edge?.node;
-      if (!node) continue;
-      if (
-        isConfirmedDonghuaOrigin(node.countryOfOrigin) ||
-        isPubliclyBlockedId(node.id)
-      ) {
-        continue;
-      }
-      staffWorks.push({
-        id: `${node.id}-${i}`,
-        roleLabel: edge.staffRole || "Equipe técnica",
-        anime: {
-          id: String(node.id),
-          title: node.title?.romaji || node.title?.userPreferred || node.title?.english || "Anime",
-          cover: node.coverImage?.large || node.coverImage?.extraLarge || null,
-          year: node.startDate?.year ?? null,
-        },
-      });
-    }
-
-    const result: EntityWorksData = {
-      kind: prefer === "dublador" ? "dublador" : "staff",
-      name: resolvedName,
-      image: personImage,
-      subtitle: prefer === "dublador" ? "Dublador(a) / Ator de voz" : "Direção e equipe técnica",
-      dubladorWorks,
-      staffWorks,
-    };
-
-    cache.set(cacheKey, { data: result, timestamp: Date.now() });
+    const result = await request;
+    personWorksCache.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
-  } catch (err) {
-    console.warn("[getPersonWorks] Falha ao consultar AniList:", err);
-    return {
-      kind: prefer === "dublador" ? "dublador" : "staff",
-      name: cleanName,
-      subtitle: prefer === "dublador" ? "Dublador(a)" : "Equipe técnica",
-      dubladorWorks: [],
-      staffWorks: [],
-    };
+  } finally {
+    personWorksInFlight.delete(cacheKey);
   }
 }
