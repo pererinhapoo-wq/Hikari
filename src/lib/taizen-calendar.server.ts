@@ -1,5 +1,4 @@
-import type { SlimAnime } from "@/lib/types";
-import type { TodayEpisodeInfo } from "@/lib/types";
+import type { SlimAnime, TodayEpisodeInfo } from "@/lib/types";
 import { getTodayRangeSaoPaulo } from "@/lib/calendar-timezone";
 
 const TAIZEN_GRAPHQL = "https://taizen.moe/api/graphql";
