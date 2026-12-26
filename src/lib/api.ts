@@ -5987,10 +5987,10 @@ export const fetchTodaySchedule = createServerFn({
 }).handler(async (): Promise<SlimAnime[] | null> =>
   traceServerFn("fetchTodaySchedule", async () => {
     try {
-      const { fetchTodayScheduleFromKitsu } = await import("@/lib/kitsu-calendar.server");
-      return await fetchTodayScheduleFromKitsu();
+      const { fetchTodayScheduleFromTaizen } = await import("@/lib/taizen-calendar.server");
+      return await fetchTodayScheduleFromTaizen();
     } catch (err) {
-      console.error("[Hikari] Falha ao consultar programação de hoje no Kitsu:", err);
+      console.error("[Hikari] Falha ao consultar programação de hoje na Taizen:", err);
       return null;
     }
   }),
@@ -6500,7 +6500,7 @@ export const fetchHomeCatalog =
           }),
       );
 
-      const [rawCatalog, kitsuTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
+      const [rawCatalog, taizenTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
@@ -6535,11 +6535,11 @@ export const fetchHomeCatalog =
             cacheFallback: false,
           },
         ),
-        import("@/lib/kitsu-calendar.server")
-          .then((m) => m.fetchTodayScheduleFromKitsu())
+        import("@/lib/taizen-calendar.server")
+          .then((m) => m.fetchTodayScheduleFromTaizen())
           .catch((err) => {
             console.warn(
-              "[Hikari] Falha ao consultar episódios de hoje no Kitsu:",
+              "[Hikari] Falha ao consultar episódios de hoje na Taizen:",
               err instanceof Error ? err.message : err,
             );
             return [] as SlimAnime[];
@@ -6549,8 +6549,8 @@ export const fetchHomeCatalog =
         visCtxPromise,
       ]);
 
-      // A programação de hoje vem exclusivamente dos episódios e datas publicados no Kitsu.
-      const resolvedToday = kitsuTodaySchedule;
+      // A programação de hoje vem exclusivamente da agenda publicada pela Taizen.
+      const resolvedToday = taizenTodaySchedule;
 
       const catalog: HomeCatalog = {
         ...rawCatalog,
@@ -6581,7 +6581,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...overlaid,
-          todaySchedule: kitsuTodaySchedule,
+          todaySchedule: taizenTodaySchedule,
           ...(heroItems.length > 0 ? { heroItems } : {}),
           emAltaItems,
         };
@@ -6597,7 +6597,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...catalog,
-          todaySchedule: kitsuTodaySchedule,
+          todaySchedule: taizenTodaySchedule,
           trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
           popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
           top: filterPublicAnimes(catalog.top, sharedVisCtx),
