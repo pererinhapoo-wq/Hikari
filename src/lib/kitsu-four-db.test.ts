@@ -929,7 +929,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   );
   assert.ok(TURSO_EXPECTED_FTS5_TABLE_SQL.includes("fts5"));
 
-  // Public Read reconcile after clearing primary DBs succeeds cleanly (empty projections)
+  // Safe reconciliation preserves primary rows; Public Read remains consistent with them.
   await reconcilePublicReadProjections({
     catalogClientOverride: catalog,
     episodesClientOverride: episodes,
@@ -938,11 +938,11 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   });
   // Verify catalog_episode with playback URL & episode_sources WAS preserved (never deleted!)
   const postClearCheck = await validateFourDbConsistency({ catalog, entities, episodes, publicRead });
-  assert.equal(postClearCheck.counts.catalog.catalog_anime, 0);
-  assert.equal(postClearCheck.counts.entities.catalog_character, 0);
-  assert.equal(postClearCheck.counts.episodes.catalog_episode, 1);
+  assert.equal(postClearCheck.counts.catalog.catalog_anime, 2);
+  assert.equal(postClearCheck.counts.entities.catalog_character, 1);
+  assert.equal(postClearCheck.counts.episodes.catalog_episode, 2);
   assert.equal(postClearCheck.counts.episodes.episode_sources, 1);
-  assert.equal(postClearCheck.counts.publicRead.public_anime_projection, 0);
+  assert.equal(postClearCheck.counts.publicRead.public_anime_projection, 2);
 
   await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
 });
@@ -1210,7 +1210,7 @@ test("Correction 1: cleanup protects episodes with exclusively audio, opening_st
   );
 
   const inserts = [
-    // Empty episode (MUST be deleted)
+    // Episode with only its required identifying fields (preserve conservatively)
     `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title") VALUES ('ep-empty', 'kitsu-1', 1, 1, 'Empty')`,
     // Exclusively audio
     `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "audio") VALUES ('ep-audio', 'kitsu-1', 1, 2, 'Audio only', 'dub')`,
@@ -1255,6 +1255,7 @@ test("Correction 1: cleanup protects episodes with exclusively audio, opening_st
   );
   const ids = remaining.rows.map((r) => String(r.id));
   assert.deepEqual(ids, [
+    "ep-empty",
     "ep-audio",
     "ep-op-start",
     "ep-op-end",
