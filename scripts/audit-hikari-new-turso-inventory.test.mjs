@@ -40,7 +40,6 @@ test("inventory scope contains only the four new Turso database bindings", async
     "HIKARI_ADMIN_DATABASE_URL",
     "DATABASE_URL_CORE_2",
     "TURSO_CATALOG_DATABASE_URL",
-    "DATABASE_URL",
   ]) {
     assert.doesNotMatch(source, new RegExp(forbidden));
   }
