@@ -3574,45 +3574,82 @@ async function fetchKitsuMappings(
     return {};
   }
 
-  const cacheKey = `kitsu-map:v1:${kitsuId}`;
+  // Direct Kitsu API request: no shared cache, Redis, or database.
+  const json = await kitsuFetch<{
+    data?: {
+      attributes?: {
+        externalSite?: string | null;
+        externalId?: string | null;
+      };
+    }[];
+  }>(`/anime/${kitsuId}/mappings`);
 
-  return withCache<{ anilistId?: number; malId?: number }>(
-    cacheKey,
-    async () => {
-      const json = await kitsuFetch<{
-        data?: {
-          attributes?: {
-            externalSite?: string | null;
-            externalId?: string | null;
-          };
-        }[];
-      }>(`/anime/${kitsuId}/mappings`);
+  let anilistId: number | undefined;
+  let malId: number | undefined;
 
-      let anilistId: number | undefined;
-      let malId: number | undefined;
+  for (const item of json.data ?? []) {
+    const site = (item.attributes?.externalSite ?? "").toLowerCase();
+    const rawId = String(item.attributes?.externalId ?? "").trim();
+    const match = rawId.match(/(\\d+)$/);
+    const numId = match ? Number(match[1]) : NaN;
+    if (!Number.isFinite(numId) || numId <= 0) continue;
 
-      for (const item of json.data ?? []) {
-        const site = (item.attributes?.externalSite ?? "").toLowerCase();
-        const rawId = String(item.attributes?.externalId ?? "").trim();
-        const match = rawId.match(/(\d+)$/);
-        const numId = match ? Number(match[1]) : NaN;
-        if (!Number.isFinite(numId) || numId <= 0) continue;
+    if (site === "anilist/anime" || site === "anilist") {
+      anilistId = anilistId ?? numId;
+    } else if (site === "myanimelist/anime" || site === "myanimelist") {
+      malId = malId ?? numId;
+    }
+  }
 
-        if (site === "anilist/anime" || site === "anilist") {
-          anilistId = anilistId ?? numId;
-        } else if (site === "myanimelist/anime") {
-          malId = malId ?? numId;
-        }
-      }
+  return { anilistId, malId };
+}
 
-      return { anilistId, malId };
-    },
-    {
-      shouldCache: (mapped) =>
-        Boolean(mapped.anilistId || mapped.malId),
-      fallback: () => ({}),
-    },
+async function fetchJikanMalIdByTitle(
+  titles: string[],
+  year?: number | null,
+): Promise<number | undefined> {
+  const cleanTitles = Array.from(
+    new Set(titles.map((title) => title.trim()).filter((title) => title.length >= 2)),
   );
+  if (cleanTitles.length === 0) return undefined;
+
+  type JikanSearchItem = {
+    mal_id?: number;
+    title?: string;
+    title_english?: string | null;
+    title_japanese?: string | null;
+    year?: number | null;
+  };
+
+  for (const title of cleanTitles.slice(0, 3)) {
+    try {
+      const result = await jikanFetch<{ data?: JikanSearchItem[] }>(
+        `/anime?q=${encodeURIComponent(title)}&limit=10& sfw=true`.replace("& sfw", "&sfw"),
+      );
+      const expected = new Set(cleanTitles.map(normalizeSearchText));
+      const exact = (result.data ?? []).find((item) => {
+        const id = Number(item.mal_id);
+        if (!Number.isFinite(id) || id <= 0) return false;
+
+        const candidateTitles = [
+          item.title,
+          item.title_english,
+          item.title_japanese,
+        ]
+          .map((value) => normalizeSearchText(value ?? ""))
+          .filter(Boolean);
+        if (!candidateTitles.some((value) => expected.has(value))) return false;
+
+        return !year || !item.year || Number(item.year) === year;
+      });
+
+      if (exact?.mal_id) return exact.mal_id;
+    } catch {
+      // Try the next known Kitsu title; do not guess a partial match.
+    }
+  }
+
+  return undefined;
 }
 
 async function fetchKitsuIdByExternal(
@@ -4470,8 +4507,11 @@ async function resolveAnimeCredits(input: {
           studios.length === 0 ||
           !hasVoiceActors
         ) {
-          const mapped = await fetchKitsuMappings(resolvedKitsuId);
-          resolvedMalId = resolvedMalId ?? mapped.malId;
+          const mapped = await fetchKitsuMappings(resolvedKitsuId).catch(() => ({}));
+          resolvedMalId =
+            resolvedMalId ??
+            mapped.malId ??
+            (await fetchJikanMalIdByTitle(cleanTitles, input.year));
 
           if (resolvedMalId) {
             const jikanPart = await fetchJikanCredits(resolvedMalId);
