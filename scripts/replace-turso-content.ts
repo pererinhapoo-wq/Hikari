@@ -93,6 +93,7 @@ async function main(): Promise<void> {
   }
 
   let backupManifest: FourDbBackupManifest | null = null;
+  let backupFilesVerified = false;
   if (execute && !backupManifestPath) {
     throw new Error("Execução real bloqueada: informe --backup-manifest=<arquivo>.");
   }
@@ -126,6 +127,7 @@ async function main(): Promise<void> {
       if (verificationErrors.length > 0) {
         throw new Error(`Execução bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
       }
+      backupFilesVerified = true;
     }
   }
 
@@ -192,6 +194,7 @@ async function main(): Promise<void> {
       clearLegacyCatalogEntities,
       clearSyncState,
       backupManifest,
+      backupFilesVerified,
     });
 
     if (playbackBackupPath && report.playbackSnapshot) {
