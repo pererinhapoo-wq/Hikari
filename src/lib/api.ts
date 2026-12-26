@@ -6485,7 +6485,8 @@ export const fetchHomeCatalog =
           ...(heroItems.length > 0
             ? { heroItems: filterPublicAnimes(heroItems, sharedVisCtx) }
             : {}),
-          emAltaItems: filterPublicAnimes(emAltaItems, sharedVisCtx),
+          // Em Alta permanece independente da visibilidade do catálogo local.
+          emAltaItems,
         };
       }
     },
