@@ -68,14 +68,10 @@ export type AiringScheduleItem = {
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
   .validator((d: { start: number; end: number; weekKey?: string }) => d)
   .handler(async ({ data }): Promise<AiringScheduleItem[]> => {
-    const { getWeeklyScheduleFromDbAndRedis } = await import(
-      "@/lib/calendar-schedule.server"
+    const { fetchWeeklyScheduleFromKitsu } = await import(
+      "@/lib/kitsu-calendar.server"
     );
-    return getWeeklyScheduleFromDbAndRedis({
-      startTimestamp: data.start,
-      endTimestamp: data.end,
-      weekKey: data.weekKey,
-    });
+    return fetchWeeklyScheduleFromKitsu(data.start, data.end);
   });
 
 /* =========================================================
