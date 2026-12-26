@@ -84,10 +84,6 @@ import {
   setRedisAnimeJikanEpisodes,
   invalidateRedisAnimeJikanEpisodes,
   registerJikanEpisodesRamInvalidator,
-  getRedisHomeCatalogWithStatus,
-  setRedisHomeCatalog,
-  getRedisHomeSeason,
-  setRedisHomeSeason,
   invalidateRedisCalendar,
   invalidateRedisHeroBannerPool,
   invalidateRedisHomeCalendarSignals,
@@ -5865,7 +5861,7 @@ export const fetchTodaySchedule = createServerFn({
   }),
 );
 
-async function fetchHomeFromAni(): Promise<HomeCatalog> {
+async function _fetchHomeFromAni(): Promise<HomeCatalog> {
   const {
     season,
     year,
@@ -5976,7 +5972,7 @@ async function fetchHomeFromAni(): Promise<HomeCatalog> {
   };
 }
 
-async function fetchHomeFromJikan(): Promise<HomeCatalog> {
+async function _fetchHomeFromJikan(): Promise<HomeCatalog> {
   const {
     season,
     year,
@@ -6166,13 +6162,16 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     data?: KitsuAnimeItem[];
   };
 
-  const [trending, popular] = await Promise.all([
+  const [trending, popular, seasonList] = await Promise.all([
     kitsuFetch<KitsuList>("/trending/anime?limit=18").catch(() => ({
       data: [],
     })),
     kitsuFetch<KitsuList>("/anime?sort=-userCount&page[limit]=18").catch(
       () => ({ data: [] }),
     ),
+    kitsuFetch<KitsuList>(
+      `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
+    ).catch(() => ({ data: [] })),
   ]);
 
   const visCtx = await getSafePublicVisibilityCtx();
@@ -6184,13 +6183,17 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     (popular.data ?? []).map(mapKitsuSlim),
     visCtx,
   );
+  const seasonItems = filterPublicAnimes(
+    (seasonList.data ?? []).map(mapKitsuSlim),
+    visCtx,
+  ).filter((item) => matchesAnimeSeasonYear(item, season, year));
 
   const catalog: HomeCatalog = {
     todaySchedule: [],
     trending: trendingItems.length > 0 ? trendingItems : popularItems,
     popular: popularItems,
     top: [],
-    season: [],
+    season: seasonItems,
     releases: [],
     seasonName: seasonLabel(season),
     seasonYear: year,
@@ -6199,7 +6202,11 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     genres: [],
   };
 
-  if (catalog.trending.length === 0 && catalog.popular.length === 0) {
+  if (
+    catalog.trending.length === 0 &&
+    catalog.popular.length === 0 &&
+    catalog.season.length === 0
+  ) {
     throw new Error("Kitsu sem dados");
   }
 
@@ -6210,131 +6217,10 @@ export const fetchSeasonSection = createServerFn({
   method: "GET",
 }).handler(async (): Promise<SlimAnime[]> => {
   const { season, year } = currentAnimeSeason();
-  const cacheKey = `home:season:${year}:${season}`;
-
-  const items = await withCache<SlimAnime[]>(
-    cacheKey,
-    async () => {
-      const visCtx = await getSafePublicVisibilityCtx();
-
-      // 2. Tenta Redis compartilhado (somente lista válida do AniList)
-      const redisItems = await getRedisHomeSeason(year, season);
-      if (redisItems && redisItems.length > 0) {
-        const scopedRedis = filterPublicAnimes(redisItems, visCtx).filter((item) =>
-          matchesAnimeSeasonYear(item, season, year),
-        );
-        if (scopedRedis.length > 0) {
-          return scopedRedis;
-        }
-      }
-
-      // 3. Tenta AniList (fonte principal)
-      try {
-        const fetchStartedAt = Date.now();
-        const data = await anilistGraphQL<{
-          season: {
-            media: AniMedia[];
-          };
-        }>(
-          `
-          query Season($season: MediaSeason, $year: Int) {
-            season: Page(page: 1, perPage: 18) {
-              media(type: ANIME, season: $season, seasonYear: $year, sort: POPULARITY_DESC) {
-                ${CARD_FIELDS}
-              }
-            }
-          }
-          `,
-          { season, year },
-        );
-
-        const items = filterPublicAnimes(
-          (data.season?.media ?? [])
-            .filter((anime) => !isAdultAnime(anime))
-            .map(mapAniSlim),
-          visCtx,
-        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
-
-        if (items.length > 0) {
-          scheduleRedisBackgroundWrite(
-            setRedisHomeSeason(year, season, items, fetchStartedAt),
-            "setRedisHomeSeason",
-          );
-          return items;
-        }
-      } catch (err) {
-        console.warn("[Hikari] Falha ao carregar animes da temporada de AniList:", err);
-      }
-
-      // 4. Fallback Jikan / Kitsu / estático (nunca gravados no Redis)
-      try {
-        const jikanRes = await jikanFetch<{ data?: JikanAnime[] }>(
-          "/seasons/now?limit=18",
-        );
-        const jikanItems = filterPublicAnimes(
-          (jikanRes.data ?? []).map(mapJikanSlim),
-          visCtx,
-        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
-        if (jikanItems.length > 0) {
-          return jikanItems;
-        }
-      } catch (err) {
-        console.warn("[Hikari] Falha ao carregar animes da temporada de Jikan:", err);
-      }
-
-      try {
-        const kitsuRes = await kitsuFetch<{ data?: KitsuAnimeItem[] }>(
-          `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
-        );
-        const kitsuItems = filterPublicAnimes(
-          (kitsuRes.data ?? []).map(mapKitsuSlim),
-          visCtx,
-        ).filter((item) => matchesAnimeSeasonYear(item, season, year));
-        if (kitsuItems.length > 0) {
-          return kitsuItems;
-        }
-      } catch (err) {
-        console.warn("[Hikari] Falha ao carregar animes da temporada de Kitsu:", err);
-      }
-
-      return filterPublicAnimes(
-        FALLBACK_ANIMES.filter((item) =>
-          matchesAnimeSeasonYear(item, season, year),
-        ),
-        visCtx,
-      );
-    },
-    {
-      shouldCache: (items) =>
-        Array.isArray(items) &&
-        items.length > 0 &&
-        items.some((item) => item?.source !== "cache"),
-      fallback: () =>
-        filterPublicAnimes(
-          FALLBACK_ANIMES.filter((item) =>
-            matchesAnimeSeasonYear(item, season, year),
-          ),
-        ),
-      cacheFallback: false,
-      freshTtl: 15 * 60 * 1000,
-      swrWindow: 60 * 60 * 1000,
-    },
-  );
-
-  try {
-    const {
-      appendCurrentSeasonDbItems,
-      applyDbCatalogOverlayToSlimList,
-    } = await import("@/lib/catalog-server-overlay.server");
-    const overlaid = await applyDbCatalogOverlayToSlimList(items);
-    const withDbSeason = await appendCurrentSeasonDbItems(overlaid, season, year);
-    return withDbSeason.filter((item) => matchesAnimeSeasonYear(item, season, year));
-  } catch {
-    const visCtx = await getSafePublicVisibilityCtx();
-    return filterPublicAnimes(items, visCtx).filter((item) =>
-      matchesAnimeSeasonYear(item, season, year),
-    );
-  }
+  const result = await fetchBrowseFromKitsu("season", 1, undefined, season, year);
+  return result.items
+    .filter((item) => matchesAnimeSeasonYear(item, season, year))
+    .slice(0, 18);
 });
 
 async function fetchBrowseFromKitsu(
@@ -6430,11 +6316,13 @@ export const fetchHomeCatalog =
       let homeSourceStatus = "l1_hit";
       const visCtxPromise = getSafePublicVisibilityCtx();
 
-      const emAltaPromise = import("@/lib/home-trending.server")
-        .then((m) => m.getHomeTrendingItems())
+      // A Home usa Kitsu diretamente para não depender do ranking ligado aos bancos legados.
+      const kitsuHomePromise = fetchHomeFromKitsu();
+      const emAltaPromise = kitsuHomePromise
+        .then((catalog) => catalog.trending)
         .catch((err) => {
           console.warn(
-            "[Hikari] Falha segura ao selecionar ranking Em Alta:",
+            "[Hikari] Falha ao carregar Em Alta pelo Kitsu:",
             err instanceof Error ? err.message : err,
           );
           return [] as SlimAnime[];
@@ -6457,88 +6345,20 @@ export const fetchHomeCatalog =
           key,
           async () => {
             homeSourceStatus = "miss";
-            const visCtx = await visCtxPromise;
-
-            // 2. Tenta Redis compartilhado (somente dados base válidos do AniList)
-            const redisRes = await getRedisHomeCatalogWithStatus(todayKey);
-            if (redisRes.status === "hit" && redisRes.data) {
-              homeSourceStatus = "redis_hit";
-              return {
-                ...redisRes.data,
-                todaySchedule: filterPublicAnimes(redisRes.data.todaySchedule, visCtx),
-                trending: filterPublicAnimes(redisRes.data.trending, visCtx),
-                popular: filterPublicAnimes(redisRes.data.popular, visCtx),
-                top: filterPublicAnimes(redisRes.data.top, visCtx),
-                season: filterPublicAnimes(redisRes.data.season, visCtx),
-                releases: filterPublicAnimes(redisRes.data.releases, visCtx),
-              };
+            // Fonte única das prateleiras da Home: Kitsu. Não consultar AniList,
+            // Jikan, Redis de catálogo antigo ou ranking dependente de bancos.
+            const kitsuData = await kitsuHomePromise;
+            if (kitsuData.trending.length === 0 && kitsuData.season.length === 0) {
+              throw new Error("Kitsu não retornou dados para a Home");
             }
-            emitCacheDiagnostic({
-              domain: "home",
-              event: "miss",
-              status: resolveRedisReadDiagnosticStatus(redisRes),
-            });
-
-            // 3. Tenta AniList (fonte primária das prateleiras em alta/populares/temporada)
-            try {
-              const fetchStartedAt = Date.now();
-              const aniData = await fetchHomeFromAni();
-              if (
-                aniData?.source === "anilist" &&
-                aniData.trending.length > 0 &&
-                aniData.popular.length > 0 &&
-                aniData.season.length > 0
-              ) {
-                scheduleRedisBackgroundWrite(
-                  setRedisHomeCatalog(todayKey, aniData, fetchStartedAt),
-                  "setRedisHomeCatalog",
-                );
-              }
-              if (aniData?.trending?.length > 0) {
-                homeSourceStatus = "rebuild";
-                return aniData;
-              }
-            } catch (aniErr) {
-              console.warn(
-                "[Hikari] AniList indisponível, tentando reserva MyAnimeList / Jikan...",
-                aniErr instanceof Error ? aniErr.message : aniErr,
-              );
-            }
-
-            // 4. Tenta MyAnimeList / Jikan (reserva secundária — não gravada no Redis)
-            try {
-              const jikanData = await fetchHomeFromJikan();
-              if (jikanData?.trending?.length > 0) {
-                homeSourceStatus = "rebuild_jikan";
-                return jikanData;
-              }
-            } catch (jikanErr) {
-              console.warn(
-                "[Hikari] Jikan indisponível, tentando reserva Kitsu...",
-                jikanErr instanceof Error ? jikanErr.message : jikanErr,
-              );
-            }
-
-            // 5. Tenta Kitsu (reserva terciária — não gravada no Redis)
-            try {
-              const kitsuData = await fetchHomeFromKitsu();
-              if (kitsuData?.trending?.length > 0) {
-                homeSourceStatus = "rebuild_kitsu";
-                return kitsuData;
-              }
-            } catch (kitsuErr) {
-              console.warn(
-                "[Hikari] Kitsu indisponível, usando catálogo seguro de contingência...",
-                kitsuErr instanceof Error ? kitsuErr.message : kitsuErr,
-              );
-            }
-
-            throw new Error("Fontes externas da Home indisponíveis");
+            homeSourceStatus = "rebuild_kitsu";
+            return kitsuData;
           },
           {
             shouldCache: (catalog) =>
-              (catalog?.trending?.length ?? 0) > 0 &&
-              catalog.source === "anilist",
+              ((catalog?.trending?.length ?? 0) > 0 ||
+                (catalog?.season?.length ?? 0) > 0) &&
+              catalog.source === "kitsu",
             fallback: () => {
               homeSourceStatus = "fallback";
               const fallback = getEmergencyFallbackCatalog();
