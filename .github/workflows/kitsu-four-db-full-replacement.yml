@@ -1,0 +1,148 @@
+name: Kitsu Four-Database Full Replacement
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_run_id:
+        description: "Run ID do backup validado (ex.: 52003879843)"
+        required: true
+        type: string
+      confirm_full_replacement:
+        description: "Digite FULL-REPLACE-AND-IMPORT para autorizar limpeza e importação completas"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hikari-kitsu-four-db-full-replacement
+  cancel-in-progress: false
+
+jobs:
+  replace-and-import:
+    name: Verify backup, replace four DBs and import complete Kitsu catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    if: ${{ github.event.inputs.confirm_full_replacement == 'FULL-REPLACE-AND-IMPORT' }}
+    env:
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+      TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+      TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+      TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+      TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+      TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+      TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+
+    steps:
+      - name: Validate explicit confirmation and backup run ID
+        shell: bash
+        env:
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+        run: |
+          if [[ "${{ inputs.confirm_full_replacement }}" != "FULL-REPLACE-AND-IMPORT" ]]; then
+            echo "::error::Confirmação inválida. Nenhum banco será alterado."
+            exit 1
+          fi
+          if [[ ! "$BACKUP_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::backup_run_id deve conter somente números."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download exact verified-backup run artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hikari-kitsu-four-db-backup-${{ inputs.backup_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.backup_run_id }}
+          path: ./backups/kitsu-four-db
+
+      - name: Locate manifest and verify all dump and restore-evidence hashes
+        id: backup
+        shell: bash
+        run: |
+          manifest="$(find ./backups/kitsu-four-db -maxdepth 2 -type f -name '*-manifest.json' -print -quit)"
+          if [ -z "$manifest" ]; then
+            echo "::error::Manifesto do backup não encontrado no artefato."
+            exit 1
+          fi
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --verify-only="$manifest"
+
+      - name: Validate all eight Turso credentials
+        shell: bash
+        run: |
+          missing=0
+          for name in \
+            TURSO_CATALOG_PRIMARY_DATABASE_URL TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
+            TURSO_ENTITIES_DATABASE_URL TURSO_ENTITIES_AUTH_TOKEN \
+            TURSO_EPISODES_DATABASE_URL TURSO_EPISODES_AUTH_TOKEN \
+            TURSO_PUBLIC_READ_DATABASE_URL TURSO_PUBLIC_READ_AUTH_TOKEN
+          do
+            if [ -z "${!name}" ]; then
+              echo "::error::GitHub Actions secret ausente: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Full Kitsu import preflight (read-only)
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-four-db.ts \
+            --dry-run \
+            --report=./backups/kitsu-four-db/kitsu-import-preflight.json
+
+      - name: Full four-database cleanup preflight (read-only)
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/replace-turso-content.ts \
+            --dry-run --mode=full-replace --clear-sync-state \
+            --backup-manifest="${{ steps.backup.outputs.manifest }}" \
+            --report=./backups/kitsu-four-db/kitsu-cleanup-preflight.json
+
+      - name: Replace content in all four Turso databases
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/replace-turso-content.ts \
+            --execute --confirm --target-confirm=FOUR_DBS \
+            --mode=full-replace --clear-sync-state \
+            --backup-manifest="${{ steps.backup.outputs.manifest }}" \
+            --report=./backups/kitsu-four-db/kitsu-cleanup-report.json
+
+      - name: Import complete Kitsu catalog and rebuild Public Read last
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-four-db.ts \
+            --execute --confirm \
+            --backup-manifest="${{ steps.backup.outputs.manifest }}" \
+            --checkpoint=./backups/kitsu-four-db/kitsu-import-checkpoint.json \
+            --report=./backups/kitsu-four-db/kitsu-import-report.json \
+            --rebuild-public-read
+
+      - name: Upload execution reports and resumable checkpoint
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-kitsu-four-db-replacement-${{ github.run_id }}
+          path: |
+            backups/kitsu-four-db/*-manifest.json
+            backups/kitsu-four-db/*-backup-report.json
+            backups/kitsu-four-db/kitsu-import-preflight.json
+            backups/kitsu-four-db/kitsu-cleanup-preflight.json
+            backups/kitsu-four-db/kitsu-cleanup-report.json
+            backups/kitsu-four-db/kitsu-import-report.json
+            backups/kitsu-four-db/kitsu-import-checkpoint.json
+          if-no-files-found: warn
+          retention-days: 90
