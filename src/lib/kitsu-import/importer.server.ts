@@ -801,15 +801,22 @@ export async function runKitsuFourDbImport(
       ["episodes", rawClients.episodes],
       ["publicRead", rawClients.publicRead],
     ];
+    const dbNames: Record<keyof FourDbClients, string> = {
+      catalog: "hikari-catalog",
+      entities: "hikari-entities",
+      episodes: "hikari-episodes",
+      publicRead: "hikari-public-read",
+    };
     for (const [db, client] of requiredClients) {
-      if (!client) throw new Error(`Importação bloqueada: cliente ausente para ${db}.`);
+      const dbName = dbNames[db];
+      if (!client) throw new Error(`Importação bloqueada: cliente ausente para ${dbName}.`);
       if (typeof client.transaction !== "function") {
-        throw new Error(`Importação bloqueada: ${db} não oferece client.transaction. Nenhuma escrita foi iniciada.`);
+        throw new Error(`Importação bloqueada: ${dbName} não oferece client.transaction. Nenhuma escrita foi iniciada.`);
       }
       const probe = await client.transaction("write");
       if (typeof probe.commit !== "function" || typeof probe.rollback !== "function" || typeof probe.execute !== "function") {
         try { await probe.rollback(); } catch { /* ignore probe cleanup */ }
-        throw new Error(`Importação bloqueada: transação inválida em ${db}.`);
+        throw new Error(`Importação bloqueada: transação inválida em ${dbName}.`);
       }
       await probe.rollback();
     }
