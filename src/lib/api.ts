@@ -3587,7 +3587,7 @@ async function fetchKitsuMappings(
   for (const item of json.data ?? []) {
     const site = (item.attributes?.externalSite ?? "").toLowerCase();
     const rawId = String(item.attributes?.externalId ?? "").trim();
-    const match = rawId.match(/(\\d+)$/);
+    const match = rawId.match(/(\d+)$/);
     const id = match ? Number(match[1]) : NaN;
     if (!Number.isFinite(id) || id <= 0) continue;
     if (site === "anilist/anime" || site === "anilist") anilistId ??= id;
