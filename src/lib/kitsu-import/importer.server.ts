@@ -14,7 +14,7 @@ import {
   KITSU_UNRECONSTRUCTABLE_RELATIONS,
   mapKitsuAnimeBundle,
 } from "./mapper";
-import type { FourDbClients } from "./replace-content.server";
+import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "./replace-content.server";
 import {
   findOrphanEpisodeSources,
   reassociatePlaybackSnapshot,
@@ -339,6 +339,10 @@ export interface KitsuFourDbImportOptions {
   dbClients?: Partial<FourDbClients>;
   /** Snapshot prévio de fontes e URLs de reprodução do Hikari para reassociação segura. */
   playbackSnapshot?: PlaybackSnapshot | null;
+  /** Manifesto validado dos backups dos quatro bancos. */
+  backupManifest?: FourDbBackupManifest | null;
+  /** true somente quando o CLI recalculou os hashes dos quatro dumps e evidências. */
+  backupFilesVerified?: boolean;
 }
 
 function emptyCounts(): KitsuImportTableCounts {
@@ -765,6 +769,15 @@ export async function runKitsuFourDbImport(
       };
 
   if (!dryRun) {
+    const backupValidation = validateFourDbBackupManifest(options.backupManifest);
+    if (!backupValidation.valid || options.backupFilesVerified !== true) {
+      throw new Error(
+        `Importação bloqueada antes de qualquer escrita: manifesto/arquivos de backup não verificados. ${[
+          ...backupValidation.errors,
+          ...(options.backupFilesVerified === true ? [] : ["SHA-256 dos quatro dumps e evidências não foi verificado pelo CLI"]),
+        ].join("; ")}`,
+      );
+    }
     const requiredClients: Array<[keyof FourDbClients, Client | undefined]> = [
       ["catalog", rawClients.catalog],
       ["entities", rawClients.entities],
