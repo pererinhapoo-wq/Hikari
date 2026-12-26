@@ -145,7 +145,8 @@ async function fetchDate(dateKey: string): Promise<WeeklyScheduleItem[]> {
         airingAt,
         episode: number,
         media: {
-          id: anime.kitsuId ?? 0,
+          // Kitsu IDs must not be interpreted by the calendar UI as AniList IDs.
+          id: 0,
           animeId: anime.id,
           format: anime.format,
           status: anime.status,
