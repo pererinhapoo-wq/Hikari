@@ -999,8 +999,7 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
   assert.equal(snap.sources.length, 3);
   assert.equal(snap.totalPlayableUrls, 6);
 
-  // Cleanup preserves ep1 (all 5 URLs), legacy-ep-trigun-1 (URL + source), and ALL episode_sources;
-  // deletes ONLY ep2 (no playback URL, no source)
+  // Cleanup preserves every Hikari-only episode, including ep2 without playback URLs, and ALL episode_sources.
   const report = await replaceFourDbContent(
     { catalog, entities, episodes, publicRead },
     {
@@ -1033,7 +1032,7 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
   const ep2After = await episodes.execute(
     `SELECT "id" FROM "catalog_episode" WHERE "id" = 'kitsu-ep-1-2'`,
   );
-  assert.equal(ep2After.rows.length, 0);
+  assert.equal(ep2After.rows.length, 1);
 
   // Now simulate canonical Trigun anime replacing legacy-trigun with kitsuId=2
   await catalog.execute(`DELETE FROM "catalog_anime" WHERE "id" = 'legacy-trigun'`);
@@ -1148,10 +1147,10 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
   const statusByDb = Object.fromEntries(
     partialReport.dbReports.map((r) => [r.db, r.status]),
   );
-  assert.equal(statusByDb["hikari-public-read"], "committed");
-  assert.equal(statusByDb["hikari-episodes"], "committed");
+  assert.equal(statusByDb["hikari-catalog"], "committed");
   assert.equal(statusByDb["hikari-entities"], "rolled_back");
-  assert.equal(statusByDb["hikari-catalog"], "not_started");
+  assert.equal(statusByDb["hikari-episodes"], "not_started");
+  assert.equal(statusByDb["hikari-public-read"], "not_started");
 
   // Verify rollback actually restored anime_character inside hikari-entities!
   const charRelAfterRollback = await entities.execute(
