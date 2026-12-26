@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   verify:
-    name: Testar conexão e inspecionar schema
+    name: Verificar schema e integridade
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -28,8 +28,14 @@ jobs:
       - name: Instalar dependências
         run: npm install
 
-      - name: Verificar hikari-entities sem alterar o banco
+      - name: Confirmar conexão e versão do schema (somente leitura)
         env:
           TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
           TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
         run: npx tsx scripts/provision-turso-entities.ts
+
+      - name: Verificar tabelas, índices, FKs e integridade (somente leitura)
+        env:
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: npx tsx scripts/verify-turso-entities-integrity.ts
