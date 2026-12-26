@@ -17,6 +17,7 @@ import {
   getStudioWorks,
   resolveLocalEntityWorksFirst,
   seedLegacyExternalCacheForTests,
+  seedLegacyExternalInFlightForTests,
   setEntityWorksBridgeForTests,
 } from "@/lib/entity-works";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
@@ -1805,4 +1806,442 @@ test("Correction 6: hikari-public-read rebuild & validation is mandatory on real
   assert.equal(Number(prCount.rows[0]?.c), 2);
 
   await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, prevents source recreation, blocks import, and preserves valid episodes", async () => {
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+  resetTursoCatalogReadinessCacheForTests();
+
+  // Seed valid anime kitsu-999-a so old-ambig-ep-1 STILL EXISTS with valid anime in hikari-catalog
+  // (directEpValid === true!) while kitsuId=999 resolves ambiguously to kitsu-999-a + kitsu-999-b.
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-999-a', 'Ambig Anime A', 999, '[]')`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+     VALUES ('old-ambig-ep-1', 'kitsu-999-a', 1, 1, 'Old Ambig Ep', 'https://hikari.cdn/ambig.m3u8', 1)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published")
+     VALUES ('ep-999-b', 'kitsu-999-b', 1, 1, 'Dup Ambig Ep', 1)`,
+  );
+
+  // Also seed a valid episode with NO pending issue to prove valid reassociation still works
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-500', 'Valid Anime', 500, '[]')`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "published")
+     VALUES ('kitsu-ep-500-1', 'kitsu-500', 1, 1, 'Valid Ep 1', 'https://hikari.cdn/valid-500.m3u8', 1)`,
+  );
+
+  // Existing source on the ambiguous episode (must remain untouched & flagged pending, NOT maintained)
+  await episodes.execute(
+    `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "url_path", "status")
+     VALUES ('src-ambig-existing', 'old-ambig-ep-1', 'hikari', 'sub', '/ambig-existing.m3u8', 'active')`,
+  );
+
+  const snapshot = {
+    capturedAt: new Date().toISOString(),
+    episodes: [
+      {
+        id: "old-ambig-ep-1",
+        animeId: "kitsu-999-a",
+        seasonNumber: 1,
+        number: 1,
+        title: "Old Ambig Ep",
+        videoUrl: "https://hikari.cdn/ambig.m3u8",
+        videoUrl2: null,
+        videoUrl3: null,
+        videoUrl4: null,
+        videoUrl5: null,
+        audio: "sub",
+        opening_start_seconds: null,
+        opening_end_seconds: null,
+        badge_lancamento: 0,
+        badge_novo: 0,
+        badge_final: 0,
+        published: 1,
+        publishedAt: null,
+        kitsuId: 999,
+        malId: null,
+        anilistId: null,
+      },
+      {
+        id: "kitsu-ep-500-1",
+        animeId: "kitsu-500",
+        seasonNumber: 1,
+        number: 1,
+        title: "Valid Ep 1",
+        videoUrl: "https://hikari.cdn/valid-500.m3u8",
+        videoUrl2: null,
+        videoUrl3: null,
+        videoUrl4: null,
+        videoUrl5: null,
+        audio: "dub",
+        opening_start_seconds: null,
+        opening_end_seconds: null,
+        badge_lancamento: 0,
+        badge_novo: 0,
+        badge_final: 0,
+        published: 1,
+        publishedAt: null,
+        kitsuId: 500,
+        malId: null,
+        anilistId: null,
+      },
+    ],
+    sources: [
+      {
+        id: "src-ambig-deleted",
+        episode_id: "old-ambig-ep-1",
+        provider: "hikari",
+        external_id: "ext-ambig-del",
+        lang: "sub",
+        quality: "1080p",
+        priority: 1,
+        status: "active",
+        url_path: "/ambig-deleted.m3u8",
+        page_url: null,
+        direct_url: null,
+      },
+      {
+        id: "src-ambig-existing",
+        episode_id: "old-ambig-ep-1",
+        provider: "hikari",
+        external_id: "ext-ambig-cur",
+        lang: "sub",
+        quality: "720p",
+        priority: 2,
+        status: "active",
+        url_path: "/ambig-existing.m3u8",
+        page_url: null,
+        direct_url: null,
+      },
+      {
+        id: "src-valid-500",
+        episode_id: "kitsu-ep-500-1",
+        provider: "hikari",
+        external_id: "ext-valid-500",
+        lang: "dub",
+        quality: "1080p",
+        priority: 1,
+        status: "active",
+        url_path: "/valid-500.m3u8",
+        page_url: null,
+        direct_url: null,
+      },
+    ],
+    totalPlayableUrls: 2,
+  };
+
+  // Wrapper simulating duplicate catalog row for kitsuId=999 while forwarding all other queries to real catalog DB
+  const ambiguousCatalogProxy = new Proxy(catalog, {
+    get(target, prop, receiver) {
+      if (prop === "execute") {
+        return async (stmt: string | { sql: string; args?: unknown[] }) => {
+          const sql = typeof stmt === "string" ? stmt : stmt.sql;
+          const res = await target.execute(stmt as Parameters<Client["execute"]>[0]);
+          if (sql.trim() === 'SELECT "id", "kitsuId" FROM "catalog_anime"') {
+            return {
+              ...res,
+              rows: [
+                ...res.rows,
+                { id: "kitsu-999-b", kitsuId: 999 } as unknown as (typeof res.rows)[number],
+              ],
+            };
+          }
+          return res;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  // 1 & 2: Direct reassociation must NOT fall back to old-ambig-ep-1 despite directEpValid === true,
+  // must NOT recreate src-ambig-deleted, must NOT mark src-ambig-existing maintained,
+  // while still recreating src-valid-500 for the valid episode with no pending issue (test #4).
+  const reReport = await reassociatePlaybackSnapshot(snapshot, {
+    episodesClient: episodes,
+    catalogClient: ambiguousCatalogProxy,
+    dryRun: false,
+  });
+
+  assert.equal(reReport.ok, false);
+  assert.equal(reReport.sourcesSkippedUnresolved, 1);
+  assert.equal(reReport.sourcesRecreated, 1); // ONLY src-valid-500
+  assert.equal(reReport.sourcesMaintained, 0); // src-ambig-existing MUST stay pending
+  assert.ok(
+    reReport.ambiguousMatches.some(
+      (p) => p.kind === "episode_playback" && p.id === "old-ambig-ep-1",
+    ),
+  );
+  assert.ok(
+    reReport.pendingReassociation.some(
+      (p) =>
+        p.kind === "episode_source" &&
+        p.id === "src-ambig-deleted" &&
+        p.reason === "ambiguous_target",
+    ),
+  );
+  assert.ok(
+    reReport.pendingReassociation.some(
+      (p) =>
+        p.kind === "episode_source" &&
+        p.id === "src-ambig-existing" &&
+        p.reason === "ambiguous_target",
+    ),
+  );
+
+  // Deleted ambiguous source MUST NOT be recreated at old-ambig-ep-1
+  const deletedSrcCount = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-ambig-deleted'`,
+  );
+  assert.equal(Number(deletedSrcCount.rows[0]?.c), 0);
+
+  // Existing ambiguous source MUST stay preserved intact (never discarded/moved)
+  const existingSrcRow = await episodes.execute(
+    `SELECT "episode_id", "url_path" FROM "episode_sources" WHERE "id" = 'src-ambig-existing'`,
+  );
+  assert.equal(existingSrcRow.rows.length, 1);
+  assert.equal(existingSrcRow.rows[0]?.episode_id, "old-ambig-ep-1");
+  assert.equal(existingSrcRow.rows[0]?.url_path, "/ambig-existing.m3u8");
+
+  // Valid source without pending issue MUST be recreated normally (test #4)
+  const validSrcRow = await episodes.execute(
+    `SELECT "episode_id", "url_path" FROM "episode_sources" WHERE "id" = 'src-valid-500'`,
+  );
+  assert.equal(validSrcRow.rows.length, 1);
+  assert.equal(validSrcRow.rows[0]?.episode_id, "kitsu-ep-500-1");
+  assert.equal(validSrcRow.rows[0]?.url_path, "/valid-500.m3u8");
+
+  // Also test isolated valid-only snapshot returns ok: true
+  const validOnlyReport = await reassociatePlaybackSnapshot(
+    {
+      capturedAt: snapshot.capturedAt,
+      episodes: [snapshot.episodes[1]!],
+      sources: [snapshot.sources[2]!],
+      totalPlayableUrls: 1,
+    },
+    {
+      episodesClient: episodes,
+      catalogClient: ambiguousCatalogProxy,
+      dryRun: false,
+    },
+  );
+  assert.equal(validOnlyReport.ok, true);
+  assert.equal(validOnlyReport.sourcesMaintained, 1);
+  assert.equal(validOnlyReport.pendingReassociation.length, 0);
+
+  // 3: Full import stays blocked (DRY_RUN + EXECUTE throw PlaybackReassociationPendingError, Public Read untouched)
+  const { mockFetch } = createMockKitsuFetch();
+  const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
+
+  const dryBlocked = await runKitsuFourDbImport({
+    dryRun: true,
+    kitsuClient,
+    dbClients: { catalog: ambiguousCatalogProxy, entities, episodes, publicRead },
+    playbackSnapshot: snapshot,
+  });
+  assert.equal(dryBlocked.ok, false);
+  assert.equal(dryBlocked.completed, false);
+  assert.ok(dryBlocked.blockingIssues.some((b) => b.startsWith("ambiguous_matches:")));
+  assert.ok(dryBlocked.blockingIssues.some((b) => b.startsWith("skipped_unresolved_sources:")));
+  assert.equal(dryBlocked.publicReadReconciled, false);
+
+  let checkpointCompleted = true;
+  await assert.rejects(
+    () =>
+      runKitsuFourDbImport({
+        dryRun: false,
+        confirm: true,
+        kitsuClient,
+        dbClients: { catalog: ambiguousCatalogProxy, entities, episodes, publicRead },
+        playbackSnapshot: snapshot,
+        onCheckpoint: (cp) => {
+          checkpointCompleted = cp.completed;
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof PlaybackReassociationPendingError);
+      assert.equal(err.report.ok, false);
+      assert.equal(err.report.completed, false);
+      assert.equal(err.report.publicReadReconciled, false);
+      assert.ok(err.blockingIssues.includes("reassociation_not_ok"));
+      assert.ok(err.blockingIssues.some((b) => b.startsWith("ambiguous_matches:")));
+      return true;
+    },
+  );
+  assert.equal(checkpointCompleted, false);
+
+  // Public Read remains untouched
+  const prCount = await publicRead.execute(
+    `SELECT COUNT(*) AS c FROM "public_anime_projection"`,
+  );
+  assert.equal(Number(prCount.rows[0]?.c), 0);
+
+  // Deleted ambiguous source still absent after blocked EXECUTE
+  const deletedAfterExec = await episodes.execute(
+    `SELECT COUNT(*) AS c FROM "episode_sources" WHERE "id" = 'src-ambig-deleted'`,
+  );
+  assert.equal(Number(deletedAfterExec.rows[0]?.c), 0);
+
+  await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+test("Audit 7a92e499 #2: getPersonWorks checks runtime before sharing legacy_external in-flight and fails closed on RPC error", async () => {
+  const prevFetch = globalThis.fetch;
+  let fetchCalled = 0;
+  globalThis.fetch = (async () => {
+    fetchCalled += 1;
+    throw new Error("External HTTP forbidden");
+  }) as typeof fetch;
+
+  try {
+    clearEntityWorksCachesForTests();
+
+    // Seed an active legacy_external in-flight promise BEFORE calling getPersonWorks
+    let resolveLegacy!: (value: {
+      kind: "dublador";
+      name: string;
+      dubladorWorks: Array<{
+        id: string;
+        anime: { id: string; title: string };
+        character: { name: string };
+      }>;
+    }) => void;
+    const legacyInFlightPromise = new Promise<{
+      kind: "dublador";
+      name: string;
+      dubladorWorks: Array<{
+        id: string;
+        anime: { id: string; title: string };
+        character: { name: string };
+      }>;
+    }>((resolve) => {
+      resolveLegacy = resolve;
+    });
+    seedLegacyExternalInFlightForTests(
+      "Koichi Yamadera",
+      legacyInFlightPromise,
+      "dublador",
+    );
+
+    let runtimeCheckCalls = 0;
+    let localFetchCalls = 0;
+    setEntityWorksBridgeForTests({
+      fetchEntitiesRuntimeConfigured: async () => {
+        runtimeCheckCalls += 1;
+        return { configured: true };
+      },
+      fetchStudioWorksFromDb: async () => ({ configured: true, data: null }),
+      fetchPersonWorksFromDb: async () => {
+        localFetchCalls += 1;
+        return {
+          configured: true,
+          data: {
+            kind: "dublador",
+            name: "Koichi Yamadera",
+            dubladorWorks: [
+              {
+                id: "local-va-1",
+                anime: { id: "kitsu-1", title: "Local Bebop" },
+                character: { name: "Spike Spiegel" },
+              },
+            ],
+          },
+        };
+      },
+    });
+
+    // Test #5a: Even with unresolved legacy_external in-flight promise, getPersonWorks MUST check
+    // runtime FIRST, ignore the legacy in-flight, and return local_4db immediately (no deadlock!).
+    const [res1, res2] = await Promise.all([
+      getPersonWorks("Koichi Yamadera", null, "dublador"),
+      getPersonWorks("Koichi Yamadera", null, "dublador"),
+    ]);
+    assert.equal(runtimeCheckCalls, 2);
+    assert.equal(localFetchCalls, 1); // Safe local deduplication preserved!
+    assert.equal(res1.dubladorWorks?.[0]?.anime.id, "kitsu-1");
+    assert.equal(res2.dubladorWorks?.[0]?.anime.id, "kitsu-1");
+    assert.equal(fetchCalled, 0);
+
+    // Test #6: RPC failure on fetchEntitiesRuntimeConfigured() MUST fail closed (controlled error,
+    // zero external fetch, MUST NOT await/share legacy_external in-flight promise).
+    clearEntityWorksCachesForTests();
+    seedLegacyExternalInFlightForTests(
+      "Shinichiro Watanabe",
+      new Promise(() => {
+        // Never resolves — if getPersonWorks shared this promise, the test would hang.
+      }),
+      "staff",
+    );
+    seedLegacyExternalCacheForTests(
+      "person",
+      "Shinichiro Watanabe",
+      {
+        kind: "staff",
+        name: "Shinichiro Watanabe",
+        staffWorks: [
+          {
+            id: "stale-staff-1",
+            roleLabel: "Director",
+            anime: { id: "legacy-mal-1", title: "Stale External" },
+          },
+        ],
+      },
+      "staff",
+    );
+    setEntityWorksBridgeForTests({
+      fetchEntitiesRuntimeConfigured: async () => {
+        throw new Error("RPC runtime check down");
+      },
+      fetchStudioWorksFromDb: async () => {
+        throw new Error("Should not be called");
+      },
+      fetchPersonWorksFromDb: async () => {
+        throw new Error("Should not be called");
+      },
+    });
+
+    const rpcErrRes = await getPersonWorks("Shinichiro Watanabe", null, "staff");
+    assert.ok(rpcErrRes.error);
+    assert.deepEqual(rpcErrRes.staffWorks, []);
+    assert.equal(fetchCalled, 0);
+
+    // Test #5b: Only when configured: false is explicitly confirmed may legacy_external in-flight be shared.
+    setEntityWorksBridgeForTests({
+      fetchEntitiesRuntimeConfigured: async () => ({ configured: false }),
+      fetchStudioWorksFromDb: async () => ({ configured: false, data: null }),
+      fetchPersonWorksFromDb: async () => ({ configured: false, data: null }),
+    });
+    clearEntityWorksCachesForTests();
+    seedLegacyExternalInFlightForTests(
+      "Koichi Yamadera",
+      legacyInFlightPromise,
+      "dublador",
+    );
+    const sharedLegacyPromise = getPersonWorks("Koichi Yamadera", null, "dublador");
+    resolveLegacy({
+      kind: "dublador",
+      name: "Koichi Yamadera",
+      dubladorWorks: [
+        {
+          id: "legacy-shared-1",
+          anime: { id: "legacy-mal-9", title: "Shared Legacy" },
+          character: { name: "Spike" },
+        },
+      ],
+    });
+    const sharedLegacyResult = await sharedLegacyPromise;
+    assert.equal(sharedLegacyResult.dubladorWorks?.[0]?.id, "legacy-shared-1");
+    assert.equal(fetchCalled, 0);
+  } finally {
+    setEntityWorksBridgeForTests(null);
+    clearEntityWorksCachesForTests();
+    globalThis.fetch = prevFetch;
+  }
 });

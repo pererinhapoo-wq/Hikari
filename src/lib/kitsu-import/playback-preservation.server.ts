@@ -715,9 +715,12 @@ export async function reassociatePlaybackSnapshot(
 
   for (const src of snapshot.sources) {
     const remappedTargetId = oldToNewEpisodeId.get(src.episode_id) ?? null;
+    const hasPendingEpisodeIssue = pendingEpisodeReason.has(src.episode_id);
     const directEp = targetsById.get(src.episode_id);
     const directEpValid = directEp ? isAnimeValid(directEp.animeId) : false;
-    const resolvedTargetId = remappedTargetId ?? (directEpValid ? src.episode_id : null);
+    const resolvedTargetId =
+      remappedTargetId ??
+      (hasPendingEpisodeIssue ? null : directEpValid ? src.episode_id : null);
     const oldEp = epByOldId.get(src.episode_id);
 
     const existing = existingSrcById.get(src.id);
