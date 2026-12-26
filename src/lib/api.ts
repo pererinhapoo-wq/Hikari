@@ -4141,9 +4141,15 @@ async function fetchJikanCredits(
     positions?: string[];
   };
 
-  const [charsRes, staffRes] = await Promise.allSettled([
+  type JikanStudioItem = {
+    mal_id?: number;
+    name?: string;
+  };
+
+  const [charsRes, staffRes, fullRes] = await Promise.allSettled([
     jikanFetch<{ data?: JikanCharItem[] }>(`/anime/${malId}/characters`),
     jikanFetch<{ data?: JikanStaffItem[] }>(`/anime/${malId}/staff`),
+    jikanFetch<{ data?: { studios?: JikanStudioItem[] } }>(`/anime/${malId}/full`),
   ]);
 
   const characters: AnimeCharacter[] = [];
@@ -4201,13 +4207,24 @@ async function fetchJikanCredits(
     }
   }
 
-  if (characters.length === 0 && staff.length === 0) {
+  const studios =
+    fullRes.status === "fulfilled"
+      ? Array.from(
+          new Set(
+            (fullRes.value.data?.studios ?? [])
+              .map((studio) => normalizePersonName(studio.name))
+              .filter(Boolean),
+          ),
+        )
+      : [];
+
+  if (characters.length === 0 && staff.length === 0 && studios.length === 0) {
     return null;
   }
 
   return {
     malId,
-    studios: [],
+    studios,
     characters,
     staff,
   };
@@ -4233,8 +4250,8 @@ export async function fetchCachedAnimeCreditsWithDeps(
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
 
-  const cacheKey = `credits:v1:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
-  const redisScopeKey = buildCreditsRedisScopeKey(input);
+  const cacheKey = `credits:v2:${input.anilistId ?? 0}:${input.malId ?? 0}:${input.kitsuId ?? 0}:${input.skipAnilist ? 1 : 0}:${normalizeSearchText(cleanTitles[0] ?? "")}:${input.year ?? 0}`;
+  const redisScopeKey = `v2:${buildCreditsRedisScopeKey(input)}`;
   const fenceAliasIds = collectCatalogInvalidationTargetIds(input.animeId, {
     anilistId: input.anilistId,
     malId: input.malId,
@@ -4429,14 +4446,56 @@ async function resolveAnimeCredits(input: {
         }
       };
 
-      // Páginas abertas diretamente por ID do Kitsu usam o Kitsu como fonte
-      // principal dos créditos, sem depender de AniList ou Jikan.
+      // Páginas Kitsu mantêm o Kitsu como fonte principal; Jikan só
+      // complementa os campos ausentes quando existe um mapeamento MAL seguro.
       const isKitsuDetail = Boolean(
         input.animeId?.startsWith("kitsu-") ||
           (resolvedKitsuId && !resolvedAniId && !resolvedMalId),
       );
       if (isKitsuDetail && resolvedKitsuId) {
         mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
+
+        if (characters.length === 0 || staff.length === 0 || studios.length === 0) {
+          const mapped = await fetchKitsuMappings(resolvedKitsuId);
+          resolvedMalId = resolvedMalId ?? mapped.malId;
+
+          if (resolvedMalId) {
+            const jikanPart = await fetchJikanCredits(resolvedMalId);
+            if (jikanPart) {
+              markProviderSucceeded();
+              if (studios.length === 0 && jikanPart.studios.length > 0) {
+                studios = jikanPart.studios;
+              }
+
+              const characterKeys = new Set(
+                characters.map((character) =>
+                  normalizeSearchText(character.name.full),
+                ),
+              );
+              for (const character of jikanPart.characters) {
+                const key = normalizeSearchText(character.name.full);
+                if (key && !characterKeys.has(key)) {
+                  characters.push(character);
+                  characterKeys.add(key);
+                }
+              }
+
+              const staffKeys = new Set(
+                staff.map((person) =>
+                  `${normalizeSearchText(person.name)}:${normalizeSearchText(person.role)}`,
+                ),
+              );
+              for (const person of jikanPart.staff) {
+                const key = `${normalizeSearchText(person.name)}:${normalizeSearchText(person.role)}`;
+                if (person.name && !staffKeys.has(key)) {
+                  staff.push(person);
+                  staffKeys.add(key);
+                }
+              }
+            }
+          }
+        }
+
         return {
           studios,
           characters,
