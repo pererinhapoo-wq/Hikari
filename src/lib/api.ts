@@ -5851,12 +5851,10 @@ export const fetchTodaySchedule = createServerFn({
 }).handler(async (): Promise<SlimAnime[] | null> =>
   traceServerFn("fetchTodaySchedule", async () => {
     try {
-      const { getTodayScheduleFromDbAndRedis } = await import(
-        "@/lib/calendar-schedule.server"
-      );
-      return await getTodayScheduleFromDbAndRedis();
+      const { fetchTodayScheduleFromKitsu } = await import("@/lib/kitsu-calendar.server");
+      return await fetchTodayScheduleFromKitsu();
     } catch (err) {
-      console.error("[Hikari] Falha ao consultar programação de hoje no banco/Redis:", err);
+      console.error("[Hikari] Falha ao consultar programação de hoje no Kitsu:", err);
       return null;
     }
   }),
@@ -6163,17 +6161,22 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     data?: KitsuAnimeItem[];
   };
 
-  const [trending, popular, seasonList] = await Promise.all([
-    kitsuFetch<KitsuList>("/trending/anime?limit=18").catch(() => ({
-      data: [],
-    })),
-    kitsuFetch<KitsuList>("/anime?sort=-userCount&page[limit]=18").catch(
-      () => ({ data: [] }),
+  const [trending, popularPages, seasonList] = await Promise.all([
+    kitsuFetch<KitsuList>("/trending/anime?limit=20").catch(() => ({ data: [] })),
+    Promise.all(
+      [0, 20, 40, 60, 80].map((offset) =>
+        kitsuFetch<KitsuList>(
+          `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
+        ).catch(() => ({ data: [] })),
+      ),
     ),
     kitsuFetch<KitsuList>(
       `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
     ).catch(() => ({ data: [] })),
   ]);
+  const popular: KitsuList = {
+    data: popularPages.flatMap((page) => page.data ?? []),
+  };
 
   const visCtx = await getSafePublicVisibilityCtx();
   const trendingItems = filterPublicAnimes(
@@ -6347,7 +6350,7 @@ export const fetchHomeCatalog =
           }),
       );
 
-      const [rawCatalog, dbTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
+      const [rawCatalog, kitsuTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
@@ -6382,25 +6385,22 @@ export const fetchHomeCatalog =
             cacheFallback: false,
           },
         ),
-        import("@/lib/calendar-schedule.server")
-          .then((m) => m.getTodayScheduleFromDbAndRedis())
+        import("@/lib/kitsu-calendar.server")
+          .then((m) => m.fetchTodayScheduleFromKitsu())
           .catch((err) => {
             console.warn(
-              "[Hikari] Falha ao consultar episódios de hoje no banco/Redis:",
+              "[Hikari] Falha ao consultar episódios de hoje no Kitsu:",
               err instanceof Error ? err.message : err,
             );
-            return null;
+            return [] as SlimAnime[];
           }),
         heroPromise,
         emAltaPromise,
         visCtxPromise,
       ]);
 
-      // A programação de hoje vem exclusivamente de PostgreSQL (catalog_airing_schedule) + Redis.
-      const resolvedToday =
-        dbTodaySchedule !== null
-          ? dbTodaySchedule
-          : filterTodayScheduleByDayKey(rawCatalog.todaySchedule, todayKey);
+      // A programação de hoje vem exclusivamente dos episódios e datas publicados no Kitsu.
+      const resolvedToday = kitsuTodaySchedule;
 
       const catalog: HomeCatalog = {
         ...rawCatalog,
@@ -6430,6 +6430,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...overlaid,
+          todaySchedule: kitsuTodaySchedule,
           ...(heroItems.length > 0 ? { heroItems } : {}),
           emAltaItems,
         };
@@ -6445,7 +6446,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...catalog,
-          todaySchedule: filterPublicAnimes(catalog.todaySchedule, sharedVisCtx),
+          todaySchedule: kitsuTodaySchedule,
           trending: filterPublicAnimes(catalog.trending, sharedVisCtx),
           popular: filterPublicAnimes(catalog.popular, sharedVisCtx),
           top: filterPublicAnimes(catalog.top, sharedVisCtx),
