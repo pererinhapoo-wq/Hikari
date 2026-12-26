@@ -45,6 +45,7 @@ import {
 
 import { invalidateAnimeSearchCache } from "@/lib/search-client-cache";
 import { selectRecentKitsuTrending } from "@/lib/home-kitsu-trending";
+import { getKitsuTodaySchedule } from "@/lib/kitsu-calendar.server";
 
 import {
   getEmergencyFallbackCatalog,
@@ -5851,12 +5852,9 @@ export const fetchTodaySchedule = createServerFn({
 }).handler(async (): Promise<SlimAnime[] | null> =>
   traceServerFn("fetchTodaySchedule", async () => {
     try {
-      const { getTodayScheduleFromDbAndRedis } = await import(
-        "@/lib/calendar-schedule.server"
-      );
-      return await getTodayScheduleFromDbAndRedis();
+      return await getKitsuTodaySchedule();
     } catch (err) {
-      console.error("[Hikari] Falha ao consultar programação de hoje no banco/Redis:", err);
+      console.error("[Hikari] Falha ao consultar programação de hoje no Kitsu:", err);
       return null;
     }
   }),
@@ -6163,13 +6161,16 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     data?: KitsuAnimeItem[];
   };
 
-  const [trending, popular, seasonList] = await Promise.all([
+  const popularPageRequests = Array.from({ length: 5 }, (_, page) =>
+    kitsuFetch<KitsuList>(
+      `/anime?sort=-userCount&page[limit]=20&page[offset]=${page * 20}`,
+    ).catch(() => ({ data: [] })),
+  );
+  const [trending, popularPages, seasonList] = await Promise.all([
     kitsuFetch<KitsuList>("/trending/anime?limit=18").catch(() => ({
       data: [],
     })),
-    kitsuFetch<KitsuList>("/anime?sort=-userCount&page[limit]=18").catch(
-      () => ({ data: [] }),
-    ),
+    Promise.all(popularPageRequests),
     kitsuFetch<KitsuList>(
       `/anime?filter[season]=${season.toLowerCase()}&filter[seasonYear]=${year}&sort=-userCount&page[limit]=18`,
     ).catch(() => ({ data: [] })),
@@ -6181,7 +6182,7 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     visCtx,
   );
   const popularItems = filterPublicAnimes(
-    (popular.data ?? []).map(mapKitsuSlim),
+    popularPages.flatMap((page) => page.data ?? []).map(mapKitsuSlim),
     visCtx,
   );
   const seasonItems = filterPublicAnimes(
@@ -6347,7 +6348,7 @@ export const fetchHomeCatalog =
           }),
       );
 
-      const [rawCatalog, dbTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
+      const [rawCatalog, kitsuTodaySchedule, heroItems, emAltaItems, sharedVisCtx] = await Promise.all([
         withCache<HomeCatalog>(
           key,
           async () => {
@@ -6382,24 +6383,22 @@ export const fetchHomeCatalog =
             cacheFallback: false,
           },
         ),
-        import("@/lib/calendar-schedule.server")
-          .then((m) => m.getTodayScheduleFromDbAndRedis())
-          .catch((err) => {
-            console.warn(
-              "[Hikari] Falha ao consultar episódios de hoje no banco/Redis:",
-              err instanceof Error ? err.message : err,
-            );
-            return null;
-          }),
+        getKitsuTodaySchedule().catch((err) => {
+          console.warn(
+            "[Hikari] Falha ao consultar episódios de hoje no Kitsu:",
+            err instanceof Error ? err.message : err,
+          );
+          return null;
+        }),
         heroPromise,
         emAltaPromise,
         visCtxPromise,
       ]);
 
-      // A programação de hoje vem exclusivamente de PostgreSQL (catalog_airing_schedule) + Redis.
+      // A programação de hoje vem exclusivamente das datas de episódios publicadas no Kitsu.
       const resolvedToday =
-        dbTodaySchedule !== null
-          ? dbTodaySchedule
+        kitsuTodaySchedule !== null
+          ? kitsuTodaySchedule
           : filterTodayScheduleByDayKey(rawCatalog.todaySchedule, todayKey);
 
       const catalog: HomeCatalog = {
@@ -6430,6 +6429,7 @@ export const fetchHomeCatalog =
         });
         return {
           ...overlaid,
+          todaySchedule: resolvedToday,
           ...(heroItems.length > 0 ? { heroItems } : {}),
           emAltaItems,
         };
