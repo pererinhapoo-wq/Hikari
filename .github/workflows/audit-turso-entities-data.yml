@@ -1,0 +1,64 @@
+name: Auditar dados de entidades Turso (somente leitura)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-turso-entities-data-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Inventariar origem e destinos de entidades
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Validar secrets sem exibir valores
+        shell: bash
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_CATALOG_AUTH_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in \
+            TURSO_CATALOG_DATABASE_URL \
+            TURSO_CATALOG_AUTH_TOKEN \
+            TURSO_CATALOG_PRIMARY_DATABASE_URL \
+            TURSO_CATALOG_PRIMARY_AUTH_TOKEN \
+            TURSO_ENTITIES_DATABASE_URL \
+            TURSO_ENTITIES_AUTH_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::GitHub Secret necessário ausente: ${name}"
+              exit 1
+            fi
+            echo "::notice::${name}: configurado"
+          done
+
+      - name: Auditar contagens e colunas (somente leitura)
+        env:
+          TURSO_CATALOG_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_CATALOG_DATABASE_URL }}
+          TURSO_CATALOG_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_CATALOG_AUTH_TOKEN }}
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: npx tsx scripts/audit-turso-entities-data.ts
