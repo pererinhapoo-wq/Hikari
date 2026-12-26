@@ -186,7 +186,7 @@ export async function getStudioWorks(
     const animeParams = new URLSearchParams({
       producers: String(producerId),
       sfw: "true",
-      limit: "100",
+      limit: "24",
       page: "1",
       order_by: "popularity",
       sort: "asc",
@@ -230,7 +230,7 @@ function normalizeEntityName(value: string): string {
 async function fetchPublicJson(url: string): Promise<any> {
   const response = await fetch(url, {
     headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(6000),
   });
   if (!response.ok) throw new Error(`HTTP ${response.status} em ${new URL(url).pathname}`);
   return response.json();
@@ -305,10 +305,10 @@ async function mapMalAnimeList<T>(
 ): Promise<Map<number, StudioWorkAnime>> {
   const ids = Array.from(new Set(rows.map((row) => Number(getMalId(row))).filter(
     (id) => Number.isSafeInteger(id) && id > 0,
-  )));
+  ))).slice(0, 24);
   const mapped = new Map<number, StudioWorkAnime>();
   let cursor = 0;
-  const workers = Array.from({ length: Math.min(4, ids.length) }, async () => {
+  const workers = Array.from({ length: Math.min(8, ids.length) }, async () => {
     while (cursor < ids.length) {
       const id = ids[cursor++];
       try {
