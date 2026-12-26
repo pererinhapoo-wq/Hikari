@@ -44,6 +44,7 @@ import {
 } from "@/lib/season-banner";
 
 import { invalidateAnimeSearchCache } from "@/lib/search-client-cache";
+import { selectRecentKitsuTrending } from "@/lib/home-kitsu-trending";
 
 import {
   getEmergencyFallbackCatalog,
@@ -6319,7 +6320,13 @@ export const fetchHomeCatalog =
       // A Home usa Kitsu diretamente para não depender do ranking ligado aos bancos legados.
       const kitsuHomePromise = fetchHomeFromKitsu();
       const emAltaPromise = kitsuHomePromise
-        .then((catalog) => catalog.trending)
+        .then((catalog) =>
+          selectRecentKitsuTrending(
+            catalog.trending,
+            catalog.popular,
+            catalog.seasonYear ?? new Date().getUTCFullYear(),
+          ),
+        )
         .catch((err) => {
           console.warn(
             "[Hikari] Falha ao carregar Em Alta pelo Kitsu:",
