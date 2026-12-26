@@ -592,6 +592,16 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   const publicRead = await createPublicReadDb();
   resetTursoCatalogReadinessCacheForTests();
 
+  // A chamada direta ao importador também não pode contornar o gate do CLI.
+  await assert.rejects(
+    () => runKitsuFourDbImport({
+      dryRun: false,
+      confirm: true,
+      dbClients: { catalog, entities, episodes, publicRead },
+    }),
+    /backup.*não verificados/i,
+  );
+
   const makeFetch = (mode: "complete_with_retry" | "truncated_episodes" | "fail_episodes") => {
     let retriedOnce = false;
     return (async (input: string | URL | Request) => {
@@ -769,6 +779,10 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
       ),
     BackupRequiredError,
   );
+
+  const duplicateManifest = makeValidBackupManifest();
+  duplicateManifest.entries.push({ ...duplicateManifest.entries[0]! });
+  assert.equal(validateFourDbBackupManifest(duplicateManifest).valid, false);
 
   // Backup com integridade não verificada também bloqueia EXECUTE
   const unverifiedManifest = makeValidBackupManifest();
