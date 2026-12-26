@@ -524,6 +524,54 @@ export function resolveCatalogAnimeBadgesWrite(params: {
   };
 }
 
+/**
+ * Normaliza gêneros vindos do catálogo/API antes de serem usados pela UI.
+ * Aceita arrays, objetos de gênero e JSON serializado legado.
+ */
+export function normalizeAnimeGenres(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return Array.from(
+      new Set(
+        value
+          .map((item) => {
+            if (typeof item === "string") return item.trim();
+            if (!item || typeof item !== "object") return "";
+            const genre = item as {
+              name?: unknown;
+              title?: unknown;
+              attributes?: { title?: unknown };
+            };
+            const label =
+              genre.name ??
+              genre.title ??
+              genre.attributes?.title;
+            return typeof label === "string" ? label.trim() : "";
+          })
+          .filter(Boolean),
+      ),
+    );
+  }
+
+  if (typeof value === "string") {
+    const raw = value.trim();
+    if (!raw) return [];
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed !== value) return normalizeAnimeGenres(parsed);
+    } catch {
+      // Valores antigos podem guardar um único gênero ou uma lista separada por vírgulas.
+    }
+
+    return raw
+      .split(/[,;|]/)
+      .map((genre) => genre.trim())
+      .filter(Boolean);
+  }
+
+  return [];
+}
+
 export function localToAnime(local: LocalAnime | Anime): Anime {
   const localRec = local as LocalAnime;
   const titles = local.titles ?? {
@@ -534,6 +582,7 @@ export function localToAnime(local: LocalAnime | Anime): Anime {
   return {
     ...local,
     titles,
+    genres: normalizeAnimeGenres(local.genres),
     studios: Array.isArray(local.studios) ? local.studios : [],
     recommendations: Array.isArray(local.recommendations)
       ? local.recommendations
