@@ -1,0 +1,54 @@
+name: Auditar dados hikari-entities (somente leitura)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-hikari-entities-data
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Validar secrets sem exibir valores
+        shell: bash
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in HIKARI_ADMIN_DATABASE_URL TURSO_ENTITIES_DATABASE_URL TURSO_ENTITIES_AUTH_TOKEN; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::GitHub Secret ausente: ${name}"
+              exit 1
+            fi
+          done
+          echo "::notice::Secrets obrigatórios configurados."
+
+      - name: Validar sintaxe
+        run: node --check scripts/audit-hikari-entities-data.mjs
+
+      - name: Auditar origem e destino (READ-ONLY)
+        env:
+          HIKARI_ADMIN_DATABASE_URL: ${{ secrets.HIKARI_ADMIN_DATABASE_URL }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: node scripts/audit-hikari-entities-data.mjs
