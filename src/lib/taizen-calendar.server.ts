@@ -4,6 +4,120 @@ import { getTodayRangeSaoPaulo } from "@/lib/calendar-timezone";
 const TAIZEN_GRAPHQL = "https://taizen.moe/api/graphql";
 const PAGE_SIZE = 100;
 
+type KitsuImageVariants = {
+  large: string;
+  medium: string;
+  original: string;
+  banner: string;
+};
+
+type KitsuAnimeImageResponse = {
+  data?: {
+    attributes?: {
+      posterImage?: {
+        large?: string | null;
+        medium?: string | null;
+        original?: string | null;
+        small?: string | null;
+      } | null;
+      coverImage?: {
+        large?: string | null;
+        original?: string | null;
+        small?: string | null;
+      } | null;
+    };
+  };
+};
+
+const KITSU_IMAGE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const kitsuImageCache = new Map<
+  number,
+  { value: KitsuImageVariants; expiresAt: number }
+>();
+const kitsuImageInFlight = new Map<number, Promise<KitsuImageVariants>>();
+
+async function fetchKitsuImageVariants(kitsuId: number): Promise<KitsuImageVariants> {
+  const cached = kitsuImageCache.get(kitsuId);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+  const pending = kitsuImageInFlight.get(kitsuId);
+  if (pending) return pending;
+
+  const request = (async (): Promise<KitsuImageVariants> => {
+    try {
+      const response = await fetch(`https://kitsu.io/api/edge/anime/${kitsuId}`, {
+        headers: { Accept: "application/vnd.api+json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) {
+        throw new Error(`Kitsu anime image indisponível (${response.status})`);
+      }
+
+      const payload = (await response.json()) as KitsuAnimeImageResponse;
+      const attributes = payload.data?.attributes;
+      const poster = attributes?.posterImage;
+      const cover = attributes?.coverImage;
+      const large = poster?.large || poster?.medium || poster?.original || poster?.small || "";
+      const variants: KitsuImageVariants = {
+        large,
+        medium: poster?.medium || large,
+        original: poster?.original || large,
+        banner: cover?.large || cover?.original || cover?.small || "",
+      };
+      if (kitsuImageCache.size >= 500) {
+        const oldestKey = kitsuImageCache.keys().next().value;
+        if (oldestKey !== undefined) kitsuImageCache.delete(oldestKey);
+      }
+      kitsuImageCache.set(kitsuId, {
+        value: variants,
+        expiresAt: Date.now() + KITSU_IMAGE_CACHE_TTL_MS,
+      });
+      return variants;
+    } catch (error) {
+      console.warn(
+        `[Hikari] Não foi possível resolver o pôster Kitsu ${kitsuId} para a programação:`,
+        error instanceof Error ? error.message : error,
+      );
+      const empty: KitsuImageVariants = { large: "", medium: "", original: "", banner: "" };
+      kitsuImageCache.set(kitsuId, {
+        value: empty,
+        expiresAt: Date.now() + 60_000,
+      });
+      return empty;
+    } finally {
+      kitsuImageInFlight.delete(kitsuId);
+    }
+  })();
+
+  kitsuImageInFlight.set(kitsuId, request);
+  return request;
+}
+
+async function enrichScheduleWithKitsuImages(
+  items: TaizenWeeklyScheduleItem[],
+): Promise<TaizenWeeklyScheduleItem[]> {
+  let nextIndex = 0;
+  const workerCount = Math.min(6, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const item = items[nextIndex++];
+        const kitsuId = Number(item.media.animeId.replace("kitsu-", ""));
+        const images = await fetchKitsuImageVariants(kitsuId);
+        // Não exibe a capa Taizen quando o detalhe abre outro pôster Kitsu.
+        // Se o Kitsu falhar, deixa a imagem vazia em vez de mostrar uma arte divergente.
+        item.media.coverImage = {
+          large: images.large,
+          medium: images.medium,
+          extraLarge: images.original,
+        };
+        item.media.bannerImage = images.banner;
+      }
+    }),
+  );
+  return items;
+}
+
 type TaizenAnime = {
   id: number;
   title?: {
@@ -189,11 +303,15 @@ export async function fetchWeeklyScheduleFromTaizen(
     ),
   );
 
-  return [firstPage, ...remainingPages]
+  const mappedItems = [firstPage, ...remainingPages]
     .flatMap((page) => page.items)
     .map(mapScheduleEntry)
-    .filter((item): item is TaizenWeeklyScheduleItem => item !== null)
-    .sort((a, b) => a.airingAt - b.airingAt || a.episode - b.episode);
+    .filter((item): item is TaizenWeeklyScheduleItem => item !== null);
+
+  const enrichedItems = await enrichScheduleWithKitsuImages(mappedItems);
+  return enrichedItems.sort(
+    (a, b) => a.airingAt - b.airingAt || a.episode - b.episode,
+  );
 }
 
 export async function fetchTodayScheduleFromTaizen(): Promise<SlimAnime[]> {
