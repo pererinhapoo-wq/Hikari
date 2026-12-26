@@ -3,6 +3,7 @@ import test from "node:test";
 import { createClient, type Client } from "@libsql/client/node";
 import {
   ImportIncompleteError,
+  createTransactionalClientProxy,
   runKitsuFourDbImport,
 } from "@/lib/kitsu-import/importer.server";
 import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
@@ -42,7 +43,11 @@ function makeValidBackupManifest(overrides?: Partial<FourDbBackupManifest>): Fou
       location: `backups/lote-test/${db}.sql`,
       checksum: VALID_SHA256,
       integrityVerified: true,
-      rowCounts: {},
+      restoreEvidenceLocation: `backups/lote-test/${db}.restore.json`,
+      restoreEvidenceChecksum: VALID_SHA256,
+      restoreVerifiedAt: now,
+      restoreValidationId: `restore-test-${db}`,
+      rowCounts: { _turso_migrations: 1 },
       restoreCommandOrProcedure: `turso db shell ${db} < backups/lote-test/${db}.sql`,
     })),
     ...overrides,
@@ -287,6 +292,16 @@ function makeSampleBundle(kitsuId: number, opts?: { title?: string; cover?: stri
   });
 }
 
+function runKitsuFourDbImportWithVerifiedTestBackup(
+  options: Parameters<typeof runKitsuFourDbImport>[0],
+) {
+  return runKitsuFourDbImport({
+    ...options,
+    backupManifest: makeValidBackupManifest(),
+    backupFilesVerified: true,
+  });
+}
+
 test("Bloqueio 1: reconciliação preserva registros, aliases, personagens, relações e fontes exclusivas do Hikari e não sobrescreve campos próprios com null", async () => {
   const catalog = await createCatalogDb();
   const entities = await createEntitiesDb();
@@ -379,6 +394,7 @@ test("Bloqueio 1: reconciliação preserva registros, aliases, personagens, rela
       targetConfirm: "FOUR_DBS",
       incomingBundles: [incoming10, incoming20],
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(execReport.mode, "EXECUTE");
@@ -467,6 +483,7 @@ test("Bloqueio 1: conflito de identificadores e episódio ambíguo bloqueiam ope
           targetConfirm: "FOUR_DBS",
           incomingBundles: [conflictingBundle],
           backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
         },
       ),
     (err: unknown) => {
@@ -575,6 +592,16 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   const publicRead = await createPublicReadDb();
   resetTursoCatalogReadinessCacheForTests();
 
+  // A chamada direta ao importador também não pode contornar o gate do CLI.
+  await assert.rejects(
+    () => runKitsuFourDbImport({
+      dryRun: false,
+      confirm: true,
+      dbClients: { catalog, entities, episodes, publicRead },
+    }),
+    /backup.*não verificados/i,
+  );
+
   const makeFetch = (mode: "complete_with_retry" | "truncated_episodes" | "fail_episodes") => {
     let retriedOnce = false;
     return (async (input: string | URL | Request) => {
@@ -630,7 +657,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   });
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient: truncClient,
@@ -670,7 +697,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
   });
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient: failClient,
@@ -700,7 +727,7 @@ test("Bloqueio 2: paginação completa processa anime; truncada ou com falha blo
     baseBackoffMs: 1,
     sleepImpl: async () => {},
   });
-  const resumed = await runKitsuFourDbImport({
+  const resumed = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient: retryClient,
@@ -753,6 +780,10 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
     BackupRequiredError,
   );
 
+  const duplicateManifest = makeValidBackupManifest();
+  duplicateManifest.entries.push({ ...duplicateManifest.entries[0]! });
+  assert.equal(validateFourDbBackupManifest(duplicateManifest).valid, false);
+
   // Backup com integridade não verificada também bloqueia EXECUTE
   const unverifiedManifest = makeValidBackupManifest();
   unverifiedManifest.entries[0]!.integrityVerified = false;
@@ -786,6 +817,7 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
           confirm: true,
           targetConfirm: "FOUR_DBS",
           backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
           onBeforeReconcileTable: () => {
             touchedAnyDb = true;
           },
@@ -809,6 +841,7 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
       targetConfirm: "FOUR_DBS",
       incomingBundles: [bundle1],
       backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
       onBeforeCommit: (db) => {
         if (db === "hikari-episodes") {
           throw new Error("Simulated commit failure in hikari-episodes");
@@ -848,4 +881,27 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
   );
 
   await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+
+test("Transações do importador: cada batch é atômico e falha não deixa gravações parciais", async () => {
+  const db = createClient({ url: ":memory:" });
+  await db.execute('CREATE TABLE "transaction_probe" ("id" INTEGER PRIMARY KEY, "value" TEXT NOT NULL)');
+  const client = createTransactionalClientProxy(db);
+
+  await assert.rejects(() =>
+    client.batch([
+      { sql: 'INSERT INTO "transaction_probe" ("id", "value") VALUES (1, "first")' },
+      { sql: 'INSERT INTO "missing_table" ("id") VALUES (2)' },
+    ], "write"),
+  );
+  const afterRollback = await db.execute('SELECT COUNT(*) AS count FROM "transaction_probe"');
+  assert.equal(Number(afterRollback.rows[0]?.count ?? 0), 0);
+
+  await client.batch([
+    { sql: 'INSERT INTO "transaction_probe" ("id", "value") VALUES (3, "committed")' },
+  ], "write");
+  const afterCommit = await db.execute('SELECT COUNT(*) AS count FROM "transaction_probe"');
+  assert.equal(Number(afterCommit.rows[0]?.count ?? 0), 1);
+  await db.close();
 });

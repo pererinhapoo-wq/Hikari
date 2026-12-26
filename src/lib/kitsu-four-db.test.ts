@@ -24,6 +24,7 @@ import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
 import {
   parseAndValidateTargetDbs,
   replaceFourDbContent,
+  type FourDbBackupManifest,
 } from "@/lib/kitsu-import/replace-content.server";
 import {
   findOrphanEpisodeSources,
@@ -52,6 +53,46 @@ import {
   resetTursoCatalogReadinessCacheForTests,
 } from "@/lib/turso-catalog-config";
 import { TURSO_CATALOG_PRIMARY_MIGRATIONS } from "@/lib/turso-schema.server";
+
+const TEST_BACKUP_SHA256 = "a".repeat(64);
+
+function makeValidBackupManifest(): FourDbBackupManifest {
+  const now = new Date().toISOString();
+  const dbs = ["hikari-catalog", "hikari-entities", "hikari-episodes", "hikari-public-read"] as const;
+  return {
+    version: 1,
+    createdAt: now,
+    entries: dbs.map((db) => ({
+      db,
+      createdAt: now,
+      location: `backups/test/${db}.sql`,
+      checksum: TEST_BACKUP_SHA256,
+      integrityVerified: true,
+      restoreEvidenceLocation: `backups/test/${db}.restore.json`,
+      restoreEvidenceChecksum: TEST_BACKUP_SHA256,
+      restoreVerifiedAt: now,
+      restoreValidationId: `test-restore-${db}`,
+      rowCounts: { _turso_migrations: 1 },
+      restoreCommandOrProcedure: `restore test dump for ${db}`,
+    })),
+    backupCreationProcedure: "test fixture: backups generated before execution",
+    integrityValidationProcedure: "test fixture: sha256 and isolated restore evidence validated",
+    recoveryProcedure: "test fixture: restore from matching four-db backup set",
+    crossDatabaseConsistencyStrategy: "test fixture: verify all four databases before publication",
+    partialCommitRecoveryProcedure: "test fixture: restore committed primary databases after partial failure",
+    publicReadIsolationStrategy: "test fixture: public read is committed last",
+  };
+}
+
+function runKitsuFourDbImportWithVerifiedTestBackup(
+  options: Parameters<typeof runKitsuFourDbImport>[0],
+) {
+  return runKitsuFourDbImport({
+    ...options,
+    backupManifest: makeValidBackupManifest(),
+    backupFilesVerified: true,
+  });
+}
 
 async function createHikariCatalogDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
@@ -589,7 +630,7 @@ test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async 
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
 
-  const report = await runKitsuFourDbImport({
+  const report = await runKitsuFourDbImportWithVerifiedTestBackup({
     kitsuClient,
     dbClients: { catalog, entities, episodes, publicRead },
     rebuildPublicRead: true,
@@ -613,7 +654,7 @@ test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async 
   assert.equal(Number(pubCount.rows[0]?.c), 0);
 
   await assert.rejects(
-    () => runKitsuFourDbImport({ dryRun: false, confirm: false, kitsuClient, dbClients: { catalog, entities, episodes } }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ dryRun: false, confirm: false, kitsuClient, dbClients: { catalog, entities, episodes } }),
     /Importação real bloqueada/,
   );
 
@@ -643,7 +684,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
   const savedCheckpoints: KitsuImportCheckpoint[] = [];
 
-  const firstRun = await runKitsuFourDbImport({
+  const firstRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -682,13 +723,13 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   const epRow = await episodes.execute(
     `SELECT "title", "videoUrl", "audio", "opening_start_seconds" FROM "catalog_episode" WHERE "id" = 'kitsu-ep-1-1'`,
   );
-  assert.equal(epRow.rows[0]?.title, "Asteroid Blues");
+  assert.equal(epRow.rows[0]?.title, "Antigo");
   assert.equal(epRow.rows[0]?.videoUrl, "https://player.hikari.local/stream/ep1.m3u8");
   assert.equal(epRow.rows[0]?.audio, "dub");
   assert.equal(Number(epRow.rows[0]?.opening_start_seconds), 90);
 
   // Verify idempotent re-run produces identical counts
-  const secondRun = await runKitsuFourDbImport({
+  const secondRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -702,7 +743,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
   assert.equal(afterSecond.counts.episodes.catalog_episode, 2);
 
   // Verify checkpoint resume skips already processed IDs
-  const resumedRun = await runKitsuFourDbImport({
+  const resumedRun = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -860,10 +901,12 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
       targetConfirm: "FOUR_DBS",
       preservePlaybackSources: true,
       clearLegacyCatalogEntities: true,
+      backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(replaceExec.mode, "EXECUTE");
-  assert.ok(replaceExec.totalRowsDeleted > 0);
+  assert.equal(replaceExec.totalRowsDeleted, 0); // Reconciliação segura nunca remove registros Hikari exclusivos.
 
   // Verify episode_sources preserved, schemas/tables/migrations/FTS/triggers preserved
   const preservedSources = await episodes.execute('SELECT COUNT(*) AS c FROM "episode_sources"');
@@ -967,8 +1010,7 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
   assert.equal(snap.sources.length, 3);
   assert.equal(snap.totalPlayableUrls, 6);
 
-  // Cleanup preserves ep1 (all 5 URLs), legacy-ep-trigun-1 (URL + source), and ALL episode_sources;
-  // deletes ONLY ep2 (no playback URL, no source)
+  // Cleanup preserves every Hikari-only episode, including ep2 without playback URLs, and ALL episode_sources.
   const report = await replaceFourDbContent(
     { catalog, entities, episodes, publicRead },
     {
@@ -977,6 +1019,8 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
       targetConfirm: "FOUR_DBS",
       only: ["hikari-episodes"],
       preservePlaybackSources: true,
+      backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
   assert.equal(report.crossDatabaseAtomicity, false);
@@ -1000,7 +1044,7 @@ test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely r
   const ep2After = await episodes.execute(
     `SELECT "id" FROM "catalog_episode" WHERE "id" = 'kitsu-ep-1-2'`,
   );
-  assert.equal(ep2After.rows.length, 0);
+  assert.equal(ep2After.rows.length, 1);
 
   // Now simulate canonical Trigun anime replacing legacy-trigun with kitsuId=2
   await catalog.execute(`DELETE FROM "catalog_anime" WHERE "id" = 'legacy-trigun'`);
@@ -1080,7 +1124,7 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
     () =>
       replaceFourDbContent(
         { catalog, entities: badDb, episodes, publicRead },
-        { dryRun: false, confirm: true, targetConfirm: "FOUR_DBS" },
+        { dryRun: false, confirm: true, targetConfirm: "FOUR_DBS", backupManifest: makeValidBackupManifest(), backupFilesVerified: true },
       ),
     /schema incompatível/,
   );
@@ -1100,6 +1144,8 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
       dryRun: false,
       confirm: true,
       targetConfirm: "FOUR_DBS",
+      backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
       onBeforeDeleteTable: (db, table) => {
         if (db === "hikari-entities" && table === "catalog_character") {
           throw new Error("Simulated libSQL failure mid-transaction");
@@ -1114,10 +1160,10 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
   const statusByDb = Object.fromEntries(
     partialReport.dbReports.map((r) => [r.db, r.status]),
   );
-  assert.equal(statusByDb["hikari-public-read"], "committed");
-  assert.equal(statusByDb["hikari-episodes"], "committed");
+  assert.equal(statusByDb["hikari-catalog"], "committed");
   assert.equal(statusByDb["hikari-entities"], "rolled_back");
-  assert.equal(statusByDb["hikari-catalog"], "not_started");
+  assert.equal(statusByDb["hikari-episodes"], "not_started");
+  assert.equal(statusByDb["hikari-public-read"], "not_started");
 
   // Verify rollback actually restored anime_character inside hikari-entities!
   const charRelAfterRollback = await entities.execute(
@@ -1131,15 +1177,15 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
 
   // Test invalid importer parameters are rejected
   await assert.rejects(
-    () => runKitsuFourDbImport({ maxPages: 0 }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ maxPages: 0 }),
     /maxPages inválido/,
   );
   await assert.rejects(
-    () => runKitsuFourDbImport({ animeIds: [] }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ animeIds: [] }),
     /animeIds inválido/,
   );
   await assert.rejects(
-    () => runKitsuFourDbImport({ animeIds: [-5] }),
+    () => runKitsuFourDbImportWithVerifiedTestBackup({ animeIds: [-5] }),
     /animeIds inválido/,
   );
 
@@ -1189,7 +1235,7 @@ test("Correction 1: cleanup protects episodes with exclusively audio, opening_st
   );
   const dryEpTable = dry.tables.find((t) => t.table === "catalog_episode");
   assert.equal(dryEpTable?.rowsBefore, 8);
-  assert.equal(dryEpTable?.rowsPreserved, 7);
+  assert.equal(dryEpTable?.rowsPreserved, 8);
 
   await replaceFourDbContent(
     { catalog, entities, episodes, publicRead },
@@ -1199,6 +1245,8 @@ test("Correction 1: cleanup protects episodes with exclusively audio, opening_st
       targetConfirm: "FOUR_DBS",
       only: ["hikari-episodes"],
       preservePlaybackSources: true,
+      backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
     },
   );
 
@@ -1647,7 +1695,7 @@ test("Audit follow-up #2 & #3: deleted sources without valid target are NOT recr
   // Full importer DRY-RUN check: completed=false, ok=false, blockingIssues non-empty
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
-  const dryBlocked = await runKitsuFourDbImport({
+  const dryBlocked = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: true,
     kitsuClient,
     dbClients: { catalog, entities, episodes, publicRead },
@@ -1662,7 +1710,7 @@ test("Audit follow-up #2 & #3: deleted sources without valid target are NOT recr
   let lastCheckpointCompleted = true;
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,
@@ -1780,7 +1828,7 @@ test("Correction 6: hikari-public-read rebuild & validation is mandatory on real
   // Omitting publicRead on real execution MUST throw before any write
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,
@@ -1790,7 +1838,7 @@ test("Correction 6: hikari-public-read rebuild & validation is mandatory on real
   );
 
   // Real execution WITHOUT rebuildPublicRead flag MUST automatically rebuild & validate Public Read
-  const report = await runKitsuFourDbImport({
+  const report = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: false,
     confirm: true,
     kitsuClient,
@@ -1957,7 +2005,8 @@ test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, preven
           return res;
         };
       }
-      return Reflect.get(target, prop, receiver);
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
     },
   });
 
@@ -2040,7 +2089,7 @@ test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, preven
   const { mockFetch } = createMockKitsuFetch();
   const kitsuClient = new KitsuApiClient({ fetchImpl: mockFetch, minDelayMs: 0 });
 
-  const dryBlocked = await runKitsuFourDbImport({
+  const dryBlocked = await runKitsuFourDbImportWithVerifiedTestBackup({
     dryRun: true,
     kitsuClient,
     dbClients: { catalog: ambiguousCatalogProxy, entities, episodes, publicRead },
@@ -2055,7 +2104,7 @@ test("Audit 7a92e499 #1: ambiguous_target blocks old episode ID fallback, preven
   let checkpointCompleted = true;
   await assert.rejects(
     () =>
-      runKitsuFourDbImport({
+      runKitsuFourDbImportWithVerifiedTestBackup({
         dryRun: false,
         confirm: true,
         kitsuClient,

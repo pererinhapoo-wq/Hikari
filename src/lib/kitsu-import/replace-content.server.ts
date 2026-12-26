@@ -107,6 +107,11 @@ export interface PerDbBackupManifestEntry {
   /** SHA-256 hex (64 caracteres) verificável do backup/dump do banco. */
   checksum: string;
   integrityVerified: boolean;
+  /** Evidência exportada da restauração de teste do dump em ambiente isolado. */
+  restoreEvidenceLocation: string;
+  restoreEvidenceChecksum: string;
+  restoreVerifiedAt: string;
+  restoreValidationId: string;
   rowCounts: Record<string, number>;
   restoreCommandOrProcedure: string;
 }
@@ -204,6 +209,8 @@ export interface ReplaceContentOptions {
   incomingBundles?: MappedAnimeBundle[];
   /** Manifesto obrigatório de backup validado dos quatro bancos para dryRun=false. */
   backupManifest?: FourDbBackupManifest | null;
+  /** true somente após o CLI recalcular os hashes dos dumps e evidências de restauração. */
+  backupFilesVerified?: boolean;
   /** Hook opcional antes de reconciliar uma tabela dentro da transação. */
   onBeforeDeleteTable?: (
     db: ManagedTursoDbName,
@@ -457,8 +464,17 @@ export function validateFourDbBackupManifest(
   const entryByDb = new Map<ManagedTursoDbName, PerDbBackupManifestEntry>();
   for (const entry of entries) {
     if (entry?.db && VALID_DB_SET.has(entry.db)) {
-      entryByDb.set(entry.db, entry);
+      if (entryByDb.has(entry.db)) {
+        errors.push(`entrada de backup duplicada para ${entry.db}`);
+      } else {
+        entryByDb.set(entry.db, entry);
+      }
+    } else {
+      errors.push(`entrada de backup com banco inválido: ${String(entry?.db ?? "ausente")}`);
     }
+  }
+  if (entries.length !== ALL_MANAGED_TURSO_DBS.length) {
+    errors.push(`manifesto deve conter exatamente 4 entradas de banco (recebido: ${entries.length})`);
   }
 
   // Exige sempre backup dos 4 bancos para evitar inconsistência entre eles.
@@ -488,7 +504,23 @@ export function validateFourDbBackupManifest(
       errors.push(`${dbName}: integridade do backup não verificada (integrityVerified !== true)`);
       entryOk = false;
     }
-    if (!entry.rowCounts || typeof entry.rowCounts !== "object") {
+    if (!entry.restoreEvidenceLocation || entry.restoreEvidenceLocation.trim().length === 0) {
+      errors.push(`${dbName}: evidência de restauração ausente`);
+      entryOk = false;
+    }
+    if (!entry.restoreEvidenceChecksum || !SHA256_HEX_REGEX.test(entry.restoreEvidenceChecksum.trim())) {
+      errors.push(`${dbName}: checksum SHA-256 da evidência de restauração inválido`);
+      entryOk = false;
+    }
+    if (!entry.restoreVerifiedAt || Number.isNaN(Date.parse(entry.restoreVerifiedAt))) {
+      errors.push(`${dbName}: restoreVerifiedAt ausente ou inválido`);
+      entryOk = false;
+    }
+    if (!entry.restoreValidationId || entry.restoreValidationId.trim().length === 0) {
+      errors.push(`${dbName}: restoreValidationId ausente`);
+      entryOk = false;
+    }
+    if (!entry.rowCounts || typeof entry.rowCounts !== "object" || Object.keys(entry.rowCounts).length === 0) {
       errors.push(`${dbName}: rowCounts ausente`);
       entryOk = false;
     } else {
@@ -1614,8 +1646,11 @@ export async function replaceFourDbContent(
         'Limpeza real bloqueada: exige dryRun=false, confirm=true e targetConfirm="FOUR_DBS".',
       );
     }
-    if (!backupValidation.valid) {
-      throw new BackupRequiredError(backupValidation.errors);
+    if (!backupValidation.valid || options.backupFilesVerified !== true) {
+      throw new BackupRequiredError([
+        ...backupValidation.errors,
+        ...(options.backupFilesVerified === true ? [] : ["arquivos de backup/evidência não verificados pelo CLI"]),
+      ]);
     }
   }
 
