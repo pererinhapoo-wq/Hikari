@@ -125,7 +125,7 @@ describe("HIKARI CORE 2 — conexões, schema seletivo e operações principais"
     }
   });
 
-  it("3. Calendário e Episódios de Hoje funcionam sem catalog_anime no CORE 2 enriquecendo via Turso", async () => {
+  it("3. Calendário e Episódios de Hoje funcionam sem catalog_anime no CORE 2 usando metadados desacoplados", async () => {
     const { pg, sql } = await createCore2Pglite();
     try {
       const nowSec = Math.floor(Date.now() / 1000);

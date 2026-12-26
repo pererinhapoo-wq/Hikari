@@ -5306,7 +5306,7 @@ export async function getRedisCalendarScheduleWithFence<T = unknown>(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<T>> {
   if (!weekKey) return { status: "unavailable", data: null, gens: null };
-  const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}:v2`;
+  const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}:v3`;
   return getRedisConventionalEnvelopeWithFence<T>(
     key,
     [CALENDAR_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
@@ -5326,7 +5326,7 @@ export async function setRedisCalendarScheduleWithFence<T = unknown>(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
   if (!weekKey || data === undefined || data === null) return "skipped";
-  const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}:v2`;
+  const key = `${CALENDAR_WEEK_REDIS_KEY_PREFIX}${weekKey}:v3`;
   return setRedisConventionalEnvelopeWithFence<T>(
     key,
     [CALENDAR_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
@@ -5347,7 +5347,7 @@ export async function getRedisCalendarTodayWithFence<T = unknown>(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisReadResult<T>> {
   if (!dayKey) return { status: "unavailable", data: null, gens: null };
-  const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}:v2`;
+  const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}:v3`;
   return getRedisConventionalEnvelopeWithFence<T>(
     key,
     [CALENDAR_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],
@@ -5367,7 +5367,7 @@ export async function setRedisCalendarTodayWithFence<T = unknown>(
   options?: ConventionalRedisCallOptions,
 ): Promise<ConventionalRedisWriteStatus> {
   if (!dayKey || data === undefined || data === null) return "skipped";
-  const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}:v2`;
+  const key = `${CALENDAR_TODAY_REDIS_KEY_PREFIX}${dayKey}:v3`;
   return setRedisConventionalEnvelopeWithFence<T>(
     key,
     [CALENDAR_GEN_KEY, CATALOG_INDEX_GEN_KEY, PUBLIC_VISIBILITY_GEN_KEY],

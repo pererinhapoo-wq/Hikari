@@ -1118,7 +1118,7 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
             "inserted",
           );
           assert.equal(
-            public3Redis.ttl.get(`hikari:calendar:week:v1:${weekKey}:v2`),
+            public3Redis.ttl.get(`hikari:calendar:week:v1:${weekKey}:v3`),
             1800,
           );
           const schedHit = await getRedisCalendarScheduleWithFence<{ items: Array<{ id: string }> }>(weekKey);
@@ -1138,7 +1138,7 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
             "inserted",
           );
           assert.equal(
-            public3Redis.ttl.get(`hikari:calendar:today:v1:${dayKey}:v2`),
+            public3Redis.ttl.get(`hikari:calendar:today:v1:${dayKey}:v3`),
             900,
           );
           const todayHit = await getRedisCalendarTodayWithFence<{ items: Array<{ id: string }> }>(dayKey);
@@ -1257,12 +1257,12 @@ describe("Separação Redis PUBLIC 1 / PUBLIC 2 / PUBLIC 3 / INTERNAL", () => {
           assert.notEqual(syncRes.status, "skipped_locked");
           assert.ok(public3Redis.calls.length > p3CallsBeforeSync);
           assert.equal(
-            public3Redis.kv.has(`hikari:calendar:week:v1:${weekKey}:v2`),
+            public3Redis.kv.has(`hikari:calendar:week:v1:${weekKey}:v3`),
             false,
             "runAdminCalendarSync deve limpar chaves de semana do calendário no PUBLIC 3 via SCAN/DEL",
           );
           assert.equal(
-            public3Redis.kv.has(`hikari:calendar:today:v1:${dayKey}:v2`),
+            public3Redis.kv.has(`hikari:calendar:today:v1:${dayKey}:v3`),
             false,
             "runAdminCalendarSync deve limpar chaves de hoje do calendário no PUBLIC 3 via SCAN/DEL",
           );
