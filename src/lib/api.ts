@@ -6156,6 +6156,9 @@ function mapKitsuSlim(item: KitsuAnimeItem): SlimAnime {
 
 async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
   const { season, year } = currentAnimeSeason();
+  // Mantém a visibilidade do catálogo apenas para a seção Temporada.
+  // Em Alta e a programação Kitsu não dependem desse contexto.
+  const visCtx = await getSafePublicVisibilityCtx();
 
   type KitsuList = {
     data?: KitsuAnimeItem[];
