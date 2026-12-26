@@ -8,7 +8,15 @@ import {
   runKitsuFourDbImport,
 } from "@/lib/kitsu-import/importer.server";
 import { mapKitsuAnimeBundle } from "@/lib/kitsu-import/mapper";
-import { replaceFourDbContent } from "@/lib/kitsu-import/replace-content.server";
+import {
+  parseAndValidateTargetDbs,
+  replaceFourDbContent,
+} from "@/lib/kitsu-import/replace-content.server";
+import {
+  findOrphanEpisodeSources,
+  reassociatePlaybackSnapshot,
+  snapshotPlaybackData,
+} from "@/lib/kitsu-import/playback-preservation.server";
 import { validateFourDbConsistency } from "@/lib/kitsu-import/consistency.server";
 import type { KitsuImportCheckpoint, KitsuResource } from "@/lib/kitsu-import/types";
 import { ensureTursoEntitiesSchema } from "@/lib/turso-entities-schema.server";
@@ -866,11 +874,261 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
     publicReadClientOverride: publicRead,
     bypassReadinessCache: true,
   });
+  // Verify catalog_episode with playback URL & episode_sources WAS preserved (never deleted!)
   const postClearCheck = await validateFourDbConsistency({ catalog, entities, episodes, publicRead });
   assert.equal(postClearCheck.counts.catalog.catalog_anime, 0);
   assert.equal(postClearCheck.counts.entities.catalog_character, 0);
-  assert.equal(postClearCheck.counts.episodes.catalog_episode, 0);
+  assert.equal(postClearCheck.counts.episodes.catalog_episode, 1);
+  assert.equal(postClearCheck.counts.episodes.episode_sources, 1);
   assert.equal(postClearCheck.counts.publicRead.public_anime_projection, 0);
 
   await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+test("Preserves videoUrl..videoUrl5 and episode_sources during cleanup, safely reassociates via verified IDs, and detects orphans", async () => {
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+
+  // Seed anime + 3 episodes:
+  // - ep1 has ALL 5 videoUrl slots + audio + opening + episode_sources (MUST be preserved!)
+  // - ep2 has NO playback URLs and NO sources (safe to delete on cleanup)
+  // - ep3 uses a legacy ID + verified kitsuId (reassociated safely via kitsuId+season+number!)
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-1', 'Cowboy Bebop', 1, '[]')`,
+  );
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('legacy-trigun', 'Trigun', 2, '[]')`,
+  );
+
+  await episodes.execute(
+    `INSERT INTO "catalog_season" ("animeId", "number", "title", "position") VALUES ('kitsu-1', 1, 'T1', 0)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_season" ("animeId", "number", "title", "position") VALUES ('legacy-trigun', 1, 'T1', 0)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" (
+      "id", "animeId", "seasonNumber", "number", "title",
+      "videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5",
+      "audio", "opening_start_seconds", "opening_end_seconds", "badge_lancamento", "published"
+    ) VALUES (
+      'kitsu-ep-1-1', 'kitsu-1', 1, 1, 'Ep 1',
+      'https://hikari.cdn/v1.m3u8', 'https://hikari.cdn/v2.m3u8',
+      'https://hikari.cdn/v3.m3u8', 'https://hikari.cdn/v4.m3u8', 'https://hikari.cdn/v5.m3u8',
+      'dub', 85, 175, 1, 1
+    )`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published")
+     VALUES ('kitsu-ep-1-2', 'kitsu-1', 1, 2, 'Sem player', 1)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "videoUrl", "audio", "published")
+     VALUES ('legacy-ep-trigun-1', 'legacy-trigun', 1, 1, 'Trigun Legacy Ep 1', 'https://hikari.cdn/trigun1.m3u8', 'sub', 1)`,
+  );
+  await episodes.execute(
+    `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "url_path", "status")
+     VALUES ('src-ep1', 'kitsu-ep-1-1', 'hikari', 'dub', '/v1.m3u8', 'active')`,
+  );
+  await episodes.execute(
+    `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "url_path", "status")
+     VALUES ('src-legacy-trigun', 'legacy-ep-trigun-1', 'hikari', 'sub', '/trigun1.m3u8', 'active')`,
+  );
+  // Seed an orphan source with unverified ID
+  await episodes.execute(
+    `INSERT INTO "episode_sources" ("id", "episode_id", "provider", "lang", "url_path", "status")
+     VALUES ('src-orphan-unverified', 'unknown-ep-999', 'hikari', 'sub', '/orphan.m3u8', 'active')`,
+  );
+
+  // Capture snapshot before cleanup
+  const snap = await snapshotPlaybackData(episodes, catalog);
+  assert.equal(snap.episodes.length, 2);
+  assert.equal(snap.sources.length, 3);
+  assert.equal(snap.totalPlayableUrls, 6);
+
+  // Cleanup preserves ep1 (all 5 URLs), legacy-ep-trigun-1 (URL + source), and ALL episode_sources;
+  // deletes ONLY ep2 (no playback URL, no source)
+  const report = await replaceFourDbContent(
+    { catalog, entities, episodes, publicRead },
+    {
+      dryRun: false,
+      confirm: true,
+      targetConfirm: "FOUR_DBS",
+      only: ["hikari-episodes"],
+      preservePlaybackSources: true,
+    },
+  );
+  assert.equal(report.crossDatabaseAtomicity, false);
+  assert.equal(report.haltedOnError, false);
+
+  const ep1After = await episodes.execute(
+    `SELECT "videoUrl", "videoUrl2", "videoUrl3", "videoUrl4", "videoUrl5", "audio", "opening_start_seconds", "opening_end_seconds", "badge_lancamento"
+     FROM "catalog_episode" WHERE "id" = 'kitsu-ep-1-1'`,
+  );
+  assert.equal(ep1After.rows.length, 1);
+  assert.equal(ep1After.rows[0]?.videoUrl, "https://hikari.cdn/v1.m3u8");
+  assert.equal(ep1After.rows[0]?.videoUrl2, "https://hikari.cdn/v2.m3u8");
+  assert.equal(ep1After.rows[0]?.videoUrl3, "https://hikari.cdn/v3.m3u8");
+  assert.equal(ep1After.rows[0]?.videoUrl4, "https://hikari.cdn/v4.m3u8");
+  assert.equal(ep1After.rows[0]?.videoUrl5, "https://hikari.cdn/v5.m3u8");
+  assert.equal(ep1After.rows[0]?.audio, "dub");
+  assert.equal(Number(ep1After.rows[0]?.opening_start_seconds), 85);
+  assert.equal(Number(ep1After.rows[0]?.opening_end_seconds), 175);
+  assert.equal(Number(ep1After.rows[0]?.badge_lancamento), 1);
+
+  const ep2After = await episodes.execute(
+    `SELECT "id" FROM "catalog_episode" WHERE "id" = 'kitsu-ep-1-2'`,
+  );
+  assert.equal(ep2After.rows.length, 0);
+
+  // Now simulate canonical Trigun anime replacing legacy-trigun with kitsuId=2
+  await catalog.execute(`DELETE FROM "catalog_anime" WHERE "id" = 'legacy-trigun'`);
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-2', 'Trigun', 2, '[]')`,
+  );
+  // Simulate restoring from backup onto newly imported canonical episode row (legacy-ep-trigun-1 replaced by kitsu-ep-2-1)
+  await episodes.execute(`DELETE FROM "catalog_episode" WHERE "id" = 'legacy-ep-trigun-1'`);
+  await episodes.execute(
+    `INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title", "published")
+     VALUES ('kitsu-ep-2-1', 'kitsu-2', 1, 1, 'The $$60 Billion Man', 1)`,
+  );
+
+  // Reassociate using verified kitsuId + seasonNumber + number (never episode number alone!)
+  const reassoc = await reassociatePlaybackSnapshot(snap, {
+    episodesClient: episodes,
+    catalogClient: catalog,
+    dryRun: false,
+  });
+  assert.equal(reassoc.matchedByExactId, 1);
+  assert.equal(reassoc.matchedByKitsuIdSeasonNumber, 1);
+  assert.equal(reassoc.sourcesReassociated, 1);
+
+  const trigunNew = await episodes.execute(
+    `SELECT "videoUrl", "audio" FROM "catalog_episode" WHERE "id" = 'kitsu-ep-2-1'`,
+  );
+  assert.equal(trigunNew.rows[0]?.videoUrl, "https://hikari.cdn/trigun1.m3u8");
+  assert.equal(trigunNew.rows[0]?.audio, "sub");
+
+  const remappedSrc = await episodes.execute(
+    `SELECT "episode_id" FROM "episode_sources" WHERE "id" = 'src-legacy-trigun'`,
+  );
+  assert.equal(remappedSrc.rows[0]?.episode_id, "kitsu-ep-2-1");
+
+  // Unverified orphan MUST NOT be discarded — must remain preserved and reported!
+  const orphans = await findOrphanEpisodeSources(episodes);
+  assert.deepEqual(orphans, ["src-orphan-unverified"]);
+  assert.equal(reassoc.ok, false);
+  assert.ok(
+    reassoc.pendingReassociation.some((p) => p.id === "src-orphan-unverified"),
+  );
+
+  // Test independent season/episode read from hikari-episodes with zero external fetch
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error("External fetch forbidden");
+  }) as typeof fetch;
+  try {
+    const seasons = await episodes.execute(
+      `SELECT "animeId", "number" FROM "catalog_season" WHERE "animeId" = 'kitsu-1'`,
+    );
+    assert.equal(seasons.rows.length, 1);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, rejects invalid targets and incompatible schema", async () => {
+  // Invalid --only targets MUST be rejected (never treated as "all 4 DBs")
+  assert.throws(() => parseAndValidateTargetDbs([]), /Destino inválido/);
+  assert.throws(() => parseAndValidateTargetDbs(["invalid-db"]), /Destino inválido/);
+  assert.throws(() => parseAndValidateTargetDbs(["hikari-catalog", ""]), /Destino inválido/);
+
+  const catalog = await createHikariCatalogDb();
+  const entities = await createHikariEntitiesDb();
+  const episodes = await createHikariEpisodesDb();
+  const publicRead = await createHikariPublicReadDb();
+
+  // Incompatible schema aborts BEFORE deleting anything in any DB
+  const badDb = createClient({ url: ":memory:" });
+  await catalog.execute(
+    `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "genres") VALUES ('kitsu-1', 'Test', 1, '[]')`,
+  );
+  await assert.rejects(
+    () =>
+      replaceFourDbContent(
+        { catalog, entities: badDb, episodes, publicRead },
+        { dryRun: false, confirm: true, targetConfirm: "FOUR_DBS" },
+      ),
+    /schema incompatível/,
+  );
+  const stillThere = await catalog.execute('SELECT COUNT(*) AS c FROM "catalog_anime"');
+  assert.equal(Number(stillThere.rows[0]?.c), 1);
+
+  // Seed data across entities & catalog, then inject failure inside hikari-entities
+  await entities.execute(`INSERT INTO "catalog_character" ("id", "name") VALUES ('c1', 'Spike')`);
+  await entities.execute(`INSERT INTO "anime_character" ("animeId", "characterId", "role") VALUES ('kitsu-1', 'c1', 'main')`);
+  await publicRead.execute(
+    `INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('kitsu-1', 'Test')`,
+  );
+
+  const partialReport = await replaceFourDbContent(
+    { catalog, entities, episodes, publicRead },
+    {
+      dryRun: false,
+      confirm: true,
+      targetConfirm: "FOUR_DBS",
+      onBeforeDeleteTable: (db, table) => {
+        if (db === "hikari-entities" && table === "catalog_character") {
+          throw new Error("Simulated libSQL failure mid-transaction");
+        }
+      },
+    },
+  );
+
+  assert.equal(partialReport.crossDatabaseAtomicity, false);
+  assert.equal(partialReport.haltedOnError, true);
+
+  const statusByDb = Object.fromEntries(
+    partialReport.dbReports.map((r) => [r.db, r.status]),
+  );
+  assert.equal(statusByDb["hikari-public-read"], "committed");
+  assert.equal(statusByDb["hikari-episodes"], "committed");
+  assert.equal(statusByDb["hikari-entities"], "rolled_back");
+  assert.equal(statusByDb["hikari-catalog"], "not_started");
+
+  // Verify rollback actually restored anime_character inside hikari-entities!
+  const charRelAfterRollback = await entities.execute(
+    'SELECT COUNT(*) AS c FROM "anime_character"',
+  );
+  assert.equal(Number(charRelAfterRollback.rows[0]?.c), 1);
+
+  // Verify hikari-catalog was NEVER touched after halt!
+  const catAfterHalt = await catalog.execute('SELECT COUNT(*) AS c FROM "catalog_anime"');
+  assert.equal(Number(catAfterHalt.rows[0]?.c), 1);
+
+  // Test invalid importer parameters are rejected
+  await assert.rejects(
+    () => runKitsuFourDbImport({ maxPages: 0 }),
+    /maxPages inválido/,
+  );
+  await assert.rejects(
+    () => runKitsuFourDbImport({ animeIds: [] }),
+    /animeIds inválido/,
+  );
+  await assert.rejects(
+    () => runKitsuFourDbImport({ animeIds: [-5] }),
+    /animeIds inválido/,
+  );
+
+  await Promise.all([
+    catalog.close(),
+    entities.close(),
+    episodes.close(),
+    publicRead.close(),
+    badDb.close(),
+  ]);
 });

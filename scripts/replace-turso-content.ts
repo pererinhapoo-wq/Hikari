@@ -8,14 +8,41 @@ import {
   readTursoPublicReadConfig,
 } from "../src/lib/turso-catalog";
 import {
+  parseAndValidateTargetDbs,
   replaceFourDbContent,
   type FourDbClients,
   type ManagedTursoDbName,
 } from "../src/lib/kitsu-import/replace-content.server";
 
-function parseArgValue(prefix: string): string | undefined {
-  const hit = process.argv.find((arg) => arg.startsWith(`${prefix}=`));
-  return hit ? hit.slice(prefix.length + 1).trim() : undefined;
+const ALLOWED_FLAGS = new Set([
+  "--dry-run",
+  "--execute",
+  "--confirm",
+  "--clear-playback-sources",
+  "--clear-legacy-catalog-entities",
+  "--clear-sync-state",
+  "--preserve-playback-sources",
+]);
+
+const ALLOWED_VALUE_PREFIXES = [
+  "--target-confirm=",
+  "--only=",
+  "--report=",
+  "--playback-backup=",
+] as const;
+
+function validateCliArgs(args: string[]): void {
+  for (const arg of args) {
+    if (ALLOWED_FLAGS.has(arg)) continue;
+    if (ALLOWED_VALUE_PREFIXES.some((prefix) => arg.startsWith(prefix))) continue;
+    throw new Error(`Parâmetro inválido ou não suportado: "${arg}".`);
+  }
+}
+
+function parseArgValue(args: string[], prefix: string): string | undefined {
+  const hit = args.find((arg) => arg.startsWith(`${prefix}=`));
+  if (hit === undefined) return undefined;
+  return hit.slice(prefix.length + 1).trim();
 }
 
 function toHttpLibsqlUrl(url: string): string {
@@ -30,29 +57,34 @@ function redactHost(url: string): string {
   }
 }
 
-const VALID_DBS: ManagedTursoDbName[] = [
-  "hikari-catalog",
-  "hikari-entities",
-  "hikari-episodes",
-  "hikari-public-read",
-];
-
 async function main(): Promise<void> {
-  const execute = process.argv.includes("--execute");
-  const confirm = process.argv.includes("--confirm");
-  const targetConfirm = parseArgValue("--target-confirm") ?? "";
-  const clearPlaybackSources = process.argv.includes("--clear-playback-sources");
-  const clearLegacyCatalogEntities = process.argv.includes("--clear-legacy-catalog-entities");
-  const clearSyncState = process.argv.includes("--clear-sync-state");
-  const onlyRaw = parseArgValue("--only");
-  const reportPath = parseArgValue("--report");
+  const args = process.argv.slice(2);
+  validateCliArgs(args);
 
-  const only = onlyRaw
-    ? onlyRaw
-        .split(",")
-        .map((v) => v.trim() as ManagedTursoDbName)
-        .filter((v) => VALID_DBS.includes(v))
-    : undefined;
+  const execute = args.includes("--execute");
+  const confirm = args.includes("--confirm");
+  const targetConfirm = parseArgValue(args, "--target-confirm") ?? "";
+  const clearPlaybackSources = args.includes("--clear-playback-sources");
+  const clearLegacyCatalogEntities = args.includes("--clear-legacy-catalog-entities");
+  const clearSyncState = args.includes("--clear-sync-state");
+  const onlyRaw = parseArgValue(args, "--only");
+  const reportPath = parseArgValue(args, "--report");
+  const playbackBackupPath = parseArgValue(args, "--playback-backup");
+
+  if (reportPath !== undefined && !reportPath) {
+    throw new Error('Parâmetro "--report=" não pode ser vazio.');
+  }
+  if (playbackBackupPath !== undefined && !playbackBackupPath) {
+    throw new Error('Parâmetro "--playback-backup=" não pode ser vazio.');
+  }
+
+  // Rejeita --only vazio ou com qualquer banco inválido (NUNCA interpreta como "todos os bancos").
+  const only: ManagedTursoDbName[] | undefined =
+    onlyRaw !== undefined
+      ? parseAndValidateTargetDbs(
+          onlyRaw.length === 0 ? [] : onlyRaw.split(",").map((v) => v.trim()),
+        )
+      : undefined;
 
   if (execute && (!confirm || targetConfirm !== "FOUR_DBS")) {
     throw new Error(
@@ -110,12 +142,26 @@ async function main(): Promise<void> {
       clearSyncState,
     });
 
+    if (playbackBackupPath && report.playbackSnapshot) {
+      writeFileSync(
+        resolve(playbackBackupPath),
+        JSON.stringify(report.playbackSnapshot, null, 2),
+        "utf8",
+      );
+      console.log(
+        `[replace-turso-content] backup de reprodução salvo em ${playbackBackupPath}`,
+      );
+    }
+
     if (reportPath) {
       writeFileSync(resolve(reportPath), JSON.stringify(report, null, 2), "utf8");
       console.log(`[replace-turso-content] relatório salvo em ${reportPath}`);
     }
 
     console.log(JSON.stringify(report, null, 2));
+    if (report.haltedOnError) {
+      process.exitCode = 1;
+    }
   } finally {
     for (const c of opened) {
       try {

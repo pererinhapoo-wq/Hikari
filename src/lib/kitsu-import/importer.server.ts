@@ -13,6 +13,11 @@ import {
   mapKitsuAnimeBundle,
 } from "./mapper";
 import type { FourDbClients } from "./replace-content.server";
+import {
+  findOrphanEpisodeSources,
+  reassociatePlaybackSnapshot,
+  type PlaybackSnapshot,
+} from "./playback-preservation.server";
 import type {
   KitsuImportCheckpoint,
   KitsuImportCoverageReport,
@@ -68,6 +73,8 @@ export interface KitsuFourDbImportOptions {
   kitsuClient?: KitsuApiClient;
   /** Clientes dos 4 bancos Turso (opcionais em DRY-RUN quando não quiser checar fontes existentes). */
   dbClients?: Partial<FourDbClients>;
+  /** Snapshot prévio de fontes e URLs de reprodução do Hikari para reassociação segura. */
+  playbackSnapshot?: PlaybackSnapshot | null;
 }
 
 function emptyCounts(): KitsuImportTableCounts {
@@ -490,6 +497,27 @@ export async function runKitsuFourDbImport(
     }
   }
 
+  if (options.maxPages !== undefined) {
+    if (!Number.isSafeInteger(options.maxPages) || options.maxPages <= 0) {
+      throw new Error(`Parâmetro maxPages inválido: ${String(options.maxPages)}.`);
+    }
+  }
+  if (options.batchSize !== undefined) {
+    if (!Number.isSafeInteger(options.batchSize) || options.batchSize <= 0) {
+      throw new Error(`Parâmetro batchSize inválido: ${String(options.batchSize)}.`);
+    }
+  }
+  if (options.animeIds !== undefined) {
+    if (options.animeIds.length === 0) {
+      throw new Error("Parâmetro animeIds inválido: lista vazia.");
+    }
+    for (const id of options.animeIds) {
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error(`Parâmetro animeIds inválido: "${String(id)}" não é um ID Kitsu positivo.`);
+      }
+    }
+  }
+
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
   const batchSize = Math.max(1, Math.min(200, options.batchSize ?? 50));
@@ -714,6 +742,41 @@ export async function runKitsuFourDbImport(
 
   let publicReadPlanned: KitsuImportReport["publicReadPlanned"] = null;
   let publicReadReconciled = false;
+  let playbackReassociation: KitsuImportReport["playbackReassociation"] = null;
+  let orphanEpisodeSourceIds: string[] = [];
+
+  if (clients.episodes && !options.skipEpisodes) {
+    if (options.playbackSnapshot) {
+      const reReport = await reassociatePlaybackSnapshot(options.playbackSnapshot, {
+        episodesClient: clients.episodes,
+        catalogClient: clients.catalog ?? null,
+        dryRun,
+      });
+      playbackReassociation = {
+        matchedByExactId: reReport.matchedByExactId,
+        matchedByAnimeSeasonNumber: reReport.matchedByAnimeSeasonNumber,
+        matchedByKitsuIdSeasonNumber: reReport.matchedByKitsuIdSeasonNumber,
+        sourcesReassociated: reReport.sourcesReassociated,
+        episodesRestored: reReport.episodesRestored,
+        pendingCount: reReport.pendingReassociation.length,
+        pending: reReport.pendingReassociation,
+      };
+      orphanEpisodeSourceIds = reReport.orphanEpisodeSourceIds;
+      for (const p of reReport.pendingReassociation) {
+        anomalies.push(
+          `Pendência de reassociação (${p.kind} ${p.id}): ${p.reason}`,
+        );
+      }
+    } else {
+      orphanEpisodeSourceIds = await findOrphanEpisodeSources(clients.episodes);
+    }
+
+    if (orphanEpisodeSourceIds.length > 0) {
+      anomalies.push(
+        `Fontes órfãs detectadas em episode_sources: ${orphanEpisodeSourceIds.length} (${orphanEpisodeSourceIds.slice(0, 10).join(", ")})`,
+      );
+    }
+  }
 
   if (options.rebuildPublicRead && clients.catalog && clients.episodes && clients.publicRead) {
     if (dryRun) {
@@ -765,5 +828,7 @@ export async function runKitsuFourDbImport(
     completed: checkpoint.completed,
     publicReadPlanned,
     publicReadReconciled,
+    playbackReassociation,
+    orphanEpisodeSourceIds,
   };
 }

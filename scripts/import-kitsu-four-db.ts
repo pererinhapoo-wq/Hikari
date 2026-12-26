@@ -8,12 +8,45 @@ import {
   readTursoPublicReadConfig,
 } from "../src/lib/turso-catalog";
 import { runKitsuFourDbImport } from "../src/lib/kitsu-import/importer.server";
+import type { PlaybackSnapshot } from "../src/lib/kitsu-import/playback-preservation.server";
 import type { FourDbClients } from "../src/lib/kitsu-import/replace-content.server";
 import type { KitsuImportCheckpoint } from "../src/lib/kitsu-import/types";
 
-function parseArgValue(prefix: string): string | undefined {
-  const hit = process.argv.find((arg) => arg.startsWith(`${prefix}=`));
-  return hit ? hit.slice(prefix.length + 1).trim() : undefined;
+const ALLOWED_FLAGS = new Set([
+  "--dry-run",
+  "--execute",
+  "--confirm",
+  "--resume",
+  "--skip-entities",
+  "--skip-episodes",
+  "--rebuild-public-read",
+  "--save-checkpoint",
+]);
+
+const ALLOWED_VALUE_PREFIXES = [
+  "--max-pages=",
+  "--anime-ids=",
+  "--checkpoint=",
+  "--report=",
+  "--playback-backup=",
+] as const;
+
+function validateCliArgs(args: string[]): void {
+  for (const arg of args) {
+    if (ALLOWED_FLAGS.has(arg)) continue;
+    if (ALLOWED_VALUE_PREFIXES.some((prefix) => arg.startsWith(prefix))) continue;
+    throw new Error(`Parâmetro inválido ou não suportado: "${arg}".`);
+  }
+}
+
+function parseArgValue(args: string[], prefix: string): string | undefined {
+  const hit = args.find((arg) => arg.startsWith(`${prefix}=`));
+  if (hit === undefined) return undefined;
+  const val = hit.slice(prefix.length + 1).trim();
+  if (!val) {
+    throw new Error(`Parâmetro "${prefix}=" não pode ser vazio.`);
+  }
+  return val;
 }
 
 function toHttpLibsqlUrl(url: string): string {
@@ -29,24 +62,42 @@ function redactHost(url: string): string {
 }
 
 async function main(): Promise<void> {
-  const execute = process.argv.includes("--execute");
-  const confirm = process.argv.includes("--confirm");
+  const args = process.argv.slice(2);
+  validateCliArgs(args);
+
+  const execute = args.includes("--execute");
+  const confirm = args.includes("--confirm");
   const dryRun = !execute;
-  const resume = process.argv.includes("--resume");
-  const skipEntities = process.argv.includes("--skip-entities");
-  const skipEpisodes = process.argv.includes("--skip-episodes");
-  const rebuildPublicRead = process.argv.includes("--rebuild-public-read");
-  const maxPagesRaw = parseArgValue("--max-pages");
-  const maxPages = maxPagesRaw ? Number(maxPagesRaw) : undefined;
-  const animeIdsRaw = parseArgValue("--anime-ids");
-  const animeIds = animeIdsRaw
-    ? animeIdsRaw
-        .split(",")
-        .map((v) => Number(v.trim()))
-        .filter((n) => Number.isSafeInteger(n) && n > 0)
-    : undefined;
-  const checkpointPath = parseArgValue("--checkpoint") ?? ".kitsu-import-checkpoint.json";
-  const reportPath = parseArgValue("--report");
+  const resume = args.includes("--resume");
+  const skipEntities = args.includes("--skip-entities");
+  const skipEpisodes = args.includes("--skip-episodes");
+  const rebuildPublicRead = args.includes("--rebuild-public-read");
+  const maxPagesRaw = parseArgValue(args, "--max-pages");
+  let maxPages: number | undefined;
+  if (maxPagesRaw !== undefined) {
+    const parsed = Number(maxPagesRaw);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new Error(`Valor inválido para --max-pages: "${maxPagesRaw}". Use inteiro positivo.`);
+    }
+    maxPages = parsed;
+  }
+
+  const animeIdsRaw = parseArgValue(args, "--anime-ids");
+  let animeIds: number[] | undefined;
+  if (animeIdsRaw !== undefined) {
+    const parts = animeIdsRaw.split(",").map((v) => v.trim());
+    animeIds = parts.map((part) => {
+      const n = Number(part);
+      if (!part || !Number.isSafeInteger(n) || n <= 0) {
+        throw new Error(`ID Kitsu inválido em --anime-ids: "${part}".`);
+      }
+      return n;
+    });
+  }
+
+  const checkpointPath = parseArgValue(args, "--checkpoint") ?? ".kitsu-import-checkpoint.json";
+  const reportPath = parseArgValue(args, "--report");
+  const playbackBackupPath = parseArgValue(args, "--playback-backup");
 
   if (!dryRun && !confirm) {
     throw new Error(
@@ -67,10 +118,35 @@ async function main(): Promise<void> {
     }
   }
 
+  let playbackSnapshot: PlaybackSnapshot | null = null;
+  if (playbackBackupPath) {
+    const absBackup = resolve(playbackBackupPath);
+    if (!existsSync(absBackup)) {
+      throw new Error(`Arquivo de backup de reprodução não encontrado: ${playbackBackupPath}`);
+    }
+    playbackSnapshot = JSON.parse(readFileSync(absBackup, "utf8")) as PlaybackSnapshot;
+    console.log(
+      `[kitsu-import] snapshot de reprodução carregado (${playbackSnapshot.episodes.length} episódios, ${playbackSnapshot.sources.length} fontes).`,
+    );
+  }
+
   const catalogCfg = readTursoCatalogPrimaryConfig();
   const entitiesCfg = readTursoEntitiesConfig();
   const episodesCfg = readTursoEpisodesConfig();
   const publicReadCfg = readTursoPublicReadConfig();
+
+  if (!dryRun) {
+    if (!catalogCfg.configured) throw new Error(`hikari-catalog não configurado (${catalogCfg.reason}).`);
+    if (!skipEntities && !entitiesCfg.configured) {
+      throw new Error(`hikari-entities não configurado (${entitiesCfg.reason}).`);
+    }
+    if (!skipEpisodes && !episodesCfg.configured) {
+      throw new Error(`hikari-episodes não configurado (${episodesCfg.reason}).`);
+    }
+    if (rebuildPublicRead && !publicReadCfg.configured) {
+      throw new Error(`hikari-public-read não configurado (${publicReadCfg.reason}).`);
+    }
+  }
 
   const clients: Partial<FourDbClients> = {};
   const opened: Client[] = [];
@@ -117,15 +193,16 @@ async function main(): Promise<void> {
       dryRun,
       confirm,
       animeIds,
-      maxPages: Number.isFinite(maxPages) && (maxPages as number) > 0 ? maxPages : undefined,
+      maxPages,
       skipEntities,
       skipEpisodes,
       rebuildPublicRead,
       initialCheckpoint,
       checkpointPath,
+      playbackSnapshot,
       dbClients: clients,
       onCheckpoint: (cp) => {
-        if (!dryRun || process.argv.includes("--save-checkpoint")) {
+        if (!dryRun || args.includes("--save-checkpoint")) {
           writeFileSync(resolve(checkpointPath), JSON.stringify(cp, null, 2), "utf8");
         }
       },
@@ -150,6 +227,8 @@ async function main(): Promise<void> {
           counts: report.counts,
           coverage: report.coverage,
           anomaliesCount: report.anomalies.length,
+          playbackReassociation: report.playbackReassociation,
+          orphanEpisodeSourceIds: report.orphanEpisodeSourceIds,
           publicReadPlanned: report.publicReadPlanned,
           publicReadReconciled: report.publicReadReconciled,
           completed: report.completed,

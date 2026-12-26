@@ -4460,11 +4460,14 @@ async function resolveAnimeCredits(input: {
     titles: cleanTitles,
   };
 
-  // Turso 4-DB split: prioriza hikari-entities (zero chamadas Kitsu/AniList/Jikan quando populado).
+  // Turso 4-DB split: usa exclusivamente hikari-entities quando configurado.
+  // Sem fallback automático para Kitsu/AniList/Tenrai/Jikan.
+  let entitiesRuntimeReady = false;
   try {
     const { isFourDbEntitiesRuntimeReady, getAnimeCreditsFromEntitiesDb } =
       await import("@/lib/turso-entities-read.server");
-    if (isFourDbEntitiesRuntimeReady()) {
+    entitiesRuntimeReady = isFourDbEntitiesRuntimeReady();
+    if (entitiesRuntimeReady) {
       const dbCredits = await getAnimeCreditsFromEntitiesDb({
         animeId: input.animeId,
         kitsuId: effectiveKitsuId,
@@ -4481,9 +4484,34 @@ async function resolveAnimeCredits(input: {
           ...(dbCredits.kitsuId ? { kitsuId: dbCredits.kitsuId } : {}),
         };
       }
+      console.warn(
+        "[resolveAnimeCredits] Créditos ausentes em hikari-entities (sem fallback externo):",
+        input.animeId ?? effectiveKitsuId ?? effectiveMalId ?? effectiveAnilistId ?? "desconhecido",
+      );
+      return {
+        studios: [],
+        characters: [],
+        staff: [],
+        ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
+        ...(effectiveMalId ? { malId: effectiveMalId } : {}),
+        ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
+      };
     }
-  } catch {
-    // Mantém fallback seguro apenas se hikari-entities não estiver disponível.
+  } catch (err) {
+    if (entitiesRuntimeReady) {
+      console.warn(
+        "[resolveAnimeCredits] Falha ao ler hikari-entities (sem fallback externo):",
+        err instanceof Error ? err.message : String(err),
+      );
+      return {
+        studios: [],
+        characters: [],
+        staff: [],
+        ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
+        ...(effectiveMalId ? { malId: effectiveMalId } : {}),
+        ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
+      };
+    }
   }
 
   return fetchCachedAnimeCreditsWithDeps(

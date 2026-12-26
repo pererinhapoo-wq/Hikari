@@ -155,19 +155,25 @@ export async function getStudioWorks(
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
 
-  // Prioriza consulta direta ao banco próprio hikari-entities + hikari-catalog.
+  // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo).
   if (typeof window !== "undefined") {
     try {
       const { fetchStudioWorksFromDb } = await import("@/lib/entity-works.server");
-      const dbResult = await fetchStudioWorksFromDb({
+      const response = await fetchStudioWorksFromDb({
         data: { name: cleanName, id: studioId ?? null },
       });
-      if (dbResult) {
-        cache.set(cacheKey, { data: dbResult, timestamp: Date.now() });
-        return dbResult;
+      if (response?.configured) {
+        const localData: EntityWorksData = response.data ?? {
+          kind: "studio",
+          name: cleanName,
+          subtitle: "Estúdio de animação",
+          studioAnimes: [],
+        };
+        cache.set(cacheKey, { data: localData, timestamp: Date.now() });
+        return localData;
       }
     } catch {
-      // Fallback legado somente quando o banco de entidades não estiver configurado.
+      // Sem erro silencioso: se a server fn falhar fora de runtime configurado, mantém compatibilidade legada.
     }
   }
 
@@ -355,18 +361,29 @@ export async function getPersonWorks(
   if (pending) return pending;
 
   const request = (async (): Promise<EntityWorksData> => {
-    // Prioriza consulta direta ao banco próprio hikari-entities + hikari-catalog.
+    // Usa exclusivamente hikari-entities + hikari-catalog quando configurado (sem fallback externo).
     if (typeof window !== "undefined") {
       try {
         const { fetchPersonWorksFromDb } = await import("@/lib/entity-works.server");
-        const dbResult = await fetchPersonWorksFromDb({
+        const response = await fetchPersonWorksFromDb({
           data: { name: cleanName, id: personId ?? null, prefer },
         });
-        if (dbResult) {
-          return dbResult;
+        if (response?.configured) {
+          return (
+            response.data ?? {
+              kind: prefer,
+              name: cleanName,
+              subtitle:
+                prefer === "dublador"
+                  ? "Dublador(a) / Ator de voz"
+                  : "Direção e equipe técnica",
+              dubladorWorks: [],
+              staffWorks: [],
+            }
+          );
         }
       } catch {
-        // Fallback legado somente quando o banco de entidades não estiver configurado.
+        // Sem erro silencioso: se a server fn falhar fora de runtime configurado, mantém compatibilidade legada.
       }
     }
 
