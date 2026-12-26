@@ -62,20 +62,16 @@ export type AiringScheduleItem = {
 };
 
 /* =========================================================
-   SERVER FUNCTION COM CACHE (UPSTASH REDIS E NEON/FALLBACK)
+   SERVER FUNCTION: agenda pública carregada diretamente do Kitsu
 ========================================================= */
 
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
   .validator((d: { start: number; end: number; weekKey?: string }) => d)
   .handler(async ({ data }): Promise<AiringScheduleItem[]> => {
-    const { getWeeklyScheduleFromDbAndRedis } = await import(
-      "@/lib/calendar-schedule.server"
+    const { getKitsuWeeklySchedule } = await import(
+      "@/lib/kitsu-calendar.server"
     );
-    return getWeeklyScheduleFromDbAndRedis({
-      startTimestamp: data.start,
-      endTimestamp: data.end,
-      weekKey: data.weekKey,
-    });
+    return getKitsuWeeklySchedule(data.start, data.end);
   });
 
 /* =========================================================
