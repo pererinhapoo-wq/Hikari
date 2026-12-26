@@ -3596,6 +3596,41 @@ async function fetchKitsuMappings(
   return { anilistId, malId };
 }
 
+
+async function fetchTenraiMalIdByTitle(
+  titles: string[],
+  year?: number | null,
+): Promise<number | undefined> {
+  type SearchItem = {
+    mal_id?: number;
+    title?: string;
+    title_english?: string | null;
+    title_japanese?: string | null;
+    year?: number | null;
+  };
+  const expected = new Set(titles.map(normalizeSearchText).filter(Boolean));
+  for (const title of titles.map((value) => value.trim()).filter((value) => value.length >= 2).slice(0, 3)) {
+    try {
+      const result = await jikanFetch<{ data?: SearchItem[] }>(
+        `/anime?q=${encodeURIComponent(title)}&limit=10&sfw=true`,
+      );
+      const match = (result.data ?? []).find((item) => {
+        const id = Number(item.mal_id);
+        if (!Number.isFinite(id) || id <= 0) return false;
+        const candidateTitles = [item.title, item.title_english, item.title_japanese]
+          .map((value) => normalizeSearchText(value ?? ""))
+          .filter(Boolean);
+        return candidateTitles.some((value) => expected.has(value)) &&
+          (!year || !item.year || Number(item.year) === year);
+      });
+      if (match?.mal_id) return match.mal_id;
+    } catch {
+      // Try the next Kitsu title; never accept a fuzzy unrelated result.
+    }
+  }
+  return undefined;
+}
+
 async function fetchKitsuIdByExternal(
   externalSite: "anilist/anime" | "myanimelist/anime",
   externalId: number,
@@ -4452,7 +4487,10 @@ async function resolveAnimeCredits(input: {
           !hasVoiceActors
         ) {
           const mapped = await fetchKitsuMappings(resolvedKitsuId).catch(() => ({}));
-          resolvedMalId = resolvedMalId ?? mapped.malId;
+          resolvedMalId =
+            resolvedMalId ??
+            mapped.malId ??
+            (await fetchTenraiMalIdByTitle(cleanTitles, input.year));
 
           if (resolvedMalId) {
             const jikanPart = await fetchJikanCredits(resolvedMalId);
