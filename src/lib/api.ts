@@ -4428,6 +4428,24 @@ async function resolveAnimeCredits(input: {
         }
       };
 
+      // Páginas abertas diretamente por ID do Kitsu usam o Kitsu como fonte
+      // principal dos créditos, sem depender de AniList ou Jikan.
+      const isKitsuDetail = Boolean(
+        input.animeId?.startsWith("kitsu-") ||
+          (resolvedKitsuId && !resolvedAniId && !resolvedMalId),
+      );
+      if (isKitsuDetail && resolvedKitsuId) {
+        mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
+        return {
+          studios,
+          characters,
+          staff,
+          anilistId: resolvedAniId,
+          malId: resolvedMalId,
+          kitsuId: resolvedKitsuId,
+        };
+      }
+
       let triedAniById: number | undefined;
 
       // 1. AniList por ID direto
@@ -6084,9 +6102,26 @@ type KitsuAnimeItem = {
     youtubeVideoId?: string | null;
     nsfw?: boolean | null;
   };
+  relationships?: {
+    categories?: {
+      data?: Array<{ id: string; type: string }> | null;
+    };
+  };
 };
 
-function mapKitsuSlim(item: KitsuAnimeItem): SlimAnime {
+type KitsuCategoryItem = {
+  id: string;
+  type: string;
+  attributes?: {
+    title?: string | null;
+    slug?: string | null;
+  };
+};
+
+function mapKitsuSlim(
+  item: KitsuAnimeItem,
+  genres: string[] = [],
+): SlimAnime {
   const attr = item.attributes ?? {};
   const rating = attr.averageRating
     ? Math.round(Number(attr.averageRating))
@@ -6143,7 +6178,7 @@ function mapKitsuSlim(item: KitsuAnimeItem): SlimAnime {
     synopsis: stripHtml(attr.synopsis || attr.description || ""),
     score: rating,
     popularity: attr.userCount ?? null,
-    genres: [],
+    genres,
     format: (attr.subtype || "TV").toUpperCase(),
     status,
     episodesCount: attr.episodeCount ?? null,
@@ -6453,7 +6488,8 @@ export const fetchHomeCatalog =
           ...(heroItems.length > 0
             ? { heroItems: filterPublicAnimes(heroItems, sharedVisCtx) }
             : {}),
-          emAltaItems: filterPublicAnimes(emAltaItems, sharedVisCtx),
+          // Em Alta permanece independente da visibilidade do catálogo local.
+          emAltaItems,
         };
       }
     },
@@ -8253,12 +8289,35 @@ async function resolveServerMobileBanner(
 }
 
 async function fetchKitsuDetail(kitsuId: number): Promise<Anime> {
-  const animeJson = await kitsuFetch<{ data: KitsuAnimeItem }>(`/anime/${kitsuId}`);
+  const animeJson = await kitsuFetch<{
+    data: KitsuAnimeItem;
+    included?: KitsuCategoryItem[];
+  }>(`/anime/${kitsuId}?include=categories`);
   const item = animeJson.data;
   if (!item?.id) {
     throw new Error("Anime não encontrado no Kitsu");
   }
-  const slim = mapKitsuSlim(item);
+
+  const categoriesById = new Map(
+    (animeJson.included ?? [])
+      .filter((category) => category.type === "categories")
+      .map((category) => [category.id, category]),
+  );
+  const genres = Array.from(
+    new Set(
+      (item.relationships?.categories?.data ?? [])
+        .map((reference) => {
+          const category = categoriesById.get(reference.id);
+          return (
+            category?.attributes?.title?.trim() ||
+            category?.attributes?.slug?.trim() ||
+            ""
+          );
+        })
+        .filter(Boolean),
+    ),
+  );
+  const slim = mapKitsuSlim(item, genres);
 
   const episodesTask = fetchKitsuEpisodesByKitsuId(
     kitsuId,
