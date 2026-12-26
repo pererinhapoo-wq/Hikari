@@ -464,8 +464,17 @@ export function validateFourDbBackupManifest(
   const entryByDb = new Map<ManagedTursoDbName, PerDbBackupManifestEntry>();
   for (const entry of entries) {
     if (entry?.db && VALID_DB_SET.has(entry.db)) {
-      entryByDb.set(entry.db, entry);
+      if (entryByDb.has(entry.db)) {
+        errors.push(`entrada de backup duplicada para ${entry.db}`);
+      } else {
+        entryByDb.set(entry.db, entry);
+      }
+    } else {
+      errors.push(`entrada de backup com banco inválido: ${String(entry?.db ?? "ausente")}`);
     }
+  }
+  if (entries.length !== ALL_MANAGED_TURSO_DBS.length) {
+    errors.push(`manifesto deve conter exatamente 4 entradas de banco (recebido: ${entries.length})`);
   }
 
   // Exige sempre backup dos 4 bancos para evitar inconsistência entre eles.
