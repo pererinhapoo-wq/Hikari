@@ -899,7 +899,7 @@ test("Transações do importador: cada batch é atômico e falha não deixa grav
   assert.equal(Number(afterRollback.rows[0]?.count ?? 0), 0);
 
   await client.batch([
-    { sql: 'INSERT INTO "transaction_probe" ("id", "value") VALUES (3, "committed")' },
+    { sql: `INSERT INTO "transaction_probe" ("id", "value") VALUES (3, 'committed')` },
   ], "write");
   const afterCommit = await db.execute('SELECT COUNT(*) AS count FROM "transaction_probe"');
   assert.equal(Number(afterCommit.rows[0]?.count ?? 0), 1);
