@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
@@ -49,6 +49,14 @@ function parseArgValue(args: string[], prefix: string): string | undefined {
     throw new Error(`Parâmetro "${prefix}=" não pode ser vazio.`);
   }
   return val;
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
 }
 
 function toHttpLibsqlUrl(url: string): string {
@@ -125,7 +133,7 @@ async function main(): Promise<void> {
         verificationErrors.push(`${db}: arquivo de backup ausente ou vazio (${entry.location})`);
         continue;
       }
-      const actualSha256 = createHash("sha256").update(readFileSync(backupPath)).digest("hex");
+      const actualSha256 = await sha256File(backupPath);
       if (actualSha256.toLowerCase() !== entry.checksum.trim().toLowerCase()) {
         verificationErrors.push(`${db}: SHA-256 divergente (${entry.location})`);
       }
