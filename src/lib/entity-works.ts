@@ -155,6 +155,22 @@ export async function getStudioWorks(
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
 
+  // Prioriza consulta direta ao banco próprio hikari-entities + hikari-catalog.
+  if (typeof window !== "undefined") {
+    try {
+      const { fetchStudioWorksFromDb } = await import("@/lib/entity-works.server");
+      const dbResult = await fetchStudioWorksFromDb({
+        data: { name: cleanName, id: studioId ?? null },
+      });
+      if (dbResult) {
+        cache.set(cacheKey, { data: dbResult, timestamp: Date.now() });
+        return dbResult;
+      }
+    } catch {
+      // Fallback legado somente quando o banco de entidades não estiver configurado.
+    }
+  }
+
   try {
     const searchParams = new URLSearchParams({
       q: cleanName,
@@ -339,6 +355,21 @@ export async function getPersonWorks(
   if (pending) return pending;
 
   const request = (async (): Promise<EntityWorksData> => {
+    // Prioriza consulta direta ao banco próprio hikari-entities + hikari-catalog.
+    if (typeof window !== "undefined") {
+      try {
+        const { fetchPersonWorksFromDb } = await import("@/lib/entity-works.server");
+        const dbResult = await fetchPersonWorksFromDb({
+          data: { name: cleanName, id: personId ?? null, prefer },
+        });
+        if (dbResult) {
+          return dbResult;
+        }
+      } catch {
+        // Fallback legado somente quando o banco de entidades não estiver configurado.
+      }
+    }
+
     try {
       const malPersonId = await resolveTenraiPersonId(cleanName);
       if (!malPersonId) {

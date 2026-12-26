@@ -4460,6 +4460,32 @@ async function resolveAnimeCredits(input: {
     titles: cleanTitles,
   };
 
+  // Turso 4-DB split: prioriza hikari-entities (zero chamadas Kitsu/AniList/Jikan quando populado).
+  try {
+    const { isFourDbEntitiesRuntimeReady, getAnimeCreditsFromEntitiesDb } =
+      await import("@/lib/turso-entities-read.server");
+    if (isFourDbEntitiesRuntimeReady()) {
+      const dbCredits = await getAnimeCreditsFromEntitiesDb({
+        animeId: input.animeId,
+        kitsuId: effectiveKitsuId,
+        malId: effectiveMalId,
+        anilistId: effectiveAnilistId,
+      });
+      if (dbCredits) {
+        return {
+          studios: dbCredits.studios,
+          characters: dbCredits.characters,
+          staff: dbCredits.staff,
+          ...(dbCredits.anilistId ? { anilistId: dbCredits.anilistId } : {}),
+          ...(dbCredits.malId ? { malId: dbCredits.malId } : {}),
+          ...(dbCredits.kitsuId ? { kitsuId: dbCredits.kitsuId } : {}),
+        };
+      }
+    }
+  } catch {
+    // Mantém fallback seguro apenas se hikari-entities não estiver disponível.
+  }
+
   return fetchCachedAnimeCreditsWithDeps(
     effectiveInput,
     async (markProviderSucceeded) => {

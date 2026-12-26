@@ -1,0 +1,769 @@
+import type { Client, InStatement } from "@libsql/client/web";
+import {
+  planPublicReadReconcile,
+  reconcilePublicReadProjections,
+} from "@/lib/turso-public-read.server";
+import {
+  KitsuApiClient,
+  sanitizeKitsuErrorMessage,
+} from "./kitsu-client.server";
+import {
+  KITSU_UNAVAILABLE_FIELDS,
+  KITSU_UNRECONSTRUCTABLE_RELATIONS,
+  mapKitsuAnimeBundle,
+} from "./mapper";
+import type { FourDbClients } from "./replace-content.server";
+import type {
+  KitsuImportCheckpoint,
+  KitsuImportCoverageReport,
+  KitsuImportReport,
+  KitsuImportTableCounts,
+  MappedAnimeBundle,
+} from "./types";
+
+const MUTATION_SQL_REGEX = /^\s*(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER|TRUNCATE|CREATE)\b/i;
+
+export class DryRunMutationBlockedError extends Error {
+  constructor(sql: string) {
+    const verb = sql.trim().split(/\s+/)[0] ?? "SQL";
+    super(`DRY-RUN bloqueou tentativa de mutação SQL (${verb.toUpperCase()}).`);
+    this.name = "DryRunMutationBlockedError";
+  }
+}
+
+export function assertMutationAllowed(dryRun: boolean, sql: string): void {
+  if (dryRun && MUTATION_SQL_REGEX.test(sql)) {
+    throw new DryRunMutationBlockedError(sql);
+  }
+}
+
+export interface KitsuFourDbImportOptions {
+  /** DRY-RUN é SEMPRE o padrão. Zero mutações SQL serão executadas quando true. */
+  dryRun?: boolean;
+  /** Confirmação explícita obrigatória quando dryRun=false. */
+  confirm?: boolean;
+  /** Se fornecido, importa apenas esses IDs Kitsu em vez de varrer /anime paginado. */
+  animeIds?: number[];
+  /** URL inicial da listagem /anime (para retomada via checkpoint). */
+  startPageUrl?: string | null;
+  /** Limite máximo de páginas de /anime a buscar nesta execução. */
+  maxPages?: number;
+  /** Tamanho do lote SQL em batch. */
+  batchSize?: number;
+  /** Pula importação de entidades (hikari-entities). */
+  skipEntities?: boolean;
+  /** Pula importação de episódios/temporadas (hikari-episodes). */
+  skipEpisodes?: boolean;
+  /** Reconcilia (ou planeja em DRY-RUN) hikari-public-read após importar. */
+  rebuildPublicRead?: boolean;
+  /** Checkpoint inicial para retomada. */
+  initialCheckpoint?: KitsuImportCheckpoint | null;
+  /** Caminho informativo do checkpoint para o relatório. */
+  checkpointPath?: string | null;
+  /** Callback para persistir checkpoint após cada página. */
+  onCheckpoint?: (checkpoint: KitsuImportCheckpoint) => Promise<void> | void;
+  /** Callback de log estruturado (sem segredos). */
+  onLog?: (message: string) => void;
+  /** Cliente Kitsu customizado (para testes ou tuning de rate-limit). */
+  kitsuClient?: KitsuApiClient;
+  /** Clientes dos 4 bancos Turso (opcionais em DRY-RUN quando não quiser checar fontes existentes). */
+  dbClients?: Partial<FourDbClients>;
+}
+
+function emptyCounts(): KitsuImportTableCounts {
+  return {
+    hikariCatalog: {
+      catalog_anime: 0,
+      anime_alias: 0,
+      catalog_anime_id_alias: 0,
+    },
+    hikariEntities: {
+      catalog_character: 0,
+      catalog_studio: 0,
+      catalog_company: 0,
+      catalog_person: 0,
+      anime_character: 0,
+      character_voice_actor: 0,
+      anime_studio: 0,
+      anime_company: 0,
+      anime_staff: 0,
+    },
+    hikariEpisodes: {
+      catalog_season: 0,
+      catalog_episode: 0,
+      episode_sources_preserved: 0,
+    },
+    hikariPublicRead: {
+      public_anime_projection: 0,
+      public_episode_projection: 0,
+      public_anime_alias_projection: 0,
+    },
+  };
+}
+
+function emptyCoverage(): KitsuImportCoverageReport {
+  return {
+    animesTotal: 0,
+    animesWithMalId: 0,
+    animesWithAnilistId: 0,
+    animesWithCover: 0,
+    animesWithBanner: 0,
+    animesWithSynopsis: 0,
+    animesWithSeasonAndYear: 0,
+    animesWithCharacters: 0,
+    animesWithVoiceActors: 0,
+    animesWithStaff: 0,
+    animesWithStudios: 0,
+    animesWithCompanies: 0,
+    animesWithEpisodes: 0,
+    externalImageUrlsObserved: 0,
+    missingEpisodeAirdates: 0,
+    missingEpisodeSynopses: 0,
+    unmappedProductionRoles: {},
+    unavailableFromKitsu: [...KITSU_UNAVAILABLE_FIELDS],
+    unreconstructableRelations: [...KITSU_UNRECONSTRUCTABLE_RELATIONS],
+  };
+}
+
+function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InStatement[] {
+  const a = bundle.anime;
+  const statements: InStatement[] = [
+    {
+      sql: `INSERT INTO "catalog_anime" (
+        "id", "title", "anilistId", "malId", "kitsuId",
+        "titleRomaji", "titleEnglish", "titleNative",
+        "cover", "banner", "synopsis",
+        "format", "status", "episodesCount", "year", "season",
+        "genres", "trailerId", "title_norm", "search_blob",
+        "hidden", "score", "popularity", "trending",
+        "country_of_origin", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("id") DO UPDATE SET
+        "title" = excluded."title",
+        "anilistId" = COALESCE(excluded."anilistId", "catalog_anime"."anilistId"),
+        "malId" = COALESCE(excluded."malId", "catalog_anime"."malId"),
+        "kitsuId" = excluded."kitsuId",
+        "titleRomaji" = excluded."titleRomaji",
+        "titleEnglish" = excluded."titleEnglish",
+        "titleNative" = excluded."titleNative",
+        "cover" = excluded."cover",
+        "banner" = excluded."banner",
+        "synopsis" = excluded."synopsis",
+        "format" = excluded."format",
+        "status" = excluded."status",
+        "episodesCount" = excluded."episodesCount",
+        "year" = excluded."year",
+        "season" = excluded."season",
+        "genres" = excluded."genres",
+        "trailerId" = excluded."trailerId",
+        "title_norm" = excluded."title_norm",
+        "search_blob" = excluded."search_blob",
+        "hidden" = excluded."hidden",
+        "score" = excluded."score",
+        "popularity" = excluded."popularity",
+        "updatedAt" = excluded."updatedAt"`,
+      args: [
+        a.id,
+        a.title,
+        a.anilistId,
+        a.malId,
+        a.kitsuId,
+        a.titleRomaji,
+        a.titleEnglish,
+        a.titleNative,
+        a.cover,
+        a.banner,
+        a.synopsis,
+        a.format,
+        a.status,
+        a.episodesCount,
+        a.year,
+        a.season,
+        JSON.stringify(a.genres),
+        a.trailerId,
+        a.title_norm,
+        a.search_blob,
+        a.hidden,
+        a.score,
+        a.popularity,
+        a.trending,
+        a.country_of_origin,
+        nowIso,
+        nowIso,
+      ],
+    },
+  ];
+
+  for (const alias of bundle.aliases) {
+    statements.push({
+      sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
+        VALUES (?, ?, ?)
+        ON CONFLICT("anime_id", "alias_norm") DO UPDATE SET
+          "alias" = excluded."alias"`,
+      args: [alias.anime_id, alias.alias, alias.alias_norm],
+    });
+  }
+
+  for (const idAlias of bundle.idAliases) {
+    statements.push({
+      sql: `INSERT INTO "catalog_anime_id_alias" (
+        "old_id", "current_id", "anilist_id", "mal_id", "kitsu_id",
+        "title_norm", "format", "year", "is_dubbed", "created_at", "updated_at"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("old_id") DO UPDATE SET
+        "current_id" = excluded."current_id",
+        "anilist_id" = COALESCE(excluded."anilist_id", "catalog_anime_id_alias"."anilist_id"),
+        "mal_id" = COALESCE(excluded."mal_id", "catalog_anime_id_alias"."mal_id"),
+        "kitsu_id" = excluded."kitsu_id",
+        "title_norm" = excluded."title_norm",
+        "format" = excluded."format",
+        "year" = excluded."year",
+        "updated_at" = excluded."updated_at"`,
+      args: [
+        idAlias.old_id,
+        idAlias.current_id,
+        idAlias.anilist_id,
+        idAlias.mal_id,
+        idAlias.kitsu_id,
+        idAlias.title_norm,
+        idAlias.format,
+        idAlias.year,
+        idAlias.is_dubbed,
+        nowIso,
+        nowIso,
+      ],
+    });
+  }
+
+  return statements;
+}
+
+function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InStatement[] {
+  const statements: InStatement[] = [];
+
+  for (const ch of bundle.characters) {
+    statements.push({
+      sql: `INSERT INTO "catalog_character" (
+        "id", "name", "nativeName", "imageUrl", "description", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("id") DO UPDATE SET
+        "name" = excluded."name",
+        "nativeName" = COALESCE(excluded."nativeName", "catalog_character"."nativeName"),
+        "imageUrl" = COALESCE(excluded."imageUrl", "catalog_character"."imageUrl"),
+        "description" = COALESCE(excluded."description", "catalog_character"."description"),
+        "updatedAt" = excluded."updatedAt"`,
+      args: [ch.id, ch.name, ch.nativeName, ch.imageUrl, ch.description, nowIso, nowIso],
+    });
+  }
+
+  for (const p of bundle.people) {
+    statements.push({
+      sql: `INSERT INTO "catalog_person" (
+        "id", "name", "nativeName", "imageUrl", "biography", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("id") DO UPDATE SET
+        "name" = excluded."name",
+        "nativeName" = COALESCE(excluded."nativeName", "catalog_person"."nativeName"),
+        "imageUrl" = COALESCE(excluded."imageUrl", "catalog_person"."imageUrl"),
+        "biography" = COALESCE(excluded."biography", "catalog_person"."biography"),
+        "updatedAt" = excluded."updatedAt"`,
+      args: [p.id, p.name, p.nativeName, p.imageUrl, p.biography, nowIso, nowIso],
+    });
+  }
+
+  for (const st of bundle.studios) {
+    // UNIQUE("name") can collide across Kitsu producer IDs sharing the exact same name;
+    // update by conflict safely without losing links.
+    statements.push({
+      sql: `INSERT INTO "catalog_studio" (
+        "id", "name", "logoUrl", "establishedYear", "description", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("name") DO UPDATE SET
+        "logoUrl" = COALESCE("catalog_studio"."logoUrl", excluded."logoUrl"),
+        "establishedYear" = COALESCE("catalog_studio"."establishedYear", excluded."establishedYear"),
+        "description" = COALESCE("catalog_studio"."description", excluded."description"),
+        "updatedAt" = excluded."updatedAt"`,
+      args: [st.id, st.name, st.logoUrl, st.establishedYear, st.description, nowIso, nowIso],
+    });
+  }
+
+  for (const comp of bundle.companies) {
+    statements.push({
+      sql: `INSERT INTO "catalog_company" (
+        "id", "name", "logoUrl", "website", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT("name") DO UPDATE SET
+        "logoUrl" = COALESCE("catalog_company"."logoUrl", excluded."logoUrl"),
+        "website" = COALESCE("catalog_company"."website", excluded."website"),
+        "updatedAt" = excluded."updatedAt"`,
+      args: [comp.id, comp.name, comp.logoUrl, comp.website, nowIso, nowIso],
+    });
+  }
+
+  const charIds = new Set(bundle.characters.map((c) => c.id));
+  const personIds = new Set(bundle.people.map((p) => p.id));
+  const studioById = new Map(bundle.studios.map((s) => [s.id, s]));
+  const companyById = new Map(bundle.companies.map((c) => [c.id, c]));
+
+  for (const rel of bundle.animeCharacters) {
+    if (!charIds.has(rel.characterId)) continue;
+    statements.push({
+      sql: `INSERT INTO "anime_character" ("animeId", "characterId", "role", "createdAt")
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT("animeId", "characterId") DO UPDATE SET
+          "role" = excluded."role"`,
+      args: [rel.animeId, rel.characterId, rel.role, nowIso],
+    });
+  }
+
+  for (const va of bundle.voiceActors) {
+    if (!charIds.has(va.characterId) || !personIds.has(va.personId)) continue;
+    statements.push({
+      sql: `INSERT INTO "character_voice_actor" (
+        "animeId", "characterId", "personId", "language", "createdAt"
+      ) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT("animeId", "characterId", "personId", "language") DO NOTHING`,
+      args: [va.animeId, va.characterId, va.personId, va.language, nowIso],
+    });
+  }
+
+  for (const rel of bundle.animeStudios) {
+    const studio = studioById.get(rel.studioId);
+    if (!studio) continue;
+    statements.push({
+      sql: `INSERT INTO "anime_studio" ("animeId", "studioId", "isMain", "createdAt")
+        SELECT ?, s."id", ?, ?
+        FROM "catalog_studio" s
+        WHERE s."name" = ?
+        ON CONFLICT("animeId", "studioId") DO UPDATE SET
+          "isMain" = excluded."isMain"`,
+      args: [rel.animeId, rel.isMain, nowIso, studio.name],
+    });
+  }
+
+  for (const rel of bundle.animeCompanies) {
+    const company = companyById.get(rel.companyId);
+    if (!company) continue;
+    statements.push({
+      sql: `INSERT INTO "anime_company" ("animeId", "companyId", "role", "createdAt")
+        SELECT ?, c."id", ?, ?
+        FROM "catalog_company" c
+        WHERE c."name" = ?
+        ON CONFLICT("animeId", "companyId", "role") DO NOTHING`,
+      args: [rel.animeId, rel.role, nowIso, company.name],
+    });
+  }
+
+  for (const st of bundle.staff) {
+    if (!personIds.has(st.personId)) continue;
+    statements.push({
+      sql: `INSERT INTO "anime_staff" ("animeId", "personId", "role", "createdAt")
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT("animeId", "personId", "role") DO NOTHING`,
+      args: [st.animeId, st.personId, st.role, nowIso],
+    });
+  }
+
+  return statements;
+}
+
+function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InStatement[] {
+  const statements: InStatement[] = [];
+
+  for (const season of bundle.seasons) {
+    statements.push({
+      sql: `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT("animeId", "number") DO UPDATE SET
+          "title" = COALESCE("catalog_season"."title", excluded."title"),
+          "position" = excluded."position"`,
+      args: [season.animeId, season.number, season.title, season.position, nowIso],
+    });
+  }
+
+  // NEVER writes fake videoUrl* or overwrites existing playable URLs / audio / badges / openings!
+  for (const ep of bundle.episodes) {
+    statements.push({
+      sql: `INSERT INTO "catalog_episode" (
+        "id", "animeId", "seasonNumber", "number",
+        "title", "duration", "synopsis",
+        "published", "publishedAt", "createdAt", "updatedAt"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT("animeId", "seasonNumber", "number") DO UPDATE SET
+        "title" = COALESCE(excluded."title", "catalog_episode"."title"),
+        "duration" = COALESCE(excluded."duration", "catalog_episode"."duration"),
+        "synopsis" = COALESCE(excluded."synopsis", "catalog_episode"."synopsis"),
+        "publishedAt" = COALESCE("catalog_episode"."publishedAt", excluded."publishedAt"),
+        "updatedAt" = excluded."updatedAt"`,
+      args: [
+        ep.id,
+        ep.animeId,
+        ep.seasonNumber,
+        ep.number,
+        ep.title,
+        ep.duration,
+        ep.synopsis,
+        ep.published,
+        ep.publishedAt,
+        nowIso,
+        nowIso,
+      ],
+    });
+  }
+
+  return statements;
+}
+
+async function runStatementsChunked(
+  client: Client,
+  statements: InStatement[],
+  batchSize: number,
+  dryRun: boolean,
+): Promise<number> {
+  if (statements.length === 0) return 0;
+  for (const stmt of statements) {
+    const sql = typeof stmt === "string" ? stmt : stmt.sql;
+    assertMutationAllowed(dryRun, sql);
+  }
+  if (dryRun) return 0;
+
+  let executed = 0;
+  for (let i = 0; i < statements.length; i += batchSize) {
+    const chunk = statements.slice(i, i + batchSize);
+    await client.batch(chunk, "write");
+    executed += chunk.length;
+  }
+  return executed;
+}
+
+function accumulateCoverage(
+  coverage: KitsuImportCoverageReport,
+  bundle: MappedAnimeBundle,
+): void {
+  coverage.animesTotal += 1;
+  if (bundle.coverage.hasMalId) coverage.animesWithMalId += 1;
+  if (bundle.coverage.hasAnilistId) coverage.animesWithAnilistId += 1;
+  if (bundle.coverage.hasCover) coverage.animesWithCover += 1;
+  if (bundle.coverage.hasBanner) coverage.animesWithBanner += 1;
+  if (bundle.coverage.hasSynopsis) coverage.animesWithSynopsis += 1;
+  if (bundle.coverage.hasSeasonAndYear) coverage.animesWithSeasonAndYear += 1;
+  if (bundle.animeCharacters.length > 0) coverage.animesWithCharacters += 1;
+  if (bundle.voiceActors.length > 0) coverage.animesWithVoiceActors += 1;
+  if (bundle.staff.length > 0) coverage.animesWithStaff += 1;
+  if (bundle.animeStudios.length > 0) coverage.animesWithStudios += 1;
+  if (bundle.animeCompanies.length > 0) coverage.animesWithCompanies += 1;
+  if (bundle.episodes.length > 0) coverage.animesWithEpisodes += 1;
+  coverage.externalImageUrlsObserved += bundle.coverage.externalImageUrls;
+  coverage.missingEpisodeAirdates += bundle.coverage.missingEpisodeAirdates;
+  coverage.missingEpisodeSynopses += bundle.coverage.missingEpisodeSynopses;
+
+  for (const role of bundle.coverage.unmappedProductionRoles) {
+    coverage.unmappedProductionRoles[role] =
+      (coverage.unmappedProductionRoles[role] ?? 0) + 1;
+  }
+}
+
+export async function runKitsuFourDbImport(
+  options: KitsuFourDbImportOptions = {},
+): Promise<KitsuImportReport> {
+  const dryRun = options.dryRun !== false;
+  const confirm = options.confirm === true;
+  if (!dryRun && !confirm) {
+    throw new Error(
+      "Importação real bloqueada: exige dryRun=false e confirm=true. O modo padrão é DRY-RUN.",
+    );
+  }
+
+  const clients = options.dbClients ?? {};
+  if (!dryRun) {
+    if (!clients.catalog) {
+      throw new Error("Execução real exige cliente configurado para hikari-catalog.");
+    }
+    if (!options.skipEntities && !clients.entities) {
+      throw new Error("Execução real exige cliente configurado para hikari-entities.");
+    }
+    if (!options.skipEpisodes && !clients.episodes) {
+      throw new Error("Execução real exige cliente configurado para hikari-episodes.");
+    }
+    if (options.rebuildPublicRead && !clients.publicRead) {
+      throw new Error("Execução real com rebuildPublicRead exige cliente para hikari-public-read.");
+    }
+  }
+
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const batchSize = Math.max(1, Math.min(200, options.batchSize ?? 50));
+  const kitsu = options.kitsuClient ?? new KitsuApiClient();
+  const log = options.onLog ?? (() => {});
+
+  const counts = emptyCounts();
+  const coverage = emptyCoverage();
+  const anomalies: string[] = [];
+  const failedAnimes: Array<{ kitsuId: number; error: string }> = [];
+  const seenCharIds = new Set<string>();
+  const seenPersonIds = new Set<string>();
+  const seenStudioNames = new Set<string>();
+  const seenCompanyNames = new Set<string>();
+
+  const checkpoint: KitsuImportCheckpoint = options.initialCheckpoint
+    ? {
+        ...options.initialCheckpoint,
+        processedAnimeIds: [...options.initialCheckpoint.processedAnimeIds],
+      }
+    : {
+        version: 1,
+        startedAt,
+        updatedAt: startedAt,
+        nextPageUrl: options.startPageUrl ?? null,
+        pagesCompleted: 0,
+        processedAnimeIds: [],
+        completed: false,
+      };
+  const processedSet = new Set(checkpoint.processedAnimeIds);
+
+  let pagesFetched = 0;
+  let animesProcessed = 0;
+  let animesSkippedFromCheckpoint = 0;
+  let mutationsAttempted = 0;
+  let mutationsExecuted = 0;
+
+  async function processSingleAnime(
+    item: Awaited<ReturnType<KitsuApiClient["fetchAnimeById"]>>["item"],
+    included: Awaited<ReturnType<KitsuApiClient["fetchAnimeById"]>>["included"],
+  ): Promise<void> {
+    if (!item?.id) return;
+    const kitsuId = Number(item.id);
+    if (!Number.isSafeInteger(kitsuId) || kitsuId <= 0) {
+      anomalies.push(`Anime com ID Kitsu inválido ignorado: ${String(item.id)}`);
+      return;
+    }
+
+    const canonicalId = `kitsu-${kitsuId}`;
+    if (processedSet.has(canonicalId)) {
+      animesSkippedFromCheckpoint += 1;
+      return;
+    }
+
+    try {
+      const [charsRes, staffRes, prodRes, epsRes] = await Promise.all([
+        options.skipEntities
+          ? Promise.resolve(null)
+          : kitsu.fetchAnimeCharacters(kitsuId),
+        options.skipEntities
+          ? Promise.resolve(null)
+          : kitsu.fetchAnimeStaff(kitsuId),
+        options.skipEntities
+          ? Promise.resolve(null)
+          : kitsu.fetchAnimeProductions(kitsuId),
+        options.skipEpisodes
+          ? Promise.resolve(null)
+          : kitsu.fetchAnimeEpisodes(kitsuId),
+      ]);
+
+      if (charsRes?.truncated) {
+        anomalies.push(`Anime ${canonicalId}: paginação de personagens truncada no limite.`);
+      }
+      if (staffRes?.truncated) {
+        anomalies.push(`Anime ${canonicalId}: paginação de staff truncada no limite.`);
+      }
+      if (prodRes?.truncated) {
+        anomalies.push(`Anime ${canonicalId}: paginação de produções truncada no limite.`);
+      }
+      if (epsRes?.truncated) {
+        anomalies.push(`Anime ${canonicalId}: paginação de episódios truncada no limite.`);
+      }
+
+      const bundle = mapKitsuAnimeBundle({
+        anime: item,
+        animeIncluded: included,
+        charactersData: charsRes?.data ?? [],
+        charactersIncluded: charsRes?.included ?? [],
+        staffData: staffRes?.data ?? [],
+        staffIncluded: staffRes?.included ?? [],
+        productionsData: prodRes?.data ?? [],
+        productionsIncluded: prodRes?.included ?? [],
+        episodesData: epsRes?.episodes ?? [],
+      });
+
+      const nowIso = new Date().toISOString();
+      const catalogStmts = buildCatalogStatements(bundle, nowIso);
+      const entityStmts = options.skipEntities ? [] : buildEntityStatements(bundle, nowIso);
+      const episodeStmts = options.skipEpisodes ? [] : buildEpisodeStatements(bundle, nowIso);
+
+      mutationsAttempted += catalogStmts.length + entityStmts.length + episodeStmts.length;
+
+      if (!dryRun) {
+        mutationsExecuted += await runStatementsChunked(
+          clients.catalog!,
+          catalogStmts,
+          batchSize,
+          false,
+        );
+        if (!options.skipEntities && entityStmts.length > 0) {
+          mutationsExecuted += await runStatementsChunked(
+            clients.entities!,
+            entityStmts,
+            batchSize,
+            false,
+          );
+        }
+        if (!options.skipEpisodes && episodeStmts.length > 0) {
+          mutationsExecuted += await runStatementsChunked(
+            clients.episodes!,
+            episodeStmts,
+            batchSize,
+            false,
+          );
+        }
+      }
+
+      // Accumulate dry-run / executed table estimates
+      counts.hikariCatalog.catalog_anime += 1;
+      counts.hikariCatalog.anime_alias += bundle.aliases.length;
+      counts.hikariCatalog.catalog_anime_id_alias += bundle.idAliases.length;
+
+      for (const c of bundle.characters) seenCharIds.add(c.id);
+      for (const p of bundle.people) seenPersonIds.add(p.id);
+      for (const s of bundle.studios) seenStudioNames.add(s.name.toLowerCase());
+      for (const c of bundle.companies) seenCompanyNames.add(c.name.toLowerCase());
+      counts.hikariEntities.catalog_character = seenCharIds.size;
+      counts.hikariEntities.catalog_person = seenPersonIds.size;
+      counts.hikariEntities.catalog_studio = seenStudioNames.size;
+      counts.hikariEntities.catalog_company = seenCompanyNames.size;
+      counts.hikariEntities.anime_character += bundle.animeCharacters.length;
+      counts.hikariEntities.character_voice_actor += bundle.voiceActors.length;
+      counts.hikariEntities.anime_studio += bundle.animeStudios.length;
+      counts.hikariEntities.anime_company += bundle.animeCompanies.length;
+      counts.hikariEntities.anime_staff += bundle.staff.length;
+
+      counts.hikariEpisodes.catalog_season += bundle.seasons.length;
+      counts.hikariEpisodes.catalog_episode += bundle.episodes.length;
+
+      counts.hikariPublicRead.public_anime_projection += 1;
+      counts.hikariPublicRead.public_episode_projection += bundle.episodes.length;
+      counts.hikariPublicRead.public_anime_alias_projection += bundle.idAliases.length;
+
+      accumulateCoverage(coverage, bundle);
+      for (const w of bundle.warnings) {
+        anomalies.push(`${canonicalId}: ${w}`);
+      }
+
+      processedSet.add(canonicalId);
+      checkpoint.processedAnimeIds.push(canonicalId);
+      animesProcessed += 1;
+      log(
+        `[kitsu-import:${dryRun ? "DRY_RUN" : "EXECUTE"}] ${canonicalId} (${bundle.anime.title}) chars=${bundle.animeCharacters.length} va=${bundle.voiceActors.length} staff=${bundle.staff.length} studios=${bundle.animeStudios.length} companies=${bundle.animeCompanies.length} eps=${bundle.episodes.length}`,
+      );
+    } catch (error) {
+      const msg = sanitizeKitsuErrorMessage(error);
+      failedAnimes.push({ kitsuId, error: msg });
+      anomalies.push(`Falha ao importar kitsu-${kitsuId}: ${msg}`);
+    }
+  }
+
+  // Count existing Hikari playback sources (read-only) so report proves preservation
+  if (clients.episodes) {
+    try {
+      const res = await clients.episodes.execute(
+        'SELECT COUNT(*) AS cnt FROM "episode_sources"',
+      );
+      counts.hikariEpisodes.episode_sources_preserved = Number(
+        (res.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0,
+      );
+    } catch {
+      // Ignore if episode_sources table not yet present in dry-run check
+    }
+  }
+
+  if (options.animeIds && options.animeIds.length > 0) {
+    for (const id of options.animeIds) {
+      if (!Number.isSafeInteger(id) || id <= 0) continue;
+      const { item, included } = await kitsu.fetchAnimeById(id);
+      if (!item) {
+        anomalies.push(`Anime kitsu-${id} não encontrado no Kitsu.`);
+        continue;
+      }
+      await processSingleAnime(item, included);
+    }
+    checkpoint.nextPageUrl = null;
+    checkpoint.completed = true;
+    checkpoint.updatedAt = new Date().toISOString();
+    await options.onCheckpoint?.(checkpoint);
+  } else {
+    const maxPages = Math.max(1, options.maxPages ?? 500);
+    let nextUrl: string | undefined = checkpoint.nextPageUrl ?? undefined;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const pageRes = await kitsu.fetchAnimePage(nextUrl);
+      pagesFetched += 1;
+
+      for (const item of pageRes.items) {
+        await processSingleAnime(item, pageRes.included);
+      }
+
+      checkpoint.pagesCompleted += 1;
+      checkpoint.nextPageUrl = pageRes.nextUrl;
+      checkpoint.completed = !pageRes.nextUrl;
+      checkpoint.updatedAt = new Date().toISOString();
+      await options.onCheckpoint?.(checkpoint);
+
+      if (!pageRes.nextUrl) break;
+      nextUrl = pageRes.nextUrl;
+    }
+  }
+
+  let publicReadPlanned: KitsuImportReport["publicReadPlanned"] = null;
+  let publicReadReconciled = false;
+
+  if (options.rebuildPublicRead && clients.catalog && clients.episodes && clients.publicRead) {
+    if (dryRun) {
+      const plan = await planPublicReadReconcile({
+        catalogClientOverride: clients.catalog,
+        episodesClientOverride: clients.episodes,
+        publicReadClientOverride: clients.publicRead,
+        bypassReadinessCache: true,
+      });
+      publicReadPlanned = {
+        animeInserts: plan.animeInserts,
+        animeUpdates: plan.animeUpdates,
+        animeDeletes: plan.animeDeletes,
+        episodeInserts: plan.episodeInserts,
+        episodeUpdates: plan.episodeUpdates,
+        episodeDeletes: plan.episodeDeletes,
+        aliasInserts: plan.aliasInserts,
+        aliasUpdates: plan.aliasUpdates,
+        aliasDeletes: plan.aliasDeletes,
+      };
+    } else {
+      await reconcilePublicReadProjections({
+        catalogClientOverride: clients.catalog,
+        episodesClientOverride: clients.episodes,
+        publicReadClientOverride: clients.publicRead,
+        bypassReadinessCache: true,
+      });
+      publicReadReconciled = true;
+    }
+  }
+
+  const finishedAtMs = Date.now();
+  return {
+    mode: dryRun ? "DRY_RUN" : "EXECUTE",
+    startedAt,
+    finishedAt: new Date(finishedAtMs).toISOString(),
+    durationMs: finishedAtMs - startedAtMs,
+    source: "https://kitsu.io/api/edge",
+    pagesFetched,
+    animesProcessed,
+    animesSkippedFromCheckpoint,
+    failedAnimes,
+    mutationsAttempted,
+    mutationsExecuted,
+    counts,
+    coverage,
+    anomalies,
+    checkpointPath: options.checkpointPath ?? null,
+    completed: checkpoint.completed,
+    publicReadPlanned,
+    publicReadReconciled,
+  };
+}

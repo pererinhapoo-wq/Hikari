@@ -1873,3 +1873,39 @@ export async function verifyPublicReadProjectionConsistency(
     staleAliasOldIds,
   };
 }
+
+/**
+ * Prévia estritamente somente leitura da reconciliação de "hikari-public-read"
+ * a partir de "hikari-catalog" + "hikari-episodes" (zero Neon, zero HIKARI ADMIN, zero escrita).
+ */
+export async function planPublicReadReconcile(
+  options?: TursoPublicReadSyncOptions,
+): Promise<{
+  mode: "DRY_RUN";
+  animeInserts: number;
+  animeUpdates: number;
+  animeDeletes: number;
+  episodeInserts: number;
+  episodeUpdates: number;
+  episodeDeletes: number;
+  aliasInserts: number;
+  aliasUpdates: number;
+  aliasDeletes: number;
+  consistency: PublicReadConsistencyReport;
+}> {
+  const consistency = await verifyPublicReadProjectionConsistency(options);
+  return {
+    mode: "DRY_RUN",
+    animeInserts: consistency.missingAnimeIds.length,
+    animeUpdates: consistency.staleAnimeIds.length,
+    animeDeletes: consistency.orphanAnimeIds.length,
+    episodeInserts: consistency.missingEpisodeIds.length,
+    episodeUpdates: consistency.staleEpisodeIds.length,
+    episodeDeletes: consistency.orphanEpisodeIds.length,
+    aliasInserts: consistency.missingAliasOldIds.length,
+    aliasUpdates: consistency.staleAliasOldIds.length,
+    aliasDeletes: consistency.orphanAliasOldIds.length,
+    consistency,
+  };
+}
+
