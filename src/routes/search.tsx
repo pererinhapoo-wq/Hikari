@@ -50,6 +50,7 @@ import {
 } from "@/lib/labels";
 
 import { overlayList } from "@/lib/overlay";
+import { normalizeSearchResult } from "@/lib/search-result-normalization";
 import {
   mergeLocalAndRemoteSearchResults,
   searchScore,
@@ -177,14 +178,18 @@ export const Route =
 
       let result = getCachedAnimeSearch(searchParams);
       if (!result) {
-        result = await runWithAdaptiveChallenge(() =>
+        const fetched = await runWithAdaptiveChallenge(() =>
           searchCatalog({
             data: searchParams,
           }),
         );
-        if (result && Array.isArray(result.items)) {
+        result = normalizeSearchResult(fetched, page);
+        const fetchedItems = (fetched as unknown as { items?: unknown } | null)?.items;
+        if (Array.isArray(fetchedItems)) {
           setCachedAnimeSearch(searchParams, result);
         }
+      } else {
+        result = normalizeSearchResult(result, page);
       }
 
       return {
