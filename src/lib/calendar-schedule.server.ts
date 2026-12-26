@@ -1,9 +1,11 @@
 import { RequestScopedPromiseCache } from "@/lib/request-scoped-promise-cache.server";
 import { LegacyCoreDisabledError, type Sql } from "@/lib/db";
 import { getCore2Sql, isCore2Configured } from "@/lib/core2-db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import {
   type LoadTursoAnimeMetadataFn,
   type TursoAnimeCalendarMetadata,
+  loadCalendarAnimeMetadataFromHikariAdmin,
   loadCalendarAnimeMetadataFromTurso,
   queryDecoupledCalendarEntriesFromCore2,
   resolveMetadataForEntry,
@@ -588,7 +590,7 @@ async function resolveSafeScheduleVisibilityContext(
   redisOverride?: RedisEvalClient | null,
 ): Promise<VisibilityIndexContext> {
   try {
-    return await getServerPublicVisibilityContext(undefined, { redisOverride, sourceOverride: "turso", allowNeonFallback: false });
+    return await getServerPublicVisibilityContext(await getHikariAdminSql(), { redisOverride });
   } catch {
     return EMPTY_PUBLIC_VISIBILITY_CONTEXT;
   }
@@ -879,6 +881,7 @@ export async function getTodayScheduleFromDbAndRedis(deps?: {
         endTimestamp,
         timezone: CALENDAR_TIMEZONE,
         weekdayFilter: todayWeekday,
+        loadMetadata: loadCalendarAnimeMetadataFromHikariAdmin,
       });
       combinedRows = decoupled.map((item) => ({
         entryType: item.entryType,
@@ -1317,6 +1320,7 @@ export async function getWeeklyScheduleFromDbAndRedis(
         startTimestamp,
         endTimestamp,
         timezone: CALENDAR_TIMEZONE,
+        loadMetadata: loadCalendarAnimeMetadataFromHikariAdmin,
       });
       combinedRows = decoupled.map((item) => ({
         entryType: item.entryType,
