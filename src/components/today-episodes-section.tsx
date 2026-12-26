@@ -59,7 +59,7 @@ export const TodayEpisodesSection = memo(
     setActiveDayKey(todayKey);
   }, [initialItems]);
 
-  // Atualiza somente ao virar o dia em America/Sao_Paulo (lendo PostgreSQL + Redis, sem AniList)
+  // Atualiza somente ao virar o dia em America/Sao_Paulo, consultando a programação diretamente no Kitsu.
   const syncTodayFromServer = useCallback(async (force = false) => {
     if (syncInFlightRef.current) return;
 
