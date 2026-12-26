@@ -235,13 +235,13 @@ async function fetchPublicJson(url: string): Promise<any> {
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(12000),
   });
-  if (!response.ok) throw new Error(\`HTTP \${response.status} em \${new URL(url).pathname}\`);
+  if (!response.ok) throw new Error(`HTTP ${response.status} em ${new URL(url).pathname}`);
   return response.json();
 }
 
 async function resolveTenraiPersonId(name: string): Promise<number | null> {
   const params = new URLSearchParams({ q: name });
-  const json = await fetchPublicJson(\`\${TENRAI_API}/people?\${params}\`);
+  const json = await fetchPublicJson(`${TENRAI_API}/people?${params}`);
   const rows = Array.isArray(json?.data) ? json.data : [];
   const exact = rows.find((row: any) =>
     normalizeEntityName(String(row?.name ?? "")) === normalizeEntityName(name),
@@ -256,7 +256,7 @@ async function mapMalAnimeToKitsu(malId: number): Promise<StudioWorkAnime | null
     "filter[externalId]": String(malId),
     include: "item",
   });
-  const json = await fetchPublicJson(\`\${KITSU_API}/mappings?\${params}\`);
+  const json = await fetchPublicJson(`${KITSU_API}/mappings?${params}`);
   const mapping = Array.isArray(json?.data) ? json.data.find((row: any) =>
     row?.attributes?.externalSite === "myanimelist/anime" &&
     String(row?.attributes?.externalId) === String(malId) &&
@@ -319,7 +319,7 @@ export async function getPersonWorks(
 ): Promise<EntityWorksData> {
   const cleanName = personName.trim();
   const numericId = Number(personId);
-  const cacheKey = \`kitsu-person:\${prefer}:\${Number.isSafeInteger(numericId) && numericId > 0 ? numericId : normalizeEntityName(cleanName)}\`;
+  const cacheKey = `kitsu-person:${prefer}:${Number.isSafeInteger(numericId) && numericId > 0 ? numericId : normalizeEntityName(cleanName)}`;
   const cached = personWorksCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < PERSON_WORKS_TTL) return cached.data;
   const pending = personWorksInFlight.get(cacheKey);
@@ -343,7 +343,7 @@ export async function getPersonWorks(
 
       const endpoint = prefer === "dublador" ? "voices" : "anime";
       const params = new URLSearchParams({ sfw: "true" });
-      const json = await fetchPublicJson(\`\${TENRAI_API}/people/\${malPersonId}/\${endpoint}?\${params}\`);
+      const json = await fetchPublicJson(`${TENRAI_API}/people/${malPersonId}/${endpoint}?${params}`);
       const rows = Array.isArray(json?.data) ? json.data : [];
       const mapped = await mapMalAnimeList(rows, (row: any) => row?.anime?.mal_id);
 
@@ -355,7 +355,7 @@ export async function getPersonWorks(
           const anime = mapped.get(malAnimeId);
           if (!anime) continue;
           dubladorWorks.push({
-            id: \`\${anime.id}-\${row?.character?.mal_id ?? index}\`,
+            id: `${anime.id}-${row?.character?.mal_id ?? index}`,
             anime: {
               id: anime.id,
               title: anime.title,
@@ -384,7 +384,7 @@ export async function getPersonWorks(
         const anime = mapped.get(malAnimeId);
         if (!anime) continue;
         staffWorks.push({
-          id: \`\${anime.id}-\${index}\`,
+          id: `${anime.id}-${index}`,
           roleLabel: String(row?.position || "Equipe técnica"),
           anime: {
             id: anime.id,
