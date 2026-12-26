@@ -84,6 +84,17 @@ function makeValidBackupManifest(): FourDbBackupManifest {
   };
 }
 
+function runKitsuFourDbImportWithVerifiedTestBackup(
+  options: Parameters<typeof runKitsuFourDbImport>[0],
+) {
+  return runKitsuFourDbImport({
+    ...options,
+    backupManifest: makeValidBackupManifest(),
+      backupFilesVerified: true,
+    backupFilesVerified: true,
+  });
+}
+
 async function createHikariCatalogDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await db.execute(`CREATE TABLE "_turso_migrations" (
