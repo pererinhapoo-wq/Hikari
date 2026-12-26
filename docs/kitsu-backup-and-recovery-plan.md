@@ -54,7 +54,7 @@ A reconciliação de `hikari-public-read` usa uma única transação de escrita 
 Exemplo de chamada (somente depois de gerar e validar os quatro dumps):
 
 ```sh
-npm run kitsu:import -- --execute --confirm --backup-manifest=./backups/manifest.json
+npx tsx scripts/import-kitsu-four-db.ts --execute --confirm --backup-manifest=./backups/manifest.json
 ```
 
 ## 5. Como evitar inconsistência entre os quatro bancos
