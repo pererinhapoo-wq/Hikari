@@ -6,7 +6,7 @@ import { HikariWatchButton } from "@/components/ui/HikariWatchButton";
 import { displayTitle, type SlimAnime } from "@/lib/types";
 import { genreLabel, scoreLabel, seasonLabel, statusLabel } from "@/lib/labels";
 import { getAnimeLogo } from "@/lib/anime-logos";
-import { anilistImage, withCatalogImageVersion } from "@/lib/image-utils";
+import { optimizeHeroImageUrl, withCatalogImageVersion } from "@/lib/image-utils";
 import { useSynchronizedImageRef } from "@/lib/presentation-sync";
 import { triggerMonetagSmartLinkOnNavigationClick } from "@/lib/monetag-smartlink";
 import {
@@ -489,10 +489,10 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
     anime.catalogUpdatedAt,
   );
 
-  const mobileSrc480 = anilistImage(rawMobileBackdrop, 480);
-  const mobileSrc768 = anilistImage(rawMobileBackdrop, 768);
-  const desktopSrc1200 = anilistImage(rawDesktopBackdrop, 1200);
-  const desktopSrc1600 = anilistImage(rawDesktopBackdrop, 1600);
+  const mobileSrc480 = optimizeHeroImageUrl(rawMobileBackdrop, 480);
+  const mobileSrc768 = optimizeHeroImageUrl(rawMobileBackdrop, 768);
+  const desktopSrc1200 = optimizeHeroImageUrl(rawDesktopBackdrop, 1200);
+  const desktopSrc1600 = optimizeHeroImageUrl(rawDesktopBackdrop, 1600);
 
   const mobileSrcSet = rawMobileBackdrop
     ? `${mobileSrc480} 480w, ${mobileSrc768} 768w`
@@ -509,11 +509,11 @@ const HeroSlide = memo(function HeroSlide({ anime, priority = false }: HeroSlide
 
   const fallbackImgSrc = hasDistinctSources
     ? mobileSrc768
-    : anilistImage(rawMobileBackdrop || rawDesktopBackdrop, 1600);
+    : optimizeHeroImageUrl(rawMobileBackdrop || rawDesktopBackdrop, 1600);
   const fallbackImgSrcSet = hasDistinctSources
     ? mobileSrcSet
     : rawMobileBackdrop || rawDesktopBackdrop
-      ? `${anilistImage(rawMobileBackdrop || rawDesktopBackdrop, 480)} 480w, ${anilistImage(rawMobileBackdrop || rawDesktopBackdrop, 768)} 768w, ${anilistImage(rawMobileBackdrop || rawDesktopBackdrop, 1200)} 1200w, ${anilistImage(rawMobileBackdrop || rawDesktopBackdrop, 1600)} 1600w`
+      ? `${optimizeHeroImageUrl(rawMobileBackdrop || rawDesktopBackdrop, 480)} 480w, ${optimizeHeroImageUrl(rawMobileBackdrop || rawDesktopBackdrop, 768)} 768w, ${optimizeHeroImageUrl(rawMobileBackdrop || rawDesktopBackdrop, 1200)} 1200w, ${optimizeHeroImageUrl(rawMobileBackdrop || rawDesktopBackdrop, 1600)} 1600w`
       : undefined;
 
   const heroBackdropRef = useSynchronizedImageRef(
@@ -967,7 +967,7 @@ export function Hero({
         : targetItem.cover || targetItem.banner,
       targetItem.catalogUpdatedAt,
     );
-    const backdropUrl = anilistImage(rawBackdropUrl, isDesktop ? 1600 : 768);
+    const backdropUrl = optimizeHeroImageUrl(rawBackdropUrl, isDesktop ? 1600 : 768);
 
     if (backdropUrl && !preloadedUrlsRef.current.has(backdropUrl)) {
       preloadedUrlsRef.current.add(backdropUrl);

@@ -232,12 +232,6 @@ function CalendarHeader({
         <p className="font-inter text-xs sm:text-sm text-muted">
           Acompanhe a agenda semanal de episódios com destaques da temporada atual.
         </p>
-        <p className="font-inter text-[11px] text-muted">
-          Dados de programação:{" "}
-          <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="text-purple-300 hover:text-purple-200 underline underline-offset-2">
-            Taizen
-          </a>.
-        </p>
       </div>
 
       <div className="flex flex-col sm:flex-row sm:items-center gap-3">
@@ -606,6 +600,12 @@ function CalendarPage() {
           </div>
         </div>
       )}
+      <p className="pt-1 text-right font-inter text-[10px] text-muted/70">
+        Programação fornecida por{" "}
+        <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-purple-300">
+          Taizen
+        </a>.
+      </p>
     </div>
   );
 }
