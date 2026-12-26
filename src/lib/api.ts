@@ -4461,7 +4461,15 @@ async function resolveAnimeCredits(input: {
       if (isKitsuDetail && resolvedKitsuId) {
         mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
 
-        if (characters.length === 0 || staff.length === 0 || studios.length === 0) {
+        const hasVoiceActors = characters.some(
+          (character) => character.voiceActors.length > 0,
+        );
+        if (
+          characters.length === 0 ||
+          staff.length === 0 ||
+          studios.length === 0 ||
+          !hasVoiceActors
+        ) {
           const mapped = await fetchKitsuMappings(resolvedKitsuId);
           resolvedMalId = resolvedMalId ?? mapped.malId;
 
@@ -4480,7 +4488,25 @@ async function resolveAnimeCredits(input: {
               );
               for (const character of jikanPart.characters) {
                 const key = normalizeSearchText(character.name.full);
-                if (key && !characterKeys.has(key)) {
+                const existing = characters.find(
+                  (item) => normalizeSearchText(item.name.full) === key,
+                );
+                if (existing) {
+                  const voiceActorKeys = new Set(
+                    existing.voiceActors.map(
+                      (voiceActor) =>
+                        `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language)}`,
+                    ),
+                  );
+                  for (const voiceActor of character.voiceActors) {
+                    const voiceActorKey =
+                      `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language)}`;
+                    if (!voiceActorKeys.has(voiceActorKey)) {
+                      existing.voiceActors.push(voiceActor);
+                      voiceActorKeys.add(voiceActorKey);
+                    }
+                  }
+                } else if (key && !characterKeys.has(key)) {
                   characters.push(character);
                   characterKeys.add(key);
                 }
