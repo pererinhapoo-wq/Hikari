@@ -106,7 +106,7 @@ async function fetchDate(dateKey: string): Promise<WeeklyScheduleItem[]> {
   const request = (async () => {
     const query = new URLSearchParams({
       "filter[airdate]": dateKey,
-      include: "anime",
+      include: "media",
       "page[limit]": "20",
     });
     const response = await fetch(`${KITSU_API}/episodes?${query.toString()}`, {
