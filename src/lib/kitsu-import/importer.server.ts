@@ -789,7 +789,7 @@ export async function runKitsuFourDbImport(
 
   const partialFlags: string[] = [];
   if (options.skipEntities) partialFlags.push("skipEntities");
-  if (options.skipEpisodes) partialFlags.push("skipEpisodes");
+  // skipEpisodes é um modo completo de catálogo: episódios não fazem parte desta carga.
   if (options.maxPages !== undefined) partialFlags.push(`maxPages=${options.maxPages}`);
   if (options.animeIds !== undefined) partialFlags.push("animeIds");
   const isPartialRun = partialFlags.length > 0;
