@@ -1,8 +1,7 @@
 import type { SlimAnime, TodayEpisodeInfo } from "@/lib/types";
-import { getDayKeySaoPaulo } from "@/lib/calendar-timezone";
+import { getDayKeySaoPaulo, getSaoPauloNoonTimestamp } from "@/lib/calendar-timezone";
 
 const KITSU_API = "https://kitsu.io/api/edge";
-const SAO_PAULO_OFFSET_MS = 3 * 60 * 60 * 1000;
 
 type KitsuEpisode = {
   id: string;
@@ -46,7 +45,7 @@ type KitsuEpisodeResponse = {
 };
 
 function dateAtSaoPauloNoonEpoch(dateKey: string): number {
-  return Math.floor((Date.parse(`${dateKey}T12:00:00-03:00`)) / 1000);
+  return getSaoPauloNoonTimestamp(dateKey);
 }
 
 function shiftDateKey(dateKey: string, amount: number): string {
@@ -126,7 +125,7 @@ async function fetchKitsuEpisodesForDate(dateKey: string): Promise<Array<{ anime
 }
 
 export async function fetchTodayScheduleFromKitsu(): Promise<SlimAnime[]> {
-  const todayKey = getDayKeySaoPaulo(Date.now());
+  const todayKey = getDayKeySaoPaulo(Math.floor(Date.now() / 1000));
   const entries = await fetchKitsuEpisodesForDate(todayKey);
   const byAnime = new Map<string, SlimAnime>();
   for (const { anime, episode } of entries) {
