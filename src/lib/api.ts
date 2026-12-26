@@ -4246,6 +4246,12 @@ export async function fetchCachedAnimeCreditsWithDeps(
     redis?: RedisEvalClient | null;
   },
 ): Promise<AnimeCreditsResult> {
+  // Kitsu detail credits must come only from external APIs. Do not read or
+  // write Redis, CORE, or any catalog persistence for this request.
+  if (input.animeId?.startsWith("kitsu-")) {
+    return upstreamFetcher(() => undefined);
+  }
+
   const cleanTitles = (input.titles ?? [])
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
@@ -4628,6 +4634,13 @@ export const fetchAnimeCredits = createServerFn({
     traceServerFn("fetchAnimeCredits", async () => {
       const credits = await resolveAnimeCredits(data);
       const cleanAnimeId = data.animeId?.trim();
+
+      // Kitsu detail credits are returned directly from Kitsu/Jikan.
+      // Never persist them to Redis or catalog detail caches.
+      if (cleanAnimeId?.startsWith("kitsu-")) {
+        return credits;
+      }
+
       if (
         cleanAnimeId &&
         credits &&
