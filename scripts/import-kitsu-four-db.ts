@@ -101,8 +101,6 @@ async function main(): Promise<void> {
   const reportPath = parseArgValue(args, "--report");
   const playbackBackupPath = parseArgValue(args, "--playback-backup");
   const backupManifestPath = parseArgValue(args, "--backup-manifest");
-  let backupManifest: FourDbBackupManifest | null = null;
-  let backupFilesVerified = false;
 
   if (!dryRun) {
     if (!backupManifestPath) {
@@ -112,7 +110,7 @@ async function main(): Promise<void> {
     if (!existsSync(absoluteManifestPath)) {
       throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
     }
-    backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
+    const backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
     const requiredDbs = ["hikari-catalog", "hikari-entities", "hikari-episodes", "hikari-public-read"];
     const entries = new Map((backupManifest.entries ?? []).map((entry) => [entry.db, entry]));
     const verificationErrors: string[] = [];
@@ -138,7 +136,6 @@ async function main(): Promise<void> {
     if (verificationErrors.length > 0) {
       throw new Error(`Importação bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
     }
-    backupFilesVerified = true;
   }
 
   if (!dryRun && !confirm) {
