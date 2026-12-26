@@ -57,9 +57,9 @@ function shiftDateKey(dateKey: string, amount: number): string {
 function mapKitsuAnime(anime: KitsuAnime): SlimAnime {
   const attr = anime.attributes ?? {};
   const startDate = attr.startDate ? new Date(attr.startDate) : null;
-  const validStartDate = startDate && Number.isFinite(startDate.getTime());
-  const year = validStartDate ? startDate.getUTCFullYear() : null;
-  const month = validStartDate ? startDate.getUTCMonth() : -1;
+  const validStartDate = startDate !== null && Number.isFinite(startDate.getTime());
+  const year = validStartDate ? startDate!.getUTCFullYear() : null;
+  const month = validStartDate ? startDate!.getUTCMonth() : -1;
   const season = month < 0 ? null : month < 3 ? "WINTER" : month < 6 ? "SPRING" : month < 9 ? "SUMMER" : "FALL";
   const romaji = attr.titles?.en_jp || attr.canonicalTitle || "";
   const english = attr.titles?.en || attr.canonicalTitle || romaji;
