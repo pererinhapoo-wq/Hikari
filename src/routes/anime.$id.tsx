@@ -84,7 +84,7 @@ const DeferredAnimeComments = lazy(
 );
 import { SectionReveal } from "@/components/section-reveal";
 import { useScrollLock } from "@/lib/scroll-lock";
-import { anilistImage, getSmallImageFallback } from "@/lib/image-utils";
+import { anilistImage, getSmallImageFallback, stripCatalogImageVersion } from "@/lib/image-utils";
 import { resolveStudioProfileImage } from "@/lib/studio-logos";
 import {
   buildCleanCanonical,
@@ -5984,7 +5984,7 @@ const ElencoCard = memo(function ElencoCard({
       {/* Imagem retangular do personagem (elemento visual principal, nunca circular) */}
       <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
         <HikariImage
-          src={anilistImage(char.image, 160)}
+          src={stripCatalogImageVersion(char.image)}
           width={160}
           height={213}
           loading="lazy"
@@ -6408,7 +6408,7 @@ const DubladorCard = memo(function DubladorCard({
       {/* Imagem retangular do dublador (foto real da pessoa) */}
       <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0d0c16]">
         <HikariImage
-          src={anilistImage(item.vaImage, 160)}
+          src={stripCatalogImageVersion(item.vaImage)}
           width={160}
           height={213}
           loading="lazy"
@@ -6848,7 +6848,7 @@ const StaffCard = memo(function StaffCard({
           </div>
         ) : (
           <HikariImage
-            src={anilistImage(item.image, 160)}
+            src={stripCatalogImageVersion(item.image)}
             width={160}
             height={213}
             loading="lazy"
