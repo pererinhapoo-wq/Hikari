@@ -244,8 +244,6 @@ async function main(): Promise<void> {
       initialCheckpoint,
       checkpointPath,
       playbackSnapshot,
-      backupManifest,
-      backupFilesVerified,
       dbClients: clients,
       onCheckpoint: (cp) => {
         if (!dryRun || args.includes("--save-checkpoint")) {
