@@ -19,6 +19,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/kitsu-import-guardrails.yml"
+      - ".github/workflows/kitsu-four-db-backup.yml"
   workflow_dispatch:
 
 permissions:
