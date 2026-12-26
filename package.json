@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "test:kitsu": "tsx --test src/lib/kitsu-four-db.test.ts src/lib/kitsu-final-audit-blockers.test.ts"
+    "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/kitsu-four-db.test.ts src/lib/kitsu-final-audit-blockers.test.ts src/lib/kitsu-full-replacement.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",

@@ -11,7 +11,11 @@ on:
       - "src/lib/kitsu-final-audit-blockers.test.ts"
       - "scripts/import-kitsu-four-db.ts"
       - "scripts/replace-turso-content.ts"
+      - "scripts/backup-kitsu-four-db.ts"
+      - "src/lib/kitsu-full-replacement.test.ts"
       - "docs/kitsu-backup-and-recovery-plan.md"
+      - "docs/kitsu-four-db-architecture.md"
+      - "tsconfig.kitsu-test.json"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/kitsu-import-guardrails.yml"
@@ -24,9 +28,12 @@ concurrency:
   group: kitsu-import-guardrails-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# IMPORTANTE: Este workflow executa apenas testes de regressão (incluindo
+# backup/restauração lógica em SQLite temporário isolado) e build.
+# Ele NÃO executa backup de produção, NÃO apaga dados e NÃO importa nos 4 bancos Turso.
 jobs:
   guardrails:
-    name: Kitsu regression tests and build
+    name: Kitsu regression tests, isolated backup validation and build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -42,8 +49,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run Kitsu regression suites
+      - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
+
+      - name: Validate backup CLI dry-run (no credentials / no writes)
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --dry-run
 
       - name: Build production app
         run: npm run build

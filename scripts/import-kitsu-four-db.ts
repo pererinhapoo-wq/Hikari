@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
 import {
@@ -8,9 +7,18 @@ import {
   readTursoEpisodesConfig,
   readTursoPublicReadConfig,
 } from "../src/lib/turso-catalog";
+import { verifyManifestAndRestoreEvidenceFiles } from "../src/lib/kitsu-import/backup-restore.server";
 import { runKitsuFourDbImport } from "../src/lib/kitsu-import/importer.server";
+import {
+  KITSU_UNAVAILABLE_FIELDS,
+  KITSU_UNRECONSTRUCTABLE_RELATIONS,
+} from "../src/lib/kitsu-import/mapper";
 import type { PlaybackSnapshot } from "../src/lib/kitsu-import/playback-preservation.server";
-import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "../src/lib/kitsu-import/replace-content.server";
+import {
+  validateFourDbBackupManifest,
+  type FourDbBackupManifest,
+  type FourDbClients,
+} from "../src/lib/kitsu-import/replace-content.server";
 import type { KitsuImportCheckpoint } from "../src/lib/kitsu-import/types";
 
 const ALLOWED_FLAGS = new Set([
@@ -49,14 +57,6 @@ function parseArgValue(args: string[], prefix: string): string | undefined {
     throw new Error(`Parâmetro "${prefix}=" não pode ser vazio.`);
   }
   return val;
-}
-
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) {
-    hash.update(chunk);
-  }
-  return hash.digest("hex");
 }
 
 function toHttpLibsqlUrl(url: string): string {
@@ -105,6 +105,19 @@ async function main(): Promise<void> {
     });
   }
 
+  // Carga definitiva exige o catálogo completo do Kitsu (bloqueia flags parciais em --execute)
+  const partialFlags: string[] = [];
+  if (skipEntities) partialFlags.push("--skip-entities");
+  if (skipEpisodes) partialFlags.push("--skip-episodes");
+  if (maxPages !== undefined) partialFlags.push(`--max-pages=${maxPages}`);
+  if (animeIds !== undefined) partialFlags.push("--anime-ids");
+
+  if (!dryRun && partialFlags.length > 0) {
+    throw new Error(
+      `Importação real bloqueada: a carga definitiva exige o catálogo completo do Kitsu. Flags parciais não são permitidas com --execute: ${partialFlags.join(", ")}.`,
+    );
+  }
+
   const checkpointPath = parseArgValue(args, "--checkpoint") ?? ".kitsu-import-checkpoint.json";
   const reportPath = parseArgValue(args, "--report");
   const playbackBackupPath = parseArgValue(args, "--playback-backup");
@@ -112,57 +125,29 @@ async function main(): Promise<void> {
   let backupManifest: FourDbBackupManifest | null = null;
   let backupFilesVerified = false;
 
-  if (!dryRun) {
-    if (!backupManifestPath) {
-      throw new Error("Importação real bloqueada: informe --backup-manifest=<arquivo> com os quatro backups verificados.");
-    }
-    const absoluteManifestPath = resolve(backupManifestPath);
-    if (!existsSync(absoluteManifestPath)) {
-      throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
-    }
-    backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
-    const manifestValidation = validateFourDbBackupManifest(backupManifest);
-    if (!manifestValidation.valid) {
-      throw new Error(`Manifesto de backup inválido: ${manifestValidation.errors.join("; ")}`);
-    }
-    const requiredDbs = ["hikari-catalog", "hikari-entities", "hikari-episodes", "hikari-public-read"];
-    const entries = new Map((backupManifest.entries ?? []).map((entry) => [entry.db, entry]));
-    const verificationErrors: string[] = [];
-    for (const db of requiredDbs) {
-      const entry = entries.get(db as FourDbBackupManifest["entries"][number]["db"]);
-      if (!entry) {
-        verificationErrors.push(`${db}: entrada ausente no manifesto`);
-        continue;
-      }
-      const backupPath = resolve(dirname(absoluteManifestPath), entry.location);
-      if (!existsSync(backupPath) || !statSync(backupPath).isFile() || statSync(backupPath).size <= 0) {
-        verificationErrors.push(`${db}: arquivo de backup ausente ou vazio (${entry.location})`);
-        continue;
-      }
-      const actualSha256 = await sha256File(backupPath);
-      if (actualSha256.toLowerCase() !== entry.checksum.trim().toLowerCase()) {
-        verificationErrors.push(`${db}: SHA-256 divergente (${entry.location})`);
-      }
-      const evidencePath = resolve(dirname(absoluteManifestPath), entry.restoreEvidenceLocation);
-      if (!existsSync(evidencePath) || !statSync(evidencePath).isFile() || statSync(evidencePath).size <= 0) {
-        verificationErrors.push(`${db}: evidência de restauração ausente ou vazia (${entry.restoreEvidenceLocation})`);
-        continue;
-      }
-      const evidenceSha256 = await sha256File(evidencePath);
-      if (evidenceSha256.toLowerCase() !== entry.restoreEvidenceChecksum.trim().toLowerCase()) {
-        verificationErrors.push(`${db}: SHA-256 divergente na evidência de restauração (${entry.restoreEvidenceLocation})`);
-      }
-    }
-    if (verificationErrors.length > 0) {
-      throw new Error(`Importação bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
-    }
-    backupFilesVerified = true;
-  }
-
   if (!dryRun && !confirm) {
     throw new Error(
       "Importação real bloqueada: use --execute --confirm (o padrão é sempre --dry-run).",
     );
+  }
+
+  if (!dryRun) {
+    if (!backupManifestPath) {
+      throw new Error(
+        "Importação real bloqueada: informe --backup-manifest=<arquivo> com os quatro backups verificados.",
+      );
+    }
+    const { manifest, verification } = await verifyManifestAndRestoreEvidenceFiles(
+      backupManifestPath,
+      validateFourDbBackupManifest,
+    );
+    backupManifest = manifest;
+    if (!verification.valid) {
+      throw new Error(
+        `Importação bloqueada antes de conectar aos bancos: ${verification.errors.join("; ")}`,
+      );
+    }
+    backupFilesVerified = true;
   }
 
   let initialCheckpoint: KitsuImportCheckpoint | null = null;
@@ -172,6 +157,11 @@ async function main(): Promise<void> {
       initialCheckpoint = JSON.parse(
         readFileSync(absCheckpoint, "utf8"),
       ) as KitsuImportCheckpoint;
+      if (!dryRun && initialCheckpoint.partial === true) {
+        throw new Error(
+          "Retomada bloqueada em --execute: o checkpoint fornecido é de uma execução parcial e não pode concluir uma carga definitiva.",
+        );
+      }
       console.log(
         `[kitsu-import] retomando checkpoint (${initialCheckpoint.processedAnimeIds.length} animes já processados).`,
       );
@@ -197,7 +187,7 @@ async function main(): Promise<void> {
 
   if (!dryRun) {
     if (!catalogCfg.configured) throw new Error(`hikari-catalog não configurado (${catalogCfg.reason}).`);
-    if (!skipEntities && !entitiesCfg.configured) {
+    if (!entitiesCfg.configured) {
       throw new Error(`hikari-entities não configurado (${entitiesCfg.reason}).`);
     }
     if (!episodesCfg.configured) {
@@ -282,6 +272,7 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           mode: report.mode,
+          isPartial: report.isPartial,
           pagesFetched: report.pagesFetched,
           animesProcessed: report.animesProcessed,
           animesPending: report.animesPending,
@@ -293,8 +284,17 @@ async function main(): Promise<void> {
           unrecoveredFailures: report.unrecoveredFailures,
           mutationsAttempted: report.mutationsAttempted,
           mutationsExecuted: report.mutationsExecuted,
+          crossDatabaseAtomicity: report.crossDatabaseAtomicity,
+          partialCommitState: report.partialCommitState,
           counts: report.counts,
+          actualDbCounts: report.actualDbCounts,
+          consistencyOk: report.consistencyOk,
+          consistencyIssues: report.consistencyIssues,
           coverage: report.coverage,
+          kitsuLimitations: {
+            unavailableFromKitsu: [...KITSU_UNAVAILABLE_FIELDS],
+            unreconstructableRelations: [...KITSU_UNRECONSTRUCTABLE_RELATIONS],
+          },
           anomaliesCount: report.anomalies.length,
           playbackReassociation: report.playbackReassociation,
           orphanEpisodeSourceIds: report.orphanEpisodeSourceIds,
@@ -310,6 +310,10 @@ async function main(): Promise<void> {
         2,
       ),
     );
+
+    if (!dryRun && (!report.ok || !report.completed)) {
+      process.exitCode = 1;
+    }
   } finally {
     for (const c of opened) {
       try {

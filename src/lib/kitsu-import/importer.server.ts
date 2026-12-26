@@ -15,6 +15,7 @@ import {
   mapKitsuAnimeBundle,
 } from "./mapper";
 import { validateFourDbBackupManifest, type FourDbBackupManifest, type FourDbClients } from "./replace-content.server";
+import { validateFourDbConsistency } from "./consistency.server";
 import {
   findOrphanEpisodeSources,
   reassociatePlaybackSnapshot,
@@ -24,6 +25,7 @@ import type {
   KitsuIncompleteAnimeEntry,
   KitsuImportCheckpoint,
   KitsuImportCoverageReport,
+  KitsuImportPartialCommitState,
   KitsuImportReport,
   KitsuImportTableCounts,
   MappedAnimeBundle,
@@ -70,6 +72,22 @@ export class ImportIncompleteError extends Error {
     this.report = report;
   }
 }
+
+export class PartialImportBlockedError extends Error {
+  public readonly partialFlags: string[];
+
+  constructor(partialFlags: string[]) {
+    super(
+      `Execução real bloqueada: carga definitiva exige catálogo completo do Kitsu. Opções parciais não permitidas em EXECUTE: ${partialFlags.join(", ")}.`,
+    );
+    this.name = "PartialImportBlockedError";
+    this.partialFlags = partialFlags;
+  }
+}
+
+const MAX_FULL_CATALOG_PAGES = 5000;
+const CROSS_DB_ATOMICITY_NOTE =
+  "Os quatro bancos Turso são instâncias libSQL independentes sem atomicidade distribuída ACID. Se um banco primário falhar após commit de outro, interromper imediatamente, não reconstruir hikari-public-read e restaurar os bancos confirmados a partir do manifesto de backup verificado.";
 
 /**
  * Remove comentários SQL (-- e /* *\/) e mascara literais de string/identificador
@@ -769,6 +787,20 @@ export async function runKitsuFourDbImport(
     }
   }
 
+  const partialFlags: string[] = [];
+  if (options.skipEntities) partialFlags.push("skipEntities");
+  if (options.skipEpisodes) partialFlags.push("skipEpisodes");
+  if (options.maxPages !== undefined) partialFlags.push(`maxPages=${options.maxPages}`);
+  if (options.animeIds !== undefined) partialFlags.push("animeIds");
+  const isPartialRun = partialFlags.length > 0;
+
+  if (!dryRun && isPartialRun) {
+    throw new PartialImportBlockedError(partialFlags);
+  }
+  if (!dryRun && options.initialCheckpoint?.partial === true) {
+    throw new PartialImportBlockedError(["checkpoint_marcado_como_parcial"]);
+  }
+
   const rawClients = options.dbClients ?? {};
   // Separação estrutural: em DRY-RUN TODOS os clientes são encapsulados em proxy somente leitura.
   const clients: Partial<FourDbClients> = dryRun
@@ -854,6 +886,8 @@ export async function runKitsuFourDbImport(
               reasons: [...entry.reasons],
             }))
           : [],
+        partial: isPartialRun || Boolean(options.initialCheckpoint.partial),
+        partialCommitState: options.initialCheckpoint.partialCommitState ?? null,
       }
     : {
         version: 1,
@@ -863,8 +897,12 @@ export async function runKitsuFourDbImport(
         pagesCompleted: 0,
         processedAnimeIds: [],
         incompleteAnimeIds: [],
+        partial: isPartialRun,
+        partialCommitState: null,
         completed: false,
       };
+  let partialCommitState: KitsuImportPartialCommitState | null =
+    checkpoint.partialCommitState ?? null;
 
   // Garante que qualquer anime registrado como incompleto no checkpoint seja SEMPRE reprocessado na retomada.
   const incompleteFromCheckpoint = new Set(
@@ -1054,27 +1092,57 @@ export async function runKitsuFourDbImport(
       mutationsAttempted += catalogStmts.length + entityStmts.length + episodeStmts.length;
 
       if (!dryRun) {
-        mutationsExecuted += await runStatementsChunked(
-          clients.catalog!,
-          catalogStmts,
-          batchSize,
-          false,
-        );
-        if (!options.skipEntities && entityStmts.length > 0) {
+        const committedDbs: string[] = [];
+        let activeDb = "hikari-catalog";
+        try {
           mutationsExecuted += await runStatementsChunked(
-            clients.entities!,
-            entityStmts,
+            clients.catalog!,
+            catalogStmts,
             batchSize,
             false,
           );
-        }
-        if (!options.skipEpisodes && episodeStmts.length > 0) {
-          mutationsExecuted += await runStatementsChunked(
-            clients.episodes!,
-            episodeStmts,
-            batchSize,
-            false,
-          );
+          committedDbs.push("hikari-catalog");
+
+          if (!options.skipEntities && entityStmts.length > 0) {
+            activeDb = "hikari-entities";
+            mutationsExecuted += await runStatementsChunked(
+              clients.entities!,
+              entityStmts,
+              batchSize,
+              false,
+            );
+            committedDbs.push("hikari-entities");
+          }
+
+          if (!options.skipEpisodes && episodeStmts.length > 0) {
+            activeDb = "hikari-episodes";
+            mutationsExecuted += await runStatementsChunked(
+              clients.episodes!,
+              episodeStmts,
+              batchSize,
+              false,
+            );
+            committedDbs.push("hikari-episodes");
+          }
+          if (partialCommitState?.animeId === canonicalId) {
+            partialCommitState = null;
+            checkpoint.partialCommitState = null;
+          }
+        } catch (writeErr) {
+          const writeMsg = sanitizeKitsuErrorMessage(writeErr);
+          if (committedDbs.length > 0) {
+            partialCommitState = {
+              animeId: canonicalId,
+              committedDbs,
+              failedDb: activeDb,
+              error: writeMsg,
+            };
+            checkpoint.partialCommitState = partialCommitState;
+            anomalies.push(
+              `COMMIT PARCIAL DETECTADO em ${canonicalId}: confirmados=[${committedDbs.join(", ")}], falha_em=${activeDb} (${writeMsg}). Restaurar a partir do manifesto de backup ou reprocessar após corrigir a falha.`,
+            );
+          }
+          throw writeErr;
         }
       }
 
@@ -1164,17 +1232,29 @@ export async function runKitsuFourDbImport(
       }
     }
     checkpoint.nextPageUrl = null;
-    checkpoint.completed =
-      pendingAnimesById.size === 0 &&
-      failedAnimes.length === 0 &&
-      missingRequestedIds.length === 0;
+    checkpoint.partial = true;
+    checkpoint.completed = false;
     checkpoint.updatedAt = new Date().toISOString();
     await options.onCheckpoint?.(checkpoint);
   } else {
-    const maxPages = Math.max(1, options.maxPages ?? 500);
+    const maxPages =
+      options.maxPages !== undefined
+        ? Math.max(1, options.maxPages)
+        : MAX_FULL_CATALOG_PAGES;
     let nextUrl: string | undefined = checkpoint.nextPageUrl ?? undefined;
+    const visitedPageUrls = new Set<string>();
 
     for (let page = 0; page < maxPages; page += 1) {
+      const visitKey = nextUrl ?? "__INITIAL_PAGE__";
+      if (visitedPageUrls.has(visitKey)) {
+        listPaginationIncomplete = true;
+        anomalies.push(
+          `Ciclo detectado na paginação da listagem /anime em ${visitKey}.`,
+        );
+        break;
+      }
+      visitedPageUrls.add(visitKey);
+
       const pageRes = await kitsu.fetchAnimePage(nextUrl);
       pagesFetched += 1;
       if (pageRes.incompleteResponse) {
@@ -1190,11 +1270,14 @@ export async function runKitsuFourDbImport(
 
       checkpoint.pagesCompleted += 1;
       checkpoint.nextPageUrl = pageRes.nextUrl;
+      checkpoint.partial = isPartialRun;
       checkpoint.completed =
+        !isPartialRun &&
         !pageRes.nextUrl &&
         !listPaginationIncomplete &&
         pendingAnimesById.size === 0 &&
-        failedAnimes.length === 0;
+        failedAnimes.length === 0 &&
+        !partialCommitState;
       checkpoint.updatedAt = new Date().toISOString();
       await options.onCheckpoint?.(checkpoint);
 
@@ -1204,6 +1287,11 @@ export async function runKitsuFourDbImport(
 
     if (checkpoint.nextPageUrl) {
       listPaginationIncomplete = true;
+      if (options.maxPages === undefined && pagesFetched >= MAX_FULL_CATALOG_PAGES) {
+        anomalies.push(
+          `Limite de segurança de ${MAX_FULL_CATALOG_PAGES} páginas atingido sem confirmação de fim (links.next !== null).`,
+        );
+      }
     }
   }
 
@@ -1297,6 +1385,12 @@ export async function runKitsuFourDbImport(
     listPaginationIncomplete;
 
   blockingIssues.push(...playbackBlockingIssues);
+  if (isPartialRun) {
+    blockingIssues.push(`partial_run_cannot_be_completed:${partialFlags.join(",")}`);
+  }
+  if (partialCommitState) {
+    blockingIssues.push(`partial_cross_db_commit:${partialCommitState.failedDb}`);
+  }
   if (pendingAnimes.length > 0) {
     blockingIssues.push(`incomplete_animes:${pendingAnimes.length}`);
   }
@@ -1315,7 +1409,7 @@ export async function runKitsuFourDbImport(
 
   // Em EXECUTE com qualquer pendência de reassociação/órfão/ambiguidade ou anime incompleto:
   // NÃO promover Public Read e NÃO declarar a importação concluída!
-  if (!dryRun && (hasPlaybackBlockingIssues || hasIncompleteAnimes)) {
+  if (!dryRun && (hasPlaybackBlockingIssues || hasIncompleteAnimes || partialCommitState !== null)) {
     checkpoint.completed = false;
     checkpoint.updatedAt = new Date().toISOString();
     await options.onCheckpoint?.(checkpoint);
@@ -1338,7 +1432,14 @@ export async function runKitsuFourDbImport(
       unrecoveredFailures,
       mutationsAttempted,
       mutationsExecuted,
+      isPartial: isPartialRun,
+      crossDatabaseAtomicity: false,
+      crossDatabaseAtomicityNote: CROSS_DB_ATOMICITY_NOTE,
+      partialCommitState,
       counts,
+      actualDbCounts: null,
+      consistencyOk: false,
+      consistencyIssues: ["blocked_before_post_import_consistency"],
       coverage,
       anomalies,
       checkpointPath: options.checkpointPath ?? null,
@@ -1356,7 +1457,7 @@ export async function runKitsuFourDbImport(
       playbackReassociation,
       orphanEpisodeSourceIds,
     };
-    if (hasPlaybackBlockingIssues && !hasIncompleteAnimes) {
+    if (hasPlaybackBlockingIssues && !hasIncompleteAnimes && !partialCommitState) {
       throw new PlaybackReassociationPendingError(blockingIssues, blockedReport);
     }
     throw new ImportIncompleteError(blockingIssues, blockedReport);
@@ -1437,15 +1538,104 @@ export async function runKitsuFourDbImport(
     }
   }
 
+  // Validação completa pós-importação nos 4 bancos (contagens reais, órfãos, aliases, FTS5 e projeções públicas)
+  let actualDbCounts: KitsuImportReport["actualDbCounts"] = null;
+  let consistencyOk: boolean | null = null;
+  const consistencyIssues: string[] = [];
+
+  if (!dryRun && rawClients.catalog && rawClients.entities && rawClients.episodes && rawClients.publicRead) {
+    try {
+      const consistency = await validateFourDbConsistency(
+        {
+          catalog: rawClients.catalog,
+          entities: rawClients.entities,
+          episodes: rawClients.episodes,
+          publicRead: rawClients.publicRead,
+        },
+        { checkFts5InternalIntegrity: true },
+      );
+      actualDbCounts = consistency.counts;
+      consistencyOk = consistency.ok;
+      if (Object.keys(consistency.legacyEntityRowsInCatalog).length > 0) {
+        consistencyIssues.push(
+          `legacy_entity_rows_in_catalog:${JSON.stringify(consistency.legacyEntityRowsInCatalog)}`,
+        );
+      }
+      if (consistency.orphanEntityAnimeIds.length > 0) {
+        consistencyIssues.push(`orphan_entity_anime_ids:${consistency.orphanEntityAnimeIds.length}`);
+      }
+      if (consistency.orphanEpisodeAnimeIds.length > 0) {
+        consistencyIssues.push(`orphan_episode_anime_ids:${consistency.orphanEpisodeAnimeIds.length}`);
+      }
+      if (consistency.orphanSeasonAnimeIds.length > 0) {
+        consistencyIssues.push(`orphan_season_anime_ids:${consistency.orphanSeasonAnimeIds.length}`);
+      }
+      if (consistency.orphanEpisodeSourceIds.length > 0) {
+        consistencyIssues.push(`orphan_episode_sources:${consistency.orphanEpisodeSourceIds.length}`);
+      }
+      if (consistency.orphanAnimeAliasIds.length > 0) {
+        consistencyIssues.push(`orphan_anime_aliases:${consistency.orphanAnimeAliasIds.length}`);
+      }
+      if (consistency.orphanIdAliasCurrentIds.length > 0) {
+        consistencyIssues.push(`orphan_id_aliases:${consistency.orphanIdAliasCurrentIds.length}`);
+      }
+      if (consistency.orphanAnimeCharacterIds.length > 0) {
+        consistencyIssues.push(`orphan_anime_character:${consistency.orphanAnimeCharacterIds.length}`);
+      }
+      if (consistency.orphanVoiceActorRefs.length > 0) {
+        consistencyIssues.push(`orphan_voice_actor:${consistency.orphanVoiceActorRefs.length}`);
+      }
+      if (consistency.orphanAnimeStudioIds.length > 0) {
+        consistencyIssues.push(`orphan_anime_studio:${consistency.orphanAnimeStudioIds.length}`);
+      }
+      if (consistency.orphanAnimeCompanyIds.length > 0) {
+        consistencyIssues.push(`orphan_anime_company:${consistency.orphanAnimeCompanyIds.length}`);
+      }
+      if (consistency.orphanAnimeStaffPersonIds.length > 0) {
+        consistencyIssues.push(`orphan_anime_staff:${consistency.orphanAnimeStaffPersonIds.length}`);
+      }
+      if (consistency.orphanEpisodeSeasonKeys.length > 0) {
+        consistencyIssues.push(`orphan_episode_seasons:${consistency.orphanEpisodeSeasonKeys.length}`);
+      }
+      if (consistency.missingFtsAnimeIds.length > 0) {
+        consistencyIssues.push(`missing_fts5_animes:${consistency.missingFtsAnimeIds.length}`);
+      }
+      if (consistency.orphanFtsAnimeIds.length > 0) {
+        consistencyIssues.push(`orphan_fts5_animes:${consistency.orphanFtsAnimeIds.length}`);
+      }
+      if (consistency.duplicateFtsAnimeIds.length > 0) {
+        consistencyIssues.push(`duplicate_fts5_animes:${consistency.duplicateFtsAnimeIds.length}`);
+      }
+      if (!consistency.fts5Integrity.ok) {
+        consistencyIssues.push(`fts5_integrity_failed:${consistency.fts5Integrity.error ?? "unknown"}`);
+      }
+      if (!consistency.publicReadConsistent) {
+        consistencyIssues.push(...consistency.publicReadIssues);
+      }
+      if (consistencyIssues.length > 0) {
+        blockingIssues.push(...consistencyIssues);
+      }
+    } catch (err) {
+      consistencyOk = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      consistencyIssues.push(`consistency_validation_error:${msg}`);
+      blockingIssues.push(`consistency_validation_error:${msg}`);
+    }
+  }
+
   const finishedAtMs = Date.now();
   const isCompleted =
+    !isPartialRun &&
     checkpoint.completed &&
     !hasPlaybackBlockingIssues &&
-    !hasIncompleteAnimes;
+    !hasIncompleteAnimes &&
+    !partialCommitState &&
+    (dryRun ? true : consistencyOk !== false);
   const isOk =
     !hasPlaybackBlockingIssues &&
     !hasIncompleteAnimes &&
-    (dryRun ? true : publicReadConsistent);
+    !partialCommitState &&
+    (dryRun ? true : publicReadConsistent && consistencyOk !== false);
 
   return {
     mode: dryRun ? "DRY_RUN" : "EXECUTE",
@@ -1464,7 +1654,14 @@ export async function runKitsuFourDbImport(
     unrecoveredFailures,
     mutationsAttempted,
     mutationsExecuted,
+    isPartial: isPartialRun,
+    crossDatabaseAtomicity: false,
+    crossDatabaseAtomicityNote: CROSS_DB_ATOMICITY_NOTE,
+    partialCommitState,
     counts,
+    actualDbCounts,
+    consistencyOk,
+    consistencyIssues,
     coverage,
     anomalies,
     checkpointPath: options.checkpointPath ?? null,

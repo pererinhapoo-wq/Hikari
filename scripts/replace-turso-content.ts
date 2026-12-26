@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
 import {
@@ -8,13 +7,16 @@ import {
   readTursoEpisodesConfig,
   readTursoPublicReadConfig,
 } from "../src/lib/turso-catalog";
+import { verifyManifestAndRestoreEvidenceFiles } from "../src/lib/kitsu-import/backup-restore.server";
 import {
+  ALL_MANAGED_TURSO_DBS,
   parseAndValidateTargetDbs,
   replaceFourDbContent,
   validateFourDbBackupManifest,
   type FourDbBackupManifest,
   type FourDbClients,
   type ManagedTursoDbName,
+  type ReplaceStrategy,
 } from "../src/lib/kitsu-import/replace-content.server";
 
 const ALLOWED_FLAGS = new Set([
@@ -28,6 +30,7 @@ const ALLOWED_FLAGS = new Set([
 ]);
 
 const ALLOWED_VALUE_PREFIXES = [
+  "--mode=",
   "--target-confirm=",
   "--only=",
   "--report=",
@@ -49,12 +52,6 @@ function parseArgValue(args: string[], prefix: string): string | undefined {
   return hit.slice(prefix.length + 1).trim();
 }
 
-async function sha256File(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
-  return hash.digest("hex");
-}
-
 function toHttpLibsqlUrl(url: string): string {
   return url.startsWith("libsql://") ? `https://${url.slice("libsql://".length)}` : url;
 }
@@ -73,10 +70,33 @@ async function main(): Promise<void> {
 
   const execute = args.includes("--execute");
   const confirm = args.includes("--confirm");
+  const modeRaw = parseArgValue(args, "--mode") ?? "full-replace";
+  if (modeRaw !== "full-replace" && modeRaw !== "safe-reconcile") {
+    throw new Error(
+      `Valor inválido para --mode: "${modeRaw}". Use "full-replace" ou "safe-reconcile".`,
+    );
+  }
+  const strategy: ReplaceStrategy =
+    modeRaw === "full-replace" ? "full_content_replacement" : "safe_reconciliation";
+
   const targetConfirm = parseArgValue(args, "--target-confirm") ?? "";
-  const clearPlaybackSources = args.includes("--clear-playback-sources");
-  const clearLegacyCatalogEntities = args.includes("--clear-legacy-catalog-entities");
+  const preservePlaybackExplicit = args.includes("--preserve-playback-sources");
+  const clearPlaybackExplicit = args.includes("--clear-playback-sources");
+  if (preservePlaybackExplicit && clearPlaybackExplicit) {
+    throw new Error(
+      "Não é permitido combinar --preserve-playback-sources com --clear-playback-sources.",
+    );
+  }
+  const preservePlaybackSources =
+    strategy === "full_content_replacement"
+      ? preservePlaybackExplicit
+      : !clearPlaybackExplicit;
+  const clearLegacyCatalogEntities =
+    strategy === "full_content_replacement"
+      ? true
+      : args.includes("--clear-legacy-catalog-entities");
   const clearSyncState = args.includes("--clear-sync-state");
+
   const onlyRaw = parseArgValue(args, "--only");
   const reportPath = parseArgValue(args, "--report");
   const playbackBackupPath = parseArgValue(args, "--playback-backup");
@@ -92,45 +112,6 @@ async function main(): Promise<void> {
     throw new Error('Parâmetro "--backup-manifest=" não pode ser vazio.');
   }
 
-  let backupManifest: FourDbBackupManifest | null = null;
-  let backupFilesVerified = false;
-  if (execute && !backupManifestPath) {
-    throw new Error("Execução real bloqueada: informe --backup-manifest=<arquivo>.");
-  }
-  if (backupManifestPath) {
-    const absManifest = resolve(backupManifestPath);
-    if (!existsSync(absManifest)) {
-      throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
-    }
-    backupManifest = JSON.parse(readFileSync(absManifest, "utf8")) as FourDbBackupManifest;
-    const validation = validateFourDbBackupManifest(backupManifest);
-    if (!validation.valid) throw new Error(`Manifesto de backup inválido: ${validation.errors.join("; ")}`);
-    if (execute) {
-      const verificationErrors: string[] = [];
-      for (const entry of backupManifest.entries) {
-        const dumpPath = resolve(dirname(absManifest), entry.location);
-        const evidencePath = resolve(dirname(absManifest), entry.restoreEvidenceLocation);
-        for (const [kind, filePath, expected] of [
-          ["dump", dumpPath, entry.checksum],
-          ["restore evidence", evidencePath, entry.restoreEvidenceChecksum],
-        ] as const) {
-          if (!existsSync(filePath) || !statSync(filePath).isFile() || statSync(filePath).size <= 0) {
-            verificationErrors.push(`${entry.db}: ${kind} ausente/vazio (${filePath})`);
-            continue;
-          }
-          const actual = await sha256File(filePath);
-          if (actual.toLowerCase() !== expected.trim().toLowerCase()) {
-            verificationErrors.push(`${entry.db}: SHA-256 divergente para ${kind} (${filePath})`);
-          }
-        }
-      }
-      if (verificationErrors.length > 0) {
-        throw new Error(`Execução bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
-      }
-      backupFilesVerified = true;
-    }
-  }
-
   // Rejeita --only vazio ou com qualquer banco inválido (NUNCA interpreta como "todos os bancos").
   const only: ManagedTursoDbName[] | undefined =
     onlyRaw !== undefined
@@ -139,10 +120,40 @@ async function main(): Promise<void> {
         )
       : undefined;
 
+  if (
+    execute &&
+    strategy === "full_content_replacement" &&
+    only &&
+    only.length !== ALL_MANAGED_TURSO_DBS.length
+  ) {
+    throw new Error(
+      "Limpeza integral real bloqueada: --only parcial não é permitido em --mode=full-replace --execute. Os quatro bancos devem ser limpos em conjunto.",
+    );
+  }
+
   if (execute && (!confirm || targetConfirm !== "FOUR_DBS")) {
     throw new Error(
       "Limpeza real bloqueada: exige --execute --confirm --target-confirm=FOUR_DBS. O padrão é --dry-run.",
     );
+  }
+
+  let backupManifest: FourDbBackupManifest | null = null;
+  let backupFilesVerified = false;
+  if (execute && !backupManifestPath) {
+    throw new Error("Execução real bloqueada: informe --backup-manifest=<arquivo>.");
+  }
+  if (backupManifestPath) {
+    const { manifest, verification } = await verifyManifestAndRestoreEvidenceFiles(
+      backupManifestPath,
+      validateFourDbBackupManifest,
+    );
+    backupManifest = manifest;
+    if (!verification.valid) {
+      throw new Error(
+        `Execução bloqueada antes de conectar aos bancos: ${verification.errors.join("; ")}`,
+      );
+    }
+    backupFilesVerified = true;
   }
 
   const catalogCfg = readTursoCatalogPrimaryConfig();
@@ -186,11 +197,12 @@ async function main(): Promise<void> {
     });
 
     const report = await replaceFourDbContent(clients, {
+      strategy,
       dryRun: !execute,
       confirm,
       targetConfirm,
       only,
-      preservePlaybackSources: !clearPlaybackSources,
+      preservePlaybackSources,
       clearLegacyCatalogEntities,
       clearSyncState,
       backupManifest,
@@ -204,7 +216,7 @@ async function main(): Promise<void> {
         "utf8",
       );
       console.log(
-        `[replace-turso-content] backup de reprodução salvo em ${playbackBackupPath}`,
+        `[replace-turso-content] snapshot de reprodução salvo em ${playbackBackupPath}`,
       );
     }
 

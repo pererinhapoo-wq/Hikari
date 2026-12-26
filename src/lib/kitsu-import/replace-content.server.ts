@@ -190,7 +190,28 @@ export class ReconciliationConflictError extends Error {
   }
 }
 
+export type ReplaceStrategy = "full_content_replacement" | "safe_reconciliation";
+
+export interface StructurePreservationCheck {
+  tablesPreserved: boolean;
+  indexesPreserved: boolean;
+  triggersPreserved: boolean;
+  migrationsPreserved: boolean;
+  fts5PreservedAndHealthy: boolean;
+  migrationsBefore: number;
+  migrationsAfter: number;
+  missingAfter: string[];
+}
+
 export interface ReplaceContentOptions {
+  /**
+   * Estratégia de execução:
+   * - "full_content_replacement": apaga integralmente os registros de conteúdo dos 4 bancos
+   *   (incluindo episode_sources e entidades legadas em hikari-catalog), preservando
+   *   schemas, tabelas, índices, triggers, catalog_anime_fts e _turso_migrations.
+   * - "safe_reconciliation": reconciliação não destrutiva (padrão apenas para chamadas programáticas legadas).
+   */
+  strategy?: ReplaceStrategy;
   /** DRY-RUN é SEMPRE o padrão. */
   dryRun?: boolean;
   /** Confirmação explícita obrigatória para dryRun=false. */
@@ -199,19 +220,25 @@ export interface ReplaceContentOptions {
   targetConfirm?: string;
   /** Lista opcional de bancos alvo. Se fornecida, não pode ser vazia nem conter nomes inválidos. */
   only?: ManagedTursoDbName[];
-  /** Por padrão preserva 100% de episode_sources e metadados de episódios/temporadas. */
+  /**
+   * Em "safe_reconciliation" preserva episode_sources por padrão (true).
+   * Em "full_content_replacement" apaga episode_sources por padrão (false), conforme escopo autorizado.
+   */
   preservePlaybackSources?: boolean;
-  /** Mantido por compatibilidade; tabelas legadas nunca são dropadas nem limpas sem prova inequívoca. */
+  /**
+   * Em "full_content_replacement" apaga registros das 9 tabelas legadas em hikari-catalog por padrão (true),
+   * sem dropar nenhuma tabela ou índice.
+   */
   clearLegacyCatalogEntities?: boolean;
-  /** Mantido por compatibilidade; turso_sync_state não é apagado em modo reconciliação segura. */
+  /** Apaga linhas de turso_sync_state (sem dropar a tabela) quando true. Padrão: false. */
   clearSyncState?: boolean;
-  /** Bundles Kitsu opcionais para computar o plano exato de reconciliação (sempre não destrutivo). */
+  /** Bundles Kitsu opcionais para computar o plano exato de reconciliação (usado em safe_reconciliation). */
   incomingBundles?: MappedAnimeBundle[];
   /** Manifesto obrigatório de backup validado dos quatro bancos para dryRun=false. */
   backupManifest?: FourDbBackupManifest | null;
-  /** true somente após o CLI recalcular os hashes dos dumps e evidências de restauração. */
+  /** true somente após o CLI recalcular os hashes dos dumps e validar o conteúdo das evidências de restauração. */
   backupFilesVerified?: boolean;
-  /** Hook opcional antes de reconciliar uma tabela dentro da transação. */
+  /** Hook opcional antes de limpar/reconciliar uma tabela dentro da transação. */
   onBeforeDeleteTable?: (
     db: ManagedTursoDbName,
     table: string,
@@ -227,7 +254,7 @@ export interface ReplaceContentOptions {
 
 export interface ReplaceContentReport {
   mode: "DRY_RUN" | "EXECUTE";
-  strategy: "safe_reconciliation";
+  strategy: ReplaceStrategy;
   startedAt: string;
   finishedAt: string;
   /** Quatro transações individuais por banco NÃO formam uma transação distribuída ACID. */
@@ -236,6 +263,7 @@ export interface ReplaceContentReport {
   haltedOnError: boolean;
   error?: string;
   preservedStructures: string[];
+  structuresVerified?: Partial<Record<ManagedTursoDbName, StructurePreservationCheck>>;
   playbackSnapshot: PlaybackSnapshot | null;
   reconciliation: ReconciliationSummary;
   backupAndRecoveryPlan: BackupAndRecoveryPlan;
@@ -246,6 +274,7 @@ export interface ReplaceContentReport {
   totalRowsDeleted: number;
   totalRowsPreserved: number;
   totalRowsAfter: number;
+  kitsuUnavailableNotice?: string[];
 }
 
 const LEGACY_CATALOG_ENTITY_TABLES_ORDER = [
@@ -384,15 +413,15 @@ export function buildFourDbBackupAndRecoveryPlan(): BackupAndRecoveryPlan {
     steps: {
       backupCreation: [
         "1. Ativar janela de manutenção somente leitura para evitar escritas concorrentes durante o snapshot dos 4 bancos.",
-        "2. Gerar backup consistente/dump lógico completo de cada banco separado: hikari-catalog, hikari-entities, hikari-episodes e hikari-public-read (ex.: `turso db shell <db> .dump > <db>-<timestamp>.sql` ou snapshot PITR nativo do Turso).",
-        "3. Calcular SHA-256 de cada arquivo de backup e registrar contagem de linhas por tabela e timestamp ISO em um manifesto JSON.",
-        "4. Capturar e validar também o snapshot de reprodução (`episode_sources`, `catalog_episode` com URLs/áudio/aberturas/badges/player ID).",
+        "2. Executar `scripts/backup-kitsu-four-db.ts --execute --output-dir=./backups/<lote>` para gerar os 4 dumps lógicos consistentes (hikari-catalog, hikari-entities, hikari-episodes, hikari-public-read) ou exportar dumps via `turso db shell <db> .dump`.",
+        "3. O script calcula o SHA-256 real de cada dump, registra contagens exatas por tabela e grava o manifesto JSON apenas quando todos os 4 bancos passam.",
+        "4. Capturar também o snapshot de reprodução (`episode_sources`, `catalog_episode`) caso precise auditar dados que o Kitsu NÃO fornece.",
       ],
       integrityValidation: [
-        "1. Verificar existência e tamanho > 0 dos 4 arquivos de backup.",
-        "2. Recalcular e confirmar o digest SHA-256 de cada backup contra o manifesto.",
-        "3. Restaurar os 4 dumps em bancos temporários/em memória de verificação e confirmar: presença de `_turso_migrations`, tabelas obrigatórias, índices, triggers, FTS5 e contagem exata de linhas idêntica à produção.",
-        "4. Marcar `integrityVerified: true` no manifesto SOMENTE após a validação real concluir sem divergências.",
+        "1. Verificar existência e tamanho > 0 dos 4 dumps e das 4 evidências de restauração.",
+        "2. Recalcular e confirmar o digest SHA-256 de cada dump e de cada evidência contra o manifesto.",
+        "3. Restaurar os 4 dumps em instâncias SQLite isoladas temporárias e confirmar: `PRAGMA integrity_check = ok`, `_turso_migrations`, tabelas obrigatórias, índices, triggers, `catalog_anime_fts` (`integrity-check`) e contagem exata de linhas idêntica à origem.",
+        "4. Os CLIs de limpeza e importação validam também o CONTEÚDO de cada JSON de evidência (dumpChecksum, restoreValidationId, rowCounts, migrationsPresent, fts5Integrity) — evidências inventadas ou divergentes são rejeitadas.",
       ],
       perDbRestoration: {
         "hikari-catalog":
@@ -405,20 +434,20 @@ export function buildFourDbBackupAndRecoveryPlan(): BackupAndRecoveryPlan {
           "Restaurar dump/snapshot verificado em `hikari-public-read` OU reconstruir somente após os 3 bancos primários estarem consistentes e validados.",
       },
       crossDatabaseConsistency: [
-        "1. Executar todas as reconciliações primeiro nos bancos primários (`hikari-catalog` → `hikari-entities` → `hikari-episodes`) e deixar `hikari-public-read` sempre por último.",
-        "2. Bloquear execução se qualquer banco primário tiver conflitos de identificadores, correspondências ambíguas, paginação Kitsu incompleta ou cliente sem suporte a transação.",
-        "3. Manter um único identificador de lote/manifesto vinculando os 4 backups ao mesmo ponto no tempo.",
+        "1. Executar em duas etapas controladas: Etapa 1 (limpeza integral de conteúdo com `--mode=full-replace`, preservando estruturas) e Etapa 2 (importação completa do catálogo Kitsu via `links.next`).",
+        "2. Processar sempre os 3 bancos primários (`hikari-catalog` → `hikari-entities` → `hikari-episodes`) e deixar `hikari-public-read` sempre por último.",
+        "3. Bloquear execução se faltar backup/evidência verificável, se algum cliente não suportar transação ou se houver flags parciais na carga definitiva.",
       ],
       partialCommitRecovery: [
         "1. Se um banco falhar durante a transação, executar rollback imediato daquele banco e interromper a sequência sem tocar nos próximos bancos.",
-        "2. Se bancos anteriores já tiverem feito commit e um banco posterior falhar: NÃO publicar/reconciliar `hikari-public-read`.",
-        "3. Restaurar os bancos já confirmados a partir do manifesto de backup verificado do mesmo lote para retornar os quatro bancos ao estado consistente anterior.",
-        "4. Reexecutar validação de consistência entre os 4 bancos antes de reabrir escritas.",
+        "2. Se bancos anteriores já tiverem feito commit e um banco posterior falhar: NÃO executar importação parcial nem reconstruir `hikari-public-read`.",
+        "3. Restaurar todos os bancos marcados como `committed` a partir do manifesto de backup verificado do mesmo lote para retornar os quatro bancos ao estado consistente anterior.",
+        "4. Reexecutar `validateFourDbConsistency()` em modo somente leitura antes de tentar nova execução ou reabrir escritas.",
       ],
       publicReadProtection: [
-        "1. `hikari-public-read` nunca é atualizado nem reconstruído quando há pendência, conflito, erro, paginação truncada ou falha em qualquer banco primário.",
-        "2. Durante a janela de reconciliação, `hikari-public-read` continua servindo o último estado íntegro previamente confirmado.",
-        "3. A promoção de `hikari-public-read` só ocorre após confirmação de commit dos bancos primários e validação completa pós-reconciliação.",
+        "1. `hikari-public-read` nunca é reconstruído quando há pendência, conflito, erro, paginação truncada ou falha em qualquer banco primário.",
+        "2. Na limpeza integral, `hikari-public-read` é sempre o último banco da fila e não é tocado se algum banco primário falhar.",
+        "3. Na importação, a promoção de `hikari-public-read` só ocorre em transação única após conclusão e validação dos 3 bancos primários.",
       ],
     },
   };
@@ -1610,24 +1639,539 @@ async function buildSafeReconciliationPlan(
   };
 }
 
+async function listSchemaObjects(exec: SqlExecutor): Promise<{
+  tables: Set<string>;
+  indexes: Set<string>;
+  triggers: Set<string>;
+}> {
+  const res = await exec.execute(
+    "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND NOT (type = 'table' AND name LIKE 'catalog_anime_fts_%')",
+  );
+  const tables = new Set<string>();
+  const indexes = new Set<string>();
+  const triggers = new Set<string>();
+  for (const row of res.rows) {
+    const r = row as Record<string, unknown>;
+    const type = String(r.type ?? "");
+    const name = String(r.name ?? "");
+    if (!name) continue;
+    if (type === "table") tables.add(name);
+    else if (type === "index") indexes.add(name);
+    else if (type === "trigger") triggers.add(name);
+  }
+  return { tables, indexes, triggers };
+}
+
+function buildFullDeleteOrderForDb(
+  dbName: ManagedTursoDbName,
+  existing: ReadonlySet<string>,
+  opts: {
+    preservePlaybackSources: boolean;
+    clearLegacyCatalogEntities: boolean;
+    clearSyncState: boolean;
+  },
+): Array<{ table: string; clear: boolean; reason: string }> {
+  const items: Array<{ table: string; clear: boolean; reason: string }> = [];
+  const push = (table: string, clear: boolean, reason: string) => {
+    if (!existing.has(table)) return;
+    items.push({ table, clear, reason });
+  };
+
+  if (dbName === "hikari-catalog") {
+    push("anime_alias", true, "limpeza_integral_autorizada");
+    push("catalog_anime_id_alias", true, "limpeza_integral_autorizada");
+    push("catalog_anime", true, "limpeza_integral_autorizada_aciona_trigger_fts5");
+    for (const legacyTable of LEGACY_CATALOG_ENTITY_TABLES_ORDER) {
+      push(
+        legacyTable,
+        opts.clearLegacyCatalogEntities,
+        opts.clearLegacyCatalogEntities
+          ? "limpeza_integral_entidades_legadas_estrutura_preservada"
+          : "entidade_legada_preservada_por_parametro",
+      );
+    }
+    push("catalog_anime_fts", false, "indice_fts5_estrutura_e_triggers_preservados_zerado_via_trigger");
+    push(
+      "turso_sync_state",
+      opts.clearSyncState,
+      opts.clearSyncState ? "estado_sync_limpo_por_parametro" : "turso_sync_state_preservado",
+    );
+    push("_turso_migrations", false, "historico_migracoes_obrigatoriamente_preservado");
+    return items;
+  }
+
+  if (dbName === "hikari-entities") {
+    for (const table of LEGACY_CATALOG_ENTITY_TABLES_ORDER) {
+      push(table, true, "limpeza_integral_autorizada_ordem_fk");
+    }
+    push("_turso_migrations", false, "historico_migracoes_obrigatoriamente_preservado");
+    return items;
+  }
+
+  if (dbName === "hikari-episodes") {
+    push(
+      "episode_sources",
+      !opts.preservePlaybackSources,
+      opts.preservePlaybackSources
+        ? "episode_sources_preservado_por_parametro"
+        : "limpeza_integral_autorizada_nao_recuperavel_via_kitsu",
+    );
+    push("catalog_episode", true, "limpeza_integral_autorizada");
+    push("catalog_season", true, "limpeza_integral_autorizada");
+    push(
+      "turso_sync_state",
+      opts.clearSyncState,
+      opts.clearSyncState ? "estado_sync_limpo_por_parametro" : "turso_sync_state_preservado",
+    );
+    push("_turso_migrations", false, "historico_migracoes_obrigatoriamente_preservado");
+    return items;
+  }
+
+  // hikari-public-read
+  push("public_episode_projection", true, "limpeza_integral_autorizada_public_read");
+  push("public_anime_alias_projection", true, "limpeza_integral_autorizada_public_read");
+  push("public_anime_projection", true, "limpeza_integral_autorizada_public_read");
+  push("_turso_migrations", false, "historico_migracoes_obrigatoriamente_preservado");
+  return items;
+}
+
+async function runFullContentReplacement(
+  clients: Partial<FourDbClients>,
+  options: ReplaceContentOptions,
+): Promise<ReplaceContentReport> {
+  const dryRun = options.dryRun !== false;
+  const confirm = options.confirm === true;
+  const targetConfirm = options.targetConfirm ?? "";
+  const preservePlaybackSources = options.preservePlaybackSources === true;
+  const clearLegacyCatalogEntities = options.clearLegacyCatalogEntities !== false;
+  const clearSyncState = options.clearSyncState === true;
+
+  const targetDbs = parseAndValidateTargetDbs(options.only);
+  const backupAndRecoveryPlan = buildFourDbBackupAndRecoveryPlan();
+  const backupValidation = validateFourDbBackupManifest(options.backupManifest, ALL_MANAGED_TURSO_DBS);
+
+  if (!dryRun) {
+    if (!confirm || targetConfirm !== "FOUR_DBS") {
+      throw new Error(
+        'Limpeza real bloqueada: exige dryRun=false, confirm=true e targetConfirm="FOUR_DBS".',
+      );
+    }
+    if (targetDbs.length !== ALL_MANAGED_TURSO_DBS.length) {
+      throw new Error(
+        "Limpeza integral real bloqueada: deve incluir exatamente os quatro bancos (não é permitido wipe parcial).",
+      );
+    }
+    if (!backupValidation.valid || options.backupFilesVerified !== true) {
+      throw new BackupRequiredError([
+        ...backupValidation.errors,
+        ...(options.backupFilesVerified === true
+          ? []
+          : ["arquivos de backup e evidências de restauração não verificados pelo CLI"]),
+      ]);
+    }
+  }
+
+  const startedAt = new Date().toISOString();
+  const rawClientByDb: Record<ManagedTursoDbName, Client | undefined> = {
+    "hikari-catalog": clients.catalog,
+    "hikari-entities": clients.entities,
+    "hikari-episodes": clients.episodes,
+    "hikari-public-read": clients.publicRead,
+  };
+  const clientByDb: Record<ManagedTursoDbName, Client | undefined> = dryRun
+    ? {
+        "hikari-catalog": rawClientByDb["hikari-catalog"]
+          ? wrapReadOnlyForDryRun(rawClientByDb["hikari-catalog"])
+          : undefined,
+        "hikari-entities": rawClientByDb["hikari-entities"]
+          ? wrapReadOnlyForDryRun(rawClientByDb["hikari-entities"])
+          : undefined,
+        "hikari-episodes": rawClientByDb["hikari-episodes"]
+          ? wrapReadOnlyForDryRun(rawClientByDb["hikari-episodes"])
+          : undefined,
+        "hikari-public-read": rawClientByDb["hikari-public-read"]
+          ? wrapReadOnlyForDryRun(rawClientByDb["hikari-public-read"])
+          : undefined,
+      }
+    : rawClientByDb;
+
+  // FASE 1: Validação de presença, schema e suporte real a transação nos 4 bancos
+  const existingTablesByDb = new Map<ManagedTursoDbName, Set<string>>();
+  const schemaSnapshotByDb = new Map<
+    ManagedTursoDbName,
+    { tables: Set<string>; indexes: Set<string>; triggers: Set<string>; migrationsCount: number }
+  >();
+  const missingTxDbs: ManagedTursoDbName[] = [];
+
+  for (const dbName of targetDbs) {
+    const client = clientByDb[dbName];
+    if (!client) {
+      throw new Error(
+        `Limpeza abortada antes de iniciar: cliente ausente para o banco obrigatório "${dbName}".`,
+      );
+    }
+    if (!dryRun && typeof rawClientByDb[dbName]?.transaction !== "function") {
+      missingTxDbs.push(dbName);
+    }
+    const schema = await listSchemaObjects(client);
+    const missing = REQUIRED_SCHEMA_TABLES[dbName].filter((t) => !schema.tables.has(t));
+    if (missing.length > 0) {
+      throw new Error(
+        `Limpeza abortada antes de iniciar: schema incompatível em "${dbName}" (tabelas ausentes: ${missing.join(", ")}).`,
+      );
+    }
+    const migrationsCount = schema.tables.has("_turso_migrations")
+      ? await countTableRows(client, "_turso_migrations")
+      : 0;
+    existingTablesByDb.set(dbName, schema.tables);
+    schemaSnapshotByDb.set(dbName, { ...schema, migrationsCount });
+  }
+
+  if (!dryRun && missingTxDbs.length > 0) {
+    throw new TransactionRequiredError(missingTxDbs);
+  }
+
+  // Snapshot read-only de reprodução apenas para relatório/auditoria (não bloqueia a limpeza autorizada)
+  let playbackSnapshot: PlaybackSnapshot | null = null;
+  if (targetDbs.includes("hikari-episodes") && clientByDb["hikari-episodes"]) {
+    playbackSnapshot = await snapshotPlaybackData(
+      clientByDb["hikari-episodes"],
+      clientByDb["hikari-catalog"] ?? null,
+    );
+  }
+
+  const dbReports: PerDbCleanupReport[] = [];
+  const allTables: TableClearCount[] = [];
+  const structuresVerified: Partial<Record<ManagedTursoDbName, StructurePreservationCheck>> = {};
+  let haltedOnError = false;
+  let globalError: string | undefined;
+
+  for (const dbName of targetDbs) {
+    const client = clientByDb[dbName]!;
+    const existing = existingTablesByDb.get(dbName)!;
+    const beforeSchema = schemaSnapshotByDb.get(dbName)!;
+    const planItems = buildFullDeleteOrderForDb(dbName, existing, {
+      preservePlaybackSources,
+      clearLegacyCatalogEntities,
+      clearSyncState,
+    });
+
+    if (dryRun) {
+      const tables: TableClearCount[] = [];
+      let dbBefore = 0;
+      for (const item of planItems) {
+        const rowsBefore = await countTableRows(client, item.table);
+        dbBefore += rowsBefore;
+        const entry: TableClearCount = {
+          db: dbName,
+          table: item.table,
+          present: true,
+          rowsBefore,
+          rowsDeleted: 0,
+          rowsPreserved: rowsBefore,
+          rowsAfter: rowsBefore,
+          preserved: !item.clear,
+          reason: item.clear
+            ? `dry_run_would_delete:${rowsBefore}:${item.reason}`
+            : `dry_run_preserved:${item.reason}`,
+        };
+        tables.push(entry);
+        allTables.push(entry);
+      }
+      dbReports.push({
+        db: dbName,
+        status: "dry_run",
+        transactional: typeof rawClientByDb[dbName]?.transaction === "function",
+        missingRequiredTables: [],
+        totalRowsBefore: dbBefore,
+        totalRowsDeleted: 0,
+        totalRowsPreserved: dbBefore,
+        totalRowsAfter: dbBefore,
+        tables,
+      });
+      continue;
+    }
+
+    if (haltedOnError) {
+      const untouchedTables: TableClearCount[] = [];
+      let untouchedBefore = 0;
+      for (const item of planItems) {
+        const before = await countTableRows(client, item.table);
+        untouchedBefore += before;
+        const entry: TableClearCount = {
+          db: dbName,
+          table: item.table,
+          present: true,
+          rowsBefore: before,
+          rowsDeleted: 0,
+          rowsPreserved: before,
+          rowsAfter: before,
+          preserved: true,
+          reason:
+            dbName === "hikari-public-read"
+              ? "public_read_preservado_apos_falha_em_banco_primario"
+              : "limpeza_interrompida_apos_falha_anterior",
+        };
+        untouchedTables.push(entry);
+        allTables.push(entry);
+      }
+      dbReports.push({
+        db: dbName,
+        status: "not_started",
+        transactional: true,
+        missingRequiredTables: [],
+        totalRowsBefore: untouchedBefore,
+        totalRowsDeleted: 0,
+        totalRowsPreserved: untouchedBefore,
+        totalRowsAfter: untouchedBefore,
+        tables: untouchedTables,
+      });
+      continue;
+    }
+
+    const beforeCounts = new Map<string, number>();
+    let tx: Transaction | null = null;
+
+    try {
+      for (const item of planItems) {
+        beforeCounts.set(item.table, await countTableRows(client, item.table));
+      }
+
+      tx = await client.transaction("write");
+
+      for (const item of planItems) {
+        if (!item.clear) continue;
+        await options.onBeforeReconcileTable?.(dbName, item.table);
+        await options.onBeforeDeleteTable?.(dbName, item.table);
+        const safe = assertSafeIdentifier(item.table);
+        await tx.execute(`DELETE FROM ${safe}`);
+      }
+
+      // Garante FTS5 vazio e íntegro em hikari-catalog sem jamais remover tabela virtual/triggers
+      if (dbName === "hikari-catalog" && existing.has("catalog_anime_fts")) {
+        const ftsRemainingRes = await tx.execute(`SELECT COUNT(*) AS cnt FROM "catalog_anime_fts"`);
+        const ftsRemaining = Number(
+          (ftsRemainingRes.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0,
+        );
+        if (ftsRemaining > 0) {
+          await tx.execute(`DELETE FROM "catalog_anime_fts"`);
+        }
+        await tx.execute(
+          `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
+        );
+      }
+
+      await options.onBeforeCommit?.(dbName);
+      await tx.commit();
+
+      const tableResults: TableClearCount[] = [];
+      let dbBefore = 0;
+      let dbDeleted = 0;
+      let dbPreserved = 0;
+      let dbAfter = 0;
+      for (const item of planItems) {
+        const rowsBefore = beforeCounts.get(item.table) ?? 0;
+        const rowsAfter = await countTableRows(client, item.table);
+        const rowsDeleted = Math.max(0, rowsBefore - rowsAfter);
+        const rowsPreserved = rowsAfter;
+        dbBefore += rowsBefore;
+        dbDeleted += rowsDeleted;
+        dbPreserved += rowsPreserved;
+        dbAfter += rowsAfter;
+        if (item.clear && rowsAfter !== 0) {
+          throw new Error(`Validação pós-limpeza falhou: ${dbName}.${item.table} ainda possui ${rowsAfter} linha(s).`);
+        }
+        if (item.table === "catalog_anime_fts" && rowsAfter !== 0) {
+          throw new Error(`Validação pós-limpeza falhou: ${dbName}.catalog_anime_fts ainda possui ${rowsAfter} entrada(s).`);
+        }
+        tableResults.push({
+          db: dbName,
+          table: item.table,
+          present: true,
+          rowsBefore,
+          rowsDeleted,
+          rowsPreserved,
+          rowsAfter,
+          preserved: !item.clear,
+          reason: item.reason,
+        });
+      }
+
+      // Verifica preservação integral de schema, índices, triggers, FTS5 e _turso_migrations
+      const afterSchema = await listSchemaObjects(client);
+      const missingAfter: string[] = [];
+      for (const tbl of beforeSchema.tables) {
+        if (!afterSchema.tables.has(tbl)) missingAfter.push(`table:${tbl}`);
+      }
+      for (const idx of beforeSchema.indexes) {
+        if (!afterSchema.indexes.has(idx)) missingAfter.push(`index:${idx}`);
+      }
+      for (const trg of beforeSchema.triggers) {
+        if (!afterSchema.triggers.has(trg)) missingAfter.push(`trigger:${trg}`);
+      }
+      const migrationsAfter = afterSchema.tables.has("_turso_migrations")
+        ? await countTableRows(client, "_turso_migrations")
+        : 0;
+      const migrationsPreserved =
+        afterSchema.tables.has("_turso_migrations") &&
+        migrationsAfter === beforeSchema.migrationsCount;
+      if (!migrationsPreserved) {
+        missingAfter.push(
+          `_turso_migrations(before=${beforeSchema.migrationsCount},after=${migrationsAfter})`,
+        );
+      }
+      let fts5PreservedAndHealthy = true;
+      if (dbName === "hikari-catalog" && beforeSchema.tables.has("catalog_anime_fts")) {
+        if (!afterSchema.tables.has("catalog_anime_fts")) {
+          fts5PreservedAndHealthy = false;
+          missingAfter.push("fts5:catalog_anime_fts");
+        } else {
+          try {
+            await client.execute(
+              `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
+            );
+          } catch {
+            fts5PreservedAndHealthy = false;
+            missingAfter.push("fts5_integrity_check_failed");
+          }
+        }
+      }
+
+      structuresVerified[dbName] = {
+        tablesPreserved: !missingAfter.some((m) => m.startsWith("table:")),
+        indexesPreserved: !missingAfter.some((m) => m.startsWith("index:")),
+        triggersPreserved: !missingAfter.some((m) => m.startsWith("trigger:")),
+        migrationsPreserved,
+        fts5PreservedAndHealthy,
+        migrationsBefore: beforeSchema.migrationsCount,
+        migrationsAfter,
+        missingAfter,
+      };
+
+      if (missingAfter.length > 0) {
+        haltedOnError = true;
+        globalError = `Falha na verificação de estruturas preservadas em "${dbName}": ${missingAfter.join(", ")}.`;
+      }
+
+      allTables.push(...tableResults);
+      dbReports.push({
+        db: dbName,
+        status: "committed",
+        transactional: true,
+        missingRequiredTables: [],
+        totalRowsBefore: dbBefore,
+        totalRowsDeleted: dbDeleted,
+        totalRowsPreserved: dbPreserved,
+        totalRowsAfter: dbAfter,
+        ...(missingAfter.length > 0 ? { error: `Estruturas alteradas: ${missingAfter.join(", ")}` } : {}),
+        tables: tableResults,
+      });
+    } catch (error) {
+      const dbError = error instanceof Error ? error.message : String(error ?? "erro desconhecido");
+      let rolledBack = false;
+      if (tx) {
+        try {
+          await tx.rollback();
+          rolledBack = true;
+        } catch {
+          rolledBack = false;
+        }
+      }
+      haltedOnError = true;
+      globalError = `Falha na limpeza integral de "${dbName}" (${dbError}). Estado da transação: ${rolledBack ? "rolled_back" : "failed"}.`;
+
+      const fallbackTables: TableClearCount[] = [];
+      let dbBefore = 0;
+      let dbAfter = 0;
+      for (const item of planItems) {
+        const before = beforeCounts.get(item.table) ?? 0;
+        const after = await countTableRows(client, item.table).catch(() => before);
+        dbBefore += before;
+        dbAfter += after;
+        fallbackTables.push({
+          db: dbName,
+          table: item.table,
+          present: true,
+          rowsBefore: before,
+          rowsDeleted: Math.max(0, before - after),
+          rowsPreserved: after,
+          rowsAfter: after,
+          preserved: after > 0,
+          reason: rolledBack ? "rollback_executado" : "falha_sem_rollback_confirmado",
+        });
+      }
+      allTables.push(...fallbackTables);
+      dbReports.push({
+        db: dbName,
+        status: rolledBack ? "rolled_back" : "failed",
+        transactional: true,
+        missingRequiredTables: [],
+        totalRowsBefore: dbBefore,
+        totalRowsDeleted: Math.max(0, dbBefore - dbAfter),
+        totalRowsPreserved: dbAfter,
+        totalRowsAfter: dbAfter,
+        error: dbError,
+        tables: fallbackTables,
+      });
+    }
+  }
+
+  const totalRowsBefore = dbReports.reduce((acc, d) => acc + d.totalRowsBefore, 0);
+  const totalRowsDeleted = dbReports.reduce((acc, d) => acc + d.totalRowsDeleted, 0);
+  const totalRowsPreserved = dbReports.reduce((acc, d) => acc + d.totalRowsPreserved, 0);
+  const totalRowsAfter = dbReports.reduce((acc, d) => acc + d.totalRowsAfter, 0);
+
+  return {
+    mode: dryRun ? "DRY_RUN" : "EXECUTE",
+    strategy: "full_content_replacement",
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    crossDatabaseAtomicity: false,
+    crossDatabaseAtomicityNote:
+      "Quatro transações individuais por banco não constituem transação distribuída ACID. Em caso de falha após commit de um banco anterior, restaurar os bancos confirmados usando o manifesto de backup verificado do lote.",
+    haltedOnError,
+    ...(globalError ? { error: globalError } : {}),
+    preservedStructures: [
+      "_turso_migrations",
+      "schemas_e_tabelas",
+      "indices",
+      "triggers",
+      "catalog_anime_fts",
+      ...(!clearSyncState ? ["turso_sync_state"] : []),
+      ...(preservePlaybackSources ? ["episode_sources"] : []),
+    ],
+    structuresVerified,
+    playbackSnapshot,
+    reconciliation: emptyReconciliationSummary(),
+    backupAndRecoveryPlan,
+    backupValidation,
+    dbReports,
+    tables: allTables,
+    totalRowsBefore,
+    totalRowsDeleted,
+    totalRowsPreserved,
+    totalRowsAfter,
+    kitsuUnavailableNotice: [
+      "Atenção: a importação Kitsu NÃO recupera URLs de streaming, episode_sources, áudio PT-BR, tempos de abertura ou badges próprios do Hikari.",
+    ],
+  };
+}
+
 /**
- * Executa prévia (DRY-RUN padrão, estritamente somente leitura) ou reconciliação
- * segura e NÃO DESTRUTIVA nos quatro bancos Turso.
- *
- * Garantias:
- * - NÃO apaga registros exclusivos do Hikari, aliases, personagens, pessoas, dubladores,
- *   estúdios, empresas, relações, temporadas, episódios, fontes ou metadados próprios.
- * - NÃO sobrescreve campos próprios preenchidos com null/vazio do Kitsu.
- * - Bloqueia EXECUTE se qualquer cliente não oferecer transação real (`client.transaction`).
- * - Bloqueia EXECUTE se não houver manifesto de backup validado dos quatro bancos.
- * - Bloqueia EXECUTE se houver conflito de identificadores ou correspondência ambígua.
- * - Processa `hikari-public-read` sempre por último e nunca o promove após falha primária.
- * - Nunca afirma atomicidade distribuída entre os 4 bancos (`crossDatabaseAtomicity = false`).
+ * Executa prévia (DRY-RUN padrão, estritamente somente leitura) ou operação
+ * controlada nos quatro bancos Turso:
+ * - strategy="full_content_replacement": apaga integralmente o conteúdo dos 4 bancos
+ *   (incluindo episode_sources e entidades legadas), preservando todas as estruturas.
+ * - strategy="safe_reconciliation": reconciliação segura e não destrutiva.
  */
 export async function replaceFourDbContent(
   clients: Partial<FourDbClients>,
   options: ReplaceContentOptions = {},
 ): Promise<ReplaceContentReport> {
+  if (options.strategy === "full_content_replacement") {
+    return runFullContentReplacement(clients, options);
+  }
+
   const dryRun = options.dryRun !== false;
   const confirm = options.confirm === true;
   const targetConfirm = options.targetConfirm ?? "";

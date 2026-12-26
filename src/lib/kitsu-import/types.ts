@@ -254,6 +254,13 @@ export interface KitsuIncompleteAnimeEntry {
   reasons: string[];
 }
 
+export interface KitsuImportPartialCommitState {
+  animeId: string;
+  committedDbs: string[];
+  failedDb: string;
+  error: string;
+}
+
 export interface KitsuImportCheckpoint {
   version: 1;
   startedAt: string;
@@ -262,6 +269,8 @@ export interface KitsuImportCheckpoint {
   pagesCompleted: number;
   processedAnimeIds: string[];
   incompleteAnimeIds?: KitsuIncompleteAnimeEntry[];
+  partial?: boolean;
+  partialCommitState?: KitsuImportPartialCommitState | null;
   completed: boolean;
 }
 
@@ -333,7 +342,42 @@ export interface KitsuImportReport {
   unrecoveredFailures: number;
   mutationsAttempted: number;
   mutationsExecuted: number;
+  isPartial: boolean;
+  crossDatabaseAtomicity: false;
+  crossDatabaseAtomicityNote: string;
+  partialCommitState?: KitsuImportPartialCommitState | null;
   counts: KitsuImportTableCounts;
+  actualDbCounts?: {
+    catalog: {
+      catalog_anime: number;
+      anime_alias: number;
+      catalog_anime_id_alias: number;
+      catalog_anime_fts: number;
+    };
+    entities: {
+      catalog_character: number;
+      catalog_studio: number;
+      catalog_company: number;
+      catalog_person: number;
+      anime_character: number;
+      character_voice_actor: number;
+      anime_studio: number;
+      anime_company: number;
+      anime_staff: number;
+    };
+    episodes: {
+      catalog_season: number;
+      catalog_episode: number;
+      episode_sources: number;
+    };
+    publicRead: {
+      public_anime_projection: number;
+      public_episode_projection: number;
+      public_anime_alias_projection: number;
+    };
+  } | null;
+  consistencyOk?: boolean | null;
+  consistencyIssues?: string[];
   coverage: KitsuImportCoverageReport;
   anomalies: string[];
   checkpointPath: string | null;

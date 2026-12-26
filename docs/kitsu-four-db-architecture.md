@@ -153,22 +153,26 @@ Zero dependência de Neon, HIKARI ADMIN ou APIs externas.
 
 ---
 
-## 4. Processo Seguro de Substituição e Reconstrução
+## 4. Processo Controlado de Backup, Substituição Integral e Reconstrução
 
-1. **DRY-RUN (padrão):**
-   - `npx tsx scripts/import-kitsu-four-db.ts` (zero `INSERT`/`UPDATE`/`DELETE`/`DROP`/`ALTER`).
-   - `npx tsx scripts/replace-turso-content.ts` (zero exclusões; apenas conta linhas atuais).
-2. **Aprovação explícita obrigatória** antes de qualquer execução real.
-3. **Limpeza somente de conteúdo (após aprovação):**
-   - `npx tsx scripts/replace-turso-content.ts --execute --confirm --target-confirm=FOUR_DBS`
-   - Preserva **todos** os bancos, schemas, tabelas, índices, triggers, `catalog_anime_fts` e `_turso_migrations`.
-   - Por padrão preserva `episode_sources` (`--preserve-playback-sources`).
-4. **Importação real (após aprovação):**
-   - `npx tsx scripts/import-kitsu-four-db.ts --execute --confirm --checkpoint=.kitsu-import-checkpoint.json --report=kitsu-import-report.json --rebuild-public-read`
-   - Suporta retomada via `--resume`.
-5. **Reconstrução do Public Read e Auditoria:**
-   - Reconcilia `hikari-public-read` exclusivamente a partir de `hikari-catalog` + `hikari-episodes`.
-   - Executa verificação cruzada dos 4 bancos (`validateFourDbConsistency`).
+1. **Backup verificável com restauração isolada (obrigatório antes de `--execute`):**
+   - `npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --execute --output-dir=./backups/<lote>`
+   - Exporta dumps lógicos somente leitura dos 4 bancos, restaura cada um em SQLite temporário isolado, valida estruturas/`_turso_migrations`/FTS5/contagens e gera `*.restore.json` + `manifest.json` apenas se os 4 passarem.
+   - `verifyManifestAndRestoreEvidenceFiles()` recalcula SHA-256 dos 8 arquivos e valida o conteúdo das evidências antes de qualquer conexão Turso.
+2. **Etapa 1 — Limpeza integral de conteúdo (pós-aprovação):**
+   - Dry-run: `npx tsx --tsconfig tsconfig.kitsu-test.json scripts/replace-turso-content.ts --dry-run --mode=full-replace`
+   - Execução real: `npx tsx --tsconfig tsconfig.kitsu-test.json scripts/replace-turso-content.ts --execute --confirm --target-confirm=FOUR_DBS --mode=full-replace --backup-manifest=./backups/<lote>/manifest.json`
+   - Apaga **todos** os registros de conteúdo dos 4 bancos (incluindo `episode_sources` e tabelas legadas de entidade em `hikari-catalog`) em ordem filho → pai, preservando schemas, tabelas, índices, triggers, `catalog_anime_fts` e `_turso_migrations`.
+   - Bloqueia `--only` em `--mode=full-replace --execute`.
+3. **Etapa 2 — Importação completa do Kitsu (pós-aprovação):**
+   - Dry-run completo: `npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-four-db.ts --dry-run`
+   - Execução real: `npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-four-db.ts --execute --confirm --backup-manifest=./backups/<lote>/manifest.json --checkpoint=.kitsu-import-checkpoint.json --report=kitsu-import-report.json --rebuild-public-read`
+   - Bloqueia `--skip-entities`, `--skip-episodes`, `--max-pages`, `--anime-ids` e retomada de checkpoint parcial em `--execute`.
+   - Segue `links.next` sem limite silencioso de 500 páginas (teto de segurança 5.000 + detecção de ciclos).
+   - Registra `partialCommitState` se um banco primário confirmar e outro falhar, impedindo reconstrução de `hikari-public-read`.
+4. **Reconstrução do Public Read e Auditoria:**
+   - Reconstrói `hikari-public-read` exclusivamente a partir de `hikari-catalog` + `hikari-episodes` em transação única **somente** após os 3 bancos primários concluírem sem erros.
+   - Executa verificação cruzada dos 4 bancos (`validateFourDbConsistency`), incluindo órfãos de aliases/entidades/episódios, FTS5 (órfãos, duplicatas e `integrity-check`) e preservação estrutural.
 
 ---
 
