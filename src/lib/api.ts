@@ -44,6 +44,7 @@ import {
 } from "@/lib/season-banner";
 
 import { invalidateAnimeSearchCache } from "@/lib/search-client-cache";
+import { normalizeSearchResult } from "@/lib/search-result-normalization";
 import { selectRecentKitsuTrending } from "@/lib/home-kitsu-trending";
 
 import {
@@ -7169,14 +7170,17 @@ export async function executeSearchCatalog(
   };
 
   if (allowBlocked) {
-    const rawResult = options?.queryFn
-      ? await options.queryFn(normalizedData)
-      : await runSearchCatalogQuery(normalizedData, {
-          allowBlocked: true,
-          ...(options?.catalogSqlOverride
-            ? { catalogSqlOverride: options.catalogSqlOverride }
-            : {}),
-        });
+    const rawResult = normalizeSearchResult(
+      options?.queryFn
+        ? await options.queryFn(normalizedData)
+        : await runSearchCatalogQuery(normalizedData, {
+            allowBlocked: true,
+            ...(options?.catalogSqlOverride
+              ? { catalogSqlOverride: options.catalogSqlOverride }
+              : {}),
+          }),
+      normalizedData.page ?? 1,
+    );
     try {
       const { applyDbCatalogOverlayToSlimList } = await import(
         "@/lib/catalog-server-overlay.server"
@@ -7224,7 +7228,7 @@ export async function executeSearchCatalog(
         });
         if (l2Read.status === "hit" && l2Read.data) {
           sourceStatus = "redis_hit";
-          return l2Read.data;
+          return normalizeSearchResult(l2Read.data, normalizedData.page ?? 1);
         }
         emitCacheDiagnostic({
           domain: "public_search",
@@ -7236,9 +7240,12 @@ export async function executeSearchCatalog(
           requestOverride: options?.requestOverride,
           evaluateGateOverride: options?.evaluateGateOverride,
         });
-        const fresh = options?.queryFn
-          ? await options.queryFn(normalizedData)
-          : await runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        const fresh = normalizeSearchResult(
+          options?.queryFn
+            ? await options.queryFn(normalizedData)
+            : await runSearchCatalogQuery(normalizedData, { allowBlocked: false }),
+          normalizedData.page ?? 1,
+        );
         sourceStatus = "rebuild";
         if (l2Read.status === "miss" && l2Read.gens && fresh.items.length > 0) {
           scheduleRedisBackgroundWrite(
@@ -7264,14 +7271,22 @@ export async function executeSearchCatalog(
           evaluateGateOverride: options?.evaluateGateOverride,
         });
         sourceStatus = "rebuild_fallback";
-        return options?.queryFn
-          ? options.queryFn(normalizedData)
-          : runSearchCatalogQuery(normalizedData, { allowBlocked: false });
+        return normalizeSearchResult(
+          options?.queryFn
+            ? await options.queryFn(normalizedData)
+            : await runSearchCatalogQuery(normalizedData, { allowBlocked: false }),
+          normalizedData.page ?? 1,
+        );
       }
     },
     {
-      shouldCache: (res, stale) =>
-        res.items.length > 0 || !stale || stale.items.length === 0,
+      shouldCache: (res, stale) => {
+        const safeRes = normalizeSearchResult(res, normalizedData.page ?? 1);
+        const safeStale = stale
+          ? normalizeSearchResult(stale, normalizedData.page ?? 1)
+          : undefined;
+        return safeRes.items.length > 0 || !safeStale || safeStale.items.length === 0;
+      },
       fallback: (err) => {
         if (isAdaptiveGateThrownError(err)) {
           throw err;
@@ -7286,8 +7301,11 @@ export async function executeSearchCatalog(
     },
   );
 
+  // Redis/L1 podem conter entradas antigas ou incompletas. Nunca deixe
+  // um payload sem "items" derrubar a renderização do catálogo.
+  const safeResult = normalizeSearchResult(result, normalizedData.page ?? 1);
   const visCtx = await getSafePublicVisibilityCtx(options?.redisOverride);
-  const visibleCachedItems = filterPublicAnimes(result.items, visCtx);
+  const visibleCachedItems = filterPublicAnimes(safeResult.items, visCtx);
 
   try {
     const { applyDbCatalogOverlayToSlimList } = await import(
@@ -7314,12 +7332,12 @@ export async function executeSearchCatalog(
       meta: { page: normalizedData.page ?? 1 },
     });
     return {
-      ...result,
+      ...safeResult,
       items: finalItems,
     };
   } catch {
     return {
-      ...result,
+      ...safeResult,
       items: visibleCachedItems,
     };
   }
