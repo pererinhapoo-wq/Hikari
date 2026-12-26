@@ -298,7 +298,6 @@ function runKitsuFourDbImportWithVerifiedTestBackup(
   return runKitsuFourDbImport({
     ...options,
     backupManifest: makeValidBackupManifest(),
-      backupFilesVerified: true,
     backupFilesVerified: true,
   });
 }
