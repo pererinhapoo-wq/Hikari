@@ -1,5 +1,8 @@
 import { createClient } from "@libsql/client/web";
-import { TURSO_CATALOG_MIGRATIONS } from "../src/lib/turso-schema.server";
+import {
+  TURSO_CATALOG_MIGRATIONS,
+  TURSO_CATALOG_PRIMARY_MIGRATIONS,
+} from "../src/lib/turso-schema.server";
 
 type Target = {
   name: string;
@@ -46,6 +49,15 @@ const EXPECTED_TABLES: Record<string, readonly string[]> = {
     "anime_alias",
     "catalog_anime_fts",
     "turso_sync_state",
+    "catalog_character",
+    "catalog_studio",
+    "catalog_company",
+    "catalog_person",
+    "anime_character",
+    "character_voice_actor",
+    "anime_studio",
+    "anime_company",
+    "anime_staff",
   ],
   "hikari-episodes": [
     "_turso_migrations",
@@ -191,14 +203,6 @@ function belongsToEpisodeStore(sql: string): boolean {
   return EPISODE_TABLES.has(objectName) || SHARED_CONTROL_TABLES.has(objectName);
 }
 
-function sanitizeCatalogStatement(sql: string): string {
-  // This flag belongs to Neon HIKARI_EPISODE_DATABASE_URL, not Turso.
-  return sql.replace(
-    /^\s*"show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK \("show_in_recent" IN \(0, 1\)\),\s*\r?\n/gm,
-    "",
-  );
-}
-
 function sanitizeEpisodeStatement(sql: string): string {
   let statement = sql;
 
@@ -219,24 +223,23 @@ function buildCanonicalMigrations(): {
   catalog: Migration[];
   episodes: Migration[];
 } {
-  const catalog: Migration[] = [];
+  // O banco principal recebe somente as migrations já filtradas para catálogo.
+  // A migration v6 deste conjunto cria entidades; não é a v6 legada show_in_recent.
+  const catalog: Migration[] = TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({
+    ...migration,
+    statements: [...migration.statements],
+  }));
   const episodes: Migration[] = [];
 
+  // O banco de episódios continua recebendo exclusivamente seus objetos das migrations
+  // compartilhadas v1-v5; nunca recebe as entidades públicas do catálogo principal.
   for (const migration of TURSO_CATALOG_MIGRATIONS) {
-    // Migration 6 adds show_in_recent, whose source of truth is Neon episodes.
     if (migration.version === 6) continue;
-
-    const catalogStatements = migration.statements
-      .filter((statement) => !belongsToEpisodeStore(statement))
-      .map(sanitizeCatalogStatement);
 
     const episodeStatements = migration.statements
       .filter(belongsToEpisodeStore)
       .map(sanitizeEpisodeStatement);
 
-    if (catalogStatements.length > 0) {
-      catalog.push({ ...migration, statements: catalogStatements });
-    }
     if (episodeStatements.length > 0) {
       episodes.push({ ...migration, statements: episodeStatements });
     }
@@ -261,7 +264,20 @@ function buildPlans(): Record<string, readonly Migration[]> {
       throw new Error(`Tabela exclusiva de episódios apareceu no plano de catálogo: ${table}`);
     }
   }
-  for (const table of ["catalog_anime", "catalog_anime_id_alias", "anime_alias"]) {
+  for (const table of [
+    "catalog_anime",
+    "catalog_anime_id_alias",
+    "anime_alias",
+    "catalog_character",
+    "catalog_studio",
+    "catalog_company",
+    "catalog_person",
+    "anime_character",
+    "character_voice_actor",
+    "anime_studio",
+    "anime_company",
+    "anime_staff",
+  ]) {
     if (!catalogObjects.has(table)) {
       throw new Error(`Tabela obrigatória ausente no plano de catálogo: ${table}`);
     }
@@ -322,13 +338,15 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       }
     }
 
-    let appliedVersions = new Set<number>();
+    let appliedMigrations = new Map<number, string>();
     if (apply) {
       const migrationRows = await client.execute(
-        'SELECT "version" FROM "_turso_migrations"',
+        'SELECT "version", "name" FROM "_turso_migrations"',
       );
-      appliedVersions = new Set(
-        migrationRows.rows.map((row) => Number(row.version)).filter(Number.isFinite),
+      appliedMigrations = new Map(
+        migrationRows.rows
+          .map((row) => [Number(row.version), String(row.name ?? "")] as const)
+          .filter(([version]) => Number.isInteger(version) && version > 0),
       );
     } else {
       const migrationTable = await client.execute(
@@ -336,10 +354,23 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
       );
       if (migrationTable.rows.length > 0) {
         const migrationRows = await client.execute(
-          'SELECT "version" FROM "_turso_migrations"',
+          'SELECT "version", "name" FROM "_turso_migrations"',
         );
-        appliedVersions = new Set(
-          migrationRows.rows.map((row) => Number(row.version)).filter(Number.isFinite),
+        appliedMigrations = new Map(
+          migrationRows.rows
+            .map((row) => [Number(row.version), String(row.name ?? "")] as const)
+            .filter(([version]) => Number.isInteger(version) && version > 0),
+        );
+      }
+    }
+
+    // Detecta colisão de identidade da migration também no plano somente leitura.
+    for (const migration of migrations) {
+      if (!appliedMigrations.has(migration.version)) continue;
+      const recordedName = appliedMigrations.get(migration.version);
+      if (recordedName !== migration.name) {
+        throw new Error(
+          `${target.name}: conflito de migration v${migration.version}; encontrada "${recordedName}", esperada "${migration.name}".`,
         );
       }
     }
@@ -347,7 +378,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     let appliedNow = 0;
     if (apply) {
       for (const migration of migrations) {
-        if (appliedVersions.has(migration.version)) continue;
+        if (appliedMigrations.has(migration.version)) continue;
 
         for (const statement of migration.statements) {
           await client.execute(statement);
@@ -357,6 +388,7 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
           sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
           args: [migration.version, migration.name],
         });
+        appliedMigrations.set(migration.version, migration.name);
         appliedNow += 1;
         console.log(
           `[turso-split:provision] ${target.name}: migration ${migration.version} aplicada (${migration.name}).`,
@@ -418,7 +450,7 @@ async function main(): Promise<void> {
       0,
     );
     console.log(
-      `[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.`,
+      `[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, aliases, characters, studios, companies, people, relations, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.`,
     );
   }
 

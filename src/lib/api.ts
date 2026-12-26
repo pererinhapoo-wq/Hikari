@@ -3927,16 +3927,56 @@ async function fetchKitsuCreditsDirect(
   type KitsuResourceResponse = {
     data?: KitsuIncludedEntity[];
     included?: KitsuIncludedEntity[];
+    links?: {
+      next?: string | null;
+    };
   };
 
+  async function fetchAllKitsuResourcePages(
+    initialPath: string,
+  ): Promise<KitsuResourceResponse> {
+    let nextUrl: string | null = initialPath;
+    const visited = new Set<string>();
+    const data = new Map<string, KitsuIncludedEntity>();
+    const included = new Map<string, KitsuIncludedEntity>();
+
+    // Kitsu retorna links.next quando há mais páginas. O limite protege contra
+    // respostas malformadas/ciclos sem truncar os limites normais de paginação.
+    for (let page = 0; nextUrl && page < 1000; page += 1) {
+      const requestUrl = nextUrl;
+      if (visited.has(requestUrl)) {
+        throw new Error("Kitsu retornou um ciclo na paginação de créditos.");
+      }
+      visited.add(requestUrl);
+
+      const response = await kitsuFetch<KitsuResourceResponse>(requestUrl);
+      for (const item of response.data ?? []) {
+        data.set(`${item.type}:${item.id}`, item);
+      }
+      for (const item of response.included ?? []) {
+        included.set(`${item.type}:${item.id}`, item);
+      }
+      nextUrl = response.links?.next?.trim() || null;
+    }
+
+    if (nextUrl) {
+      throw new Error("Kitsu excedeu o limite de páginas de créditos.");
+    }
+
+    return {
+      data: Array.from(data.values()),
+      included: Array.from(included.values()),
+    };
+  }
+
   const [charsSettled, staffSettled, prodSettled] = await Promise.allSettled([
-    kitsuFetch<KitsuResourceResponse>(
+    fetchAllKitsuResourcePages(
       `/anime/${kitsuId}/characters?sort=role&page[limit]=25&include=character,voices.person`,
     ),
-    kitsuFetch<KitsuResourceResponse>(
+    fetchAllKitsuResourcePages(
       `/anime/${kitsuId}/staff?page[limit]=25&include=person`,
     ),
-    kitsuFetch<KitsuResourceResponse>(
+    fetchAllKitsuResourcePages(
       `/anime/${kitsuId}/productions?page[limit]=20&include=company`,
     ),
   ]);

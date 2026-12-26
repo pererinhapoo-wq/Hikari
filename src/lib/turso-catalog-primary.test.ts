@@ -20,6 +20,7 @@ import {
   verifyTursoCatalogPrimaryReadiness,
 } from "@/lib/turso-catalog-config";
 import {
+  ensureTursoCatalogSchema,
   inspectTursoCatalogSchema,
   verifyTursoCatalogSearchFts5Integrity,
 } from "@/lib/turso-schema.server";
@@ -72,8 +73,8 @@ function createFakeRedis(): TursoSyncRedisLike {
 
 /**
  * Provisiona um SQLite em memória fiel ao schema split de "hikari-catalog":
- * - migrations v1..v5 (SEM v6 / SEM coluna show_in_recent)
- * - SEM tabelas de episódios (catalog_season, catalog_episode, episode_sources)
+ * - migrations v1..v5 do catálogo + v6 exclusiva das entidades públicas
+ * - SEM a coluna show_in_recent e SEM tabelas de episódios
  */
 async function createPureHikariCatalogDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
@@ -193,6 +194,7 @@ async function createPureHikariCatalogDb(): Promise<Client> {
       args: [version, name],
     });
   }
+  await ensureTursoCatalogSchema({ clientOverride: db, catalogPrimary: true });
   return db;
 }
 
@@ -230,6 +232,75 @@ async function createEpisodesOnlyDb(): Promise<Client> {
   )`);
   return db;
 }
+
+test("schema primary aplica v1..v6 sem criar tabelas de episódios ou show_in_recent", async () => {
+  const db = createClient({ url: ":memory:" });
+  try {
+    const result = await ensureTursoCatalogSchema({
+      clientOverride: db,
+      catalogPrimary: true,
+    });
+    assert.deepEqual(result.appliedVersions, [1, 2, 3, 4, 5, 6]);
+    assert.equal(result.currentVersion, 6);
+
+    const tables = await db.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    );
+    const names = new Set(tables.rows.map((row) => String(row.name)));
+    for (const name of [
+      "catalog_character",
+      "catalog_studio",
+      "catalog_company",
+      "catalog_person",
+      "anime_character",
+      "character_voice_actor",
+      "anime_studio",
+      "anime_company",
+      "anime_staff",
+    ]) {
+      assert.equal(names.has(name), true, `missing ${name}`);
+    }
+    assert.equal(names.has("catalog_episode"), false);
+    assert.equal(names.has("catalog_season"), false);
+    assert.equal(names.has("episode_sources"), false);
+
+    const columns = await db.execute('PRAGMA table_info("catalog_anime")');
+    assert.equal(columns.rows.some((row) => String(row.name) === "show_in_recent"), false);
+
+    const migrationRows = await db.execute(
+      'SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version"',
+    );
+    assert.equal(
+      String(migrationRows.rows[migrationRows.rows.length - 1]?.name),
+      "0006_turso_catalog_entities",
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("schema primary rejeita conflito entre número e nome de migration", async () => {
+  const db = createClient({ url: ":memory:" });
+  try {
+    await db.execute(`
+      CREATE TABLE "_turso_migrations" (
+        "version" INTEGER NOT NULL PRIMARY KEY,
+        "name" TEXT NOT NULL,
+        "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `);
+    await db.execute({
+      sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
+      args: [6, "0006_turso_catalog_show_in_recent"],
+    });
+    await assert.rejects(
+      () => ensureTursoCatalogSchema({ clientOverride: db, catalogPrimary: true }),
+      /Conflito de migration Turso: versão 6/,
+    );
+  } finally {
+    db.close();
+  }
+});
 
 test("readTursoCatalogPrimaryConfig exige exclusivamente TURSO_CATALOG_PRIMARY_* sem fallback", () => {
   const oldEnv = {
@@ -306,7 +377,7 @@ test("singleton de hikari-catalog é isolado do cliente legado", () => {
   resetTursoCatalogPrimaryClientForTests();
 });
 
-test("hikari-catalog split (v1..v5 sem show_in_recent e sem tabelas de episódios) passa readiness, schema inspect e FTS5", async () => {
+test("hikari-catalog split (v1..v6 com entidades, sem show_in_recent e sem episódios) passa readiness, schema inspect e FTS5", async () => {
   resetTursoCatalogReadinessCacheForTests();
   const catalogDb = await createPureHikariCatalogDb();
   try {
@@ -334,12 +405,12 @@ test("hikari-catalog split (v1..v5 sem show_in_recent e sem tabelas de episódio
       bypassCache: true,
     });
     assert.equal(readinessLegacy.ready, true);
-    assert.equal(readinessLegacy.currentVersion, 5);
+    assert.equal(readinessLegacy.currentVersion, 6);
     assert.equal(readinessLegacy.latestVersion, LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION);
     assert.deepEqual(readinessLegacy.missingTables, []);
     assert.deepEqual(readinessLegacy.missingIndexes, []);
-    assert.equal(TURSO_CATALOG_PRIMARY_REQUIRED_TABLES.length, 5);
-    assert.equal(TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.length, 20);
+    assert.equal(TURSO_CATALOG_PRIMARY_REQUIRED_TABLES.length, 14);
+    assert.equal(TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.length, 26);
 
     const readinessFts = await verifyTursoCatalogPrimaryReadiness({
       clientOverride: catalogDb,
@@ -356,6 +427,12 @@ test("hikari-catalog split (v1..v5 sem show_in_recent e sem tabelas de episódio
     assert.equal(inspection.schemaValid, true);
     assert.deepEqual(inspection.missingTables, []);
     assert.deepEqual(inspection.missingIndexes, []);
+    assert.equal(inspection.existingTables.includes("catalog_character"), true);
+    assert.equal(inspection.existingTables.includes("character_voice_actor"), true);
+    assert.equal(inspection.existingTables.includes("catalog_episode"), false);
+    assert.equal(inspection.existingTables.includes("catalog_season"), false);
+    const animeColumns = await catalogDb.execute('PRAGMA table_info("catalog_anime")');
+    assert.equal(animeColumns.rows.some((row) => String(row.name) === "show_in_recent"), false);
     assert.deepEqual(inspection.pendingMigrations, []);
     assert.equal(inspection.counts.catalog_anime, 1);
     assert.equal(inspection.counts.anime_alias, 1);

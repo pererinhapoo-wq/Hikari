@@ -72,7 +72,7 @@ export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
 export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
-export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 5;
+export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 6;
 export const LATEST_TURSO_EPISODES_SCHEMA_VERSION = 3;
 export const LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION = 1;
 
@@ -89,6 +89,18 @@ export const TURSO_CATALOG_PRIMARY_TABLES = [
   "catalog_anime",
   "catalog_anime_id_alias",
   "anime_alias",
+] as const;
+
+export const TURSO_CATALOG_PRIMARY_ENTITY_TABLES = [
+  "catalog_character",
+  "catalog_studio",
+  "catalog_company",
+  "catalog_person",
+  "anime_character",
+  "character_voice_actor",
+  "anime_studio",
+  "anime_company",
+  "anime_staff",
 ] as const;
 
 export const TURSO_EPISODES_TABLES = [
@@ -296,6 +308,12 @@ export const TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES = [
   "idx_catalog_anime_id_alias_kitsu_dub",
   "idx_catalog_anime_id_alias_identity_attr",
   "anime_alias_norm_idx",
+  "anime_character_characterId_idx",
+  "character_voice_actor_personId_idx",
+  "character_voice_actor_lookup_idx",
+  "anime_studio_studioId_idx",
+  "anime_company_companyId_idx",
+  "anime_staff_personId_idx",
 ] as const;
 
 export const TURSO_EPISODES_EXPECTED_INDEXES = [
@@ -332,6 +350,7 @@ export const TURSO_CATALOG_REQUIRED_TABLES = [
 
 export const TURSO_CATALOG_PRIMARY_REQUIRED_TABLES = [
   ...TURSO_CATALOG_PRIMARY_TABLES,
+  ...TURSO_CATALOG_PRIMARY_ENTITY_TABLES,
   ...TURSO_CONTROL_TABLES,
 ] as const;
 
@@ -360,7 +379,10 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
   ];
 
 export const TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
-  TURSO_CATALOG_MIGRATION_MANIFEST;
+  [
+    ...TURSO_CATALOG_MIGRATION_MANIFEST,
+    { version: 6, name: "0006_turso_catalog_entities" },
+  ];
 
 export const TURSO_EPISODES_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
   [
@@ -1238,7 +1260,7 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
   const searchMode =
     options?.searchModeOverride ??
     getConfiguredTursoSearchMode(options?.envOverride);
-  const expectedVersion = getRequiredTursoSchemaVersion(searchMode);
+  const expectedVersion = LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION;
   const baseMissing = {
     hasRequiredTables: false,
     missingTables: [...TURSO_CATALOG_PRIMARY_REQUIRED_TABLES],
@@ -1373,12 +1395,12 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
     });
     const hasRequiredTables = missingTables.length === 0;
 
-    let appliedVersions = new Set<number>();
+    const appliedMigrationNames = new Map<number, string>();
     let currentVersion = 0;
     if (existingTables.has("_turso_migrations")) {
       try {
         const verRes = await executeTursoCatalogPrimaryQuery(
-          `SELECT "version" FROM "_turso_migrations" ORDER BY "version" ASC`,
+          `SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version" ASC`,
           [],
           {
             clientOverride: client,
@@ -1387,20 +1409,21 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
           },
         );
         for (const r of verRes.rows ?? []) {
-          const v = Number((r as Record<string, unknown>).version);
+          const row = r as Record<string, unknown>;
+          const v = Number(row.version);
           if (Number.isInteger(v) && v > 0) {
-            appliedVersions.add(v);
+            appliedMigrationNames.set(v, String(row.name ?? ""));
             if (v > currentVersion) currentVersion = v;
           }
         }
       } catch {
-        appliedVersions = new Set<number>();
+        appliedMigrationNames.clear();
         currentVersion = 0;
       }
     }
 
     const pendingMigrations = TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST.filter(
-      (m) => !appliedVersions.has(m.version),
+      (migration) => appliedMigrationNames.get(migration.version) !== migration.name,
     );
     const requiredPendingMigrations = pendingMigrations.filter(
       (m) => m.version <= expectedVersion,
