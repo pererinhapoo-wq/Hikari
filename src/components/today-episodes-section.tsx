@@ -271,12 +271,6 @@ export const TodayEpisodesSection = memo(
               </span>
             )}
           </div>
-          <p className="mt-1 text-[10px] text-muted">
-            Dados de programação:{" "}
-            <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="text-purple-300 hover:text-purple-200 underline underline-offset-2">
-              Taizen
-            </a>.
-          </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -322,6 +316,12 @@ export const TodayEpisodesSection = memo(
           />
         </div>
       )}
+      <p className="pt-1 text-right text-[9px] text-muted/60">
+        Programação fornecida por{" "}
+        <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-purple-300">
+          Taizen
+        </a>.
+      </p>
     </section>
   );
   },

@@ -67,6 +67,36 @@ export function anilistImage(url: string | null | undefined, width: number): str
   return optimizeImageUrl(url, width);
 }
 
+/**
+ * Seleciona a variante de maior qualidade para o banner automático da Home.
+ * Kitsu oferece a imagem original; a AniList oferece a variante extraLarge.
+ * Banners horizontais e CDNs sem variantes conhecidas permanecem sem downgrade.
+ */
+export function optimizeHeroImageUrl(
+  url: string | null | undefined,
+  width: number,
+): string {
+  const rawClean = stripCatalogImageVersion(url);
+  if (!rawClean) return PLACEHOLDER_COVER_FALLBACK;
+
+  if (rawClean.includes("media.kitsu.app/anime/poster_images/")) {
+    const variant = width > 768 ? "original" : "large";
+    return rawClean.replace(
+      /\/(?:tiny|small|medium|large|original)\.(jpe?g|png|webp)(\?.*)?$/i,
+      `/${variant}.$1$2`,
+    );
+  }
+
+  if (rawClean.includes("s4.anilist.co/file/anilistcdn/media/anime/cover/")) {
+    return rawClean.replace(
+      /\/cover\/(?:small|medium|large|extraLarge)\//,
+      "/cover/extraLarge/",
+    );
+  }
+
+  return optimizeImageUrl(rawClean, Math.max(width, 640));
+}
+
 export function optimizeImageUrl(
   url: string | null | undefined,
   width: number,
