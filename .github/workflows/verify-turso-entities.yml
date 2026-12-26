@@ -1,0 +1,35 @@
+name: Verificar hikari-entities (somente leitura)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-entities-readonly-check
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Testar conexão e inspecionar schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm install
+
+      - name: Verificar hikari-entities sem alterar o banco
+        env:
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: npx tsx scripts/provision-turso-entities.ts
