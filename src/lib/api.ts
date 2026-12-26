@@ -6164,7 +6164,7 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
   const [trending, popularPages, seasonList] = await Promise.all([
     kitsuFetch<KitsuList>("/trending/anime?limit=20").catch(() => ({ data: [] })),
     Promise.all(
-      [0, 20, 40, 60, 80].map((offset) =>
+      [0, 20, 40, 60, 80, 100, 120, 140].map((offset) =>
         kitsuFetch<KitsuList>(
           `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
         ).catch(() => ({ data: [] })),
