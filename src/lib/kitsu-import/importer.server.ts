@@ -192,8 +192,8 @@ export function assertMutationAllowed(dryRun: boolean, sql: string): void {
  * - batch(), executeMultiple(), transaction(), migrate(): sempre bloqueados com erro.
  */
 function isWriteSql(sql: string): boolean {
-  const normalized = sql.replace(/--[^\\n]*/g, " ").replace(/\\/\\*[\\s\\S]*?\\*\\//g, " ").trim();
-  return /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|REINDEX|VACUUM|WITH\\b)/i.test(normalized);
+  const normalized = sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+  return /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|REINDEX|VACUUM|WITH\b)/i.test(normalized);
 }
 
 /** Every write is executed inside a real libSQL write transaction; there is no direct fallback. */
