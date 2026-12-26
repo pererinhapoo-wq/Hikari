@@ -1,6 +1,8 @@
 name: Kitsu Import Guardrails
 
 on:
+  push:
+    branches: [fix/kitsu-import-transactional-backup-gates]
   pull_request:
     branches: [main]
     paths:
