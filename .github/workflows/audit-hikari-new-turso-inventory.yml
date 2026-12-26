@@ -23,6 +23,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Validate script and read-only tests
+        run: |
+          node --check scripts/audit-hikari-new-turso-inventory.mjs
+          node --test scripts/audit-hikari-new-turso-inventory.test.mjs
+
       - name: Validate required secrets
         env:
           TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
@@ -35,15 +40,7 @@ jobs:
           TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
         shell: bash
         run: |
-          for secret_name in \\
-            TURSO_CATALOG_PRIMARY_DATABASE_URL \\
-            TURSO_CATALOG_PRIMARY_AUTH_TOKEN \\
-            TURSO_ENTITIES_DATABASE_URL \\
-            TURSO_ENTITIES_AUTH_TOKEN \\
-            TURSO_EPISODES_DATABASE_URL \\
-            TURSO_EPISODES_AUTH_TOKEN \\
-            TURSO_PUBLIC_READ_DATABASE_URL \\
-            TURSO_PUBLIC_READ_AUTH_TOKEN; do
+          for secret_name in TURSO_CATALOG_PRIMARY_DATABASE_URL TURSO_CATALOG_PRIMARY_AUTH_TOKEN TURSO_ENTITIES_DATABASE_URL TURSO_ENTITIES_AUTH_TOKEN TURSO_EPISODES_DATABASE_URL TURSO_EPISODES_AUTH_TOKEN TURSO_PUBLIC_READ_DATABASE_URL TURSO_PUBLIC_READ_AUTH_TOKEN; do
             if [ -z "${!secret_name}" ]; then
               echo "::error::GitHub Secret ${secret_name} ausente ou vazio."
               exit 1
