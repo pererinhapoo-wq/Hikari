@@ -34,7 +34,7 @@ O manifesto (`FourDbBackupManifest`) é validado programaticamente por `validate
    - Presença de `_turso_migrations` e de todas as tabelas obrigatórias;
    - Presença de índices, triggers e tabela virtual `catalog_anime_fts` (em `hikari-catalog`);
    - Contagem de linhas por tabela idêntica a `entry.rowCounts`.
-4. Somente após essas verificações concluírem sem divergência marcar `integrityVerified: true` em cada uma das 4 entradas.
+4. Exportar um relatório de evidência por banco (`restoreEvidenceLocation`) contendo identificador único (`restoreValidationId`), data (`restoreVerifiedAt`), resultado da restauração isolada, tabelas/índices/triggers encontrados e contagens conferidas. Calcular também `restoreEvidenceChecksum` (SHA-256) desse relatório. Somente após essas verificações concluir sem divergência marcar `integrityVerified: true`. O CLI recalcula os hashes do dump e da evidência antes de abrir conexões com Turso.
 
 ## 4. Como restaurar cada banco
 
@@ -45,7 +45,7 @@ O manifesto (`FourDbBackupManifest`) é validado programaticamente por `validate
 
 ## 4.1. Gate obrigatório do importador Kitsu
 
-O comando `scripts/import-kitsu-four-db.ts --execute --confirm` exige também `--backup-manifest=<caminho>` antes de abrir conexões com os bancos. O CLI resolve cada `entries[].location` relativo ao diretório do manifesto (ou usa caminho absoluto), exige os quatro arquivos regulares e não vazios e recalcula SHA-256 em streaming. Qualquer arquivo ausente, vazio ou com digest divergente interrompe o processo antes da conexão com Turso.
+O comando `scripts/import-kitsu-four-db.ts --execute --confirm` exige também `--backup-manifest=<caminho>` antes de abrir conexões com os bancos. O CLI resolve `entries[].location` e `entries[].restoreEvidenceLocation` relativos ao diretório do manifesto (ou usa caminhos absolutos), exige os oito arquivos regulares e não vazios, valida a estrutura completa do manifesto e recalcula em streaming os SHA-256 dos quatro dumps e das quatro evidências de restauração. Qualquer arquivo ausente, vazio ou com digest divergente interrompe o processo antes da conexão com Turso.
 
 Depois da validação do manifesto, o importador exige `client.transaction` funcional nos quatro clientes: abre uma transação de verificação e executa rollback antes de começar. Não existe fallback de escrita direta. Cada lote SQL dos três bancos primários é executado em uma transação local; em falha, o lote corrente sofre rollback e a importação para sem reconstruir Public Read. Como lotes anteriores podem já ter sido confirmados, isso **não** é atomicidade da importação completa nem atomicidade distribuída: em caso de falha parcial, siga a seção 6 e restaure os bancos primários já confirmados a partir do manifesto validado.
 
