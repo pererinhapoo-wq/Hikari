@@ -3,6 +3,7 @@ import test from "node:test";
 import { createClient, type Client } from "@libsql/client/node";
 import {
   ImportIncompleteError,
+  createTransactionalClientProxy,
   runKitsuFourDbImport,
 } from "@/lib/kitsu-import/importer.server";
 import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
@@ -848,4 +849,27 @@ test("Bloqueio 3: transações obrigatórias, bloqueio sem backup validado, roll
   );
 
   await Promise.all([catalog.close(), entities.close(), episodes.close(), publicRead.close()]);
+});
+
+
+test("Transações do importador: cada batch é atômico e falha não deixa gravações parciais", async () => {
+  const db = createClient({ url: ":memory:" });
+  await db.execute('CREATE TABLE "transaction_probe" ("id" INTEGER PRIMARY KEY, "value" TEXT NOT NULL)');
+  const client = createTransactionalClientProxy(db);
+
+  await assert.rejects(() =>
+    client.batch([
+      { sql: 'INSERT INTO "transaction_probe" ("id", "value") VALUES (1, "first")' },
+      { sql: 'INSERT INTO "missing_table" ("id") VALUES (2)' },
+    ], "write"),
+  );
+  const afterRollback = await db.execute('SELECT COUNT(*) AS count FROM "transaction_probe"');
+  assert.equal(Number(afterRollback.rows[0]?.count ?? 0), 0);
+
+  await client.batch([
+    { sql: 'INSERT INTO "transaction_probe" ("id", "value") VALUES (3, "committed")' },
+  ], "write");
+  const afterCommit = await db.execute('SELECT COUNT(*) AS count FROM "transaction_probe"');
+  assert.equal(Number(afterCommit.rows[0]?.count ?? 0), 1);
+  await db.close();
 });
