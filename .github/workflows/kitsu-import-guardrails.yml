@@ -20,6 +20,7 @@ on:
       - "package-lock.json"
       - ".github/workflows/kitsu-import-guardrails.yml"
       - ".github/workflows/kitsu-four-db-backup.yml"
+      - ".github/workflows/kitsu-four-db-full-replacement.yml"
   workflow_dispatch:
 
 permissions:
