@@ -521,7 +521,7 @@ function CalendarPage() {
     });
   };
 
-  // A agenda do calendário é exibida diretamente como veio do Kitsu.
+  // A agenda do calendário é exibida diretamente como veio da Taizen.
   // Não consultar catálogo local para filtrar ou completar a programação.
   const visibleSchedules = schedules;
 
