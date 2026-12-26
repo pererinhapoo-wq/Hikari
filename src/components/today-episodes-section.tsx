@@ -49,7 +49,7 @@ export const TodayEpisodesSection = memo(
     setActiveDayKey(todayKey);
   }, [initialItems]);
 
-  // Atualiza somente ao virar o dia em America/Sao_Paulo, consultando a programação diretamente no Kitsu.
+  // Atualiza somente ao virar o dia em America/Sao_Paulo, consultando a programação diretamente na Taizen.
   const syncTodayFromServer = useCallback(async (force = false) => {
     if (syncInFlightRef.current) return;
 
@@ -271,6 +271,12 @@ export const TodayEpisodesSection = memo(
               </span>
             )}
           </div>
+          <p className="mt-1 text-[10px] text-muted">
+            Dados de programação:{" "}
+            <a href="https://taizen.moe" target="_blank" rel="noreferrer" className="text-purple-300 hover:text-purple-200 underline underline-offset-2">
+              Taizen
+            </a>.
+          </p>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
