@@ -109,6 +109,8 @@ async function main(): Promise<void> {
   const reportPath = parseArgValue(args, "--report");
   const playbackBackupPath = parseArgValue(args, "--playback-backup");
   const backupManifestPath = parseArgValue(args, "--backup-manifest");
+  let backupManifest: FourDbBackupManifest | null = null;
+  let backupFilesVerified = false;
 
   if (!dryRun) {
     if (!backupManifestPath) {
@@ -118,7 +120,7 @@ async function main(): Promise<void> {
     if (!existsSync(absoluteManifestPath)) {
       throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
     }
-    const backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
+    backupManifest = JSON.parse(readFileSync(absoluteManifestPath, "utf8")) as FourDbBackupManifest;
     const manifestValidation = validateFourDbBackupManifest(backupManifest);
     if (!manifestValidation.valid) {
       throw new Error(`Manifesto de backup inválido: ${manifestValidation.errors.join("; ")}`);
@@ -154,6 +156,7 @@ async function main(): Promise<void> {
     if (verificationErrors.length > 0) {
       throw new Error(`Importação bloqueada antes de conectar aos bancos: ${verificationErrors.join("; ")}`);
     }
+    backupFilesVerified = true;
   }
 
   if (!dryRun && !confirm) {
@@ -259,6 +262,8 @@ async function main(): Promise<void> {
       initialCheckpoint,
       checkpointPath,
       playbackSnapshot,
+      backupManifest,
+      backupFilesVerified,
       dbClients: clients,
       onCheckpoint: (cp) => {
         if (!dryRun || args.includes("--save-checkpoint")) {
