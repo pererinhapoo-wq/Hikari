@@ -895,7 +895,7 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
     },
   );
   assert.equal(replaceExec.mode, "EXECUTE");
-  assert.ok(replaceExec.totalRowsDeleted > 0);
+  assert.equal(replaceExec.totalRowsDeleted, 0); // Reconciliação segura nunca remove registros Hikari exclusivos.
 
   // Verify episode_sources preserved, schemas/tables/migrations/FTS/triggers preserved
   const preservedSources = await episodes.execute('SELECT COUNT(*) AS c FROM "episode_sources"');
