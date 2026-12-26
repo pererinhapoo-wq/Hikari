@@ -56,7 +56,7 @@ export type AiringScheduleItem = {
 };
 
 /* =========================================================
-   SERVER FUNCTION — CONSULTA DIRETA À TAI​ZEN
+   SERVER FUNCTION — CONSULTA DIRETA À TAIZEN
 ========================================================= */
 
 export const fetchWeeklyScheduleFn = createServerFn({ method: "GET" })
