@@ -90,8 +90,6 @@ function runKitsuFourDbImportWithVerifiedTestBackup(
   return runKitsuFourDbImport({
     ...options,
     backupManifest: makeValidBackupManifest(),
-      backupFilesVerified: true,
-      backupFilesVerified: true,
     backupFilesVerified: true,
   });
 }
@@ -1126,7 +1124,7 @@ test("Transactional cleanup rolls back failing DB, halts before subsequent DBs, 
     () =>
       replaceFourDbContent(
         { catalog, entities: badDb, episodes, publicRead },
-        { dryRun: false, confirm: true, targetConfirm: "FOUR_DBS", backupManifest: makeValidBackupManifest() },
+        { dryRun: false, confirm: true, targetConfirm: "FOUR_DBS", backupManifest: makeValidBackupManifest(), backupFilesVerified: true },
       ),
     /schema incompatível/,
   );
