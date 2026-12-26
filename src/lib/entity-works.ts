@@ -149,7 +149,9 @@ export async function getStudioWorks(
   studioId?: string | number | null,
 ): Promise<EntityWorksData> {
   const cleanName = studioName.trim();
-  const cacheKey = \`kitsu-studio:\${normalizeEntityName(cleanName)}\`;
+  void studioId;
+  const normalizedStudioName = normalizeEntityName(cleanName).replace(/^(?:the )?(?:animation )?studio /, "").trim();
+  const cacheKey = `kitsu-studio:${normalizedStudioName}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
 
@@ -160,7 +162,7 @@ export async function getStudioWorks(
       limit: "25",
       sfw: "true",
     });
-    const search = await fetchPublicJson(\`\${TENRAI_API}/producers?\${searchParams}\`);
+    const search = await fetchPublicJson(`${TENRAI_API}/producers?${searchParams}`);
     const producers = Array.isArray(search?.data) ? search.data : [];
     const exact = producers.find((producer: any) =>
       Array.isArray(producer?.titles) &&
@@ -189,7 +191,7 @@ export async function getStudioWorks(
       order_by: "popularity",
       sort: "asc",
     });
-    const animeResponse = await fetchPublicJson(\`\${TENRAI_API}/anime?\${animeParams}\`);
+    const animeResponse = await fetchPublicJson(`${TENRAI_API}/anime?${animeParams}`);
     const rows = Array.isArray(animeResponse?.data) ? animeResponse.data : [];
     const mapped = await mapMalAnimeList(rows, (row: any) => row?.mal_id);
     const studioAnimes = Array.from(mapped.values())
