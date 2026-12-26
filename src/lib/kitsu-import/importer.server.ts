@@ -21,6 +21,7 @@ import {
   type PlaybackSnapshot,
 } from "./playback-preservation.server";
 import type {
+  KitsuIncompleteAnimeEntry,
   KitsuImportCheckpoint,
   KitsuImportCoverageReport,
   KitsuImportReport,
@@ -51,6 +52,20 @@ export class PlaybackReassociationPendingError extends Error {
       `Importação não concluída devido a pendências de reassociação/fontes (${blockingIssues.join(", ")}). Reconstrução de hikari-public-read bloqueada.`,
     );
     this.name = "PlaybackReassociationPendingError";
+    this.blockingIssues = blockingIssues;
+    this.report = report;
+  }
+}
+
+export class ImportIncompleteError extends Error {
+  public readonly blockingIssues: string[];
+  public readonly report: KitsuImportReport;
+
+  constructor(blockingIssues: string[], report: KitsuImportReport) {
+    super(
+      `Importação Kitsu incompleta (${blockingIssues.join(", ")}). Checkpoint dos animes pendentes não avançou e hikari-public-read não foi reconstruído.`,
+    );
+    this.name = "ImportIncompleteError";
     this.blockingIssues = blockingIssues;
     this.report = report;
   }
@@ -343,28 +358,31 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "country_of_origin", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("id") DO UPDATE SET
-        "title" = excluded."title",
-        "anilistId" = COALESCE(excluded."anilistId", "catalog_anime"."anilistId"),
-        "malId" = COALESCE(excluded."malId", "catalog_anime"."malId"),
-        "kitsuId" = excluded."kitsuId",
-        "titleRomaji" = excluded."titleRomaji",
-        "titleEnglish" = excluded."titleEnglish",
-        "titleNative" = excluded."titleNative",
-        "cover" = excluded."cover",
-        "banner" = excluded."banner",
-        "synopsis" = excluded."synopsis",
-        "format" = excluded."format",
-        "status" = excluded."status",
-        "episodesCount" = excluded."episodesCount",
-        "year" = excluded."year",
-        "season" = excluded."season",
-        "genres" = excluded."genres",
-        "trailerId" = excluded."trailerId",
-        "title_norm" = excluded."title_norm",
-        "search_blob" = excluded."search_blob",
-        "hidden" = excluded."hidden",
-        "score" = excluded."score",
-        "popularity" = excluded."popularity",
+        "title" = COALESCE(NULLIF(trim("catalog_anime"."title"), ''), excluded."title"),
+        "anilistId" = COALESCE("catalog_anime"."anilistId", excluded."anilistId"),
+        "malId" = COALESCE("catalog_anime"."malId", excluded."malId"),
+        "kitsuId" = COALESCE("catalog_anime"."kitsuId", excluded."kitsuId"),
+        "titleRomaji" = COALESCE(NULLIF(trim("catalog_anime"."titleRomaji"), ''), excluded."titleRomaji"),
+        "titleEnglish" = COALESCE(NULLIF(trim("catalog_anime"."titleEnglish"), ''), excluded."titleEnglish"),
+        "titleNative" = COALESCE(NULLIF(trim("catalog_anime"."titleNative"), ''), excluded."titleNative"),
+        "cover" = COALESCE(NULLIF(trim("catalog_anime"."cover"), ''), excluded."cover"),
+        "banner" = COALESCE(NULLIF(trim("catalog_anime"."banner"), ''), excluded."banner"),
+        "synopsis" = COALESCE(NULLIF(trim("catalog_anime"."synopsis"), ''), excluded."synopsis"),
+        "format" = COALESCE(NULLIF(trim("catalog_anime"."format"), ''), excluded."format"),
+        "status" = COALESCE(NULLIF(trim("catalog_anime"."status"), ''), excluded."status"),
+        "episodesCount" = COALESCE("catalog_anime"."episodesCount", excluded."episodesCount"),
+        "year" = COALESCE("catalog_anime"."year", excluded."year"),
+        "season" = COALESCE(NULLIF(trim("catalog_anime"."season"), ''), excluded."season"),
+        "genres" = CASE
+          WHEN "catalog_anime"."genres" IS NOT NULL AND trim("catalog_anime"."genres") NOT IN ('', '[]') THEN "catalog_anime"."genres"
+          ELSE excluded."genres"
+        END,
+        "trailerId" = COALESCE(NULLIF(trim("catalog_anime"."trailerId"), ''), excluded."trailerId"),
+        "title_norm" = COALESCE(NULLIF(trim("catalog_anime"."title_norm"), ''), excluded."title_norm"),
+        "search_blob" = COALESCE(NULLIF(trim("catalog_anime"."search_blob"), ''), excluded."search_blob"),
+        "hidden" = "catalog_anime"."hidden",
+        "score" = COALESCE("catalog_anime"."score", excluded."score"),
+        "popularity" = COALESCE("catalog_anime"."popularity", excluded."popularity"),
         "updatedAt" = excluded."updatedAt"`,
       args: [
         a.id,
@@ -403,7 +421,7 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
       sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
         VALUES (?, ?, ?)
         ON CONFLICT("anime_id", "alias_norm") DO UPDATE SET
-          "alias" = excluded."alias"`,
+          "alias" = COALESCE(NULLIF(trim("anime_alias"."alias"), ''), excluded."alias")`,
       args: [alias.anime_id, alias.alias, alias.alias_norm],
     });
   }
@@ -415,13 +433,13 @@ function buildCatalogStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "title_norm", "format", "year", "is_dubbed", "created_at", "updated_at"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("old_id") DO UPDATE SET
-        "current_id" = excluded."current_id",
-        "anilist_id" = COALESCE(excluded."anilist_id", "catalog_anime_id_alias"."anilist_id"),
-        "mal_id" = COALESCE(excluded."mal_id", "catalog_anime_id_alias"."mal_id"),
-        "kitsu_id" = excluded."kitsu_id",
-        "title_norm" = excluded."title_norm",
-        "format" = excluded."format",
-        "year" = excluded."year",
+        "current_id" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."current_id"), ''), excluded."current_id"),
+        "anilist_id" = COALESCE("catalog_anime_id_alias"."anilist_id", excluded."anilist_id"),
+        "mal_id" = COALESCE("catalog_anime_id_alias"."mal_id", excluded."mal_id"),
+        "kitsu_id" = COALESCE("catalog_anime_id_alias"."kitsu_id", excluded."kitsu_id"),
+        "title_norm" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."title_norm"), ''), excluded."title_norm"),
+        "format" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."format"), ''), excluded."format"),
+        "year" = COALESCE("catalog_anime_id_alias"."year", excluded."year"),
         "updated_at" = excluded."updated_at"`,
       args: [
         idAlias.old_id,
@@ -451,10 +469,10 @@ function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InSta
         "id", "name", "nativeName", "imageUrl", "description", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("id") DO UPDATE SET
-        "name" = excluded."name",
-        "nativeName" = COALESCE(excluded."nativeName", "catalog_character"."nativeName"),
-        "imageUrl" = COALESCE(excluded."imageUrl", "catalog_character"."imageUrl"),
-        "description" = COALESCE(excluded."description", "catalog_character"."description"),
+        "name" = COALESCE(NULLIF(trim("catalog_character"."name"), ''), excluded."name"),
+        "nativeName" = COALESCE(NULLIF(trim("catalog_character"."nativeName"), ''), excluded."nativeName"),
+        "imageUrl" = COALESCE(NULLIF(trim("catalog_character"."imageUrl"), ''), excluded."imageUrl"),
+        "description" = COALESCE(NULLIF(trim("catalog_character"."description"), ''), excluded."description"),
         "updatedAt" = excluded."updatedAt"`,
       args: [ch.id, ch.name, ch.nativeName, ch.imageUrl, ch.description, nowIso, nowIso],
     });
@@ -466,10 +484,10 @@ function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InSta
         "id", "name", "nativeName", "imageUrl", "biography", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("id") DO UPDATE SET
-        "name" = excluded."name",
-        "nativeName" = COALESCE(excluded."nativeName", "catalog_person"."nativeName"),
-        "imageUrl" = COALESCE(excluded."imageUrl", "catalog_person"."imageUrl"),
-        "biography" = COALESCE(excluded."biography", "catalog_person"."biography"),
+        "name" = COALESCE(NULLIF(trim("catalog_person"."name"), ''), excluded."name"),
+        "nativeName" = COALESCE(NULLIF(trim("catalog_person"."nativeName"), ''), excluded."nativeName"),
+        "imageUrl" = COALESCE(NULLIF(trim("catalog_person"."imageUrl"), ''), excluded."imageUrl"),
+        "biography" = COALESCE(NULLIF(trim("catalog_person"."biography"), ''), excluded."biography"),
         "updatedAt" = excluded."updatedAt"`,
       args: [p.id, p.name, p.nativeName, p.imageUrl, p.biography, nowIso, nowIso],
     });
@@ -515,7 +533,7 @@ function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InSta
       sql: `INSERT INTO "anime_character" ("animeId", "characterId", "role", "createdAt")
         VALUES (?, ?, ?, ?)
         ON CONFLICT("animeId", "characterId") DO UPDATE SET
-          "role" = excluded."role"`,
+          "role" = COALESCE(NULLIF(trim("anime_character"."role"), ''), excluded."role")`,
       args: [rel.animeId, rel.characterId, rel.role, nowIso],
     });
   }
@@ -540,7 +558,7 @@ function buildEntityStatements(bundle: MappedAnimeBundle, nowIso: string): InSta
         FROM "catalog_studio" s
         WHERE s."name" = ?
         ON CONFLICT("animeId", "studioId") DO UPDATE SET
-          "isMain" = excluded."isMain"`,
+          "isMain" = MAX("anime_studio"."isMain", excluded."isMain")`,
       args: [rel.animeId, rel.isMain, nowIso, studio.name],
     });
   }
@@ -579,8 +597,8 @@ function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
       sql: `INSERT INTO "catalog_season" ("animeId", "number", "title", "position", "createdAt")
         VALUES (?, ?, ?, ?, ?)
         ON CONFLICT("animeId", "number") DO UPDATE SET
-          "title" = COALESCE("catalog_season"."title", excluded."title"),
-          "position" = excluded."position"`,
+          "title" = COALESCE(NULLIF(trim("catalog_season"."title"), ''), excluded."title"),
+          "position" = COALESCE("catalog_season"."position", excluded."position")`,
       args: [season.animeId, season.number, season.title, season.position, nowIso],
     });
   }
@@ -594,9 +612,9 @@ function buildEpisodeStatements(bundle: MappedAnimeBundle, nowIso: string): InSt
         "published", "publishedAt", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("animeId", "seasonNumber", "number") DO UPDATE SET
-        "title" = COALESCE(excluded."title", "catalog_episode"."title"),
-        "duration" = COALESCE(excluded."duration", "catalog_episode"."duration"),
-        "synopsis" = COALESCE(excluded."synopsis", "catalog_episode"."synopsis"),
+        "title" = COALESCE(NULLIF(trim("catalog_episode"."title"), ''), excluded."title"),
+        "duration" = COALESCE(NULLIF(trim("catalog_episode"."duration"), ''), excluded."duration"),
+        "synopsis" = COALESCE(NULLIF(trim("catalog_episode"."synopsis"), ''), excluded."synopsis"),
         "publishedAt" = COALESCE("catalog_episode"."publishedAt", excluded."publishedAt"),
         "updatedAt" = excluded."updatedAt"`,
       args: [
@@ -735,10 +753,16 @@ export async function runKitsuFourDbImport(
   const kitsu = options.kitsuClient ?? new KitsuApiClient();
   const log = options.onLog ?? (() => {});
 
+  const kitsuStatsBefore = kitsu.getStats();
   const counts = emptyCounts();
   const coverage = emptyCoverage();
   const anomalies: string[] = [];
   const failedAnimes: Array<{ kitsuId: number; error: string }> = [];
+  const pendingAnimesById = new Map<string, KitsuIncompleteAnimeEntry>();
+  const truncatedAnimeIds = new Set<string>();
+  const identifierConflictIds = new Set<string>();
+  const missingRequestedIds: number[] = [];
+  let listPaginationIncomplete = false;
   const seenCharIds = new Set<string>();
   const seenPersonIds = new Set<string>();
   const seenStudioNames = new Set<string>();
@@ -749,6 +773,12 @@ export async function runKitsuFourDbImport(
     ? {
         ...options.initialCheckpoint,
         processedAnimeIds: [...options.initialCheckpoint.processedAnimeIds],
+        incompleteAnimeIds: options.initialCheckpoint.incompleteAnimeIds
+          ? options.initialCheckpoint.incompleteAnimeIds.map((entry) => ({
+              ...entry,
+              reasons: [...entry.reasons],
+            }))
+          : [],
       }
     : {
         version: 1,
@@ -757,15 +787,54 @@ export async function runKitsuFourDbImport(
         nextPageUrl: options.startPageUrl ?? null,
         pagesCompleted: 0,
         processedAnimeIds: [],
+        incompleteAnimeIds: [],
         completed: false,
       };
-  const processedSet = new Set(checkpoint.processedAnimeIds);
+
+  // Garante que qualquer anime registrado como incompleto no checkpoint seja SEMPRE reprocessado na retomada.
+  const incompleteFromCheckpoint = new Set(
+    (checkpoint.incompleteAnimeIds ?? []).map((entry) => entry.canonicalId),
+  );
+  const processedSet = new Set(
+    checkpoint.processedAnimeIds.filter((id) => !incompleteFromCheckpoint.has(id)),
+  );
+  checkpoint.processedAnimeIds = Array.from(processedSet);
+
+  for (const prev of checkpoint.incompleteAnimeIds ?? []) {
+    pendingAnimesById.set(prev.canonicalId, prev);
+  }
 
   let pagesFetched = 0;
   let animesProcessed = 0;
   let animesSkippedFromCheckpoint = 0;
   let mutationsAttempted = 0;
   let mutationsExecuted = 0;
+
+  function recordIncompleteAnime(
+    kitsuId: number,
+    canonicalId: string,
+    reasons: string[],
+    isTruncated: boolean,
+  ): void {
+    const entry: KitsuIncompleteAnimeEntry = {
+      kitsuId,
+      canonicalId,
+      reasons: Array.from(new Set(reasons)),
+    };
+    pendingAnimesById.set(canonicalId, entry);
+    if (isTruncated) {
+      truncatedAnimeIds.add(canonicalId);
+    }
+    processedSet.delete(canonicalId);
+    checkpoint.processedAnimeIds = Array.from(processedSet);
+    checkpoint.incompleteAnimeIds = Array.from(pendingAnimesById.values());
+  }
+
+  function clearIncompleteAnime(canonicalId: string): void {
+    pendingAnimesById.delete(canonicalId);
+    truncatedAnimeIds.delete(canonicalId);
+    checkpoint.incompleteAnimeIds = Array.from(pendingAnimesById.values());
+  }
 
   async function processSingleAnime(
     item: Awaited<ReturnType<KitsuApiClient["fetchAnimeById"]>>["item"],
@@ -800,17 +869,90 @@ export async function runKitsuFourDbImport(
           : kitsu.fetchAnimeEpisodes(kitsuId),
       ]);
 
-      if (charsRes?.truncated) {
-        anomalies.push(`Anime ${canonicalId}: paginação de personagens truncada no limite.`);
+      pagesFetched +=
+        (charsRes?.pagesFetched ?? 0) +
+        (staffRes?.pagesFetched ?? 0) +
+        (prodRes?.pagesFetched ?? 0) +
+        (epsRes?.pagesFetched ?? 0);
+
+      // Qualquer truncamento, resposta incompleta ou relação obrigatória ausente bloqueia ESTE anime!
+      const animeBlockingReasons: string[] = [];
+      let animeTruncated = false;
+
+      if (!options.skipEntities) {
+        for (const [label, res] of [
+          ["characters", charsRes],
+          ["staff", staffRes],
+          ["productions", prodRes],
+        ] as const) {
+          if (!res) {
+            animeBlockingReasons.push(`missing_required_relation:${label}`);
+            continue;
+          }
+          if (res.maxPagesReachedWithoutEndConfirmation) {
+            animeBlockingReasons.push(`max_pages_without_end_confirmation:${label}`);
+            animeTruncated = true;
+          }
+          if (res.truncated) {
+            animeBlockingReasons.push(`truncated_pagination:${label}`);
+            animeTruncated = true;
+          }
+          if (res.incompleteResponse) {
+            animeBlockingReasons.push(`incomplete_response:${label}`);
+          }
+        }
       }
-      if (staffRes?.truncated) {
-        anomalies.push(`Anime ${canonicalId}: paginação de staff truncada no limite.`);
+
+      if (!options.skipEpisodes) {
+        if (!epsRes) {
+          animeBlockingReasons.push("missing_required_relation:episodes");
+        } else {
+          if (epsRes.maxPagesReachedWithoutEndConfirmation) {
+            animeBlockingReasons.push("max_pages_without_end_confirmation:episodes");
+            animeTruncated = true;
+          }
+          if (epsRes.truncated) {
+            animeBlockingReasons.push("truncated_pagination:episodes");
+            animeTruncated = true;
+          }
+          if (epsRes.incompleteResponse) {
+            animeBlockingReasons.push("incomplete_response:episodes");
+          }
+        }
       }
-      if (prodRes?.truncated) {
-        anomalies.push(`Anime ${canonicalId}: paginação de produções truncada no limite.`);
+
+      if (animeBlockingReasons.length > 0) {
+        recordIncompleteAnime(kitsuId, canonicalId, animeBlockingReasons, animeTruncated);
+        anomalies.push(
+          `Anime ${canonicalId} bloqueado (incompleto; checkpoint não avançado): ${animeBlockingReasons.join(", ")}`,
+        );
+        return;
       }
-      if (epsRes?.truncated) {
-        anomalies.push(`Anime ${canonicalId}: paginação de episódios truncada no limite.`);
+
+      // Verifica conflito de identificadores em hikari-catalog antes de gravar
+      if (clients.catalog) {
+        const conflictCheck = await clients.catalog.execute({
+          sql: `SELECT "id", "kitsuId" FROM "catalog_anime" WHERE "id" = ? OR "kitsuId" = ?`,
+          args: [canonicalId, kitsuId],
+        });
+        const conflicts = conflictCheck.rows.filter((raw) => {
+          const r = raw as Record<string, unknown>;
+          const rowId = String(r.id ?? "");
+          const rowKitsuId = Number(r.kitsuId);
+          return (
+            (rowId === canonicalId && Number.isSafeInteger(rowKitsuId) && rowKitsuId > 0 && rowKitsuId !== kitsuId) ||
+            (rowKitsuId === kitsuId && rowId !== canonicalId)
+          );
+        });
+        if (conflicts.length > 0) {
+          const reason = `identifier_conflict:${canonicalId}`;
+          identifierConflictIds.add(canonicalId);
+          recordIncompleteAnime(kitsuId, canonicalId, [reason], false);
+          anomalies.push(
+            `Conflito de identificador para ${canonicalId}: registros divergentes encontrados em catalog_anime.`,
+          );
+          return;
+        }
       }
 
       const bundle = mapKitsuAnimeBundle({
@@ -892,8 +1034,9 @@ export async function runKitsuFourDbImport(
         anomalies.push(`${canonicalId}: ${w}`);
       }
 
+      clearIncompleteAnime(canonicalId);
       processedSet.add(canonicalId);
-      checkpoint.processedAnimeIds.push(canonicalId);
+      checkpoint.processedAnimeIds = Array.from(processedSet);
       animesProcessed += 1;
       log(
         `[kitsu-import:${dryRun ? "DRY_RUN" : "EXECUTE"}] ${canonicalId} (${bundle.anime.title}) chars=${bundle.animeCharacters.length} va=${bundle.voiceActors.length} staff=${bundle.staff.length} studios=${bundle.animeStudios.length} companies=${bundle.animeCompanies.length} eps=${bundle.episodes.length}`,
@@ -901,6 +1044,7 @@ export async function runKitsuFourDbImport(
     } catch (error) {
       const msg = sanitizeKitsuErrorMessage(error);
       failedAnimes.push({ kitsuId, error: msg });
+      recordIncompleteAnime(kitsuId, canonicalId, [`fetch_or_write_failure:${msg}`], false);
       anomalies.push(`Falha ao importar kitsu-${kitsuId}: ${msg}`);
     }
   }
@@ -922,15 +1066,33 @@ export async function runKitsuFourDbImport(
   if (options.animeIds && options.animeIds.length > 0) {
     for (const id of options.animeIds) {
       if (!Number.isSafeInteger(id) || id <= 0) continue;
-      const { item, included } = await kitsu.fetchAnimeById(id);
-      if (!item) {
-        anomalies.push(`Anime kitsu-${id} não encontrado no Kitsu.`);
+      const canonicalId = `kitsu-${id}`;
+      if (processedSet.has(canonicalId)) {
+        animesSkippedFromCheckpoint += 1;
         continue;
       }
-      await processSingleAnime(item, included);
+      try {
+        const { item, included } = await kitsu.fetchAnimeById(id);
+        pagesFetched += 1;
+        if (!item) {
+          missingRequestedIds.push(id);
+          recordIncompleteAnime(id, canonicalId, ["anime_not_found_in_kitsu"], false);
+          anomalies.push(`Anime kitsu-${id} não encontrado no Kitsu.`);
+          continue;
+        }
+        await processSingleAnime(item, included);
+      } catch (error) {
+        const msg = sanitizeKitsuErrorMessage(error);
+        failedAnimes.push({ kitsuId: id, error: msg });
+        recordIncompleteAnime(id, canonicalId, [`fetch_anime_failed:${msg}`], false);
+        anomalies.push(`Falha ao consultar kitsu-${id}: ${msg}`);
+      }
     }
     checkpoint.nextPageUrl = null;
-    checkpoint.completed = true;
+    checkpoint.completed =
+      pendingAnimesById.size === 0 &&
+      failedAnimes.length === 0 &&
+      missingRequestedIds.length === 0;
     checkpoint.updatedAt = new Date().toISOString();
     await options.onCheckpoint?.(checkpoint);
   } else {
@@ -940,6 +1102,12 @@ export async function runKitsuFourDbImport(
     for (let page = 0; page < maxPages; page += 1) {
       const pageRes = await kitsu.fetchAnimePage(nextUrl);
       pagesFetched += 1;
+      if (pageRes.incompleteResponse) {
+        listPaginationIncomplete = true;
+        anomalies.push(
+          "Paginação da listagem /anime incompleta: página cheia sem links.next explícito.",
+        );
+      }
 
       for (const item of pageRes.items) {
         await processSingleAnime(item, pageRes.included);
@@ -947,12 +1115,20 @@ export async function runKitsuFourDbImport(
 
       checkpoint.pagesCompleted += 1;
       checkpoint.nextPageUrl = pageRes.nextUrl;
-      checkpoint.completed = !pageRes.nextUrl;
+      checkpoint.completed =
+        !pageRes.nextUrl &&
+        !listPaginationIncomplete &&
+        pendingAnimesById.size === 0 &&
+        failedAnimes.length === 0;
       checkpoint.updatedAt = new Date().toISOString();
       await options.onCheckpoint?.(checkpoint);
 
       if (!pageRes.nextUrl) break;
       nextUrl = pageRes.nextUrl;
+    }
+
+    if (checkpoint.nextPageUrl) {
+      listPaginationIncomplete = true;
     }
   }
 
@@ -963,6 +1139,7 @@ export async function runKitsuFourDbImport(
   let playbackReassociation: KitsuImportReport["playbackReassociation"] = null;
   let orphanEpisodeSourceIds: string[] = [];
   const blockingIssues: string[] = [];
+  const playbackBlockingIssues: string[] = [];
 
   if (clients.episodes && !options.skipEpisodes) {
     if (options.playbackSnapshot) {
@@ -993,17 +1170,17 @@ export async function runKitsuFourDbImport(
           `Pendência de reassociação (${p.kind} ${p.id}): ${p.reason}`,
         );
       }
-      if (!reReport.ok) blockingIssues.push("reassociation_not_ok");
+      if (!reReport.ok) playbackBlockingIssues.push("reassociation_not_ok");
       if (reReport.ambiguousMatches.length > 0) {
-        blockingIssues.push(`ambiguous_matches:${reReport.ambiguousMatches.length}`);
+        playbackBlockingIssues.push(`ambiguous_matches:${reReport.ambiguousMatches.length}`);
       }
       if (reReport.pendingReassociation.length > 0) {
-        blockingIssues.push(
+        playbackBlockingIssues.push(
           `pending_reassociation:${reReport.pendingReassociation.length}`,
         );
       }
       if (reReport.sourcesSkippedUnresolved > 0) {
-        blockingIssues.push(
+        playbackBlockingIssues.push(
           `skipped_unresolved_sources:${reReport.sourcesSkippedUnresolved}`,
         );
       }
@@ -1015,7 +1192,7 @@ export async function runKitsuFourDbImport(
     }
 
     if (orphanEpisodeSourceIds.length > 0) {
-      blockingIssues.push(
+      playbackBlockingIssues.push(
         `orphan_episode_sources:${orphanEpisodeSourceIds.length}`,
       );
       anomalies.push(
@@ -1024,11 +1201,46 @@ export async function runKitsuFourDbImport(
     }
   }
 
-  const hasPlaybackBlockingIssues = blockingIssues.length > 0;
+  const pendingAnimes = Array.from(pendingAnimesById.values());
+  const kitsuStatsAfter = kitsu.getStats();
+  const recoveredFailures = Math.max(
+    0,
+    kitsuStatsAfter.recoveredFailures - kitsuStatsBefore.recoveredFailures,
+  );
+  const unrecoveredFailures = Math.max(
+    0,
+    kitsuStatsAfter.unrecoveredFailures - kitsuStatsBefore.unrecoveredFailures,
+  );
 
-  // Em EXECUTE com qualquer pendência de reassociação/órfão/ambiguidade:
+  const hasPlaybackBlockingIssues = playbackBlockingIssues.length > 0;
+  const hasIncompleteAnimes =
+    pendingAnimes.length > 0 ||
+    failedAnimes.length > 0 ||
+    truncatedAnimeIds.size > 0 ||
+    identifierConflictIds.size > 0 ||
+    missingRequestedIds.length > 0 ||
+    listPaginationIncomplete;
+
+  blockingIssues.push(...playbackBlockingIssues);
+  if (pendingAnimes.length > 0) {
+    blockingIssues.push(`incomplete_animes:${pendingAnimes.length}`);
+  }
+  if (truncatedAnimeIds.size > 0) {
+    blockingIssues.push(`truncated_animes:${truncatedAnimeIds.size}`);
+  }
+  if (failedAnimes.length > 0) {
+    blockingIssues.push(`failed_animes:${failedAnimes.length}`);
+  }
+  if (identifierConflictIds.size > 0) {
+    blockingIssues.push(`identifier_conflicts:${identifierConflictIds.size}`);
+  }
+  if (listPaginationIncomplete) {
+    blockingIssues.push("list_pagination_incomplete");
+  }
+
+  // Em EXECUTE com qualquer pendência de reassociação/órfão/ambiguidade ou anime incompleto:
   // NÃO promover Public Read e NÃO declarar a importação concluída!
-  if (!dryRun && hasPlaybackBlockingIssues) {
+  if (!dryRun && (hasPlaybackBlockingIssues || hasIncompleteAnimes)) {
     checkpoint.completed = false;
     checkpoint.updatedAt = new Date().toISOString();
     await options.onCheckpoint?.(checkpoint);
@@ -1042,8 +1254,13 @@ export async function runKitsuFourDbImport(
       source: "https://kitsu.io/api/edge",
       pagesFetched,
       animesProcessed,
+      animesPending: pendingAnimes.length,
+      animesWithTruncatedPagination: truncatedAnimeIds.size,
+      pendingAnimes,
       animesSkippedFromCheckpoint,
       failedAnimes,
+      recoveredFailures,
+      unrecoveredFailures,
       mutationsAttempted,
       mutationsExecuted,
       counts,
@@ -1056,14 +1273,21 @@ export async function runKitsuFourDbImport(
       publicReadPlanned: null,
       publicReadReconciled: false,
       publicReadConsistent: false,
-      publicReadConsistencyIssues: ["blocked_by_playback_pending_issues"],
+      publicReadConsistencyIssues: [
+        hasIncompleteAnimes
+          ? "blocked_by_incomplete_kitsu_import"
+          : "blocked_by_playback_pending_issues",
+      ],
       playbackReassociation,
       orphanEpisodeSourceIds,
     };
-    throw new PlaybackReassociationPendingError(blockingIssues, blockedReport);
+    if (hasPlaybackBlockingIssues && !hasIncompleteAnimes) {
+      throw new PlaybackReassociationPendingError(blockingIssues, blockedReport);
+    }
+    throw new ImportIncompleteError(blockingIssues, blockedReport);
   }
 
-  // Reconstrução e validação OBRIGATÓRIA de hikari-public-read (automática em EXECUTE e planejada em DRY-RUN)
+  // Reconstrução e validação OBRIGATÓRIA de hikari-public-read (automática em EXECUTE somente quando completa!)
   if (clients.catalog && clients.episodes && clients.publicRead) {
     if (dryRun) {
       const plan = await planPublicReadReconcile({
@@ -1113,10 +1337,10 @@ export async function runKitsuFourDbImport(
   const isCompleted =
     checkpoint.completed &&
     !hasPlaybackBlockingIssues &&
-    failedAnimes.length === 0;
+    !hasIncompleteAnimes;
   const isOk =
     !hasPlaybackBlockingIssues &&
-    failedAnimes.length === 0 &&
+    !hasIncompleteAnimes &&
     (dryRun ? true : publicReadConsistent);
 
   return {
@@ -1127,8 +1351,13 @@ export async function runKitsuFourDbImport(
     source: "https://kitsu.io/api/edge",
     pagesFetched,
     animesProcessed,
+    animesPending: pendingAnimes.length,
+    animesWithTruncatedPagination: truncatedAnimeIds.size,
+    pendingAnimes,
     animesSkippedFromCheckpoint,
     failedAnimes,
+    recoveredFailures,
+    unrecoveredFailures,
     mutationsAttempted,
     mutationsExecuted,
     counts,

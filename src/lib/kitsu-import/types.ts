@@ -248,6 +248,12 @@ export interface MappedAnimeBundle {
   };
 }
 
+export interface KitsuIncompleteAnimeEntry {
+  kitsuId: number;
+  canonicalId: string;
+  reasons: string[];
+}
+
 export interface KitsuImportCheckpoint {
   version: 1;
   startedAt: string;
@@ -255,6 +261,7 @@ export interface KitsuImportCheckpoint {
   nextPageUrl: string | null;
   pagesCompleted: number;
   processedAnimeIds: string[];
+  incompleteAnimeIds?: KitsuIncompleteAnimeEntry[];
   completed: boolean;
 }
 
@@ -317,8 +324,13 @@ export interface KitsuImportReport {
   source: "https://kitsu.io/api/edge";
   pagesFetched: number;
   animesProcessed: number;
+  animesPending: number;
+  animesWithTruncatedPagination: number;
+  pendingAnimes: KitsuIncompleteAnimeEntry[];
   animesSkippedFromCheckpoint: number;
   failedAnimes: Array<{ kitsuId: number; error: string }>;
+  recoveredFailures: number;
+  unrecoveredFailures: number;
   mutationsAttempted: number;
   mutationsExecuted: number;
   counts: KitsuImportTableCounts;

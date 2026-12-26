@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
@@ -10,6 +10,7 @@ import {
 import {
   parseAndValidateTargetDbs,
   replaceFourDbContent,
+  type FourDbBackupManifest,
   type FourDbClients,
   type ManagedTursoDbName,
 } from "../src/lib/kitsu-import/replace-content.server";
@@ -29,6 +30,7 @@ const ALLOWED_VALUE_PREFIXES = [
   "--only=",
   "--report=",
   "--playback-backup=",
+  "--backup-manifest=",
 ] as const;
 
 function validateCliArgs(args: string[]): void {
@@ -70,12 +72,25 @@ async function main(): Promise<void> {
   const onlyRaw = parseArgValue(args, "--only");
   const reportPath = parseArgValue(args, "--report");
   const playbackBackupPath = parseArgValue(args, "--playback-backup");
+  const backupManifestPath = parseArgValue(args, "--backup-manifest");
 
   if (reportPath !== undefined && !reportPath) {
     throw new Error('Parâmetro "--report=" não pode ser vazio.');
   }
   if (playbackBackupPath !== undefined && !playbackBackupPath) {
     throw new Error('Parâmetro "--playback-backup=" não pode ser vazio.');
+  }
+  if (backupManifestPath !== undefined && !backupManifestPath) {
+    throw new Error('Parâmetro "--backup-manifest=" não pode ser vazio.');
+  }
+
+  let backupManifest: FourDbBackupManifest | null = null;
+  if (backupManifestPath) {
+    const absManifest = resolve(backupManifestPath);
+    if (!existsSync(absManifest)) {
+      throw new Error(`Manifesto de backup não encontrado: ${backupManifestPath}`);
+    }
+    backupManifest = JSON.parse(readFileSync(absManifest, "utf8")) as FourDbBackupManifest;
   }
 
   // Rejeita --only vazio ou com qualquer banco inválido (NUNCA interpreta como "todos os bancos").
@@ -140,6 +155,7 @@ async function main(): Promise<void> {
       preservePlaybackSources: !clearPlaybackSources,
       clearLegacyCatalogEntities,
       clearSyncState,
+      backupManifest,
     });
 
     if (playbackBackupPath && report.playbackSnapshot) {

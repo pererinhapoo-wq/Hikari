@@ -25,7 +25,16 @@ export interface KitsuPaginatedResult {
   included: KitsuResource[];
   pagesFetched: number;
   truncated: boolean;
+  incompleteResponse: boolean;
+  maxPagesReachedWithoutEndConfirmation: boolean;
+  recoveredFailures: number;
   nextUrl: string | null;
+}
+
+export interface KitsuClientStats {
+  pagesFetched: number;
+  recoveredFailures: number;
+  unrecoveredFailures: number;
 }
 
 export function sanitizeKitsuErrorMessage(error: unknown): string {
@@ -70,6 +79,11 @@ export class KitsuApiClient {
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly onRequest?: (url: string, attempt: number) => void;
   private lastRequestAt = 0;
+  private stats: KitsuClientStats = {
+    pagesFetched: 0,
+    recoveredFailures: 0,
+    unrecoveredFailures: 0,
+  };
 
   constructor(options: KitsuClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_KITSU_BASE_URL).replace(/\/+$/, "");
@@ -81,6 +95,18 @@ export class KitsuApiClient {
     this.maxPagesPerResource = Math.max(1, options.maxPagesPerResource ?? 250);
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
     this.onRequest = options.onRequest;
+  }
+
+  getStats(): KitsuClientStats {
+    return { ...this.stats };
+  }
+
+  resetStats(): void {
+    this.stats = {
+      pagesFetched: 0,
+      recoveredFailures: 0,
+      unrecoveredFailures: 0,
+    };
   }
 
   private resolveUrl(pathOrUrl: string): string {
@@ -122,11 +148,19 @@ export class KitsuApiClient {
         });
 
         if (response.ok) {
-          return (await response.json()) as KitsuJsonApiResponse<TData>;
+          const parsed = (await response.json()) as unknown;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error(`Resposta incompleta/inválida do Kitsu em ${new URL(url).pathname}`);
+          }
+          if (attempt > 0) {
+            this.stats.recoveredFailures += 1;
+          }
+          return parsed as KitsuJsonApiResponse<TData>;
         }
 
         const retryable = isRetryableStatus(response.status);
         if (!retryable || attempt >= this.maxRetries) {
+          this.stats.unrecoveredFailures += 1;
           throw new Error(`Kitsu HTTP ${response.status} em ${new URL(url).pathname}`);
         }
 
@@ -141,6 +175,9 @@ export class KitsuApiClient {
         const msg = sanitizeKitsuErrorMessage(error);
         const isHttpNonRetryable = /^Kitsu HTTP (4\d\d)/.test(msg) && !/^Kitsu HTTP 429/.test(msg);
         if (isHttpNonRetryable || attempt >= this.maxRetries) {
+          if (!/^Kitsu HTTP /.test(msg)) {
+            this.stats.unrecoveredFailures += 1;
+          }
           throw new Error(`Falha ao consultar Kitsu (${msg})`);
         }
         const backoffMs = Math.min(30_000, this.baseBackoffMs * 2 ** attempt);
@@ -148,6 +185,7 @@ export class KitsuApiClient {
       }
     }
 
+    this.stats.unrecoveredFailures += 1;
     throw new Error(`Falha ao consultar Kitsu (${sanitizeKitsuErrorMessage(lastError)})`);
   }
 
@@ -161,6 +199,8 @@ export class KitsuApiClient {
     const dataMap = new Map<string, KitsuResource>();
     const includedMap = new Map<string, KitsuResource>();
     let pagesFetched = 0;
+    let incompleteResponse = false;
+    const recoveredBefore = this.stats.recoveredFailures;
 
     while (nextUrl && pagesFetched < limit) {
       if (visited.has(nextUrl)) {
@@ -170,28 +210,67 @@ export class KitsuApiClient {
 
       const page = await this.getJson<KitsuResource[]>(nextUrl);
       pagesFetched += 1;
+      this.stats.pagesFetched += 1;
 
-      const items = Array.isArray(page.data) ? page.data : [];
+      if (!Array.isArray(page.data)) {
+        incompleteResponse = true;
+        break;
+      }
+
+      const items = page.data;
       for (const item of items) {
         if (item?.type && item?.id) {
           dataMap.set(`${item.type}:${item.id}`, item);
         }
       }
-      for (const inc of page.included ?? []) {
-        if (inc?.type && inc?.id) {
-          includedMap.set(`${inc.type}:${inc.id}`, inc);
+      if (page.included !== undefined && !Array.isArray(page.included)) {
+        incompleteResponse = true;
+      } else {
+        for (const inc of page.included ?? []) {
+          if (inc?.type && inc?.id) {
+            includedMap.set(`${inc.type}:${inc.id}`, inc);
+          }
         }
       }
 
-      const rawNext = typeof page.links?.next === "string" ? page.links.next.trim() : "";
-      nextUrl = rawNext ? this.resolveUrl(rawNext) : null;
+      const hasLinksObject = Boolean(page.links && typeof page.links === "object");
+      const rawNextValue = hasLinksObject ? page.links!.next : undefined;
+      if (
+        rawNextValue !== undefined &&
+        rawNextValue !== null &&
+        typeof rawNextValue !== "string"
+      ) {
+        incompleteResponse = true;
+        break;
+      }
+
+      const rawNext = typeof rawNextValue === "string" ? rawNextValue.trim() : "";
+      if (rawNext) {
+        nextUrl = this.resolveUrl(rawNext);
+      } else {
+        // Se a página veio cheia no limite e não trouxe links.next explícito (null),
+        // não é possível confirmar que não existe próxima página.
+        if (
+          items.length >= KITSU_MAX_PAGE_LIMIT &&
+          (!hasLinksObject || !("next" in page.links!))
+        ) {
+          incompleteResponse = true;
+        }
+        nextUrl = null;
+      }
     }
+
+    const maxPagesReachedWithoutEndConfirmation = Boolean(nextUrl) && pagesFetched >= limit;
+    const truncated = maxPagesReachedWithoutEndConfirmation || incompleteResponse;
 
     return {
       data: Array.from(dataMap.values()),
       included: Array.from(includedMap.values()),
       pagesFetched,
-      truncated: Boolean(nextUrl),
+      truncated,
+      incompleteResponse,
+      maxPagesReachedWithoutEndConfirmation,
+      recoveredFailures: this.stats.recoveredFailures - recoveredBefore,
       nextUrl,
     };
   }
@@ -203,16 +282,35 @@ export class KitsuApiClient {
     included: KitsuResource[];
     nextUrl: string | null;
     totalCount: number | null;
+    incompleteResponse: boolean;
   }> {
     const response = await this.getJson<KitsuResource<KitsuAnimeAttributes>[]>(pathOrUrl);
-    const items = Array.isArray(response.data) ? response.data : [];
+    this.stats.pagesFetched += 1;
+    if (!Array.isArray(response.data)) {
+      throw new Error("Resposta incompleta do Kitsu na listagem de animes (campo data ausente ou inválido).");
+    }
+    const items = response.data;
     const included = Array.isArray(response.included) ? response.included : [];
-    const rawNext = typeof response.links?.next === "string" ? response.links.next.trim() : "";
+    const hasLinksObject = Boolean(response.links && typeof response.links === "object");
+    const rawNextValue = hasLinksObject ? response.links!.next : undefined;
+    if (
+      rawNextValue !== undefined &&
+      rawNextValue !== null &&
+      typeof rawNextValue !== "string"
+    ) {
+      throw new Error("Resposta incompleta do Kitsu na listagem de animes (links.next inválido).");
+    }
+    const rawNext = typeof rawNextValue === "string" ? rawNextValue.trim() : "";
+    const incompleteResponse =
+      !rawNext &&
+      items.length >= KITSU_MAX_PAGE_LIMIT &&
+      (!hasLinksObject || !("next" in response.links!));
     return {
       items,
       included,
       nextUrl: rawNext ? this.resolveUrl(rawNext) : null,
       totalCount: typeof response.meta?.count === "number" ? response.meta.count : null,
+      incompleteResponse,
     };
   }
 
@@ -223,6 +321,7 @@ export class KitsuApiClient {
     const response = await this.getJson<KitsuResource<KitsuAnimeAttributes>>(
       `/anime/${kitsuId}?include=categories,genres,mappings`,
     );
+    this.stats.pagesFetched += 1;
     return {
       item: response.data ?? null,
       included: Array.isArray(response.included) ? response.included : [],
@@ -251,6 +350,10 @@ export class KitsuApiClient {
     episodes: KitsuResource<KitsuEpisodeAttributes>[];
     pagesFetched: number;
     truncated: boolean;
+    incompleteResponse: boolean;
+    maxPagesReachedWithoutEndConfirmation: boolean;
+    recoveredFailures: number;
+    nextUrl: string | null;
   }> {
     const result = await this.fetchAllPages(
       `/anime/${kitsuId}/episodes?sort=number&page[limit]=${KITSU_MAX_PAGE_LIMIT}`,
@@ -259,6 +362,10 @@ export class KitsuApiClient {
       episodes: result.data as KitsuResource<KitsuEpisodeAttributes>[],
       pagesFetched: result.pagesFetched,
       truncated: result.truncated,
+      incompleteResponse: result.incompleteResponse,
+      maxPagesReachedWithoutEndConfirmation: result.maxPagesReachedWithoutEndConfirmation,
+      recoveredFailures: result.recoveredFailures,
+      nextUrl: result.nextUrl,
     };
   }
 }
