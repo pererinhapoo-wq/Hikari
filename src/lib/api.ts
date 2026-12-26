@@ -84,10 +84,6 @@ import {
   setRedisAnimeJikanEpisodes,
   invalidateRedisAnimeJikanEpisodes,
   registerJikanEpisodesRamInvalidator,
-  getRedisHomeCatalogWithStatus,
-  setRedisHomeCatalog,
-  getRedisHomeSeason,
-  setRedisHomeSeason,
   invalidateRedisCalendar,
   invalidateRedisHeroBannerPool,
   invalidateRedisHomeCalendarSignals,
@@ -5865,7 +5861,7 @@ export const fetchTodaySchedule = createServerFn({
   }),
 );
 
-async function fetchHomeFromAni(): Promise<HomeCatalog> {
+async function _fetchHomeFromAni(): Promise<HomeCatalog> {
   const {
     season,
     year,
@@ -5976,7 +5972,7 @@ async function fetchHomeFromAni(): Promise<HomeCatalog> {
   };
 }
 
-async function fetchHomeFromJikan(): Promise<HomeCatalog> {
+async function _fetchHomeFromJikan(): Promise<HomeCatalog> {
   const {
     season,
     year,
