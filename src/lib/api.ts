@@ -6164,7 +6164,7 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
   const [trending, popularPages, seasonList] = await Promise.all([
     kitsuFetch<KitsuList>("/trending/anime?limit=20").catch(() => ({ data: [] })),
     Promise.all(
-      [0, 20, 40, 60, 80, 100, 120, 140].map((offset) =>
+      [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240, 260, 280, 300].map((offset) =>
         kitsuFetch<KitsuList>(
           `/anime?sort=-userCount&page[limit]=20&page[offset]=${offset}`,
         ).catch(() => ({ data: [] })),
@@ -6178,15 +6178,9 @@ async function fetchHomeFromKitsu(): Promise<HomeCatalog> {
     data: popularPages.flatMap((page) => page.data ?? []),
   };
 
-  const visCtx = await getSafePublicVisibilityCtx();
-  const trendingItems = filterPublicAnimes(
-    (trending.data ?? []).map(mapKitsuSlim),
-    visCtx,
-  );
-  const popularItems = filterPublicAnimes(
-    (popular.data ?? []).map(mapKitsuSlim),
-    visCtx,
-  );
+  // Em Alta usa os resultados recentes do Kitsu sem filtragem do catálogo local.
+  const trendingItems = (trending.data ?? []).map(mapKitsuSlim);
+  const popularItems = (popular.data ?? []).map(mapKitsuSlim);
   const seasonItems = filterPublicAnimes(
     (seasonList.data ?? []).map(mapKitsuSlim),
     visCtx,
