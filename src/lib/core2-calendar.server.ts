@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { getHikariAdminSql } from "@/lib/hikari-admin-db.server";
 import { executeTursoCatalogQuery } from "@/lib/turso-catalog";
 
 export interface Core2ScheduleRow {
@@ -116,6 +117,56 @@ function mapTursoAnimeRow(row: Record<string, unknown>): TursoAnimeCalendarMetad
  * Loads anime metadata for calendar entries directly from Turso without
  * requiring `catalog_anime` inside HIKARI CORE 2.
  */
+export async function loadCalendarAnimeMetadataFromHikariAdmin(keys: {
+  animeIds: string[];
+  anilistIds: number[];
+}): Promise<{
+  byAnimeId: Map<string, TursoAnimeCalendarMetadata>;
+  byAnilistId: Map<number, TursoAnimeCalendarMetadata>;
+}> {
+  const byAnimeId = new Map<string, TursoAnimeCalendarMetadata>();
+  const byAnilistId = new Map<number, TursoAnimeCalendarMetadata>();
+  const cleanIds = Array.from(new Set(keys.animeIds.map((id) => id.trim()).filter(Boolean)));
+  const cleanAnilistIds = Array.from(
+    new Set(keys.anilistIds.filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (cleanIds.length === 0 && cleanAnilistIds.length === 0) {
+    return { byAnimeId, byAnilistId };
+  }
+
+  const sql = await getHikariAdminSql();
+  const conditions: string[] = [];
+  const args: unknown[] = [];
+  if (cleanIds.length > 0) {
+    args.push(cleanIds);
+    conditions.push(`"id" = ANY(${args.length}::text[])`);
+  }
+  if (cleanAnilistIds.length > 0) {
+    args.push(cleanAnilistIds);
+    conditions.push(`"anilistId" = ANY(${args.length}::int[])`);
+  }
+
+  const rows = await sql.query<Record<string, unknown>>(
+    `SELECT
+       "id", "anilistId", "malId", "kitsuId", "title", "titleRomaji",
+       "titleEnglish", "titleNative", "cover", "banner", "synopsis", "score",
+       "genres", "format", "status", "episodesCount", "season", "year",
+       "trailerId", "updatedAt", "country_of_origin", "duplicate_of_id",
+       "hidden", "archived_at"
+     FROM "catalog_anime"
+     WHERE ${conditions.join(" OR ")};`,
+    args,
+  );
+
+  for (const row of rows) {
+    const mapped = mapTursoAnimeRow(row);
+    if (!mapped) continue;
+    byAnimeId.set(mapped.id, mapped);
+    if (mapped.anilistId !== null) byAnilistId.set(mapped.anilistId, mapped);
+  }
+  return { byAnimeId, byAnilistId };
+}
+
 export async function loadCalendarAnimeMetadataFromTurso(keys: {
   animeIds: string[];
   anilistIds: number[];
