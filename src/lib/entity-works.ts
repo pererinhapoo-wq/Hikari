@@ -1,9 +1,5 @@
-import {
-  isConfirmedDonghuaOrigin,
-  isPubliclyBlockedId,
-} from "@/lib/public-visibility";
-
-const ANILIST_ENDPOINT = "/api-anilist";
+const TENRAI_API = "https://api.tenrai.org/v1";
+const KITSU_API = "https://kitsu.io/api/edge";
 
 export interface StudioWorkAnime {
   id: string;
@@ -152,70 +148,67 @@ export async function getStudioWorks(
   studioName: string,
   studioId?: string | number | null,
 ): Promise<EntityWorksData> {
-  const cacheKey = `studio:${studioId || studioName.trim().toLowerCase()}`;
-  const cached = cache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
-    return cached.data;
-  }
-
   const cleanName = studioName.trim();
-  const numericId = studioId ? Number(studioId) : undefined;
-  const variables = Number.isFinite(numericId) && numericId! > 0
-    ? { id: numericId }
-    : { search: cleanName };
+  const cacheKey = \`kitsu-studio:\${normalizeEntityName(cleanName)}\`;
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
 
   try {
-    const res = await fetch(ANILIST_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        query: STUDIO_QUERY,
-        variables,
-      }),
+    const searchParams = new URLSearchParams({
+      q: cleanName,
+      role: "studio",
+      limit: "25",
+      sfw: "true",
     });
-
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
+    const search = await fetchPublicJson(\`\${TENRAI_API}/producers?\${searchParams}\`);
+    const producers = Array.isArray(search?.data) ? search.data : [];
+    const exact = producers.find((producer: any) =>
+      Array.isArray(producer?.titles) &&
+      producer.titles.some((title: any) =>
+        normalizeEntityName(String(title?.title ?? "")) === normalizeEntityName(cleanName),
+      ),
+    );
+    const producerId = Number(exact?.mal_id);
+    if (!Number.isSafeInteger(producerId) || producerId <= 0) {
+      return {
+        kind: "studio",
+        name: cleanName,
+        subtitle: "Estúdio de animação",
+        studioAnimes: [],
+      };
     }
 
-    const json = await res.json();
-    const studio = json?.data?.Studio;
-    const mediaNodes: any[] = studio?.media?.nodes ?? [];
-
-    const studioAnimes: StudioWorkAnime[] = mediaNodes
-      .filter(
-        (m: any) =>
-          m?.id &&
-          !isConfirmedDonghuaOrigin(m.countryOfOrigin) &&
-          !isPubliclyBlockedId(m.id),
-      )
-      .map((m: any) => ({
-        id: String(m.id),
-        title: m.title?.romaji || m.title?.userPreferred || m.title?.english || "Anime",
-        cover: m.coverImage?.large || m.coverImage?.extraLarge || null,
-        format: m.format || "TV",
-        year: m.startDate?.year ?? null,
-      }));
+    const animeParams = new URLSearchParams({
+      producers: String(producerId),
+      sfw: "true",
+      limit: "100",
+      page: "1",
+      order_by: "popularity",
+      sort: "asc",
+    });
+    const animeResponse = await fetchPublicJson(\`\${TENRAI_API}/anime?\${animeParams}\`);
+    const rows = Array.isArray(animeResponse?.data) ? animeResponse.data : [];
+    const mapped = await mapMalAnimeList(rows, (row: any) => row?.mal_id);
+    const studioAnimes = Array.from(mapped.values())
+      .filter((anime) => Boolean(anime.id && anime.title))
+      .sort((a, b) => Number(b.year ?? 0) - Number(a.year ?? 0));
 
     const result: EntityWorksData = {
       kind: "studio",
-      name: studio?.name || cleanName,
-      subtitle: studio?.isAnimationStudio ? "Estúdio Principal de Animação" : "Estúdio de Animação",
+      name: cleanName,
+      subtitle: "Estúdio de animação",
       studioAnimes,
     };
-
     cache.set(cacheKey, { data: result, timestamp: Date.now() });
     return result;
-  } catch (err) {
-    console.warn("[getStudioWorks] Falha ao consultar AniList:", err);
+  } catch (error) {
+    console.warn("[getStudioWorks] Falha ao consultar Tenrai/Kitsu:", error);
     return {
       kind: "studio",
       name: cleanName,
       subtitle: "Estúdio de animação",
       studioAnimes: [],
+      error: "Não foi possível carregar as produções deste estúdio. Tente novamente.",
     };
   }
 }
@@ -243,9 +236,19 @@ async function resolveTenraiPersonId(name: string): Promise<number | null> {
   const params = new URLSearchParams({ q: name });
   const json = await fetchPublicJson(`${TENRAI_API}/people?${params}`);
   const rows = Array.isArray(json?.data) ? json.data : [];
-  const exact = rows.find((row: any) =>
-    normalizeEntityName(String(row?.name ?? "")) === normalizeEntityName(name),
-  );
+  const target = normalizeEntityName(name);
+  const targetTokens = target.split(" ").filter(Boolean).sort().join(" ");
+  const exact = rows.find((row: any) => {
+    const candidates = [
+      row?.name,
+      ...(Array.isArray(row?.alternate_names) ? row.alternate_names : []),
+    ].filter((value) => typeof value === "string");
+    return candidates.some((candidate: string) => {
+      const normalized = normalizeEntityName(candidate);
+      return normalized === target ||
+        normalized.split(" ").filter(Boolean).sort().join(" ") === targetTokens;
+    });
+  });
   const id = Number(exact?.mal_id);
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
@@ -266,9 +269,13 @@ async function mapMalAnimeToKitsu(malId: number): Promise<StudioWorkAnime | null
   if (!kitsuId) return null;
 
   const included = Array.isArray(json?.included) ? json.included : [];
-  const anime = included.find((row: any) =>
+  let anime = included.find((row: any) =>
     row?.type === "anime" && String(row?.id) === kitsuId,
   );
+  if (!anime) {
+    const detail = await fetchPublicJson(`${KITSU_API}/anime/${encodeURIComponent(kitsuId)}`);
+    anime = detail?.data?.type === "anime" ? detail.data : null;
+  }
   if (!anime) return null;
 
   const attrs = anime.attributes ?? {};
