@@ -1,0 +1,42 @@
+name: Preparar schema hikari-entities
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_apply:
+        description: "Confirmo aplicar a migration 0001 no banco hikari-entities"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-entities-schema-provision
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    name: Aplicar schema e validar tabelas
+    if: inputs.confirm_apply == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm install
+
+      - name: Aplicar migration no hikari-entities
+        env:
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+        run: npx tsx scripts/provision-turso-entities.ts --apply --confirm
