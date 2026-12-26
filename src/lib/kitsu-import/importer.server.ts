@@ -191,10 +191,6 @@ export function assertMutationAllowed(dryRun: boolean, sql: string): void {
  * - execute(): aceita exclusivamente instruções aprovadas por isExplicitlyAllowedReadOnlySql().
  * - batch(), executeMultiple(), transaction(), migrate(): sempre bloqueados com erro.
  */
-function isWriteSql(sql: string): boolean {
-  const normalized = sql.replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
-  return /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE|REINDEX|VACUUM|WITH\b)/i.test(normalized);
-}
 
 /** Every write is executed inside a real libSQL write transaction; there is no direct fallback. */
 export function createTransactionalClientProxy(client: Client): Client {
@@ -218,7 +214,7 @@ export function createTransactionalClientProxy(client: Client): Client {
     get protocol() { return client.protocol; },
     execute: async (stmt: InStatement) => {
       const sql = typeof stmt === "string" ? stmt : stmt.sql;
-      if (!isWriteSql(sql)) return client.execute(stmt);
+      if (isExplicitlyAllowedReadOnlySql(sql)) return client.execute(stmt);
       return executeInTransaction((tx) => tx.execute(stmt));
     },
     batch: async (statements: InStatement[]) =>
@@ -235,7 +231,7 @@ export function createTransactionalClientProxy(client: Client): Client {
         }
         await txWithMultiple.executeMultiple(sql);
       }),
-    transaction: (...args: Parameters<Client["transaction"]>) => client.transaction(...args),
+    transaction: async () => { throw new Error("Transação direta bloqueada: use execute/batch para manter o controle transacional do importador."); },
     migrate: async () => { throw new Error("Migrações não são permitidas durante importação Kitsu."); },
     sync: async () => { throw new Error("SYNC não é permitido durante importação Kitsu."); },
     reconnect: () => client.reconnect(),
