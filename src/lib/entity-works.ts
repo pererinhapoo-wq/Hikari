@@ -164,9 +164,12 @@ export async function getStudioWorks(
     const producers = Array.isArray(search?.data) ? search.data : [];
     const exact = producers.find((producer: any) =>
       Array.isArray(producer?.titles) &&
-      producer.titles.some((title: any) =>
-        normalizeEntityName(String(title?.title ?? "")) === normalizeEntityName(cleanName),
-      ),
+      producer.titles.some((title: any) => {
+        const candidate = normalizeEntityName(String(title?.title ?? ""));
+        const candidateWithoutStudio = candidate.replace(/^(?:the )?(?:animation )?studio /, "").trim();
+        return candidate === normalizeEntityName(cleanName) ||
+          candidateWithoutStudio === normalizedStudioName;
+      }),
     );
     const producerId = Number(exact?.mal_id);
     if (!Number.isSafeInteger(producerId) || producerId <= 0) {
