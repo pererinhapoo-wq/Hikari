@@ -6411,9 +6411,10 @@ export const fetchHomeCatalog =
         const { applyDbCatalogOverlayToHome } = await import(
           "@/lib/catalog-server-overlay.server"
         );
-        const overlaid = await applyDbCatalogOverlayToHome(catalog, {
-          visCtx: sharedVisCtx,
-        });
+        const overlaid = await applyDbCatalogOverlayToHome(
+          { ...catalog, todaySchedule: [] },
+          { visCtx: sharedVisCtx },
+        );
         emitCacheDiagnostic({
           domain: "home",
           event:
