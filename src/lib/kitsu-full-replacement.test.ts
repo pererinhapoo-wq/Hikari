@@ -733,7 +733,6 @@ test("runKitsuFourDbImport: blocks partial options and partial checkpoint resume
   try {
     for (const partialOpts of [
       { skipEntities: true },
-      { skipEpisodes: true },
       { maxPages: 1 },
       { animeIds: [1] },
     ]) {
@@ -790,6 +789,66 @@ test("runKitsuFourDbImport: blocks partial options and partial checkpoint resume
     assert.equal(dryPartial.completed, false);
     assert.ok(dryPartial.blockingIssues.some((i) => i.startsWith("partial_run_cannot_be_completed:")));
   } finally {
+    clients.catalog.close();
+    clients.entities.close();
+    clients.episodes.close();
+    clients.publicRead.close();
+  }
+});
+
+test("runKitsuFourDbImport: permite catálogo completo em EXECUTE com skipEpisodes sem consultar nem gravar episódios", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hikari-skip-episodes-test-"));
+  const clients = {
+    catalog: await createHikariCatalogDb(),
+    entities: await createHikariEntitiesDb(),
+    episodes: await createHikariEpisodesDb(),
+    publicRead: await createHikariPublicReadDb(),
+  };
+  let episodeEndpointCalls = 0;
+  const baseFetch = createMockSingleAnimeKitsuFetch();
+  const fetchWithoutEpisodes = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (new URL(url).pathname.endsWith("/episodes")) episodeEndpointCalls += 1;
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const backup = await createAndVerifyFourDbBackups(clients, {
+      outputDir: dir,
+      batchId: "skip-episodes-backup",
+    });
+    assert.ok(backup.manifest);
+
+    const report = await runKitsuFourDbImport({
+      dryRun: false,
+      confirm: true,
+      skipEpisodes: true,
+      dbClients: clients,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      kitsuClient: new KitsuApiClient({
+        fetchImpl: fetchWithoutEpisodes,
+        minDelayMs: 0,
+        maxRetries: 0,
+      }),
+    });
+
+    assert.equal(episodeEndpointCalls, 0);
+    assert.equal(report.ok, true, report.blockingIssues.join("; "));
+    assert.equal(report.completed, true);
+    assert.equal(report.isPartial, false);
+    assert.equal(report.consistencyOk, true);
+    assert.equal(await countTable(clients.catalog, "catalog_anime"), 1);
+    assert.equal(await countTable(clients.entities, "catalog_character"), 1);
+    assert.equal(await countTable(clients.episodes, "catalog_season"), 0);
+    assert.equal(await countTable(clients.episodes, "catalog_episode"), 0);
+    assert.equal(await countTable(clients.episodes, "episode_sources"), 0);
+    assert.equal(await countTable(clients.publicRead, "public_anime_projection"), 1);
+    assert.equal(await countTable(clients.publicRead, "public_episode_projection"), 0);
+    assert.equal(report.actualDbCounts?.episodes.catalog_episode, 0);
+    assert.equal(report.actualDbCounts?.publicRead.public_episode_projection, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
     clients.catalog.close();
     clients.entities.close();
     clients.episodes.close();
@@ -1040,6 +1099,23 @@ test("CLI guardrails: reject partial import/cleanup flags on --execute and repor
     importErr = `${e.stdout ?? ""}\n${e.stderr ?? ""}`;
   }
   assert.ok(importErr, "Expected import CLI to fail with --execute --max-pages=1");
+
+  // --skip-episodes é permitido; sem manifesto, a execução avança até o gate de backup.
+  let skipEpisodesErr: string | null = null;
+  try {
+    execFileSync(
+      "npx",
+      ["tsx", "--tsconfig", "tsconfig.kitsu-test.json", "scripts/import-kitsu-four-db.ts", "--execute", "--confirm", "--skip-episodes"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; status?: number };
+    assert.notEqual(e.status, 0);
+    skipEpisodesErr = `${e.stdout ?? ""}\\n${e.stderr ?? ""}`;
+  }
+  assert.ok(skipEpisodesErr);
+  assert.match(skipEpisodesErr, /backup-manifest/i);
+  assert.doesNotMatch(skipEpisodesErr, /flags parciais|skip-episodes.*não são permitidas/i);
 
   // 2. replace CLI rejects --execute --only=hikari-catalog
   let replaceErr: string | null = null;
