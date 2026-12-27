@@ -14,7 +14,10 @@ function createHarness(options: { hasMore?: boolean; failWrite?: boolean } = {})
     entity: "anime",
     async fetchPage() {
       calls.fetch += 1;
-      return { items: [{ id: "11" }], nextCursor: next, hasMore: options.hasMore ?? false };
+      const pageCursor = calls.fetch === 1
+        ? next
+        : { updatedAt: "2026-12-03T00:00:00.000Z", id: "12" };
+      return { items: [{ id: String(10 + calls.fetch) }], nextCursor: pageCursor, hasMore: options.hasMore ?? false };
     },
     async prepare(items: Array<{ id: string }>) {
       calls.prepare += 1;
