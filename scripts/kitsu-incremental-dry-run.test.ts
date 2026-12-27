@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Client } from "@libsql/client/web";
 import {
+  assertKitsuDryRunInvariants,
   closeReadOnlyClients,
   parseKitsuDryRunArgs,
   runWithReadOnlyClients,
@@ -98,4 +99,22 @@ test("clientes são fechados após sucesso e falha da execução", async () => {
 
 test("fechamento direto tolera clientes ausentes", async () => {
   await assert.doesNotReject(() => closeReadOnlyClients({}));
+});
+
+test("runner exige confirmação explícita de zero escritas no ciclo e no plano", () => {
+  const safeResult = {
+    mode: "DRY_RUN",
+    writesExecuted: 0,
+    checkpointsSaved: 0,
+    locksMutated: 0,
+    cycleReport: { mode: "dry-run", writesExecuted: 0 },
+    plan: { mode: "DRY_RUN", writesExecuted: 0 },
+  } as never;
+  assert.doesNotThrow(() => assertKitsuDryRunInvariants(safeResult));
+
+  const unsafeResult = {
+    ...safeResult,
+    cycleReport: { mode: "dry-run", writesExecuted: 1 },
+  } as never;
+  assert.throws(() => assertKitsuDryRunInvariants(unsafeResult), /zero escritas/);
 });
