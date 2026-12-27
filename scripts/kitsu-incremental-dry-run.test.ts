@@ -163,6 +163,6 @@ test("limite SQL global interrompe antes de exceder o total configurado", async 
 
   await catalog.execute("SELECT 1");
   await entities.execute("SELECT 1");
-  await assert.rejects(() => catalog.execute("SELECT 1"), /Leituras: 2\/2/);
+  assert.throws(() => catalog.execute("SELECT 1"), /Leituras: 2\/2/);
   assert.equal(calls, 2, "a consulta excedente não pode chegar ao Turso");
 });
