@@ -37,6 +37,7 @@
     "jose": "^6.2.19",
     "kysely": "^0.29.9",
     "lucide-react": "^1.86.0",
+    "@neondatabase/serverless": "^1.2.2",
     "pg": "^8.23.1",
     "playwright": "^1.65.2",
     "react": "^19.0.0",
