@@ -61,7 +61,10 @@ function parsePositiveInteger(value: string, name: string, maximum: number): num
     throw new Error(`${name} deve ser um inteiro positivo.`);
   }
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maximum) {
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`${name} deve ser um inteiro positivo.`);
+  }
+  if (parsed > maximum) {
     throw new Error(`${name} deve estar entre 1 e ${maximum}.`);
   }
   return parsed;
