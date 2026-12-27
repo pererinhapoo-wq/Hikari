@@ -21,6 +21,8 @@ on:
       - "scripts/check-turso-split.ts"
       - "scripts/provision-turso-split.ts"
       - "src/lib/kitsu-full-replacement.test.ts"
+      - "src/lib/catalog-sync-coordinator.server.ts"
+      - "src/lib/catalog-sync-coordinator.test.ts"
       - "docs/kitsu-backup-and-recovery-plan.md"
       - "docs/kitsu-four-db-architecture.md"
       - "tsconfig.kitsu-test.json"
@@ -38,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kitsu-import-guardrails-${{ github.event.pull_request.number || github.ref }}
+  group: kitsu-import-guardrails-\${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 # IMPORTANTE: Este workflow executa apenas testes de regressão (incluindo
@@ -64,6 +66,9 @@ jobs:
 
       - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
+
+      - name: Run incremental sync coordinator tests
+        run: npm run test:sync-coordinator
 
       - name: Validate backup CLI dry-run (no credentials / no writes)
         run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --dry-run
