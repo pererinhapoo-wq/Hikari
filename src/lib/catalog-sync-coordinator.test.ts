@@ -9,6 +9,7 @@ interface HarnessOptions {
   hasMore?: boolean;
   failWrite?: boolean;
   failSave?: boolean;
+  failLoad?: boolean;
   lockBusy?: boolean;
   nonAdvancingCursor?: boolean;
   oversizedPage?: boolean;
@@ -80,6 +81,7 @@ function createHarness(options: HarnessOptions = {}) {
     async load() {
       calls.loads += 1;
       events.push("checkpoint:load");
+      if (options.failLoad) throw new Error("checkpoint load failed");
       return initial;
     },
     async save() {
@@ -188,6 +190,20 @@ test("lock ocupado aborta antes de ler checkpoint ou buscar página", async () =
   assert.equal(h.calls.fetch, 0);
   assert.equal(h.calls.writes, 0);
   assert.equal(h.calls.saves, 0);
+});
+
+test("falha ao carregar checkpoint libera lock sem buscar página", async () => {
+  const h = createHarness({ failLoad: true });
+
+  await assert.rejects(
+    runCatalogSyncCycle({ ...h, mode: "execute", confirm: true }),
+    /checkpoint load failed/,
+  );
+
+  assert.equal(h.calls.fetch, 0);
+  assert.equal(h.calls.writes, 0);
+  assert.equal(h.calls.saves, 0);
+  assert.equal(h.calls.releases, 1);
 });
 
 test("falha na gravação não avança checkpoint e ainda libera lock", async () => {
