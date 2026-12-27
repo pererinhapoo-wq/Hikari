@@ -2170,8 +2170,23 @@ function parsePositiveIntArg(args: string[], prefix: string): number | undefined
   return parsed;
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+export interface Stage1CliTestDependencies {
+  /** Cliente SQLite/libSQL local isolado. Nunca é obtido de variáveis de ambiente. */
+  catalogClient: Client;
+  /** Cliente Kitsu simulado; o harness não instancia o cliente HTTP real. */
+  kitsuClient: KitsuApiClient;
+  onLog?: (message: string) => void;
+}
+
+type Stage1CliResult =
+  | CatalogPrimaryImportReport
+  | Stage1PreflightReport
+  | CatalogPrimaryBackupResult;
+
+async function runStage1Cli(
+  args: string[],
+  testDependencies?: Stage1CliTestDependencies,
+): Promise<Stage1CliResult> {
   validateCliArgs(args);
 
   const preflight = args.includes("--preflight");
@@ -2180,6 +2195,10 @@ async function main(): Promise<void> {
   const confirm = args.includes("--confirm");
   const resume = args.includes("--resume");
   const dryRun = !execute;
+  const writeOutput = (message: string) => {
+    if (testDependencies?.onLog) testDependencies.onLog(message);
+    else console.log(message);
+  };
 
   if (preflight && (execute || backupOnly)) {
     throw new Error("Não combine --preflight com --execute ou --backup-only.");
@@ -2190,13 +2209,21 @@ async function main(): Promise<void> {
   if (!dryRun && !confirm) {
     throw new Error("Execução real bloqueada: use --execute --confirm (padrão é --dry-run).");
   }
+  if (
+    testDependencies &&
+    (!execute || preflight || backupOnly || !testDependencies.catalogClient || !testDependencies.kitsuClient)
+  ) {
+    throw new Error(
+      "Injeção de dependências permitida somente no harness de teste EXECUTE, com SQLite e Kitsu simulados obrigatórios.",
+    );
+  }
 
   const maxPagesRaw = parseArgValue(args, "--max-pages");
   let maxPages: number | undefined;
   if (maxPagesRaw !== undefined) {
     const parsed = Number(maxPagesRaw);
     if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-      throw new Error(`Valor inválido para --max-pages: "${maxPagesRaw}".`);
+      throw new Error("Valor inválido para --max-pages: " + maxPagesRaw + ".");
     }
     maxPages = parsed;
   }
@@ -2208,7 +2235,7 @@ async function main(): Promise<void> {
       const clean = part.trim();
       const n = Number(clean);
       if (!clean || !Number.isSafeInteger(n) || n <= 0) {
-        throw new Error(`ID Kitsu inválido em --anime-ids: "${clean}".`);
+        throw new Error("ID Kitsu inválido em --anime-ids: \"" + clean + "\".");
       }
       return n;
     });
@@ -2232,11 +2259,18 @@ async function main(): Promise<void> {
   const batchId = parseArgValue(args, "--batch-id");
   const backupManifestPath = parseArgValue(args, "--backup-manifest");
 
-  // Exclusivamente TURSO_CATALOG_PRIMARY_* (zero fallback para outros bancos)
-  const catalogCfg = readTursoCatalogPrimaryConfig();
-  if ((backupOnly || !dryRun) && (!catalogCfg.configured || !catalogCfg.url || !catalogCfg.authToken)) {
+  // O caminho normal lê exclusivamente TURSO_CATALOG_PRIMARY_*.
+  // O harness recebe cliente SQLite por parâmetro e nunca consulta ambiente/credenciais.
+  const catalogCfg = testDependencies ? null : readTursoCatalogPrimaryConfig();
+  if (
+    !testDependencies &&
+    (backupOnly || !dryRun) &&
+    (!catalogCfg?.configured || !catalogCfg.url || !catalogCfg.authToken)
+  ) {
     throw new Error(
-      `Credenciais ausentes para hikari-catalog (${catalogCfg.reason}). Defina TURSO_CATALOG_PRIMARY_DATABASE_URL e TURSO_CATALOG_PRIMARY_AUTH_TOKEN.`,
+      "Credenciais ausentes para hikari-catalog (" +
+        (catalogCfg?.reason ?? "unavailable") +
+        "). Defina TURSO_CATALOG_PRIMARY_DATABASE_URL e TURSO_CATALOG_PRIMARY_AUTH_TOKEN.",
     );
   }
 
@@ -2250,7 +2284,7 @@ async function main(): Promise<void> {
     }
     const check = await verifySingleDbBackupManifest(backupManifestPath);
     if (!check.valid || !check.manifest) {
-      throw new Error(`Backup inválido ou não verificável: ${check.errors.join("; ")}`);
+      throw new Error("Backup inválido ou não verificável: " + check.errors.join("; "));
     }
     verifiedManifest = check.manifest;
     backupFilesVerified = true;
@@ -2261,17 +2295,17 @@ async function main(): Promise<void> {
     initialCheckpoint = loadStage1CheckpointFile(checkpointPath, { forExecute: !dryRun });
   }
 
-  let client: Client | null = null;
+  let client: Client | null = testDependencies?.catalogClient ?? null;
   try {
-    if (catalogCfg.configured && catalogCfg.url && catalogCfg.authToken) {
+    if (!testDependencies && catalogCfg?.configured && catalogCfg.url && catalogCfg.authToken) {
       client = createClient({
         url: toHttpLibsqlUrl(catalogCfg.url),
         authToken: catalogCfg.authToken,
       });
-      console.log(`[hikari-catalog] conectado (${redactHost(catalogCfg.url)})`);
-    } else if (!preflight) {
-      console.log(
-        `[hikari-catalog] sem credenciais configuradas — executando DRY-RUN apenas contra API Kitsu.`,
+      writeOutput("[hikari-catalog] conectado (" + redactHost(catalogCfg.url) + ")");
+    } else if (!testDependencies && !preflight) {
+      writeOutput(
+        "[hikari-catalog] sem credenciais configuradas — executando DRY-RUN apenas contra API Kitsu.",
       );
     }
 
@@ -2283,24 +2317,20 @@ async function main(): Promise<void> {
         baseBackoffMs,
         timeoutMs,
       });
-      console.log(JSON.stringify(preflightReport, null, 2));
-      if (!preflightReport.ok) {
-        process.exitCode = 1;
-      }
-      return;
+      writeOutput(JSON.stringify(preflightReport, null, 2));
+      if (!preflightReport.ok) process.exitCode = 1;
+      return preflightReport;
     }
 
     if (backupOnly) {
       const backupRes = await createCatalogPrimaryBackupAndExport(client!, {
         outputDir,
         batchId,
-        onLog: (msg) => console.log(msg),
+        onLog: writeOutput,
       });
-      console.log(JSON.stringify(backupRes, null, 2));
-      if (!backupRes.ok) {
-        process.exitCode = 1;
-      }
-      return;
+      writeOutput(JSON.stringify(backupRes, null, 2));
+      if (!backupRes.ok) process.exitCode = 1;
+      return backupRes;
     }
 
     const report = await runKitsuCatalogPrimaryImport({
@@ -2311,6 +2341,7 @@ async function main(): Promise<void> {
       initialCheckpoint,
       checkpointPath,
       catalogClient: client,
+      kitsuClient: testDependencies?.kitsuClient,
       backupManifest: verifiedManifest,
       backupFilesVerified,
       backupManifestPath: backupManifestPath ? resolve(backupManifestPath) : null,
@@ -2325,22 +2356,22 @@ async function main(): Promise<void> {
           writeFileSync(abs, JSON.stringify(cp, null, 2), "utf8");
         }
       },
-      onLog: (msg) => console.log(msg),
+      onLog: writeOutput,
     });
 
     if (reportPath) {
       const absReport = resolve(reportPath);
       mkdirSync(dirname(absReport), { recursive: true });
       writeFileSync(absReport, JSON.stringify(report, null, 2), "utf8");
-      console.log(`[hikari-catalog] relatório salvo em ${reportPath}`);
+      writeOutput("[hikari-catalog] relatório salvo em " + reportPath);
     }
 
-    console.log(JSON.stringify(report, null, 2));
-    if (!dryRun && (!report.ok || !report.completed)) {
-      process.exitCode = 1;
-    }
+    writeOutput(JSON.stringify(report, null, 2));
+    if (!dryRun && (!report.ok || !report.completed)) process.exitCode = 1;
+    return report;
   } finally {
-    if (client) {
+    // Clientes injetados pertencem ao harness, que precisa inspecionar/fechar o SQLite.
+    if (client && !testDependencies) {
       try {
         client.close();
       } catch {
@@ -2348,6 +2379,25 @@ async function main(): Promise<void> {
       }
     }
   }
+}
+
+/**
+ * Executa o mesmo handler de argumentos usado pela CLI, mas exige dependências
+ * locais/simuladas. A entrada de produção nunca chama esta função.
+ */
+export async function runStage1CliForTest(
+  args: string[],
+  dependencies: Stage1CliTestDependencies,
+): Promise<CatalogPrimaryImportReport> {
+  const result = await runStage1Cli(args, dependencies);
+  if (!("mutationsExecuted" in result)) {
+    throw new Error("O harness CLI esperava um relatório de importação da Etapa 1.");
+  }
+  return result;
+}
+
+async function main(): Promise<void> {
+  await runStage1Cli(process.argv.slice(2));
 }
 
 const isEntrypoint =
