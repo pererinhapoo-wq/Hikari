@@ -141,7 +141,7 @@ test("limite SQL interrompe antes da sétima leitura de um banco", async () => {
   for (let index = 0; index < 6; index += 1) {
     await guarded.execute("SELECT 1");
   }
-  await assert.rejects(() => guarded.execute("SELECT 1"), /Limite de leitura atingido/);
+  assert.throws(() => guarded.execute("SELECT 1"), /Limite de leitura atingido/);
   assert.equal(calls, 6, "a consulta excedente não pode chegar ao Turso");
   assert.equal(
     budget.snapshot(0, 2).readsByDatabase["hikari-catalog-principal"],
@@ -163,6 +163,6 @@ test("limite SQL global interrompe antes de exceder o total configurado", async 
 
   await catalog.execute("SELECT 1");
   await entities.execute("SELECT 1");
-  await assert.rejects(() => catalog.execute("SELECT 1"), /Leituras: 2\/2/);
+  assert.throws(() => catalog.execute("SELECT 1"), /Leituras: 2\/2/);
   assert.equal(calls, 2, "a consulta excedente não pode chegar ao Turso");
 });
