@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Sql } from "@/lib/db";
+import { createHikariAdminHttpSql } from "@/lib/hikari-admin-http.server";
 import {
   getHikariAdminSql,
   resolveHikariAdminDatabaseUrl,
@@ -28,6 +29,16 @@ test("HIKARI ADMIN requires its own enabled flag and URL", () => {
       HIKARI_ADMIN_DATABASE_URL: " postgres://admin.example/db ",
     }),
     "postgres://admin.example/db",
+  );
+});
+
+test("HIKARI ADMIN HTTP export never falls back to DATABASE_URL", () => {
+  assert.throws(
+    () => createHikariAdminHttpSql({
+      HIKARI_ADMIN_DB_ENABLED: "true",
+      DATABASE_URL: "postgres://core.example/db",
+    }),
+    /HIKARI_ADMIN_DATABASE_URL/,
   );
 });
 
