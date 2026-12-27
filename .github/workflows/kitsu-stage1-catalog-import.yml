@@ -1,0 +1,155 @@
+name: Kitsu Stage 1 Catalog Import
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_import:
+        description: "Digite IMPORT-STAGE1-CATALOG para autorizar a gravação somente em hikari-catalog"
+        required: true
+        type: string
+      baseline_backup_run_id:
+        description: "Run ID do backup completo validado dos quatro bancos"
+        required: true
+        default: "52046576057"
+        type: string
+      resume_from_run_id:
+        description: "Opcional: Run ID anterior deste workflow para recuperar checkpoint após interrupção"
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: hikari-kitsu-stage1-catalog-import
+  cancel-in-progress: false
+
+jobs:
+  import-catalog:
+    name: Import Kitsu catalog — hikari-catalog only
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+
+    steps:
+      - name: Validate explicit confirmation and run IDs
+        shell: bash
+        env:
+          CONFIRM_IMPORT: ${{ inputs.confirm_import }}
+          BASELINE_BACKUP_RUN_ID: ${{ inputs.baseline_backup_run_id }}
+          RESUME_FROM_RUN_ID: ${{ inputs.resume_from_run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_IMPORT" != "IMPORT-STAGE1-CATALOG" ]; then
+            echo "::error::Confirmação inválida. Nenhum banco foi acessado."
+            exit 1
+          fi
+          if ! [[ "$BASELINE_BACKUP_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::baseline_backup_run_id deve ser um Run ID numérico."
+            exit 1
+          fi
+          if [ -n "$RESUME_FROM_RUN_ID" ] && ! [[ "$RESUME_FROM_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::resume_from_run_id deve ser vazio ou um Run ID numérico."
+            exit 1
+          fi
+          if [ -z "$TURSO_CATALOG_PRIMARY_DATABASE_URL" ] || [ -z "$TURSO_CATALOG_PRIMARY_AUTH_TOKEN" ]; then
+            echo "::error::Credenciais exclusivas de hikari-catalog ausentes."
+            exit 1
+          fi
+          mkdir -p artifacts/stage1-catalog
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download previously validated four-database backup
+        uses: actions/download-artifact@v4
+        with:
+          name: hikari-kitsu-four-db-backup-${{ inputs.baseline_backup_run_id }}
+          run-id: ${{ inputs.baseline_backup_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: artifacts/stage1-catalog/baseline-backup
+
+      - name: Verify full backup manifest and all four dump checksums (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t manifests < <(find artifacts/stage1-catalog/baseline-backup -type f -name '*-manifest.json')
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::Esperado exatamente um manifesto do backup completo; encontrados: ${#manifests[@]}."
+            exit 1
+          fi
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts "--verify-only=${manifests[0]}"
+
+      - name: Restore checkpoint from a previous Stage 1 run (optional)
+        if: ${{ inputs.resume_from_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: hikari-stage1-catalog-${{ inputs.resume_from_run_id }}
+          run-id: ${{ inputs.resume_from_run_id }}
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          path: artifacts/stage1-catalog/resume
+
+      - name: Install recovered checkpoint
+        if: ${{ inputs.resume_from_run_id != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkpoint="$(find artifacts/stage1-catalog/resume -type f -name checkpoint.json -print -quit)"
+          if [ -z "$checkpoint" ]; then
+            echo "::error::O artifact anterior não contém checkpoint.json; retomada bloqueada."
+            exit 1
+          fi
+          cp "$checkpoint" artifacts/stage1-catalog/checkpoint.json
+
+      - name: Recheck current catalog readiness (read-only)
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-catalog-primary.ts --preflight
+
+      - name: Create fresh hikari-catalog-only backup and verify isolated restore
+        run: >-
+          npx tsx --tsconfig tsconfig.kitsu-test.json
+          scripts/import-kitsu-catalog-primary.ts
+          --backup-only
+          --output-dir=artifacts/stage1-catalog/backup
+          --batch-id=stage1-catalog-${{ github.run_id }}
+
+      - name: Import full Kitsu catalog into hikari-catalog
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/import-kitsu-catalog-primary.ts \
+            --execute \
+            --confirm \
+            --resume \
+            --checkpoint=artifacts/stage1-catalog/checkpoint.json \
+            --report=artifacts/stage1-catalog/report.json \
+            --output-dir=artifacts/stage1-catalog/backup \
+            --batch-id=stage1-catalog-${{ github.run_id }} \
+            --backup-manifest=artifacts/stage1-catalog/backup/stage1-catalog-${{ github.run_id }}/manifest.json
+
+      - name: Upload backup, checkpoint and import report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-stage1-catalog-${{ github.run_id }}
+          path: artifacts/stage1-catalog/
+          if-no-files-found: warn
+          retention-days: 90
+
+# This workflow writes exclusively to hikari-catalog. It verifies the previously
+# validated four-database backup, reruns a read-only preflight, creates a fresh
+# single-database backup with isolated restore verification, and only then runs
+# the Stage 1 importer. It never connects to entities, episodes or public-read.
