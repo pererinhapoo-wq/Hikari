@@ -1,10 +1,14 @@
+import type { Client } from "@libsql/client/web";
 import type {
   CatalogSyncAdapter,
   CatalogSyncCursor,
   CatalogSyncPage,
 } from "@/lib/catalog-sync-coordinator.server";
+import { createReadOnlyClientProxy } from "@/lib/kitsu-import/importer.server";
 import {
-  fetchWeeklyScheduleFromTaizen,
+  fetchTaizenScheduleWindowDetailed,
+  type TaizenScheduleCompletenessAnomaly,
+  type TaizenScheduleWindowFetchResult,
   type TaizenWeeklyScheduleItem,
 } from "@/lib/taizen-calendar.server";
 import { kitsuEpisodeCanonicalId } from "@/lib/kitsu-import/mapper";
@@ -45,15 +49,22 @@ export interface TaizenRemovedEpisodeEntry {
   reason: "missing_from_complete_taizen_window";
 }
 
+export type TaizenScheduleAnomalyCode =
+  | "invalid_kitsu_id"
+  | "invalid_episode_number"
+  | "invalid_airing_at"
+  | "duplicate_episode_exact"
+  | "duplicate_episode_time_conflict"
+  | "window_exceeds_limit"
+  | "kitsu_cursor_rejected"
+  | "window_incomplete"
+  | "window_completeness_unverified"
+  | "existing_episodes_not_queried"
+  | "existing_episodes_snapshot_incomplete"
+  | "existing_episodes_read_failed";
+
 export interface TaizenScheduleAnomaly {
-  code:
-    | "invalid_kitsu_id"
-    | "invalid_episode_number"
-    | "invalid_airing_at"
-    | "duplicate_episode_exact"
-    | "duplicate_episode_time_conflict"
-    | "window_exceeds_limit"
-    | "kitsu_cursor_rejected";
+  code: TaizenScheduleAnomalyCode;
   animeId?: string;
   canonicalEpisodeId?: string;
   message: string;
@@ -65,6 +76,25 @@ export interface ExistingEpisodeScheduleRow {
   seasonNumber: number;
   number: number;
   publishedAt: string | null;
+}
+
+/**
+ * Diferencia explicitamente banco consultado vazio vs não consultado vs
+ * snapshot incompleto vs falha de leitura.
+ */
+export type ExistingEpisodesLoadStatus =
+  | "loaded_with_rows"
+  | "loaded_empty"
+  | "not_queried"
+  | "snapshot_incomplete"
+  | "read_failed";
+
+export interface ExistingEpisodesLoadState {
+  status: ExistingEpisodesLoadStatus;
+  episodes: ExistingEpisodeScheduleRow[];
+  source: "explicit_option" | "snapshot" | "turso_episodes_db" | "none";
+  queriedWindow?: { fromSec: number; toSec: number };
+  errorMessage?: string;
 }
 
 export interface TaizenPreparedScheduleRecord {
@@ -86,6 +116,13 @@ export interface TaizenPreparedScheduleRecord {
 
 export interface TaizenScheduleAdapterStats {
   windowsFetched: number;
+  completeWindowsCount: number;
+  incompleteWindowsCount: number;
+  lastWindowComplete: boolean | null;
+  cursorBlockedByIncompleteWindow: boolean;
+  existingEpisodesLoadStatus: ExistingEpisodesLoadStatus;
+  existingEpisodesVerified: boolean;
+  existingEpisodesCount: number;
   rawItemsSeen: number;
   deduplicatedItems: number;
   duplicatesRemoved: number;
@@ -94,11 +131,35 @@ export interface TaizenScheduleAdapterStats {
   unchangedCount: number;
   removedCount: number;
   lastWindow: TaizenScheduleWindow | null;
+  lastWindowCompleteness: {
+    complete: boolean;
+    expectedTotal: number | null;
+    rawItemsReceived: number;
+    filteredOutCount: number;
+    expectedPages: number | null;
+    receivedPages: number;
+    missingPages: number[];
+    duplicatePages: number[];
+    anomalies: TaizenScheduleCompletenessAnomaly[];
+  } | null;
   anomalies: TaizenScheduleAnomaly[];
 }
 
 export interface TaizenScheduleAdapterOptions {
-  /** Função injetável para testes isolados; padrão reutiliza `fetchWeeklyScheduleFromTaizen`. */
+  /**
+   * Função recomendada (padrão): reutiliza `fetchTaizenScheduleWindowDetailed`,
+   * retornando metadados de paginação comprovando se a janela está completa.
+   */
+  fetchScheduleWindowFn?: (
+    startTimestamp: number,
+    endTimestamp: number,
+    options?: { enrichImages?: boolean },
+  ) => Promise<TaizenScheduleWindowFetchResult>;
+  /**
+   * Compatibilidade legada: um array simples não comprova completude de paginação;
+   * portanto, quando usado sem `fetchScheduleWindowFn`, a janela será marcada como
+   * incompleta/não verificada e remoções + avanço de cursor ficam bloqueados.
+   */
   fetchScheduleFn?: (
     startTimestamp: number,
     endTimestamp: number,
@@ -114,6 +175,110 @@ export interface TaizenScheduleAdapterOptions {
   overlapSeconds?: number;
   /** Estado atual somente leitura de episódios para detectar alterações e remoções. */
   existingEpisodes?: ExistingEpisodeScheduleRow[];
+  /** Estado explícito de carregamento dos episódios existentes (evita confundir vazio com erro/ausência). */
+  existingEpisodesState?: ExistingEpisodesLoadState;
+  /** Hook opcional somente leitura para hidratar episódios existentes fora da janela e detectar reagendamentos. */
+  resolveExistingEpisodesFn?: (params: {
+    window: TaizenScheduleWindow;
+    canonicalEpisodeIds: readonly string[];
+  }) => Promise<ExistingEpisodesLoadState>;
+}
+
+function chunkValues<T>(values: readonly T[], size = 100): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < values.length; i += size) {
+    chunks.push(values.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/**
+ * Consulta somente leitura em `hikari-episodes` (`catalog_episode`) para a janela
+ * Taizen (com margem de ±24h para fusos ISO) e/ou IDs de episódios específicos.
+ * Nunca retorna lista vazia silenciosa em caso de falha de leitura.
+ */
+export async function loadExistingEpisodesForTaizenWindow(params: {
+  client?: Client;
+  window: { fromSec: number; toSec: number };
+  canonicalEpisodeIds?: readonly string[];
+  marginSeconds?: number;
+}): Promise<ExistingEpisodesLoadState> {
+  if (!params.client) {
+    return {
+      status: "not_queried",
+      episodes: [],
+      source: "none",
+      queriedWindow: params.window,
+    };
+  }
+
+  const roClient = createReadOnlyClientProxy(params.client);
+  const margin = Math.max(0, Math.floor(params.marginSeconds ?? 86_400));
+  const fromIso = new Date(Math.max(0, params.window.fromSec - margin) * 1000).toISOString();
+  const toIso = new Date((params.window.toSec + margin) * 1000).toISOString();
+
+  try {
+    const byId = new Map<string, ExistingEpisodeScheduleRow>();
+    const windowRes = await roClient.execute({
+      sql: `SELECT "id", "animeId", "seasonNumber", "number", "publishedAt"
+            FROM "catalog_episode"
+            WHERE "publishedAt" IS NOT NULL
+              AND "publishedAt" >= ?
+              AND "publishedAt" <= ?`,
+      args: [fromIso, toIso],
+    });
+    for (const raw of windowRes.rows as Array<Record<string, unknown>>) {
+      const episodeId = String(raw.id ?? "").trim();
+      const animeId = String(raw.animeId ?? "").trim();
+      if (!episodeId || !animeId) continue;
+      byId.set(episodeId, {
+        episodeId,
+        animeId,
+        seasonNumber: Number(raw.seasonNumber) || 1,
+        number: Number(raw.number) || 0,
+        publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
+      });
+    }
+
+    const uniqueEpIds = Array.from(new Set(params.canonicalEpisodeIds ?? [])).filter(Boolean);
+    for (const chunk of chunkValues(uniqueEpIds, 100)) {
+      const placeholders = chunk.map(() => "?").join(", ");
+      const idRes = await roClient.execute({
+        sql: `SELECT "id", "animeId", "seasonNumber", "number", "publishedAt"
+              FROM "catalog_episode"
+              WHERE "id" IN (${placeholders})`,
+        args: chunk,
+      });
+      for (const raw of idRes.rows as Array<Record<string, unknown>>) {
+        const episodeId = String(raw.id ?? "").trim();
+        const animeId = String(raw.animeId ?? "").trim();
+        if (!episodeId || !animeId) continue;
+        byId.set(episodeId, {
+          episodeId,
+          animeId,
+          seasonNumber: Number(raw.seasonNumber) || 1,
+          number: Number(raw.number) || 0,
+          publishedAt: typeof raw.publishedAt === "string" ? raw.publishedAt : null,
+        });
+      }
+    }
+
+    const episodes = Array.from(byId.values());
+    return {
+      status: episodes.length > 0 ? "loaded_with_rows" : "loaded_empty",
+      episodes,
+      source: "turso_episodes_db",
+      queriedWindow: params.window,
+    };
+  } catch (error) {
+    return {
+      status: "read_failed",
+      episodes: [],
+      source: "turso_episodes_db",
+      queriedWindow: params.window,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 export function buildTaizenWindowCursor(window: TaizenScheduleWindow): CatalogSyncCursor {
@@ -347,6 +512,9 @@ export function normalizeAndDeduplicateTaizenItems(
 export interface TaizenScheduleSourceBundle {
   window: TaizenScheduleWindow;
   items: TaizenNormalizedEpisodeSchedule[];
+  /** Somente `true` quando todas as páginas e o total informado foram comprovados. */
+  complete: boolean;
+  completenessAnomalies: TaizenScheduleCompletenessAnomaly[];
 }
 
 export interface TaizenScheduleAdapterBundle {
@@ -356,32 +524,165 @@ export interface TaizenScheduleAdapterBundle {
   resetSession(): void;
 }
 
+function buildInitialExistingState(
+  options: TaizenScheduleAdapterOptions,
+): ExistingEpisodesLoadState {
+  if (options.existingEpisodesState) {
+    return {
+      ...options.existingEpisodesState,
+      episodes: [...options.existingEpisodesState.episodes],
+    };
+  }
+  if (options.existingEpisodes !== undefined) {
+    return {
+      status: options.existingEpisodes.length > 0 ? "loaded_with_rows" : "loaded_empty",
+      episodes: [...options.existingEpisodes],
+      source: "explicit_option",
+    };
+  }
+  return {
+    status: "not_queried",
+    episodes: [],
+    source: "none",
+  };
+}
+
+function isExistingStateVerified(state: ExistingEpisodesLoadState): boolean {
+  return state.status === "loaded_with_rows" || state.status === "loaded_empty";
+}
+
+function existingStateAnomaly(state: ExistingEpisodesLoadState): TaizenScheduleAnomaly | null {
+  if (state.status === "not_queried") {
+    return {
+      code: "existing_episodes_not_queried",
+      message:
+        "Episódios existentes não foram consultados; classificação de remoções interrompida para evitar falsos positivos.",
+    };
+  }
+  if (state.status === "snapshot_incomplete") {
+    return {
+      code: "existing_episodes_snapshot_incomplete",
+      message:
+        "Snapshot fornecido está incompleto (episodes ausente); classificação de remoções interrompida.",
+    };
+  }
+  if (state.status === "read_failed") {
+    return {
+      code: "existing_episodes_read_failed",
+      message: `Falha ao ler episódios existentes (${state.errorMessage ?? "erro desconhecido"}); classificação de remoções interrompida.`,
+    };
+  }
+  return null;
+}
+
 /**
  * Adaptador Taizen independente do Kitsu, compatível com `runCatalogSyncCycle`.
  *
- * - Reaproveita `fetchWeeklyScheduleFromTaizen(..., { enrichImages: false })`.
- *   (Sem requisições Kitsu por item!)
- * - Utiliza janelas de datas controladas (máx. 31 dias) com sobreposição temporal.
- * - Deduplica por `(animeId, temporada 1, episódio)` e detecta conflitos de horário.
- * - Compara contra `existingEpisodes` (somente leitura) para detectar alterações de horário
- *   e episódios removidos da programação na janela completa.
+ * - Reaproveita `fetchTaizenScheduleWindowDetailed(..., { enrichImages: false })`.
+ *   (Sem requisições Kitsu por item e com validação estrita de paginação!)
+ * - Não avança o cursor quando a janela estiver incompleta ou sem prova de completude.
+ * - Só classifica `removed_from_schedule` quando janela está comprovadamente completa
+ *   E o estado dos episódios existentes foi efetivamente consultado sem falha.
  * - Prepara exclusivamente mudanças previstas para `hikari-episodes` e `hikari-public-read`.
  */
 export function createTaizenScheduleAdapter(
   options: TaizenScheduleAdapterOptions = {},
 ): TaizenScheduleAdapterBundle {
-  const fetchScheduleFn = options.fetchScheduleFn ?? fetchWeeklyScheduleFromTaizen;
+  const fetchScheduleWindowFn =
+    options.fetchScheduleWindowFn ??
+    (options.fetchScheduleFn
+      ? async (
+          startTimestamp: number,
+          endTimestamp: number,
+          opts?: { enrichImages?: boolean },
+        ): Promise<TaizenScheduleWindowFetchResult> => {
+          const items = await options.fetchScheduleFn!(startTimestamp, endTimestamp, opts);
+          return {
+            items,
+            window: { fromSec: startTimestamp, toSec: endTimestamp },
+            complete: false,
+            expectedTotal: null,
+            rawItemsReceived: items.length,
+            filteredOutCount: 0,
+            expectedPages: null,
+            receivedPages: 1,
+            missingPages: [],
+            duplicatePages: [],
+            anomalies: [
+              {
+                code: "invalid_page_response",
+                message:
+                  "fetchScheduleFn legado retornou array sem prova de completude de paginação; janela marcada como não verificada.",
+              },
+            ],
+          };
+        }
+      : fetchTaizenScheduleWindowDetailed);
+
   const windowSeconds = options.windowSeconds ?? TAIZEN_DEFAULT_WINDOW_SECONDS;
   const overlapSeconds = options.overlapSeconds ?? TAIZEN_DEFAULT_OVERLAP_SECONDS;
   const initialStartSec =
     options.initialStartSec ??
     Math.floor(Date.now() / 1000) - TAIZEN_DEFAULT_WINDOW_SECONDS;
   const maxEndSec = options.maxEndSec;
-  const existingEpisodes = options.existingEpisodes ?? [];
+
+  let currentExistingState: ExistingEpisodesLoadState = buildInitialExistingState(options);
+  let existingByEpisodeId = new Map<string, ExistingEpisodeScheduleRow>();
+  let existingByAnimeSeasonEp = new Map<string, ExistingEpisodeScheduleRow>();
+
+  function indexExistingEpisodes(rows: readonly ExistingEpisodeScheduleRow[]): void {
+    existingByEpisodeId = new Map();
+    existingByAnimeSeasonEp = new Map();
+    for (const row of rows) {
+      existingByEpisodeId.set(row.episodeId, row);
+      existingByAnimeSeasonEp.set(
+        `${row.animeId}::s${row.seasonNumber}::ep${row.number}`,
+        row,
+      );
+    }
+  }
+
+  function mergeExistingState(nextState: ExistingEpisodesLoadState): void {
+    if (!isExistingStateVerified(nextState)) {
+      currentExistingState = nextState;
+      stats.existingEpisodesLoadStatus = currentExistingState.status;
+      stats.existingEpisodesVerified = false;
+      stats.existingEpisodesCount = currentExistingState.episodes.length;
+      return;
+    }
+    const mergedById = new Map<string, ExistingEpisodeScheduleRow>();
+    for (const row of currentExistingState.episodes) {
+      mergedById.set(row.episodeId, row);
+    }
+    for (const row of nextState.episodes) {
+      mergedById.set(row.episodeId, row);
+    }
+    const mergedRows = Array.from(mergedById.values());
+    currentExistingState = {
+      status: mergedRows.length > 0 ? "loaded_with_rows" : "loaded_empty",
+      episodes: mergedRows,
+      source: nextState.source,
+      queriedWindow: nextState.queriedWindow ?? currentExistingState.queriedWindow,
+    };
+    indexExistingEpisodes(mergedRows);
+    stats.existingEpisodesLoadStatus = currentExistingState.status;
+    stats.existingEpisodesVerified = isExistingStateVerified(currentExistingState);
+    stats.existingEpisodesCount = currentExistingState.episodes.length;
+  }
+
+  indexExistingEpisodes(currentExistingState.episodes);
 
   let removedEpisodes: TaizenRemovedEpisodeEntry[] = [];
+  const recordedRemovedIds = new Set<string>();
   let stats: TaizenScheduleAdapterStats = {
     windowsFetched: 0,
+    completeWindowsCount: 0,
+    incompleteWindowsCount: 0,
+    lastWindowComplete: null,
+    cursorBlockedByIncompleteWindow: false,
+    existingEpisodesLoadStatus: currentExistingState.status,
+    existingEpisodesVerified: isExistingStateVerified(currentExistingState),
+    existingEpisodesCount: currentExistingState.episodes.length,
     rawItemsSeen: 0,
     deduplicatedItems: 0,
     duplicatesRemoved: 0,
@@ -390,13 +691,24 @@ export function createTaizenScheduleAdapter(
     unchangedCount: 0,
     removedCount: 0,
     lastWindow: null,
+    lastWindowCompleteness: null,
     anomalies: [],
   };
 
   function resetSession(): void {
+    currentExistingState = buildInitialExistingState(options);
+    indexExistingEpisodes(currentExistingState.episodes);
     removedEpisodes = [];
+    recordedRemovedIds.clear();
     stats = {
       windowsFetched: 0,
+      completeWindowsCount: 0,
+      incompleteWindowsCount: 0,
+      lastWindowComplete: null,
+      cursorBlockedByIncompleteWindow: false,
+      existingEpisodesLoadStatus: currentExistingState.status,
+      existingEpisodesVerified: isExistingStateVerified(currentExistingState),
+      existingEpisodesCount: currentExistingState.episodes.length,
       rawItemsSeen: 0,
       deduplicatedItems: 0,
       duplicatesRemoved: 0,
@@ -405,18 +717,9 @@ export function createTaizenScheduleAdapter(
       unchangedCount: 0,
       removedCount: 0,
       lastWindow: null,
+      lastWindowCompleteness: null,
       anomalies: [],
     };
-  }
-
-  const existingByEpisodeId = new Map<string, ExistingEpisodeScheduleRow>();
-  const existingByAnimeSeasonEp = new Map<string, ExistingEpisodeScheduleRow>();
-  for (const row of existingEpisodes) {
-    existingByEpisodeId.set(row.episodeId, row);
-    existingByAnimeSeasonEp.set(
-      `${row.animeId}::s${row.seasonNumber}::ep${row.number}`,
-      row,
-    );
   }
 
   const adapter: CatalogSyncAdapter<
@@ -451,23 +754,78 @@ export function createTaizenScheduleAdapter(
       }
 
       // Sempre usa enrichImages: false para impedir chamadas HTTP extras ao Kitsu por item!
-      const rawItems = await fetchScheduleFn(window.fromSec, window.toSec, {
+      const windowResult = await fetchScheduleWindowFn(window.fromSec, window.toSec, {
         enrichImages: false,
       });
       stats.windowsFetched += 1;
-      stats.rawItemsSeen += rawItems.length;
+      stats.rawItemsSeen += windowResult.rawItemsReceived;
       stats.lastWindow = window;
+      stats.lastWindowCompleteness = {
+        complete: windowResult.complete,
+        expectedTotal: windowResult.expectedTotal,
+        rawItemsReceived: windowResult.rawItemsReceived,
+        filteredOutCount: windowResult.filteredOutCount,
+        expectedPages: windowResult.expectedPages,
+        receivedPages: windowResult.receivedPages,
+        missingPages: [...windowResult.missingPages],
+        duplicatePages: [...windowResult.duplicatePages],
+        anomalies: [...windowResult.anomalies],
+      };
 
-      const deduped = normalizeAndDeduplicateTaizenItems(rawItems);
+      const deduped = normalizeAndDeduplicateTaizenItems(windowResult.items);
       stats.deduplicatedItems += deduped.items.length;
       stats.duplicatesRemoved += deduped.duplicatesRemoved;
       stats.anomalies.push(...deduped.anomalies);
+
+      // Bloqueia conclusão e avanço do cursor se a paginação da janela não estiver comprovadamente completa!
+      if (!windowResult.complete) {
+        stats.incompleteWindowsCount += 1;
+        stats.lastWindowComplete = false;
+        stats.cursorBlockedByIncompleteWindow = true;
+        const usedLegacyUnverified =
+          Boolean(options.fetchScheduleFn && !options.fetchScheduleWindowFn);
+        stats.anomalies.push({
+          code: usedLegacyUnverified ? "window_completeness_unverified" : "window_incomplete",
+          message:
+            `Janela Taizen [${window.fromSec}, ${window.toSec}] marcada como incompleta ` +
+            `(recebidas ${windowResult.receivedPages}/${windowResult.expectedPages ?? "?"} páginas, ` +
+            `${windowResult.rawItemsReceived}/${windowResult.expectedTotal ?? "?"} itens). ` +
+            `Cursor NÃO avançado e remoções bloqueadas.` +
+            (windowResult.anomalies.length > 0
+              ? ` Motivos: ${windowResult.anomalies.map((a) => `${a.code}: ${a.message}`).join(" | ")}`
+              : ""),
+        });
+
+        return {
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+        };
+      }
+
+      stats.completeWindowsCount += 1;
+      stats.lastWindowComplete = true;
+
+      if (options.resolveExistingEpisodesFn) {
+        const resolved = await options.resolveExistingEpisodesFn({
+          window,
+          canonicalEpisodeIds: deduped.items.map((item) => item.canonicalEpisodeId),
+        });
+        mergeExistingState(resolved);
+      }
 
       const nextCursor = buildTaizenWindowCursor(window);
       const hasMore = maxEndSec !== undefined ? window.toSec < maxEndSec : false;
 
       return {
-        items: [{ window, items: deduped.items }],
+        items: [
+          {
+            window,
+            items: deduped.items,
+            complete: true,
+            completenessAnomalies: [],
+          },
+        ],
         nextCursor,
         hasMore,
       };
@@ -478,6 +836,16 @@ export function createTaizenScheduleAdapter(
       let inserted = 0;
       let updated = 0;
       let skipped = 0;
+
+      const existingVerified = isExistingStateVerified(currentExistingState);
+      stats.existingEpisodesLoadStatus = currentExistingState.status;
+      stats.existingEpisodesVerified = existingVerified;
+      stats.existingEpisodesCount = currentExistingState.episodes.length;
+
+      if (!existingVerified) {
+        const anomaly = existingStateAnomaly(currentExistingState);
+        if (anomaly) stats.anomalies.push(anomaly);
+      }
 
       for (const bundle of bundles) {
         const seenEpisodeIds = new Set<string>();
@@ -553,9 +921,20 @@ export function createTaizenScheduleAdapter(
           });
         }
 
-        // Detecta episódios que estavam agendados dentro de [window.fromSec, window.toSec]
-        // mas desapareceram da programação completa retornada pelo Taizen.
-        for (const existing of existingEpisodes) {
+        // Defesa em profundidade: NUNCA classificar remoção se a janela não estiver
+        // comprovadamente completa OU se os episódios existentes não tiverem sido carregados!
+        if (!bundle.complete) {
+          stats.anomalies.push({
+            code: "window_incomplete",
+            message: `Remoções bloqueadas no prepare() para janela [${bundle.window.fromSec}, ${bundle.window.toSec}] por falta de completude comprovada.`,
+          });
+          continue;
+        }
+        if (!existingVerified) {
+          continue;
+        }
+
+        for (const existing of currentExistingState.episodes) {
           const prevSec = parseTimestampSec(existing.publishedAt);
           if (prevSec === null) continue;
           if (prevSec < bundle.window.fromSec || prevSec > bundle.window.toSec) continue;
@@ -564,7 +943,11 @@ export function createTaizenScheduleAdapter(
           if (seenEpisodeIds.has(existing.episodeId) || seenCompositeKeys.has(compositeKey)) {
             continue;
           }
+          if (recordedRemovedIds.has(existing.episodeId)) {
+            continue;
+          }
 
+          recordedRemovedIds.add(existing.episodeId);
           const removal: TaizenRemovedEpisodeEntry = {
             canonicalEpisodeId: existing.episodeId,
             animeId: existing.animeId,
@@ -607,6 +990,14 @@ export function createTaizenScheduleAdapter(
     adapter,
     getStats: () => ({
       ...stats,
+      lastWindowCompleteness: stats.lastWindowCompleteness
+        ? {
+            ...stats.lastWindowCompleteness,
+            missingPages: [...stats.lastWindowCompleteness.missingPages],
+            duplicatePages: [...stats.lastWindowCompleteness.duplicatePages],
+            anomalies: [...stats.lastWindowCompleteness.anomalies],
+          }
+        : null,
       anomalies: [...stats.anomalies],
     }),
     getRemovedEpisodes: () => [...removedEpisodes],
