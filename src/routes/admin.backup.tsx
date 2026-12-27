@@ -319,7 +319,7 @@ function AdminBackupPage() {
                 <span>Pacote para migração Turso</span>
               </div>
               <p className="text-[11px] leading-relaxed text-emerald-100/75">
-                Animes, gêneros e categorias, personagens, dubladores, relações, temporada atual, calendário semanal e episódios de hoje. Não grava em nenhum banco.
+                Animes, gêneros e categorias, personagens, dubladores, relações, temporadas, episódios e fontes de reprodução. A programação só será incluída quando houver snapshot local persistente. Não grava em nenhum banco.
               </p>
             </div>
 
