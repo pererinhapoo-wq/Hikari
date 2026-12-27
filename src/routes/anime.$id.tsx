@@ -1360,8 +1360,13 @@ function AnimePageContent({
   const animeYear = anime?.year ?? null;
   const animeFormat = anime?.format ?? null;
   const hasCharacters = (anime?.characters?.length ?? 0) > 0;
+  const hasVoiceActors = (anime?.characters ?? []).some(
+    (character) => (character.voiceActors?.length ?? 0) > 0,
+  );
   const hasStaff = (anime?.staff?.length ?? 0) > 0;
   const hasStudios = (anime?.studios?.length ?? 0) > 0;
+  const hasCompleteCredits =
+    hasCharacters && hasVoiceActors && hasStaff && hasStudios;
 
   // Proximidade sob demanda: não inicia carregamentos pesados enquanto as seções estiverem distantes
   const [shouldLoadCredits, setShouldLoadCredits] = useState(() => {
@@ -1401,7 +1406,7 @@ function AnimePageContent({
 
   useEffect(() => {
     if (shouldLoadCredits) return;
-    if (hasCharacters && hasStaff && hasStudios) return;
+    if (hasCompleteCredits) return;
     if (typeof window === "undefined") return;
 
     let unmounted = false;
@@ -1434,12 +1439,12 @@ function AnimePageContent({
         clearTimeout(timerId);
       }
     };
-  }, [shouldLoadCredits, hasCharacters, hasStaff, hasStudios]);
+  }, [shouldLoadCredits, hasCharacters, hasVoiceActors, hasStaff, hasStudios]);
 
   useEffect(() => {
     if (!shouldLoadCredits) return;
     if (!animeId) return;
-    if (hasCharacters && hasStaff && hasStudios) return;
+    if (hasCompleteCredits) return;
 
     if (clientCreditsCache.has(animeId)) {
       const cached = clientCreditsCache.get(animeId)!;
@@ -1455,7 +1460,17 @@ function AnimePageContent({
           staff: cached.staff,
         });
       }
-      return;
+
+      const cachedHasVoiceActors = cached.characters.some(
+        (character) => (character.voiceActors?.length ?? 0) > 0,
+      );
+      const cachedIsComplete =
+        cached.characters.length > 0 &&
+        cachedHasVoiceActors &&
+        cached.staff.length > 0 &&
+        cached.studios.length > 0;
+      if (cachedIsComplete) return;
+      // Cache parcial não bloqueia a busca complementar em Kitsu/Tenrai.
     }
 
     if (clientCreditsInFlight.has(animeId)) {
@@ -1510,27 +1525,25 @@ function AnimePageContent({
       },
     })
       .then((res) => {
-        if (!res) {
-          setCappedClientMap(clientCreditsCache, animeId, {
-            studios: [],
-            characters: [],
-            staff: [],
-          });
-          return;
-        }
+        if (!res) return;
 
-        setCappedClientMap(clientCreditsCache, animeId, {
-          studios: res.studios,
-          characters: res.characters,
-          staff: res.staff,
-        });
-
-        if (cancelled || activeAnimeIdRef.current !== id) return;
-        if (
+        const hasCredits =
           res.characters.length > 0 ||
           res.staff.length > 0 ||
-          res.studios.length > 0
-        ) {
+          res.studios.length > 0;
+
+        // Não memoriza respostas vazias: uma falha temporária de fonte não
+        // deve impedir uma nova tentativa quando o usuário voltar ao anime.
+        if (hasCredits) {
+          setCappedClientMap(clientCreditsCache, animeId, {
+            studios: res.studios,
+            characters: res.characters,
+            staff: res.staff,
+          });
+        }
+
+        if (cancelled || activeAnimeIdRef.current !== id) return;
+        if (hasCredits) {
           startTransition(() => {
             setExtraCredits({
               forId: animeId,
@@ -1566,6 +1579,7 @@ function AnimePageContent({
     animeYear,
     animeFormat,
     hasCharacters,
+    hasVoiceActors,
     hasStaff,
     hasStudios,
   ]);

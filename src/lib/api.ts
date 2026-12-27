@@ -4457,17 +4457,18 @@ async function resolveAnimeCredits(input: {
     ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
     ...(effectiveMalId ? { malId: effectiveMalId } : {}),
     ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
+    // AniList está bloqueado para o Hikari; créditos usam Kitsu e MAL/Jikan.
+    skipAnilist: true,
     titles: cleanTitles,
   };
 
-  // Turso 4-DB split: usa exclusivamente hikari-entities quando configurado.
-  // Sem fallback automático para Kitsu/AniList/Tenrai/Jikan.
-  let entitiesRuntimeReady = false;
+  // hikari-entities é a primeira fonte, mas não pode bloquear o fallback:
+  // o banco pode estar vazio ou conter apenas parte dos créditos do anime.
+  let entitiesCredits: AnimeCreditsResult | null = null;
   try {
     const { isFourDbEntitiesRuntimeReady, getAnimeCreditsFromEntitiesDb } =
       await import("@/lib/turso-entities-read.server");
-    entitiesRuntimeReady = isFourDbEntitiesRuntimeReady();
-    if (entitiesRuntimeReady) {
+    if (isFourDbEntitiesRuntimeReady()) {
       const dbCredits = await getAnimeCreditsFromEntitiesDb({
         animeId: input.animeId,
         kitsuId: effectiveKitsuId,
@@ -4475,7 +4476,7 @@ async function resolveAnimeCredits(input: {
         anilistId: effectiveAnilistId,
       });
       if (dbCredits) {
-        return {
+        entitiesCredits = {
           studios: dbCredits.studios,
           characters: dbCredits.characters,
           staff: dbCredits.staff,
@@ -4484,42 +4485,25 @@ async function resolveAnimeCredits(input: {
           ...(dbCredits.kitsuId ? { kitsuId: dbCredits.kitsuId } : {}),
         };
       }
-      console.warn(
-        "[resolveAnimeCredits] Créditos ausentes em hikari-entities (sem fallback externo):",
-        input.animeId ?? effectiveKitsuId ?? effectiveMalId ?? effectiveAnilistId ?? "desconhecido",
-      );
-      return {
-        studios: [],
-        characters: [],
-        staff: [],
-        ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
-        ...(effectiveMalId ? { malId: effectiveMalId } : {}),
-        ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
-      };
     }
   } catch (err) {
-    if (entitiesRuntimeReady) {
-      console.warn(
-        "[resolveAnimeCredits] Falha ao ler hikari-entities (sem fallback externo):",
-        err instanceof Error ? err.message : String(err),
-      );
-      return {
-        studios: [],
-        characters: [],
-        staff: [],
-        ...(effectiveAnilistId ? { anilistId: effectiveAnilistId } : {}),
-        ...(effectiveMalId ? { malId: effectiveMalId } : {}),
-        ...(effectiveKitsuId ? { kitsuId: effectiveKitsuId } : {}),
-      };
-    }
+    console.warn(
+      "[resolveAnimeCredits] Falha ao ler hikari-entities; tentando fontes externas:",
+      err instanceof Error ? err.message : String(err),
+    );
   }
 
   return fetchCachedAnimeCreditsWithDeps(
     effectiveInput,
     async (markProviderSucceeded) => {
-      let studios: string[] = [];
-      let characters: AnimeCharacter[] = [];
-      let staff: AnimeStaff[] = [];
+      let studios: string[] = [...(entitiesCredits?.studios ?? [])];
+      let characters: AnimeCharacter[] = (entitiesCredits?.characters ?? []).map(
+        (character) => ({
+          ...character,
+          voiceActors: [...(character.voiceActors ?? [])],
+        }),
+      );
+      let staff: AnimeStaff[] = [...(entitiesCredits?.staff ?? [])];
       let resolvedAniId =
         effectiveInput.anilistId &&
         Number.isFinite(effectiveInput.anilistId) &&
@@ -4542,15 +4526,71 @@ async function resolveAnimeCredits(input: {
       const mergePart = (part: AnimeCreditsResult | null) => {
         if (!part) return;
         markProviderSucceeded();
-        if (studios.length === 0 && part.studios.length > 0) {
-          studios = part.studios;
+
+        const studioKeys = new Set(studios.map(normalizeSearchText));
+        for (const studio of part.studios) {
+          const name = studio.trim();
+          const key = normalizeSearchText(name);
+          if (name && key && !studioKeys.has(key)) {
+            studios.push(name);
+            studioKeys.add(key);
+          }
         }
-        if (characters.length === 0 && part.characters.length > 0) {
-          characters = part.characters;
+
+        for (const incoming of part.characters) {
+          const key = normalizeSearchText(
+            incoming.name.full || incoming.name.native || "",
+          );
+          if (!key) continue;
+          const existing = characters.find(
+            (item) =>
+              normalizeSearchText(item.name.full || item.name.native || "") === key,
+          );
+          if (!existing) {
+            characters.push({
+              ...incoming,
+              voiceActors: [...(incoming.voiceActors ?? [])],
+            });
+            continue;
+          }
+
+          if (!existing.image && incoming.image) existing.image = incoming.image;
+          if (!existing.name.native && incoming.name.native) {
+            existing.name.native = incoming.name.native;
+          }
+          const voiceActorKeys = new Set(
+            (existing.voiceActors ?? []).map(
+              (voiceActor) =>
+                `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language ?? "")}`,
+            ),
+          );
+          for (const voiceActor of incoming.voiceActors ?? []) {
+            const voiceActorKey =
+              `${normalizeSearchText(voiceActor.name.full)}:${normalizeSearchText(voiceActor.language ?? "")}`;
+            if (
+              voiceActor.name.full?.trim() &&
+              !voiceActorKeys.has(voiceActorKey)
+            ) {
+              existing.voiceActors.push(voiceActor);
+              voiceActorKeys.add(voiceActorKey);
+            }
+          }
         }
-        if (staff.length === 0 && part.staff.length > 0) {
-          staff = part.staff;
+
+        const staffKeys = new Set(
+          staff.map(
+            (person) =>
+              `${normalizeSearchText(person.name)}:${normalizeSearchText(person.role)}`,
+          ),
+        );
+        for (const person of part.staff) {
+          const key = `${normalizeSearchText(person.name)}:${normalizeSearchText(person.role)}`;
+          if (person.name.trim() && !staffKeys.has(key)) {
+            staff.push(person);
+            staffKeys.add(key);
+          }
         }
+
         if (!resolvedAniId && part.anilistId) {
           resolvedAniId = part.anilistId;
         }
@@ -4565,8 +4605,7 @@ async function resolveAnimeCredits(input: {
       // Páginas Kitsu mantêm o Kitsu como fonte principal; Jikan só
       // complementa os campos ausentes quando existe um mapeamento MAL seguro.
       const isKitsuDetail = Boolean(
-        input.animeId?.startsWith("kitsu-") ||
-          (resolvedKitsuId && !resolvedAniId && !resolvedMalId),
+        input.animeId?.startsWith("kitsu-") || resolvedKitsuId,
       );
       if (isKitsuDetail && resolvedKitsuId) {
         mergePart(await fetchKitsuCreditsDirect(resolvedKitsuId));
@@ -4706,7 +4745,7 @@ async function resolveAnimeCredits(input: {
 
       // 5. Kitsu direto (resiliente quando AniList está indisponível ou incompleto)
       if (characters.length === 0 || staff.length === 0 || studios.length === 0) {
-        if (!resolvedKitsuId && resolvedAniId) {
+        if (!resolvedKitsuId && !input.skipAnilist && resolvedAniId) {
           resolvedKitsuId = await fetchKitsuIdByExternal(
             "anilist/anime",
             resolvedAniId,
