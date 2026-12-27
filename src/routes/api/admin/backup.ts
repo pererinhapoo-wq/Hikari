@@ -16,6 +16,8 @@ import {
 import { sanitizePlayableVideoUrl } from "@/lib/published-episodes";
 import { syncCatalogEpisodeSlotsToSources } from "@/lib/sources";
 import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
+import { fetchWeeklyScheduleFromTaizen } from "@/lib/taizen-calendar.server";
+import { getTodayRangeSaoPaulo, getWeekInfoSaoPaulo } from "@/lib/calendar-timezone";
 import { parseAnitube22PlayerUrl } from "@/lib/anitube22";
 import { SOURCE_SYNC_CONCURRENCY, runWithConcurrency } from "@/lib/concurrency";
 import { resolveEpisodeAudioPatch, resolveEpisodeBadgesPatch } from "@/lib/episode-writer";
@@ -139,6 +141,197 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
           }
 
           const sql = await getHikariAdminSql();
+
+          // Pacote de transferência: lê apenas o banco administrativo e a programação
+          // já publicada pela fonte ativa. Não grava no Turso nem consulta APIs de catálogo.
+          if (type === "transfer") {
+            const [
+              animeRows,
+              seasonRows,
+              episodeRows,
+              characters,
+              studios,
+              companies,
+              people,
+              animeCharacters,
+              voiceActors,
+              animeStudios,
+              animeCompanies,
+              animeStaff,
+            ] = await Promise.all([
+              sql.query(`
+                SELECT "id", "title", "titleEnglish", "titleNative", "cover", "banner",
+                       "synopsis", "score", "genres", "format", "status", "episodesCount",
+                       "season", "year", "trailerId", "hidden", "anilistId", "malId", "kitsuId"
+                FROM "catalog_anime" WHERE "archived_at" IS NULL ORDER BY "title" ASC
+              `),
+              sql.query(`
+                SELECT s."animeId", s."number", s."title", s."position"
+                FROM "catalog_season" s
+                INNER JOIN "catalog_anime" a ON a."id" = s."animeId"
+                WHERE a."archived_at" IS NULL ORDER BY s."animeId", s."number"
+              `),
+              sql.query(`
+                SELECT e."id", e."animeId", e."seasonNumber", e."number", e."title",
+                       e."thumbnail", e."duration", e."synopsis", e."videoUrl", e."videoUrl2",
+                       e."videoUrl3", e."videoUrl4", e."videoUrl5",
+                       e."hikari_player_episode_id" AS "hikariPlayerEpisodeId", e."audio",
+                       COALESCE(e."badge_lancamento", false) AS "badgeLancamento",
+                       COALESCE(e."badge_novo", false) AS "badgeNovo",
+                       COALESCE(e."badge_final", false) AS "badgeFinal", e."published"
+                FROM "catalog_episode" e
+                INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
+                WHERE a."archived_at" IS NULL
+                ORDER BY e."animeId", e."seasonNumber", e."number"
+              `),
+              sql.query(`SELECT "id", "name", "nativeName", "imageUrl", "description" FROM "catalog_character" ORDER BY "id"`),
+              sql.query(`SELECT "id", "name", "logoUrl", "establishedYear", "description" FROM "catalog_studio" ORDER BY "id"`),
+              sql.query(`SELECT "id", "name", "logoUrl", "website" FROM "catalog_company" ORDER BY "id"`),
+              sql.query(`SELECT "id", "name", "nativeName", "imageUrl", "biography" FROM "catalog_person" ORDER BY "id"`),
+              sql.query(`SELECT "animeId", "characterId", "role" FROM "anime_character" ORDER BY "animeId", "characterId"`),
+              sql.query(`SELECT "animeId", "characterId", "personId", "language" FROM "character_voice_actor" ORDER BY "animeId", "characterId", "personId"`),
+              sql.query(`SELECT "animeId", "studioId", "isMain" FROM "anime_studio" ORDER BY "animeId", "studioId"`),
+              sql.query(`SELECT "animeId", "companyId", "role" FROM "anime_company" ORDER BY "animeId", "companyId"`),
+              sql.query(`SELECT "animeId", "personId", "role" FROM "anime_staff" ORDER BY "animeId", "personId"`),
+            ]);
+
+            const episodesBySeason = new Map<string, any[]>();
+            for (const ep of episodeRows as any[]) {
+              const key = `${ep.animeId}_${ep.seasonNumber}`;
+              const list = episodesBySeason.get(key) ?? [];
+              list.push({
+                id: ep.id, number: ep.number, title: ep.title, thumbnail: ep.thumbnail,
+                duration: ep.duration, synopsis: ep.synopsis,
+                videoUrl: sanitizePlayableVideoUrl(ep.videoUrl),
+                videoUrl2: sanitizePlayableVideoUrl(ep.videoUrl2),
+                videoUrl3: sanitizePlayableVideoUrl(ep.videoUrl3),
+                videoUrl4: sanitizePlayableVideoUrl(ep.videoUrl4),
+                videoUrl5: sanitizePlayableVideoUrl(ep.videoUrl5),
+                hikariPlayerEpisodeId: ep.hikariPlayerEpisodeId ?? null,
+                audio: normalizeEpisodeAudio(ep.audio),
+                recentBadges: {
+                  lancamento: Boolean(ep.badgeLancamento),
+                  novo: Boolean(ep.badgeNovo),
+                  final: Boolean(ep.badgeFinal),
+                },
+                published: Boolean(ep.published),
+              });
+              episodesBySeason.set(key, list);
+            }
+
+            const seasonsByAnime = new Map<string, any[]>();
+            for (const season of seasonRows as any[]) {
+              const list = seasonsByAnime.get(season.animeId) ?? [];
+              list.push({
+                number: season.number,
+                title: season.title,
+                position: season.position,
+                episodes: episodesBySeason.get(`${season.animeId}_${season.number}`) ?? [],
+              });
+              seasonsByAnime.set(season.animeId, list);
+            }
+
+            const animes = (animeRows as any[]).map((anime) => {
+              const labels = Array.isArray(anime.genres) ? anime.genres : [];
+              return {
+                id: anime.id,
+                title: anime.title,
+                titleRomaji: anime.title,
+                titleEnglish: anime.titleEnglish,
+                titleNative: anime.titleNative,
+                anilistId: anime.anilistId ?? null,
+                malId: anime.malId ?? null,
+                kitsuId: anime.kitsuId ?? null,
+                cover: anime.cover,
+                banner: anime.banner,
+                synopsis: anime.synopsis,
+                score: anime.score,
+                // O modelo atual do Hikari armazena gêneros e categorias juntos em genres.
+                genres: labels,
+                categories: labels,
+                genreCategoryLabels: labels,
+                categoryStorage: "merged_into_genres",
+                format: anime.format,
+                status: anime.status,
+                episodesCount: anime.episodesCount,
+                season: anime.season,
+                year: anime.year,
+                trailerId: anime.trailerId,
+                hidden: Boolean(anime.hidden),
+                seasons: seasonsByAnime.get(anime.id) ?? [],
+              };
+            });
+
+            const now = new Date();
+            const week = getWeekInfoSaoPaulo(0, now);
+            const today = getTodayRangeSaoPaulo(now);
+            const schedule = await fetchWeeklyScheduleFromTaizen(
+              week.startTimestamp,
+              week.endTimestamp,
+            );
+            const todaySchedule = schedule.filter(
+              (item) => item.airingAt >= today.startTimestamp && item.airingAt <= today.endTimestamp,
+            );
+            const month = now.getUTCMonth() + 1;
+            const currentSeason = month >= 3 && month <= 5 ? "SPRING"
+              : month >= 6 && month <= 8 ? "SUMMER"
+              : month >= 9 && month <= 11 ? "FALL" : "WINTER";
+            const currentYear = Number(new Intl.DateTimeFormat("en", {
+              timeZone: "America/Sao_Paulo", year: "numeric",
+            }).format(now));
+            const seasonalAnime = animes.filter(
+              (anime) => Number(anime.year) === currentYear && String(anime.season).toUpperCase() === currentSeason,
+            );
+
+            const payload = {
+              version: "1.0",
+              type: "hikari_turso_transfer",
+              exportedAt: now.toISOString(),
+              source: "hikari-admin-database",
+              programmingSource: "taizen",
+              notes: {
+                externalCatalogApisUsed: false,
+                genresAndCategories: "O schema atual armazena os dois conjuntos no campo genres; categories é exportado como alias para não perder rótulos.",
+                schedule: "Programação da semana atual em America/Sao_Paulo; episódios de hoje são um subconjunto.",
+              },
+              counts: {
+                animes: animes.length,
+                seasons: (seasonRows as any[]).length,
+                episodes: (episodeRows as any[]).length,
+                characters: (characters as any[]).length,
+                studios: (studios as any[]).length,
+                companies: (companies as any[]).length,
+                people: (people as any[]).length,
+                animeCharacterRelations: (animeCharacters as any[]).length,
+                voiceActorRelations: (voiceActors as any[]).length,
+                animeStudioRelations: (animeStudios as any[]).length,
+                animeCompanyRelations: (animeCompanies as any[]).length,
+                animeStaffRelations: (animeStaff as any[]).length,
+                seasonalAnime: seasonalAnime.length,
+                calendarEntries: schedule.length,
+                todayEpisodes: todaySchedule.length,
+              },
+              catalog: { animes, seasonalAnime },
+              entities: {
+                characters, studios, companies, people,
+                animeCharacters, voiceActors, animeStudios, animeCompanies, animeStaff,
+              },
+              programming: {
+                timezone: "America/Sao_Paulo",
+                week: { start: week.days[0]?.dateKey, end: week.days[6]?.dateKey },
+                calendar: schedule,
+                today: todaySchedule,
+              },
+            };
+
+            return new Response(JSON.stringify(payload), {
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Content-Disposition": `attachment; filename="hikari-turso-transfer-${now.toISOString().slice(0, 10)}.json"`,
+                "Cache-Control": "no-store",
+              },
+            });
+          }
 
           // 2. Consulta do Catálogo Completo (Animes + Temporadas + Episódios)
           const animes = await sql.query<{
