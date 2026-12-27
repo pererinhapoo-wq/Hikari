@@ -4,6 +4,7 @@ import type { Client } from "@libsql/client/web";
 import {
   assertKitsuDryRunInvariants,
   closeReadOnlyClients,
+  createReadBudget,
   parseKitsuDryRunArgs,
   runWithReadOnlyClients,
   validateFourDbTursoConfigs,
@@ -123,4 +124,45 @@ test("runner exige confirmação explícita de zero escritas no ciclo e no plano
     cycleReport: { mode: "dry-run", writesExecuted: 1 },
   } as never;
   assert.throws(() => assertKitsuDryRunInvariants(unsafeResult), /zero escritas/);
+});
+
+
+test("limite SQL interrompe antes da sétima leitura de um banco", async () => {
+  let calls = 0;
+  const fakeClient = {
+    execute: async () => {
+      calls += 1;
+      return { rows: [] };
+    },
+  } as unknown as Client;
+  const budget = createReadBudget(24);
+  const guarded = budget.wrap(fakeClient, "hikari-catalog-principal");
+
+  for (let index = 0; index < 6; index += 1) {
+    await guarded.execute("SELECT 1");
+  }
+  await assert.rejects(() => guarded.execute("SELECT 1"), /Limite de leitura atingido/);
+  assert.equal(calls, 6, "a consulta excedente não pode chegar ao Turso");
+  assert.equal(
+    budget.snapshot(0, 2).readsByDatabase["hikari-catalog-principal"],
+    6,
+  );
+});
+
+test("limite SQL global interrompe antes de exceder o total configurado", async () => {
+  let calls = 0;
+  const fakeClient = {
+    execute: async () => {
+      calls += 1;
+      return { rows: [] };
+    },
+  } as unknown as Client;
+  const budget = createReadBudget(2);
+  const catalog = budget.wrap(fakeClient, "hikari-catalog-principal");
+  const entities = budget.wrap(fakeClient, "hikari-entities");
+
+  await catalog.execute("SELECT 1");
+  await entities.execute("SELECT 1");
+  await assert.rejects(() => catalog.execute("SELECT 1"), /Leituras: 2\/2/);
+  assert.equal(calls, 2, "a consulta excedente não pode chegar ao Turso");
 });
