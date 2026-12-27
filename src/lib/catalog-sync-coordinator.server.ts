@@ -141,7 +141,8 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
         writesExecuted += prepared.records.length;
       }
 
-      if (page.nextCursor && !sameCursor(cursor, page.nextCursor)) {
+      const cursorDidAdvance = Boolean(page.nextCursor && !sameCursor(cursor, page.nextCursor));
+      if (page.nextCursor && cursorDidAdvance) {
         if (mode === "execute") {
           await options.checkpoints.save(adapter.source, adapter.entity, page.nextCursor);
           checkpointAdvanced = true;
@@ -150,7 +151,7 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
       }
 
       if (!page.hasMore) break;
-      if (!page.nextCursor || sameCursor(cursor, page.nextCursor)) {
+      if (!page.nextCursor || !cursorDidAdvance) {
         throw new Error("Paginação incremental não avançou o cursor; ciclo interrompido.");
       }
     }
