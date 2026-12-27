@@ -8,10 +8,15 @@ import { ensureTursoCatalogSchema } from "@/lib/turso-schema.server";
 import { TURSO_CATALOG_PRIMARY_ENTITY_TABLES } from "@/lib/turso-catalog-config";
 import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
 import {
+  EXCLUSIVE_HIKARI_FIELDS,
+  KITSU_OWNED_CATALOG_FIELDS,
   KITSU_STAGE_1_CHECKPOINT_VERSION,
   KITSU_STAGE_1_ID,
   KITSU_STAGE_1_TARGET_DB,
+  PROTECTED_MANUAL_FIELDS,
+  buildCatalogUpsertStatements,
   createCatalogPrimaryBackupAndExport,
+  inspectMergeAgainstExistingRow,
   runKitsuCatalogPrimaryImport,
   runStage1Preflight,
   validateStage1Checkpoint,
@@ -135,17 +140,21 @@ test("import-kitsu-catalog-primary faz backup verificável, preserva dados exclu
       await db.execute(`CREATE TABLE "${legacyTable}" ("id" TEXT PRIMARY KEY)`);
     }
 
-    // Registro Hikari pré-existente que coincide com kitsu-1 e tem metadados exclusivos
+    // Registro Hikari pré-existente que coincide com kitsu-1:
+    // - campos Kitsu desatualizados (title, synopsis, genres) devem ser ATUALIZADOS pelo Kitsu
+    // - trailerId preenchido no banco mas ausente no Kitsu deve ser PRESERVADO
+    // - campos exclusivos Hikari / manuais (hidden, trending, country_of_origin) devem ser PRESERVADOS
     await db.execute({
       sql: `INSERT INTO "catalog_anime" (
-        "id", "title", "kitsuId", "synopsis", "genres", "hidden", "trending", "country_of_origin"
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        "id", "title", "kitsuId", "synopsis", "genres", "trailerId", "hidden", "trending", "country_of_origin"
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         "kitsu-1",
-        "Cowboy Bebop (Hikari)",
+        "Cowboy Bebop (Antigo)",
         1,
-        "Sinopse manual Hikari",
-        JSON.stringify(["Clássico Hikari"]),
+        "Sinopse antiga",
+        JSON.stringify(["Gênero Antigo"]),
+        "trailer-existente-hikari",
         1,
         99,
         "JP",
@@ -279,20 +288,22 @@ test("import-kitsu-catalog-primary faz backup verificável, preserva dados exclu
     assert.equal(execReport.fts5IntegrityAfter?.ok, true);
     assert.equal(execReport.readinessAfter?.ready, true);
 
-    // Confere preservação exata dos dados exclusivos de kitsu-1
+    // Confere política Kitsu-first: campos de propriedade do Kitsu foram ATUALIZADOS com dados atuais do Kitsu
     const bebop = (
       await db.execute({ sql: `SELECT * FROM "catalog_anime" WHERE "id" = ?`, args: ["kitsu-1"] })
     ).rows[0] as Record<string, unknown>;
-    assert.equal(bebop.title, "Cowboy Bebop (Hikari)");
-    assert.equal(bebop.synopsis, "Sinopse manual Hikari");
-    assert.equal(bebop.genres, JSON.stringify(["Clássico Hikari"]));
-    assert.equal(Number(bebop.hidden), 1);
-    assert.equal(Number(bebop.trending), 99);
-    assert.equal(bebop.country_of_origin, "JP");
-    // Campos ausentes no Hikari foram enriquecidos pelo Kitsu
+    assert.equal(bebop.title, "Cowboy Bebop");
+    assert.equal(bebop.synopsis, "Sinopse Kitsu de Cowboy Bebop");
+    assert.equal(bebop.genres, JSON.stringify(["Action", "Sci-Fi"]));
     assert.equal(Number(bebop.malId), 1);
     assert.equal(Number(bebop.anilistId), 1);
     assert.equal(bebop.titleEnglish, "Cowboy Bebop EN");
+    // Campo Kitsu ausente no payload atual (trailerId = null) foi PRESERVADO
+    assert.equal(bebop.trailerId, "trailer-existente-hikari");
+    // Campos exclusivos Hikari e manuais protegidos foram PRESERVADOS integralmente
+    assert.equal(Number(bebop.hidden), 1);
+    assert.equal(Number(bebop.trending), 99);
+    assert.equal(bebop.country_of_origin, "JP");
 
     // Confere que o exclusivo Hikari sobreviveu intacto
     const excl = (
@@ -743,5 +754,222 @@ test("Etapa 1 controla concorrência (1) e se recupera de HTTP 429 via KitsuApiC
     assert.equal(report.ok, true);
   } finally {
     db.close();
+  }
+});
+
+test("política Kitsu-first classifica inserted, updated e unchanged fielmente ao SQL e preserva campos exclusivos/manuais", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-stage1-merge-policy-"));
+  const db = await createHikariCatalogTestDb();
+  try {
+    const backup = await createCatalogPrimaryBackupAndExport(db, {
+      outputDir: tempDir,
+      batchId: "merge-policy-batch",
+    });
+    assert.equal(backup.ok, true);
+
+    const a1 = makeKitsuAnimeResource({
+      id: "10",
+      canonicalTitle: "Título Atualizado Kitsu",
+      en: "Updated English",
+      genres: ["Fantasy", "Drama"],
+      malId: 1010,
+      anilistId: 2020,
+      nsfw: false,
+    });
+
+    // 1. Primeira execução: INSERT
+    const r1 = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      kitsuClient: createFakeKitsuClient([
+        { items: [a1.item], included: a1.included, nextUrl: null, totalCount: 1 },
+      ]),
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+    });
+    assert.equal(r1.inserted, 1);
+    assert.equal(r1.updated, 0);
+    assert.equal(r1.unchanged, 0);
+    assert.deepEqual(r1.preservedHikariMetadata.exclusiveFieldsProtected, [...EXCLUSIVE_HIKARI_FIELDS]);
+    assert.deepEqual(r1.preservedHikariMetadata.manualFieldsProtected, [...PROTECTED_MANUAL_FIELDS]);
+    assert.deepEqual(r1.preservedHikariMetadata.kitsuOwnedFields, [...KITSU_OWNED_CATALOG_FIELDS]);
+
+    // Grava metadados exclusivos e flag manual hidden=1 + guarda updatedAt/createdAt
+    await db.execute({
+      sql: `UPDATE "catalog_anime"
+            SET "hidden" = 1, "trending" = 7, "country_of_origin" = 'JP',
+                "archived_at" = '2026-01-01T00:00:00.000Z',
+                "episode_history" = '[{"ep":1}]',
+                "duplicate_of_id" = 'orig-1',
+                "trailerId" = 'manual-trailer',
+                "createdAt" = '2025-01-01T00:00:00.000Z',
+                "updatedAt" = '2025-06-01T00:00:00.000Z'
+            WHERE "id" = ?`,
+      args: ["kitsu-10"],
+    });
+
+    // 2. Segunda execução com mesmo payload Kitsu (mas nsfw=false no Kitsu e hidden=1 no banco, trailerId ausente no Kitsu):
+    //    nenhum campo Kitsu mudou => classificado como UNCHANGED e updatedAt NÃO muda no SQL!
+    const r2 = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      kitsuClient: createFakeKitsuClient([
+        { items: [a1.item], included: a1.included, nextUrl: null, totalCount: 1 },
+      ]),
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+    });
+    assert.equal(r2.inserted, 0);
+    assert.equal(r2.updated, 0);
+    assert.equal(r2.unchanged, 1);
+
+    const rowAfterUnchanged = (
+      await db.execute({ sql: `SELECT * FROM "catalog_anime" WHERE "id" = ?`, args: ["kitsu-10"] })
+    ).rows[0] as Record<string, unknown>;
+    assert.equal(rowAfterUnchanged.updatedAt, "2025-06-01T00:00:00.000Z");
+    assert.equal(rowAfterUnchanged.createdAt, "2025-01-01T00:00:00.000Z");
+    assert.equal(Number(rowAfterUnchanged.hidden), 1);
+    assert.equal(Number(rowAfterUnchanged.trending), 7);
+    assert.equal(rowAfterUnchanged.country_of_origin, "JP");
+    assert.equal(rowAfterUnchanged.archived_at, "2026-01-01T00:00:00.000Z");
+    assert.equal(rowAfterUnchanged.episode_history, '[{"ep":1}]');
+    assert.equal(rowAfterUnchanged.duplicate_of_id, "orig-1");
+    assert.equal(rowAfterUnchanged.trailerId, "manual-trailer");
+
+    // 3. Terceira execução: Kitsu altera título, sinopse e gêneros => UPDATED no relatório E no SQL;
+    //    campos exclusivos/manuais e trailerId ausente continuam preservados!
+    const a1Updated = makeKitsuAnimeResource({
+      id: "10",
+      canonicalTitle: "Título Novo V2",
+      en: "Updated English V2",
+      genres: ["Sci-Fi"],
+      malId: 1010,
+      anilistId: 2020,
+      nsfw: false,
+    });
+    const r3 = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      kitsuClient: createFakeKitsuClient([
+        { items: [a1Updated.item], included: a1Updated.included, nextUrl: null, totalCount: 1 },
+      ]),
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+    });
+    assert.equal(r3.inserted, 0);
+    assert.equal(r3.updated, 1);
+    assert.equal(r3.unchanged, 0);
+
+    const rowAfterUpdate = (
+      await db.execute({ sql: `SELECT * FROM "catalog_anime" WHERE "id" = ?`, args: ["kitsu-10"] })
+    ).rows[0] as Record<string, unknown>;
+    assert.equal(rowAfterUpdate.title, "Título Novo V2");
+    assert.equal(rowAfterUpdate.titleEnglish, "Updated English V2");
+    assert.equal(rowAfterUpdate.synopsis, "Sinopse Kitsu de Título Novo V2");
+    assert.equal(rowAfterUpdate.genres, JSON.stringify(["Sci-Fi"]));
+    assert.notEqual(rowAfterUpdate.updatedAt, "2025-06-01T00:00:00.000Z");
+    assert.equal(rowAfterUpdate.createdAt, "2025-01-01T00:00:00.000Z");
+    assert.equal(Number(rowAfterUpdate.hidden), 1);
+    assert.equal(Number(rowAfterUpdate.trending), 7);
+    assert.equal(rowAfterUpdate.country_of_origin, "JP");
+    assert.equal(rowAfterUpdate.archived_at, "2026-01-01T00:00:00.000Z");
+    assert.equal(rowAfterUpdate.episode_history, '[{"ep":1}]');
+    assert.equal(rowAfterUpdate.duplicate_of_id, "orig-1");
+    assert.equal(rowAfterUpdate.trailerId, "manual-trailer");
+
+    // 4. Verifica diretamente inspectMergeAgainstExistingRow e que SQL de ID alias preserva is_dubbed
+    const mergeEmptyIncoming = inspectMergeAgainstExistingRow(rowAfterUpdate, {
+      id: "kitsu-10",
+      title: "",
+      anilistId: null,
+      malId: null,
+      kitsuId: 10,
+      titleRomaji: null,
+      titleEnglish: null,
+      titleNative: null,
+      cover: null,
+      banner: null,
+      synopsis: null,
+      format: null,
+      status: null,
+      episodesCount: null,
+      year: null,
+      season: null,
+      genres: [],
+      trailerId: null,
+      title_norm: "",
+      search_blob: "",
+      hidden: 0,
+      score: null,
+      popularity: null,
+      trending: null,
+      country_of_origin: null,
+    });
+    assert.equal(mergeEmptyIncoming.willUpdate, false);
+    assert.ok(mergeEmptyIncoming.preservedFields.includes("title"));
+    assert.ok(mergeEmptyIncoming.preservedFields.includes("genres"));
+    assert.ok(mergeEmptyIncoming.preservedFields.includes("hidden"));
+    assert.ok(mergeEmptyIncoming.preservedFields.includes("country_of_origin"));
+
+    const stmts = buildCatalogUpsertStatements(
+      {
+        kitsuId: 10,
+        anime: {
+          id: "kitsu-10",
+          title: "X",
+          anilistId: 2020,
+          malId: 1010,
+          kitsuId: 10,
+          titleRomaji: null,
+          titleEnglish: null,
+          titleNative: null,
+          cover: null,
+          banner: null,
+          synopsis: null,
+          format: "TV",
+          status: "FINISHED",
+          episodesCount: 12,
+          year: 2020,
+          season: "WINTER",
+          genres: ["Action"],
+          trailerId: null,
+          title_norm: "x",
+          search_blob: "x",
+          hidden: 0,
+          score: 80,
+          popularity: 1000,
+          trending: null,
+          country_of_origin: null,
+        },
+        aliases: [],
+        idAliases: [
+          {
+            old_id: "10",
+            current_id: "kitsu-10",
+            anilist_id: 2020,
+            mal_id: 1010,
+            kitsu_id: 10,
+            title_norm: "x",
+            format: "TV",
+            year: 2020,
+            is_dubbed: 0,
+          },
+        ],
+      } as unknown as ReturnType<typeof import("@/lib/kitsu-import/mapper").mapKitsuAnimeBundle>,
+      "2026-12-26T00:00:00.000Z",
+    );
+    const idAliasUpdateSql = String((stmts[1] as { sql: string }).sql);
+    const doUpdatePart = idAliasUpdateSql.split("DO UPDATE SET")[1] ?? "";
+    assert.equal(doUpdatePart.includes('"is_dubbed"'), false);
+    assert.equal(doUpdatePart.includes('"created_at"'), false);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
   }
 });

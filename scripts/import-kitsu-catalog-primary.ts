@@ -119,17 +119,36 @@ const STAGE1_DEFAULT_BASE_BACKOFF_MS = 500;
 const STAGE1_DEFAULT_TIMEOUT_MS = 15_000;
 const STAGE1_PREFLIGHT_SAMPLE_PATH =
   "/anime?sort=id&page[limit]=1&page[offset]=0&include=categories,genres,mappings";
-const EXCLUSIVE_HIKARI_FIELDS = [
+/**
+ * Campos exclusivos do Hikari em catalog_anime (inexistentes no Kitsu).
+ * Nunca são sobrescritos por ON CONFLICT("id") DO UPDATE.
+ */
+export const EXCLUSIVE_HIKARI_FIELDS = [
   "country_of_origin",
   "trending",
-  "hidden",
   "archived_at",
   "episode_history",
   "duplicate_of_id",
   "show_in_recent",
 ] as const;
 
-const PRESERVED_MERGE_FIELDS: ReadonlyArray<keyof CatalogAnimeRecord> = [
+/**
+ * Campos manuais/administrativos protegidos em registros existentes.
+ * Em INSERT de registro novo, hidden inicia com o sinal nsfw do Kitsu (0|1) e createdAt recebe nowIso;
+ * em UPDATE de registro existente, nenhum dos dois é sobrescrito.
+ */
+export const PROTECTED_MANUAL_FIELDS = [
+  "hidden",
+  "createdAt",
+] as const;
+
+/**
+ * Campos de propriedade do Kitsu em catalog_anime.
+ * Quando o Kitsu fornece valor válido (não nulo / não vazio / != "[]"), o valor atual do Kitsu
+ * prevalece e atualiza o registro existente. Quando o Kitsu omite o campo (null / vazio / "[]"),
+ * o valor já salvo é mantido para não apagar dados válidos nem inventar informações ausentes.
+ */
+export const KITSU_OWNED_CATALOG_FIELDS: ReadonlyArray<keyof CatalogAnimeRecord> = [
   "title",
   "anilistId",
   "malId",
@@ -152,6 +171,14 @@ const PRESERVED_MERGE_FIELDS: ReadonlyArray<keyof CatalogAnimeRecord> = [
   "score",
   "popularity",
 ];
+
+/**
+ * Campos exclusivos/manuais protegidos em catalog_anime_id_alias.
+ */
+export const PROTECTED_ID_ALIAS_FIELDS = [
+  "is_dubbed",
+  "created_at",
+] as const;
 
 export interface CatalogPrimaryBackupManifest {
   version: 1;
@@ -246,6 +273,8 @@ export interface CatalogPrimaryImportReport {
     animesWithPreservedFields: number;
     preservedFieldCounts: Record<string, number>;
     exclusiveFieldsProtected: string[];
+    manualFieldsProtected: string[];
+    kitsuOwnedFields: string[];
   };
   exclusiveHikariRecordsPreserved: number;
   conflicts: CatalogPrimaryConflictEntry[];
@@ -689,7 +718,7 @@ export async function createCatalogPrimaryBackupAndExport(
     db: "hikari-catalog",
     batchId,
     exportedAt: createdAt,
-    exclusiveFieldsTracked: [...EXCLUSIVE_HIKARI_FIELDS],
+    exclusiveFieldsTracked: [...EXCLUSIVE_HIKARI_FIELDS, ...PROTECTED_MANUAL_FIELDS],
     summary: exclusiveSummary,
     catalog_anime: catalogAnimeRows,
     anime_alias: animeAliasRows,
@@ -814,7 +843,7 @@ export async function verifySingleDbBackupManifest(
   };
 }
 
-function buildCatalogUpsertStatements(
+export function buildCatalogUpsertStatements(
   bundle: ReturnType<typeof mapKitsuAnimeBundle>,
   nowIso: string,
 ): InStatement[] {
@@ -831,32 +860,54 @@ function buildCatalogUpsertStatements(
         "country_of_origin", "createdAt", "updatedAt"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("id") DO UPDATE SET
-        "title" = COALESCE(NULLIF(trim("catalog_anime"."title"), ''), excluded."title"),
-        "anilistId" = COALESCE("catalog_anime"."anilistId", excluded."anilistId"),
-        "malId" = COALESCE("catalog_anime"."malId", excluded."malId"),
-        "kitsuId" = COALESCE("catalog_anime"."kitsuId", excluded."kitsuId"),
-        "titleRomaji" = COALESCE(NULLIF(trim("catalog_anime"."titleRomaji"), ''), excluded."titleRomaji"),
-        "titleEnglish" = COALESCE(NULLIF(trim("catalog_anime"."titleEnglish"), ''), excluded."titleEnglish"),
-        "titleNative" = COALESCE(NULLIF(trim("catalog_anime"."titleNative"), ''), excluded."titleNative"),
-        "cover" = COALESCE(NULLIF(trim("catalog_anime"."cover"), ''), excluded."cover"),
-        "banner" = COALESCE(NULLIF(trim("catalog_anime"."banner"), ''), excluded."banner"),
-        "synopsis" = COALESCE(NULLIF(trim("catalog_anime"."synopsis"), ''), excluded."synopsis"),
-        "format" = COALESCE(NULLIF(trim("catalog_anime"."format"), ''), excluded."format"),
-        "status" = COALESCE(NULLIF(trim("catalog_anime"."status"), ''), excluded."status"),
-        "episodesCount" = COALESCE("catalog_anime"."episodesCount", excluded."episodesCount"),
-        "year" = COALESCE("catalog_anime"."year", excluded."year"),
-        "season" = COALESCE(NULLIF(trim("catalog_anime"."season"), ''), excluded."season"),
+        "title" = COALESCE(NULLIF(trim(excluded."title"), ''), "catalog_anime"."title"),
+        "anilistId" = COALESCE(excluded."anilistId", "catalog_anime"."anilistId"),
+        "malId" = COALESCE(excluded."malId", "catalog_anime"."malId"),
+        "kitsuId" = COALESCE(excluded."kitsuId", "catalog_anime"."kitsuId"),
+        "titleRomaji" = COALESCE(NULLIF(trim(excluded."titleRomaji"), ''), "catalog_anime"."titleRomaji"),
+        "titleEnglish" = COALESCE(NULLIF(trim(excluded."titleEnglish"), ''), "catalog_anime"."titleEnglish"),
+        "titleNative" = COALESCE(NULLIF(trim(excluded."titleNative"), ''), "catalog_anime"."titleNative"),
+        "cover" = COALESCE(NULLIF(trim(excluded."cover"), ''), "catalog_anime"."cover"),
+        "banner" = COALESCE(NULLIF(trim(excluded."banner"), ''), "catalog_anime"."banner"),
+        "synopsis" = COALESCE(NULLIF(trim(excluded."synopsis"), ''), "catalog_anime"."synopsis"),
+        "format" = COALESCE(NULLIF(trim(excluded."format"), ''), "catalog_anime"."format"),
+        "status" = COALESCE(NULLIF(trim(excluded."status"), ''), "catalog_anime"."status"),
+        "episodesCount" = COALESCE(excluded."episodesCount", "catalog_anime"."episodesCount"),
+        "year" = COALESCE(excluded."year", "catalog_anime"."year"),
+        "season" = COALESCE(NULLIF(trim(excluded."season"), ''), "catalog_anime"."season"),
         "genres" = CASE
-          WHEN "catalog_anime"."genres" IS NOT NULL AND trim("catalog_anime"."genres") NOT IN ('', '[]') THEN "catalog_anime"."genres"
-          ELSE excluded."genres"
+          WHEN excluded."genres" IS NOT NULL AND trim(excluded."genres") NOT IN ('', '[]') THEN excluded."genres"
+          ELSE "catalog_anime"."genres"
         END,
-        "trailerId" = COALESCE(NULLIF(trim("catalog_anime"."trailerId"), ''), excluded."trailerId"),
-        "title_norm" = COALESCE(NULLIF(trim("catalog_anime"."title_norm"), ''), excluded."title_norm"),
-        "search_blob" = COALESCE(NULLIF(trim("catalog_anime"."search_blob"), ''), excluded."search_blob"),
-        "hidden" = "catalog_anime"."hidden",
-        "score" = COALESCE("catalog_anime"."score", excluded."score"),
-        "popularity" = COALESCE("catalog_anime"."popularity", excluded."popularity"),
-        "updatedAt" = excluded."updatedAt"`,
+        "trailerId" = COALESCE(NULLIF(trim(excluded."trailerId"), ''), "catalog_anime"."trailerId"),
+        "title_norm" = COALESCE(NULLIF(trim(excluded."title_norm"), ''), "catalog_anime"."title_norm"),
+        "search_blob" = COALESCE(NULLIF(trim(excluded."search_blob"), ''), "catalog_anime"."search_blob"),
+        "score" = COALESCE(excluded."score", "catalog_anime"."score"),
+        "popularity" = COALESCE(excluded."popularity", "catalog_anime"."popularity"),
+        "updatedAt" = excluded."updatedAt"
+      WHERE (
+        (NULLIF(trim(excluded."title"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."title"), '') != trim(excluded."title"))
+        OR (excluded."anilistId" IS NOT NULL AND "catalog_anime"."anilistId" IS NOT excluded."anilistId")
+        OR (excluded."malId" IS NOT NULL AND "catalog_anime"."malId" IS NOT excluded."malId")
+        OR (excluded."kitsuId" IS NOT NULL AND "catalog_anime"."kitsuId" IS NOT excluded."kitsuId")
+        OR (NULLIF(trim(excluded."titleRomaji"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."titleRomaji"), '') != trim(excluded."titleRomaji"))
+        OR (NULLIF(trim(excluded."titleEnglish"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."titleEnglish"), '') != trim(excluded."titleEnglish"))
+        OR (NULLIF(trim(excluded."titleNative"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."titleNative"), '') != trim(excluded."titleNative"))
+        OR (NULLIF(trim(excluded."cover"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."cover"), '') != trim(excluded."cover"))
+        OR (NULLIF(trim(excluded."banner"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."banner"), '') != trim(excluded."banner"))
+        OR (NULLIF(trim(excluded."synopsis"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."synopsis"), '') != trim(excluded."synopsis"))
+        OR (NULLIF(trim(excluded."format"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."format"), '') != trim(excluded."format"))
+        OR (NULLIF(trim(excluded."status"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."status"), '') != trim(excluded."status"))
+        OR (excluded."episodesCount" IS NOT NULL AND "catalog_anime"."episodesCount" IS NOT excluded."episodesCount")
+        OR (excluded."year" IS NOT NULL AND "catalog_anime"."year" IS NOT excluded."year")
+        OR (NULLIF(trim(excluded."season"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."season"), '') != trim(excluded."season"))
+        OR (excluded."genres" IS NOT NULL AND trim(excluded."genres") NOT IN ('', '[]') AND COALESCE(trim("catalog_anime"."genres"), '') != trim(excluded."genres"))
+        OR (NULLIF(trim(excluded."trailerId"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."trailerId"), '') != trim(excluded."trailerId"))
+        OR (NULLIF(trim(excluded."title_norm"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."title_norm"), '') != trim(excluded."title_norm"))
+        OR (NULLIF(trim(excluded."search_blob"), '') IS NOT NULL AND COALESCE(trim("catalog_anime"."search_blob"), '') != trim(excluded."search_blob"))
+        OR (excluded."score" IS NOT NULL AND "catalog_anime"."score" IS NOT excluded."score")
+        OR (excluded."popularity" IS NOT NULL AND "catalog_anime"."popularity" IS NOT excluded."popularity")
+      )`,
       args: [
         a.id,
         a.title,
@@ -894,7 +945,9 @@ function buildCatalogUpsertStatements(
       sql: `INSERT INTO "anime_alias" ("anime_id", "alias", "alias_norm")
         VALUES (?, ?, ?)
         ON CONFLICT("anime_id", "alias_norm") DO UPDATE SET
-          "alias" = COALESCE(NULLIF(trim("anime_alias"."alias"), ''), excluded."alias")`,
+          "alias" = COALESCE(NULLIF(trim(excluded."alias"), ''), "anime_alias"."alias")
+        WHERE NULLIF(trim(excluded."alias"), '') IS NOT NULL
+          AND COALESCE(trim("anime_alias"."alias"), '') != trim(excluded."alias")`,
       args: [alias.anime_id, alias.alias, alias.alias_norm],
     });
   }
@@ -906,14 +959,23 @@ function buildCatalogUpsertStatements(
         "title_norm", "format", "year", "is_dubbed", "created_at", "updated_at"
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT("old_id") DO UPDATE SET
-        "current_id" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."current_id"), ''), excluded."current_id"),
-        "anilist_id" = COALESCE("catalog_anime_id_alias"."anilist_id", excluded."anilist_id"),
-        "mal_id" = COALESCE("catalog_anime_id_alias"."mal_id", excluded."mal_id"),
-        "kitsu_id" = COALESCE("catalog_anime_id_alias"."kitsu_id", excluded."kitsu_id"),
-        "title_norm" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."title_norm"), ''), excluded."title_norm"),
-        "format" = COALESCE(NULLIF(trim("catalog_anime_id_alias"."format"), ''), excluded."format"),
-        "year" = COALESCE("catalog_anime_id_alias"."year", excluded."year"),
-        "updated_at" = excluded."updated_at"`,
+        "current_id" = COALESCE(NULLIF(trim(excluded."current_id"), ''), "catalog_anime_id_alias"."current_id"),
+        "anilist_id" = COALESCE(excluded."anilist_id", "catalog_anime_id_alias"."anilist_id"),
+        "mal_id" = COALESCE(excluded."mal_id", "catalog_anime_id_alias"."mal_id"),
+        "kitsu_id" = COALESCE(excluded."kitsu_id", "catalog_anime_id_alias"."kitsu_id"),
+        "title_norm" = COALESCE(NULLIF(trim(excluded."title_norm"), ''), "catalog_anime_id_alias"."title_norm"),
+        "format" = COALESCE(NULLIF(trim(excluded."format"), ''), "catalog_anime_id_alias"."format"),
+        "year" = COALESCE(excluded."year", "catalog_anime_id_alias"."year"),
+        "updated_at" = excluded."updated_at"
+      WHERE (
+        (NULLIF(trim(excluded."current_id"), '') IS NOT NULL AND COALESCE(trim("catalog_anime_id_alias"."current_id"), '') != trim(excluded."current_id"))
+        OR (excluded."anilist_id" IS NOT NULL AND "catalog_anime_id_alias"."anilist_id" IS NOT excluded."anilist_id")
+        OR (excluded."mal_id" IS NOT NULL AND "catalog_anime_id_alias"."mal_id" IS NOT excluded."mal_id")
+        OR (excluded."kitsu_id" IS NOT NULL AND "catalog_anime_id_alias"."kitsu_id" IS NOT excluded."kitsu_id")
+        OR (NULLIF(trim(excluded."title_norm"), '') IS NOT NULL AND COALESCE(trim("catalog_anime_id_alias"."title_norm"), '') != trim(excluded."title_norm"))
+        OR (NULLIF(trim(excluded."format"), '') IS NOT NULL AND COALESCE(trim("catalog_anime_id_alias"."format"), '') != trim(excluded."format"))
+        OR (excluded."year" IS NOT NULL AND "catalog_anime_id_alias"."year" IS NOT excluded."year")
+      )`,
       args: [
         idAlias.old_id,
         idAlias.current_id,
@@ -933,12 +995,18 @@ function buildCatalogUpsertStatements(
   return statements;
 }
 
-function inspectMergeAgainstExistingRow(
+/**
+ * Classifica o merge exatamente com a mesma semântica do SQL em buildCatalogUpsertStatements():
+ * - Campo de propriedade do Kitsu com valor não vazio/nulo diferente do atual -> será ATUALIZADO (willUpdate = true).
+ * - Campo de propriedade do Kitsu ausente no Kitsu quando já preenchido no banco -> PRESERVADO.
+ * - Campo exclusivo do Hikari ou manual protegido -> sempre PRESERVADO.
+ */
+export function inspectMergeAgainstExistingRow(
   existing: Record<string, unknown>,
   incoming: CatalogAnimeRecord,
-): { willUpdate: boolean; preservedFields: string[] } {
+): { willUpdate: boolean; updatedFields: string[]; preservedFields: string[] } {
+  const updatedFields: string[] = [];
   const preservedFields: string[] = [];
-  let willUpdate = false;
 
   const incomingValues: Record<string, unknown> = {
     title: incoming.title,
@@ -964,17 +1032,21 @@ function inspectMergeAgainstExistingRow(
     popularity: incoming.popularity,
   };
 
-  for (const field of PRESERVED_MERGE_FIELDS) {
+  for (const field of KITSU_OWNED_CATALOG_FIELDS) {
     const existingVal = existing[field];
     const incomingVal = incomingValues[field];
 
     if (field === "genres") {
-      if (hasNonEmptyGenres(existingVal)) {
-        if (hasNonEmptyGenres(incomingVal) && String(existingVal).trim() !== String(incomingVal).trim()) {
-          preservedFields.push(field);
+      const hasExisting = hasNonEmptyGenres(existingVal);
+      const hasIncoming = hasNonEmptyGenres(incomingVal);
+      if (hasIncoming) {
+        const existingNorm = typeof existingVal === "string" ? existingVal.trim() : "";
+        const incomingNorm = String(incomingVal).trim();
+        if (existingNorm !== incomingNorm) {
+          updatedFields.push(field);
         }
-      } else if (hasNonEmptyGenres(incomingVal)) {
-        willUpdate = true;
+      } else if (hasExisting) {
+        preservedFields.push(field);
       }
       continue;
     }
@@ -991,22 +1063,24 @@ function inspectMergeAgainstExistingRow(
     if (isNumericField) {
       const hasExisting = existingVal !== null && existingVal !== undefined && existingVal !== "";
       const hasIncoming = incomingVal !== null && incomingVal !== undefined && incomingVal !== "";
-      if (hasExisting) {
-        if (hasIncoming && Number(existingVal) !== Number(incomingVal)) {
-          preservedFields.push(field);
+      if (hasIncoming) {
+        if (!hasExisting || Number(existingVal) !== Number(incomingVal)) {
+          updatedFields.push(field);
         }
-      } else if (hasIncoming) {
-        willUpdate = true;
+      } else if (hasExisting) {
+        preservedFields.push(field);
       }
     } else {
       const hasExisting = isNonEmptyText(existingVal);
       const hasIncoming = isNonEmptyText(incomingVal);
-      if (hasExisting) {
-        if (hasIncoming && String(existingVal).trim() !== String(incomingVal).trim()) {
-          preservedFields.push(field);
+      if (hasIncoming) {
+        const existingNorm = typeof existingVal === "string" ? existingVal.trim() : "";
+        const incomingNorm = String(incomingVal).trim();
+        if (existingNorm !== incomingNorm) {
+          updatedFields.push(field);
         }
-      } else if (hasIncoming) {
-        willUpdate = true;
+      } else if (hasExisting) {
+        preservedFields.push(field);
       }
     }
   }
@@ -1014,14 +1088,22 @@ function inspectMergeAgainstExistingRow(
   for (const exclField of EXCLUSIVE_HIKARI_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(existing, exclField)) continue;
     const val = existing[exclField];
-    if (exclField === "hidden" && Number(val) === 1) preservedFields.push(exclField);
-    else if (exclField === "show_in_recent" && Number(val) === 0) preservedFields.push(exclField);
+    if (exclField === "show_in_recent" && Number(val) === 0) preservedFields.push(exclField);
     else if (exclField === "episode_history" && hasNonEmptyGenres(val)) preservedFields.push(exclField);
     else if (exclField === "trending" && val !== null && val !== undefined) preservedFields.push(exclField);
-    else if (isNonEmptyText(val)) preservedFields.push(exclField);
+    else if (exclField !== "show_in_recent" && exclField !== "episode_history" && exclField !== "trending" && isNonEmptyText(val)) {
+      preservedFields.push(exclField);
+    }
   }
 
-  return { willUpdate, preservedFields };
+  for (const manualField of PROTECTED_MANUAL_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(existing, manualField)) continue;
+    const val = existing[manualField];
+    if (manualField === "hidden" && Number(val) === 1) preservedFields.push(manualField);
+    else if (manualField !== "hidden" && isNonEmptyText(val)) preservedFields.push(manualField);
+  }
+
+  return { willUpdate: updatedFields.length > 0, updatedFields, preservedFields };
 }
 
 export async function runKitsuCatalogPrimaryImport(
@@ -1779,6 +1861,8 @@ export async function runKitsuCatalogPrimaryImport(
       animesWithPreservedFields,
       preservedFieldCounts,
       exclusiveFieldsProtected: [...EXCLUSIVE_HIKARI_FIELDS],
+      manualFieldsProtected: [...PROTECTED_MANUAL_FIELDS],
+      kitsuOwnedFields: [...KITSU_OWNED_CATALOG_FIELDS],
     },
     exclusiveHikariRecordsPreserved,
     conflicts,
