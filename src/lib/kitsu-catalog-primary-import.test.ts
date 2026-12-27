@@ -1819,6 +1819,11 @@ test("backup Stage 1 recupera falha transitória de rede e exporta snapshot em b
             return target.execute(statement);
           };
         }
+        // Reconnect on a libsql :memory: test database would create a fresh,
+        // empty database; production clients reconnect to the same remote DB.
+        if (property === "reconnect") {
+          return async () => {};
+        }
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       },
