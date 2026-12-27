@@ -278,6 +278,7 @@ function mapScheduleEntry(entry: TaizenScheduleEntry): TaizenWeeklyScheduleItem 
 export async function fetchWeeklyScheduleFromTaizen(
   startTimestamp: number,
   endTimestamp: number,
+  options: { enrichImages?: boolean } = {},
 ): Promise<TaizenWeeklyScheduleItem[]> {
   const from = Math.floor(startTimestamp);
   const to = Math.floor(endTimestamp) + 1;
@@ -308,7 +309,9 @@ export async function fetchWeeklyScheduleFromTaizen(
     .map(mapScheduleEntry)
     .filter((item): item is TaizenWeeklyScheduleItem => item !== null);
 
-  const enrichedItems = await enrichScheduleWithKitsuImages(mappedItems);
+  const enrichedItems = options.enrichImages === false
+    ? mappedItems
+    : await enrichScheduleWithKitsuImages(mappedItems);
   return enrichedItems.sort(
     (a, b) => a.airingAt - b.airingAt || a.episode - b.episode,
   );
