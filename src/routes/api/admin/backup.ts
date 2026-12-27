@@ -268,6 +268,7 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
             const schedule = await fetchWeeklyScheduleFromTaizen(
               week.startTimestamp,
               week.endTimestamp,
+              { enrichImages: false },
             );
             const todaySchedule = schedule.filter(
               (item) => item.airingAt >= today.startTimestamp && item.airingAt <= today.endTimestamp,
