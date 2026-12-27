@@ -4,7 +4,6 @@ import { assertSameSiteRequest, CrossSiteRequestError } from "@/lib/auth/isolati
 import { requireAdminUser, AdminGuardError } from "@/lib/auth/admin-guard";
 import {
   getHikariAdminSql,
-  resolveHikariAdminDatabaseUrl,
   withHikariAdminTransaction,
 } from "@/lib/hikari-admin-db.server";
 import { createHikariAdminHttpSql } from "@/lib/hikari-admin-http.server";
