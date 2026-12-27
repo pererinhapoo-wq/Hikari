@@ -220,7 +220,7 @@ function buildCanonicalMigrations(): {
   episodes: Migration[];
 } {
   // O banco principal recebe somente as migrations v1-v5 já filtradas para catálogo.
-  // A versão 6 legada (0006_turso_catalog_show_in_recent) não é reutilizada nem reexecutada.
+  // As variantes legadas conhecidas da versão 6 (show_in_recent/entities) não são reutilizadas nem reexecutadas.
   const catalog: Migration[] = TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({
     ...migration,
     statements: [...migration.statements],
