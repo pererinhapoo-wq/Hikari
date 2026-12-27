@@ -1,6 +1,7 @@
 import { createClient } from "@libsql/client/web";
 import {
   TURSO_CATALOG_PRIMARY_ENTITY_TABLES,
+  TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
 import {
@@ -370,8 +371,11 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     if (target.name === "hikari-catalog") {
       const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrations);
       if (legacyConflict) {
+        const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+          .map((migration) => `"${migration.name}"`)
+          .join(" ou ");
         throw new Error(
-          `${target.name}: conflito de migration legada v${legacyConflict.version}; encontrada "${legacyConflict.name}", permitida apenas "0006_turso_catalog_show_in_recent".`,
+          `${target.name}: conflito de migration legada v${legacyConflict.version}; encontrada "${legacyConflict.name}", permitidos apenas estes nomes conhecidos: ${allowedNames}.`,
         );
       }
     }
