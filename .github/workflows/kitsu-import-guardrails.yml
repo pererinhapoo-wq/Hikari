@@ -29,6 +29,7 @@ on:
       - ".github/workflows/kitsu-import-guardrails.yml"
       - ".github/workflows/kitsu-stage1-catalog-preflight.yml"
       - ".github/workflows/kitsu-stage1-catalog-import.yml"
+      - ".github/workflows/kitsu-after-stage1-four-db-import.yml"
       - ".github/workflows/kitsu-four-db-backup.yml"
       - ".github/workflows/kitsu-four-db-full-replacement.yml"
   workflow_dispatch:
@@ -57,9 +58,6 @@ jobs:
         with:
           node-version: 22
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
 
       - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
