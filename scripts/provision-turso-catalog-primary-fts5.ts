@@ -90,16 +90,11 @@ async function main(): Promise<void> {
 
     const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrations);
     if (legacyConflict) {
+      const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+        .map((migration) => `"${migration.name}"`)
+        .join(" ou ");
       throw new Error(
-        `Conflito de migration legada v${legacyConflict.version}: encontrada "${legacyConflict.name}", permitida exclusivamente "${TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS[0]?.name}".`,
-      );
-    }
-
-    const v6Recorded = appliedMigrations.get(6);
-    const expectedV6 = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS[0]?.name;
-    if (v6Recorded !== undefined && v6Recorded !== expectedV6) {
-      throw new Error(
-        `Versão 6 registrada com nome conflitante ("${v6Recorded}"), esperado exclusivamente "${expectedV6}".`,
+        `Conflito de migration legada v${legacyConflict.version}: encontrada "${legacyConflict.name}", permitidos apenas estes nomes conhecidos: ${allowedNames}.`,
       );
     }
 
