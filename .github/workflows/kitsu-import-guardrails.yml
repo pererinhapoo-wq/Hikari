@@ -12,6 +12,8 @@ on:
       - "scripts/import-kitsu-four-db.ts"
       - "scripts/replace-turso-content.ts"
       - "scripts/backup-kitsu-four-db.ts"
+      - "scripts/import-kitsu-catalog-primary.ts"
+      - "src/lib/kitsu-catalog-primary-import.test.ts"
       - "src/lib/kitsu-full-replacement.test.ts"
       - "docs/kitsu-backup-and-recovery-plan.md"
       - "docs/kitsu-four-db-architecture.md"
