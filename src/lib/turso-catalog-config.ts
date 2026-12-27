@@ -376,17 +376,30 @@ export const TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST: readonly TursoPendingMigr
   [...TURSO_CATALOG_MIGRATION_MANIFEST];
 
 export const TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS: readonly TursoPendingMigrationInfo[] =
-  [{ version: 6, name: "0006_turso_catalog_show_in_recent" }];
+  [
+    { version: 6, name: "0006_turso_catalog_show_in_recent" },
+    { version: 6, name: "0006_turso_catalog_entities" },
+  ];
 
 export function findTursoCatalogPrimaryLegacyMigrationConflict(
   appliedMigrationNames: ReadonlyMap<number, string>,
 ): TursoPendingMigrationInfo | null {
-  for (const legacy of TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS) {
-    const recorded = appliedMigrationNames.get(legacy.version);
-    if (recorded !== undefined && recorded !== legacy.name) {
-      return { version: legacy.version, name: recorded };
+  const legacyVersions = new Set(
+    TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS.map((migration) => migration.version),
+  );
+
+  for (const version of legacyVersions) {
+    const recorded = appliedMigrationNames.get(version);
+    if (recorded === undefined) continue;
+
+    const isKnownLegacyName = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS.some(
+      (migration) => migration.version === version && migration.name === recorded,
+    );
+    if (!isKnownLegacyName) {
+      return { version, name: recorded };
     }
   }
+
   return null;
 }
 
