@@ -335,6 +335,8 @@ test("schema primary aceita os dois nomes legados conhecidos da versão 6 e reje
     });
     assert.equal(readiness.ready, false);
     assert.match(readiness.errorMessage ?? "", /Legacy migration conflict on hikari-catalog/);
+    assert.match(readiness.errorMessage ?? "", /0006_turso_catalog_show_in_recent/);
+    assert.match(readiness.errorMessage ?? "", /0006_turso_catalog_entities/);
   } finally {
     db.close();
   }
