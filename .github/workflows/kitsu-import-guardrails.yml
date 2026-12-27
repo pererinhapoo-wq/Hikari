@@ -23,6 +23,8 @@ on:
       - "src/lib/kitsu-full-replacement.test.ts"
       - "src/lib/catalog-sync-coordinator.server.ts"
       - "src/lib/catalog-sync-coordinator.test.ts"
+      - "scripts/kitsu-incremental-dry-run.ts"
+      - "scripts/kitsu-incremental-dry-run.test.ts"
       - "docs/kitsu-backup-and-recovery-plan.md"
       - "docs/kitsu-four-db-architecture.md"
       - "tsconfig.kitsu-test.json"
