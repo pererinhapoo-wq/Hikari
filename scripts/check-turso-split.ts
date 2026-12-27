@@ -11,6 +11,7 @@ import {
   TURSO_PUBLIC_READ_MIGRATION_MANIFEST,
   TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
 
@@ -163,8 +164,11 @@ async function inspectTarget(target: Target): Promise<boolean> {
       );
     }
     if (legacyMigrationConflict) {
+      const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+        .map((migration) => `"${migration.name}"`)
+        .join(" ou ");
       console.error(
-        `[turso-split:check] ${target.name}: conflito de migration legada v${legacyMigrationConflict.version}; encontrada "${legacyMigrationConflict.name}", permitida apenas "0006_turso_catalog_show_in_recent".`,
+        `[turso-split:check] ${target.name}: conflito de migration legada v${legacyMigrationConflict.version}; encontrada "${legacyMigrationConflict.name}", permitidos apenas estes nomes conhecidos: ${allowedNames}.`,
       );
     }
 
