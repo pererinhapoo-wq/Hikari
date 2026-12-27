@@ -1510,27 +1510,25 @@ function AnimePageContent({
       },
     })
       .then((res) => {
-        if (!res) {
-          setCappedClientMap(clientCreditsCache, animeId, {
-            studios: [],
-            characters: [],
-            staff: [],
-          });
-          return;
-        }
+        if (!res) return;
 
-        setCappedClientMap(clientCreditsCache, animeId, {
-          studios: res.studios,
-          characters: res.characters,
-          staff: res.staff,
-        });
-
-        if (cancelled || activeAnimeIdRef.current !== id) return;
-        if (
+        const hasCredits =
           res.characters.length > 0 ||
           res.staff.length > 0 ||
-          res.studios.length > 0
-        ) {
+          res.studios.length > 0;
+
+        // Não memoriza respostas vazias: uma falha temporária de fonte não
+        // deve impedir uma nova tentativa quando o usuário voltar ao anime.
+        if (hasCredits) {
+          setCappedClientMap(clientCreditsCache, animeId, {
+            studios: res.studios,
+            characters: res.characters,
+            staff: res.staff,
+          });
+        }
+
+        if (cancelled || activeAnimeIdRef.current !== id) return;
+        if (hasCredits) {
           startTransition(() => {
             setExtraCredits({
               forId: animeId,
