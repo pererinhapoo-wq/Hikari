@@ -249,6 +249,7 @@ test("schema primary aplica v1..v5 sem criar tabelas de entidades, episódios ou
     assert.equal(TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST.length, 5);
     assert.deepEqual(TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS, [
       { version: 6, name: "0006_turso_catalog_show_in_recent" },
+      { version: 6, name: "0006_turso_catalog_entities" },
     ]);
 
     const tables = await db.execute(
@@ -286,19 +287,42 @@ test("schema primary aplica v1..v5 sem criar tabelas de entidades, episódios ou
   }
 });
 
-test("schema primary rejeita versão 6 com nome inválido (ex.: 0006_turso_catalog_entities)", async () => {
+test("schema primary aceita os dois nomes legados conhecidos da versão 6 e rejeita nomes inesperados", async () => {
+  for (const legacyName of [
+    "0006_turso_catalog_show_in_recent",
+    "0006_turso_catalog_entities",
+  ]) {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))");
+      await db.execute({
+        sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
+        args: [6, legacyName],
+      });
+
+      const result = await ensureTursoCatalogSchema({ clientOverride: db, catalogPrimary: true });
+      assert.deepEqual(result.appliedVersions, [1, 2, 3, 4, 5]);
+
+      const readiness = await verifyTursoCatalogPrimaryReadiness({
+        clientOverride: db,
+        searchModeOverride: "legacy",
+        bypassCache: true,
+      });
+      assert.equal(readiness.ready, true, legacyName + ": " + (readiness.errorMessage ?? "readiness not ready"));
+
+      const recordedV6 = await db.execute('SELECT "name" FROM "_turso_migrations" WHERE "version" = 6');
+      assert.equal(recordedV6.rows[0]?.name, legacyName, "legacy migration history must remain unchanged");
+    } finally {
+      db.close();
+    }
+  }
+
   const db = createClient({ url: ":memory:" });
   try {
-    await db.execute(`
-      CREATE TABLE "_turso_migrations" (
-        "version" INTEGER NOT NULL PRIMARY KEY,
-        "name" TEXT NOT NULL,
-        "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      )
-    `);
+    await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))");
     await db.execute({
       sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
-      args: [6, "0006_turso_catalog_entities"],
+      args: [6, "0006_unexpected_catalog_migration"],
     });
     await assert.rejects(
       () => ensureTursoCatalogSchema({ clientOverride: db, catalogPrimary: true }),
@@ -311,11 +335,12 @@ test("schema primary rejeita versão 6 com nome inválido (ex.: 0006_turso_catal
     });
     assert.equal(readiness.ready, false);
     assert.match(readiness.errorMessage ?? "", /Legacy migration conflict on hikari-catalog/);
+    assert.match(readiness.errorMessage ?? "", /0006_turso_catalog_show_in_recent/);
+    assert.match(readiness.errorMessage ?? "", /0006_turso_catalog_entities/);
   } finally {
     db.close();
   }
 });
-
 test("histórico real [1, 2, 3, 6 legada] aplica apenas v4 e v5, preserva estruturas legadas, FTS5 e compatibilidade Kitsu", async () => {
   resetTursoCatalogReadinessCacheForTests();
   const db = createClient({ url: ":memory:" });

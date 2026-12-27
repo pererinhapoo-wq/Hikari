@@ -1,6 +1,7 @@
 import { createClient } from "@libsql/client/web";
 import {
   TURSO_CATALOG_PRIMARY_ENTITY_TABLES,
+  TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
 import {
@@ -219,7 +220,7 @@ function buildCanonicalMigrations(): {
   episodes: Migration[];
 } {
   // O banco principal recebe somente as migrations v1-v5 já filtradas para catálogo.
-  // A versão 6 legada (0006_turso_catalog_show_in_recent) não é reutilizada nem reexecutada.
+  // As variantes legadas conhecidas da versão 6 (show_in_recent/entities) não são reutilizadas nem reexecutadas.
   const catalog: Migration[] = TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({
     ...migration,
     statements: [...migration.statements],
@@ -370,8 +371,11 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
     if (target.name === "hikari-catalog") {
       const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrations);
       if (legacyConflict) {
+        const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+          .map((migration) => `"${migration.name}"`)
+          .join(" ou ");
         throw new Error(
-          `${target.name}: conflito de migration legada v${legacyConflict.version}; encontrada "${legacyConflict.name}", permitida apenas "0006_turso_catalog_show_in_recent".`,
+          `${target.name}: conflito de migration legada v${legacyConflict.version}; encontrada "${legacyConflict.name}", permitidos apenas estes nomes conhecidos: ${allowedNames}.`,
         );
       }
     }

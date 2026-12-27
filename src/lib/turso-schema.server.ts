@@ -34,6 +34,7 @@ import {
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
   LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+  TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
   getConfiguredTursoSearchMode,
   getRequiredTursoSchemaVersion,
@@ -541,8 +542,11 @@ export async function ensureTursoCatalogSchema(
     const legacyConflict =
       findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrationNames);
     if (legacyConflict) {
+      const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+        .map((migration) => `"${migration.name}"`)
+        .join(" ou ");
       throw new Error(
-        `Conflito de migration Turso: versão ${legacyConflict.version} está registrada como "${legacyConflict.name}", mas o histórico legado permitido para hikari-catalog é "0006_turso_catalog_show_in_recent".`,
+        `Conflito de migration Turso: versão ${legacyConflict.version} está registrada como "${legacyConflict.name}", mas hikari-catalog só aceita estes nomes legados conhecidos na versão 6: ${allowedNames}.`,
       );
     }
   }
