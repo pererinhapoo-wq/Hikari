@@ -1439,7 +1439,7 @@ function AnimePageContent({
         clearTimeout(timerId);
       }
     };
-  }, [shouldLoadCredits, hasCharacters, hasStaff, hasStudios]);
+  }, [shouldLoadCredits, hasCharacters, hasVoiceActors, hasStaff, hasStudios]);
 
   useEffect(() => {
     if (!shouldLoadCredits) return;
@@ -1569,6 +1569,7 @@ function AnimePageContent({
     animeYear,
     animeFormat,
     hasCharacters,
+    hasVoiceActors,
     hasStaff,
     hasStudios,
   ]);
