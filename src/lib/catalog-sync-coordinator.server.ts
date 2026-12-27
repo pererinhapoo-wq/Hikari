@@ -32,6 +32,10 @@ export interface CatalogSyncCheckpointStore {
 }
 
 export interface CatalogSyncWriter<TRecord> {
+  /**
+   * Deve aplicar operações idempotentes (por exemplo, UPSERT): se a escrita
+   * concluir e a gravação do checkpoint falhar, a página poderá ser repetida.
+   */
   applyBatch(records: TRecord[]): Promise<void>;
 }
 
@@ -78,8 +82,20 @@ function validatePositiveInteger(
   maximum: number,
 ): void {
   if (!Number.isSafeInteger(value) || value <= 0 || value > maximum) {
-    throw new Error(`${name} deve ser um inteiro entre 1 e ${maximum}.`);
+    throw new Error(name + " deve ser um inteiro entre 1 e " + maximum + ".");
   }
+}
+
+function isCursor(value: unknown): value is CatalogSyncCursor {
+  if (!value || typeof value !== "object") return false;
+  const cursor = value as Record<string, unknown>;
+  const validUpdatedAt = cursor.updatedAt === null || typeof cursor.updatedAt === "string";
+  const validId = cursor.id === null || typeof cursor.id === "string";
+  const hasPosition =
+    (typeof cursor.updatedAt === "string" && cursor.updatedAt.length > 0) ||
+    (typeof cursor.id === "string" && cursor.id.length > 0);
+
+  return validUpdatedAt && validId && hasPosition;
 }
 
 function sameCursor(
@@ -89,15 +105,62 @@ function sameCursor(
   return left?.updatedAt === right?.updatedAt && left?.id === right?.id;
 }
 
+function validatePage<TSource>(
+  page: CatalogSyncPage<TSource>,
+  pageSize: number,
+): void {
+  if (!page || typeof page !== "object" || !Array.isArray(page.items)) {
+    throw new Error("Adaptador retornou uma página inválida: items deve ser um array.");
+  }
+  if (typeof page.hasMore !== "boolean") {
+    throw new Error("Adaptador retornou uma página inválida: hasMore deve ser boolean.");
+  }
+  if (page.items.length > pageSize) {
+    throw new Error("Adaptador excedeu o pageSize solicitado.");
+  }
+  if (page.nextCursor !== null && !isCursor(page.nextCursor)) {
+    throw new Error("Adaptador retornou um nextCursor inválido.");
+  }
+}
+
+function validatePrepared<TRecord>(
+  prepared: {
+    records: TRecord[];
+    inserted: number;
+    updated: number;
+    skipped: number;
+  },
+): void {
+  if (!prepared || !Array.isArray(prepared.records)) {
+    throw new Error("Adaptador retornou um lote preparado inválido.");
+  }
+
+  for (const [name, value] of [
+    ["inserted", prepared.inserted],
+    ["updated", prepared.updated],
+    ["skipped", prepared.skipped],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error("Contagem " + name + " inválida no lote preparado.");
+    }
+  }
+}
+
 /**
  * Executa um ciclo incremental limitado. DRY-RUN é o padrão e nunca chama
- * writer.applyBatch nem checkpoints.save. A execução real exige confirmação,
- * lock exclusivo e só avança o cursor depois que o lote foi gravado.
+ * writer.applyBatch nem checkpoints.save. Em execução real, adquire o lock
+ * antes de ler o checkpoint e só o avança depois de validar e gravar a página.
+ *
+ * O writer precisa ser idempotente porque uma falha ao salvar o checkpoint
+ * após a gravação pode fazer a mesma página ser processada novamente.
  */
 export async function runCatalogSyncCycle<TSource, TRecord>(
   options: CatalogSyncRunOptions<TSource, TRecord>,
 ): Promise<CatalogSyncRunReport> {
   const mode = options.mode ?? "dry-run";
+  if (mode !== "dry-run" && mode !== "execute") {
+    throw new Error("Modo de sincronização inválido.");
+  }
   if (mode === "execute" && options.confirm !== true) {
     throw new Error("Sincronização real bloqueada: exige confirm=true.");
   }
@@ -108,8 +171,13 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
   validatePositiveInteger(maxPages, "maxPages", MAX_PAGES_PER_RUN);
 
   const { adapter } = options;
-  const checkpointBefore = await options.checkpoints.load(adapter.source, adapter.entity);
-  let cursor = checkpointBefore;
+  if (!adapter.entity.trim()) {
+    throw new Error("A entidade da sincronização não pode ser vazia.");
+  }
+
+  let release: (() => Promise<void>) | null = null;
+  let checkpointBefore: CatalogSyncCursor | null = null;
+  let cursor: CatalogSyncCursor | null = null;
   let pagesFetched = 0;
   let received = 0;
   let planned = 0;
@@ -120,20 +188,47 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
   let checkpointAdvanced = false;
   let hasMore = false;
 
-  const lockKey = `catalog-sync:${adapter.source}:${adapter.entity}`;
-  const release = mode === "execute" ? await options.lock.acquire(lockKey) : null;
-  if (mode === "execute" && !release) {
-    throw new Error(`Sincronização já está em execução: ${adapter.source}/${adapter.entity}.`);
-  }
+  const lockKey = "catalog-sync:" + adapter.source + ":" + adapter.entity;
 
   try {
+    // A leitura do checkpoint precisa ocorrer sob o lock para impedir que
+    // duas execuções concorrentes partam do mesmo cursor.
+    if (mode === "execute") {
+      release = await options.lock.acquire(lockKey);
+      if (!release) {
+        throw new Error(
+          "Sincronização já está em execução: " + adapter.source + "/" + adapter.entity + ".",
+        );
+      }
+    }
+
+    checkpointBefore = await options.checkpoints.load(adapter.source, adapter.entity);
+    if (checkpointBefore !== null && !isCursor(checkpointBefore)) {
+      throw new Error("Checkpoint armazenado inválido; ciclo interrompido.");
+    }
+    cursor = checkpointBefore;
+
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
       const page = await adapter.fetchPage(cursor, pageSize);
-      hasMore = page.hasMore;
+      validatePage(page, pageSize);
+
+      const cursorDidAdvance = Boolean(
+        page.nextCursor && !sameCursor(cursor, page.nextCursor),
+      );
+
+      // Validar progresso antes de preparar ou escrever evita aplicar uma
+      // página que não poderá ser confirmada por um novo checkpoint.
+      if ((page.hasMore || page.items.length > 0) && !cursorDidAdvance) {
+        throw new Error(
+          "Paginação incremental não avançou o cursor; ciclo interrompido antes da gravação.",
+        );
+      }
+
       pagesFetched += 1;
       received += page.items.length;
 
       const prepared = await adapter.prepare(page.items);
+      validatePrepared(prepared);
       planned += prepared.records.length;
       inserted += prepared.inserted;
       updated += prepared.updated;
@@ -144,7 +239,6 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
         writesExecuted += prepared.records.length;
       }
 
-      const cursorDidAdvance = Boolean(page.nextCursor && !sameCursor(cursor, page.nextCursor));
       if (page.nextCursor && cursorDidAdvance) {
         if (mode === "execute") {
           await options.checkpoints.save(adapter.source, adapter.entity, page.nextCursor);
@@ -153,10 +247,8 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
         cursor = page.nextCursor;
       }
 
+      hasMore = page.hasMore;
       if (!page.hasMore) break;
-      if (!page.nextCursor || !cursorDidAdvance) {
-        throw new Error("Paginação incremental não avançou o cursor; ciclo interrompido.");
-      }
     }
   } finally {
     if (release) await release();
