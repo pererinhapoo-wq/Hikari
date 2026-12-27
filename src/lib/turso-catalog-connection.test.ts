@@ -114,69 +114,18 @@ afterEach(() => {
   }
 });
 
-test("1. Catalog Turso config validates TURSO_CATALOG_DATABASE_URL and TURSO_CATALOG_AUTH_TOKEN independently", () => {
-  assert.deepEqual(readTursoCatalogConfig({}), {
+test("1. Retired shared legacy catalog Turso is always disabled", () => {
+  const legacyEnv = {
+    TURSO_CATALOG_DATABASE_URL: "libsql://hikari-catalog-org.turso.io",
+    TURSO_CATALOG_AUTH_TOKEN: "catalog-secret-token",
+  };
+  assert.deepEqual(readTursoCatalogConfig(legacyEnv), {
     configured: false,
     reason: "missing_both",
   });
-  assert.deepEqual(
-    readTursoCatalogConfig({
-      TURSO_CATALOG_DATABASE_URL: "libsql://hikari-catalog-org.turso.io",
-    }),
-    {
-      configured: false,
-      reason: "missing_token",
-    },
-  );
-  assert.deepEqual(
-    readTursoCatalogConfig({
-      TURSO_CATALOG_AUTH_TOKEN: "catalog-token-value",
-    }),
-    {
-      configured: false,
-      reason: "missing_url",
-    },
-  );
-  assert.deepEqual(
-    readTursoCatalogConfig({
-      TURSO_CATALOG_DATABASE_URL: "not-a-url",
-      TURSO_CATALOG_AUTH_TOKEN: "catalog-token-value",
-    }),
-    {
-      configured: false,
-      reason: "invalid_url",
-    },
-  );
-  assert.deepEqual(
-    readTursoCatalogConfig({
-      TURSO_CATALOG_DATABASE_URL: "file:/tmp/catalog.db",
-      TURSO_CATALOG_AUTH_TOKEN: "catalog-token-value",
-    }),
-    {
-      configured: false,
-      reason: "unsupported_protocol",
-      protocol: "file:",
-    },
-  );
-
-  const libsqlCfg = readTursoCatalogConfig({
-    TURSO_CATALOG_DATABASE_URL: "libsql://hikari-catalog-org.turso.io",
-    TURSO_CATALOG_AUTH_TOKEN: "catalog-secret-token",
-  });
-  assert.equal(libsqlCfg.configured, true);
-  assert.equal(libsqlCfg.reason, "ok");
-  assert.equal(libsqlCfg.protocol, "libsql:");
-  assert.ok(libsqlCfg.hostHash && libsqlCfg.hostHash.length === 12);
-
-  const httpsStatus = getTursoCatalogConfigStatus({
-    TURSO_CATALOG_DATABASE_URL: "https://hikari-catalog-org.turso.io",
-    TURSO_CATALOG_AUTH_TOKEN: "catalog-secret-token",
-  });
-  assert.equal(httpsStatus.configured, true);
-  assert.equal(httpsStatus.reason, "ok");
-  assert.equal(httpsStatus.protocol, "https:");
-  assert.equal("url" in httpsStatus, false);
-  assert.equal("authToken" in httpsStatus, false);
+  assert.equal(getTursoCatalogClient({ envOverride: legacyEnv }), null);
+  assert.equal(getTursoCatalogConfigStatus(legacyEnv).configured, false);
+  assert.equal(isTursoCatalogConfigured(legacyEnv), false);
 });
 
 test("2. Strict NO-FALLBACK guarantee between legacy Turso and dedicated catalog Turso", async () => {
@@ -256,26 +205,19 @@ test("2. Strict NO-FALLBACK guarantee between legacy Turso and dedicated catalog
   });
 });
 
-test("3. Separate global client singletons never collide between legacy and catalog Turso", () => {
+test("3. Retired legacy catalog credentials never create a global client", () => {
   process.env.TURSO_DATABASE_URL = "https://legacy-db.turso.io";
   process.env.TURSO_AUTH_TOKEN = "legacy-token";
   process.env.TURSO_CATALOG_DATABASE_URL = "https://hikari-catalog.turso.io";
   process.env.TURSO_CATALOG_AUTH_TOKEN = "catalog-token";
 
-  const catalogClient = getTursoCatalogClient();
-  assert.ok(catalogClient);
-
+  assert.equal(getTursoCatalogClient(), null);
   const g = globalThis as unknown as {
     __hikariTursoCatalogClientEntry__?: { fingerprint: string; client: Client };
     __hikariTursoClientEntry__?: { fingerprint: string; client: Client };
   };
-  assert.ok(g.__hikariTursoCatalogClientEntry__);
+  assert.equal(g.__hikariTursoCatalogClientEntry__, undefined);
   assert.equal(g.__hikariTursoClientEntry__, undefined);
-  assert.ok(
-    g.__hikariTursoCatalogClientEntry__.fingerprint.includes(
-      "https://hikari-catalog.turso.io",
-    ),
-  );
 });
 
 test("4. Error and log sanitization redacts catalog URL, auth tokens, JWTs, Bearer headers, and emails", async () => {
