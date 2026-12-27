@@ -237,6 +237,40 @@ async function createEpisodesOnlyDb(): Promise<Client> {
   return db;
 }
 
+test("readiness do hikari-catalog reporta timeout sem declarar schema pronto", async () => {
+  const slowClient = {
+    execute: () => new Promise<never>(() => {}),
+  } as unknown as Client;
+
+  const result = await verifyTursoCatalogPrimaryReadiness({
+    clientOverride: slowClient,
+    searchModeOverride: "fts5_hybrid",
+    bypassCache: true,
+    timeoutMs: 1,
+  });
+
+  assert.equal(result.ready, false);
+  assert.equal(result.reachable, false);
+  assert.equal(result.errorCode, "timeout");
+  assert.match(result.errorMessage ?? "", /timed out after 1ms/);
+});
+
+test("integridade FTS5 do hikari-catalog propaga timeout para bloquear a conclusão", async () => {
+  const slowClient = {
+    execute: () => new Promise<never>(() => {}),
+  } as unknown as Client;
+
+  await assert.rejects(
+    () =>
+      verifyTursoCatalogSearchFts5Integrity({
+        clientOverride: slowClient,
+        catalogPrimary: true,
+        timeoutMs: 1,
+      }),
+    /timed out after 1ms/,
+  );
+});
+
 test("schema primary aplica v1..v5 sem criar tabelas de entidades, episódios ou show_in_recent", async () => {
   const db = createClient({ url: ":memory:" });
   try {

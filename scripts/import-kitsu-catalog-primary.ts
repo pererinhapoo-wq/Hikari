@@ -117,6 +117,7 @@ const STAGE1_DEFAULT_MIN_DELAY_MS = 250;
 const STAGE1_DEFAULT_MAX_RETRIES = 4;
 const STAGE1_DEFAULT_BASE_BACKOFF_MS = 500;
 const STAGE1_DEFAULT_TIMEOUT_MS = 15_000;
+const STAGE1_FINAL_VERIFICATION_TIMEOUT_MS = 30_000;
 const STAGE1_PREFLIGHT_SAMPLE_PATH =
   "/anime?sort=id&page[limit]=1&page[offset]=0&include=categories,genres,mappings";
 /**
@@ -2111,6 +2112,7 @@ export async function runKitsuCatalogPrimaryImport(
         clientOverride: readClient,
         searchModeOverride: "fts5_hybrid",
         bypassCache: true,
+        timeoutMs: STAGE1_FINAL_VERIFICATION_TIMEOUT_MS,
       });
       readinessAfter = {
         ready: rAfter.ready,
@@ -2119,21 +2121,38 @@ export async function runKitsuCatalogPrimaryImport(
         ...(rAfter.errorMessage ? { errorMessage: rAfter.errorMessage } : {}),
       };
       if (!rAfter.ready) {
-        blockingIssues.push(`readiness_after_failed:${rAfter.errorMessage ?? "unknown"}`);
+        const reason = rAfter.errorMessage ?? "unknown";
+        log(`[hikari-catalog:verify] readiness_after_failed: ${reason}`);
+        blockingIssues.push(`readiness_after_failed:${reason}`);
       }
 
-      const fts = await verifyTursoCatalogSearchFts5Integrity({
-        clientOverride: rawClient ?? readClient,
-        catalogPrimary: true,
-      });
-      fts5IntegrityAfter = {
-        ok: fts.ok,
-        animeCount: fts.animeCount,
-        ftsCount: fts.ftsCount,
-        error: fts.internalIntegrityError,
-      };
-      if (!fts.ok) {
-        blockingIssues.push(`fts5_integrity_failed:${fts.internalIntegrityError ?? "mismatch"}`);
+      try {
+        const fts = await verifyTursoCatalogSearchFts5Integrity({
+          clientOverride: rawClient ?? readClient,
+          catalogPrimary: true,
+          timeoutMs: STAGE1_FINAL_VERIFICATION_TIMEOUT_MS,
+        });
+        fts5IntegrityAfter = {
+          ok: fts.ok,
+          animeCount: fts.animeCount,
+          ftsCount: fts.ftsCount,
+          error: fts.internalIntegrityError,
+        };
+        if (!fts.ok) {
+          const reason = fts.internalIntegrityError ?? "mismatch";
+          log(`[hikari-catalog:verify] fts5_integrity_failed: ${reason}`);
+          blockingIssues.push(`fts5_integrity_failed:${reason}`);
+        }
+      } catch (error) {
+        const reason = sanitizeKitsuErrorMessage(error);
+        log(`[hikari-catalog:verify] fts5_integrity_check_failed: ${reason}`);
+        fts5IntegrityAfter = {
+          ok: false,
+          animeCount: 0,
+          ftsCount: 0,
+          error: reason,
+        };
+        blockingIssues.push(`fts5_integrity_failed:${reason}`);
       }
     }
   }
