@@ -196,7 +196,7 @@ export interface KitsuDryRunBudgetUsage {
   maxReadsPerDatabase: number;
 }
 
-function createReadBudget(maxReads: number) {
+export function createReadBudget(maxReads: number) {
   let databaseReads = 0;
   const readsByDatabase: Record<string, number> = {
     "hikari-catalog-principal": 0,
