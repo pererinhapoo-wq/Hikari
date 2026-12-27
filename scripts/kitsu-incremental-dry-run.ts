@@ -1,6 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import type { Client } from "@libsql/client/web";
+import { KitsuApiClient } from "../src/lib/kitsu-import/kitsu-client.server";
 import {
   readTursoCatalogPrimaryConfig,
   readTursoEpisodesConfig,
@@ -22,14 +23,19 @@ import {
   type KitsuIncrementalDryRunResult,
 } from "../src/lib/four-db-dry-run-planner.server";
 
-const MAX_PAGE_SIZE = 100;
-const MAX_PAGES = 25;
+const MAX_PAGE_SIZE = 20;
+const MAX_PAGES = 1;
+const MAX_KITSU_REQUESTS = 2;
+const MAX_DB_READS = 24;
+const MAX_DB_READS_PER_DATABASE = 6;
 
 export interface KitsuDryRunCliOptions {
   help: boolean;
   initialSinceIso?: string;
   pageSize: number;
   maxPages: number;
+  maxKitsuRequests: number;
+  maxDbReads: number;
 }
 
 export interface TursoConfigCheck {
@@ -75,8 +81,10 @@ export function parseKitsuDryRunArgs(
   env: Record<string, string | undefined> = process.env,
 ): KitsuDryRunCliOptions {
   let initialSinceIso = env.HIKARI_KITSU_INITIAL_SINCE?.trim() || undefined;
-  let pageSize = 20;
+  let pageSize = 5;
   let maxPages = 1;
+  let maxKitsuRequests = 2;
+  let maxDbReads = 24;
   let help = false;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -112,7 +120,7 @@ export function parseKitsuDryRunArgs(
     );
   }
 
-  return { help, initialSinceIso, pageSize, maxPages };
+  return { help, initialSinceIso, pageSize, maxPages, maxKitsuRequests, maxDbReads };
 }
 
 export async function closeReadOnlyClients(
