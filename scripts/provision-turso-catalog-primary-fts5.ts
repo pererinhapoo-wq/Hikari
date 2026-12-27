@@ -6,6 +6,12 @@ import {
 } from "../src/lib/turso-catalog-config";
 import { TURSO_CATALOG_PRIMARY_MIGRATIONS } from "../src/lib/turso-schema.server";
 
+const EXPECTED_HISTORICAL_MIGRATIONS: Record<number, string> = {
+  1: "0001_turso_public_catalog_core",
+  2: "0002_turso_public_catalog_indexes",
+  3: "0003_turso_catalog_additional_indexes",
+};
+
 function hasFlag(flag: string): boolean {
   return process.argv.includes(flag);
 }
@@ -68,11 +74,17 @@ async function main(): Promise<void> {
         .join(", ")}]`,
     );
 
-    // 2. Validar registros históricos v1, v2, v3 e v6 legada ("0006_turso_catalog_show_in_recent")
-    for (const v of [1, 2, 3]) {
+    // 2. Validar nomes exatos do histórico (v1, v2, v3 e v6 legada opcional)
+    for (const [vStr, expectedName] of Object.entries(EXPECTED_HISTORICAL_MIGRATIONS)) {
+      const v = Number(vStr);
       const recorded = appliedMigrations.get(v);
       if (!recorded) {
-        throw new Error(`Migration histórica obrigatória v${v} ausente em _turso_migrations.`);
+        throw new Error(`Migration histórica obrigatória v${v} ("${expectedName}") ausente em _turso_migrations.`);
+      }
+      if (recorded !== expectedName) {
+        throw new Error(
+          `Conflito de migration histórica v${v}: encontrada "${recorded}", esperada exatamente "${expectedName}".`,
+        );
       }
     }
 
@@ -84,23 +96,33 @@ async function main(): Promise<void> {
     }
 
     const v6Recorded = appliedMigrations.get(6);
-    if (v6Recorded && v6Recorded !== "0006_turso_catalog_show_in_recent") {
+    const expectedV6 = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS[0]?.name;
+    if (v6Recorded !== undefined && v6Recorded !== expectedV6) {
       throw new Error(
-        `Versão 6 registrada com nome inválido ("${v6Recorded}"), esperado "0006_turso_catalog_show_in_recent".`,
+        `Versão 6 registrada com nome conflitante ("${v6Recorded}"), esperado exclusivamente "${expectedV6}".`,
       );
     }
 
     console.log(
-      "[turso-catalog-primary-fts5] Validação do histórico executada com sucesso (v1..v3 e v6 legada validadas).",
+      "[turso-catalog-primary-fts5] Validação rigorosa dos nomes históricos executada com sucesso.",
     );
 
-    // 3. Selecionar exclusivamente as migrações v4 e v5 de TURSO_CATALOG_PRIMARY_MIGRATIONS
+    // 3. Selecionar exclusivamente as migrações v4 e v5 e verificar conflitos antes de aplicar
     const targetMigrations = TURSO_CATALOG_PRIMARY_MIGRATIONS.filter(
       (m) => m.version === 4 || m.version === 5,
     );
 
     if (targetMigrations.length !== 2) {
       throw new Error("As migrações v4 e v5 não foram encontradas em TURSO_CATALOG_PRIMARY_MIGRATIONS.");
+    }
+
+    for (const migration of targetMigrations) {
+      const recorded = appliedMigrations.get(migration.version);
+      if (recorded !== undefined && recorded !== migration.name) {
+        throw new Error(
+          `Conflito crítico de migration v${migration.version}: encontrada "${recorded}", esperada "${migration.name}". Interrompendo imediatamente.`,
+        );
+      }
     }
 
     const pendingTargetMigrations = targetMigrations.filter(
@@ -114,12 +136,24 @@ async function main(): Promise<void> {
       `[turso-catalog-primary-fts5] Migrations alvo (v4, v5) pendentes: ${
         pendingTargetMigrations.length > 0
           ? pendingTargetMigrations.map((m) => `v${m.version}=${m.name}`).join(", ")
-          : "Nenhuma (já aplicadas)"
+          : "Nenhuma (já aplicadas com sucesso)"
       }`,
     );
 
     if (apply && pendingTargetMigrations.length > 0) {
       for (const migration of pendingTargetMigrations) {
+        // Dupla checagem antes da inserção para garantir nunca reinserir ou duplicar
+        const currentRecorded = appliedMigrations.get(migration.version);
+        if (currentRecorded === migration.name) {
+          console.log(`[turso-catalog-primary-fts5] Migration v${migration.version} já consta como aplicada. Ignorando.`);
+          continue;
+        }
+        if (currentRecorded !== undefined) {
+          throw new Error(
+            `Conflito de versão na aplicação v${migration.version}: registrada como "${currentRecorded}", esperada "${migration.name}".`,
+          );
+        }
+
         console.log(`[turso-catalog-primary-fts5] Aplicando v${migration.version} (${migration.name})...`);
         for (const statement of migration.statements) {
           await client.execute(statement);
@@ -129,6 +163,7 @@ async function main(): Promise<void> {
           sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
           args: [migration.version, migration.name],
         });
+        appliedMigrations.set(migration.version, migration.name);
         console.log(`[turso-catalog-primary-fts5] Migration v${migration.version} aplicada e registrada com sucesso.`);
       }
     }
