@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: kitsu-import-guardrails-\${{ github.event.pull_request.number || github.ref }}
+  group: kitsu-import-guardrails-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 # IMPORTANTE: Este workflow executa apenas testes de regressão (incluindo
