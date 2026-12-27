@@ -2,7 +2,7 @@ name: Kitsu Import Guardrails
 
 on:
   push:
-    branches: [fix/kitsu-import-transactional-backup-gates]
+    branches: [fix/kitsu-import-transactional-backup-gates, fix/stage1-cli-execute-resume-sqlite]
   pull_request:
     branches: [main]
     paths:
