@@ -1360,8 +1360,13 @@ function AnimePageContent({
   const animeYear = anime?.year ?? null;
   const animeFormat = anime?.format ?? null;
   const hasCharacters = (anime?.characters?.length ?? 0) > 0;
+  const hasVoiceActors = (anime?.characters ?? []).some(
+    (character) => (character.voiceActors?.length ?? 0) > 0,
+  );
   const hasStaff = (anime?.staff?.length ?? 0) > 0;
   const hasStudios = (anime?.studios?.length ?? 0) > 0;
+  const hasCompleteCredits =
+    hasCharacters && hasVoiceActors && hasStaff && hasStudios;
 
   // Proximidade sob demanda: não inicia carregamentos pesados enquanto as seções estiverem distantes
   const [shouldLoadCredits, setShouldLoadCredits] = useState(() => {
@@ -1401,7 +1406,7 @@ function AnimePageContent({
 
   useEffect(() => {
     if (shouldLoadCredits) return;
-    if (hasCharacters && hasStaff && hasStudios) return;
+    if (hasCompleteCredits) return;
     if (typeof window === "undefined") return;
 
     let unmounted = false;
@@ -1439,7 +1444,7 @@ function AnimePageContent({
   useEffect(() => {
     if (!shouldLoadCredits) return;
     if (!animeId) return;
-    if (hasCharacters && hasStaff && hasStudios) return;
+    if (hasCompleteCredits) return;
 
     if (clientCreditsCache.has(animeId)) {
       const cached = clientCreditsCache.get(animeId)!;
