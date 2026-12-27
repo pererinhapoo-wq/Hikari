@@ -426,7 +426,7 @@ test("Etapa 1 consulta apenas endpoints de catálogo, nunca acessa outros 3 banc
   }
 });
 
-test("validateStage1Checkpoint rejeita checkpoints antigos, DRY_RUN e parciais em EXECUTE", () => {
+test("validateStage1Checkpoint rejeita checkpoints antigos, DRY_RUN e adulterados, mas aceita EXECUTE parcial válido", () => {
   // Checkpoint legado (formato antigo sem stage/targetDb/version)
   const legacy = validateStage1Checkpoint(
     { completedAnimeIds: ["kitsu-1"], nextPageUrl: null },
@@ -435,7 +435,7 @@ test("validateStage1Checkpoint rejeita checkpoints antigos, DRY_RUN e parciais e
   assert.equal(legacy.valid, false);
   assert.match(legacy.errors.join(" "), /stage esperado/);
 
-  // Checkpoint DRY_RUN não pode ser usado em --execute
+  // Checkpoint DRY_RUN (completo ou parcial) nunca pode ser usado em --execute
   const dryCp: KitsuStage1Checkpoint = {
     stage: KITSU_STAGE_1_ID,
     targetDb: KITSU_STAGE_1_TARGET_DB,
@@ -451,24 +451,66 @@ test("validateStage1Checkpoint rejeita checkpoints antigos, DRY_RUN e parciais e
     pendingAnimes: [],
     conflicts: [],
     listPaginationIncomplete: false,
-    partial: false,
+    partial: true,
     completed: false,
   };
   const dryForExec = validateStage1Checkpoint(dryCp, { forExecute: true });
   assert.equal(dryForExec.valid, false);
   assert.match(dryForExec.errors.join(" "), /DRY_RUN/);
 
-  // Checkpoint parcial não pode ser usado em --execute
+  // Tentativa de converter/adulterar checkpoint DRY_RUN para mode=EXECUTE com dryRunSimulatedAnimeIds
+  const convertedDryToExec = validateStage1Checkpoint(
+    { ...dryCp, mode: "EXECUTE" },
+    { forExecute: true },
+  );
+  assert.equal(convertedDryToExec.valid, false);
+  assert.match(convertedDryToExec.errors.join(" "), /dryRunSimulatedAnimeIds/);
+
+  // Checkpoint adulterado: completed=true com pendência/nextPageUrl/partial=true
+  const tamperedCompleted = validateStage1Checkpoint(
+    {
+      ...dryCp,
+      mode: "EXECUTE",
+      dryRunSimulatedAnimeIds: [],
+      persistedAnimeIds: ["kitsu-1"],
+      nextPageUrl: "https://kitsu.io/api/edge/anime?page[offset]=20",
+      partial: true,
+      completed: true,
+    },
+    { forExecute: true },
+  );
+  assert.equal(tamperedCompleted.valid, false);
+  assert.match(tamperedCompleted.errors.join(" "), /inconsistente/);
+
+  // Checkpoint adulterado: nextPageUrl de origem externa inválida
+  const tamperedUrl = validateStage1Checkpoint(
+    {
+      ...dryCp,
+      mode: "EXECUTE",
+      dryRunSimulatedAnimeIds: [],
+      persistedAnimeIds: ["kitsu-1"],
+      nextPageUrl: "https://evil.example/anime",
+    },
+    { forExecute: true },
+  );
+  assert.equal(tamperedUrl.valid, false);
+  assert.match(tamperedUrl.errors.join(" "), /nextPageUrl/);
+
+  // Checkpoint EXECUTE parcial válido DEVE ser aceito para retomada em --execute
   const partialExecCp: KitsuStage1Checkpoint = {
     ...dryCp,
     mode: "EXECUTE",
     partial: true,
+    nextPageUrl: "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=20",
     dryRunSimulatedAnimeIds: [],
     persistedAnimeIds: ["kitsu-1"],
+    failedAnimes: [{ kitsuId: 2, canonicalId: "kitsu-2", error: "transient_error" }],
+    pendingAnimes: [{ kitsuId: 3, canonicalId: "kitsu-3", reason: "pending_retry" }],
   };
   const partialForExec = validateStage1Checkpoint(partialExecCp, { forExecute: true });
-  assert.equal(partialForExec.valid, false);
-  assert.match(partialForExec.errors.join(" "), /parcial/);
+  assert.equal(partialForExec.valid, true, partialForExec.errors.join("; "));
+  assert.equal(partialForExec.checkpoint?.partial, true);
+  assert.equal(partialForExec.checkpoint?.mode, "EXECUTE");
 });
 
 test("Etapa 1 persiste checkpoint após escrita confirmada, não pula falhos e retoma sem duplicar", async () => {
@@ -968,6 +1010,230 @@ test("política Kitsu-first classifica inserted, updated e unchanged fielmente a
     const doUpdatePart = idAliasUpdateSql.split("DO UPDATE SET")[1] ?? "";
     assert.equal(doUpdatePart.includes('"is_dubbed"'), false);
     assert.equal(doUpdatePart.includes('"created_at"'), false);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("retomada de EXECUTE parcial com gravações confirmadas reprocessa falhas e pendências sem duplicar e não aceita DRY_RUN", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-stage1-exec-partial-"));
+  const db = await createHikariCatalogTestDb();
+  try {
+    const backup = await createCatalogPrimaryBackupAndExport(db, {
+      outputDir: tempDir,
+      batchId: "exec-partial-batch",
+    });
+    assert.equal(backup.ok, true);
+
+    const a1 = makeKitsuAnimeResource({ id: "201", canonicalTitle: "Confirmado 1", malId: 2001 });
+    const a2 = makeKitsuAnimeResource({ id: "202", canonicalTitle: "Falha 2", malId: 2002 });
+    const a3 = makeKitsuAnimeResource({ id: "203", canonicalTitle: "Pendente 3", malId: 2003 });
+    const a4 = makeKitsuAnimeResource({ id: "204", canonicalTitle: "Página 2", malId: 2004 });
+    const page2Url = "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=20&include=categories,genres,mappings";
+
+    // Grava apenas kitsu-201 com falha de kitsu-202 na página 1 e interrupção antes da página 2
+    let fail202 = true;
+    const flakyDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: unknown[]) => {
+            const tx = await (target.transaction as unknown as (...a: unknown[]) => Promise<Record<string, unknown>>)(...args);
+            return new Proxy(tx, {
+              get(txTarget, txProp, txReceiver) {
+                if (txProp === "execute") {
+                  return async (stmt: { sql: string; args?: unknown[] } | string) => {
+                    if (fail202 && typeof stmt === "object" && Array.isArray(stmt.args) && stmt.args[0] === "kitsu-202") {
+                      fail202 = false;
+                      throw new Error("erro de rede na transação kitsu-202");
+                    }
+                    return (txTarget.execute as (...a: unknown[]) => Promise<unknown>)(stmt);
+                  };
+                }
+                const value = Reflect.get(txTarget, txProp, txReceiver);
+                return typeof value === "function" ? value.bind(txTarget) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Client;
+
+    const firstSnapshots: KitsuStage1Checkpoint[] = [];
+    const firstReport = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: flakyDb,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 1, recoveredFailures: 0, unrecoveredFailures: 1 }),
+        fetchAnimePage: async (url?: string) => {
+          if (!url) {
+            return {
+              items: [a1.item, a2.item] as never,
+              included: [...a1.included, ...a2.included] as never,
+              nextUrl: page2Url,
+              totalCount: 4,
+              incompleteResponse: false,
+            };
+          }
+          throw new Error("interrupção simulada na página 2");
+        },
+        fetchAnimeById: async () => ({ item: null, included: [] }),
+      } as unknown as KitsuApiClient,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+      onCheckpoint: (cp) => {
+        firstSnapshots.push(structuredClone(cp));
+      },
+    });
+
+    assert.equal(firstReport.completed, false);
+    assert.equal(firstReport.ok, false);
+    const interruptedCp = firstSnapshots.at(-1);
+    assert.ok(interruptedCp);
+    assert.equal(interruptedCp.mode, "EXECUTE");
+    assert.equal(interruptedCp.partial, true);
+    assert.equal(interruptedCp.completed, false);
+    assert.deepEqual(interruptedCp.persistedAnimeIds, ["kitsu-201"]);
+    assert.equal(interruptedCp.failedAnimes.length, 1);
+    assert.equal(interruptedCp.failedAnimes[0]?.kitsuId, 202);
+    assert.equal(interruptedCp.nextPageUrl, page2Url);
+
+    // Acrescenta também uma pendência (kitsu-203) que não está em failedAnimes para garantir retry de ambos
+    const partialCpWithPending: KitsuStage1Checkpoint = {
+      ...interruptedCp,
+      pendingAnimes: [
+        ...interruptedCp.pendingAnimes,
+        { kitsuId: 203, canonicalId: "kitsu-203", reason: "manual_retry_pending" },
+      ],
+    };
+
+    const validated = validateStage1Checkpoint(partialCpWithPending, { forExecute: true });
+    assert.equal(validated.valid, true, validated.errors.join("; "));
+
+    const retriedIds: number[] = [];
+    const resumeSnapshots: KitsuStage1Checkpoint[] = [];
+    const resumeReport = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 3, recoveredFailures: 0, unrecoveredFailures: 0 }),
+        fetchAnimeById: async (id: number) => {
+          retriedIds.push(id);
+          if (id === 202) return { item: a2.item as never, included: a2.included as never };
+          if (id === 203) return { item: a3.item as never, included: a3.included as never };
+          return { item: null, included: [] };
+        },
+        fetchAnimePage: async (url?: string) => {
+          assert.equal(url, page2Url);
+          return {
+            items: [a1.item, a4.item] as never,
+            included: [...a1.included, ...a4.included] as never,
+            nextUrl: null,
+            totalCount: 4,
+            incompleteResponse: false,
+          };
+        },
+      } as unknown as KitsuApiClient,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+      initialCheckpoint: validated.checkpoint,
+      onCheckpoint: (cp) => {
+        resumeSnapshots.push(structuredClone(cp));
+      },
+    });
+
+    assert.deepEqual(retriedIds.sort(), [202, 203]);
+    assert.equal(resumeReport.animesSkippedFromCheckpoint, 1); // kitsu-201 confirmado na 1ª execução
+    assert.equal(resumeReport.completed, true);
+    assert.equal(resumeReport.ok, true, resumeReport.blockingIssues.join("; "));
+    assert.equal(resumeReport.actualDbCounts?.catalog_anime, 4);
+
+    const finalCp = resumeSnapshots.at(-1);
+    assert.ok(finalCp);
+    assert.equal(finalCp.partial, false);
+    assert.equal(finalCp.completed, true);
+    assert.deepEqual(finalCp.failedAnimes, []);
+    assert.deepEqual(finalCp.pendingAnimes, []);
+    assert.deepEqual([...finalCp.persistedAnimeIds].sort(), [
+      "kitsu-201",
+      "kitsu-202",
+      "kitsu-203",
+      "kitsu-204",
+    ]);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("campo hidden=0 e hidden=1 são sempre contabilizados como protegidos e nunca sobrescritos no SQL", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-stage1-hidden-"));
+  const db = await createHikariCatalogTestDb();
+  try {
+    const backup = await createCatalogPrimaryBackupAndExport(db, {
+      outputDir: tempDir,
+      batchId: "hidden-batch",
+    });
+
+    // Registro com hidden=0 explícito; Kitsu envia nsfw=true
+    await db.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "hidden") VALUES (?, ?, ?, ?)`,
+      args: ["kitsu-301", "Visível Manual", 301, 0],
+    });
+    // Registro com hidden=1 explícito; Kitsu envia nsfw=false
+    await db.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "kitsuId", "hidden") VALUES (?, ?, ?, ?)`,
+      args: ["kitsu-302", "Oculto Manual", 302, 1],
+    });
+
+    const a0 = makeKitsuAnimeResource({ id: "301", canonicalTitle: "Visível Atualizado", nsfw: true });
+    const a1 = makeKitsuAnimeResource({ id: "302", canonicalTitle: "Oculto Atualizado", nsfw: false });
+
+    const merge0 = inspectMergeAgainstExistingRow({ id: "kitsu-301", title: "Visível Manual", hidden: 0 }, {
+      id: "kitsu-301", title: "Visível Atualizado", anilistId: null, malId: null, kitsuId: 301,
+      titleRomaji: null, titleEnglish: null, titleNative: null, cover: null, banner: null,
+      synopsis: null, format: null, status: null, episodesCount: null, year: null, season: null,
+      genres: [], trailerId: null, title_norm: "", search_blob: "", hidden: 1, score: null,
+      popularity: null, trending: null, country_of_origin: null,
+    });
+    const merge1 = inspectMergeAgainstExistingRow({ id: "kitsu-302", title: "Oculto Manual", hidden: 1 }, {
+      id: "kitsu-302", title: "Oculto Atualizado", anilistId: null, malId: null, kitsuId: 302,
+      titleRomaji: null, titleEnglish: null, titleNative: null, cover: null, banner: null,
+      synopsis: null, format: null, status: null, episodesCount: null, year: null, season: null,
+      genres: [], trailerId: null, title_norm: "", search_blob: "", hidden: 0, score: null,
+      popularity: null, trending: null, country_of_origin: null,
+    });
+    assert.ok(merge0.preservedFields.includes("hidden"));
+    assert.ok(merge1.preservedFields.includes("hidden"));
+
+    const report = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      kitsuClient: createFakeKitsuClient([
+        { items: [a0.item, a1.item], included: [...a0.included, ...a1.included], nextUrl: null, totalCount: 2 },
+      ]),
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+    });
+
+    assert.equal(report.ok, true, report.blockingIssues.join("; "));
+    assert.equal(report.preservedHikariMetadata.animesWithPreservedFields, 2);
+    assert.equal(report.preservedHikariMetadata.preservedFieldCounts.hidden, 2);
+
+    const row0 = (await db.execute({ sql: `SELECT "title", "hidden" FROM "catalog_anime" WHERE "id" = ?`, args: ["kitsu-301"] })).rows[0] as Record<string, unknown>;
+    const row1 = (await db.execute({ sql: `SELECT "title", "hidden" FROM "catalog_anime" WHERE "id" = ?`, args: ["kitsu-302"] })).rows[0] as Record<string, unknown>;
+    assert.equal(row0.title, "Visível Atualizado");
+    assert.equal(Number(row0.hidden), 0); // preservado mesmo com nsfw=true no Kitsu
+    assert.equal(row1.title, "Oculto Atualizado");
+    assert.equal(Number(row1.hidden), 1); // preservado mesmo com nsfw=false no Kitsu
   } finally {
     db.close();
     rmSync(tempDir, { recursive: true, force: true });

@@ -355,6 +355,25 @@ export interface KitsuCatalogPrimaryImportOptions {
   timeoutMs?: number;
 }
 
+const CANONICAL_KITSU_ID_RE = /^kitsu-[1-9]\d*$/;
+
+function isValidCanonicalKitsuId(value: unknown): value is string {
+  return typeof value === "string" && CANONICAL_KITSU_ID_RE.test(value);
+}
+
+function isValidCheckpointNextPageUrl(value: unknown): boolean {
+  if (value === null) return true;
+  if (typeof value !== "string" || !value.trim()) return false;
+  const trimmed = value.trim();
+  if (trimmed.startsWith("/anime")) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin === "https://kitsu.io" && parsed.pathname.startsWith("/api/edge/anime");
+  } catch {
+    return false;
+  }
+}
+
 export function validateStage1Checkpoint(
   raw: unknown,
   opts: { forExecute: boolean },
@@ -387,20 +406,133 @@ export function validateStage1Checkpoint(
       "Checkpoint rejeitado em --execute: checkpoint gerado em DRY_RUN não comprova gravação real em hikari-catalog.",
     );
   }
-  if (opts.forExecute && obj.partial === true) {
-    errors.push("Checkpoint rejeitado em --execute: checkpoint pertence a uma execução parcial.");
+  if (typeof obj.partial !== "boolean") {
+    errors.push("Checkpoint rejeitado: campo partial ausente ou inválido.");
+  }
+  if (typeof obj.listPaginationIncomplete !== "boolean") {
+    errors.push("Checkpoint rejeitado: campo listPaginationIncomplete ausente ou inválido.");
+  }
+  if (typeof obj.completed !== "boolean") {
+    errors.push("Checkpoint rejeitado: campo completed ausente ou inválido.");
+  }
+  if (
+    typeof obj.pagesCompleted !== "number" ||
+    !Number.isSafeInteger(obj.pagesCompleted) ||
+    obj.pagesCompleted < 0
+  ) {
+    errors.push("Checkpoint rejeitado: campo pagesCompleted inválido.");
+  }
+  if (typeof obj.startedAt !== "string" || !obj.startedAt.trim()) {
+    errors.push("Checkpoint rejeitado: campo startedAt ausente ou inválido.");
+  }
+  if (typeof obj.updatedAt !== "string" || !obj.updatedAt.trim()) {
+    errors.push("Checkpoint rejeitado: campo updatedAt ausente ou inválido.");
   }
   if (!Array.isArray(obj.persistedAnimeIds)) {
     errors.push("Checkpoint rejeitado: campo persistedAnimeIds ausente ou inválido.");
+  } else if (!obj.persistedAnimeIds.every(isValidCanonicalKitsuId)) {
+    errors.push("Checkpoint rejeitado: persistedAnimeIds contém ID inválido.");
+  }
+  if (!Array.isArray(obj.dryRunSimulatedAnimeIds)) {
+    errors.push("Checkpoint rejeitado: campo dryRunSimulatedAnimeIds ausente ou inválido.");
+  } else if (!obj.dryRunSimulatedAnimeIds.every(isValidCanonicalKitsuId)) {
+    errors.push("Checkpoint rejeitado: dryRunSimulatedAnimeIds contém ID inválido.");
+  }
+  // Bloqueia checkpoint adulterado/convertido de DRY_RUN para EXECUTE
+  if (
+    obj.mode === "EXECUTE" &&
+    Array.isArray(obj.dryRunSimulatedAnimeIds) &&
+    obj.dryRunSimulatedAnimeIds.length > 0
+  ) {
+    errors.push(
+      "Checkpoint rejeitado: checkpoint EXECUTE não pode conter dryRunSimulatedAnimeIds (possível conversão indevida de DRY_RUN).",
+    );
+  }
+  if (
+    obj.mode === "DRY_RUN" &&
+    Array.isArray(obj.persistedAnimeIds) &&
+    obj.persistedAnimeIds.length > 0
+  ) {
+    errors.push(
+      "Checkpoint rejeitado: checkpoint DRY_RUN não pode conter persistedAnimeIds.",
+    );
   }
   if (!Array.isArray(obj.failedAnimes)) {
     errors.push("Checkpoint rejeitado: campo failedAnimes ausente ou inválido.");
+  } else {
+    for (const item of obj.failedAnimes) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        errors.push("Checkpoint rejeitado: entrada inválida em failedAnimes.");
+        break;
+      }
+      const f = item as Record<string, unknown>;
+      if (
+        typeof f.kitsuId !== "number" ||
+        !Number.isSafeInteger(f.kitsuId) ||
+        f.kitsuId <= 0 ||
+        f.canonicalId !== `kitsu-${f.kitsuId}` ||
+        typeof f.error !== "string"
+      ) {
+        errors.push("Checkpoint rejeitado: entrada malformada em failedAnimes.");
+        break;
+      }
+    }
   }
   if (!Array.isArray(obj.pendingAnimes)) {
     errors.push("Checkpoint rejeitado: campo pendingAnimes ausente ou inválido.");
+  } else {
+    for (const item of obj.pendingAnimes) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        errors.push("Checkpoint rejeitado: entrada inválida em pendingAnimes.");
+        break;
+      }
+      const p = item as Record<string, unknown>;
+      if (
+        typeof p.kitsuId !== "number" ||
+        !Number.isSafeInteger(p.kitsuId) ||
+        p.kitsuId <= 0 ||
+        p.canonicalId !== `kitsu-${p.kitsuId}` ||
+        typeof p.reason !== "string"
+      ) {
+        errors.push("Checkpoint rejeitado: entrada malformada em pendingAnimes.");
+        break;
+      }
+    }
   }
-  if (obj.nextPageUrl !== null && typeof obj.nextPageUrl !== "string") {
-    errors.push("Checkpoint rejeitado: nextPageUrl deve ser string ou null.");
+  if (!Array.isArray(obj.conflicts)) {
+    errors.push("Checkpoint rejeitado: campo conflicts ausente ou inválido.");
+  } else {
+    for (const item of obj.conflicts) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        errors.push("Checkpoint rejeitado: entrada inválida em conflicts.");
+        break;
+      }
+      const c = item as Record<string, unknown>;
+      if (
+        typeof c.kitsuId !== "number" ||
+        !Number.isSafeInteger(c.kitsuId) ||
+        c.kitsuId <= 0 ||
+        c.canonicalId !== `kitsu-${c.kitsuId}` ||
+        typeof c.reason !== "string" ||
+        typeof c.conflictingId !== "string"
+      ) {
+        errors.push("Checkpoint rejeitado: entrada malformada em conflicts.");
+        break;
+      }
+    }
+  }
+  if (!isValidCheckpointNextPageUrl(obj.nextPageUrl)) {
+    errors.push("Checkpoint rejeitado: nextPageUrl deve ser null ou URL válida de /anime no Kitsu.");
+  }
+  if (
+    obj.completed === true &&
+    (obj.partial === true ||
+      obj.listPaginationIncomplete === true ||
+      obj.nextPageUrl !== null ||
+      (Array.isArray(obj.failedAnimes) && obj.failedAnimes.length > 0) ||
+      (Array.isArray(obj.pendingAnimes) && obj.pendingAnimes.length > 0))
+  ) {
+    errors.push("Checkpoint rejeitado: estado completed=true inconsistente com pendências/falhas/paginação aberta.");
   }
   if (errors.length > 0) {
     return { valid: false, checkpoint: null, errors };
@@ -1099,7 +1231,7 @@ export function inspectMergeAgainstExistingRow(
   for (const manualField of PROTECTED_MANUAL_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(existing, manualField)) continue;
     const val = existing[manualField];
-    if (manualField === "hidden" && Number(val) === 1) preservedFields.push(manualField);
+    if (manualField === "hidden" && val !== null && val !== undefined) preservedFields.push(manualField);
     else if (manualField !== "hidden" && isNonEmptyText(val)) preservedFields.push(manualField);
   }
 
@@ -1282,6 +1414,7 @@ export async function runKitsuCatalogPrimaryImport(
   const failedCanonicalIds = new Set([
     ...Array.from(failedMap.values()).map((f) => f.canonicalId),
     ...Array.from(pendingMap.keys()),
+    ...Array.from(conflictsByKey.values()).map((c) => c.canonicalId),
   ]);
 
   // Em EXECUTE, pula somente IDs efetivamente gravados e sem falha/pendência.
@@ -1340,7 +1473,12 @@ export async function runKitsuCatalogPrimaryImport(
     checkpoint.pendingAnimes = Array.from(pendingMap.values());
     checkpoint.conflicts = Array.from(conflictsByKey.values());
     checkpoint.listPaginationIncomplete = listPaginationIncomplete;
-    checkpoint.partial = isPartial;
+    checkpoint.partial =
+      isPartial ||
+      Boolean(checkpoint.nextPageUrl) ||
+      failedMap.size > 0 ||
+      pendingMap.size > 0 ||
+      listPaginationIncomplete;
     checkpoint.updatedAt = new Date().toISOString();
     if (forceCompleted !== undefined) {
       checkpoint.completed = forceCompleted;
@@ -1599,10 +1737,19 @@ export async function runKitsuCatalogPrimaryImport(
     }
   };
 
-  // Na retomada, reprocessa primeiro os animes que falharam em execuções anteriores
+  // Na retomada, reprocessa primeiro todos os animes com falha ou pendência
   // (nunca pula animes não gravados!). Consulta somente /anime/{id}?include=categories,genres,mappings.
-  if (initialCp && failedMap.size > 0 && !(options.animeIds && options.animeIds.length > 0)) {
-    const failedToRetry = Array.from(failedMap.values());
+  const retryEntriesMap = new Map<number, { kitsuId: number; canonicalId: string }>();
+  for (const f of failedMap.values()) {
+    retryEntriesMap.set(f.kitsuId, { kitsuId: f.kitsuId, canonicalId: f.canonicalId });
+  }
+  for (const p of pendingMap.values()) {
+    if (!retryEntriesMap.has(p.kitsuId)) {
+      retryEntriesMap.set(p.kitsuId, { kitsuId: p.kitsuId, canonicalId: p.canonicalId });
+    }
+  }
+  if (initialCp && retryEntriesMap.size > 0 && !(options.animeIds && options.animeIds.length > 0)) {
+    const failedToRetry = Array.from(retryEntriesMap.values());
     for (const entry of failedToRetry) {
       retriedFromCheckpoint += 1;
       try {
