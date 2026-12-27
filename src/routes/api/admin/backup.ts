@@ -108,6 +108,30 @@ const backupPackageSchema = z.object({
   settings: z.record(z.string(), z.unknown()).optional(),
 });
 
+async function runHikariAdminExportQuery<T>(
+  label: string,
+  query: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await query();
+  } catch (error) {
+    const record = typeof error === "object" && error !== null
+      ? error as { name?: unknown; message?: unknown; code?: unknown }
+      : undefined;
+    const rawMessage = error instanceof Error
+      ? error.message
+      : String(record?.message ?? error);
+    const message = rawMessage.replace(/postgres(?:ql)?:\\/\\/\\S+/gi, "postgres://[redacted]");
+    console.error("[api/admin/backup] Falha na consulta do HIKARI ADMIN:", {
+      query: label,
+      name: typeof record?.name === "string" ? record.name : "Error",
+      code: typeof record?.code === "string" ? record.code : undefined,
+      message,
+    });
+    throw new Error("Consulta do HIKARI ADMIN (" + label + ") falhou: " + message);
+  }
+}
+
 export async function handleGetBackup({ request }: { request: Request }): Promise<Response> {
   try {
     assertSameSiteRequest();
@@ -150,20 +174,20 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               episodeRows,
               sourceRows,
             ] = await Promise.all([
-              sql.query(`
+              runHikariAdminExportQuery("animes", () => sql.query(`
                 SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative", "cover", "banner",
                        "synopsis", "score", "genres", "format", "status", "episodesCount",
                        "season", "year", "trailerId", "hidden", "anilistId", "malId", "kitsuId",
                        "duplicate_of_id" AS "duplicateOfId"
                 FROM "catalog_anime" WHERE "archived_at" IS NULL ORDER BY "title" ASC
-              `),
-              sql.query(`
+              `)),
+              runHikariAdminExportQuery("temporadas", () => sql.query(`
                 SELECT s."animeId", s."number", s."title", s."position"
                 FROM "catalog_season" s
                 INNER JOIN "catalog_anime" a ON a."id" = s."animeId"
                 WHERE a."archived_at" IS NULL ORDER BY s."animeId", s."number"
-              `),
-              sql.query(`
+              `)),
+              runHikariAdminExportQuery("episódios", () => sql.query(`
                 SELECT e."id", e."animeId", e."seasonNumber", e."number", e."title",
                        e."thumbnail", e."duration", e."synopsis", e."videoUrl", e."videoUrl2",
                        e."videoUrl3", e."videoUrl4", e."videoUrl5",
@@ -175,8 +199,8 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
                 INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
                 WHERE a."archived_at" IS NULL
                 ORDER BY e."animeId", e."seasonNumber", e."number"
-              `),
-              sql.query(`
+              `)),
+              runHikariAdminExportQuery("fontes de reprodução", () => sql.query(`
                 SELECT es."id", es."episode_id" AS "episodeId", es."provider",
                        es."external_id" AS "externalId", es."lang", es."quality",
                        es."priority", es."status", es."fail_count" AS "failCount",
@@ -189,7 +213,7 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
                 INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
                 WHERE a."archived_at" IS NULL
                 ORDER BY es."episode_id", es."priority", es."created_at"
-              `),
+              `)),
             ]);
 
             // As entidades são propriedade do banco Turso hikari-entities,
@@ -560,7 +584,18 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
           if (err instanceof AdminGuardError) {
             return Response.json({ error: err.message }, { status: err.status });
           }
-          console.error("[api/admin/backup] Erro na exportação:", err);
+          const record = typeof err === "object" && err !== null
+            ? err as { name?: unknown; message?: unknown; code?: unknown }
+            : undefined;
+          const rawMessage = err instanceof Error
+            ? err.message
+            : String(record?.message ?? err);
+          const message = rawMessage.replace(/postgres(?:ql)?:\\/\\/\\S+/gi, "postgres://[redacted]");
+          console.error("[api/admin/backup] Erro na exportação:", {
+            name: typeof record?.name === "string" ? record.name : "Error",
+            code: typeof record?.code === "string" ? record.code : undefined,
+            message,
+          });
           return Response.json({ error: "Erro interno durante a exportação." }, { status: 500 });
         }
 }
