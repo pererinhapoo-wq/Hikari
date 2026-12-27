@@ -294,7 +294,7 @@ test("schema primary aceita os dois nomes legados conhecidos da versão 6 e reje
   ]) {
     const db = createClient({ url: ":memory:" });
     try {
-      await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL)");
+      await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))");
       await db.execute({
         sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
         args: [6, legacyName],
@@ -319,7 +319,7 @@ test("schema primary aceita os dois nomes legados conhecidos da versão 6 e reje
 
   const db = createClient({ url: ":memory:" });
   try {
-    await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL)");
+    await db.execute("CREATE TABLE \"_turso_migrations\" (\"version\" INTEGER NOT NULL PRIMARY KEY, \"name\" TEXT NOT NULL, \"applied_at\" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))");
     await db.execute({
       sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
       args: [6, "0006_unexpected_catalog_migration"],
