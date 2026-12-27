@@ -804,8 +804,49 @@ function rowToRecord(columns: string[], row: unknown): Record<string, unknown> {
   return out;
 }
 
+const BACKUP_READ_MAX_ATTEMPTS = 4;
+const BACKUP_READ_BASE_BACKOFF_MS = 500;
+const BACKUP_SNAPSHOT_PAGE_SIZE = 500;
+
+function isTransientBackupReadError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /fetch failed|failed to fetch|ECONNRESET|ECONNREFUSED|ETIMEDOUT|UND_ERR|socket|network error/i.test(message);
+}
+
+async function executeBackupReadWithRetry(
+  client: Client,
+  statement: InStatement,
+  label: string,
+): Promise<Awaited<ReturnType<Client["execute"]>>> {
+  for (let attempt = 1; attempt <= BACKUP_READ_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      return await client.execute(statement);
+    } catch (error) {
+      if (!isTransientBackupReadError(error) || attempt === BACKUP_READ_MAX_ATTEMPTS) {
+        throw new Error(
+          `Leitura do backup falhou (${label}, tentativa ${attempt}/${BACKUP_READ_MAX_ATTEMPTS}): ${sanitizeKitsuErrorMessage(error)}`,
+          { cause: error },
+        );
+      }
+      try {
+        await client.reconnect();
+      } catch {
+        // A próxima tentativa também pode recuperar uma conexão transitória.
+      }
+      await new Promise((resolveDelay) =>
+        setTimeout(resolveDelay, BACKUP_READ_BASE_BACKOFF_MS * 2 ** (attempt - 1)),
+      );
+    }
+  }
+  throw new Error(`Leitura do backup falhou (${label}): limite de tentativas excedido.`);
+}
+
 async function listTableColumns(client: Client, tableName: string): Promise<Set<string>> {
-  const res = await client.execute(`PRAGMA table_info(${assertSafeIdentifier(tableName)})`);
+  const res = await executeBackupReadWithRetry(
+    client,
+    `PRAGMA table_info(${assertSafeIdentifier(tableName)})`,
+    `PRAGMA table_info(${tableName})`,
+  );
   const cols = new Set<string>();
   for (const row of res.rows) {
     const r = row as Record<string, unknown>;
@@ -813,6 +854,44 @@ async function listTableColumns(client: Client, tableName: string): Promise<Set<
     if (name) cols.add(name);
   }
   return cols;
+}
+
+async function exportTableRowsInChunks(
+  client: Client,
+  tableName: string,
+  columns: string[],
+): Promise<Record<string, unknown>[]> {
+  if (columns.length === 0) return [];
+  const safeTable = assertSafeIdentifier(tableName);
+  const safeColumns = columns.map(assertSafeIdentifier).join(", ");
+  const countResult = await executeBackupReadWithRetry(
+    client,
+    `SELECT COUNT(*) AS cnt FROM ${safeTable}`,
+    `contagem de ${tableName}`,
+  );
+  const total = Number((countResult.rows[0] as Record<string, unknown> | undefined)?.cnt ?? 0);
+  if (!Number.isSafeInteger(total) || total < 0) {
+    throw new Error(`Contagem inválida durante snapshot de ${tableName}: ${String(total)}.`);
+  }
+
+  const rows: Record<string, unknown>[] = [];
+  for (let offset = 0; offset < total; offset += BACKUP_SNAPSHOT_PAGE_SIZE) {
+    const result = await executeBackupReadWithRetry(
+      client,
+      {
+        sql: `SELECT ${safeColumns} FROM ${safeTable} ORDER BY rowid LIMIT ? OFFSET ?`,
+        args: [BACKUP_SNAPSHOT_PAGE_SIZE, offset],
+      },
+      `snapshot de ${tableName} offset=${offset}`,
+    );
+    rows.push(...result.rows.map((row) => rowToRecord(columns, row)));
+  }
+  if (rows.length !== total) {
+    throw new Error(
+      `Snapshot incompleto de ${tableName}: esperadas ${total} linhas, recebidas ${rows.length}.`,
+    );
+  }
+  return rows;
 }
 
 export async function readActualCatalogPrimaryCounts(
@@ -911,34 +990,13 @@ export async function createCatalogPrimaryBackupAndExport(
   // Exportação dedicada de registros e campos exclusivos do Hikari
   log(`[hikari-catalog:backup] exportando snapshot dos dados exclusivos do Hikari...`);
   const animeCols = Array.from(await listTableColumns(client, "catalog_anime"));
-  const catalogAnimeRows =
-    animeCols.length > 0
-      ? (
-          await client.execute(
-            `SELECT ${animeCols.map(assertSafeIdentifier).join(", ")} FROM "catalog_anime"`,
-          )
-        ).rows.map((r) => rowToRecord(animeCols, r))
-      : [];
+  const catalogAnimeRows = await exportTableRowsInChunks(client, "catalog_anime", animeCols);
 
   const aliasCols = Array.from(await listTableColumns(client, "anime_alias"));
-  const animeAliasRows =
-    aliasCols.length > 0
-      ? (
-          await client.execute(
-            `SELECT ${aliasCols.map(assertSafeIdentifier).join(", ")} FROM "anime_alias"`,
-          )
-        ).rows.map((r) => rowToRecord(aliasCols, r))
-      : [];
+  const animeAliasRows = await exportTableRowsInChunks(client, "anime_alias", aliasCols);
 
   const idAliasCols = Array.from(await listTableColumns(client, "catalog_anime_id_alias"));
-  const idAliasRows =
-    idAliasCols.length > 0
-      ? (
-          await client.execute(
-            `SELECT ${idAliasCols.map(assertSafeIdentifier).join(", ")} FROM "catalog_anime_id_alias"`,
-          )
-        ).rows.map((r) => rowToRecord(idAliasCols, r))
-      : [];
+  const idAliasRows = await exportTableRowsInChunks(client, "catalog_anime_id_alias", idAliasCols);
 
   const exclusiveSummary = {
     totalCatalogAnimeRows: catalogAnimeRows.length,
