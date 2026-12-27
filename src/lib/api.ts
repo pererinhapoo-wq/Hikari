@@ -4745,7 +4745,7 @@ async function resolveAnimeCredits(input: {
 
       // 5. Kitsu direto (resiliente quando AniList está indisponível ou incompleto)
       if (characters.length === 0 || staff.length === 0 || studios.length === 0) {
-        if (!resolvedKitsuId && resolvedAniId) {
+        if (!resolvedKitsuId && !input.skipAnilist && resolvedAniId) {
           resolvedKitsuId = await fetchKitsuIdByExternal(
             "anilist/anime",
             resolvedAniId,
