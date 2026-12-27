@@ -363,15 +363,125 @@ function isValidCanonicalKitsuId(value: unknown): value is string {
 
 function isValidCheckpointNextPageUrl(value: unknown): boolean {
   if (value === null) return true;
-  if (typeof value !== "string" || !value.trim()) return false;
+  if (typeof value !== "string") return false;
   const trimmed = value.trim();
-  if (trimmed.startsWith("/anime")) return true;
+  if (!trimmed || trimmed.includes("\\") || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return false;
+  }
+
+  // Rejeita encoding suspeito de separadores no caminho (ex.: /anime/..%2Fcharacters)
+  const rawPathPart = trimmed.split(/[?#]/, 1)[0] ?? "";
+  if (/%2f|%5c/i.test(rawPathPart)) {
+    return false;
+  }
+
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//")) return false;
+    try {
+      const parsed = new URL(trimmed, "https://kitsu.io");
+      return (
+        parsed.origin === "https://kitsu.io" &&
+        parsed.pathname === "/anime" &&
+        parsed.hash === ""
+      );
+    } catch {
+      return false;
+    }
+  }
+
   try {
     const parsed = new URL(trimmed);
-    return parsed.origin === "https://kitsu.io" && parsed.pathname.startsWith("/api/edge/anime");
+    return (
+      parsed.protocol === "https:" &&
+      parsed.origin === "https://kitsu.io" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      parsed.pathname === "/api/edge/anime" &&
+      parsed.hash === ""
+    );
   } catch {
     return false;
   }
+}
+
+export function loadStage1CheckpointFile(
+  checkpointPath: string,
+  opts: { forExecute: boolean },
+): KitsuStage1Checkpoint {
+  const absPath = resolve(checkpointPath);
+  const parsed = JSON.parse(readFileSync(absPath, "utf8")) as unknown;
+  const check = validateStage1Checkpoint(parsed, opts);
+  if (!check.valid || !check.checkpoint) {
+    throw new Error(`Checkpoint inválido para retomada: ${check.errors.join(" ")}`);
+  }
+  return check.checkpoint;
+}
+
+const VERIFY_PERSISTED_BATCH_SIZE = 200;
+
+async function verifyPersistedAnimeIdsInCatalog(
+  readClient: Client,
+  candidateIds: string[],
+): Promise<{
+  verified: string[];
+  unverified: Array<{ kitsuId: number; canonicalId: string; reason: string }>;
+}> {
+  const verified: string[] = [];
+  const unverified: Array<{ kitsuId: number; canonicalId: string; reason: string }> = [];
+  const uniqueIds = Array.from(new Set(candidateIds));
+
+  for (let i = 0; i < uniqueIds.length; i += VERIFY_PERSISTED_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + VERIFY_PERSISTED_BATCH_SIZE);
+    const parsedChunk: Array<{ canonicalId: string; kitsuId: number }> = [];
+    for (const id of chunk) {
+      const match = CANONICAL_KITSU_ID_RE.exec(id);
+      if (!match) continue;
+      const numericPart = Number(id.slice("kitsu-".length));
+      if (!Number.isSafeInteger(numericPart) || numericPart <= 0) continue;
+      parsedChunk.push({ canonicalId: id, kitsuId: numericPart });
+    }
+    if (parsedChunk.length === 0) continue;
+
+    const placeholders = parsedChunk.map(() => "?").join(", ");
+    const res = await readClient.execute({
+      sql: `SELECT "id", "kitsuId" FROM "catalog_anime" WHERE "id" IN (${placeholders})`,
+      args: parsedChunk.map((entry) => entry.canonicalId),
+    });
+
+    const rowMap = new Map<string, number | null>();
+    for (const rawRow of res.rows) {
+      const row = rowToRecord(res.columns, rawRow);
+      const id = String(row.id ?? "");
+      const kitsuId =
+        row.kitsuId !== null && row.kitsuId !== undefined && row.kitsuId !== ""
+          ? Number(row.kitsuId)
+          : null;
+      rowMap.set(id, kitsuId !== null && Number.isSafeInteger(kitsuId) ? kitsuId : null);
+    }
+
+    for (const entry of parsedChunk) {
+      if (!rowMap.has(entry.canonicalId)) {
+        unverified.push({
+          kitsuId: entry.kitsuId,
+          canonicalId: entry.canonicalId,
+          reason: "checkpoint_id_missing_in_catalog",
+        });
+        continue;
+      }
+      const dbKitsuId = rowMap.get(entry.canonicalId);
+      if (dbKitsuId !== entry.kitsuId) {
+        unverified.push({
+          kitsuId: entry.kitsuId,
+          canonicalId: entry.canonicalId,
+          reason: `checkpoint_kitsu_id_mismatch:${String(dbKitsuId)}`,
+        });
+        continue;
+      }
+      verified.push(entry.canonicalId);
+    }
+  }
+
+  return { verified, unverified };
 }
 
 export function validateStage1Checkpoint(
@@ -1417,11 +1527,31 @@ export async function runKitsuCatalogPrimaryImport(
     ...Array.from(conflictsByKey.values()).map((c) => c.canonicalId),
   ]);
 
-  // Em EXECUTE, pula somente IDs efetivamente gravados e sem falha/pendência.
+  const anomalies: string[] = [];
+
+  // Em EXECUTE com retomada, NUNCA confiar apenas em persistedAnimeIds do checkpoint:
+  // conferir cada ID diretamente em hikari-catalog (id canônico e kitsuId correspondente).
+  let verifiedPersistedIds: string[] = [];
+  if (!dryRun && readClient && checkpoint.persistedAnimeIds.length > 0) {
+    const candidates = checkpoint.persistedAnimeIds.filter((id) => !failedCanonicalIds.has(id));
+    if (candidates.length > 0) {
+      const verification = await verifyPersistedAnimeIdsInCatalog(readClient, candidates);
+      verifiedPersistedIds = verification.verified;
+      for (const bad of verification.unverified) {
+        pendingMap.set(bad.canonicalId, bad);
+        failedCanonicalIds.add(bad.canonicalId);
+        anomalies.push(
+          `ID declarado em persistedAnimeIds não confirmado em hikari-catalog (${bad.canonicalId}: ${bad.reason}) — será reprocessado.`,
+        );
+      }
+    }
+  } else if (dryRun) {
+    verifiedPersistedIds = checkpoint.persistedAnimeIds.filter((id) => !failedCanonicalIds.has(id));
+  }
+
+  // Em EXECUTE, pula somente IDs confirmados no banco e sem falha/pendência/conflito.
   // Em DRY_RUN, nunca mistura simulados em persistedAnimeIds.
-  const persistedSet = new Set(
-    checkpoint.persistedAnimeIds.filter((id) => !failedCanonicalIds.has(id)),
-  );
+  const persistedSet = new Set(verifiedPersistedIds);
   const dryRunSimulatedSet = new Set(
     checkpoint.dryRunSimulatedAnimeIds.filter((id) => !failedCanonicalIds.has(id)),
   );
@@ -1431,7 +1561,6 @@ export async function runKitsuCatalogPrimaryImport(
   const seenMalIdOwner = new Map<number, string>();
   const seenAnilistIdOwner = new Map<number, string>();
 
-  const anomalies: string[] = [];
   const preservedFieldCounts: Record<string, number> = {};
 
   let kitsuMetaCount: number | null = null;
@@ -2129,12 +2258,7 @@ async function main(): Promise<void> {
 
   let initialCheckpoint: KitsuStage1Checkpoint | null = null;
   if (resume && existsSync(resolve(checkpointPath))) {
-    const parsedCp = JSON.parse(readFileSync(resolve(checkpointPath), "utf8")) as unknown;
-    const cpCheck = validateStage1Checkpoint(parsedCp, { forExecute: !dryRun });
-    if (!cpCheck.valid || !cpCheck.checkpoint) {
-      throw new Error(`Checkpoint inválido para retomada: ${cpCheck.errors.join(" ")}`);
-    }
-    initialCheckpoint = cpCheck.checkpoint;
+    initialCheckpoint = loadStage1CheckpointFile(checkpointPath, { forExecute: !dryRun });
   }
 
   let client: Client | null = null;

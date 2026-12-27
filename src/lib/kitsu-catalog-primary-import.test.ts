@@ -7,6 +7,7 @@ import { createClient, type Client } from "@libsql/client/node";
 import { ensureTursoCatalogSchema } from "@/lib/turso-schema.server";
 import { TURSO_CATALOG_PRIMARY_ENTITY_TABLES } from "@/lib/turso-catalog-config";
 import { KitsuApiClient } from "@/lib/kitsu-import/kitsu-client.server";
+import { execFileSync } from "node:child_process";
 import {
   EXCLUSIVE_HIKARI_FIELDS,
   KITSU_OWNED_CATALOG_FIELDS,
@@ -17,6 +18,7 @@ import {
   buildCatalogUpsertStatements,
   createCatalogPrimaryBackupAndExport,
   inspectMergeAgainstExistingRow,
+  loadStage1CheckpointFile,
   runKitsuCatalogPrimaryImport,
   runStage1Preflight,
   validateStage1Checkpoint,
@@ -482,19 +484,55 @@ test("validateStage1Checkpoint rejeita checkpoints antigos, DRY_RUN e adulterado
   assert.equal(tamperedCompleted.valid, false);
   assert.match(tamperedCompleted.errors.join(" "), /inconsistente/);
 
-  // Checkpoint adulterado: nextPageUrl de origem externa inválida
-  const tamperedUrl = validateStage1Checkpoint(
-    {
-      ...dryCp,
-      mode: "EXECUTE",
-      dryRunSimulatedAnimeIds: [],
-      persistedAnimeIds: ["kitsu-1"],
-      nextPageUrl: "https://evil.example/anime",
-    },
-    { forExecute: true },
-  );
-  assert.equal(tamperedUrl.valid, false);
-  assert.match(tamperedUrl.errors.join(" "), /nextPageUrl/);
+  // Checkpoint adulterado: URLs inválidas, prefixos parecidos ou sub-endpoints indevidos
+  for (const badUrl of [
+    "https://evil.example/anime",
+    "http://kitsu.io/api/edge/anime?page[offset]=20",
+    "https://user:pass@kitsu.io/api/edge/anime?page[offset]=20",
+    "https://kitsu.io/api/edge/anime-evil?page[offset]=20",
+    "https://kitsu.io/api/edge/anime/1/characters",
+    "https://kitsu.io/api/edge/anime/1/episodes",
+    "https://kitsu.io/api/edge/characters?page[offset]=20",
+    "https://kitsu.io/api/edge/anime/..%2Fcharacters",
+    "/anime-evil?page[offset]=20",
+    "/anime_extra?page[offset]=20",
+    "/anime/1/characters",
+    "/anime/1/episodes",
+    "//evil.example/anime",
+    "/anime?page[offset]=20#frag",
+  ]) {
+    const tamperedUrl = validateStage1Checkpoint(
+      {
+        ...dryCp,
+        mode: "EXECUTE",
+        dryRunSimulatedAnimeIds: [],
+        persistedAnimeIds: ["kitsu-1"],
+        nextPageUrl: badUrl,
+      },
+      { forExecute: true },
+    );
+    assert.equal(tamperedUrl.valid, false, `URL deveria ser rejeitada: ${badUrl}`);
+    assert.match(tamperedUrl.errors.join(" "), /nextPageUrl/);
+  }
+
+  // URLs legítimas de paginação /anime do Kitsu continuam aceitas
+  for (const validUrl of [
+    "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=20&include=categories,genres,mappings",
+    "https://kitsu.io/api/edge/anime?page%5Blimit%5D=20&page%5Boffset%5D=40",
+    "/anime?sort=id&page[limit]=20&page[offset]=20&include=categories,genres,mappings",
+  ]) {
+    const okUrl = validateStage1Checkpoint(
+      {
+        ...dryCp,
+        mode: "EXECUTE",
+        dryRunSimulatedAnimeIds: [],
+        persistedAnimeIds: ["kitsu-1"],
+        nextPageUrl: validUrl,
+      },
+      { forExecute: true },
+    );
+    assert.equal(okUrl.valid, true, `URL legítima rejeitada (${validUrl}): ${okUrl.errors.join("; ")}`);
+  }
 
   // Checkpoint EXECUTE parcial válido DEVE ser aceito para retomada em --execute
   const partialExecCp: KitsuStage1Checkpoint = {
@@ -607,7 +645,9 @@ test("Etapa 1 persiste checkpoint após escrita confirmada, não pula falhos e r
     assert.equal(savedCp.failedAnimes.length, 1);
     assert.equal(savedCp.failedAnimes[0]?.kitsuId, 2);
 
-    // Força cenário extra: mesmo se kitsu-2 aparecer erroneamente em persistedAnimeIds, não pode ser pulado
+    // Na retomada, força cenário extra:
+    // - kitsu-2 aparece erroneamente em persistedAnimeIds (mas não existe no banco!)
+    // - deve ser detectado como não confirmado no banco, reprocessado e nunca pulado
     const checkpointWithConflict: KitsuStage1Checkpoint = {
       ...savedCp,
       persistedAnimeIds: ["kitsu-1", "kitsu-2"],
@@ -1234,6 +1274,241 @@ test("campo hidden=0 e hidden=1 são sempre contabilizados como protegidos e nun
     assert.equal(Number(row0.hidden), 0); // preservado mesmo com nsfw=true no Kitsu
     assert.equal(row1.title, "Oculto Atualizado");
     assert.equal(Number(row1.hidden), 1); // preservado mesmo com nsfw=false no Kitsu
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("retomada via arquivo JSON (--resume) valida persistedAnimeIds no banco, reprocessa IDs adulterados/inexistentes e rejeita DRY_RUN", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-stage1-json-resume-"));
+  const checkpointFile = join(tempDir, ".kitsu-stage1-catalog-checkpoint.json");
+  const dryCheckpointFile = join(tempDir, "dry-run-checkpoint.json");
+  const db = await createHikariCatalogTestDb();
+  try {
+    const backup = await createCatalogPrimaryBackupAndExport(db, {
+      outputDir: tempDir,
+      batchId: "json-resume-batch",
+    });
+    assert.equal(backup.ok, true);
+
+    const a1 = makeKitsuAnimeResource({ id: "401", canonicalTitle: "Confirmado Disco", malId: 4001 });
+    const a2 = makeKitsuAnimeResource({ id: "402", canonicalTitle: "Pendente Disco", malId: 4002 });
+    const a3 = makeKitsuAnimeResource({ id: "403", canonicalTitle: "Adulterado Inexistente", malId: 4003 });
+    const a4 = makeKitsuAnimeResource({ id: "404", canonicalTitle: "Mismatch KitsuId", malId: 4004 });
+    const page2Url =
+      "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=20&include=categories,genres,mappings";
+
+    // 1. Execução 1 (EXECUTE): grava kitsu-401 com commit confirmado e interrompe antes da página 2, salvando JSON em disco
+    const run1 = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      checkpointPath: checkpointFile,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 1, recoveredFailures: 0, unrecoveredFailures: 1 }),
+        fetchAnimePage: async (url?: string) => {
+          if (!url) {
+            return {
+              items: [a1.item] as never,
+              included: a1.included as never,
+              nextUrl: page2Url,
+              totalCount: 2,
+              incompleteResponse: false,
+            };
+          }
+          throw new Error("interrupção simulada antes da página 2");
+        },
+        fetchAnimeById: async () => ({ item: null, included: [] }),
+      } as unknown as KitsuApiClient,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+      onCheckpoint: (cp) => {
+        writeFileSync(checkpointFile, JSON.stringify(cp, null, 2), "utf8");
+      },
+    });
+    assert.equal(run1.completed, false);
+    assert.equal(run1.persistedAnimeIdsCount, 1);
+
+    // 2. Execução 2: carrega JSON do disco via loadStage1CheckpointFile (mesma função usada por --resume),
+    //    valida kitsu-401 no banco (sem duplicar) e processa kitsu-402 na página 2
+    const loadedCp = loadStage1CheckpointFile(checkpointFile, { forExecute: true });
+    assert.equal(loadedCp.mode, "EXECUTE");
+    assert.equal(loadedCp.partial, true);
+    assert.deepEqual(loadedCp.persistedAnimeIds, ["kitsu-401"]);
+
+    const run2 = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      checkpointPath: checkpointFile,
+      initialCheckpoint: loadedCp,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 1, recoveredFailures: 0, unrecoveredFailures: 0 }),
+        fetchAnimePage: async (url?: string) => {
+          assert.equal(url, page2Url);
+          return {
+            items: [a1.item, a2.item] as never,
+            included: [...a1.included, ...a2.included] as never,
+            nextUrl: null,
+            totalCount: 2,
+            incompleteResponse: false,
+          };
+        },
+        fetchAnimeById: async () => ({ item: null, included: [] }),
+      } as unknown as KitsuApiClient,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+      onCheckpoint: (cp) => {
+        writeFileSync(checkpointFile, JSON.stringify(cp, null, 2), "utf8");
+      },
+    });
+    assert.equal(run2.animesSkippedFromCheckpoint, 1); // kitsu-401 validado no banco
+    assert.equal(run2.completed, true);
+    assert.equal(run2.ok, true, run2.blockingIssues.join("; "));
+    assert.equal(run2.actualDbCounts?.catalog_anime, 2);
+
+    // 3. Adulteração do JSON em disco:
+    //    - kitsu-403 NÃO existe no banco, mas está declarado em persistedAnimeIds
+    //    - kitsu-404 existe com kitsuId divergente (9999) no banco, mas está declarado em persistedAnimeIds
+    await db.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "kitsuId") VALUES (?, ?, ?)`,
+      args: ["kitsu-404", "Registro Divergente", 9999],
+    });
+    const tamperedOnDisk: KitsuStage1Checkpoint = {
+      ...loadedCp,
+      persistedAnimeIds: ["kitsu-401", "kitsu-403", "kitsu-404"],
+      nextPageUrl: null,
+      failedAnimes: [],
+      pendingAnimes: [],
+      conflicts: [],
+      partial: true,
+      completed: false,
+    };
+    writeFileSync(checkpointFile, JSON.stringify(tamperedOnDisk, null, 2), "utf8");
+
+    const loadedTampered = loadStage1CheckpointFile(checkpointFile, { forExecute: true });
+    const retriedOnTampered: number[] = [];
+    const runTampered = await runKitsuCatalogPrimaryImport({
+      dryRun: false,
+      confirm: true,
+      catalogClient: db,
+      checkpointPath: checkpointFile,
+      initialCheckpoint: loadedTampered,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 3, recoveredFailures: 0, unrecoveredFailures: 0 }),
+        fetchAnimeById: async (id: number) => {
+          retriedOnTampered.push(id);
+          if (id === 403) return { item: a3.item as never, included: a3.included as never };
+          if (id === 404) return { item: a4.item as never, included: a4.included as never };
+          return { item: null, included: [] };
+        },
+        fetchAnimePage: async () => ({
+          items: [a1.item, a3.item] as never,
+          included: [...a1.included, ...a3.included] as never,
+          nextUrl: null,
+          totalCount: 2,
+          incompleteResponse: false,
+        }),
+      } as unknown as KitsuApiClient,
+      backupManifest: backup.manifest,
+      backupFilesVerified: true,
+      backupManifestPath: backup.manifestPath,
+      onCheckpoint: (cp) => {
+        writeFileSync(checkpointFile, JSON.stringify(cp, null, 2), "utf8");
+      },
+    });
+
+    // Nem kitsu-403 nem kitsu-404 sofrem skip na retomada; ambos são reprocessados!
+    assert.deepEqual(retriedOnTampered.sort(), [403, 404]);
+    assert.equal(runTampered.inserted, 1); // kitsu-403 inserido após retry
+    assert.equal(runTampered.animesSkippedFromCheckpoint, 2); // kitsu-401 (validado no banco) + kitsu-403 (já gravado no retry antes da página)
+    assert.ok(runTampered.anomalies.some((m) => m.includes("kitsu-403") && m.includes("checkpoint_id_missing_in_catalog")));
+    assert.ok(runTampered.anomalies.some((m) => m.includes("kitsu-404") && m.includes("checkpoint_kitsu_id_mismatch:9999")));
+    // kitsu-403 foi efetivamente gravado após reprocessamento
+    const row403 = await db.execute({
+      sql: `SELECT "id", "kitsuId" FROM "catalog_anime" WHERE "id" = ?`,
+      args: ["kitsu-403"],
+    });
+    assert.equal(row403.rows.length, 1);
+    assert.equal(Number((row403.rows[0] as Record<string, unknown>).kitsuId), 403);
+    // kitsu-404 permanece como conflito e impede completed=true
+    assert.equal(runTampered.completed, false);
+    assert.equal(runTampered.ok, false);
+    assert.ok(runTampered.conflicts.some((c) => c.canonicalId === "kitsu-404" && c.reason === "id_kitsu_mismatch"));
+
+    // 4. Checkpoint DRY_RUN em disco continua rejeitado em EXECUTE (helper E CLI --resume)
+    const dryCpOnDisk: KitsuStage1Checkpoint = {
+      stage: KITSU_STAGE_1_ID,
+      targetDb: KITSU_STAGE_1_TARGET_DB,
+      version: KITSU_STAGE_1_CHECKPOINT_VERSION,
+      mode: "DRY_RUN",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      nextPageUrl: null,
+      pagesCompleted: 1,
+      persistedAnimeIds: [],
+      dryRunSimulatedAnimeIds: ["kitsu-401"],
+      failedAnimes: [],
+      pendingAnimes: [],
+      conflicts: [],
+      listPaginationIncomplete: false,
+      partial: false,
+      completed: false,
+    };
+    writeFileSync(dryCheckpointFile, JSON.stringify(dryCpOnDisk, null, 2), "utf8");
+    assert.throws(
+      () => loadStage1CheckpointFile(dryCheckpointFile, { forExecute: true }),
+      /DRY_RUN/,
+    );
+
+    // Exercita também a CLI real com --execute --confirm --resume --checkpoint=<dryRun> (falha antes de qualquer conexão)
+    const tmpTsconfig = join(tempDir, "tsconfig.json");
+    writeFileSync(
+      tmpTsconfig,
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          esModuleInterop: true,
+          baseUrl: process.cwd(),
+          paths: { "@/*": ["src/*"] },
+        },
+      }),
+      "utf8",
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          "npx",
+          [
+            "tsx",
+            "--tsconfig",
+            tmpTsconfig,
+            "scripts/import-kitsu-catalog-primary.ts",
+            "--execute",
+            "--confirm",
+            "--resume",
+            `--checkpoint=${dryCheckpointFile}`,
+            `--backup-manifest=${backup.manifestPath}`,
+          ],
+          {
+            env: {
+              ...process.env,
+              TURSO_CATALOG_PRIMARY_DATABASE_URL: "https://invalid.example.local",
+              TURSO_CATALOG_PRIMARY_AUTH_TOKEN: "dummy-never-used",
+            },
+            stdio: "pipe",
+          },
+        ),
+      (err: unknown) => {
+        const stderr = String((err as { stderr?: Buffer | string }).stderr ?? "");
+        return /DRY_RUN/.test(stderr);
+      },
+    );
   } finally {
     db.close();
     rmSync(tempDir, { recursive: true, force: true });
