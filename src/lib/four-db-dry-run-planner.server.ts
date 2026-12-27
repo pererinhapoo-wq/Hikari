@@ -1024,50 +1024,23 @@ export async function buildFourDbDryRunPlan(
         })
       : {});
 
+  // A presença de arrays no snapshot não prova quais consultas produziram esses dados.
+  // Só o audit explícito, preenchido pelo loader read-only, pode atestar completude.
   const collisionAudit: CollisionLookupAudit = snapshot.collisionAudit
     ? {
         ...snapshot.collisionAudit,
         errors: [...snapshot.collisionAudit.errors],
       }
     : {
-        catalogById:
-          snapshot.catalogAnime !== undefined || animeIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        catalogByKitsuId:
-          snapshot.catalogAnime !== undefined || kitsuIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        catalogByMalId:
-          snapshot.catalogAnime !== undefined || malIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        catalogByAnilistId:
-          snapshot.catalogAnime !== undefined || anilistIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        idAliasesByOldId:
-          snapshot.animeIdAliases !== undefined || aliasOldIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        episodesById:
-          snapshot.episodes !== undefined || episodeIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        episodesByAnimeId:
-          snapshot.episodes !== undefined || animeIdsForRead.length === 0
-            ? "verified"
-            : "not_queried",
-        studiosByNameAndId:
-          snapshot.studios !== undefined ||
-          (studioNamesForRead.length === 0 && studioIdsForRead.length === 0)
-            ? "verified"
-            : "not_queried",
-        companiesByNameAndId:
-          snapshot.companies !== undefined ||
-          (companyNamesForRead.length === 0 && companyIdsForRead.length === 0)
-            ? "verified"
-            : "not_queried",
+        catalogById: "not_queried",
+        catalogByKitsuId: "not_queried",
+        catalogByMalId: "not_queried",
+        catalogByAnilistId: "not_queried",
+        idAliasesByOldId: "not_queried",
+        episodesById: "not_queried",
+        episodesByAnimeId: "not_queried",
+        studiosByNameAndId: "not_queried",
+        companiesByNameAndId: "not_queried",
         errors: [],
       };
 

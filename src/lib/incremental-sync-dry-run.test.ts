@@ -1820,3 +1820,33 @@ test("Planejador detecta colisões de malId, anilistId e kitsuId fora da busca p
     epRaw.close();
   }
 });
+
+test("snapshot sem collisionAudit explícito não é considerado verificado pela presença de catalogAnime", async () => {
+  const plan = await buildFourDbDryRunPlan({
+    snapshot: { catalogAnime: [] },
+    kitsuRecords: [
+      makeSimpleKitsuRecord({
+        kitsuId: 98765,
+        malId: 87654,
+        anilistId: 76543,
+      }),
+    ],
+  });
+
+  assert.equal(plan.mode, "DRY_RUN");
+  assert.equal(plan.writesExecuted, 0);
+  assert.equal(plan.collisionVerificationComplete, false);
+  assert.deepEqual(plan.collisionAudit, {
+    catalogById: "not_queried",
+    catalogByKitsuId: "not_queried",
+    catalogByMalId: "not_queried",
+    catalogByAnilistId: "not_queried",
+    idAliasesByOldId: "not_queried",
+    episodesById: "not_queried",
+    episodesByAnimeId: "not_queried",
+    studiosByNameAndId: "not_queried",
+    companiesByNameAndId: "not_queried",
+    errors: [],
+  });
+  assert.ok(plan.anomalies.some((anomaly) => anomaly.includes("collision_check_not_queried")));
+});
