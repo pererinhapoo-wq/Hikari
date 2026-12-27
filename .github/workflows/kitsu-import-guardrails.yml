@@ -31,6 +31,7 @@ on:
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/kitsu-import-guardrails.yml"
+      - ".github/workflows/kitsu-incremental-dry-run.yml"
       - ".github/workflows/kitsu-stage1-catalog-preflight.yml"
       - ".github/workflows/kitsu-stage1-catalog-import.yml"
       - ".github/workflows/kitsu-after-stage1-four-db-import.yml"
