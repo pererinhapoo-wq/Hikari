@@ -1791,3 +1791,50 @@ test("CLI real da Etapa 1: EXECUTE + --resume ponta a ponta em SQLite isolado, s
     rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+
+test("backup Stage 1 recupera falha transitória de rede e exporta snapshot em blocos", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-catalog-backup-retry-test-"));
+  const db = await createHikariCatalogTestDb();
+  let injectedFailure = false;
+  let snapshotAttempts = 0;
+  try {
+    await db.execute({
+      sql: `INSERT INTO "catalog_anime" ("id", "title", "kitsuId") VALUES (?, ?, ?)`,
+      args: ["retry-test-anime", "Anime de teste", 987654],
+    });
+
+    const flakyClient = new Proxy(db, {
+      get(target, property) {
+        if (property === "execute") {
+          return async (statement: Parameters<Client["execute"]>[0]) => {
+            const sql = typeof statement === "string" ? statement : statement.sql;
+            if (sql.includes('ORDER BY rowid')) {
+              snapshotAttempts += 1;
+              if (!injectedFailure) {
+                injectedFailure = true;
+                throw new TypeError("fetch failed");
+              }
+            }
+            return target.execute(statement);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Client;
+
+    const backup = await createCatalogPrimaryBackupAndExport(flakyClient, {
+      outputDir: tempDir,
+      batchId: "retry-test-batch",
+    });
+
+    assert.equal(backup.ok, true, backup.errors.join("; "));
+    assert.equal(injectedFailure, true);
+    assert.equal(snapshotAttempts, 2);
+    assert.equal(backup.manifest.exclusiveSummary.totalCatalogAnimeRows, 1);
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
