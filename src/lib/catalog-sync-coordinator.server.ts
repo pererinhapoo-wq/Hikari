@@ -63,6 +63,7 @@ export interface CatalogSyncRunReport {
   checkpointBefore: CatalogSyncCursor | null;
   checkpointAfter: CatalogSyncCursor | null;
   checkpointAdvanced: boolean;
+  hasMore: boolean;
   writesExecuted: number;
 }
 
@@ -117,6 +118,7 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
   let skipped = 0;
   let writesExecuted = 0;
   let checkpointAdvanced = false;
+  let hasMore = false;
 
   const lockKey = `catalog-sync:${adapter.source}:${adapter.entity}`;
   const release = mode === "execute" ? await options.lock.acquire(lockKey) : null;
@@ -127,6 +129,7 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
   try {
     for (let pageIndex = 0; pageIndex < maxPages; pageIndex += 1) {
       const page = await adapter.fetchPage(cursor, pageSize);
+      hasMore = page.hasMore;
       pagesFetched += 1;
       received += page.items.length;
 
@@ -172,6 +175,7 @@ export async function runCatalogSyncCycle<TSource, TRecord>(
     checkpointBefore,
     checkpointAfter: mode === "execute" ? cursor : checkpointBefore,
     checkpointAdvanced,
+    hasMore,
     writesExecuted,
   };
 }
