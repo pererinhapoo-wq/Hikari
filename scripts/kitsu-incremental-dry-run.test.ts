@@ -71,7 +71,7 @@ test("runner aceita marco inicial por variável de ambiente", () => {
 
 test("runner rejeita timestamp inválido e limites fora da faixa", () => {
   assert.throws(() => parseKitsuDryRunArgs(["--initial-since", "ontem"], {}), /ISO-8601/);
-  assert.throws(() => parseKitsuDryRunArgs(["--page-size", "101"], {}), /entre 1 e 100/);
+  assert.throws(() => parseKitsuDryRunArgs(["--page-size", "101"], {}), /entre 1 e 20/);
   assert.throws(() => parseKitsuDryRunArgs(["--max-pages", "2"], {}), /entre 1 e 1/);
   assert.throws(() => parseKitsuDryRunArgs(["--max-kitsu-requests", "3"], {}), /entre 1 e 2/);
   assert.throws(() => parseKitsuDryRunArgs(["--max-db-reads", "25"], {}), /entre 1 e 24/);
