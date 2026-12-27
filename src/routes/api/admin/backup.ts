@@ -16,8 +16,7 @@ import {
 import { sanitizePlayableVideoUrl } from "@/lib/published-episodes";
 import { syncCatalogEpisodeSlotsToSources } from "@/lib/sources";
 import { validateHikariPlayerEpisodeId } from "@/lib/hikari-player";
-import { fetchWeeklyScheduleFromTaizen } from "@/lib/taizen-calendar.server";
-import { getTodayRangeSaoPaulo, getWeekInfoSaoPaulo } from "@/lib/calendar-timezone";
+import { executeTursoEntitiesQuery } from "@/lib/turso-entities";
 import { parseAnitube22PlayerUrl } from "@/lib/anitube22";
 import { SOURCE_SYNC_CONCURRENCY, runWithConcurrency } from "@/lib/concurrency";
 import { resolveEpisodeAudioPatch, resolveEpisodeBadgesPatch } from "@/lib/episode-writer";
@@ -149,20 +148,13 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               animeRows,
               seasonRows,
               episodeRows,
-              characters,
-              studios,
-              companies,
-              people,
-              animeCharacters,
-              voiceActors,
-              animeStudios,
-              animeCompanies,
-              animeStaff,
+              sourceRows,
             ] = await Promise.all([
               sql.query(`
-                SELECT "id", "title", "titleEnglish", "titleNative", "cover", "banner",
+                SELECT "id", "title", "titleRomaji", "titleEnglish", "titleNative", "cover", "banner",
                        "synopsis", "score", "genres", "format", "status", "episodesCount",
-                       "season", "year", "trailerId", "hidden", "anilistId", "malId", "kitsuId"
+                       "season", "year", "trailerId", "hidden", "anilistId", "malId", "kitsuId",
+                       "duplicate_of_id" AS "duplicateOfId"
                 FROM "catalog_anime" WHERE "archived_at" IS NULL ORDER BY "title" ASC
               `),
               sql.query(`
@@ -184,16 +176,51 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
                 WHERE a."archived_at" IS NULL
                 ORDER BY e."animeId", e."seasonNumber", e."number"
               `),
-              sql.query(`SELECT "id", "name", "nativeName", "imageUrl", "description" FROM "catalog_character" ORDER BY "id"`),
-              sql.query(`SELECT "id", "name", "logoUrl", "establishedYear", "description" FROM "catalog_studio" ORDER BY "id"`),
-              sql.query(`SELECT "id", "name", "logoUrl", "website" FROM "catalog_company" ORDER BY "id"`),
-              sql.query(`SELECT "id", "name", "nativeName", "imageUrl", "biography" FROM "catalog_person" ORDER BY "id"`),
-              sql.query(`SELECT "animeId", "characterId", "role" FROM "anime_character" ORDER BY "animeId", "characterId"`),
-              sql.query(`SELECT "animeId", "characterId", "personId", "language" FROM "character_voice_actor" ORDER BY "animeId", "characterId", "personId"`),
-              sql.query(`SELECT "animeId", "studioId", "isMain" FROM "anime_studio" ORDER BY "animeId", "studioId"`),
-              sql.query(`SELECT "animeId", "companyId", "role" FROM "anime_company" ORDER BY "animeId", "companyId"`),
-              sql.query(`SELECT "animeId", "personId", "role" FROM "anime_staff" ORDER BY "animeId", "personId"`),
+              sql.query(`
+                SELECT es."id", es."episode_id" AS "episodeId", es."provider",
+                       es."external_id" AS "externalId", es."lang", es."quality",
+                       es."priority", es."status", es."fail_count" AS "failCount",
+                       es."last_checked_at" AS "lastCheckedAt", es."name_path" AS "namePath",
+                       es."url_path" AS "urlPath", es."img_url" AS "imageUrl",
+                       es."page_url" AS "pageUrl", es."direct_url" AS "directUrl",
+                       es."resolved_at" AS "resolvedAt", es."created_at" AS "createdAt"
+                FROM "episode_sources" es
+                INNER JOIN "catalog_episode" e ON e."id" = es."episode_id"
+                INNER JOIN "catalog_anime" a ON a."id" = e."animeId"
+                WHERE a."archived_at" IS NULL
+                ORDER BY es."episode_id", es."priority", es."created_at"
+              `),
             ]);
+
+            // As entidades são propriedade do banco Turso hikari-entities,
+            // não do PostgreSQL administrativo. Não há fallback silencioso.
+            const entityQueries = await Promise.all([
+              executeTursoEntitiesQuery('SELECT "id", "name", "nativeName", "imageUrl", "description" FROM "catalog_character" ORDER BY "id"'),
+              executeTursoEntitiesQuery('SELECT "id", "name", "logoUrl", "establishedYear", "description" FROM "catalog_studio" ORDER BY "id"'),
+              executeTursoEntitiesQuery('SELECT "id", "name", "logoUrl", "website" FROM "catalog_company" ORDER BY "id"'),
+              executeTursoEntitiesQuery('SELECT "id", "name", "nativeName", "imageUrl", "biography" FROM "catalog_person" ORDER BY "id"'),
+              executeTursoEntitiesQuery('SELECT "animeId", "characterId", "role" FROM "anime_character" ORDER BY "animeId", "characterId"'),
+              executeTursoEntitiesQuery('SELECT "animeId", "characterId", "personId", "language" FROM "character_voice_actor" ORDER BY "animeId", "characterId", "personId", "language"'),
+              executeTursoEntitiesQuery('SELECT "animeId", "studioId", "isMain" FROM "anime_studio" ORDER BY "animeId", "studioId"'),
+              executeTursoEntitiesQuery('SELECT "animeId", "companyId", "role" FROM "anime_company" ORDER BY "animeId", "companyId", "role"'),
+              executeTursoEntitiesQuery('SELECT "animeId", "personId", "role" FROM "anime_staff" ORDER BY "animeId", "personId", "role"'),
+            ]);
+            const [
+              characterResult, studioResult, companyResult, personResult,
+              animeCharacterResult, voiceActorResult, animeStudioResult,
+              animeCompanyResult, animeStaffResult,
+            ] = entityQueries;
+            const toPlainRows = (result: typeof characterResult) =>
+              Array.from(result.rows, (row) => ({ ...row }));
+            const characters = toPlainRows(characterResult);
+            const studios = toPlainRows(studioResult);
+            const companies = toPlainRows(companyResult);
+            const people = toPlainRows(personResult);
+            const animeCharacters = toPlainRows(animeCharacterResult);
+            const voiceActors = toPlainRows(voiceActorResult);
+            const animeStudios = toPlainRows(animeStudioResult);
+            const animeCompanies = toPlainRows(animeCompanyResult);
+            const animeStaff = toPlainRows(animeStaffResult);
 
             const episodesBySeason = new Map<string, any[]>();
             for (const ep of episodeRows as any[]) {
@@ -236,7 +263,7 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               return {
                 id: anime.id,
                 title: anime.title,
-                titleRomaji: anime.title,
+                titleRomaji: anime.titleRomaji ?? anime.title,
                 titleEnglish: anime.titleEnglish,
                 titleNative: anime.titleNative,
                 anilistId: anime.anilistId ?? null,
@@ -258,22 +285,15 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
                 year: anime.year,
                 trailerId: anime.trailerId,
                 hidden: Boolean(anime.hidden),
+                duplicateOfId: anime.duplicateOfId ?? null,
                 seasons: seasonsByAnime.get(anime.id) ?? [],
               };
             });
 
             const now = new Date();
-            const week = getWeekInfoSaoPaulo(0, now);
-            const today = getTodayRangeSaoPaulo(now);
-            const schedule = await fetchWeeklyScheduleFromTaizen(
-              week.startTimestamp,
-              week.endTimestamp,
-              { enrichImages: false },
-            );
-            const todaySchedule = schedule.filter(
-              (item) => item.airingAt >= today.startTimestamp && item.airingAt <= today.endTimestamp,
-            );
-            const month = Number(new Intl.DateTimeFormat("en", { timeZone: "America/Sao_Paulo", month: "numeric" }).format(now));
+            const month = Number(new Intl.DateTimeFormat("en", {
+              timeZone: "America/Sao_Paulo", month: "numeric",
+            }).format(now));
             const currentSeason = month >= 3 && month <= 5 ? "SPRING"
               : month >= 6 && month <= 8 ? "SUMMER"
               : month >= 9 && month <= 11 ? "FALL" : "WINTER";
@@ -289,18 +309,21 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               type: "hikari_turso_transfer",
               exportedAt: now.toISOString(),
               source: "hikari-admin-database",
-              programmingSource: "taizen",
+              programmingSource: "not_persisted_in_local_database",
               notes: {
                 catalogDataFromExternalApis: false,
-                scheduleUsesTaizen: true,
-                scheduleImageEnrichmentUsesKitsu: true,
-                genresAndCategories: "O schema atual armazena os dois conjuntos no campo genres; categories é exportado como alias para não perder rótulos.",
-                schedule: "Programação da semana atual em America/Sao_Paulo; episódios de hoje são um subconjunto.",
+                scheduleExported: false,
+                scheduleReason: "O Hikari não possui tabela persistente local para snapshots do calendário Taizen; nenhuma API externa foi consultada.",
+                genresAndCategories: "O schema administrativo armazena os rótulos no campo genres; os mesmos valores são expostos em categories como alias, sem deduplicação ou perda.",
+                entitiesSource: "Turso hikari-entities",
+                episodeSourcesSource: "Hikari Admin episode_sources",
+                schedule: "Não exportado: não existe snapshot local persistente no schema atual.",
               },
               counts: {
                 animes: animes.length,
                 seasons: (seasonRows as any[]).length,
                 episodes: (episodeRows as any[]).length,
+                episodeSources: (sourceRows as any[]).length,
                 characters: (characters as any[]).length,
                 studios: (studios as any[]).length,
                 companies: (companies as any[]).length,
@@ -311,19 +334,20 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
                 animeCompanyRelations: (animeCompanies as any[]).length,
                 animeStaffRelations: (animeStaff as any[]).length,
                 seasonalAnime: seasonalAnime.length,
-                calendarEntries: schedule.length,
-                todayEpisodes: todaySchedule.length,
+                calendarEntries: 0,
+                todayEpisodes: 0,
               },
               catalog: { animes, seasonalAnime },
               entities: {
                 characters, studios, companies, people,
                 animeCharacters, voiceActors, animeStudios, animeCompanies, animeStaff,
               },
+              playbackSources: sourceRows,
               programming: {
+                status: "not_available_locally",
                 timezone: "America/Sao_Paulo",
-                week: { start: week.days[0]?.dateKey, end: week.days[6]?.dateKey },
-                calendar: schedule,
-                today: todaySchedule,
+                calendar: [],
+                today: [],
               },
             };
 
