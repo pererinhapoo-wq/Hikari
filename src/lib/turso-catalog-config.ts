@@ -1492,7 +1492,7 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
         : {
             errorCode: "SCHEMA_NOT_READY",
             errorMessage: legacyMigrationConflict
-              ? `Legacy migration conflict on hikari-catalog: version ${legacyMigrationConflict.version} recorded as "${legacyMigrationConflict.name}" (only "0006_turso_catalog_show_in_recent" is allowed)`
+              ? `Legacy migration conflict on hikari-catalog: version ${legacyMigrationConflict.version} recorded as "${legacyMigrationConflict.name}" (allowed legacy names: ${TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS.map((migration) => `"${migration.name}"`).join(" or ")})`
               : migrationConflicts.length > 0
                 ? `Migration conflict on hikari-catalog: ${migrationConflicts.map((m) => `v${m.version} expected "${m.name}", found "${appliedMigrationNames.get(m.version) ?? ""}"`).join(", ")}`
                 : missingTables.length > 0
