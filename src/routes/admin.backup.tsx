@@ -51,7 +51,7 @@ function AdminBackupPage() {
   const [isImporting, setIsImporting] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
 
-  const handleExport = async (type: "catalog" | "settings" | "full") => {
+  const handleExport = async (type: "catalog" | "settings" | "full" | "transfer") => {
     if (isExporting) return;
     setIsExporting(type);
 
@@ -233,7 +233,7 @@ function AdminBackupPage() {
         description="Gere arquivos JSON estruturados para salvaguarda externa ou replicação."
         icon={<ArrowDownToLine className="size-4" />}
       >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div className="flex flex-col justify-between space-y-4 rounded-xl border border-[var(--studio-line)] bg-[var(--studio-panel-alt)] p-4">
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-xs font-semibold text-white">
@@ -309,6 +309,32 @@ function AdminBackupPage() {
                 <ArrowDownToLine className="mr-1.5 size-3.5" />
               )}
               Baixar Backup Completo
+            </Button>
+          </div>
+
+          <div className="flex flex-col justify-between space-y-4 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-4">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-200">
+                <FileJson className="size-4 text-emerald-300" />
+                <span>Pacote para migração Turso</span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-emerald-100/75">
+                Animes, gêneros e categorias, personagens, dubladores, relações, temporada atual, calendário semanal e episódios de hoje. Não grava em nenhum banco.
+              </p>
+            </div>
+
+            <Button
+              size="sm"
+              onClick={() => void handleExport("transfer")}
+              disabled={isExporting !== null}
+              className="h-9 w-full bg-emerald-700 text-xs font-semibold text-white hover:bg-emerald-600"
+            >
+              {isExporting === "transfer" ? (
+                <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+              ) : (
+                <HardDriveDownload className="mr-1.5 size-3.5" />
+              )}
+              Baixar pacote de migração
             </Button>
           </div>
         </div>
