@@ -206,6 +206,13 @@ function readTursoConfigForTarget(
   target: TursoCatalogTargetDescriptor,
   envOverride?: TursoCatalogEnvInput,
 ): TursoCatalogConfigResult {
+  // The shared legacy Turso catalog reached its usage limit and is retired.
+  // Keep the four dedicated split databases available; never read the old
+  // TURSO_CATALOG_DATABASE_URL / TURSO_CATALOG_AUTH_TOKEN pair at runtime.
+  if (target.id === "legacy") {
+    return { configured: false, reason: "missing_both" };
+  }
+
   if (typeof window !== "undefined" && !envOverride) {
     return { configured: false, reason: "browser_env" };
   }
