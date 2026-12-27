@@ -22,7 +22,6 @@ concurrency:
 jobs:
   dry-run:
     name: Kitsu incremental planning — read-only, four Turso databases
-    if: ${{ inputs.confirm_dry_run == 'DRY-RUN-ONLY' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
