@@ -38,22 +38,26 @@ test("argumentos padrão mantêm execução limitada", () => {
   assert.deepEqual(parseKitsuDryRunArgs([], {}), {
     help: false,
     initialSinceIso: undefined,
-    pageSize: 20,
+    pageSize: 5,
     maxPages: 1,
+    maxKitsuRequests: 2,
+    maxDbReads: 24,
   });
 });
 
 test("runner aceita checkpoint inicial explícito e limites válidos", () => {
   assert.deepEqual(
     parseKitsuDryRunArgs(
-      ["--initial-since", "2026-01-01T00:00:00.000Z", "--page-size", "50", "--max-pages", "5"],
+      ["--initial-since", "2026-01-01T00:00:00.000Z", "--page-size", "10", "--max-pages", "1", "--max-kitsu-requests", "1", "--max-db-reads", "12"],
       {},
     ),
     {
       help: false,
       initialSinceIso: "2026-01-01T00:00:00.000Z",
-      pageSize: 50,
-      maxPages: 5,
+      pageSize: 10,
+      maxPages: 1,
+      maxKitsuRequests: 1,
+      maxDbReads: 12,
     },
   );
 });
@@ -68,7 +72,9 @@ test("runner aceita marco inicial por variável de ambiente", () => {
 test("runner rejeita timestamp inválido e limites fora da faixa", () => {
   assert.throws(() => parseKitsuDryRunArgs(["--initial-since", "ontem"], {}), /ISO-8601/);
   assert.throws(() => parseKitsuDryRunArgs(["--page-size", "101"], {}), /entre 1 e 100/);
-  assert.throws(() => parseKitsuDryRunArgs(["--max-pages", "26"], {}), /entre 1 e 25/);
+  assert.throws(() => parseKitsuDryRunArgs(["--max-pages", "2"], {}), /entre 1 e 1/);
+  assert.throws(() => parseKitsuDryRunArgs(["--max-kitsu-requests", "3"], {}), /entre 1 e 2/);
+  assert.throws(() => parseKitsuDryRunArgs(["--max-db-reads", "25"], {}), /entre 1 e 24/);
   assert.throws(() => parseKitsuDryRunArgs(["--page-size", "0"], {}), /inteiro positivo/);
 });
 
