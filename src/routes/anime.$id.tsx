@@ -1460,7 +1460,17 @@ function AnimePageContent({
           staff: cached.staff,
         });
       }
-      return;
+
+      const cachedHasVoiceActors = cached.characters.some(
+        (character) => (character.voiceActors?.length ?? 0) > 0,
+      );
+      const cachedIsComplete =
+        cached.characters.length > 0 &&
+        cachedHasVoiceActors &&
+        cached.staff.length > 0 &&
+        cached.studios.length > 0;
+      if (cachedIsComplete) return;
+      // Cache parcial não bloqueia a busca complementar em Kitsu/Tenrai.
     }
 
     if (clientCreditsInFlight.has(animeId)) {
