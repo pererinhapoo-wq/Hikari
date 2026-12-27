@@ -57,7 +57,7 @@ export function validateFourDbTursoConfigs(configs: Record<string, TursoConfigCh
 }
 
 function parsePositiveInteger(value: string, name: string, maximum: number): number {
-  if (!/^\\d+$/.test(value)) {
+  if (!/^\d+$/.test(value)) {
     throw new Error(`${name} deve ser um inteiro positivo.`);
   }
   const parsed = Number(value);
@@ -123,7 +123,7 @@ export async function closeReadOnlyClients(
   const results = await Promise.allSettled(uniqueClients.map((client) => client.close()));
   if (results.some((result) => result.status === "rejected")) {
     // Não imprimir detalhes: mensagens de clientes podem conter dados de conexão.
-    process.stderr.write("Aviso: pelo menos um cliente Turso não confirmou o fechamento.\\n");
+    process.stderr.write("Aviso: pelo menos um cliente Turso não confirmou o fechamento.\n");
   }
 }
 
@@ -187,7 +187,7 @@ function printHelp(): void {
       "Alternativa para o marco inicial: HIKARI_KITSU_INITIAL_SINCE.",
       "O runner nunca grava dados, checkpoints ou locks.",
       "",
-    ].join("\\n"),
+    ].join("\n"),
   );
 }
 
@@ -211,7 +211,7 @@ function printReport(result: KitsuIncrementalDryRunResult): void {
     adapterStats: result.adapterStats,
     plan: result.plan,
   };
-  process.stdout.write(`${JSON.stringify(report, null, 2)}\\n`);
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   if (!complete) process.exitCode = 2;
 }
 
@@ -226,7 +226,7 @@ async function main(): Promise<void> {
     printReport(result);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Erro desconhecido no runner DRY-RUN.";
-    process.stderr.write(`Kitsu DRY-RUN não executado: ${message}\\n`);
+    process.stderr.write(`Kitsu DRY-RUN não executado: ${message}\n`);
     process.exitCode = 1;
   }
 }
