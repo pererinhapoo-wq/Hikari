@@ -98,8 +98,12 @@ async function getPool(): Promise<import("pg").Pool> {
     const pool = new Pool({
       connectionString,
       max: 2,
-      connectionTimeoutMillis: 5000,
+      // Conexões frias do PostgreSQL remoto podem levar mais que 5s no Worker.
+      // Mantém um limite explícito, mas evita abortar o handshake prematuramente.
+      connectionTimeoutMillis: 15000,
       idleTimeoutMillis: 30000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
       types: {
         getTypeParser(oid, format) {
           if (oid === 20) return Number;
