@@ -147,6 +147,23 @@ function readFourDbConfigs(): Record<string, TursoConfigCheck> {
   };
 }
 
+export function assertKitsuDryRunInvariants(result: KitsuIncrementalDryRunResult): void {
+  if (
+    result.mode !== "DRY_RUN" ||
+    result.writesExecuted !== 0 ||
+    result.checkpointsSaved !== 0 ||
+    result.locksMutated !== 0 ||
+    result.cycleReport.mode !== "dry-run" ||
+    result.cycleReport.writesExecuted !== 0 ||
+    result.plan.mode !== "DRY_RUN" ||
+    result.plan.writesExecuted !== 0
+  ) {
+    throw new Error(
+      "DRY-RUN interrompido: o resultado não confirmou zero escritas, checkpoints e mutações de lock.",
+    );
+  }
+}
+
 export async function executeKitsuIncrementalDryRun(
   options: KitsuDryRunCliOptions,
 ): Promise<KitsuIncrementalDryRunResult> {
@@ -161,12 +178,14 @@ export async function executeKitsuIncrementalDryRun(
     clients.episodes = requireTursoEpisodesClient();
     clients.publicRead = requireTursoPublicReadClient();
 
-    return runKitsuIncrementalDryRun({
+    const result = await runKitsuIncrementalDryRun({
       clients,
       initialSinceIso: options.initialSinceIso,
       pageSize: options.pageSize,
       maxPages: options.maxPages,
     });
+    assertKitsuDryRunInvariants(result);
+    return result;
   });
 }
 
@@ -195,8 +214,15 @@ function printReport(result: KitsuIncrementalDryRunResult): void {
   const complete =
     result.cycleReport.hasMore === false &&
     result.plan.collisionVerificationComplete === true;
+  const reviewRequired =
+    !complete ||
+    result.plan.conflicts.length > 0 ||
+    result.plan.unmatchedReferences.length > 0 ||
+    result.plan.anomalies.length > 0 ||
+    result.adapterStats.anomalies.length > 0;
   const report = {
-    status: complete ? "dry_run_complete" : "dry_run_incomplete_review_required",
+    status: reviewRequired ? "dry_run_generated_review_required" : "dry_run_generated",
+    reviewRequired,
     safety: {
       mode: "DRY_RUN",
       writesExecuted: 0,
