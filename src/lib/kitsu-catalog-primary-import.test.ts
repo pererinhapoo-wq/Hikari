@@ -1703,7 +1703,7 @@ test("CLI real da Etapa 1: EXECUTE + --resume ponta a ponta em SQLite isolado, s
             if (sql.includes('SELECT "id", "kitsuId" FROM "catalog_anime"')) {
               throw new Error("falha isolada na leitura de verificação");
             }
-            return (target.execute as (...a: unknown[]) => Promise<unknown>)(stmt);
+            return (target.execute as (...a: unknown[]) => Promise<unknown>).call(target, stmt);
           };
         }
         const value = Reflect.get(target, prop, receiver);
