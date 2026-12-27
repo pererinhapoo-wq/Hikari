@@ -874,7 +874,13 @@ test("Full 4-DB import, idempotency, checkpoint/resume, playback preservation, P
     globalThis.fetch = prevFetch;
   }
 
-  // Test duplicate detection if someone erroneously writes entity data into hikari-catalog
+  // Test duplicate detection if a legacy entity table exists and holds rows inside hikari-catalog
+  await catalog.execute(`
+    CREATE TABLE IF NOT EXISTS "catalog_studio" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "name" TEXT NOT NULL UNIQUE
+    )
+  `);
   await catalog.execute({
     sql: `INSERT INTO "catalog_studio" ("id", "name") VALUES ('legacy-s1', 'Legacy Studio')`,
     args: [],

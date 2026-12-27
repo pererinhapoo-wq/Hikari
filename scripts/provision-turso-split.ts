@@ -1,5 +1,9 @@
 import { createClient } from "@libsql/client/web";
 import {
+  TURSO_CATALOG_PRIMARY_ENTITY_TABLES,
+  findTursoCatalogPrimaryLegacyMigrationConflict,
+} from "../src/lib/turso-catalog-config";
+import {
   TURSO_CATALOG_MIGRATIONS,
   TURSO_CATALOG_PRIMARY_MIGRATIONS,
 } from "../src/lib/turso-schema.server";
@@ -49,15 +53,6 @@ const EXPECTED_TABLES: Record<string, readonly string[]> = {
     "anime_alias",
     "catalog_anime_fts",
     "turso_sync_state",
-    "catalog_character",
-    "catalog_studio",
-    "catalog_company",
-    "catalog_person",
-    "anime_character",
-    "character_voice_actor",
-    "anime_studio",
-    "anime_company",
-    "anime_staff",
   ],
   "hikari-episodes": [
     "_turso_migrations",
@@ -223,8 +218,8 @@ function buildCanonicalMigrations(): {
   catalog: Migration[];
   episodes: Migration[];
 } {
-  // O banco principal recebe somente as migrations já filtradas para catálogo.
-  // A migration v6 deste conjunto cria entidades; não é a v6 legada show_in_recent.
+  // O banco principal recebe somente as migrations v1-v5 já filtradas para catálogo.
+  // A versão 6 legada (0006_turso_catalog_show_in_recent) não é reutilizada nem reexecutada.
   const catalog: Migration[] = TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({
     ...migration,
     statements: [...migration.statements],
@@ -264,19 +259,17 @@ function buildPlans(): Record<string, readonly Migration[]> {
       throw new Error(`Tabela exclusiva de episódios apareceu no plano de catálogo: ${table}`);
     }
   }
+  for (const table of TURSO_CATALOG_PRIMARY_ENTITY_TABLES) {
+    if (catalogObjects.has(table)) {
+      throw new Error(`Tabela exclusiva de entidades apareceu no plano de catálogo: ${table}`);
+    }
+  }
   for (const table of [
     "catalog_anime",
     "catalog_anime_id_alias",
     "anime_alias",
-    "catalog_character",
-    "catalog_studio",
-    "catalog_company",
-    "catalog_person",
-    "anime_character",
-    "character_voice_actor",
-    "anime_studio",
-    "anime_company",
-    "anime_staff",
+    "catalog_anime_fts",
+    "turso_sync_state",
   ]) {
     if (!catalogObjects.has(table)) {
       throw new Error(`Tabela obrigatória ausente no plano de catálogo: ${table}`);
@@ -374,6 +367,14 @@ async function inspectTarget(target: Target, apply: boolean, migrations: readonl
         );
       }
     }
+    if (target.name === "hikari-catalog") {
+      const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrations);
+      if (legacyConflict) {
+        throw new Error(
+          `${target.name}: conflito de migration legada v${legacyConflict.version}; encontrada "${legacyConflict.name}", permitida apenas "0006_turso_catalog_show_in_recent".`,
+        );
+      }
+    }
 
     let appliedNow = 0;
     if (apply) {
@@ -456,7 +457,7 @@ async function main(): Promise<void> {
       0,
     );
     console.log(
-      `[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, aliases, characters, studios, companies, people, relations, catalog_anime_fts, turso_sync_state" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.`,
+      `[turso-split:plan] ${target.name}: ${migrations.length} migrations; ${statements} statements; tabelas previstas: ${target.name === "hikari-catalog" ? "catalog_anime, catalog_anime_id_alias, anime_alias, catalog_anime_fts, turso_sync_state, _turso_migrations" : target.name === "hikari-episodes" ? "catalog_season, catalog_episode, episode_sources, turso_sync_state" : "public_anime_projection, public_episode_projection, public_anime_alias_projection"}.`,
     );
   }
 

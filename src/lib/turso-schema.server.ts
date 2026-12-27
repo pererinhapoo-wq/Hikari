@@ -34,6 +34,7 @@ import {
   LATEST_TURSO_CATALOG_SCHEMA_VERSION,
   LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION,
   LATEST_TURSO_EPISODES_SCHEMA_VERSION,
+  findTursoCatalogPrimaryLegacyMigrationConflict,
   getConfiguredTursoSearchMode,
   getRequiredTursoSchemaVersion,
   normalizeSqliteObjectSql,
@@ -353,99 +354,6 @@ function buildPrimaryCatalogBaseMigrations(): TursoSchemaMigration[] {
 
 export const TURSO_CATALOG_PRIMARY_MIGRATIONS: readonly TursoSchemaMigration[] = [
   ...buildPrimaryCatalogBaseMigrations(),
-  {
-    version: 6,
-    name: "0006_turso_catalog_entities",
-    statements: [
-      `CREATE TABLE IF NOT EXISTS "catalog_character" (
-        "id" TEXT NOT NULL PRIMARY KEY,
-        "name" TEXT NOT NULL,
-        "nativeName" TEXT,
-        "imageUrl" TEXT,
-        "description" TEXT,
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS "catalog_studio" (
-        "id" TEXT NOT NULL PRIMARY KEY,
-        "name" TEXT NOT NULL UNIQUE,
-        "logoUrl" TEXT,
-        "establishedYear" INTEGER,
-        "description" TEXT,
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS "catalog_company" (
-        "id" TEXT NOT NULL PRIMARY KEY,
-        "name" TEXT NOT NULL UNIQUE,
-        "logoUrl" TEXT,
-        "website" TEXT,
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS "catalog_person" (
-        "id" TEXT NOT NULL PRIMARY KEY,
-        "name" TEXT NOT NULL,
-        "nativeName" TEXT,
-        "imageUrl" TEXT,
-        "biography" TEXT,
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-      )`,
-      `CREATE TABLE IF NOT EXISTS "anime_character" (
-        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
-        "characterId" TEXT NOT NULL REFERENCES "catalog_character" ("id") ON DELETE CASCADE,
-        "role" TEXT NOT NULL DEFAULT 'main'
-          CHECK ("role" IN ('main', 'supporting', 'background')),
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        PRIMARY KEY ("animeId", "characterId")
-      )`,
-      `CREATE TABLE IF NOT EXISTS "character_voice_actor" (
-        "animeId" TEXT NOT NULL,
-        "characterId" TEXT NOT NULL,
-        "personId" TEXT NOT NULL REFERENCES "catalog_person" ("id") ON DELETE CASCADE,
-        "language" TEXT NOT NULL DEFAULT 'Japanese',
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        PRIMARY KEY ("animeId", "characterId", "personId", "language"),
-        FOREIGN KEY ("animeId", "characterId")
-          REFERENCES "anime_character" ("animeId", "characterId") ON DELETE CASCADE
-      )`,
-      `CREATE TABLE IF NOT EXISTS "anime_studio" (
-        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
-        "studioId" TEXT NOT NULL REFERENCES "catalog_studio" ("id") ON DELETE CASCADE,
-        "isMain" INTEGER NOT NULL DEFAULT 1 CHECK ("isMain" IN (0, 1)),
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        PRIMARY KEY ("animeId", "studioId")
-      )`,
-      `CREATE TABLE IF NOT EXISTS "anime_company" (
-        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
-        "companyId" TEXT NOT NULL REFERENCES "catalog_company" ("id") ON DELETE CASCADE,
-        "role" TEXT NOT NULL DEFAULT 'producer'
-          CHECK ("role" IN ('producer', 'licensor', 'distributor')),
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        PRIMARY KEY ("animeId", "companyId", "role")
-      )`,
-      `CREATE TABLE IF NOT EXISTS "anime_staff" (
-        "animeId" TEXT NOT NULL REFERENCES "catalog_anime" ("id") ON DELETE CASCADE,
-        "personId" TEXT NOT NULL REFERENCES "catalog_person" ("id") ON DELETE CASCADE,
-        "role" TEXT NOT NULL,
-        "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        PRIMARY KEY ("animeId", "personId", "role")
-      )`,
-      `CREATE INDEX IF NOT EXISTS "anime_character_characterId_idx"
-        ON "anime_character" ("characterId")`,
-      `CREATE INDEX IF NOT EXISTS "character_voice_actor_personId_idx"
-        ON "character_voice_actor" ("personId")`,
-      `CREATE INDEX IF NOT EXISTS "character_voice_actor_lookup_idx"
-        ON "character_voice_actor" ("animeId", "characterId")`,
-      `CREATE INDEX IF NOT EXISTS "anime_studio_studioId_idx"
-        ON "anime_studio" ("studioId")`,
-      `CREATE INDEX IF NOT EXISTS "anime_company_companyId_idx"
-        ON "anime_company" ("companyId")`,
-      `CREATE INDEX IF NOT EXISTS "anime_staff_personId_idx"
-        ON "anime_staff" ("personId")`,
-    ],
-  },
 ];
 
 export interface TursoSchemaEnsureResult {
@@ -626,6 +534,16 @@ export async function ensureTursoCatalogSchema(
     const version = Number(record.version);
     if (Number.isInteger(version) && version > 0) {
       appliedMigrationNames.set(version, String(record.name ?? ""));
+    }
+  }
+
+  if (queryOpts.catalogPrimary) {
+    const legacyConflict =
+      findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrationNames);
+    if (legacyConflict) {
+      throw new Error(
+        `Conflito de migration Turso: versão ${legacyConflict.version} está registrada como "${legacyConflict.name}", mas o histórico legado permitido para hikari-catalog é "0006_turso_catalog_show_in_recent".`,
+      );
     }
   }
 
@@ -908,9 +826,13 @@ export async function inspectTursoCatalogSchema(
     (migration) => migration.version <= expectedVersion,
   );
 
+  const legacyMigrationConflict = isPrimarySplit
+    ? findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrationNames)
+    : null;
+
   const ftsRequiredAndInvalid =
     !isEpisodesSplit &&
-    searchMode === "fts5_hybrid" &&
+    (isPrimarySplit || searchMode === "fts5_hybrid") &&
     (missingSearchTables.length > 0 ||
       invalidSearchTables.length > 0 ||
       missingTriggers.length > 0 ||
@@ -920,7 +842,8 @@ export async function inspectTursoCatalogSchema(
     missingTables.length === 0 &&
     missingIndexes.length === 0 &&
     requiredPendingMigrations.length === 0 &&
-    currentVersion >= expectedVersion &&
+    !legacyMigrationConflict &&
+    (isPrimarySplit ? true : currentVersion >= expectedVersion) &&
     !ftsRequiredAndInvalid;
 
   return {

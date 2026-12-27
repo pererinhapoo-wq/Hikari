@@ -264,7 +264,13 @@ async function createSeededFourDbs(): Promise<FourDbClients> {
     sql: `INSERT INTO "catalog_anime_id_alias" ("old_id", "current_id", "kitsu_id") VALUES (?, ?, ?)`,
     args: ["1", "kitsu-1", 1],
   });
-  // Legacy duplicate entity row in hikari-catalog (must be wiped by full_content_replacement)
+  // Legacy duplicate entity row in hikari-catalog (table preserved, row flagged by consistency audit)
+  await catalog.execute(`
+    CREATE TABLE IF NOT EXISTS "catalog_character" (
+      "id" TEXT NOT NULL PRIMARY KEY,
+      "name" TEXT NOT NULL
+    )
+  `);
   await catalog.execute({
     sql: `INSERT INTO "catalog_character" ("id", "name") VALUES (?, ?)`,
     args: ["legacy-char-1", "Legacy Spike"],

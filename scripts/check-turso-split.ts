@@ -11,6 +11,7 @@ import {
   TURSO_PUBLIC_READ_MIGRATION_MANIFEST,
   TURSO_SEARCH_INDEX_TABLES,
   TURSO_EXPECTED_SEARCH_TRIGGERS,
+  findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
 
 type Migration = {
@@ -122,12 +123,18 @@ async function inspectTarget(target: Target): Promise<boolean> {
       return recorded !== undefined && recorded !== migration.name;
     });
 
+    const legacyMigrationConflict =
+      target.name === "hikari-catalog"
+        ? findTursoCatalogPrimaryLegacyMigrationConflict(applied)
+        : null;
+
     const ready =
       missingTables.length === 0 &&
       missingIndexes.length === 0 &&
       missingSearchTables.length === 0 &&
       missingTriggers.length === 0 &&
-      missingMigrations.length === 0;
+      missingMigrations.length === 0 &&
+      !legacyMigrationConflict;
 
     console.log(
       `[turso-split:check] ${target.name}: conectado; SELECT 1 OK; tabelas=${tables.size}; índices=${indexes.size}; triggers=${triggers.size}; schema=${ready ? "OK" : "INCOMPLETO"}.`,
@@ -153,6 +160,11 @@ async function inspectTarget(target: Target): Promise<boolean> {
     if (migrationConflicts.length > 0) {
       console.error(
         `[turso-split:check] ${target.name}: conflito de identidade de migration; não aplique schema antes de corrigir.`,
+      );
+    }
+    if (legacyMigrationConflict) {
+      console.error(
+        `[turso-split:check] ${target.name}: conflito de migration legada v${legacyMigrationConflict.version}; encontrada "${legacyMigrationConflict.name}", permitida apenas "0006_turso_catalog_show_in_recent".`,
       );
     }
 

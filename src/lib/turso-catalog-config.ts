@@ -72,7 +72,7 @@ export const TURSO_CATALOG_READINESS_CACHE_TTL_MS = 30_000;
 export const TURSO_LEGACY_MIN_SCHEMA_VERSION = 3;
 export const TURSO_FTS5_MIN_SCHEMA_VERSION = 4;
 export const LATEST_TURSO_CATALOG_SCHEMA_VERSION = 6;
-export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 6;
+export const LATEST_TURSO_CATALOG_PRIMARY_SCHEMA_VERSION = 5;
 export const LATEST_TURSO_EPISODES_SCHEMA_VERSION = 3;
 export const LATEST_TURSO_PUBLIC_READ_SCHEMA_VERSION = 1;
 
@@ -308,12 +308,6 @@ export const TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES = [
   "idx_catalog_anime_id_alias_kitsu_dub",
   "idx_catalog_anime_id_alias_identity_attr",
   "anime_alias_norm_idx",
-  "anime_character_characterId_idx",
-  "character_voice_actor_personId_idx",
-  "character_voice_actor_lookup_idx",
-  "anime_studio_studioId_idx",
-  "anime_company_companyId_idx",
-  "anime_staff_personId_idx",
 ] as const;
 
 export const TURSO_EPISODES_EXPECTED_INDEXES = [
@@ -350,7 +344,7 @@ export const TURSO_CATALOG_REQUIRED_TABLES = [
 
 export const TURSO_CATALOG_PRIMARY_REQUIRED_TABLES = [
   ...TURSO_CATALOG_PRIMARY_TABLES,
-  ...TURSO_CATALOG_PRIMARY_ENTITY_TABLES,
+  ...TURSO_SEARCH_INDEX_TABLES,
   ...TURSO_CONTROL_TABLES,
 ] as const;
 
@@ -379,10 +373,22 @@ export const TURSO_CATALOG_MIGRATION_MANIFEST: readonly TursoPendingMigrationInf
   ];
 
 export const TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
-  [
-    ...TURSO_CATALOG_MIGRATION_MANIFEST,
-    { version: 6, name: "0006_turso_catalog_entities" },
-  ];
+  [...TURSO_CATALOG_MIGRATION_MANIFEST];
+
+export const TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS: readonly TursoPendingMigrationInfo[] =
+  [{ version: 6, name: "0006_turso_catalog_show_in_recent" }];
+
+export function findTursoCatalogPrimaryLegacyMigrationConflict(
+  appliedMigrationNames: ReadonlyMap<number, string>,
+): TursoPendingMigrationInfo | null {
+  for (const legacy of TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS) {
+    const recorded = appliedMigrationNames.get(legacy.version);
+    if (recorded !== undefined && recorded !== legacy.name) {
+      return { version: legacy.version, name: recorded };
+    }
+  }
+  return null;
+}
 
 export const TURSO_EPISODES_MIGRATION_MANIFEST: readonly TursoPendingMigrationInfo[] =
   [
@@ -1425,22 +1431,29 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
     const pendingMigrations = TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST.filter(
       (migration) => appliedMigrationNames.get(migration.version) !== migration.name,
     );
+    const migrationConflicts = TURSO_CATALOG_PRIMARY_MIGRATION_MANIFEST.filter(
+      (migration) => {
+        const recorded = appliedMigrationNames.get(migration.version);
+        return recorded !== undefined && recorded !== migration.name;
+      },
+    );
+    const legacyMigrationConflict =
+      findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrationNames);
     const requiredPendingMigrations = pendingMigrations.filter(
       (m) => m.version <= expectedVersion,
     );
-    const ftsRequiredAndInvalid =
-      searchMode === "fts5_hybrid" &&
-      (missingSearchTables.length > 0 ||
-        invalidSearchTables.length > 0 ||
-        missingTriggers.length > 0 ||
-        invalidTriggers.length > 0);
+    const ftsInvalid =
+      missingSearchTables.length > 0 ||
+      invalidSearchTables.length > 0 ||
+      missingTriggers.length > 0 ||
+      invalidTriggers.length > 0;
 
     const schemaValid =
       hasRequiredTables &&
       missingIndexes.length === 0 &&
       requiredPendingMigrations.length === 0 &&
-      currentVersion >= expectedVersion &&
-      !ftsRequiredAndInvalid;
+      !legacyMigrationConflict &&
+      !ftsInvalid;
 
     const result: TursoCatalogReadinessResult = {
       ready: schemaValid,
@@ -1465,20 +1478,25 @@ export async function verifyTursoCatalogPrimaryReadiness(options?: {
         ? {}
         : {
             errorCode: "SCHEMA_NOT_READY",
-            errorMessage:
-              missingTables.length > 0
-                ? `Missing tables: ${missingTables.join(", ")}`
-                : missingIndexes.length > 0
-                  ? `Missing indexes: ${missingIndexes.join(", ")}`
-                  : searchMode === "fts5_hybrid" && missingSearchTables.length > 0
-                    ? `Missing search FTS tables (fts5_hybrid requires v4): ${missingSearchTables.join(", ")}`
-                    : searchMode === "fts5_hybrid" && invalidSearchTables.length > 0
-                      ? `Invalid search FTS table definitions (fts5_hybrid requires canonical v4 schema): ${invalidSearchTables.join(", ")}`
-                      : searchMode === "fts5_hybrid" && missingTriggers.length > 0
-                        ? `Missing search triggers (fts5_hybrid requires v4): ${missingTriggers.join(", ")}`
-                        : searchMode === "fts5_hybrid" && invalidTriggers.length > 0
-                          ? `Invalid search trigger definitions (fts5_hybrid requires canonical v4 triggers): ${invalidTriggers.join(", ")}`
-                          : `Schema version ${currentVersion} < ${expectedVersion}`,
+            errorMessage: legacyMigrationConflict
+              ? `Legacy migration conflict on hikari-catalog: version ${legacyMigrationConflict.version} recorded as "${legacyMigrationConflict.name}" (only "0006_turso_catalog_show_in_recent" is allowed)`
+              : migrationConflicts.length > 0
+                ? `Migration conflict on hikari-catalog: ${migrationConflicts.map((m) => `v${m.version} expected "${m.name}", found "${appliedMigrationNames.get(m.version) ?? ""}"`).join(", ")}`
+                : missingTables.length > 0
+                  ? `Missing tables: ${missingTables.join(", ")}`
+                  : missingIndexes.length > 0
+                    ? `Missing indexes: ${missingIndexes.join(", ")}`
+                    : missingSearchTables.length > 0
+                      ? `Missing search FTS tables: ${missingSearchTables.join(", ")}`
+                      : invalidSearchTables.length > 0
+                        ? `Invalid search FTS table definitions: ${invalidSearchTables.join(", ")}`
+                        : missingTriggers.length > 0
+                          ? `Missing search triggers: ${missingTriggers.join(", ")}`
+                          : invalidTriggers.length > 0
+                            ? `Invalid search trigger definitions: ${invalidTriggers.join(", ")}`
+                            : requiredPendingMigrations.length > 0
+                              ? `Pending migrations: ${requiredPendingMigrations.map((m) => `v${m.version}=${m.name}`).join(", ")}`
+                              : `Schema version ${currentVersion} < ${expectedVersion}`,
           }),
       checkedAt: now,
     };
