@@ -272,7 +272,7 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
             const todaySchedule = schedule.filter(
               (item) => item.airingAt >= today.startTimestamp && item.airingAt <= today.endTimestamp,
             );
-            const month = now.getUTCMonth() + 1;
+            const month = Number(new Intl.DateTimeFormat("en", { timeZone: "America/Sao_Paulo", month: "numeric" }).format(now));
             const currentSeason = month >= 3 && month <= 5 ? "SPRING"
               : month >= 6 && month <= 8 ? "SUMMER"
               : month >= 9 && month <= 11 ? "FALL" : "WINTER";
@@ -290,7 +290,9 @@ export async function handleGetBackup({ request }: { request: Request }): Promis
               source: "hikari-admin-database",
               programmingSource: "taizen",
               notes: {
-                externalCatalogApisUsed: false,
+                catalogDataFromExternalApis: false,
+                scheduleUsesTaizen: true,
+                scheduleImageEnrichmentUsesKitsu: true,
                 genresAndCategories: "O schema atual armazena os dois conjuntos no campo genres; categories é exportado como alias para não perder rótulos.",
                 schedule: "Programação da semana atual em America/Sao_Paulo; episódios de hoje são um subconjunto.",
               },
