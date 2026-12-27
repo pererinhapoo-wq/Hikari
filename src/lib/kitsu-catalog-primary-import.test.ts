@@ -20,6 +20,7 @@ import {
   inspectMergeAgainstExistingRow,
   loadStage1CheckpointFile,
   runKitsuCatalogPrimaryImport,
+  runStage1CliForTest,
   runStage1Preflight,
   validateStage1Checkpoint,
   verifySingleDbBackupManifest,
@@ -1510,6 +1511,282 @@ test("retomada via arquivo JSON (--resume) valida persistedAnimeIds no banco, re
       },
     );
   } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+
+test("CLI real da Etapa 1: EXECUTE + --resume ponta a ponta em SQLite isolado, sem credenciais ou rede", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "hikari-stage1-cli-resume-"));
+  const checkpointFile = join(tempDir, "stage1-checkpoint.json");
+  const verificationCheckpointFile = join(tempDir, "verification-failure-checkpoint.json");
+  const malformedCheckpointFile = join(tempDir, "malformed-checkpoint.json");
+  const db = await createHikariCatalogTestDb();
+  const previousExitCode = process.exitCode;
+
+  try {
+    const backup = await createCatalogPrimaryBackupAndExport(db, {
+      outputDir: tempDir,
+      batchId: "cli-resume-sqlite-batch",
+    });
+    assert.equal(backup.ok, true, backup.errors.join("; "));
+
+    const a1 = makeKitsuAnimeResource({
+      id: "601",
+      canonicalTitle: "CLI Confirmado",
+      abbreviated: ["CLI RESUME ALIAS"],
+      malId: 6001,
+      anilistId: 6001,
+      genres: ["Action"],
+    });
+    const a2 = makeKitsuAnimeResource({
+      id: "602",
+      canonicalTitle: "CLI Reprocessado",
+      abbreviated: ["CLI RETRY ALIAS"],
+      malId: 6002,
+    });
+    const a3 = makeKitsuAnimeResource({
+      id: "603",
+      canonicalTitle: "CLI Página Seguinte",
+      malId: 6003,
+    });
+    const page2Url =
+      "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=20&include=categories,genres,mappings";
+
+    // Falha apenas na gravação de kitsu-602; kitsu-601 deve ficar confirmado no SQLite.
+    let fail602 = true;
+    const flakyDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: unknown[]) => {
+            const tx = await (target.transaction as unknown as (...a: unknown[]) => Promise<Record<string, unknown>>)(...args);
+            return new Proxy(tx, {
+              get(txTarget, txProp, txReceiver) {
+                if (txProp === "execute") {
+                  return async (stmt: { sql: string; args?: unknown[] } | string) => {
+                    if (
+                      fail602 &&
+                      typeof stmt === "object" &&
+                      Array.isArray(stmt.args) &&
+                      stmt.args[0] === "kitsu-602"
+                    ) {
+                      fail602 = false;
+                      throw new Error("falha simulada na gravação local de kitsu-602");
+                    }
+                    return (txTarget.execute as (...a: unknown[]) => Promise<unknown>)(stmt);
+                  };
+                }
+                const value = Reflect.get(txTarget, txProp, txReceiver);
+                return typeof value === "function" ? value.bind(txTarget) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Client;
+
+    const cliArgs = [
+      "--execute",
+      "--confirm",
+      "--min-delay-ms=0",
+      "--max-retries=0",
+      "--base-backoff-ms=1",
+      "--timeout-ms=1000",
+      "--checkpoint=" + checkpointFile,
+      "--backup-manifest=" + backup.manifestPath,
+    ];
+
+    // Primeira chamada atravessa o parser/handler CLI comum e salva checkpoint após cada confirmação.
+    process.exitCode = 0;
+    const firstReport = await runStage1CliForTest(cliArgs, {
+      catalogClient: flakyDb,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 1, recoveredFailures: 1, unrecoveredFailures: 1 }),
+        fetchAnimePage: async (url?: string) => {
+          if (!url) {
+            return {
+              items: [a1.item, a2.item] as never,
+              included: [...a1.included, ...a2.included] as never,
+              nextUrl: page2Url,
+              totalCount: 3,
+              incompleteResponse: false,
+            };
+          }
+          throw new Error("interrupção simulada antes da página seguinte");
+        },
+        fetchAnimeById: async () => ({ item: null, included: [] }),
+      } as unknown as KitsuApiClient,
+      onLog: () => {},
+    });
+
+    assert.equal(firstReport.completed, false);
+    assert.equal(firstReport.ok, false);
+    assert.equal(firstReport.mutationsExecuted > 0, true);
+    assert.equal(firstReport.persistedAnimeIdsCount, 1);
+
+    const interruptedCheckpoint = JSON.parse(readFileSync(checkpointFile, "utf8")) as KitsuStage1Checkpoint;
+    assert.equal(interruptedCheckpoint.mode, "EXECUTE");
+    assert.equal(interruptedCheckpoint.partial, true);
+    assert.equal(interruptedCheckpoint.completed, false);
+    assert.deepEqual(interruptedCheckpoint.persistedAnimeIds, ["kitsu-601"]);
+    assert.equal(interruptedCheckpoint.failedAnimes.some((entry) => entry.kitsuId === 602), true);
+    assert.equal(interruptedCheckpoint.nextPageUrl, page2Url);
+    writeFileSync(verificationCheckpointFile, JSON.stringify(interruptedCheckpoint, null, 2), "utf8");
+
+    // Segunda chamada usa --resume real: o JSON é carregado pelo handler CLI; só kitsu-601
+    // é confirmado no banco e pulado. kitsu-602 é reprocessado e kitsu-603 entra na página seguinte.
+    const retriedIds: number[] = [];
+    const resumeArgs = [...cliArgs, "--resume"];
+    process.exitCode = 0;
+    const resumeReport = await runStage1CliForTest(resumeArgs, {
+      catalogClient: db,
+      kitsuClient: {
+        getStats: () => ({ pagesFetched: 2, recoveredFailures: 0, unrecoveredFailures: 0 }),
+        fetchAnimeById: async (id: number) => {
+          retriedIds.push(id);
+          if (id === 602) return { item: a2.item as never, included: a2.included as never };
+          return { item: null, included: [] };
+        },
+        fetchAnimePage: async (url?: string) => {
+          assert.equal(url, page2Url);
+          return {
+            items: [a1.item, a3.item] as never,
+            included: [...a1.included, ...a3.included] as never,
+            nextUrl: null,
+            totalCount: 3,
+            incompleteResponse: false,
+          };
+        },
+      } as unknown as KitsuApiClient,
+      onLog: () => {},
+    });
+
+    assert.deepEqual(retriedIds, [602]);
+    assert.equal(resumeReport.retriedFromCheckpoint, 1);
+    assert.equal(resumeReport.animesSkippedFromCheckpoint, 1);
+    assert.equal(resumeReport.completed, true);
+    assert.equal(resumeReport.ok, true, resumeReport.blockingIssues.join("; "));
+    assert.equal(resumeReport.actualDbCounts?.catalog_anime, 3);
+    assert.equal(resumeReport.fts5IntegrityAfter?.ok, true);
+
+    const finalRows = await db.execute("SELECT \"id\", \"kitsuId\" FROM \"catalog_anime\" ORDER BY \"id\"");
+    assert.deepEqual(
+      finalRows.rows.map((row) => String((row as Record<string, unknown>).id)),
+      ["kitsu-601", "kitsu-602", "kitsu-603"],
+    );
+    assert.equal(finalRows.rows.length, 3, "retomada não pode duplicar registros");
+
+    const aliasCount = await db.execute("SELECT COUNT(*) AS \"count\" FROM \"anime_alias\"");
+    const idAliasCount = await db.execute("SELECT COUNT(*) AS \"count\" FROM \"catalog_anime_id_alias\"");
+    assert.equal(Number((aliasCount.rows[0] as Record<string, unknown>).count) > 0, true);
+    assert.equal(Number((idAliasCount.rows[0] as Record<string, unknown>).count) > 0, true);
+
+    const finalCheckpoint = JSON.parse(readFileSync(checkpointFile, "utf8")) as KitsuStage1Checkpoint;
+    assert.equal(finalCheckpoint.completed, true);
+    assert.equal(finalCheckpoint.partial, false);
+    assert.deepEqual([...finalCheckpoint.persistedAnimeIds].sort(), [
+      "kitsu-601",
+      "kitsu-602",
+      "kitsu-603",
+    ]);
+
+    // Uma falha de SELECT durante a confirmação dos IDs persistidos falha fechada.
+    let verificationApiCalls = 0;
+    const unreadableVerificationDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (stmt: { sql: string; args?: unknown[] } | string) => {
+            const sql = typeof stmt === "string" ? stmt : stmt.sql;
+            if (sql.includes('SELECT "id", "kitsuId" FROM "catalog_anime"')) {
+              throw new Error("falha isolada na leitura de verificação");
+            }
+            return (target.execute as (...a: unknown[]) => Promise<unknown>)(stmt);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as Client;
+
+    await assert.rejects(
+      () =>
+        runStage1CliForTest(
+          [
+            "--execute",
+            "--confirm",
+            "--resume",
+            "--min-delay-ms=0",
+            "--checkpoint=" + verificationCheckpointFile,
+            "--backup-manifest=" + backup.manifestPath,
+          ],
+          {
+            catalogClient: unreadableVerificationDb,
+            kitsuClient: {
+              getStats: () => ({ pagesFetched: 0, recoveredFailures: 0, unrecoveredFailures: 0 }),
+              fetchAnimePage: async () => {
+                verificationApiCalls += 1;
+                return { items: [], included: [], nextUrl: null, totalCount: 0, incompleteResponse: false };
+              },
+              fetchAnimeById: async () => {
+                verificationApiCalls += 1;
+                return { item: null, included: [] };
+              },
+            } as unknown as KitsuApiClient,
+            onLog: () => {},
+          },
+        ),
+      /falha isolada na leitura de verificação/,
+    );
+    assert.equal(verificationApiCalls, 0);
+
+    // Checkpoint estruturalmente adulterado é recusado antes de iniciar o trabalho.
+    const malformed = { ...interruptedCheckpoint, targetDb: "hikari-episodes" };
+    writeFileSync(malformedCheckpointFile, JSON.stringify(malformed, null, 2), "utf8");
+    await assert.rejects(
+      () =>
+        runStage1CliForTest(
+          [
+            "--execute",
+            "--confirm",
+            "--resume",
+            "--checkpoint=" + malformedCheckpointFile,
+            "--backup-manifest=" + backup.manifestPath,
+          ],
+          {
+            catalogClient: db,
+            kitsuClient: {
+              getStats: () => ({ pagesFetched: 0, recoveredFailures: 0, unrecoveredFailures: 0 }),
+              fetchAnimePage: async () => ({ items: [], included: [], nextUrl: null, totalCount: 0, incompleteResponse: false }),
+              fetchAnimeById: async () => ({ item: null, included: [] }),
+            } as unknown as KitsuApiClient,
+            onLog: () => {},
+          },
+        ),
+      /Checkpoint inválido/,
+    );
+
+    // Sem manifesto verificável, a CLI deve bloquear antes de qualquer operação no SQLite.
+    await assert.rejects(
+      () =>
+        runStage1CliForTest(
+          ["--execute", "--confirm", "--checkpoint=" + checkpointFile],
+          {
+            catalogClient: db,
+            kitsuClient: {
+              getStats: () => ({ pagesFetched: 0, recoveredFailures: 0, unrecoveredFailures: 0 }),
+              fetchAnimePage: async () => ({ items: [], included: [], nextUrl: null, totalCount: 0, incompleteResponse: false }),
+              fetchAnimeById: async () => ({ item: null, included: [] }),
+            } as unknown as KitsuApiClient,
+            onLog: () => {},
+          },
+        ),
+      /--backup-manifest/,
+    );
+  } finally {
+    process.exitCode = previousExitCode;
     db.close();
     rmSync(tempDir, { recursive: true, force: true });
   }
