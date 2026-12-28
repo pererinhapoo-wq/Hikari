@@ -428,11 +428,11 @@ function createMockSingleAnimeKitsuFetch(options?: {
     }
 
     if (p === `/api/edge/anime/${id}/staff`) {
-      return Response.json({ data: [], included: [], links: {} });
+      return Response.json({ data: [], included: [], links: { next: null } });
     }
 
     if (p === `/api/edge/anime/${id}/productions`) {
-      return Response.json({ data: [], included: [], links: {} });
+      return Response.json({ data: [], included: [], links: { next: null } });
     }
 
     if (p === `/api/edge/anime/${id}/episodes`) {
