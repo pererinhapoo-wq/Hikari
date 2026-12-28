@@ -63,7 +63,7 @@ export interface KitsuEpisodesExportManifest {
   recoveredFailures: number;
   unrecoveredFailures: number;
   warningCount: number;
-  paginationComplete: true;
+  paginationComplete: boolean;
   exportComplete: boolean;
   processedAnimeIds: string[];
   failedAnime: Array<{ animeId: string; animeTitle: string | null; error: string }>;
