@@ -3,6 +3,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { once } from "node:events";
+import { finished } from "node:stream/promises";
 import {
   DEFAULT_KITSU_BASE_URL,
   KitsuApiClient,
@@ -277,7 +278,12 @@ export async function exportKitsuEntities(
     return manifest;
   } catch (error) {
     if (!closed) {
-      for (const stream of streams.values()) stream.destroy();
+      const activeStreams = Array.from(streams.values());
+      for (const stream of activeStreams) stream.destroy();
+      // Aguarda o encerramento real dos descritores antes de remover os .tmp.
+      await Promise.all(
+        activeStreams.map((stream) => finished(stream).catch(() => undefined)),
+      );
     }
     for (const tempPath of tempPaths.values()) {
       await rm(tempPath, { force: true }).catch(() => undefined);

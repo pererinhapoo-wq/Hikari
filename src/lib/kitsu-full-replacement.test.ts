@@ -423,16 +423,16 @@ function createMockSingleAnimeKitsuFetch(options?: {
             attributes: { canonicalName: "Spike Spiegel" },
           },
         ],
-        links: {},
+        links: { next: null },
       });
     }
 
     if (p === `/api/edge/anime/${id}/staff`) {
-      return Response.json({ data: [], included: [], links: {} });
+      return Response.json({ data: [], included: [], links: { next: null } });
     }
 
     if (p === `/api/edge/anime/${id}/productions`) {
-      return Response.json({ data: [], included: [], links: {} });
+      return Response.json({ data: [], included: [], links: { next: null } });
     }
 
     if (p === `/api/edge/anime/${id}/episodes`) {
@@ -450,7 +450,7 @@ function createMockSingleAnimeKitsuFetch(options?: {
             },
           },
         ],
-        links: {},
+        links: { next: null },
       });
     }
 
