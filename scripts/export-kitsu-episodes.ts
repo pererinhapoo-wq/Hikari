@@ -304,6 +304,7 @@ export async function exportKitsuEpisodes(
         for (const episode of seasonAware.episodes) {
           await emit("episodes", episode.id, episode);
         }
+        animeRecords += 1;
       }
 
       nextUrl = page.nextUrl ?? undefined;
