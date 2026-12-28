@@ -327,7 +327,7 @@ function createSyntheticArtifacts(options?: {
     version: episodesManifestVersion,
     source: "https://kitsu.io/api/edge",
     generatedAt: "2026-12-28T00:00:00.000Z",
-    animeRecords: catalogLines.length,
+    animeRecords: catalogLines.length + (options?.addOrphanEpisodeAnime ? 1 : 0),
     animePagesFetched: 1,
     animeListRetries: 0,
     episodePagesFetched: 1,
