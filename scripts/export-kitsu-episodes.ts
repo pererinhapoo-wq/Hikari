@@ -12,7 +12,6 @@ import {
 import { mapKitsuAnimeBundle } from "../src/lib/kitsu-import/mapper";
 import type {
   KitsuAnimeAttributes,
-  KitsuEpisodeAttributes,
   KitsuResource,
 } from "../src/lib/kitsu-import/types";
 
