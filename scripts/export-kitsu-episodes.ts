@@ -89,7 +89,9 @@ function mapEpisodesBySeason(
       throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
     }
     const attrs = resource.attributes ?? {};
-    const number = Number(attrs.number);
+    // Kitsu's relativeNumber is the episode's position in the anime sequence;
+    // number can collide when special/season metadata is inconsistent.
+    const number = Number(attrs.relativeNumber ?? attrs.number);
     if (!Number.isSafeInteger(number) || number <= 0) {
       warnings += 1;
       continue;
