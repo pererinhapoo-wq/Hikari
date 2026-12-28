@@ -746,7 +746,13 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.ok(plan.disclaimer.includes("NÃO garantem a cota exata"));
     assert.equal(plan.totals.rowsToDelete, 65);
     assert.equal(plan.missingExistingRowCountTables.length, 0);
+    assert.equal(plan.executionApprovalEligible, true);
     assert.equal(plan.ok, true);
+
+    const planWithoutRemoteCounts = buildOfflineDryRunPlan(prep);
+    assert.equal(planWithoutRemoteCounts.ok, true, "O relatório dry-run deve ser gerado mesmo sem contagens remotas");
+    assert.ok(planWithoutRemoteCounts.missingExistingRowCountTables.length > 0);
+    assert.equal(planWithoutRemoteCounts.executionApprovalEligible, false);
     assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 3 + 2 + 3 + 2 + 2 + 3);
     assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
     assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
@@ -1020,11 +1026,6 @@ test("9. CLI runs prepare & dry-run offline and refuses --mode=execute", () => {
   const fx = createSyntheticArtifacts();
   const reportPath = join(fx.root, "prep.json");
   const planPath = join(fx.root, "plan.json");
-  const existingCountsPath = join(fx.root, "existing-counts.json");
-  const knownZeroCounts = Object.fromEntries(
-    Object.values(FK_SAFE_DELETE_ORDER).flat().map((table) => [table, 0]),
-  );
-  writeFileSync(existingCountsPath, JSON.stringify(knownZeroCounts));
   try {
     const prepOut = execFileSync(
       process.execPath,
@@ -1058,13 +1059,14 @@ test("9. CLI runs prepare & dry-run offline and refuses --mode=execute", () => {
         `--entities=${fx.entitiesZip}`,
         `--episodes=${fx.episodesZip}`,
         "--allow-custom-counts",
-        `--existing-counts=${existingCountsPath}`,
         `--plan=${planPath}`,
       ],
       { encoding: "utf8" },
     );
     const planJson = JSON.parse(planOut);
     assert.equal(planJson.ok, true);
+    assert.equal(planJson.executionApprovalEligible, false, "Sem contagens atuais dos bancos, o plano não pode autorizar execução real");
+    assert.ok(planJson.missingExistingRowCountTables.length > 0);
     assert.equal(planJson.zeroTursoAccessConfirmed, true);
 
     let failed = false;
