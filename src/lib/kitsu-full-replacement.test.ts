@@ -396,7 +396,7 @@ function createMockSingleAnimeKitsuFetch(options?: {
           },
           { id: "g-1", type: "genres", attributes: { name: "Action" } },
         ],
-        links: {},
+        links: { next: null },
       });
     }
 
@@ -879,7 +879,7 @@ test("runKitsuFourDbImport: follows links.next past 500 pages and detects pagina
             ? {
                 next: `https://kitsu.io/api/edge/anime?page%5Blimit%5D=20&page%5Boffset%5D=${offset + 20}`,
               }
-            : {},
+            : { next: null },
       });
     }
     return Response.json({ data: [], included: [], links: {} });
