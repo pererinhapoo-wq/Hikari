@@ -287,12 +287,7 @@ export async function exportKitsuEpisodes(
         missingEpisodeAirdates += seasonAware.missingAirdates;
         missingEpisodeSynopses += seasonAware.missingSynopses;
 
-        for (const season of seasonAware.seasons) {
-          await emit("seasons", `${season.animeId}::${season.number}`, season);
-        }
-        for (const episode of seasonAware.episodes) {
-          await emit("episodes", episode.id, episode);
-        }
+        // Validate raw Kitsu resources before emitting normalized episodes.
         for (const episode of result.episodes) {
           if (!episode || episode.type !== "episodes" || typeof episode.id !== "string") {
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
@@ -303,7 +298,12 @@ export async function exportKitsuEpisodes(
             resource: episode,
           });
         }
-        animeRecords += 1;
+        for (const season of seasonAware.seasons) {
+          await emit("seasons", `${season.animeId}::${season.number}`, season);
+        }
+        for (const episode of seasonAware.episodes) {
+          await emit("episodes", episode.id, episode);
+        }
       }
 
       nextUrl = page.nextUrl ?? undefined;
