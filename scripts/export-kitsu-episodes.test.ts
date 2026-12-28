@@ -43,11 +43,12 @@ const episode = (id: string, number: number): KitsuResource => ({
 
 function fakeClient(
   page: KitsuEpisodesAnimePage,
-  options: { incomplete?: boolean; episodes?: KitsuResource[] } = {},
+  options: { incomplete?: boolean; episodes?: KitsuResource[]; failAnimeIds?: number[] } = {},
 ): KitsuEpisodesClient {
   return {
     async fetchAnimePage() { return page; },
-    async fetchAnimeEpisodes() {
+    async fetchAnimeEpisodes(id) {
+      if (options.failAnimeIds?.includes(id)) throw new Error(`falha simulada no anime ${id}`);
       const incomplete = options.incomplete ?? false;
       return {
         episodes: (options.episodes ?? [episode("ep-1", 1)]) as KitsuResource[],
@@ -393,6 +394,26 @@ test("bloqueia recursos Kitsu duplicados com conteúdo conflitante", async () =>
     );
     assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
     await assert.rejects(readFile(join(dir, "manifest.json")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("continua a exportação quando um anime falha e registra somente esse anime para retomada", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-partial-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1"), anime("2")], 2), { failAnimeIds: [2] }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.animeRecords, 1);
+    assert.equal(manifest.exportComplete, false);
+    assert.deepEqual(manifest.processedAnimeIds, ["1"]);
+    assert.deepEqual(manifest.failedAnime.map((entry) => entry.animeId), ["2"]);
+    assert.equal(manifest.records.episodes, 1);
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\\n");
+    assert.equal(episodes.length, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
