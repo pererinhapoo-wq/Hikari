@@ -203,13 +203,59 @@ export interface OfflineBudgetLimits {
   maxRetries: number;
 }
 
+// Conta Free: orçamento conservador COMPARTILHADO pelos quatro bancos.
+// Reservamos pelo menos 30% da franquia de escrita e 90% da franquia de leitura
+// para o uso normal do Hikari e para diferenças entre estimativa e cobrança real.
 export const DEFAULT_BUDGET_LIMITS: OfflineBudgetLimits = {
-  maxEstimatedOps: 25_000_000,
-  maxRowsRead: 5_000_000,
-  maxRowsWritten: 18_000_000,
-  maxBatches: 20_000,
+  maxEstimatedOps: 60_000_000,
+  maxRowsRead: 50_000_000,
+  maxRowsWritten: 7_000_000,
+  maxBatches: 50_000,
   maxRetries: 3,
 };
+
+type BudgetLimitKey = keyof OfflineBudgetLimits;
+
+function resolveOfflineBudgetLimits(overrides: Partial<OfflineBudgetLimits> = {}): {
+  limits: OfflineBudgetLimits;
+  violations: string[];
+} {
+  const requested: OfflineBudgetLimits = {
+    ...DEFAULT_BUDGET_LIMITS,
+    ...overrides,
+  };
+  const limits = { ...requested };
+  const violations: string[] = [];
+
+  for (const key of Object.keys(DEFAULT_BUDGET_LIMITS) as BudgetLimitKey[]) {
+    const value = requested[key];
+    const ceiling = DEFAULT_BUDGET_LIMITS[key];
+    if (!Number.isSafeInteger(value) || value < 0) {
+      violations.push(`${key} deve ser um inteiro não negativo.`);
+      limits[key] = ceiling;
+    } else if (value > ceiling) {
+      violations.push(`${key} solicitado (${value}) excede o teto Free conservador (${ceiling}).`);
+      limits[key] = ceiling;
+    }
+  }
+
+  return { limits, violations };
+}
+
+// Leituras adicionais do dump lógico que não fazem parte das tabelas de conteúdo.
+// As chaves são obrigatoriamente qualificadas por banco para evitar misturar contagens.
+export const BACKUP_ONLY_ROW_COUNT_REQUIREMENTS: ReadonlyArray<{
+  db: FourDbLogicalName;
+  table: string;
+}> = [
+  { db: "hikari-catalog-principal", table: "_turso_migrations" },
+  { db: "hikari-catalog-principal", table: "turso_sync_state" },
+  { db: "hikari-catalog-principal", table: "catalog_anime_fts" },
+  { db: "hikari-entities", table: "_turso_migrations" },
+  { db: "hikari-episodes", table: "_turso_migrations" },
+  { db: "hikari-episodes", table: "turso_sync_state" },
+  { db: "hikari-public-read", table: "_turso_migrations" },
+];
 
 export interface BatchConfig {
   batchSize: number;
@@ -374,6 +420,18 @@ export interface TableOperationEstimate {
   estimatedBatches: number;
 }
 
+export interface DatabaseOperationEstimate {
+  rowsToDelete: number;
+  rowsToInsert: number;
+  estimatedRowsRead: number;
+  estimatedRowsWritten: number;
+  estimatedIndexWriteAmplification: number;
+  estimatedLogicalBackupReads: number;
+  estimatedRowsReadWithLogicalBackup: number;
+  estimatedRowsWrittenWithIndexReserve: number;
+  estimatedTotalOpsWithLogicalBackup: number;
+}
+
 export interface OfflineDryRunPlan {
   version: 1;
   mode: "DRY_RUN";
@@ -393,17 +451,21 @@ export interface OfflineDryRunPlan {
     episodeSourcesAuthorizedToDeleteOnFullReplace: true;
   };
   tableEstimates: TableOperationEstimate[];
+  databaseEstimates: Record<FourDbLogicalName, DatabaseOperationEstimate>;
   fts5Plan: {
     strategy: "drop_6_triggers_bulk_load_single_rebuild_restore_verify";
     triggersPreserved: readonly TursoSearchTriggerName[];
     estimatedSinglePassReads: number;
     estimatedSinglePassWrites: number;
+    existingFtsRowsDeleted: number;
+    estimatedVerificationReads: number;
     naiveTriggerReadsAvoided: number;
     naiveTriggerWritesAvoided: number;
   };
   backupAudit: {
     currentLogicalDumpMethod: "src/lib/kitsu-import/backup-restore.server.ts#exportDatabaseLogicalDump";
     estimatedLogicalBackupReads: number;
+    backupOnlyRowCounts: Record<string, number>;
     pitrEvaluation: string;
     backupExecutedNow: false;
   };
@@ -411,7 +473,9 @@ export interface OfflineDryRunPlan {
     rowsToDelete: number;
     rowsToInsert: number;
     estimatedRowsRead: number;
+    estimatedRowsReadWithLogicalBackup: number;
     estimatedRowsWritten: number;
+    estimatedRowsWrittenWithIndexReserve: number;
     estimatedIndexWriteAmplification: number;
     estimatedFts5Reads: number;
     estimatedFts5Writes: number;
@@ -2173,16 +2237,24 @@ export function buildOfflineDryRunPlan(
     ...DEFAULT_BATCH_CONFIG,
     ...options.batchConfig,
   };
-  const budgetLimits: OfflineBudgetLimits = {
-    ...DEFAULT_BUDGET_LIMITS,
-    ...options.budgetLimits,
-  };
+  const budgetResolution = resolveOfflineBudgetLimits(options.budgetLimits);
+  const budgetLimits = budgetResolution.limits;
   const assumed = options.assumedExistingRowsPerTable ?? {};
-  const hasExistingCount = (table: string) =>
-    Object.prototype.hasOwnProperty.call(assumed, table) &&
-    Number.isSafeInteger(assumed[table]) &&
-    assumed[table]! >= 0;
-  const existing = (table: string) => hasExistingCount(table) ? assumed[table]! : 0;
+  const readExistingCount = (db: FourDbLogicalName, table: string, allowLegacyKey = true): number | null => {
+    const qualifiedKey = `${db}.${table}`;
+    const candidate = Object.prototype.hasOwnProperty.call(assumed, qualifiedKey)
+      ? assumed[qualifiedKey]
+      : allowLegacyKey
+        ? assumed[table]
+        : undefined;
+    return Number.isSafeInteger(candidate) && Number(candidate) >= 0
+      ? Number(candidate)
+      : null;
+  };
+  const hasExistingCount = (db: FourDbLogicalName, table: string, allowLegacyKey = true) =>
+    readExistingCount(db, table, allowLegacyKey) !== null;
+  const existing = (db: FourDbLogicalName, table: string) =>
+    readExistingCount(db, table) ?? 0;
 
   const tableRows: Array<{ db: FourDbLogicalName; table: string; insert: number }> = [
     { db: "hikari-catalog-principal", table: "catalog_anime", insert: prep.counts.catalog.animes },
@@ -2205,8 +2277,14 @@ export function buildOfflineDryRunPlan(
     { db: "hikari-public-read", table: "public_episode_projection", insert: prep.counts.publicRead.publicEpisodeProjection },
   ];
 
-  const missingExistingRowCountTables = Array.from(new Set(tableRows.map(({ table }) => table)))
-    .filter((table) => !hasExistingCount(table));
+  const missingExistingRowCountTables = [
+    ...tableRows
+      .filter(({ db, table }) => !hasExistingCount(db, table))
+      .map(({ db, table }) => `${db}.${table}`),
+    ...BACKUP_ONLY_ROW_COUNT_REQUIREMENTS
+      .filter(({ db, table }) => !hasExistingCount(db, table, false))
+      .map(({ db, table }) => `${db}.${table}`),
+  ];
 
   // Conservative batch size adjusted by params limit
   const effectiveStatementsPerBatch = Math.max(
@@ -2215,7 +2293,7 @@ export function buildOfflineDryRunPlan(
   );
 
   const tableEstimates: TableOperationEstimate[] = tableRows.map(({ db, table, insert }) => {
-    const del = existing(table);
+    const del = existing(db, table);
     const indexCount = INDEX_COUNT_BY_TABLE[table] ?? 0;
     const rowsRead = del; // delete scans existing rows
     const baseWrites = del + insert;
@@ -2236,8 +2314,8 @@ export function buildOfflineDryRunPlan(
   });
 
   // FTS5 single-pass rebuild vs naive trigger-by-trigger
-  const estimatedFts5Reads = prep.counts.catalog.animes + prep.counts.catalog.aliases;
-  const estimatedFts5Writes = prep.counts.catalog.animes; // 1 row per anime inserted once
+  const estimatedFts5SourceReads = prep.counts.catalog.animes + prep.counts.catalog.aliases;
+  const estimatedFts5SourceWrites = prep.counts.catalog.animes; // 1 row per anime inserted once
   // Naive triggers: anime insert triggers (22,669 reads/writes) + alias insert triggers (each deletes + scans all aliases + inserts FTS5)
   const naiveTriggerReadsAvoided =
     prep.counts.catalog.animes + prep.counts.catalog.aliases * 3;
@@ -2251,14 +2329,82 @@ export function buildOfflineDryRunPlan(
   const indexAmp = tableEstimates.reduce((acc, t) => acc + t.estimatedIndexWriteAmplification, 0);
   const totalBatches = tableEstimates.reduce((acc, t) => acc + t.estimatedBatches, 0) + 12; // trigger drop/restore + fts rebuild
 
-  // Logical dump full-scan cost across all 4 DBs (if using exportDatabaseLogicalDump instead of PITR)
-  const estimatedLogicalBackupReads = rowsToDelete;
+  // The logical dump reads every content table plus preserved migration/sync/FTS rows.
+  // Backup-only counts are supplied offline; none are queried from Turso here.
+  const backupOnlyRowCounts = Object.fromEntries(
+    BACKUP_ONLY_ROW_COUNT_REQUIREMENTS.map(({ db, table }) => [
+      `${db}.${table}`,
+      readExistingCount(db, table, false) ?? 0,
+    ]),
+  );
+  const backupOnlyRowsByDb = new Map<FourDbLogicalName, number>();
+  for (const requirement of BACKUP_ONLY_ROW_COUNT_REQUIREMENTS) {
+    backupOnlyRowsByDb.set(
+      requirement.db,
+      (backupOnlyRowsByDb.get(requirement.db) ?? 0) +
+        (backupOnlyRowCounts[`${requirement.db}.${requirement.table}`] ?? 0),
+    );
+  }
+
+  const existingFtsRows =
+    backupOnlyRowCounts["hikari-catalog-principal.catalog_anime_fts"] ?? 0;
+  // The remote rebuild deletes the old virtual-table documents, inserts the new
+  // documents, runs one FTS integrity check, then counts both FTS and anime rows.
+  const estimatedFts5VerificationReads = prep.counts.catalog.animes * 3;
+  const estimatedFts5Reads =
+    estimatedFts5SourceReads + existingFtsRows + estimatedFts5VerificationReads;
+  const estimatedFts5Writes = estimatedFts5SourceWrites + existingFtsRows;
+
+  const estimatedLogicalBackupReads =
+    rowsToDelete +
+    Object.values(backupOnlyRowCounts).reduce((sum, count) => sum + count, 0);
   const estimatedRowsRead = baseReads + estimatedFts5Reads;
   const estimatedRowsWritten = baseWrites + estimatedFts5Writes;
+  const estimatedRowsReadWithLogicalBackup = estimatedRowsRead + estimatedLogicalBackupReads;
+  const estimatedRowsWrittenWithIndexReserve = estimatedRowsWritten + indexAmp;
   const estimatedTotalOpsWithoutBackup = estimatedRowsRead + estimatedRowsWritten + indexAmp;
   const estimatedTotalOpsWithLogicalBackup = estimatedTotalOpsWithoutBackup + estimatedLogicalBackupReads;
 
+  const databaseEstimates = Object.fromEntries(
+    FOUR_DB_TARGET_NAMES.map((db) => {
+      const dbTables = tableEstimates.filter((estimate) => estimate.db === db);
+      const dbRowsToDelete = dbTables.reduce((sum, estimate) => sum + estimate.rowsToDelete, 0);
+      const dbRowsToInsert = dbTables.reduce((sum, estimate) => sum + estimate.rowsToInsert, 0);
+      const dbReads =
+        dbTables.reduce((sum, estimate) => sum + estimate.estimatedRowsRead, 0) +
+        (db === "hikari-catalog-principal" ? estimatedFts5Reads : 0);
+      const dbWrites =
+        dbTables.reduce((sum, estimate) => sum + estimate.estimatedRowsWritten, 0) +
+        (db === "hikari-catalog-principal" ? estimatedFts5Writes : 0);
+      const dbIndexReserve = dbTables.reduce(
+        (sum, estimate) => sum + estimate.estimatedIndexWriteAmplification,
+        0,
+      );
+      const dbBackupReads = dbRowsToDelete + (backupOnlyRowsByDb.get(db) ?? 0);
+      return [db, {
+        rowsToDelete: dbRowsToDelete,
+        rowsToInsert: dbRowsToInsert,
+        estimatedRowsRead: dbReads,
+        estimatedRowsWritten: dbWrites,
+        estimatedIndexWriteAmplification: dbIndexReserve,
+        estimatedLogicalBackupReads: dbBackupReads,
+        estimatedRowsReadWithLogicalBackup: dbReads + dbBackupReads,
+        estimatedRowsWrittenWithIndexReserve: dbWrites + dbIndexReserve,
+        estimatedTotalOpsWithLogicalBackup:
+          dbReads + dbWrites + dbIndexReserve + dbBackupReads,
+      }];
+    }),
+  ) as Record<FourDbLogicalName, DatabaseOperationEstimate>;
+
   const risksAndBlockers: string[] = [];
+  if (budgetResolution.violations.length > 0) {
+    risksAndBlockers.push(
+      `Limites solicitados acima do orçamento conservador Free compartilhado: ${budgetResolution.violations.join(" ")}`,
+    );
+  }
+  risksAndBlockers.push(
+    "Orçamento único compartilhado pelos quatro bancos: teto estimado de 7 milhões de escritas e 50 milhões de leituras, preservando margem da franquia Free.",
+  );
   if (!prep.ok) {
     risksAndBlockers.push(`Preparação offline falhou com ${prep.integrityErrors.length} erro(s) de integridade.`);
   }
@@ -2287,14 +2433,14 @@ export function buildOfflineDryRunPlan(
     "Execução real permanece bloqueada por trava de segurança (REAL_EXECUTION_LOCKED_PENDING_AUDIT = true).",
   );
 
-  let budgetExceeded = false;
-  if (estimatedRowsRead > budgetLimits.maxRowsRead) {
-    risksAndBlockers.push(`Orçamento excedido: estimatedRowsRead=${estimatedRowsRead} > maxRowsRead=${budgetLimits.maxRowsRead}.`);
+  let budgetExceeded = budgetResolution.violations.length > 0;
+  if (estimatedRowsReadWithLogicalBackup > budgetLimits.maxRowsRead) {
+    risksAndBlockers.push(`Orçamento excedido: estimatedRowsReadWithLogicalBackup=${estimatedRowsReadWithLogicalBackup} > maxRowsRead=${budgetLimits.maxRowsRead}.`);
     budgetExceeded = true;
   }
-  if (estimatedRowsWritten + indexAmp > budgetLimits.maxRowsWritten) {
+  if (estimatedRowsWrittenWithIndexReserve > budgetLimits.maxRowsWritten) {
     risksAndBlockers.push(
-      `Orçamento excedido: estimatedRowsWritten+indexAmp=${estimatedRowsWritten + indexAmp} > maxRowsWritten=${budgetLimits.maxRowsWritten}.`,
+      `Orçamento excedido: estimatedRowsWritten+indexAmp=${estimatedRowsWrittenWithIndexReserve} > maxRowsWritten=${budgetLimits.maxRowsWritten}.`,
     );
     budgetExceeded = true;
   }
@@ -2354,17 +2500,21 @@ export function buildOfflineDryRunPlan(
       episodeSourcesAuthorizedToDeleteOnFullReplace: true,
     },
     tableEstimates,
+    databaseEstimates,
     fts5Plan: {
       strategy: "drop_6_triggers_bulk_load_single_rebuild_restore_verify",
       triggersPreserved: TURSO_EXPECTED_SEARCH_TRIGGERS,
       estimatedSinglePassReads: estimatedFts5Reads,
       estimatedSinglePassWrites: estimatedFts5Writes,
+      existingFtsRowsDeleted: existingFtsRows,
+      estimatedVerificationReads: estimatedFts5VerificationReads,
       naiveTriggerReadsAvoided,
       naiveTriggerWritesAvoided,
     },
     backupAudit: {
       currentLogicalDumpMethod: "src/lib/kitsu-import/backup-restore.server.ts#exportDatabaseLogicalDump",
       estimatedLogicalBackupReads,
+      backupOnlyRowCounts,
       pitrEvaluation:
         "Turso PITR oferece recuperação sem leitura SQL em massa, mas depende do plano e janela de retenção ativos na organização; NÃO presumir habilitado sem verificação explícita. Dump lógico (exportDatabaseLogicalDump) consome SELECT * completo em todas as tabelas.",
       backupExecutedNow: false,
@@ -2373,7 +2523,9 @@ export function buildOfflineDryRunPlan(
       rowsToDelete,
       rowsToInsert,
       estimatedRowsRead,
+      estimatedRowsReadWithLogicalBackup,
       estimatedRowsWritten,
+      estimatedRowsWrittenWithIndexReserve,
       estimatedIndexWriteAmplification: indexAmp,
       estimatedFts5Reads,
       estimatedFts5Writes,
@@ -2563,7 +2715,13 @@ export async function runTableBatchesWithCheckpoint(
   options: ResilientBatchExecutorOptions,
 ): Promise<{ executedBatches: number; skippedBatches: number; retriesUsed: number; rowsWritten: number }> {
   const batchConfig = options.batchConfig ?? DEFAULT_BATCH_CONFIG;
-  const budgetLimits = options.budgetLimits ?? DEFAULT_BUDGET_LIMITS;
+  const budgetResolution = resolveOfflineBudgetLimits(options.budgetLimits);
+  if (budgetResolution.violations.length > 0) {
+    throw new Error(
+      `Budget configuration rejected by Free-tier safety caps: ${budgetResolution.violations.join(" ")}`,
+    );
+  }
+  const budgetLimits = budgetResolution.limits;
   const baseBackoffMs = options.baseBackoffMs ?? 200;
   const maxBackoffMs = options.maxBackoffMs ?? 5_000;
   const maxConsecutiveFailures = options.maxConsecutiveFailures ?? 3;
@@ -2706,6 +2864,21 @@ export async function runTableBatchesWithCheckpoint(
 // Mode 3: Strict Real-Execution Authorization Guard
 // -----------------------------------------------------------------------------
 
+function isValidApprovedOfflineBudgetLimits(
+  limits: Partial<OfflineBudgetLimits> | null | undefined,
+): limits is OfflineBudgetLimits {
+  return Boolean(
+    limits &&
+    isPositiveSafeInt(limits.maxEstimatedOps) &&
+    isPositiveSafeInt(limits.maxRowsRead) &&
+    isPositiveSafeInt(limits.maxRowsWritten) &&
+    isPositiveSafeInt(limits.maxBatches) &&
+    typeof limits.maxRetries === "number" &&
+    Number.isSafeInteger(limits.maxRetries) &&
+    limits.maxRetries >= 0
+  );
+}
+
 export function validateRealExecutionAuthorization(
   request: RealExecutionAuthorizationRequest,
 ): AuthorizationCheckResult {
@@ -2764,17 +2937,20 @@ export function validateRealExecutionAuthorization(
 
   // Approved consumption limits
   const limits = request.approvedLimits;
-  if (
-    !limits ||
-    !isPositiveSafeInt(limits.maxEstimatedOps) ||
-    !isPositiveSafeInt(limits.maxRowsRead) ||
-    !isPositiveSafeInt(limits.maxRowsWritten) ||
-    !isPositiveSafeInt(limits.maxBatches) ||
-    typeof limits.maxRetries !== "number" ||
-    !Number.isSafeInteger(limits.maxRetries) ||
-    limits.maxRetries < 0
-  ) {
+  const limitsAreValid = isValidApprovedOfflineBudgetLimits(limits);
+  if (!limitsAreValid) {
     blockers.push("Limites aprovados de consumo (ops/read/write/batches/retries) ausentes ou inválidos.");
+  } else {
+    const approvedLimitResolution = resolveOfflineBudgetLimits(limits);
+    if (approvedLimitResolution.violations.length > 0) {
+      blockers.push(
+        `Limites aprovados ultrapassam os tetos conservadores Free: ${approvedLimitResolution.violations.join(" ")}`,
+      );
+    }
+  }
+
+  if (!limitsAreValid) {
+    // The missing/invalid limits blocker above is sufficient.
   } else if (!request.plan) {
     blockers.push("Plano de dry-run (Mode 2) ausente para comparar contra os limites aprovados.");
   } else if (
@@ -2789,8 +2965,12 @@ export function validateRealExecutionAuthorization(
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {
       exceeded.push("maxEstimatedOps");
     }
-    if (request.plan.totals.estimatedRowsRead > limits.maxRowsRead) {
-      exceeded.push("maxRowsRead");
+    const rowsReadWithBackup =
+      request.plan.totals.estimatedRowsReadWithLogicalBackup ??
+      request.plan.totals.estimatedRowsRead +
+        (request.plan.totals.estimatedLogicalBackupReads ?? 0);
+    if (rowsReadWithBackup > limits.maxRowsRead) {
+      exceeded.push("maxRowsRead (including logical backup)");
     }
     if (
       request.plan.totals.estimatedRowsWritten + request.plan.totals.estimatedIndexWriteAmplification >
