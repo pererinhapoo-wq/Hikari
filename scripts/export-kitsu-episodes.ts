@@ -11,7 +11,10 @@ import {
 } from "../src/lib/kitsu-import/kitsu-client.server";
 import { mapKitsuAnimeBundle } from "../src/lib/kitsu-import/mapper";
 import type {
+  EpisodeRecord,
+  EpisodeSeasonRecord,
   KitsuAnimeAttributes,
+  KitsuEpisodeAttributes,
   KitsuResource,
 } from "../src/lib/kitsu-import/types";
 
@@ -59,6 +62,95 @@ export interface KitsuEpisodesExportManifest {
   unrecoveredFailures: number;
   warningCount: number;
   paginationComplete: true;
+}
+
+
+interface SeasonAwareEpisodeMapping {
+  seasons: EpisodeSeasonRecord[];
+  episodes: EpisodeRecord[];
+  missingAirdates: number;
+  missingSynopses: number;
+  warnings: number;
+}
+
+function mapEpisodesBySeason(
+  kitsuId: number,
+  animeId: string,
+  resources: KitsuResource<KitsuEpisodeAttributes>[],
+): SeasonAwareEpisodeMapping {
+  const seasonNumbers = new Set<number>();
+  const episodesByKey = new Map<string, EpisodeRecord>();
+  let missingAirdates = 0;
+  let missingSynopses = 0;
+  let warnings = 0;
+
+  for (const resource of resources) {
+    if (!resource || resource.type !== "episodes" || typeof resource.id !== "string" || !resource.id.trim()) {
+      throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
+    }
+    const attrs = resource.attributes ?? {};
+    const number = Number(attrs.number);
+    if (!Number.isSafeInteger(number) || number <= 0) {
+      warnings += 1;
+      continue;
+    }
+
+    const rawSeason = attrs.seasonNumber;
+    const seasonNumber = rawSeason === null || rawSeason === undefined ? 1 : Number(rawSeason);
+    if (!Number.isSafeInteger(seasonNumber) || seasonNumber <= 0) {
+      throw new Error(`Temporada inválida no episódio Kitsu ${resource.id} (anime ${kitsuId}): ${String(rawSeason)}.`);
+    }
+
+    const key = `${seasonNumber}::${number}`;
+    const rawTitle = [attrs.canonicalTitle, attrs.titles?.en_us, attrs.titles?.en_jp, attrs.titles?.ja_jp]
+      .find((value) => typeof value === "string" && value.trim());
+    const title = typeof rawTitle === "string" ? rawTitle.trim() : null;
+    const synopsisRaw = attrs.synopsis || attrs.description || "";
+    const synopsis = typeof synopsisRaw === "string"
+      ? synopsisRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/\r\n/g, "\n").trim() || null
+      : null;
+    const airdate = typeof attrs.airdate === "string" && attrs.airdate.trim() ? attrs.airdate.trim() : null;
+    if (!airdate) missingAirdates += 1;
+    if (!synopsis) missingSynopses += 1;
+
+    const record: EpisodeRecord = {
+      id: `kitsu-ep-${kitsuId}-${resource.id}`,
+      animeId,
+      seasonNumber,
+      number,
+      title,
+      duration: typeof attrs.length === "number" && Number.isFinite(attrs.length) && attrs.length > 0
+        ? `${Math.round(attrs.length)} min`
+        : null,
+      synopsis,
+      published: 1,
+      publishedAt: airdate,
+    };
+    const previous = episodesByKey.get(key);
+    if (previous && previous.id !== record.id) {
+      throw new Error(`Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${seasonNumber}, episódio ${number}.`);
+    }
+    if (!previous) {
+      episodesByKey.set(key, record);
+      seasonNumbers.add(seasonNumber);
+    }
+  }
+
+  const sortedSeasons = Array.from(seasonNumbers).sort((a, b) => a - b);
+  return {
+    seasons: sortedSeasons.map((number) => ({
+      animeId,
+      number,
+      title: `Temporada ${number}`,
+      position: number - 1,
+    })),
+    episodes: Array.from(episodesByKey.values()).sort(
+      (a, b) => a.seasonNumber - b.seasonNumber || a.number - b.number,
+    ),
+    missingAirdates,
+    missingSynopses,
+    warnings,
+  };
 }
 
 function positiveKitsuId(raw: string): number {
@@ -188,16 +280,17 @@ export async function exportKitsuEpisodes(
         const bundle = mapKitsuAnimeBundle({
           anime,
           animeIncluded: page.included,
-          episodesData: result.episodes,
+          episodesData: [],
         });
-        warningCount += bundle.warnings.length;
-        missingEpisodeAirdates += bundle.coverage.missingEpisodeAirdates;
-        missingEpisodeSynopses += bundle.coverage.missingEpisodeSynopses;
+        const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
+        warningCount += bundle.warnings.length + seasonAware.warnings;
+        missingEpisodeAirdates += seasonAware.missingAirdates;
+        missingEpisodeSynopses += seasonAware.missingSynopses;
 
-        for (const season of bundle.seasons) {
+        for (const season of seasonAware.seasons) {
           await emit("seasons", `${season.animeId}::${season.number}`, season);
         }
-        for (const episode of bundle.episodes) {
+        for (const episode of seasonAware.episodes) {
           await emit("episodes", episode.id, episode);
         }
         for (const episode of result.episodes) {
@@ -205,7 +298,7 @@ export async function exportKitsuEpisodes(
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
           }
           await emit("kitsu-episodes", `${kitsuId}::${episode.id}`, {
-            animeId: `kitsu-${kitsuId}`,
+            animeId: bundle.anime.id,
             kitsuEpisodeId: episode.id,
             resource: episode,
           });
