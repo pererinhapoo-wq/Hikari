@@ -9,7 +9,7 @@ import type {
 } from "../src/lib/kitsu-import/types";
 
 const ANIME_ID = 359;
-const EPISODE_IDS = ["9397"] as const;
+const EPISODE_IDS = ["9397", "168547"] as const;
 
 async function main(): Promise<void> {
   const client = new KitsuApiClient();
