@@ -163,7 +163,7 @@ async function main() {
   const exportComplete = failedAnime.length === 0 &&
     expectedAnimeCount !== null && processedAnimeIds.length === expectedAnimeCount;
   const manifestOut: KitsuEpisodesExportManifest = {
-    version: 1,
+    version: 2,
     source: "https://kitsu.io/api/edge",
     generatedAt: new Date().toISOString(),
     animeRecords: processedAnimeIds.length,
