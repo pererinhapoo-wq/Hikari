@@ -157,7 +157,7 @@ function mapEpisodesBySeason(
   // Resolve relativeNumber only for duplicate primary-number groups. This
   // preserves number=6 when relativeNumber=1, while fixing the known Kitsu
   // case where two resources both have number=39 but relativeNumber=38/39.
-  for (const [key, group] of primaryGroups) {
+  for (const group of primaryGroups.values()) {
     if (group.length < 2) continue;
     const relativeNumbers = group.map((candidate) => candidate.relativeNumber);
     const canResolve = relativeNumbers.every((value): value is number => value !== null) &&
