@@ -136,7 +136,10 @@ function mapEpisodesBySeason(
       ? 1
       : Number(rawSeason);
     if (!Number.isSafeInteger(seasonNumber) || seasonNumber <= 0) {
-      throw new Error(`Temporada inválida no episódio Kitsu ${resource.id} (anime ${kitsuId}): ${String(rawSeason)}.`);
+      // Keep the original resource in kitsu-episodes.jsonl; omit only the
+      // normalized row because the Hikari season schema requires a positive integer.
+      warnings += 1;
+      continue;
     }
 
     const rawTitle = [attrs.canonicalTitle, attrs.titles?.en_us, attrs.titles?.en_jp, attrs.titles?.ja_jp]
@@ -189,12 +192,10 @@ function mapEpisodesBySeason(
         !relativeNumbers.includes(candidate.number),
       );
     if (!canResolve) {
-      const [first, second] = group;
-      throw new Error(
-        `Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${group[0]!.seasonNumber}, episódio ${group[0]!.number}: ` +
-        `[id=${first!.resource.id}, título=${JSON.stringify(first!.title)}, data=${first!.airdate ?? "null"}] ` +
-        `vs [id=${second!.resource.id}, título=${JSON.stringify(second!.title)}, data=${second!.airdate ?? "null"}].`,
-      );
+      // Preserve every conflicting record with its original primary number.
+      // The raw Kitsu resources remain available for later manual review.
+      warnings += group.length;
+      continue;
     }
     group.forEach((candidate) => {
       candidate.number = candidate.relativeNumber!;
@@ -203,7 +204,7 @@ function mapEpisodesBySeason(
 
   const episodesByKey = new Map<string, EpisodeRecord>();
   for (const candidate of candidates) {
-    const key = `${candidate.seasonNumber}::${candidate.number}`;
+    const key = candidate.resource.id;
     const record: EpisodeRecord = {
       id: `kitsu-ep-${kitsuId}-${candidate.resource.id}`,
       animeId,
@@ -215,18 +216,10 @@ function mapEpisodesBySeason(
       published: 1,
       publishedAt: candidate.airdate,
     };
-    const previous = episodesByKey.get(key);
-    if (previous && previous.id !== record.id) {
-      throw new Error(
-        `Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${candidate.seasonNumber}, episódio ${candidate.number}: ` +
-        `[id=${previous.id.replace(`kitsu-ep-${kitsuId}-`, "")}, título=${JSON.stringify(previous.title)}, data=${previous.publishedAt ?? "null"}] ` +
-        `vs [id=${candidate.resource.id}, título=${JSON.stringify(candidate.title)}, data=${candidate.airdate ?? "null"}].`,
-      );
-    }
-    if (!previous) {
+    if (!episodesByKey.has(key)) {
       episodesByKey.set(key, record);
-      seasonNumbers.add(candidate.seasonNumber);
     }
+    seasonNumbers.add(candidate.seasonNumber);
   }
 
   const sortedSeasons = Array.from(seasonNumbers).sort((a, b) => a - b);
