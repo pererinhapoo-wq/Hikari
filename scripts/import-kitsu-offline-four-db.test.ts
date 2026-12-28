@@ -13,6 +13,7 @@ import {
   FOUR_DB_CONFIRMATION_TOKEN,
   OfflineExecutionBlockedError,
   CircuitBreakerOpenError,
+  DEFAULT_BUDGET_LIMITS,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
@@ -737,6 +738,13 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
         catalog_anime: 10,
         catalog_episode: 50,
         episode_sources: 5,
+        "hikari-catalog-principal._turso_migrations": 0,
+        "hikari-catalog-principal.turso_sync_state": 0,
+        "hikari-catalog-principal.catalog_anime_fts": 0,
+        "hikari-entities._turso_migrations": 0,
+        "hikari-episodes._turso_migrations": 0,
+        "hikari-episodes.turso_sync_state": 0,
+        "hikari-public-read._turso_migrations": 0,
       },
     });
 
@@ -758,6 +766,20 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
     assert.equal(plan.backupAudit.backupExecutedNow, false);
     assert.equal(plan.backupAudit.estimatedLogicalBackupReads, 65);
+    assert.equal(
+      plan.totals.estimatedRowsReadWithLogicalBackup,
+      plan.totals.estimatedRowsRead + plan.totals.estimatedLogicalBackupReads,
+    );
+    assert.equal(
+      Object.values(plan.databaseEstimates).reduce(
+        (sum, estimate) => sum + estimate.estimatedTotalOpsWithLogicalBackup,
+        0,
+      ),
+      plan.totals.estimatedTotalOpsWithLogicalBackup,
+    );
+    assert.equal(plan.databaseEstimates["hikari-catalog-principal"].rowsToInsert, 2 + 3 + 2);
+    assert.equal(DEFAULT_BUDGET_LIMITS.maxRowsWritten, 7_000_000);
+    assert.equal(DEFAULT_BUDGET_LIMITS.maxRowsRead, 50_000_000);
     assert.deepEqual(FK_SAFE_INSERT_ORDER["hikari-entities"].slice(0, 4), [
       "catalog_character",
       "catalog_studio",
@@ -772,6 +794,24 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     });
     assert.equal(tightPlan.budgetExceeded, true);
     assert.equal(tightPlan.ok, false);
+
+    // Custom CLI limits cannot raise the shared Free-tier safety ceiling.
+    const overFreeTierPlan = buildOfflineDryRunPlan(prep, {
+      assumedExistingRowsPerTable: {
+        ...knownZeroCounts,
+        "hikari-catalog-principal._turso_migrations": 0,
+        "hikari-catalog-principal.turso_sync_state": 0,
+        "hikari-catalog-principal.catalog_anime_fts": 0,
+        "hikari-entities._turso_migrations": 0,
+        "hikari-episodes._turso_migrations": 0,
+        "hikari-episodes.turso_sync_state": 0,
+        "hikari-public-read._turso_migrations": 0,
+      },
+      budgetLimits: { maxRowsWritten: 10_000_000 },
+    });
+    assert.equal(overFreeTierPlan.budgetLimits.maxRowsWritten, 7_000_000);
+    assert.equal(overFreeTierPlan.budgetExceeded, true);
+    assert.ok(overFreeTierPlan.risksAndBlockers.some((item) => item.includes("teto Free conservador")));
 
     // Index summary matches exact audited values
     const idxSummary = getExpectedIndexSummary();
@@ -1029,6 +1069,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   assert.equal(res.allowed, false);
   assert.equal(res.auditLockActive, true);
   assert.ok(res.blockers.some((b) => b.includes("REAL_EXECUTION_LOCKED_PENDING_AUDIT")));
+  assert.ok(res.blockers.some((b) => b.includes("tetos conservadores Free")));
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
 
