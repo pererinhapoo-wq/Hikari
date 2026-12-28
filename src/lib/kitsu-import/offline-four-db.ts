@@ -457,6 +457,8 @@ export interface OfflineDryRunPlan {
     triggersPreserved: readonly TursoSearchTriggerName[];
     estimatedSinglePassReads: number;
     estimatedSinglePassWrites: number;
+    existingFtsRowsDeleted: number;
+    estimatedVerificationReads: number;
     naiveTriggerReadsAvoided: number;
     naiveTriggerWritesAvoided: number;
   };
@@ -2312,8 +2314,8 @@ export function buildOfflineDryRunPlan(
   });
 
   // FTS5 single-pass rebuild vs naive trigger-by-trigger
-  const estimatedFts5Reads = prep.counts.catalog.animes + prep.counts.catalog.aliases;
-  const estimatedFts5Writes = prep.counts.catalog.animes; // 1 row per anime inserted once
+  const estimatedFts5SourceReads = prep.counts.catalog.animes + prep.counts.catalog.aliases;
+  const estimatedFts5SourceWrites = prep.counts.catalog.animes; // 1 row per anime inserted once
   // Naive triggers: anime insert triggers (22,669 reads/writes) + alias insert triggers (each deletes + scans all aliases + inserts FTS5)
   const naiveTriggerReadsAvoided =
     prep.counts.catalog.animes + prep.counts.catalog.aliases * 3;
@@ -2343,6 +2345,15 @@ export function buildOfflineDryRunPlan(
         (backupOnlyRowCounts[`${requirement.db}.${requirement.table}`] ?? 0),
     );
   }
+
+  const existingFtsRows =
+    backupOnlyRowCounts["hikari-catalog-principal.catalog_anime_fts"] ?? 0;
+  // The remote rebuild deletes the old virtual-table documents, inserts the new
+  // documents, runs one FTS integrity check, then counts both FTS and anime rows.
+  const estimatedFts5VerificationReads = prep.counts.catalog.animes * 3;
+  const estimatedFts5Reads =
+    estimatedFts5SourceReads + existingFtsRows + estimatedFts5VerificationReads;
+  const estimatedFts5Writes = estimatedFts5SourceWrites + existingFtsRows;
 
   const estimatedLogicalBackupReads =
     rowsToDelete +
@@ -2495,6 +2506,8 @@ export function buildOfflineDryRunPlan(
       triggersPreserved: TURSO_EXPECTED_SEARCH_TRIGGERS,
       estimatedSinglePassReads: estimatedFts5Reads,
       estimatedSinglePassWrites: estimatedFts5Writes,
+      existingFtsRowsDeleted: existingFtsRows,
+      estimatedVerificationReads: estimatedFts5VerificationReads,
       naiveTriggerReadsAvoided,
       naiveTriggerWritesAvoided,
     },
