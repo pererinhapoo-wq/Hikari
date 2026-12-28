@@ -1180,16 +1180,23 @@ export async function prepareOfflineFourDbImport(
     if (!isPositiveSafeInt(manifestAnimeRecords)) {
       throw new Error(`Contagem animeRecords inválida no manifest de episódios: ${String(episodesManifest.animeRecords)}`);
     }
-    if (!isPositiveSafeInt(manifestExpectedAnimeCount) || manifestExpectedAnimeCount !== manifestAnimeRecords) {
+    if (
+      episodesManifest.expectedAnimeCount != null &&
+      (!isPositiveSafeInt(manifestExpectedAnimeCount) || manifestExpectedAnimeCount !== manifestAnimeRecords)
+    ) {
       throw new Error(
         `Contagem esperada de animes incompatível no manifest de episódios: animeRecords=${manifestAnimeRecords}, expectedAnimeCount=${String(episodesManifest.expectedAnimeCount)}.`,
       );
     }
+    if (episodesManifestVersion === 1 && episodesManifest.expectedAnimeCount == null) {
+      throw new Error("Manifest de episódios v1 não informa expectedAnimeCount.");
+    }
     if (!isPositiveSafeInt(manifestAnimePagesFetched) || !isPositiveSafeInt(manifestPagesFetched) || manifestPagesFetched < manifestAnimePagesFetched) {
       throw new Error("Manifest de episódios possui contagens de paginação inválidas.");
     }
-    if (Number(episodesManifest.unrecoveredFailures ?? 0) > 0) {
-      throw new Error(`Artefato de episódios possui falhas não recuperadas: ${String(episodesManifest.unrecoveredFailures)}`);
+    const unrecoveredFailures = Number(episodesManifest.unrecoveredFailures ?? 0);
+    if (!Number.isSafeInteger(unrecoveredFailures) || unrecoveredFailures < 0 || unrecoveredFailures > 0) {
+      throw new Error(`Artefato de episódios possui contagem inválida ou falhas não recuperadas: ${String(episodesManifest.unrecoveredFailures)}`);
     }
     if (episodesManifestVersion === 2) {
       if (episodesManifest.exportComplete !== true) {
