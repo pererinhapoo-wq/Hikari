@@ -1,0 +1,83 @@
+name: Kitsu Offline Episode Conflict Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_anime:
+        description: "Optional safety limit for anime count (0 = all; non-zero runs are explicitly partial)"
+        required: true
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kitsu-offline-episode-conflict-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit all Kitsu episode-number collisions (offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate audit limit
+        env:
+          MAX_ANIME: ${{ inputs.max_anime }}
+        run: |
+          node -e 'const n = Number(process.env.MAX_ANIME); if (!Number.isSafeInteger(n) || n < 0 || n > 22670) process.exit(1);'
+
+      - name: Test batch conflict analyzer
+        run: npm run test:kitsu:episode-audit
+
+      - name: Audit Kitsu episodes (offline; no database access)
+        env:
+          KITSU_AUDIT_MAX_ANIME: ${{ inputs.max_anime }}
+        run: npm run audit:kitsu:episode-conflicts
+
+      - name: Verify audit report
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFile } from 'node:fs/promises';
+          const dir = 'artifacts/kitsu-episode-conflict-audit';
+          const manifest = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8'));
+          const findings = (await readFile(`${dir}/findings.jsonl`, 'utf8')).split('\n').filter(Boolean);
+          const failures = (await readFile(`${dir}/anime-failures.jsonl`, 'utf8')).split('\n').filter(Boolean);
+          if (findings.length !== manifest.findings) throw new Error('Contagem de ocorrências divergente.');
+          if (failures.length !== manifest.failedAnime) throw new Error('Contagem de falhas divergente.');
+          for (const line of [...findings, ...failures]) JSON.parse(line);
+          console.log(JSON.stringify({
+            auditComplete: manifest.auditComplete,
+            animeListed: manifest.animeListed,
+            animeProcessed: manifest.animeProcessed,
+            findings: manifest.findings,
+            relativeNumberResolvable: manifest.relativeNumberResolvable,
+            requiresReview: manifest.requiresReview,
+            invalidData: manifest.invalidData,
+            failedAnime: manifest.failedAnime,
+            databaseAccess: manifest.databaseAccess,
+            dataModified: manifest.dataModified
+          }, null, 2));
+          NODE
+
+      - name: Upload batch audit report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kitsu-episode-conflict-audit-${{ github.run_id }}
+          path: artifacts/kitsu-episode-conflict-audit/
+          if-no-files-found: error
+          retention-days: 14
