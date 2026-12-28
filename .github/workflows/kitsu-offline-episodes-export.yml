@@ -49,6 +49,9 @@ jobs:
       - name: Test offline episodes exporter
         run: npm run test:kitsu:episodes
 
+      - name: Typecheck export and resume scripts
+        run: npm run typecheck:kitsu:episodes
+
       - name: Download previous partial export for resume
         if: ${{ inputs.resume_run_id != '' }}
         uses: actions/download-artifact@v4
