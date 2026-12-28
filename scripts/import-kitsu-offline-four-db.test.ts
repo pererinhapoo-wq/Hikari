@@ -747,7 +747,7 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.equal(plan.totals.rowsToDelete, 65);
     assert.equal(plan.missingExistingRowCountTables.length, 0);
     assert.equal(plan.ok, true);
-    assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 1 + 1 + 2 + 1 + 1 + 2 + 2 + 1 + 2 + 3 + 2 + 2 + 3);
+    assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 3 + 2 + 3 + 2 + 2 + 3);
     assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
     assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
     assert.equal(plan.backupAudit.backupExecutedNow, false);
