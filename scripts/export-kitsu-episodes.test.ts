@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  exportKitsuEpisodes,
+  type KitsuEpisodesAnimePage,
+  type KitsuEpisodesClient,
+} from "./export-kitsu-episodes";
+import type { KitsuResource } from "../src/lib/kitsu-import/types";
+
+function anime(id: string): KitsuResource {
+  return {
+    id,
+    type: "anime",
+    attributes: { canonicalTitle: `Anime ${id}` },
+    relationships: {},
+  };
+}
+
+function listing(items: KitsuResource[], totalCount = items.length): KitsuEpisodesAnimePage {
+  return {
+    items: items as KitsuEpisodesAnimePage["items"],
+    included: [],
+    nextUrl: null,
+    totalCount,
+    incompleteResponse: false,
+  };
+}
+
+const episode = (id: string, number: number): KitsuResource => ({
+  id,
+  type: "episodes",
+  attributes: {
+    number,
+    seasonNumber: 1,
+    canonicalTitle: `Episode ${number}`,
+    length: 24,
+    airdate: "2024-01-01",
+  },
+});
+
+function fakeClient(
+  page: KitsuEpisodesAnimePage,
+  options: { incomplete?: boolean; episodes?: KitsuResource[] } = {},
+): KitsuEpisodesClient {
+  return {
+    async fetchAnimePage() { return page; },
+    async fetchAnimeEpisodes() {
+      const incomplete = options.incomplete ?? false;
+      return {
+        episodes: (options.episodes ?? [episode("ep-1", 1)]) as KitsuResource[],
+        pagesFetched: 1,
+        truncated: incomplete,
+        incompleteResponse: incomplete,
+        maxPagesReachedWithoutEndConfirmation: false,
+        recoveredFailures: 0,
+        nextUrl: null,
+      };
+    },
+    getStats() {
+      return { pagesFetched: 2, recoveredFailures: 0, unrecoveredFailures: 0 };
+    },
+  };
+}
+
+test("exporta temporadas, episódios normalizados e recursos Kitsu brutos em JSONL", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1")])),
+      outputDir: dir,
+      now: () => new Date("2026-01-01T00:00:00.000Z"),
+    });
+    assert.equal(manifest.animeRecords, 1);
+    assert.equal(manifest.paginationComplete, true);
+    assert.equal(manifest.records.seasons, 1);
+    assert.equal(manifest.records.episodes, 1);
+    assert.equal(manifest.records["kitsu-episodes"], 1);
+
+    const seasons = (await readFile(join(dir, "seasons.jsonl"), "utf8")).trim().split("\n");
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\n");
+    const rawEpisodes = (await readFile(join(dir, "kitsu-episodes.jsonl"), "utf8")).trim().split("\n");
+    assert.equal(JSON.parse(seasons[0]!).number, 1);
+    assert.equal(JSON.parse(episodes[0]!).id, "kitsu-ep-1-1");
+    assert.equal(JSON.parse(rawEpisodes[0]!).kitsuEpisodeId, "ep-1");
+    assert.equal((await readdir(dir)).length, 4);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bloqueia paginação de episódios incompleta e limpa arquivos temporários", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-incomplete-"));
+  try {
+    await assert.rejects(
+      exportKitsuEpisodes({
+        client: fakeClient(listing([anime("1")]), { incomplete: true }),
+        outputDir: dir,
+      }),
+      /Coleta incompleta de episódios para anime Kitsu 1/,
+    );
+    await assert.rejects(readFile(join(dir, "manifest.json")));
+    assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bloqueia divergência entre meta.count e animes processados", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-count-"));
+  try {
+    await assert.rejects(
+      exportKitsuEpisodes({
+        client: fakeClient(listing([anime("1")], 2)),
+        outputDir: dir,
+      }),
+      /Coleta incompleta: Kitsu informou 2 animes/,
+    );
+    await assert.rejects(readFile(join(dir, "manifest.json")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("deduplica recursos repetidos e bloqueia duplicatas conflitantes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-duplicates-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1")]), {
+        episodes: [episode("ep-1", 1), episode("ep-1", 1)],
+      }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.duplicateRecords["kitsu-episodes"], 1);
+    assert.equal(manifest.records["kitsu-episodes"], 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
