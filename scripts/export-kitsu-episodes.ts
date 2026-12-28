@@ -46,7 +46,7 @@ export interface KitsuEpisodesExportOptions {
 }
 
 export interface KitsuEpisodesExportManifest {
-  version: 1;
+  version: 2;
   source: "https://kitsu.io/api/edge";
   generatedAt: string;
   animeRecords: number;
@@ -527,7 +527,7 @@ export async function exportKitsuEpisodes(
       };
     }
     const manifest: KitsuEpisodesExportManifest = {
-      version: 1,
+      version: 2,
       source: "https://kitsu.io/api/edge",
       generatedAt: now().toISOString(),
       animeRecords,
