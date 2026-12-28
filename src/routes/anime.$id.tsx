@@ -291,7 +291,7 @@ const clientEpisodesInFlight = new Set<string>();
 const clientPicturesCache = new Map<number, string[]>();
 const clientPicturesInFlight = new Set<number>();
 const clientTaizenArtworkCache = new Map<number, string[]>();
-const clientTaizenArtworkInFlight = new Set<number>();
+const clientTaizenArtworkInFlight = new Map<number, Promise<string[]>>();
 const clientSeasonNavCache = new Map<
   string,
   Array<{ id: string; label?: string; title?: string }>
@@ -4304,7 +4304,6 @@ function AnimePageContent({
       >
         <ArtesPromocionaisSection
           key={`taizen-artworks-${anime.id}`}
-          animeId={anime.id}
           kitsuId={anime.kitsuId ?? anime.sourceExternalIds?.kitsuId}
           title={title}
           coverUrl={anime.cover}
@@ -4312,7 +4311,7 @@ function AnimePageContent({
         />
       </SectionReveal>
 
-      {/* 5. RELACIONADOS (SEM BOTÃO DE SALVAR) */}
+      {/* 6. RELACIONADOS (SEM BOTÃO DE SALVAR) */}
       {Array.isArray(anime.recommendations) && anime.recommendations.length > 0 && (
         <SectionReveal
           lazy={false}
@@ -5889,13 +5888,11 @@ const ImagensSection = memo(function ImagensSection({
 
 
 const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
-  animeId,
   kitsuId,
   title,
   coverUrl,
   bannerUrl,
 }: {
-  animeId: string;
   kitsuId?: number | null;
   title: string;
   coverUrl?: string;
@@ -5916,21 +5913,25 @@ const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
       setArtworks(cached);
       return;
     }
-    if (clientTaizenArtworkInFlight.has(kitsuId)) return;
-
-    clientTaizenArtworkInFlight.add(kitsuId);
     let isMounted = true;
+    let request = clientTaizenArtworkInFlight.get(kitsuId);
+    if (!request) {
+      request = fetchAnimePromotionalArtworks({ data: { kitsuId } });
+      clientTaizenArtworkInFlight.set(kitsuId, request);
+      void request.finally(() => {
+        if (clientTaizenArtworkInFlight.get(kitsuId) === request) {
+          clientTaizenArtworkInFlight.delete(kitsuId);
+        }
+      });
+    }
 
-    fetchAnimePromotionalArtworks({ data: { kitsuId } })
+    request
       .then((urls) => {
         setCappedClientMap(clientTaizenArtworkCache, kitsuId, urls);
         if (isMounted) setArtworks(urls);
       })
       .catch(() => {
         if (isMounted) setArtworks([]);
-      })
-      .finally(() => {
-        clientTaizenArtworkInFlight.delete(kitsuId);
       });
 
     return () => {
