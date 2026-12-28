@@ -2922,17 +2922,29 @@ export function validateRealExecutionAuthorization(
 
   // Approved consumption limits
   const limits = request.approvedLimits;
-  if (
-    !limits ||
-    !isPositiveSafeInt(limits.maxEstimatedOps) ||
-    !isPositiveSafeInt(limits.maxRowsRead) ||
-    !isPositiveSafeInt(limits.maxRowsWritten) ||
-    !isPositiveSafeInt(limits.maxBatches) ||
-    typeof limits.maxRetries !== "number" ||
-    !Number.isSafeInteger(limits.maxRetries) ||
-    limits.maxRetries < 0
-  ) {
+  const limitsAreValid = Boolean(
+    limits &&
+    isPositiveSafeInt(limits.maxEstimatedOps) &&
+    isPositiveSafeInt(limits.maxRowsRead) &&
+    isPositiveSafeInt(limits.maxRowsWritten) &&
+    isPositiveSafeInt(limits.maxBatches) &&
+    typeof limits.maxRetries === "number" &&
+    Number.isSafeInteger(limits.maxRetries) &&
+    limits.maxRetries >= 0
+  );
+  if (!limitsAreValid) {
     blockers.push("Limites aprovados de consumo (ops/read/write/batches/retries) ausentes ou inválidos.");
+  } else {
+    const approvedLimitResolution = resolveOfflineBudgetLimits(limits);
+    if (approvedLimitResolution.violations.length > 0) {
+      blockers.push(
+        `Limites aprovados ultrapassam os tetos conservadores Free: ${approvedLimitResolution.violations.join(" ")}`,
+      );
+    }
+  }
+
+  if (!limitsAreValid) {
+    // The missing/invalid limits blocker above is sufficient.
   } else if (!request.plan) {
     blockers.push("Plano de dry-run (Mode 2) ausente para comparar contra os limites aprovados.");
   } else if (
@@ -2944,12 +2956,6 @@ export function validateRealExecutionAuthorization(
     blockers.push("Plano dry-run não aprovado: há contagens existentes ausentes/inválidas ou outros bloqueios de planejamento.");
   } else {
     const exceeded: string[] = [];
-    const approvedLimitResolution = resolveOfflineBudgetLimits(limits);
-    if (approvedLimitResolution.violations.length > 0) {
-      blockers.push(
-        `Limites aprovados ultrapassam os tetos conservadores Free: ${approvedLimitResolution.violations.join(" ")}`,
-      );
-    }
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {
       exceeded.push("maxEstimatedOps");
     }
