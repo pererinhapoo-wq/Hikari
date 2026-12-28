@@ -97,6 +97,7 @@ async function main() {
     : null;
   const checkpoint = checkpointExists
     ? JSON.parse(await readFile(checkpointPath, "utf8")) as {
+        generatedAt: string;
         allAnimeIds: string[];
         processedAnimeIds: string[];
         failedAnime: ResumeState["failedAnime"];
