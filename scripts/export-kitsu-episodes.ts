@@ -469,21 +469,30 @@ export async function exportKitsuEpisodes(
           animeIncluded: included,
           episodesData: [],
         });
-        const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
-        warningCount += bundle.warnings.length + seasonAware.warnings;
-        missingEpisodeAirdates += seasonAware.missingAirdates;
-        missingEpisodeSynopses += seasonAware.missingSynopses;
 
+        // Preserve raw Kitsu resources before normalization can reject an anomaly.
+        const rawFingerprints = new Map<string, string>();
         for (const episode of result.episodes) {
           if (!episode || episode.type !== "episodes" || typeof episode.id !== "string") {
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
           }
-          await emit("kitsu-episodes", `${kitsuId}::${episode.id}`, {
+          const fingerprint = stableJson(episode);
+          const previousFingerprint = rawFingerprints.get(episode.id);
+          const rawKey = previousFingerprint && previousFingerprint !== fingerprint
+            ? `${kitsuId}::${episode.id}::conflict-${createHash("sha256").update(fingerprint).digest("hex").slice(0, 12)}`
+            : `${kitsuId}::${episode.id}`;
+          await emit("kitsu-episodes", rawKey, {
             animeId: bundle.anime.id,
             kitsuEpisodeId: episode.id,
             resource: episode,
           });
+          rawFingerprints.set(episode.id, fingerprint);
         }
+
+        const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
+        warningCount += bundle.warnings.length + seasonAware.warnings;
+        missingEpisodeAirdates += seasonAware.missingAirdates;
+        missingEpisodeSynopses += seasonAware.missingSynopses;
         for (const season of seasonAware.seasons) {
           await emit("seasons", `${season.animeId}::${season.number}`, season);
         }
