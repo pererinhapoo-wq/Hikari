@@ -229,7 +229,7 @@ export async function exportKitsuEpisodes(
   let closed = false;
 
   const emit = async (file: FileName, key: string, record: object) => {
-    if (!key || key.includes("undefined") || key.includes("null")) {
+    if (!key.trim() || key === "undefined" || key === "null") {
       throw new Error(`Chave inválida em ${file}.`);
     }
     const serialized = stableJson(record);
