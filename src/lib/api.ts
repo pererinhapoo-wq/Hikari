@@ -3169,10 +3169,9 @@ type TaizenArtworkResponse = {
     animePage?: {
       items?: Array<{
         externalIds?: { kitsu?: number | null } | null;
-        artwork?: Array<{
-          type?: string | null;
-          url?: string | null;
-        }> | null;
+        showBackground?: Array<{ url?: string | null }> | null;
+        show4kBackground?: Array<{ url?: string | null }> | null;
+        tvPoster?: Array<{ url?: string | null }> | null;
       }> | null;
     } | null;
   } | null;
@@ -3180,9 +3179,10 @@ type TaizenArtworkResponse = {
 };
 
 /**
- * Busca key arts promocionais do Taizen pelo Kitsu ID.
- * Inclui as versões HD e 4K do background, sem posters, logos ou artes
- * de personagens. Não persiste imagens: são usadas apenas na galeria.
+ * Busca artes promocionais do Taizen pelo Kitsu ID.
+ * Consulta cada tipo separadamente para que logos e cleararts excluídos
+ * não consumam o limite global de 100 imagens da consulta.
+ * Não persiste imagens: são usadas apenas na galeria.
  */
 export const fetchAnimePromotionalArtworks = createServerFn({
   method: "GET",
@@ -3197,10 +3197,9 @@ export const fetchAnimePromotionalArtworks = createServerFn({
       animePage(filter: { kitsuId: ${data.kitsuId} }, perPage: 10) {
         items {
           externalIds { kitsu }
-          artwork(limit: 100) {
-            type
-            url
-          }
+          showBackground: artwork(type: SHOWBACKGROUND, limit: 100) { url }
+          show4kBackground: artwork(type: SHOW4KBACKGROUND, limit: 100) { url }
+          tvPoster: artwork(type: TVPOSTER, limit: 100) { url }
         }
       }
     }`;
@@ -3219,19 +3218,17 @@ export const fetchAnimePromotionalArtworks = createServerFn({
 
       const items = payload.data?.animePage?.items ?? [];
       const urls = new Set<string>();
-      const promotionalTypes = new Set(["SHOWBACKGROUND", "SHOW4KBACKGROUND", "TVPOSTER"]);
 
       for (const item of items) {
         if (item.externalIds?.kitsu !== data.kitsuId) continue;
-        for (const artwork of item.artwork ?? []) {
+        const artworks = [
+          ...(item.showBackground ?? []),
+          ...(item.show4kBackground ?? []),
+          ...(item.tvPoster ?? []),
+        ];
+        for (const artwork of artworks) {
           const imageUrl = artwork.url?.trim();
-          if (
-            artwork.type &&
-            promotionalTypes.has(artwork.type) &&
-            imageUrl?.startsWith("https://")
-          ) {
-            urls.add(imageUrl);
-          }
+          if (imageUrl?.startsWith("https://")) urls.add(imageUrl);
         }
       }
       return Array.from(urls);
