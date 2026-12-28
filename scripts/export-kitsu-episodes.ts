@@ -471,23 +471,27 @@ export async function exportKitsuEpisodes(
         });
 
         // Preserve raw Kitsu resources before normalization can reject an anomaly.
-        const rawFingerprints = new Map<string, string>();
+        const rawFingerprints = new Map<string, Map<string, string>>();
         for (const episode of result.episodes) {
           if (!episode || episode.type !== "episodes" || typeof episode.id !== "string") {
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
           }
           const fingerprint = stableJson(episode);
-          const previousFingerprint = rawFingerprints.get(episode.id);
-          const rawKey = previousFingerprint && previousFingerprint !== fingerprint
-            ? `${kitsuId}::${episode.id}::conflict-${createHash("sha256").update(fingerprint).digest("hex").slice(0, 12)}`
-            : `${kitsuId}::${episode.id}`;
+          const variants = rawFingerprints.get(episode.id) ?? new Map<string, string>();
+          let rawKey = variants.get(fingerprint);
+          if (!rawKey) {
+            rawKey = variants.size === 0
+              ? `${kitsuId}::${episode.id}`
+              : `${kitsuId}::${episode.id}::conflict-${createHash("sha256").update(fingerprint).digest("hex").slice(0, 12)}`;
+            variants.set(fingerprint, rawKey);
+            rawFingerprints.set(episode.id, variants);
+          }
           await emit("kitsu-episodes", rawKey, {
             animeId: bundle.anime.id,
             kitsuEpisodeId: episode.id,
             recordKey: rawKey,
             resource: episode,
           });
-          rawFingerprints.set(episode.id, fingerprint);
         }
 
         const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
