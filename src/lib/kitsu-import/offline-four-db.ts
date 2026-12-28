@@ -1776,25 +1776,20 @@ export async function prepareOfflineFourDbImport(
       episodesFilesReport[fileName] = { file: safeFile, sha256: verified.sha256, records: verified.lineCount };
     }
 
-    // Quarantine episode/season rows that cannot satisfy normalized foreign-key references.
-    // The original source rows remain intact in kitsu-episodes.jsonl (audit-only).
-    for (const [key, season] of Array.from(seasonsByKey.entries())) {
+    // Cross-database anime references are diagnostic only: episodes and seasons
+    // belong to the dedicated episodes database and must not be discarded because
+    // the catalog export snapshot lacks the corresponding anime row.
+    for (const season of seasonsByKey.values()) {
       if (!animesById.has(season.animeId)) {
-        warnings.push(`Temporada mantida no JSONL bruto e excluída da projeção normalizada: anime ausente no catálogo (${season.animeId}, S${season.number}).`);
-        quarantinedSeasonRecords.push({ animeId: season.animeId, number: season.number, reason: "missing-catalog-anime" });
-        seasonsByKey.delete(key);
+        warnings.push(`Temporada preservada em hikari-episodes apesar de anime ausente no snapshot do catálogo: ${season.animeId}, S${season.number}.`);
       }
     }
-    for (const [id, ep] of Array.from(episodesById.entries())) {
-      let reason: string | null = null;
-      if (!animesById.has(ep.animeId)) reason = "missing-catalog-anime";
-      else if (!seasonsByKey.has(`${ep.animeId}::${ep.seasonNumber}`)) reason = "missing-season";
-      if (reason) {
-        warnings.push(`Episódio mantido no JSONL bruto e excluído da projeção normalizada: ${id} (${reason}).`);
-        quarantinedEpisodeRecords.push({
-          id: ep.id, animeId: ep.animeId, seasonNumber: ep.seasonNumber, number: ep.number, reason,
-        });
-        episodesById.delete(id);
+    for (const ep of episodesById.values()) {
+      if (!animesById.has(ep.animeId)) {
+        warnings.push(`Episódio preservado em hikari-episodes apesar de anime ausente no snapshot do catálogo: ${ep.id} (${ep.animeId}).`);
+      }
+      if (!seasonsByKey.has(`${ep.animeId}::${ep.seasonNumber}`)) {
+        warnings.push(`Episódio preservado apesar de temporada ausente no snapshot: ${ep.id} (${ep.animeId}, S${ep.seasonNumber}).`);
       }
     }
 
