@@ -920,6 +920,39 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     assert.equal(cpAmbiguous.failedBatches[0]?.classification, "ambiguous");
     assert.equal(cpAmbiguous.state, "paused_error");
 
+    // Consecutive permanent failures survive process restarts and open the circuit breaker.
+    const cpConsecutive = createCheckpoint(fingerprint, "run-consecutive");
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await assert.rejects(
+        () => runTableBatchesWithCheckpoint({
+          db: "hikari-catalog-principal",
+          table: "catalog_anime",
+          statements: stmts.slice(0, 1),
+          checkpoint: cpConsecutive,
+          checkpointPath: join(root, "cp-consecutive.json"),
+          budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+          executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
+        }),
+        /repeated permanent failure/,
+      );
+      assert.equal(cpConsecutive.consecutiveFailures, attempt);
+      assert.equal(cpConsecutive.state, "paused_error");
+    }
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts.slice(0, 1),
+        checkpoint: cpConsecutive,
+        checkpointPath: join(root, "cp-consecutive.json"),
+        budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+        executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
+      }),
+      CircuitBreakerOpenError,
+    );
+    assert.equal(cpConsecutive.consecutiveFailures, 3);
+    assert.equal(cpConsecutive.state, "circuit_open");
+
     // Circuit breaker trips when maxBatches budget would be exceeded
     const cp2 = createCheckpoint(fingerprint, "run-2");
     await assert.rejects(
