@@ -67,6 +67,7 @@ function createSyntheticArtifacts(options?: {
   mutateCatalogSha?: (sha: string) => string;
   mutateEntities?: Partial<Record<string, object[]>>;
   mutateEpisodes?: { seasons?: object[]; episodes?: object[]; rawKitsuEpisodes?: object[] };
+  episodesManifestVersion?: 1 | 2;
   skipZip?: boolean;
 }): SyntheticArtifacts {
   const root = mkdtempSync(join(tmpdir(), "hikari-offline-test-"));
@@ -306,8 +307,9 @@ function createSyntheticArtifacts(options?: {
   const seasonsRaw = toJsonl(seasons);
   const episodesRaw = toJsonl(episodes);
   const rawKitsuRaw = toJsonl(rawKitsuEpisodes);
+  const episodesManifestVersion = options?.episodesManifestVersion ?? 2;
   const episodesManifest = {
-    version: 2,
+    version: episodesManifestVersion,
     source: "https://kitsu.io/api/edge",
     generatedAt: "2026-12-28T00:00:00.000Z",
     animeRecords: catalogLines.length,
@@ -329,9 +331,9 @@ function createSyntheticArtifacts(options?: {
     unrecoveredFailures: 0,
     warningCount: 0,
     paginationComplete: true,
-    exportComplete: true,
-    processedAnimeIds: ["1", "2"],
-    failedAnime: [],
+    ...(episodesManifestVersion === 2
+      ? { exportComplete: true, processedAnimeIds: ["1", "2"], failedAnime: [] }
+      : {}),
   };
 
   const catalogZip = join(root, "catalog.zip");
@@ -516,7 +518,27 @@ test("1. Full offline preparation preserves distinct studio/company names, Publi
   }
 });
 
-test("2. ZIP integrity rejects corrupted CRC-32 and path traversal entries", () => {
+test("2. Accepts complete legacy v1 episode manifests without inventing v2-only fields", async () => {
+  const fx = createSyntheticArtifacts({ episodesManifestVersion: 1 });
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      workDir: join(fx.root, "legacy-v1-work"),
+      keepStagingDbs: false,
+      strictExpectedCounts: false,
+    });
+    assert.equal(report.ok, true, `Erros inesperados: ${report.integrityErrors.join("; ")}`);
+    assert.equal(report.artifacts.episodes.manifestVersion, 1);
+    assert.equal(report.counts.episodes.episodes, 3);
+    assert.equal(report.zeroTursoAccessConfirmed, true);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("3. ZIP integrity rejects corrupted CRC-32 and path traversal entries", () => {
   const root = mkdtempSync(join(tmpdir(), "hikari-zip-test-"));
   try {
     // Corrupted CRC-32
