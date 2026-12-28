@@ -8,13 +8,15 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "eslint .",
-    "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/kitsu-four-db.test.ts src/lib/kitsu-final-audit-blockers.test.ts src/lib/kitsu-full-replacement.test.ts src/lib/kitsu-catalog-primary-import.test.ts src/lib/turso-catalog-primary.test.ts scripts/export-kitsu-catalog.test.ts scripts/export-kitsu-entities.test.ts",
+    "test:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/kitsu-four-db.test.ts src/lib/kitsu-final-audit-blockers.test.ts src/lib/kitsu-full-replacement.test.ts src/lib/kitsu-catalog-primary-import.test.ts src/lib/turso-catalog-primary.test.ts scripts/export-kitsu-catalog.test.ts scripts/export-kitsu-entities.test.ts scripts/export-kitsu-episodes.test.ts",
     "test:sync-coordinator": "tsx --tsconfig tsconfig.kitsu-test.json --test src/lib/catalog-sync-coordinator.test.ts scripts/kitsu-incremental-dry-run.test.ts",
     "dry-run:kitsu": "tsx --tsconfig tsconfig.kitsu-test.json scripts/kitsu-incremental-dry-run.ts",
     "export:kitsu:catalog": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-catalog.ts",
     "test:kitsu:export": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-catalog.test.ts",
     "export:kitsu:entities": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-entities.ts",
-    "test:kitsu:entities": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-entities.test.ts"
+    "test:kitsu:entities": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-entities.test.ts",
+    "export:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-episodes.ts",
+    "test:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-episodes.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
@@ -25,11 +27,11 @@
     "@sentry/tanstackstart-react": "^11.23.0",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/react-query": "^5.108.4",
-    "@tanstack/react-router": "^1.170.46",
     "@tanstack/react-start": "^1.170.0",
+    "@tanstack/react-router": "^1.170.0",
     "@types/pg": "^8.23.1",
     "@upstash/redis": "^1.41.1",
-    "@vercel/analytics": "^2.0.1",
+    "@vercel/analytics": "^2.0.0",
     "@vercel/blob": "^2.9.0",
     "better-auth": "1.6.35",
     "class-variance-authority": "^0.7.1",
@@ -52,9 +54,10 @@
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.3",
     "typescript-eslint": "^8.74.0",
-    "vite-tsconfig-paths": "^6.1.1",
     "zod": "4.5.4",
-    "zustand": "^5.1.0"
+    "vite": "^8.4.1",
+    "vite-tsconfig-paths": "^6.1.1",
+    "wrangler": "4.173.1"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.72.2",
