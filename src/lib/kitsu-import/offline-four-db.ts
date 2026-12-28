@@ -2864,6 +2864,21 @@ export async function runTableBatchesWithCheckpoint(
 // Mode 3: Strict Real-Execution Authorization Guard
 // -----------------------------------------------------------------------------
 
+function isValidApprovedOfflineBudgetLimits(
+  limits: OfflineBudgetLimits | undefined,
+): limits is OfflineBudgetLimits {
+  return Boolean(
+    limits &&
+    isPositiveSafeInt(limits.maxEstimatedOps) &&
+    isPositiveSafeInt(limits.maxRowsRead) &&
+    isPositiveSafeInt(limits.maxRowsWritten) &&
+    isPositiveSafeInt(limits.maxBatches) &&
+    typeof limits.maxRetries === "number" &&
+    Number.isSafeInteger(limits.maxRetries) &&
+    limits.maxRetries >= 0
+  );
+}
+
 export function validateRealExecutionAuthorization(
   request: RealExecutionAuthorizationRequest,
 ): AuthorizationCheckResult {
@@ -2922,16 +2937,7 @@ export function validateRealExecutionAuthorization(
 
   // Approved consumption limits
   const limits = request.approvedLimits;
-  const limitsAreValid = Boolean(
-    limits &&
-    isPositiveSafeInt(limits.maxEstimatedOps) &&
-    isPositiveSafeInt(limits.maxRowsRead) &&
-    isPositiveSafeInt(limits.maxRowsWritten) &&
-    isPositiveSafeInt(limits.maxBatches) &&
-    typeof limits.maxRetries === "number" &&
-    Number.isSafeInteger(limits.maxRetries) &&
-    limits.maxRetries >= 0
-  );
+  const limitsAreValid = isValidApprovedOfflineBudgetLimits(limits);
   if (!limitsAreValid) {
     blockers.push("Limites aprovados de consumo (ops/read/write/batches/retries) ausentes ou inválidos.");
   } else {
