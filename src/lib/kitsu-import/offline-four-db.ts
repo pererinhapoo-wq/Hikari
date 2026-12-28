@@ -2865,7 +2865,7 @@ export async function runTableBatchesWithCheckpoint(
 // -----------------------------------------------------------------------------
 
 function isValidApprovedOfflineBudgetLimits(
-  limits: OfflineBudgetLimits | undefined,
+  limits: Partial<OfflineBudgetLimits> | null | undefined,
 ): limits is OfflineBudgetLimits {
   return Boolean(
     limits &&
