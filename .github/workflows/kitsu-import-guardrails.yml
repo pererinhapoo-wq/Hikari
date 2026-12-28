@@ -31,6 +31,7 @@ on:
       - "scripts/export-kitsu-entities.test.ts"
       - "scripts/export-kitsu-episodes.ts"
       - "scripts/export-kitsu-episodes.test.ts"
+      - "scripts/resume-kitsu-episodes-export.ts"
       - ".github/workflows/kitsu-offline-episodes-export.yml"
       - ".github/workflows/kitsu-offline-entities-export.yml"
       - "docs/kitsu-backup-and-recovery-plan.md"
