@@ -1166,17 +1166,45 @@ export async function prepareOfflineFourDbImport(
     }
 
     const episodesManifest = readManifestJson(episodesResolved.dir, "episodes");
-    if (episodesManifest.version !== 2) {
+    const episodesManifestVersion = Number(episodesManifest.version);
+    if (episodesManifestVersion !== 1 && episodesManifestVersion !== 2) {
       throw new Error(`Versão inesperada no manifest de episódios: ${String(episodesManifest.version)}`);
     }
     if (episodesManifest.paginationComplete !== true) {
       throw new Error("Artefato de episódios não possui paginationComplete: true.");
     }
-    if (episodesManifest.exportComplete !== true) {
-      throw new Error("Artefato de episódios não possui exportComplete: true.");
+    const manifestAnimeRecords = Number(episodesManifest.animeRecords ?? 0);
+    const manifestExpectedAnimeCount = Number(episodesManifest.expectedAnimeCount ?? 0);
+    const manifestAnimePagesFetched = Number(episodesManifest.animePagesFetched ?? 0);
+    const manifestPagesFetched = Number(episodesManifest.pagesFetched ?? 0);
+    if (!isPositiveSafeInt(manifestAnimeRecords)) {
+      throw new Error(`Contagem animeRecords inválida no manifest de episódios: ${String(episodesManifest.animeRecords)}`);
     }
-    if (Array.isArray(episodesManifest.failedAnime) && episodesManifest.failedAnime.length > 0) {
-      throw new Error(`Artefato de episódios possui ${episodesManifest.failedAnime.length} anime(s) com falha.`);
+    if (
+      episodesManifest.expectedAnimeCount != null &&
+      (!isPositiveSafeInt(manifestExpectedAnimeCount) || manifestExpectedAnimeCount !== manifestAnimeRecords)
+    ) {
+      throw new Error(
+        `Contagem esperada de animes incompatível no manifest de episódios: animeRecords=${manifestAnimeRecords}, expectedAnimeCount=${String(episodesManifest.expectedAnimeCount)}.`,
+      );
+    }
+    if (episodesManifestVersion === 1 && episodesManifest.expectedAnimeCount == null) {
+      throw new Error("Manifest de episódios v1 não informa expectedAnimeCount.");
+    }
+    if (!isPositiveSafeInt(manifestAnimePagesFetched) || !isPositiveSafeInt(manifestPagesFetched) || manifestPagesFetched < manifestAnimePagesFetched) {
+      throw new Error("Manifest de episódios possui contagens de paginação inválidas.");
+    }
+    const unrecoveredFailures = Number(episodesManifest.unrecoveredFailures ?? 0);
+    if (!Number.isSafeInteger(unrecoveredFailures) || unrecoveredFailures < 0 || unrecoveredFailures > 0) {
+      throw new Error(`Artefato de episódios possui contagem inválida ou falhas não recuperadas: ${String(episodesManifest.unrecoveredFailures)}`);
+    }
+    if (episodesManifestVersion === 2) {
+      if (episodesManifest.exportComplete !== true) {
+        throw new Error("Artefato de episódios v2 não possui exportComplete: true.");
+      }
+      if (!Array.isArray(episodesManifest.failedAnime) || episodesManifest.failedAnime.length > 0) {
+        throw new Error("Artefato de episódios v2 possui lista failedAnime ausente ou não vazia.");
+      }
     }
     const episodesFilesManifest = episodesManifest.files as Record<string, { file?: string; sha256?: string }> | undefined;
     const episodesRecordsManifest = episodesManifest.records as Record<string, number> | undefined;
@@ -1301,6 +1329,11 @@ export async function prepareOfflineFourDbImport(
     if (catalogJsonlRes.lineCount !== catalogExpectedAnimeCount) {
       integrityErrors.push(
         `Contagem divergente em catalog/${catalogDataFile}: manifesto=${catalogExpectedAnimeCount}, lido=${catalogJsonlRes.lineCount}.`,
+      );
+    }
+    if (catalogJsonlRes.lineCount !== manifestAnimeRecords) {
+      integrityErrors.push(
+        `Contagem de animes divergente entre catálogo e manifesto de episódios: catálogo=${catalogJsonlRes.lineCount}, episódios=${manifestAnimeRecords}.`,
       );
     }
 
