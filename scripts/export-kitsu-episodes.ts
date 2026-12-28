@@ -78,8 +78,19 @@ function mapEpisodesBySeason(
   animeId: string,
   resources: KitsuResource<KitsuEpisodeAttributes>[],
 ): SeasonAwareEpisodeMapping {
+  interface Candidate {
+    resource: KitsuResource<KitsuEpisodeAttributes>;
+    seasonNumber: number;
+    number: number;
+    relativeNumber: number | null;
+    title: string | null;
+    synopsis: string | null;
+    airdate: string | null;
+    duration: string | null;
+  }
+
+  const candidates: Candidate[] = [];
   const seasonNumbers = new Set<number>();
-  const episodesByKey = new Map<string, EpisodeRecord>();
   let missingAirdates = 0;
   let missingSynopses = 0;
   let warnings = 0;
@@ -89,16 +100,16 @@ function mapEpisodesBySeason(
       throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
     }
     const attrs = resource.attributes ?? {};
-    // Kitsu's relativeNumber is the episode's position in the anime sequence;
-    // number can collide when special/season metadata is inconsistent.
-    const number = Number(attrs.relativeNumber ?? attrs.number);
+    // Keep Kitsu's primary episode number. relativeNumber is used only below
+    // when it is needed to resolve an actual duplicate primary-number slot.
+    const number = Number(attrs.number ?? attrs.relativeNumber);
     if (!Number.isSafeInteger(number) || number <= 0) {
       warnings += 1;
       continue;
     }
 
     const rawSeason = attrs.seasonNumber;
-    // The main Kitsu mapper already treats seasonNumber 0 as the first season.
+    // The Hikari catalog currently represents seasonNumber 0 as season 1.
     // Keep the raw resource unchanged in kitsu-episodes.jsonl for traceability.
     const seasonNumber = rawSeason === null || rawSeason === undefined || rawSeason === 0
       ? 1
@@ -107,7 +118,6 @@ function mapEpisodesBySeason(
       throw new Error(`Temporada inválida no episódio Kitsu ${resource.id} (anime ${kitsuId}): ${String(rawSeason)}.`);
     }
 
-    const key = `${seasonNumber}::${number}`;
     const rawTitle = [attrs.canonicalTitle, attrs.titles?.en_us, attrs.titles?.en_jp, attrs.titles?.ja_jp]
       .find((value) => typeof value === "string" && value.trim());
     const title = typeof rawTitle === "string" ? rawTitle.trim() : null;
@@ -116,33 +126,85 @@ function mapEpisodesBySeason(
       ? synopsisRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/\r\n/g, "\n").trim() || null
       : null;
     const airdate = typeof attrs.airdate === "string" && attrs.airdate.trim() ? attrs.airdate.trim() : null;
+    const duration = typeof attrs.length === "number" && Number.isFinite(attrs.length) && attrs.length > 0
+      ? `${Math.round(attrs.length)} min`
+      : null;
     if (!airdate) missingAirdates += 1;
     if (!synopsis) missingSynopses += 1;
 
-    const record: EpisodeRecord = {
-      id: `kitsu-ep-${kitsuId}-${resource.id}`,
-      animeId,
+    candidates.push({
+      resource,
       seasonNumber,
       number,
-      title,
-      duration: typeof attrs.length === "number" && Number.isFinite(attrs.length) && attrs.length > 0
-        ? `${Math.round(attrs.length)} min`
+      relativeNumber: Number.isSafeInteger(Number(attrs.relativeNumber)) && Number(attrs.relativeNumber) > 0
+        ? Number(attrs.relativeNumber)
         : null,
+      title,
       synopsis,
+      airdate,
+      duration,
+    });
+  }
+
+  const primaryGroups = new Map<string, Candidate[]>();
+  for (const candidate of candidates) {
+    const key = `${candidate.seasonNumber}::${candidate.number}`;
+    const group = primaryGroups.get(key) ?? [];
+    group.push(candidate);
+    primaryGroups.set(key, group);
+  }
+
+  // Resolve relativeNumber only for duplicate primary-number groups. This
+  // preserves number=6 when relativeNumber=1, while fixing the known Kitsu
+  // case where two resources both have number=39 but relativeNumber=38/39.
+  for (const [key, group] of primaryGroups) {
+    if (group.length < 2) continue;
+    const relativeNumbers = group.map((candidate) => candidate.relativeNumber);
+    const canResolve = relativeNumbers.every((value): value is number => value !== null) &&
+      new Set(relativeNumbers).size === group.length &&
+      candidates.every((candidate) =>
+        group.includes(candidate) ||
+        candidate.seasonNumber !== group[0]!.seasonNumber ||
+        !relativeNumbers.includes(candidate.number),
+      );
+    if (!canResolve) {
+      const [first, second] = group;
+      throw new Error(
+        `Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${group[0]!.seasonNumber}, episódio ${group[0]!.number}: ` +
+        `[id=${first!.resource.id}, título=${JSON.stringify(first!.title)}, data=${first!.airdate ?? "null"}] ` +
+        `vs [id=${second!.resource.id}, título=${JSON.stringify(second!.title)}, data=${second!.airdate ?? "null"}].`,
+      );
+    }
+    group.forEach((candidate) => {
+      candidate.number = candidate.relativeNumber!;
+    });
+  }
+
+  const episodesByKey = new Map<string, EpisodeRecord>();
+  for (const candidate of candidates) {
+    const key = `${candidate.seasonNumber}::${candidate.number}`;
+    const record: EpisodeRecord = {
+      id: `kitsu-ep-${kitsuId}-${candidate.resource.id}`,
+      animeId,
+      seasonNumber: candidate.seasonNumber,
+      number: candidate.number,
+      title: candidate.title,
+      duration: candidate.duration,
+      synopsis: candidate.synopsis,
       published: 1,
-      publishedAt: airdate,
+      publishedAt: candidate.airdate,
     };
     const previous = episodesByKey.get(key);
     if (previous && previous.id !== record.id) {
       throw new Error(
-        `Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${seasonNumber}, episódio ${number}: ` +
+        `Episódios conflitantes para anime Kitsu ${kitsuId}, temporada ${candidate.seasonNumber}, episódio ${candidate.number}: ` +
         `[id=${previous.id.replace(`kitsu-ep-${kitsuId}-`, "")}, título=${JSON.stringify(previous.title)}, data=${previous.publishedAt ?? "null"}] ` +
-        `vs [id=${resource.id}, título=${JSON.stringify(title)}, data=${airdate ?? "null"}].`,
+        `vs [id=${candidate.resource.id}, título=${JSON.stringify(candidate.title)}, data=${candidate.airdate ?? "null"}].`,
       );
     }
     if (!previous) {
       episodesByKey.set(key, record);
-      seasonNumbers.add(seasonNumber);
+      seasonNumbers.add(candidate.seasonNumber);
     }
   }
 
@@ -157,8 +219,8 @@ function mapEpisodesBySeason(
     episodes: Array.from(episodesByKey.values()).sort(
       (a, b) => a.seasonNumber - b.seasonNumber || a.number - b.number,
     ),
-    missingAirdates,
-    missingSynopses,
+    missingAirdates: missingAirdates,
+    missingSynopses: missingSynopses,
     warnings,
   };
 }
