@@ -5943,7 +5943,7 @@ const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
   const validArtworks = useMemo(() => {
     const seen = new Set<string>();
     const normalized = (url: string) =>
-      url.replace(/^https?:\\/\\//i, "").split("?")[0].toLowerCase().trim();
+      url.replace(/^https?:\/\//i, "").split("?")[0].toLowerCase().trim();
     const excluded = new Set(
       [coverUrl, bannerUrl]
         .filter((url): url is string => Boolean(url))
