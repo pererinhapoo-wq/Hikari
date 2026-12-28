@@ -1,0 +1,131 @@
+name: Kitsu Offline Four-DB Import (Prepare & Dry-Run Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      catalog_run_id:
+        description: "Run ID do workflow concluído de exportação do catálogo"
+        required: true
+        type: string
+      catalog_artifact_name:
+        description: "Nome do artefato do catálogo (ex.: kitsu-catalog-export-<run_id>)"
+        required: true
+        type: string
+      entities_run_id:
+        description: "Run ID do workflow concluído de exportação de entidades"
+        required: true
+        type: string
+      entities_artifact_name:
+        description: "Nome do artefato de entidades (ex.: kitsu-entities-export-<run_id>)"
+        required: true
+        type: string
+      episodes_run_id:
+        description: "Run ID do workflow concluído de exportação de episódios"
+        required: true
+        type: string
+      episodes_artifact_name:
+        description: "Nome do artefato de episódios (ex.: kitsu-episodes-export-<run_id>)"
+        required: true
+        type: string
+      mode:
+        description: "Modo offline permitido (execução real NÃO está disponível neste workflow)"
+        required: true
+        type: choice
+        default: dry-run
+        options:
+          - prepare
+          - dry-run
+      batch_size:
+        description: "Tamanho conservador de lote para o plano"
+        required: true
+        type: number
+        default: 100
+      max_estimated_ops:
+        description: "Limite máximo estimado de operações para o dry-run"
+        required: true
+        type: number
+        default: 25000000
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kitsu-offline-four-db-import-planning
+  cancel-in-progress: false
+
+jobs:
+  prepare-and-plan:
+    name: Validate artifacts, run local tests, and build offline four-DB plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run offline importer local tests (no Turso secrets, no network)
+        run: npm run test:kitsu:offline
+
+      - name: Download catalog export artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.catalog_artifact_name }}
+          run-id: ${{ inputs.catalog_run_id }}
+          github-token: ${{ github.token }}
+          path: .tmp-kitsu-artifacts/catalog
+
+      - name: Download entities export artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.entities_artifact_name }}
+          run-id: ${{ inputs.entities_run_id }}
+          github-token: ${{ github.token }}
+          path: .tmp-kitsu-artifacts/entities
+
+      - name: Download episodes export artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.episodes_artifact_name }}
+          run-id: ${{ inputs.episodes_run_id }}
+          github-token: ${{ github.token }}
+          path: .tmp-kitsu-artifacts/episodes
+
+      - name: Run offline preparation and planning (NO Turso access)
+        env:
+          IMPORT_MODE: ${{ inputs.mode }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          MAX_ESTIMATED_OPS: ${{ inputs.max_estimated_ops }}
+        run: |
+          node -e '
+            const mode = process.env.IMPORT_MODE;
+            if (mode !== "prepare" && mode !== "dry-run") {
+              throw new Error(`Modo proibido neste workflow: ${mode}`);
+            }
+          '
+          npx tsx scripts/import-kitsu-offline-four-db.ts \
+            --mode="${IMPORT_MODE}" \
+            --catalog=.tmp-kitsu-artifacts/catalog \
+            --entities=.tmp-kitsu-artifacts/entities \
+            --episodes=.tmp-kitsu-artifacts/episodes \
+            --batch-size="${BATCH_SIZE}" \
+            --max-estimated-ops="${MAX_ESTIMATED_OPS}" \
+            --report=artifacts/kitsu-offline-four-db-plan/preparation-report.json \
+            --plan=artifacts/kitsu-offline-four-db-plan/dry-run-plan.json
+
+      - name: Upload offline planning report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitsu-offline-four-db-plan-${{ github.run_id }}
+          path: artifacts/kitsu-offline-four-db-plan/
+          if-no-files-found: warn
+          retention-days: 14

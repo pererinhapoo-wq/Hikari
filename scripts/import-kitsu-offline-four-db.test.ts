@@ -1,0 +1,1005 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createClient } from "@libsql/client/node";
+import {
+  EXPECTED_ENTITIES_INDEXES,
+  FK_SAFE_DELETE_ORDER,
+  FK_SAFE_INSERT_ORDER,
+  FOUR_DB_CONFIRMATION_TOKEN,
+  OfflineExecutionBlockedError,
+  CircuitBreakerOpenError,
+  REAL_EXECUTION_LOCKED_PENDING_AUDIT,
+  assertRealExecutionAuthorized,
+  buildOfflineDryRunPlan,
+  classifyExecutionError,
+  createCheckpoint,
+  getExpectedIndexSummary,
+  initializeLocalFourDbSchemas,
+  loadAndValidateCheckpoint,
+  prepareOfflineFourDbImport,
+  runTableBatchesWithCheckpoint,
+  runWithCatalogTriggersSuspendedAndRebuildFts5,
+  saveCheckpointAtomic,
+  splitStatementsIntoConservativeBatches,
+  validateRealExecutionAuthorization,
+} from "../src/lib/kitsu-import/offline-four-db";
+import {
+  buildTestZipBuffer,
+  validateAndExtractZip,
+} from "../src/lib/kitsu-import/offline-zip";
+import {
+  TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES,
+  TURSO_EPISODES_EXPECTED_INDEXES,
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
+  TURSO_PUBLIC_READ_EXPECTED_INDEXES,
+  normalizeSqliteObjectSql,
+} from "../src/lib/turso-catalog-config";
+import { readTursoCatalogPrimaryConfig } from "../src/lib/turso-catalog";
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function toJsonl(records: object[]): string {
+  return records.length === 0 ? "" : `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+}
+
+interface SyntheticArtifacts {
+  root: string;
+  catalogZip: string;
+  entitiesZip: string;
+  episodesZip: string;
+  catalogDir: string;
+  entitiesDir: string;
+  episodesDir: string;
+}
+
+function createSyntheticArtifacts(options?: {
+  mutateCatalogLine?: (lines: object[]) => object[];
+  mutateCatalogRaw?: (raw: string) => string;
+  mutateCatalogSha?: (sha: string) => string;
+  mutateEntities?: Partial<Record<string, object[]>>;
+  mutateEpisodes?: { seasons?: object[]; episodes?: object[]; rawKitsuEpisodes?: object[] };
+  skipZip?: boolean;
+}): SyntheticArtifacts {
+  const root = mkdtempSync(join(tmpdir(), "hikari-offline-test-"));
+  const catalogDir = join(root, "catalog");
+  const entitiesDir = join(root, "entities");
+  const episodesDir = join(root, "episodes");
+
+  const defaultCatalogLines: object[] = [
+    {
+      anime: {
+        id: "kitsu-1",
+        title: "Cowboy Bebop",
+        anilistId: 1,
+        malId: 1,
+        kitsuId: 1,
+        titleRomaji: "Cowboy Bebop",
+        titleEnglish: "Cowboy Bebop",
+        titleNative: "カウボーイビバップ",
+        cover: "https://example.invalid/cover-1.jpg",
+        banner: "https://example.invalid/banner-1.jpg",
+        synopsis: "Bounty hunters in space.",
+        format: "TV",
+        status: "FINISHED",
+        episodesCount: 26,
+        year: 1998,
+        season: "SPRING",
+        genres: ["Action", "Sci-Fi"],
+        trailerId: null,
+        title_norm: "cowboy bebop",
+        search_blob: "cowboy bebop カウボーイビバップ",
+        hidden: 0,
+        score: 88,
+        popularity: 1000,
+        trending: 50,
+        country_of_origin: "JP",
+      },
+      aliases: [
+        { anime_id: "kitsu-1", alias: "CB", alias_norm: "cb" },
+        { anime_id: "kitsu-1", alias: "カウボーイビバップ", alias_norm: "カウボーイビバップ" },
+      ],
+      idAliases: [
+        {
+          old_id: "kitsu-1",
+          current_id: "kitsu-1",
+          anilist_id: 1,
+          mal_id: 1,
+          kitsu_id: 1,
+          title_norm: "cowboy bebop",
+          format: "TV",
+          year: 1998,
+          is_dubbed: 0,
+        },
+      ],
+    },
+    {
+      anime: {
+        id: "kitsu-2",
+        title: "Trigun",
+        anilistId: 6,
+        malId: 6,
+        kitsuId: 2,
+        titleRomaji: "Trigun",
+        titleEnglish: "Trigun",
+        titleNative: "トライガン",
+        cover: "https://example.invalid/cover-2.jpg",
+        banner: null,
+        synopsis: null,
+        format: "TV",
+        status: "FINISHED",
+        episodesCount: 26,
+        year: 1998,
+        season: "SPRING",
+        genres: ["Action"],
+        trailerId: null,
+        title_norm: "trigun",
+        search_blob: "trigun トライガン",
+        hidden: 0,
+        score: 82,
+        popularity: 800,
+        trending: 20,
+        country_of_origin: "JP",
+      },
+      aliases: [
+        { anime_id: "kitsu-2", alias: "Vash", alias_norm: "vash" },
+      ],
+      idAliases: [
+        {
+          old_id: "kitsu-2",
+          current_id: "kitsu-2",
+          anilist_id: 6,
+          mal_id: 6,
+          kitsu_id: 2,
+          title_norm: "trigun",
+          format: "TV",
+          year: 1998,
+          is_dubbed: 0,
+        },
+      ],
+    },
+  ];
+
+  const catalogLines = options?.mutateCatalogLine ? options.mutateCatalogLine(defaultCatalogLines) : defaultCatalogLines;
+  const catalogRaw = options?.mutateCatalogRaw ? options.mutateCatalogRaw(toJsonl(catalogLines)) : toJsonl(catalogLines);
+  const catalogSha = options?.mutateCatalogSha ? options.mutateCatalogSha(sha256(catalogRaw)) : sha256(catalogRaw);
+  const catalogManifest = {
+    version: 1,
+    source: "https://kitsu.io/api/edge",
+    generatedAt: "2026-12-28T00:00:00.000Z",
+    pagesFetched: 1,
+    animeRecords: catalogLines.length,
+    uniqueKitsuIds: catalogLines.length,
+    duplicateRecords: 0,
+    failedRequests: 0,
+    recoveredFailures: 0,
+    unrecoveredFailures: 0,
+    expectedAnimeCount: catalogLines.length,
+    paginationComplete: true,
+    dataFile: "catalog-anime.jsonl",
+    sha256: catalogSha,
+  };
+
+  // Includes duplicate studio name ("Sunrise" vs "sunrise") and duplicate company name ("Bandai" vs "Bandai ")
+  // to verify local canonical deduplication & remapping without remote queries!
+  const entityData: Record<string, object[]> = {
+    characters: [
+      { id: "char-1", name: "Spike Spiegel", nativeName: "スパイク", imageUrl: null, description: null },
+    ],
+    people: [
+      { id: "person-1", name: "Koichi Yamadera", nativeName: null, imageUrl: null, biography: null },
+      { id: "person-2", name: "Shinichiro Watanabe", nativeName: null, imageUrl: null, biography: null },
+    ],
+    studios: [
+      { id: "studio-1", name: "Sunrise", logoUrl: null, establishedYear: 1972, description: null },
+      { id: "studio-2", name: "sunrise", logoUrl: "https://example.invalid/sunrise.png", establishedYear: null, description: "Merged" },
+    ],
+    companies: [
+      { id: "company-1", name: "Bandai Visual", logoUrl: null, website: null },
+      { id: "company-2", name: "Bandai Visual ", logoUrl: null, website: "https://bandai.invalid" },
+    ],
+    "anime-characters": [
+      { animeId: "kitsu-1", characterId: "char-1", role: "main" },
+    ],
+    "character-voice-actors": [
+      { animeId: "kitsu-1", characterId: "char-1", personId: "person-1", language: "Japanese" },
+    ],
+    "anime-staff": [
+      { animeId: "kitsu-1", personId: "person-2", role: "Director" },
+    ],
+    "anime-studios": [
+      { animeId: "kitsu-1", studioId: "studio-1", isMain: 0 },
+      { animeId: "kitsu-1", studioId: "studio-2", isMain: 1 }, // collides after merge -> should keep isMain=1!
+      { animeId: "kitsu-2", studioId: "studio-2", isMain: 1 }, // remapped to studio-1
+    ],
+    "anime-companies": [
+      { animeId: "kitsu-1", companyId: "company-1", role: "producer" },
+      { animeId: "kitsu-1", companyId: "company-2", role: "producer" }, // collides after merge -> deduped
+      { animeId: "kitsu-2", companyId: "company-2", role: "licensor" }, // remapped to company-1
+    ],
+    ...(options?.mutateEntities ?? {}),
+  };
+
+  const entityFilesManifest: Record<string, { file: string; sha256: string }> = {};
+  const entityRecordsManifest: Record<string, number> = {};
+  const entityZipFiles: Array<{ name: string; content: string }> = [];
+  for (const [name, records] of Object.entries(entityData)) {
+    const raw = toJsonl(records);
+    entityFilesManifest[name] = { file: `${name}.jsonl`, sha256: sha256(raw) };
+    entityRecordsManifest[name] = records.length;
+    entityZipFiles.push({ name: `${name}.jsonl`, content: raw });
+  }
+  const entitiesManifest = {
+    version: 1,
+    source: "https://kitsu.io/api/edge",
+    generatedAt: "2026-12-28T00:00:00.000Z",
+    animeRecords: catalogLines.length,
+    animePagesFetched: 1,
+    relationPagesFetched: 1,
+    pagesFetched: 2,
+    expectedAnimeCount: catalogLines.length,
+    duplicateRecords: Object.fromEntries(Object.keys(entityData).map((k) => [k, 0])),
+    records: entityRecordsManifest,
+    files: entityFilesManifest,
+    recoveredFailures: 0,
+    unrecoveredFailures: 0,
+    warningCount: 0,
+    paginationComplete: true,
+  };
+  entityZipFiles.push({ name: "manifest.json", content: JSON.stringify(entitiesManifest, null, 2) });
+
+  const seasons = options?.mutateEpisodes?.seasons ?? [
+    { animeId: "kitsu-1", number: 1, title: "Temporada 1", position: 0 },
+    { animeId: "kitsu-2", number: 1, title: "Temporada 1", position: 0 },
+  ];
+  const episodes = options?.mutateEpisodes?.episodes ?? [
+    {
+      id: "kitsu-ep-1-100",
+      animeId: "kitsu-1",
+      seasonNumber: 1,
+      number: 1,
+      title: "Asteroid Blues",
+      duration: "24 min",
+      synopsis: "Spike and Jet hunt Asimov.",
+      published: 1,
+      publishedAt: "1998-04-03",
+    },
+    {
+      id: "kitsu-ep-1-101",
+      animeId: "kitsu-1",
+      seasonNumber: 1,
+      number: 2,
+      title: "Stray Dog Strut",
+      duration: "24 min",
+      synopsis: null,
+      published: 1,
+      publishedAt: "1998-04-10",
+    },
+    {
+      id: "kitsu-ep-2-200",
+      animeId: "kitsu-2",
+      seasonNumber: 1,
+      number: 1,
+      title: "The $$60 Billion Man",
+      duration: "24 min",
+      synopsis: null,
+      published: 1,
+      publishedAt: null,
+    },
+  ];
+  const rawKitsuEpisodes = options?.mutateEpisodes?.rawKitsuEpisodes ?? [
+    { animeId: "kitsu-1", kitsuEpisodeId: "100", recordKey: "1::100", resource: { id: "100", type: "episodes", attributes: { number: 1 } } },
+    { animeId: "kitsu-1", kitsuEpisodeId: "101", recordKey: "1::101", resource: { id: "101", type: "episodes", attributes: { number: 2 } } },
+    { animeId: "kitsu-2", kitsuEpisodeId: "200", recordKey: "2::200", resource: { id: "200", type: "episodes", attributes: { number: 1 } } },
+    // Extra anomalous raw audit record NOT present in normalized episodes.jsonl:
+    { animeId: "kitsu-2", kitsuEpisodeId: "999", recordKey: "2::999", resource: { id: "999", type: "episodes", attributes: { number: 0 } } },
+  ];
+
+  const seasonsRaw = toJsonl(seasons);
+  const episodesRaw = toJsonl(episodes);
+  const rawKitsuRaw = toJsonl(rawKitsuEpisodes);
+  const episodesManifest = {
+    version: 2,
+    source: "https://kitsu.io/api/edge",
+    generatedAt: "2026-12-28T00:00:00.000Z",
+    animeRecords: catalogLines.length,
+    animePagesFetched: 1,
+    animeListRetries: 0,
+    episodePagesFetched: 1,
+    pagesFetched: 2,
+    expectedAnimeCount: catalogLines.length,
+    duplicateRecords: { seasons: 0, episodes: 0, "kitsu-episodes": 0 },
+    records: { seasons: seasons.length, episodes: episodes.length, "kitsu-episodes": rawKitsuEpisodes.length },
+    files: {
+      seasons: { file: "seasons.jsonl", sha256: sha256(seasonsRaw) },
+      episodes: { file: "episodes.jsonl", sha256: sha256(episodesRaw) },
+      "kitsu-episodes": { file: "kitsu-episodes.jsonl", sha256: sha256(rawKitsuRaw) },
+    },
+    missingEpisodeAirdates: 1,
+    missingEpisodeSynopses: 2,
+    recoveredFailures: 0,
+    unrecoveredFailures: 0,
+    warningCount: 0,
+    paginationComplete: true,
+    exportComplete: true,
+    processedAnimeIds: ["1", "2"],
+    failedAnime: [],
+  };
+
+  const catalogZip = join(root, "catalog.zip");
+  const entitiesZip = join(root, "entities.zip");
+  const episodesZip = join(root, "episodes.zip");
+
+  const catalogFiles = [
+    { name: "manifest.json", content: JSON.stringify(catalogManifest, null, 2) },
+    { name: "catalog-anime.jsonl", content: catalogRaw },
+  ];
+  const episodeFiles = [
+    { name: "manifest.json", content: JSON.stringify(episodesManifest, null, 2) },
+    { name: "seasons.jsonl", content: seasonsRaw },
+    { name: "episodes.jsonl", content: episodesRaw },
+    { name: "kitsu-episodes.jsonl", content: rawKitsuRaw },
+  ];
+
+  if (!options?.skipZip) {
+    writeFileSync(catalogZip, buildTestZipBuffer(catalogFiles));
+    writeFileSync(entitiesZip, buildTestZipBuffer(entityZipFiles));
+    writeFileSync(episodesZip, buildTestZipBuffer(episodeFiles));
+  }
+
+  return { root, catalogZip, entitiesZip, episodesZip, catalogDir, entitiesDir, episodesDir };
+}
+
+test("1. Full offline preparation with ZIPs, zero network, zero Turso secrets, studio/company merge, Public Read, FTS5 & 6 triggers preserved", async () => {
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = (() => {
+    throw new Error("Rede externa proibida no importador offline!");
+  }) as typeof fetch;
+
+  const savedCatalogPrimaryUrl = process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL;
+  const savedLegacyUrl = process.env.TURSO_CATALOG_DATABASE_URL;
+  delete process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL;
+  delete process.env.TURSO_CATALOG_DATABASE_URL;
+
+  const fx = createSyntheticArtifacts();
+  const workDir = join(fx.root, "work");
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      workDir,
+      keepStagingDbs: true,
+      strictExpectedCounts: false,
+    });
+
+    assert.equal(report.ok, true, `Erros inesperados: ${report.integrityErrors.join("; ")}`);
+    assert.equal(report.zeroTursoAccessConfirmed, true);
+    assert.equal(report.zeroExternalRequestsConfirmed, true);
+    assert.equal(report.kitsuEpisodesRawAuditImported, false);
+
+    // Validated counts
+    assert.equal(report.counts.catalog.animes, 2);
+    assert.equal(report.counts.catalog.aliases, 3);
+    assert.equal(report.counts.catalog.idAliases, 2);
+    assert.equal(report.counts.entities.studios, 1, "Estúdios com mesmo nome normalizado devem ser unificados");
+    assert.equal(report.counts.entities.companies, 1, "Empresas com mesmo nome normalizado devem ser unificadas");
+    assert.equal(report.counts.entities.animeStudios, 2);
+    assert.equal(report.counts.entities.animeCompanies, 2);
+    assert.equal(report.counts.episodes.seasons, 2);
+    assert.equal(report.counts.episodes.episodes, 3);
+    assert.equal(report.counts.episodes.rawAuditKitsuEpisodes, 4, "kitsu-episodes.jsonl deve ser auditado com 4 registros");
+    assert.equal(report.counts.publicRead.publicEpisodeProjection, 3);
+
+    // Deduplication report
+    assert.equal(report.deduplication.studioNameMerges.length, 1);
+    assert.equal(report.deduplication.companyNameMerges.length, 1);
+    assert.equal(report.deduplication.dedupedAnimeStudioCollisions, 1);
+    assert.equal(report.deduplication.dedupedAnimeCompanyCollisions, 1);
+
+    // FTS5 & 6 triggers verified
+    assert.equal(report.staging.fts5.integrityCheck, "ok");
+    assert.equal(report.staging.fts5.triggersExactMatch, true);
+    assert.equal(report.staging.fts5.triggersAfter.length, 6);
+    assert.equal(report.staging.fts5.indexedRows, 2);
+    assert.equal(report.staging.fts5.aliasTriggerRebuildsAvoided, 3);
+
+    // Verify staged SQLite DB contents directly
+    const catalogDb = createClient({ url: `file:${report.staging.catalogDbPath}` });
+    const entitiesDb = createClient({ url: `file:${report.staging.entitiesDbPath}` });
+    const episodesDb = createClient({ url: `file:${report.staging.episodesDbPath}` });
+    const publicDb = createClient({ url: `file:${report.staging.publicReadDbPath}` });
+
+    try {
+      // Real FTS5 trigram query works (including Japanese + alias!)
+      const ftsHit = await catalogDb.execute({
+        sql: `SELECT "anime_id" FROM "catalog_anime_fts" WHERE "catalog_anime_fts" MATCH ?`,
+        args: ['"bebop"'],
+      });
+      assert.equal(ftsHit.rows.length, 1);
+      assert.equal(ftsHit.rows[0]?.anime_id, "kitsu-1");
+
+      const ftsAliasHit = await catalogDb.execute({
+        sql: `SELECT "anime_id" FROM "catalog_anime_fts" WHERE "catalog_anime_fts" MATCH ?`,
+        args: ['"vash"'],
+      });
+      assert.equal(ftsAliasHit.rows.length, 1);
+      assert.equal(ftsAliasHit.rows[0]?.anime_id, "kitsu-2");
+
+      // Confirm exact index sets on all 4 DBs
+      const getIndexes = async (c: ReturnType<typeof createClient>) => {
+        const res = await c.execute(`SELECT "name" FROM "sqlite_master" WHERE "type" = 'index' AND "name" NOT LIKE 'sqlite_%'`);
+        return res.rows.map((r) => String(r.name));
+      };
+      const catIdx = await getIndexes(catalogDb);
+      for (const idx of TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES) {
+        assert.ok(catIdx.includes(idx), `Índice ausente em catalog: ${idx}`);
+      }
+      const entIdx = await getIndexes(entitiesDb);
+      for (const idx of EXPECTED_ENTITIES_INDEXES) {
+        assert.ok(entIdx.includes(idx), `Índice ausente em entities: ${idx}`);
+      }
+      const epIdx = await getIndexes(episodesDb);
+      for (const idx of TURSO_EPISODES_EXPECTED_INDEXES) {
+        assert.ok(epIdx.includes(idx), `Índice ausente em episodes: ${idx}`);
+      }
+      const pubIdx = await getIndexes(publicDb);
+      for (const idx of TURSO_PUBLIC_READ_EXPECTED_INDEXES) {
+        assert.ok(pubIdx.includes(idx), `Índice ausente em public-read: ${idx}`);
+      }
+
+      // Studio collision merged keeping isMain = 1
+      const studioRel = await entitiesDb.execute(
+        `SELECT "studioId", "isMain" FROM "anime_studio" WHERE "animeId" = 'kitsu-1'`,
+      );
+      assert.equal(studioRel.rows.length, 1);
+      assert.equal(studioRel.rows[0]?.studioId, "studio-1");
+      assert.equal(Number(studioRel.rows[0]?.isMain), 1);
+
+      // Confirm raw kitsu-episodes.jsonl was NOT imported into any table in hikari-episodes
+      const epTables = await episodesDb.execute(`SELECT "name" FROM "sqlite_master" WHERE "type" = 'table'`);
+      const epTableNames = epTables.rows.map((r) => String(r.name));
+      assert.ok(!epTableNames.some((n) => n.toLowerCase().includes("kitsu_episode")));
+      const epCount = await episodesDb.execute(`SELECT COUNT(*) AS cnt FROM "catalog_episode"`);
+      assert.equal(Number(epCount.rows[0]?.cnt), 3);
+
+      // Public Read policy: source_count = 0, has_playable_source = 0, accurate aggregates
+      const pubEp = await publicDb.execute(
+        `SELECT "source_count", "has_playable_source" FROM "public_episode_projection"`,
+      );
+      assert.equal(pubEp.rows.length, 3);
+      for (const row of pubEp.rows) {
+        assert.equal(Number(row.source_count), 0);
+        assert.equal(Number(row.has_playable_source), 0);
+      }
+      const pubAnime1 = await publicDb.execute(
+        `SELECT "published_episode_count", "first_episode_published_at", "latest_episode_published_at"
+         FROM "public_anime_projection" WHERE "anime_id" = 'kitsu-1'`,
+      );
+      assert.equal(Number(pubAnime1.rows[0]?.published_episode_count), 2);
+      assert.equal(pubAnime1.rows[0]?.first_episode_published_at, "1998-04-03");
+      assert.equal(pubAnime1.rows[0]?.latest_episode_published_at, "1998-04-10");
+    } finally {
+      catalogDb.close();
+      entitiesDb.close();
+      episodesDb.close();
+      publicDb.close();
+    }
+  } finally {
+    globalThis.fetch = savedFetch;
+    if (savedCatalogPrimaryUrl !== undefined) process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL = savedCatalogPrimaryUrl;
+    if (savedLegacyUrl !== undefined) process.env.TURSO_CATALOG_DATABASE_URL = savedLegacyUrl;
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("2. ZIP integrity rejects corrupted CRC-32 and path traversal entries", () => {
+  const root = mkdtempSync(join(tmpdir(), "hikari-zip-test-"));
+  try {
+    // Corrupted CRC-32
+    const goodZip = buildTestZipBuffer([{ name: "manifest.json", content: '{"ok":true}' }]);
+    const badZip = Buffer.from(goodZip);
+    const dataOffset = badZip.indexOf('{"ok":true}');
+    badZip[dataOffset] = 0x58; // flip byte -> CRC mismatch
+    const badZipPath = join(root, "corrupt.zip");
+    writeFileSync(badZipPath, badZip);
+    assert.throws(() => validateAndExtractZip(badZipPath, join(root, "out-bad")), /CRC-32 inválido/);
+
+    // Path traversal attempt
+    const evilZip = buildTestZipBuffer([{ name: "../escape.txt", content: "boom" }]);
+    const evilZipPath = join(root, "evil.zip");
+    writeFileSync(evilZipPath, evilZip);
+    assert.throws(() => validateAndExtractZip(evilZipPath, join(root, "out-evil")), /path traversal/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("3. Detects SHA-256 mismatch and malformed JSONL", async () => {
+  const fxSha = createSyntheticArtifacts({ mutateCatalogSha: () => "0".repeat(64) });
+  try {
+    await assert.rejects(
+      () =>
+        prepareOfflineFourDbImport({
+          catalogPath: fxSha.catalogZip,
+          entitiesPath: fxSha.entitiesZip,
+          episodesPath: fxSha.episodesZip,
+          strictExpectedCounts: false,
+        }),
+      /SHA-256 divergente/,
+    );
+  } finally {
+    rmSync(fxSha.root, { recursive: true, force: true });
+  }
+
+  const fxJsonl = createSyntheticArtifacts({
+    mutateCatalogRaw: (raw) => `${raw}{invalid-json\n`,
+  });
+  try {
+    await assert.rejects(
+      () =>
+        prepareOfflineFourDbImport({
+          catalogPath: fxJsonl.catalogZip,
+          entitiesPath: fxJsonl.entitiesZip,
+          episodesPath: fxJsonl.episodesZip,
+          strictExpectedCounts: false,
+        }),
+      /JSON inválido/,
+    );
+  } finally {
+    rmSync(fxJsonl.root, { recursive: true, force: true });
+  }
+});
+
+test("4. Detects conflicting IDs, missing references, anomalous seasons/episodes, and identical duplicates", async () => {
+  // Identical duplicate skipped cleanly; conflicting duplicate flagged
+  const fxDup = createSyntheticArtifacts({
+    mutateCatalogLine: (lines) => [lines[0]!, lines[0]!, lines[1]!],
+  });
+  try {
+    const rep = await prepareOfflineFourDbImport({
+      catalogPath: fxDup.catalogZip,
+      entitiesPath: fxDup.entitiesZip,
+      episodesPath: fxDup.episodesZip,
+      strictExpectedCounts: false,
+    });
+    assert.equal(rep.ok, true);
+    assert.equal(rep.deduplication.identicalDuplicatesSkipped.catalog_anime, 1);
+  } finally {
+    rmSync(fxDup.root, { recursive: true, force: true });
+  }
+
+  // Conflicting duplicate ID + kitsuId conflict
+  const fxConflict = createSyntheticArtifacts({
+    mutateCatalogLine: (lines) => {
+      const first = structuredClone(lines[0]!) as { anime: { title: string; id: string; kitsuId: number } };
+      first.anime.title = "DIFFERENT TITLE";
+      const second = structuredClone(lines[1]!) as { anime: { id: string; kitsuId: number } };
+      second.anime.kitsuId = 1; // collides with kitsu-1
+      return [lines[0]!, first, second];
+    },
+  });
+  try {
+    const rep = await prepareOfflineFourDbImport({
+      catalogPath: fxConflict.catalogZip,
+      entitiesPath: fxConflict.entitiesZip,
+      episodesPath: fxConflict.episodesZip,
+      strictExpectedCounts: false,
+    });
+    assert.equal(rep.ok, false);
+    assert.ok(rep.integrityErrors.some((e) => e.includes("ID duplicado conflitante")));
+    assert.ok(rep.integrityErrors.some((e) => e.includes("Conflito de kitsuId")));
+  } finally {
+    rmSync(fxConflict.root, { recursive: true, force: true });
+  }
+
+  // Missing entity reference + anomalous season & episode
+  const fxRef = createSyntheticArtifacts({
+    mutateEntities: {
+      "anime-characters": [
+        { animeId: "kitsu-1", characterId: "char-missing", role: "main" },
+      ],
+      "character-voice-actors": [
+        { animeId: "kitsu-1", characterId: "char-1", personId: "person-1", language: "Japanese" },
+      ],
+    },
+    mutateEpisodes: {
+      seasons: [
+        { animeId: "kitsu-1", number: 0, title: "Invalid", position: 0 },
+      ],
+      episodes: [
+        {
+          id: "kitsu-ep-bad",
+          animeId: "kitsu-1",
+          seasonNumber: 1,
+          number: -5,
+          title: "Bad ep",
+          duration: null,
+          synopsis: null,
+          published: 1,
+          publishedAt: null,
+        },
+      ],
+    },
+  });
+  try {
+    const rep = await prepareOfflineFourDbImport({
+      catalogPath: fxRef.catalogZip,
+      entitiesPath: fxRef.entitiesZip,
+      episodesPath: fxRef.episodesZip,
+      strictExpectedCounts: false,
+    });
+    assert.equal(rep.ok, false);
+    assert.ok(rep.integrityErrors.some((e) => e.includes("characterId=char-missing")));
+    assert.ok(rep.integrityErrors.some((e) => e.includes("Temporada anômala")));
+    assert.ok(rep.integrityErrors.some((e) => e.includes("Episódio anômalo")));
+  } finally {
+    rmSync(fxRef.root, { recursive: true, force: true });
+  }
+});
+
+test("5. Preserves _turso_migrations, turso_sync_state, and restores all 6 triggers even on simulated mid-load error", async () => {
+  const catalog = createClient({ url: ":memory:" });
+  const entities = createClient({ url: ":memory:" });
+  const episodes = createClient({ url: ":memory:" });
+  const publicRead = createClient({ url: ":memory:" });
+  try {
+    await initializeLocalFourDbSchemas({
+      "hikari-catalog-principal": catalog,
+      "hikari-entities": entities,
+      "hikari-episodes": episodes,
+      "hikari-public-read": publicRead,
+    });
+
+    // Seed sentinel turso_sync_state rows that MUST survive untouched
+    await catalog.execute({
+      sql: `INSERT INTO "turso_sync_state" ("entity", "cursor_id", "status") VALUES (?, ?, ?)`,
+      args: ["catalog_anime", "sentinel-cursor-1", "ok"],
+    });
+    await episodes.execute({
+      sql: `INSERT INTO "turso_sync_state" ("entity", "cursor_id", "status") VALUES (?, ?, ?)`,
+      args: ["catalog_episode", "sentinel-ep-99", "ok"],
+    });
+
+    // Simulate failure right after dropping all 6 triggers
+    await assert.rejects(
+      () =>
+        runWithCatalogTriggersSuspendedAndRebuildFts5(catalog, async () => undefined, {
+          simulateErrorAfterDrop: true,
+        }),
+      /SIMULATED_MID_LOAD_FAILURE/,
+    );
+
+    // ALL 6 triggers MUST be restored with exact canonical SQL!
+    const triggerRows = await catalog.execute(`SELECT "name", "sql" FROM "sqlite_master" WHERE "type" = 'trigger' ORDER BY "name"`);
+    assert.equal(triggerRows.rows.length, 6);
+    for (const expectedName of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+      const row = triggerRows.rows.find((r) => String(r.name) === expectedName);
+      assert.ok(row, `Trigger não restaurado após erro: ${expectedName}`);
+      assert.equal(
+        normalizeSqliteObjectSql(String(row.sql)),
+        normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[expectedName]),
+      );
+    }
+
+    // Confirm _turso_migrations and turso_sync_state remain completely intact
+    const mig = await catalog.execute(`SELECT COUNT(*) AS cnt FROM "_turso_migrations"`);
+    assert.ok(Number(mig.rows[0]?.cnt) >= 1);
+    const syncCat = await catalog.execute(`SELECT "cursor_id" FROM "turso_sync_state" WHERE "entity" = 'catalog_anime'`);
+    assert.equal(syncCat.rows[0]?.cursor_id, "sentinel-cursor-1");
+    const syncEp = await episodes.execute(`SELECT "cursor_id" FROM "turso_sync_state" WHERE "entity" = 'catalog_episode'`);
+    assert.equal(syncEp.rows[0]?.cursor_id, "sentinel-ep-99");
+  } finally {
+    catalog.close();
+    entities.close();
+    episodes.close();
+    publicRead.close();
+  }
+});
+
+test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup estimates and enforces budgets", async () => {
+  const fx = createSyntheticArtifacts();
+  try {
+    const prep = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      strictExpectedCounts: false,
+    });
+    const plan = buildOfflineDryRunPlan(prep, {
+      assumedExistingRowsPerTable: { catalog_anime: 10, catalog_episode: 50, episode_sources: 5 },
+    });
+
+    assert.equal(plan.mode, "DRY_RUN");
+    assert.equal(plan.zeroTursoAccessConfirmed, true);
+    assert.equal(plan.preservationRules.syncStateCleared, false);
+    assert.ok(plan.disclaimer.includes("NÃO garantem a cota exata"));
+    assert.equal(plan.totals.rowsToDelete, 65);
+    assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 1 + 1 + 2 + 1 + 1 + 2 + 2 + 1 + 2 + 3 + 2 + 2 + 3);
+    assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
+    assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
+    assert.equal(plan.backupAudit.backupExecutedNow, false);
+    assert.equal(plan.backupAudit.estimatedLogicalBackupReads, 65);
+    assert.deepEqual(FK_SAFE_INSERT_ORDER["hikari-entities"].slice(0, 4), [
+      "catalog_character",
+      "catalog_studio",
+      "catalog_company",
+      "catalog_person",
+    ]);
+    assert.equal(FK_SAFE_DELETE_ORDER["hikari-episodes"][0], "episode_sources");
+
+    // Tight budget must fail plan
+    const tightPlan = buildOfflineDryRunPlan(prep, {
+      budgetLimits: { maxRowsWritten: 1, maxEstimatedOps: 1, maxBatches: 1 },
+    });
+    assert.equal(tightPlan.budgetExceeded, true);
+    assert.equal(tightPlan.ok, false);
+
+    // Index summary matches exact audited values
+    const idxSummary = getExpectedIndexSummary();
+    assert.equal(idxSummary["hikari-catalog-principal"], 20);
+    assert.equal(idxSummary["hikari-entities"], 6);
+    assert.equal(idxSummary["hikari-episodes"], 10);
+    assert.equal(idxSummary["hikari-public-read"], 11);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("7. Checkpoints, resume, batch limits, transient retry, permanent error abort, and circuit breaker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hikari-cp-test-"));
+  const cpPath = join(root, "checkpoint.json");
+  try {
+    const fingerprint = sha256("source-v1");
+    const cp = createCheckpoint(fingerprint, "run-1");
+    saveCheckpointAtomic(cpPath, cp);
+
+    // Reject resume when source fingerprint mismatches
+    assert.throws(() => loadAndValidateCheckpoint(cpPath, sha256("source-v2")), /hashes de origem mudaram/);
+
+    // Respect conservative batch limits
+    const stmts = Array.from({ length: 10 }, (_, idx) => ({
+      sql: `INSERT INTO "t" ("id", "v") VALUES (?, ?)`,
+      args: [idx, `value-${idx}`],
+    }));
+    const batches = splitStatementsIntoConservativeBatches(stmts, {
+      batchSize: 10,
+      maxStatementsPerBatch: 3,
+      maxParamsPerBatch: 900,
+      maxPayloadBytesPerBatch: 100_000,
+    });
+    assert.equal(batches.length, 4); // 3, 3, 3, 1
+
+    // Error classification
+    assert.equal(classifyExecutionError(new Error("HTTP 429 Too Many Requests")), "transient");
+    assert.equal(classifyExecutionError(new Error("SQLITE_BUSY: database is locked")), "transient");
+    assert.equal(classifyExecutionError(new Error("SQLITE_CONSTRAINT: UNIQUE failed")), "permanent");
+    assert.equal(classifyExecutionError(new Error("HTTP 403 Forbidden")), "permanent");
+
+    // Transient failure succeeds on retry; permanent failure aborts immediately; resume skips confirmed batches
+    const executedIndices: number[] = [];
+    let transientTriggered = false;
+    let stopAtBatch2 = true;
+    const loaded = loadAndValidateCheckpoint(cpPath, fingerprint)!;
+
+    await assert.rejects(
+      () =>
+        runTableBatchesWithCheckpoint({
+          db: "hikari-catalog-principal",
+          table: "catalog_anime",
+          statements: stmts,
+          batchConfig: { batchSize: 3, maxStatementsPerBatch: 3, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
+          budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 2 },
+          checkpoint: loaded,
+          checkpointPath: cpPath,
+          sleep: async () => undefined,
+          random: () => 0.5,
+          executeBatch: async (_batch, idx) => {
+            if (idx === 1 && !transientTriggered) {
+              transientTriggered = true;
+              throw new Error("503 Service Unavailable transient");
+            }
+            if (idx === 2 && stopAtBatch2) {
+              stopAtBatch2 = false;
+              throw new Error("SQLITE_CONSTRAINT: permanent error");
+            }
+            executedIndices.push(idx);
+          },
+        }),
+      /SQLITE_CONSTRAINT/,
+    );
+
+    // Batches 0 and 1 confirmed before permanent abort at batch 2
+    assert.deepEqual(executedIndices, [0, 1]);
+    const resumed = loadAndValidateCheckpoint(cpPath, fingerprint)!;
+    assert.equal(resumed.lastConfirmedBatch, 1);
+    assert.equal(resumed.totalRetriesUsed, 1);
+
+    // Resume must skip batches 0 and 1 and only execute 2 and 3
+    const resumedIndices: number[] = [];
+    const res = await runTableBatchesWithCheckpoint({
+      db: "hikari-catalog-principal",
+      table: "catalog_anime",
+      statements: stmts,
+      batchConfig: { batchSize: 3, maxStatementsPerBatch: 3, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
+      budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 2 },
+      checkpoint: resumed,
+      checkpointPath: cpPath,
+      sleep: async () => undefined,
+      executeBatch: async (_batch, idx) => {
+        resumedIndices.push(idx);
+      },
+    });
+    assert.deepEqual(resumedIndices, [2, 3]);
+    assert.equal(res.skippedBatches, 2);
+    assert.equal(res.executedBatches, 2);
+
+    // Circuit breaker trips when maxBatches budget would be exceeded
+    const cp2 = createCheckpoint(fingerprint, "run-2");
+    await assert.rejects(
+      () =>
+        runTableBatchesWithCheckpoint({
+          db: "hikari-catalog-principal",
+          table: "catalog_anime",
+          statements: stmts,
+          batchConfig: { batchSize: 2, maxStatementsPerBatch: 2, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
+          budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 1, maxRetries: 0 },
+          checkpoint: cp2,
+          checkpointPath: join(root, "cp2.json"),
+          sleep: async () => undefined,
+          executeBatch: async () => undefined,
+        }),
+      CircuitBreakerOpenError,
+    );
+    assert.equal(cp2.state, "circuit_open");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("8. Mode 3 execution strictly blocked without authorization, and remains audit-locked even with all flags", () => {
+  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, true);
+
+  // Missing everything
+  assert.throws(() => assertRealExecutionAuthorized({ mode: "EXECUTE" }), OfflineExecutionBlockedError);
+
+  // Even with every gate satisfied, audit lock blocks real execution
+  const validSha = "a".repeat(64);
+  const res = validateRealExecutionAuthorization({
+    mode: "EXECUTE",
+    confirm: true,
+    confirmFourDbs: FOUR_DB_CONFIRMATION_TOKEN,
+    explicitAuthorization: "ticket-123",
+    unlockAuditLock: true,
+    backupManifest: {
+      verifiedAt: "2026-12-28T00:00:00.000Z",
+      dbs: {
+        "hikari-catalog-principal": { sha256: validSha, verified: true },
+        "hikari-entities": { sha256: validSha, verified: true },
+        "hikari-episodes": { sha256: validSha, verified: true },
+        "hikari-public-read": { sha256: validSha, verified: true },
+      },
+    },
+    approvedLimits: {
+      maxEstimatedOps: 99_999_999,
+      maxRowsRead: 99_999_999,
+      maxRowsWritten: 99_999_999,
+      maxBatches: 99_999,
+      maxRetries: 3,
+    },
+    plan: {
+      totals: {
+        estimatedTotalOpsWithLogicalBackup: 100,
+        estimatedRowsRead: 10,
+        estimatedRowsWritten: 20,
+        estimatedIndexWriteAmplification: 5,
+        estimatedTotalBatches: 2,
+      },
+    } as Parameters<typeof validateRealExecutionAuthorization>[0]["plan"],
+    env: {
+      TURSO_CATALOG_DATABASE_URL: "libsql://legacy.invalid",
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary.invalid",
+    },
+    targetUrls: {
+      "hikari-catalog-principal": "libsql://primary.invalid",
+      "hikari-entities": "libsql://entities.invalid",
+      "hikari-episodes": "libsql://episodes.invalid",
+      "hikari-public-read": "libsql://public-read.invalid",
+    },
+  });
+  assert.equal(res.allowed, false);
+  assert.equal(res.auditLockActive, true);
+  assert.ok(res.blockers.some((b) => b.includes("REAL_EXECUTION_LOCKED_PENDING_AUDIT")));
+  assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
+  assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
+
+  // Legacy URL collision caught
+  const legacyRes = validateRealExecutionAuthorization({
+    mode: "EXECUTE",
+    env: {
+      TURSO_CATALOG_DATABASE_URL: "libsql://same.invalid",
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://same.invalid",
+    },
+    targetUrls: {
+      "hikari-catalog-principal": "libsql://same.invalid",
+      "hikari-entities": "libsql://same.invalid",
+    },
+  });
+  assert.ok(legacyRes.blockers.some((b) => b.includes("legado")));
+  assert.ok(legacyRes.blockers.some((b) => b.includes("duplicadas")));
+
+  // Runtime config confirms hikari-catalog never falls back to legacy TURSO_CATALOG_DATABASE_URL
+  const cfg = readTursoCatalogPrimaryConfig({
+    TURSO_CATALOG_DATABASE_URL: "libsql://legacy-only.invalid",
+    TURSO_CATALOG_AUTH_TOKEN: "legacy-token",
+  });
+  assert.equal(cfg.configured, false);
+});
+
+test("9. CLI runs prepare & dry-run offline and refuses --mode=execute", () => {
+  const fx = createSyntheticArtifacts();
+  const reportPath = join(fx.root, "prep.json");
+  const planPath = join(fx.root, "plan.json");
+  try {
+    const prepOut = execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "scripts/import-kitsu-offline-four-db.ts",
+        "--mode=prepare",
+        `--catalog=${fx.catalogZip}`,
+        `--entities=${fx.entitiesZip}`,
+        `--episodes=${fx.episodesZip}`,
+        "--allow-custom-counts",
+        `--report=${reportPath}`,
+      ],
+      { encoding: "utf8" },
+    );
+    const prepJson = JSON.parse(prepOut);
+    assert.equal(prepJson.ok, true);
+    assert.equal(prepJson.zeroTursoAccessConfirmed, true);
+    assert.equal(prepJson.kitsuEpisodesRawAuditImported, false);
+    assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).ok, true);
+
+    const planOut = execFileSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "scripts/import-kitsu-offline-four-db.ts",
+        "--mode=dry-run",
+        `--catalog=${fx.catalogZip}`,
+        `--entities=${fx.entitiesZip}`,
+        `--episodes=${fx.episodesZip}`,
+        "--allow-custom-counts",
+        `--plan=${planPath}`,
+      ],
+      { encoding: "utf8" },
+    );
+    const planJson = JSON.parse(planOut);
+    assert.equal(planJson.ok, true);
+    assert.equal(planJson.zeroTursoAccessConfirmed, true);
+
+    let failed = false;
+    try {
+      execFileSync(
+        process.execPath,
+        ["--import", "tsx", "scripts/import-kitsu-offline-four-db.ts", "--mode=execute"],
+        { encoding: "utf8", stdio: "pipe" },
+      );
+    } catch {
+      failed = true;
+    }
+    assert.equal(failed, true, "--mode=execute deve retornar erro e exit code != 0");
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
