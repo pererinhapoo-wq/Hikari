@@ -505,7 +505,8 @@ export async function exportKitsuEpisodes(
       recoveredFailures: stats.recoveredFailures,
       unrecoveredFailures: stats.unrecoveredFailures,
       warningCount,
-      paginationComplete: true,
+      paginationComplete: failedAnime.length === 0 &&
+        (!requestedIds && expectedAnimeCount !== null ? animeRecords === expectedAnimeCount : !requestedIds),
       exportComplete: !requestedIds && failedAnime.length === 0 &&
         processedAnimeIds.length === selectedEntries.length &&
         (expectedAnimeCount === null || animeRecords === expectedAnimeCount),
