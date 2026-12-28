@@ -89,8 +89,8 @@ export class KitsuApiClient {
     this.baseUrl = (options.baseUrl ?? DEFAULT_KITSU_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.minDelayMs = Math.max(0, options.minDelayMs ?? 150);
-    this.maxRetries = Math.max(0, options.maxRetries ?? 3);
-    this.baseBackoffMs = Math.max(1, options.baseBackoffMs ?? 400);
+    this.maxRetries = Math.max(0, options.maxRetries ?? 5);
+    this.baseBackoffMs = Math.max(1, options.baseBackoffMs ?? 1_000);
     this.timeoutMs = Math.max(1_000, options.timeoutMs ?? 15_000);
     this.maxPagesPerResource = Math.max(1, options.maxPagesPerResource ?? 250);
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
