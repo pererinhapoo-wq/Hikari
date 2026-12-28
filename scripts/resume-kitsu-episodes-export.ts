@@ -94,7 +94,8 @@ async function main() {
     recoveredFailures: previous.recoveredFailures + retried.recoveredFailures,
     unrecoveredFailures: previous.unrecoveredFailures + retried.unrecoveredFailures,
     warningCount: Math.max(0, previous.warningCount - failed.length) + retried.warningCount,
-    paginationComplete: previous.paginationComplete && retried.paginationComplete,
+    paginationComplete: failedAnime.length === 0 &&
+      expectedAnimeCount !== null && processedAnimeIds.length === expectedAnimeCount,
     exportComplete: failedAnime.length === 0 &&
       expectedAnimeCount !== null && processedAnimeIds.length === expectedAnimeCount,
     processedAnimeIds,
