@@ -1,0 +1,80 @@
+name: Hikari Catalog Principal Backup
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_backup:
+        description: "Digite BACKUP-CATALOG-ONLY para exportar somente hikari-catalog-principal"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-catalog-principal-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Backup and isolated restore of Catalog Principal only
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: ${{ github.event.inputs.confirm_backup == 'BACKUP-CATALOG-ONLY' }}
+    env:
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_URL }}
+      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_TOKEN }}
+
+    steps:
+      - name: Reject missing confirmation
+        if: ${{ github.event.inputs.confirm_backup != 'BACKUP-CATALOG-ONLY' }}
+        run: |
+          echo "::error::Confirmação inválida. Nenhum banco foi acessado."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate only Catalog Principal credentials and destination
+        shell: bash
+        run: |
+          if [ -z "$TURSO_CATALOG_PRIMARY_DATABASE_URL" ] || [ -z "$TURSO_CATALOG_PRIMARY_AUTH_TOKEN" ]; then
+            echo "::error::Credenciais do Catalog Principal ausentes."
+            exit 1
+          fi
+          node <<'NODE'
+          const raw = process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL.trim();
+          let parsed;
+          try {
+            parsed = new URL(raw.startsWith("libsql://") ? `https://${raw.slice("libsql://".length)}` : raw);
+          } catch {
+            console.error("URL inválida; nenhum segredo será exibido.");
+            process.exit(1);
+          }
+          console.log(`Catalog Principal hostname: ${parsed.hostname}`);
+          if (!parsed.hostname.toLowerCase().includes("hikari-catalog-principal")) {
+            console.error("Destino incorreto; backup cancelado antes da conexão.");
+            process.exit(1);
+          }
+          NODE
+
+      - name: Export Catalog Principal and verify isolated SQLite restore
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-turso-catalog-primary.ts
+
+      - name: Upload Catalog Principal backup and verification evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-catalog-principal-backup-${{ github.run_id }}
+          path: backups/catalog-principal/
+          if-no-files-found: warn
+          retention-days: 90
