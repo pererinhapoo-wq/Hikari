@@ -3,7 +3,7 @@ import { createWriteStream } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { once } from "node:events";
-import { KitsuApiClient, KITSU_MAX_PAGE_LIMIT } from "../src/lib/kitsu-import/kitsu-client.server";
+import { DEFAULT_KITSU_BASE_URL, KitsuApiClient, KITSU_MAX_PAGE_LIMIT } from "../src/lib/kitsu-import/kitsu-client.server";
 import { mapKitsuAnimeBundle } from "../src/lib/kitsu-import/mapper";
 import type { KitsuAnimeAttributes, KitsuResource } from "../src/lib/kitsu-import/types";
 
@@ -87,7 +87,7 @@ export async function exportKitsuCatalog(options: KitsuCatalogExportOptions = {}
   const hash = createHash("sha256");
   const seen = new Map<number, string>();
   const visited = new Set<string>();
-  let nextUrl: string | undefined = INITIAL_PATH;
+  let nextUrl: string | undefined = `${DEFAULT_KITSU_BASE_URL}${INITIAL_PATH}`;
   let expectedAnimeCount: number | null = null;
   let pagesFetched = 0;
   let fetchedRecords = 0;
@@ -117,17 +117,6 @@ export async function exportKitsuCatalog(options: KitsuCatalogExportOptions = {}
           throw new Error(`Registro de anime inválido na página ${pagesFetched}.`);
         }
         const kitsuId = positiveKitsuId(anime.id);
-        const serializedSource = stableJson(anime);
-        const previous = seen.get(kitsuId);
-        if (previous !== undefined) {
-          if (previous !== serializedSource) {
-            throw new Error(`Registro duplicado conflitante para Kitsu ID ${kitsuId}.`);
-          }
-          duplicateRecords += 1;
-          continue;
-        }
-        seen.set(kitsuId, serializedSource);
-
         const bundle = mapKitsuAnimeBundle({ anime, animeIncluded: page.included });
         const record = {
           anime: bundle.anime,
@@ -136,6 +125,16 @@ export async function exportKitsuCatalog(options: KitsuCatalogExportOptions = {}
           coverage: bundle.coverage,
           warnings: bundle.warnings,
         };
+        const serializedRecord = stableJson(record);
+        const previous = seen.get(kitsuId);
+        if (previous !== undefined) {
+          if (previous !== serializedRecord) {
+            throw new Error(`Registro duplicado conflitante para Kitsu ID ${kitsuId}.`);
+          }
+          duplicateRecords += 1;
+          continue;
+        }
+        seen.set(kitsuId, serializedRecord);
         const line = `${JSON.stringify(record)}\n`;
         await writeChunk(stream, line);
         hash.update(line);
