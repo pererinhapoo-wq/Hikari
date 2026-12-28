@@ -70,6 +70,7 @@ export interface KitsuAnimeAttributes {
 
 export interface KitsuEpisodeAttributes {
   number?: number | null;
+  relativeNumber?: number | null;
   seasonNumber?: number | null;
   canonicalTitle?: string | null;
   titles?: {
