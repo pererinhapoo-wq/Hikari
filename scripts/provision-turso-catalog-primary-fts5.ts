@@ -107,6 +107,12 @@ async function main(): Promise<void> {
       if (Number.isInteger(version) && version > 0) applied.set(version, name);
     }
 
+    if (applied.size === 0 && nonMigrationTables.length > 0) {
+      throw new Error(
+        `Tabelas existentes sem histórico de migrations; recusando bootstrap ambíguo: ${nonMigrationTables.join(", ")}.`,
+      );
+    }
+
     for (const migration of TURSO_CATALOG_PRIMARY_MIGRATIONS) {
       const recorded = applied.get(migration.version);
       if (recorded !== undefined && recorded !== migration.name) {
