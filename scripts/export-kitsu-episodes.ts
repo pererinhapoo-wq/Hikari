@@ -106,7 +106,7 @@ function mapEpisodesBySeason(
       .find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
     const synopsisRaw = attrs.synopsis || attrs.description || "";
     const synopsis = typeof synopsisRaw === "string"
-      ? synopsisRaw.replace(/<br\\s*\\/?>/gi, "\\n").replace(/<[^>]+>/g, "").replace(/\\r\\n/g, "\\n").trim() || null
+      ? synopsisRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/\r\n/g, "\n").trim() || null
       : null;
     const airdate = typeof attrs.airdate === "string" && attrs.airdate.trim() ? attrs.airdate.trim() : null;
     if (!airdate) missingAirdates += 1;
