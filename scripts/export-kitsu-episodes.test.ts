@@ -395,7 +395,7 @@ test("preserva recursos Kitsu com ID duplicado e conteúdo conflitante no JSONL 
     assert.match(manifest.failedAnime[0]!.error, /Registro duplicado conflitante em kitsu-episodes/);
     assert.equal(manifest.records["kitsu-episodes"], 2);
     const raw = (await readFile(join(dir, "kitsu-episodes.jsonl"), "utf8"))
-      .trim().split("\\n").map((line) => JSON.parse(line));
+      .trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(raw.map((entry) => entry.resource.attributes.number), [1, 2]);
   } finally {
     await rm(dir, { recursive: true, force: true });
