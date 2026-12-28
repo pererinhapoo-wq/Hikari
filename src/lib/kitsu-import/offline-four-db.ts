@@ -422,6 +422,7 @@ export interface OfflineDryRunPlan {
   };
   risksAndBlockers: string[];
   missingExistingRowCountTables: string[];
+  executionApprovalEligible: boolean;
   budgetExceeded: boolean;
   ok: boolean;
 }
@@ -2382,8 +2383,10 @@ export function buildOfflineDryRunPlan(
     },
     risksAndBlockers,
     missingExistingRowCountTables,
+    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0,
     budgetExceeded,
-    ok: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0,
+    // A dry-run can be generated successfully without live row counts, but it is not execution-eligible.
+    ok: prep.ok && !budgetExceeded,
   };
 }
 
@@ -2773,6 +2776,7 @@ export function validateRealExecutionAuthorization(
     blockers.push("Plano de dry-run (Mode 2) ausente para comparar contra os limites aprovados.");
   } else if (
     request.plan.ok !== true ||
+    request.plan.executionApprovalEligible !== true ||
     !Array.isArray(request.plan.missingExistingRowCountTables) ||
     request.plan.missingExistingRowCountTables.length > 0
   ) {
