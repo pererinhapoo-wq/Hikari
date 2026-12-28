@@ -265,7 +265,7 @@ export class KitsuApiClient {
         // Algumas respostas omitem links.next. Só continuamos quando meta.count
         // permite calcular o próximo offset; sem contagem não presumimos o fim.
         const totalCount = page.meta?.count;
-        const currentUrl = new URL(nextUrl);
+        const currentUrl: URL = new URL(nextUrl);
         const rawOffset = currentUrl.searchParams.get("page[offset]");
         const offset = rawOffset === null ? 0 : Number(rawOffset);
         if (
