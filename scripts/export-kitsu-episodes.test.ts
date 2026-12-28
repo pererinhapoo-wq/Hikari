@@ -349,7 +349,7 @@ test("bloqueia divergência entre meta.count e animes processados", async () => 
         client: fakeClient(listing([anime("1")], 2)),
         outputDir: dir,
       }),
-      /Coleta incompleta: Kitsu informou 2 animes/,
+      /Listagem de animes instável após 3 tentativas/,
     );
     await assert.rejects(readFile(join(dir, "manifest.json")));
   } finally {
