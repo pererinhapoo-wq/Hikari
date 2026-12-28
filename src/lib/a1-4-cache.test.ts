@@ -88,6 +88,7 @@ import {
   SEARCH_PUBLIC_GEN_KEY,
   SITEMAP_GEN_KEY,
   browseRedisCooldownState,
+  buildBrowseRedisKey,
   calendarRedisCooldownState,
   catalogEpisodesRedisCooldownState,
   catalogIndexRedisCooldownState,
@@ -729,6 +730,21 @@ describe("Etapa A1.4 — Sitemap e Otimização dos Fluxos Públicos", () => {
     const invRes = await invalidatePublicSettingsCacheAsync({ redisOverride: mockRedis });
     assert.equal(invRes.ok, true);
     assert.equal(Number(mockRedis.store.get(PUBLIC_SETTINGS_GEN_KEY) ?? "0") >= 1, true);
+  });
+
+  it("Browse sazonal usa namespace Redis separado para não reutilizar resultados AniList/MAL antigos", () => {
+    const params = { section: "season", season: "FALL", year: 2026, page: 1 };
+    const seasonalKey = buildBrowseRedisKey(params);
+    const popularKey = buildBrowseRedisKey({ ...params, section: "popular" });
+
+    assert.ok(
+      seasonalKey.startsWith("hikari:browse:season-kitsu:v1:"),
+      "Temporada deve usar namespace próprio da fonte Kitsu",
+    );
+    assert.ok(
+      popularKey.startsWith("hikari:browse:v1:"),
+      "Outras categorias devem preservar o namespace existente",
+    );
   });
 
   it("8. Browse respeita filtros distintos (section/season/year/genre/page) sem misturar chaves", async () => {
