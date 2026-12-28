@@ -1430,7 +1430,7 @@ export async function prepareOfflineFourDbImport(
       if (!existingCanonicalId) {
         studioIdByNormName.set(normName, studio.id);
         studioIdRemap.set(studio.id, studio.id);
-        studiosById.set(studio.id, { ...studio, name: studio.name.trim() });
+        studiosById.set(studio.id, { ...studio });
       } else {
         studioIdRemap.set(studio.id, existingCanonicalId);
         const canonical = studiosById.get(existingCanonicalId)!;
@@ -1461,7 +1461,7 @@ export async function prepareOfflineFourDbImport(
       if (!existingCanonicalId) {
         companyIdByNormName.set(normName, company.id);
         companyIdRemap.set(company.id, company.id);
-        companiesById.set(company.id, { ...company, name: company.name.trim() });
+        companiesById.set(company.id, { ...company });
       } else {
         companyIdRemap.set(company.id, existingCanonicalId);
         const canonical = companiesById.get(existingCanonicalId)!;
@@ -2771,7 +2771,11 @@ export function validateRealExecutionAuthorization(
     blockers.push("Limites aprovados de consumo (ops/read/write/batches/retries) ausentes ou inválidos.");
   } else if (!request.plan) {
     blockers.push("Plano de dry-run (Mode 2) ausente para comparar contra os limites aprovados.");
-  } else if (!request.plan.ok || request.plan.missingExistingRowCountTables.length > 0) {
+  } else if (
+    request.plan.ok !== true ||
+    !Array.isArray(request.plan.missingExistingRowCountTables) ||
+    request.plan.missingExistingRowCountTables.length > 0
+  ) {
     blockers.push("Plano dry-run não aprovado: há contagens existentes ausentes/inválidas ou outros bloqueios de planejamento.");
   } else {
     const exceeded: string[] = [];
