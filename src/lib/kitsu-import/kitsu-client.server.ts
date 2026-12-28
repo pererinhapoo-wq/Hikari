@@ -301,10 +301,15 @@ export class KitsuApiClient {
       throw new Error("Resposta incompleta do Kitsu na listagem de animes (links.next inválido).");
     }
     const rawNext = typeof rawNextValue === "string" ? rawNextValue.trim() : "";
+    // A página só pode ser considerada final quando o Kitsu confirmar
+    // explicitamente links.next: null. A ausência de links/next não prova o fim,
+    // mesmo quando a página contém menos itens que o limite.
     const incompleteResponse =
-      !rawNext &&
-      items.length >= KITSU_MAX_PAGE_LIMIT &&
-      (!hasLinksObject || !("next" in response.links!));
+      !hasLinksObject ||
+      !("next" in response.links!) ||
+      (rawNextValue !== undefined &&
+        rawNextValue !== null &&
+        typeof rawNextValue !== "string");
     return {
       items,
       included,
