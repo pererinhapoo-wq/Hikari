@@ -43,7 +43,7 @@ async function fetchStableAnimeList(client: KitsuApiClient): Promise<{ entries: 
         expectedCount = page.totalCount;
       }
       for (const anime of page.items) {
-        if (!anime || anime.type !== "anime" || typeof anime.id !== "string" || !/^\\d+$/.test(anime.id)) {
+        if (!anime || anime.type !== "anime" || typeof anime.id !== "string" || !/^\d+$/.test(anime.id)) {
           throw new Error(`Registro de anime inválido na página ${attemptPages}.`);
         }
         if (ids.has(anime.id)) {
@@ -87,7 +87,7 @@ async function main(): Promise<void> {
   let invalidCount = 0;
   let failedAnime = 0;
 
-  process.stdout.write(`Auditoria em lote iniciada: ${selectedEntries.length}/${snapshot.entries.length} animes; listagem consultada em ${snapshot.pagesFetched} páginas.\\n`);
+  process.stdout.write(`Auditoria em lote iniciada: ${selectedEntries.length}/${snapshot.entries.length} animes; listagem consultada em ${snapshot.pagesFetched} páginas.\n`);
   for (let index = 0; index < selectedEntries.length; index += 1) {
     const { anime, included } = selectedEntries[index]!;
     const kitsuId = Number(anime.id);
@@ -105,7 +105,7 @@ async function main(): Promise<void> {
           animeTitle: bundle.anime.title ?? anime.attributes?.canonicalTitle ?? null,
           animeSlug: anime.attributes?.slug ?? null,
         };
-        await appendFile(findingsPath, `${JSON.stringify(enriched)}\\n`, "utf8");
+        await appendFile(findingsPath, `${JSON.stringify(enriched)}\n`, "utf8");
         findingCount += 1;
         if (finding.classification === "relative-number-resolvable") resolvableCount += 1;
         else if (finding.classification === "requires-review") reviewCount += 1;
@@ -119,10 +119,10 @@ async function main(): Promise<void> {
         animeTitle: anime.attributes?.canonicalTitle ?? null,
         error: error instanceof Error ? error.message : String(error),
       };
-      await appendFile(failuresPath, `${JSON.stringify(failure)}\\n`, "utf8");
+      await appendFile(failuresPath, `${JSON.stringify(failure)}\n`, "utf8");
     }
     if ((index + 1) % 250 === 0 || index + 1 === selectedEntries.length) {
-      process.stdout.write(`Progresso: ${index + 1}/${selectedEntries.length} animes; ${findingCount} ocorrências; ${failedAnime} falhas de coleta.\\n`);
+      process.stdout.write(`Progresso: ${index + 1}/${selectedEntries.length} animes; ${findingCount} ocorrências; ${failedAnime} falhas de coleta.\n`);
     }
   }
 
@@ -153,11 +153,11 @@ async function main(): Promise<void> {
     databaseAccess: false,
     dataModified: false,
   };
-  await writeFile(resolve(OUTPUT_DIR, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\\n`, "utf8");
-  process.stdout.write(`Auditoria concluída: ${JSON.stringify(manifest)}\\n`);
+  await writeFile(resolve(OUTPUT_DIR, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  process.stdout.write(`Auditoria concluída: ${JSON.stringify(manifest)}\n`);
 }
 
 main().catch((error) => {
-  process.stderr.write(`Auditoria Kitsu em lote falhou antes de concluir: ${error instanceof Error ? error.message : String(error)}\\n`);
+  process.stderr.write(`Auditoria Kitsu em lote falhou antes de concluir: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exitCode = 1;
 });
