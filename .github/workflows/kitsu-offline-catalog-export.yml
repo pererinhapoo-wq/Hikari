@@ -1,0 +1,78 @@
+name: Kitsu Offline Catalog Export
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_pages:
+        description: "Limite de segurança de páginas (o exportador falha se não concluir)"
+        required: true
+        type: number
+        default: 10000
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kitsu-offline-catalog-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    name: Collect Kitsu catalog and publish export artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate page limit
+        env:
+          MAX_PAGES: ${{ inputs.max_pages }}
+        run: |
+          node -e 'const n = Number(process.env.MAX_PAGES); if (!Number.isSafeInteger(n) || n < 1 || n > 10000) process.exit(1);'
+
+      - name: Export catalog from Kitsu (offline; no database access)
+        env:
+          KITSU_EXPORT_MAX_PAGES: ${{ inputs.max_pages }}
+        run: npm run export:kitsu:catalog
+
+      - name: Verify export manifest and data integrity
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFile, stat } from 'node:fs/promises';
+          import { createHash } from 'node:crypto';
+          const dir = 'artifacts/kitsu-catalog-export';
+          const manifest = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8'));
+          const data = await readFile(`${dir}/catalog-anime.jsonl`);
+          const lines = data.toString('utf8').split('\n').filter(Boolean).length;
+          const sha256 = createHash('sha256').update(data).digest('hex');
+          if (manifest.paginationComplete !== true) throw new Error('Paginação não foi confirmada como completa.');
+          if (!Number.isSafeInteger(manifest.animeRecords) || manifest.animeRecords < 1) throw new Error('Contagem de animes inválida.');
+          if (lines !== manifest.animeRecords) throw new Error(`Contagem divergente: manifesto=${manifest.animeRecords}, arquivo=${lines}.`);
+          if (sha256 !== manifest.sha256) throw new Error('SHA-256 do arquivo não corresponde ao manifesto.');
+          console.log(JSON.stringify({
+            pagesFetched: manifest.pagesFetched,
+            animeRecords: manifest.animeRecords,
+            duplicateRecords: manifest.duplicateRecords,
+            recoveredFailures: manifest.recoveredFailures,
+            sha256,
+            bytes: (await stat(`${dir}/catalog-anime.jsonl`)).size
+          }, null, 2));
+          NODE
+
+      - name: Upload offline catalog export
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitsu-catalog-export-${{ github.run_id }}
+          path: artifacts/kitsu-catalog-export/
+          if-no-files-found: error
+          retention-days: 14
