@@ -428,7 +428,7 @@ export interface OfflineDryRunPlan {
 }
 
 export interface OfflineImportCheckpoint {
-  version: 2;
+  version: 3;
   runId: string;
   sourceFingerprintSha256: string;
   batchPlanSha256: string | null;
@@ -450,6 +450,7 @@ export interface OfflineImportCheckpoint {
   totalBatchesExecuted: number;
   totalRowsWritten: number;
   totalRetriesUsed: number;
+  consecutiveFailures: number;
   startedAt: string;
   updatedAt: string;
 }
@@ -2398,7 +2399,7 @@ export function buildOfflineDryRunPlan(
 export function createCheckpoint(sourceFingerprintSha256: string, runId: string = randomUUID(), now = new Date()): OfflineImportCheckpoint {
   const ts = now.toISOString();
   return {
-    version: 2,
+    version: 3,
     runId,
     sourceFingerprintSha256,
     batchPlanSha256: null,
@@ -2413,6 +2414,7 @@ export function createCheckpoint(sourceFingerprintSha256: string, runId: string 
     totalBatchesExecuted: 0,
     totalRowsWritten: 0,
     totalRetriesUsed: 0,
+    consecutiveFailures: 0,
     startedAt: ts,
     updatedAt: ts,
   };
@@ -2433,7 +2435,7 @@ export function loadAndValidateCheckpoint(
   const absPath = resolve(checkpointPath);
   if (!existsSync(absPath)) return null;
   const parsed = JSON.parse(readFileSync(absPath, "utf8")) as OfflineImportCheckpoint;
-  if (parsed.version !== 2) {
+  if (parsed.version !== 3) {
     throw new Error(`Versão de checkpoint não suportada: ${String(parsed.version)}`);
   }
   if (parsed.sourceFingerprintSha256 !== expectedSourceFingerprintSha256) {
@@ -2611,7 +2613,6 @@ export async function runTableBatchesWithCheckpoint(
   let skippedBatches = 0;
   let retriesUsed = 0;
   let rowsWritten = 0;
-  let consecutiveFailures = 0;
 
   for (let i = 0; i < batches.length; i += 1) {
     if (i < resumeFromBatch) {
@@ -2639,13 +2640,13 @@ export async function runTableBatchesWithCheckpoint(
       try {
         await options.executeBatch(batch, i);
         succeeded = true;
-        consecutiveFailures = 0;
+        cp.consecutiveFailures = 0;
       } catch (err) {
         const classification = classifyExecutionError(err);
         const errorMsg = err instanceof Error ? err.message : String(err);
 
         if (classification !== "transient" || cp.totalRetriesUsed >= budgetLimits.maxRetries) {
-          consecutiveFailures += 1;
+          cp.consecutiveFailures += 1;
           cp.failedBatches.push({
             db: options.db,
             table: options.table,
@@ -2654,13 +2655,13 @@ export async function runTableBatchesWithCheckpoint(
             classification,
             timestamp: now().toISOString(),
           });
-          cp.state = consecutiveFailures >= maxConsecutiveFailures ? "circuit_open" : "paused_error";
+          cp.state = cp.consecutiveFailures >= maxConsecutiveFailures ? "circuit_open" : "paused_error";
           cp.updatedAt = now().toISOString();
           saveCheckpointAtomic(options.checkpointPath, cp);
 
-          if (consecutiveFailures >= maxConsecutiveFailures) {
+          if (cp.consecutiveFailures >= maxConsecutiveFailures) {
             throw new CircuitBreakerOpenError(
-              `Circuit breaker aberto após ${consecutiveFailures} falhas consecutivas em ${tableKey}: ${errorMsg}`,
+              `Circuit breaker aberto após ${cp.consecutiveFailures} falhas consecutivas em ${tableKey}: ${errorMsg}`,
             );
           }
           throw err;
