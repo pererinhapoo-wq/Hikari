@@ -378,6 +378,7 @@ export async function exportKitsuEpisodes(
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
   let closed = false;
+  let hasCheckpoint = false;
   let allAnimeIds: string[] = [];
 
   const writeCheckpoint = async () => {
@@ -403,6 +404,7 @@ export async function exportKitsuEpisodes(
     };
     await writeFile(checkpointTemp, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
     await rename(checkpointTemp, checkpointPath);
+    hasCheckpoint = true;
   };
 
   const emit = async (file: FileName, key: string, record: object) => {
@@ -561,8 +563,10 @@ export async function exportKitsuEpisodes(
       for (const stream of activeStreams) stream.destroy();
       await Promise.all(activeStreams.map((stream) => finished(stream).catch(() => undefined)));
     }
-    for (const tempPath of tempPaths.values()) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
+    if (!hasCheckpoint) {
+      for (const tempPath of tempPaths.values()) {
+        await rm(tempPath, { force: true }).catch(() => undefined);
+      }
     }
     await rm(manifestTemp, { force: true }).catch(() => undefined);
     await rm(checkpointTemp, { force: true }).catch(() => undefined);
