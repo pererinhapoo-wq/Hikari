@@ -6,7 +6,7 @@ import {
   KitsuApiClient,
 } from "../src/lib/kitsu-import/kitsu-client.server";
 import { mapKitsuAnimeBundle } from "../src/lib/kitsu-import/mapper";
-import type { KitsuAnimeAttributes, KitsuEpisodeAttributes, KitsuResource } from "../src/lib/kitsu-import/types";
+import type { KitsuAnimeAttributes, KitsuResource } from "../src/lib/kitsu-import/types";
 import { auditEpisodeConflicts } from "./kitsu-episode-conflict-audit";
 
 const OUTPUT_DIR = resolve("artifacts/kitsu-episode-conflict-audit");
@@ -121,8 +121,8 @@ async function main(): Promise<void> {
       };
       await appendFile(failuresPath, `${JSON.stringify(failure)}\\n`, "utf8");
     }
-    if ((index + 1) % 250 === 0 || index + 1 === snapshot.entries.length) {
-      process.stdout.write(`Progresso: ${index + 1}/${snapshot.entries.length} animes; ${findingCount} ocorrências; ${failedAnime} falhas de coleta.\\n`);
+    if ((index + 1) % 250 === 0 || index + 1 === selectedEntries.length) {
+      process.stdout.write(`Progresso: ${index + 1}/${selectedEntries.length} animes; ${findingCount} ocorrências; ${failedAnime} falhas de coleta.\\n`);
     }
   }
 
