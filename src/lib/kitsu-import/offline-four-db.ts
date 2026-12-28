@@ -421,14 +421,18 @@ export interface OfflineDryRunPlan {
     estimatedTotalBatches: number;
   };
   risksAndBlockers: string[];
+  missingExistingRowCountTables: string[];
+  executionApprovalEligible: boolean;
   budgetExceeded: boolean;
   ok: boolean;
 }
 
 export interface OfflineImportCheckpoint {
-  version: 1;
+  version: 3;
   runId: string;
   sourceFingerprintSha256: string;
+  batchPlanSha256: string | null;
+  completedTablePlanSha256: Record<string, string>;
   targetDb: FourDbLogicalName | null;
   currentTable: string | null;
   lastConfirmedBatch: number;
@@ -446,11 +450,12 @@ export interface OfflineImportCheckpoint {
   totalBatchesExecuted: number;
   totalRowsWritten: number;
   totalRetriesUsed: number;
+  consecutiveFailures: number;
   startedAt: string;
   updatedAt: string;
 }
 
-export type ErrorClassification = "transient" | "permanent";
+export type ErrorClassification = "transient" | "ambiguous" | "permanent";
 
 export interface RealExecutionAuthorizationRequest {
   mode: OfflineImportMode;
@@ -947,7 +952,9 @@ function sha256Text(text: string): string {
 }
 
 function normalizeEntityName(name: string): string {
-  return name.trim().replace(/\s+/g, " ").toLowerCase();
+  // Match SQLite UNIQUE(name) semantics exactly (BINARY comparison by default).
+  // Case-folding or trimming here would merge distinct Kitsu entities and lose data.
+  return name;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -1425,7 +1432,7 @@ export async function prepareOfflineFourDbImport(
       if (!existingCanonicalId) {
         studioIdByNormName.set(normName, studio.id);
         studioIdRemap.set(studio.id, studio.id);
-        studiosById.set(studio.id, { ...studio, name: studio.name.trim() });
+        studiosById.set(studio.id, { ...studio });
       } else {
         studioIdRemap.set(studio.id, existingCanonicalId);
         const canonical = studiosById.get(existingCanonicalId)!;
@@ -1456,7 +1463,7 @@ export async function prepareOfflineFourDbImport(
       if (!existingCanonicalId) {
         companyIdByNormName.set(normName, company.id);
         companyIdRemap.set(company.id, company.id);
-        companiesById.set(company.id, { ...company, name: company.name.trim() });
+        companiesById.set(company.id, { ...company });
       } else {
         companyIdRemap.set(company.id, existingCanonicalId);
         const canonical = companiesById.get(existingCanonicalId)!;
@@ -2171,7 +2178,11 @@ export function buildOfflineDryRunPlan(
     ...options.budgetLimits,
   };
   const assumed = options.assumedExistingRowsPerTable ?? {};
-  const existing = (table: string) => Math.max(0, Math.floor(assumed[table] ?? 0));
+  const hasExistingCount = (table: string) =>
+    Object.prototype.hasOwnProperty.call(assumed, table) &&
+    Number.isSafeInteger(assumed[table]) &&
+    assumed[table]! >= 0;
+  const existing = (table: string) => hasExistingCount(table) ? assumed[table]! : 0;
 
   const tableRows: Array<{ db: FourDbLogicalName; table: string; insert: number }> = [
     { db: "hikari-catalog-principal", table: "catalog_anime", insert: prep.counts.catalog.animes },
@@ -2193,6 +2204,9 @@ export function buildOfflineDryRunPlan(
     { db: "hikari-public-read", table: "public_anime_alias_projection", insert: prep.counts.publicRead.publicAnimeAliasProjection },
     { db: "hikari-public-read", table: "public_episode_projection", insert: prep.counts.publicRead.publicEpisodeProjection },
   ];
+
+  const missingExistingRowCountTables = Array.from(new Set(tableRows.map(({ table }) => table)))
+    .filter((table) => !hasExistingCount(table));
 
   // Conservative batch size adjusted by params limit
   const effectiveStatementsPerBatch = Math.max(
@@ -2248,9 +2262,9 @@ export function buildOfflineDryRunPlan(
   if (!prep.ok) {
     risksAndBlockers.push(`Preparação offline falhou com ${prep.integrityErrors.length} erro(s) de integridade.`);
   }
-  if (Object.keys(assumed).length === 0) {
+  if (missingExistingRowCountTables.length > 0) {
     risksAndBlockers.push(
-      "Volume atual existente nos 4 bancos Turso é desconhecido offline (rowsToDelete estimado como 0); forneça contagens antes da execução real.",
+      `Contagens existentes ausentes ou inválidas para ${missingExistingRowCountTables.length} tabela(s): ${missingExistingRowCountTables.join(", ")}. rowsToDelete permanece estimado como 0 nessas tabelas; o plano não pode aprovar execução real.`,
     );
   }
   if (prep.anomalies.duplicateMalIdsAcrossAnimes.length > 0) {
@@ -2369,7 +2383,10 @@ export function buildOfflineDryRunPlan(
       estimatedTotalBatches: totalBatches,
     },
     risksAndBlockers,
+    missingExistingRowCountTables,
+    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0,
     budgetExceeded,
+    // A dry-run can be generated successfully without live row counts, but it is not execution-eligible.
     ok: prep.ok && !budgetExceeded,
   };
 }
@@ -2382,9 +2399,11 @@ export function buildOfflineDryRunPlan(
 export function createCheckpoint(sourceFingerprintSha256: string, runId: string = randomUUID(), now = new Date()): OfflineImportCheckpoint {
   const ts = now.toISOString();
   return {
-    version: 1,
+    version: 3,
     runId,
     sourceFingerprintSha256,
+    batchPlanSha256: null,
+    completedTablePlanSha256: {},
     targetDb: null,
     currentTable: null,
     lastConfirmedBatch: -1,
@@ -2395,6 +2414,7 @@ export function createCheckpoint(sourceFingerprintSha256: string, runId: string 
     totalBatchesExecuted: 0,
     totalRowsWritten: 0,
     totalRetriesUsed: 0,
+    consecutiveFailures: 0,
     startedAt: ts,
     updatedAt: ts,
   };
@@ -2415,7 +2435,7 @@ export function loadAndValidateCheckpoint(
   const absPath = resolve(checkpointPath);
   if (!existsSync(absPath)) return null;
   const parsed = JSON.parse(readFileSync(absPath, "utf8")) as OfflineImportCheckpoint;
-  if (parsed.version !== 1) {
+  if (parsed.version !== 3) {
     throw new Error(`Versão de checkpoint não suportada: ${String(parsed.version)}`);
   }
   if (parsed.sourceFingerprintSha256 !== expectedSourceFingerprintSha256) {
@@ -2448,27 +2468,33 @@ export function classifyExecutionError(error: unknown): ErrorClassification {
   ];
   if (permanentPatterns.some((p) => msg.includes(p))) return "permanent";
 
-  const transientPatterns = [
+  const safeToRetryPatterns = [
     "429",
     "too many requests",
     "rate limit",
+    "sqlite_busy",
+    "database is locked",
+    "econnrefused",
+    "eai_again",
+    "enotfound",
+  ];
+  if (safeToRetryPatterns.some((p) => msg.includes(p))) return "transient";
+
+  // A timeout, reset, fetch failure or 5xx may happen AFTER the server committed
+  // the write. Retrying blindly could duplicate or corrupt a batch.
+  const ambiguousOutcomePatterns = [
     "500",
     "502",
     "503",
     "504",
     "etimedout",
     "econnreset",
-    "econnrefused",
-    "eai_again",
     "timeout",
     "timed out",
-    "sqlite_busy",
-    "database is locked",
     "network",
     "fetch failed",
-    "transient",
   ];
-  if (transientPatterns.some((p) => msg.includes(p))) return "transient";
+  if (ambiguousOutcomePatterns.some((p) => msg.includes(p))) return "ambiguous";
 
   // Fail closed: unknown errors are treated as permanent to prevent aggressive retries.
   return "permanent";
@@ -2547,16 +2573,38 @@ export async function runTableBatchesWithCheckpoint(
 
   const cp = options.checkpoint;
   const tableKey = `${options.db}:${options.table}`;
+  const batches = splitStatementsIntoConservativeBatches(options.statements, batchConfig);
+  const batchPlanHash = createHash("sha256");
+  batchPlanHash.update(stableJson({
+    sourceFingerprintSha256: cp.sourceFingerprintSha256,
+    db: options.db,
+    table: options.table,
+    batchConfig,
+    statementCount: options.statements.length,
+    batchCount: batches.length,
+  }));
+  for (const statement of options.statements) {
+    batchPlanHash.update(stableJson(statement));
+    batchPlanHash.update("\n");
+  }
+  const batchPlanSha256 = batchPlanHash.digest("hex");
+
   if (cp.completedTables.includes(tableKey)) {
+    if (cp.completedTablePlanSha256[tableKey] !== batchPlanSha256) {
+      throw new Error(`Checkpoint incompatível: o plano da tabela concluída ${tableKey} mudou.`);
+    }
     return { executedBatches: 0, skippedBatches: 0, retriesUsed: 0, rowsWritten: 0 };
   }
 
-  const batches = splitStatementsIntoConservativeBatches(options.statements, batchConfig);
-  const resumeFromBatch =
-    cp.targetDb === options.db && cp.currentTable === options.table ? cp.lastConfirmedBatch + 1 : 0;
+  const resumingCurrentTable = cp.targetDb === options.db && cp.currentTable === options.table;
+  if (resumingCurrentTable && cp.batchPlanSha256 !== batchPlanSha256) {
+    throw new Error(`Checkpoint incompatível: configuração ou conteúdo dos lotes mudou para ${tableKey}; não é seguro retomar.`);
+  }
+  const resumeFromBatch = resumingCurrentTable ? cp.lastConfirmedBatch + 1 : 0;
 
   cp.targetDb = options.db;
   cp.currentTable = options.table;
+  cp.batchPlanSha256 = batchPlanSha256;
   cp.state = "running";
   cp.updatedAt = now().toISOString();
   saveCheckpointAtomic(options.checkpointPath, cp);
@@ -2565,7 +2613,6 @@ export async function runTableBatchesWithCheckpoint(
   let skippedBatches = 0;
   let retriesUsed = 0;
   let rowsWritten = 0;
-  let consecutiveFailures = 0;
 
   for (let i = 0; i < batches.length; i += 1) {
     if (i < resumeFromBatch) {
@@ -2593,13 +2640,13 @@ export async function runTableBatchesWithCheckpoint(
       try {
         await options.executeBatch(batch, i);
         succeeded = true;
-        consecutiveFailures = 0;
+        cp.consecutiveFailures = 0;
       } catch (err) {
         const classification = classifyExecutionError(err);
         const errorMsg = err instanceof Error ? err.message : String(err);
 
-        if (classification === "permanent" || attempt >= budgetLimits.maxRetries) {
-          consecutiveFailures += 1;
+        if (classification !== "transient" || cp.totalRetriesUsed >= budgetLimits.maxRetries) {
+          cp.consecutiveFailures += 1;
           cp.failedBatches.push({
             db: options.db,
             table: options.table,
@@ -2608,13 +2655,13 @@ export async function runTableBatchesWithCheckpoint(
             classification,
             timestamp: now().toISOString(),
           });
-          cp.state = consecutiveFailures >= maxConsecutiveFailures ? "circuit_open" : "paused_error";
+          cp.state = cp.consecutiveFailures >= maxConsecutiveFailures ? "circuit_open" : "paused_error";
           cp.updatedAt = now().toISOString();
           saveCheckpointAtomic(options.checkpointPath, cp);
 
-          if (consecutiveFailures >= maxConsecutiveFailures) {
+          if (cp.consecutiveFailures >= maxConsecutiveFailures) {
             throw new CircuitBreakerOpenError(
-              `Circuit breaker aberto após ${consecutiveFailures} falhas consecutivas em ${tableKey}: ${errorMsg}`,
+              `Circuit breaker aberto após ${cp.consecutiveFailures} falhas consecutivas em ${tableKey}: ${errorMsg}`,
             );
           }
           throw err;
@@ -2623,6 +2670,8 @@ export async function runTableBatchesWithCheckpoint(
         attempt += 1;
         retriesUsed += 1;
         cp.totalRetriesUsed += 1;
+        cp.updatedAt = now().toISOString();
+        saveCheckpointAtomic(options.checkpointPath, cp);
         const expDelay = Math.min(maxBackoffMs, baseBackoffMs * 2 ** (attempt - 1));
         const jitteredDelay = Math.floor(expDelay * (0.5 + random() * 0.5));
         await sleep(jitteredDelay);
@@ -2643,8 +2692,10 @@ export async function runTableBatchesWithCheckpoint(
   if (!cp.completedTables.includes(tableKey)) {
     cp.completedTables.push(tableKey);
   }
+  cp.completedTablePlanSha256[tableKey] = batchPlanSha256;
   cp.lastConfirmedBatch = -1;
   cp.currentTable = null;
+  cp.batchPlanSha256 = null;
   cp.updatedAt = now().toISOString();
   saveCheckpointAtomic(options.checkpointPath, cp);
 
@@ -2726,6 +2777,13 @@ export function validateRealExecutionAuthorization(
     blockers.push("Limites aprovados de consumo (ops/read/write/batches/retries) ausentes ou inválidos.");
   } else if (!request.plan) {
     blockers.push("Plano de dry-run (Mode 2) ausente para comparar contra os limites aprovados.");
+  } else if (
+    request.plan.ok !== true ||
+    request.plan.executionApprovalEligible !== true ||
+    !Array.isArray(request.plan.missingExistingRowCountTables) ||
+    request.plan.missingExistingRowCountTables.length > 0
+  ) {
+    blockers.push("Plano dry-run não aprovado: há contagens existentes ausentes/inválidas ou outros bloqueios de planejamento.");
   } else {
     const exceeded: string[] = [];
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {

@@ -357,7 +357,7 @@ function createSyntheticArtifacts(options?: {
   return { root, catalogZip, entitiesZip, episodesZip, catalogDir, entitiesDir, episodesDir };
 }
 
-test("1. Full offline preparation with ZIPs, zero network, zero Turso secrets, studio/company merge, Public Read, FTS5 & 6 triggers preserved", async () => {
+test("1. Full offline preparation preserves distinct studio/company names, Public Read, FTS5 & 6 triggers", async () => {
   const savedFetch = globalThis.fetch;
   globalThis.fetch = (() => {
     throw new Error("Rede externa proibida no importador offline!");
@@ -389,20 +389,20 @@ test("1. Full offline preparation with ZIPs, zero network, zero Turso secrets, s
     assert.equal(report.counts.catalog.animes, 2);
     assert.equal(report.counts.catalog.aliases, 3);
     assert.equal(report.counts.catalog.idAliases, 2);
-    assert.equal(report.counts.entities.studios, 1, "Estúdios com mesmo nome normalizado devem ser unificados");
-    assert.equal(report.counts.entities.companies, 1, "Empresas com mesmo nome normalizado devem ser unificadas");
-    assert.equal(report.counts.entities.animeStudios, 2);
-    assert.equal(report.counts.entities.animeCompanies, 2);
+    assert.equal(report.counts.entities.studios, 2, "Diferenças de maiúsculas/minúsculas não podem mesclar entidades");
+    assert.equal(report.counts.entities.companies, 2, "Diferenças de espaços não podem mesclar entidades");
+    assert.equal(report.counts.entities.animeStudios, 3);
+    assert.equal(report.counts.entities.animeCompanies, 3);
     assert.equal(report.counts.episodes.seasons, 2);
     assert.equal(report.counts.episodes.episodes, 3);
     assert.equal(report.counts.episodes.rawAuditKitsuEpisodes, 4, "kitsu-episodes.jsonl deve ser auditado com 4 registros");
     assert.equal(report.counts.publicRead.publicEpisodeProjection, 3);
 
     // Deduplication report
-    assert.equal(report.deduplication.studioNameMerges.length, 1);
-    assert.equal(report.deduplication.companyNameMerges.length, 1);
-    assert.equal(report.deduplication.dedupedAnimeStudioCollisions, 1);
-    assert.equal(report.deduplication.dedupedAnimeCompanyCollisions, 1);
+    assert.equal(report.deduplication.studioNameMerges.length, 0);
+    assert.equal(report.deduplication.companyNameMerges.length, 0);
+    assert.equal(report.deduplication.dedupedAnimeStudioCollisions, 0);
+    assert.equal(report.deduplication.dedupedAnimeCompanyCollisions, 0);
 
     // FTS5 & 6 triggers verified
     assert.equal(report.staging.fts5.integrityCheck, "ok");
@@ -455,13 +455,28 @@ test("1. Full offline preparation with ZIPs, zero network, zero Turso secrets, s
         assert.ok(pubIdx.includes(idx), `Índice ausente em public-read: ${idx}`);
       }
 
-      // Studio collision merged keeping isMain = 1
-      const studioRel = await entitiesDb.execute(
-        `SELECT "studioId", "isMain" FROM "anime_studio" WHERE "animeId" = 'kitsu-1'`,
+      // SQLite UNIQUE(name) uses exact BINARY semantics by default: keep case/space variants.
+      const studioNames = await entitiesDb.execute(
+        `SELECT "id", "name" FROM "catalog_studio" ORDER BY "id"`,
       );
-      assert.equal(studioRel.rows.length, 1);
-      assert.equal(studioRel.rows[0]?.studioId, "studio-1");
-      assert.equal(Number(studioRel.rows[0]?.isMain), 1);
+      assert.deepEqual(studioNames.rows.map((r) => [String(r.id), String(r.name)]), [
+        ["studio-1", "Sunrise"],
+        ["studio-2", "sunrise"],
+      ]);
+      const companyNames = await entitiesDb.execute(
+        `SELECT "id", "name" FROM "catalog_company" ORDER BY "id"`,
+      );
+      assert.deepEqual(companyNames.rows.map((r) => [String(r.id), String(r.name)]), [
+        ["company-1", "Bandai Visual"],
+        ["company-2", "Bandai Visual "],
+      ]);
+      const studioRel = await entitiesDb.execute(
+        `SELECT "studioId", "isMain" FROM "anime_studio" WHERE "animeId" = 'kitsu-1' ORDER BY "studioId"`,
+      );
+      assert.deepEqual(studioRel.rows.map((r) => [String(r.studioId), Number(r.isMain)]), [
+        ["studio-1", 0],
+        ["studio-2", 1],
+      ]);
 
       // Confirm raw kitsu-episodes.jsonl was NOT imported into any table in hikari-episodes
       const epTables = await episodesDb.execute(`SELECT "name" FROM "sqlite_master" WHERE "type" = 'table'`);
@@ -713,8 +728,16 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
       episodesPath: fx.episodesZip,
       strictExpectedCounts: false,
     });
+    const knownZeroCounts = Object.fromEntries(
+      Object.values(FK_SAFE_DELETE_ORDER).flat().map((table) => [table, 0]),
+    );
     const plan = buildOfflineDryRunPlan(prep, {
-      assumedExistingRowsPerTable: { catalog_anime: 10, catalog_episode: 50, episode_sources: 5 },
+      assumedExistingRowsPerTable: {
+        ...knownZeroCounts,
+        catalog_anime: 10,
+        catalog_episode: 50,
+        episode_sources: 5,
+      },
     });
 
     assert.equal(plan.mode, "DRY_RUN");
@@ -722,7 +745,15 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.equal(plan.preservationRules.syncStateCleared, false);
     assert.ok(plan.disclaimer.includes("NÃO garantem a cota exata"));
     assert.equal(plan.totals.rowsToDelete, 65);
-    assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 1 + 1 + 2 + 1 + 1 + 2 + 2 + 1 + 2 + 3 + 2 + 2 + 3);
+    assert.equal(plan.missingExistingRowCountTables.length, 0);
+    assert.equal(plan.executionApprovalEligible, true);
+    assert.equal(plan.ok, true);
+
+    const planWithoutRemoteCounts = buildOfflineDryRunPlan(prep);
+    assert.equal(planWithoutRemoteCounts.ok, true, "O relatório dry-run deve ser gerado mesmo sem contagens remotas");
+    assert.ok(planWithoutRemoteCounts.missingExistingRowCountTables.length > 0);
+    assert.equal(planWithoutRemoteCounts.executionApprovalEligible, false);
+    assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 3 + 2 + 3 + 2 + 2 + 3);
     assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
     assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
     assert.equal(plan.backupAudit.backupExecutedNow, false);
@@ -780,6 +811,9 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     // Error classification
     assert.equal(classifyExecutionError(new Error("HTTP 429 Too Many Requests")), "transient");
     assert.equal(classifyExecutionError(new Error("SQLITE_BUSY: database is locked")), "transient");
+    assert.equal(classifyExecutionError(new Error("ECONNREFUSED before connection")), "transient");
+    assert.equal(classifyExecutionError(new Error("HTTP 503 Service Unavailable")), "ambiguous");
+    assert.equal(classifyExecutionError(new Error("fetch failed")), "ambiguous");
     assert.equal(classifyExecutionError(new Error("SQLITE_CONSTRAINT: UNIQUE failed")), "permanent");
     assert.equal(classifyExecutionError(new Error("HTTP 403 Forbidden")), "permanent");
 
@@ -804,7 +838,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
           executeBatch: async (_batch, idx) => {
             if (idx === 1 && !transientTriggered) {
               transientTriggered = true;
-              throw new Error("503 Service Unavailable transient");
+              throw new Error("HTTP 429 Too Many Requests");
             }
             if (idx === 2 && stopAtBatch2) {
               stopAtBatch2 = false;
@@ -821,6 +855,20 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     const resumed = loadAndValidateCheckpoint(cpPath, fingerprint)!;
     assert.equal(resumed.lastConfirmedBatch, 1);
     assert.equal(resumed.totalRetriesUsed, 1);
+
+    // A changed batch size would shift batch indexes and is therefore rejected.
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts,
+        batchConfig: { batchSize: 2, maxStatementsPerBatch: 2, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
+        checkpoint: resumed,
+        checkpointPath: cpPath,
+        executeBatch: async () => undefined,
+      }),
+      /configuração ou conteúdo dos lotes mudou/,
+    );
 
     // Resume must skip batches 0 and 1 and only execute 2 and 3
     const resumedIndices: number[] = [];
@@ -840,6 +888,70 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     assert.deepEqual(resumedIndices, [2, 3]);
     assert.equal(res.skippedBatches, 2);
     assert.equal(res.executedBatches, 2);
+
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts,
+        batchConfig: { batchSize: 2, maxStatementsPerBatch: 2, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
+        checkpoint: resumed,
+        checkpointPath: cpPath,
+        executeBatch: async () => undefined,
+      }),
+      /plano da tabela concluída .* mudou/,
+    );
+
+    // Ambiguous outcomes (e.g. timeout/5xx) pause without blindly retrying a possibly committed write.
+    const cpAmbiguous = createCheckpoint(fingerprint, "run-ambiguous");
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts.slice(0, 1),
+        checkpoint: cpAmbiguous,
+        checkpointPath: join(root, "cp-ambiguous.json"),
+        budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
+        executeBatch: async () => { throw new Error("HTTP 503 Service Unavailable"); },
+      }),
+      /503 Service Unavailable/,
+    );
+    assert.equal(cpAmbiguous.totalRetriesUsed, 0);
+    assert.equal(cpAmbiguous.failedBatches[0]?.classification, "ambiguous");
+    assert.equal(cpAmbiguous.state, "paused_error");
+
+    // Consecutive permanent failures survive process restarts and open the circuit breaker.
+    const cpConsecutive = createCheckpoint(fingerprint, "run-consecutive");
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await assert.rejects(
+        () => runTableBatchesWithCheckpoint({
+          db: "hikari-catalog-principal",
+          table: "catalog_anime",
+          statements: stmts.slice(0, 1),
+          checkpoint: cpConsecutive,
+          checkpointPath: join(root, "cp-consecutive.json"),
+          budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+          executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
+        }),
+        /repeated permanent failure/,
+      );
+      assert.equal(cpConsecutive.consecutiveFailures, attempt);
+      assert.equal(cpConsecutive.state, "paused_error");
+    }
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts.slice(0, 1),
+        checkpoint: cpConsecutive,
+        checkpointPath: join(root, "cp-consecutive.json"),
+        budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+        executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
+      }),
+      CircuitBreakerOpenError,
+    );
+    assert.equal(cpConsecutive.consecutiveFailures, 3);
+    assert.equal(cpConsecutive.state, "circuit_open");
 
     // Circuit breaker trips when maxBatches budget would be exceeded
     const cp2 = createCheckpoint(fingerprint, "run-2");
@@ -986,6 +1098,8 @@ test("9. CLI runs prepare & dry-run offline and refuses --mode=execute", () => {
     );
     const planJson = JSON.parse(planOut);
     assert.equal(planJson.ok, true);
+    assert.equal(planJson.executionApprovalEligible, false, "Sem contagens atuais dos bancos, o plano não pode autorizar execução real");
+    assert.ok(planJson.missingExistingRowCountTables.length > 0);
     assert.equal(planJson.zeroTursoAccessConfirmed, true);
 
     let failed = false;
