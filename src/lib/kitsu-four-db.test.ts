@@ -614,26 +614,23 @@ test("KitsuApiClient paginates links.next, retries 429, and detects pagination c
   );
 });
 
-test("Kitsu anime pagination requires an explicit links.next null to confirm completion", async () => {
+test("Kitsu anime pagination accepts meta.count as end confirmation when links.next is omitted", async () => {
   const makeClient = (body: unknown) =>
     new KitsuApiClient({
       fetchImpl: (async () => Response.json(body)) as typeof fetch,
       minDelayMs: 0,
     });
 
-  const shortPageWithoutLinks = await makeClient({
-    data: [{ id: "1", type: "anime", attributes: {} }],
-    meta: { count: 1 },
-  }).fetchAnimePage("/anime?page[offset]=0");
-  assert.equal(shortPageWithoutLinks.items.length, 1);
-  assert.equal(shortPageWithoutLinks.incompleteResponse, true);
-
-  const shortPageWithoutNext = await makeClient({
-    data: [{ id: "1", type: "anime", attributes: {} }],
-    links: {},
-    meta: { count: 1 },
-  }).fetchAnimePage("/anime?page[offset]=0");
-  assert.equal(shortPageWithoutNext.incompleteResponse, true);
+  for (const links of [undefined, {}, { next: "" }]) {
+    const page = await makeClient({
+      data: [{ id: "1", type: "anime", attributes: {} }],
+      ...(links === undefined ? {} : { links }),
+      meta: { count: 1 },
+    }).fetchAnimePage("/anime?page[offset]=0");
+    assert.equal(page.items.length, 1);
+    assert.equal(page.incompleteResponse, false);
+    assert.equal(page.nextUrl, null);
+  }
 
   const explicitlyCompletePage = await makeClient({
     data: [{ id: "1", type: "anime", attributes: {} }],
@@ -643,12 +640,11 @@ test("Kitsu anime pagination requires an explicit links.next null to confirm com
   assert.equal(explicitlyCompletePage.incompleteResponse, false);
   assert.equal(explicitlyCompletePage.nextUrl, null);
 
-  const blankNextPage = await makeClient({
+  const withoutCount = await makeClient({
     data: [{ id: "1", type: "anime", attributes: {} }],
-    links: { next: "" },
-    meta: { count: 1 },
+    links: {},
   }).fetchAnimePage("/anime?page[offset]=0");
-  assert.equal(blankNextPage.incompleteResponse, true);
+  assert.equal(withoutCount.incompleteResponse, true);
 });
 
 test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async () => {
