@@ -7,6 +7,11 @@ on:
     branches: [main]
     paths:
       - "src/lib/kitsu-import/**"
+      - "scripts/import-kitsu-offline-four-db.test.ts"
+      - "scripts/import-kitsu-offline-four-db.ts"
+      - "src/lib/kitsu-import/offline-zip.ts"
+      - "tsconfig.kitsu-offline-typecheck.json"
+      - "tsconfig.kitsu-episodes-typecheck.json"
       - "src/lib/kitsu-four-db.test.ts"
       - "src/lib/kitsu-final-audit-blockers.test.ts"
       - "scripts/import-kitsu-four-db.ts"
@@ -79,8 +84,14 @@ jobs:
       - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
 
+      - name: Run offline four-database importer tests (local SQLite only)
+        run: npm run test:kitsu:offline
+
       - name: Typecheck Kitsu episode export and resume scripts
         run: npm run typecheck:kitsu:episodes
+
+      - name: Typecheck offline four-database importer
+        run: npm run typecheck:kitsu:offline
 
       - name: Run incremental sync coordinator tests
         run: npm run test:sync-coordinator

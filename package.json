@@ -23,10 +23,11 @@
     "audit:kitsu:episode-conflicts": "tsx --tsconfig tsconfig.kitsu-test.json scripts/audit-kitsu-episode-conflicts.ts",
     "diagnose:kitsu:episode-anomalies": "tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-episode-anomalies.ts",
     "resume:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json scripts/resume-kitsu-episodes-export.ts",
-    "typecheck:kitsu:episodes": "tsc --noEmit -p tsconfig.kitsu-test.json",
+    "typecheck:kitsu:episodes": "tsc --noEmit -p tsconfig.kitsu-episodes-typecheck.json",
     "import:kitsu:offline": "tsx scripts/import-kitsu-offline-four-db.ts --mode=prepare",
     "plan:kitsu:offline": "tsx scripts/import-kitsu-offline-four-db.ts --mode=dry-run",
-    "test:kitsu:offline": "tsx --test scripts/import-kitsu-offline-four-db.test.ts"
+    "test:kitsu:offline": "tsx --test scripts/import-kitsu-offline-four-db.test.ts",
+    "typecheck:kitsu:offline": "tsc --noEmit -p tsconfig.kitsu-offline-typecheck.json"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
