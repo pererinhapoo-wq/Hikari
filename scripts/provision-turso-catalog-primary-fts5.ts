@@ -2,8 +2,9 @@ import { createClient } from "@libsql/client/web";
 import {
   TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
+  verifyTursoCatalogPrimaryReadiness,
 } from "../src/lib/turso-catalog-config";
-import { TURSO_CATALOG_PRIMARY_MIGRATIONS, verifyTursoCatalogPrimaryReadiness } from "../src/lib/turso-schema.server";
+import { TURSO_CATALOG_PRIMARY_MIGRATIONS } from "../src/lib/turso-schema.server";
 
 const TARGET_CONFIRMATION = "HIKARI_CATALOG_PRINCIPAL";
 
