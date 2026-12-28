@@ -228,6 +228,8 @@ async function main(): Promise<void> {
     disclaimer: plan.disclaimer,
     zeroTursoAccessConfirmed: plan.zeroTursoAccessConfirmed,
     zeroExternalRequestsConfirmed: plan.zeroExternalRequestsConfirmed,
+    executionApprovalEligible: plan.executionApprovalEligible,
+    missingExistingRowCountTables: plan.missingExistingRowCountTables,
     sourceFingerprintSha256: plan.sourceFingerprintSha256,
     totals: plan.totals,
     budgetLimits: plan.budgetLimits,
