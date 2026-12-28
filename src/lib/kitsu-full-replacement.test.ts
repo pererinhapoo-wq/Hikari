@@ -423,7 +423,7 @@ function createMockSingleAnimeKitsuFetch(options?: {
             attributes: { canonicalName: "Spike Spiegel" },
           },
         ],
-        links: {},
+        links: { next: null },
       });
     }
 
@@ -450,7 +450,7 @@ function createMockSingleAnimeKitsuFetch(options?: {
             },
           },
         ],
-        links: {},
+        links: { next: null },
       });
     }
 
