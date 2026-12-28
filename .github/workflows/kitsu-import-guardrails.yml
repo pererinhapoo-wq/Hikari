@@ -78,6 +78,9 @@ jobs:
       - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
 
+      - name: Typecheck Kitsu episode export and resume scripts
+        run: npm run typecheck:kitsu:episodes
+
       - name: Run incremental sync coordinator tests
         run: npm run test:sync-coordinator
 
