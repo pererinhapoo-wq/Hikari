@@ -117,7 +117,7 @@ test("preserva temporadas distintas e episódios com a mesma numeração", async
   }
 });
 
-test("usa relativeNumber quando number colide entre episódios", async () => {
+test("usa relativeNumber somente para resolver colisões no number primário", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-relative-number-"));
   try {
     const manifest = await exportKitsuEpisodes({
@@ -159,6 +159,53 @@ test("usa relativeNumber quando number colide entre episódios", async () => {
       [
         ["kitsu-ep-59-1909", 38, "1979-12-22"],
         ["kitsu-ep-59-1910", 39, "1979-12-29"],
+      ],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("preserva number quando relativeNumber diverge sem colisão (Yu Yu Hakusho)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-yuyu-relative-number-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("359")]), {
+        episodes: [
+          {
+            id: "9397",
+            type: "episodes",
+            attributes: {
+              number: 1,
+              relativeNumber: 1,
+              seasonNumber: 0,
+              canonicalTitle: "Surprised to be Dead",
+              airdate: "1993-07-10",
+            },
+          },
+          {
+            id: "168547",
+            type: "episodes",
+            attributes: {
+              number: 6,
+              relativeNumber: 1,
+              seasonNumber: 1,
+              canonicalTitle: "The Three Youkai! Hiei, Kurama, Gouki",
+              airdate: "1992-10-10",
+            },
+          },
+        ],
+      }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.records.episodes, 2);
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(
+      episodes.map((item) => [item.id, item.seasonNumber, item.number]),
+      [
+        ["kitsu-ep-359-9397", 1, 1],
+        ["kitsu-ep-359-168547", 1, 6],
       ],
     );
   } finally {
