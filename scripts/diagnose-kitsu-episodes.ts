@@ -25,7 +25,7 @@ async function main(): Promise<void> {
     throw new Error(`Resposta inesperada para anime ${ANIME_ID}: ${JSON.stringify(anime ?? null)}`);
   }
 
-  process.stdout.write(`${JSON.stringify({ requestedAnimeId: ANIME_ID, anime, meta: animeResponse.meta ?? null, links: animeResponse.links ?? null }, null, 2)}\\n\\n`);
+  process.stdout.write(`${JSON.stringify({ requestedAnimeId: ANIME_ID, anime, meta: animeResponse.meta ?? null, links: animeResponse.links ?? null }, null, 2)}\n\n`);
 
   for (const id of EPISODE_IDS) {
     const path = `/episodes/${id}`;
