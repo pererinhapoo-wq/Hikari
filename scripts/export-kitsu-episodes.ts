@@ -90,12 +90,32 @@ function mapEpisodesBySeason(
   }
 
   const candidates: Candidate[] = [];
+  const uniqueResources: KitsuResource<KitsuEpisodeAttributes>[] = [];
+  const resourcesById = new Map<string, string>();
   const seasonNumbers = new Set<number>();
   let missingAirdates = 0;
   let missingSynopses = 0;
   let warnings = 0;
 
+  // Deduplicate identical Kitsu resources before normalized episode-number
+  // collision checks. Reusing an ID with different content remains an error.
   for (const resource of resources) {
+    if (!resource || resource.type !== "episodes" || typeof resource.id !== "string" || !resource.id.trim()) {
+      throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
+    }
+    const serialized = stableJson(resource);
+    const previous = resourcesById.get(resource.id);
+    if (previous !== undefined) {
+      if (previous !== serialized) {
+        throw new Error(`Registro duplicado conflitante em kitsu-episodes: ${kitsuId}::${resource.id}.`);
+      }
+      continue;
+    }
+    resourcesById.set(resource.id, serialized);
+    uniqueResources.push(resource);
+  }
+
+  for (const resource of uniqueResources) {
     if (!resource || resource.type !== "episodes" || typeof resource.id !== "string" || !resource.id.trim()) {
       throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
     }
