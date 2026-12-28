@@ -200,7 +200,7 @@ test("preserva number quando relativeNumber diverge sem colisão (Yu Yu Hakusho)
     });
     assert.equal(manifest.records.episodes, 2);
     const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8"))
-      .trim().split("\\n").map((line) => JSON.parse(line));
+      .trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(
       episodes.map((item) => [item.id, item.seasonNumber, item.number]),
       [
