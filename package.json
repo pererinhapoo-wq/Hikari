@@ -21,7 +21,8 @@
     "diagnose:kitsu:episode-conflict": "tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-episode-conflict.ts",
     "test:kitsu:episode-audit": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/kitsu-episode-conflict-audit.test.ts",
     "audit:kitsu:episode-conflicts": "tsx --tsconfig tsconfig.kitsu-test.json scripts/audit-kitsu-episode-conflicts.ts",
-    "diagnose:kitsu:episode-anomalies": "tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-episode-anomalies.ts"
+    "diagnose:kitsu:episode-anomalies": "tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-episode-anomalies.ts",
+    "resume:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json scripts/resume-kitsu-episodes-export.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
