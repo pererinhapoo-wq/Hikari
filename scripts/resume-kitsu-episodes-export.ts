@@ -57,7 +57,8 @@ async function main() {
 
   await rm(retryDir, { recursive: true, force: true });
   await mkdir(retryDir, { recursive: true });
-  await exportKitsuEpisodes({ outputDir: retryDir, animeIds: failedIds });
+  const maxPages = Number(process.env.KITSU_EXPORT_MAX_PAGES ?? 10_000);
+  await exportKitsuEpisodes({ outputDir: retryDir, animeIds: failedIds, maxPages });
 
   await mkdir(outputDir, { recursive: true });
   const mergedFiles = {} as KitsuEpisodesExportManifest["files"];
