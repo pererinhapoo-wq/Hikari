@@ -307,9 +307,7 @@ export class KitsuApiClient {
     const incompleteResponse =
       !hasLinksObject ||
       !("next" in response.links!) ||
-      (rawNextValue !== undefined &&
-        rawNextValue !== null &&
-        typeof rawNextValue !== "string");
+      (!rawNext && rawNextValue !== null);
     return {
       items,
       included,
