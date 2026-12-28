@@ -409,6 +409,7 @@ test("continua a exportação quando um anime falha e registra somente esse anim
     });
     assert.equal(manifest.animeRecords, 1);
     assert.equal(manifest.exportComplete, false);
+    assert.equal(manifest.paginationComplete, false);
     assert.deepEqual(manifest.processedAnimeIds, ["1"]);
     assert.deepEqual(manifest.failedAnime.map((entry) => entry.animeId), ["2"]);
     assert.equal(manifest.records.episodes, 1);
