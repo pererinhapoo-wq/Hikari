@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { once } from "node:events";
 import {
@@ -29,7 +29,7 @@ const FILES = [
 ] as const;
 
 type FileName = (typeof FILES)[number];
-type ExportRecord = Record<string, unknown>;
+type ExportRecord = object;
 
 export interface KitsuEntitiesPage {
   items: KitsuResource<KitsuAnimeAttributes>[];
@@ -143,7 +143,7 @@ export async function exportKitsuEntities(
   let warningCount = 0;
   let closed = false;
 
-  const emit = async (file: FileName, records: ExportRecord[]) => {
+  const emit = async (file: FileName, records: object[]) => {
     for (const record of records) {
       const key = recordKey(file, record);
       if (!key || key === "undefined") {
