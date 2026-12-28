@@ -614,6 +614,43 @@ test("KitsuApiClient paginates links.next, retries 429, and detects pagination c
   );
 });
 
+test("Kitsu anime pagination requires an explicit links.next null to confirm completion", async () => {
+  const makeClient = (body: unknown) =>
+    new KitsuApiClient({
+      fetchImpl: (async () => Response.json(body)) as typeof fetch,
+      minDelayMs: 0,
+    });
+
+  const shortPageWithoutLinks = await makeClient({
+    data: [{ id: "1", type: "anime", attributes: {} }],
+    meta: { count: 1 },
+  }).fetchAnimePage("/anime?page[offset]=0");
+  assert.equal(shortPageWithoutLinks.items.length, 1);
+  assert.equal(shortPageWithoutLinks.incompleteResponse, true);
+
+  const shortPageWithoutNext = await makeClient({
+    data: [{ id: "1", type: "anime", attributes: {} }],
+    links: {},
+    meta: { count: 1 },
+  }).fetchAnimePage("/anime?page[offset]=0");
+  assert.equal(shortPageWithoutNext.incompleteResponse, true);
+
+  const explicitlyCompletePage = await makeClient({
+    data: [{ id: "1", type: "anime", attributes: {} }],
+    links: { next: null },
+    meta: { count: 1 },
+  }).fetchAnimePage("/anime?page[offset]=0");
+  assert.equal(explicitlyCompletePage.incompleteResponse, false);
+  assert.equal(explicitlyCompletePage.nextUrl, null);
+
+  const blankNextPage = await makeClient({
+    data: [{ id: "1", type: "anime", attributes: {} }],
+    links: { next: "" },
+    meta: { count: 1 },
+  }).fetchAnimePage("/anime?page[offset]=0");
+  assert.equal(blankNextPage.incompleteResponse, true);
+});
+
 test("DRY-RUN blocks SQL mutations and leaves all 4 databases untouched", async () => {
   assert.throws(() => assertMutationAllowed(true, "INSERT INTO catalog_anime VALUES (1)"), DryRunMutationBlockedError);
   assert.throws(() => assertMutationAllowed(true, "UPDATE catalog_anime SET title='x'"), DryRunMutationBlockedError);
