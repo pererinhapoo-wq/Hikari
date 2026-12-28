@@ -283,7 +283,90 @@ async function fetchStableAnimeSnapshot(client: KitsuEpisodesClient, maxPages: n
   let lastInstability = "catálogo instável";
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    let animePagesFetched = 0;
+    let nextUrl: string | undefined = `${DEFAULT_KITSU_BASE_URL}${INITIAL_PATH}`;
+    const visited = new Set<string>();
+    const ids = new Set<string>();
+    const entries: AnimeSnapshotEntry[] = [];
+    let expectedCount: number | null = null;
+    let pagesFetched = 0;
+    let instability: string | null = null;
+
+    while (nextUrl) {
+      if (pagesFetched >= maxPages) throw new Error(`Limite de páginas da listagem atingido (${maxPages}); exportação incompleta.`);
+      if (visited.has(nextUrl)) throw new Error(`Ciclo detectado na paginação Kitsu: ${nextUrl}`);
+      visited.add(nextUrl);
+      const page = await client.fetchAnimePage(nextUrl);
+      pagesFetched += 1;
+      totalPagesFetched += 1;
+      if (page.incompleteResponse) throw new Error(`Resposta incompleta na página de animes ${pagesFetched}.`);
+      if (page.totalCount !== null) {
+        if (expectedCount !== null && expectedCount !== page.totalCount) {
+          instability = `meta.count mudou durante a coleta (${expectedCount} → ${page.totalCount})`;
+          break;
+        }
+        expectedCount = page.totalCount;
+      }
+      for (const anime of page.items) {
+        if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
+          throw new Error(`Registro de anime inválido na página ${pagesFetched}.`);
+        }
+        positiveKitsuId(anime.id);
+        if (ids.has(anime.id)) {
+          instability = `ID de anime repetido durante a paginação: ${anime.id}`;
+          break;
+        }
+        ids.add(anime.id);
+        entries.push({ anime, included: page.included });
+      }
+      if (instability) break;
+      nextUrl = page.nextUrl ?? undefined;
+    }
+
+    if (!instability && expectedCount !== null && entries.length !== expectedCount) {
+      instability = `Kitsu informou ${expectedCount} animes, mas a listagem retornou ${entries.length}`;
+    }
+    if (!instability) return { entries, pagesFetched: totalPagesFetched, expectedCount, retries: attempt - 1 };
+    lastInstability = instability;
+  }
+  throw new Error(`Listagem de animes instável após ${maxAttempts} tentativas; exportação bloqueada. Última divergência: ${lastInstability}.`);
+}
+
+async function writeChunk(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
+  if (!stream.write(chunk)) await once(stream, "drain");
+}
+
+export async function exportKitsuEpisodes(
+  options: KitsuEpisodesExportOptions = {},
+): Promise<KitsuEpisodesExportManifest> {
+  const client = options.client ?? new KitsuApiClient();
+  const outputDir = resolve(options.outputDir ?? DEFAULT_OUTPUT_DIR);
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? 10_000));
+  const now = options.now ?? (() => new Date());
+  const manifestPath = resolve(outputDir, "manifest.json");
+  const manifestTemp = `${manifestPath}.tmp`;
+  await mkdir(dirname(manifestPath), { recursive: true });
+
+  const streams = new Map<FileName, ReturnType<typeof createWriteStream>>();
+  const hashes = new Map<FileName, ReturnType<typeof createHash>>();
+  const seen = new Map<FileName, Map<string, string>>();
+  const counts = {} as Record<FileName, number>;
+  const duplicates = {} as Record<FileName, number>;
+  const tempPaths = new Map<FileName, string>();
+  const finalPaths = new Map<FileName, string>();
+
+  for (const file of FILES) {
+    const finalPath = resolve(outputDir, `${file}.jsonl`);
+    const tempPath = `${finalPath}.tmp`;
+    finalPaths.set(file, finalPath);
+    tempPaths.set(file, tempPath);
+    streams.set(file, createWriteStream(tempPath, { encoding: "utf8", flags: "w" }));
+    hashes.set(file, createHash("sha256"));
+    seen.set(file, new Map());
+    counts[file] = 0;
+    duplicates[file] = 0;
+  }
+
+  let animePagesFetched = 0;
   let animeListRetries = 0;
   let expectedAnimeCount: number | null = null;
   let episodePagesFetched = 0;
@@ -322,7 +405,7 @@ async function fetchStableAnimeSnapshot(client: KitsuEpisodesClient, maxPages: n
     expectedAnimeCount = snapshot.expectedCount;
     if (snapshot.entries.length === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
 
-      for (const { anime, included } of snapshot.entries) {
+    for (const { anime, included } of snapshot.entries) {
         if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
           throw new Error(`Registro de anime inválido na página ${animePagesFetched}.`);
         }
