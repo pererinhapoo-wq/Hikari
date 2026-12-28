@@ -43,11 +43,12 @@ const episode = (id: string, number: number): KitsuResource => ({
 
 function fakeClient(
   page: KitsuEpisodesAnimePage,
-  options: { incomplete?: boolean; episodes?: KitsuResource[] } = {},
+  options: { incomplete?: boolean; episodes?: KitsuResource[]; failAnimeIds?: number[] } = {},
 ): KitsuEpisodesClient {
   return {
     async fetchAnimePage() { return page; },
-    async fetchAnimeEpisodes() {
+    async fetchAnimeEpisodes(id) {
+      if (options.failAnimeIds?.includes(id)) throw new Error(`falha simulada no anime ${id}`);
       const incomplete = options.incomplete ?? false;
       return {
         episodes: (options.episodes ?? [episode("ep-1", 1)]) as KitsuResource[],
@@ -85,7 +86,7 @@ test("exporta temporadas, episódios normalizados e recursos Kitsu brutos em JSO
     assert.equal(JSON.parse(seasons[0]!).number, 1);
     assert.equal(JSON.parse(episodes[0]!).id, "kitsu-ep-1-ep-1");
     assert.equal(JSON.parse(rawEpisodes[0]!).kitsuEpisodeId, "ep-1");
-    assert.equal((await readdir(dir)).length, 4);
+    assert.equal((await readdir(dir)).length, 5);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -300,17 +301,18 @@ test("preserva ambos os episódios quando há colisão sem desempate seguro", as
   }
 });
 
-test("bloqueia paginação de episódios incompleta e limpa arquivos temporários", async () => {
+test("registra paginação incompleta como pendência retomável sem abortar o pacote", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-incomplete-"));
   try {
-    await assert.rejects(
-      exportKitsuEpisodes({
-        client: fakeClient(listing([anime("1")]), { incomplete: true }),
-        outputDir: dir,
-      }),
-      /Coleta incompleta de episódios para anime Kitsu 1/,
-    );
-    await assert.rejects(readFile(join(dir, "manifest.json")));
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1")]), { incomplete: true }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.exportComplete, false);
+    assert.equal(manifest.paginationComplete, false);
+    assert.equal(manifest.failedAnime.length, 1);
+    assert.match(manifest.failedAnime[0]!.error, /Coleta incompleta de episódios/);
+    assert.equal(manifest.records.episodes, 0);
     assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -379,20 +381,48 @@ test("deduplica recursos Kitsu repetidos sem duplicar a saída", async () => {
   }
 });
 
-test("bloqueia recursos Kitsu duplicados com conteúdo conflitante", async () => {
+test("preserva recursos Kitsu com ID duplicado e conteúdo conflitante no JSONL bruto", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-conflict-"));
   try {
-    await assert.rejects(
-      exportKitsuEpisodes({
-        client: fakeClient(listing([anime("1")]), {
-          episodes: [episode("ep-1", 1), episode("ep-1", 2)],
-        }),
-        outputDir: dir,
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1")]), {
+        episodes: [episode("ep-1", 1), episode("ep-1", 2)],
       }),
-      /Registro duplicado conflitante em kitsu-episodes/,
-    );
-    assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
-    await assert.rejects(readFile(join(dir, "manifest.json")));
+      outputDir: dir,
+    });
+    assert.equal(manifest.animeRecords, 0);
+    assert.equal(manifest.exportComplete, false);
+    assert.equal(manifest.failedAnime.length, 1);
+    assert.match(manifest.failedAnime[0]!.error, /Registro duplicado conflitante em kitsu-episodes/);
+    assert.equal(manifest.records["kitsu-episodes"], 2);
+    const raw = (await readFile(join(dir, "kitsu-episodes.jsonl"), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(raw.map((entry) => entry.resource.attributes.number), [1, 2]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("continua a exportação quando um anime falha e registra somente esse anime para retomada", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-partial-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1"), anime("2")], 2), { failAnimeIds: [2] }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.animeRecords, 1);
+    assert.equal(manifest.exportComplete, false);
+    assert.equal(manifest.paginationComplete, false);
+    assert.deepEqual(manifest.processedAnimeIds, ["1"]);
+    assert.deepEqual(manifest.failedAnime.map((entry) => entry.animeId), ["2"]);
+    assert.equal(manifest.records.episodes, 1);
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\\n");
+    assert.equal(episodes.length, 1);
+    const checkpoint = JSON.parse(await readFile(join(dir, "checkpoint.json"), "utf8"));
+    assert.deepEqual(checkpoint.allAnimeIds, ["1", "2"]);
+    assert.deepEqual(checkpoint.processedAnimeIds, ["1"]);
+    assert.deepEqual(checkpoint.failedAnime.map((entry: { animeId: string }) => entry.animeId), ["2"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

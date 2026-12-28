@@ -42,10 +42,11 @@ export interface KitsuEpisodesExportOptions {
   outputDir?: string;
   maxPages?: number;
   now?: () => Date;
+  animeIds?: string[];
 }
 
 export interface KitsuEpisodesExportManifest {
-  version: 1;
+  version: 2;
   source: "https://kitsu.io/api/edge";
   generatedAt: string;
   animeRecords: number;
@@ -63,6 +64,9 @@ export interface KitsuEpisodesExportManifest {
   unrecoveredFailures: number;
   warningCount: number;
   paginationComplete: true;
+  exportComplete: boolean;
+  processedAnimeIds: string[];
+  failedAnime: Array<{ animeId: string; animeTitle: string | null; error: string }>;
 }
 
 
@@ -325,7 +329,9 @@ async function fetchStableAnimeSnapshot(client: KitsuEpisodesClient, maxPages: n
 }
 
 async function writeChunk(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
-  if (!stream.write(chunk)) await once(stream, "drain");
+  await new Promise<void>((resolveWrite, rejectWrite) => {
+    stream.write(chunk, (error) => error ? rejectWrite(error) : resolveWrite());
+  });
 }
 
 export async function exportKitsuEpisodes(
@@ -337,6 +343,8 @@ export async function exportKitsuEpisodes(
   const now = options.now ?? (() => new Date());
   const manifestPath = resolve(outputDir, "manifest.json");
   const manifestTemp = `${manifestPath}.tmp`;
+  const checkpointPath = resolve(outputDir, "checkpoint.json");
+  const checkpointTemp = `${checkpointPath}.tmp`;
   await mkdir(dirname(manifestPath), { recursive: true });
 
   const streams = new Map<FileName, ReturnType<typeof createWriteStream>>();
@@ -365,9 +373,39 @@ export async function exportKitsuEpisodes(
   let episodePagesFetched = 0;
   let animeRecords = 0;
   let warningCount = 0;
+  const processedAnimeIds: string[] = [];
+  const failedAnime: KitsuEpisodesExportManifest["failedAnime"] = [];
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
   let closed = false;
+  let hasCheckpoint = false;
+  let allAnimeIds: string[] = [];
+
+  const writeCheckpoint = async () => {
+    const stats = client.getStats();
+    const checkpoint = {
+      version: 1,
+      generatedAt: now().toISOString(),
+      allAnimeIds,
+      processedAnimeIds,
+      failedAnime,
+      animeRecords,
+      animePagesFetched,
+      animeListRetries,
+      expectedAnimeCount,
+      episodePagesFetched,
+      counts,
+      duplicates,
+      warningCount,
+      missingEpisodeAirdates,
+      missingEpisodeSynopses,
+      recoveredFailures: stats.recoveredFailures,
+      unrecoveredFailures: stats.unrecoveredFailures,
+    };
+    await writeFile(checkpointTemp, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
+    await rename(checkpointTemp, checkpointPath);
+    hasCheckpoint = true;
+  };
 
   const emit = async (file: FileName, key: string, record: object) => {
     if (!key.trim() || key === "undefined" || key === "null") {
@@ -397,11 +435,22 @@ export async function exportKitsuEpisodes(
     expectedAnimeCount = snapshot.expectedCount;
     if (snapshot.entries.length === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
 
-    for (const { anime, included } of snapshot.entries) {
-        if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
-          throw new Error(`Registro de anime inválido na página ${animePagesFetched}.`);
-        }
-        const kitsuId = positiveKitsuId(anime.id);
+    allAnimeIds = snapshot.entries.map(({ anime }) => anime.id);
+    const requestedIds = options.animeIds ? new Set(options.animeIds) : null;
+    const selectedEntries = requestedIds
+      ? snapshot.entries.filter(({ anime }) => requestedIds.has(anime.id))
+      : snapshot.entries;
+    if (requestedIds && selectedEntries.length !== requestedIds.size) {
+      const found = new Set(selectedEntries.map(({ anime }) => anime.id));
+      const missing = [...requestedIds].filter((id) => !found.has(id));
+      throw new Error(`IDs de anime ausentes no snapshot Kitsu: ${missing.join(", ")}.`);
+    }
+
+    await writeCheckpoint();
+    for (let index = 0; index < selectedEntries.length; index += 1) {
+      const { anime, included } = selectedEntries[index]!;
+      const kitsuId = positiveKitsuId(anime.id);
+      try {
         const result = await client.fetchAnimeEpisodes(kitsuId);
         episodePagesFetched += result.pagesFetched;
         if (
@@ -411,7 +460,7 @@ export async function exportKitsuEpisodes(
           result.nextUrl
         ) {
           throw new Error(
-            `Coleta incompleta de episódios para anime Kitsu ${kitsuId} (páginas=${result.pagesFetched}, truncada=${result.truncated}, respostaIncompleta=${result.incompleteResponse}).`,
+            `Coleta incompleta de episódios (páginas=${result.pagesFetched}, truncada=${result.truncated}, respostaIncompleta=${result.incompleteResponse}).`,
           );
         }
 
@@ -420,22 +469,35 @@ export async function exportKitsuEpisodes(
           animeIncluded: included,
           episodesData: [],
         });
-        const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
-        warningCount += bundle.warnings.length + seasonAware.warnings;
-        missingEpisodeAirdates += seasonAware.missingAirdates;
-        missingEpisodeSynopses += seasonAware.missingSynopses;
 
-        // Validate raw Kitsu resources before emitting normalized episodes.
+        // Preserve raw Kitsu resources before normalization can reject an anomaly.
+        const rawFingerprints = new Map<string, Map<string, string>>();
         for (const episode of result.episodes) {
           if (!episode || episode.type !== "episodes" || typeof episode.id !== "string") {
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
           }
-          await emit("kitsu-episodes", `${kitsuId}::${episode.id}`, {
+          const fingerprint = stableJson(episode);
+          const variants = rawFingerprints.get(episode.id) ?? new Map<string, string>();
+          let rawKey = variants.get(fingerprint);
+          if (!rawKey) {
+            rawKey = variants.size === 0
+              ? `${kitsuId}::${episode.id}`
+              : `${kitsuId}::${episode.id}::conflict-${createHash("sha256").update(fingerprint).digest("hex").slice(0, 12)}`;
+            variants.set(fingerprint, rawKey);
+            rawFingerprints.set(episode.id, variants);
+          }
+          await emit("kitsu-episodes", rawKey, {
             animeId: bundle.anime.id,
             kitsuEpisodeId: episode.id,
+            recordKey: rawKey,
             resource: episode,
           });
         }
+
+        const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
+        warningCount += bundle.warnings.length + seasonAware.warnings;
+        missingEpisodeAirdates += seasonAware.missingAirdates;
+        missingEpisodeSynopses += seasonAware.missingSynopses;
         for (const season of seasonAware.seasons) {
           await emit("seasons", `${season.animeId}::${season.number}`, season);
         }
@@ -443,12 +505,25 @@ export async function exportKitsuEpisodes(
           await emit("episodes", episode.id, episode);
         }
         animeRecords += 1;
+        processedAnimeIds.push(anime.id);
+      } catch (error) {
+        failedAnime.push({
+          animeId: anime.id,
+          animeTitle: anime.attributes?.canonicalTitle ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        warningCount += 1;
+        process.stderr.write(`Falha isolada no anime Kitsu ${anime.id}; será possível retomar apenas este anime. ${failedAnime.at(-1)!.error}\n`);
       }
-
-    if (expectedAnimeCount !== null && animeRecords !== expectedAnimeCount) {
-      throw new Error(`Coleta incompleta: Kitsu informou ${expectedAnimeCount} animes, mas foram processados ${animeRecords}.`);
+      if ((index + 1) % 25 === 0 || index + 1 === selectedEntries.length) {
+        await writeCheckpoint();
+        process.stdout.write(`Progresso: ${index + 1}/${selectedEntries.length} animes selecionados; ${animeRecords} concluídos; ${failedAnime.length} pendentes.\n`);
+      }
     }
-    if (animeRecords === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
+
+    if (animeRecords === 0 && failedAnime.length === 0) {
+      throw new Error("Kitsu não retornou animes; exportação bloqueada.");
+    }
 
     for (const file of FILES) {
       const stream = streams.get(file)!;
@@ -466,7 +541,7 @@ export async function exportKitsuEpisodes(
       };
     }
     const manifest: KitsuEpisodesExportManifest = {
-      version: 1,
+      version: 2,
       source: "https://kitsu.io/api/edge",
       generatedAt: now().toISOString(),
       animeRecords,
@@ -483,7 +558,13 @@ export async function exportKitsuEpisodes(
       recoveredFailures: stats.recoveredFailures,
       unrecoveredFailures: stats.unrecoveredFailures,
       warningCount,
-      paginationComplete: true,
+      paginationComplete: failedAnime.length === 0 &&
+        (!requestedIds && expectedAnimeCount !== null ? animeRecords === expectedAnimeCount : !requestedIds),
+      exportComplete: !requestedIds && failedAnime.length === 0 &&
+        processedAnimeIds.length === selectedEntries.length &&
+        (expectedAnimeCount === null || animeRecords === expectedAnimeCount),
+      processedAnimeIds,
+      failedAnime,
     };
 
     for (const file of FILES) await rename(tempPaths.get(file)!, finalPaths.get(file)!);
@@ -496,10 +577,13 @@ export async function exportKitsuEpisodes(
       for (const stream of activeStreams) stream.destroy();
       await Promise.all(activeStreams.map((stream) => finished(stream).catch(() => undefined)));
     }
-    for (const tempPath of tempPaths.values()) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
+    if (!hasCheckpoint) {
+      for (const tempPath of tempPaths.values()) {
+        await rm(tempPath, { force: true }).catch(() => undefined);
+      }
     }
     await rm(manifestTemp, { force: true }).catch(() => undefined);
+    await rm(checkpointTemp, { force: true }).catch(() => undefined);
     throw error;
   }
 }

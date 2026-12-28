@@ -31,6 +31,7 @@ on:
       - "scripts/export-kitsu-entities.test.ts"
       - "scripts/export-kitsu-episodes.ts"
       - "scripts/export-kitsu-episodes.test.ts"
+      - "scripts/resume-kitsu-episodes-export.ts"
       - ".github/workflows/kitsu-offline-episodes-export.yml"
       - ".github/workflows/kitsu-offline-entities-export.yml"
       - "docs/kitsu-backup-and-recovery-plan.md"
@@ -77,6 +78,9 @@ jobs:
 
       - name: Run Kitsu regression and isolated backup-restore suites
         run: npm run test:kitsu
+
+      - name: Typecheck Kitsu episode export and resume scripts
+        run: npm run typecheck:kitsu:episodes
 
       - name: Run incremental sync coordinator tests
         run: npm run test:sync-coordinator
