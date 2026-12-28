@@ -183,3 +183,48 @@ test("não presume fim da paginação de relações sem links.next nem meta.coun
   assert.equal(result.incompleteResponse, true);
   assert.equal(result.truncated, true);
 });
+
+
+test("repete respostas HTTP 503 e recupera a consulta Kitsu", async () => {
+  let attempts = 0;
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    maxRetries: 2,
+    baseBackoffMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts <= 2) {
+        return new Response("temporarily unavailable", { status: 503 });
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "content-type": "application/vnd.api+json" },
+      });
+    },
+  });
+
+  const response = await client.getJson("/anime/8381/staff");
+  assert.deepEqual(response.data, []);
+  assert.equal(attempts, 3);
+  assert.equal(client.getStats().recoveredFailures, 1);
+  assert.equal(client.getStats().unrecoveredFailures, 0);
+});
+
+test("encerra com erro explícito após esgotar tentativas HTTP 503", async () => {
+  let attempts = 0;
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    maxRetries: 2,
+    baseBackoffMs: 1,
+    sleepImpl: async () => {},
+    fetchImpl: async () => {
+      attempts += 1;
+      return new Response("temporarily unavailable", { status: 503 });
+    },
+  });
+
+  await assert.rejects(client.getJson("/anime/8381/staff"), /Kitsu HTTP 503/);
+  assert.equal(attempts, 3);
+  assert.equal(client.getStats().unrecoveredFailures, 1);
+});
