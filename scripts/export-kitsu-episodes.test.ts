@@ -107,8 +107,8 @@ test("preserva temporadas distintas e episódios com a mesma numeração", async
     });
     assert.equal(manifest.records.seasons, 2);
     assert.equal(manifest.records.episodes, 3);
-    const seasons = (await readFile(join(dir, "seasons.jsonl"), "utf8")).trim().split("\\n").map((line) => JSON.parse(line));
-    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\\n").map((line) => JSON.parse(line));
+    const seasons = (await readFile(join(dir, "seasons.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     assert.deepEqual(seasons.map((season) => season.number), [1, 2]);
     assert.deepEqual(episodes.map((item) => [item.seasonNumber, item.number]), [[1, 1], [2, 1], [2, 2]]);
     assert.equal(new Set(episodes.map((item) => item.id)).size, 3);
