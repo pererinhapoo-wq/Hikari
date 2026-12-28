@@ -166,6 +166,66 @@ test("usa relativeNumber quando number colide entre episódios", async () => {
   }
 });
 
+test("normaliza seasonNumber zero para temporada 1 e preserva o recurso Kitsu bruto", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-season-zero-"));
+  try {
+    const cases = [
+      { id: "ep-zero", number: 1, seasonNumber: 0, expectedSeason: 1 },
+      { id: "ep-null", number: 2, seasonNumber: null, expectedSeason: 1 },
+      { id: "ep-undefined", number: 3, seasonNumber: undefined, expectedSeason: 1 },
+      { id: "ep-season-1", number: 4, seasonNumber: 1, expectedSeason: 1 },
+      { id: "ep-season-2", number: 5, seasonNumber: 2, expectedSeason: 2 },
+    ];
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("359")]), {
+        episodes: cases.map(({ id, number, seasonNumber }) => ({
+          ...episode(id, number),
+          attributes: { ...episode(id, number).attributes, seasonNumber },
+        })),
+      }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.records.episodes, cases.length);
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    const rawEpisodes = (await readFile(join(dir, "kitsu-episodes.jsonl"), "utf8"))
+      .trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(
+      episodes.map((item) => [item.id, item.seasonNumber]),
+      cases.map((item) => [`kitsu-ep-359-${item.id}`, item.expectedSeason]),
+    );
+    const rawZero = rawEpisodes.find((item) => item.kitsuEpisodeId === "ep-zero");
+    assert.equal(rawZero.resource.attributes.seasonNumber, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("continua bloqueando seasonNumber negativo, fracionário ou não numérico", async () => {
+  for (const invalidSeason of [-1, 1.5, Number.NaN, "zero"]) {
+    const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-invalid-season-"));
+    try {
+      const invalidEpisode = {
+        ...episode("ep-invalid-season", 1),
+        attributes: {
+          ...episode("ep-invalid-season", 1).attributes,
+          seasonNumber: invalidSeason,
+        },
+      } as unknown as KitsuResource;
+      await assert.rejects(
+        exportKitsuEpisodes({
+          client: fakeClient(listing([anime("359")]), { episodes: [invalidEpisode] }),
+          outputDir: dir,
+        }),
+        /Temporada inválida no episódio Kitsu ep-invalid-season/,
+      );
+      assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 test("bloqueia dois episódios diferentes com a mesma temporada e numeração", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-season-conflict-"));
   try {

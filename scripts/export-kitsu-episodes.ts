@@ -98,7 +98,11 @@ function mapEpisodesBySeason(
     }
 
     const rawSeason = attrs.seasonNumber;
-    const seasonNumber = rawSeason === null || rawSeason === undefined ? 1 : Number(rawSeason);
+    // The main Kitsu mapper already treats seasonNumber 0 as the first season.
+    // Keep the raw resource unchanged in kitsu-episodes.jsonl for traceability.
+    const seasonNumber = rawSeason === null || rawSeason === undefined || rawSeason === 0
+      ? 1
+      : Number(rawSeason);
     if (!Number.isSafeInteger(seasonNumber) || seasonNumber <= 0) {
       throw new Error(`Temporada inválida no episódio Kitsu ${resource.id} (anime ${kitsuId}): ${String(rawSeason)}.`);
     }
