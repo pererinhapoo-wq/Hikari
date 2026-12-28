@@ -16,7 +16,8 @@
     "export:kitsu:entities": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-entities.ts",
     "test:kitsu:entities": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-entities.test.ts",
     "export:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json scripts/export-kitsu-episodes.ts",
-    "test:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-episodes.test.ts"
+    "test:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json --test scripts/export-kitsu-episodes.test.ts",
+    "diagnose:kitsu:episodes": "tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-episodes.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
