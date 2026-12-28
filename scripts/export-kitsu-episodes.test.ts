@@ -339,6 +339,7 @@ test("deduplica recursos Kitsu repetidos sem duplicar a saída", async () => {
     });
     assert.equal(manifest.duplicateRecords["kitsu-episodes"], 1);
     assert.equal(manifest.records["kitsu-episodes"], 1);
+    assert.equal(manifest.records.episodes, 1);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
