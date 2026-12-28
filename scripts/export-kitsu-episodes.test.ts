@@ -117,6 +117,55 @@ test("preserva temporadas distintas e episódios com a mesma numeração", async
   }
 });
 
+test("usa relativeNumber quando number colide entre episódios", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-relative-number-"));
+  try {
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("59")]), {
+        episodes: [
+          {
+            id: "1909",
+            type: "episodes",
+            attributes: {
+              number: 39,
+              relativeNumber: 38,
+              seasonNumber: 1,
+              canonicalTitle: "The Newtype: Challia Bull",
+              airdate: "1979-12-22",
+            },
+          },
+          {
+            id: "1910",
+            type: "episodes",
+            attributes: {
+              number: 39,
+              relativeNumber: 39,
+              seasonNumber: 1,
+              canonicalTitle: "The Newtype: Challia Bull",
+              airdate: "1979-12-29",
+            },
+          },
+        ],
+      }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.records.episodes, 2);
+    const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8"))
+      .trim()
+      .split("\\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(
+      episodes.map((item) => [item.id, item.number, item.publishedAt]),
+      [
+        ["kitsu-ep-59-1909", 38, "1979-12-22"],
+        ["kitsu-ep-59-1910", 39, "1979-12-29"],
+      ],
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("bloqueia dois episódios diferentes com a mesma temporada e numeração", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-season-conflict-"));
   try {
