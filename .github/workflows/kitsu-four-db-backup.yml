@@ -22,8 +22,9 @@ jobs:
     timeout-minutes: 90
     if: ${{ github.event.inputs.confirm_backup == 'BACKUP-ONLY' }}
     env:
-      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
-      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+      # Map the current GitHub secret names to the env names expected by the app.
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_URL }}
+      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_TOKEN }}
       TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
       TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
       TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
@@ -61,13 +62,37 @@ jobs:
             TURSO_PUBLIC_READ_DATABASE_URL TURSO_PUBLIC_READ_AUTH_TOKEN
           do
             if [ -z "${!name}" ]; then
-              echo "::error::GitHub Actions secret ausente: ${name}"
+              echo "::error::Credencial ausente para: ${name}"
               missing=1
             fi
           done
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Reject an incorrect catalog primary hostname before opening any database connection
+        shell: bash
+        run: |
+          node <<'NODE'
+          const raw = process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL.trim();
+          let parsed;
+          try {
+            parsed = new URL(raw.startsWith("libsql://")
+              ? `https://${raw.slice("libsql://".length)}`
+              : raw);
+          } catch {
+            console.error("URL do catálogo inválida; nenhum valor secreto será exibido.");
+            process.exit(1);
+          }
+
+          const hostname = parsed.hostname.toLowerCase();
+          console.log(`Catalog primary hostname: ${hostname}`);
+          if (!hostname.includes("hikari-catalog-principal")) {
+            console.error("Destino incorreto. Backup cancelado antes de abrir qualquer conexão Turso.");
+            process.exit(1);
+          }
+          console.log("Destino do catálogo validado antes das conexões.");
+          NODE
 
       - name: Generate four logical dumps and verify isolated restores
         run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --execute --output-dir=./backups/kitsu-four-db
