@@ -312,6 +312,35 @@ test("bloqueia paginação de episódios incompleta e limpa arquivos temporário
   }
 });
 
+test("repete a listagem quando meta.count muda e processa apenas o snapshot estável", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-listing-retry-"));
+  try {
+    const first = listing([anime("1")], 1);
+    first.nextUrl = "https://kitsu.io/api/edge/anime?page[offset]=20";
+    const changed = listing([anime("2")], 2);
+    const stableSecond = listing([anime("2")], 2);
+    const pages = [first, changed, { ...first, totalCount: 2 }, stableSecond];
+    let pageCall = 0;
+    const client: KitsuEpisodesClient = {
+      async fetchAnimePage() { return pages[pageCall++]!; },
+      async fetchAnimeEpisodes(id) {
+        return { episodes: [episode(`ep-${id}`, 1)], pagesFetched: 1, truncated: false,
+          incompleteResponse: false, maxPagesReachedWithoutEndConfirmation: false,
+          recoveredFailures: 0, nextUrl: null };
+      },
+      getStats() { return { pagesFetched: 6, recoveredFailures: 0, unrecoveredFailures: 0 }; },
+    };
+    const manifest = await exportKitsuEpisodes({ client, outputDir: dir });
+    assert.equal(manifest.animeRecords, 2);
+    assert.equal(manifest.expectedAnimeCount, 2);
+    assert.equal(manifest.animeListRetries, 1);
+    assert.equal(manifest.animePagesFetched, 4);
+    assert.equal(pageCall, 4);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("bloqueia divergência entre meta.count e animes processados", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-count-"));
   try {
@@ -320,7 +349,7 @@ test("bloqueia divergência entre meta.count e animes processados", async () => 
         client: fakeClient(listing([anime("1")], 2)),
         outputDir: dir,
       }),
-      /Coleta incompleta: Kitsu informou 2 animes/,
+      /Listagem de animes instável após 3 tentativas/,
     );
     await assert.rejects(readFile(join(dir, "manifest.json")));
   } finally {

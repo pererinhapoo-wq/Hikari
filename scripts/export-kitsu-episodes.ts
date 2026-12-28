@@ -50,6 +50,7 @@ export interface KitsuEpisodesExportManifest {
   generatedAt: string;
   animeRecords: number;
   animePagesFetched: number;
+  animeListRetries: number;
   episodePagesFetched: number;
   pagesFetched: number;
   expectedAnimeCount: number | null;
@@ -264,6 +265,72 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+interface AnimeSnapshotEntry {
+  anime: KitsuResource<KitsuAnimeAttributes>;
+  included: KitsuResource[];
+}
+
+interface AnimeSnapshot {
+  entries: AnimeSnapshotEntry[];
+  pagesFetched: number;
+  expectedCount: number | null;
+  retries: number;
+}
+
+async function fetchStableAnimeSnapshot(client: KitsuEpisodesClient, maxPages: number): Promise<AnimeSnapshot> {
+  const maxAttempts = 3;
+  let totalPagesFetched = 0;
+  let lastInstability = "catálogo instável";
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let nextUrl: string | undefined = `${DEFAULT_KITSU_BASE_URL}${INITIAL_PATH}`;
+    const visited = new Set<string>();
+    const ids = new Set<string>();
+    const entries: AnimeSnapshotEntry[] = [];
+    let expectedCount: number | null = null;
+    let pagesFetched = 0;
+    let instability: string | null = null;
+
+    while (nextUrl) {
+      if (pagesFetched >= maxPages) throw new Error(`Limite de páginas da listagem atingido (${maxPages}); exportação incompleta.`);
+      if (visited.has(nextUrl)) throw new Error(`Ciclo detectado na paginação Kitsu: ${nextUrl}`);
+      visited.add(nextUrl);
+      const page = await client.fetchAnimePage(nextUrl);
+      pagesFetched += 1;
+      totalPagesFetched += 1;
+      if (page.incompleteResponse) throw new Error(`Resposta incompleta na página de animes ${pagesFetched}.`);
+      if (page.totalCount !== null) {
+        if (expectedCount !== null && expectedCount !== page.totalCount) {
+          instability = `meta.count mudou durante a coleta (${expectedCount} → ${page.totalCount})`;
+          break;
+        }
+        expectedCount = page.totalCount;
+      }
+      for (const anime of page.items) {
+        if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
+          throw new Error(`Registro de anime inválido na página ${pagesFetched}.`);
+        }
+        positiveKitsuId(anime.id);
+        if (ids.has(anime.id)) {
+          instability = `ID de anime repetido durante a paginação: ${anime.id}`;
+          break;
+        }
+        ids.add(anime.id);
+        entries.push({ anime, included: page.included });
+      }
+      if (instability) break;
+      nextUrl = page.nextUrl ?? undefined;
+    }
+
+    if (!instability && expectedCount !== null && entries.length !== expectedCount) {
+      instability = `Kitsu informou ${expectedCount} animes, mas a listagem retornou ${entries.length}`;
+    }
+    if (!instability) return { entries, pagesFetched: totalPagesFetched, expectedCount, retries: attempt - 1 };
+    lastInstability = instability;
+  }
+  throw new Error(`Listagem de animes instável após ${maxAttempts} tentativas; exportação bloqueada. Última divergência: ${lastInstability}.`);
+}
+
 async function writeChunk(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
   if (!stream.write(chunk)) await once(stream, "drain");
 }
@@ -299,12 +366,11 @@ export async function exportKitsuEpisodes(
     duplicates[file] = 0;
   }
 
-  let nextUrl: string | undefined = `${DEFAULT_KITSU_BASE_URL}${INITIAL_PATH}`;
-  const visited = new Set<string>();
   let animePagesFetched = 0;
+  let animeListRetries = 0;
+  let expectedAnimeCount: number | null = null;
   let episodePagesFetched = 0;
   let animeRecords = 0;
-  let expectedAnimeCount: number | null = null;
   let warningCount = 0;
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
@@ -332,26 +398,13 @@ export async function exportKitsuEpisodes(
   };
 
   try {
-    while (nextUrl) {
-      if (animePagesFetched >= maxPages) {
-        throw new Error(`Limite de páginas da listagem atingido (${maxPages}); exportação incompleta.`);
-      }
-      if (visited.has(nextUrl)) throw new Error(`Ciclo detectado na paginação Kitsu: ${nextUrl}`);
-      visited.add(nextUrl);
+    const snapshot = await fetchStableAnimeSnapshot(client, maxPages);
+    animePagesFetched = snapshot.pagesFetched;
+    animeListRetries = snapshot.retries;
+    expectedAnimeCount = snapshot.expectedCount;
+    if (snapshot.entries.length === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
 
-      const page = await client.fetchAnimePage(nextUrl);
-      animePagesFetched += 1;
-      if (page.incompleteResponse) {
-        throw new Error(`Resposta incompleta na página de animes ${animePagesFetched}.`);
-      }
-      if (page.totalCount !== null) {
-        if (expectedAnimeCount !== null && expectedAnimeCount !== page.totalCount) {
-          throw new Error(`meta.count mudou durante a coleta (${expectedAnimeCount} → ${page.totalCount}).`);
-        }
-        expectedAnimeCount = page.totalCount;
-      }
-
-      for (const anime of page.items) {
+    for (const { anime, included } of snapshot.entries) {
         if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
           throw new Error(`Registro de anime inválido na página ${animePagesFetched}.`);
         }
@@ -371,7 +424,7 @@ export async function exportKitsuEpisodes(
 
         const bundle = mapKitsuAnimeBundle({
           anime,
-          animeIncluded: page.included,
+          animeIncluded: included,
           episodesData: [],
         });
         const seasonAware = mapEpisodesBySeason(kitsuId, bundle.anime.id, result.episodes);
@@ -399,9 +452,6 @@ export async function exportKitsuEpisodes(
         animeRecords += 1;
       }
 
-      nextUrl = page.nextUrl ?? undefined;
-    }
-
     if (expectedAnimeCount !== null && animeRecords !== expectedAnimeCount) {
       throw new Error(`Coleta incompleta: Kitsu informou ${expectedAnimeCount} animes, mas foram processados ${animeRecords}.`);
     }
@@ -428,6 +478,7 @@ export async function exportKitsuEpisodes(
       generatedAt: now().toISOString(),
       animeRecords,
       animePagesFetched,
+      animeListRetries,
       episodePagesFetched,
       pagesFetched: animePagesFetched + episodePagesFetched,
       expectedAnimeCount,
