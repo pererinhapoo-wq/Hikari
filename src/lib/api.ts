@@ -3219,7 +3219,7 @@ export const fetchAnimePromotionalArtworks = createServerFn({
 
       const items = payload.data?.animePage?.items ?? [];
       const urls = new Set<string>();
-      const promotionalTypes = new Set(["SHOWBACKGROUND", "SHOW4KBACKGROUND"]);
+      const promotionalTypes = new Set(["SHOWBACKGROUND", "SHOW4KBACKGROUND", "TVPOSTER"]);
 
       for (const item of items) {
         if (item.externalIds?.kitsu !== data.kitsuId) continue;
