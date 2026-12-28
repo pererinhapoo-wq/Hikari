@@ -3,12 +3,13 @@ import {
   KitsuApiClient,
 } from "../src/lib/kitsu-import/kitsu-client.server";
 import type {
+  KitsuAnimeAttributes,
   KitsuEpisodeAttributes,
   KitsuResource,
 } from "../src/lib/kitsu-import/types";
 
-const ANIME_ID = 59;
-const EPISODE_IDS = ["1909", "1910"] as const;
+const ANIME_ID = 359;
+const EPISODE_IDS = ["9397"] as const;
 
 async function main(): Promise<void> {
   const client = new KitsuApiClient();
@@ -17,6 +18,14 @@ async function main(): Promise<void> {
     `Diagnóstico pontual Kitsu: anime ${ANIME_ID}; episódios ${EPISODE_IDS.join(", ")}\n`,
   );
   process.stdout.write(`Origem: ${DEFAULT_KITSU_BASE_URL}\n\n`);
+
+  const animeResponse = await client.getJson<KitsuResource<KitsuAnimeAttributes>>(`/anime/${ANIME_ID}`);
+  const anime = animeResponse.data;
+  if (!anime || anime.type !== "anime" || anime.id !== String(ANIME_ID)) {
+    throw new Error(`Resposta inesperada para anime ${ANIME_ID}: ${JSON.stringify(anime ?? null)}`);
+  }
+
+  process.stdout.write(`${JSON.stringify({ requestedAnimeId: ANIME_ID, anime, meta: animeResponse.meta ?? null, links: animeResponse.links ?? null }, null, 2)}\\n\\n`);
 
   for (const id of EPISODE_IDS) {
     const path = `/episodes/${id}`;
