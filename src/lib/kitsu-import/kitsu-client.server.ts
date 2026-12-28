@@ -300,19 +300,48 @@ export class KitsuApiClient {
     ) {
       throw new Error("Resposta incompleta do Kitsu na listagem de animes (links.next inválido).");
     }
+
     const rawNext = typeof rawNextValue === "string" ? rawNextValue.trim() : "";
-    // A página só pode ser considerada final quando o Kitsu confirmar
-    // explicitamente links.next: null. A ausência de links/next não prova o fim,
-    // mesmo quando a página contém menos itens que o limite.
-    const incompleteResponse =
-      !hasLinksObject ||
-      !("next" in response.links!) ||
-      (!rawNext && rawNextValue !== null);
+    const totalCount =
+      typeof response.meta?.count === "number" &&
+      Number.isSafeInteger(response.meta.count) &&
+      response.meta.count >= 0
+        ? response.meta.count
+        : null;
+    const currentUrl = new URL(this.resolveUrl(pathOrUrl));
+    const rawOffset = currentUrl.searchParams.get("page[offset]");
+    const offset = rawOffset === null ? 0 : Number(rawOffset);
+    let nextUrl: string | null = rawNext ? this.resolveUrl(rawNext) : null;
+    let incompleteResponse = false;
+
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      incompleteResponse = true;
+    } else if (rawNextValue === null) {
+      // links.next=null é a confirmação normal de fim; se meta.count contradiz
+      // essa confirmação, a resposta não pode ser aceita como completa.
+      incompleteResponse = totalCount !== null && offset + items.length < totalCount;
+    } else if (!rawNext) {
+      // Algumas respostas do Kitsu omitem links.next. Nesse caso, meta.count
+      // permite continuar por offset sem perder registros nem presumir o fim.
+      if (totalCount === null) {
+        incompleteResponse = true;
+      } else if (offset + items.length > totalCount) {
+        incompleteResponse = true;
+      } else if (offset + items.length < totalCount) {
+        if (items.length === 0) {
+          incompleteResponse = true;
+        } else {
+          currentUrl.searchParams.set("page[offset]", String(offset + items.length));
+          nextUrl = currentUrl.toString();
+        }
+      }
+    }
+
     return {
       items,
       included,
-      nextUrl: rawNext ? this.resolveUrl(rawNext) : null,
-      totalCount: typeof response.meta?.count === "number" ? response.meta.count : null,
+      nextUrl,
+      totalCount,
       incompleteResponse,
     };
   }
