@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { exportKitsuEntities, type KitsuEntitiesClient, type KitsuEntitiesPage } from "./export-kitsu-entities";
+import { KitsuApiClient } from "../src/lib/kitsu-import/kitsu-client.server";
 import type { KitsuResource } from "../src/lib/kitsu-import/types";
 
 function anime(id: string): KitsuResource {
@@ -136,4 +137,49 @@ test("bloqueia divergência entre meta.count e animes processados", async () => 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+test("continua paginação de relações por meta.count quando links.next é omitido", async () => {
+  const requestedOffsets: string[] = [];
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      requestedOffsets.push(url.searchParams.get("page[offset]") ?? "0");
+      const offset = Number(url.searchParams.get("page[offset]") ?? 0);
+      const data = Array.from({ length: offset === 0 ? 20 : 5 }, (_, index) => ({
+        id: String(offset + index + 1),
+        type: "animeCharacters",
+      }));
+      return new Response(JSON.stringify({ data, meta: { count: 25 } }), {
+        status: 200,
+        headers: { "content-type": "application/vnd.api+json" },
+      });
+    },
+  });
+
+  const result = await client.fetchAnimeCharacters(22);
+  assert.deepEqual(requestedOffsets, ["0", "20"]);
+  assert.equal(result.pagesFetched, 2);
+  assert.equal(result.data.length, 25);
+  assert.equal(result.truncated, false);
+  assert.equal(result.incompleteResponse, false);
+  assert.equal(result.nextUrl, null);
+});
+
+test("não presume fim da paginação de relações sem links.next nem meta.count", async () => {
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: [{ id: "1", type: "animeCharacters" }],
+    }), {
+      status: 200,
+      headers: { "content-type": "application/vnd.api+json" },
+    }),
+  });
+
+  const result = await client.fetchAnimeCharacters(22);
+  assert.equal(result.incompleteResponse, true);
+  assert.equal(result.truncated, true);
 });
