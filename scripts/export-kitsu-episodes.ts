@@ -401,7 +401,7 @@ export async function exportKitsuEpisodes(
       recoveredFailures: stats.recoveredFailures,
       unrecoveredFailures: stats.unrecoveredFailures,
     };
-    await writeFile(checkpointTemp, `${JSON.stringify(checkpoint, null, 2)}\\n`, "utf8");
+    await writeFile(checkpointTemp, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
     await rename(checkpointTemp, checkpointPath);
   };
 
@@ -498,6 +498,10 @@ export async function exportKitsuEpisodes(
         });
         warningCount += 1;
         process.stderr.write(`Falha isolada no anime Kitsu ${anime.id}; será possível retomar apenas este anime. ${failedAnime.at(-1)!.error}\n`);
+      }
+      if ((index + 1) % 25 === 0 || index + 1 === selectedEntries.length) {
+        await writeCheckpoint();
+        process.stdout.write(`Progresso: ${index + 1}/${selectedEntries.length} animes selecionados; ${animeRecords} concluídos; ${failedAnime.length} pendentes.\n`);
       }
     }
 
