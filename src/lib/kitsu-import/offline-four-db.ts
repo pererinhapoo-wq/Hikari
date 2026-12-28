@@ -1334,8 +1334,8 @@ export async function prepareOfflineFourDbImport(
       );
     }
     if (catalogJsonlRes.lineCount !== manifestAnimeRecords) {
-      integrityErrors.push(
-        `Contagem de animes divergente entre catálogo e manifesto de episódios: catálogo=${catalogJsonlRes.lineCount}, episódios=${manifestAnimeRecords}.`,
+      warnings.push(
+        `Snapshots independentes de catálogo e episódios possuem contagens diferentes; temporadas e episódios fora do catálogo serão preservados: catálogo=${catalogJsonlRes.lineCount}, episódios=${manifestAnimeRecords}.`,
       );
     }
 
