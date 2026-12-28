@@ -329,7 +329,9 @@ async function fetchStableAnimeSnapshot(client: KitsuEpisodesClient, maxPages: n
 }
 
 async function writeChunk(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
-  if (!stream.write(chunk)) await once(stream, "drain");
+  await new Promise<void>((resolveWrite, rejectWrite) => {
+    stream.write(chunk, (error) => error ? rejectWrite(error) : resolveWrite());
+  });
 }
 
 export async function exportKitsuEpisodes(
@@ -341,6 +343,8 @@ export async function exportKitsuEpisodes(
   const now = options.now ?? (() => new Date());
   const manifestPath = resolve(outputDir, "manifest.json");
   const manifestTemp = `${manifestPath}.tmp`;
+  const checkpointPath = resolve(outputDir, "checkpoint.json");
+  const checkpointTemp = `${checkpointPath}.tmp`;
   await mkdir(dirname(manifestPath), { recursive: true });
 
   const streams = new Map<FileName, ReturnType<typeof createWriteStream>>();
@@ -374,6 +378,32 @@ export async function exportKitsuEpisodes(
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
   let closed = false;
+  let allAnimeIds: string[] = [];
+
+  const writeCheckpoint = async () => {
+    const stats = client.getStats();
+    const checkpoint = {
+      version: 1,
+      generatedAt: now().toISOString(),
+      allAnimeIds,
+      processedAnimeIds,
+      failedAnime,
+      animeRecords,
+      animePagesFetched,
+      animeListRetries,
+      expectedAnimeCount,
+      episodePagesFetched,
+      counts,
+      duplicates,
+      warningCount,
+      missingEpisodeAirdates,
+      missingEpisodeSynopses,
+      recoveredFailures: stats.recoveredFailures,
+      unrecoveredFailures: stats.unrecoveredFailures,
+    };
+    await writeFile(checkpointTemp, `${JSON.stringify(checkpoint, null, 2)}\\n`, "utf8");
+    await rename(checkpointTemp, checkpointPath);
+  };
 
   const emit = async (file: FileName, key: string, record: object) => {
     if (!key.trim() || key === "undefined" || key === "null") {
@@ -403,6 +433,7 @@ export async function exportKitsuEpisodes(
     expectedAnimeCount = snapshot.expectedCount;
     if (snapshot.entries.length === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
 
+    allAnimeIds = snapshot.entries.map(({ anime }) => anime.id);
     const requestedIds = options.animeIds ? new Set(options.animeIds) : null;
     const selectedEntries = requestedIds
       ? snapshot.entries.filter(({ anime }) => requestedIds.has(anime.id))
@@ -413,7 +444,9 @@ export async function exportKitsuEpisodes(
       throw new Error(`IDs de anime ausentes no snapshot Kitsu: ${missing.join(", ")}.`);
     }
 
-    for (const { anime, included } of selectedEntries) {
+    await writeCheckpoint();
+    for (let index = 0; index < selectedEntries.length; index += 1) {
+      const { anime, included } = selectedEntries[index]!;
       const kitsuId = positiveKitsuId(anime.id);
       try {
         const result = await client.fetchAnimeEpisodes(kitsuId);
@@ -528,6 +561,7 @@ export async function exportKitsuEpisodes(
       await rm(tempPath, { force: true }).catch(() => undefined);
     }
     await rm(manifestTemp, { force: true }).catch(() => undefined);
+    await rm(checkpointTemp, { force: true }).catch(() => undefined);
     throw error;
   }
 }
