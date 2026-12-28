@@ -518,7 +518,7 @@ test("1. Full offline preparation preserves distinct studio/company names, Publi
   }
 });
 
-test("2. Accepts complete legacy v1 episode manifests without inventing v2-only fields", async () => {
+test("Accepts complete legacy v1 episode manifests without inventing v2-only fields", async () => {
   const fx = createSyntheticArtifacts({ episodesManifestVersion: 1 });
   try {
     const report = await prepareOfflineFourDbImport({
