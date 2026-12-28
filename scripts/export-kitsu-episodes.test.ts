@@ -83,7 +83,7 @@ test("exporta temporadas, episódios normalizados e recursos Kitsu brutos em JSO
     const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\n");
     const rawEpisodes = (await readFile(join(dir, "kitsu-episodes.jsonl"), "utf8")).trim().split("\n");
     assert.equal(JSON.parse(seasons[0]!).number, 1);
-    assert.equal(JSON.parse(episodes[0]!).id, "kitsu-ep-1-1");
+    assert.equal(JSON.parse(episodes[0]!).id, "kitsu-ep-1-ep-1");
     assert.equal(JSON.parse(rawEpisodes[0]!).kitsuEpisodeId, "ep-1");
     assert.equal((await readdir(dir)).length, 4);
   } finally {
