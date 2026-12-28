@@ -9790,7 +9790,11 @@ export function buildBrowseRedisKey(params: {
     params.genre || "all",
     params.page,
   ].join(":");
-  return `${BROWSE_REDIS_KEY_PREFIX}${fnv1aHex(scope)}`;
+  const prefix =
+    params.section === "season"
+      ? "hikari:browse:season-kitsu:v1:"
+      : BROWSE_REDIS_KEY_PREFIX;
+  return `${prefix}${fnv1aHex(scope)}`;
 }
 
 export async function getRedisBrowseWithFence(

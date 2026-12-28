@@ -10338,6 +10338,19 @@ export async function executeBrowseCatalog(
       });
     }
 
+    // A temporada usa a mesma fonte canônica da Home: Kitsu.
+    // Isso mantém os IDs dos cards alinhados aos IDs Kitsu usados no catálogo e nos episódios.
+    if (data.section === "season") {
+      return fetchBrowseFromKitsu(
+        "season",
+        page,
+        genre,
+        season,
+        year,
+        { allowBlocked },
+      );
+    }
+
     const sortMap = {
       popular: "POPULARITY_DESC",
       top: "SCORE_DESC",
@@ -10510,7 +10523,10 @@ export async function executeBrowseCatalog(
     }
   }
 
-  const key = `browse:v2:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
+  const key =
+    data.section === "season"
+      ? `browse:season-kitsu:v1:${season}:${year}:${genre ?? "all"}:${page}`
+      : `browse:v2:${data.section}:${season}:${year}:${genre ?? "all"}:${page}`;
   let sourceStatus = "l1_hit";
 
   const result = await withCache<SearchResult>(
