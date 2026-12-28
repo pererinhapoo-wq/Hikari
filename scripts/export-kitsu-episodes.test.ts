@@ -415,6 +415,10 @@ test("continua a exportação quando um anime falha e registra somente esse anim
     assert.equal(manifest.records.episodes, 1);
     const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8")).trim().split("\\n");
     assert.equal(episodes.length, 1);
+    const checkpoint = JSON.parse(await readFile(join(dir, "checkpoint.json"), "utf8"));
+    assert.deepEqual(checkpoint.allAnimeIds, ["1", "2"]);
+    assert.deepEqual(checkpoint.processedAnimeIds, ["1"]);
+    assert.deepEqual(checkpoint.failedAnime.map((entry: { animeId: string }) => entry.animeId), ["2"]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
