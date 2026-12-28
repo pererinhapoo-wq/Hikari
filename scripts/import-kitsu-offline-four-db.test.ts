@@ -564,7 +564,7 @@ test("Preserves seasons and episodes when episode snapshot contains anime absent
     assert.equal(report.counts.episodes.seasons, 3);
     assert.equal(report.counts.episodes.episodes, 4);
     assert.equal(report.counts.publicRead.publicEpisodeProjection, 4);
-    assert.ok(report.warnings.some((warning) => warning.includes("Snapshots independentes de catálogo e episódios")));
+    assert.ok(report.anomalies.warnings.some((warning) => warning.includes("Snapshots independentes de catálogo e episódios")));
     assert.equal(report.zeroTursoAccessConfirmed, true);
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
