@@ -484,6 +484,7 @@ export async function exportKitsuEpisodes(
           await emit("kitsu-episodes", rawKey, {
             animeId: bundle.anime.id,
             kitsuEpisodeId: episode.id,
+            recordKey: rawKey,
             resource: episode,
           });
           rawFingerprints.set(episode.id, fingerprint);
