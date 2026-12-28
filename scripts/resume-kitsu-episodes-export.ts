@@ -159,7 +159,7 @@ async function main() {
   const retried = JSON.parse(await readFile(resolve(retryDir, "manifest.json"), "utf8")) as KitsuEpisodesExportManifest;
   const processedAnimeIds = [...new Set([...(previous.processedAnimeIds ?? []), ...retried.processedAnimeIds])];
   const failedAnime = retried.failedAnime;
-  const expectedAnimeCount = previous.expectedAnimeCount ?? retried.expectedAnimeCount;
+  const expectedAnimeCount = previous.expectedAnimeCount ?? retried.expectedAnimeCount ?? checkpoint?.allAnimeIds.length ?? null;
   const exportComplete = failedAnime.length === 0 &&
     expectedAnimeCount !== null && processedAnimeIds.length === expectedAnimeCount;
   const manifestOut: KitsuEpisodesExportManifest = {
@@ -193,7 +193,7 @@ async function main() {
   await writeFile(resolve(outputDir, "checkpoint.json"), `${JSON.stringify({
     version: 1,
     generatedAt: manifestOut.generatedAt,
-    allAnimeIds: checkpoint?.allAnimeIds ?? processedAnimeIds,
+    allAnimeIds: checkpoint?.allAnimeIds ?? [...processedAnimeIds, ...failedAnime.map((entry) => String(entry.animeId))],
     processedAnimeIds,
     failedAnime,
     animeRecords: manifestOut.animeRecords,
