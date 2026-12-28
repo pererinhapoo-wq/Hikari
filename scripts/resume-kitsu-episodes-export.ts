@@ -44,7 +44,7 @@ function parseJsonl(text: string): unknown[] {
 function keyFor(file: FileName, value: any): string {
   if (file === "seasons") return `${value.animeId}::${value.number}`;
   if (file === "episodes") return String(value.id);
-  return `${value.animeId}::${value.kitsuEpisodeId}`;
+  return String(value.recordKey ?? `${value.animeId}::${value.kitsuEpisodeId}`);
 }
 
 async function readPreviousFile(directory: string, file: FileName): Promise<unknown[]> {
