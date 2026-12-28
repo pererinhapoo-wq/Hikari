@@ -124,7 +124,7 @@ test("bloqueia divergência entre meta.count e animes processados", async () => 
   }
 });
 
-test("deduplica recursos repetidos e bloqueia duplicatas conflitantes", async () => {
+test("deduplica recursos Kitsu repetidos sem duplicar a saída", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-duplicates-"));
   try {
     const manifest = await exportKitsuEpisodes({
@@ -135,6 +135,25 @@ test("deduplica recursos repetidos e bloqueia duplicatas conflitantes", async ()
     });
     assert.equal(manifest.duplicateRecords["kitsu-episodes"], 1);
     assert.equal(manifest.records["kitsu-episodes"], 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bloqueia recursos Kitsu duplicados com conteúdo conflitante", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-conflict-"));
+  try {
+    await assert.rejects(
+      exportKitsuEpisodes({
+        client: fakeClient(listing([anime("1")]), {
+          episodes: [episode("ep-1", 1), episode("ep-1", 2)],
+        }),
+        outputDir: dir,
+      }),
+      /Registro duplicado conflitante em kitsu-episodes/,
+    );
+    assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
+    await assert.rejects(readFile(join(dir, "manifest.json")));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
