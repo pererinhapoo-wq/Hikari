@@ -4,13 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       max_pages:
-        description: "Limite de segurança de páginas da listagem de animes (a exportação falha se não concluir)"
+        description: "Limite de segurança de páginas da listagem de animes"
         required: true
         type: number
         default: 10000
+      resume_run_id:
+        description: "ID da execução anterior com artefato parcial; deixe vazio para iniciar do zero"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: kitsu-offline-episodes-export
@@ -43,10 +49,26 @@ jobs:
       - name: Test offline episodes exporter
         run: npm run test:kitsu:episodes
 
+      - name: Download previous partial export for resume
+        if: ${{ inputs.resume_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: kitsu-episodes-export-${{ inputs.resume_run_id }}
+          run-id: ${{ inputs.resume_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifacts/kitsu-episodes-resume
+
       - name: Export seasons and episodes from Kitsu (offline; no database access)
+        if: ${{ inputs.resume_run_id == '' }}
         env:
           KITSU_EXPORT_MAX_PAGES: ${{ inputs.max_pages }}
         run: npm run export:kitsu:episodes
+
+      - name: Resume only failed anime from previous artifact
+        if: ${{ inputs.resume_run_id != '' }}
+        env:
+          KITSU_EXPORT_MAX_PAGES: ${{ inputs.max_pages }}
+        run: npm run resume:kitsu:episodes -- --resume-dir=artifacts/kitsu-episodes-resume
 
       - name: Verify all JSONL files and manifest
         run: |
@@ -56,7 +78,9 @@ jobs:
           const dir = 'artifacts/kitsu-episodes-export';
           const manifest = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8'));
           if (manifest.paginationComplete !== true) throw new Error('Paginação não foi confirmada como completa.');
-          if (!Number.isSafeInteger(manifest.animeRecords) || manifest.animeRecords < 1) throw new Error('Contagem de animes inválida.');
+          if (!Number.isSafeInteger(manifest.animeRecords) || manifest.animeRecords < 0) throw new Error('Contagem de animes inválida.');
+          if (!Array.isArray(manifest.failedAnime) || !Array.isArray(manifest.processedAnimeIds)) throw new Error('Manifesto sem estado de retomada.');
+          if (manifest.exportComplete && manifest.failedAnime.length !== 0) throw new Error('Manifesto marcado completo com animes pendentes.');
           const expectedFiles = ['seasons', 'episodes', 'kitsu-episodes'];
           if (JSON.stringify(Object.keys(manifest.files).sort()) !== JSON.stringify([...expectedFiles].sort())) {
             throw new Error('Conjunto de arquivos do manifesto inválido.');
@@ -81,14 +105,19 @@ jobs:
             missingEpisodeAirdates: manifest.missingEpisodeAirdates,
             missingEpisodeSynopses: manifest.missingEpisodeSynopses,
             recoveredFailures: manifest.recoveredFailures,
-            warningCount: manifest.warningCount
+            warningCount: manifest.warningCount,
+            exportComplete: manifest.exportComplete,
+            failedAnime: manifest.failedAnime.length,
+            processedAnimeIds: manifest.processedAnimeIds.length
           }, null, 2));
+          if (!manifest.exportComplete) console.log('EXPORTAÇÃO PARCIAL: o artefato pode ser retomado informando este run_id no próximo disparo.');
           NODE
 
-      - name: Upload offline episodes export
+      - name: Upload offline episodes export (including partial results)
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: kitsu-episodes-export-${{ github.run_id }}
           path: artifacts/kitsu-episodes-export/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
