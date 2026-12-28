@@ -247,16 +247,48 @@ export class KitsuApiClient {
       const rawNext = typeof rawNextValue === "string" ? rawNextValue.trim() : "";
       if (rawNext) {
         nextUrl = this.resolveUrl(rawNext);
-      } else {
-        // Se a página veio cheia no limite e não trouxe links.next explícito (null),
-        // não é possível confirmar que não existe próxima página.
+      } else if (rawNextValue === null) {
+        // links.next=null é uma confirmação explícita de fim. Se meta.count
+        // contradiz essa confirmação, a relação está incompleta.
+        const totalCount = page.meta?.count;
+        const offset = Number(new URL(nextUrl).searchParams.get("page[offset]") ?? 0);
         if (
-          items.length >= KITSU_MAX_PAGE_LIMIT &&
-          (!hasLinksObject || !("next" in page.links!))
+          typeof totalCount === "number" &&
+          Number.isSafeInteger(totalCount) &&
+          totalCount >= 0 &&
+          offset + items.length < totalCount
         ) {
           incompleteResponse = true;
         }
         nextUrl = null;
+      } else {
+        // Algumas respostas omitem links.next. Só continuamos quando meta.count
+        // permite calcular o próximo offset; sem contagem não presumimos o fim.
+        const totalCount = page.meta?.count;
+        const currentUrl = new URL(nextUrl);
+        const rawOffset = currentUrl.searchParams.get("page[offset]");
+        const offset = rawOffset === null ? 0 : Number(rawOffset);
+        if (
+          typeof totalCount !== "number" ||
+          !Number.isSafeInteger(totalCount) ||
+          totalCount < 0 ||
+          !Number.isSafeInteger(offset) ||
+          offset < 0 ||
+          offset + items.length > totalCount
+        ) {
+          incompleteResponse = true;
+          nextUrl = null;
+        } else if (offset + items.length < totalCount) {
+          if (items.length === 0) {
+            incompleteResponse = true;
+            nextUrl = null;
+          } else {
+            currentUrl.searchParams.set("page[offset]", String(offset + items.length));
+            nextUrl = currentUrl.toString();
+          }
+        } else {
+          nextUrl = null;
+        }
       }
     }
 
