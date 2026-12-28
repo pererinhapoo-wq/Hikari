@@ -54,8 +54,8 @@ jobs:
           import { readFile } from 'node:fs/promises';
           const dir = 'artifacts/kitsu-episode-conflict-audit';
           const manifest = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8'));
-          const findings = (await readFile(`${dir}/findings.jsonl`, 'utf8')).split('\\n').filter(Boolean);
-          const failures = (await readFile(`${dir}/anime-failures.jsonl`, 'utf8')).split('\\n').filter(Boolean);
+          const findings = (await readFile(`${dir}/findings.jsonl`, 'utf8')).split('\n').filter(Boolean);
+          const failures = (await readFile(`${dir}/anime-failures.jsonl`, 'utf8')).split('\n').filter(Boolean);
           if (findings.length !== manifest.findings) throw new Error('Contagem de ocorrências divergente.');
           if (failures.length !== manifest.failedAnime) throw new Error('Contagem de falhas divergente.');
           for (const line of [...findings, ...failures]) JSON.parse(line);
