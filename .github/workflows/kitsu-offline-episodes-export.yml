@@ -77,7 +77,11 @@ jobs:
           import { createHash } from 'node:crypto';
           const dir = 'artifacts/kitsu-episodes-export';
           const manifest = JSON.parse(await readFile(`${dir}/manifest.json`, 'utf8'));
-          if (manifest.paginationComplete !== true) throw new Error('Paginação não foi confirmada como completa.');
+          if (manifest.exportComplete && manifest.paginationComplete !== true) throw new Error('Exportação marcada completa sem paginação completa.');
+          if (manifest.paginationComplete !== (manifest.failedAnime.length === 0 &&
+              manifest.expectedAnimeCount !== null && manifest.processedAnimeIds.length === manifest.expectedAnimeCount)) {
+            throw new Error('Estado de paginação divergente do progresso registrado.');
+          }
           if (!Number.isSafeInteger(manifest.animeRecords) || manifest.animeRecords < 0) throw new Error('Contagem de animes inválida.');
           if (!Array.isArray(manifest.failedAnime) || !Array.isArray(manifest.processedAnimeIds)) throw new Error('Manifesto sem estado de retomada.');
           if (manifest.exportComplete && manifest.failedAnime.length !== 0) throw new Error('Manifesto marcado completo com animes pendentes.');
