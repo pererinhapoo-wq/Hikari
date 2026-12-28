@@ -73,6 +73,7 @@ async function mergeFile(file: FileName, previousDir: string, retryDir: string, 
   const lines = [...records.values()].map((record) => JSON.stringify(record));
   const data = lines.length ? `${lines.join("\n")}\n` : "";
   await writeFile(resolve(outputDir, `${file}.jsonl`), data, "utf8");
+  await rm(resolve(outputDir, `${file}.jsonl.tmp`), { force: true });
   return {
     count: lines.length,
     sha256: createHash("sha256").update(data).digest("hex"),
