@@ -376,6 +376,8 @@ export interface OfflinePreparationReport {
     missingEpisodeAirdates: number;
     missingEpisodeSynopses: number;
     missingEpisodeTitles: number;
+    quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }>;
+    quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }>;
     duplicateMalIdsAcrossAnimes: Array<{ malId: number; animeIds: string[] }>;
     duplicateAnilistIdsAcrossAnimes: Array<{ anilistId: number; animeIds: string[] }>;
     warnings: string[];
@@ -1668,6 +1670,8 @@ export async function prepareOfflineFourDbImport(
     const episodesById = new Map<string, EpisodeRecord>();
     const episodeFpById = new Map<string, string>();
     const episodeSlots = new Map<string, string>();
+    const quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }> = [];
+    const quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }> = [];
     let rawAuditKitsuEpisodesCount = 0;
     let missingEpisodeAirdates = 0;
     let missingEpisodeSynopses = 0;
@@ -1736,9 +1740,13 @@ export async function prepareOfflineFourDbImport(
             const slotKey = `${rec.animeId}::${rec.seasonNumber}::${rec.number}`;
             const prevSlotOwner = episodeSlots.get(slotKey);
             if (prevSlotOwner && prevSlotOwner !== rec.id) {
-              integrityErrors.push(
-                `Conflito de slot de episódio (${slotKey}): ${prevSlotOwner} vs ${rec.id}.`,
+              warnings.push(
+                `Episódio preservado no JSONL bruto, mas colocado em quarentena na projeção normalizada por conflito de slot (${slotKey}): ${prevSlotOwner} vs ${rec.id}.`,
               );
+              quarantinedEpisodeRecords.push({
+                id: String(rec.id), animeId: String(rec.animeId), seasonNumber: Number(rec.seasonNumber),
+                number: Number(rec.number), reason: `slot-conflict-with:${prevSlotOwner}`,
+              });
               return;
             }
             episodeSlots.set(slotKey, rec.id);
@@ -1768,20 +1776,25 @@ export async function prepareOfflineFourDbImport(
       episodesFilesReport[fileName] = { file: safeFile, sha256: verified.sha256, records: verified.lineCount };
     }
 
-    // Validate season & episode references
-    for (const season of seasonsByKey.values()) {
+    // Quarantine episode/season rows that cannot satisfy normalized foreign-key references.
+    // The original source rows remain intact in kitsu-episodes.jsonl (audit-only).
+    for (const [key, season] of Array.from(seasonsByKey.entries())) {
       if (!animesById.has(season.animeId)) {
-        integrityErrors.push(`Referência ausente em catalog_season: animeId=${season.animeId}.`);
+        warnings.push(`Temporada mantida no JSONL bruto e excluída da projeção normalizada: anime ausente no catálogo (${season.animeId}, S${season.number}).`);
+        quarantinedSeasonRecords.push({ animeId: season.animeId, number: season.number, reason: "missing-catalog-anime" });
+        seasonsByKey.delete(key);
       }
     }
-    for (const ep of episodesById.values()) {
-      if (!animesById.has(ep.animeId)) {
-        integrityErrors.push(`Referência ausente em catalog_episode: animeId=${ep.animeId} (ep=${ep.id}).`);
-      }
-      if (!seasonsByKey.has(`${ep.animeId}::${ep.seasonNumber}`)) {
-        integrityErrors.push(
-          `Referência ausente em catalog_episode: temporada (${ep.animeId}, S${ep.seasonNumber}) não existe em catalog_season.`,
-        );
+    for (const [id, ep] of Array.from(episodesById.entries())) {
+      let reason: string | null = null;
+      if (!animesById.has(ep.animeId)) reason = "missing-catalog-anime";
+      else if (!seasonsByKey.has(`${ep.animeId}::${ep.seasonNumber}`)) reason = "missing-season";
+      if (reason) {
+        warnings.push(`Episódio mantido no JSONL bruto e excluído da projeção normalizada: ${id} (${reason}).`);
+        quarantinedEpisodeRecords.push({
+          id: ep.id, animeId: ep.animeId, seasonNumber: ep.seasonNumber, number: ep.number, reason,
+        });
+        episodesById.delete(id);
       }
     }
 
@@ -2123,8 +2136,27 @@ export async function prepareOfflineFourDbImport(
     checkCount("publicRead.publicAnimeAliasProjection", counts.publicRead.publicAnimeAliasProjection, EXPECTED_OFFLINE_VOLUMES.publicRead.publicAnimeAliasProjection);
     checkCount("publicRead.publicEpisodeProjection", counts.publicRead.publicEpisodeProjection, EXPECTED_OFFLINE_VOLUMES.publicRead.publicEpisodeProjection);
 
-    if (strictExpectedCounts && mismatches.length > 0) {
-      integrityErrors.push(...mismatches.map((m) => `Divergência de volume esperado: ${m}`));
+    const normalizationExplainedMismatch = (mismatch: string): boolean => {
+      if (/^entities\.studios:/.test(mismatch)) {
+        return counts.entities.studios + studioMergeMap.size === EXPECTED_OFFLINE_VOLUMES.entities.studios;
+      }
+      if (/^entities\.companies:/.test(mismatch)) {
+        return counts.entities.companies + companyMergeMap.size === EXPECTED_OFFLINE_VOLUMES.entities.companies;
+      }
+      if (/^entities\.animeCompanies:/.test(mismatch)) {
+        return counts.entities.animeCompanies + dedupedAnimeCompanyCollisions === EXPECTED_OFFLINE_VOLUMES.entities.animeCompanies;
+      }
+      if (/^episodes\.episodes:|^publicRead\.publicEpisodeProjection:/.test(mismatch)) {
+        return counts.episodes.episodes + quarantinedEpisodeRecords.length === EXPECTED_OFFLINE_VOLUMES.episodes.episodes;
+      }
+      return false;
+    };
+    const unexplainedMismatches = mismatches.filter((m) => !normalizationExplainedMismatch(m));
+    if (strictExpectedCounts && unexplainedMismatches.length > 0) {
+      integrityErrors.push(...unexplainedMismatches.map((m) => `Divergência de volume não explicada: ${m}`));
+    }
+    for (const mismatch of mismatches.filter(normalizationExplainedMismatch)) {
+      warnings.push(`Diferença de contagem explicada pela normalização/quarentena: ${mismatch}`);
     }
 
     const hashKeys = <T>(keys: Iterable<string>, getter: (k: string) => T): string => {
@@ -2215,6 +2247,8 @@ export async function prepareOfflineFourDbImport(
         missingEpisodeAirdates,
         missingEpisodeSynopses,
         missingEpisodeTitles,
+        quarantinedEpisodeRecords,
+        quarantinedSeasonRecords,
         duplicateMalIdsAcrossAnimes,
         duplicateAnilistIdsAcrossAnimes,
         warnings,
