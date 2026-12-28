@@ -26,6 +26,7 @@ type AnimeDiagnosis = {
   animeId: number;
   targetEpisodeIds: readonly string[];
   anime: KitsuResource<KitsuAnimeAttributes> | null;
+  animeIncluded: KitsuResource[];
   episodeDetails: Array<{
     requestedId: string;
     resource: KitsuResource<KitsuEpisodeAttributes> | null;
@@ -59,6 +60,7 @@ async function main(): Promise<void> {
       animeId: target.animeId,
       targetEpisodeIds: target.episodeIds,
       anime: null,
+      animeIncluded: [],
       episodeDetails: [],
       episodeContext: {
         complete: false,
@@ -81,6 +83,7 @@ async function main(): Promise<void> {
         throw new Error(`Resposta inesperada para anime Kitsu ${target.animeId}.`);
       }
       diagnosis.anime = anime;
+      diagnosis.animeIncluded = Array.isArray(animeResponse.included) ? animeResponse.included : [];
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       diagnosis.error = message;
@@ -190,7 +193,10 @@ async function main(): Promise<void> {
       0,
     ),
     failures,
-    pagesFetched: stats.pagesFetched,
+    episodeListPagesFetched: stats.pagesFetched,
+    animeDetailRequests: TARGETS.length,
+    episodeDetailRequests: TARGETS.reduce((sum, target) => sum + target.episodeIds.length, 0),
+    totalRequests: stats.pagesFetched + TARGETS.length + TARGETS.reduce((sum, target) => sum + target.episodeIds.length, 0),
     recoveredFailures: stats.recoveredFailures,
     unrecoveredFailures: stats.unrecoveredFailures,
     databaseAccess: false,
