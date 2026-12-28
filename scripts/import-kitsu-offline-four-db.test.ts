@@ -68,6 +68,7 @@ function createSyntheticArtifacts(options?: {
   mutateEntities?: Partial<Record<string, object[]>>;
   mutateEpisodes?: { seasons?: object[]; episodes?: object[]; rawKitsuEpisodes?: object[] };
   episodesManifestVersion?: 1 | 2;
+  addEpisodeSlotConflict?: boolean;
   skipZip?: boolean;
 }): SyntheticArtifacts {
   const root = mkdtempSync(join(tmpdir(), "hikari-offline-test-"));
@@ -296,6 +297,9 @@ function createSyntheticArtifacts(options?: {
       publishedAt: null,
     },
   ];
+  if (options?.addEpisodeSlotConflict && !options?.mutateEpisodes?.episodes) {
+    episodes.push({ ...episodes[0]!, id: "kitsu-ep-conflict", title: "Conflicting slot" });
+  }
   const rawKitsuEpisodes = options?.mutateEpisodes?.rawKitsuEpisodes ?? [
     { animeId: "kitsu-1", kitsuEpisodeId: "100", recordKey: "1::100", resource: { id: "100", type: "episodes", attributes: { number: 1 } } },
     { animeId: "kitsu-1", kitsuEpisodeId: "101", recordKey: "1::101", resource: { id: "101", type: "episodes", attributes: { number: 2 } } },
@@ -536,6 +540,22 @@ test("Accepts complete legacy v1 episode manifests without inventing v2-only fie
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+test("Quarantines episode slot conflicts while preserving raw audit and normalized staging integrity", async () => {
+  const fx = createSyntheticArtifacts({ addEpisodeSlotConflict: true });
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip, entitiesPath: fx.entitiesZip, episodesPath: fx.episodesZip,
+      workDir: join(fx.root, "slot-conflict-work"), keepStagingDbs: false, strictExpectedCounts: false,
+    });
+    assert.equal(report.ok, true, report.integrityErrors.join("; "));
+    assert.equal(report.anomalies.quarantinedEpisodeRecords.length, 1);
+    assert.equal(report.anomalies.quarantinedEpisodeRecords[0]?.id, "kitsu-ep-conflict");
+    assert.equal(report.counts.episodes.episodes, 1);
+    assert.equal(report.kitsuEpisodesRawAuditImported, false);
+    assert.equal(report.zeroTursoAccessConfirmed, true);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
 test("3. ZIP integrity rejects corrupted CRC-32 and path traversal entries", () => {
