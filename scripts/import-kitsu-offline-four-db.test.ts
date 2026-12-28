@@ -69,6 +69,7 @@ function createSyntheticArtifacts(options?: {
   mutateEpisodes?: { seasons?: object[]; episodes?: object[]; rawKitsuEpisodes?: object[] };
   episodesManifestVersion?: 1 | 2;
   addEpisodeSlotConflict?: boolean;
+  addOrphanEpisodeAnime?: boolean;
   skipZip?: boolean;
 }): SyntheticArtifacts {
   const root = mkdtempSync(join(tmpdir(), "hikari-offline-test-"));
@@ -243,7 +244,7 @@ function createSyntheticArtifacts(options?: {
     version: 1,
     source: "https://kitsu.io/api/edge",
     generatedAt: "2026-12-28T00:00:00.000Z",
-    animeRecords: catalogLines.length,
+    animeRecords: catalogLines.length + (options?.addOrphanEpisodeAnime ? 1 : 0),
     animePagesFetched: 1,
     relationPagesFetched: 1,
     pagesFetched: 2,
@@ -297,6 +298,16 @@ function createSyntheticArtifacts(options?: {
       publishedAt: null,
     },
   ];
+  if (options?.addOrphanEpisodeAnime && !options?.mutateEpisodes?.episodes && !options?.mutateEpisodes?.seasons) {
+    seasons.push({ animeId: "kitsu-3", number: 1, title: "Temporada preservada fora do catálogo", position: 0 });
+    episodes.push({
+      ...episodes[0]!,
+      id: "kitsu-ep-3-300",
+      animeId: "kitsu-3",
+      number: 1,
+      title: "Episódio preservado fora do catálogo",
+    });
+  }
   if (options?.addEpisodeSlotConflict && !options?.mutateEpisodes?.episodes) {
     episodes.push({ ...episodes[0]!, id: "kitsu-ep-conflict", title: "Conflicting slot" });
   }
@@ -321,7 +332,7 @@ function createSyntheticArtifacts(options?: {
     animeListRetries: 0,
     episodePagesFetched: 1,
     pagesFetched: 2,
-    expectedAnimeCount: catalogLines.length,
+    expectedAnimeCount: catalogLines.length + (options?.addOrphanEpisodeAnime ? 1 : 0),
     duplicateRecords: { seasons: 0, episodes: 0, "kitsu-episodes": 0 },
     records: { seasons: seasons.length, episodes: episodes.length, "kitsu-episodes": rawKitsuEpisodes.length },
     files: {
@@ -336,7 +347,7 @@ function createSyntheticArtifacts(options?: {
     warningCount: 0,
     paginationComplete: true,
     ...(episodesManifestVersion === 2
-      ? { exportComplete: true, processedAnimeIds: ["1", "2"], failedAnime: [] }
+      ? { exportComplete: true, processedAnimeIds: options?.addOrphanEpisodeAnime ? ["1", "2", "3"] : ["1", "2"], failedAnime: [] }
       : {}),
   };
 
@@ -540,6 +551,22 @@ test("Accepts complete legacy v1 episode manifests without inventing v2-only fie
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+test("Preserves seasons and episodes when episode snapshot contains anime absent from catalog", async () => {
+  const fx = createSyntheticArtifacts({ addOrphanEpisodeAnime: true });
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip, entitiesPath: fx.entitiesZip, episodesPath: fx.episodesZip,
+      workDir: join(fx.root, "orphan-episode-anime-work"), keepStagingDbs: false, strictExpectedCounts: false,
+    });
+    assert.equal(report.ok, true, report.integrityErrors.join("; "));
+    assert.equal(report.counts.episodes.seasons, 3);
+    assert.equal(report.counts.episodes.episodes, 4);
+    assert.equal(report.counts.publicRead.publicEpisodeProjection, 4);
+    assert.ok(report.warnings.some((warning) => warning.includes("Snapshots independentes de catálogo e episódios")));
+    assert.equal(report.zeroTursoAccessConfirmed, true);
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
 test("Quarantines episode slot conflicts while preserving raw audit and normalized staging integrity", async () => {
