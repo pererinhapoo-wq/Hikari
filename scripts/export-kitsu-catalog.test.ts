@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { exportKitsuCatalog, type KitsuAnimePage, type KitsuExportClient } from "./export-kitsu-catalog";
+import { KitsuApiClient } from "../src/lib/kitsu-import/kitsu-client.server";
 
 function anime(id: string, title = `Anime ${id}`) {
   return {
@@ -115,4 +116,67 @@ test("bloqueia resposta incompleta e limite de páginas", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+
+test("infere a próxima página por meta.count quando links.next é omitido", async () => {
+  const requests: string[] = [];
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    fetchImpl: async (input) => {
+      const url = String(input);
+      requests.push(url);
+      const offset = Number(new URL(url).searchParams.get("page[offset]") ?? 0);
+      const items = offset === 0
+        ? Array.from({ length: 20 }, (_, index) => ({ id: String(index + 1), type: "anime" }))
+        : [{ id: "21", type: "anime" }];
+      return new Response(JSON.stringify({ data: items, meta: { count: 21 } }), {
+        status: 200,
+        headers: { "content-type": "application/vnd.api+json" },
+      });
+    },
+  });
+
+  const first = await client.fetchAnimePage(
+    "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=0",
+  );
+  assert.equal(first.incompleteResponse, false);
+  assert.ok(first.nextUrl);
+  assert.equal(new URL(first.nextUrl!).searchParams.get("page[offset]"), "20");
+
+  const last = await client.fetchAnimePage(first.nextUrl!);
+  assert.equal(last.incompleteResponse, false);
+  assert.equal(last.nextUrl, null);
+  assert.equal(requests.length, 2);
+});
+
+test("continua bloqueando resposta sem links.next e sem meta.count", async () => {
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: [{ id: "1", type: "anime" }],
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+
+  const result = await client.fetchAnimePage(
+    "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=0",
+  );
+  assert.equal(result.incompleteResponse, true);
+  assert.equal(result.nextUrl, null);
+});
+
+test("bloqueia links.next null quando meta.count indica registros restantes", async () => {
+  const client = new KitsuApiClient({
+    minDelayMs: 0,
+    fetchImpl: async () => new Response(JSON.stringify({
+      data: [{ id: "1", type: "anime" }],
+      links: { next: null },
+      meta: { count: 2 },
+    }), { status: 200, headers: { "content-type": "application/json" } }),
+  });
+
+  const result = await client.fetchAnimePage(
+    "https://kitsu.io/api/edge/anime?sort=id&page[limit]=20&page[offset]=0",
+  );
+  assert.equal(result.incompleteResponse, true);
 });
