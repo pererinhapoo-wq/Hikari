@@ -2,199 +2,184 @@ import { createClient } from "@libsql/client/web";
 import {
   TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
-  verifyTursoCatalogPrimaryReadiness,
 } from "../src/lib/turso-catalog-config";
-import { TURSO_CATALOG_PRIMARY_MIGRATIONS } from "../src/lib/turso-schema.server";
+import { TURSO_CATALOG_PRIMARY_MIGRATIONS, verifyTursoCatalogPrimaryReadiness } from "../src/lib/turso-schema.server";
 
-const EXPECTED_HISTORICAL_MIGRATIONS: Record<number, string> = {
-  1: "0001_turso_public_catalog_core",
-  2: "0002_turso_public_catalog_indexes",
-  3: "0003_turso_catalog_additional_indexes",
-};
+const TARGET_CONFIRMATION = "HIKARI_CATALOG_PRINCIPAL";
 
 function hasFlag(flag: string): boolean {
   return process.argv.includes(flag);
 }
 
+function readFlagValue(prefix: string): string | undefined {
+  const value = process.argv.find((arg) => arg.startsWith(prefix));
+  return value?.slice(prefix.length);
+}
+
+function validateTarget(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.replace(/^libsql:\/\//i, "https://"));
+  } catch {
+    throw new Error("URL do Turso catálogo principal inválida.");
+  }
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname.includes("hikari-catalog-principal")) {
+    throw new Error("Destino recusado: a URL não identifica hikari-catalog-principal.");
+  }
+  return hostname;
+}
+
 async function main(): Promise<void> {
   const apply = hasFlag("--apply");
   const confirm = hasFlag("--confirm");
+  const targetConfirmation = readFlagValue("--target-confirm=");
 
-  if (apply && !confirm) {
-    throw new Error("Aplicação bloqueada: use --apply --confirm.");
+  if (apply && (!confirm || targetConfirmation !== TARGET_CONFIRMATION)) {
+    throw new Error(
+      "Aplicação bloqueada. Exige --apply --confirm --target-confirm=HIKARI_CATALOG_PRINCIPAL.",
+    );
   }
 
   const url = process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL?.trim();
   const authToken = process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN?.trim();
-
   if (!url || !authToken) {
-    throw new Error(
-      "Credenciais ausentes: TURSO_CATALOG_PRIMARY_DATABASE_URL e TURSO_CATALOG_PRIMARY_AUTH_TOKEN são obrigatórias.",
-    );
+    throw new Error("Credenciais do catálogo principal ausentes.");
   }
 
+  const hostname = validateTarget(url);
+  console.log(`[catalog-principal-schema] Destino validado: ${hostname}`);
+  console.log(`[catalog-principal-schema] Modo: ${apply ? "APPLY_SCHEMA" : "PLAN_READ_ONLY"}`);
   console.log(
-    `[turso-catalog-primary-fts5] Conectando ao hikari-catalog (${url.replace(/\/\/.*@/, "//***@")})...`,
+    `[catalog-principal-schema] Migrations alvo: ${TURSO_CATALOG_PRIMARY_MIGRATIONS
+      .map((migration) => `v${migration.version}=${migration.name}`)
+      .join(", ")}`,
   );
 
   const client = createClient({ url, authToken });
   try {
     const ping = await client.execute("SELECT 1 AS ok");
     if (Number(ping.rows[0]?.ok) !== 1) {
-      throw new Error("SELECT 1 não retornou o resultado esperado no hikari-catalog.");
+      throw new Error("O destino do catálogo principal não respondeu corretamente.");
     }
 
-    // 1. Ler _turso_migrations antes de qualquer alteração
-    const migrationTableCheck = await client.execute(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_turso_migrations'`,
+    const tableResult = await client.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     );
+    const existingTables = tableResult.rows.map((row) => String(row.name));
+    const hasMigrationTable = existingTables.includes("_turso_migrations");
+    const nonMigrationTables = existingTables.filter((name) => name !== "_turso_migrations");
 
-    if (migrationTableCheck.rows.length === 0) {
+    if (!hasMigrationTable && nonMigrationTables.length > 0) {
       throw new Error(
-        "Tabela '_turso_migrations' não encontrada no hikari-catalog. O schema base v1-v3 e o histórico legado devem estar presentes.",
+        `Schema existente sem histórico _turso_migrations; recusando bootstrap ambíguo. Tabelas encontradas: ${nonMigrationTables.join(", ")}.`,
       );
     }
 
-    const migrationRows = await client.execute(
-      'SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version"',
-    );
+    if (!hasMigrationTable && !apply) {
+      console.log(
+        "[catalog-principal-schema] Banco sem schema. O plano aplicará migrations v1-v5 e criará _turso_migrations; nenhuma alteração foi feita.",
+      );
+      return;
+    }
 
-    const appliedMigrations = new Map<number, string>();
+    if (apply && !hasMigrationTable) {
+      await client.execute(`
+        CREATE TABLE IF NOT EXISTS "_turso_migrations" (
+          "version" INTEGER NOT NULL PRIMARY KEY,
+          "name" TEXT NOT NULL,
+          "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )
+      `);
+    }
+
+    const migrationRows = hasMigrationTable
+      ? await client.execute(
+          'SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version"',
+        )
+      : { rows: [] as Array<Record<string, unknown>> };
+
+    const applied = new Map<number, string>();
     for (const row of migrationRows.rows) {
       const version = Number(row.version);
       const name = String(row.name ?? "");
-      if (Number.isInteger(version) && version > 0) {
-        appliedMigrations.set(version, name);
-      }
+      if (Number.isInteger(version) && version > 0) applied.set(version, name);
     }
 
-    console.log(
-      `[turso-catalog-primary-fts5] Migrations aplicadas encontradas: [${Array.from(appliedMigrations.entries())
-        .map(([v, n]) => `v${v}=${n}`)
-        .join(", ")}]`,
-    );
-
-    // 2. Validar nomes exatos do histórico (v1, v2, v3 e v6 legada opcional)
-    for (const [vStr, expectedName] of Object.entries(EXPECTED_HISTORICAL_MIGRATIONS)) {
-      const v = Number(vStr);
-      const recorded = appliedMigrations.get(v);
-      if (!recorded) {
-        throw new Error(`Migration histórica obrigatória v${v} ("${expectedName}") ausente em _turso_migrations.`);
-      }
-      if (recorded !== expectedName) {
-        throw new Error(
-          `Conflito de migration histórica v${v}: encontrada "${recorded}", esperada exatamente "${expectedName}".`,
-        );
-      }
-    }
-
-    const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(appliedMigrations);
-    if (legacyConflict) {
-      const allowedNames = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
-        .map((migration) => `"${migration.name}"`)
-        .join(" ou ");
+    if (applied.size === 0 && nonMigrationTables.length > 0) {
       throw new Error(
-        `Conflito de migration legada v${legacyConflict.version}: encontrada "${legacyConflict.name}", permitidos apenas estes nomes conhecidos: ${allowedNames}.`,
+        `Tabelas existentes sem histórico de migrations; recusando bootstrap ambíguo: ${nonMigrationTables.join(", ")}.`,
       );
     }
 
-    console.log(
-      "[turso-catalog-primary-fts5] Validação rigorosa dos nomes históricos executada com sucesso.",
-    );
-
-    // 3. Selecionar exclusivamente as migrações v4 e v5 e verificar conflitos antes de aplicar
-    const targetMigrations = TURSO_CATALOG_PRIMARY_MIGRATIONS.filter(
-      (m) => m.version === 4 || m.version === 5,
-    );
-
-    if (targetMigrations.length !== 2) {
-      throw new Error("As migrações v4 e v5 não foram encontradas em TURSO_CATALOG_PRIMARY_MIGRATIONS.");
-    }
-
-    for (const migration of targetMigrations) {
-      const recorded = appliedMigrations.get(migration.version);
+    for (const migration of TURSO_CATALOG_PRIMARY_MIGRATIONS) {
+      const recorded = applied.get(migration.version);
       if (recorded !== undefined && recorded !== migration.name) {
         throw new Error(
-          `Conflito crítico de migration v${migration.version}: encontrada "${recorded}", esperada "${migration.name}". Interrompendo imediatamente.`,
+          `Conflito de migration v${migration.version}: encontrada "${recorded}", esperada "${migration.name}". Nenhuma migration adicional será aplicada.`,
         );
       }
     }
 
-    const pendingTargetMigrations = targetMigrations.filter(
-      (m) => appliedMigrations.get(m.version) !== m.name,
-    );
+    const legacyConflict = findTursoCatalogPrimaryLegacyMigrationConflict(applied);
+    if (legacyConflict) {
+      const allowed = TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS
+        .map((migration) => `"${migration.name}"`)
+        .join(" ou ");
+      throw new Error(
+        `Conflito de migration legada v${legacyConflict.version}: "${legacyConflict.name}". Nomes aceitos: ${allowed}.`,
+      );
+    }
 
+    const pending = TURSO_CATALOG_PRIMARY_MIGRATIONS.filter(
+      (migration) => applied.get(migration.version) !== migration.name,
+    );
     console.log(
-      `[turso-catalog-primary-fts5] Modo: ${apply ? "APPLY_SCHEMA (--apply --confirm)" : "READ_ONLY"}`,
-    );
-    console.log(
-      `[turso-catalog-primary-fts5] Migrations alvo (v4, v5) pendentes: ${
-        pendingTargetMigrations.length > 0
-          ? pendingTargetMigrations.map((m) => `v${m.version}=${m.name}`).join(", ")
-          : "Nenhuma (já aplicadas com sucesso)"
-      }`,
+      `[catalog-principal-schema] Pendentes: ${pending.map((migration) => `v${migration.version}=${migration.name}`).join(", ") || "nenhuma"}`,
     );
 
-    if (apply && pendingTargetMigrations.length > 0) {
-      for (const migration of pendingTargetMigrations) {
-        // Dupla checagem antes da inserção para garantir nunca reinserir ou duplicar
-        const currentRecorded = appliedMigrations.get(migration.version);
-        if (currentRecorded === migration.name) {
-          console.log(`[turso-catalog-primary-fts5] Migration v${migration.version} já consta como aplicada. Ignorando.`);
-          continue;
-        }
-        if (currentRecorded !== undefined) {
-          throw new Error(
-            `Conflito de versão na aplicação v${migration.version}: registrada como "${currentRecorded}", esperada "${migration.name}".`,
-          );
-        }
-
-        console.log(`[turso-catalog-primary-fts5] Aplicando v${migration.version} (${migration.name})...`);
+    if (apply) {
+      for (const migration of pending) {
+        console.log(
+          `[catalog-principal-schema] Aplicando v${migration.version} (${migration.name})...`,
+        );
         for (const statement of migration.statements) {
           await client.execute(statement);
         }
-
         await client.execute({
           sql: 'INSERT INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
           args: [migration.version, migration.name],
         });
-        appliedMigrations.set(migration.version, migration.name);
-        console.log(`[turso-catalog-primary-fts5] Migration v${migration.version} aplicada e registrada com sucesso.`);
+        applied.set(migration.version, migration.name);
       }
     }
 
-    // 4. Verificação pós-execução (tabelas, triggers e histórico)
     const readiness = await verifyTursoCatalogPrimaryReadiness({
       clientOverride: client,
       searchModeOverride: "fts5_hybrid",
       bypassCache: true,
     });
 
-    const tableResult = await client.execute(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    console.log(
+      JSON.stringify({
+        ready: readiness.ready,
+        currentVersion: readiness.currentVersion,
+        expectedVersion: readiness.expectedVersion,
+        missingTables: readiness.missingTables,
+        missingIndexes: readiness.missingIndexes,
+        missingSearchTables: readiness.missingSearchTables,
+        missingTriggers: readiness.missingTriggers,
+        pendingMigrations: readiness.pendingMigrations,
+        errorMessage: readiness.errorMessage ?? null,
+      }, null, 2),
     );
-    const triggerResult = await client.execute(
-      "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
-    );
-
-    const tables = tableResult.rows.map((r) => String(r.name));
-    const triggers = triggerResult.rows.map((r) => String(r.name));
-
-    console.log(`[turso-catalog-primary-fts5] Tabelas no hikari-catalog: ${tables.join(", ")}`);
-    console.log(`[turso-catalog-primary-fts5] Triggers no hikari-catalog: ${triggers.join(", ")}`);
-    console.log(`[turso-catalog-primary-fts5] Readiness check: ${readiness.ready ? "OK (PRONTO)" : "INCOMPLETO"}`);
 
     if (!readiness.ready) {
-      console.error(`[turso-catalog-primary-fts5] Erro de readiness: ${readiness.errorMessage ?? "desconhecido"}`);
-      if (!apply) {
-        console.log(
-          "[turso-catalog-primary-fts5] Dica: execute com 'npx tsx scripts/provision-turso-catalog-primary-fts5.ts --apply --confirm' para aplicar as migrações v4 e v5.",
-        );
-      }
-      process.exitCode = 1;
-    } else {
-      console.log("[turso-catalog-primary-fts5] Operação concluída com sucesso no hikari-catalog!");
+      throw new Error("Schema do hikari-catalog-principal continua incompleto.");
     }
+
+    console.log("[catalog-principal-schema] Schema v1-v5 e FTS5 verificados. Nenhum dado de catálogo foi importado.");
   } finally {
     await client.close();
   }
@@ -202,7 +187,7 @@ async function main(): Promise<void> {
 
 main().catch((error) => {
   console.error(
-    "[turso-catalog-primary-fts5] Falha:",
+    "[catalog-principal-schema] Falha:",
     error instanceof Error ? error.message : "erro desconhecido",
   );
   process.exitCode = 1;

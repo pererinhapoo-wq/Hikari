@@ -1,0 +1,59 @@
+name: Provision Hikari Catalog Principal Schema
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_schema:
+        description: "Aplicar exclusivamente o schema v1-v5 no hikari-catalog-principal"
+        required: true
+        type: boolean
+        default: false
+      confirmation:
+        description: "Para aplicar, digite PROVISION-HIKARI-CATALOG-PRINCIPAL"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: provision-hikari-catalog-principal-schema
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate confirmation
+        if: inputs.apply_schema
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          if [ "$CONFIRMATION" != "PROVISION-HIKARI-CATALOG-PRINCIPAL" ]; then
+            echo "Confirmação inválida; nenhuma alteração foi aplicada."
+            exit 1
+          fi
+
+      - name: Plan or provision only hikari-catalog-principal
+        env:
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_TOKEN }}
+        run: |
+          if [ "${{ inputs.apply_schema }}" = "true" ]; then
+            npx tsx scripts/provision-turso-catalog-primary-fts5.ts --apply --confirm --target-confirm=HIKARI_CATALOG_PRINCIPAL
+          else
+            npx tsx scripts/provision-turso-catalog-primary-fts5.ts --plan
+          fi
