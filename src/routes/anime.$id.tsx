@@ -34,6 +34,7 @@ import {
   useState,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 
 interface FavoritesEntityContextType {
   canFavoriteEntities: boolean;
@@ -6067,37 +6068,40 @@ const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
         </a>
       </p>
 
-      {selectedImage && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Visualização de arte promocional de ${title}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-6 animate-in fade-in duration-200"
-          onClick={closeModal}
-        >
-          <button
-            type="button"
-            onClick={closeModal}
-            aria-label="Fechar visualização"
-            className="absolute right-3.5 top-3.5 z-10 flex size-10 items-center justify-center rounded-full border border-purple-500/30 bg-[#18132d]/90 text-zinc-200 cursor-pointer"
-          >
-            <X className="size-5" />
-          </button>
+      {selectedImage &&
+        typeof document !== "undefined" &&
+        createPortal(
           <div
-            className="flex max-h-[88vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-xl border border-purple-500/20 bg-[#090812]"
-            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Visualização de arte promocional de ${title}`}
+            className="fixed inset-0 z-[100] flex h-[100dvh] w-screen items-center justify-center overflow-hidden bg-black/90 px-3 py-[max(1rem,env(safe-area-inset-top))] animate-in fade-in duration-200"
+            onClick={closeModal}
           >
-            <HikariImage
-              src={selectedImage}
-              alt={`Arte promocional de ${title}`}
-              loading="eager"
-              decoding="async"
-              fallbackClassName="bg-[#090812]"
-              className="max-h-[88vh] max-w-[94vw] w-auto h-auto object-contain"
-            />
-          </div>
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={closeModal}
+              aria-label="Fechar visualização"
+              className="absolute right-[max(0.875rem,env(safe-area-inset-right))] top-[max(0.875rem,env(safe-area-inset-top))] z-10 flex size-10 items-center justify-center rounded-full border border-purple-500/40 bg-[#18132d]/95 text-zinc-100 shadow-lg cursor-pointer"
+            >
+              <X className="size-5" />
+            </button>
+            <div
+              className="flex max-h-[calc(100dvh-5rem)] max-w-[calc(100vw-1.5rem)] items-center justify-center overflow-hidden rounded-xl border border-purple-500/20 bg-[#090812]"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <HikariImage
+                src={selectedImage}
+                alt={`Arte promocional de ${title}`}
+                loading="eager"
+                decoding="async"
+                fallbackClassName="bg-[#090812]"
+                className="block max-h-[calc(100dvh-5rem)] max-w-[calc(100vw-1.5rem)] w-auto h-auto object-contain"
+              />
+            </div>
+          </div>,
+          document.body,
+        )}
     </section>
   );
 });
