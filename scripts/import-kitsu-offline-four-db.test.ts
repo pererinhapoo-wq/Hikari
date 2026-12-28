@@ -740,7 +740,7 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
         episode_sources: 5,
         "hikari-catalog-principal._turso_migrations": 0,
         "hikari-catalog-principal.turso_sync_state": 0,
-        "hikari-catalog-principal.catalog_anime_fts": 0,
+        "hikari-catalog-principal.catalog_anime_fts": 10,
         "hikari-entities._turso_migrations": 0,
         "hikari-episodes._turso_migrations": 0,
         "hikari-episodes.turso_sync_state": 0,
@@ -765,7 +765,11 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
     assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
     assert.equal(plan.backupAudit.backupExecutedNow, false);
-    assert.equal(plan.backupAudit.estimatedLogicalBackupReads, 65);
+    assert.equal(plan.backupAudit.estimatedLogicalBackupReads, 75);
+    assert.equal(plan.fts5Plan.existingFtsRowsDeleted, 10);
+    assert.equal(plan.fts5Plan.estimatedVerificationReads, 6);
+    assert.equal(plan.totals.estimatedFts5Reads, 21);
+    assert.equal(plan.totals.estimatedFts5Writes, 12);
     assert.equal(
       plan.totals.estimatedRowsReadWithLogicalBackup,
       plan.totals.estimatedRowsRead + plan.totals.estimatedLogicalBackupReads,
