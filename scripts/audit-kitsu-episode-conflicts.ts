@@ -7,7 +7,7 @@ import {
 } from "../src/lib/kitsu-import/kitsu-client.server";
 import { mapKitsuAnimeBundle } from "../src/lib/kitsu-import/mapper";
 import type { KitsuAnimeAttributes, KitsuEpisodeAttributes, KitsuResource } from "../src/lib/kitsu-import/types";
-import { auditEpisodeConflicts, type EpisodeAuditFinding } from "./kitsu-episode-conflict-audit";
+import { auditEpisodeConflicts } from "./kitsu-episode-conflict-audit";
 
 const OUTPUT_DIR = resolve("artifacts/kitsu-episode-conflict-audit");
 const INITIAL_PATH = `/anime?sort=id&page[limit]=${KITSU_MAX_PAGE_LIMIT}&page[offset]=0&include=categories,genres,mappings`;
@@ -74,6 +74,11 @@ async function main(): Promise<void> {
 
   const client = new KitsuApiClient();
   const snapshot = await fetchStableAnimeList(client);
+  const maxAnime = Number(process.env.KITSU_AUDIT_MAX_ANIME ?? 0);
+  if (!Number.isSafeInteger(maxAnime) || maxAnime < 0 || maxAnime > snapshot.entries.length) {
+    throw new Error(`KITSU_AUDIT_MAX_ANIME inválido: ${String(process.env.KITSU_AUDIT_MAX_ANIME)}.`);
+  }
+  const selectedEntries = maxAnime > 0 ? snapshot.entries.slice(0, maxAnime) : snapshot.entries;
   let animeProcessed = 0;
   let episodeRecordsRead = 0;
   let findingCount = 0;
@@ -82,9 +87,9 @@ async function main(): Promise<void> {
   let invalidCount = 0;
   let failedAnime = 0;
 
-  process.stdout.write(`Auditoria em lote iniciada: ${snapshot.entries.length} animes; listagem consultada em ${snapshot.pagesFetched} páginas.\\n`);
-  for (let index = 0; index < snapshot.entries.length; index += 1) {
-    const { anime, included } = snapshot.entries[index]!;
+  process.stdout.write(`Auditoria em lote iniciada: ${selectedEntries.length}/${snapshot.entries.length} animes; listagem consultada em ${snapshot.pagesFetched} páginas.\\n`);
+  for (let index = 0; index < selectedEntries.length; index += 1) {
+    const { anime, included } = selectedEntries[index]!;
     const kitsuId = Number(anime.id);
     try {
       const result = await client.fetchAnimeEpisodes(kitsuId);
@@ -126,8 +131,10 @@ async function main(): Promise<void> {
     version: 1,
     source: DEFAULT_KITSU_BASE_URL,
     generatedAt: new Date().toISOString(),
-    auditComplete: failedAnime === 0 && animeProcessed === snapshot.entries.length,
+    auditComplete: maxAnime === 0 && failedAnime === 0 && animeProcessed === snapshot.entries.length,
+    partialRun: maxAnime > 0,
     animeListed: snapshot.entries.length,
+    animeSelected: selectedEntries.length,
     expectedAnimeCount: snapshot.expectedCount,
     animeProcessed,
     animeListPagesFetched: snapshot.pagesFetched,
