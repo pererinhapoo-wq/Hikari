@@ -763,7 +763,9 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.equal(planWithoutRemoteCounts.executionApprovalEligible, false);
     assert.equal(plan.totals.rowsToInsert, 2 + 3 + 2 + 1 + 2 + 2 + 2 + 1 + 1 + 1 + 3 + 3 + 2 + 3 + 2 + 2 + 3);
     assert.ok(plan.totals.estimatedIndexWriteAmplification > 0);
-    assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > plan.fts5Plan.estimatedSinglePassWrites);
+    // Compare avoidable trigger rebuilds with new FTS documents only; the single-pass
+    // total also includes deleting the pre-existing FTS rows, which is necessary work.
+    assert.ok(plan.fts5Plan.naiveTriggerWritesAvoided > prep.counts.catalog.animes);
     assert.equal(plan.backupAudit.backupExecutedNow, false);
     assert.equal(plan.backupAudit.estimatedLogicalBackupReads, 75);
     assert.equal(plan.fts5Plan.existingFtsRowsDeleted, 10);
