@@ -102,8 +102,9 @@ function mapEpisodesBySeason(
     }
 
     const key = `${seasonNumber}::${number}`;
-    const title = [attrs.canonicalTitle, attrs.titles?.en_us, attrs.titles?.en_jp, attrs.titles?.ja_jp]
-      .find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+    const rawTitle = [attrs.canonicalTitle, attrs.titles?.en_us, attrs.titles?.en_jp, attrs.titles?.ja_jp]
+      .find((value) => typeof value === "string" && value.trim());
+    const title = typeof rawTitle === "string" ? rawTitle.trim() : null;
     const synopsisRaw = attrs.synopsis || attrs.description || "";
     const synopsis = typeof synopsisRaw === "string"
       ? synopsisRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/\r\n/g, "\n").trim() || null
