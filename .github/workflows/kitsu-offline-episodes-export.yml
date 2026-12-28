@@ -60,12 +60,14 @@ jobs:
 
       - name: Export seasons and episodes from Kitsu (offline; no database access)
         if: ${{ inputs.resume_run_id == '' }}
+        timeout-minutes: 330
         env:
           KITSU_EXPORT_MAX_PAGES: ${{ inputs.max_pages }}
         run: npm run export:kitsu:episodes
 
-      - name: Resume only failed anime from previous artifact
+      - name: Resume only pending anime from previous artifact
         if: ${{ inputs.resume_run_id != '' }}
+        timeout-minutes: 330
         env:
           KITSU_EXPORT_MAX_PAGES: ${{ inputs.max_pages }}
         run: npm run resume:kitsu:episodes -- --resume-dir=artifacts/kitsu-episodes-resume
