@@ -97,6 +97,7 @@ import {
   fetchAnimeDetail,
   fetchAnimeEpisodes,
   fetchAnimePictures,
+  fetchAnimePromotionalArtworks,
   fetchAnimeSeasonNavigation,
   fromCache,
   inspectCache,
@@ -289,6 +290,8 @@ const clientEpisodesCache = new Map<string, Episode[]>();
 const clientEpisodesInFlight = new Set<string>();
 const clientPicturesCache = new Map<number, string[]>();
 const clientPicturesInFlight = new Set<number>();
+const clientTaizenArtworkCache = new Map<number, string[]>();
+const clientTaizenArtworkInFlight = new Set<number>();
 const clientSeasonNavCache = new Map<
   string,
   Array<{ id: string; label?: string; title?: string }>
@@ -4293,6 +4296,22 @@ function AnimePageContent({
         />
       </SectionReveal>
 
+
+      {/* 5. ARTES PROMOCIONAIS (TAIZEN) */}
+      <SectionReveal
+        lazy={false}
+        className="[content-visibility:auto] [contain-intrinsic-size:auto_260px]"
+      >
+        <ArtesPromocionaisSection
+          key={`taizen-artworks-${anime.id}`}
+          animeId={anime.id}
+          kitsuId={anime.kitsuId ?? anime.sourceExternalIds?.kitsuId}
+          title={title}
+          coverUrl={anime.cover}
+          bannerUrl={anime.banner}
+        />
+      </SectionReveal>
+
       {/* 5. RELACIONADOS (SEM BOTÃO DE SALVAR) */}
       {Array.isArray(anime.recommendations) && anime.recommendations.length > 0 && (
         <SectionReveal
@@ -5860,6 +5879,219 @@ const ImagensSection = memo(function ImagensSection({
               decoding="async"
               fallbackClassName="bg-[#090812]"
               className="max-h-[88vh] max-w-[92vw] w-auto h-auto object-contain"
+            />
+          </div>
+        </div>
+      )}
+    </section>
+  );
+});
+
+
+const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
+  animeId,
+  kitsuId,
+  title,
+  coverUrl,
+  bannerUrl,
+}: {
+  animeId: string;
+  kitsuId?: number | null;
+  title: string;
+  coverUrl?: string;
+  bannerUrl?: string;
+}) {
+  const [artworks, setArtworks] = useState<string[]>(() =>
+    kitsuId ? clientTaizenArtworkCache.get(kitsuId) ?? [] : [],
+  );
+  const [showAll, setShowAll] = useState(false);
+  const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const railRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!kitsuId) return;
+
+    const cached = clientTaizenArtworkCache.get(kitsuId);
+    if (cached) {
+      setArtworks(cached);
+      return;
+    }
+    if (clientTaizenArtworkInFlight.has(kitsuId)) return;
+
+    clientTaizenArtworkInFlight.add(kitsuId);
+    let isMounted = true;
+
+    fetchAnimePromotionalArtworks({ data: { kitsuId } })
+      .then((urls) => {
+        setCappedClientMap(clientTaizenArtworkCache, kitsuId, urls);
+        if (isMounted) setArtworks(urls);
+      })
+      .catch(() => {
+        if (isMounted) setArtworks([]);
+      })
+      .finally(() => {
+        clientTaizenArtworkInFlight.delete(kitsuId);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [kitsuId]);
+
+  const validArtworks = useMemo(() => {
+    const seen = new Set<string>();
+    const normalized = (url: string) =>
+      url.replace(/^https?:\\/\\//i, "").split("?")[0].toLowerCase().trim();
+    const excluded = new Set(
+      [coverUrl, bannerUrl]
+        .filter((url): url is string => Boolean(url))
+        .map(normalized),
+    );
+
+    return artworks.filter((url) => {
+      const clean = url.trim();
+      const key = normalized(clean);
+      if (!clean || excluded.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [artworks, coverUrl, bannerUrl]);
+
+  const closeModal = useCallback(() => setSelectedImage(null), []);
+  useScrollLock(Boolean(selectedImage));
+
+  useEffect(() => {
+    if (!selectedImage) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeModal();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedImage, closeModal]);
+
+  if (validArtworks.length === 0) return null;
+
+  const visibleArtworks = showAll ? validArtworks : validArtworks.slice(0, 6);
+  const scroll = (direction: "left" | "right") => {
+    railRef.current?.scrollBy({
+      left: direction === "left" ? -320 : 320,
+      behavior: "smooth",
+    });
+  };
+
+  return (
+    <section className="mt-12 space-y-4">
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5">
+          <span className="h-6 w-1 rounded-full bg-purple-500" />
+          <h2 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl">
+            Artes promocionais
+          </h2>
+        </div>
+        <div className="flex items-center gap-2">
+          {validArtworks.length > 6 && (
+            <button
+              type="button"
+              onClick={() => setShowAll((current) => !current)}
+              aria-expanded={showAll}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/30 bg-[#0f0d18] px-3 py-1.5 text-xs font-semibold text-purple-200 transition-colors cursor-pointer"
+            >
+              {showAll ? "Mostrar menos" : `Ver todas (${validArtworks.length})`}
+            </button>
+          )}
+          {visibleArtworks.length > 2 && (
+            <div className="hidden sm:flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => scroll("left")}
+                aria-label="Rolar artes para a esquerda"
+                className="flex size-8 items-center justify-center rounded-lg border border-purple-500/20 bg-[#0f0d18] text-purple-300 cursor-pointer"
+              >
+                <ChevronLeft className="size-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scroll("right")}
+                aria-label="Rolar artes para a direita"
+                className="flex size-8 items-center justify-center rounded-lg border border-purple-500/20 bg-[#0f0d18] text-purple-300 cursor-pointer"
+              >
+                <ChevronRight className="size-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div
+        ref={railRef}
+        className="rail -mx-4 flex gap-3.5 overflow-x-auto px-4 pb-2 sm:-mx-6 sm:px-6"
+      >
+        {visibleArtworks.map((url, index) => (
+          <button
+            key={url}
+            type="button"
+            onClick={() => setSelectedImage(url)}
+            aria-label={`Ampliar arte promocional ${index + 1} de ${title}`}
+            className="group relative h-44 w-64 sm:h-52 sm:w-80 shrink-0 overflow-hidden rounded-2xl border border-purple-500/20 bg-[#0e0c1a] p-2 cursor-pointer"
+          >
+            <div className="size-full overflow-hidden rounded-xl bg-[#07060d]">
+              <HikariImage
+                src={url}
+                width={640}
+                loading="lazy"
+                decoding="async"
+                fetchPriority="low"
+                alt={`Arte promocional de ${title} (${index + 1})`}
+                fallbackClassName="bg-[#07060d]"
+                className="size-full object-contain transition-transform duration-300 [@media(hover:hover)]:group-hover:scale-105"
+              />
+            </div>
+            <span className="absolute inset-x-2 bottom-2 rounded-b-xl bg-gradient-to-t from-black/80 to-transparent px-3 pb-3 pt-7 text-left text-[11px] font-semibold text-purple-100 opacity-0 transition-opacity [@media(hover:hover)]:group-hover:opacity-100">
+              Ampliar arte
+            </span>
+          </button>
+        ))}
+      </div>
+
+      <p className="text-[11px] text-zinc-500">
+        Artes promocionais do{" "}
+        <a
+          href="https://taizen.moe"
+          target="_blank"
+          rel="noreferrer"
+          className="text-purple-300 underline-offset-2 hover:underline"
+        >
+          Taizen
+        </a>
+      </p>
+
+      {selectedImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Visualização de arte promocional de ${title}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-6 animate-in fade-in duration-200"
+          onClick={closeModal}
+        >
+          <button
+            type="button"
+            onClick={closeModal}
+            aria-label="Fechar visualização"
+            className="absolute right-3.5 top-3.5 z-10 flex size-10 items-center justify-center rounded-full border border-purple-500/30 bg-[#18132d]/90 text-zinc-200 cursor-pointer"
+          >
+            <X className="size-5" />
+          </button>
+          <div
+            className="flex max-h-[88vh] max-w-[94vw] items-center justify-center overflow-hidden rounded-xl border border-purple-500/20 bg-[#090812]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <HikariImage
+              src={selectedImage}
+              alt={`Arte promocional de ${title}`}
+              loading="eager"
+              decoding="async"
+              fallbackClassName="bg-[#090812]"
+              className="max-h-[88vh] max-w-[94vw] w-auto h-auto object-contain"
             />
           </div>
         </div>
