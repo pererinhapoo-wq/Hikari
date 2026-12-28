@@ -12,7 +12,7 @@ import type {
 
 const OUTPUT_DIR = "artifacts/kitsu-episode-anomaly-diagnosis";
 
-const TARGETS = [
+const TARGETS: Array<{ animeId: number; episodeIds: string[]; seasonNumber: number }> = [
   { animeId: 59, episodeIds: ["1909", "1910"], seasonNumber: 1 },
   { animeId: 8351, episodeIds: ["198386", "198387", "198390", "198391"], seasonNumber: 1 },
   { animeId: 41079, episodeIds: ["411610", "240568"], seasonNumber: 1 },
