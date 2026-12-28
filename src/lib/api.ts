@@ -3164,6 +3164,72 @@ export const fetchAnimePictures = createServerFn({
     return fetchJikanPictures(data.malId);
   });
 
+type TaizenArtworkResponse = {
+  data?: {
+    animePage?: {
+      items?: Array<{
+        externalIds?: { kitsu?: number | null } | null;
+        artwork?: Array<{ type?: string | null; url?: string | null }> | null;
+      }> | null;
+    } | null;
+  } | null;
+  errors?: Array<{ message?: string }>;
+};
+
+/**
+ * Busca somente key art promocional do Taizen pelo Kitsu ID.
+ * Não persiste imagens: a resposta é usada apenas na galeria da página.
+ */
+export const fetchAnimePromotionalArtworks = createServerFn({
+  method: "GET",
+})
+  .validator(
+    z.object({
+      kitsuId: z.number().int().positive(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const query = `{
+      animePage(filter: { kitsuId: ${data.kitsuId} }, perPage: 10) {
+        items {
+          externalIds { kitsu }
+          artwork(type: SHOWBACKGROUND, limit: 30) {
+            type
+            url
+          }
+        }
+      }
+    }`;
+    const url = new URL("https://taizen.moe/api/graphql");
+    url.searchParams.set("query", query);
+
+    try {
+      const response = await fetch(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!response.ok) return [];
+
+      const payload = (await response.json()) as TaizenArtworkResponse;
+      if (payload.errors?.length) return [];
+
+      const items = payload.data?.animePage?.items ?? [];
+      const urls = new Set<string>();
+      for (const item of items) {
+        if (item.externalIds?.kitsu !== data.kitsuId) continue;
+        for (const artwork of item.artwork ?? []) {
+          const imageUrl = artwork.url?.trim();
+          if (artwork.type === "SHOWBACKGROUND" && imageUrl?.startsWith("https://")) {
+            urls.add(imageUrl);
+          }
+        }
+      }
+      return Array.from(urls);
+    } catch {
+      return [];
+    }
+  });
+
 function streamingFromAni(
   media: AniMedia,
 ): StreamingLink[] {
