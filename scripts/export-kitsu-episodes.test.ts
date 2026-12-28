@@ -301,17 +301,18 @@ test("preserva ambos os episódios quando há colisão sem desempate seguro", as
   }
 });
 
-test("bloqueia paginação de episódios incompleta e limpa arquivos temporários", async () => {
+test("registra paginação incompleta como pendência retomável sem abortar o pacote", async () => {
   const dir = await mkdtemp(join(tmpdir(), "kitsu-episodes-incomplete-"));
   try {
-    await assert.rejects(
-      exportKitsuEpisodes({
-        client: fakeClient(listing([anime("1")]), { incomplete: true }),
-        outputDir: dir,
-      }),
-      /Coleta incompleta de episódios para anime Kitsu 1/,
-    );
-    await assert.rejects(readFile(join(dir, "manifest.json")));
+    const manifest = await exportKitsuEpisodes({
+      client: fakeClient(listing([anime("1")]), { incomplete: true }),
+      outputDir: dir,
+    });
+    assert.equal(manifest.exportComplete, false);
+    assert.equal(manifest.paginationComplete, false);
+    assert.equal(manifest.failedAnime.length, 1);
+    assert.match(manifest.failedAnime[0]!.error, /Coleta incompleta de episódios/);
+    assert.equal(manifest.records.episodes, 0);
     assert.equal((await readdir(dir)).some((name) => name.endsWith(".tmp")), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
