@@ -5918,11 +5918,12 @@ const ArtesPromocionaisSection = memo(function ArtesPromocionaisSection({
     if (!request) {
       request = fetchAnimePromotionalArtworks({ data: { kitsuId } });
       clientTaizenArtworkInFlight.set(kitsuId, request);
-      void request.finally(() => {
+      const clearInFlight = () => {
         if (clientTaizenArtworkInFlight.get(kitsuId) === request) {
           clientTaizenArtworkInFlight.delete(kitsuId);
         }
-      });
+      };
+      void request.then(clearInFlight, clearInFlight);
     }
 
     request
