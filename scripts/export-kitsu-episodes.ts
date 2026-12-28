@@ -42,6 +42,7 @@ export interface KitsuEpisodesExportOptions {
   outputDir?: string;
   maxPages?: number;
   now?: () => Date;
+  animeIds?: string[];
 }
 
 export interface KitsuEpisodesExportManifest {
@@ -63,6 +64,9 @@ export interface KitsuEpisodesExportManifest {
   unrecoveredFailures: number;
   warningCount: number;
   paginationComplete: true;
+  exportComplete: boolean;
+  processedAnimeIds: string[];
+  failedAnime: Array<{ animeId: string; animeTitle: string | null; error: string }>;
 }
 
 
@@ -365,6 +369,8 @@ export async function exportKitsuEpisodes(
   let episodePagesFetched = 0;
   let animeRecords = 0;
   let warningCount = 0;
+  const processedAnimeIds: string[] = [];
+  const failedAnime: KitsuEpisodesExportManifest["failedAnime"] = [];
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
   let closed = false;
@@ -397,11 +403,19 @@ export async function exportKitsuEpisodes(
     expectedAnimeCount = snapshot.expectedCount;
     if (snapshot.entries.length === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
 
-    for (const { anime, included } of snapshot.entries) {
-        if (!anime || anime.type !== "anime" || typeof anime.id !== "string") {
-          throw new Error(`Registro de anime inválido na página ${animePagesFetched}.`);
-        }
-        const kitsuId = positiveKitsuId(anime.id);
+    const requestedIds = options.animeIds ? new Set(options.animeIds) : null;
+    const selectedEntries = requestedIds
+      ? snapshot.entries.filter(({ anime }) => requestedIds.has(anime.id))
+      : snapshot.entries;
+    if (requestedIds && selectedEntries.length !== requestedIds.size) {
+      const found = new Set(selectedEntries.map(({ anime }) => anime.id));
+      const missing = [...requestedIds].filter((id) => !found.has(id));
+      throw new Error(`IDs de anime ausentes no snapshot Kitsu: ${missing.join(", ")}.`);
+    }
+
+    for (const { anime, included } of selectedEntries) {
+      const kitsuId = positiveKitsuId(anime.id);
+      try {
         const result = await client.fetchAnimeEpisodes(kitsuId);
         episodePagesFetched += result.pagesFetched;
         if (
@@ -411,7 +425,7 @@ export async function exportKitsuEpisodes(
           result.nextUrl
         ) {
           throw new Error(
-            `Coleta incompleta de episódios para anime Kitsu ${kitsuId} (páginas=${result.pagesFetched}, truncada=${result.truncated}, respostaIncompleta=${result.incompleteResponse}).`,
+            `Coleta incompleta de episódios (páginas=${result.pagesFetched}, truncada=${result.truncated}, respostaIncompleta=${result.incompleteResponse}).`,
           );
         }
 
@@ -425,7 +439,6 @@ export async function exportKitsuEpisodes(
         missingEpisodeAirdates += seasonAware.missingAirdates;
         missingEpisodeSynopses += seasonAware.missingSynopses;
 
-        // Validate raw Kitsu resources before emitting normalized episodes.
         for (const episode of result.episodes) {
           if (!episode || episode.type !== "episodes" || typeof episode.id !== "string") {
             throw new Error(`Recurso de episódio inválido para anime Kitsu ${kitsuId}.`);
@@ -443,12 +456,21 @@ export async function exportKitsuEpisodes(
           await emit("episodes", episode.id, episode);
         }
         animeRecords += 1;
+        processedAnimeIds.push(anime.id);
+      } catch (error) {
+        failedAnime.push({
+          animeId: anime.id,
+          animeTitle: anime.attributes?.canonicalTitle ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        warningCount += 1;
+        process.stderr.write(`Falha isolada no anime Kitsu ${anime.id}; será possível retomar apenas este anime. ${failedAnime.at(-1)!.error}\n`);
       }
-
-    if (expectedAnimeCount !== null && animeRecords !== expectedAnimeCount) {
-      throw new Error(`Coleta incompleta: Kitsu informou ${expectedAnimeCount} animes, mas foram processados ${animeRecords}.`);
     }
-    if (animeRecords === 0) throw new Error("Kitsu não retornou animes; exportação bloqueada.");
+
+    if (animeRecords === 0 && failedAnime.length === 0) {
+      throw new Error("Kitsu não retornou animes; exportação bloqueada.");
+    }
 
     for (const file of FILES) {
       const stream = streams.get(file)!;
@@ -484,6 +506,11 @@ export async function exportKitsuEpisodes(
       unrecoveredFailures: stats.unrecoveredFailures,
       warningCount,
       paginationComplete: true,
+      exportComplete: failedAnime.length === 0 &&
+        processedAnimeIds.length === selectedEntries.length &&
+        (!requestedIds && expectedAnimeCount !== null ? animeRecords === expectedAnimeCount : true),
+      processedAnimeIds,
+      failedAnime,
     };
 
     for (const file of FILES) await rename(tempPaths.get(file)!, finalPaths.get(file)!);
