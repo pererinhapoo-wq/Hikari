@@ -2670,6 +2670,8 @@ export async function runTableBatchesWithCheckpoint(
         attempt += 1;
         retriesUsed += 1;
         cp.totalRetriesUsed += 1;
+        cp.updatedAt = now().toISOString();
+        saveCheckpointAtomic(options.checkpointPath, cp);
         const expDelay = Math.min(maxBackoffMs, baseBackoffMs * 2 ** (attempt - 1));
         const jitteredDelay = Math.floor(expDelay * (0.5 + random() * 0.5));
         await sleep(jitteredDelay);
