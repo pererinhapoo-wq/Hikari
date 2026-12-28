@@ -237,7 +237,7 @@ export async function exportKitsuEpisodes(
       return;
     }
     records.set(key, serialized);
-    const line = `${JSON.stringify(record)}\\n`;
+    const line = `${JSON.stringify(record)}\n`;
     await writeChunk(streams.get(file)!, line);
     hashes.get(file)!.update(line);
     counts[file] += 1;
@@ -355,7 +355,7 @@ export async function exportKitsuEpisodes(
     };
 
     for (const file of FILES) await rename(tempPaths.get(file)!, finalPaths.get(file)!);
-    await writeFile(manifestTemp, `${JSON.stringify(manifest, null, 2)}\\n`, "utf8");
+    await writeFile(manifestTemp, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     await rename(manifestTemp, manifestPath);
     return manifest;
   } catch (error) {
@@ -386,11 +386,11 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.
   exportKitsuEpisodes({ outputDir, maxPages })
     .then((manifest) => {
       process.stdout.write(
-        `Exportação Kitsu de temporadas e episódios concluída: ${manifest.animeRecords} animes, ${manifest.pagesFetched} páginas, ${Object.values(manifest.records).reduce((sum, count) => sum + count, 0)} registros únicos.\\nManifesto: ${resolve(outputDir, "manifest.json")}\\n`,
+        `Exportação Kitsu de temporadas e episódios concluída: ${manifest.animeRecords} animes, ${manifest.pagesFetched} páginas, ${Object.values(manifest.records).reduce((sum, count) => sum + count, 0)} registros únicos.\nManifesto: ${resolve(outputDir, "manifest.json")}\n`,
       );
     })
     .catch((error) => {
-      process.stderr.write(`Exportação Kitsu de temporadas e episódios bloqueada: ${error instanceof Error ? error.message : String(error)}\\n`);
+      process.stderr.write(`Exportação Kitsu de temporadas e episódios bloqueada: ${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;
     });
 }
