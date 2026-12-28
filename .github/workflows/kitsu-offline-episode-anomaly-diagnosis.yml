@@ -51,7 +51,8 @@ jobs:
             animeDiagnosed: report.animeDiagnosed,
             episodesDiagnosed: report.episodesDiagnosed,
             failures: report.failures.length,
-            pagesFetched: report.pagesFetched,
+            episodeListPagesFetched: report.episodeListPagesFetched,
+            totalRequests: report.totalRequests,
             databaseAccess: report.databaseAccess,
             dataModified: report.dataModified
           }, null, 2));
