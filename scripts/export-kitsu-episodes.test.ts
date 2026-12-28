@@ -152,7 +152,7 @@ test("usa relativeNumber quando number colide entre episódios", async () => {
     assert.equal(manifest.records.episodes, 2);
     const episodes = (await readFile(join(dir, "episodes.jsonl"), "utf8"))
       .trim()
-      .split("\\n")
+      .split("\n")
       .map((line) => JSON.parse(line));
     assert.deepEqual(
       episodes.map((item) => [item.id, item.number, item.publishedAt]),
