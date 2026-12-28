@@ -371,7 +371,6 @@ export async function exportKitsuEpisodes(
   let expectedAnimeCount: number | null = null;
   let episodePagesFetched = 0;
   let animeRecords = 0;
-  let expectedAnimeCount: number | null = null;
   let warningCount = 0;
   let missingEpisodeAirdates = 0;
   let missingEpisodeSynopses = 0;
