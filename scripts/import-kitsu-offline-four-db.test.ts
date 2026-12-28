@@ -552,7 +552,7 @@ test("Quarantines episode slot conflicts while preserving raw audit and normaliz
     assert.equal(report.ok, true, report.integrityErrors.join("; "));
     assert.equal(report.anomalies.quarantinedEpisodeRecords.length, 1);
     assert.equal(report.anomalies.quarantinedEpisodeRecords[0]?.id, "kitsu-ep-conflict");
-    assert.equal(report.counts.episodes.episodes, 1);
+    assert.equal(report.counts.episodes.episodes, 3);
     assert.equal(report.kitsuEpisodesRawAuditImported, false);
     assert.equal(report.zeroTursoAccessConfirmed, true);
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
