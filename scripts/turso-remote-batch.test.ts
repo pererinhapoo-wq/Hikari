@@ -41,7 +41,7 @@ test("atomic batch commits all statements or rolls back all statements locally",
   const dir = mkdtempSync(join(tmpdir(), "hikari-remote-batch-test-"));
   const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
   try {
-    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL, show_in_recent INTEGER NOT NULL)");
     await executeTursoBatchAtomically(client, [
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [1, "one"] },
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [2, "two"] },
@@ -66,7 +66,7 @@ test("remote batch reconciliation distinguishes committed, absent, partial and c
   const dir = mkdtempSync(join(tmpdir(), "hikari-batch-reconcile-test-"));
   const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
   const batch = [
-    { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [1, "one"] },
+    { sql: 'INSERT INTO "catalog_anime" ("id", "value", "show_in_recent") VALUES (?, ?, 1)', args: [1, "one"] },
     { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [2, "two"] },
   ];
   try {
