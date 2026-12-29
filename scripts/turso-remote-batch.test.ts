@@ -41,7 +41,7 @@ test("atomic batch commits all statements or rolls back all statements locally",
   const dir = mkdtempSync(join(tmpdir(), "hikari-remote-batch-test-"));
   const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
   try {
-    await client.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
     await executeTursoBatchAtomically(client, [
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [1, "one"] },
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [2, "two"] },
@@ -64,22 +64,22 @@ test("atomic batch commits all statements or rolls back all statements locally",
 
 test("remote batch reconciliation distinguishes committed, absent, partial and conflicting rows", async () => {
   const dir = mkdtempSync(join(tmpdir(), "hikari-batch-reconcile-test-"));
-  const client = createClient({ url: \`file:\${join(dir, "test.sqlite")}\` });
+  const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
   const batch = [
-    { sql: 'INSERT INTO "items" ("id", "value") VALUES (?, ?)', args: [1, "one"] },
-    { sql: 'INSERT INTO "items" ("id", "value") VALUES (?, ?)', args: [2, "two"] },
+    { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [1, "one"] },
+    { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [2, "two"] },
   ];
   try {
-    await client.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
     assert.equal(await reconcileTursoBatch(client, batch), "not_committed");
 
     await executeTursoBatchAtomically(client, batch);
     assert.equal(await reconcileTursoBatch(client, batch), "committed");
 
-    await client.execute("DELETE FROM items WHERE id = 2");
+    await client.execute("DELETE FROM catalog_anime WHERE id = 2");
     assert.equal(await reconcileTursoBatch(client, batch), "unknown");
 
-    await client.execute("UPDATE items SET value = 'different' WHERE id = 1");
+    await client.execute("UPDATE catalog_anime SET value = 'different' WHERE id = 1");
     assert.equal(await reconcileTursoBatch(client, [batch[0]!]), "unknown");
 
     assert.equal(await reconcileTursoBatch(client, [
