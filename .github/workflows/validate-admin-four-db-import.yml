@@ -1,0 +1,38 @@
+name: Validate four-database Admin import
+
+on:
+  push:
+    branches:
+      - feat/admin-four-db-turso-import
+    paths:
+      - "package.json"
+      - "package-lock.json"
+      - "bun.lock"
+      - "src/routes/admin.turso-import.tsx"
+      - "src/routes/admin.index.tsx"
+      - "src/workers/sqlite-validation.worker.ts"
+      - "src/types/sql-js-inline.d.ts"
+      - "vite.config.ts"
+      - ".github/workflows/validate-admin-four-db-import.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-admin-four-db-import
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/admin-four-db-turso-import
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
