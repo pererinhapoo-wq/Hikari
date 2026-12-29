@@ -151,6 +151,10 @@ async function main(): Promise<void> {
         2,
       ),
     );
+    if (missingCreds.length > 0 || targetIdentityErrors.length > 0 ||
+        Object.keys(targetIdentities).length !== BACKUP_DB_ORDER.length) {
+      process.exitCode = 1;
+    }
     return;
   }
 
