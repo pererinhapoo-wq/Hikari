@@ -119,7 +119,7 @@ export function resolveFourDbCredentials(
     "hikari-public-read": [],
   };
 
-  for (const slot of FOUR_DB_SLOTS) {
+  for (const slot of FOUR_DB_SLOTS.filter((candidate) => candidate.db === request.db)) {
     const url = DEFAULT_ENV_READ(slot.urlEnvVar, envOverride);
     const authToken = DEFAULT_ENV_READ(slot.tokenEnvVar, envOverride);
     if (!url) missing[slot.db].push(slot.urlEnvVar);
@@ -637,19 +637,9 @@ export async function runFourDbPrepareGeneration(
     };
   }
 
-  const schemaCheck = await runFourDbSchemaCheck({ snapshots: request.snapshots }, deps);
-  if (!schemaCheck.ok) {
-    return {
-      ok: false,
-      runId: request.runId,
-      genSuffix,
-      sourceFingerprintSha256: computedFingerprint,
-      liveDataTouched: false,
-      results: [],
-      blockers: schemaCheck.blockers,
-    };
-  }
-
+  // The client performs the full four-database schema check immediately
+  // before this phase. Preparation is deliberately scoped to ONE database
+  // per Worker invocation to stay below Cloudflare's subrequest budget.
   const targetValidation = validateAllFourDbTargets(deps);
   const factory = deps.clientFactory ?? defaultWebClientFactory;
   const results: PrepareGenerationDbResult[] = [];
