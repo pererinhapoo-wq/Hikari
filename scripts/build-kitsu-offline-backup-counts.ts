@@ -73,7 +73,7 @@ function findUnique(files: string[], predicate: (path: string) => boolean, label
 function verifyRestoreEvidence(
   files: string[],
   expectedDb: string,
-): { sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string } {
+): { sha256: string; evidenceSha256: string; targetHostname: string; verifiedAt: string; counts: Record<string, number>; restorePath: string } {
   const restorePath = findUnique(
     files,
     (path) => path.endsWith(".restore.json") && basename(path).includes(expectedDb),
@@ -82,6 +82,10 @@ function verifyRestoreEvidence(
   const evidence = readJson(restorePath);
   if (evidence.db !== expectedDb) {
     throw new Error(`Banco inesperado em ${restorePath}: ${String(evidence.db)}`);
+  }
+  const targetHostname = requiredString(evidence.targetHostname, `${restorePath}.targetHostname`).toLowerCase();
+  if (targetHostname !== expectedDb && !targetHostname.startsWith(`${expectedDb}-`)) {
+    throw new Error(`Hostname de destino inválido para ${expectedDb}: ${targetHostname}`);
   }
   if (
     evidence.integrityVerified !== true ||
@@ -102,6 +106,8 @@ function verifyRestoreEvidence(
 
   return {
     sha256: dumpSha,
+    evidenceSha256: sha256File(restorePath),
+    targetHostname,
     verifiedAt: requiredString(evidence.restoreVerifiedAt, `${restorePath}.restoreVerifiedAt`),
     counts: requiredCounts(evidence.sourceRowCounts, `${restorePath}.sourceRowCounts`),
     restorePath,
@@ -110,6 +116,8 @@ function verifyRestoreEvidence(
 
 function verifyCatalogManifest(files: string[]): {
   sha256: string;
+  evidenceSha256: string;
+  targetHostname: string;
   verifiedAt: string;
   counts: Record<string, number>;
   restorePath: string;
@@ -133,6 +141,10 @@ function verifyCatalogManifest(files: string[]): {
   if (manifest.database !== "hikari-catalog-principal") {
     throw new Error("Manifesto não pertence ao hikari-catalog-principal.");
   }
+  const targetHostname = requiredString(manifest.targetHostname, "Catalog Principal targetHostname").toLowerCase();
+  if (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-")) {
+    throw new Error(`Hostname do manifesto não identifica hikari-catalog-principal: ${targetHostname}`);
+  }
   const restore = manifest.restoreEvidence as JsonRecord | undefined;
   if (!restore || restore.integrityVerified !== true) {
     throw new Error("Manifesto do Catalog Principal não contém restauração íntegra.");
@@ -145,6 +157,9 @@ function verifyCatalogManifest(files: string[]): {
   }
 
   const evidence = readJson(evidencePath);
+  if (evidence.targetHostname !== targetHostname) {
+    throw new Error("Hostname do backup Catalog Principal diverge da evidência de restauração.");
+  }
   if (
     evidence.db !== "hikari-catalog" ||
     evidence.integrityVerified !== true ||
@@ -174,6 +189,8 @@ function verifyCatalogManifest(files: string[]): {
 
   return {
     sha256: dumpSha,
+    evidenceSha256: evidenceSha,
+    targetHostname,
     verifiedAt: requiredString(evidence.restoreVerifiedAt, "restoreVerifiedAt"),
     counts,
     restorePath: evidencePath,
@@ -195,7 +212,7 @@ function main(): void {
     "hikari-episodes": verifyRestoreEvidence(otherFiles, "hikari-episodes"),
     "hikari-public-read": verifyRestoreEvidence(otherFiles, "hikari-public-read"),
   } satisfies Record<(typeof REQUIRED_DATABASES)[number], {
-    sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
+    sha256: string; evidenceSha256: string; targetHostname: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
   }>;
 
   const existingCounts: Record<string, number> = {};
@@ -212,7 +229,7 @@ function main(): void {
     generatedAt: new Date().toISOString(),
     dbs: Object.fromEntries(REQUIRED_DATABASES.map((db) => [
       db,
-      { sha256: verified[db].sha256, verified: true, evidence: basename(verified[db].restorePath) },
+      { sha256: verified[db].sha256, evidenceSha256: verified[db].evidenceSha256, targetHostname: verified[db].targetHostname, verified: true, evidence: basename(verified[db].restorePath) },
     ])),
     scope: "Quatro bancos Hikari; Catalog Principal do backup exclusivo mais recente e os outros três bancos das evidências individuais verificadas.",
   };
