@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { createClient, type Client, type InStatement } from "@libsql/client/node";
 import {
   TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES,
@@ -2739,6 +2739,7 @@ export interface OfflineStagingManifest {
   version: 1;
   generatedAt: string;
   sourceFingerprintSha256: string;
+  stagingDirectory: string;
   checkpoint: {
     file: string;
     runId: string;
@@ -2823,10 +2824,18 @@ export async function writeOfflineStagingManifest(
   if (!existsSync(absoluteCheckpointPath) || !statSync(absoluteCheckpointPath).isFile()) {
     throw new Error("Arquivo de checkpoint não existe ou não é regular.");
   }
+  const absoluteManifestPath = resolve(manifestPath);
+  const manifestDirectory = dirname(absoluteManifestPath);
+  const stagingDirectory = relative(manifestDirectory, workDir);
+  if (!stagingDirectory || resolve(manifestDirectory, stagingDirectory) !== workDir) {
+    throw new Error("Diretório do staging não pôde ser representado como caminho relativo ao manifesto.");
+  }
+
   const manifest: OfflineStagingManifest = {
     version: 1,
     generatedAt: now().toISOString(),
     sourceFingerprintSha256: prep.sourceFingerprintSha256,
+    stagingDirectory,
     checkpoint: {
       file: absoluteCheckpointPath.split(/[\\/]/).pop() ?? "checkpoint.json",
       runId: checkpoint.runId,
@@ -2842,7 +2851,6 @@ export async function writeOfflineStagingManifest(
     },
   };
 
-  const absoluteManifestPath = resolve(manifestPath);
   mkdirSync(dirname(absoluteManifestPath), { recursive: true });
   const temporaryPath = `${absoluteManifestPath}.tmp-${process.pid}`;
   writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
