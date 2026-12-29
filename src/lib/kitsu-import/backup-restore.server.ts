@@ -672,10 +672,23 @@ export async function createAndVerifyFourDbBackups(
   options: {
     outputDir: string;
     batchId?: string;
-    targetHostnames?: Partial<Record<ManagedTursoDbName, string>>;
+    targetHostnames: Record<ManagedTursoDbName, string>;
     onLog?: (message: string) => void;
   },
 ): Promise<FourDbBackupCreationResult> {
+  const expectedHostnames = BACKUP_DB_ORDER.map((db) => {
+    const hostname = String(options.targetHostnames[db] ?? "").trim().toLowerCase();
+    const expectedPrefix = db === "hikari-catalog" ? "hikari-catalog-principal" : db;
+    if (!hostname.endsWith(".turso.io") ||
+        (hostname !== expectedPrefix && !hostname.startsWith(`${expectedPrefix}-`))) {
+      throw new Error(`Hostname de backup inválido para ${db}; nenhum dump será iniciado.`);
+    }
+    return hostname;
+  });
+  if (new Set(expectedHostnames).size !== BACKUP_DB_ORDER.length) {
+    throw new Error("Os quatro backups precisam usar hostnames Turso distintos; nenhum dump será iniciado.");
+  }
+
   const outputDir = resolve(options.outputDir);
   mkdirSync(outputDir, { recursive: true });
 
