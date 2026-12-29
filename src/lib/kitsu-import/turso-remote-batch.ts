@@ -45,6 +45,9 @@ export function validateFourDbTursoTargets(
       throw new Error(`Protocolo não permitido para ${name}: ${parsed.protocol}`);
     }
     const hostname = parsed.hostname.toLowerCase();
+    if (!hostname.endsWith(".turso.io")) {
+      throw new Error(`Hostname fora do domínio Turso esperado para ${name}: ${hostname}.`);
+    }
     if (hostname !== name && !hostname.startsWith(`${name}-`)) {
       throw new Error(`Hostname do destino não identifica ${name}: ${hostname}.`);
     }
