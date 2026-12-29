@@ -103,6 +103,7 @@ export async function executeOfflineFourDbRemoteImport(
 
     // Local files are fully validated before opening any remote destination.
     remoteClients = openFourDbTursoClients(options.targets);
+    await verifyRemoteReplacementSchemas(remoteClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -157,6 +158,8 @@ export async function executeOfflineFourDbRemoteImport(
         statements,
         checkpoint,
         checkpointPath,
+        batchConfig: options.batchConfig,
+        budgetLimits: options.budgetLimits,
         reconcileBatch: async (batch) => reconcileTursoBatch(remoteClients![db], batch),
         executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
