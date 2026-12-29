@@ -151,7 +151,7 @@ function parseOfflineInsert(statement: InStatement): ParsedInsert {
       args.push(suppliedArgs[argIndex++]);
     } else if (/^NULL$/i.test(token)) {
       args.push(null);
-    } else if (/^-?\\d+(?:\\.\\d+)?$/.test(token)) {
+    } else if (/^-?\d+(?:\.\d+)?$/.test(token)) {
       args.push(Number(token));
     } else {
       throw new Error("Literal SQL não suportado na reconciliação.");
