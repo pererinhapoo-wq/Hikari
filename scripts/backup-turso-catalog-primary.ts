@@ -19,8 +19,9 @@ async function main(): Promise<void> {
   }
 
   const parsed = new URL(toHttpUrl(config.url));
-  if (!parsed.hostname.toLowerCase().includes("hikari-catalog-principal")) {
-    throw new Error("Destino incorreto. Backup cancelado antes de abrir conexão Turso.");
+  const targetHostname = parsed.hostname.toLowerCase();
+  if (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-")) {
+    throw new Error("Hostname não identifica hikari-catalog-principal. Backup cancelado antes de abrir conexão Turso.");
   }
 
   const outputDir = resolve("./backups/catalog-principal");
@@ -49,7 +50,7 @@ async function main(): Promise<void> {
       dumpChecksum: dumpSha,
       sourceRowCounts: dump.sourceRowCounts,
       sourceTables: dump.tables,
-      targetHostname: parsed.hostname,
+      targetHostname,
       restoreValidationId: batchId,
     });
     const evidencePath = join(outputDir, evidenceName);
@@ -59,7 +60,7 @@ async function main(): Promise<void> {
     const manifest = {
       version: 1,
       database: "hikari-catalog-principal",
-      targetHostname: parsed.hostname.toLowerCase(),
+      targetHostname,
       createdAt: new Date().toISOString(),
       dump: { file: dumpName, sha256: dumpSha, sizeBytes: dump.sizeBytes },
       restoreEvidence: { file: evidenceName, sha256: evidenceSha, integrityVerified: evidence.integrityVerified },
