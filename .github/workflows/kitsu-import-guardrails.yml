@@ -9,6 +9,8 @@ on:
       - "src/lib/kitsu-import/**"
       - "scripts/import-kitsu-offline-four-db.test.ts"
       - "scripts/import-kitsu-offline-four-db.ts"
+      - "scripts/execute-kitsu-offline-four-db.ts"
+      - "scripts/offline-four-db-remote-executor.test.ts"
       - "scripts/build-kitsu-offline-backup-counts.ts"
       - "scripts/estimate-kitsu-offline-payloads.ts"
       - "scripts/offline-backup-payload-estimates.test.ts"
