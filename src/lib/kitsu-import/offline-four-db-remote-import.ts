@@ -10,6 +10,8 @@ import {
   type FourDbLogicalName,
   type OfflineImportCheckpoint,
   type OfflinePreparationReport,
+  type BatchConfig,
+  type OfflineBudgetLimits,
 } from "./offline-four-db";
 import {
   closeFourDbTursoClients,
@@ -18,6 +20,11 @@ import {
   reconcileTursoBatch,
   type FourDbTursoTargetConfig,
 } from "./turso-remote-batch";
+import {
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
+  normalizeSqliteObjectSql,
+} from "../turso-catalog-config";
 
 const DATABASE_PATHS: Record<FourDbLogicalName, keyof OfflinePreparationReport["staging"]> = {
   "hikari-catalog-principal": "catalogDbPath",
@@ -31,6 +38,8 @@ export interface OfflineFourDbRemoteImportOptions {
   targets: FourDbTursoTargetConfig;
   checkpoint: OfflineImportCheckpoint;
   checkpointPath: string;
+  batchConfig?: BatchConfig;
+  budgetLimits?: OfflineBudgetLimits;
 }
 
 export interface OfflineFourDbRemoteImportReport {
@@ -190,5 +199,43 @@ export async function executeOfflineFourDbRemoteImport(
   } finally {
     await Promise.allSettled(Object.values(sourceClients).map((client) => client.close()));
     if (remoteClients) await closeFourDbTursoClients(remoteClients);
+  }
+}
+
+
+async function verifyRemoteReplacementSchemas(
+  clients: Record<FourDbLogicalName, Client>,
+): Promise<void> {
+  for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
+    const result = await clients[db].execute(
+      "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
+    );
+    const existing = new Set(result.rows.map((row) => String(row.name ?? "")));
+    const required = new Set([
+      ...FK_SAFE_DELETE_ORDER[db],
+      ...FK_SAFE_INSERT_ORDER[db],
+      "_turso_migrations",
+      "turso_sync_state",
+    ]);
+    const missing = [...required].filter((table) => !existing.has(table));
+    if (missing.length > 0) {
+      throw new Error(`Schema remoto incompleto em ${db}; nenhuma tabela foi limpa. Ausentes: ${missing.join(", ")}.`);
+    }
+  }
+
+  const catalog = clients["hikari-catalog-principal"];
+  const triggerRows = await catalog.execute(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
+  );
+  const actual = new Map(triggerRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
+  const missingOrChanged = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
+    const sql = actual.get(name);
+    return !sql || normalizeSqliteObjectSql(sql) !==
+      normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+  });
+  if (missingOrChanged.length > 0 || actual.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
+    throw new Error(
+      `Triggers FTS5 remotos ausentes, extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo: ${missingOrChanged.join(", ")}.`,
+    );
   }
 }
