@@ -58,7 +58,11 @@ export function openFourDbTursoClients(
     return clients;
   } catch (error) {
     for (const client of Object.values(clients)) {
-      void client.close().catch(() => undefined);
+      try {
+        client.close();
+      } catch {
+        // Preserve the original connection error while attempting cleanup.
+      }
     }
     throw error;
   }
