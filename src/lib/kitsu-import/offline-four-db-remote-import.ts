@@ -68,7 +68,7 @@ export async function executeOfflineFourDbRemoteImport(
   }
 
   const sourceClients = {} as Record<FourDbLogicalName, Client>;
-  const remoteClients = openFourDbTursoClients(options.targets);
+  let remoteClients: ReturnType<typeof openFourDbTursoClients> | null = null;
   const report: OfflineFourDbRemoteImportReport = {
     ok: true,
     sourceFingerprintSha256: preparation.sourceFingerprintSha256,
@@ -88,13 +88,16 @@ export async function executeOfflineFourDbRemoteImport(
       }
     }
 
+    // Local files are fully validated before opening any remote destination.
+    remoteClients = openFourDbTursoClients(options.targets);
+
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
     const resetDone = new Set<FourDbLogicalName>(checkpoint.resetCompletedDbs ?? []);
     if (!checkpoint.resetPhaseCompleted) {
       for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
         if (resetDone.has(db)) continue;
-        const tx = await remoteClients[db].transaction("write");
+        const tx = await remoteClients![db].transaction("write");
         let committed = false;
         try {
           for (const table of FK_SAFE_DELETE_ORDER[db]) {
@@ -152,7 +155,7 @@ export async function executeOfflineFourDbRemoteImport(
     // Catalog requires a single FTS5 suspension/rebuild envelope around all
     // three tables so the six search triggers are restored exactly once.
     const catalogFts = await runWithCatalogTriggersSuspendedAndRebuildFts5(
-      remoteClients["hikari-catalog-principal"],
+      remoteClients!["hikari-catalog-principal"],
       async () => {
         for (const table of FK_SAFE_INSERT_ORDER["hikari-catalog-principal"]) {
           await loadTable("hikari-catalog-principal", table);
@@ -181,6 +184,6 @@ export async function executeOfflineFourDbRemoteImport(
     return report;
   } finally {
     await Promise.allSettled(Object.values(sourceClients).map((client) => client.close()));
-    await closeFourDbTursoClients(remoteClients);
+    if (remoteClients) await closeFourDbTursoClients(remoteClients);
   }
 }
