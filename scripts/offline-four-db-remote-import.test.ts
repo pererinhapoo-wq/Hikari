@@ -4,8 +4,60 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient, type Client } from "@libsql/client/node";
 import test from "node:test";
-import type { FourDbLogicalName } from "../src/lib/kitsu-import/offline-four-db";
-import { verifyRemoteReplacementSchemas } from "../src/lib/kitsu-import/offline-four-db-remote-import";
+import {
+  createCheckpoint,
+  type FourDbLogicalName,
+  type OfflinePreparationReport,
+} from "../src/lib/kitsu-import/offline-four-db";
+import {
+  executeOfflineFourDbRemoteImport,
+  verifyRemoteReplacementSchemas,
+} from "../src/lib/kitsu-import/offline-four-db-remote-import";
+
+const targets = {
+  "hikari-catalog-principal": { url: "", authToken: "" },
+  "hikari-entities": { url: "", authToken: "" },
+  "hikari-episodes": { url: "", authToken: "" },
+  "hikari-public-read": { url: "", authToken: "" },
+};
+
+test("remote executor rejects an invalid preparation before validating or opening remote targets", async () => {
+  const checkpoint = createCheckpoint("a".repeat(64));
+  const preparation = {
+    ok: false,
+    sourceFingerprintSha256: "a".repeat(64),
+    staging: { keptOnDisk: false },
+  } as unknown as OfflinePreparationReport;
+
+  await assert.rejects(
+    () => executeOfflineFourDbRemoteImport({
+      preparation,
+      targets,
+      checkpoint,
+      checkpointPath: "/tmp/unused-checkpoint.json",
+    }),
+    /Preparação offline inválida ou staging não persistido/,
+  );
+});
+
+test("remote executor rejects a mismatched checkpoint fingerprint before opening targets", async () => {
+  const checkpoint = createCheckpoint("b".repeat(64));
+  const preparation = {
+    ok: true,
+    sourceFingerprintSha256: "a".repeat(64),
+    staging: { keptOnDisk: true },
+  } as unknown as OfflinePreparationReport;
+
+  await assert.rejects(
+    () => executeOfflineFourDbRemoteImport({
+      preparation,
+      targets,
+      checkpoint,
+      checkpointPath: "/tmp/unused-checkpoint.json",
+    }),
+    /fingerprints diferentes/,
+  );
+});
 
 const DATABASES: readonly FourDbLogicalName[] = [
   "hikari-catalog-principal",
@@ -56,7 +108,7 @@ test("remote schema preflight rejects a missing FTS/search trigger without recre
   try {
     await assert.rejects(
       () => verifyRemoteReplacementSchemas(remote, staging),
-      /Schema remoto incompatível em hikari-catalog-principal.*trigger sample_ai.*ausentes/,
+      /Schema remoto incompatível em hikari-catalog-principal \(ausentes: trigger sample_ai\)/,
     );
     const result = await remote["hikari-catalog-principal"].execute(
       "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'sample_ai'",
