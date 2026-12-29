@@ -32,6 +32,8 @@
     "src/lib/turso-entities-schema.server.ts",
     "src/lib/turso-catalog.ts",
     "src/lib/kitsu-import/offline-staging-recovery.ts",
-    "scripts/verify-kitsu-offline-staging-artifact.ts"
+    "scripts/verify-kitsu-offline-staging-artifact.ts",
+    "src/lib/kitsu-import/turso-remote-batch.ts",
+    "scripts/turso-remote-batch.test.ts"
   ]
 }
