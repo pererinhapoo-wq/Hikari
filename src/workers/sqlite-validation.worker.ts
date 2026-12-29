@@ -22,7 +22,10 @@ type ValidateResult = {
   error?: string;
 };
 
-const scope = self as unknown as DedicatedWorkerGlobalScope;
+const scope = self as unknown as {
+  onmessage: ((event: MessageEvent<ValidateMessage>) => void) | null;
+  postMessage: (message: ValidateResult) => void;
+};
 
 function hex(buffer: ArrayBuffer): string {
   return Array.from(new Uint8Array(buffer), (value) => value.toString(16).padStart(2, "0")).join("");
