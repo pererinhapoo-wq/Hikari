@@ -114,9 +114,19 @@ function verifyCatalogManifest(files: string[]): {
   counts: Record<string, number>;
   restorePath: string;
 } {
+  // The backup artifact uses a timestamped "<batchId>-manifest.json" name,
+  // while fixtures and future packaging may use a generic "manifest.json".
+  // Identify the manifest by its declared database, not by a filename convention.
   const manifestPath = findUnique(
     files,
-    (path) => path.endsWith("-manifest.json") && basename(path).startsWith("hikari-catalog-principal-"),
+    (path) => {
+      if (!basename(path).endsWith("manifest.json")) return false;
+      try {
+        return readJson(path).database === "hikari-catalog-principal";
+      } catch {
+        return false;
+      }
+    },
     "manifest do backup Catalog Principal",
   );
   const manifest = readJson(manifestPath);

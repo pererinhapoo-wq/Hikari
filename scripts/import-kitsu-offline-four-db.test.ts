@@ -801,7 +801,13 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     const knownZeroCounts = Object.fromEntries(
       Object.values(FK_SAFE_DELETE_ORDER).flat().map((table) => [table, 0]),
     );
+    // The planner now requires a source-payload bound for every table with rows
+    // to insert. Keep this synthetic test self-contained and below the 256 KiB cap.
+    const knownPayloadEstimates = Object.fromEntries(
+      Object.values(FK_SAFE_INSERT_ORDER).flat().map((table) => [table, 128]),
+    );
     const plan = buildOfflineDryRunPlan(prep, {
+      maxSerializedRowBytesByTable: knownPayloadEstimates,
       assumedExistingRowsPerTable: {
         ...knownZeroCounts,
         catalog_anime: 10,
@@ -823,6 +829,8 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.ok(plan.disclaimer.includes("NÃO garantem a cota exata"));
     assert.equal(plan.totals.rowsToDelete, 65);
     assert.equal(plan.missingExistingRowCountTables.length, 0);
+    assert.deepEqual(plan.missingPayloadEstimateTables, []);
+    assert.deepEqual(plan.oversizedPayloadEstimateTables, []);
     assert.equal(plan.executionApprovalEligible, true);
     assert.equal(plan.ok, true);
 
