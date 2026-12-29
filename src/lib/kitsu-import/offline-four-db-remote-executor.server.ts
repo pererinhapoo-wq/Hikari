@@ -1,6 +1,6 @@
 import { createClient, type Client, type InStatement, type InValue } from "@libsql/client/node";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import {
   DEFAULT_BATCH_CONFIG,
   DEFAULT_BUDGET_LIMITS,
@@ -32,12 +32,12 @@ import { verifyOfflineStagingArtifact } from "./offline-staging-recovery";
 export const DEFAULT_STAGING_MANIFEST_PATH =
   "artifacts/kitsu-offline-four-db-plan/staging-manifest.json";
 
-const TABLE_EXPECTED_COUNT_KEYS: Record<FourDbLogicalName, Record<string, keyof OfflineValidationCounts[keyof OfflineValidationCounts]>> = {
+const TABLE_EXPECTED_COUNT_KEYS: Record<FourDbLogicalName, Record<string, string>> = {
   "hikari-catalog-principal": {
     catalog_anime: "animes",
     anime_alias: "aliases",
     catalog_anime_id_alias: "idAliases",
-  } as Record<string, keyof OfflineValidationCounts["catalog"]>,
+  },
   "hikari-entities": {
     catalog_character: "characters",
     catalog_studio: "studios",
@@ -48,16 +48,16 @@ const TABLE_EXPECTED_COUNT_KEYS: Record<FourDbLogicalName, Record<string, keyof 
     anime_studio: "animeStudios",
     anime_company: "animeCompanies",
     anime_staff: "animeStaff",
-  } as Record<string, keyof OfflineValidationCounts["entities"]>,
+  },
   "hikari-episodes": {
     catalog_season: "seasons",
     catalog_episode: "episodes",
-  } as Record<string, keyof OfflineValidationCounts["episodes"]>,
+  },
   "hikari-public-read": {
     public_anime_projection: "publicAnimeProjection",
     public_anime_alias_projection: "publicAnimeAliasProjection",
     public_episode_projection: "publicEpisodeProjection",
-  } as Record<string, keyof OfflineValidationCounts["publicRead"]>,
+  },
 };
 
 export type ExpectedOfflineRowsByTable = Record<string, number>;
