@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { assertLegacyRealExecutionDisabled } from "../src/lib/kitsu-import/legacy-execution-guard";
 import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
@@ -76,6 +77,7 @@ async function main(): Promise<void> {
   validateCliArgs(args);
 
   const execute = args.includes("--execute");
+  assertLegacyRealExecutionDisabled("import-kitsu-four-db", execute);
   const confirm = args.includes("--confirm");
   const dryRun = !execute;
   const resume = args.includes("--resume");
