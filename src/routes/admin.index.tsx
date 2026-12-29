@@ -179,6 +179,12 @@ const STUDIO_SHORTCUTS = [
     to: "/admin/backup",
     icon: HardDriveDownload,
   },
+  {
+    title: "Importação Turso (4 bancos)",
+    description: "Validar arquivos SQLite preparados",
+    to: "/admin/turso-import",
+    icon: Database,
+  },
 ] as const;
 
 function AdminIndex() {
