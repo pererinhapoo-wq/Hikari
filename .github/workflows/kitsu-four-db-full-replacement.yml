@@ -25,7 +25,8 @@ jobs:
     name: Verify backup, replace four DBs and import complete Kitsu catalog
     runs-on: ubuntu-latest
     timeout-minutes: 240
-    if: ${{ github.event.inputs.confirm_full_replacement == 'FULL-REPLACE-AND-IMPORT' }}
+    # Temporarily disabled: this legacy path clears content and turso_sync_state.
+    if: ${{ false }}
     env:
       TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
       TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
