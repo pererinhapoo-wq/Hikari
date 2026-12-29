@@ -936,9 +936,10 @@ export async function runFourDbStageBatch(
     let committed = false;
     try {
       await tx.execute("PRAGMA foreign_keys = ON");
-      for (const stmt of built.statements) {
-        await tx.execute(stmt);
-      }
+      // Send the entire row batch through libSQL's transaction.batch().
+      // Calling tx.execute once per row creates one Worker subrequest per row
+      // on the HTTP transport and exceeds Cloudflare's invocation limit.
+      await tx.batch(built.statements);
       await tx.execute({
         sql: `INSERT INTO ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)} (
           "run_id", "table_name", "batch_index", "row_count", "payload_sha256", "committed_at"
