@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   createCheckpoint,
   prepareOfflineStagingStatementSource,
+  splitStatementsIntoConservativeBatches,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   type FourDbLogicalName,
   type OfflinePreparationReport,
@@ -153,6 +154,10 @@ test("paged staging source orders composite primary keys and bounds batches", as
 
     assert.equal(source.statementCount, 5);
     assert.equal(source.batchCount, 3);
+    assert.equal(splitStatementsIntoConservativeBatches(statements, config).length, source.batchCount);
+    const repeatedStatements: InStatement[] = [];
+    for await (const statement of source.iterateStatements()) repeatedStatements.push(statement);
+    assert.deepEqual(repeatedStatements, statements);
     assert.deepEqual(
       statements.map((statement) => (typeof statement === "string" ? [] : statement.args?.slice(0, 2))),
       [["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
@@ -173,6 +178,24 @@ test("paged staging source rejects a table without a primary key", async () => {
     await assert.rejects(
       () => prepareOfflineStagingStatementSource(transaction, "hikari-entities", "no_pk"),
       /não possui chave primária/,
+    );
+  } finally {
+    await transaction.rollback();
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("paged staging source rejects nullable composite primary-key values", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-paged-null-pk-"));
+  const client = createClient({ url: `file:${join(directory, "source.db")}` });
+  await client.execute("CREATE TABLE nullable_pk (part_a TEXT, part_b TEXT, PRIMARY KEY (part_a, part_b))");
+  await client.execute("INSERT INTO nullable_pk (part_a, part_b) VALUES (NULL, 'x')");
+  const transaction = await client.transaction("read");
+  try {
+    await assert.rejects(
+      () => prepareOfflineStagingStatementSource(transaction, "hikari-entities", "nullable_pk"),
+      /chave primária nula/,
     );
   } finally {
     await transaction.rollback();
