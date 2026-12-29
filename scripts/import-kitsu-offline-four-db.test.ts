@@ -1368,7 +1368,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
         estimatedIndexWriteAmplification: 5,
         estimatedTotalBatches: 2,
       },
-    } as Parameters<typeof validateRealExecutionAuthorization>[0]["plan"],
+    } as unknown as Parameters<typeof validateRealExecutionAuthorization>[0]["plan"],
     env: {
       TURSO_CATALOG_DATABASE_URL: "libsql://legacy.invalid",
       TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary.invalid",
