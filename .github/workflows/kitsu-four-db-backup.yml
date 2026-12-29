@@ -70,29 +70,8 @@ jobs:
             exit 1
           fi
 
-      - name: Reject an incorrect catalog primary hostname before opening any database connection
-        shell: bash
-        run: |
-          node <<'NODE'
-          const raw = process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL.trim();
-          let parsed;
-          try {
-            parsed = new URL(raw.startsWith("libsql://")
-              ? `https://${raw.slice("libsql://".length)}`
-              : raw);
-          } catch {
-            console.error("URL do catálogo inválida; nenhum valor secreto será exibido.");
-            process.exit(1);
-          }
-
-          const hostname = parsed.hostname.toLowerCase();
-          console.log(`Catalog primary hostname: ${hostname}`);
-          if (!hostname.includes("hikari-catalog-principal")) {
-            console.error("Destino incorreto. Backup cancelado antes de abrir qualquer conexão Turso.");
-            process.exit(1);
-          }
-          console.log("Destino do catálogo validado antes das conexões.");
-          NODE
+      - name: Validate all four target identities before opening any database connection
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --dry-run
 
       - name: Generate four logical dumps and verify isolated restores
         run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --execute --output-dir=./backups/kitsu-four-db
