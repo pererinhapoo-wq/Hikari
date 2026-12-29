@@ -50,6 +50,13 @@ export type FourDbLogicalName =
   | "hikari-episodes"
   | "hikari-public-read";
 
+export const EXCLUDED_CATALOG_MISSING_ANIME_IDS = [
+  "kitsu-51302",
+  "kitsu-51303",
+  "kitsu-51304",
+] as const;
+const EXCLUDED_CATALOG_MISSING_ANIME_ID_SET: ReadonlySet<string> = new Set(EXCLUDED_CATALOG_MISSING_ANIME_IDS);
+
 export const FOUR_DB_TARGET_NAMES: readonly FourDbLogicalName[] = [
   "hikari-catalog-principal",
   "hikari-entities",
@@ -77,16 +84,16 @@ export const EXPECTED_OFFLINE_VOLUMES = {
     total: 557_815,
   },
   episodes: {
-    seasons: 22_770,
-    episodes: 293_087,
+    seasons: 22_767,
+    episodes: 293_052,
     rawAuditKitsuEpisodes: 293_100,
-    totalNormalized: 315_857,
+    totalNormalized: 315_819,
   },
   publicRead: {
     publicAnimeProjection: 22_669,
     publicAnimeAliasProjection: 22_669,
-    publicEpisodeProjection: 293_087,
-    total: 338_425,
+    publicEpisodeProjection: 293_052,
+    total: 338_390,
   },
 } as const;
 
@@ -380,6 +387,7 @@ export interface OfflinePreparationReport {
     missingEpisodeTitles: number;
     quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }>;
     quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }>;
+    excludedCatalogMissingAnimeRecords: { animeIds: string[]; seasons: number; episodes: number };
     duplicateMalIdsAcrossAnimes: Array<{ malId: number; animeIds: string[] }>;
     duplicateAnilistIdsAcrossAnimes: Array<{ anilistId: number; animeIds: string[] }>;
     warnings: string[];
@@ -1726,6 +1734,8 @@ export async function prepareOfflineFourDbImport(
     const quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }> = [];
     const quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }> = [];
     let rawAuditKitsuEpisodesCount = 0;
+    let excludedMissingCatalogSeasons = 0;
+    let excludedMissingCatalogEpisodes = 0;
     let missingEpisodeAirdates = 0;
     let missingEpisodeSynopses = 0;
     let missingEpisodeTitles = 0;
@@ -1760,6 +1770,10 @@ export async function prepareOfflineFourDbImport(
               );
               return;
             }
+            if (EXCLUDED_CATALOG_MISSING_ANIME_ID_SET.has(String(rec.animeId))) {
+              excludedMissingCatalogSeasons += 1;
+              return;
+            }
             const key = `${rec.animeId}::${rec.number}`;
             const fp = stableJson(rec);
             const prev = seasonFpByKey.get(key);
@@ -1781,6 +1795,10 @@ export async function prepareOfflineFourDbImport(
               integrityErrors.push(
                 `Episódio anômalo em episodes.jsonl:${lineNumber} (id=${String(rec.id)}, animeId=${String(rec.animeId)}, s=${String(rec.seasonNumber)}, ep=${String(rec.number)}).`,
               );
+              return;
+            }
+            if (EXCLUDED_CATALOG_MISSING_ANIME_ID_SET.has(String(rec.animeId))) {
+              excludedMissingCatalogEpisodes += 1;
               return;
             }
             const fp = stableJson(rec);
@@ -1829,9 +1847,8 @@ export async function prepareOfflineFourDbImport(
       episodesFilesReport[fileName] = { file: safeFile, sha256: verified.sha256, records: verified.lineCount };
     }
 
-    // Cross-database anime references are diagnostic only: episodes and seasons
-    // belong to the dedicated episodes database and must not be discarded because
-    // the catalog export snapshot lacks the corresponding anime row.
+    // The three explicitly approved catalog-missing Kitsu IDs were excluded above.
+    // Any other cross-database anime reference remains preserved and diagnostic only.
     for (const season of seasonsByKey.values()) {
       if (!animesById.has(season.animeId)) {
         warnings.push(`Temporada preservada em hikari-episodes apesar de anime ausente no snapshot do catálogo: ${season.animeId}, S${season.number}.`);
@@ -2238,6 +2255,9 @@ export async function prepareOfflineFourDbImport(
         catalog: catalogJsonlRes.sha256,
         entities: entitiesFilesReport,
         episodes: episodesFilesReport,
+        normalizationPolicy: {
+          excludedCatalogMissingAnimeIds: EXCLUDED_CATALOG_MISSING_ANIME_IDS,
+        },
       }),
     );
 
@@ -2297,6 +2317,11 @@ export async function prepareOfflineFourDbImport(
         missingEpisodeTitles,
         quarantinedEpisodeRecords,
         quarantinedSeasonRecords,
+        excludedCatalogMissingAnimeRecords: {
+          animeIds: [...EXCLUDED_CATALOG_MISSING_ANIME_IDS],
+          seasons: excludedMissingCatalogSeasons,
+          episodes: excludedMissingCatalogEpisodes,
+        },
         duplicateMalIdsAcrossAnimes,
         duplicateAnilistIdsAcrossAnimes,
         warnings,

@@ -1335,6 +1335,79 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
   }
 });
 
+test("7c. Excludes only catalog-missing anime seasons/episodes from normalized staging and Public Read", async () => {
+  const fx = createSyntheticArtifacts({
+    mutateEpisodes: {
+      seasons: [
+        { animeId: "kitsu-1", number: 1, title: "Temporada 1", position: 0 },
+        { animeId: "kitsu-2", number: 1, title: "Temporada 1", position: 0 },
+        { animeId: "kitsu-51302", number: 1, title: "Orphan 51302", position: 0 },
+        { animeId: "kitsu-51303", number: 1, title: "Orphan 51303", position: 0 },
+        { animeId: "kitsu-51304", number: 1, title: "Orphan 51304", position: 0 },
+      ],
+      episodes: [
+        { id: "kitsu-ep-1-100", animeId: "kitsu-1", seasonNumber: 1, number: 1, title: "Asteroid Blues", duration: "24 min", synopsis: null, published: 1, publishedAt: "1998-04-03" },
+        { id: "kitsu-ep-1-101", animeId: "kitsu-1", seasonNumber: 1, number: 2, title: "Stray Dog Strut", duration: "24 min", synopsis: null, published: 1, publishedAt: "1998-04-10" },
+        { id: "kitsu-ep-2-200", animeId: "kitsu-2", seasonNumber: 1, number: 1, title: "The $60 Billion Man", duration: "24 min", synopsis: null, published: 1, publishedAt: null },
+        ...Array.from({ length: 33 }, (_, index) => ({
+          id: `kitsu-ep-8351-${index + 1}`, animeId: "kitsu-51302", seasonNumber: 1, number: index + 1,
+          title: `Excluded 51302 ep ${index + 1}`, duration: "24 min", synopsis: null, published: 1, publishedAt: null,
+        })),
+        { id: "kitsu-ep-51303-1", animeId: "kitsu-51303", seasonNumber: 1, number: 1, title: "Excluded 51303", duration: "24 min", synopsis: null, published: 1, publishedAt: null },
+        { id: "kitsu-ep-51304-1", animeId: "kitsu-51304", seasonNumber: 1, number: 1, title: "Excluded 51304", duration: "24 min", synopsis: null, published: 1, publishedAt: null },
+      ],
+      rawKitsuEpisodes: [
+        { animeId: "kitsu-1", kitsuEpisodeId: "100", resource: { id: "100", type: "episodes" } },
+        { animeId: "kitsu-1", kitsuEpisodeId: "101", resource: { id: "101", type: "episodes" } },
+        { animeId: "kitsu-2", kitsuEpisodeId: "200", resource: { id: "200", type: "episodes" } },
+        { animeId: "kitsu-2", kitsuEpisodeId: "999", resource: { id: "999", type: "episodes" } },
+        { animeId: "kitsu-51302", kitsuEpisodeId: "8351-1", resource: { id: "8351-1", type: "episodes" } },
+        { animeId: "kitsu-51303", kitsuEpisodeId: "51303-1", resource: { id: "51303-1", type: "episodes" } },
+        { animeId: "kitsu-51304", kitsuEpisodeId: "51304-1", resource: { id: "51304-1", type: "episodes" } },
+      ],
+    },
+  });
+  const workDir = join(fx.root, "work");
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      workDir,
+      keepStagingDbs: true,
+      strictExpectedCounts: false,
+    });
+    assert.equal(report.ok, true, report.integrityErrors.join("; "));
+    assert.equal(report.counts.episodes.seasons, 2);
+    assert.equal(report.counts.episodes.episodes, 3);
+    assert.equal(report.counts.publicRead.publicEpisodeProjection, 3);
+    assert.equal(report.counts.episodes.rawAuditKitsuEpisodes, 7, "raw Kitsu audit must retain all seven records");
+    assert.deepEqual(report.anomalies.excludedCatalogMissingAnimeRecords, {
+      animeIds: ["kitsu-51302", "kitsu-51303", "kitsu-51304"],
+      seasons: 3,
+      episodes: 35,
+    });
+
+    const episodesDb = createClient({ url: `file:${report.staging.episodesDbPath}` });
+    const publicDb = createClient({ url: `file:${report.staging.publicReadDbPath}` });
+    try {
+      for (const animeId of ["kitsu-51302", "kitsu-51303", "kitsu-51304"]) {
+        const seasons = await episodesDb.execute({ sql: 'SELECT COUNT(*) AS count FROM "catalog_season" WHERE "animeId" = ?', args: [animeId] });
+        const episodes = await episodesDb.execute({ sql: 'SELECT COUNT(*) AS count FROM "catalog_episode" WHERE "animeId" = ?', args: [animeId] });
+        const projections = await publicDb.execute({ sql: 'SELECT COUNT(*) AS count FROM "public_episode_projection" WHERE "anime_id" = ?', args: [animeId] });
+        assert.equal(Number(seasons.rows[0]?.count), 0);
+        assert.equal(Number(episodes.rows[0]?.count), 0);
+        assert.equal(Number(projections.rows[0]?.count), 0);
+      }
+    } finally {
+      await episodesDb.close();
+      await publicDb.close();
+    }
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 test("8. Mode 3 execution strictly blocked without authorization, and remains audit-locked even with all flags", () => {
   assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, true);
 
