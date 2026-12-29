@@ -574,7 +574,7 @@ export interface RealExecutionAuthorizationRequest {
   explicitAuthorization?: string;
   backupManifest?: {
     verifiedAt?: string;
-    dbs?: Record<string, { sha256?: string; evidenceSha256?: string; verified?: boolean; targetHostname?: string }>;
+    dbs?: Record<string, { sha256?: string; evidenceSha256?: string; verified?: boolean; targetHostname?: string; verifiedAt?: string; rowCounts?: Record<string, number> }>;
   } | null;
   approvedLimits?: Partial<OfflineBudgetLimits> | null;
   plan?: OfflineDryRunPlan | null;
