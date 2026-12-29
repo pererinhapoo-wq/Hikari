@@ -1092,10 +1092,13 @@ export async function prepareOfflineFourDbImport(
               !idAlias ||
               !isNonEmptyString(idAlias.old_id) ||
               !isNonEmptyString(idAlias.current_id) ||
+              idAlias.old_id === idAlias.current_id ||
               !isPositiveSafeInt(idAlias.kitsu_id) ||
               !isBinaryFlag(idAlias.is_dubbed)
             ) {
-              integrityErrors.push(`catalog-anime.jsonl:${lineNumber}: idAlias inválido em ${anime.id}.`);
+              integrityErrors.push(
+                `catalog-anime.jsonl:${lineNumber}: idAlias inválido em ${anime.id}; old_id e current_id devem ser IDs distintos e válidos.`,
+              );
               continue;
             }
             const fp = stableJson(idAlias);
