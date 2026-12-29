@@ -1414,7 +1414,7 @@ test("8. Mode 3 requires explicit authorization and retains budget/target guards
   // Missing everything
   assert.throws(() => assertRealExecutionAuthorized({ mode: "EXECUTE" }), OfflineExecutionBlockedError);
 
-  // Valid credentials still fail when the requested consumption exceeds the conservative Free-tier ceilings.
+  // A fully valid authorization passes only with the exact four distinct destinations and bounded plan.
   const validSha = "a".repeat(64);
   const res = validateRealExecutionAuthorization({
     mode: "EXECUTE",
@@ -1439,6 +1439,9 @@ test("8. Mode 3 requires explicit authorization and retains budget/target guards
       maxRetries: 3,
     },
     plan: {
+      ok: true,
+      executionApprovalEligible: true,
+      missingExistingRowCountTables: [],
       totals: {
         estimatedTotalOpsWithLogicalBackup: 100,
         estimatedRowsRead: 10,
