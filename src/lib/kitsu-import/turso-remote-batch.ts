@@ -1,5 +1,6 @@
 import { createClient, type Client, type InStatement, type InValue } from "@libsql/client/node";
 import type { FourDbLogicalName } from "./offline-four-db";
+import { assertTursoUrlMatchesDatabase, normalizeTursoTargetUrl } from "./turso-target-identity";
 
 export interface TursoTargetConfig {
   url: string;
@@ -23,20 +24,13 @@ export function validateFourDbTursoTargets(
   for (const name of TARGET_NAMES) {
     const target = targets[name];
     if (!target || !target.url?.trim() || !target.authToken?.trim()) {
-      throw new Error(`Credenciais Turso ausentes para ${name}.`);
+      throw new Error(\`Credenciais Turso ausentes para \${name}.\`);
     }
-    let parsed: URL;
-    try {
-      parsed = new URL(target.url);
-    } catch {
-      throw new Error(`URL Turso inválida para ${name}.`);
-    }
-    if (parsed.protocol !== "libsql:" && parsed.protocol !== "https:") {
-      throw new Error(`Protocolo não permitido para ${name}: ${parsed.protocol}`);
-    }
-    const normalized = target.url.trim().replace(/\/$/, "").toLowerCase();
+
+    assertTursoUrlMatchesDatabase(target.url, name);
+    const normalized = normalizeTursoTargetUrl(target.url);
     if (urls.has(normalized)) {
-      throw new Error("Os quatro bancos Turso precisam usar URLs distintas.");
+      throw new Error("Os quatro bancos Turso precisam usar URLs distintas após normalização.");
     }
     urls.add(normalized);
   }
