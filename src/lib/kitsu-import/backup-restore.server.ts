@@ -937,6 +937,13 @@ export async function verifyManifestAndRestoreEvidenceFiles(
       errors.push(`${dbName}: evidência refere-se a outro banco (${String(evidence.db)})`);
       dbOk = false;
     }
+    const expectedHostnamePrefix = dbName === "hikari-catalog" ? "hikari-catalog-principal" : dbName;
+    const targetHostname = String(entry.targetHostname ?? "").toLowerCase();
+    if (!targetHostname || (targetHostname !== expectedHostnamePrefix && !targetHostname.startsWith(`${expectedHostnamePrefix}-`)) ||
+        evidence.targetHostname?.toLowerCase() !== targetHostname) {
+      errors.push(`${dbName}: hostname do backup não identifica o destino esperado ou diverge da evidência.`);
+      dbOk = false;
+    }
     if (
       typeof evidence.dumpChecksum !== "string" ||
       evidence.dumpChecksum.trim().toLowerCase() !== actualDumpSha.toLowerCase()
