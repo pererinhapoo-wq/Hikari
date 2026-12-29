@@ -119,7 +119,7 @@ jobs:
         run: |
           npx tsx --tsconfig tsconfig.kitsu-test.json scripts/build-kitsu-offline-backup-counts.ts \\
             --four-db-backup=.tmp-kitsu-backups/four-databases \
-            --output-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \\
+            --output-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
             --output-manifest=artifacts/kitsu-offline-four-db-plan/verified-backup-manifest.json
 
       - name: Estimate maximum serialized row payloads from offline exports
