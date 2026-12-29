@@ -130,7 +130,13 @@ export async function executeOfflineFourDbRemoteImport(
     // The same read transactions keep a stable local snapshot through schema
     // comparison, reset, plan hashing, reconciliation and all streamed batches.
     remoteClients = openFourDbTursoClients(options.targets);
-    await verifyRemoteReplacementSchemas(remoteClients, sourceTransactions as Record<FourDbLogicalName, Pick<Client, "execute">>);
+    const stagingSnapshotClients: Record<FourDbLogicalName, Pick<Client, "execute">> = {
+      "hikari-catalog-principal": sourceTransactions["hikari-catalog-principal"]!,
+      "hikari-entities": sourceTransactions["hikari-entities"]!,
+      "hikari-episodes": sourceTransactions["hikari-episodes"]!,
+      "hikari-public-read": sourceTransactions["hikari-public-read"]!,
+    };
+    await verifyRemoteReplacementSchemas(remoteClients, stagingSnapshotClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
