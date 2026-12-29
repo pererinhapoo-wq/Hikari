@@ -30,6 +30,7 @@ interface CliArgs {
   maxBatches: number;
   maxRetries: number;
   existingCountsPath: string | null;
+  payloadEstimatesPath: string | null;
   confirm: boolean;
   confirmFourDbs: string | undefined;
   authorization: string | undefined;
@@ -104,6 +105,7 @@ function parseArgs(argv: string[]): CliArgs {
     maxBatches: parseNumberArg(map.get("max-batches"), "--max-batches", DEFAULT_BUDGET_LIMITS.maxBatches),
     maxRetries: parseNumberArg(map.get("max-retries"), "--max-retries", DEFAULT_BUDGET_LIMITS.maxRetries),
     existingCountsPath: map.get("existing-counts") ?? null,
+    payloadEstimatesPath: map.get("payload-estimates") ?? null,
     confirm: flags.has("confirm"),
     confirmFourDbs: map.get("confirm-four-dbs"),
     authorization: map.get("authorization"),
@@ -201,6 +203,7 @@ async function main(): Promise<void> {
 
   // Mode 2: Planning dry-run (zero Turso connections, zero remote SQL, zero backup).
   const assumedExistingRowsPerTable = readOptionalJson<Record<string, number>>(args.existingCountsPath) ?? undefined;
+  const payloadEstimates = readOptionalJson<{ maxSerializedRowBytesByTable?: Record<string, number> }>(args.payloadEstimatesPath);
   const plan = buildOfflineDryRunPlan(prep, {
     batchConfig: {
       batchSize: args.batchSize,
@@ -216,6 +219,7 @@ async function main(): Promise<void> {
       maxRetries: args.maxRetries,
     },
     assumedExistingRowsPerTable,
+    maxSerializedRowBytesByTable: payloadEstimates?.maxSerializedRowBytesByTable,
   });
 
   if (args.planPath) {
@@ -230,6 +234,8 @@ async function main(): Promise<void> {
     zeroExternalRequestsConfirmed: plan.zeroExternalRequestsConfirmed,
     executionApprovalEligible: plan.executionApprovalEligible,
     missingExistingRowCountTables: plan.missingExistingRowCountTables,
+    missingPayloadEstimateTables: plan.missingPayloadEstimateTables,
+    oversizedPayloadEstimateTables: plan.oversizedPayloadEstimateTables,
     sourceFingerprintSha256: plan.sourceFingerprintSha256,
     totals: plan.totals,
     budgetLimits: plan.budgetLimits,

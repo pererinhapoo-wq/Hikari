@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       catalog_artifact_name:
-        description: "Nome do artefato do catálogo (ex.: kitsu-catalog-export-<run_id>)"
+        description: "Nome do artefato do catálogo"
         required: true
         type: string
       entities_run_id:
@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       entities_artifact_name:
-        description: "Nome do artefato de entidades (ex.: kitsu-entities-export-<run_id>)"
+        description: "Nome do artefato de entidades"
         required: true
         type: string
       episodes_run_id:
@@ -24,9 +24,29 @@ on:
         required: true
         type: string
       episodes_artifact_name:
-        description: "Nome do artefato de episódios (ex.: kitsu-episodes-export-<run_id>)"
+        description: "Nome do artefato de episódios"
         required: true
         type: string
+      catalog_backup_run_id:
+        description: "Run ID do backup exclusivo verificado do Catalog Principal"
+        required: true
+        type: string
+        default: "52412530129"
+      catalog_backup_artifact_name:
+        description: "Artefato do backup exclusivo do Catalog Principal"
+        required: true
+        type: string
+        default: "hikari-catalog-principal-backup-52412530129"
+      other_backups_run_id:
+        description: "Run ID do backup anterior com evidências verificadas de Entities, Episodes e Public Read"
+        required: true
+        type: string
+        default: "52410638212"
+      other_backups_artifact_name:
+        description: "Artefato com os três dumps e evidências individuais"
+        required: true
+        type: string
+        default: "hikari-kitsu-four-db-backup-52410638212"
       mode:
         description: "Modo offline permitido (execução real NÃO está disponível neste workflow)"
         required: true
@@ -56,7 +76,7 @@ concurrency:
 
 jobs:
   prepare-and-plan:
-    name: Validate artifacts, run local tests, and build offline four-DB plan
+    name: Validate artifacts, backups, and build offline four-DB plan
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -99,6 +119,38 @@ jobs:
           github-token: ${{ github.token }}
           path: .tmp-kitsu-artifacts/episodes
 
+      - name: Download verified Catalog Principal backup
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.catalog_backup_artifact_name }}
+          run-id: ${{ inputs.catalog_backup_run_id }}
+          github-token: ${{ github.token }}
+          path: .tmp-kitsu-backups/catalog-principal
+
+      - name: Download prior backup evidence for the other three databases
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.other_backups_artifact_name }}
+          run-id: ${{ inputs.other_backups_run_id }}
+          github-token: ${{ github.token }}
+          path: .tmp-kitsu-backups/other-databases
+
+      - name: Derive existing row counts and combined backup evidence offline
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/build-kitsu-offline-backup-counts.ts \
+            --catalog-backup=.tmp-kitsu-backups/catalog-principal \
+            --other-backups=.tmp-kitsu-backups/other-databases \
+            --output-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
+            --output-manifest=artifacts/kitsu-offline-four-db-plan/verified-backup-manifest.json
+
+      - name: Estimate maximum serialized row payloads from offline exports
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/estimate-kitsu-offline-payloads.ts \
+            --catalog=.tmp-kitsu-artifacts/catalog \
+            --entities=.tmp-kitsu-artifacts/entities \
+            --episodes=.tmp-kitsu-artifacts/episodes \
+            --output=artifacts/kitsu-offline-four-db-plan/payload-estimates.json
+
       - name: Run offline preparation and planning (NO Turso access)
         env:
           IMPORT_MODE: ${{ inputs.mode }}
@@ -118,6 +170,8 @@ jobs:
             --episodes=.tmp-kitsu-artifacts/episodes \
             --batch-size="${BATCH_SIZE}" \
             --max-estimated-ops="${MAX_ESTIMATED_OPS}" \
+            --existing-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
+            --payload-estimates=artifacts/kitsu-offline-four-db-plan/payload-estimates.json \
             --report=artifacts/kitsu-offline-four-db-plan/preparation-report.json \
             --plan=artifacts/kitsu-offline-four-db-plan/dry-run-plan.json
 

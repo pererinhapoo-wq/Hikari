@@ -488,6 +488,9 @@ export interface OfflineDryRunPlan {
   };
   risksAndBlockers: string[];
   missingExistingRowCountTables: string[];
+  maxSerializedRowBytesByTable: Record<string, number>;
+  missingPayloadEstimateTables: string[];
+  oversizedPayloadEstimateTables: string[];
   executionApprovalEligible: boolean;
   budgetExceeded: boolean;
   ok: boolean;
@@ -2291,6 +2294,7 @@ export function buildOfflineDryRunPlan(
     batchConfig?: Partial<BatchConfig>;
     budgetLimits?: Partial<OfflineBudgetLimits>;
     assumedExistingRowsPerTable?: Record<string, number>;
+    maxSerializedRowBytesByTable?: Record<string, number>;
     now?: () => Date;
   } = {},
 ): OfflineDryRunPlan {
@@ -2353,6 +2357,14 @@ export function buildOfflineDryRunPlan(
     1,
     Math.min(batchConfig.batchSize, batchConfig.maxStatementsPerBatch, Math.floor(batchConfig.maxParamsPerBatch / 30)),
   );
+  const maxSerializedRowBytesByTable = options.maxSerializedRowBytesByTable ?? {};
+  const missingPayloadEstimateTables = tableRows
+    .filter(({ insert, table }) => insert > 0 && !Number.isSafeInteger(maxSerializedRowBytesByTable[table]))
+    .map(({ db, table }) => `${db}.${table}`);
+  const oversizedPayloadEstimateTables = tableRows
+    .filter(({ insert, table }) => insert > 0 && Number.isSafeInteger(maxSerializedRowBytesByTable[table]) &&
+      Number(maxSerializedRowBytesByTable[table]) + 1024 > batchConfig.maxPayloadBytesPerBatch)
+    .map(({ db, table }) => `${db}.${table}`);
 
   const tableEstimates: TableOperationEstimate[] = tableRows.map(({ db, table, insert }) => {
     const del = existing(db, table);
@@ -2361,7 +2373,14 @@ export function buildOfflineDryRunPlan(
     const baseWrites = del + insert;
     const indexAmp = baseWrites * indexCount;
     const deleteBatches = del > 0 ? 1 : 0;
-    const insertBatches = insert > 0 ? Math.ceil(insert / effectiveStatementsPerBatch) : 0;
+    const maxRowBytes = Number(maxSerializedRowBytesByTable[table] ?? 0);
+    // Worst-case every row in a batch is as large as the largest source record.
+    // Reserve 1 KiB for SQL/serialization overhead and 30 parameters per row.
+    const payloadLimitedRows = maxRowBytes > 0
+      ? Math.floor((batchConfig.maxPayloadBytesPerBatch - 1024) / (maxRowBytes + 1024))
+      : effectiveStatementsPerBatch;
+    const effectiveTableBatchSize = Math.max(1, Math.min(effectiveStatementsPerBatch, payloadLimitedRows));
+    const insertBatches = insert > 0 ? Math.ceil(insert / effectiveTableBatchSize) : 0;
     return {
       db,
       table,
@@ -2474,6 +2493,12 @@ export function buildOfflineDryRunPlan(
     risksAndBlockers.push(
       `Contagens existentes ausentes ou inválidas para ${missingExistingRowCountTables.length} tabela(s): ${missingExistingRowCountTables.join(", ")}. rowsToDelete permanece estimado como 0 nessas tabelas; o plano não pode aprovar execução real.`,
     );
+  }
+  if (missingPayloadEstimateTables.length > 0) {
+    risksAndBlockers.push(`Estimativas de payload ausentes para ${missingPayloadEstimateTables.length} tabela(s): ${missingPayloadEstimateTables.join(", ")}.`);
+  }
+  if (oversizedPayloadEstimateTables.length > 0) {
+    risksAndBlockers.push(`Há registro individual que excede o limite de payload em ${oversizedPayloadEstimateTables.join(", ")}.`);
   }
   if (prep.anomalies.duplicateMalIdsAcrossAnimes.length > 0) {
     risksAndBlockers.push(
@@ -2598,7 +2623,10 @@ export function buildOfflineDryRunPlan(
     },
     risksAndBlockers,
     missingExistingRowCountTables,
-    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0,
+    maxSerializedRowBytesByTable,
+    missingPayloadEstimateTables,
+    oversizedPayloadEstimateTables,
+    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0 && missingPayloadEstimateTables.length === 0 && oversizedPayloadEstimateTables.length === 0,
     budgetExceeded,
     // A dry-run can be generated successfully without live row counts, but it is not execution-eligible.
     ok: prep.ok && !budgetExceeded,
