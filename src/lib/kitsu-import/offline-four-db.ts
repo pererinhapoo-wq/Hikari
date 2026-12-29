@@ -92,7 +92,7 @@ export const EXPECTED_OFFLINE_VOLUMES = {
     publicAnimeProjection: 22_669,
     publicAnimeAliasProjection: 22_669,
     publicEpisodeProjection: 293_052,
-    total: 338_425,
+    total: 338_390,
   },
 } as const;
 
