@@ -6,6 +6,7 @@ import {
 } from "../src/lib/turso-catalog-config";
 import {
   createOfflineFourDbSchemaPlan,
+  statementObjectName,
   TURSO_CATALOG_SYNC_STATE_SQL as CATALOG_SYNC_STATE_SQL,
   TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL as MIGRATIONS_TABLE_SQL,
   TURSO_PUBLIC_READ_MIGRATIONS,
