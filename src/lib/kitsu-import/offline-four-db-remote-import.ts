@@ -102,6 +102,13 @@ export async function executeOfflineFourDbRemoteImport(
         throw new Error(`SQLite staging corrompido: ${db}.`);
       }
       sourceTransactions[db] = await sourceClients[db].transaction("read");
+      const foreignKeyCheck = await sourceTransactions[db]!.execute("PRAGMA foreign_key_check");
+      if (foreignKeyCheck.rows.length > 0) {
+        const firstViolation = foreignKeyCheck.rows[0];
+        throw new Error(
+          `Foreign-key check falhou no staging ${db}: ${JSON.stringify(firstViolation)}.`,
+        );
+      }
     }
 
     // Validate every content table and prepare deterministic page sources before
