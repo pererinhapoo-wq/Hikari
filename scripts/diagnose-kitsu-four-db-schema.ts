@@ -126,7 +126,7 @@ async function main() {
       compatible: results.every((item) => item.compatible === true),
       results,
     };
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\\n`);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     if (!report.compatible) process.exitCode = 2;
   } finally {
     await Promise.allSettled(Object.values(local).map((client) => client.close()));
@@ -135,6 +135,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\\n`);
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exitCode = 1;
 });
