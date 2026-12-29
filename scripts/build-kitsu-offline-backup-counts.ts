@@ -228,4 +228,4 @@ function main(): void {
     backupManifest,
   }, null, 2)}\n`);
 }
-main();
+if (process.argv[1] && /build-kitsu-offline-backup-counts(?:\\.ts|\\.js)$/.test(basename(process.argv[1]))) main();
