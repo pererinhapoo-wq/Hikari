@@ -1662,9 +1662,9 @@ export async function prepareOfflineFourDbImport(
             "cover", "banner", "synopsis",
             "format", "status", "episodesCount", "year", "season",
             "genres", "trailerId", "title_norm", "search_blob",
-            "hidden", "show_in_recent", "score", "popularity", "trending",
+            "hidden", "score", "popularity", "trending",
             "country_of_origin", "createdAt", "updatedAt"
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [
             a.id, a.title, a.anilistId, a.malId, a.kitsuId,
             a.titleRomaji, a.titleEnglish, a.titleNative,
