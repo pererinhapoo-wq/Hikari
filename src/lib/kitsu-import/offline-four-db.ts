@@ -2829,9 +2829,9 @@ type OfflineStagingSqlExecutor = Pick<Client, "execute">;
 
 function quoteStagingIdentifier(identifier: string): string {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
-    throw new Error(\`Identificador SQLite inválido: \${identifier}\`);
+    throw new Error(`Identificador SQLite inválido: ${identifier}`);
   }
-  return \`"\${identifier}"\`;
+  return `"${identifier}"`;
 }
 
 async function* splitStatementStreamIntoConservativeBatches(
@@ -2850,7 +2850,7 @@ async function* splitStatementStreamIntoConservativeBatches(
       Buffer.byteLength(JSON.stringify(stmtArgs), "utf8");
 
     if (stmtBytes > config.maxPayloadBytesPerBatch) {
-      throw new Error(\`Instrução única excede maxPayloadBytesPerBatch (\${stmtBytes} > \${config.maxPayloadBytesPerBatch}).\`);
+      throw new Error(`Instrução única excede maxPayloadBytesPerBatch (${stmtBytes} > ${config.maxPayloadBytesPerBatch}).`);
     }
 
     const wouldExceed =
@@ -2888,11 +2888,11 @@ export async function prepareOfflineStagingStatementSource(
   batchConfig: BatchConfig = DEFAULT_BATCH_CONFIG,
 ): Promise<OfflineStagingStatementSource> {
   const quotedTable = quoteStagingIdentifier(table);
-  const info = await source.execute(\`PRAGMA table_info(\${quotedTable})\`);
+  const info = await source.execute(`PRAGMA table_info(${quotedTable})`);
   const columnRows = info.rows;
   const columns = columnRows.map((row) => String(row.name ?? ""));
   if (columns.length === 0 || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) {
-    throw new Error(\`Tabela staging inválida ou ausente: \${db}.\${table}\`);
+    throw new Error(`Tabela staging inválida ou ausente: ${db}.${table}`);
   }
 
   const primaryKeyColumns = columnRows
@@ -2900,29 +2900,29 @@ export async function prepareOfflineStagingStatementSource(
     .sort((a, b) => Number(a.pk ?? 0) - Number(b.pk ?? 0))
     .map((row) => String(row.name ?? ""));
   if (primaryKeyColumns.length === 0) {
-    throw new Error(\`Paginação segura recusada: \${db}.\${table} não possui chave primária.\`);
+    throw new Error(`Paginação segura recusada: ${db}.${table} não possui chave primária.`);
   }
 
   const quotedPk = primaryKeyColumns.map(quoteStagingIdentifier);
-  const nullPredicate = quotedPk.map((column) => \`\${column} IS NULL\`).join(" OR ");
+  const nullPredicate = quotedPk.map((column) => `${column} IS NULL`).join(" OR ");
   const nullResult = await source.execute(
-    \`SELECT 1 FROM \${quotedTable} WHERE \${nullPredicate} LIMIT 1\`,
+    `SELECT 1 FROM ${quotedTable} WHERE ${nullPredicate} LIMIT 1`,
   );
   if (nullResult.rows.length > 0) {
-    throw new Error(\`Paginação segura recusada: chave primária nula em \${db}.\${table}.\`);
+    throw new Error(`Paginação segura recusada: chave primária nula em ${db}.${table}.`);
   }
 
-  const countResult = await source.execute(\`SELECT COUNT(*) AS row_count FROM \${quotedTable}\`);
+  const countResult = await source.execute(`SELECT COUNT(*) AS row_count FROM ${quotedTable}`);
   const statementCount = Number(countResult.rows[0]?.row_count ?? 0);
   if (!Number.isSafeInteger(statementCount) || statementCount < 0) {
-    throw new Error(\`Contagem inválida em \${db}.\${table}.\`);
+    throw new Error(`Contagem inválida em ${db}.${table}.`);
   }
 
   const pageSize = Math.min(batchConfig.batchSize, batchConfig.maxStatementsPerBatch);
   if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
     throw new Error("Configuração de paginação inválida: batchSize/maxStatementsPerBatch.");
   }
-  const insertSql = \`INSERT INTO \${quotedTable} (\${columns.map(quoteStagingIdentifier).join(", ")}) VALUES (\${columns.map(() => "?").join(", ")})\`;
+  const insertSql = `INSERT INTO ${quotedTable} (${columns.map(quoteStagingIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`;
 
   const iterateStatements = (): AsyncGenerator<InStatement> => (async function* () {
     let cursor: InValue[] | null = null;
@@ -2932,17 +2932,17 @@ export async function prepareOfflineStagingStatementSource(
       if (cursor) {
         const alternatives: string[] = [];
         for (let index = 0; index < quotedPk.length; index += 1) {
-          const equalPrefix = quotedPk.slice(0, index).map((column) => \`\${column} = ?\`);
-          const greater = \`\${quotedPk[index]} > ?\`;
-          alternatives.push(\`(\${[...equalPrefix, greater].join(" AND ")})\`);
+          const equalPrefix = quotedPk.slice(0, index).map((column) => `${column} = ?`);
+          const greater = `${quotedPk[index]} > ?`;
+          alternatives.push(`(${[...equalPrefix, greater].join(" AND ")})`);
           for (let prefix = 0; prefix < index; prefix += 1) args.push(cursor[prefix]!);
           args.push(cursor[index]!);
         }
-        whereSql = \` WHERE \${alternatives.join(" OR ")}\`;
+        whereSql = ` WHERE ${alternatives.join(" OR ")}`;
       }
       args.push(pageSize);
       const page = await source.execute({
-        sql: \`SELECT \${columns.map(quoteStagingIdentifier).join(", ")} FROM \${quotedTable}\${whereSql} ORDER BY \${quotedPk.join(", ")} LIMIT ?\`,
+        sql: `SELECT ${columns.map(quoteStagingIdentifier).join(", ")} FROM ${quotedTable}${whereSql} ORDER BY ${quotedPk.join(", ")} LIMIT ?`,
         args,
       });
       if (page.rows.length === 0) break;
@@ -2952,7 +2952,7 @@ export async function prepareOfflineStagingStatementSource(
           const value = row[column];
           if (value === null || typeof value === "string" || typeof value === "number" ||
               typeof value === "bigint" || value instanceof Uint8Array) return value as InValue;
-          throw new Error(\`Valor não suportado em \${db}.\${table}.\${column}.\`);
+          throw new Error(`Valor não suportado em ${db}.${table}.${column}.`);
         });
         yield { sql: insertSql, args: statementArgs };
       }
@@ -2962,7 +2962,7 @@ export async function prepareOfflineStagingStatementSource(
         const value = lastRow[column];
         if (value === null || (typeof value !== "string" && typeof value !== "number" &&
             typeof value !== "bigint" && !(value instanceof Uint8Array))) {
-          throw new Error(\`Cursor de chave primária inválido em \${db}.\${table}.\${column}.\`);
+          throw new Error(`Cursor de chave primária inválido em ${db}.${table}.${column}.`);
         }
         return value as InValue;
       });
@@ -2977,7 +2977,7 @@ export async function prepareOfflineStagingStatementSource(
     batchCount += 1;
   }
   if (countedStatements !== statementCount) {
-    throw new Error(\`Contagem instável em \${db}.\${table}: COUNT(*)=\${statementCount}, leitura paginada=\${countedStatements}.\`);
+    throw new Error(`Contagem instável em ${db}.${table}: COUNT(*)=${statementCount}, leitura paginada=${countedStatements}.`);
   }
 
   return { statementCount, batchCount, iterateStatements };
