@@ -20,11 +20,7 @@ import {
   reconcileTursoBatch,
   type FourDbTursoTargetConfig,
 } from "./turso-remote-batch";
-import {
-  TURSO_EXPECTED_SEARCH_TRIGGERS,
-  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
-  normalizeSqliteObjectSql,
-} from "../turso-catalog-config";
+import { normalizeSqliteObjectSql } from "../turso-catalog-config";
 
 const DATABASE_PATHS: Record<FourDbLogicalName, keyof OfflinePreparationReport["staging"]> = {
   "hikari-catalog-principal": "catalogDbPath",
@@ -103,7 +99,7 @@ export async function executeOfflineFourDbRemoteImport(
 
     // Local files are fully validated before opening any remote destination.
     remoteClients = openFourDbTursoClients(options.targets);
-    await verifyRemoteReplacementSchemas(remoteClients);
+    await verifyRemoteReplacementSchemas(remoteClients, sourceClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -208,61 +204,72 @@ export async function executeOfflineFourDbRemoteImport(
 }
 
 
-async function verifyRemoteReplacementSchemas(
-  clients: Record<FourDbLogicalName, Client>,
+/**
+ * Read-only, fail-closed schema comparison. The validated offline staging
+ * databases are the schema contract; compare every persisted SQLite schema
+ * object before any DELETE or INSERT can run. This includes columns,
+ * constraints, indexes, views, FTS5 virtual-table DDL and triggers.
+ *
+ * Deliberately does not repair missing triggers or execute any DDL remotely.
+ */
+export async function verifyRemoteReplacementSchemas(
+  remoteClients: Record<FourDbLogicalName, Client>,
+  stagingClients: Record<FourDbLogicalName, Client>,
 ): Promise<void> {
   for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
-    const result = await clients[db].execute(
-      "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
-    );
-    const existing = new Set(result.rows.map((row) => String(row.name ?? "")));
-    const required = new Set([
-      ...FK_SAFE_DELETE_ORDER[db],
-      ...FK_SAFE_INSERT_ORDER[db],
-      "_turso_migrations",
-      "turso_sync_state",
+    const [expectedResult, actualResult] = await Promise.all([
+      stagingClients[db].execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      ),
+      remoteClients[db].execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      ),
     ]);
-    const missing = [...required].filter((table) => !existing.has(table));
-    if (missing.length > 0) {
-      throw new Error(`Schema remoto incompleto em ${db}; nenhuma tabela foi limpa. Ausentes: ${missing.join(", ")}.`);
-    }
-  }
 
-  const catalog = clients["hikari-catalog-principal"];
-  const triggerRows = await catalog.execute(
-    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
-  );
-  const actual = new Map(triggerRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
-  const unexpected = [...actual.keys()].filter((name) => !TURSO_EXPECTED_SEARCH_TRIGGERS.includes(name as typeof TURSO_EXPECTED_SEARCH_TRIGGERS[number]));
-  const changed = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
-    const sql = actual.get(name);
-    return Boolean(sql) && normalizeSqliteObjectSql(sql!) !==
-      normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
-  });
-  if (unexpected.length > 0 || changed.length > 0) {
-    throw new Error(
-      `Triggers FTS5 remotos extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo: ${[...unexpected, ...changed].join(", ")}.`,
+    const toMap = (rows: typeof expectedResult.rows) => new Map(
+      rows.map((row) => {
+        const type = String(row.type ?? "");
+        const name = String(row.name ?? "");
+        const table = String(row.tbl_name ?? "");
+        const sql = String(row.sql ?? "");
+        return [`${type}:${name}`, {
+          type,
+          name,
+          table,
+          sql: normalizeSqliteObjectSql(sql),
+        }] as const;
+      }),
     );
-  }
-  // If a process was terminated while the FTS helper had triggers suspended,
-  // restore only missing, known-good definitions before allowing replacement.
-  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
-    if (!actual.has(name)) {
-      await catalog.execute(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    const expected = toMap(expectedResult.rows);
+    const actual = toMap(actualResult.rows);
+    const missing: string[] = [];
+    const unexpected: string[] = [];
+    const changed: string[] = [];
+
+    for (const [key, object] of expected) {
+      const found = actual.get(key);
+      if (!found) {
+        missing.push(`${object.type} ${object.name}`);
+      } else if (
+        object.table !== found.table ||
+        object.sql !== found.sql
+      ) {
+        changed.push(`${object.type} ${object.name}`);
+      }
     }
-  }
-  const restoredRows = await catalog.execute(
-    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
-  );
-  const restored = new Map(restoredRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
-  const missingOrChanged = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
-    const sql = restored.get(name);
-    return !sql || normalizeSqliteObjectSql(sql) !==
-      normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
-  });
-  if (missingOrChanged.length > 0 || restored.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
-    throw new Error(
-      `Não foi possível restaurar/verificar os seis triggers FTS5 antes da limpeza; nenhum banco foi limpo: ${missingOrChanged.join(", ")}.`,
-    );
+    for (const [key, object] of actual) {
+      if (!expected.has(key)) unexpected.push(`${object.type} ${object.name}`);
+    }
+
+    if (missing.length || unexpected.length || changed.length) {
+      const details = [
+        missing.length ? `ausentes: ${missing.join(", ")}` : "",
+        unexpected.length ? `inesperados: ${unexpected.join(", ")}` : "",
+        changed.length ? `divergentes: ${changed.join(", ")}` : "",
+      ].filter(Boolean).join("; ");
+      throw new Error(
+        `Schema remoto incompatível em ${db} (${details}). Preflight somente leitura: nenhum banco foi alterado.`,
+      );
+    }
   }
 }
