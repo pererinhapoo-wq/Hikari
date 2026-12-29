@@ -30,6 +30,7 @@ import {
   saveCheckpointAtomic,
   splitStatementsIntoConservativeBatches,
   validateRealExecutionAuthorization,
+  writeOfflineStagingManifest,
 } from "../src/lib/kitsu-import/offline-four-db";
 import {
   buildTestZipBuffer,
@@ -916,6 +917,70 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.equal(idxSummary["hikari-entities"], 6);
     assert.equal(idxSummary["hikari-episodes"], 10);
     assert.equal(idxSummary["hikari-public-read"], 11);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("6b. Persists four validated SQLite staging files with a fingerprint-bound checkpoint manifest", async () => {
+  const fx = createSyntheticArtifacts();
+  const workDir = join(fx.root, "persistent-staging");
+  const checkpointPath = join(fx.root, "checkpoint.json");
+  const manifestPath = join(fx.root, "staging-manifest.json");
+  try {
+    const prep = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      workDir,
+      keepStagingDbs: true,
+      strictExpectedCounts: false,
+    });
+    assert.equal(prep.ok, true);
+    assert.equal(prep.staging.keptOnDisk, true);
+
+    const checkpoint = createCheckpoint(prep.sourceFingerprintSha256, "github-actions-test-1");
+    saveCheckpointAtomic(checkpointPath, checkpoint);
+    const manifest = await writeOfflineStagingManifest(
+      prep,
+      manifestPath,
+      checkpointPath,
+      () => new Date("2026-12-28T00:00:00.000Z"),
+    );
+
+    assert.equal(manifest.version, 1);
+    assert.equal(manifest.sourceFingerprintSha256, prep.sourceFingerprintSha256);
+    assert.equal(manifest.checkpoint.runId, "github-actions-test-1");
+    assert.equal(manifest.checkpoint.sha256.length, 64);
+    assert.deepEqual(
+      Object.keys(manifest.databases).sort(),
+      [
+        "hikari-catalog-principal",
+        "hikari-entities",
+        "hikari-episodes",
+        "hikari-public-read",
+      ].sort(),
+    );
+    for (const artifact of Object.values(manifest.databases)) {
+      assert.ok(artifact.file.endsWith(".sqlite"));
+      assert.ok(artifact.sizeBytes > 0);
+      assert.equal(artifact.sha256.length, 64);
+      assert.equal(artifact.integrityCheck, "ok");
+    }
+
+    const persistedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as typeof manifest;
+    assert.deepEqual(persistedManifest, manifest);
+    const persistedCheckpoint = loadAndValidateCheckpoint(checkpointPath, prep.sourceFingerprintSha256);
+    assert.equal(persistedCheckpoint?.runId, "github-actions-test-1");
+
+    await assert.rejects(
+      () => writeOfflineStagingManifest(
+        { ...prep, sourceFingerprintSha256: sha256("different-source") },
+        manifestPath,
+        checkpointPath,
+      ),
+      /hashes de origem mudaram/,
+    );
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }

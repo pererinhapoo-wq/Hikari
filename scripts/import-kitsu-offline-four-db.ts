@@ -6,7 +6,10 @@ import {
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
+  createCheckpoint,
   prepareOfflineFourDbImport,
+  saveCheckpointAtomic,
+  writeOfflineStagingManifest,
   type OfflineImportMode,
 } from "../src/lib/kitsu-import/offline-four-db";
 
@@ -18,6 +21,8 @@ interface CliArgs {
   workDir: string | null;
   reportPath: string | null;
   planPath: string | null;
+  checkpointPath: string | null;
+  stagingManifestPath: string | null;
   keepStagingDbs: boolean;
   allowCustomCounts: boolean;
   batchSize: number;
@@ -73,6 +78,8 @@ function parseArgs(argv: string[]): CliArgs {
     workDir: map.get("work-dir") ?? null,
     reportPath: map.get("report") ?? null,
     planPath: map.get("plan") ?? null,
+    checkpointPath: map.get("checkpoint") ?? null,
+    stagingManifestPath: map.get("staging-manifest") ?? null,
     keepStagingDbs: flags.has("keep-staging"),
     allowCustomCounts: flags.has("allow-custom-counts"),
     batchSize: parseNumberArg(map.get("batch-size"), "--batch-size", DEFAULT_BATCH_CONFIG.batchSize),
@@ -172,6 +179,12 @@ async function main(): Promise<void> {
     );
   }
 
+  if (args.checkpointPath || args.stagingManifestPath) {
+    if (!args.checkpointPath || !args.stagingManifestPath || !args.workDir || !args.keepStagingDbs) {
+      throw new Error("--checkpoint e --staging-manifest exigem --work-dir e --keep-staging juntos.");
+    }
+  }
+
   // Mode 1: strictly offline preparation (zero Turso secrets/connections, zero external HTTP).
   const prep = await prepareOfflineFourDbImport({
     catalogPath: args.catalogPath,
@@ -184,6 +197,28 @@ async function main(): Promise<void> {
 
   if (args.reportPath) {
     writeJsonFile(args.reportPath, prep);
+  }
+
+  if (args.checkpointPath && args.stagingManifestPath) {
+    if (!prep.ok) {
+      throw new Error("Checkpoint/staging não publicados porque a preparação offline não passou na validação.");
+    }
+    const workflowRunId = process.env.GITHUB_RUN_ID
+      ? `github-actions-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT ?? "1"}`
+      : undefined;
+    const checkpoint = createCheckpoint(prep.sourceFingerprintSha256, workflowRunId);
+    saveCheckpointAtomic(args.checkpointPath, checkpoint);
+    const stagingManifest = await writeOfflineStagingManifest(
+      prep,
+      args.stagingManifestPath,
+      args.checkpointPath,
+    );
+    process.stdout.write(`${JSON.stringify({
+      persistedCheckpoint: resolve(args.checkpointPath),
+      checkpointRunId: stagingManifest.checkpoint.runId,
+      stagingManifest: resolve(args.stagingManifestPath),
+      stagedDatabases: Object.keys(stagingManifest.databases),
+    }, null, 2)}\n`);
   }
 
   if (args.mode === "PREPARE") {

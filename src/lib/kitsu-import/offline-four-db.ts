@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { createClient, type Client, type InStatement } from "@libsql/client/node";
 import {
   TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES,
@@ -2726,6 +2726,128 @@ export function saveCheckpointAtomic(checkpointPath: string, checkpoint: Offline
   const tempPath = `${absPath}.tmp`;
   writeFileSync(tempPath, `${JSON.stringify(checkpoint, null, 2)}\n`, "utf8");
   renameSync(tempPath, absPath);
+}
+
+export interface OfflineStagingDatabaseArtifact {
+  file: string;
+  sizeBytes: number;
+  sha256: string;
+  integrityCheck: "ok";
+}
+
+export interface OfflineStagingManifest {
+  version: 1;
+  generatedAt: string;
+  sourceFingerprintSha256: string;
+  checkpoint: {
+    file: string;
+    runId: string;
+    sha256: string;
+  };
+  databases: Record<FourDbLogicalName, OfflineStagingDatabaseArtifact>;
+  counts: OfflineValidationCounts;
+  fts5: {
+    integrityCheck: string;
+    indexedRows: number;
+    expectedRows: number;
+    triggersExactMatch: boolean;
+  };
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) {
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * Persists a verifiable manifest for the four local SQLite staging databases.
+ * It never opens a Turso URL or executes remote SQL.
+ */
+export async function writeOfflineStagingManifest(
+  prep: OfflinePreparationReport,
+  manifestPath: string,
+  checkpointPath: string,
+  now: () => Date = () => new Date(),
+): Promise<OfflineStagingManifest> {
+  if (!prep.ok) {
+    throw new Error("Staging não pode ser publicado: a preparação offline contém erros de integridade.");
+  }
+  if (!prep.staging.keptOnDisk) {
+    throw new Error("Staging não foi preservado. Execute a preparação com --keep-staging e --work-dir.");
+  }
+  if (prep.staging.fts5.integrityCheck !== "ok" || prep.staging.fts5.triggersExactMatch !== true) {
+    throw new Error("Staging não pode ser publicado: integridade FTS5 ou restauração dos triggers não foi confirmada.");
+  }
+
+  const checkpoint = loadAndValidateCheckpoint(checkpointPath, prep.sourceFingerprintSha256);
+  if (!checkpoint) {
+    throw new Error("Checkpoint persistente não encontrado.");
+  }
+
+  const workDir = resolve(prep.staging.workDir);
+  const candidates: Array<{ db: FourDbLogicalName; path: string | null }> = [
+    { db: "hikari-catalog-principal", path: prep.staging.catalogDbPath },
+    { db: "hikari-entities", path: prep.staging.entitiesDbPath },
+    { db: "hikari-episodes", path: prep.staging.episodesDbPath },
+    { db: "hikari-public-read", path: prep.staging.publicReadDbPath },
+  ];
+
+  const databases = {} as Record<FourDbLogicalName, OfflineStagingDatabaseArtifact>;
+  for (const { db, path } of candidates) {
+    if (!isNonEmptyString(path)) {
+      throw new Error(`Caminho do staging ausente para ${db}.`);
+    }
+    const absolutePath = resolve(path);
+    if (absolutePath !== workDir && !absolutePath.startsWith(`${workDir}${sep}`)) {
+      throw new Error(`Arquivo de staging fora do workDir permitido para ${db}.`);
+    }
+    if (!existsSync(absolutePath) || !statSync(absolutePath).isFile()) {
+      throw new Error(`Arquivo SQLite de staging ausente ou inválido para ${db}: ${absolutePath}`);
+    }
+    if (prep.staging.sqliteIntegrityChecks[db] !== "ok") {
+      throw new Error(`PRAGMA integrity_check não aprovado para ${db}.`);
+    }
+    const stat = statSync(absolutePath);
+    databases[db] = {
+      file: absolutePath.slice(workDir.length + (absolutePath.startsWith(workDir + sep) ? 1 : 0)),
+      sizeBytes: stat.size,
+      sha256: await sha256File(absolutePath),
+      integrityCheck: "ok",
+    };
+  }
+
+  const absoluteCheckpointPath = resolve(checkpointPath);
+  if (!existsSync(absoluteCheckpointPath) || !statSync(absoluteCheckpointPath).isFile()) {
+    throw new Error("Arquivo de checkpoint não existe ou não é regular.");
+  }
+  const manifest: OfflineStagingManifest = {
+    version: 1,
+    generatedAt: now().toISOString(),
+    sourceFingerprintSha256: prep.sourceFingerprintSha256,
+    checkpoint: {
+      file: absoluteCheckpointPath.split(/[\\/]/).pop() ?? "checkpoint.json",
+      runId: checkpoint.runId,
+      sha256: await sha256File(absoluteCheckpointPath),
+    },
+    databases,
+    counts: prep.counts,
+    fts5: {
+      integrityCheck: prep.staging.fts5.integrityCheck,
+      indexedRows: prep.staging.fts5.indexedRows,
+      expectedRows: prep.staging.fts5.expectedRows,
+      triggersExactMatch: prep.staging.fts5.triggersExactMatch,
+    },
+  };
+
+  const absoluteManifestPath = resolve(manifestPath);
+  mkdirSync(dirname(absoluteManifestPath), { recursive: true });
+  const temporaryPath = `${absoluteManifestPath}.tmp-${process.pid}`;
+  writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  renameSync(temporaryPath, absoluteManifestPath);
+  return manifest;
 }
 
 export function loadAndValidateCheckpoint(
