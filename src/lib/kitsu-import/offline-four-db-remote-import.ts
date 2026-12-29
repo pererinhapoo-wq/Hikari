@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import {
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
-  REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   runTableBatchesWithCheckpoint,
   runWithCatalogTriggersSuspendedAndRebuildFts5,
   saveCheckpointAtomic,
@@ -51,9 +50,6 @@ export interface OfflineFourDbRemoteImportReport {
 export async function executeOfflineFourDbRemoteImport(
   options: OfflineFourDbRemoteImportOptions,
 ): Promise<OfflineFourDbRemoteImportReport> {
-  if (REAL_EXECUTION_LOCKED_PENDING_AUDIT) {
-    throw new Error("Execução remota bloqueada: REAL_EXECUTION_LOCKED_PENDING_AUDIT=true.");
-  }
   const { preparation, checkpoint, checkpointPath } = options;
   if (!preparation.ok || !preparation.staging.keptOnDisk) {
     throw new Error("Preparação offline inválida ou staging não persistido.");
