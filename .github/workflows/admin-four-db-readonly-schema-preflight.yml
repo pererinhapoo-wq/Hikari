@@ -1,0 +1,83 @@
+name: Admin Four-DB Read-Only Schema Preflight
+
+on:
+  push:
+    branches:
+      - feat/admin-four-db-turso-import
+    paths:
+      - ".github/workflows/admin-four-db-readonly-schema-preflight.yml"
+      - "scripts/diagnose-kitsu-four-db-schema.ts"
+      - "src/lib/kitsu-import/turso-remote-batch.ts"
+      - "src/lib/turso-catalog-config.ts"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hikari-principal-admin-four-db-readonly-preflight
+  cancel-in-progress: false
+
+jobs:
+  schema-preflight:
+    name: Compare four remote schemas without writes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: hikari-principal-production-import
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: feat/admin-four-db-turso-import
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run offline importer safety tests and typecheck
+        run: |
+          npm run test:kitsu:offline
+          npm run typecheck:kitsu:offline
+
+      - name: Download prior staging artifact for schema diagnostics only
+        uses: actions/download-artifact@v4
+        with:
+          name: kitsu-offline-four-db-plan-52469475275
+          run-id: 52469475275
+          github-token: ${{ github.token }}
+          path: .
+
+      - name: Verify all four local SQLite files exist
+        run: |
+          test -s hikari-offline-staging/staging-catalog.sqlite
+          test -s hikari-offline-staging/staging-entities.sqlite
+          test -s hikari-offline-staging/staging-episodes.sqlite
+          test -s hikari-offline-staging/staging-public-read.sqlite
+
+      - name: Compare remote schemas (read-only; no DDL or data writes)
+        env:
+          TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRIMARY_DATABASE_URL }}
+          TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRIMARY_AUTH_TOKEN }}
+          TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+          TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+          TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+          TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+          TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+          TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+        run: |
+          mkdir -p artifacts/admin-four-db-schema-preflight
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-four-db-schema.ts 2>&1 | tee artifacts/admin-four-db-schema-preflight/report.txt
+
+      - name: Upload schema diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-admin-four-db-schema-preflight-${{ github.run_id }}
+          path: artifacts/admin-four-db-schema-preflight/
+          if-no-files-found: warn
+          retention-days: 30
