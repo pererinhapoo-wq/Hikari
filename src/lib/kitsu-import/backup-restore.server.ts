@@ -669,7 +669,7 @@ export async function createAndVerifyFourDbBackups(
   options: {
     outputDir: string;
     batchId?: string;
-    targetIdentities: Record<ManagedTursoDbName, {
+    targetIdentities?: Record<ManagedTursoDbName, {
       logicalDatabase: string;
       hostname: string;
       canonicalUrlSha256: string;
@@ -731,21 +731,22 @@ export async function createAndVerifyFourDbBackups(
         continue;
       }
 
-      const targetIdentity = options.targetIdentities[dbName];
-      if (
-        !targetIdentity ||
+      const targetIdentity = options.targetIdentities?.[dbName];
+      if (targetIdentity && (
         !targetIdentity.logicalDatabase ||
         !targetIdentity.hostname ||
         !/^[a-f0-9]{64}$/i.test(targetIdentity.canonicalUrlSha256)
-      ) {
-        throw new Error(`Identidade do destino ausente/inválida para ${dbName}; manifesto não pode ser emitido.`);
+      )) {
+        throw new Error(`Identidade do destino inválida para ${dbName}; manifesto não pode ser emitido.`);
       }
 
       entries.push({
         db: dbName,
-        targetDatabase: targetIdentity.logicalDatabase,
-        targetHostname: targetIdentity.hostname,
-        targetUrlSha256: targetIdentity.canonicalUrlSha256,
+        ...(targetIdentity ? {
+          targetDatabase: targetIdentity.logicalDatabase,
+          targetHostname: targetIdentity.hostname,
+          targetUrlSha256: targetIdentity.canonicalUrlSha256,
+        } : {}),
         createdAt,
         location: dumpFileName,
         checksum: actualDumpSha,
