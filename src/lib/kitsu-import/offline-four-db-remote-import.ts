@@ -109,6 +109,7 @@ export async function executeOfflineFourDbRemoteImport(
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
     const resetDone = new Set<FourDbLogicalName>(checkpoint.resetCompletedDbs ?? []);
+    report.resetDatabases = [...resetDone];
     if (!checkpoint.resetPhaseCompleted) {
       for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
         if (resetDone.has(db)) continue;
@@ -165,9 +166,10 @@ export async function executeOfflineFourDbRemoteImport(
         executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
       const rows = statements.length;
-      report.tables.push({ db, table, rows, batches: result.executedBatches });
+      const totalTableBatches = result.executedBatches + result.skippedBatches;
+      report.tables.push({ db, table, rows, batches: totalTableBatches });
       report.totalRows += rows;
-      report.totalBatches += result.executedBatches;
+      report.totalBatches += totalTableBatches;
     };
 
     // Catalog requires a single FTS5 suspension/rebuild envelope around all
