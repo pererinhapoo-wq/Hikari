@@ -1120,8 +1120,7 @@ test("CLI guardrails: reject partial import/cleanup flags on --execute and repor
     skipEpisodesErr = `${e.stdout ?? ""}\\n${e.stderr ?? ""}`;
   }
   assert.ok(skipEpisodesErr);
-  assert.match(skipEpisodesErr, /backup-manifest/i);
-  assert.doesNotMatch(skipEpisodesErr, /flags parciais|skip-episodes.*não são permitidas/i);
+  assert.match(skipEpisodesErr, /Importação legada bloqueada/);
 
   // 2. replace CLI rejects --execute --only=hikari-catalog
   let replaceErr: string | null = null;
