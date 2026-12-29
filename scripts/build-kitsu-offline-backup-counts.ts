@@ -153,6 +153,7 @@ export function verifyFourDbBackup(files: string[], now = Date.now()) {
     if (
       evidence.db !== physicalDb ||
       evidence.restoreValidationId !== `${batchId}-${physicalDb}` ||
+      entry.restoreValidationId !== evidence.restoreValidationId ||
       evidence.restoreVerifiedAt !== entry.restoreVerifiedAt ||
       evidence.dumpLocation !== dumpName ||
       String(evidence.dumpChecksum).toLowerCase() !== dumpSha.toLowerCase() ||
