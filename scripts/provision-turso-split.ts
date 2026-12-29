@@ -10,6 +10,7 @@ import {
   TURSO_CATALOG_SYNC_STATE_SQL as CATALOG_SYNC_STATE_SQL,
   TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL as MIGRATIONS_TABLE_SQL,
   TURSO_PUBLIC_READ_MIGRATIONS,
+  TURSO_TURSO_EPISODE_TABLES,
 } from "../src/lib/turso-four-db-migrations.server";
 
 type Target = {
@@ -88,7 +89,7 @@ function buildPlans(): Record<string, readonly Migration[]> {
     episodeSql.map(statementObjectName).filter((name): name is string => Boolean(name)),
   );
 
-  for (const table of EPISODE_TABLES) {
+  for (const table of TURSO_EPISODE_TABLES) {
     if (catalogObjects.has(table)) {
       throw new Error(`Tabela exclusiva de episódios apareceu no plano de catálogo: ${table}`);
     }
@@ -109,7 +110,7 @@ function buildPlans(): Record<string, readonly Migration[]> {
       throw new Error(`Tabela obrigatória ausente no plano de catálogo: ${table}`);
     }
   }
-  for (const table of EPISODE_TABLES) {
+  for (const table of TURSO_EPISODE_TABLES) {
     if (!episodeObjects.has(table)) {
       throw new Error(`Tabela obrigatória ausente no plano de episódios: ${table}`);
     }
