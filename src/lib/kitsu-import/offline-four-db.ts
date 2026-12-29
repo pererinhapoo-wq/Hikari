@@ -3029,6 +3029,10 @@ export interface ResilientBatchExecutorOptions {
     batch: InStatement[],
     pending: PendingBatchReconciliation,
   ) => Promise<BatchReconciliationResult>;
+  /**
+   * Must submit the batch atomically at the destination. If the server cannot
+   * guarantee all-or-nothing behavior, reconciliation must return "unknown".
+   */
   executeBatch: (batch: InStatement[], batchIndex: number) => Promise<void>;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
@@ -3149,7 +3153,7 @@ export async function runTableBatchesWithCheckpoint(
 
     const failed = [...cp.failedBatches].reverse().find((failure) =>
       failure.db === pending.db && failure.table === pending.table &&
-      failure.batchIndex === pending.batchIndex && failure.classification === "ambiguous" && !failure.resolution
+      failure.batchIndex === pending.batchIndex && !failure.resolution
     );
     if (failed) failed.resolution = reconciliation;
 
@@ -3164,9 +3168,8 @@ export async function runTableBatchesWithCheckpoint(
     saveCheckpointAtomic(options.checkpointPath, cp);
   }
 
-  if (cp.state === "paused_ambiguous" ||
-      cp.failedBatches.some((failure) => failure.classification === "ambiguous" && !failure.resolution)) {
-    throw new Error(`Checkpoint pausado por resultado ambíguo em ${tableKey}. Não retome automaticamente: reconcilie o lote remoto e registre a resolução antes de continuar.`);
+  if (cp.state === "paused_ambiguous" || cp.failedBatches.some((failure) => !failure.resolution)) {
+    throw new Error(`Checkpoint contém lote com resultado não reconciliado em ${tableKey}. Não retome automaticamente; valide o estado remoto antes de continuar.`);
   }
 
   cp.targetDb = options.db;
