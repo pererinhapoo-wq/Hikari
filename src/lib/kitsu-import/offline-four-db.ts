@@ -3499,6 +3499,10 @@ export function validateRealExecutionAuthorization(
         : rawUrl);
       const hostname = parsed.hostname.toLowerCase();
       targetHostnames[db] = hostname;
+      if (!hostname.endsWith(".turso.io")) {
+        targetHostnamesValid = false;
+        blockers.push(`Hostname fora do domínio Turso esperado para ${db} (${hostname}).`);
+      }
       if (parsed.protocol !== "https:") {
         targetHostnamesValid = false;
         blockers.push(`Protocolo inválido para ${db}; use endpoint libsql/https.`);
