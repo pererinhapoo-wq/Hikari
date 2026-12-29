@@ -18,13 +18,13 @@ export interface OfflineFourDbSchemaPlan {
   publicReadBootstrap: readonly string[];
 }
 
-const MIGRATIONS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS "_turso_migrations" (
+export const TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS "_turso_migrations" (
   "version" INTEGER NOT NULL PRIMARY KEY,
   "name" TEXT NOT NULL,
   "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 )`;
 
-const CATALOG_SYNC_STATE_SQL = `CREATE TABLE IF NOT EXISTS "turso_sync_state" (
+export const TURSO_CATALOG_SYNC_STATE_SQL = `CREATE TABLE IF NOT EXISTS "turso_sync_state" (
   "entity" TEXT NOT NULL PRIMARY KEY,
   "cursor_ts" TEXT,
   "cursor_id" TEXT,
@@ -159,9 +159,9 @@ export function createOfflineFourDbSchemaPlan(): OfflineFourDbSchemaPlan {
     entities: TURSO_ENTITIES_MIGRATIONS.map((migration) => ({ ...migration, statements: [...migration.statements] })),
     episodes,
     publicRead: TURSO_PUBLIC_READ_MIGRATIONS.map((migration) => ({ ...migration, statements: [...migration.statements] })),
-    catalogBootstrap: [MIGRATIONS_TABLE_SQL, CATALOG_SYNC_STATE_SQL],
-    entitiesBootstrap: [MIGRATIONS_TABLE_SQL],
-    episodesBootstrap: [MIGRATIONS_TABLE_SQL],
-    publicReadBootstrap: [MIGRATIONS_TABLE_SQL],
+    catalogBootstrap: [TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL, TURSO_CATALOG_SYNC_STATE_SQL],
+    entitiesBootstrap: [TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL],
+    episodesBootstrap: [TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL],
+    publicReadBootstrap: [TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL],
   };
 }
