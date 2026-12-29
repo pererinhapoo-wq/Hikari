@@ -537,7 +537,21 @@ export interface OfflineImportCheckpoint {
     error: string;
     classification: ErrorClassification;
     timestamp: string;
+    resolution?: "committed" | "not_committed";
   }>;
+  /**
+   * Write-ahead marker persisted BEFORE sending a remote batch.
+   * On restart, the executor must reconcile this exact batch before replaying it.
+   */
+  pendingBatch?: {
+    db: FourDbLogicalName;
+    table: string;
+    batchIndex: number;
+    batchId: string;
+    batchPlanSha256: string;
+    rowCount: number;
+    preparedAt: string;
+  } | null;
   state: "initialized" | "running" | "paused_error" | "paused_ambiguous" | "circuit_open" | "completed";
   totalBatchesExecuted: number;
   totalRowsWritten: number;
@@ -2710,6 +2724,7 @@ export function createCheckpoint(sourceFingerprintSha256: string, runId: string 
     confirmedRowsByTable: {},
     completedTables: [],
     failedBatches: [],
+    pendingBatch: null,
     state: "initialized",
     totalBatchesExecuted: 0,
     totalRowsWritten: 0,
@@ -2873,6 +2888,18 @@ export function loadAndValidateCheckpoint(
       `Checkpoint incompatível: hashes de origem mudaram (checkpoint=${parsed.sourceFingerprintSha256}, atual=${expectedSourceFingerprintSha256}).`,
     );
   }
+  if (parsed.pendingBatch != null) {
+    const pending = parsed.pendingBatch;
+    if (!FOUR_DB_TARGET_NAMES.includes(pending.db) ||
+        !isNonEmptyString(pending.table) ||
+        !Number.isSafeInteger(pending.batchIndex) || pending.batchIndex < 0 ||
+        !/^[a-f0-9]{64}$/i.test(pending.batchId) ||
+        !/^[a-f0-9]{64}$/i.test(pending.batchPlanSha256) ||
+        !Number.isSafeInteger(pending.rowCount) || pending.rowCount < 1 ||
+        !isNonEmptyString(pending.preparedAt)) {
+      throw new Error("Checkpoint inválido: marcador de lote pendente está malformado.");
+    }
+  }
   return parsed;
 }
 
@@ -2972,6 +2999,18 @@ export function splitStatementsIntoConservativeBatches(
   return batches;
 }
 
+export type BatchReconciliationResult = "committed" | "not_committed" | "unknown";
+
+export interface PendingBatchReconciliation {
+  db: FourDbLogicalName;
+  table: string;
+  batchIndex: number;
+  batchId: string;
+  batchPlanSha256: string;
+  rowCount: number;
+  preparedAt: string;
+}
+
 export interface ResilientBatchExecutorOptions {
   db: FourDbLogicalName;
   table: string;
@@ -2980,6 +3019,16 @@ export interface ResilientBatchExecutorOptions {
   budgetLimits?: OfflineBudgetLimits;
   checkpoint: OfflineImportCheckpoint;
   checkpointPath: string;
+  /**
+   * Must verify the complete batch against the remote destination.
+   * "committed" means every statement's intended effect is present;
+   * "not_committed" means none of the batch was applied;
+   * "unknown" must fail closed. Never infer from a partial row count.
+   */
+  reconcileBatch: (
+    batch: InStatement[],
+    pending: PendingBatchReconciliation,
+  ) => Promise<BatchReconciliationResult>;
   executeBatch: (batch: InStatement[], batchIndex: number) => Promise<void>;
   baseBackoffMs?: number;
   maxBackoffMs?: number;
@@ -2987,6 +3036,32 @@ export interface ResilientBatchExecutorOptions {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   now?: () => Date;
+}
+
+function createDeterministicBatchId(
+  batchPlanSha256: string,
+  batchIndex: number,
+  batch: InStatement[],
+): string {
+  const hash = createHash("sha256");
+  hash.update(stableJson({ batchPlanSha256, batchIndex, batch }));
+  return hash.digest("hex");
+}
+
+function confirmBatchInCheckpoint(
+  checkpoint: OfflineImportCheckpoint,
+  tableKey: string,
+  batchIndex: number,
+  batch: InStatement[],
+  now: () => Date,
+): void {
+  checkpoint.lastConfirmedBatch = batchIndex;
+  checkpoint.totalBatchesExecuted += 1;
+  checkpoint.totalRowsWritten += batch.length;
+  checkpoint.confirmedRowsByTable[tableKey] = (checkpoint.confirmedRowsByTable[tableKey] ?? 0) + batch.length;
+  checkpoint.pendingBatch = null;
+  checkpoint.consecutiveFailures = 0;
+  checkpoint.updatedAt = now().toISOString();
 }
 
 export async function runTableBatchesWithCheckpoint(
@@ -3009,9 +3084,6 @@ export async function runTableBatchesWithCheckpoint(
 
   const cp = options.checkpoint;
   const tableKey = `${options.db}:${options.table}`;
-  if (cp.state === "paused_ambiguous" || cp.failedBatches.some((failure) => failure.classification === "ambiguous")) {
-    throw new Error(`Checkpoint pausado por resultado ambíguo em ${tableKey}. Não retome automaticamente: reconcilie o lote remoto e registre a resolução antes de continuar.`);
-  }
   const batches = splitStatementsIntoConservativeBatches(options.statements, batchConfig);
   const batchPlanHash = createHash("sha256");
   batchPlanHash.update(stableJson({
@@ -3039,7 +3111,62 @@ export async function runTableBatchesWithCheckpoint(
   if (resumingCurrentTable && cp.batchPlanSha256 !== batchPlanSha256) {
     throw new Error(`Checkpoint incompatível: configuração ou conteúdo dos lotes mudou para ${tableKey}; não é seguro retomar.`);
   }
-  const resumeFromBatch = resumingCurrentTable ? cp.lastConfirmedBatch + 1 : 0;
+  let resumeFromBatch = resumingCurrentTable ? cp.lastConfirmedBatch + 1 : 0;
+
+  // Reconcile a write-ahead marker before considering any replay. This covers
+  // process death after the server committed but before the local checkpoint advanced.
+  const pending = cp.pendingBatch ?? null;
+  if (pending) {
+    if (pending.db !== options.db || pending.table !== options.table ||
+        pending.batchPlanSha256 !== batchPlanSha256 ||
+        pending.batchIndex !== resumeFromBatch ||
+        !batches[pending.batchIndex]) {
+      throw new Error(`Checkpoint incompatível: lote pendente não corresponde ao próximo lote de ${tableKey}; reconciliação interrompida.`);
+    }
+    const pendingBatch = batches[pending.batchIndex]!;
+    const expectedBatchId = createDeterministicBatchId(batchPlanSha256, pending.batchIndex, pendingBatch);
+    if (pending.batchId !== expectedBatchId || pending.rowCount !== pendingBatch.length) {
+      throw new Error(`Checkpoint incompatível: fingerprint do lote pendente mudou em ${tableKey}.`);
+    }
+
+    let reconciliation: BatchReconciliationResult = "unknown";
+    try {
+      reconciliation = await options.reconcileBatch(pendingBatch, pending);
+    } catch {
+      reconciliation = "unknown";
+    }
+
+    if (reconciliation !== "committed" && reconciliation !== "not_committed") {
+      reconciliation = "unknown";
+    }
+    if (reconciliation === "unknown") {
+      cp.state = "paused_ambiguous";
+      cp.updatedAt = now().toISOString();
+      saveCheckpointAtomic(options.checkpointPath, cp);
+      throw new Error(`Reconciliação inconclusiva para ${pending.batchId} em ${tableKey}; execução pausada sem repetir o lote.`);
+    }
+
+    const failed = [...cp.failedBatches].reverse().find((failure) =>
+      failure.db === pending.db && failure.table === pending.table &&
+      failure.batchIndex === pending.batchIndex && failure.classification === "ambiguous" && !failure.resolution
+    );
+    if (failed) failed.resolution = reconciliation;
+
+    if (reconciliation === "committed") {
+      confirmBatchInCheckpoint(cp, tableKey, pending.batchIndex, pendingBatch, now);
+      resumeFromBatch = pending.batchIndex + 1;
+    } else {
+      cp.pendingBatch = null;
+      cp.state = "running";
+      cp.updatedAt = now().toISOString();
+    }
+    saveCheckpointAtomic(options.checkpointPath, cp);
+  }
+
+  if (cp.state === "paused_ambiguous" ||
+      cp.failedBatches.some((failure) => failure.classification === "ambiguous" && !failure.resolution)) {
+    throw new Error(`Checkpoint pausado por resultado ambíguo em ${tableKey}. Não retome automaticamente: reconcilie o lote remoto e registre a resolução antes de continuar.`);
+  }
 
   cp.targetDb = options.db;
   cp.currentTable = options.table;
@@ -3073,13 +3200,26 @@ export async function runTableBatchesWithCheckpoint(
       throw new CircuitBreakerOpenError(`Budget exceeded: maxRowsWritten (${budgetLimits.maxRowsWritten}) atingido.`);
     }
 
+    const pendingMarker: PendingBatchReconciliation = {
+      db: options.db,
+      table: options.table,
+      batchIndex: i,
+      batchId: createDeterministicBatchId(batchPlanSha256, i, batch),
+      batchPlanSha256,
+      rowCount: batch.length,
+      preparedAt: now().toISOString(),
+    };
+    cp.pendingBatch = pendingMarker;
+    cp.updatedAt = now().toISOString();
+    saveCheckpointAtomic(options.checkpointPath, cp);
+
     let attempt = 0;
     let succeeded = false;
     while (!succeeded) {
       try {
         await options.executeBatch(batch, i);
         succeeded = true;
-        cp.consecutiveFailures = 0;
+        confirmBatchInCheckpoint(cp, tableKey, i, batch, now);
       } catch (err) {
         const classification = classifyExecutionError(err);
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -3100,6 +3240,8 @@ export async function runTableBatchesWithCheckpoint(
               ? "circuit_open"
               : "paused_error";
           cp.updatedAt = now().toISOString();
+          // Keep pendingBatch: even permanent/unknown failures must be reconciled
+          // before a later process is allowed to replay this batch.
           saveCheckpointAtomic(options.checkpointPath, cp);
 
           if (cp.consecutiveFailures >= maxConsecutiveFailures) {
@@ -3121,13 +3263,7 @@ export async function runTableBatchesWithCheckpoint(
       }
     }
 
-    cp.lastConfirmedBatch = i;
-    cp.totalBatchesExecuted += 1;
-    cp.totalRowsWritten += batch.length;
-    cp.confirmedRowsByTable[tableKey] = (cp.confirmedRowsByTable[tableKey] ?? 0) + batch.length;
-    cp.updatedAt = now().toISOString();
     saveCheckpointAtomic(options.checkpointPath, cp);
-
     executedBatches += 1;
     rowsWritten += batch.length;
   }
@@ -3139,6 +3275,7 @@ export async function runTableBatchesWithCheckpoint(
   cp.lastConfirmedBatch = -1;
   cp.currentTable = null;
   cp.batchPlanSha256 = null;
+  cp.state = "running";
   cp.updatedAt = now().toISOString();
   saveCheckpointAtomic(options.checkpointPath, cp);
 
