@@ -249,8 +249,11 @@ async function verifyRemoteReplacementSchemas(
       ...FK_SAFE_DELETE_ORDER[db],
       ...FK_SAFE_INSERT_ORDER[db],
       "_turso_migrations",
-      "turso_sync_state",
     ]);
+    // turso_sync_state exists only in Catalog Principal and Episodes; it is preserved there.
+    if (db === "hikari-catalog-principal" || db === "hikari-episodes") {
+      requiredTables.add("turso_sync_state");
+    }
     const [sourceObjectsResult, remoteObjectsResult] = await Promise.all([
       sources[db].execute(
         "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
