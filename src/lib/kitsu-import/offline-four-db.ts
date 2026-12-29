@@ -15,6 +15,7 @@ import {
   type TursoSearchTriggerName,
 } from "../turso-catalog-config";
 import { TURSO_ENTITIES_MIGRATIONS } from "../turso-entities-schema.server";
+import { assertTursoUrlMatchesDatabase, normalizeTursoTargetUrl } from "./turso-target-identity";
 import type {
   CatalogAnimeAliasRecord,
   CatalogAnimeIdAliasRecord,
@@ -3421,29 +3422,59 @@ export function validateRealExecutionAuthorization(
     }
   }
 
-  // Ensure hikari-catalog points strictly to hikari-catalog-principal, zero legacy fallback, zero duplicates
+  // Require all four explicit destinations, validate each logical identity,
+  // and compare canonical endpoints (libsql:// and https:// are aliases).
   const legacyUrl = request.env?.TURSO_CATALOG_DATABASE_URL?.trim();
-  const primaryUrl = (
-    request.targetUrls?.["hikari-catalog-principal"] ??
-    request.env?.TURSO_CATALOG_PRIMARY_DATABASE_URL ??
-    ""
-  ).trim();
-  if (legacyUrl && primaryUrl && legacyUrl === primaryUrl) {
-    blockers.push("URL de hikari-catalog-principal coincide com o banco legado TURSO_CATALOG_DATABASE_URL.");
-  }
   const targetUrlEnvNames: Record<FourDbLogicalName, string> = {
     "hikari-catalog-principal": "TURSO_CATALOG_PRIMARY_DATABASE_URL",
     "hikari-entities": "TURSO_ENTITIES_DATABASE_URL",
     "hikari-episodes": "TURSO_EPISODES_DATABASE_URL",
     "hikari-public-read": "TURSO_PUBLIC_READ_DATABASE_URL",
   };
-  const configuredUrls = FOUR_DB_TARGET_NAMES.map((db) =>
-    (request.targetUrls?.[db] ?? request.env?.[targetUrlEnvNames[db]] ?? "").trim(),
-  ).filter(Boolean);
-  if (configuredUrls.length !== new Set(configuredUrls).size) {
-    blockers.push("URLs duplicadas detectadas entre os 4 bancos de destino.");
+  const configuredUrls = new Map<FourDbLogicalName, string>();
+  const normalizedUrls: string[] = [];
+
+  for (const db of FOUR_DB_TARGET_NAMES) {
+    const rawUrl = (
+      request.targetUrls?.[db] ?? request.env?.[targetUrlEnvNames[db]] ?? ""
+    ).trim();
+    if (!rawUrl) {
+      blockers.push(\`URL de destino ausente para \${db}.\`);
+      continue;
+    }
+    try {
+      assertTursoUrlMatchesDatabase(rawUrl, db);
+      configuredUrls.set(db, rawUrl);
+      normalizedUrls.push(normalizeTursoTargetUrl(rawUrl));
+    } catch (error) {
+      blockers.push(
+        error instanceof Error
+          ? error.message
+          : \`URL de destino inválida para \${db}.\`,
+      );
+    }
   }
-  if (configuredUrls.length === 4 && (!legacyUrl || legacyUrl !== primaryUrl)) {
+
+  if (normalizedUrls.length !== new Set(normalizedUrls).size) {
+    blockers.push("URLs duplicadas detectadas entre os 4 bancos de destino após normalização.");
+  }
+
+  const primaryUrl = configuredUrls.get("hikari-catalog-principal");
+  if (legacyUrl && primaryUrl) {
+    try {
+      if (normalizeTursoTargetUrl(legacyUrl) === normalizeTursoTargetUrl(primaryUrl)) {
+        blockers.push("URL de hikari-catalog-principal coincide com o banco legado TURSO_CATALOG_DATABASE_URL.");
+      }
+    } catch {
+      blockers.push("URL do banco legado TURSO_CATALOG_DATABASE_URL é inválida.");
+    }
+  }
+
+  if (
+    configuredUrls.size === FOUR_DB_TARGET_NAMES.length &&
+    normalizedUrls.length === FOUR_DB_TARGET_NAMES.length &&
+    (!legacyUrl || !primaryUrl || normalizeTursoTargetUrl(legacyUrl) !== normalizeTursoTargetUrl(primaryUrl))
+  ) {
     passedChecks.push("fourDistinctTargetUrls");
   }
 
