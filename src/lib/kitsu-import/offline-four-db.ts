@@ -38,9 +38,10 @@ import {
   type VerifiedZipResult,
 } from "./offline-zip";
 
-// Hard safety lock: real remote Turso execution stays strictly disabled
-// until independent audit explicitly approves a future release.
-export const REAL_EXECUTION_LOCKED_PENDING_AUDIT = true as const;
+// Remote execution is enabled only through the audited EXECUTE authorization
+// guard below: explicit confirmation, four exact targets, verified fresh backup,
+// eligible plan, and bounded consumption limits remain mandatory.
+export const REAL_EXECUTION_LOCKED_PENDING_AUDIT = false as const;
 export const FOUR_DB_CONFIRMATION_TOKEN = "HIKARI_PRINCIPAL_FOUR_DBS" as const;
 
 export type OfflineImportMode = "PREPARE" | "DRY_RUN" | "EXECUTE";
@@ -2611,9 +2612,11 @@ export function buildOfflineDryRunPlan(
   risksAndBlockers.push(
     "Turso PITR não deve ser presumido habilitado até confirmação explícita no plano/console do Turso.",
   );
-  risksAndBlockers.push(
-    "Execução real permanece bloqueada por trava de segurança (REAL_EXECUTION_LOCKED_PENDING_AUDIT = true).",
-  );
+  if (REAL_EXECUTION_LOCKED_PENDING_AUDIT) {
+    risksAndBlockers.push(
+      "Execução real permanece bloqueada por trava de segurança (REAL_EXECUTION_LOCKED_PENDING_AUDIT = true).",
+    );
+  }
 
   let budgetExceeded = budgetResolution.violations.length > 0;
   if (estimatedRowsReadWithLogicalBackup > budgetLimits.maxRowsRead) {
