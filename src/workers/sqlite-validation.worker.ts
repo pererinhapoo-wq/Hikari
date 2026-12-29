@@ -7,6 +7,7 @@ import {
   TABLE_PRIMARY_KEYS,
   UPLOAD_BATCH_CONFIG,
   encodeSqlValue,
+  isAcceptedFileNameForDb,
   isValidSqliteIdentifier,
   utf8ByteLength,
   type EncodedSqlValue,
@@ -160,9 +161,9 @@ async function handleValidateAndLoad(
   const slot = FOUR_DB_SLOT_BY_NAME[msg.db];
   const warnings: string[] = [];
 
-  if (msg.fileName.toLowerCase() !== slot.expectedFileName) {
+  if (!isAcceptedFileNameForDb(msg.db, msg.fileName)) {
     throw new Error(
-      `Arquivo incorreto para ${msg.db}: enviado "${msg.fileName}", esperado "${slot.expectedFileName}".`,
+      `Arquivo incorreto para ${msg.db}: enviado "${msg.fileName}", esperado ${slot.acceptedFileNames.map((n) => `"${n}"`).join(" ou ")}.`,
     );
   }
 

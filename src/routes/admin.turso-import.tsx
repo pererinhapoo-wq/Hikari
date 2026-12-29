@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Database,
+  FileArchive,
   FileCheck2,
   Loader2,
   PauseCircle,
@@ -44,6 +45,11 @@ import {
   type BatchReaderAdapter,
   type UploadPhaseProgress,
 } from "@/lib/turso-four-db-upload-client";
+import {
+  extractAndVerifyArtifactZip,
+  verifySnapshotCountsAgainstManifest,
+  type ArtifactZipInspectionResult,
+} from "@/lib/turso-artifact-zip-client";
 import type {
   WorkerInboundMessage,
   WorkerOutboundMessage,
@@ -52,6 +58,12 @@ import type {
 export const Route = createFileRoute("/admin/turso-import")({
   component: AdminTursoImportPage,
 });
+
+type WorkerRequestPayload = WorkerInboundMessage extends infer M
+  ? M extends WorkerInboundMessage
+    ? Omit<M, "requestId">
+    : never
+  : never;
 
 interface SlotFileState {
   status: "empty" | "validating" | "valid" | "invalid";
@@ -115,6 +127,19 @@ function AdminTursoImportPage() {
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
   const [eventLog, setEventLog] = useState<string[]>([]);
 
+  const [artifactZipBusy, setArtifactZipBusy] = useState(false);
+  const [artifactStatusMessage, setArtifactStatusMessage] = useState<string | null>(null);
+  const [artifactInspection, setArtifactInspection] = useState<ArtifactZipInspectionResult | null>(null);
+  const [artifactDbProgress, setArtifactDbProgress] = useState<
+    Record<FourDbLogicalName, { label: string; percent: number } | null>
+  >({
+    "hikari-catalog-principal": null,
+    "hikari-entities": null,
+    "hikari-episodes": null,
+    "hikari-public-read": null,
+  });
+  const [artifactCountErrors, setArtifactCountErrors] = useState<string[]>([]);
+
   const workerRef = useRef<Worker | null>(null);
   const pendingWorkerCalls = useRef<
     Map<
@@ -167,7 +192,7 @@ function AdminTursoImportPage() {
 
   const sendWorkerRequest = useCallback(
     (
-      message: Omit<WorkerInboundMessage, "requestId">,
+      message: WorkerRequestPayload,
       transfer?: Transferable[],
     ): Promise<WorkerOutboundMessage> => {
       const worker = ensureWorker();
@@ -250,10 +275,13 @@ function AdminTursoImportPage() {
 
   const handleFileSelected = useCallback(
     async (db: FourDbLogicalName, file: File | null) => {
-      if (!file || isUploading) return;
+      if (!file || isUploading || artifactZipBusy) return;
       setSchemaCheck(null);
       setStagingVerifyResult(null);
       setVerifyResult(null);
+      setArtifactInspection(null);
+      setArtifactCountErrors([]);
+      setArtifactStatusMessage(null);
 
       setSlots((prev) => ({
         ...prev,
@@ -315,7 +343,192 @@ function AdminTursoImportPage() {
         appendLog(`Falha ao validar "${file.name}": ${msg}`);
       }
     },
-    [isUploading, sendWorkerRequest, appendLog],
+    [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
+  );
+
+  const handleArtifactZipSelected = useCallback(
+    async (file: File | null) => {
+      if (!file || isUploading || artifactZipBusy) return;
+      setSchemaCheck(null);
+      setStagingVerifyResult(null);
+      setVerifyResult(null);
+      setArtifactInspection(null);
+      setArtifactCountErrors([]);
+      setArtifactZipBusy(true);
+      setArtifactStatusMessage(`Abrindo artefato "${file.name}" (${formatBytes(file.size)})...`);
+      setArtifactDbProgress({
+        "hikari-catalog-principal": null,
+        "hikari-entities": null,
+        "hikari-episodes": null,
+        "hikari-public-read": null,
+      });
+      setSlots({
+        "hikari-catalog-principal": { ...INITIAL_SLOT_STATE },
+        "hikari-entities": { ...INITIAL_SLOT_STATE },
+        "hikari-episodes": { ...INITIAL_SLOT_STATE },
+        "hikari-public-read": { ...INITIAL_SLOT_STATE },
+      });
+      appendLog(`Iniciando leitura e extração do artefato ZIP "${file.name}" (${formatBytes(file.size)})...`);
+
+      const validatedSnapshots: Partial<Record<FourDbLogicalName, LocalDbSnapshot>> = {};
+      const workerErrors = new Map<FourDbLogicalName, string>();
+
+      try {
+        const result = await extractAndVerifyArtifactZip(file, {
+          keepBuffers: false,
+          onProgress: (p) => {
+            setArtifactStatusMessage(p.message);
+            if (p.db) {
+              const label =
+                p.phase === "extracting"
+                  ? "Extraindo"
+                  : p.phase === "hashing"
+                    ? "Conferindo SHA-256"
+                    : "Validando";
+              setArtifactDbProgress((prev) => ({
+                ...prev,
+                [p.db!]: { label, percent: p.percent ?? 0 },
+              }));
+            }
+          },
+          onDatabaseExtracted: async (extracted) => {
+            const { db, fileName, fileSizeBytes, buffer } = extracted;
+            setArtifactDbProgress((prev) => ({
+              ...prev,
+              [db]: { label: "Validando SQLite", percent: 100 },
+            }));
+            setSlots((prev) => ({
+              ...prev,
+              [db]: {
+                status: "validating",
+                fileName,
+                fileSizeBytes,
+                snapshot: null,
+                warnings: [],
+                error: null,
+              },
+            }));
+            appendLog(`Validando "${fileName}" (${formatBytes(fileSizeBytes)}) extraído para ${db}...`);
+
+            try {
+              const response = await sendWorkerRequest(
+                {
+                  type: "VALIDATE_AND_LOAD",
+                  db,
+                  fileName,
+                  fileSizeBytes,
+                  buffer,
+                },
+                [buffer],
+              );
+
+              if (response.type !== "VALIDATED") {
+                throw new Error("Resposta inesperada do worker de validação.");
+              }
+
+              validatedSnapshots[db] = response.snapshot;
+              setSlots((prev) => ({
+                ...prev,
+                [db]: {
+                  status: "valid",
+                  fileName,
+                  fileSizeBytes,
+                  snapshot: response.snapshot,
+                  warnings: response.warnings,
+                  error: null,
+                },
+              }));
+              setArtifactDbProgress((prev) => ({
+                ...prev,
+                [db]: { label: "Validado", percent: 100 },
+              }));
+              appendLog(
+                `"${fileName}" validado (${formatCount(totalRowsInSnapshot(response.snapshot))} linhas).`,
+              );
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : "Arquivo SQLite inválido.";
+              workerErrors.set(db, msg);
+              setSlots((prev) => ({
+                ...prev,
+                [db]: {
+                  status: "invalid",
+                  fileName,
+                  fileSizeBytes,
+                  snapshot: null,
+                  warnings: [],
+                  error: msg,
+                },
+              }));
+              setArtifactDbProgress((prev) => ({
+                ...prev,
+                [db]: { label: "Falha", percent: 100 },
+              }));
+              appendLog(`Falha ao validar "${fileName}": ${msg}`);
+            }
+          },
+        });
+
+        // Cross-check worker row counts against staging-manifest.json counts
+        const countMismatches: string[] = [];
+        for (const db of FOUR_DB_TARGET_NAMES) {
+          const snap = validatedSnapshots[db];
+          if (!snap) continue;
+          const dbMismatches = verifySnapshotCountsAgainstManifest(db, snap, result.manifest);
+          if (dbMismatches.length > 0) {
+            countMismatches.push(...dbMismatches);
+            setSlots((prev) => ({
+              ...prev,
+              [db]: {
+                ...prev[db],
+                status: "invalid",
+                error: dbMismatches.join(" "),
+              },
+            }));
+          }
+        }
+
+        // Surface missing SQLite errors inside the matching slot cards
+        for (const db of FOUR_DB_TARGET_NAMES) {
+          if (!validatedSnapshots[db] && !workerErrors.has(db) && !result.databases[db]) {
+            const dbErr = result.errors.find((e) => e.includes(db));
+            if (dbErr) {
+              setSlots((prev) => ({
+                ...prev,
+                [db]: {
+                  ...prev[db],
+                  status: "invalid",
+                  error: dbErr,
+                },
+              }));
+            }
+          }
+        }
+
+        setArtifactCountErrors(countMismatches);
+        setArtifactInspection(result);
+
+        if (result.ok && countMismatches.length === 0 && workerErrors.size === 0) {
+          const statusMsg = result.manifest.verified
+            ? "Artefato ZIP extraído, manifesto verificado e os 4 SQLite validados."
+            : "Artefato ZIP extraído e os 4 SQLite validados.";
+          setArtifactStatusMessage(statusMsg);
+          appendLog(statusMsg);
+        } else {
+          const totalIssues = result.errors.length + countMismatches.length + workerErrors.size;
+          const msg = `Artefato ZIP carregado com ${totalIssues} impedimento(s) — envio bloqueado até corrigir.`;
+          setArtifactStatusMessage(msg);
+          appendLog(msg);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Falha ao ler o arquivo ZIP do artefato.";
+        setArtifactStatusMessage(msg);
+        setArtifactCountErrors([msg]);
+        appendLog(`Erro ao processar artefato ZIP: ${msg}`);
+      } finally {
+        setArtifactZipBusy(false);
+      }
+    },
+    [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
   );
 
   const buildSnapshotsRecord = useCallback((): Record<FourDbLogicalName, LocalDbSnapshot> | null => {
@@ -481,19 +694,27 @@ function AdminTursoImportPage() {
     appendLog("Checkpoint local descartado e staging temporário limpo.");
   }, [savedCheckpoint, isUploading, maintenanceBusy, appendLog]);
 
+  const artifactIntegrityBlocked = Boolean(
+    (artifactInspection && !artifactInspection.ok) || artifactCountErrors.length > 0,
+  );
+
   const canStartFresh =
     Boolean(preflight?.ok) &&
     allFilesValid &&
+    !artifactIntegrityBlocked &&
     Boolean(schemaCheck?.ok) &&
     confirmChecked &&
     confirmText.trim() === FOUR_DB_CONFIRMATION_TOKEN &&
-    !isUploading;
+    !isUploading &&
+    !artifactZipBusy;
 
   const canResumeNow =
     Boolean(matchingCheckpoint) &&
     Boolean(preflight?.ok) &&
     allFilesValid &&
-    !isUploading;
+    !artifactIntegrityBlocked &&
+    !isUploading &&
+    !artifactZipBusy;
 
   const overallPercent =
     progress && progress.totalRowsAllDbs > 0
@@ -631,7 +852,10 @@ function AdminTursoImportPage() {
                             {slot.db}
                           </div>
                           <div className="text-xs text-white/55">
-                            Recebe <span className="text-white/80 font-mono">{slot.expectedFileName}</span>
+                            Recebe{" "}
+                            <span className="text-white/80 font-mono">
+                              {slot.acceptedFileNames.join(" / ")}
+                            </span>
                           </div>
                         </div>
                         {ok ? (
@@ -690,18 +914,226 @@ function AdminTursoImportPage() {
           )}
         </section>
 
-        {/* Step 2: Select & Validate the 4 SQLite Files */}
+        {/* Step 2: Artifact ZIP or Individual SQLite Files */}
         <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-lg font-semibold flex items-center gap-2">
               <span className="inline-flex size-6 items-center justify-center rounded-lg bg-white/10 text-xs font-bold">
                 2
               </span>
-              Selecionar e validar os quatro arquivos SQLite
+              Carregar artefato ZIP completo ou arquivos SQLite individuais
             </h2>
             <span className="text-xs text-white/55">
-              Mapeamento fixo obrigatório • Validação local no navegador
+              Mapeamento fixo automático • Validação local no navegador
             </span>
+          </div>
+
+          {/* Complete GitHub Actions Artifact ZIP Card */}
+          <div
+            className={`rounded-xl border bg-gradient-to-br from-[#141021] to-[#0d0b14] p-5 space-y-4 ${
+              artifactIntegrityBlocked
+                ? "border-rose-500/40"
+                : artifactInspection?.manifest.verified
+                  ? "border-emerald-500/35"
+                  : "border-[#a855f7]/30"
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <FileArchive className="size-4 text-[#c084fc] shrink-0" />
+                  <span>Artefato ZIP completo do GitHub Actions</span>
+                </div>
+                <p className="text-xs text-white/60 leading-relaxed max-w-2xl">
+                  Envie diretamente o ZIP <code className="text-white/85">kitsu-offline-four-db-plan-*.zip</code>.
+                  O navegador extrai <code className="text-white/80">staging-catalog.sqlite</code>,{" "}
+                  <code className="text-white/80">staging-entities.sqlite</code>,{" "}
+                  <code className="text-white/80">staging-episodes.sqlite</code> e{" "}
+                  <code className="text-white/80">staging-public-read.sqlite</code>, confere{" "}
+                  <code className="text-white/80">staging-manifest.json</code> (SHA-256, tamanhos,
+                  contagens e checkpoint) e executa a mesma validação local no worker{" "}
+                  <code className="text-white/80">sql.js</code>, sem exigir renomear arquivos.
+                </p>
+              </div>
+              {artifactZipBusy && (
+                <Loader2 className="size-5 animate-spin text-[#c084fc] shrink-0" />
+              )}
+              {!artifactZipBusy && artifactInspection?.manifest.verified && !artifactIntegrityBlocked && (
+                <CheckCircle2 className="size-5 text-emerald-400 shrink-0" />
+              )}
+              {!artifactZipBusy && artifactIntegrityBlocked && (
+                <XCircle className="size-5 text-rose-400 shrink-0" />
+              )}
+            </div>
+
+            <label className="block">
+              <span className="sr-only">Selecionar artefato ZIP completo</span>
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                disabled={isUploading || artifactZipBusy}
+                onChange={(e) => {
+                  const file = e.target.files?.[0] ?? null;
+                  void handleArtifactZipSelected(file);
+                  e.target.value = "";
+                }}
+                className="block w-full text-xs text-white/75 file:mr-3 file:rounded-lg file:border-0 file:bg-[#7c3aed] file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-[#6d28d9] file:cursor-pointer disabled:opacity-50"
+              />
+            </label>
+
+            {artifactStatusMessage && (
+              <div className="text-xs text-white/75 flex items-center gap-2">
+                {artifactZipBusy && <Loader2 className="size-3.5 animate-spin text-[#c084fc]" />}
+                <span>{artifactStatusMessage}</span>
+              </div>
+            )}
+
+            {(artifactZipBusy || artifactInspection) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px]">
+                {FOUR_DB_SLOTS.map((slot) => {
+                  const dp = artifactDbProgress[slot.db];
+                  const dbCheck = artifactInspection?.manifest.databaseChecks.find(
+                    (c) => c.db === slot.db,
+                  );
+                  const pct = dp?.percent ?? (dbCheck?.ok ? 100 : 0);
+                  const ok = dbCheck ? dbCheck.ok : slots[slot.db].status === "valid";
+                  const failed =
+                    (dbCheck && !dbCheck.ok) || slots[slot.db].status === "invalid";
+                  return (
+                    <div
+                      key={slot.db}
+                      className="rounded-lg bg-black/30 border border-white/10 p-2.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 font-mono">
+                        <span className="text-white/85 truncate">{slot.db}</span>
+                        <span
+                          className={
+                            failed
+                              ? "text-rose-400"
+                              : ok
+                                ? "text-emerald-400"
+                                : "text-[#c084fc]"
+                          }
+                        >
+                          {dp?.label ?? (ok ? "OK" : failed ? "Erro" : "Aguardando")}
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-200 ${
+                            failed
+                              ? "bg-rose-500"
+                              : ok
+                                ? "bg-emerald-500"
+                                : "bg-[#c084fc]"
+                          }`}
+                          style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {artifactInspection && (
+              <div className="rounded-lg border border-white/10 bg-black/25 p-3.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-white">
+                    {artifactInspection.artifactFileName} ({formatBytes(artifactInspection.artifactSizeBytes)})
+                  </span>
+                  <span
+                    className={`font-medium ${
+                      artifactInspection.manifest.verified && !artifactIntegrityBlocked
+                        ? "text-emerald-400"
+                        : artifactInspection.manifest.found
+                          ? "text-rose-400"
+                          : "text-amber-300"
+                    }`}
+                  >
+                    {artifactInspection.manifest.verified && !artifactIntegrityBlocked
+                      ? "Manifesto verificado"
+                      : artifactInspection.manifest.found
+                        ? "Manifesto com divergência"
+                        : "Manifesto ausente no ZIP"}
+                  </span>
+                </div>
+
+                {artifactInspection.manifest.sourceFingerprintSha256 && (
+                  <div className="font-mono text-[11px] text-white/55 truncate">
+                    Fingerprint: {artifactInspection.manifest.sourceFingerprintSha256}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-white/65">
+                  {artifactInspection.manifest.checkpoint && (
+                    <span>
+                      Checkpoint:{" "}
+                      <strong
+                        className={
+                          artifactInspection.manifest.checkpoint.verified
+                            ? "text-emerald-400"
+                            : "text-amber-300"
+                        }
+                      >
+                        {artifactInspection.manifest.checkpoint.runId} (
+                        {artifactInspection.manifest.checkpoint.verified
+                          ? "SHA-256 OK"
+                          : artifactInspection.manifest.checkpoint.presentInZip
+                            ? "divergente"
+                            : "ausente no ZIP"}
+                        )
+                      </strong>
+                    </span>
+                  )}
+                  {artifactInspection.manifest.fts5 && (
+                    <span>
+                      FTS5 manifesto:{" "}
+                      <strong
+                        className={
+                          artifactInspection.manifest.fts5.integrityCheck === "ok" &&
+                          artifactInspection.manifest.fts5.triggersExactMatch
+                            ? "text-emerald-400"
+                            : "text-rose-400"
+                        }
+                      >
+                        {artifactInspection.manifest.fts5.integrityCheck} (
+                        {formatCount(artifactInspection.manifest.fts5.indexedRows)}/
+                        {formatCount(artifactInspection.manifest.fts5.expectedRows)})
+                      </strong>
+                    </span>
+                  )}
+                  {artifactInspection.manifest.companionFiles.length > 0 && (
+                    <span>
+                      Metadados detectados:{" "}
+                      <strong className="text-white/85">
+                        {artifactInspection.manifest.companionFiles.length}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+
+                {artifactInspection.warnings.map((w, i) => (
+                  <div key={i} className="text-amber-300 flex items-start gap-1.5 text-[11px]">
+                    <AlertTriangle className="size-3.5 shrink-0 mt-0.5" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+
+                {[...artifactInspection.errors, ...artifactCountErrors].map((e, i) => (
+                  <div key={i} className="text-rose-300 flex items-start gap-1.5 text-[11px]">
+                    <XCircle className="size-3.5 shrink-0 mt-0.5" />
+                    <span>{e}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="text-xs text-white/45 pt-1">
+            Ou selecione os quatro arquivos SQLite individualmente (aceita{" "}
+            <code className="text-white/65">*.db</code> ou{" "}
+            <code className="text-white/65">staging-*.sqlite</code> sem renomear):
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -724,6 +1156,9 @@ function AdminTursoImportPage() {
                       <div className="font-mono text-sm font-semibold text-white">
                         {slot.expectedFileName} → {slot.db}
                       </div>
+                      <p className="text-[11px] font-mono text-white/45 mt-0.5">
+                        Aceita: {slot.acceptedFileNames.join(" • ")}
+                      </p>
                       <p className="text-xs text-white/55 mt-0.5">{slot.description}</p>
                     </div>
                     {state.status === "validating" && (
@@ -742,7 +1177,7 @@ function AdminTursoImportPage() {
                     <input
                       type="file"
                       accept=".db,.sqlite,.sqlite3"
-                      disabled={isUploading || state.status === "validating"}
+                      disabled={isUploading || artifactZipBusy || state.status === "validating"}
                       onChange={(e) => {
                         const file = e.target.files?.[0] ?? null;
                         void handleFileSelected(slot.db, file);
@@ -800,7 +1235,7 @@ function AdminTursoImportPage() {
             <button
               type="button"
               onClick={() => void handleSchemaCheck()}
-              disabled={!allFilesValid || schemaCheckLoading || isUploading}
+              disabled={!allFilesValid || artifactIntegrityBlocked || schemaCheckLoading || isUploading || artifactZipBusy}
               className="inline-flex items-center gap-2 rounded-xl border border-[#a855f7]/40 bg-[#a855f7]/15 px-4 py-2 text-xs sm:text-sm font-medium text-[#e9d5ff] hover:bg-[#a855f7]/25 disabled:opacity-45 disabled:cursor-not-allowed transition"
             >
               {schemaCheckLoading ? (

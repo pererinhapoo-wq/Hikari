@@ -77,6 +77,7 @@ export function backupTableName(genSuffix: string, table: string): string {
 export interface FourDbSlotDefinition {
   db: FourDbLogicalName;
   expectedFileName: string;
+  acceptedFileNames: readonly string[];
   label: string;
   description: string;
   urlEnvVar: string;
@@ -96,6 +97,7 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
   {
     db: "hikari-catalog-principal",
     expectedFileName: "catalog.db",
+    acceptedFileNames: ["catalog.db", "staging-catalog.sqlite"],
     label: "Catálogo Principal",
     description: "Animes, aliases e índice FTS5 de busca.",
     urlEnvVar: "TURSO_CATALOG_PRIMARY_DATABASE_URL",
@@ -119,6 +121,7 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
   {
     db: "hikari-entities",
     expectedFileName: "entities.db",
+    acceptedFileNames: ["entities.db", "staging-entities.sqlite"],
     label: "Entidades",
     description: "Personagens, dubladores, staff, estúdios e empresas.",
     urlEnvVar: "TURSO_ENTITIES_DATABASE_URL",
@@ -166,6 +169,7 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
   {
     db: "hikari-episodes",
     expectedFileName: "episodes.db",
+    acceptedFileNames: ["episodes.db", "staging-episodes.sqlite"],
     label: "Episódios",
     description: "Temporadas e episódios normalizados (preserva episode_sources).",
     urlEnvVar: "TURSO_EPISODES_DATABASE_URL",
@@ -184,6 +188,7 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
   {
     db: "hikari-public-read",
     expectedFileName: "public-read.db",
+    acceptedFileNames: ["public-read.db", "staging-public-read.sqlite"],
     label: "Leitura Pública",
     description: "Projeções desnormalizadas publicadas por último após os 3 primários.",
     urlEnvVar: "TURSO_PUBLIC_READ_DATABASE_URL",
@@ -221,10 +226,21 @@ export const FOUR_DB_SLOT_BY_NAME: Readonly<Record<FourDbLogicalName, FourDbSlot
 
 export const FILE_NAME_TO_DB: Readonly<Record<string, FourDbLogicalName>> = {
   "catalog.db": "hikari-catalog-principal",
+  "staging-catalog.sqlite": "hikari-catalog-principal",
   "entities.db": "hikari-entities",
+  "staging-entities.sqlite": "hikari-entities",
   "episodes.db": "hikari-episodes",
+  "staging-episodes.sqlite": "hikari-episodes",
   "public-read.db": "hikari-public-read",
+  "staging-public-read.sqlite": "hikari-public-read",
 };
+
+/** Checks whether a file name (or path basename) matches the fixed target database slot. */
+export function isAcceptedFileNameForDb(db: FourDbLogicalName, fileName: string): boolean {
+  const base = fileName.replace(/\\/g, "/").split("/").pop()?.trim().toLowerCase() ?? "";
+  if (!base) return false;
+  return FOUR_DB_SLOT_BY_NAME[db].acceptedFileNames.includes(base);
+}
 
 /** Exact FK-safe insert order matching src/lib/kitsu-import/offline-four-db.ts. */
 export const FK_SAFE_INSERT_ORDER: Readonly<Record<FourDbLogicalName, readonly string[]>> = {

@@ -371,6 +371,22 @@ test("schema check ignores internal staging/control tables and fails closed on m
     const snapshots = await h.buildSnapshots();
     assert.equal((await runFourDbSchemaCheck({ snapshots }, h.deps)).ok, true);
 
+    const artifactSnapshots = {
+      "hikari-catalog-principal": { ...snapshots["hikari-catalog-principal"], fileName: "staging-catalog.sqlite" },
+      "hikari-entities": { ...snapshots["hikari-entities"], fileName: "staging-entities.sqlite" },
+      "hikari-episodes": { ...snapshots["hikari-episodes"], fileName: "staging-episodes.sqlite" },
+      "hikari-public-read": { ...snapshots["hikari-public-read"], fileName: "staging-public-read.sqlite" },
+    };
+    assert.equal((await runFourDbSchemaCheck({ snapshots: artifactSnapshots }, h.deps)).ok, true);
+
+    const wrongSlotSnapshots = {
+      ...artifactSnapshots,
+      "hikari-catalog-principal": { ...artifactSnapshots["hikari-catalog-principal"], fileName: "staging-entities.sqlite" },
+    };
+    const wrongSlotRes = await runFourDbSchemaCheck({ snapshots: wrongSlotSnapshots }, h.deps);
+    assert.equal(wrongSlotRes.ok, false);
+    assert.ok(wrongSlotRes.blockers.some((b) => b.includes("staging-entities.sqlite")));
+
     const diffWithInternal = compareSchemaObjects(
       "hikari-catalog-principal",
       snapshots["hikari-catalog-principal"].schemaObjects,

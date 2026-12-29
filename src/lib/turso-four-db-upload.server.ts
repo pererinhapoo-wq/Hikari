@@ -23,6 +23,7 @@ import {
   computeBatchPayloadSha256,
   decodeSqlValue,
   deriveGenerationSuffix,
+  isAcceptedFileNameForDb,
   isInternalImportObject,
   isValidSqliteIdentifier,
   stagingTableName,
@@ -538,9 +539,9 @@ export async function runFourDbSchemaCheck(
     const snapshot = request.snapshots[slot.db];
     const creds = targetValidation.validatedTargets[slot.db];
 
-    if (snapshot.fileName.toLowerCase() !== slot.expectedFileName) {
+    if (!isAcceptedFileNameForDb(slot.db, snapshot.fileName)) {
       blockers.push(
-        `${slot.db}: arquivo inválido "${snapshot.fileName}" (esperado "${slot.expectedFileName}").`,
+        `${slot.db}: arquivo inválido "${snapshot.fileName}" (esperado ${slot.acceptedFileNames.map((n) => `"${n}"`).join(" ou ")}).`,
       );
     }
 

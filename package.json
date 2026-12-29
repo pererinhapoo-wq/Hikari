@@ -45,6 +45,7 @@
     "@upstash/redis": "^1.41.1",
     "@vercel/analytics": "^2.0.1",
     "@vercel/blob": "^2.9.0",
+    "@zip.js/zip.js": "^2.31.0",
     "better-auth": "1.6.35",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
