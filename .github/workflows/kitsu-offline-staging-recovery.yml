@@ -52,6 +52,15 @@ jobs:
             --artifact-dir=recovered-staging-artifact \
             --report=artifacts/kitsu-offline-staging-recovery/recovery-report.json
 
+      - name: Republish verified staging and checkpoint for the next workflow
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitsu-offline-four-db-recovered-${{ github.run_id }}
+          path: recovered-staging-artifact/**
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Upload recovery verification report
         if: always()
         uses: actions/upload-artifact@v4
