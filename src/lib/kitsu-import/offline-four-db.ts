@@ -574,7 +574,7 @@ export interface RealExecutionAuthorizationRequest {
   explicitAuthorization?: string;
   backupManifest?: {
     verifiedAt?: string;
-    dbs?: Record<string, { sha256?: string; verified?: boolean; targetHostname?: string }>;
+    dbs?: Record<string, { sha256?: string; evidenceSha256?: string; verified?: boolean; targetHostname?: string }>;
   } | null;
   approvedLimits?: Partial<OfflineBudgetLimits> | null;
   plan?: OfflineDryRunPlan | null;
@@ -3361,6 +3361,7 @@ export function validateRealExecutionAuthorization(
       const entry = manifestDbs[db];
       return !entry || entry.verified !== true ||
         !/^[a-f0-9]{64}$/i.test(String(entry.sha256 ?? "")) ||
+        !/^[a-f0-9]{64}$/i.test(String(entry.evidenceSha256 ?? "")) ||
         !isNonEmptyString(entry.targetHostname);
     });
     if (missingOrUnverified.length > 0) {
