@@ -1408,13 +1408,13 @@ test("7c. Excludes only catalog-missing anime seasons/episodes from normalized s
   }
 });
 
-test("8. Mode 3 execution strictly blocked without authorization, and remains audit-locked even with all flags", () => {
-  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, true);
+test("8. Mode 3 requires explicit authorization and retains budget/target guards", () => {
+  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, false);
 
   // Missing everything
   assert.throws(() => assertRealExecutionAuthorized({ mode: "EXECUTE" }), OfflineExecutionBlockedError);
 
-  // Even with every gate satisfied, audit lock blocks real execution
+  // A fully valid authorization passes only with the exact four distinct destinations and bounded plan.
   const validSha = "a".repeat(64);
   const res = validateRealExecutionAuthorization({
     mode: "EXECUTE",
@@ -1432,13 +1432,16 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       },
     },
     approvedLimits: {
-      maxEstimatedOps: 99_999_999,
-      maxRowsRead: 99_999_999,
-      maxRowsWritten: 99_999_999,
-      maxBatches: 99_999,
+      maxEstimatedOps: 25_000_000,
+      maxRowsRead: 50_000_000,
+      maxRowsWritten: 7_000_000,
+      maxBatches: 50_000,
       maxRetries: 3,
     },
     plan: {
+      ok: true,
+      executionApprovalEligible: true,
+      missingExistingRowCountTables: [],
       totals: {
         estimatedTotalOpsWithLogicalBackup: 100,
         estimatedRowsRead: 10,
@@ -1458,11 +1461,11 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
-  assert.equal(res.allowed, false);
-  assert.equal(res.auditLockActive, true);
-  assert.ok(res.blockers.some((b) => b.includes("REAL_EXECUTION_LOCKED_PENDING_AUDIT")));
-  assert.ok(res.blockers.some((b) => b.includes("tetos conservadores Free")));
+  assert.equal(res.allowed, true);
+  assert.equal(res.auditLockActive, false);
+  assert.deepEqual(res.blockers, []);
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
+  assert.ok(res.passedChecks.includes("approvedLimits=within_plan"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
 
   // The guard must also resolve all four distinct destinations directly from env.
