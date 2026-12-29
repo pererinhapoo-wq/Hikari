@@ -17,6 +17,10 @@ import {
   executeOfflineFourDbRemoteImport,
   verifyRemoteReplacementSchemas,
 } from "../src/lib/kitsu-import/offline-four-db-remote-import";
+import {
+  executeTursoBatchAtomically,
+  reconcileTursoBatch,
+} from "../src/lib/kitsu-import/turso-remote-batch";
 
 const targets = {
   "hikari-catalog-principal": { url: "", authToken: "" },
@@ -257,6 +261,56 @@ test("paged staging source rejects nullable composite primary-key values", async
     );
   } finally {
     await transaction.rollback();
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+
+test("local SQLite batch transaction commits atomically and reconciliation distinguishes complete, absent and partial batches", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-remote-batch-reconcile-"));
+  const client = createClient({ url: `file:${join(directory, "target.db")}` });
+  try {
+    await client.execute("CREATE TABLE catalog_anime (id TEXT PRIMARY KEY, title TEXT NOT NULL, hidden INTEGER NOT NULL)");
+    const committedBatch: InStatement[] = [
+      { sql: "INSERT INTO catalog_anime (id, title, hidden) VALUES (?, ?, ?)", args: ["a", "Alpha", 0] },
+      { sql: "INSERT INTO catalog_anime (id, title, hidden) VALUES (?, ?, ?)", args: ["b", "Beta", 1] },
+    ];
+    await executeTursoBatchAtomically(client, committedBatch);
+    assert.equal(await reconcileTursoBatch(client, committedBatch), "committed");
+
+    const absentBatch: InStatement[] = [
+      { sql: "INSERT INTO catalog_anime (id, title, hidden) VALUES (?, ?, ?)", args: ["c", "Gamma", 0] },
+      { sql: "INSERT INTO catalog_anime (id, title, hidden) VALUES (?, ?, ?)", args: ["d", "Delta", 0] },
+    ];
+    assert.equal(await reconcileTursoBatch(client, absentBatch), "not_committed");
+
+    await client.execute(absentBatch[0]!);
+    assert.equal(await reconcileTursoBatch(client, absentBatch), "unknown", "a partially present batch must never be replayed");
+
+    const conflictingBatch: InStatement[] = [
+      { sql: "INSERT INTO catalog_anime (id, title, hidden) VALUES (?, ?, ?)", args: ["a", "Different title", 0] },
+    ];
+    assert.equal(await reconcileTursoBatch(client, conflictingBatch), "unknown", "a key collision with different values is ambiguous");
+  } finally {
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("local SQLite batch executor rolls back the whole batch after a statement failure", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-remote-batch-atomic-"));
+  const client = createClient({ url: `file:${join(directory, "target.db")}` });
+  try {
+    await client.execute("CREATE TABLE sample (id TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    const failingBatch: InStatement[] = [
+      { sql: "INSERT INTO sample (id, value) VALUES (?, ?)", args: ["first", "one"] },
+      { sql: "INSERT INTO sample (id, value) VALUES (?, ?)", args: ["first", "duplicate"] },
+    ];
+    await assert.rejects(() => executeTursoBatchAtomically(client, failingBatch));
+    const result = await client.execute("SELECT COUNT(*) AS count FROM sample");
+    assert.equal(Number(result.rows[0]?.count ?? -1), 0, "the first statement must be rolled back with the failed second statement");
+  } finally {
     await client.close();
     rmSync(directory, { recursive: true, force: true });
   }
