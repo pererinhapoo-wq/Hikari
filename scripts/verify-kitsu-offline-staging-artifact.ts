@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   const manifest = readArg("manifest", "artifacts/kitsu-offline-four-db-plan/staging-manifest.json");
   const reportPathArg = process.argv.slice(2).find((arg) => arg.startsWith("--report="))?.slice("--report=".length);
   const report = await verifyOfflineStagingArtifact(artifactDir, manifest);
-  const serialized = `${JSON.stringify(report, null, 2)}\\n`;
+  const serialized = `${JSON.stringify(report, null, 2)}\n`;
   if (reportPathArg) {
     const reportPath = resolve(reportPathArg);
     mkdirSync(dirname(reportPath), { recursive: true });
@@ -25,6 +25,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\\n`);
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exitCode = 1;
 });
