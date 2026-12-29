@@ -31,9 +31,8 @@ concurrency:
 jobs:
   import-four-databases:
     name: Import complete Kitsu data into four Turso databases
-    if: >-
-      ${{ (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
-          (github.event_name == 'workflow_dispatch' && inputs.confirm_import == 'IMPORT-REMAINING-KITSU') }}
+    # Temporarily disabled: this legacy importer bypasses the audited offline four-DB executor.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
