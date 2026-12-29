@@ -6,6 +6,7 @@ import test from "node:test";
 import { createClient } from "@libsql/client/node";
 import {
   executeTursoBatchAtomically,
+  reconcileTursoBatch,
   validateFourDbTursoTargets,
 } from "../src/lib/kitsu-import/turso-remote-batch";
 
@@ -54,6 +55,36 @@ test("atomic batch commits all statements or rolls back all statements locally",
     ]));
     const afterRollback = await client.execute("SELECT COUNT(*) AS count FROM items");
     assert.equal(Number(afterRollback.rows[0]?.count), 2);
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("remote batch reconciliation distinguishes committed, absent, partial and conflicting rows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hikari-batch-reconcile-test-"));
+  const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
+  const batch = [
+    { sql: 'INSERT INTO "catalog_anime" ("id", "value", "show_in_recent") VALUES (?, ?, 1)', args: [1, "one"] },
+    { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [2, "two"] },
+  ];
+  try {
+    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    assert.equal(await reconcileTursoBatch(client, batch), "not_committed");
+
+    await executeTursoBatchAtomically(client, batch);
+    assert.equal(await reconcileTursoBatch(client, batch), "committed");
+
+    await client.execute("DELETE FROM catalog_anime WHERE id = 2");
+    assert.equal(await reconcileTursoBatch(client, batch), "unknown");
+
+    await client.execute("UPDATE catalog_anime SET value = 'different' WHERE id = 1");
+    assert.equal(await reconcileTursoBatch(client, [batch[0]!]), "unknown");
+
+    assert.equal(await reconcileTursoBatch(client, [
+      { sql: "INSERT INTO unsupported_table (id) VALUES (?)", args: [1] },
+    ]), "unknown");
   } finally {
     await client.close();
     rmSync(dir, { recursive: true, force: true });

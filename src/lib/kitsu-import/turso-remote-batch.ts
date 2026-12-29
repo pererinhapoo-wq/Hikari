@@ -112,3 +112,101 @@ export async function closeFourDbTursoClients(
     );
   }
 }
+
+
+
+/** Primary keys for every INSERT emitted by the offline four-database planner. */
+const INSERT_PRIMARY_KEYS: Readonly<Record<string, readonly string[]>> = {
+  catalog_anime: ["id"], anime_alias: ["anime_id", "alias_norm"],
+  catalog_anime_id_alias: ["old_id"], catalog_character: ["id"],
+  catalog_studio: ["id"], catalog_company: ["id"], catalog_person: ["id"],
+  anime_character: ["animeId", "characterId"],
+  character_voice_actor: ["animeId", "characterId", "personId", "language"],
+  anime_studio: ["animeId", "studioId"], anime_company: ["animeId", "companyId", "role"],
+  anime_staff: ["animeId", "personId", "role"], catalog_season: ["animeId", "number"],
+  catalog_episode: ["id"], public_anime_projection: ["anime_id"],
+  public_anime_alias_projection: ["old_id"], public_episode_projection: ["episode_id"],
+};
+
+interface ParsedInsert { table: string; columns: string[]; args: unknown[]; }
+
+function parseOfflineInsert(statement: InStatement): ParsedInsert {
+  if (typeof statement === "string") throw new Error("Reconciliação aceita somente INSERT parametrizado.");
+  const match = /^\s*INSERT\s+INTO\s+"?([a-zA-Z_][a-zA-Z0-9_]*)"?\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)\s*;?\s*$/i.exec(statement.sql);
+  if (!match) throw new Error("Formato SQL não suportado para reconciliação de lote.");
+  const table = match[1]!;
+  const columns = match[2]!.split(",").map((column) => column.trim().replace(/^"|"$/g, ""));
+  const valueTokens = match[3]!.split(",").map((value) => value.trim());
+  const suppliedArgs = statement.args ?? [];
+  if (!INSERT_PRIMARY_KEYS[table] || columns.length === 0 || columns.length !== valueTokens.length ||
+      new Set(columns).size !== columns.length ||
+      columns.some((column) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(column))) {
+    throw new Error("INSERT não reconhecido ou incompleto para reconciliação: " + table + ".");
+  }
+  const args: unknown[] = [];
+  let argIndex = 0;
+  for (const token of valueTokens) {
+    if (token === "?") {
+      if (argIndex >= suppliedArgs.length) throw new Error("Parâmetros insuficientes na reconciliação.");
+      args.push(suppliedArgs[argIndex++]);
+    } else if (/^NULL$/i.test(token)) {
+      args.push(null);
+    } else if (/^-?\\d+(?:\\.\\d+)?$/.test(token)) {
+      args.push(Number(token));
+    } else {
+      throw new Error("Literal SQL não suportado na reconciliação.");
+    }
+  }
+  if (argIndex !== suppliedArgs.length) throw new Error("Parâmetros excedentes na reconciliação.");
+  if (INSERT_PRIMARY_KEYS[table]!.some((key) => !columns.includes(key))) {
+    throw new Error("Chave primária ausente no INSERT de " + table + ".");
+  }
+  return { table, columns, args };
+}
+
+function valuesEqual(actual: unknown, expected: unknown): boolean {
+  if (actual == null || expected == null) return actual == null && expected == null;
+  if (typeof actual === "bigint" || typeof expected === "bigint") {
+    try { return BigInt(actual as string | number | bigint) === BigInt(expected as string | number | bigint); }
+    catch { return false; }
+  }
+  if (actual instanceof Uint8Array || expected instanceof Uint8Array) {
+    if (!(actual instanceof Uint8Array) || !(expected instanceof Uint8Array) || actual.length !== expected.length) return false;
+    return actual.every((value, index) => value === expected[index]);
+  }
+  return Object.is(actual, expected);
+}
+
+/** Read-only reconciliation: partial, conflicting, unsupported or unreadable batches pause. */
+export async function reconcileTursoBatch(
+  client: Client,
+  statements: InStatement[],
+): Promise<"committed" | "not_committed" | "unknown"> {
+  if (statements.length === 0) return "committed";
+  try {
+    let found = 0;
+    for (const statement of statements) {
+      const parsed = parseOfflineInsert(statement);
+      const keys = INSERT_PRIMARY_KEYS[parsed.table]!;
+      const keyArgs = keys.map((key) => parsed.args[parsed.columns.indexOf(key)]);
+      const where = keys.map((key) => '"' + key + '" = ?').join(" AND ");
+      const selected = parsed.columns.map((column) => '"' + column + '"').join(", ");
+      const result = await client.execute({
+        sql: "SELECT " + selected + ' FROM "' + parsed.table + '" WHERE ' + where + " LIMIT 2",
+        args: keyArgs,
+      });
+      if (result.rows.length === 0) continue;
+      if (result.rows.length !== 1) return "unknown";
+      found += 1;
+      const row = result.rows[0]!;
+      for (let index = 0; index < parsed.columns.length; index += 1) {
+        if (!valuesEqual(row[parsed.columns[index]!], parsed.args[index])) return "unknown";
+      }
+    }
+    if (found === statements.length) return "committed";
+    if (found === 0) return "not_committed";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
