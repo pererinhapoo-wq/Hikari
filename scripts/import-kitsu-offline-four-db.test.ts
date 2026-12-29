@@ -1055,7 +1055,19 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     );
     assert.equal(cpAmbiguous.totalRetriesUsed, 0);
     assert.equal(cpAmbiguous.failedBatches[0]?.classification, "ambiguous");
-    assert.equal(cpAmbiguous.state, "paused_error");
+    assert.equal(cpAmbiguous.state, "paused_ambiguous");
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts.slice(0, 1),
+        checkpoint: cpAmbiguous,
+        checkpointPath: join(root, "cp-ambiguous.json"),
+        budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
+        executeBatch: async () => { throw new Error("This must never run before reconciliation"); },
+      }),
+      /resultado ambíguo.*Não retome automaticamente/,
+    );
 
     // Consecutive permanent failures survive process restarts and open the circuit breaker.
     const cpConsecutive = createCheckpoint(fingerprint, "run-consecutive");
@@ -1169,6 +1181,19 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   assert.ok(res.blockers.some((b) => b.includes("tetos conservadores Free")));
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
+
+  // The guard must also resolve all four distinct destinations directly from env.
+  const envOnlyUrls = validateRealExecutionAuthorization({
+    mode: "EXECUTE",
+    env: {
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary-env.invalid",
+      TURSO_ENTITIES_DATABASE_URL: "libsql://entities-env.invalid",
+      TURSO_EPISODES_DATABASE_URL: "libsql://episodes-env.invalid",
+      TURSO_PUBLIC_READ_DATABASE_URL: "libsql://public-env.invalid",
+      TURSO_CATALOG_DATABASE_URL: "libsql://legacy-env.invalid",
+    },
+  });
+  assert.ok(envOnlyUrls.passedChecks.includes("fourDistinctTargetUrls"));
 
   // Legacy URL collision caught
   const legacyRes = validateRealExecutionAuthorization({
