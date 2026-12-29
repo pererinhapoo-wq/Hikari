@@ -6,6 +6,8 @@ import { createClient, type Client } from "@libsql/client/node";
 import test from "node:test";
 import {
   createCheckpoint,
+  prepareOfflineStagingStatementSource,
+  REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   type FourDbLogicalName,
   type OfflinePreparationReport,
 } from "../src/lib/kitsu-import/offline-four-db";
@@ -59,6 +61,32 @@ test("remote executor rejects a mismatched checkpoint fingerprint before opening
   );
 });
 
+test("remote executor hard lock rejects a valid request before opening any target", async () => {
+  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, true);
+  const fingerprint = "c".repeat(64);
+  const preparation = {
+    ok: true,
+    sourceFingerprintSha256: fingerprint,
+    staging: {
+      keptOnDisk: true,
+      catalogDbPath: "/tmp/not-opened-catalog.sqlite",
+      entitiesDbPath: "/tmp/not-opened-entities.sqlite",
+      episodesDbPath: "/tmp/not-opened-episodes.sqlite",
+      publicReadDbPath: "/tmp/not-opened-public-read.sqlite",
+    },
+  } as unknown as OfflinePreparationReport;
+
+  await assert.rejects(
+    () => executeOfflineFourDbRemoteImport({
+      preparation,
+      targets,
+      checkpoint: createCheckpoint(fingerprint),
+      checkpointPath: "/tmp/unused-locked-checkpoint.json",
+    }),
+    /REAL_EXECUTION_LOCKED_PENDING_AUDIT=true/,
+  );
+});
+
 const DATABASES: readonly FourDbLogicalName[] = [
   "hikari-catalog-principal",
   "hikari-entities",
@@ -87,6 +115,72 @@ async function createSchemaClients(
 async function closeClients(clients: Record<FourDbLogicalName, Client>): Promise<void> {
   await Promise.all(Object.values(clients).map((client) => client.close()));
 }
+
+test("paged staging source orders composite primary keys and bounds batches", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-paged-staging-"));
+  const client = createClient({ url: `file:${join(directory, "source.db")}` });
+  const config = {
+    batchSize: 2,
+    maxStatementsPerBatch: 2,
+    maxParamsPerBatch: 100,
+    maxPayloadBytesPerBatch: 16_384,
+  };
+  const transaction = await client.transaction("read");
+  try {
+    await transaction.execute(
+      "CREATE TABLE sample (part_a TEXT NOT NULL, part_b INTEGER NOT NULL, value TEXT, PRIMARY KEY (part_a, part_b))",
+    );
+    for (const row of [
+      ["b", 2, "b2"],
+      ["a", 2, "a2"],
+      ["a", 1, "a1"],
+      ["b", 1, "b1"],
+      ["c", 1, "c1"],
+    ]) {
+      await transaction.execute({
+        sql: "INSERT INTO sample (part_a, part_b, value) VALUES (?, ?, ?)",
+        args: row as [string, number, string],
+      });
+    }
+
+    const source = await prepareOfflineStagingStatementSource(
+      transaction,
+      "hikari-entities",
+      "sample",
+      config,
+    );
+    const statements = [];
+    for await (const statement of source.iterateStatements()) statements.push(statement);
+
+    assert.equal(source.statementCount, 5);
+    assert.equal(source.batchCount, 3);
+    assert.deepEqual(
+      statements.map((statement) => (typeof statement === "string" ? [] : statement.args?.slice(0, 2))),
+      [["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
+    );
+  } finally {
+    await transaction.rollback();
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("paged staging source rejects a table without a primary key", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-paged-no-pk-"));
+  const client = createClient({ url: `file:${join(directory, "source.db")}` });
+  const transaction = await client.transaction("read");
+  try {
+    await transaction.execute("CREATE TABLE no_pk (value TEXT)");
+    await assert.rejects(
+      () => prepareOfflineStagingStatementSource(transaction, "hikari-entities", "no_pk"),
+      /não possui chave primária/,
+    );
+  } finally {
+    await transaction.rollback();
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("remote schema preflight accepts exact staging schema across all four databases", async () => {
   const directory = mkdtempSync(join(tmpdir(), "hikari-schema-preflight-"));
