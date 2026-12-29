@@ -1847,9 +1847,8 @@ export async function prepareOfflineFourDbImport(
       episodesFilesReport[fileName] = { file: safeFile, sha256: verified.sha256, records: verified.lineCount };
     }
 
-    // Cross-database anime references are diagnostic only: episodes and seasons
-    // belong to the dedicated episodes database and must not be discarded because
-    // the catalog export snapshot lacks the corresponding anime row.
+    // The three explicitly approved catalog-missing Kitsu IDs were excluded above.
+    // Any other cross-database anime reference remains preserved and diagnostic only.
     for (const season of seasonsByKey.values()) {
       if (!animesById.has(season.animeId)) {
         warnings.push(`Temporada preservada em hikari-episodes apesar de anime ausente no snapshot do catálogo: ${season.animeId}, S${season.number}.`);
