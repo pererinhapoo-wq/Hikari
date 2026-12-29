@@ -218,7 +218,7 @@ async function main(): Promise<void> {
       checkpointRunId: stagingManifest.checkpoint.runId,
       stagingManifest: resolve(args.stagingManifestPath),
       stagedDatabases: Object.keys(stagingManifest.databases),
-    }, null, 2)}\\n`);
+    }, null, 2)}\n`);
   }
 
   if (args.mode === "PREPARE") {
