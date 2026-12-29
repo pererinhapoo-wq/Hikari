@@ -168,10 +168,10 @@ jobs:
             --catalog=.tmp-kitsu-artifacts/catalog \
             --entities=.tmp-kitsu-artifacts/entities \
             --episodes=.tmp-kitsu-artifacts/episodes \
-            --work-dir=artifacts/kitsu-offline-four-db-plan/staging \
+            --work-dir=hikari-offline-staging \
             --keep-staging \
             --checkpoint=artifacts/kitsu-offline-four-db-plan/checkpoint.json \
-            --staging-manifest=artifacts/kitsu-offline-four-db-plan/staging-manifest.json \
+            --staging-manifest=hikari-offline-staging-manifest.json \
             --batch-size="${BATCH_SIZE}" \
             --max-estimated-ops="${MAX_ESTIMATED_OPS}" \
             --existing-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
@@ -183,17 +183,22 @@ jobs:
         if: success()
         run: |
           test -s artifacts/kitsu-offline-four-db-plan/checkpoint.json
-          test -s artifacts/kitsu-offline-four-db-plan/staging-manifest.json
-          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-catalog.sqlite
-          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-entities.sqlite
-          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-episodes.sqlite
-          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-public-read.sqlite
+          test -s hikari-offline-staging-manifest.json
+          test -s hikari-offline-staging/staging-catalog.sqlite
+          test -s hikari-offline-staging/staging-entities.sqlite
+          test -s hikari-offline-staging/staging-episodes.sqlite
+          test -s hikari-offline-staging/staging-public-read.sqlite
 
       - name: Upload offline report, four SQLite staging DBs, and checkpoint
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kitsu-offline-four-db-plan-${{ github.run_id }}
-          path: artifacts/kitsu-offline-four-db-plan/
+          path: |
+            artifacts/kitsu-offline-four-db-plan/
+            hikari-offline-staging/staging-catalog.sqlite
+            hikari-offline-staging/staging-entities.sqlite
+            hikari-offline-staging/staging-episodes.sqlite
+            hikari-offline-staging/staging-public-read.sqlite
           if-no-files-found: warn
           retention-days: 14
