@@ -490,6 +490,7 @@ export const PrepareGenerationRequestSchema = z.object({
   confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
   runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  db: FourDbNameSchema,
   snapshots: FourSnapshotsMapSchema,
 });
 
