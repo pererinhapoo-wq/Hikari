@@ -1141,6 +1141,23 @@ export async function prepareOfflineFourDbImport(
       warnings.push(`${duplicateAnilistIdsAcrossAnimes.length} anilistId(s) compartilhado(s) entre animes Kitsu distintos.`);
     }
 
+    // The canonical catalog schema has UNIQUE constraints on both external IDs.
+    // When Kitsu assigns one external ID to multiple distinct anime records, keep
+    // every Kitsu anime but leave that ambiguous external ID unset in catalog_anime.
+    // Original values remain in the source JSONL and in the anomaly report above;
+    // choosing an arbitrary owner would misattribute the external ID.
+    const animeIdsWithDuplicateMalIds = new Set(
+      duplicateMalIdsAcrossAnimes.flatMap((entry) => entry.animeIds),
+    );
+    const animeIdsWithDuplicateAnilistIds = new Set(
+      duplicateAnilistIdsAcrossAnimes.flatMap((entry) => entry.animeIds),
+    );
+    if (animeIdsWithDuplicateMalIds.size > 0 || animeIdsWithDuplicateAnilistIds.size > 0) {
+      warnings.push(
+        `IDs externos ambíguos não foram gravados nas colunas UNIQUE de catalog_anime: malId em ${animeIdsWithDuplicateMalIds.size} anime(s), anilistId em ${animeIdsWithDuplicateAnilistIds.size} anime(s); valores originais preservados no JSONL e no relatório de anomalias.`,
+      );
+    }
+
     // Validate alias & idAlias references to catalog_anime
     for (const alias of aliasesByKey.values()) {
       if (!animesById.has(alias.anime_id)) {
@@ -1669,7 +1686,11 @@ export async function prepareOfflineFourDbImport(
             "country_of_origin", "createdAt", "updatedAt"
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [
-            a.id, a.title, a.anilistId, a.malId, a.kitsuId,
+            a.id,
+            a.title,
+            animeIdsWithDuplicateAnilistIds.has(a.id) ? null : a.anilistId,
+            animeIdsWithDuplicateMalIds.has(a.id) ? null : a.malId,
+            a.kitsuId,
             a.titleRomaji, a.titleEnglish, a.titleNative,
             a.cover, a.banner, a.synopsis,
             a.format, a.status, a.episodesCount, a.year, a.season,
