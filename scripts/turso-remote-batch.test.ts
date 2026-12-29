@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createClient } from "@libsql/client/node";
+import {
+  executeTursoBatchAtomically,
+  validateFourDbTursoTargets,
+} from "../src/lib/kitsu-import/turso-remote-batch";
+
+const targetNames = [
+  "hikari-catalog-principal",
+  "hikari-entities",
+  "hikari-episodes",
+  "hikari-public-read",
+] as const;
+
+test("four Turso targets require four distinct explicit URLs and credentials", () => {
+  const targets = Object.fromEntries(targetNames.map((name, index) => [
+    name,
+    { url: `libsql://db-${index}.turso.io`, authToken: `token-${index}` },
+  ]));
+  assert.doesNotThrow(() => validateFourDbTursoTargets(targets));
+  assert.throws(() => validateFourDbTursoTargets({
+    ...targets,
+    "hikari-public-read": targets["hikari-catalog-principal"],
+  }), /URLs distintas/);
+  assert.throws(() => validateFourDbTursoTargets({
+    ...targets,
+    "hikari-episodes": undefined,
+  }), /Credenciais Turso ausentes/);
+  assert.throws(() => validateFourDbTursoTargets({
+    ...targets,
+    "hikari-entities": { url: "file:/tmp/legacy.sqlite", authToken: "token" },
+  }), /Protocolo não permitido/);
+});
+
+test("atomic batch commits all statements or rolls back all statements locally", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hikari-remote-batch-test-"));
+  const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
+  try {
+    await client.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    await executeTursoBatchAtomically(client, [
+      { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [1, "one"] },
+      { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [2, "two"] },
+    ]);
+    const committed = await client.execute("SELECT COUNT(*) AS count FROM items");
+    assert.equal(Number(committed.rows[0]?.count), 2);
+
+    await assert.rejects(() => executeTursoBatchAtomically(client, [
+      { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [3, "three"] },
+      { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [1, "duplicate"] },
+    ]));
+    const afterRollback = await client.execute("SELECT COUNT(*) AS count FROM items");
+    assert.equal(Number(afterRollback.rows[0]?.count), 2);
+  } finally {
+    await client.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
