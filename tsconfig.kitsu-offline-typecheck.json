@@ -21,6 +21,9 @@
     "src/lib/kitsu-import/offline-zip.ts",
     "scripts/import-kitsu-offline-four-db.ts",
     "scripts/import-kitsu-offline-four-db.test.ts",
+    "scripts/build-kitsu-offline-backup-counts.ts",
+    "scripts/estimate-kitsu-offline-payloads.ts",
+    "scripts/offline-backup-payload-estimates.test.ts",
     "src/lib/turso-entities-schema.server.ts",
     "src/lib/turso-catalog.ts"
   ]
