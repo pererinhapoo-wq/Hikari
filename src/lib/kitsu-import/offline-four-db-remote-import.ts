@@ -241,7 +241,14 @@ export async function verifyRemoteReplacementSchemas(
         object.table !== found.table ||
         object.sql !== found.sql
       ) {
-        changed.push(`${object.type} ${object.name}`);
+        // Include bounded DDL excerpts in the preflight error so schema drift
+        // can be diagnosed from the Actions log without querying the database
+        // again. sqlite_master SQL contains schema definitions, not credentials.
+        const expectedSql = object.sql.slice(0, 2_000);
+        const actualSql = found.sql.slice(0, 2_000);
+        changed.push(
+          `${object.type} ${object.name} [expected table=${object.table}; actual table=${found.table}; expected SQL=${expectedSql}; actual SQL=${actualSql}]`,
+        );
       }
     }
     for (const [key, object] of actual) {
