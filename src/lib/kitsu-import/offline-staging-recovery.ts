@@ -69,12 +69,12 @@ export async function verifyOfflineStagingArtifact(
     throw new Error("Checkpoint persistido não encontrado no artifact recuperado.");
   }
   const checkpointHash = await sha256File(checkpointPath);
+  if (checkpointHash !== manifest.checkpoint.sha256) {
+    throw new Error("SHA256 do checkpoint não corresponde ao manifesto.");
+  }
   const checkpoint = loadAndValidateCheckpoint(checkpointPath, manifest.sourceFingerprintSha256);
   if (!checkpoint || checkpoint.runId !== manifest.checkpoint.runId) {
     throw new Error("Checkpoint não corresponde ao fingerprint/runId do manifesto.");
-  }
-  if (checkpointHash !== manifest.checkpoint.sha256 && !hasValidResumableProgress(checkpoint)) {
-    throw new Error("SHA256 do checkpoint não corresponde ao manifesto e não há progresso de retomada válido.");
   }
 
   const stagingDirectory = resolveArtifactPath(manifestDirectory, manifest.stagingDirectory, "stagingDirectory");
@@ -156,51 +156,6 @@ export async function verifyOfflineStagingArtifact(
   }
 }
 
-
-/**
- * The manifest pins the initial checkpoint. A real import mutates that checkpoint
- * after each reset/batch so it can resume after interruption. Accept a changed
- * hash only when the checkpoint contains internally consistent, persisted progress.
- */
-function hasValidResumableProgress(checkpoint: ReturnType<typeof loadAndValidateCheckpoint>): boolean {
-  if (!checkpoint) return false;
-  const validCount = (value: unknown) => Number.isSafeInteger(value) && Number(value) >= 0;
-  const resetDbs = checkpoint.resetCompletedDbs ?? [];
-  if (!Array.isArray(resetDbs) ||
-      resetDbs.some((db) => !FOUR_DB_TARGET_NAMES.includes(db)) ||
-      new Set(resetDbs).size !== resetDbs.length ||
-      (checkpoint.resetPhaseCompleted !== undefined && typeof checkpoint.resetPhaseCompleted !== "boolean") ||
-      !validCount(checkpoint.totalBatchesExecuted) ||
-      !validCount(checkpoint.totalRowsWritten) ||
-      !Array.isArray(checkpoint.completedTables) ||
-      !Array.isArray(checkpoint.failedBatches) ||
-      !["initialized", "running", "paused_error", "paused_ambiguous", "circuit_open", "completed"].includes(checkpoint.state)) {
-    return false;
-  }
-
-  const resetComplete = checkpoint.resetPhaseCompleted === true;
-  if (resetComplete && resetDbs.length !== FOUR_DB_TARGET_NAMES.length) return false;
-  if (!resetComplete && (
-    checkpoint.totalBatchesExecuted !== 0 ||
-    checkpoint.totalRowsWritten !== 0 ||
-    checkpoint.completedTables.length > 0 ||
-    checkpoint.pendingBatch != null
-  )) return false;
-  if (checkpoint.pendingBatch != null && !resetComplete) return false;
-
-  const completedHashes = checkpoint.completedTablePlanSha256;
-  if (!completedHashes || typeof completedHashes !== "object" ||
-      checkpoint.completedTables.some((key) =>
-        typeof key !== "string" ||
-        !/^(hikari-catalog-principal|hikari-entities|hikari-episodes|hikari-public-read):[A-Za-z_][A-Za-z0-9_]*$/.test(key) ||
-        !/^[a-f0-9]{64}$/i.test(String(completedHashes[key] ?? ""))
-      )) return false;
-
-  const hasProgress = resetDbs.length > 0 || resetComplete ||
-    checkpoint.totalBatchesExecuted > 0 || checkpoint.totalRowsWritten > 0 ||
-    checkpoint.completedTables.length > 0 || checkpoint.pendingBatch != null;
-  return hasProgress;
-}
 
 async function sha256File(filePath: string): Promise<string> {
   const hash = createHash("sha256");
