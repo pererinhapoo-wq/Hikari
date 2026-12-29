@@ -123,6 +123,10 @@ function AdminTursoImportPage() {
     setValidated(false);
     const next: Partial<Record<DatabaseKey, SelectedFile>> = { ...files };
     try {
+      const invalidSelection = DATABASES.find((db) => files[db.key]?.error);
+      if (invalidSelection) {
+        throw new Error(files[invalidSelection.key]?.error || `Arquivo inválido: ${invalidSelection.fileName}`);
+      }
       for (const db of DATABASES) {
         const selected = next[db.key];
         if (!selected?.file || selected.error) continue;
