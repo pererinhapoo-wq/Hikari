@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, statSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { createClient } from "@libsql/client/node";
 import {
   TURSO_EXPECTED_SEARCH_TRIGGERS,
@@ -54,7 +54,7 @@ export async function verifyOfflineStagingArtifact(
   if (!existsSync(manifestPath) || !statSync(manifestPath).isFile()) {
     throw new Error(`Manifesto de staging não encontrado: ${manifestPath}`);
   }
-  const manifest = JSON.parse(await import("node:fs/promises").then(({ readFile }) => readFile(manifestPath, "utf8"))) as OfflineStagingManifest;
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as OfflineStagingManifest;
   if (manifest.version !== 1 || !/^[a-f0-9]{64}$/i.test(manifest.sourceFingerprintSha256)) {
     throw new Error("Manifesto de staging inválido ou versão não suportada.");
   }
