@@ -1340,12 +1340,12 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
     explicitAuthorization: "ticket-123",
     unlockAuditLock: true,
     backupManifest: {
-      verifiedAt: "2026-12-28T00:00:00.000Z",
+      verifiedAt: new Date().toISOString(),
       dbs: {
-        "hikari-catalog-principal": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-catalog-principal-org.turso.io", verified: true },
-        "hikari-entities": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-entities-org.turso.io", verified: true },
-        "hikari-episodes": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-episodes-org.turso.io", verified: true },
-        "hikari-public-read": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-public-read-org.turso.io", verified: true },
+        "hikari-catalog-principal": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-catalog-principal-org.turso.io", verifiedAt: new Date().toISOString(), rowCounts: {}, verified: true },
+        "hikari-entities": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-entities-org.turso.io", verifiedAt: new Date().toISOString(), rowCounts: {}, verified: true },
+        "hikari-episodes": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-episodes-org.turso.io", verifiedAt: new Date().toISOString(), rowCounts: {}, verified: true },
+        "hikari-public-read": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-public-read-org.turso.io", verifiedAt: new Date().toISOString(), rowCounts: {}, verified: true },
       },
     },
     approvedLimits: {
@@ -1356,6 +1356,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       maxRetries: 3,
     },
     plan: {
+      assumedExistingRowsPerTable: {},
       totals: {
         estimatedTotalOpsWithLogicalBackup: 100,
         estimatedRowsRead: 10,
