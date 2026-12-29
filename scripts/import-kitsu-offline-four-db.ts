@@ -214,6 +214,19 @@ async function main(): Promise<void> {
       preparation,
       checkpoint,
       checkpointPath: args.checkpointPath,
+      batchConfig: {
+        batchSize: args.batchSize,
+        maxStatementsPerBatch: args.maxStatementsPerBatch,
+        maxParamsPerBatch: args.maxParamsPerBatch,
+        maxPayloadBytesPerBatch: args.maxPayloadBytesPerBatch,
+      },
+      budgetLimits: {
+        maxEstimatedOps: args.maxEstimatedOps,
+        maxRowsRead: args.maxRowsRead,
+        maxRowsWritten: args.maxRowsWritten,
+        maxBatches: args.maxBatches,
+        maxRetries: args.maxRetries,
+      },
       targets: {
         "hikari-catalog-principal": {
           url: process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL ?? "",
