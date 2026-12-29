@@ -3106,6 +3106,9 @@ export async function runTableBatchesWithCheckpoint(
   const batchPlanSha256 = batchPlanHash.digest("hex");
 
   if (cp.completedTables.includes(tableKey)) {
+    if (cp.pendingBatch?.db === options.db && cp.pendingBatch.table === options.table) {
+      throw new Error(`Checkpoint inválido: tabela ${tableKey} consta como concluída, mas ainda possui lote pendente.`);
+    }
     if (cp.completedTablePlanSha256[tableKey] !== batchPlanSha256) {
       throw new Error(`Checkpoint incompatível: o plano da tabela concluída ${tableKey} mudou.`);
     }
@@ -3122,7 +3125,7 @@ export async function runTableBatchesWithCheckpoint(
   // process death after the server committed but before the local checkpoint advanced.
   const pending = cp.pendingBatch ?? null;
   if (pending) {
-    if (pending.db !== options.db || pending.table !== options.table ||
+    if (!resumingCurrentTable || pending.db !== options.db || pending.table !== options.table ||
         pending.batchPlanSha256 !== batchPlanSha256 ||
         pending.batchIndex !== resumeFromBatch ||
         !batches[pending.batchIndex]) {
