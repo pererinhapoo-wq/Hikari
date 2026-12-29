@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createClient, type Client } from "@libsql/client/node";
+import { createClient, type Client, type InStatement } from "@libsql/client/node";
 import test from "node:test";
 import {
   createCheckpoint,
@@ -125,31 +125,30 @@ test("paged staging source orders composite primary keys and bounds batches", as
     maxParamsPerBatch: 100,
     maxPayloadBytesPerBatch: 16_384,
   };
+  await client.execute(
+    "CREATE TABLE sample (part_a TEXT NOT NULL, part_b INTEGER NOT NULL, value TEXT, PRIMARY KEY (part_a, part_b))",
+  );
+  for (const row of [
+    ["b", 2, "b2"],
+    ["a", 2, "a2"],
+    ["a", 1, "a1"],
+    ["b", 1, "b1"],
+    ["c", 1, "c1"],
+  ]) {
+    await client.execute({
+      sql: "INSERT INTO sample (part_a, part_b, value) VALUES (?, ?, ?)",
+      args: row as [string, number, string],
+    });
+  }
   const transaction = await client.transaction("read");
   try {
-    await transaction.execute(
-      "CREATE TABLE sample (part_a TEXT NOT NULL, part_b INTEGER NOT NULL, value TEXT, PRIMARY KEY (part_a, part_b))",
-    );
-    for (const row of [
-      ["b", 2, "b2"],
-      ["a", 2, "a2"],
-      ["a", 1, "a1"],
-      ["b", 1, "b1"],
-      ["c", 1, "c1"],
-    ]) {
-      await transaction.execute({
-        sql: "INSERT INTO sample (part_a, part_b, value) VALUES (?, ?, ?)",
-        args: row as [string, number, string],
-      });
-    }
-
     const source = await prepareOfflineStagingStatementSource(
       transaction,
       "hikari-entities",
       "sample",
       config,
     );
-    const statements = [];
+    const statements: InStatement[] = [];
     for await (const statement of source.iterateStatements()) statements.push(statement);
 
     assert.equal(source.statementCount, 5);
@@ -168,9 +167,9 @@ test("paged staging source orders composite primary keys and bounds batches", as
 test("paged staging source rejects a table without a primary key", async () => {
   const directory = mkdtempSync(join(tmpdir(), "hikari-paged-no-pk-"));
   const client = createClient({ url: `file:${join(directory, "source.db")}` });
+  await client.execute("CREATE TABLE no_pk (value TEXT)");
   const transaction = await client.transaction("read");
   try {
-    await transaction.execute("CREATE TABLE no_pk (value TEXT)");
     await assert.rejects(
       () => prepareOfflineStagingStatementSource(transaction, "hikari-entities", "no_pk"),
       /não possui chave primária/,
