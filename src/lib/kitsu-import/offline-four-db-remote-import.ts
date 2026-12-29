@@ -232,14 +232,36 @@ async function verifyRemoteReplacementSchemas(
     "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
   );
   const actual = new Map(triggerRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
-  const missingOrChanged = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
+  const unexpected = [...actual.keys()].filter((name) => !TURSO_EXPECTED_SEARCH_TRIGGERS.includes(name as typeof TURSO_EXPECTED_SEARCH_TRIGGERS[number]));
+  const changed = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
     const sql = actual.get(name);
+    return Boolean(sql) && normalizeSqliteObjectSql(sql!) !==
+      normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+  });
+  if (unexpected.length > 0 || changed.length > 0) {
+    throw new Error(
+      `Triggers FTS5 remotos extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo: ${[...unexpected, ...changed].join(", ")}.`,
+    );
+  }
+  // If a process was terminated while the FTS helper had triggers suspended,
+  // restore only missing, known-good definitions before allowing replacement.
+  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+    if (!actual.has(name)) {
+      await catalog.execute(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    }
+  }
+  const restoredRows = await catalog.execute(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
+  );
+  const restored = new Map(restoredRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
+  const missingOrChanged = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
+    const sql = restored.get(name);
     return !sql || normalizeSqliteObjectSql(sql) !==
       normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
   });
-  if (missingOrChanged.length > 0 || actual.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
+  if (missingOrChanged.length > 0 || restored.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
     throw new Error(
-      `Triggers FTS5 remotos ausentes, extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo: ${missingOrChanged.join(", ")}.`,
+      `Não foi possível restaurar/verificar os seis triggers FTS5 antes da limpeza; nenhum banco foi limpo: ${missingOrChanged.join(", ")}.`,
     );
   }
 }
