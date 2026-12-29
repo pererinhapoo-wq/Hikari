@@ -70,7 +70,7 @@ test("remote batch reconciliation distinguishes committed, absent, partial and c
     { sql: 'INSERT INTO "catalog_anime" ("id", "value") VALUES (?, ?)', args: [2, "two"] },
   ];
   try {
-    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
+    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL, show_in_recent INTEGER NOT NULL DEFAULT 0)");
     assert.equal(await reconcileTursoBatch(client, batch), "not_committed");
 
     await executeTursoBatchAtomically(client, batch);
