@@ -1299,10 +1299,21 @@ function AdminTursoImportPage() {
                         {r.changed.length > 0 && <div>Divergentes: {r.changed.join(", ")}</div>}
                         {r.changedDetails?.map((detail) => (
                           <details key={detail.object} className="rounded border border-white/10 bg-black/20 p-2 mt-2">
-                            <summary className="cursor-pointer text-amber-200">{detail.object} — comparar SQL</summary>
-                            <div className="mt-2 space-y-2">
-                              <div><div className="text-white/60 mb-1">Esperado no SQLite</div><pre className="whitespace-pre-wrap break-all text-[10px] text-white/80">{detail.expectedSql}</pre></div>
-                              <div><div className="text-white/60 mb-1">Encontrado no Turso</div><pre className="whitespace-pre-wrap break-all text-[10px] text-white/80">{detail.actualSql}</pre></div>
+                            <summary className="cursor-pointer text-amber-200">{detail.object} — SQL de origem e Turso</summary>
+                            <div className="mt-2">
+                              <textarea
+                                readOnly
+                                rows={10}
+                                spellCheck={false}
+                                value={detail.comparisonText || [
+                                  "ESPERADO NO SQLITE",
+                                  detail.expectedSql || "(SQL esperado não recebido)",
+                                  "",
+                                  "ENCONTRADO NO TURSO",
+                                  detail.actualSql || "(SQL remoto não recebido)",
+                                ].join("\n")}
+                                className="w-full rounded-md border border-white/10 bg-black/40 p-2 font-mono text-[11px] leading-relaxed text-white/85 whitespace-pre overflow-auto"
+                              />
                             </div>
                           </details>
                         ))}
