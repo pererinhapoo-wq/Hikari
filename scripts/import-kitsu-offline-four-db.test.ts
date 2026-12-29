@@ -1116,10 +1116,37 @@ test("6b. Persists four validated SQLite staging files with a fingerprint-bound 
     );
 
     const originalCheckpoint = readFileSync(checkpointPath, "utf8");
+    const progressedCheckpoint = JSON.parse(originalCheckpoint) as Record<string, unknown>;
+    progressedCheckpoint.resetCompletedDbs = [
+      "hikari-catalog-principal",
+      "hikari-entities",
+      "hikari-episodes",
+      "hikari-public-read",
+    ];
+    progressedCheckpoint.resetPhaseCompleted = true;
+    progressedCheckpoint.state = "running";
+    progressedCheckpoint.updatedAt = "2026-12-29T00:00:00.000Z";
+    writeFileSync(checkpointPath, JSON.stringify(progressedCheckpoint, null, 2) + "\\n");
+    const resumedRecovery = await verifyOfflineStagingArtifact(fx.root, "staging-manifest.json");
+    assert.equal(resumedRecovery.ok, true, "a structurally valid progressed checkpoint must be resumable");
+    assert.notEqual(resumedRecovery.checkpointSha256, manifest.checkpoint.sha256);
+
+    progressedCheckpoint.resetCompletedDbs = [
+      "hikari-catalog-principal",
+      "hikari-entities",
+      "hikari-episodes",
+    ];
+    writeFileSync(checkpointPath, JSON.stringify(progressedCheckpoint, null, 2) + "\\n");
+    await assert.rejects(
+      () => verifyOfflineStagingArtifact(fx.root, "staging-manifest.json"),
+      /SHA256 do checkpoint não corresponde ao manifesto e não há progresso de retomada válido/,
+    );
+    writeFileSync(checkpointPath, originalCheckpoint);
+
     writeFileSync(checkpointPath, originalCheckpoint.replace("github-actions-test-1", "tampered-run"));
     await assert.rejects(
       () => verifyOfflineStagingArtifact(fx.root, "staging-manifest.json"),
-      /SHA256 do checkpoint não corresponde/,
+      /Checkpoint não corresponde ao fingerprint\\/runId do manifesto/,
     );
     writeFileSync(checkpointPath, originalCheckpoint);
 
