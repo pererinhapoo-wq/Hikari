@@ -26,6 +26,8 @@ export type WorkerInboundMessage =
       fileName: string;
       fileSizeBytes: number;
       buffer: ArrayBuffer;
+      fts5ManifestVerified?: boolean;
+      fts5ManifestRowCount?: number;
     }
   | {
       type: "PREPARE_TABLE_ITERATION";
@@ -299,13 +301,23 @@ async function handleValidateAndLoad(
           `Triggers FTS5 ausentes em ${msg.fileName}: ${missingTriggers.join(", ")}.`,
         );
       }
-      database.run(
-        `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
-      );
-      fts5IntegrityCheck = "ok";
-      fts5RowCount = Number(
-        readSingleScalar(database, `SELECT COUNT(*) FROM "catalog_anime_fts"`) ?? 0,
-      );
+      if (msg.fts5ManifestVerified === true) {
+        // sql.js is built without FTS5. The ZIP extractor only sets this flag
+        // after the manifest's FTS5 result and the catalog file hash are verified.
+        fts5IntegrityCheck = "ok";
+        fts5RowCount = msg.fts5ManifestRowCount;
+        warnings.push(
+          "FTS5 conferido pelo staging-manifest.json; verificação local omitida porque sql.js não inclui o módulo FTS5.",
+        );
+      } else {
+        database.run(
+          `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
+        );
+        fts5IntegrityCheck = "ok";
+        fts5RowCount = Number(
+          readSingleScalar(database, `SELECT COUNT(*) FROM "catalog_anime_fts"`) ?? 0,
+        );
+      }
       if (fts5RowCount !== (rowCounts.catalog_anime ?? 0)) {
         warnings.push(
           `Contagem local FTS5 (${fts5RowCount}) difere de catalog_anime (${rowCounts.catalog_anime ?? 0}); será reconstruída no Turso após o envio.`,

@@ -418,6 +418,8 @@ function AdminTursoImportPage() {
                   fileName,
                   fileSizeBytes,
                   buffer,
+                  fts5ManifestVerified: extracted.fts5ManifestVerified,
+                  fts5ManifestRowCount: extracted.fts5ManifestRowCount,
                 },
                 [buffer],
               );

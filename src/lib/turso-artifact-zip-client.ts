@@ -100,6 +100,9 @@ export interface ExtractedSqliteDatabase {
   fileName: string;
   fileSizeBytes: number;
   sha256: string;
+  /** FTS5 checks proven by the SHA-256-bound staging manifest. */
+  fts5ManifestVerified?: boolean;
+  fts5ManifestRowCount?: number;
   buffer: ArrayBuffer;
 }
 
@@ -816,6 +819,26 @@ export async function extractAndVerifyArtifactZip(
         fileName: baseName,
         fileSizeBytes: actualSizeBytes,
         sha256,
+        fts5ManifestVerified:
+          db === "hikari-catalog-principal" &&
+          manifestDb?.integrityCheck === "ok" &&
+          fileMatch &&
+          sizeMatch &&
+          sha256Match &&
+          parsedManifest?.fts5?.integrityCheck === "ok" &&
+          parsedManifest.fts5.triggersExactMatch === true &&
+          typeof parsedManifest.fts5.indexedRows === "number" &&
+          typeof parsedManifest.fts5.expectedRows === "number" &&
+          parsedManifest.fts5.indexedRows === parsedManifest.fts5.expectedRows,
+        fts5ManifestRowCount:
+          db === "hikari-catalog-principal" &&
+          parsedManifest?.fts5?.integrityCheck === "ok" &&
+          parsedManifest.fts5.triggersExactMatch === true &&
+          typeof parsedManifest.fts5.indexedRows === "number" &&
+          typeof parsedManifest.fts5.expectedRows === "number" &&
+          parsedManifest.fts5.indexedRows === parsedManifest.fts5.expectedRows
+            ? parsedManifest.fts5.indexedRows
+            : undefined,
         buffer: toExactArrayBuffer(bytes),
       };
 
