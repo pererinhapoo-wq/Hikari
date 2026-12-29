@@ -570,37 +570,51 @@ export async function runFourDbUploadWorkflow(
       `Preparando tabelas isoladas de staging (geração ${genSuffix}) nos quatro bancos...`,
       `Preparando geração ${runId} (${genSuffix}) sem tocar nos dados em produção.`,
     );
-    const prepRes = await fetchJsonWithTransientRetry<PrepareGenerationResponse>(
-      "/api/admin/turso-import/prepare",
-      {
-        method: "POST",
-        signal,
-        body: JSON.stringify({
-          confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
-          runId: checkpoint.runId,
-          sourceFingerprintSha256: compositeFingerprint,
-          snapshots,
-        }),
-      },
-      60_000,
-      getAuthToken,
-    );
-    if (!prepRes.ok || !prepRes.data?.ok) {
-      const prepBlockers = Array.isArray(prepRes.data?.blockers)
-        ? prepRes.data.blockers.filter((item): item is string => typeof item === "string")
-        : [];
-      const msg =
-        prepBlockers.join(" | ") ||
-        prepRes.error ||
-        `Falha HTTP ${prepRes.status || "desconhecida"} ao preparar staging nos quatro bancos Turso.`;
-      checkpoint.state = "paused_error";
-      checkpoint.lastError = msg;
+    const prepared = new Set<FourDbLogicalName>(checkpoint.preparedDbs);
+    for (const db of FOUR_DB_TARGET_NAMES) {
+      if (prepared.has(db)) continue;
+      emitProgress(
+        "preparing-staging",
+        db,
+        null,
+        0,
+        `Preparando staging de ${db} em uma execução isolada...`,
+        `Preparando ${db} separadamente para respeitar o limite de subrequisições do Cloudflare.`,
+      );
+      const prepRes = await fetchJsonWithTransientRetry<PrepareGenerationResponse>(
+        "/api/admin/turso-import/prepare",
+        {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+            runId: checkpoint.runId,
+            sourceFingerprintSha256: compositeFingerprint,
+            db,
+            snapshots,
+          }),
+        },
+        60_000,
+        getAuthToken,
+      );
+      if (!prepRes.ok || !prepRes.data?.ok) {
+        const prepBlockers = Array.isArray(prepRes.data?.blockers)
+          ? prepRes.data.blockers.filter((item): item is string => typeof item === "string")
+          : [];
+        const msg =
+          prepBlockers.join(" | ") ||
+          prepRes.error ||
+          `Falha HTTP ${prepRes.status || "desconhecida"} ao preparar staging em ${db}.`;
+        checkpoint.state = "paused_error";
+        checkpoint.lastError = msg;
+        persistCheckpoint();
+        emitProgress("error", db, null, 0, msg, `Erro no preparo de staging em ${db}: ${msg}`);
+        return { ok: false, verified: false, checkpoint, error: msg };
+      }
+      prepared.add(db);
+      checkpoint.preparedDbs = [...prepared];
       persistCheckpoint();
-      emitProgress("error", null, null, 0, msg, `Erro no preparo de staging: ${msg}`);
-      return { ok: false, verified: false, checkpoint, error: msg };
     }
-    checkpoint.preparedDbs = [...FOUR_DB_TARGET_NAMES];
-    persistCheckpoint();
 
     // 3. Reconcile checkpoint with authoritative server-side batch receipts on resume
     const completedTablesSet = new Set<string>(checkpoint.completedTables);
