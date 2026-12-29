@@ -545,6 +545,61 @@ test("1. Full offline preparation preserves distinct studio/company names, Publi
   }
 });
 
+test("Keeps all Kitsu anime when MAL/AniList IDs collide with UNIQUE catalog columns", async () => {
+  const fx = createSyntheticArtifacts({
+    mutateCatalogLine: (lines) => {
+      const first = structuredClone(lines[0]!) as { anime: { malId: number; anilistId: number } };
+      const second = structuredClone(lines[1]!) as { anime: { malId: number; anilistId: number } };
+      second.anime.malId = first.anime.malId;
+      second.anime.anilistId = first.anime.anilistId;
+      return [first, second];
+    },
+  });
+  const workDir = join(fx.root, "duplicate-external-id-work");
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip,
+      entitiesPath: fx.entitiesZip,
+      episodesPath: fx.episodesZip,
+      workDir,
+      keepStagingDbs: true,
+      strictExpectedCounts: false,
+    });
+
+    assert.equal(report.ok, true, report.integrityErrors.join("; "));
+    assert.equal(report.counts.catalog.animes, 2, "both distinct Kitsu anime must be retained");
+    assert.deepEqual(report.anomalies.duplicateMalIdsAcrossAnimes, [
+      { malId: 1, animeIds: ["kitsu-1", "kitsu-2"] },
+    ]);
+    assert.deepEqual(report.anomalies.duplicateAnilistIdsAcrossAnimes, [
+      { anilistId: 1, animeIds: ["kitsu-1", "kitsu-2"] },
+    ]);
+    assert.ok(
+      report.anomalies.warnings.some((warning) => warning.includes("valores originais preservados")),
+    );
+
+    const catalogDb = createClient({ url: `file:${report.staging.catalogDbPath}` });
+    try {
+      const rows = await catalogDb.execute(
+        `SELECT "id", "malId", "anilistId" FROM "catalog_anime" ORDER BY "id"`,
+      );
+      assert.deepEqual(
+        rows.rows.map((row) => [String(row.id), row.malId, row.anilistId]),
+        [
+          ["kitsu-1", null, null],
+          ["kitsu-2", null, null],
+        ],
+      );
+      const count = await catalogDb.execute(`SELECT COUNT(*) AS cnt FROM "catalog_anime"`);
+      assert.equal(Number(count.rows[0]?.cnt), 2);
+    } finally {
+      catalogDb.close();
+    }
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 test("Accepts complete legacy v1 episode manifests without inventing v2-only fields", async () => {
   const fx = createSyntheticArtifacts({ episodesManifestVersion: 1 });
   try {
