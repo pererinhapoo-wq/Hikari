@@ -26,8 +26,9 @@
     "typecheck:kitsu:episodes": "tsc --noEmit -p tsconfig.kitsu-episodes-typecheck.json",
     "import:kitsu:offline": "tsx scripts/import-kitsu-offline-four-db.ts --mode=prepare",
     "plan:kitsu:offline": "tsx scripts/import-kitsu-offline-four-db.ts --mode=dry-run",
-    "test:kitsu:offline": "tsx --test scripts/import-kitsu-offline-four-db.test.ts scripts/turso-remote-batch.test.ts scripts/offline-backup-payload-estimates.test.ts",
-    "typecheck:kitsu:offline": "tsc --noEmit -p tsconfig.kitsu-offline-typecheck.json"
+    "test:kitsu:offline": "tsx --test scripts/import-kitsu-offline-four-db.test.ts scripts/turso-remote-batch.test.ts scripts/offline-four-db-remote-executor.test.ts scripts/offline-backup-payload-estimates.test.ts",
+    "typecheck:kitsu:offline": "tsc --noEmit -p tsconfig.kitsu-offline-typecheck.json",
+    "execute:kitsu:offline": "tsx scripts/execute-kitsu-offline-four-db.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
