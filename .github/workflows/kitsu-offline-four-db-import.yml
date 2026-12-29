@@ -168,7 +168,7 @@ jobs:
             --catalog=.tmp-kitsu-artifacts/catalog \
             --entities=.tmp-kitsu-artifacts/entities \
             --episodes=.tmp-kitsu-artifacts/episodes \
-            --work-dir=.tmp-kitsu-offline-staging \
+            --work-dir=artifacts/kitsu-offline-four-db-plan/staging \
             --keep-staging \
             --checkpoint=artifacts/kitsu-offline-four-db-plan/checkpoint.json \
             --staging-manifest=artifacts/kitsu-offline-four-db-plan/staging-manifest.json \
@@ -184,21 +184,16 @@ jobs:
         run: |
           test -s artifacts/kitsu-offline-four-db-plan/checkpoint.json
           test -s artifacts/kitsu-offline-four-db-plan/staging-manifest.json
-          test -s .tmp-kitsu-offline-staging/staging-catalog.sqlite
-          test -s .tmp-kitsu-offline-staging/staging-entities.sqlite
-          test -s .tmp-kitsu-offline-staging/staging-episodes.sqlite
-          test -s .tmp-kitsu-offline-staging/staging-public-read.sqlite
+          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-catalog.sqlite
+          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-entities.sqlite
+          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-episodes.sqlite
+          test -s artifacts/kitsu-offline-four-db-plan/staging/staging-public-read.sqlite
 
       - name: Upload offline report, four SQLite staging DBs, and checkpoint
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kitsu-offline-four-db-plan-${{ github.run_id }}
-          path: |
-            artifacts/kitsu-offline-four-db-plan/
-            .tmp-kitsu-offline-staging/staging-catalog.sqlite
-            .tmp-kitsu-offline-staging/staging-entities.sqlite
-            .tmp-kitsu-offline-staging/staging-episodes.sqlite
-            .tmp-kitsu-offline-staging/staging-public-read.sqlite
+          path: artifacts/kitsu-offline-four-db-plan/
           if-no-files-found: warn
           retention-days: 14
