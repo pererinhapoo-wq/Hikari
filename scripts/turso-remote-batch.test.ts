@@ -20,7 +20,7 @@ const targetNames = [
 test("four Turso targets require four distinct explicit URLs and credentials", () => {
   const targets = Object.fromEntries(targetNames.map((name, index) => [
     name,
-    { url: `libsql://db-${index}.turso.io`, authToken: `token-${index}` },
+    { url: `libsql://${name}-org.turso.io`, authToken: `token-${index}` },
   ]));
   assert.doesNotThrow(() => validateFourDbTursoTargets(targets));
   assert.throws(() => validateFourDbTursoTargets({
@@ -35,6 +35,10 @@ test("four Turso targets require four distinct explicit URLs and credentials", (
     ...targets,
     "hikari-entities": { url: "file:/tmp/legacy.sqlite", authToken: "token" },
   }), /Protocolo não permitido/);
+  assert.throws(() => validateFourDbTursoTargets({
+    ...targets,
+    "hikari-entities": { url: "libsql://wrong-database-org.turso.io", authToken: "token" },
+  }), /Hostname do destino não identifica hikari-entities/);
 });
 
 test("atomic batch commits all statements or rolls back all statements locally", async () => {

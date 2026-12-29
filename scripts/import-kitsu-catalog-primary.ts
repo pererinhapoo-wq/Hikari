@@ -2474,7 +2474,11 @@ export async function runStage1CliForTest(
 }
 
 async function main(): Promise<void> {
-  await runStage1Cli(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  if (args.includes("--execute")) {
+    throw new Error("Importação Stage 1 legada bloqueada: o caminho API-driven foi desativado durante a migração para o importador offline auditado.");
+  }
+  await runStage1Cli(args);
 }
 
 const isEntrypoint =

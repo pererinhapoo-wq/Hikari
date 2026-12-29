@@ -102,6 +102,8 @@ export interface ReconciliationSummary {
 
 export interface PerDbBackupManifestEntry {
   db: ManagedTursoDbName;
+  /** Exact sanitized hostname of the remote database that was backed up. */
+  targetHostname?: string;
   createdAt: string;
   location: string;
   /** SHA-256 hex (64 caracteres) verificável do backup/dump do banco. */

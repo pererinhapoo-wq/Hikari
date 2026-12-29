@@ -76,6 +76,9 @@ async function main(): Promise<void> {
   validateCliArgs(args);
 
   const execute = args.includes("--execute");
+  if (execute) {
+    throw new Error("Importação legada bloqueada: use exclusivamente o importador offline de quatro bancos após auditoria e autorização final.");
+  }
   const confirm = args.includes("--confirm");
   const dryRun = !execute;
   const resume = args.includes("--resume");

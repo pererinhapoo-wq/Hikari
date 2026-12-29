@@ -73,7 +73,7 @@ function findUnique(files: string[], predicate: (path: string) => boolean, label
 function verifyRestoreEvidence(
   files: string[],
   expectedDb: string,
-): { sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string } {
+): { sha256: string; evidenceSha256: string; targetHostname: string; verifiedAt: string; counts: Record<string, number>; restorePath: string } {
   const restorePath = findUnique(
     files,
     (path) => path.endsWith(".restore.json") && basename(path).includes(expectedDb),
@@ -82,6 +82,10 @@ function verifyRestoreEvidence(
   const evidence = readJson(restorePath);
   if (evidence.db !== expectedDb) {
     throw new Error(`Banco inesperado em ${restorePath}: ${String(evidence.db)}`);
+  }
+  const targetHostname = requiredString(evidence.targetHostname, `${restorePath}.targetHostname`).toLowerCase();
+  if (!targetHostname.endsWith(".turso.io") || (targetHostname !== expectedDb && !targetHostname.startsWith(`${expectedDb}-`))) {
+    throw new Error(`Hostname de destino inválido para ${expectedDb}: ${targetHostname}`);
   }
   if (
     evidence.integrityVerified !== true ||
@@ -100,8 +104,39 @@ function verifyRestoreEvidence(
     throw new Error(`SHA-256 do dump não confere para ${expectedDb}`);
   }
 
+  const backupManifestPath = findUnique(
+    files,
+    (path) => {
+      if (!basename(path).endsWith("manifest.json")) return false;
+      try {
+        const value = readJson(path);
+        return Array.isArray(value.entries) && (value.entries as JsonRecord[]).some((entry) => entry.db === expectedDb);
+      } catch {
+        return false;
+      }
+    },
+    `manifesto completo de backup para ${expectedDb}`,
+  );
+  const backupManifest = readJson(backupManifestPath);
+  const entries = backupManifest.entries as JsonRecord[];
+  const distinctManifestDbs = new Set(entries.map((entry) => entry.db));
+  if (backupManifest.version !== 1 || entries.length !== REQUIRED_DATABASES.length || distinctManifestDbs.size !== REQUIRED_DATABASES.length) {
+    throw new Error("Manifesto genérico de backup não contém exatamente quatro bancos únicos.");
+  }
+  const manifestEntry = entries.find((entry) => entry.db === expectedDb);
+  if (!manifestEntry) throw new Error(`Entrada de manifesto ausente para ${expectedDb}`);
+  const evidenceSha256 = sha256File(restorePath);
+  if (String(manifestEntry.targetHostname ?? "").toLowerCase() !== targetHostname ||
+      String(manifestEntry.checksum ?? "").toLowerCase() !== dumpSha.toLowerCase() ||
+      String(manifestEntry.restoreEvidenceLocation ?? "") !== basename(restorePath) ||
+      String(manifestEntry.restoreEvidenceChecksum ?? "").toLowerCase() !== evidenceSha256.toLowerCase()) {
+    throw new Error(`Manifesto completo não vincula corretamente dump/evidência/hostname de ${expectedDb}`);
+  }
+
   return {
     sha256: dumpSha,
+    evidenceSha256,
+    targetHostname,
     verifiedAt: requiredString(evidence.restoreVerifiedAt, `${restorePath}.restoreVerifiedAt`),
     counts: requiredCounts(evidence.sourceRowCounts, `${restorePath}.sourceRowCounts`),
     restorePath,
@@ -110,6 +145,8 @@ function verifyRestoreEvidence(
 
 function verifyCatalogManifest(files: string[]): {
   sha256: string;
+  evidenceSha256: string;
+  targetHostname: string;
   verifiedAt: string;
   counts: Record<string, number>;
   restorePath: string;
@@ -133,6 +170,10 @@ function verifyCatalogManifest(files: string[]): {
   if (manifest.database !== "hikari-catalog-principal") {
     throw new Error("Manifesto não pertence ao hikari-catalog-principal.");
   }
+  const targetHostname = requiredString(manifest.targetHostname, "Catalog Principal targetHostname").toLowerCase();
+  if (!targetHostname.endsWith(".turso.io") || (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-"))) {
+    throw new Error(`Hostname do manifesto não identifica hikari-catalog-principal: ${targetHostname}`);
+  }
   const restore = manifest.restoreEvidence as JsonRecord | undefined;
   if (!restore || restore.integrityVerified !== true) {
     throw new Error("Manifesto do Catalog Principal não contém restauração íntegra.");
@@ -145,6 +186,9 @@ function verifyCatalogManifest(files: string[]): {
   }
 
   const evidence = readJson(evidencePath);
+  if (evidence.targetHostname !== targetHostname) {
+    throw new Error("Hostname do backup Catalog Principal diverge da evidência de restauração.");
+  }
   if (
     evidence.db !== "hikari-catalog" ||
     evidence.integrityVerified !== true ||
@@ -174,6 +218,8 @@ function verifyCatalogManifest(files: string[]): {
 
   return {
     sha256: dumpSha,
+    evidenceSha256: evidenceSha,
+    targetHostname,
     verifiedAt: requiredString(evidence.restoreVerifiedAt, "restoreVerifiedAt"),
     counts,
     restorePath: evidencePath,
@@ -195,8 +241,11 @@ function main(): void {
     "hikari-episodes": verifyRestoreEvidence(otherFiles, "hikari-episodes"),
     "hikari-public-read": verifyRestoreEvidence(otherFiles, "hikari-public-read"),
   } satisfies Record<(typeof REQUIRED_DATABASES)[number], {
-    sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
+    sha256: string; evidenceSha256: string; targetHostname: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
   }>;
+  if (new Set(Object.values(verified).map((entry) => entry.targetHostname)).size !== REQUIRED_DATABASES.length) {
+    throw new Error("Os hostnames dos quatro bancos do backup não são distintos.");
+  }
 
   const existingCounts: Record<string, number> = {};
   for (const db of REQUIRED_DATABASES) {
@@ -212,7 +261,7 @@ function main(): void {
     generatedAt: new Date().toISOString(),
     dbs: Object.fromEntries(REQUIRED_DATABASES.map((db) => [
       db,
-      { sha256: verified[db].sha256, verified: true, evidence: basename(verified[db].restorePath) },
+      { sha256: verified[db].sha256, evidenceSha256: verified[db].evidenceSha256, targetHostname: verified[db].targetHostname, verifiedAt: verified[db].verifiedAt, rowCounts: verified[db].counts, verified: true, evidence: basename(verified[db].restorePath) },
     ])),
     scope: "Quatro bancos Hikari; Catalog Principal do backup exclusivo mais recente e os outros três bancos das evidências individuais verificadas.",
   };

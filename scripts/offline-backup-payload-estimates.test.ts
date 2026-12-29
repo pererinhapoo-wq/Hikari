@@ -34,8 +34,10 @@ test("backup counts builder validates four independent restore evidences and emi
     _turso_migrations: 5, catalog_anime: 0, anime_alias: 0,
     catalog_anime_id_alias: 0, catalog_anime_fts: 0, turso_sync_state: 0,
   };
+  const catalogHostname = "hikari-catalog-principal-test.turso.io";
   const catalogEvidence = {
-    db: "hikari-catalog", restoreVerifiedAt: "2026-12-28T23:56:49.080Z",
+    db: "hikari-catalog", targetHostname: catalogHostname,
+    restoreVerifiedAt: "2026-12-28T23:56:49.080Z",
     dumpLocation: catalogDumpName, dumpChecksum: sha(catalogDump),
     integrityVerified: true, rowCountsMatch: true, sqliteIntegrityCheck: "ok",
     migrationsPresent: true, fts5Integrity: { ok: true, tablePresent: true },
@@ -44,12 +46,18 @@ test("backup counts builder validates four independent restore evidences and emi
   writeJson(join(catalog, catalogEvidenceName), catalogEvidence);
   const evidenceSha = sha(readFileSync(join(catalog, catalogEvidenceName), "utf8"));
   writeJson(join(catalog, "catalog-manifest.json"), {
-    database: "hikari-catalog-principal",
+    database: "hikari-catalog-principal", targetHostname: catalogHostname,
     dump: { file: catalogDumpName, sha256: sha(catalogDump) },
     restoreEvidence: { file: catalogEvidenceName, sha256: evidenceSha, integrityVerified: true },
     rowCounts: catalogCounts,
   });
 
+  const genericBackupEntries: Array<Record<string, unknown>> = [{
+    db: "hikari-catalog", targetHostname: catalogHostname,
+    checksum: sha(catalogDump),
+    restoreEvidenceLocation: catalogEvidenceName,
+    restoreEvidenceChecksum: evidenceSha,
+  }];
   for (const [db, table] of [
     ["hikari-entities", "catalog_character"],
     ["hikari-episodes", "catalog_episode"],
@@ -58,15 +66,24 @@ test("backup counts builder validates four independent restore evidences and emi
     const dumpName = `${db}.sql`;
     const evidenceName = `${db}.restore.json`;
     const dump = `-- ${db} logical dump`;
+    const targetHostname = `${db}-test.turso.io`;
     writeFileSync(join(other, dumpName), dump);
     writeJson(join(other, evidenceName), {
-      db, restoreVerifiedAt: "2026-12-28T23:43:55.000Z",
+      db, targetHostname, restoreVerifiedAt: "2026-12-28T23:43:55.000Z",
       dumpLocation: dumpName, dumpChecksum: sha(dump),
       integrityVerified: true, rowCountsMatch: true, sqliteIntegrityCheck: "ok",
       migrationsPresent: true,
       sourceRowCounts: { _turso_migrations: 1, [table]: 0 },
     });
+    genericBackupEntries.push({
+      db, targetHostname, checksum: sha(dump),
+      restoreEvidenceLocation: evidenceName,
+      restoreEvidenceChecksum: sha(readFileSync(join(other, evidenceName), "utf8")),
+    });
   }
+  writeJson(join(other, "hikari-kitsu-four-db-backup-manifest.json"), {
+    version: 1, entries: genericBackupEntries,
+  });
 
   cli("build-kitsu-offline-backup-counts.ts", [
     `--catalog-backup=${catalog}`,

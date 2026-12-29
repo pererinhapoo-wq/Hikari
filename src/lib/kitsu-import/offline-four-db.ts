@@ -574,7 +574,7 @@ export interface RealExecutionAuthorizationRequest {
   explicitAuthorization?: string;
   backupManifest?: {
     verifiedAt?: string;
-    dbs?: Record<string, { sha256?: string; verified?: boolean }>;
+    dbs?: Record<string, { sha256?: string; evidenceSha256?: string; verified?: boolean; targetHostname?: string; verifiedAt?: string; rowCounts?: Record<string, number> }>;
   } | null;
   approvedLimits?: Partial<OfflineBudgetLimits> | null;
   plan?: OfflineDryRunPlan | null;
@@ -3352,19 +3352,32 @@ export function validateRealExecutionAuthorization(
     passedChecks.push("explicitAuthorization");
   }
 
-  // Backup verification covering all 4 DBs
+  // Backup must be content-verified AND bound to the exact four destination hostnames.
   const manifestDbs = request.backupManifest?.dbs;
   if (!request.backupManifest || !isNonEmptyString(request.backupManifest.verifiedAt) || !manifestDbs) {
     blockers.push("Manifesto de backup verificado dos 4 bancos ausente.");
   } else {
     const missingOrUnverified = FOUR_DB_TARGET_NAMES.filter((db) => {
       const entry = manifestDbs[db];
-      return !entry || entry.verified !== true || !/^[a-f0-9]{64}$/i.test(String(entry.sha256 ?? ""));
+      return !entry || entry.verified !== true ||
+        !/^[a-f0-9]{64}$/i.test(String(entry.sha256 ?? "")) ||
+        !/^[a-f0-9]{64}$/i.test(String(entry.evidenceSha256 ?? "")) ||
+        !isNonEmptyString(entry.targetHostname) ||
+        !isNonEmptyString(entry.verifiedAt) ||
+        !entry.rowCounts || typeof entry.rowCounts !== "object";
     });
     if (missingOrUnverified.length > 0) {
-      blockers.push(`Backup não verificado para: ${missingOrUnverified.join(", ")}.`);
+      blockers.push(`Backup sem hash/evidência/hostname verificado para: ${missingOrUnverified.join(", ")}.`);
     } else {
-      passedChecks.push("backupManifest=4/4_verified");
+      passedChecks.push("backupManifest=4/4_verified_with_target_identity");
+      const maxBackupAgeMs = 24 * 60 * 60 * 1000;
+      const backupTimes = FOUR_DB_TARGET_NAMES.map((db) => Date.parse(manifestDbs[db]!.verifiedAt!));
+      const backupTimesValid = backupTimes.every((timestamp) =>
+        Number.isFinite(timestamp) && timestamp <= Date.now() + 5 * 60 * 1000 &&
+        Date.now() - timestamp <= maxBackupAgeMs
+      );
+      if (!backupTimesValid) blockers.push("Backup dos quatro bancos ausente, inválido ou com mais de 24 horas.");
+      else passedChecks.push("backupManifest=fresh_within_24h");
     }
   }
 
@@ -3394,6 +3407,30 @@ export function validateRealExecutionAuthorization(
   ) {
     blockers.push("Plano dry-run não aprovado: há contagens existentes ausentes/inválidas ou outros bloqueios de planejamento.");
   } else {
+    const backupCounts: Record<string, number> = {};
+    for (const db of FOUR_DB_TARGET_NAMES) {
+      for (const [table, count] of Object.entries(manifestDbs?.[db]?.rowCounts ?? {})) {
+        if (!Number.isSafeInteger(count) || count < 0) blockers.push(`Contagem inválida no backup verificado: ${db}.${table}.`);
+        else backupCounts[`${db}.${table}`] = count;
+      }
+    }
+    const plannedCounts = request.plan.assumedExistingRowsPerTable ?? {};
+    const backupKeys = Object.keys(backupCounts).sort();
+    const plannedKeys = Object.keys(plannedCounts).sort();
+    if (JSON.stringify(backupKeys) !== JSON.stringify(plannedKeys) ||
+        backupKeys.some((key) => backupCounts[key] !== plannedCounts[key])) {
+      blockers.push("Contagens usadas no dry-run não correspondem às contagens dos quatro backups verificados.");
+    } else {
+      passedChecks.push("backupRowCountsMatchDryRun");
+    }
+    const planTimestamp = Date.parse(request.plan.generatedAt);
+    if (!Number.isFinite(planTimestamp) || planTimestamp > Date.now() + 5 * 60 * 1000 ||
+        Date.now() - planTimestamp > 24 * 60 * 60 * 1000) {
+      blockers.push("Plano dry-run ausente, inválido ou com mais de 24 horas.");
+    } else {
+      passedChecks.push("dryRunPlan=fresh_within_24h");
+    }
+
     const exceeded: string[] = [];
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {
       exceeded.push("maxEstimatedOps");
@@ -3437,14 +3474,60 @@ export function validateRealExecutionAuthorization(
     "hikari-episodes": "TURSO_EPISODES_DATABASE_URL",
     "hikari-public-read": "TURSO_PUBLIC_READ_DATABASE_URL",
   };
-  const configuredUrls = FOUR_DB_TARGET_NAMES.map((db) =>
+  const targetUrls = Object.fromEntries(FOUR_DB_TARGET_NAMES.map((db) => [
+    db,
     (request.targetUrls?.[db] ?? request.env?.[targetUrlEnvNames[db]] ?? "").trim(),
-  ).filter(Boolean);
+  ])) as Record<FourDbLogicalName, string>;
+  const configuredUrls = Object.values(targetUrls).filter(Boolean);
+  if (configuredUrls.length !== FOUR_DB_TARGET_NAMES.length) {
+    blockers.push("As quatro URLs Turso explícitas são obrigatórias.");
+  }
   if (configuredUrls.length !== new Set(configuredUrls).size) {
     blockers.push("URLs duplicadas detectadas entre os 4 bancos de destino.");
   }
-  if (configuredUrls.length === 4 && (!legacyUrl || legacyUrl !== primaryUrl)) {
-    passedChecks.push("fourDistinctTargetUrls");
+
+  const expectedHostnameMatches = (db: FourDbLogicalName, hostname: string) =>
+    hostname === db || hostname.startsWith(`${db}-`);
+  const targetHostnames: Partial<Record<FourDbLogicalName, string>> = {};
+  let targetHostnamesValid = configuredUrls.length === FOUR_DB_TARGET_NAMES.length && configuredUrls.length === new Set(configuredUrls).size;
+  for (const db of FOUR_DB_TARGET_NAMES) {
+    const rawUrl = targetUrls[db];
+    if (!rawUrl) continue;
+    try {
+      const parsed = new URL(rawUrl.startsWith("libsql://")
+        ? `https://${rawUrl.slice("libsql://".length)}`
+        : rawUrl);
+      const hostname = parsed.hostname.toLowerCase();
+      targetHostnames[db] = hostname;
+      if (!hostname.endsWith(".turso.io")) {
+        targetHostnamesValid = false;
+        blockers.push(`Hostname fora do domínio Turso esperado para ${db} (${hostname}).`);
+      }
+      if (parsed.protocol !== "https:") {
+        targetHostnamesValid = false;
+        blockers.push(`Protocolo inválido para ${db}; use endpoint libsql/https.`);
+      }
+      if (!expectedHostnameMatches(db, hostname)) {
+        targetHostnamesValid = false;
+        blockers.push(`Hostname não identifica o destino esperado ${db} (${hostname}).`);
+      }
+      const backupHostname = manifestDbs?.[db]?.targetHostname?.toLowerCase();
+      if (!backupHostname || backupHostname !== hostname) {
+        targetHostnamesValid = false;
+        blockers.push(`Hostname do backup não corresponde ao destino atual ${db}.`);
+      }
+    } catch {
+      targetHostnamesValid = false;
+      blockers.push(`URL inválida para o destino ${db}.`);
+    }
+  }
+  const distinctHosts = Object.values(targetHostnames);
+  if (distinctHosts.length !== FOUR_DB_TARGET_NAMES.length ||
+      distinctHosts.length !== new Set(distinctHosts).size) {
+    blockers.push("Os quatro hostnames Turso devem estar presentes e ser distintos.");
+  }
+  if (configuredUrls.length === 4 && distinctHosts.length === 4 && targetHostnamesValid) {
+    passedChecks.push("fourDistinctTargetUrlsAndBackupHostnames");
   }
 
   return {

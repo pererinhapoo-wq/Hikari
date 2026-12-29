@@ -145,7 +145,7 @@ async function main(): Promise<void> {
     const plan = readOptionalJson<ReturnType<typeof buildOfflineDryRunPlan>>(args.planPath);
     const backupManifest = readOptionalJson<{
       verifiedAt?: string;
-      dbs?: Record<string, { sha256?: string; verified?: boolean }>;
+      dbs?: Record<string, { sha256?: string; evidenceSha256?: string; verified?: boolean; targetHostname?: string; verifiedAt?: string; rowCounts?: Record<string, number> }>;
     }>(args.backupManifestPath);
 
     if (!args.workDir || !args.reportPath || !args.checkpointPath || !args.stagingManifestPath || !args.planPath || !args.backupManifestPath) {

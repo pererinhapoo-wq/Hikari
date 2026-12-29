@@ -103,6 +103,7 @@ const CORE_CATALOG_INDEXES = TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.filter(
 export interface RestoreEvidenceDocument {
   version: 1;
   db: ManagedTursoDbName;
+  targetHostname?: string;
   restoreValidationId: string;
   restoreVerifiedAt: string;
   dumpLocation: string;
@@ -445,6 +446,7 @@ export async function restoreAndVerifyDumpInIsolation(input: {
   dumpChecksum: string;
   sourceRowCounts: Record<string, number>;
   sourceTables?: readonly string[];
+  targetHostname?: string;
   restoreValidationId?: string;
 }): Promise<RestoreEvidenceDocument> {
   const restoreValidationId =
@@ -636,6 +638,7 @@ export async function restoreAndVerifyDumpInIsolation(input: {
   return {
     version: 1,
     db: input.dbName,
+    ...(input.targetHostname ? { targetHostname: input.targetHostname.toLowerCase() } : {}),
     restoreValidationId,
     restoreVerifiedAt,
     dumpLocation: input.dumpLocation,
@@ -669,9 +672,23 @@ export async function createAndVerifyFourDbBackups(
   options: {
     outputDir: string;
     batchId?: string;
+    targetHostnames: Record<ManagedTursoDbName, string>;
     onLog?: (message: string) => void;
   },
 ): Promise<FourDbBackupCreationResult> {
+  const expectedHostnames = BACKUP_DB_ORDER.map((db) => {
+    const hostname = String(options.targetHostnames[db] ?? "").trim().toLowerCase();
+    const expectedPrefix = db === "hikari-catalog" ? "hikari-catalog-principal" : db;
+    if (!hostname.endsWith(".turso.io") ||
+        (hostname !== expectedPrefix && !hostname.startsWith(`${expectedPrefix}-`))) {
+      throw new Error(`Hostname de backup inválido para ${db}; nenhum dump será iniciado.`);
+    }
+    return hostname;
+  });
+  if (new Set(expectedHostnames).size !== BACKUP_DB_ORDER.length) {
+    throw new Error("Os quatro backups precisam usar hostnames Turso distintos; nenhum dump será iniciado.");
+  }
+
   const outputDir = resolve(options.outputDir);
   mkdirSync(outputDir, { recursive: true });
 
@@ -714,6 +731,7 @@ export async function createAndVerifyFourDbBackups(
         dumpChecksum: actualDumpSha,
         sourceRowCounts: dump.sourceRowCounts,
         sourceTables: dump.tables,
+        targetHostname: options.targetHostnames?.[dbName],
         restoreValidationId: `${batchId}-${dbName}`,
       });
 
@@ -728,6 +746,7 @@ export async function createAndVerifyFourDbBackups(
 
       entries.push({
         db: dbName,
+        ...(options.targetHostnames?.[dbName] ? { targetHostname: options.targetHostnames[dbName]!.toLowerCase() } : {}),
         createdAt,
         location: dumpFileName,
         checksum: actualDumpSha,
@@ -929,6 +948,13 @@ export async function verifyManifestAndRestoreEvidenceFiles(
     }
     if (evidence.db !== dbName) {
       errors.push(`${dbName}: evidência refere-se a outro banco (${String(evidence.db)})`);
+      dbOk = false;
+    }
+    const expectedHostnamePrefix = dbName === "hikari-catalog" ? "hikari-catalog-principal" : dbName;
+    const targetHostname = String(entry.targetHostname ?? "").toLowerCase();
+    if (!targetHostname || (targetHostname !== expectedHostnamePrefix && !targetHostname.startsWith(`${expectedHostnamePrefix}-`)) ||
+        evidence.targetHostname?.toLowerCase() !== targetHostname) {
+      errors.push(`${dbName}: hostname do backup não identifica o destino esperado ou diverge da evidência.`);
       dbOk = false;
     }
     if (

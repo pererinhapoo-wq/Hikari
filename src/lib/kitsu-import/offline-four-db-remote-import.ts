@@ -103,7 +103,7 @@ export async function executeOfflineFourDbRemoteImport(
 
     // Local files are fully validated before opening any remote destination.
     remoteClients = openFourDbTursoClients(options.targets);
-    await verifyRemoteReplacementSchemas(remoteClients);
+    await verifyRemoteReplacementSchemas(remoteClients, sourceClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -208,61 +208,98 @@ export async function executeOfflineFourDbRemoteImport(
 }
 
 
+export interface SqliteSchemaObjectSnapshot {
+  type: string;
+  name: string;
+  sql: string | null;
+}
+
+/** Compare complete persisted DDL, including table constraints, indexes and triggers. */
+export function diffSqliteSchemaObjects(
+  expected: readonly SqliteSchemaObjectSnapshot[],
+  actual: readonly SqliteSchemaObjectSnapshot[],
+): string[] {
+  const key = (object: SqliteSchemaObjectSnapshot) => `${object.type}:${object.name}`;
+  const expectedByKey = new Map(expected.map((object) => [key(object), object]));
+  const actualByKey = new Map(actual.map((object) => [key(object), object]));
+  const differences: string[] = [];
+
+  for (const name of expectedByKey.keys()) {
+    if (!actualByKey.has(name)) differences.push(`ausente: ${name}`);
+  }
+  for (const name of actualByKey.keys()) {
+    if (!expectedByKey.has(name)) differences.push(`inesperado: ${name}`);
+  }
+  for (const [name, expectedObject] of expectedByKey) {
+    const actualObject = actualByKey.get(name);
+    if (!actualObject) continue;
+    const expectedSql = expectedObject.sql === null ? null : normalizeSqliteObjectSql(expectedObject.sql);
+    const actualSql = actualObject.sql === null ? null : normalizeSqliteObjectSql(actualObject.sql);
+    if (expectedSql !== actualSql) differences.push(`DDL divergente: ${name}`);
+  }
+  return differences;
+}
+
 async function verifyRemoteReplacementSchemas(
   clients: Record<FourDbLogicalName, Client>,
+  sources: Record<FourDbLogicalName, Client>,
 ): Promise<void> {
   for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
-    const result = await clients[db].execute(
-      "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')",
-    );
-    const existing = new Set(result.rows.map((row) => String(row.name ?? "")));
-    const required = new Set([
+    const requiredTables = new Set([
       ...FK_SAFE_DELETE_ORDER[db],
       ...FK_SAFE_INSERT_ORDER[db],
       "_turso_migrations",
-      "turso_sync_state",
     ]);
-    const missing = [...required].filter((table) => !existing.has(table));
-    if (missing.length > 0) {
-      throw new Error(`Schema remoto incompleto em ${db}; nenhuma tabela foi limpa. Ausentes: ${missing.join(", ")}.`);
+    // turso_sync_state exists only in Catalog Principal and Episodes; it is preserved there.
+    if (db === "hikari-catalog-principal" || db === "hikari-episodes") {
+      requiredTables.add("turso_sync_state");
+    }
+    const [sourceObjectsResult, remoteObjectsResult] = await Promise.all([
+      sources[db].execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      ),
+      clients[db].execute(
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      ),
+    ]);
+    const toSnapshots = (rows: typeof sourceObjectsResult.rows): SqliteSchemaObjectSnapshot[] =>
+      rows.map((row) => ({
+        type: String(row.type ?? ""),
+        name: String(row.name ?? ""),
+        sql: row.sql == null ? null : String(row.sql),
+      }));
+    const sourceObjects = toSnapshots(sourceObjectsResult.rows);
+    const remoteObjects = toSnapshots(remoteObjectsResult.rows);
+    const sourceTables = new Set(sourceObjects.filter((object) => object.type === "table").map((object) => object.name));
+    const missingFromStaging = [...requiredTables].filter((table) => !sourceTables.has(table));
+    if (missingFromStaging.length > 0) {
+      throw new Error(`Staging contém schema incompleto em ${db}: ${missingFromStaging.join(", ")}.`);
+    }
+
+    const differences = diffSqliteSchemaObjects(sourceObjects, remoteObjects);
+    if (differences.length > 0) {
+      throw new Error(
+        `Schema remoto diverge do staging em ${db}; nenhuma tabela foi limpa: ${differences.slice(0, 20).join("; ")}.`,
+      );
     }
   }
 
-  const catalog = clients["hikari-catalog-principal"];
-  const triggerRows = await catalog.execute(
-    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
+  const catalogObjects = await clients["hikari-catalog-principal"].execute(
+    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
   );
-  const actual = new Map(triggerRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
-  const unexpected = [...actual.keys()].filter((name) => !TURSO_EXPECTED_SEARCH_TRIGGERS.includes(name as typeof TURSO_EXPECTED_SEARCH_TRIGGERS[number]));
-  const changed = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
-    const sql = actual.get(name);
-    return Boolean(sql) && normalizeSqliteObjectSql(sql!) !==
-      normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
-  });
-  if (unexpected.length > 0 || changed.length > 0) {
-    throw new Error(
-      `Triggers FTS5 remotos extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo: ${[...unexpected, ...changed].join(", ")}.`,
-    );
-  }
-  // If a process was terminated while the FTS helper had triggers suspended,
-  // restore only missing, known-good definitions before allowing replacement.
-  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
-    if (!actual.has(name)) {
-      await catalog.execute(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
-    }
-  }
-  const restoredRows = await catalog.execute(
-    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'",
+  const actualTriggers = new Map(catalogObjects.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
+  const unexpected = [...actualTriggers.keys()].filter(
+    (name) => !TURSO_EXPECTED_SEARCH_TRIGGERS.includes(name as typeof TURSO_EXPECTED_SEARCH_TRIGGERS[number]),
   );
-  const restored = new Map(restoredRows.rows.map((row) => [String(row.name ?? ""), String(row.sql ?? "")]));
   const missingOrChanged = TURSO_EXPECTED_SEARCH_TRIGGERS.filter((name) => {
-    const sql = restored.get(name);
+    const sql = actualTriggers.get(name);
     return !sql || normalizeSqliteObjectSql(sql) !==
       normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
   });
-  if (missingOrChanged.length > 0 || restored.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
+  if (unexpected.length > 0 || missingOrChanged.length > 0 ||
+      actualTriggers.size !== TURSO_EXPECTED_SEARCH_TRIGGERS.length) {
     throw new Error(
-      `Não foi possível restaurar/verificar os seis triggers FTS5 antes da limpeza; nenhum banco foi limpo: ${missingOrChanged.join(", ")}.`,
+      `Triggers FTS5 ausentes, extras ou divergentes em hikari-catalog-principal; nenhum banco foi limpo. Ausentes/divergentes: ${missingOrChanged.join(", ")}. Extras: ${unexpected.join(", ")}.`,
     );
   }
 }

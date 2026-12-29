@@ -1507,7 +1507,7 @@ test("retomada via arquivo JSON (--resume) valida persistedAnimeIds no banco, re
         ),
       (err: unknown) => {
         const stderr = String((err as { stderr?: Buffer | string }).stderr ?? "");
-        return /DRY_RUN/.test(stderr);
+        return /Importação Stage 1 legada bloqueada/.test(stderr);
       },
     );
   } finally {
