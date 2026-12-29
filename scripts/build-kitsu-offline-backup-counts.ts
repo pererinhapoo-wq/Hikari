@@ -229,3 +229,4 @@ function main(): void {
   }, null, 2)}\n`);
 }
 if (process.argv[1] && /build-kitsu-offline-backup-counts(?:\\.ts|\\.js)$/.test(basename(process.argv[1]))) main();
+if (process.argv[1] && (basename(process.argv[1]) === "build-kitsu-offline-backup-counts.ts" || basename(process.argv[1]) === "build-kitsu-offline-backup-counts.js")) main();
