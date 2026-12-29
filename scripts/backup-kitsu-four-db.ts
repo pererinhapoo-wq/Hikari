@@ -133,6 +133,9 @@ async function main(): Promise<void> {
     if (!cfg.url) throw new Error(`URL ausente para ${db}.`);
     const hostname = new URL(toHttpLibsqlUrl(cfg.url)).hostname.toLowerCase();
     const expected = db === "hikari-catalog" ? "hikari-catalog-principal" : db;
+    if (!hostname.endsWith(".turso.io")) {
+      throw new Error(`Hostname fora do domínio Turso esperado: ${hostname}; backup bloqueado antes da conexão.`);
+    }
     if (hostname !== expected && !hostname.startsWith(`${expected}-`)) {
       throw new Error(`Hostname ${hostname} não identifica o destino esperado ${expected}; backup bloqueado antes da conexão.`);
     }
