@@ -119,6 +119,10 @@ function verifyRestoreEvidence(
   );
   const backupManifest = readJson(backupManifestPath);
   const entries = backupManifest.entries as JsonRecord[];
+  const distinctManifestDbs = new Set(entries.map((entry) => entry.db));
+  if (backupManifest.version !== 1 || entries.length !== REQUIRED_DATABASES.length || distinctManifestDbs.size !== REQUIRED_DATABASES.length) {
+    throw new Error("Manifesto genérico de backup não contém exatamente quatro bancos únicos.");
+  }
   const manifestEntry = entries.find((entry) => entry.db === expectedDb);
   if (!manifestEntry) throw new Error(`Entrada de manifesto ausente para ${expectedDb}`);
   const evidenceSha256 = sha256File(restorePath);
@@ -239,6 +243,9 @@ function main(): void {
   } satisfies Record<(typeof REQUIRED_DATABASES)[number], {
     sha256: string; evidenceSha256: string; targetHostname: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
   }>;
+  if (new Set(Object.values(verified).map((entry) => entry.targetHostname)).size !== REQUIRED_DATABASES.length) {
+    throw new Error("Os hostnames dos quatro bancos do backup não são distintos.");
+  }
 
   const existingCounts: Record<string, number> = {};
   for (const db of REQUIRED_DATABASES) {
