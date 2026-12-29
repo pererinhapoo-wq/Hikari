@@ -1092,18 +1092,32 @@ export async function runFourDbReconcileBatch(
       };
     }
 
+    // Reconcile the entire batch with ONE Turso query. The previous per-row
+    // SELECT loop exhausted Cloudflare's per-invocation subrequest budget
+    // (125 rows could create 125 outbound fetches in a single Worker request).
+    const decodedRows = request.rows.map((row) =>
+      row.map((cell) => decodeSqlValue(cell)),
+    );
+    const tupleSql = decodedRows
+      .map(() => `(${pkCols.map(() => "?").join(", ")})`)
+      .join(", ");
+    const keyArgs = decodedRows.flatMap((row) =>
+      pkIndexes.map((idx) => row[idx]!),
+    );
+    const stagedRows = await client.execute({
+      sql: `SELECT ${selectSql} FROM ${quotedStageTable}
+            WHERE (${pkCols.map(quoteIdent).join(", ")}) IN (VALUES ${tupleSql})`,
+      args: keyArgs,
+    });
+
     let foundRows = 0;
-    for (const row of request.rows) {
-      const decodedArgs = row.map((cell) => decodeSqlValue(cell));
-      const keyArgs = pkIndexes.map((idx) => decodedArgs[idx]!);
-
-      const res = await client.execute({
-        sql: `SELECT ${selectSql} FROM ${quotedStageTable} WHERE ${whereSql} LIMIT 2`,
-        args: keyArgs,
-      });
-
-      if (res.rows.length === 0) continue;
-      if (res.rows.length > 1) {
+    for (const decodedArgs of decodedRows) {
+      const matches = stagedRows.rows.filter((remoteRow) =>
+        pkIndexes.every((idx, keyIndex) =>
+          sqlValuesEqual(remoteRow[pkCols[keyIndex]!], decodedArgs[idx]!),
+        ),
+      );
+      if (matches.length > 1) {
         return {
           ok: true,
           db: request.db,
@@ -1116,9 +1130,10 @@ export async function runFourDbReconcileBatch(
           reason: "Mais de uma linha encontrada para a mesma chave primária no staging.",
         };
       }
+      if (matches.length === 0) continue;
 
       foundRows += 1;
-      const remoteRow = res.rows[0]!;
+      const remoteRow = matches[0]!;
       for (let i = 0; i < request.columns.length; i += 1) {
         const col = request.columns[i]!;
         if (!sqlValuesEqual(remoteRow[col], decodedArgs[i]!)) {
