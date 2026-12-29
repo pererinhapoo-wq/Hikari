@@ -2786,8 +2786,9 @@ export interface OfflineStagingInsertStatements {
 }
 
 /**
- * Builds INSERT statements using the same SQLite metadata, column ordering,
- * SQL text and bound-value conversion used by the remote importer.
+ * Legacy materializing builder retained for the offline batch estimator.
+ * Production import uses prepareOfflineStagingStatementSource below.
+ * Keep this builder's output and behavior stable for existing estimates.
  */
 export async function buildOfflineStagingInsertStatements(
   source: Client,
@@ -2994,9 +2995,9 @@ export interface OfflineStagingBatchEstimate {
 }
 
 /**
- * Counts local staging INSERT batches with the exact shared statement builder
- * and the same splitter called by runTableBatchesWithCheckpoint.
- * This function opens only the four local SQLite files and runs read queries.
+ * Counts local staging INSERT batches using the legacy materialized builder.
+ * The production importer now streams in deterministic primary-key order; this
+ * estimator intentionally preserves its prior builder behavior and read-only scope.
  */
 export async function estimateOfflineStagingBatchCounts(
   prep: OfflinePreparationReport,
