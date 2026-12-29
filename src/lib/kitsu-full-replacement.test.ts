@@ -27,6 +27,13 @@ import {
 import { ensureTursoEntitiesSchema } from "@/lib/turso-entities-schema.server";
 import { TURSO_CATALOG_PRIMARY_MIGRATIONS } from "@/lib/turso-schema.server";
 
+const TEST_TURSO_TARGET_HOSTNAMES = {
+  "hikari-catalog": "hikari-catalog-principal-test.turso.io",
+  "hikari-entities": "hikari-entities-test.turso.io",
+  "hikari-episodes": "hikari-episodes-test.turso.io",
+  "hikari-public-read": "hikari-public-read-test.turso.io",
+} as const;
+
 async function createHikariCatalogDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await db.execute(`CREATE TABLE "_turso_migrations" (
@@ -470,6 +477,7 @@ test("backup-restore: exports real dumps, restores in isolation, and rejects tam
     const result = await createAndVerifyFourDbBackups(clients, {
       outputDir: dir,
       batchId: "test-batch",
+      targetHostnames: TEST_TURSO_TARGET_HOSTNAMES,
     });
 
     assert.equal(result.ok, true, `Backup failed: ${result.errors.join("; ")}`);
@@ -618,6 +626,7 @@ test("replaceFourDbContent full_content_replacement: DRY-RUN read-only, blocks p
     const backup = await createAndVerifyFourDbBackups(clients, {
       outputDir: dir,
       batchId: "replace-backup",
+      targetHostnames: TEST_TURSO_TARGET_HOSTNAMES,
     });
     assert.equal(backup.ok, true);
     assert.ok(backup.manifest);
@@ -698,6 +707,7 @@ test("replaceFourDbContent full_content_replacement: rolls back failing DB and l
     const backup = await createAndVerifyFourDbBackups(clients, {
       outputDir: dir,
       batchId: "rollback-backup",
+      targetHostnames: TEST_TURSO_TARGET_HOSTNAMES,
     });
     assert.ok(backup.manifest);
 
@@ -822,6 +832,7 @@ test("runKitsuFourDbImport: permite catálogo completo em EXECUTE com skipEpisod
     const backup = await createAndVerifyFourDbBackups(clients, {
       outputDir: dir,
       batchId: "skip-episodes-backup",
+      targetHostnames: TEST_TURSO_TARGET_HOSTNAMES,
     });
     assert.ok(backup.manifest);
 
@@ -931,6 +942,7 @@ test("runKitsuFourDbImport: validates full 4-DB consistency post-import and reco
     const backup = await createAndVerifyFourDbBackups(clients, {
       outputDir: dir,
       batchId: "import-exec-backup",
+      targetHostnames: TEST_TURSO_TARGET_HOSTNAMES,
     });
     assert.ok(backup.manifest);
 
