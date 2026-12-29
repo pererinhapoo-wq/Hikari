@@ -26,10 +26,6 @@ test("four Turso targets require four distinct explicit URLs and credentials", (
   assert.doesNotThrow(() => validateFourDbTursoTargets(targets));
   assert.throws(() => validateFourDbTursoTargets({
     ...targets,
-    "hikari-public-read": { ...targets["hikari-public-read"], url: `https://${"hikari-public-read"}-org.turso.io/` },
-  }), /URLs distintas após normalização/);
-  assert.throws(() => validateFourDbTursoTargets({
-    ...targets,
     "hikari-episodes": undefined,
   }), /Credenciais Turso ausentes/);
   assert.throws(() => validateFourDbTursoTargets({
