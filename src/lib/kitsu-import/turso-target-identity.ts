@@ -18,7 +18,8 @@ export function normalizeTursoTargetUrl(raw: string): string {
   if (parsed.protocol !== "libsql:" && parsed.protocol !== "https:") {
     throw new Error(`Protocolo Turso não permitido: ${parsed.protocol}`);
   }
-  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash ||
+      (parsed.pathname !== "" && parsed.pathname !== "/")) {
     throw new Error("URL Turso contém host ausente ou componentes não permitidos.");
   }
 
@@ -39,9 +40,12 @@ export function assertTursoUrlMatchesDatabase(
   const normalized = normalizeTursoTargetUrl(raw);
   const hostname = new URL(normalized).hostname;
   const expected = expectedDatabaseName.toLowerCase();
+  const hostnameLabels = hostname.split(".");
   const matchesDatabase =
-    hostname === `${expected}.turso.io` ||
-    (hostname.startsWith(`${expected}-`) && hostname.endsWith(".turso.io"));
+    hostnameLabels.length === 3 &&
+    hostnameLabels[2] === "io" &&
+    hostnameLabels[1] === "turso" &&
+    (hostnameLabels[0] === expected || hostnameLabels[0].startsWith(`${expected}-`));
 
   if (!matchesDatabase) {
     throw new Error(
