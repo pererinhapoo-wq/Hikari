@@ -1243,6 +1243,8 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
     assert.equal(committedCheckpoint.lastConfirmedBatch, -1);
     assert.ok(committedCheckpoint.pendingBatch);
     assert.equal(committedCheckpoint.state, "paused_ambiguous");
+    const persistedCommittedCheckpoint = loadAndValidateCheckpoint(checkpointPath, fingerprint)!;
+    assert.ok(persistedCommittedCheckpoint.pendingBatch);
 
     let replayCalls = 0;
     const recovered = await runTableBatchesWithCheckpoint({
@@ -1251,21 +1253,21 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
       statements: [statement],
       batchConfig: config,
       budgetLimits: limits,
-      checkpoint: committedCheckpoint,
+      checkpoint: persistedCommittedCheckpoint,
       checkpointPath,
       reconcileBatch: async (_batch, pending) => {
         assert.equal(remoteCommitted, true);
-        assert.equal(pending.batchId, committedCheckpoint.pendingBatch?.batchId);
+        assert.equal(pending.batchId, persistedCommittedCheckpoint.pendingBatch?.batchId);
         return "committed";
       },
       executeBatch: async () => { replayCalls += 1; },
     });
     assert.equal(replayCalls, 0, "a confirmed remote batch must never be replayed");
     assert.equal(recovered.skippedBatches, 1);
-    assert.equal(committedCheckpoint.lastConfirmedBatch, -1, "table completion resets the per-table cursor");
-    assert.equal(committedCheckpoint.pendingBatch, null);
-    assert.ok(committedCheckpoint.completedTables.includes("hikari-catalog-principal:catalog_anime"));
-    assert.equal(committedCheckpoint.failedBatches[committedCheckpoint.failedBatches.length - 1]?.resolution, "committed");
+    assert.equal(persistedCommittedCheckpoint.lastConfirmedBatch, -1, "table completion resets the per-table cursor");
+    assert.equal(persistedCommittedCheckpoint.pendingBatch, null);
+    assert.ok(persistedCommittedCheckpoint.completedTables.includes("hikari-catalog-principal:catalog_anime"));
+    assert.equal(persistedCommittedCheckpoint.failedBatches[persistedCommittedCheckpoint.failedBatches.length - 1]?.resolution, "committed");
 
     // If reconciliation proves no remote commit happened, the same deterministic batch is safe to run.
     const notCommittedCheckpoint = createCheckpoint(fingerprint, "run-no-commit");
@@ -1283,6 +1285,8 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
       }),
       /503 Service Unavailable/,
     );
+    const persistedNotCommittedCheckpoint = loadAndValidateCheckpoint(checkpointPath, fingerprint)!;
+    assert.ok(persistedNotCommittedCheckpoint.pendingBatch);
     let safeReplayCalls = 0;
     await runTableBatchesWithCheckpoint({
       db: "hikari-catalog-principal",
@@ -1290,14 +1294,14 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
       statements: [statement],
       batchConfig: config,
       budgetLimits: limits,
-      checkpoint: notCommittedCheckpoint,
+      checkpoint: persistedNotCommittedCheckpoint,
       checkpointPath,
       reconcileBatch: async () => "not_committed",
       executeBatch: async () => { safeReplayCalls += 1; },
     });
     assert.equal(safeReplayCalls, 1);
-    assert.equal(notCommittedCheckpoint.pendingBatch, null);
-    assert.equal(notCommittedCheckpoint.failedBatches[notCommittedCheckpoint.failedBatches.length - 1]?.resolution, "not_committed");
+    assert.equal(persistedNotCommittedCheckpoint.pendingBatch, null);
+    assert.equal(persistedNotCommittedCheckpoint.failedBatches[persistedNotCommittedCheckpoint.failedBatches.length - 1]?.resolution, "not_committed");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
