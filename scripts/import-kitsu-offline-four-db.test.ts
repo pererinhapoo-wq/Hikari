@@ -1117,6 +1117,13 @@ test("6b. Persists four validated SQLite staging files with a fingerprint-bound 
 
     const originalCheckpoint = readFileSync(checkpointPath, "utf8");
     const progressedCheckpoint = JSON.parse(originalCheckpoint) as Record<string, unknown>;
+    progressedCheckpoint.resetCompletedDbs = ["hikari-catalog-principal"];
+    progressedCheckpoint.state = "initialized";
+    progressedCheckpoint.updatedAt = "2026-12-29T00:00:00.000Z";
+    writeFileSync(checkpointPath, JSON.stringify(progressedCheckpoint, null, 2) + "\\n");
+    const partialResetRecovery = await verifyOfflineStagingArtifact(fx.root, "staging-manifest.json");
+    assert.equal(partialResetRecovery.ok, true, "a checkpoint paused between database reset transactions must be resumable");
+
     progressedCheckpoint.resetCompletedDbs = [
       "hikari-catalog-principal",
       "hikari-entities",
