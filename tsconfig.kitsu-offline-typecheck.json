@@ -34,6 +34,8 @@
     "src/lib/kitsu-import/offline-staging-recovery.ts",
     "scripts/verify-kitsu-offline-staging-artifact.ts",
     "src/lib/kitsu-import/turso-remote-batch.ts",
+    "src/lib/kitsu-import/offline-four-db-remote-import.ts",
+    "scripts/offline-four-db-remote-import.test.ts",
     "scripts/turso-remote-batch.test.ts"
   ]
 }
