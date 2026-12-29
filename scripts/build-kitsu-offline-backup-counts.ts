@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -73,17 +73,15 @@ function findUnique(files: string[], predicate: (path: string) => boolean, label
 function verifyRestoreEvidence(
   files: string[],
   expectedDb: string,
-  logicalDbAliases: string[],
 ): { sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string } {
   const restorePath = findUnique(
     files,
-    (path) => path.endsWith(".restore.json") && basename(path).includes(expectedDb.replace("hikari-", "hikari-")),
+    (path) => path.endsWith(".restore.json") && basename(path).includes(expectedDb),
     `evidência de restauração para ${expectedDb}`,
   );
   const evidence = readJson(restorePath);
-  const db = requiredString(evidence.db, `${restorePath}.db`);
-  if (db !== expectedDb && !logicalDbAliases.includes(db)) {
-    throw new Error(`Banco inesperado em ${restorePath}: ${db}`);
+  if (evidence.db !== expectedDb) {
+    throw new Error(`Banco inesperado em ${restorePath}: ${String(evidence.db)}`);
   }
   if (
     evidence.integrityVerified !== true ||
@@ -93,17 +91,9 @@ function verifyRestoreEvidence(
   ) {
     throw new Error(`Evidência de restauração não aprovada para ${expectedDb}: ${restorePath}`);
   }
-  const fts = evidence.fts5Integrity as JsonRecord | undefined;
-  if (expectedDb === "hikari-catalog-principal" && (!fts || fts.ok !== true || fts.tablePresent !== true)) {
-    throw new Error("FTS5 do Catalog Principal não foi verificado como íntegro.");
-  }
 
   const dumpName = requiredString(evidence.dumpLocation, `${restorePath}.dumpLocation`);
-  const dumpPath = findUnique(
-    files,
-    (path) => basename(path) === basename(dumpName),
-    `dump SQL para ${expectedDb}`,
-  );
+  const dumpPath = findUnique(files, (path) => basename(path) === basename(dumpName), `dump SQL para ${expectedDb}`);
   const dumpSha = sha256File(dumpPath);
   const expectedSha = requiredString(evidence.dumpChecksum, `${restorePath}.dumpChecksum`);
   if (dumpSha.toLowerCase() !== expectedSha.toLowerCase()) {
@@ -138,11 +128,7 @@ function verifyCatalogManifest(files: string[]): {
     throw new Error("Manifesto do Catalog Principal não contém restauração íntegra.");
   }
 
-  const evidencePath = findUnique(
-    files,
-    (path) => basename(path) === String(restore.file),
-    "evidência de restauração do Catalog Principal",
-  );
+  const evidencePath = findUnique(files, (path) => basename(path) === String(restore.file), "evidência de restauração do Catalog Principal");
   const evidenceSha = sha256File(evidencePath);
   if (evidenceSha.toLowerCase() !== requiredString(restore.sha256, "restoreEvidence.sha256").toLowerCase()) {
     throw new Error("SHA-256 da evidência do Catalog Principal não confere.");
@@ -195,9 +181,9 @@ function main(): void {
   const otherFiles = listFiles(otherDir);
   const verified = {
     "hikari-catalog-principal": verifyCatalogManifest(catalogFiles),
-    "hikari-entities": verifyRestoreEvidence(otherFiles, "hikari-entities", []),
-    "hikari-episodes": verifyRestoreEvidence(otherFiles, "hikari-episodes", []),
-    "hikari-public-read": verifyRestoreEvidence(otherFiles, "hikari-public-read", []),
+    "hikari-entities": verifyRestoreEvidence(otherFiles, "hikari-entities"),
+    "hikari-episodes": verifyRestoreEvidence(otherFiles, "hikari-episodes"),
+    "hikari-public-read": verifyRestoreEvidence(otherFiles, "hikari-public-read"),
   } satisfies Record<(typeof REQUIRED_DATABASES)[number], {
     sha256: string; verifiedAt: string; counts: Record<string, number>; restorePath: string;
   }>;
@@ -221,11 +207,10 @@ function main(): void {
     scope: "Quatro bancos Hikari; Catalog Principal do backup exclusivo mais recente e os outros três bancos das evidências individuais verificadas.",
   };
 
-  const { writeFileSync, mkdirSync } = awaitlessFs();
-  mkdirSync(join(outputCounts, ".."), { recursive: true });
-  mkdirSync(join(outputManifest, ".."), { recursive: true });
-  writeFileSync(outputCounts, `${JSON.stringify(existingCounts, null, 2)}\\n`, "utf8");
-  writeFileSync(outputManifest, `${JSON.stringify(backupManifest, null, 2)}\\n`, "utf8");
+  mkdirSync(dirname(outputCounts), { recursive: true });
+  mkdirSync(dirname(outputManifest), { recursive: true });
+  writeFileSync(outputCounts, `${JSON.stringify(existingCounts, null, 2)}\n`, "utf8");
+  writeFileSync(outputManifest, `${JSON.stringify(backupManifest, null, 2)}\n`, "utf8");
   process.stdout.write(`${JSON.stringify({
     ok: true,
     databasesVerified: REQUIRED_DATABASES.length,
@@ -233,13 +218,7 @@ function main(): void {
     outputCounts,
     outputManifest,
     backupManifest,
-  }, null, 2)}\\n`);
+  }, null, 2)}\n`);
 }
-
-function awaitlessFs() {
-  return requireFs;
-}
-
-import * as requireFs from "node:fs";
 
 main();
