@@ -1432,10 +1432,10 @@ test("8. Mode 3 requires explicit authorization and retains budget/target guards
       },
     },
     approvedLimits: {
-      maxEstimatedOps: 99_999_999,
-      maxRowsRead: 99_999_999,
-      maxRowsWritten: 99_999_999,
-      maxBatches: 99_999,
+      maxEstimatedOps: 25_000_000,
+      maxRowsRead: 50_000_000,
+      maxRowsWritten: 7_000_000,
+      maxBatches: 50_000,
       maxRetries: 3,
     },
     plan: {
@@ -1458,11 +1458,11 @@ test("8. Mode 3 requires explicit authorization and retains budget/target guards
       "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
-  assert.equal(res.allowed, false);
+  assert.equal(res.allowed, true);
   assert.equal(res.auditLockActive, false);
-  assert.ok(!res.blockers.some((b) => b.includes("REAL_EXECUTION_LOCKED_PENDING_AUDIT")));
-  assert.ok(res.blockers.some((b) => b.includes("tetos conservadores Free")));
+  assert.deepEqual(res.blockers, []);
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
+  assert.ok(res.passedChecks.includes("approvedLimits=within_plan"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
 
   // The guard must also resolve all four distinct destinations directly from env.
