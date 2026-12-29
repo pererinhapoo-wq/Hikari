@@ -1342,10 +1342,10 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
     backupManifest: {
       verifiedAt: "2026-12-28T00:00:00.000Z",
       dbs: {
-        "hikari-catalog-principal": { sha256: validSha, verified: true },
-        "hikari-entities": { sha256: validSha, verified: true },
-        "hikari-episodes": { sha256: validSha, verified: true },
-        "hikari-public-read": { sha256: validSha, verified: true },
+        "hikari-catalog-principal": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-catalog-principal-org.turso.io", verified: true },
+        "hikari-entities": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-entities-org.turso.io", verified: true },
+        "hikari-episodes": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-episodes-org.turso.io", verified: true },
+        "hikari-public-read": { sha256: validSha, evidenceSha256: validSha, targetHostname: "hikari-public-read-org.turso.io", verified: true },
       },
     },
     approvedLimits: {
@@ -1369,20 +1369,20 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary.invalid",
     },
     targetUrls: {
-      "hikari-catalog-principal": "libsql://primary.invalid",
-      "hikari-entities": "libsql://entities.invalid",
-      "hikari-episodes": "libsql://episodes.invalid",
-      "hikari-public-read": "libsql://public-read.invalid",
+      "hikari-catalog-principal": "libsql://hikari-catalog-principal-org.turso.io",
+      "hikari-entities": "libsql://hikari-entities-org.turso.io",
+      "hikari-episodes": "libsql://hikari-episodes-org.turso.io",
+      "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
   assert.equal(res.allowed, false);
   assert.equal(res.auditLockActive, true);
   assert.ok(res.blockers.some((b) => b.includes("REAL_EXECUTION_LOCKED_PENDING_AUDIT")));
   assert.ok(res.blockers.some((b) => b.includes("tetos conservadores Free")));
-  assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
-  assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
+  assert.ok(res.passedChecks.includes("backupManifest=4/4_verified_with_target_identity"));
+  assert.ok(res.passedChecks.includes("fourDistinctTargetUrlsAndBackupHostnames"));
 
-  // The guard must also resolve all four distinct destinations directly from env.
+  // URLs without an exact expected database hostname cannot pass destination identity checks.
   const envOnlyUrls = validateRealExecutionAuthorization({
     mode: "EXECUTE",
     env: {
@@ -1393,7 +1393,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       TURSO_CATALOG_DATABASE_URL: "libsql://legacy-env.invalid",
     },
   });
-  assert.ok(envOnlyUrls.passedChecks.includes("fourDistinctTargetUrls"));
+  assert.ok(envOnlyUrls.blockers.some((b) => b.includes("Hostname não identifica o destino esperado")));
 
   // Legacy URL collision caught
   const legacyRes = validateRealExecutionAuthorization({
