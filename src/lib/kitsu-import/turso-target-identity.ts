@@ -30,8 +30,9 @@ export function normalizeTursoTargetUrl(raw: string): string {
 }
 
 /**
- * Turso database URLs encode the database name as the first hostname label.
- * Require the exact logical database prefix; a merely distinct URL is not enough.
+ * Turso endpoints can use either the legacy <database>-<org>.turso.io form
+ * or the regional <database>-<org>.<aws-region>.turso.io form.
+ * In both cases the first hostname label must identify the expected database.
  */
 export function assertTursoUrlMatchesDatabase(
   raw: string,
@@ -41,13 +42,21 @@ export function assertTursoUrlMatchesDatabase(
   const hostname = new URL(normalized).hostname;
   const expected = expectedDatabaseName.toLowerCase();
   const hostnameLabels = hostname.split(".");
-  const matchesDatabase =
-    hostnameLabels.length === 3 &&
-    hostnameLabels[2] === "io" &&
-    hostnameLabels[1] === "turso" &&
-    (hostnameLabels[0] === expected || hostnameLabels[0].startsWith(`${expected}-`));
+  const databaseLabelMatches =
+    hostnameLabels[0] === expected || hostnameLabels[0]?.startsWith(`${expected}-`);
 
-  if (!matchesDatabase) {
+  const isLegacyTursoDomain =
+    hostnameLabels.length === 3 &&
+    hostnameLabels[1] === "turso" &&
+    hostnameLabels[2] === "io";
+
+  const isRegionalTursoDomain =
+    hostnameLabels.length === 4 &&
+    /^aws-[a-z0-9-]+-\d+$/.test(hostnameLabels[1] ?? "") &&
+    hostnameLabels[2] === "turso" &&
+    hostnameLabels[3] === "io";
+
+  if (!databaseLabelMatches || (!isLegacyTursoDomain && !isRegionalTursoDomain)) {
     throw new Error(
       `Destino Turso incorreto: hostname não identifica o banco esperado ${expectedDatabaseName}.`,
     );
