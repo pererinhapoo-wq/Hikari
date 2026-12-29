@@ -173,7 +173,8 @@ function hasValidResumableProgress(checkpoint: ReturnType<typeof loadAndValidate
       !validCount(checkpoint.totalBatchesExecuted) ||
       !validCount(checkpoint.totalRowsWritten) ||
       !Array.isArray(checkpoint.completedTables) ||
-      !Array.isArray(checkpoint.failedBatches)) {
+      !Array.isArray(checkpoint.failedBatches) ||
+      !["initialized", "running", "paused_error", "paused_ambiguous", "circuit_open", "completed"].includes(checkpoint.state)) {
     return false;
   }
 
@@ -198,7 +199,7 @@ function hasValidResumableProgress(checkpoint: ReturnType<typeof loadAndValidate
   const hasProgress = resetDbs.length > 0 || resetComplete ||
     checkpoint.totalBatchesExecuted > 0 || checkpoint.totalRowsWritten > 0 ||
     checkpoint.completedTables.length > 0 || checkpoint.pendingBatch != null;
-  return hasProgress && checkpoint.state !== "initialized";
+  return hasProgress;
 }
 
 async function sha256File(filePath: string): Promise<string> {
