@@ -7,22 +7,22 @@ on:
         description: "Run do staging offline já validado"
         required: true
         type: string
-        default: "52457646399"
+        default: "52469475275"
       staging_artifact_name:
         description: "Artifact exato com plan, manifest, checkpoint e quatro SQLite"
         required: true
         type: string
-        default: "kitsu-offline-four-db-plan-52457646399"
+        default: "kitsu-offline-four-db-plan-52469475275"
       backup_run_id:
         description: "Run do backup verificado dos quatro destinos"
         required: true
         type: string
-        default: "52449449540"
+        default: "52468144007"
       backup_artifact_name:
         description: "Artifact do backup verificado"
         required: true
         type: string
-        default: "hikari-kitsu-four-db-backup-52449449540"
+        default: "hikari-kitsu-four-db-backup-52468144007"
       confirmation:
         description: "Digite exatamente REPLACE_HIKARI_PRINCIPAL_FOUR_DBS para autorizar a substituição"
         required: true
