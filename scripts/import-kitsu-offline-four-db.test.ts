@@ -950,6 +950,7 @@ test("6b. Persists four validated SQLite staging files with a fingerprint-bound 
 
     assert.equal(manifest.version, 1);
     assert.equal(manifest.sourceFingerprintSha256, prep.sourceFingerprintSha256);
+    assert.equal(manifest.stagingDirectory, "persistent-staging");
     assert.equal(manifest.checkpoint.runId, "github-actions-test-1");
     assert.equal(manifest.checkpoint.sha256.length, 64);
     assert.deepEqual(
