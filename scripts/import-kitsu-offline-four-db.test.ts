@@ -46,6 +46,7 @@ import {
 } from "../src/lib/turso-catalog-config";
 import { readTursoCatalogPrimaryConfig } from "../src/lib/turso-catalog";
 import { verifyOfflineStagingArtifact } from "../src/lib/kitsu-import/offline-staging-recovery";
+import { createOfflineFourDbSchemaPlan } from "../src/lib/turso-four-db-migrations.server";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -753,6 +754,43 @@ test("5. Preserves _turso_migrations, turso_sync_state, and restores all 6 trigg
       "hikari-episodes": episodes,
       "hikari-public-read": publicRead,
     });
+
+    // Staging and the split provisioner must use identical canonical migrations.
+    const canonicalPlan = createOfflineFourDbSchemaPlan();
+    const assertMigrationHistory = async (
+      client: ReturnType<typeof createClient>,
+      migrations: readonly { version: number; name: string }[],
+    ) => {
+      const result = await client.execute(
+        'SELECT "version", "name" FROM "_turso_migrations" ORDER BY "version"',
+      );
+      assert.deepEqual(
+        result.rows.map((row) => [Number(row.version), String(row.name)]),
+        migrations.map((migration) => [migration.version, migration.name]),
+      );
+    };
+    await assertMigrationHistory(catalog, canonicalPlan.catalog);
+    await assertMigrationHistory(entities, canonicalPlan.entities);
+    await assertMigrationHistory(episodes, canonicalPlan.episodes);
+    await assertMigrationHistory(publicRead, canonicalPlan.publicRead);
+
+    const catalogAnimeSql = await catalog.execute(
+      'SELECT "sql" FROM "sqlite_master" WHERE "type" = \'table\' AND "name" = \'catalog_anime\'',
+    );
+    assert.match(String(catalogAnimeSql.rows[0]?.sql), /"kitsuId" INTEGER UNIQUE/);
+    assert.match(String(catalogAnimeSql.rows[0]?.sql), /"episode_history" TEXT NOT NULL DEFAULT '\[\]'/);
+    const episodeIndexSql = await episodes.execute(
+      'SELECT "sql" FROM "sqlite_master" WHERE "type" = \'index\' AND "name" = \'catalog_episode_pub_jday_anime_idx\'',
+    );
+    assert.match(String(episodeIndexSql.rows[0]?.sql), /julianday\(COALESCE\("publishedAt", "createdAt"\)\)/);
+    const publicAnimeSql = await publicRead.execute(
+      'SELECT "sql" FROM "sqlite_master" WHERE "type" = \'table\' AND "name" = \'public_anime_projection\'',
+    );
+    assert.match(String(publicAnimeSql.rows[0]?.sql), /"score" REAL/);
+    const publicEpisodeSql = await publicRead.execute(
+      'SELECT "sql" FROM "sqlite_master" WHERE "type" = \'table\' AND "name" = \'public_episode_projection\'',
+    );
+    assert.match(String(publicEpisodeSql.rows[0]?.sql), /"season_number" INTEGER NOT NULL DEFAULT 1/);
 
     // Seed sentinel turso_sync_state rows that MUST survive untouched
     await catalog.execute({
