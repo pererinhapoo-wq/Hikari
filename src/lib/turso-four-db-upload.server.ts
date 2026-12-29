@@ -1035,136 +1035,45 @@ export async function runFourDbReconcileBatch(
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(request.db, deps);
-    const hasBatches = await tableExists(client, IMPORT_BATCHES_CONTROL_TABLE);
-    let receiptMatch: boolean | undefined;
-
-    if (hasBatches) {
-      const receipt = await client.execute({
-        sql: `SELECT "payload_sha256", "row_count"
-              FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
-              WHERE "run_id" = ? AND "table_name" = ? AND "batch_index" = ?`,
-        args: [request.runId, request.table, request.batchIndex],
-      });
-      if (receipt.rows.length > 0) {
-        const storedSha = String(receipt.rows[0]?.payload_sha256 ?? "");
-        const storedCnt = Number(receipt.rows[0]?.row_count ?? -1);
-        receiptMatch = storedSha.toLowerCase() === computedSha && storedCnt === request.rows.length;
-        if (!receiptMatch) {
-          return {
-            ok: true,
-            db: request.db,
-            table: request.table,
-            batchIndex: request.batchIndex,
-            status: "unknown",
-            foundRows: 0,
-            expectedRows: request.rows.length,
-            payloadSha256Match: false,
-            reason: "Recibo do lote encontrado no Turso, mas SHA-256 ou contagem divergem.",
-          };
-        }
-      }
-    }
-
-    const stageExists = await tableExists(client, built.targetTable);
-    if (!stageExists) {
-      return {
-        ok: true,
-        db: request.db,
-        table: request.table,
-        batchIndex: request.batchIndex,
-        status: receiptMatch ? "unknown" : "not_committed",
-        foundRows: 0,
-        expectedRows: request.rows.length,
-        payloadSha256Match: receiptMatch,
-        reason: receiptMatch
-          ? "Recibo presente, mas tabela de staging ausente."
-          : "Tabela de staging ainda não contém este lote.",
-      };
-    }
-
-    // Reconcile the entire batch with ONE Turso query. The previous per-row
-    // SELECT loop exhausted Cloudflare's per-invocation subrequest budget
-    // (125 rows could create 125 outbound fetches in a single Worker request).
-    const decodedRows = request.rows.map((row) =>
-      row.map((cell) => decodeSqlValue(cell)),
-    );
-    const tupleSql = decodedRows
-      .map(() => `(${pkCols.map(() => "?").join(", ")})`)
-      .join(", ");
-    const keyArgs = decodedRows.flatMap((row) =>
-      pkIndexes.map((idx) => row[idx]!),
-    );
-    const stagedRows = await client.execute({
-      sql: `SELECT ${selectSql} FROM ${quotedStageTable}
-            WHERE (${pkCols.map(quoteIdent).join(", ")}) IN (VALUES ${tupleSql})`,
-      args: keyArgs,
+    // Batch inserts and their receipt are committed atomically in runFourDbStageBatch.
+    // The receipt is therefore the authoritative recovery signal; avoid scanning
+    // staged rows (which can fan out into excessive Worker subrequests).
+    const receipt = await client.execute({
+      sql: `SELECT "payload_sha256", "row_count"
+            FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
+            WHERE "run_id" = ? AND "table_name" = ? AND "batch_index" = ?`,
+      args: [request.runId, request.table, request.batchIndex],
     });
-
-    let foundRows = 0;
-    for (const decodedArgs of decodedRows) {
-      const matches = stagedRows.rows.filter((remoteRow) =>
-        pkIndexes.every((idx, keyIndex) =>
-          sqlValuesEqual(remoteRow[pkCols[keyIndex]!], decodedArgs[idx]!),
-        ),
-      );
-      if (matches.length > 1) {
-        return {
-          ok: true,
-          db: request.db,
-          table: request.table,
-          batchIndex: request.batchIndex,
-          status: "unknown",
-          foundRows,
-          expectedRows: request.rows.length,
-          payloadSha256Match: receiptMatch,
-          reason: "Mais de uma linha encontrada para a mesma chave primária no staging.",
-        };
-      }
-      if (matches.length === 0) continue;
-
-      foundRows += 1;
-      const remoteRow = matches[0]!;
-      for (let i = 0; i < request.columns.length; i += 1) {
-        const col = request.columns[i]!;
-        if (!sqlValuesEqual(remoteRow[col], decodedArgs[i]!)) {
-          return {
-            ok: true,
-            db: request.db,
-            table: request.table,
-            batchIndex: request.batchIndex,
-            status: "unknown",
-            foundRows,
-            expectedRows: request.rows.length,
-            payloadSha256Match: receiptMatch,
-            reason: `Divergência detectada na coluna "${col}" do staging de ${request.table}.`,
-          };
-        }
-      }
-    }
-
-    if (foundRows === request.rows.length) {
-      return {
-        ok: true,
-        db: request.db,
-        table: request.table,
-        batchIndex: request.batchIndex,
-        status: "committed",
-        foundRows,
-        expectedRows: request.rows.length,
-        payloadSha256Match: receiptMatch ?? true,
-      };
-    }
-
-    if (foundRows === 0 && !receiptMatch) {
+    if (receipt.rows.length === 0) {
       return {
         ok: true,
         db: request.db,
         table: request.table,
         batchIndex: request.batchIndex,
         status: "not_committed",
-        foundRows,
+        foundRows: 0,
         expectedRows: request.rows.length,
         payloadSha256Match: false,
+        reason: "Recibo atômico ausente; o lote pode ser reenviado com segurança.",
+      };
+    }
+
+    const storedSha = String(receipt.rows[0]?.payload_sha256 ?? "");
+    const storedCnt = Number(receipt.rows[0]?.row_count ?? -1);
+    const receiptMatch =
+      storedSha.toLowerCase() === computedSha &&
+      storedCnt === request.rows.length;
+    if (!receiptMatch) {
+      return {
+        ok: true,
+        db: request.db,
+        table: request.table,
+        batchIndex: request.batchIndex,
+        status: "unknown",
+        foundRows: 0,
+        expectedRows: request.rows.length,
+        payloadSha256Match: false,
+        reason: "Recibo do lote encontrado no Turso, mas SHA-256 ou contagem divergem.",
       };
     }
 
@@ -1173,11 +1082,10 @@ export async function runFourDbReconcileBatch(
       db: request.db,
       table: request.table,
       batchIndex: request.batchIndex,
-      status: "unknown",
-      foundRows,
+      status: "committed",
+      foundRows: request.rows.length,
       expectedRows: request.rows.length,
-      payloadSha256Match: receiptMatch,
-      reason: `Lote parcialmente presente no staging (${foundRows}/${request.rows.length}).`,
+      payloadSha256Match: true,
     };
   } catch (err) {
     return {
