@@ -774,11 +774,17 @@ export async function extractAndVerifyArtifactZip(
       const sha256 = await computeSha256HexFromBytes(bytes);
       const actualSizeBytes = bytes.byteLength;
 
+      const manifestBaseName = manifestDb
+        ? getBaseName(manifestDb.file.replace(/\\/g, "/"))
+        : null;
+      const fileMatch =
+        manifestBaseName !== null &&
+        manifestBaseName.toLowerCase() === baseName.toLowerCase();
+      const sizeMatch = manifestDb !== null && actualSizeBytes === manifestDb.sizeBytes;
+      const sha256Match =
+        manifestDb !== null && sha256.toLowerCase() === manifestDb.sha256.toLowerCase();
+
       if (manifestDb) {
-        const manifestBaseName = getBaseName(manifestDb.file.replace(/\\/g, "/"));
-        const fileMatch = manifestBaseName.toLowerCase() === baseName.toLowerCase();
-        const sizeMatch = actualSizeBytes === manifestDb.sizeBytes;
-        const sha256Match = sha256.toLowerCase() === manifestDb.sha256.toLowerCase();
         const dbOk = fileMatch && sizeMatch && sha256Match && manifestDb.integrityCheck === "ok";
 
         manifestSummary.databaseChecks.push({
