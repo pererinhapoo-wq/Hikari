@@ -38,10 +38,9 @@ import {
   type VerifiedZipResult,
 } from "./offline-zip";
 
-// Remote execution is enabled only through the audited EXECUTE authorization
-// guard below: explicit confirmation, four exact targets, verified fresh backup,
-// eligible plan, and bounded consumption limits remain mandatory.
-export const REAL_EXECUTION_LOCKED_PENDING_AUDIT = false as const;
+// Hard safety lock: remote execution remains disabled until the separate audit
+// explicitly authorizes changing this constant.
+export const REAL_EXECUTION_LOCKED_PENDING_AUDIT = true as const;
 export const FOUR_DB_CONFIRMATION_TOKEN = "HIKARI_PRINCIPAL_FOUR_DBS" as const;
 
 export type OfflineImportMode = "PREPARE" | "DRY_RUN" | "EXECUTE";
@@ -2787,8 +2786,9 @@ export interface OfflineStagingInsertStatements {
 }
 
 /**
- * Builds INSERT statements using the same SQLite metadata, column ordering,
- * SQL text and bound-value conversion used by the remote importer.
+ * Legacy materializing builder retained for the offline batch estimator.
+ * Production import uses prepareOfflineStagingStatementSource below.
+ * Keep this builder's output and behavior stable for existing estimates.
  */
 export async function buildOfflineStagingInsertStatements(
   source: Client,
@@ -2816,6 +2816,177 @@ export async function buildOfflineStagingInsertStatements(
   return { columns, statements };
 }
 
+/**
+ * A repeatable, bounded-memory source of INSERT statements for one staging table.
+ * The caller must keep the underlying read transaction open for every pass.
+ */
+export interface OfflineStagingStatementSource {
+  statementCount: number;
+  batchCount: number;
+  iterateStatements: () => AsyncGenerator<InStatement>;
+}
+
+type OfflineStagingSqlExecutor = Pick<Client, "execute">;
+
+function quoteStagingIdentifier(identifier: string): string {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identifier)) {
+    throw new Error(`Identificador SQLite inválido: ${identifier}`);
+  }
+  return `"${identifier}"`;
+}
+
+async function* splitStatementStreamIntoConservativeBatches(
+  statements: AsyncIterable<InStatement>,
+  config: BatchConfig,
+): AsyncGenerator<InStatement[]> {
+  let current: InStatement[] = [];
+  let currentParams = 0;
+  let currentBytes = 0;
+
+  for await (const stmt of statements) {
+    const stmtSql = typeof stmt === "string" ? stmt : stmt.sql;
+    const stmtArgs = typeof stmt === "string" ? [] : Array.isArray(stmt.args) ? stmt.args : [];
+    const stmtParams = stmtArgs.length;
+    const stmtBytes = Buffer.byteLength(stmtSql, "utf8") +
+      Buffer.byteLength(JSON.stringify(stmtArgs), "utf8");
+
+    if (stmtBytes > config.maxPayloadBytesPerBatch) {
+      throw new Error(`Instrução única excede maxPayloadBytesPerBatch (${stmtBytes} > ${config.maxPayloadBytesPerBatch}).`);
+    }
+
+    const wouldExceed =
+      current.length > 0 &&
+      (current.length >= config.batchSize ||
+        current.length >= config.maxStatementsPerBatch ||
+        currentParams + stmtParams > config.maxParamsPerBatch ||
+        currentBytes + stmtBytes > config.maxPayloadBytesPerBatch);
+
+    if (wouldExceed) {
+      yield current;
+      current = [];
+      currentParams = 0;
+      currentBytes = 0;
+    }
+
+    current.push(stmt);
+    currentParams += stmtParams;
+    currentBytes += stmtBytes;
+  }
+
+  if (current.length > 0) yield current;
+}
+
+/**
+ * Prepares a deterministic keyset-paginated source. It rejects tables without
+ * a primary key and validates primary-key nullability before producing a plan.
+ * Two bounded passes determine the exact statement and batch counts; subsequent
+ * passes use the same caller-owned read transaction and stable PK ordering.
+ */
+export async function prepareOfflineStagingStatementSource(
+  source: OfflineStagingSqlExecutor,
+  db: FourDbLogicalName,
+  table: string,
+  batchConfig: BatchConfig = DEFAULT_BATCH_CONFIG,
+): Promise<OfflineStagingStatementSource> {
+  const quotedTable = quoteStagingIdentifier(table);
+  const info = await source.execute(`PRAGMA table_info(${quotedTable})`);
+  const columnRows = info.rows;
+  const columns = columnRows.map((row) => String(row.name ?? ""));
+  if (columns.length === 0 || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) {
+    throw new Error(`Tabela staging inválida ou ausente: ${db}.${table}`);
+  }
+
+  const primaryKeyColumns = columnRows
+    .filter((row) => Number(row.pk ?? 0) > 0)
+    .sort((a, b) => Number(a.pk ?? 0) - Number(b.pk ?? 0))
+    .map((row) => String(row.name ?? ""));
+  if (primaryKeyColumns.length === 0) {
+    throw new Error(`Paginação segura recusada: ${db}.${table} não possui chave primária.`);
+  }
+
+  const quotedPk = primaryKeyColumns.map(quoteStagingIdentifier);
+  // Force a binary total order even when a column declares a non-binary
+  // default collation that differs from the primary-key index collation.
+  const orderedPk = quotedPk.map((column) => `${column} COLLATE BINARY`);
+  const nullPredicate = quotedPk.map((column) => `${column} IS NULL`).join(" OR ");
+  const nullResult = await source.execute(
+    `SELECT 1 FROM ${quotedTable} WHERE ${nullPredicate} LIMIT 1`,
+  );
+  if (nullResult.rows.length > 0) {
+    throw new Error(`Paginação segura recusada: chave primária nula em ${db}.${table}.`);
+  }
+
+  const countResult = await source.execute(`SELECT COUNT(*) AS row_count FROM ${quotedTable}`);
+  const statementCount = Number(countResult.rows[0]?.row_count ?? 0);
+  if (!Number.isSafeInteger(statementCount) || statementCount < 0) {
+    throw new Error(`Contagem inválida em ${db}.${table}.`);
+  }
+
+  const pageSize = Math.min(batchConfig.batchSize, batchConfig.maxStatementsPerBatch);
+  if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+    throw new Error("Configuração de paginação inválida: batchSize/maxStatementsPerBatch.");
+  }
+  const insertSql = `INSERT INTO ${quotedTable} (${columns.map(quoteStagingIdentifier).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`;
+
+  const iterateStatements = (): AsyncGenerator<InStatement> => (async function* () {
+    let cursor: InValue[] | null = null;
+    while (true) {
+      let whereSql = "";
+      const args: InValue[] = [];
+      if (cursor) {
+        const alternatives: string[] = [];
+        for (let index = 0; index < quotedPk.length; index += 1) {
+          const equalPrefix = orderedPk.slice(0, index).map((column) => `${column} = ?`);
+          const greater = `${orderedPk[index]} > ?`;
+          alternatives.push(`(${[...equalPrefix, greater].join(" AND ")})`);
+          for (let prefix = 0; prefix < index; prefix += 1) args.push(cursor[prefix]!);
+          args.push(cursor[index]!);
+        }
+        whereSql = ` WHERE ${alternatives.join(" OR ")}`;
+      }
+      args.push(pageSize);
+      const page = await source.execute({
+        sql: `SELECT ${columns.map(quoteStagingIdentifier).join(", ")} FROM ${quotedTable}${whereSql} ORDER BY ${orderedPk.join(", ")} LIMIT ?`,
+        args,
+      });
+      if (page.rows.length === 0) break;
+
+      for (const row of page.rows) {
+        const statementArgs = columns.map((column) => {
+          const value = row[column];
+          if (value === null || typeof value === "string" || typeof value === "number" ||
+              typeof value === "bigint" || value instanceof Uint8Array) return value as InValue;
+          throw new Error(`Valor não suportado em ${db}.${table}.${column}.`);
+        });
+        yield { sql: insertSql, args: statementArgs };
+      }
+
+      const lastRow = page.rows[page.rows.length - 1]!;
+      cursor = primaryKeyColumns.map((column) => {
+        const value = lastRow[column];
+        if (value === null || (typeof value !== "string" && typeof value !== "number" &&
+            typeof value !== "bigint" && !(value instanceof Uint8Array))) {
+          throw new Error(`Cursor de chave primária inválido em ${db}.${table}.${column}.`);
+        }
+        return value as InValue;
+      });
+      if (page.rows.length < pageSize) break;
+    }
+  })();
+
+  let countedStatements = 0;
+  let batchCount = 0;
+  for await (const batch of splitStatementStreamIntoConservativeBatches(iterateStatements(), batchConfig)) {
+    countedStatements += batch.length;
+    batchCount += 1;
+  }
+  if (countedStatements !== statementCount) {
+    throw new Error(`Contagem instável em ${db}.${table}: COUNT(*)=${statementCount}, leitura paginada=${countedStatements}.`);
+  }
+
+  return { statementCount, batchCount, iterateStatements };
+}
+
 export interface OfflineStagingBatchEstimate {
   insertBatchesByTable: Record<string, number>;
   insertRowsByTable: Record<string, number>;
@@ -2824,9 +2995,9 @@ export interface OfflineStagingBatchEstimate {
 }
 
 /**
- * Counts local staging INSERT batches with the exact shared statement builder
- * and the same splitter called by runTableBatchesWithCheckpoint.
- * This function opens only the four local SQLite files and runs read queries.
+ * Counts local staging INSERT batches using the legacy materialized builder.
+ * The production importer now streams in deterministic primary-key order; this
+ * estimator intentionally preserves its prior builder behavior and read-only scope.
  */
 export async function estimateOfflineStagingBatchCounts(
   prep: OfflinePreparationReport,
@@ -2938,7 +3109,8 @@ export interface PendingBatchReconciliation {
 export interface ResilientBatchExecutorOptions {
   db: FourDbLogicalName;
   table: string;
-  statements: InStatement[];
+  statements?: InStatement[];
+  statementSource?: OfflineStagingStatementSource;
   batchConfig?: BatchConfig;
   budgetLimits?: OfflineBudgetLimits;
   checkpoint: OfflineImportCheckpoint;
@@ -3013,19 +3185,42 @@ export async function runTableBatchesWithCheckpoint(
 
   const cp = options.checkpoint;
   const tableKey = `${options.db}:${options.table}`;
-  const batches = splitStatementsIntoConservativeBatches(options.statements, batchConfig);
+  if (Boolean(options.statements) === Boolean(options.statementSource)) {
+    throw new Error("Informe exatamente uma origem: statements ou statementSource.");
+  }
+  const arrayStatements = options.statements;
+  const arrayBatches = arrayStatements
+    ? splitStatementsIntoConservativeBatches(arrayStatements, batchConfig)
+    : null;
+  const statementSource: OfflineStagingStatementSource = options.statementSource ?? {
+    statementCount: arrayStatements!.length,
+    batchCount: arrayBatches!.length,
+    iterateStatements: async function* () {
+      for (const statement of arrayStatements!) yield statement;
+    },
+  };
+  if (!Number.isSafeInteger(statementSource.statementCount) || statementSource.statementCount < 0 ||
+      !Number.isSafeInteger(statementSource.batchCount) || statementSource.batchCount < 0) {
+    throw new Error(`Origem paginada inválida para ${tableKey}.`);
+  }
+
   const batchPlanHash = createHash("sha256");
   batchPlanHash.update(stableJson({
     sourceFingerprintSha256: cp.sourceFingerprintSha256,
     db: options.db,
     table: options.table,
     batchConfig,
-    statementCount: options.statements.length,
-    batchCount: batches.length,
+    statementCount: statementSource.statementCount,
+    batchCount: statementSource.batchCount,
   }));
-  for (const statement of options.statements) {
+  let hashedStatements = 0;
+  for await (const statement of statementSource.iterateStatements()) {
     batchPlanHash.update(stableJson(statement));
     batchPlanHash.update("\n");
+    hashedStatements += 1;
+  }
+  if (hashedStatements !== statementSource.statementCount) {
+    throw new Error(`Origem paginada mudou durante o hash de ${tableKey}: esperado=${statementSource.statementCount}, lido=${hashedStatements}.`);
   }
   const batchPlanSha256 = batchPlanHash.digest("hex");
 
@@ -3052,10 +3247,23 @@ export async function runTableBatchesWithCheckpoint(
     if (!resumingCurrentTable || pending.db !== options.db || pending.table !== options.table ||
         pending.batchPlanSha256 !== batchPlanSha256 ||
         pending.batchIndex !== resumeFromBatch ||
-        !batches[pending.batchIndex]) {
+        !Number.isSafeInteger(pending.batchIndex) || pending.batchIndex < 0 ||
+        pending.batchIndex >= statementSource.batchCount) {
       throw new Error(`Checkpoint incompatível: lote pendente não corresponde ao próximo lote de ${tableKey}; reconciliação interrompida.`);
     }
-    const pendingBatch = batches[pending.batchIndex]!;
+    const pendingIterator = splitStatementStreamIntoConservativeBatches(
+      statementSource.iterateStatements(),
+      batchConfig,
+    );
+    let pendingBatch: InStatement[] | null = null;
+    for (let index = 0; index <= pending.batchIndex; index += 1) {
+      const next = await pendingIterator.next();
+      if (next.done) break;
+      if (index === pending.batchIndex) pendingBatch = next.value;
+    }
+    if (!pendingBatch) {
+      throw new Error(`Checkpoint incompatível: lote pendente não existe em ${tableKey}.`);
+    }
     const expectedBatchId = createDeterministicBatchId(batchPlanSha256, pending.batchIndex, pendingBatch);
     if (pending.batchId !== expectedBatchId || pending.rowCount !== pendingBatch.length) {
       throw new Error(`Checkpoint incompatível: fingerprint do lote pendente mudou em ${tableKey}.`);
@@ -3111,13 +3319,23 @@ export async function runTableBatchesWithCheckpoint(
   let retriesUsed = 0;
   let rowsWritten = 0;
 
-  for (let i = 0; i < batches.length; i += 1) {
-    if (i < resumeFromBatch) {
+  const batchIterator = splitStatementStreamIntoConservativeBatches(
+    statementSource.iterateStatements(),
+    batchConfig,
+  );
+  let nextBatchIndex = 0;
+  let streamedStatements = 0;
+  while (true) {
+    const nextBatch = await batchIterator.next();
+    if (nextBatch.done) break;
+    const batchIndex = nextBatchIndex;
+    nextBatchIndex += 1;
+    const batch = nextBatch.value;
+    streamedStatements += batch.length;
+    if (batchIndex < resumeFromBatch) {
       skippedBatches += 1;
       continue;
     }
-
-    const batch = batches[i]!;
     if (cp.totalBatchesExecuted + 1 > budgetLimits.maxBatches) {
       cp.state = "circuit_open";
       cp.updatedAt = now().toISOString();
@@ -3134,8 +3352,8 @@ export async function runTableBatchesWithCheckpoint(
     const pendingMarker: PendingBatchReconciliation = {
       db: options.db,
       table: options.table,
-      batchIndex: i,
-      batchId: createDeterministicBatchId(batchPlanSha256, i, batch),
+      batchIndex,
+      batchId: createDeterministicBatchId(batchPlanSha256, batchIndex, batch),
       batchPlanSha256,
       rowCount: batch.length,
       preparedAt: now().toISOString(),
@@ -3148,9 +3366,9 @@ export async function runTableBatchesWithCheckpoint(
     let succeeded = false;
     while (!succeeded) {
       try {
-        await options.executeBatch(batch, i);
+        await options.executeBatch(batch, batchIndex);
         succeeded = true;
-        confirmBatchInCheckpoint(cp, tableKey, i, batch, now);
+        confirmBatchInCheckpoint(cp, tableKey, batchIndex, batch, now);
       } catch (err) {
         const classification = classifyExecutionError(err);
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -3160,7 +3378,7 @@ export async function runTableBatchesWithCheckpoint(
           cp.failedBatches.push({
             db: options.db,
             table: options.table,
-            batchIndex: i,
+            batchIndex,
             error: errorMsg,
             classification,
             timestamp: now().toISOString(),
@@ -3197,6 +3415,10 @@ export async function runTableBatchesWithCheckpoint(
     saveCheckpointAtomic(options.checkpointPath, cp);
     executedBatches += 1;
     rowsWritten += batch.length;
+  }
+
+  if (nextBatchIndex !== statementSource.batchCount || streamedStatements !== statementSource.statementCount) {
+    throw new Error(`Origem paginada mudou durante a execução de ${tableKey}: batches=${nextBatchIndex}/${statementSource.batchCount}, statements=${streamedStatements}/${statementSource.statementCount}.`);
   }
 
   if (!cp.completedTables.includes(tableKey)) {

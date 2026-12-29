@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import {
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
-  buildOfflineStagingInsertStatements,
+  prepareOfflineStagingStatementSource,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   runTableBatchesWithCheckpoint,
   runWithCatalogTriggersSuspendedAndRebuildFts5,
@@ -11,6 +11,7 @@ import {
   type FourDbLogicalName,
   type OfflineImportCheckpoint,
   type OfflinePreparationReport,
+  type OfflineStagingStatementSource,
   type BatchConfig,
   type OfflineBudgetLimits,
 } from "./offline-four-db";
@@ -21,7 +22,14 @@ import {
   reconcileTursoBatch,
   type FourDbTursoTargetConfig,
 } from "./turso-remote-batch";
-import { normalizeSqliteObjectSql } from "../turso-catalog-config";
+import {
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
+  normalizeSqliteObjectSql,
+  type TursoSearchTriggerName,
+} from "../turso-catalog-config";
+
+type StagingReadTransaction = Awaited<ReturnType<Client["transaction"]>>;
 
 const DATABASE_PATHS: Record<FourDbLogicalName, keyof OfflinePreparationReport["staging"]> = {
   "hikari-catalog-principal": "catalogDbPath",
@@ -78,6 +86,8 @@ export async function executeOfflineFourDbRemoteImport(
   }
 
   const sourceClients = {} as Record<FourDbLogicalName, Client>;
+  const sourceTransactions = {} as Partial<Record<FourDbLogicalName, StagingReadTransaction>>;
+  const preparedStatementSources = new Map<string, OfflineStagingStatementSource>();
   let remoteClients: ReturnType<typeof openFourDbTursoClients> | null = null;
   const report: OfflineFourDbRemoteImportReport = {
     ok: true,
@@ -96,11 +106,46 @@ export async function executeOfflineFourDbRemoteImport(
       if (String(integrity.rows[0]?.integrity_check ?? "") !== "ok") {
         throw new Error(`SQLite staging corrompido: ${db}.`);
       }
+      sourceTransactions[db] = await sourceClients[db].transaction("read");
+      const foreignKeyCheck = await sourceTransactions[db]!.execute("PRAGMA foreign_key_check");
+      if (foreignKeyCheck.rows.length > 0) {
+        const firstViolation = foreignKeyCheck.rows[0];
+        throw new Error(
+          `Foreign-key check falhou no staging ${db}: ${JSON.stringify(firstViolation)}.`,
+        );
+      }
     }
 
-    // Local files are fully validated before opening any remote destination.
+    // Validate every content table and prepare deterministic page sources before
+    // opening a remote connection or allowing the first DELETE.
+    for (const db of Object.keys(FK_SAFE_INSERT_ORDER) as FourDbLogicalName[]) {
+      const sourceTransaction = sourceTransactions[db];
+      if (!sourceTransaction) throw new Error(`Transação de leitura staging ausente: ${db}.`);
+      for (const table of FK_SAFE_INSERT_ORDER[db]) {
+        const source = await prepareOfflineStagingStatementSource(
+          sourceTransaction,
+          db,
+          table,
+          options.batchConfig,
+        );
+        preparedStatementSources.set(`${db}:${table}`, source);
+      }
+    }
+
+    // The same read transactions keep a stable local snapshot through schema
+    // comparison, reset, plan hashing, reconciliation and all streamed batches.
     remoteClients = openFourDbTursoClients(options.targets);
-    await verifyRemoteReplacementSchemas(remoteClients, sourceClients);
+    const stagingSnapshotClients: Record<FourDbLogicalName, Pick<Client, "execute">> = {
+      "hikari-catalog-principal": sourceTransactions["hikari-catalog-principal"]!,
+      "hikari-entities": sourceTransactions["hikari-entities"]!,
+      "hikari-episodes": sourceTransactions["hikari-episodes"]!,
+      "hikari-public-read": sourceTransactions["hikari-public-read"]!,
+    };
+    await restoreMissingCatalogSearchTriggers(
+      remoteClients["hikari-catalog-principal"],
+      stagingSnapshotClients["hikari-catalog-principal"],
+    );
+    await verifyRemoteReplacementSchemas(remoteClients, stagingSnapshotClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -134,12 +179,12 @@ export async function executeOfflineFourDbRemoteImport(
     }
 
     const loadTable = async (db: FourDbLogicalName, table: string) => {
-      const source = sourceClients[db];
-      const { statements } = await buildOfflineStagingInsertStatements(source, db, table);
+      const statementSource = preparedStatementSources.get(`${db}:${table}`);
+      if (!statementSource) throw new Error(`Origem paginada staging ausente: ${db}.${table}.`);
       const batchResult = await runTableBatchesWithCheckpoint({
         db,
         table,
-        statements,
+        statementSource,
         checkpoint,
         checkpointPath,
         batchConfig: options.batchConfig,
@@ -147,7 +192,7 @@ export async function executeOfflineFourDbRemoteImport(
         reconcileBatch: async (batch) => reconcileTursoBatch(remoteClients![db], batch),
         executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
-      const rows = statements.length;
+      const rows = statementSource.statementCount;
       const totalTableBatches = batchResult.executedBatches + batchResult.skippedBatches;
       report.tables.push({ db, table, rows, batches: totalTableBatches });
       report.totalRows += rows;
@@ -185,6 +230,10 @@ export async function executeOfflineFourDbRemoteImport(
     saveCheckpointAtomic(checkpointPath, checkpoint);
     return report;
   } finally {
+    await Promise.allSettled(
+      Object.values(sourceTransactions).filter((tx): tx is StagingReadTransaction => Boolean(tx))
+        .map((tx) => tx.rollback()),
+    );
     await Promise.allSettled(Object.values(sourceClients).map((client) => client.close()));
     if (remoteClients) await closeFourDbTursoClients(remoteClients);
   }
@@ -192,16 +241,115 @@ export async function executeOfflineFourDbRemoteImport(
 
 
 /**
+ * Repairs only missing canonical catalog search triggers after an interrupted
+ * bulk import. Existing trigger SQL is validated before any DDL; a conflicting
+ * definition is never replaced. The three backing tables must already match
+ * the validated staging schema exactly.
+ */
+export async function restoreMissingCatalogSearchTriggers(
+  remoteCatalogClient: Client,
+  stagingCatalogClient: Pick<Client, "execute">,
+): Promise<TursoSearchTriggerName[]> {
+  const [stagingRows, remoteRows] = await Promise.all([
+    stagingCatalogClient.execute(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'",
+    ),
+    remoteCatalogClient.execute(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'",
+    ),
+  ]);
+  const toMap = (rows: typeof stagingRows.rows) => new Map(
+    rows.map((row) => {
+      const type = String(row.type ?? "");
+      const name = String(row.name ?? "");
+      return [`${type}:${name}`, {
+        table: String(row.tbl_name ?? ""),
+        sql: normalizeSqliteObjectSql(String(row.sql ?? "")),
+      }] as const;
+    }),
+  );
+  const expected = toMap(stagingRows.rows);
+  const actual = toMap(remoteRows.rows);
+
+  for (const name of ["catalog_anime", "anime_alias", "catalog_anime_fts"] as const) {
+    const expectedObject = expected.get(`table:${name}`);
+    const actualObject = actual.get(`table:${name}`);
+    if (!expectedObject || !actualObject ||
+        expectedObject.table !== actualObject.table ||
+        expectedObject.sql !== actualObject.sql) {
+      throw new Error(
+        `Recuperação FTS5 recusada: tabela-base ${name} ausente ou divergente do staging validado.`,
+      );
+    }
+  }
+
+  const missing: TursoSearchTriggerName[] = [];
+  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+    const found = actual.get(`trigger:${name}`);
+    if (!found) {
+      missing.push(name);
+      continue;
+    }
+    const expectedSql = normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    if (found.sql !== expectedSql || found.table.length === 0) {
+      throw new Error(
+        `Recuperação FTS5 recusada: definição existente do trigger ${name} diverge; nenhuma definição foi sobrescrita.`,
+      );
+    }
+  }
+
+  if (missing.length === 0) return [];
+
+  const transaction = await remoteCatalogClient.transaction("write");
+  let committed = false;
+  try {
+    for (const name of missing) {
+      await transaction.execute(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    }
+    await transaction.commit();
+    committed = true;
+  } finally {
+    if (!committed) {
+      try { await transaction.rollback(); } catch { /* Preserve the original DDL error. */ }
+    }
+  }
+
+  const restoredRows = await remoteCatalogClient.execute(
+    "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'",
+  );
+  const restored = new Map(
+    restoredRows.rows.map((row) => [
+      String(row.name ?? ""),
+      {
+        table: String(row.tbl_name ?? ""),
+        sql: normalizeSqliteObjectSql(String(row.sql ?? "")),
+      },
+    ]),
+  );
+  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+    const found = restored.get(name);
+    if (
+      !found ||
+      !found.table ||
+      found.sql !== normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name])
+    ) {
+      throw new Error(`Recuperação FTS5 incompleta: trigger ${name} não foi restaurado exatamente.`);
+    }
+  }
+  return missing;
+}
+
+/**
  * Read-only, fail-closed schema comparison. The validated offline staging
  * databases are the schema contract; compare every persisted SQLite schema
  * object before any DELETE or INSERT can run. This includes columns,
  * constraints, indexes, views, FTS5 virtual-table DDL and triggers.
  *
- * Deliberately does not repair missing triggers or execute any DDL remotely.
+ * Missing canonical FTS triggers are repaired in a separate, guarded step before this check.
  */
 export async function verifyRemoteReplacementSchemas(
   remoteClients: Record<FourDbLogicalName, Client>,
-  stagingClients: Record<FourDbLogicalName, Client>,
+  stagingClients: Record<FourDbLogicalName, Pick<Client, "execute">>,
 ): Promise<void> {
   for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
     const [expectedResult, actualResult] = await Promise.all([

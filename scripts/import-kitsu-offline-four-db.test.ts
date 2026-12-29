@@ -1530,7 +1530,7 @@ test("7c. Excludes only catalog-missing anime seasons/episodes from normalized s
 });
 
 test("8. Mode 3 requires explicit authorization and retains budget/target guards", () => {
-  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, false);
+  assert.equal(REAL_EXECUTION_LOCKED_PENDING_AUDIT, true);
 
   // Missing everything
   assert.throws(() => assertRealExecutionAuthorized({ mode: "EXECUTE" }), OfflineExecutionBlockedError);
@@ -1582,9 +1582,9 @@ test("8. Mode 3 requires explicit authorization and retains budget/target guards
       "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
-  assert.equal(res.allowed, true);
-  assert.equal(res.auditLockActive, false);
-  assert.deepEqual(res.blockers, []);
+  assert.equal(res.allowed, false);
+  assert.equal(res.auditLockActive, true);
+  assert.ok(res.blockers.some((blocker) => blocker.includes("Trava de auditoria em código")));
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
   assert.ok(res.passedChecks.includes("approvedLimits=within_plan"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
