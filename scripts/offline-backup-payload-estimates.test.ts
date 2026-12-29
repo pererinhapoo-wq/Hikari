@@ -166,7 +166,7 @@ test("payload estimator handles entity files larger than the JavaScript argument
     const path = join(entities, `${name}.jsonl`);
     if (name === "characters") {
       const rows = Array.from({ length: 150_000 }, (_, id) => JSON.stringify({ id, label: "x" }));
-      writeFileSync(path, rows.join("\\n") + "\\n");
+      writeFileSync(path, rows.join("\n") + "\n");
     } else {
       writeJsonl(path, [{ id: name, label: "x" }]);
     }
