@@ -3061,6 +3061,7 @@ function confirmBatchInCheckpoint(
   checkpoint.confirmedRowsByTable[tableKey] = (checkpoint.confirmedRowsByTable[tableKey] ?? 0) + batch.length;
   checkpoint.pendingBatch = null;
   checkpoint.consecutiveFailures = 0;
+  checkpoint.state = "running";
   checkpoint.updatedAt = now().toISOString();
 }
 
