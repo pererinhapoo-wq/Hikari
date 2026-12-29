@@ -9,7 +9,7 @@ import {
   reconcileTursoBatch,
   validateFourDbTursoTargets,
 } from "../src/lib/kitsu-import/turso-remote-batch";
-import { normalizeTursoTargetUrl } from "../src/lib/kitsu-import/turso-target-identity";
+import { assertTursoUrlMatchesDatabase, normalizeTursoTargetUrl } from "../src/lib/kitsu-import/turso-target-identity";
 
 const targetNames = [
   "hikari-catalog-principal",
@@ -39,6 +39,42 @@ test("four Turso targets require four distinct explicit URLs and credentials", (
   assert.equal(
     normalizeTursoTargetUrl("libsql://hikari-entities-org.turso.io/"),
     normalizeTursoTargetUrl("https://HIKARI-ENTITIES-ORG.TURSO.IO"),
+  );
+});
+
+test("Turso identity accepts legacy and regional AWS endpoints for the exact database", () => {
+  const regionalHosts = {
+    "hikari-catalog-principal": "hikari-catalog-principal-hikari-catalog-principal.aws-sa-east-1.turso.io",
+    "hikari-entities": "hikari-entities-hikari-entities.aws-sa-east-1.turso.io",
+    "hikari-episodes": "hikari-episodes-hikari-episodes.aws-sa-east-1.turso.io",
+    "hikari-public-read": "hikari-public-read-hikari-public-read.aws-sa-east-1.turso.io",
+  } as const;
+
+  for (const name of targetNames) {
+    assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(`libsql://${regionalHosts[name]}`, name));
+    assert.doesNotThrow(() => assertTursoUrlMatchesDatabase(`libsql://${name}-org.turso.io`, name));
+  }
+
+  assert.throws(
+    () => assertTursoUrlMatchesDatabase(
+      "libsql://hikari-public-read-hikari-public-read.aws-sa-east-1.turso.io",
+      "hikari-entities",
+    ),
+    /não identifica o banco esperado hikari-entities/,
+  );
+  assert.throws(
+    () => assertTursoUrlMatchesDatabase(
+      "libsql://hikari-entities-hikari-entities.not-a-region.turso.io",
+      "hikari-entities",
+    ),
+    /não identifica o banco esperado hikari-entities/,
+  );
+  assert.throws(
+    () => assertTursoUrlMatchesDatabase(
+      "libsql://hikari-entities-hikari-entities.aws-sa-east-1.example.com",
+      "hikari-entities",
+    ),
+    /não identifica o banco esperado hikari-entities/,
   );
 });
 
