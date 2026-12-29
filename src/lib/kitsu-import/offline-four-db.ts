@@ -543,6 +543,10 @@ export interface OfflineImportCheckpoint {
    * Write-ahead marker persisted BEFORE sending a remote batch.
    * On restart, the executor must reconcile this exact batch before replaying it.
    */
+  /** Databases whose content reset transaction has been confirmed before any insert begins. */
+  resetCompletedDbs?: FourDbLogicalName[];
+  /** True only after all four reset transactions are durably checkpointed. */
+  resetPhaseCompleted?: boolean;
   pendingBatch?: {
     db: FourDbLogicalName;
     table: string;

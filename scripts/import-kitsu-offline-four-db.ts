@@ -1,17 +1,22 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import {
   DEFAULT_BATCH_CONFIG,
   DEFAULT_BUDGET_LIMITS,
-  REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
   createCheckpoint,
   prepareOfflineFourDbImport,
   saveCheckpointAtomic,
   writeOfflineStagingManifest,
+  loadAndValidateCheckpoint,
+  type FourDbLogicalName,
   type OfflineImportMode,
+  type OfflinePreparationReport,
+  type OfflineStagingManifest,
 } from "../src/lib/kitsu-import/offline-four-db";
+import { executeOfflineFourDbRemoteImport } from "../src/lib/kitsu-import/offline-four-db-remote-import";
+import { verifyOfflineStagingArtifact } from "../src/lib/kitsu-import/offline-staging-recovery";
 
 interface CliArgs {
   mode: OfflineImportMode;
@@ -143,6 +148,44 @@ async function main(): Promise<void> {
       dbs?: Record<string, { sha256?: string; verified?: boolean }>;
     }>(args.backupManifestPath);
 
+    if (!args.workDir || !args.reportPath || !args.checkpointPath || !args.stagingManifestPath || !args.planPath || !args.backupManifestPath) {
+      throw new Error("EXECUTE exige --work-dir, --report, --checkpoint, --staging-manifest, --plan e --backup-manifest.");
+    }
+    const preparation = readOptionalJson<OfflinePreparationReport>(args.reportPath);
+    if (!preparation) throw new Error("Relatório da preparação offline ausente.");
+    const artifactRoot = resolve(args.workDir);
+    const manifestPath = resolve(args.stagingManifestPath);
+    const manifestRelativePath = relative(artifactRoot, manifestPath);
+    if (!manifestRelativePath || manifestRelativePath.startsWith("..") || resolve(artifactRoot, manifestRelativePath) !== manifestPath) {
+      throw new Error("Manifesto de staging precisa estar dentro do diretório do artifact.");
+    }
+    const recovery = await verifyOfflineStagingArtifact(artifactRoot, manifestRelativePath);
+    if (recovery.sourceFingerprintSha256 !== preparation.sourceFingerprintSha256) {
+      throw new Error("Relatório de preparação não corresponde ao staging validado.");
+    }
+    const manifest = readOptionalJson<OfflineStagingManifest>(args.stagingManifestPath);
+    if (!manifest) throw new Error("Manifesto de staging ausente.");
+    const manifestCheckpointPath = resolve(dirname(manifestPath), manifest.checkpoint.file);
+    if (resolve(args.checkpointPath) !== manifestCheckpointPath) {
+      throw new Error("Checkpoint informado não é o mesmo arquivo verificado pelo manifesto.");
+    }
+    const checkpoint = loadAndValidateCheckpoint(args.checkpointPath, recovery.sourceFingerprintSha256);
+    if (!checkpoint) throw new Error("Checkpoint não corresponde ao fingerprint do staging validado.");
+    const stagingDirectory = resolve(dirname(manifestPath), manifest.stagingDirectory);
+    const databasePaths = {} as Record<FourDbLogicalName, string>;
+    for (const db of ["hikari-catalog-principal", "hikari-entities", "hikari-episodes", "hikari-public-read"] as const) {
+      databasePaths[db] = resolve(stagingDirectory, manifest.databases[db].file);
+    }
+    preparation.staging = {
+      ...preparation.staging,
+      workDir: stagingDirectory,
+      keptOnDisk: true,
+      catalogDbPath: databasePaths["hikari-catalog-principal"],
+      entitiesDbPath: databasePaths["hikari-entities"],
+      episodesDbPath: databasePaths["hikari-episodes"],
+      publicReadDbPath: databasePaths["hikari-public-read"],
+    };
+
     assertRealExecutionAuthorized({
       mode: "EXECUTE",
       confirm: args.confirm,
@@ -167,10 +210,44 @@ async function main(): Promise<void> {
       unlockAuditLock: args.unlockAuditLock,
     });
 
-    // Unreachable while REAL_EXECUTION_LOCKED_PENDING_AUDIT === true.
-    throw new Error(
-      `Execução real bloqueada (REAL_EXECUTION_LOCKED_PENDING_AUDIT=${String(REAL_EXECUTION_LOCKED_PENDING_AUDIT)}).`,
-    );
+    const result = await executeOfflineFourDbRemoteImport({
+      preparation,
+      checkpoint,
+      checkpointPath: args.checkpointPath,
+      batchConfig: {
+        batchSize: args.batchSize,
+        maxStatementsPerBatch: args.maxStatementsPerBatch,
+        maxParamsPerBatch: args.maxParamsPerBatch,
+        maxPayloadBytesPerBatch: args.maxPayloadBytesPerBatch,
+      },
+      budgetLimits: {
+        maxEstimatedOps: args.maxEstimatedOps,
+        maxRowsRead: args.maxRowsRead,
+        maxRowsWritten: args.maxRowsWritten,
+        maxBatches: args.maxBatches,
+        maxRetries: args.maxRetries,
+      },
+      targets: {
+        "hikari-catalog-principal": {
+          url: process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL ?? "",
+          authToken: process.env.TURSO_CATALOG_PRIMARY_AUTH_TOKEN ?? "",
+        },
+        "hikari-entities": {
+          url: process.env.TURSO_ENTITIES_DATABASE_URL ?? "",
+          authToken: process.env.TURSO_ENTITIES_AUTH_TOKEN ?? "",
+        },
+        "hikari-episodes": {
+          url: process.env.TURSO_EPISODES_DATABASE_URL ?? "",
+          authToken: process.env.TURSO_EPISODES_AUTH_TOKEN ?? "",
+        },
+        "hikari-public-read": {
+          url: process.env.TURSO_PUBLIC_READ_DATABASE_URL ?? "",
+          authToken: process.env.TURSO_PUBLIC_READ_AUTH_TOKEN ?? "",
+        },
+      },
+    });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\\n`);
+    return;
   }
 
   if (!args.catalogPath || !args.entitiesPath || !args.episodesPath) {
