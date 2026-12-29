@@ -1135,10 +1135,10 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         checkpoint: cpAmbiguous,
         checkpointPath: join(root, "cp-ambiguous.json"),
         budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
-        reconcileBatch: async () => "not_committed",
+        reconcileBatch: async () => "unknown",
         executeBatch: async () => { throw new Error("This must never run before reconciliation"); },
       }),
-      /resultado ambíguo.*Não retome automaticamente/,
+      /Reconciliação inconclusiva/,
     );
 
     // Consecutive permanent failures survive process restarts and open the circuit breaker.
@@ -1265,7 +1265,7 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
     assert.equal(committedCheckpoint.lastConfirmedBatch, -1, "table completion resets the per-table cursor");
     assert.equal(committedCheckpoint.pendingBatch, null);
     assert.ok(committedCheckpoint.completedTables.includes("hikari-catalog-principal:catalog_anime"));
-    assert.equal(committedCheckpoint.failedBatches[failedBatches.length - 1]?.resolution, "committed");
+    assert.equal(committedCheckpoint.failedBatches[committedCheckpoint.failedBatches.length - 1]?.resolution, "committed");
 
     // If reconciliation proves no remote commit happened, the same deterministic batch is safe to run.
     const notCommittedCheckpoint = createCheckpoint(fingerprint, "run-no-commit");
@@ -1297,7 +1297,7 @@ test("7b. Reconciles a write-ahead batch marker after a remote commit before rep
     });
     assert.equal(safeReplayCalls, 1);
     assert.equal(notCommittedCheckpoint.pendingBatch, null);
-    assert.equal(notCommittedCheckpoint.failedBatches[failedBatches.length - 1]?.resolution, "not_committed");
+    assert.equal(notCommittedCheckpoint.failedBatches[notCommittedCheckpoint.failedBatches.length - 1]?.resolution, "not_committed");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
