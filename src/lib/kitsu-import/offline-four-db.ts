@@ -2845,7 +2845,7 @@ export async function writeOfflineStagingManifest(
   const absoluteManifestPath = resolve(manifestPath);
   mkdirSync(dirname(absoluteManifestPath), { recursive: true });
   const temporaryPath = `${absoluteManifestPath}.tmp-${process.pid}`;
-  writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\\n`, "utf8");
+  writeFileSync(temporaryPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
   renameSync(temporaryPath, absoluteManifestPath);
   return manifest;
 }
