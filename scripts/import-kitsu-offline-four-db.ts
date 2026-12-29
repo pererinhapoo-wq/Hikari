@@ -151,6 +151,12 @@ async function main(): Promise<void> {
       },
       plan,
       env: process.env,
+      targetUrls: {
+        "hikari-catalog-principal": process.env.TURSO_CATALOG_PRIMARY_DATABASE_URL,
+        "hikari-entities": process.env.TURSO_ENTITIES_DATABASE_URL,
+        "hikari-episodes": process.env.TURSO_EPISODES_DATABASE_URL,
+        "hikari-public-read": process.env.TURSO_PUBLIC_READ_DATABASE_URL,
+      },
       unlockAuditLock: args.unlockAuditLock,
     });
 
