@@ -103,11 +103,11 @@ export interface ReconciliationSummary {
 export interface PerDbBackupManifestEntry {
   db: ManagedTursoDbName;
   /** Logical destination name bound to the configured Turso URL. */
-  targetDatabase: string;
+  targetDatabase?: string;
   /** Non-secret Turso hostname captured before opening connections. */
-  targetHostname: string;
+  targetHostname?: string;
   /** SHA-256 of the canonical URL; never stores credentials or auth tokens. */
-  targetUrlSha256: string;
+  targetUrlSha256?: string;
   createdAt: string;
   location: string;
   /** SHA-256 hex (64 caracteres) verificável do backup/dump do banco. */
@@ -124,7 +124,7 @@ export interface PerDbBackupManifestEntry {
 
 export interface FourDbBackupManifest {
   version: 1;
-  batchId: string;
+  batchId?: string;
   createdAt: string;
   entries: PerDbBackupManifestEntry[];
   backupCreationProcedure: string;
