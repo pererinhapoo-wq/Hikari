@@ -3460,12 +3460,15 @@ export function validateRealExecutionAuthorization(
   }
 
   const primaryUrl = configuredUrls.get("hikari-catalog-principal");
+  let legacyUrlIsDistinct = true;
   if (legacyUrl && primaryUrl) {
     try {
       if (normalizeTursoTargetUrl(legacyUrl) === normalizeTursoTargetUrl(primaryUrl)) {
+        legacyUrlIsDistinct = false;
         blockers.push("URL de hikari-catalog-principal coincide com o banco legado TURSO_CATALOG_DATABASE_URL.");
       }
     } catch {
+      legacyUrlIsDistinct = false;
       blockers.push("URL do banco legado TURSO_CATALOG_DATABASE_URL é inválida.");
     }
   }
@@ -3473,7 +3476,7 @@ export function validateRealExecutionAuthorization(
   if (
     configuredUrls.size === FOUR_DB_TARGET_NAMES.length &&
     normalizedUrls.length === FOUR_DB_TARGET_NAMES.length &&
-    (!legacyUrl || !primaryUrl || normalizeTursoTargetUrl(legacyUrl) !== normalizeTursoTargetUrl(primaryUrl))
+    legacyUrlIsDistinct
   ) {
     passedChecks.push("fourDistinctTargetUrls");
   }
