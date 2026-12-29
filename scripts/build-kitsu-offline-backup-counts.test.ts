@@ -17,7 +17,7 @@ function sha(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function fixture(options: { ageMs?: number; wrongTarget?: string; mixedBatch?: boolean } = {}) {
+function fixture(options: { ageMs?: number; wrongTarget?: string; mixedBatch?: boolean; regionalHostnames?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "hikari-four-db-backup-"));
   const now = Date.now();
   const createdAt = new Date(now - (options.ageMs ?? 60_000)).toISOString();
@@ -52,7 +52,9 @@ function fixture(options: { ageMs?: number; wrongTarget?: string; mixedBatch?: b
     return {
       db: physical,
       targetDatabase: options.wrongTarget === logical ? "wrong-database" : logical,
-      targetHostname: `${logical}-org.turso.io`,
+      targetHostname: options.regionalHostnames
+        ? `${logical}-${physical}.aws-sa-east-1.turso.io`
+        : `${logical}-org.turso.io`,
       targetUrlSha256: "a".repeat(64),
       createdAt: options.mixedBatch && index === 3 ? new Date(now - 120_000).toISOString() : createdAt,
       location: dumpName,
@@ -79,6 +81,17 @@ test("accepts four fresh backups from one batch with explicit destination bindin
   try {
     const result = verifyFourDbBackup(readdirSync(data.root).map((name) => join(data.root, name)), data.now);
     assert.equal(result.batchId, "backup-batch-test");
+    assert.equal(Object.keys(result.verified).length, 4);
+  } finally {
+    rmSync(data.root, { recursive: true, force: true });
+  }
+});
+
+
+test("accepts regional Turso hostnames for all four logical destinations", () => {
+  const data = fixture({ regionalHostnames: true });
+  try {
+    const result = verifyFourDbBackup(readdirSync(data.root).map((name) => join(data.root, name)), data.now);
     assert.equal(Object.keys(result.verified).length, 4);
   } finally {
     rmSync(data.root, { recursive: true, force: true });
