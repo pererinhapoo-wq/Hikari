@@ -2255,6 +2255,9 @@ export async function prepareOfflineFourDbImport(
         catalog: catalogJsonlRes.sha256,
         entities: entitiesFilesReport,
         episodes: episodesFilesReport,
+        normalizationPolicy: {
+          excludedCatalogMissingAnimeIds: EXCLUDED_CATALOG_MISSING_ANIME_IDS,
+        },
       }),
     );
 
