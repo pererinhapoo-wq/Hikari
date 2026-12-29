@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
@@ -6,6 +7,7 @@ import {
   readTursoEpisodesConfig,
   readTursoPublicReadConfig,
 } from "../src/lib/turso-catalog";
+import { assertTursoUrlMatchesDatabase, normalizeTursoTargetUrl } from "../src/lib/kitsu-import/turso-target-identity";
 import {
   BACKUP_DB_ORDER,
   createAndVerifyFourDbBackups,
@@ -98,6 +100,37 @@ async function main(): Promise<void> {
     (db) => !configs[db].configured || !configs[db].url || !configs[db].authToken,
   );
 
+  const logicalTargetByBackupDb: Record<ManagedTursoDbName, string> = {
+    "hikari-catalog": "hikari-catalog-principal",
+    "hikari-entities": "hikari-entities",
+    "hikari-episodes": "hikari-episodes",
+    "hikari-public-read": "hikari-public-read",
+  };
+  const targetIdentities = {} as Record<ManagedTursoDbName, {
+    logicalDatabase: string;
+    hostname: string;
+    canonicalUrlSha256: string;
+  }>;
+  const targetIdentityErrors: string[] = [];
+  for (const db of BACKUP_DB_ORDER) {
+    const cfg = configs[db];
+    if (!cfg.url) continue;
+    try {
+      const logicalDatabase = logicalTargetByBackupDb[db];
+      assertTursoUrlMatchesDatabase(cfg.url, logicalDatabase);
+      const canonicalUrl = normalizeTursoTargetUrl(cfg.url);
+      targetIdentities[db] = {
+        logicalDatabase,
+        hostname: new URL(canonicalUrl).hostname,
+        canonicalUrlSha256: createHash("sha256").update(canonicalUrl, "utf8").digest("hex"),
+      };
+    } catch (error) {
+      targetIdentityErrors.push(
+        error instanceof Error ? error.message : `Identidade inválida para ${db}.`,
+      );
+    }
+  }
+
   if (!execute) {
     console.log(
       JSON.stringify(
@@ -110,7 +143,8 @@ async function main(): Promise<void> {
             db,
             reason: configs[db].reason,
           })),
-          ok: missingCreds.length === 0,
+          ok: missingCreds.length === 0 && targetIdentityErrors.length === 0,
+          targetIdentityErrors,
           note: "Nenhum dump foi gerado (padrão --dry-run). Use --execute para gerar os 4 dumps, restaurar em SQLite isolado e emitir o manifesto verificável.",
         },
         null,
@@ -126,6 +160,9 @@ async function main(): Promise<void> {
         .map((db) => `${db} (${configs[db].reason})`)
         .join(", ")}.`,
     );
+  }
+  if (targetIdentityErrors.length > 0 || Object.keys(targetIdentities).length !== BACKUP_DB_ORDER.length) {
+    throw new Error(`Identidade dos quatro destinos rejeitada antes de abrir conexões: ${targetIdentityErrors.join("; ")}`);
   }
 
   const opened: Client[] = [];
@@ -152,6 +189,7 @@ async function main(): Promise<void> {
     const result = await createAndVerifyFourDbBackups(clients, {
       outputDir,
       batchId,
+      targetIdentities,
       onLog: (msg) => console.log(msg),
     });
 
