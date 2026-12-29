@@ -84,7 +84,7 @@ function verifyRestoreEvidence(
     throw new Error(`Banco inesperado em ${restorePath}: ${String(evidence.db)}`);
   }
   const targetHostname = requiredString(evidence.targetHostname, `${restorePath}.targetHostname`).toLowerCase();
-  if (targetHostname !== expectedDb && !targetHostname.startsWith(`${expectedDb}-`)) {
+  if (!targetHostname.endsWith(".turso.io") || (targetHostname !== expectedDb && !targetHostname.startsWith(`${expectedDb}-`))) {
     throw new Error(`Hostname de destino inválido para ${expectedDb}: ${targetHostname}`);
   }
   if (
@@ -171,7 +171,7 @@ function verifyCatalogManifest(files: string[]): {
     throw new Error("Manifesto não pertence ao hikari-catalog-principal.");
   }
   const targetHostname = requiredString(manifest.targetHostname, "Catalog Principal targetHostname").toLowerCase();
-  if (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-")) {
+  if (!targetHostname.endsWith(".turso.io") || (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-"))) {
     throw new Error(`Hostname do manifesto não identifica hikari-catalog-principal: ${targetHostname}`);
   }
   const restore = manifest.restoreEvidence as JsonRecord | undefined;
