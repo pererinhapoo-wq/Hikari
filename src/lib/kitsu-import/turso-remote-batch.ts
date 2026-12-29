@@ -24,7 +24,7 @@ export function validateFourDbTursoTargets(
   for (const name of TARGET_NAMES) {
     const target = targets[name];
     if (!target || !target.url?.trim() || !target.authToken?.trim()) {
-      throw new Error(\`Credenciais Turso ausentes para \${name}.\`);
+      throw new Error(`Credenciais Turso ausentes para ${name}.`);
     }
 
     assertTursoUrlMatchesDatabase(target.url, name);
