@@ -124,7 +124,7 @@ export const TURSO_PUBLIC_READ_MIGRATIONS: readonly OfflineSchemaMigration[] = [
   },
 ];
 
-const EPISODE_TABLES = new Set(["catalog_season", "catalog_episode", "episode_sources"]);
+export const TURSO_EPISODE_TABLES = new Set(["catalog_season", "catalog_episode", "episode_sources"]);
 const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
 
 export function statementObjectName(sql: string): string | null {
@@ -136,7 +136,7 @@ export function statementObjectName(sql: string): string | null {
 
 function belongsToEpisodeStore(sql: string): boolean {
   const objectName = statementObjectName(sql);
-  return Boolean(objectName && (EPISODE_TABLES.has(objectName) || SHARED_CONTROL_TABLES.has(objectName)));
+  return Boolean(objectName && (TURSO_EPISODE_TABLES.has(objectName) || SHARED_CONTROL_TABLES.has(objectName)));
 }
 
 function sanitizeEpisodeStatement(sql: string): string {
