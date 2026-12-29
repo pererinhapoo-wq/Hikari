@@ -15,6 +15,7 @@ import {
 } from "../src/lib/kitsu-import/offline-four-db";
 import {
   executeOfflineFourDbRemoteImport,
+  restoreMissingCatalogSearchTriggers,
   verifyRemoteReplacementSchemas,
 } from "../src/lib/kitsu-import/offline-four-db-remote-import";
 import {
@@ -121,6 +122,99 @@ async function createSchemaClients(
 async function closeClients(clients: Record<FourDbLogicalName, Client>): Promise<void> {
   await Promise.all(Object.values(clients).map((client) => client.close()));
 }
+
+async function createFtsRecoveryClient(path: string): Promise<Client> {
+  const client = createClient({ url: `file:${path}` });
+  await client.execute(`CREATE TABLE catalog_anime (
+    id TEXT PRIMARY KEY,
+    search_blob TEXT,
+    title_norm TEXT,
+    title TEXT,
+    titleRomaji TEXT,
+    titleEnglish TEXT,
+    titleNative TEXT
+  )`);
+  await client.execute(`CREATE TABLE anime_alias (
+    anime_id TEXT NOT NULL,
+    alias TEXT,
+    alias_norm TEXT
+  )`);
+  await client.execute(`CREATE VIRTUAL TABLE catalog_anime_fts USING fts5(
+    "anime_id" UNINDEXED,
+    "combined_text",
+    tokenize = 'trigram remove_diacritics 1'
+  )`);
+  return client;
+}
+
+test("FTS recovery recreates only missing canonical triggers and is idempotent", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-fts-recovery-"));
+  const staging = await createFtsRecoveryClient(join(directory, "staging.db"));
+  const remote = await createFtsRecoveryClient(join(directory, "remote.db"));
+  try {
+    const recovered = await restoreMissingCatalogSearchTriggers(remote, staging);
+    assert.deepEqual(recovered, [
+      "catalog_anime_fts_ai",
+      "catalog_anime_fts_au",
+      "catalog_anime_fts_ad",
+      "anime_alias_fts_ai",
+      "anime_alias_fts_au",
+      "anime_alias_fts_ad",
+    ]);
+    const secondRun = await restoreMissingCatalogSearchTriggers(remote, staging);
+    assert.deepEqual(secondRun, [], "a second recovery must make no DDL changes");
+    const triggers = await remote.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+    );
+    assert.equal(triggers.rows.length, 6);
+  } finally {
+    await Promise.all([staging.close(), remote.close()]);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("FTS recovery refuses to overwrite an existing trigger with different SQL", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-fts-conflict-"));
+  const staging = await createFtsRecoveryClient(join(directory, "staging.db"));
+  const remote = await createFtsRecoveryClient(join(directory, "remote.db"));
+  try {
+    await remote.execute(`CREATE TRIGGER catalog_anime_fts_ai
+      AFTER INSERT ON catalog_anime BEGIN SELECT 1; END`);
+    await assert.rejects(
+      () => restoreMissingCatalogSearchTriggers(remote, staging),
+      /definição existente do trigger catalog_anime_fts_ai diverge/,
+    );
+    const result = await remote.execute(
+      "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'catalog_anime_fts_ai'",
+    );
+    assert.match(String(result.rows[0]?.sql ?? ""), /SELECT 1/);
+  } finally {
+    await Promise.all([staging.close(), remote.close()]);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("FTS recovery refuses to create triggers when a backing table differs", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-fts-schema-mismatch-"));
+  const staging = await createFtsRecoveryClient(join(directory, "staging.db"));
+  const remote = await createFtsRecoveryClient(join(directory, "remote.db"));
+  try {
+    await remote.execute("DROP TABLE anime_alias");
+    await remote.execute("CREATE TABLE anime_alias (anime_id TEXT, alias TEXT)");
+    await assert.rejects(
+      () => restoreMissingCatalogSearchTriggers(remote, staging),
+      /tabela-base anime_alias ausente ou divergente/,
+    );
+    const result = await remote.execute(
+      "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger'",
+    );
+    assert.equal(Number(result.rows[0]?.count ?? 0), 0);
+  } finally {
+    await Promise.all([staging.close(), remote.close()]);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 
 test("paged staging source orders composite primary keys and bounds batches", async () => {
   const directory = mkdtempSync(join(tmpdir(), "hikari-paged-staging-"));
