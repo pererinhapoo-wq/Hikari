@@ -143,6 +143,14 @@ jobs:
             --output-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
             --output-manifest=artifacts/kitsu-offline-four-db-plan/verified-backup-manifest.json
 
+      - name: Estimate maximum serialized row payloads from offline exports
+        run: |
+          npx tsx --tsconfig tsconfig.kitsu-test.json scripts/estimate-kitsu-offline-payloads.ts \
+            --catalog=.tmp-kitsu-artifacts/catalog \
+            --entities=.tmp-kitsu-artifacts/entities \
+            --episodes=.tmp-kitsu-artifacts/episodes \
+            --output=artifacts/kitsu-offline-four-db-plan/payload-estimates.json
+
       - name: Run offline preparation and planning (NO Turso access)
         env:
           IMPORT_MODE: ${{ inputs.mode }}
@@ -163,6 +171,7 @@ jobs:
             --batch-size="${BATCH_SIZE}" \
             --max-estimated-ops="${MAX_ESTIMATED_OPS}" \
             --existing-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \
+            --payload-estimates=artifacts/kitsu-offline-four-db-plan/payload-estimates.json \
             --report=artifacts/kitsu-offline-four-db-plan/preparation-report.json \
             --plan=artifacts/kitsu-offline-four-db-plan/dry-run-plan.json
 
