@@ -265,7 +265,8 @@ export interface BatchConfig {
 }
 
 export const DEFAULT_BATCH_CONFIG: BatchConfig = {
-  batchSize: 100,
+  // Larger target reduces request count; parameter and payload caps still bound every batch.
+  batchSize: 125,
   maxStatementsPerBatch: 150,
   maxParamsPerBatch: 900,
   maxPayloadBytesPerBatch: 256 * 1024, // conservative 256 KiB per HTTP batch request

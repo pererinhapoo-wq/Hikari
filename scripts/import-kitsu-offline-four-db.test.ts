@@ -14,6 +14,7 @@ import {
   FOUR_DB_CONFIRMATION_TOKEN,
   OfflineExecutionBlockedError,
   CircuitBreakerOpenError,
+  DEFAULT_BATCH_CONFIG,
   DEFAULT_BUDGET_LIMITS,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
@@ -48,7 +49,11 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-test("offline planner uses exact per-table INSERT parameter counts", () => {
+test("offline planner uses exact per-table INSERT parameter counts and bounded batch headroom", () => {
+  assert.equal(DEFAULT_BATCH_CONFIG.batchSize, 125);
+  assert.equal(DEFAULT_BATCH_CONFIG.maxStatementsPerBatch, 150);
+  assert.equal(DEFAULT_BATCH_CONFIG.maxParamsPerBatch, 900);
+  assert.equal(DEFAULT_BATCH_CONFIG.maxPayloadBytesPerBatch, 256 * 1024);
   assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_anime, 27);
   assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_episode, 11);
   assert.equal(INSERT_PARAM_COUNT_BY_TABLE.anime_alias, 3);
