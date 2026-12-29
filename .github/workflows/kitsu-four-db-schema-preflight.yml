@@ -73,14 +73,7 @@ jobs:
           TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
         run: |
           mkdir -p artifacts/kitsu-schema-preflight
-          set +e
           npx tsx --tsconfig tsconfig.kitsu-test.json scripts/diagnose-kitsu-four-db-schema.ts 2>&1 | tee artifacts/kitsu-schema-preflight/report.txt
-          status=${PIPESTATUS[0]}
-          set -e
-          if [ "$status" -eq 1 ]; then exit 1; fi
-          if [ "$status" -eq 2 ]; then
-            echo "::warning::Há divergências de schema; nenhum comando de escrita ou DDL foi executado."
-          fi
 
       - name: Upload read-only diagnostic report
         if: always()
