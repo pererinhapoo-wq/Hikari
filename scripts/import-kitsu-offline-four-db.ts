@@ -5,6 +5,7 @@ import {
   DEFAULT_BUDGET_LIMITS,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
+  estimateOfflineStagingBatchCounts,
   createCheckpoint,
   prepareOfflineFourDbImport,
   saveCheckpointAtomic,
@@ -329,13 +330,15 @@ async function main(): Promise<void> {
   // Mode 2: Planning dry-run (zero Turso connections, zero remote SQL, zero backup).
   const assumedExistingRowsPerTable = readOptionalJson<Record<string, number>>(args.existingCountsPath) ?? undefined;
   const payloadEstimates = readOptionalJson<{ maxSerializedRowBytesByTable?: Record<string, number> }>(args.payloadEstimatesPath);
+  const batchConfig = {
+    batchSize: args.batchSize,
+    maxStatementsPerBatch: args.maxStatementsPerBatch,
+    maxParamsPerBatch: args.maxParamsPerBatch,
+    maxPayloadBytesPerBatch: args.maxPayloadBytesPerBatch,
+  };
+  const exactBatchEstimate = await estimateOfflineStagingBatchCounts(prep, batchConfig);
   const plan = buildOfflineDryRunPlan(prep, {
-    batchConfig: {
-      batchSize: args.batchSize,
-      maxStatementsPerBatch: args.maxStatementsPerBatch,
-      maxParamsPerBatch: args.maxParamsPerBatch,
-      maxPayloadBytesPerBatch: args.maxPayloadBytesPerBatch,
-    },
+    batchConfig,
     budgetLimits: {
       maxEstimatedOps: args.maxEstimatedOps,
       maxRowsRead: args.maxRowsRead,
@@ -345,6 +348,7 @@ async function main(): Promise<void> {
     },
     assumedExistingRowsPerTable,
     maxSerializedRowBytesByTable: payloadEstimates?.maxSerializedRowBytesByTable,
+    exactInsertBatchCountsByTable: exactBatchEstimate.insertBatchesByTable,
   });
 
   if (args.planPath) {
@@ -363,6 +367,8 @@ async function main(): Promise<void> {
     oversizedPayloadEstimateTables: plan.oversizedPayloadEstimateTables,
     sourceFingerprintSha256: plan.sourceFingerprintSha256,
     totals: plan.totals,
+    batchEstimate: plan.batchEstimate,
+    missingExactBatchEstimateTables: plan.missingExactBatchEstimateTables,
     budgetLimits: plan.budgetLimits,
     budgetExceeded: plan.budgetExceeded,
     fts5Plan: plan.fts5Plan,
