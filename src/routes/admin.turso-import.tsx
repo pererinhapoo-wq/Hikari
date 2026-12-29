@@ -567,7 +567,27 @@ function AdminTursoImportPage() {
       const snapshots = buildSnapshotsRecord();
       if (!snapshots || isUploading) return;
 
+      // A fresh import performs the live connection preflight on click.
+      // Do not require a separate manual preflight just to enable this button.
       if (!useResume) {
+        setPreflightLoading(true);
+        appendLog("Conferindo conexão real dos quatro bancos antes de iniciar o staging...");
+        try {
+          const livePreflight = await requestTursoPreflight(getBearerToken);
+          setPreflight(livePreflight);
+          if (!livePreflight.ok) {
+            appendLog(`Staging bloqueado pelo preflight: ${livePreflight.blockers.join(" | ")}`);
+            return;
+          }
+          appendLog("Preflight aprovado. Iniciando staging da nova geração.");
+        } catch (err) {
+          const message = err instanceof Error ? err.message : "Falha ao conferir os bancos Turso.";
+          appendLog(`Staging não iniciado: ${message}`);
+          return;
+        } finally {
+          setPreflightLoading(false);
+        }
+
         clearUploadCheckpoint();
         setSavedCheckpoint(null);
       }
@@ -701,7 +721,6 @@ function AdminTursoImportPage() {
   );
 
   const canStartFresh =
-    Boolean(preflight?.ok) &&
     allFilesValid &&
     !artifactIntegrityBlocked &&
     Boolean(schemaCheck?.ok) &&
