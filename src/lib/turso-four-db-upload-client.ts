@@ -129,7 +129,25 @@ export async function requestTursoSchemaCheck(
     45_000,
     getAuthToken,
   );
-  if (res.data) return res.data;
+  const data = res.data as Partial<SchemaCheckResponse> | null;
+  if (data && typeof data === "object") {
+    const blockers = Array.isArray(data.blockers)
+      ? data.blockers.filter((item): item is string => typeof item === "string")
+      : [];
+    return {
+      ok: data.ok === true,
+      checkedAt: typeof data.checkedAt === "string" ? data.checkedAt : new Date().toISOString(),
+      sourceFingerprintSha256:
+        typeof data.sourceFingerprintSha256 === "string" ? data.sourceFingerprintSha256 : "",
+      results: Array.isArray(data.results) ? data.results : [],
+      blockers:
+        blockers.length > 0
+          ? blockers
+          : data.ok === true
+            ? []
+            : [res.error ?? `Falha HTTP ${res.status || "desconhecida"} ao validar compatibilidade dos schemas.`],
+    };
+  }
   return {
     ok: false,
     checkedAt: new Date().toISOString(),
@@ -502,7 +520,8 @@ export async function runFourDbUploadWorkflow(
     const schemaCheck = await requestTursoSchemaCheck(snapshots, getAuthToken);
     if (!schemaCheck.ok) {
       checkpoint.state = "paused_error";
-      checkpoint.lastError = schemaCheck.blockers.join(" | ");
+      checkpoint.lastError = (Array.isArray(schemaCheck.blockers) ? schemaCheck.blockers : [])
+        .join(" | ") || "Schema check indisponível; staging pausado sem alterar produção.";
       persistCheckpoint();
       emitProgress("error", null, null, 0, checkpoint.lastError, `Bloqueado: ${checkpoint.lastError}`);
       return { ok: false, verified: false, checkpoint, error: checkpoint.lastError };
@@ -533,10 +552,13 @@ export async function runFourDbUploadWorkflow(
       getAuthToken,
     );
     if (!prepRes.ok || !prepRes.data?.ok) {
+      const prepBlockers = Array.isArray(prepRes.data?.blockers)
+        ? prepRes.data.blockers.filter((item): item is string => typeof item === "string")
+        : [];
       const msg =
-        prepRes.data?.blockers?.join(" | ") ??
-        prepRes.error ??
-        "Falha ao preparar staging nos quatro bancos Turso.";
+        prepBlockers.join(" | ") ||
+        prepRes.error ||
+        `Falha HTTP ${prepRes.status || "desconhecida"} ao preparar staging nos quatro bancos Turso.`;
       checkpoint.state = "paused_error";
       checkpoint.lastError = msg;
       persistCheckpoint();
