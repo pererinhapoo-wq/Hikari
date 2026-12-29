@@ -94,6 +94,20 @@ async function main(): Promise<void> {
     "hikari-public-read": readTursoPublicReadConfig(),
   };
 
+  const targetHostnames = Object.fromEntries(BACKUP_DB_ORDER.map((db) => {
+    const cfg = configs[db];
+    if (!cfg.url) throw new Error(`URL ausente para ${db}.`);
+    const hostname = new URL(toHttpLibsqlUrl(cfg.url)).hostname.toLowerCase();
+    const expected = db === "hikari-catalog" ? "hikari-catalog-principal" : db;
+    if (hostname !== expected && !hostname.startsWith(`${expected}-`)) {
+      throw new Error(`Hostname ${hostname} não identifica o destino esperado ${expected}; backup bloqueado antes da conexão.`);
+    }
+    return [db, hostname];
+  })) as Record<ManagedTursoDbName, string>;
+  if (new Set(Object.values(targetHostnames)).size !== BACKUP_DB_ORDER.length) {
+    throw new Error("Os quatro destinos de backup precisam ter hostnames distintos.");
+  }
+
   const missingCreds = BACKUP_DB_ORDER.filter(
     (db) => !configs[db].configured || !configs[db].url || !configs[db].authToken,
   );
@@ -152,6 +166,7 @@ async function main(): Promise<void> {
     const result = await createAndVerifyFourDbBackups(clients, {
       outputDir,
       batchId,
+      targetHostnames,
       onLog: (msg) => console.log(msg),
     });
 
