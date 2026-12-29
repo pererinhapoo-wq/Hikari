@@ -3439,7 +3439,7 @@ export function validateRealExecutionAuthorization(
       request.targetUrls?.[db] ?? request.env?.[targetUrlEnvNames[db]] ?? ""
     ).trim();
     if (!rawUrl) {
-      blockers.push(\`URL de destino ausente para \${db}.\`);
+      blockers.push(`URL de destino ausente para ${db}.`);
       continue;
     }
     try {
@@ -3450,7 +3450,7 @@ export function validateRealExecutionAuthorization(
       blockers.push(
         error instanceof Error
           ? error.message
-          : \`URL de destino inválida para \${db}.\`,
+          : `URL de destino inválida para ${db}.`,
       );
     }
   }
