@@ -51,7 +51,7 @@ export function validateFourDbTursoTargets(
     if (hostname !== name && !hostname.startsWith(`${name}-`)) {
       throw new Error(`Hostname do destino não identifica ${name}: ${hostname}.`);
     }
-    const normalized = target.url.trim().replace(/\\/$/, "").toLowerCase();
+    const normalized = target.url.trim().replace(/\/$/, "").toLowerCase();
     if (urls.has(normalized)) {
       throw new Error("Os quatro bancos Turso precisam usar URLs distintas.");
     }
