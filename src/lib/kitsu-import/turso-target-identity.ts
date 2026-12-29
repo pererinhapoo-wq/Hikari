@@ -16,16 +16,16 @@ export function normalizeTursoTargetUrl(raw: string): string {
   }
 
   if (parsed.protocol !== "libsql:" && parsed.protocol !== "https:") {
-    throw new Error(\`Protocolo Turso não permitido: \${parsed.protocol}\`);
+    throw new Error(`Protocolo Turso não permitido: ${parsed.protocol}`);
   }
   if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) {
     throw new Error("URL Turso contém host ausente ou componentes não permitidos.");
   }
 
   const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
-  const port = parsed.port && parsed.port !== "443" ? \`:\${parsed.port}\` : "";
+  const port = parsed.port && parsed.port !== "443" ? `:${parsed.port}` : "";
   const pathname = parsed.pathname.replace(/\/+$/, "");
-  return \`https://\${hostname}\${port}\${pathname}\`;
+  return `https://${hostname}${port}${pathname}`;
 }
 
 /**
@@ -40,12 +40,12 @@ export function assertTursoUrlMatchesDatabase(
   const hostname = new URL(normalized).hostname;
   const expected = expectedDatabaseName.toLowerCase();
   const matchesDatabase =
-    hostname === \`\${expected}.turso.io\` ||
-    (hostname.startsWith(\`\${expected}-\`) && hostname.endsWith(".turso.io"));
+    hostname === `${expected}.turso.io` ||
+    (hostname.startsWith(`${expected}-`) && hostname.endsWith(".turso.io"));
 
   if (!matchesDatabase) {
     throw new Error(
-      \`Destino Turso incorreto: hostname não identifica o banco esperado \${expectedDatabaseName}.\`,
+      `Destino Turso incorreto: hostname não identifica o banco esperado ${expectedDatabaseName}.`,
     );
   }
 }
