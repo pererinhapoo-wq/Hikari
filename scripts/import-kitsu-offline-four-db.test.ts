@@ -1038,6 +1038,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
           checkpointPath: cpPath,
           sleep: async () => undefined,
           random: () => 0.5,
+          reconcileBatch: async () => "not_committed",
           executeBatch: async (_batch, idx) => {
             if (idx === 1 && !transientTriggered) {
               transientTriggered = true;
@@ -1068,6 +1069,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         batchConfig: { batchSize: 2, maxStatementsPerBatch: 2, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
         checkpoint: resumed,
         checkpointPath: cpPath,
+        reconcileBatch: async () => "not_committed",
         executeBatch: async () => undefined,
       }),
       /configuração ou conteúdo dos lotes mudou/,
@@ -1084,6 +1086,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
       checkpoint: resumed,
       checkpointPath: cpPath,
       sleep: async () => undefined,
+      reconcileBatch: async () => "not_committed",
       executeBatch: async (_batch, idx) => {
         resumedIndices.push(idx);
       },
@@ -1100,6 +1103,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         batchConfig: { batchSize: 2, maxStatementsPerBatch: 2, maxParamsPerBatch: 900, maxPayloadBytesPerBatch: 100_000 },
         checkpoint: resumed,
         checkpointPath: cpPath,
+        reconcileBatch: async () => "not_committed",
         executeBatch: async () => undefined,
       }),
       /plano da tabela concluída .* mudou/,
@@ -1115,6 +1119,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         checkpoint: cpAmbiguous,
         checkpointPath: join(root, "cp-ambiguous.json"),
         budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
+        reconcileBatch: async () => "not_committed",
         executeBatch: async () => { throw new Error("HTTP 503 Service Unavailable"); },
       }),
       /503 Service Unavailable/,
@@ -1130,9 +1135,10 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         checkpoint: cpAmbiguous,
         checkpointPath: join(root, "cp-ambiguous.json"),
         budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
+        reconcileBatch: async () => "unknown",
         executeBatch: async () => { throw new Error("This must never run before reconciliation"); },
       }),
-      /resultado ambíguo.*Não retome automaticamente/,
+      /Reconciliação inconclusiva/,
     );
 
     // Consecutive permanent failures survive process restarts and open the circuit breaker.
@@ -1146,6 +1152,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
           checkpoint: cpConsecutive,
           checkpointPath: join(root, "cp-consecutive.json"),
           budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+          reconcileBatch: async () => "not_committed",
           executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
         }),
         /repeated permanent failure/,
@@ -1161,6 +1168,7 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
         checkpoint: cpConsecutive,
         checkpointPath: join(root, "cp-consecutive.json"),
         budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 0 },
+        reconcileBatch: async () => "not_committed",
         executeBatch: async () => { throw new Error("SQLITE_CONSTRAINT: repeated permanent failure"); },
       }),
       CircuitBreakerOpenError,
@@ -1181,11 +1189,119 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
           checkpoint: cp2,
           checkpointPath: join(root, "cp2.json"),
           sleep: async () => undefined,
+          reconcileBatch: async () => "not_committed",
           executeBatch: async () => undefined,
         }),
       CircuitBreakerOpenError,
     );
     assert.equal(cp2.state, "circuit_open");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("7b. Reconciles a write-ahead batch marker after a remote commit before replay", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hikari-batch-reconcile-"));
+  const checkpointPath = join(root, "checkpoint.json");
+  const fingerprint = "f".repeat(64);
+  const statement = { sql: "INSERT INTO catalog_anime (id, title) VALUES (?, ?)", args: ["kitsu-1", "Anime"] };
+  const limits = {
+    maxEstimatedOps: 1000,
+    maxRowsRead: 1000,
+    maxRowsWritten: 1000,
+    maxBatches: 100,
+    maxRetries: 2,
+  };
+  const config = {
+    batchSize: 1,
+    maxStatementsPerBatch: 1,
+    maxParamsPerBatch: 900,
+    maxPayloadBytesPerBatch: 100_000,
+  };
+
+  try {
+    // Simulate the server committing, followed by a lost response/process interruption.
+    const committedCheckpoint = createCheckpoint(fingerprint, "run-commit-before-checkpoint");
+    let remoteCommitted = false;
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: [statement],
+        batchConfig: config,
+        budgetLimits: limits,
+        checkpoint: committedCheckpoint,
+        checkpointPath,
+        reconcileBatch: async () => "unknown",
+        executeBatch: async () => {
+          remoteCommitted = true;
+          throw new Error("HTTP 503 Service Unavailable");
+        },
+      }),
+      /503 Service Unavailable/,
+    );
+    assert.equal(committedCheckpoint.lastConfirmedBatch, -1);
+    assert.ok(committedCheckpoint.pendingBatch);
+    assert.equal(committedCheckpoint.state, "paused_ambiguous");
+    const persistedCommittedCheckpoint = loadAndValidateCheckpoint(checkpointPath, fingerprint)!;
+    assert.ok(persistedCommittedCheckpoint.pendingBatch);
+
+    let replayCalls = 0;
+    const recovered = await runTableBatchesWithCheckpoint({
+      db: "hikari-catalog-principal",
+      table: "catalog_anime",
+      statements: [statement],
+      batchConfig: config,
+      budgetLimits: limits,
+      checkpoint: persistedCommittedCheckpoint,
+      checkpointPath,
+      reconcileBatch: async (_batch, pending) => {
+        assert.equal(remoteCommitted, true);
+        assert.equal(pending.batchId, persistedCommittedCheckpoint.pendingBatch?.batchId);
+        return "committed";
+      },
+      executeBatch: async () => { replayCalls += 1; },
+    });
+    assert.equal(replayCalls, 0, "a confirmed remote batch must never be replayed");
+    assert.equal(recovered.skippedBatches, 1);
+    assert.equal(persistedCommittedCheckpoint.lastConfirmedBatch, -1, "table completion resets the per-table cursor");
+    assert.equal(persistedCommittedCheckpoint.pendingBatch, null);
+    assert.ok(persistedCommittedCheckpoint.completedTables.includes("hikari-catalog-principal:catalog_anime"));
+    assert.equal(persistedCommittedCheckpoint.failedBatches[persistedCommittedCheckpoint.failedBatches.length - 1]?.resolution, "committed");
+
+    // If reconciliation proves no remote commit happened, the same deterministic batch is safe to run.
+    const notCommittedCheckpoint = createCheckpoint(fingerprint, "run-no-commit");
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: [statement],
+        batchConfig: config,
+        budgetLimits: limits,
+        checkpoint: notCommittedCheckpoint,
+        checkpointPath,
+        reconcileBatch: async () => "unknown",
+        executeBatch: async () => { throw new Error("HTTP 503 Service Unavailable"); },
+      }),
+      /503 Service Unavailable/,
+    );
+    const persistedNotCommittedCheckpoint = loadAndValidateCheckpoint(checkpointPath, fingerprint)!;
+    assert.ok(persistedNotCommittedCheckpoint.pendingBatch);
+    let safeReplayCalls = 0;
+    await runTableBatchesWithCheckpoint({
+      db: "hikari-catalog-principal",
+      table: "catalog_anime",
+      statements: [statement],
+      batchConfig: config,
+      budgetLimits: limits,
+      checkpoint: persistedNotCommittedCheckpoint,
+      checkpointPath,
+      reconcileBatch: async () => "not_committed",
+      executeBatch: async () => { safeReplayCalls += 1; },
+    });
+    assert.equal(safeReplayCalls, 1);
+    assert.equal(persistedNotCommittedCheckpoint.pendingBatch, null);
+    assert.equal(persistedNotCommittedCheckpoint.failedBatches[persistedNotCommittedCheckpoint.failedBatches.length - 1]?.resolution, "not_committed");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
