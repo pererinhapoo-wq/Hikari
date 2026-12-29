@@ -625,7 +625,7 @@ export interface SchemaDiffResult {
   missing: string[];
   unexpected: string[];
   changed: string[];
-  changedDetails?: Array<{ object: string; expectedSql: string; actualSql: string }>;
+  changedDetails?: Array<{ object: string; expectedSql: string; actualSql: string; comparisonText: string }>;
   controlTablesPreserved: string[];
   remoteTriggerCount: number;
   remoteIndexCount: number;
@@ -936,7 +936,7 @@ export function compareSchemaObjects(
   const missing: string[] = [];
   const unexpected: string[] = [];
   const changed: string[] = [];
-  const changedDetails: Array<{ object: string; expectedSql: string; actualSql: string }> = [];
+  const changedDetails: Array<{ object: string; expectedSql: string; actualSql: string; comparisonText: string }> = [];
 
   for (const [key, expected] of expectedMap) {
     const actual = actualMap.get(key);
@@ -947,7 +947,20 @@ export function compareSchemaObjects(
     if (expected.obj.table !== actual.obj.table || expected.normalizedSql !== actual.normalizedSql) {
       const object = `${expected.obj.type} ${expected.obj.name}`;
       changed.push(object);
-      changedDetails.push({ object, expectedSql: expected.obj.sql, actualSql: actual.obj.sql });
+      const expectedSql = String(expected.obj.sql ?? "");
+      const actualSql = String(actual.obj.sql ?? "");
+      changedDetails.push({
+        object,
+        expectedSql,
+        actualSql,
+        comparisonText: [
+          "ESPERADO NO SQLITE",
+          expectedSql,
+          "",
+          "ENCONTRADO NO TURSO",
+          actualSql,
+        ].join("\n"),
+      });
     }
   }
 
