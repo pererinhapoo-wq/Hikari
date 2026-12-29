@@ -1,4 +1,5 @@
 import { writeFileSync } from "node:fs";
+import { assertLegacyRealExecutionDisabled } from "../src/lib/kitsu-import/legacy-execution-guard";
 import { resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client/web";
 import { readTursoEntitiesConfig } from "../src/lib/turso-entities";
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
   validateCliArgs(args);
 
   const execute = args.includes("--execute");
+  assertLegacyRealExecutionDisabled("replace-turso-content", execute);
   const confirm = args.includes("--confirm");
   const modeRaw = parseArgValue(args, "--mode") ?? "full-replace";
   if (modeRaw !== "full-replace" && modeRaw !== "safe-reconcile") {
