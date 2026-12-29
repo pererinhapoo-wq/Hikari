@@ -165,6 +165,13 @@ async function main(): Promise<void> {
     }
     const manifest = readOptionalJson<OfflineStagingManifest>(args.stagingManifestPath);
     if (!manifest) throw new Error("Manifesto de staging ausente.");
+    if (JSON.stringify(manifest.counts) !== JSON.stringify(preparation.counts) ||
+        manifest.fts5.integrityCheck !== preparation.staging.fts5.integrityCheck ||
+        manifest.fts5.indexedRows !== preparation.staging.fts5.indexedRows ||
+        manifest.fts5.expectedRows !== preparation.staging.fts5.expectedRows ||
+        manifest.fts5.triggersExactMatch !== preparation.staging.fts5.triggersExactMatch) {
+      throw new Error("Relatório de preparação e manifesto de staging possuem contagens/FTS5 divergentes.");
+    }
     const manifestCheckpointPath = resolve(dirname(manifestPath), manifest.checkpoint.file);
     if (resolve(args.checkpointPath) !== manifestCheckpointPath) {
       throw new Error("Checkpoint informado não é o mesmo arquivo verificado pelo manifesto.");
