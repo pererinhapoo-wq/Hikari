@@ -43,7 +43,7 @@ import {
   runFourDbUploadWorkflow,
   type BatchReaderAdapter,
   type UploadPhaseProgress,
-} from "@/lib/turso-four-db-upload.client";
+} from "@/lib/turso-four-db-upload-client";
 import type {
   WorkerInboundMessage,
   WorkerOutboundMessage,

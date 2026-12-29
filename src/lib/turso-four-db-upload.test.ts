@@ -38,7 +38,7 @@ import {
 import {
   runFourDbUploadWorkflow,
   type BatchReaderAdapter,
-} from "./turso-four-db-upload.client";
+} from "./turso-four-db-upload-client";
 
 const SCHEMA_STATEMENTS: Record<FourDbLogicalName, string[]> = {
   "hikari-catalog-principal": [
