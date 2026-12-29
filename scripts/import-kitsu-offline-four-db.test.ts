@@ -10,6 +10,7 @@ import {
   EXPECTED_ENTITIES_INDEXES,
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
+  INSERT_PARAM_COUNT_BY_TABLE,
   FOUR_DB_CONFIRMATION_TOKEN,
   OfflineExecutionBlockedError,
   CircuitBreakerOpenError,
@@ -46,6 +47,14 @@ import { readTursoCatalogPrimaryConfig } from "../src/lib/turso-catalog";
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
+
+test("offline planner uses exact per-table INSERT parameter counts", () => {
+  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_anime, 27);
+  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_episode, 11);
+  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.anime_alias, 3);
+  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.public_anime_projection, 23);
+  assert.equal(Object.keys(INSERT_PARAM_COUNT_BY_TABLE).length, Object.values(FK_SAFE_INSERT_ORDER).flat().length);
+});
 
 function toJsonl(records: object[]): string {
   return records.length === 0 ? "" : `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
