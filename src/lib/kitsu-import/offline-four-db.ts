@@ -3362,12 +3362,22 @@ export function validateRealExecutionAuthorization(
       return !entry || entry.verified !== true ||
         !/^[a-f0-9]{64}$/i.test(String(entry.sha256 ?? "")) ||
         !/^[a-f0-9]{64}$/i.test(String(entry.evidenceSha256 ?? "")) ||
-        !isNonEmptyString(entry.targetHostname);
+        !isNonEmptyString(entry.targetHostname) ||
+        !isNonEmptyString(entry.verifiedAt) ||
+        !entry.rowCounts || typeof entry.rowCounts !== "object";
     });
     if (missingOrUnverified.length > 0) {
       blockers.push(`Backup sem hash/evidência/hostname verificado para: ${missingOrUnverified.join(", ")}.`);
     } else {
       passedChecks.push("backupManifest=4/4_verified_with_target_identity");
+      const maxBackupAgeMs = 24 * 60 * 60 * 1000;
+      const backupTimes = FOUR_DB_TARGET_NAMES.map((db) => Date.parse(manifestDbs[db]!.verifiedAt!));
+      const backupTimesValid = backupTimes.every((timestamp) =>
+        Number.isFinite(timestamp) && timestamp <= Date.now() + 5 * 60 * 1000 &&
+        Date.now() - timestamp <= maxBackupAgeMs
+      );
+      if (!backupTimesValid) blockers.push("Backup dos quatro bancos ausente, inválido ou com mais de 24 horas.");
+      else passedChecks.push("backupManifest=fresh_within_24h");
     }
   }
 
@@ -3397,6 +3407,23 @@ export function validateRealExecutionAuthorization(
   ) {
     blockers.push("Plano dry-run não aprovado: há contagens existentes ausentes/inválidas ou outros bloqueios de planejamento.");
   } else {
+    const backupCounts: Record<string, number> = {};
+    for (const db of FOUR_DB_TARGET_NAMES) {
+      for (const [table, count] of Object.entries(manifestDbs?.[db]?.rowCounts ?? {})) {
+        if (!Number.isSafeInteger(count) || count < 0) blockers.push(`Contagem inválida no backup verificado: ${db}.${table}.`);
+        else backupCounts[`${db}.${table}`] = count;
+      }
+    }
+    const plannedCounts = request.plan.assumedExistingRowsPerTable ?? {};
+    const backupKeys = Object.keys(backupCounts).sort();
+    const plannedKeys = Object.keys(plannedCounts).sort();
+    if (JSON.stringify(backupKeys) !== JSON.stringify(plannedKeys) ||
+        backupKeys.some((key) => backupCounts[key] !== plannedCounts[key])) {
+      blockers.push("Contagens usadas no dry-run não correspondem às contagens dos quatro backups verificados.");
+    } else {
+      passedChecks.push("backupRowCountsMatchDryRun");
+    }
+
     const exceeded: string[] = [];
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {
       exceeded.push("maxEstimatedOps");
