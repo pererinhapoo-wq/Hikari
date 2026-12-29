@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { relative, resolve, sep } from "node:path";
 import {
   FOUR_DB_CONFIRMATION_TOKEN,
   assertRealExecutionAuthorized,
@@ -70,7 +70,8 @@ async function main(): Promise<void> {
   const plan = readOfflineExecutionJson<OfflineDryRunPlan>(required(values, "plan"));
   const backupManifest = readOfflineExecutionJson<BackupManifest>(required(values, "backup-manifest"));
   const stagingManifestPath = resolve(artifactRoot, manifestRelativePath);
-  if (!stagingManifestPath.startsWith(`${artifactRoot}/`) && !stagingManifestPath.startsWith(`${artifactRoot}\\\\`)) {
+  const manifestPathFromRoot = relative(artifactRoot, stagingManifestPath);
+  if (!manifestPathFromRoot || manifestPathFromRoot === ".." || manifestPathFromRoot.startsWith(`..${sep}`)) {
     throw new Error("Manifesto de staging fora do artifact root.");
   }
   const stagingManifest = readOfflineExecutionJson<StagingManifest>(stagingManifestPath);
