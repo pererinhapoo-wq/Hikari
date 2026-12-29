@@ -1106,7 +1106,7 @@ test("CLI guardrails: reject partial import/cleanup flags on --execute and repor
   }
   assert.ok(importErr, "Expected import CLI to fail with --execute --max-pages=1");
 
-  // --skip-episodes é permitido; sem manifesto, a execução avança até o gate de backup.
+  // O caminho legado deve falhar fechado antes de validar manifesto ou abrir clientes.
   let skipEpisodesErr: string | null = null;
   try {
     execFileSync(
@@ -1120,8 +1120,8 @@ test("CLI guardrails: reject partial import/cleanup flags on --execute and repor
     skipEpisodesErr = `${e.stdout ?? ""}\\n${e.stderr ?? ""}`;
   }
   assert.ok(skipEpisodesErr);
-  assert.match(skipEpisodesErr, /backup-manifest/i);
-  assert.doesNotMatch(skipEpisodesErr, /flags parciais|skip-episodes.*não são permitidas/i);
+  assert.match(skipEpisodesErr, /Execução real bloqueada.*import-kitsu-four-db/i);
+  assert.doesNotMatch(skipEpisodesErr, /backup-manifest|conectado|Turso/i);
 
   // 2. replace CLI rejects --execute --only=hikari-catalog
   let replaceErr: string | null = null;
