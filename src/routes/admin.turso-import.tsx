@@ -20,6 +20,10 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getBearerToken } from "@/lib/auth/client";
+import {
+  loadArtifactZipForResume,
+  saveArtifactZipForResume,
+} from "@/lib/turso-import-source-storage";
 import { useAdminAccess } from "@/lib/auth/use-admin-access";
 import {
   FOUR_DB_CONFIRMATION_TOKEN,
@@ -152,6 +156,8 @@ function AdminTursoImportPage() {
   >(new Map());
   const abortControllerRef = useRef<AbortController | null>(null);
   const callCounterRef = useRef(0);
+  const sourceRestoreStartedRef = useRef(false);
+  const manualSourceSelectedRef = useRef(false);
 
   const appendLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString("pt-BR");
@@ -349,6 +355,7 @@ function AdminTursoImportPage() {
   const handleArtifactZipSelected = useCallback(
     async (file: File | null) => {
       if (!file || isUploading || artifactZipBusy) return;
+      manualSourceSelectedRef.current = true;
       setSchemaCheck(null);
       setStagingVerifyResult(null);
       setVerifyResult(null);
@@ -373,7 +380,18 @@ function AdminTursoImportPage() {
       const validatedSnapshots: Partial<Record<FourDbLogicalName, LocalDbSnapshot>> = {};
       const workerErrors = new Map<FourDbLogicalName, string>();
 
+      let sourceSaveWarning = "";
       try {
+        try {
+          await saveArtifactZipForResume(file);
+          appendLog(`ZIP preservado neste navegador para retomada: ${file.name}.`);
+        } catch (storageError) {
+          sourceSaveWarning = storageError instanceof Error
+            ? storageError.message
+            : "Não foi possível preservar o ZIP neste navegador.";
+          appendLog(`AVISO: ${sourceSaveWarning} O envio pode ser retomado apenas se o ZIP for selecionado novamente.`);
+        }
+
         const result = await extractAndVerifyArtifactZip(file, {
           keepBuffers: false,
           onProgress: (p) => {
@@ -513,7 +531,7 @@ function AdminTursoImportPage() {
           const statusMsg = result.manifest.verified
             ? "Artefato ZIP extraído, manifesto verificado e os 4 SQLite validados."
             : "Artefato ZIP extraído e os 4 SQLite validados.";
-          setArtifactStatusMessage(statusMsg);
+          setArtifactStatusMessage(sourceSaveWarning ? `${statusMsg} Aviso: ${sourceSaveWarning}` : statusMsg);
           appendLog(statusMsg);
         } else {
           const totalIssues = result.errors.length + countMismatches.length + workerErrors.size;
@@ -532,6 +550,25 @@ function AdminTursoImportPage() {
     },
     [isUploading, artifactZipBusy, sendWorkerRequest, appendLog],
   );
+
+  useEffect(() => {
+    if (!isAuthenticated || !isAdmin || sourceRestoreStartedRef.current) return;
+    sourceRestoreStartedRef.current = true;
+
+    void loadArtifactZipForResume()
+      .then((saved) => {
+        if (!saved || manualSourceSelectedRef.current) return;
+        appendLog(`ZIP salvo encontrado (${formatBytes(saved.fileSizeBytes)}). Restaurando os SQLite para permitir retomar a geração existente...`);
+        const restoredFile = new File([saved.blob], saved.fileName, {
+          type: "application/zip",
+        });
+        void handleArtifactZipSelected(restoredFile);
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : "Falha ao recuperar o ZIP salvo.";
+        appendLog(`Não foi possível restaurar automaticamente o ZIP: ${message}`);
+      });
+  }, [isAuthenticated, isAdmin, handleArtifactZipSelected, appendLog]);
 
   const buildSnapshotsRecord = useCallback((): Record<FourDbLogicalName, LocalDbSnapshot> | null => {
     if (!allFilesValid) return null;
