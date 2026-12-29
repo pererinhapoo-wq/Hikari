@@ -1356,6 +1356,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
       maxRetries: 3,
     },
     plan: {
+      generatedAt: new Date().toISOString(),
       ok: true,
       executionApprovalEligible: true,
       missingExistingRowCountTables: [],
@@ -1386,6 +1387,7 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified_with_target_identity"));
   assert.ok(res.passedChecks.includes("backupManifest=fresh_within_24h"));
   assert.ok(res.passedChecks.includes("backupRowCountsMatchDryRun"));
+  assert.ok(res.passedChecks.includes("dryRunPlan=fresh_within_24h"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrlsAndBackupHostnames"));
 
   // URLs without an exact expected database hostname cannot pass destination identity checks.
