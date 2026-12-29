@@ -538,7 +538,7 @@ export interface OfflineImportCheckpoint {
     classification: ErrorClassification;
     timestamp: string;
   }>;
-  state: "initialized" | "running" | "paused_error" | "circuit_open" | "completed";
+  state: "initialized" | "running" | "paused_error" | "paused_ambiguous" | "circuit_open" | "completed";
   totalBatchesExecuted: number;
   totalRowsWritten: number;
   totalRetriesUsed: number;
@@ -2856,6 +2856,9 @@ export async function runTableBatchesWithCheckpoint(
 
   const cp = options.checkpoint;
   const tableKey = `${options.db}:${options.table}`;
+  if (cp.state === "paused_ambiguous" || cp.failedBatches.some((failure) => failure.classification === "ambiguous")) {
+    throw new Error(`Checkpoint pausado por resultado ambíguo em ${tableKey}. Não retome automaticamente: reconcilie o lote remoto e registre a resolução antes de continuar.`);
+  }
   const batches = splitStatementsIntoConservativeBatches(options.statements, batchConfig);
   const batchPlanHash = createHash("sha256");
   batchPlanHash.update(stableJson({
@@ -2938,7 +2941,11 @@ export async function runTableBatchesWithCheckpoint(
             classification,
             timestamp: now().toISOString(),
           });
-          cp.state = cp.consecutiveFailures >= maxConsecutiveFailures ? "circuit_open" : "paused_error";
+          cp.state = classification === "ambiguous"
+            ? "paused_ambiguous"
+            : cp.consecutiveFailures >= maxConsecutiveFailures
+              ? "circuit_open"
+              : "paused_error";
           cp.updatedAt = now().toISOString();
           saveCheckpointAtomic(options.checkpointPath, cp);
 
@@ -3123,8 +3130,14 @@ export function validateRealExecutionAuthorization(
   if (legacyUrl && primaryUrl && legacyUrl === primaryUrl) {
     blockers.push("URL de hikari-catalog-principal coincide com o banco legado TURSO_CATALOG_DATABASE_URL.");
   }
+  const targetUrlEnvNames: Record<FourDbLogicalName, string> = {
+    "hikari-catalog-principal": "TURSO_CATALOG_PRIMARY_DATABASE_URL",
+    "hikari-entities": "TURSO_ENTITIES_DATABASE_URL",
+    "hikari-episodes": "TURSO_EPISODES_DATABASE_URL",
+    "hikari-public-read": "TURSO_PUBLIC_READ_DATABASE_URL",
+  };
   const configuredUrls = FOUR_DB_TARGET_NAMES.map((db) =>
-    (request.targetUrls?.[db] ?? "").trim(),
+    (request.targetUrls?.[db] ?? request.env?.[targetUrlEnvNames[db]] ?? "").trim(),
   ).filter(Boolean);
   if (configuredUrls.length !== new Set(configuredUrls).size) {
     blockers.push("URLs duplicadas detectadas entre os 4 bancos de destino.");
