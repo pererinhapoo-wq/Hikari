@@ -9,6 +9,7 @@ on:
       - "package-lock.json"
       - "bun.lock"
       - "src/routes/admin.turso-import.tsx"
+      - "src/routes/api/admin/turso-import.preflight.ts"
       - "src/routes/admin.index.tsx"
       - "src/workers/sqlite-validation.worker.ts"
       - "src/types/sql-js-inline.d.ts"
