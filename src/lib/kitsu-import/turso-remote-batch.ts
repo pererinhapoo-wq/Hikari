@@ -34,7 +34,7 @@ export function validateFourDbTursoTargets(
     if (parsed.protocol !== "libsql:" && parsed.protocol !== "https:") {
       throw new Error(`Protocolo não permitido para ${name}: ${parsed.protocol}`);
     }
-    const normalized = target.url.trim().replace(/\\/$/, "").toLowerCase();
+    const normalized = target.url.trim().replace(/\/$/, "").toLowerCase();
     if (urls.has(normalized)) {
       throw new Error("Os quatro bancos Turso precisam usar URLs distintas.");
     }
