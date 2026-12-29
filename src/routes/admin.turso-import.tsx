@@ -97,6 +97,8 @@ function AdminTursoImportPage() {
   const [files, setFiles] = useState<Partial<Record<DatabaseKey, SelectedFile>>>({});
   const [validating, setValidating] = useState(false);
   const [validated, setValidated] = useState(false);
+  const [checkingTargets, setCheckingTargets] = useState(false);
+  const [targetCheck, setTargetCheck] = useState<{ key: string; database: string; connected: boolean; objects: Array<{ type: string; name: string }> }[] | null>(null);
   const inputRefs = useRef<Partial<Record<DatabaseKey, HTMLInputElement | null>>>({});
 
   const allSelected = DATABASES.every((db) => files[db.key]?.file);
@@ -106,6 +108,7 @@ function AdminTursoImportPage() {
     if (!file) return;
     const expected = DATABASES.find((db) => db.key === key)!;
     setValidated(false);
+    setTargetCheck(null);
     if (file.name.toLowerCase() !== expected.fileName) {
       setFiles((current) => ({ ...current, [key]: { file, error: `Nome incorreto. Selecione exatamente ${expected.fileName}.` } }));
       return;
@@ -152,9 +155,34 @@ function AdminTursoImportPage() {
     }
   }
 
+  async function checkRemoteTargets() {
+    if (!validated || !allValid || checkingTargets) return;
+    setCheckingTargets(true);
+    setTargetCheck(null);
+    try {
+      const response = await fetch("/api/admin/turso-import/preflight", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const payload = await response.json() as { error?: string; targets?: { key: string; database: string; connected: boolean; objects: Array<{ type: string; name: string }> }[] };
+      if (!response.ok || !payload.targets || payload.targets.length !== 4 || payload.targets.some((target) => !target.connected)) {
+        throw new Error(payload.error || "Um ou mais bancos Turso não responderam corretamente.");
+      }
+      setTargetCheck(payload.targets);
+      toast.success("Conexão confirmada nos quatro bancos Turso. Nenhum dado foi alterado.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Falha ao conferir os destinos Turso.");
+    } finally {
+      setCheckingTargets(false);
+    }
+  }
+
   function resetFiles() {
     setFiles({});
     setValidated(false);
+    setTargetCheck(null);
     for (const input of Object.values(inputRefs.current)) if (input) input.value = "";
   }
 
@@ -218,7 +246,10 @@ function AdminTursoImportPage() {
           <Button type="button" onClick={() => void validateAll()} disabled={!allSelected || validating}>
             {validating ? <><Loader2 className="mr-2 size-4 animate-spin" />Validando arquivos...</> : <><ShieldCheck className="mr-2 size-4" />Validar os quatro arquivos</>}
           </Button>
-          <Button type="button" variant="outline" onClick={resetFiles} disabled={validating}>Limpar seleção</Button>
+          <Button type="button" variant="outline" onClick={resetFiles} disabled={validating || checkingTargets}>Limpar seleção</Button>
+          <Button type="button" variant="secondary" onClick={() => void checkRemoteTargets()} disabled={!validated || !allValid || checkingTargets}>
+            {checkingTargets ? <><Loader2 className="mr-2 size-4 animate-spin" />Conferindo Turso...</> : <><Database className="mr-2 size-4" />Conferir os quatro bancos Turso</>}
+          </Button>
         </div>
       </StudioPanel>
 
@@ -235,10 +266,22 @@ function AdminTursoImportPage() {
         </ul>
         <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-100">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-300" />
-          <p>Validação local aprovada não significa compatibilidade com o schema atual do Turso. A comparação remota somente leitura e a revisão dos desvios de schema ainda serão etapas obrigatórias. O botão de importação não existe nesta fase.</p>
+          <p>Depois da validação local, a conferência remota verifica a conexão e lê os objetos SQL dos quatro destinos. Essa etapa é somente leitura; a gravação dos arquivos será liberada apenas após a compatibilidade do schema ser confirmada.</p>
         </div>
         {validated && allValid && (
           <p className="mt-4 text-xs font-medium text-emerald-300">Validação local concluída. Nenhum arquivo foi enviado e nenhum banco foi alterado.</p>
+        )}
+        {targetCheck && (
+          <div className="mt-4 space-y-2 rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
+            <p className="text-xs font-semibold text-emerald-300">Conexão confirmada — 4/4 destinos</p>
+            {targetCheck.map((target) => (
+              <div key={target.key} className="flex items-center justify-between gap-3 text-xs">
+                <span className="font-mono text-[var(--color-muted)]">{target.database}</span>
+                <span className="text-emerald-300">{target.objects.length} objetos SQL • conectado</span>
+              </div>
+            ))}
+            <p className="pt-1 text-[11px] text-[var(--color-muted)]">Consulta somente leitura. Nenhuma tabela, linha ou migration foi modificada.</p>
+          </div>
         )}
       </StudioPanel>
     </div>
