@@ -1182,6 +1182,19 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   assert.ok(res.passedChecks.includes("backupManifest=4/4_verified"));
   assert.ok(res.passedChecks.includes("fourDistinctTargetUrls"));
 
+  // The guard must also resolve all four distinct destinations directly from env.
+  const envOnlyUrls = validateRealExecutionAuthorization({
+    mode: "EXECUTE",
+    env: {
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary-env.invalid",
+      TURSO_ENTITIES_DATABASE_URL: "libsql://entities-env.invalid",
+      TURSO_EPISODES_DATABASE_URL: "libsql://episodes-env.invalid",
+      TURSO_PUBLIC_READ_DATABASE_URL: "libsql://public-env.invalid",
+      TURSO_CATALOG_DATABASE_URL: "libsql://legacy-env.invalid",
+    },
+  });
+  assert.ok(envOnlyUrls.passedChecks.includes("fourDistinctTargetUrls"));
+
   // Legacy URL collision caught
   const legacyRes = validateRealExecutionAuthorization({
     mode: "EXECUTE",
