@@ -27,7 +27,9 @@ concurrency:
 
 jobs:
   import-catalog:
-    name: Import Kitsu catalog — hikari-catalog only
+    name: DISABLED — legacy Stage 1 catalog importer
+    # Temporarily disabled: imports through the legacy API-driven path.
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
