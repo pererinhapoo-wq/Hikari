@@ -580,6 +580,74 @@ test("Preserves seasons and episodes when episode snapshot contains anime absent
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
+test("Excludes the three approved catalog-missing anime from episode staging and Public Read while retaining raw audit", async () => {
+  const excludedIds = ["kitsu-51302", "kitsu-51303", "kitsu-51304"];
+  const fx = createSyntheticArtifacts({
+    mutateEpisodes: {
+      seasons: [
+        { animeId: "kitsu-1", number: 1, title: "Temporada 1", position: 0 },
+        { animeId: "kitsu-2", number: 1, title: "Temporada 1", position: 0 },
+        ...excludedIds.map((animeId) => ({ animeId, number: 1, title: "Temporada 1", position: 0 })),
+      ],
+      episodes: [
+        {
+          id: "kitsu-ep-1-100", animeId: "kitsu-1", seasonNumber: 1, number: 1,
+          title: "Asteroid Blues", duration: "24 min", synopsis: null, published: 1, publishedAt: null,
+        },
+        {
+          id: "kitsu-ep-1-101", animeId: "kitsu-1", seasonNumber: 1, number: 2,
+          title: "Stray Dog Strut", duration: "24 min", synopsis: null, published: 1, publishedAt: null,
+        },
+        {
+          id: "kitsu-ep-2-200", animeId: "kitsu-2", seasonNumber: 1, number: 1,
+          title: "The $60 Billion Man", duration: "24 min", synopsis: null, published: 1, publishedAt: null,
+        },
+        ...excludedIds.flatMap((animeId) =>
+          Array.from({ length: animeId === "kitsu-51302" ? 33 : 1 }, (_, index) => ({
+            id: `episode-${animeId}-${index + 1}`, animeId, seasonNumber: 1, number: index + 1,
+            title: `Episode ${index + 1}`, duration: "24 min", synopsis: null, published: 1, publishedAt: null,
+          })),
+        ),
+      ],
+    },
+  });
+  const workDir = join(fx.root, "excluded-anime-work");
+  try {
+    const report = await prepareOfflineFourDbImport({
+      catalogPath: fx.catalogZip, entitiesPath: fx.entitiesZip, episodesPath: fx.episodesZip,
+      workDir, keepStagingDbs: true, strictExpectedCounts: false,
+    });
+    assert.equal(report.ok, true, report.integrityErrors.join("; "));
+    assert.equal(report.counts.episodes.seasons, 2);
+    assert.equal(report.counts.episodes.episodes, 3);
+    assert.equal(report.counts.publicRead.publicEpisodeProjection, 3);
+    assert.equal(report.counts.episodes.rawAuditKitsuEpisodes, 4, "raw Kitsu audit deve permanecer intacto");
+    assert.deepEqual(report.anomalies.excludedAnimeFromEpisodeStaging, [
+      { animeId: "kitsu-51302", seasons: 1, episodes: 33 },
+      { animeId: "kitsu-51303", seasons: 1, episodes: 1 },
+      { animeId: "kitsu-51304", seasons: 1, episodes: 1 },
+    ]);
+    assert.ok(report.anomalies.warnings.some((warning) => warning.includes("Anime excluído da preparação")));
+    const episodesDb = createClient({ url: `file:${report.staging.episodesDbPath}` });
+    const publicDb = createClient({ url: `file:${report.staging.publicReadDbPath}` });
+    try {
+      const stagedEpisodes = await episodesDb.execute('SELECT COUNT(*) AS count FROM "catalog_episode" WHERE "animeId" IN (?, ?, ?)', excludedIds);
+      const stagedSeasons = await episodesDb.execute('SELECT COUNT(*) AS count FROM "catalog_season" WHERE "animeId" IN (?, ?, ?)', excludedIds);
+      const publicEpisodes = await publicDb.execute('SELECT COUNT(*) AS count FROM "public_episode_projection" WHERE "anime_id" IN (?, ?, ?)', excludedIds);
+      assert.equal(Number(stagedEpisodes.rows[0]?.count), 0);
+      assert.equal(Number(stagedSeasons.rows[0]?.count), 0);
+      assert.equal(Number(publicEpisodes.rows[0]?.count), 0);
+    } finally {
+      episodesDb.close();
+      publicDb.close();
+    }
+    assert.equal(report.zeroTursoAccessConfirmed, true);
+    assert.equal(report.zeroExternalRequestsConfirmed, true);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 test("Quarantines episode slot conflicts while preserving raw audit and normalized staging integrity", async () => {
   const fx = createSyntheticArtifacts({ addEpisodeSlotConflict: true });
   try {

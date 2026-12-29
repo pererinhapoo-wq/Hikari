@@ -50,6 +50,12 @@ export type FourDbLogicalName =
   | "hikari-episodes"
   | "hikari-public-read";
 
+export const EPISODE_ANIME_IDS_EXCLUDED_FROM_STAGING = [
+  "kitsu-51302",
+  "kitsu-51303",
+  "kitsu-51304",
+] as const;
+
 export const FOUR_DB_TARGET_NAMES: readonly FourDbLogicalName[] = [
   "hikari-catalog-principal",
   "hikari-entities",
@@ -77,16 +83,16 @@ export const EXPECTED_OFFLINE_VOLUMES = {
     total: 557_815,
   },
   episodes: {
-    seasons: 22_770,
-    episodes: 293_087,
+    seasons: 22_767,
+    episodes: 293_052,
     rawAuditKitsuEpisodes: 293_100,
-    totalNormalized: 315_857,
+    totalNormalized: 315_819,
   },
   publicRead: {
     publicAnimeProjection: 22_669,
     publicAnimeAliasProjection: 22_669,
-    publicEpisodeProjection: 293_087,
-    total: 338_425,
+    publicEpisodeProjection: 293_052,
+    total: 338_390,
   },
 } as const;
 
@@ -380,6 +386,7 @@ export interface OfflinePreparationReport {
     missingEpisodeTitles: number;
     quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }>;
     quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }>;
+    excludedAnimeFromEpisodeStaging: Array<{ animeId: string; seasons: number; episodes: number }>;
     duplicateMalIdsAcrossAnimes: Array<{ malId: number; animeIds: string[] }>;
     duplicateAnilistIdsAcrossAnimes: Array<{ anilistId: number; animeIds: string[] }>;
     warnings: string[];
@@ -1725,6 +1732,8 @@ export async function prepareOfflineFourDbImport(
     const episodeSlots = new Map<string, string>();
     const quarantinedEpisodeRecords: Array<{ id: string; animeId: string; seasonNumber: number; number: number; reason: string }> = [];
     const quarantinedSeasonRecords: Array<{ animeId: string; number: number; reason: string }> = [];
+    const excludedAnimeCounts = new Map<string, { seasons: number; episodes: number }>();
+    const excludedAnimeIds = new Set<string>(EPISODE_ANIME_IDS_EXCLUDED_FROM_STAGING);
     let rawAuditKitsuEpisodesCount = 0;
     let missingEpisodeAirdates = 0;
     let missingEpisodeSynopses = 0;
@@ -1760,6 +1769,12 @@ export async function prepareOfflineFourDbImport(
               );
               return;
             }
+            if (excludedAnimeIds.has(String(rec.animeId))) {
+              const excluded = excludedAnimeCounts.get(String(rec.animeId)) ?? { seasons: 0, episodes: 0 };
+              excluded.seasons += 1;
+              excludedAnimeCounts.set(String(rec.animeId), excluded);
+              return;
+            }
             const key = `${rec.animeId}::${rec.number}`;
             const fp = stableJson(rec);
             const prev = seasonFpByKey.get(key);
@@ -1781,6 +1796,12 @@ export async function prepareOfflineFourDbImport(
               integrityErrors.push(
                 `Episódio anômalo em episodes.jsonl:${lineNumber} (id=${String(rec.id)}, animeId=${String(rec.animeId)}, s=${String(rec.seasonNumber)}, ep=${String(rec.number)}).`,
               );
+              return;
+            }
+            if (excludedAnimeIds.has(String(rec.animeId))) {
+              const excluded = excludedAnimeCounts.get(String(rec.animeId)) ?? { seasons: 0, episodes: 0 };
+              excluded.episodes += 1;
+              excludedAnimeCounts.set(String(rec.animeId), excluded);
               return;
             }
             const fp = stableJson(rec);
@@ -1829,9 +1850,12 @@ export async function prepareOfflineFourDbImport(
       episodesFilesReport[fileName] = { file: safeFile, sha256: verified.sha256, records: verified.lineCount };
     }
 
-    // Cross-database anime references are diagnostic only: episodes and seasons
-    // belong to the dedicated episodes database and must not be discarded because
-    // the catalog export snapshot lacks the corresponding anime row.
+    // Explicitly approved exclusions: these three anime are absent from the catalog
+    // snapshot and must not enter episode staging or Public Read. Raw Kitsu audit
+    // JSONL remains untouched and is still validated above.
+    for (const [animeId, counts] of excludedAnimeCounts) {
+      warnings.push(`Anime excluído da preparação de temporadas/episódios e Public Read por ausência no snapshot do catálogo: ${animeId} (${counts.seasons} temporadas, ${counts.episodes} episódios).`);
+    }
     for (const season of seasonsByKey.values()) {
       if (!animesById.has(season.animeId)) {
         warnings.push(`Temporada preservada em hikari-episodes apesar de anime ausente no snapshot do catálogo: ${season.animeId}, S${season.number}.`);
@@ -2235,6 +2259,8 @@ export async function prepareOfflineFourDbImport(
 
     const sourceFingerprintSha256 = sha256Text(
       stableJson({
+        normalizationPolicyVersion: 2,
+        excludedAnimeIdsFromEpisodeStaging: EPISODE_ANIME_IDS_EXCLUDED_FROM_STAGING,
         catalog: catalogJsonlRes.sha256,
         entities: entitiesFilesReport,
         episodes: episodesFilesReport,
@@ -2297,6 +2323,7 @@ export async function prepareOfflineFourDbImport(
         missingEpisodeTitles,
         quarantinedEpisodeRecords,
         quarantinedSeasonRecords,
+        excludedAnimeFromEpisodeStaging: Array.from(excludedAnimeCounts, ([animeId, counts]) => ({ animeId, ...counts })).sort((a, b) => a.animeId.localeCompare(b.animeId)),
         duplicateMalIdsAcrossAnimes,
         duplicateAnilistIdsAcrossAnimes,
         warnings,
