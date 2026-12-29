@@ -9,6 +9,7 @@ import {
   reconcileTursoBatch,
   validateFourDbTursoTargets,
 } from "../src/lib/kitsu-import/turso-remote-batch";
+import { normalizeTursoTargetUrl } from "../src/lib/kitsu-import/turso-target-identity";
 
 const targetNames = [
   "hikari-catalog-principal",
@@ -20,13 +21,13 @@ const targetNames = [
 test("four Turso targets require four distinct explicit URLs and credentials", () => {
   const targets = Object.fromEntries(targetNames.map((name, index) => [
     name,
-    { url: `libsql://db-${index}.turso.io`, authToken: `token-${index}` },
+    { url: `libsql://${name}-org.turso.io`, authToken: `token-${index}` },
   ]));
   assert.doesNotThrow(() => validateFourDbTursoTargets(targets));
   assert.throws(() => validateFourDbTursoTargets({
     ...targets,
-    "hikari-public-read": targets["hikari-catalog-principal"],
-  }), /URLs distintas/);
+    "hikari-public-read": { ...targets["hikari-public-read"], url: `https://${"hikari-public-read"}-org.turso.io/` },
+  }), /URLs distintas após normalização/);
   assert.throws(() => validateFourDbTursoTargets({
     ...targets,
     "hikari-episodes": undefined,
@@ -34,7 +35,15 @@ test("four Turso targets require four distinct explicit URLs and credentials", (
   assert.throws(() => validateFourDbTursoTargets({
     ...targets,
     "hikari-entities": { url: "file:/tmp/legacy.sqlite", authToken: "token" },
-  }), /Protocolo não permitido/);
+  }), /Protocolo Turso não permitido/);
+  assert.throws(() => validateFourDbTursoTargets({
+    ...targets,
+    "hikari-entities": { url: "libsql://hikari-public-read-org.turso.io", authToken: "token" },
+  }), /não identifica o banco esperado hikari-entities/);
+  assert.equal(
+    normalizeTursoTargetUrl("libsql://hikari-entities-org.turso.io/"),
+    normalizeTursoTargetUrl("https://HIKARI-ENTITIES-ORG.TURSO.IO"),
+  );
 });
 
 test("atomic batch commits all statements or rolls back all statements locally", async () => {
