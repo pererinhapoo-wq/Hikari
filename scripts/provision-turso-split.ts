@@ -4,10 +4,7 @@ import {
   TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
-import {
-  TURSO_CATALOG_MIGRATIONS,
-  TURSO_CATALOG_PRIMARY_MIGRATIONS,
-} from "../src/lib/turso-schema.server";
+import { createOfflineFourDbSchemaPlan, TURSO_PUBLIC_READ_MIGRATIONS } from "../src/lib/turso-four-db-migrations.server";
 
 type Target = {
   name: string;
@@ -95,153 +92,15 @@ const CATALOG_SYNC_STATE_SQL = `
   )
 `;
 
-const PUBLIC_READ_MIGRATIONS: readonly Migration[] = [
-  {
-    version: 1,
-    name: "0001_public_read_projection",
-    statements: [
-      `CREATE TABLE IF NOT EXISTS "public_anime_projection" (
-        "anime_id" TEXT NOT NULL PRIMARY KEY,
-        "title" TEXT NOT NULL,
-        "title_romaji" TEXT,
-        "title_english" TEXT,
-        "title_native" TEXT,
-        "cover" TEXT,
-        "banner" TEXT,
-        "synopsis" TEXT,
-        "format" TEXT,
-        "status" TEXT,
-        "episodes_count" INTEGER,
-        "year" INTEGER,
-        "season" TEXT,
-        "genres" TEXT NOT NULL DEFAULT '[]',
-        "score" REAL,
-        "popularity" INTEGER,
-        "trending" INTEGER,
-        "hidden" INTEGER NOT NULL DEFAULT 0 CHECK ("hidden" IN (0, 1)),
-        "archived_at" TEXT,
-        "country_of_origin" TEXT,
-        "duplicate_of_id" TEXT,
-        "published_episode_count" INTEGER NOT NULL DEFAULT 0,
-        "first_episode_published_at" TEXT,
-        "latest_episode_published_at" TEXT,
-        "updated_at" TEXT
-      )`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_projection_popularity_idx"
-        ON "public_anime_projection" ("hidden", "archived_at", "popularity" DESC)`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_projection_trending_idx"
-        ON "public_anime_projection" ("hidden", "archived_at", "trending" DESC)`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_projection_season_year_idx"
-        ON "public_anime_projection" ("season", "year")`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_projection_updated_idx"
-        ON "public_anime_projection" ("updated_at" DESC)`,
-      `CREATE TABLE IF NOT EXISTS "public_episode_projection" (
-        "episode_id" TEXT NOT NULL PRIMARY KEY,
-        "anime_id" TEXT NOT NULL,
-        "season_number" INTEGER NOT NULL DEFAULT 1,
-        "episode_number" INTEGER NOT NULL,
-        "title" TEXT,
-        "audio" TEXT CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub')),
-        "published" INTEGER NOT NULL DEFAULT 1 CHECK ("published" IN (0, 1)),
-        "published_at" TEXT,
-        "badge_lancamento" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_lancamento" IN (0, 1)),
-        "badge_novo" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_novo" IN (0, 1)),
-        "badge_final" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_final" IN (0, 1)),
-        "source_count" INTEGER NOT NULL DEFAULT 0,
-        "has_playable_source" INTEGER NOT NULL DEFAULT 0 CHECK ("has_playable_source" IN (0, 1)),
-        "updated_at" TEXT
-      )`,
-      `CREATE INDEX IF NOT EXISTS "public_episode_projection_anime_order_idx"
-        ON "public_episode_projection" ("anime_id", "published", "season_number", "episode_number")`,
-      `CREATE INDEX IF NOT EXISTS "public_episode_projection_recent_idx"
-        ON "public_episode_projection" ("published", "published_at" DESC)`,
-      `CREATE INDEX IF NOT EXISTS "public_episode_projection_playable_idx"
-        ON "public_episode_projection" ("published", "has_playable_source", "published_at" DESC)`,
-      `CREATE TABLE IF NOT EXISTS "public_anime_alias_projection" (
-        "old_id" TEXT NOT NULL PRIMARY KEY,
-        "current_id" TEXT,
-        "anilist_id" INTEGER,
-        "mal_id" INTEGER,
-        "kitsu_id" INTEGER,
-        "title_norm" TEXT,
-        "format" TEXT,
-        "year" INTEGER,
-        "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1))
-      )`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_current_idx"
-        ON "public_anime_alias_projection" ("current_id")`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_anilist_idx"
-        ON "public_anime_alias_projection" ("anilist_id", "is_dubbed")`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_mal_idx"
-        ON "public_anime_alias_projection" ("mal_id", "is_dubbed")`,
-      `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_kitsu_idx"
-        ON "public_anime_alias_projection" ("kitsu_id", "is_dubbed")`,
-    ],
-  },
-];
-
-function statementObjectName(sql: string): string | null {
-  const createTableMatch = sql.match(
-    /^\s*CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i,
-  );
-  if (createTableMatch?.[1]) return createTableMatch[1];
-
-  // For indexes and triggers, classify by the table they target, not their object name.
-  const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
-  if (tableMatch?.[1]) return tableMatch[1];
-
-  return null;
-}
-
-function belongsToEpisodeStore(sql: string): boolean {
-  const objectName = statementObjectName(sql);
-  if (!objectName) return false;
-  return EPISODE_TABLES.has(objectName) || SHARED_CONTROL_TABLES.has(objectName);
-}
-
-function sanitizeEpisodeStatement(sql: string): string {
-  let statement = sql;
-
-  // These fields belong to the dedicated Neon CORE database.
-  statement = statement.replace(/^\s*"thumbnail" TEXT,\s*\r?\n/gm, "");
-  statement = statement.replace(/^\s*"hikari_player_episode_id" TEXT,\s*\r?\n/gm, "");
-
-  // A Turso database cannot enforce a foreign key into another Turso database.
-  statement = statement.replace(
-    /"animeId" TEXT NOT NULL REFERENCES "catalog_anime" \("id"\) ON DELETE CASCADE/g,
-    '"animeId" TEXT NOT NULL',
-  );
-
-  return statement;
-}
-
 function buildCanonicalMigrations(): {
   catalog: Migration[];
   episodes: Migration[];
 } {
-  // O banco principal recebe somente as migrations v1-v5 já filtradas para catálogo.
-  // As variantes legadas conhecidas da versão 6 (show_in_recent/entities) não são reutilizadas nem reexecutadas.
-  const catalog: Migration[] = TURSO_CATALOG_PRIMARY_MIGRATIONS.map((migration) => ({
-    ...migration,
-    statements: [...migration.statements],
-  }));
-  const episodes: Migration[] = [];
-
-  // O banco de episódios continua recebendo exclusivamente seus objetos das migrations
-  // compartilhadas v1-v5; nunca recebe as entidades públicas do catálogo principal.
-  for (const migration of TURSO_CATALOG_MIGRATIONS) {
-    if (migration.version === 6) continue;
-
-    const episodeStatements = migration.statements
-      .filter(belongsToEpisodeStore)
-      .map(sanitizeEpisodeStatement);
-
-    if (episodeStatements.length > 0) {
-      episodes.push({ ...migration, statements: episodeStatements });
-    }
-  }
-
-  return { catalog, episodes };
+  const plan = createOfflineFourDbSchemaPlan();
+  return {
+    catalog: plan.catalog.map((migration) => ({ ...migration, statements: [...migration.statements] })),
+    episodes: plan.episodes.map((migration) => ({ ...migration, statements: [...migration.statements] })),
+  };
 }
 
 function buildPlans(): Record<string, readonly Migration[]> {
@@ -297,7 +156,7 @@ function buildPlans(): Record<string, readonly Migration[]> {
   return {
     "hikari-catalog": canonical.catalog,
     "hikari-episodes": canonical.episodes,
-    "hikari-public-read": PUBLIC_READ_MIGRATIONS,
+    "hikari-public-read": TURSO_PUBLIC_READ_MIGRATIONS,
   };
 }
 
