@@ -3423,6 +3423,13 @@ export function validateRealExecutionAuthorization(
     } else {
       passedChecks.push("backupRowCountsMatchDryRun");
     }
+    const planTimestamp = Date.parse(request.plan.generatedAt);
+    if (!Number.isFinite(planTimestamp) || planTimestamp > Date.now() + 5 * 60 * 1000 ||
+        Date.now() - planTimestamp > 24 * 60 * 60 * 1000) {
+      blockers.push("Plano dry-run ausente, inválido ou com mais de 24 horas.");
+    } else {
+      passedChecks.push("dryRunPlan=fresh_within_24h");
+    }
 
     const exceeded: string[] = [];
     if (request.plan.totals.estimatedTotalOpsWithLogicalBackup > limits.maxEstimatedOps) {
