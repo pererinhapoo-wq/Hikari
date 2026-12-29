@@ -136,14 +136,28 @@ function parseOfflineInsert(statement: InStatement): ParsedInsert {
   if (!match) throw new Error("Formato SQL não suportado para reconciliação de lote.");
   const table = match[1]!;
   const columns = match[2]!.split(",").map((column) => column.trim().replace(/^"|"$/g, ""));
-  const placeholders = match[3]!.split(",").map((value) => value.trim());
-  const args = statement.args ?? [];
-  if (!INSERT_PRIMARY_KEYS[table] || columns.length === 0 || columns.length !== placeholders.length ||
-      placeholders.some((placeholder) => placeholder !== "?") || args.length !== columns.length ||
+  const valueTokens = match[3]!.split(",").map((value) => value.trim());
+  const suppliedArgs = statement.args ?? [];
+  if (!INSERT_PRIMARY_KEYS[table] || columns.length === 0 || columns.length !== valueTokens.length ||
       new Set(columns).size !== columns.length ||
       columns.some((column) => !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(column))) {
     throw new Error("INSERT não reconhecido ou incompleto para reconciliação: " + table + ".");
   }
+  const args: unknown[] = [];
+  let argIndex = 0;
+  for (const token of valueTokens) {
+    if (token === "?") {
+      if (argIndex >= suppliedArgs.length) throw new Error("Parâmetros insuficientes na reconciliação.");
+      args.push(suppliedArgs[argIndex++]);
+    } else if (/^NULL$/i.test(token)) {
+      args.push(null);
+    } else if (/^-?\\d+(?:\\.\\d+)?$/.test(token)) {
+      args.push(Number(token));
+    } else {
+      throw new Error("Literal SQL não suportado na reconciliação.");
+    }
+  }
+  if (argIndex !== suppliedArgs.length) throw new Error("Parâmetros excedentes na reconciliação.");
   if (INSERT_PRIMARY_KEYS[table]!.some((key) => !columns.includes(key))) {
     throw new Error("Chave primária ausente no INSERT de " + table + ".");
   }
