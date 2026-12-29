@@ -1026,12 +1026,6 @@ export async function runFourDbReconcileBatch(
     rows: request.rows,
   });
 
-  const pkCols = TABLE_PRIMARY_KEYS[request.table]!;
-  const pkIndexes = pkCols.map((pk) => request.columns.indexOf(pk));
-  const quotedStageTable = quoteIdent(built.targetTable);
-  const selectSql = request.columns.map(quoteIdent).join(", ");
-  const whereSql = pkCols.map((pk) => `${quoteIdent(pk)} = ?`).join(" AND ");
-
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(request.db, deps);
