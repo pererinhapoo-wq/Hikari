@@ -151,8 +151,10 @@ async function main(): Promise<void> {
         2,
       ),
     );
-    if (missingCreds.length > 0 || targetIdentityErrors.length > 0 ||
-        Object.keys(targetIdentities).length !== BACKUP_DB_ORDER.length) {
+    // A credential-free local dry-run is informational; the workflow separately
+    // enforces presence of all eight secrets before invoking this preflight.
+    // Invalid configured target URLs must still fail before any client is opened.
+    if (targetIdentityErrors.length > 0) {
       process.exitCode = 1;
     }
     return;
