@@ -41,7 +41,7 @@ test("atomic batch commits all statements or rolls back all statements locally",
   const dir = mkdtempSync(join(tmpdir(), "hikari-remote-batch-test-"));
   const client = createClient({ url: `file:${join(dir, "test.sqlite")}` });
   try {
-    await client.execute("CREATE TABLE catalog_anime (id INTEGER PRIMARY KEY, value TEXT NOT NULL, show_in_recent INTEGER NOT NULL)");
+    await client.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
     await executeTursoBatchAtomically(client, [
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [1, "one"] },
       { sql: "INSERT INTO items (id, value) VALUES (?, ?)", args: [2, "two"] },
