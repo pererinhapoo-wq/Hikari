@@ -4,7 +4,12 @@ import {
   TURSO_CATALOG_PRIMARY_LEGACY_MIGRATIONS,
   findTursoCatalogPrimaryLegacyMigrationConflict,
 } from "../src/lib/turso-catalog-config";
-import { createOfflineFourDbSchemaPlan, TURSO_PUBLIC_READ_MIGRATIONS } from "../src/lib/turso-four-db-migrations.server";
+import {
+  createOfflineFourDbSchemaPlan,
+  TURSO_CATALOG_SYNC_STATE_SQL as CATALOG_SYNC_STATE_SQL,
+  TURSO_FOUR_DB_MIGRATIONS_TABLE_SQL as MIGRATIONS_TABLE_SQL,
+  TURSO_PUBLIC_READ_MIGRATIONS,
+} from "../src/lib/turso-four-db-migrations.server";
 
 type Target = {
   name: string;
@@ -59,31 +64,6 @@ const EXPECTED_TABLES: Record<string, readonly string[]> = {
     "public_anime_alias_projection",
   ],
 };
-
-const MIGRATIONS_TABLE_SQL = `
-  CREATE TABLE IF NOT EXISTS "_turso_migrations" (
-    "version" INTEGER NOT NULL PRIMARY KEY,
-    "name" TEXT NOT NULL,
-    "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )
-`;
-
-const CATALOG_SYNC_STATE_SQL = `
-  CREATE TABLE IF NOT EXISTS "turso_sync_state" (
-    "entity" TEXT NOT NULL PRIMARY KEY,
-    "cursor_ts" TEXT,
-    "cursor_id" TEXT,
-    "status" TEXT NOT NULL DEFAULT 'idle',
-    "last_run_started_at" TEXT,
-    "last_run_finished_at" TEXT,
-    "total_inserted" INTEGER NOT NULL DEFAULT 0,
-    "total_updated" INTEGER NOT NULL DEFAULT 0,
-    "total_skipped" INTEGER NOT NULL DEFAULT 0,
-    "total_failed" INTEGER NOT NULL DEFAULT 0,
-    "last_error" TEXT,
-    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )
-`;
 
 function buildCanonicalMigrations(): {
   catalog: Migration[];
