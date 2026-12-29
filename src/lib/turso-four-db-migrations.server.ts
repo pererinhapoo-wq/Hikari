@@ -128,9 +128,9 @@ const EPISODE_TABLES = new Set(["catalog_season", "catalog_episode", "episode_so
 const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
 
 function statementObjectName(sql: string): string | null {
-  const createTableMatch = sql.match(/^\\s*CREATE\\s+(?:VIRTUAL\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?["']([^"']+)["']/i);
+  const createTableMatch = sql.match(/^\s*CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i);
   if (createTableMatch?.[1]) return createTableMatch[1];
-  const tableMatch = sql.match(/\\bON\\s+["']([^"']+)["']/i);
+  const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
   return tableMatch?.[1] ?? null;
 }
 
@@ -141,9 +141,9 @@ function belongsToEpisodeStore(sql: string): boolean {
 
 function sanitizeEpisodeStatement(sql: string): string {
   return sql
-    .replace(/^\\s*"thumbnail" TEXT,\\s*\\r?\\n/gm, "")
-    .replace(/^\\s*"hikari_player_episode_id" TEXT,\\s*\\r?\\n/gm, "")
-    .replace(/"animeId" TEXT NOT NULL REFERENCES "catalog_anime" \\("id"\\) ON DELETE CASCADE/g, '"animeId" TEXT NOT NULL');
+    .replace(/^\s*"thumbnail" TEXT,\s*\r?\n/gm, "")
+    .replace(/^\s*"hikari_player_episode_id" TEXT,\s*\r?\n/gm, "")
+    .replace(/"animeId" TEXT NOT NULL REFERENCES "catalog_anime" \("id"\) ON DELETE CASCADE/g, '"animeId" TEXT NOT NULL');
 }
 
 export function createOfflineFourDbSchemaPlan(): OfflineFourDbSchemaPlan {
