@@ -56,10 +56,10 @@ on:
           - prepare
           - dry-run
       batch_size:
-        description: "Tamanho conservador de lote para o plano"
+        description: "Tamanho conservador de lote para o plano (padrão alinhado ao importador)"
         required: true
         type: number
-        default: 100
+        default: 125
       max_estimated_ops:
         description: "Limite máximo estimado de operações para o dry-run"
         required: true
