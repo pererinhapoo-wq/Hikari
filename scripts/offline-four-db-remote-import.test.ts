@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   createCheckpoint,
   prepareOfflineStagingStatementSource,
+  runTableBatchesWithCheckpoint,
   splitStatementsIntoConservativeBatches,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   type FourDbLogicalName,
@@ -163,6 +164,62 @@ test("paged staging source orders composite primary keys and bounds batches", as
       statements.map((statement) => (typeof statement === "string" ? [] : statement.args?.slice(0, 2))),
       [["A", 1], ["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
     );
+  } finally {
+    await transaction.rollback();
+    await client.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("checkpoint executor consumes paginated statements without materializing the table", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "hikari-paged-executor-"));
+  const client = createClient({ url: `file:${join(directory, "source.db")}` });
+  await client.execute(
+    "CREATE TABLE sample (id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
+  );
+  for (let id = 1; id <= 5; id += 1) {
+    await client.execute({
+      sql: "INSERT INTO sample (id, value) VALUES (?, ?)",
+      args: [id, `value-${id}`],
+    });
+  }
+  const transaction = await client.transaction("read");
+  try {
+    const batchConfig = {
+      batchSize: 2,
+      maxStatementsPerBatch: 2,
+      maxParamsPerBatch: 100,
+      maxPayloadBytesPerBatch: 16_384,
+    };
+    const statementSource = await prepareOfflineStagingStatementSource(
+      transaction,
+      "hikari-entities",
+      "sample",
+      batchConfig,
+    );
+    const checkpoint = createCheckpoint("d".repeat(64));
+    const executed: Array<{ index: number; rows: number }> = [];
+    const result = await runTableBatchesWithCheckpoint({
+      db: "hikari-entities",
+      table: "sample",
+      statementSource,
+      batchConfig,
+      checkpoint,
+      checkpointPath: join(directory, "checkpoint.json"),
+      reconcileBatch: async () => "unknown",
+      executeBatch: async (batch, index) => {
+        executed.push({ index, rows: batch.length });
+      },
+    });
+
+    assert.deepEqual(executed, [
+      { index: 0, rows: 2 },
+      { index: 1, rows: 2 },
+      { index: 2, rows: 1 },
+    ]);
+    assert.equal(result.executedBatches, 3);
+    assert.equal(result.rowsWritten, 5);
+    assert.deepEqual(checkpoint.completedTables, ["hikari-entities:sample"]);
   } finally {
     await transaction.rollback();
     await client.close();
