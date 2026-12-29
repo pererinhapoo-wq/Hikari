@@ -45,12 +45,6 @@ export function validateFourDbTursoTargets(
       throw new Error(`Protocolo não permitido para ${name}: ${parsed.protocol}`);
     }
     const hostname = parsed.hostname.toLowerCase();
-    if (!hostname.endsWith(".turso.io")) {
-      throw new Error(`Hostname fora do domínio Turso esperado para ${name}: ${hostname}.`);
-    }
-    if (hostname !== name && !hostname.startsWith(`${name}-`)) {
-      throw new Error(`Hostname do destino não identifica ${name}: ${hostname}.`);
-    }
     const normalized = target.url.trim().replace(/\/$/, "").toLowerCase();
     if (urls.has(normalized)) {
       throw new Error("Os quatro bancos Turso precisam usar URLs distintas.");
@@ -60,6 +54,12 @@ export function validateFourDbTursoTargets(
     }
     urls.add(normalized);
     hostnames.add(hostname);
+    if (!hostname.endsWith(".turso.io")) {
+      throw new Error(`Hostname fora do domínio Turso esperado para ${name}: ${hostname}.`);
+    }
+    if (hostname !== name && !hostname.startsWith(`${name}-`)) {
+      throw new Error(`Hostname do destino não identifica ${name}: ${hostname}.`);
+    }
   }
 }
 
