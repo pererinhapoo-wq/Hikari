@@ -119,7 +119,7 @@ export function resolveFourDbCredentials(
     "hikari-public-read": [],
   };
 
-  for (const slot of FOUR_DB_SLOTS.filter((candidate) => candidate.db === request.db)) {
+  for (const slot of FOUR_DB_SLOTS) {
     const url = DEFAULT_ENV_READ(slot.urlEnvVar, envOverride);
     const authToken = DEFAULT_ENV_READ(slot.tokenEnvVar, envOverride);
     if (!url) missing[slot.db].push(slot.urlEnvVar);
@@ -646,7 +646,7 @@ export async function runFourDbPrepareGeneration(
   const blockers: string[] = [];
   const now = new Date().toISOString();
 
-  for (const slot of FOUR_DB_SLOTS) {
+  for (const slot of FOUR_DB_SLOTS.filter((candidate) => candidate.db === request.db)) {
     const creds = targetValidation.validatedTargets[slot.db]!;
     let client: Client | null = null;
     try {
