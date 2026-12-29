@@ -1,0 +1,63 @@
+name: Kitsu Offline Staging Recovery (Validation Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Run ID que publicou o artifact de staging/checkpoint"
+        required: true
+        type: string
+      artifact_name:
+        description: "Nome exato do artifact de staging/checkpoint"
+        required: true
+        type: string
+        default: "kitsu-offline-four-db-plan-"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: kitsu-offline-staging-recovery
+  cancel-in-progress: false
+
+jobs:
+  recover-and-validate:
+    name: Download and validate prior offline staging artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download previously uploaded staging artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
+          path: recovered-staging-artifact
+
+      - name: Verify manifest, checkpoint, four SQLite hashes, integrity, and FTS5
+        run: |
+          npx tsx scripts/verify-kitsu-offline-staging-artifact.ts \\
+            --artifact-dir=recovered-staging-artifact \\
+            --report=artifacts/kitsu-offline-staging-recovery/recovery-report.json
+
+      - name: Upload recovery verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitsu-offline-staging-recovery-report-${{ github.run_id }}
+          path: artifacts/kitsu-offline-staging-recovery/recovery-report.json
+          if-no-files-found: warn
+          retention-days: 14
