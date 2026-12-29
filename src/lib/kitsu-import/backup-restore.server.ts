@@ -103,6 +103,7 @@ const CORE_CATALOG_INDEXES = TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES.filter(
 export interface RestoreEvidenceDocument {
   version: 1;
   db: ManagedTursoDbName;
+  targetHostname?: string;
   restoreValidationId: string;
   restoreVerifiedAt: string;
   dumpLocation: string;
@@ -445,6 +446,7 @@ export async function restoreAndVerifyDumpInIsolation(input: {
   dumpChecksum: string;
   sourceRowCounts: Record<string, number>;
   sourceTables?: readonly string[];
+  targetHostname?: string;
   restoreValidationId?: string;
 }): Promise<RestoreEvidenceDocument> {
   const restoreValidationId =
@@ -636,6 +638,7 @@ export async function restoreAndVerifyDumpInIsolation(input: {
   return {
     version: 1,
     db: input.dbName,
+    ...(input.targetHostname ? { targetHostname: input.targetHostname.toLowerCase() } : {}),
     restoreValidationId,
     restoreVerifiedAt,
     dumpLocation: input.dumpLocation,
@@ -669,6 +672,7 @@ export async function createAndVerifyFourDbBackups(
   options: {
     outputDir: string;
     batchId?: string;
+    targetHostnames?: Partial<Record<ManagedTursoDbName, string>>;
     onLog?: (message: string) => void;
   },
 ): Promise<FourDbBackupCreationResult> {
@@ -714,6 +718,7 @@ export async function createAndVerifyFourDbBackups(
         dumpChecksum: actualDumpSha,
         sourceRowCounts: dump.sourceRowCounts,
         sourceTables: dump.tables,
+        targetHostname: options.targetHostnames?.[dbName],
         restoreValidationId: `${batchId}-${dbName}`,
       });
 
@@ -728,6 +733,7 @@ export async function createAndVerifyFourDbBackups(
 
       entries.push({
         db: dbName,
+        ...(options.targetHostnames?.[dbName] ? { targetHostname: options.targetHostnames[dbName]!.toLowerCase() } : {}),
         createdAt,
         location: dumpFileName,
         checksum: actualDumpSha,
