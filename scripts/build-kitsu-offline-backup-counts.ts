@@ -91,7 +91,7 @@ function countsEqual(a: Record<string, number>, b: Record<string, number>): bool
     JSON.stringify(Object.entries(b).sort(([x], [y]) => x.localeCompare(y)));
 }
 
-function verifyFourDbBackup(files: string[], now = Date.now()) {
+export function verifyFourDbBackup(files: string[], now = Date.now()) {
   const manifestPath = findUnique(files, (path) => {
     if (!basename(path).endsWith("-manifest.json")) return false;
     try { return Array.isArray(readJson(path).entries); } catch { return false; }
