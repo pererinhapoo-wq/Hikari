@@ -34,7 +34,11 @@ function size(value: unknown): number {
 }
 
 function max(values: number[]): number {
-  return values.length ? Math.max(...values) : 0;
+  let maximum = 0;
+  for (const value of values) {
+    if (value > maximum) maximum = value;
+  }
+  return maximum;
 }
 
 function main() {

@@ -143,3 +143,41 @@ test("payload estimator maps maximum serialized source rows to all normalized ta
   assert.equal(result.maxSerializedRowBytesByTable.catalog_anime, Buffer.byteLength(JSON.stringify({ id: "a", title: "A" })));
   assert.ok(result.maxSerializedRowBytesByTable.public_episode_projection > result.maxSerializedRowBytesByTable.catalog_episode);
 });
+
+
+test("payload estimator handles entity files larger than the JavaScript argument limit", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hikari-payload-estimate-large-test-"));
+  const catalog = join(dir, "catalog");
+  const entities = join(dir, "entities");
+  const episodes = join(dir, "episodes");
+  mkdirSync(catalog);
+  mkdirSync(entities);
+  mkdirSync(episodes);
+  writeJsonl(join(catalog, "catalog-anime.jsonl"), [{
+    anime: { id: "a", title: "A" },
+    aliases: [],
+    idAliases: [],
+  }]);
+  const entityNames = [
+    "characters", "people", "studios", "companies", "anime-characters",
+    "character-voice-actors", "anime-staff", "anime-studios", "anime-companies",
+  ];
+  for (const name of entityNames) {
+    const path = join(entities, `${name}.jsonl`);
+    if (name === "characters") {
+      const rows = Array.from({ length: 150_000 }, (_, id) => JSON.stringify({ id, label: "x" }));
+      writeFileSync(path, rows.join("\\n") + "\\n");
+    } else {
+      writeJsonl(path, [{ id: name, label: "x" }]);
+    }
+  }
+  writeJsonl(join(episodes, "seasons.jsonl"), [{ animeId: "a", number: 1 }]);
+  writeJsonl(join(episodes, "episodes.jsonl"), [{ id: "ep", animeId: "a" }]);
+
+  const output = join(dir, "payload.json");
+  cli("estimate-kitsu-offline-payloads.ts", [
+    `--catalog=${catalog}`, `--entities=${entities}`, `--episodes=${episodes}`, `--output=${output}`,
+  ]);
+  const result = JSON.parse(readFileSync(output, "utf8"));
+  assert.equal(result.maxSerializedRowBytesByTable.catalog_character, Buffer.byteLength(JSON.stringify({ id: 0, label: "x" })));
+});
