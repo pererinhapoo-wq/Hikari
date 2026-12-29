@@ -271,6 +271,28 @@ export const DEFAULT_BATCH_CONFIG: BatchConfig = {
   maxPayloadBytesPerBatch: 256 * 1024, // conservative 256 KiB per HTTP batch request
 };
 
+// Exact bound arguments per normalized INSERT statement in the offline loader.
+// Keep synchronized with the INSERT ... args arrays in this module's bulk-load phase.
+export const INSERT_PARAM_COUNT_BY_TABLE: Readonly<Record<string, number>> = {
+  catalog_anime: 27,
+  anime_alias: 3,
+  catalog_anime_id_alias: 11,
+  catalog_character: 7,
+  catalog_studio: 7,
+  catalog_company: 6,
+  catalog_person: 7,
+  anime_character: 4,
+  character_voice_actor: 5,
+  anime_studio: 4,
+  anime_company: 4,
+  anime_staff: 4,
+  catalog_season: 5,
+  catalog_episode: 11,
+  public_anime_projection: 23,
+  public_anime_alias_projection: 9,
+  public_episode_projection: 8,
+};
+
 export interface OfflineArtifactInputs {
   catalogPath: string;
   entitiesPath: string;
@@ -2355,7 +2377,7 @@ export function buildOfflineDryRunPlan(
   // Conservative batch size adjusted by params limit
   const effectiveStatementsPerBatch = Math.max(
     1,
-    Math.min(batchConfig.batchSize, batchConfig.maxStatementsPerBatch, Math.floor(batchConfig.maxParamsPerBatch / 30)),
+    Math.min(batchConfig.batchSize, batchConfig.maxStatementsPerBatch),
   );
   const maxSerializedRowBytesByTable = options.maxSerializedRowBytesByTable ?? {};
   const missingPayloadEstimateTables = tableRows
@@ -2374,12 +2396,24 @@ export function buildOfflineDryRunPlan(
     const indexAmp = baseWrites * indexCount;
     const deleteBatches = del > 0 ? 1 : 0;
     const maxRowBytes = Number(maxSerializedRowBytesByTable[table] ?? 0);
+    const paramsPerRow = INSERT_PARAM_COUNT_BY_TABLE[table];
+    if (insert > 0 && !Number.isSafeInteger(paramsPerRow)) {
+      throw new Error(`Estimativa de parâmetros por linha ausente para ${db}.${table}; planejamento interrompido por segurança.`);
+    }
+    // Match the runtime splitter's aggregate parameter cap using this table's
+    // actual INSERT argument count, not a blanket 30-parameter assumption.
+    const parameterLimitedRows = paramsPerRow > 0
+      ? Math.floor(batchConfig.maxParamsPerBatch / paramsPerRow)
+      : effectiveStatementsPerBatch;
     // Worst-case every row in a batch is as large as the largest source record.
-    // Reserve 1 KiB for SQL/serialization overhead and 30 parameters per row.
+    // Reserve 1 KiB for SQL/serialization overhead.
     const payloadLimitedRows = maxRowBytes > 0
       ? Math.floor((batchConfig.maxPayloadBytesPerBatch - 1024) / (maxRowBytes + 1024))
       : effectiveStatementsPerBatch;
-    const effectiveTableBatchSize = Math.max(1, Math.min(effectiveStatementsPerBatch, payloadLimitedRows));
+    const effectiveTableBatchSize = Math.max(
+      1,
+      Math.min(effectiveStatementsPerBatch, parameterLimitedRows, payloadLimitedRows),
+    );
     const insertBatches = insert > 0 ? Math.ceil(insert / effectiveTableBatchSize) : 0;
     return {
       db,
