@@ -39,6 +39,40 @@ function buildAuthHeaders(getAuthToken?: () => string | null): Record<string, st
   return headers;
 }
 
+async function fetchJsonWithTransientRetry<T>(
+  url: string,
+  options: RequestInit,
+  timeoutMs = 45_000,
+  getAuthToken?: () => string | null,
+  maxRetries = 8,
+): Promise<{ status: number; ok: boolean; data: T | null; error?: string }> {
+  let result: { status: number; ok: boolean; data: T | null; error?: string };
+  for (let attempt = 0; ; attempt += 1) {
+    result = await fetchJsonWithTimeout<T>(url, options, timeoutMs, getAuthToken);
+    if (
+      result.ok ||
+      ![0, 408, 425, 429, 500, 502, 503, 504].includes(result.status) ||
+      attempt >= maxRetries ||
+      options.signal?.aborted
+    ) {
+      return result;
+    }
+    const delayMs = Math.min(15_000, 2_000 * 2 ** attempt);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, delayMs);
+      const signal = options.signal;
+      if (!signal) return;
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        reject(new DOMException("Operação cancelada pelo administrador.", "AbortError"));
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
+
 async function fetchJsonWithTimeout<T>(
   url: string,
   options: RequestInit,
@@ -120,7 +154,7 @@ export async function requestTursoSchemaCheck(
   snapshots: Record<FourDbLogicalName, LocalDbSnapshot>,
   getAuthToken?: () => string | null,
 ): Promise<SchemaCheckResponse> {
-  const res = await fetchJsonWithTimeout<SchemaCheckResponse>(
+  const res = await fetchJsonWithTransientRetry<SchemaCheckResponse>(
     "/api/admin/turso-import/schema-check",
     {
       method: "POST",
@@ -536,7 +570,7 @@ export async function runFourDbUploadWorkflow(
       `Preparando tabelas isoladas de staging (geração ${genSuffix}) nos quatro bancos...`,
       `Preparando geração ${runId} (${genSuffix}) sem tocar nos dados em produção.`,
     );
-    const prepRes = await fetchJsonWithTimeout<PrepareGenerationResponse>(
+    const prepRes = await fetchJsonWithTransientRetry<PrepareGenerationResponse>(
       "/api/admin/turso-import/prepare",
       {
         method: "POST",
@@ -697,7 +731,7 @@ export async function runFourDbUploadWorkflow(
                 `Reconciliando lote pendente #${batchIndex + 1} no staging de ${slot.db}.${table}...`,
                 `Reconciliando lote #${batchIndex + 1} (${slot.db}.${table}) antes de reenviar.`,
               );
-              const rec = await fetchJsonWithTimeout<ReconcileBatchResponse>(
+              const rec = await fetchJsonWithTransientRetry<ReconcileBatchResponse>(
                 "/api/admin/turso-import/reconcile",
                 {
                   method: "POST",
@@ -797,7 +831,7 @@ export async function runFourDbUploadWorkflow(
                   `Falha ambígua (${errorMsg}); reconciliando recibo + staging.`,
                 );
 
-                const rec = await fetchJsonWithTimeout<ReconcileBatchResponse>(
+                const rec = await fetchJsonWithTransientRetry<ReconcileBatchResponse>(
                   "/api/admin/turso-import/reconcile",
                   {
                     method: "POST",
