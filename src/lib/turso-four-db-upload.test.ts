@@ -398,6 +398,19 @@ test("schema check ignores internal staging/control tables and fails closed on m
       ],
     );
     assert.equal(diffWithInternal.compatible, true);
+    const expectedIndexSql = 'CREATE INDEX "catalog_anime_active_idx" ON "catalog_anime" ("title_norm")';
+    const actualIndexSql = 'CREATE INDEX "catalog_anime_active_idx" ON "catalog_anime" ("title")';
+    const sqlDiff = compareSchemaObjects(
+      "hikari-catalog-principal",
+      [{ type: "index", name: "catalog_anime_active_idx", table: "catalog_anime", sql: expectedIndexSql }],
+      [{ type: "index", name: "catalog_anime_active_idx", table: "catalog_anime", sql: actualIndexSql }],
+    );
+    assert.equal(sqlDiff.changedDetails?.[0]?.expectedSql, expectedIndexSql);
+    assert.equal(sqlDiff.changedDetails?.[0]?.actualSql, actualIndexSql);
+    assert.match(sqlDiff.changedDetails?.[0]?.comparisonText ?? "", /ESPERADO NO SQLITE/);
+    assert.match(sqlDiff.changedDetails?.[0]?.comparisonText ?? "", /ENCONTRADO NO TURSO/);
+    assert.match(sqlDiff.changedDetails?.[0]?.comparisonText ?? "", /title_norm/);
+    assert.match(sqlDiff.changedDetails?.[0]?.comparisonText ?? "", /\("title"\)/);
 
     const cat = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
     await cat.execute(`DROP TRIGGER "anime_alias_fts_ad"`);
