@@ -161,7 +161,7 @@ test("paged staging source orders composite primary keys and bounds batches", as
     for await (const statement of source.iterateStatements()) repeatedStatements.push(statement);
     assert.deepEqual(repeatedStatements, statements);
     assert.deepEqual(
-      statements.map((statement) => (typeof statement === "string" || !Array.isArray(statement.args) ? [] : statement.args.slice(0, 2)),
+      statements.map((statement) => (typeof statement === "string" || !Array.isArray(statement.args) ? [] : statement.args.slice(0, 2))),
       [["A", 1], ["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
     );
   } finally {
