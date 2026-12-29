@@ -1,0 +1,58 @@
+name: Hikari Principal - Fresh Four-DB Backup (Read Only)
+
+on:
+  push:
+    branches:
+      - feat/admin-four-db-turso-import
+    paths:
+      - .github/workflows/run-fresh-four-db-backup.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hikari-principal-fresh-four-db-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Export and verify current four Turso databases (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: ${{ secrets.TURSO_CATALOG_PRINCIPAL_URL }}
+      TURSO_CATALOG_PRIMARY_AUTH_TOKEN: ${{ secrets.TURSO_CATALOG_PRINCIPAL_TOKEN }}
+      TURSO_ENTITIES_DATABASE_URL: ${{ secrets.TURSO_ENTITIES_DATABASE_URL }}
+      TURSO_ENTITIES_AUTH_TOKEN: ${{ secrets.TURSO_ENTITIES_AUTH_TOKEN }}
+      TURSO_EPISODES_DATABASE_URL: ${{ secrets.TURSO_EPISODES_DATABASE_URL }}
+      TURSO_EPISODES_AUTH_TOKEN: ${{ secrets.TURSO_EPISODES_AUTH_TOKEN }}
+      TURSO_PUBLIC_READ_DATABASE_URL: ${{ secrets.TURSO_PUBLIC_READ_DATABASE_URL }}
+      TURSO_PUBLIC_READ_AUTH_TOKEN: ${{ secrets.TURSO_PUBLIC_READ_AUTH_TOKEN }}
+
+    steps:
+      - name: Checkout exact feature branch commit
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate all four target identities before opening databases
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --dry-run
+
+      - name: Generate four current logical dumps and verify isolated restores
+        run: npx tsx --tsconfig tsconfig.kitsu-test.json scripts/backup-kitsu-four-db.ts --execute --output-dir=./backups/kitsu-four-db
+
+      - name: Upload verified backup dumps, restore evidence, manifest and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hikari-kitsu-four-db-backup-${{ github.run_id }}
+          path: backups/kitsu-four-db/
+          if-no-files-found: warn
+          retention-days: 90
