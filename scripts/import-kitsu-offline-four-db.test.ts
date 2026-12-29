@@ -1055,7 +1055,19 @@ test("7. Checkpoints, resume, batch limits, transient retry, permanent error abo
     );
     assert.equal(cpAmbiguous.totalRetriesUsed, 0);
     assert.equal(cpAmbiguous.failedBatches[0]?.classification, "ambiguous");
-    assert.equal(cpAmbiguous.state, "paused_error");
+    assert.equal(cpAmbiguous.state, "paused_ambiguous");
+    await assert.rejects(
+      () => runTableBatchesWithCheckpoint({
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        statements: stmts.slice(0, 1),
+        checkpoint: cpAmbiguous,
+        checkpointPath: join(root, "cp-ambiguous.json"),
+        budgetLimits: { maxEstimatedOps: 1000, maxRowsRead: 1000, maxRowsWritten: 1000, maxBatches: 100, maxRetries: 3 },
+        executeBatch: async () => { throw new Error("This must never run before reconciliation"); },
+      }),
+      /resultado ambíguo.*Não retome automaticamente/,
+    );
 
     // Consecutive permanent failures survive process restarts and open the circuit breaker.
     const cpConsecutive = createCheckpoint(fingerprint, "run-consecutive");
