@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { createClient, type Client, type InStatement } from "@libsql/client/node";
+import { createClient, type Client, type InStatement, type InValue } from "@libsql/client/node";
 import {
   TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES,
   TURSO_EPISODES_EXPECTED_INDEXES,
@@ -273,28 +273,6 @@ export const DEFAULT_BATCH_CONFIG: BatchConfig = {
   maxPayloadBytesPerBatch: 256 * 1024, // conservative 256 KiB per HTTP batch request
 };
 
-// Exact bound arguments per normalized INSERT statement in the offline loader.
-// Keep synchronized with the INSERT ... args arrays in this module's bulk-load phase.
-export const INSERT_PARAM_COUNT_BY_TABLE: Readonly<Record<string, number>> = {
-  catalog_anime: 27,
-  anime_alias: 3,
-  catalog_anime_id_alias: 11,
-  catalog_character: 7,
-  catalog_studio: 7,
-  catalog_company: 6,
-  catalog_person: 7,
-  anime_character: 4,
-  character_voice_actor: 5,
-  anime_studio: 4,
-  anime_company: 4,
-  anime_staff: 4,
-  catalog_season: 5,
-  catalog_episode: 11,
-  public_anime_projection: 23,
-  public_anime_alias_projection: 9,
-  public_episode_projection: 8,
-};
-
 export interface OfflineArtifactInputs {
   catalogPath: string;
   entitiesPath: string;
@@ -477,6 +455,12 @@ export interface OfflineDryRunPlan {
     episodeSourcesAuthorizedToDeleteOnFullReplace: true;
   };
   tableEstimates: TableOperationEstimate[];
+  batchEstimate: {
+    method: "exact_staging_statement_split" | "conservative_max_row_fallback";
+    insertBatchesByTable: Record<string, number>;
+    resetTransactions: number;
+    fts5OverheadOperations: number;
+  };
   databaseEstimates: Record<FourDbLogicalName, DatabaseOperationEstimate>;
   fts5Plan: {
     strategy: "drop_6_triggers_bulk_load_single_rebuild_restore_verify";
@@ -515,6 +499,7 @@ export interface OfflineDryRunPlan {
   maxSerializedRowBytesByTable: Record<string, number>;
   missingPayloadEstimateTables: string[];
   oversizedPayloadEstimateTables: string[];
+  missingExactBatchEstimateTables: string[];
   executionApprovalEligible: boolean;
   budgetExceeded: boolean;
   ok: boolean;
@@ -2360,6 +2345,7 @@ export function buildOfflineDryRunPlan(
     budgetLimits?: Partial<OfflineBudgetLimits>;
     assumedExistingRowsPerTable?: Record<string, number>;
     maxSerializedRowBytesByTable?: Record<string, number>;
+    exactInsertBatchCountsByTable?: Record<string, number>;
     now?: () => Date;
   } = {},
 ): OfflineDryRunPlan {
@@ -2431,33 +2417,34 @@ export function buildOfflineDryRunPlan(
       Number(maxSerializedRowBytesByTable[table]) + 1024 > batchConfig.maxPayloadBytesPerBatch)
     .map(({ db, table }) => `${db}.${table}`);
 
+  const exactInsertBatchCountsByTable = options.exactInsertBatchCountsByTable;
+  const missingExactBatchEstimateTables = tableRows
+    .filter(({ insert, db, table }) => insert > 0 &&
+      (!Number.isSafeInteger(exactInsertBatchCountsByTable?.[`${db}.${table}`]) ||
+       Number(exactInsertBatchCountsByTable?.[`${db}.${table}`]) < 0))
+    .map(({ db, table }) => `${db}.${table}`);
+
+  const insertBatchesByTable: Record<string, number> = {};
   const tableEstimates: TableOperationEstimate[] = tableRows.map(({ db, table, insert }) => {
     const del = existing(db, table);
     const indexCount = INDEX_COUNT_BY_TABLE[table] ?? 0;
-    const rowsRead = del; // delete scans existing rows
+    const rowsRead = del; // existing rows scanned by the reset phase
     const baseWrites = del + insert;
     const indexAmp = baseWrites * indexCount;
-    const deleteBatches = del > 0 ? 1 : 0;
     const maxRowBytes = Number(maxSerializedRowBytesByTable[table] ?? 0);
-    const paramsPerRow = INSERT_PARAM_COUNT_BY_TABLE[table];
-    if (insert > 0 && !Number.isSafeInteger(paramsPerRow)) {
-      throw new Error(`Estimativa de parâmetros por linha ausente para ${db}.${table}; planejamento interrompido por segurança.`);
-    }
-    // Match the runtime splitter's aggregate parameter cap using this table's
-    // actual INSERT argument count, not a blanket 30-parameter assumption.
-    const parameterLimitedRows = paramsPerRow > 0
-      ? Math.floor(batchConfig.maxParamsPerBatch / paramsPerRow)
-      : effectiveStatementsPerBatch;
-    // Worst-case every row in a batch is as large as the largest source record.
-    // Reserve 1 KiB for SQL/serialization overhead.
+    // Fallback applies only to ad-hoc plans without persisted staging. The workflow
+    // passes exact counts generated from the same SQL/args builder and runtime splitter.
     const payloadLimitedRows = maxRowBytes > 0
       ? Math.floor((batchConfig.maxPayloadBytesPerBatch - 1024) / (maxRowBytes + 1024))
       : effectiveStatementsPerBatch;
-    const effectiveTableBatchSize = Math.max(
-      1,
-      Math.min(effectiveStatementsPerBatch, parameterLimitedRows, payloadLimitedRows),
-    );
-    const insertBatches = insert > 0 ? Math.ceil(insert / effectiveTableBatchSize) : 0;
+    const fallbackBatchSize = Math.max(1, Math.min(effectiveStatementsPerBatch, payloadLimitedRows));
+    const exactBatchCount = exactInsertBatchCountsByTable?.[`${db}.${table}`];
+    const insertBatches = insert === 0
+      ? 0
+      : Number.isSafeInteger(exactBatchCount) && Number(exactBatchCount) >= 0
+        ? Number(exactBatchCount)
+        : Math.ceil(insert / fallbackBatchSize);
+    insertBatchesByTable[`${db}.${table}`] = insertBatches;
     return {
       db,
       table,
@@ -2467,7 +2454,8 @@ export function buildOfflineDryRunPlan(
       estimatedRowsRead: rowsRead,
       estimatedRowsWritten: baseWrites,
       estimatedIndexWriteAmplification: indexAmp,
-      estimatedBatches: deleteBatches + insertBatches,
+      // Reset is accounted once per database below, not as a delete batch per table.
+      estimatedBatches: insertBatches,
     };
   });
 
@@ -2485,7 +2473,9 @@ export function buildOfflineDryRunPlan(
   const baseReads = tableEstimates.reduce((acc, t) => acc + t.estimatedRowsRead, 0);
   const baseWrites = tableEstimates.reduce((acc, t) => acc + t.estimatedRowsWritten, 0);
   const indexAmp = tableEstimates.reduce((acc, t) => acc + t.estimatedIndexWriteAmplification, 0);
-  const totalBatches = tableEstimates.reduce((acc, t) => acc + t.estimatedBatches, 0) + 12; // trigger drop/restore + fts rebuild
+  const resetTransactions = FOUR_DB_TARGET_NAMES.length;
+  const fts5OverheadOperations = 12;
+  const totalBatches = tableEstimates.reduce((acc, t) => acc + t.estimatedBatches, 0) + resetTransactions + fts5OverheadOperations;
 
   // The logical dump reads every content table plus preserved migration/sync/FTS rows.
   // Backup-only counts are supplied offline; none are queried from Turso here.
@@ -2577,6 +2567,9 @@ export function buildOfflineDryRunPlan(
   if (oversizedPayloadEstimateTables.length > 0) {
     risksAndBlockers.push(`Há registro individual que excede o limite de payload em ${oversizedPayloadEstimateTables.join(", ")}.`);
   }
+  if (missingExactBatchEstimateTables.length > 0) {
+    risksAndBlockers.push(`Contagem exata de lotes de INSERT ausente para ${missingExactBatchEstimateTables.length} tabela(s); foi usado fallback conservador e o plano não pode aprovar execução real.`);
+  }
   if (prep.anomalies.duplicateMalIdsAcrossAnimes.length > 0) {
     risksAndBlockers.push(
       `${prep.anomalies.duplicateMalIdsAcrossAnimes.length} malId(s) duplicados entre animes distintos exigem ciência antes de corte definitivo.`,
@@ -2664,6 +2657,14 @@ export function buildOfflineDryRunPlan(
       episodeSourcesAuthorizedToDeleteOnFullReplace: true,
     },
     tableEstimates,
+    batchEstimate: {
+      method: missingExactBatchEstimateTables.length === 0
+        ? "exact_staging_statement_split"
+        : "conservative_max_row_fallback",
+      insertBatchesByTable,
+      resetTransactions,
+      fts5OverheadOperations,
+    },
     databaseEstimates,
     fts5Plan: {
       strategy: "drop_6_triggers_bulk_load_single_rebuild_restore_verify",
@@ -2703,7 +2704,8 @@ export function buildOfflineDryRunPlan(
     maxSerializedRowBytesByTable,
     missingPayloadEstimateTables,
     oversizedPayloadEstimateTables,
-    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0 && missingPayloadEstimateTables.length === 0 && oversizedPayloadEstimateTables.length === 0,
+    missingExactBatchEstimateTables,
+    executionApprovalEligible: prep.ok && !budgetExceeded && missingExistingRowCountTables.length === 0 && missingPayloadEstimateTables.length === 0 && oversizedPayloadEstimateTables.length === 0 && missingExactBatchEstimateTables.length === 0,
     budgetExceeded,
     // A dry-run can be generated successfully without live row counts, but it is not execution-eligible.
     ok: prep.ok && !budgetExceeded,
@@ -3002,6 +3004,148 @@ export function splitStatementsIntoConservativeBatches(
 
   if (current.length > 0) batches.push(current);
   return batches;
+}
+
+export interface OfflineStagingInsertStatements {
+  columns: string[];
+  statements: InStatement[];
+}
+
+/**
+ * Builds INSERT statements using the same SQLite metadata, column ordering,
+ * SQL text and bound-value conversion used by the remote importer.
+ */
+export async function buildOfflineStagingInsertStatements(
+  source: Client,
+  db: FourDbLogicalName,
+  table: string,
+): Promise<OfflineStagingInsertStatements> {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) {
+    throw new Error(`Tabela staging inválida: ${db}.${table}`);
+  }
+  const info = await source.execute(`PRAGMA table_info("${table}")`);
+  const columns = info.rows.map((row) => String(row.name ?? ""));
+  if (columns.length === 0 || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) {
+    throw new Error(`Tabela staging inválida ou ausente: ${db}.${table}`);
+  }
+  const tableRows = await source.execute(`SELECT * FROM "${table}"`);
+  const statements = tableRows.rows.map((row) => ({
+    sql: `INSERT INTO "${table}" (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+    args: columns.map((column) => {
+      const value = row[column];
+      if (value === null || typeof value === "string" || typeof value === "number" ||
+          typeof value === "bigint" || value instanceof Uint8Array) return value as InValue;
+      throw new Error(`Valor não suportado em ${db}.${table}.${column}.`);
+    }),
+  }));
+  return { columns, statements };
+}
+
+export interface OfflineStagingBatchEstimate {
+  insertBatchesByTable: Record<string, number>;
+  insertRowsByTable: Record<string, number>;
+  paramsPerStatementByTable: Record<string, number>;
+  totalInsertBatches: number;
+}
+
+/**
+ * Counts local staging INSERT batches with the exact shared statement builder
+ * and the same splitter called by runTableBatchesWithCheckpoint.
+ * This function opens only the four local SQLite files and runs read queries.
+ */
+export async function estimateOfflineStagingBatchCounts(
+  prep: OfflinePreparationReport,
+  batchConfig: BatchConfig = DEFAULT_BATCH_CONFIG,
+): Promise<OfflineStagingBatchEstimate> {
+  if (!prep.ok || !prep.staging.keptOnDisk) {
+    throw new Error("Estimativa exata exige preparação válida e os quatro SQLite de staging preservados.");
+  }
+
+  const databasePathFields: Record<FourDbLogicalName, keyof OfflinePreparationReport["staging"]> = {
+    "hikari-catalog-principal": "catalogDbPath",
+    "hikari-entities": "entitiesDbPath",
+    "hikari-episodes": "episodesDbPath",
+    "hikari-public-read": "publicReadDbPath",
+  };
+  const expectedRowsByTable: Record<string, number> = {
+    "hikari-catalog-principal.catalog_anime": prep.counts.catalog.animes,
+    "hikari-catalog-principal.anime_alias": prep.counts.catalog.aliases,
+    "hikari-catalog-principal.catalog_anime_id_alias": prep.counts.catalog.idAliases,
+    "hikari-entities.catalog_character": prep.counts.entities.characters,
+    "hikari-entities.catalog_studio": prep.counts.entities.studios,
+    "hikari-entities.catalog_company": prep.counts.entities.companies,
+    "hikari-entities.catalog_person": prep.counts.entities.people,
+    "hikari-entities.anime_character": prep.counts.entities.animeCharacters,
+    "hikari-entities.character_voice_actor": prep.counts.entities.characterVoiceActors,
+    "hikari-entities.anime_studio": prep.counts.entities.animeStudios,
+    "hikari-entities.anime_company": prep.counts.entities.animeCompanies,
+    "hikari-entities.anime_staff": prep.counts.entities.animeStaff,
+    "hikari-episodes.catalog_season": prep.counts.episodes.seasons,
+    "hikari-episodes.catalog_episode": prep.counts.episodes.episodes,
+    "hikari-public-read.public_anime_projection": prep.counts.publicRead.publicAnimeProjection,
+    "hikari-public-read.public_anime_alias_projection": prep.counts.publicRead.publicAnimeAliasProjection,
+    "hikari-public-read.public_episode_projection": prep.counts.publicRead.publicEpisodeProjection,
+  };
+
+  const workDir = resolve(prep.staging.workDir);
+  const clients = {} as Partial<Record<FourDbLogicalName, Client>>;
+  const estimate: OfflineStagingBatchEstimate = {
+    insertBatchesByTable: {},
+    insertRowsByTable: {},
+    paramsPerStatementByTable: {},
+    totalInsertBatches: 0,
+  };
+
+  try {
+    for (const db of FOUR_DB_TARGET_NAMES) {
+      const field = databasePathFields[db];
+      const stagingPath = prep.staging[field];
+      if (typeof stagingPath !== "string" || !stagingPath.trim()) {
+        throw new Error(`Arquivo SQLite local ausente para ${db}.`);
+      }
+      const absolutePath = resolve(stagingPath);
+      if (absolutePath !== workDir && !absolutePath.startsWith(`${workDir}${sep}`)) {
+        throw new Error(`Arquivo de staging fora do workDir permitido para ${db}.`);
+      }
+      if (!existsSync(absolutePath) || !statSync(absolutePath).isFile()) {
+        throw new Error(`Arquivo SQLite de staging ausente ou inválido para ${db}: ${absolutePath}`);
+      }
+      if (prep.staging.sqliteIntegrityChecks[db] !== "ok") {
+        throw new Error(`PRAGMA integrity_check não aprovado para ${db}.`);
+      }
+
+      const client = createClient({ url: `file:${absolutePath}` });
+      clients[db] = client;
+      const integrity = await client.execute("PRAGMA integrity_check");
+      if (String(integrity.rows[0]?.integrity_check ?? "") !== "ok") {
+        throw new Error(`SQLite staging corrompido durante a estimativa: ${db}.`);
+      }
+
+      for (const table of FK_SAFE_INSERT_ORDER[db]) {
+        const key = `${db}.${table}`;
+        const expectedRows = expectedRowsByTable[key];
+        if (!Number.isSafeInteger(expectedRows) || expectedRows < 0) {
+          throw new Error(`Contagem de staging esperada ausente para ${key}.`);
+        }
+        const { columns, statements } = await buildOfflineStagingInsertStatements(client, db, table);
+        if (statements.length !== expectedRows) {
+          throw new Error(`Contagem divergente em ${key}: staging=${statements.length}, preparação=${expectedRows}.`);
+        }
+        const batches = splitStatementsIntoConservativeBatches(statements, batchConfig);
+        estimate.insertBatchesByTable[key] = batches.length;
+        estimate.insertRowsByTable[key] = statements.length;
+        estimate.paramsPerStatementByTable[key] = columns.length;
+        estimate.totalInsertBatches += batches.length;
+      }
+    }
+  } finally {
+    await Promise.all(Object.values(clients).filter((client): client is Client => Boolean(client)).map((client) => client.close()));
+  }
+
+  if (Object.keys(estimate.insertBatchesByTable).length !== Object.keys(expectedRowsByTable).length) {
+    throw new Error("Estimativa de lotes incompleta: nem todas as tabelas de inserção dos quatro bancos foram verificadas.");
+  }
+  return estimate;
 }
 
 export type BatchReconciliationResult = "committed" | "not_committed" | "unknown";

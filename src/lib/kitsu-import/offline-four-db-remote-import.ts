@@ -1,8 +1,9 @@
-import { createClient, type Client, type InValue } from "@libsql/client/node";
+import { createClient, type Client } from "@libsql/client/node";
 import { resolve } from "node:path";
 import {
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
+  buildOfflineStagingInsertStatements,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   runTableBatchesWithCheckpoint,
   runWithCatalogTriggersSuspendedAndRebuildFts5,
@@ -134,21 +135,7 @@ export async function executeOfflineFourDbRemoteImport(
 
     const loadTable = async (db: FourDbLogicalName, table: string) => {
       const source = sourceClients[db];
-      const info = await source.execute(`PRAGMA table_info("${table}")`);
-      const columns = info.rows.map((row) => String(row.name ?? ""));
-      if (columns.length === 0 || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) {
-        throw new Error(`Tabela staging inválida ou ausente: ${db}.${table}`);
-      }
-      const tableRows = await source.execute(`SELECT * FROM "${table}"`);
-      const statements = tableRows.rows.map((row) => ({
-        sql: `INSERT INTO "${table}" (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
-        args: columns.map((column) => {
-          const value = row[column];
-          if (value === null || typeof value === "string" || typeof value === "number" ||
-              typeof value === "bigint" || value instanceof Uint8Array) return value as InValue;
-          throw new Error(`Valor não suportado em ${db}.${table}.${column}.`);
-        }),
-      }));
+      const { statements } = await buildOfflineStagingInsertStatements(source, db, table);
       const batchResult = await runTableBatchesWithCheckpoint({
         db,
         table,

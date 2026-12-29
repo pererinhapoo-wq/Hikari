@@ -10,7 +10,6 @@ import {
   EXPECTED_ENTITIES_INDEXES,
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
-  INSERT_PARAM_COUNT_BY_TABLE,
   FOUR_DB_CONFIRMATION_TOKEN,
   OfflineExecutionBlockedError,
   CircuitBreakerOpenError,
@@ -19,6 +18,7 @@ import {
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
+  estimateOfflineStagingBatchCounts,
   classifyExecutionError,
   createCheckpoint,
   getExpectedIndexSummary,
@@ -51,16 +51,11 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-test("offline planner uses exact per-table INSERT parameter counts and bounded batch headroom", () => {
+test("offline planner retains conservative per-request batch limits", () => {
   assert.equal(DEFAULT_BATCH_CONFIG.batchSize, 125);
   assert.equal(DEFAULT_BATCH_CONFIG.maxStatementsPerBatch, 150);
   assert.equal(DEFAULT_BATCH_CONFIG.maxParamsPerBatch, 900);
   assert.equal(DEFAULT_BATCH_CONFIG.maxPayloadBytesPerBatch, 256 * 1024);
-  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_anime, 27);
-  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.catalog_episode, 11);
-  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.anime_alias, 3);
-  assert.equal(INSERT_PARAM_COUNT_BY_TABLE.public_anime_projection, 23);
-  assert.equal(Object.keys(INSERT_PARAM_COUNT_BY_TABLE).length, Object.values(FK_SAFE_INSERT_ORDER).flat().length);
 });
 
 function toJsonl(records: object[]): string {
@@ -808,12 +803,22 @@ test("5. Preserves _turso_migrations, turso_sync_state, and restores all 6 trigg
 test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup estimates and enforces budgets", async () => {
   const fx = createSyntheticArtifacts();
   try {
+    const workDir = join(fx.root, "batch-staging");
     const prep = await prepareOfflineFourDbImport({
       catalogPath: fx.catalogZip,
       entitiesPath: fx.entitiesZip,
       episodesPath: fx.episodesZip,
+      workDir,
+      keepStagingDbs: true,
       strictExpectedCounts: false,
     });
+    const exactBatchEstimate = await estimateOfflineStagingBatchCounts(prep);
+    assert.equal(exactBatchEstimate.paramsPerStatementByTable["hikari-episodes.catalog_episode"], 22);
+    assert.equal(exactBatchEstimate.insertRowsByTable["hikari-episodes.catalog_episode"], prep.counts.episodes.episodes);
+    assert.equal(
+      exactBatchEstimate.totalInsertBatches,
+      Object.values(exactBatchEstimate.insertBatchesByTable).reduce((sum, count) => sum + count, 0),
+    );
     const knownZeroCounts = Object.fromEntries(
       Object.values(FK_SAFE_DELETE_ORDER).flat().map((table) => [table, 0]),
     );
@@ -824,6 +829,7 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     );
     const plan = buildOfflineDryRunPlan(prep, {
       maxSerializedRowBytesByTable: knownPayloadEstimates,
+      exactInsertBatchCountsByTable: exactBatchEstimate.insertBatchesByTable,
       assumedExistingRowsPerTable: {
         ...knownZeroCounts,
         catalog_anime: 10,
@@ -847,6 +853,10 @@ test("6. Mode 2 dry-run planning separates read/write/delete/insert/FTS5/backup 
     assert.equal(plan.missingExistingRowCountTables.length, 0);
     assert.deepEqual(plan.missingPayloadEstimateTables, []);
     assert.deepEqual(plan.oversizedPayloadEstimateTables, []);
+    assert.deepEqual(plan.missingExactBatchEstimateTables, []);
+    assert.equal(plan.batchEstimate.method, "exact_staging_statement_split");
+    assert.equal(plan.batchEstimate.resetTransactions, 4);
+    assert.equal(plan.totals.estimatedTotalBatches, exactBatchEstimate.totalInsertBatches + 4 + 12);
     assert.equal(plan.executionApprovalEligible, true);
     assert.equal(plan.ok, true);
 
@@ -1456,6 +1466,8 @@ test("9. CLI runs prepare & dry-run offline and refuses --mode=execute", () => {
         `--entities=${fx.entitiesZip}`,
         `--episodes=${fx.episodesZip}`,
         "--allow-custom-counts",
+        `--work-dir=${join(fx.root, "cli-dry-run-staging")}`,
+        "--keep-staging",
         `--plan=${planPath}`,
       ],
       { encoding: "utf8" },
