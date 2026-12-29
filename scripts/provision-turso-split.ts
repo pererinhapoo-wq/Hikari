@@ -36,13 +36,6 @@ const TARGETS: readonly Target[] = [
   },
 ];
 
-const EPISODE_TABLES = new Set([
-  "catalog_season",
-  "catalog_episode",
-  "episode_sources",
-]);
-const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
-
 const EXPECTED_TABLES: Record<string, readonly string[]> = {
   "hikari-catalog": [
     "_turso_migrations",
