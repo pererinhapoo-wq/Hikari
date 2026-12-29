@@ -3319,21 +3319,19 @@ export async function runTableBatchesWithCheckpoint(
     statementSource.iterateStatements(),
     batchConfig,
   );
-  let i = 0;
+  let nextBatchIndex = 0;
   let streamedStatements = 0;
   while (true) {
     const nextBatch = await batchIterator.next();
     if (nextBatch.done) break;
-    const batchIndex = i;
-    i += 1;
+    const batchIndex = nextBatchIndex;
+    nextBatchIndex += 1;
     const batch = nextBatch.value;
     streamedStatements += batch.length;
     if (batchIndex < resumeFromBatch) {
       skippedBatches += 1;
       continue;
     }
-    const iForBatch = batchIndex;
-    const i = iForBatch;
     if (cp.totalBatchesExecuted + 1 > budgetLimits.maxBatches) {
       cp.state = "circuit_open";
       cp.updatedAt = now().toISOString();
@@ -3350,8 +3348,8 @@ export async function runTableBatchesWithCheckpoint(
     const pendingMarker: PendingBatchReconciliation = {
       db: options.db,
       table: options.table,
-      batchIndex: i,
-      batchId: createDeterministicBatchId(batchPlanSha256, i, batch),
+      batchIndex,
+      batchId: createDeterministicBatchId(batchPlanSha256, batchIndex, batch),
       batchPlanSha256,
       rowCount: batch.length,
       preparedAt: now().toISOString(),
@@ -3364,9 +3362,9 @@ export async function runTableBatchesWithCheckpoint(
     let succeeded = false;
     while (!succeeded) {
       try {
-        await options.executeBatch(batch, i);
+        await options.executeBatch(batch, batchIndex);
         succeeded = true;
-        confirmBatchInCheckpoint(cp, tableKey, i, batch, now);
+        confirmBatchInCheckpoint(cp, tableKey, batchIndex, batch, now);
       } catch (err) {
         const classification = classifyExecutionError(err);
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -3376,7 +3374,7 @@ export async function runTableBatchesWithCheckpoint(
           cp.failedBatches.push({
             db: options.db,
             table: options.table,
-            batchIndex: i,
+            batchIndex,
             error: errorMsg,
             classification,
             timestamp: now().toISOString(),
@@ -3415,8 +3413,8 @@ export async function runTableBatchesWithCheckpoint(
     rowsWritten += batch.length;
   }
 
-  if (i !== statementSource.batchCount || streamedStatements !== statementSource.statementCount) {
-    throw new Error(`Origem paginada mudou durante a execução de ${tableKey}: batches=${i}/${statementSource.batchCount}, statements=${streamedStatements}/${statementSource.statementCount}.`);
+  if (nextBatchIndex !== statementSource.batchCount || streamedStatements !== statementSource.statementCount) {
+    throw new Error(`Origem paginada mudou durante a execução de ${tableKey}: batches=${nextBatchIndex}/${statementSource.batchCount}, statements=${streamedStatements}/${statementSource.statementCount}.`);
   }
 
   if (!cp.completedTables.includes(tableKey)) {
