@@ -3482,6 +3482,7 @@ export function validateRealExecutionAuthorization(
   const expectedHostnameMatches = (db: FourDbLogicalName, hostname: string) =>
     hostname === db || hostname.startsWith(`${db}-`);
   const targetHostnames: Partial<Record<FourDbLogicalName, string>> = {};
+  let targetHostnamesValid = configuredUrls.length === FOUR_DB_TARGET_NAMES.length && configuredUrls.length === new Set(configuredUrls).size;
   for (const db of FOUR_DB_TARGET_NAMES) {
     const rawUrl = targetUrls[db];
     if (!rawUrl) continue;
@@ -3492,16 +3493,20 @@ export function validateRealExecutionAuthorization(
       const hostname = parsed.hostname.toLowerCase();
       targetHostnames[db] = hostname;
       if (parsed.protocol !== "https:") {
+        targetHostnamesValid = false;
         blockers.push(`Protocolo inválido para ${db}; use endpoint libsql/https.`);
       }
       if (!expectedHostnameMatches(db, hostname)) {
+        targetHostnamesValid = false;
         blockers.push(`Hostname não identifica o destino esperado ${db} (${hostname}).`);
       }
       const backupHostname = manifestDbs?.[db]?.targetHostname?.toLowerCase();
       if (!backupHostname || backupHostname !== hostname) {
+        targetHostnamesValid = false;
         blockers.push(`Hostname do backup não corresponde ao destino atual ${db}.`);
       }
     } catch {
+      targetHostnamesValid = false;
       blockers.push(`URL inválida para o destino ${db}.`);
     }
   }
@@ -3510,7 +3515,7 @@ export function validateRealExecutionAuthorization(
       distinctHosts.length !== new Set(distinctHosts).size) {
     blockers.push("Os quatro hostnames Turso devem estar presentes e ser distintos.");
   }
-  if (configuredUrls.length === 4 && distinctHosts.length === 4 && !blockers.length) {
+  if (configuredUrls.length === 4 && distinctHosts.length === 4 && targetHostnamesValid) {
     passedChecks.push("fourDistinctTargetUrlsAndBackupHostnames");
   }
 
