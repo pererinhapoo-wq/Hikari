@@ -124,7 +124,7 @@ function createSyntheticArtifacts(options?: {
       ],
       idAliases: [
         {
-          old_id: "kitsu-1",
+          old_id: "legacy-kitsu-1",
           current_id: "kitsu-1",
           anilist_id: 1,
           mal_id: 1,
@@ -169,7 +169,7 @@ function createSyntheticArtifacts(options?: {
       ],
       idAliases: [
         {
-          old_id: "kitsu-2",
+          old_id: "legacy-kitsu-2",
           current_id: "kitsu-2",
           anilist_id: 6,
           mal_id: 6,
@@ -695,6 +695,34 @@ test("4. Detects conflicting IDs, missing references, anomalous seasons/episodes
     assert.ok(rep.integrityErrors.some((e) => e.includes("Conflito de kitsuId")));
   } finally {
     rmSync(fxConflict.root, { recursive: true, force: true });
+  }
+
+  // A self-referencing ID alias violates the canonical CHECK constraint and
+  // must be rejected during validation, before any staging INSERT is attempted.
+  const fxSelfReferencingAlias = createSyntheticArtifacts({
+    mutateCatalogLine: (lines) => {
+      const first = structuredClone(lines[0]!) as {
+        idAliases: Array<{ old_id: string; current_id: string }>;
+      };
+      first.idAliases[0]!.old_id = first.idAliases[0]!.current_id;
+      return [first, lines[1]!];
+    },
+  });
+  try {
+    const rep = await prepareOfflineFourDbImport({
+      catalogPath: fxSelfReferencingAlias.catalogZip,
+      entitiesPath: fxSelfReferencingAlias.entitiesZip,
+      episodesPath: fxSelfReferencingAlias.episodesZip,
+      strictExpectedCounts: false,
+    });
+    assert.equal(rep.ok, false);
+    assert.ok(
+      rep.integrityErrors.some((e) =>
+        e.includes("old_id e current_id devem ser IDs distintos"),
+      ),
+    );
+  } finally {
+    rmSync(fxSelfReferencingAlias.root, { recursive: true, force: true });
   }
 
   // Missing entity reference + anomalous season & episode
