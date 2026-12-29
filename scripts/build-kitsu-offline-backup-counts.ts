@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { assertTursoUrlMatchesDatabase } from "../src/lib/kitsu-import/turso-target-identity";
 
 type JsonRecord = Record<string, unknown>;
 const REQUIRED_DATABASES = [
@@ -75,15 +76,8 @@ function assertFreshTimestamp(value: unknown, label: string, now: number): strin
 }
 function assertTargetHostname(hostnameValue: unknown, logicalDb: string): string {
   const hostname = requiredString(hostnameValue, `${logicalDb}.targetHostname`).toLowerCase();
-  const labels = hostname.split(".");
-  if (
-    labels.length !== 3 ||
-    labels[1] !== "turso" ||
-    labels[2] !== "io" ||
-    !(labels[0] === logicalDb || labels[0].startsWith(`${logicalDb}-`))
-  ) {
-    throw new Error(`Hostname do backup não identifica o destino lógico ${logicalDb}.`);
-  }
+  // Reuse the same identity rules as live target preflight, including regional Turso hosts.
+  assertTursoUrlMatchesDatabase(`https://${hostname}`, logicalDb);
   return hostname;
 }
 function countsEqual(a: Record<string, number>, b: Record<string, number>): boolean {
