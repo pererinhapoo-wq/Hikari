@@ -5,9 +5,14 @@
     "moduleResolution": "Bundler",
     "baseUrl": ".",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": [
+        "./src/*"
+      ]
     },
-    "types": ["node", "vite/client"],
+    "types": [
+      "node",
+      "vite/client"
+    ],
     "strict": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
@@ -25,6 +30,8 @@
     "scripts/estimate-kitsu-offline-payloads.ts",
     "scripts/offline-backup-payload-estimates.test.ts",
     "src/lib/turso-entities-schema.server.ts",
-    "src/lib/turso-catalog.ts"
+    "src/lib/turso-catalog.ts",
+    "src/lib/kitsu-import/offline-staging-recovery.ts",
+    "scripts/verify-kitsu-offline-staging-artifact.ts"
   ]
 }
