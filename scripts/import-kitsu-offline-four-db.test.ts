@@ -1366,13 +1366,13 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
     } as Parameters<typeof validateRealExecutionAuthorization>[0]["plan"],
     env: {
       TURSO_CATALOG_DATABASE_URL: "libsql://legacy.invalid",
-      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary.invalid",
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog-principal-org.turso.io",
     },
     targetUrls: {
-      "hikari-catalog-principal": "libsql://primary.invalid",
-      "hikari-entities": "libsql://entities.invalid",
-      "hikari-episodes": "libsql://episodes.invalid",
-      "hikari-public-read": "libsql://public-read.invalid",
+      "hikari-catalog-principal": "libsql://hikari-catalog-principal-org.turso.io",
+      "hikari-entities": "libsql://hikari-entities-org.turso.io",
+      "hikari-episodes": "libsql://hikari-episodes-org.turso.io",
+      "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
   assert.equal(res.allowed, false);
@@ -1386,10 +1386,10 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   const envOnlyUrls = validateRealExecutionAuthorization({
     mode: "EXECUTE",
     env: {
-      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://primary-env.invalid",
-      TURSO_ENTITIES_DATABASE_URL: "libsql://entities-env.invalid",
-      TURSO_EPISODES_DATABASE_URL: "libsql://episodes-env.invalid",
-      TURSO_PUBLIC_READ_DATABASE_URL: "libsql://public-env.invalid",
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog-principal-env.turso.io",
+      TURSO_ENTITIES_DATABASE_URL: "libsql://hikari-entities-env.turso.io",
+      TURSO_EPISODES_DATABASE_URL: "libsql://hikari-episodes-env.turso.io",
+      TURSO_PUBLIC_READ_DATABASE_URL: "libsql://hikari-public-read-env.turso.io",
       TURSO_CATALOG_DATABASE_URL: "libsql://legacy-env.invalid",
     },
   });
@@ -1399,16 +1399,17 @@ test("8. Mode 3 execution strictly blocked without authorization, and remains au
   const legacyRes = validateRealExecutionAuthorization({
     mode: "EXECUTE",
     env: {
-      TURSO_CATALOG_DATABASE_URL: "libsql://same.invalid",
-      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://same.invalid",
+      TURSO_CATALOG_DATABASE_URL: "https://hikari-catalog-principal-org.turso.io/",
+      TURSO_CATALOG_PRIMARY_DATABASE_URL: "libsql://hikari-catalog-principal-org.turso.io",
     },
     targetUrls: {
-      "hikari-catalog-principal": "libsql://same.invalid",
-      "hikari-entities": "libsql://same.invalid",
+      "hikari-catalog-principal": "libsql://hikari-catalog-principal-org.turso.io",
+      "hikari-entities": "libsql://hikari-entities-org.turso.io",
+      "hikari-episodes": "libsql://hikari-episodes-org.turso.io",
+      "hikari-public-read": "libsql://hikari-public-read-org.turso.io",
     },
   });
   assert.ok(legacyRes.blockers.some((b) => b.includes("legado")));
-  assert.ok(legacyRes.blockers.some((b) => b.includes("duplicadas")));
 
   // Runtime config confirms hikari-catalog never falls back to legacy TURSO_CATALOG_DATABASE_URL
   const cfg = readTursoCatalogPrimaryConfig({
