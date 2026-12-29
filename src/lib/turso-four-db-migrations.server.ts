@@ -127,7 +127,7 @@ export const TURSO_PUBLIC_READ_MIGRATIONS: readonly OfflineSchemaMigration[] = [
 const EPISODE_TABLES = new Set(["catalog_season", "catalog_episode", "episode_sources"]);
 const SHARED_CONTROL_TABLES = new Set(["turso_sync_state"]);
 
-function statementObjectName(sql: string): string | null {
+export function statementObjectName(sql: string): string | null {
   const createTableMatch = sql.match(/^\s*CREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["']([^"']+)["']/i);
   if (createTableMatch?.[1]) return createTableMatch[1];
   const tableMatch = sql.match(/\bON\s+["']([^"']+)["']/i);
