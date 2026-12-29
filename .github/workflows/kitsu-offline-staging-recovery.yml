@@ -48,8 +48,8 @@ jobs:
 
       - name: Verify manifest, checkpoint, four SQLite hashes, integrity, and FTS5
         run: |
-          npx tsx scripts/verify-kitsu-offline-staging-artifact.ts \\
-            --artifact-dir=recovered-staging-artifact \\
+          npx tsx scripts/verify-kitsu-offline-staging-artifact.ts \
+            --artifact-dir=recovered-staging-artifact \
             --report=artifacts/kitsu-offline-staging-recovery/recovery-report.json
 
       - name: Upload recovery verification report
