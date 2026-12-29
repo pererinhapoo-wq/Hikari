@@ -22,7 +22,12 @@ import {
   reconcileTursoBatch,
   type FourDbTursoTargetConfig,
 } from "./turso-remote-batch";
-import { normalizeSqliteObjectSql } from "../turso-catalog-config";
+import {
+  TURSO_EXPECTED_SEARCH_TRIGGERS,
+  TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS,
+  normalizeSqliteObjectSql,
+  type TursoSearchTriggerName,
+} from "../turso-catalog-config";
 
 type StagingReadTransaction = Awaited<ReturnType<Client["transaction"]>>;
 
@@ -136,6 +141,10 @@ export async function executeOfflineFourDbRemoteImport(
       "hikari-episodes": sourceTransactions["hikari-episodes"]!,
       "hikari-public-read": sourceTransactions["hikari-public-read"]!,
     };
+    await restoreMissingCatalogSearchTriggers(
+      remoteClients["hikari-catalog-principal"],
+      stagingSnapshotClients["hikari-catalog-principal"],
+    );
     await verifyRemoteReplacementSchemas(remoteClients, stagingSnapshotClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
@@ -232,12 +241,111 @@ export async function executeOfflineFourDbRemoteImport(
 
 
 /**
+ * Repairs only missing canonical catalog search triggers after an interrupted
+ * bulk import. Existing trigger SQL is validated before any DDL; a conflicting
+ * definition is never replaced. The three backing tables must already match
+ * the validated staging schema exactly.
+ */
+export async function restoreMissingCatalogSearchTriggers(
+  remoteCatalogClient: Client,
+  stagingCatalogClient: Pick<Client, "execute">,
+): Promise<TursoSearchTriggerName[]> {
+  const [stagingRows, remoteRows] = await Promise.all([
+    stagingCatalogClient.execute(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'",
+    ),
+    remoteCatalogClient.execute(
+      "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'",
+    ),
+  ]);
+  const toMap = (rows: typeof stagingRows.rows) => new Map(
+    rows.map((row) => {
+      const type = String(row.type ?? "");
+      const name = String(row.name ?? "");
+      return [`${type}:${name}`, {
+        table: String(row.tbl_name ?? ""),
+        sql: normalizeSqliteObjectSql(String(row.sql ?? "")),
+      }] as const;
+    }),
+  );
+  const expected = toMap(stagingRows.rows);
+  const actual = toMap(remoteRows.rows);
+
+  for (const name of ["catalog_anime", "anime_alias", "catalog_anime_fts"] as const) {
+    const expectedObject = expected.get(`table:${name}`);
+    const actualObject = actual.get(`table:${name}`);
+    if (!expectedObject || !actualObject ||
+        expectedObject.table !== actualObject.table ||
+        expectedObject.sql !== actualObject.sql) {
+      throw new Error(
+        `Recuperação FTS5 recusada: tabela-base ${name} ausente ou divergente do staging validado.`,
+      );
+    }
+  }
+
+  const missing: TursoSearchTriggerName[] = [];
+  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+    const found = actual.get(`trigger:${name}`);
+    if (!found) {
+      missing.push(name);
+      continue;
+    }
+    const expectedSql = normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    if (found.sql !== expectedSql || found.table.length === 0) {
+      throw new Error(
+        `Recuperação FTS5 recusada: definição existente do trigger ${name} diverge; nenhuma definição foi sobrescrita.`,
+      );
+    }
+  }
+
+  if (missing.length === 0) return [];
+
+  const transaction = await remoteCatalogClient.transaction("write");
+  let committed = false;
+  try {
+    for (const name of missing) {
+      await transaction.execute(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]);
+    }
+    await transaction.commit();
+    committed = true;
+  } finally {
+    if (!committed) {
+      try { await transaction.rollback(); } catch { /* Preserve the original DDL error. */ }
+    }
+  }
+
+  const restoredRows = await remoteCatalogClient.execute(
+    "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'",
+  );
+  const restored = new Map(
+    restoredRows.rows.map((row) => [
+      String(row.name ?? ""),
+      {
+        table: String(row.tbl_name ?? ""),
+        sql: normalizeSqliteObjectSql(String(row.sql ?? "")),
+      },
+    ]),
+  );
+  for (const name of TURSO_EXPECTED_SEARCH_TRIGGERS) {
+    const found = restored.get(name);
+    if (
+      !found ||
+      !found.table ||
+      found.sql !== normalizeSqliteObjectSql(TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name])
+    ) {
+      throw new Error(`Recuperação FTS5 incompleta: trigger ${name} não foi restaurado exatamente.`);
+    }
+  }
+  return missing;
+}
+
+/**
  * Read-only, fail-closed schema comparison. The validated offline staging
  * databases are the schema contract; compare every persisted SQLite schema
  * object before any DELETE or INSERT can run. This includes columns,
  * constraints, indexes, views, FTS5 virtual-table DDL and triggers.
  *
- * Deliberately does not repair missing triggers or execute any DDL remotely.
+ * Missing canonical FTS triggers are repaired in a separate, guarded step before this check.
  */
 export async function verifyRemoteReplacementSchemas(
   remoteClients: Record<FourDbLogicalName, Client>,
