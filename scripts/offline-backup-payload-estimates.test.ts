@@ -179,5 +179,5 @@ test("payload estimator handles entity files larger than the JavaScript argument
     `--catalog=${catalog}`, `--entities=${entities}`, `--episodes=${episodes}`, `--output=${output}`,
   ]);
   const result = JSON.parse(readFileSync(output, "utf8"));
-  assert.equal(result.maxSerializedRowBytesByTable.catalog_character, Buffer.byteLength(JSON.stringify({ id: 0, label: "x" })));
+  assert.equal(result.maxSerializedRowBytesByTable.catalog_character, Buffer.byteLength(JSON.stringify({ id: 149_999, label: "x" })));
 });
