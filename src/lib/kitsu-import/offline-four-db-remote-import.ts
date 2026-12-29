@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import {
   FK_SAFE_DELETE_ORDER,
   FK_SAFE_INSERT_ORDER,
-  buildOfflineStagingInsertStatements,
+  prepareOfflineStagingStatementSource,
   REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   runTableBatchesWithCheckpoint,
   runWithCatalogTriggersSuspendedAndRebuildFts5,
@@ -11,6 +11,7 @@ import {
   type FourDbLogicalName,
   type OfflineImportCheckpoint,
   type OfflinePreparationReport,
+  type OfflineStagingStatementSource,
   type BatchConfig,
   type OfflineBudgetLimits,
 } from "./offline-four-db";
@@ -22,6 +23,8 @@ import {
   type FourDbTursoTargetConfig,
 } from "./turso-remote-batch";
 import { normalizeSqliteObjectSql } from "../turso-catalog-config";
+
+type StagingReadTransaction = Awaited<ReturnType<Client["transaction"]>>;
 
 const DATABASE_PATHS: Record<FourDbLogicalName, keyof OfflinePreparationReport["staging"]> = {
   "hikari-catalog-principal": "catalogDbPath",
@@ -78,6 +81,8 @@ export async function executeOfflineFourDbRemoteImport(
   }
 
   const sourceClients = {} as Record<FourDbLogicalName, Client>;
+  const sourceTransactions = {} as Partial<Record<FourDbLogicalName, StagingReadTransaction>>;
+  const preparedStatementSources = new Map<string, OfflineStagingStatementSource>();
   let remoteClients: ReturnType<typeof openFourDbTursoClients> | null = null;
   const report: OfflineFourDbRemoteImportReport = {
     ok: true,
@@ -96,11 +101,29 @@ export async function executeOfflineFourDbRemoteImport(
       if (String(integrity.rows[0]?.integrity_check ?? "") !== "ok") {
         throw new Error(`SQLite staging corrompido: ${db}.`);
       }
+      sourceTransactions[db] = await sourceClients[db].transaction("read");
     }
 
-    // Local files are fully validated before opening any remote destination.
+    // Validate every content table and prepare deterministic page sources before
+    // opening a remote connection or allowing the first DELETE.
+    for (const db of Object.keys(FK_SAFE_INSERT_ORDER) as FourDbLogicalName[]) {
+      const sourceTransaction = sourceTransactions[db];
+      if (!sourceTransaction) throw new Error(`Transação de leitura staging ausente: ${db}.`);
+      for (const table of FK_SAFE_INSERT_ORDER[db]) {
+        const source = await prepareOfflineStagingStatementSource(
+          sourceTransaction,
+          db,
+          table,
+          options.batchConfig,
+        );
+        preparedStatementSources.set(`${db}:${table}`, source);
+      }
+    }
+
+    // The same read transactions keep a stable local snapshot through schema
+    // comparison, reset, plan hashing, reconciliation and all streamed batches.
     remoteClients = openFourDbTursoClients(options.targets);
-    await verifyRemoteReplacementSchemas(remoteClients, sourceClients);
+    await verifyRemoteReplacementSchemas(remoteClients, sourceTransactions as Record<FourDbLogicalName, Pick<Client, "execute">>);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -134,12 +157,12 @@ export async function executeOfflineFourDbRemoteImport(
     }
 
     const loadTable = async (db: FourDbLogicalName, table: string) => {
-      const source = sourceClients[db];
-      const { statements } = await buildOfflineStagingInsertStatements(source, db, table);
+      const statementSource = preparedStatementSources.get(`${db}:${table}`);
+      if (!statementSource) throw new Error(`Origem paginada staging ausente: ${db}.${table}.`);
       const batchResult = await runTableBatchesWithCheckpoint({
         db,
         table,
-        statements,
+        statementSource,
         checkpoint,
         checkpointPath,
         batchConfig: options.batchConfig,
@@ -147,7 +170,7 @@ export async function executeOfflineFourDbRemoteImport(
         reconcileBatch: async (batch) => reconcileTursoBatch(remoteClients![db], batch),
         executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
-      const rows = statements.length;
+      const rows = statementSource.statementCount;
       const totalTableBatches = batchResult.executedBatches + batchResult.skippedBatches;
       report.tables.push({ db, table, rows, batches: totalTableBatches });
       report.totalRows += rows;
@@ -185,6 +208,10 @@ export async function executeOfflineFourDbRemoteImport(
     saveCheckpointAtomic(checkpointPath, checkpoint);
     return report;
   } finally {
+    await Promise.allSettled(
+      Object.values(sourceTransactions).filter((tx): tx is StagingReadTransaction => Boolean(tx))
+        .map((tx) => tx.rollback()),
+    );
     await Promise.allSettled(Object.values(sourceClients).map((client) => client.close()));
     if (remoteClients) await closeFourDbTursoClients(remoteClients);
   }
@@ -201,7 +228,7 @@ export async function executeOfflineFourDbRemoteImport(
  */
 export async function verifyRemoteReplacementSchemas(
   remoteClients: Record<FourDbLogicalName, Client>,
-  stagingClients: Record<FourDbLogicalName, Client>,
+  stagingClients: Record<FourDbLogicalName, Pick<Client, "execute">>,
 ): Promise<void> {
   for (const db of Object.keys(FK_SAFE_DELETE_ORDER) as FourDbLogicalName[]) {
     const [expectedResult, actualResult] = await Promise.all([
