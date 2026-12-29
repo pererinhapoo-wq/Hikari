@@ -127,12 +127,13 @@ test("paged staging source orders composite primary keys and bounds batches", as
     maxPayloadBytesPerBatch: 16_384,
   };
   await client.execute(
-    "CREATE TABLE sample (part_a TEXT NOT NULL, part_b INTEGER NOT NULL, value TEXT, PRIMARY KEY (part_a, part_b))",
+    "CREATE TABLE sample (part_a TEXT COLLATE NOCASE NOT NULL, part_b INTEGER NOT NULL, value TEXT, PRIMARY KEY (part_a COLLATE BINARY, part_b))",
   );
   for (const row of [
     ["b", 2, "b2"],
     ["a", 2, "a2"],
     ["a", 1, "a1"],
+    ["A", 1, "A1"],
     ["b", 1, "b1"],
     ["c", 1, "c1"],
   ]) {
@@ -152,7 +153,7 @@ test("paged staging source orders composite primary keys and bounds batches", as
     const statements: InStatement[] = [];
     for await (const statement of source.iterateStatements()) statements.push(statement);
 
-    assert.equal(source.statementCount, 5);
+    assert.equal(source.statementCount, 6);
     assert.equal(source.batchCount, 3);
     assert.equal(splitStatementsIntoConservativeBatches(statements, config).length, source.batchCount);
     const repeatedStatements: InStatement[] = [];
@@ -160,7 +161,7 @@ test("paged staging source orders composite primary keys and bounds batches", as
     assert.deepEqual(repeatedStatements, statements);
     assert.deepEqual(
       statements.map((statement) => (typeof statement === "string" ? [] : statement.args?.slice(0, 2))),
-      [["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
+      [["A", 1], ["a", 1], ["a", 2], ["b", 1], ["b", 2], ["c", 1]],
     );
   } finally {
     await transaction.rollback();
