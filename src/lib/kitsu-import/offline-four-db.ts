@@ -14,7 +14,7 @@ import {
   normalizeSqliteObjectSql,
   type TursoSearchTriggerName,
 } from "../turso-catalog-config";
-import { TURSO_ENTITIES_MIGRATIONS } from "../turso-entities-schema.server";
+import { createOfflineFourDbSchemaPlan } from "../turso-four-db-migrations.server";
 import { assertTursoUrlMatchesDatabase, normalizeTursoTargetUrl } from "./turso-target-identity";
 import type {
   CatalogAnimeAliasRecord,
@@ -605,307 +605,30 @@ export class CircuitBreakerOpenError extends Error {
 }
 
 // -----------------------------------------------------------------------------
-// Pure local schemas matching the real four Turso databases (read-only mirror)
+// Local staging schemas are generated from the same canonical migrations used
+// by the Turso split provisioner. No remote database is accessed here.
 // -----------------------------------------------------------------------------
 
-const CATALOG_PRIMARY_LOCAL_SCHEMA_SQL: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS "_turso_migrations" (
-    "version" INTEGER NOT NULL PRIMARY KEY,
-    "name" TEXT NOT NULL,
-    "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "turso_sync_state" (
-    "entity" TEXT NOT NULL PRIMARY KEY,
-    "cursor_ts" TEXT,
-    "cursor_id" TEXT,
-    "status" TEXT NOT NULL DEFAULT 'idle',
-    "last_run_started_at" TEXT,
-    "last_run_finished_at" TEXT,
-    "total_inserted" INTEGER NOT NULL DEFAULT 0,
-    "total_updated" INTEGER NOT NULL DEFAULT 0,
-    "total_skipped" INTEGER NOT NULL DEFAULT 0,
-    "total_failed" INTEGER NOT NULL DEFAULT 0,
-    "last_error" TEXT,
-    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "catalog_anime" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "title" TEXT NOT NULL,
-    "anilistId" INTEGER,
-    "malId" INTEGER,
-    "kitsuId" INTEGER,
-    "titleRomaji" TEXT,
-    "titleEnglish" TEXT,
-    "titleNative" TEXT,
-    "cover" TEXT,
-    "banner" TEXT,
-    "synopsis" TEXT,
-    "format" TEXT,
-    "status" TEXT,
-    "episodesCount" INTEGER,
-    "year" INTEGER,
-    "season" TEXT,
-    "genres" TEXT NOT NULL DEFAULT '[]',
-    "trailerId" TEXT,
-    "title_norm" TEXT NOT NULL DEFAULT '',
-    "search_blob" TEXT NOT NULL DEFAULT '',
-    "hidden" INTEGER NOT NULL DEFAULT 0 CHECK ("hidden" IN (0, 1)),
-    "show_in_recent" INTEGER NOT NULL DEFAULT 1 CHECK ("show_in_recent" IN (0, 1)),
-    "score" INTEGER,
-    "popularity" INTEGER,
-    "trending" INTEGER,
-    "country_of_origin" TEXT,
-    "archived_at" TEXT,
-    "episode_history" INTEGER NOT NULL DEFAULT 0 CHECK ("episode_history" IN (0, 1)),
-    "duplicate_of_id" TEXT,
-    "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "anime_alias" (
-    "anime_id" TEXT NOT NULL,
-    "alias" TEXT NOT NULL,
-    "alias_norm" TEXT NOT NULL,
-    PRIMARY KEY ("anime_id", "alias_norm"),
-    FOREIGN KEY ("anime_id") REFERENCES "catalog_anime" ("id") ON DELETE CASCADE
-  )`,
-  `CREATE TABLE IF NOT EXISTS "catalog_anime_id_alias" (
-    "old_id" TEXT NOT NULL PRIMARY KEY,
-    "current_id" TEXT NOT NULL,
-    "anilist_id" INTEGER,
-    "mal_id" INTEGER,
-    "kitsu_id" INTEGER,
-    "title_norm" TEXT NOT NULL DEFAULT '',
-    "format" TEXT,
-    "year" INTEGER,
-    "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1)),
-    "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  // Indexes matching TURSO_CATALOG_PRIMARY_EXPECTED_INDEXES (20 indexes)
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_anilist_idx" ON "catalog_anime" ("anilistId")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_mal_idx" ON "catalog_anime" ("malId")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_kitsu_idx" ON "catalog_anime" ("kitsuId")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_title_norm_idx" ON "catalog_anime" ("title_norm")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_hidden" ON "catalog_anime" ("hidden")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_active_idx" ON "catalog_anime" ("archived_at", "hidden")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_popularity" ON "catalog_anime" ("popularity" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_trending" ON "catalog_anime" ("trending" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_score" ON "catalog_anime" ("score" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_season_year" ON "catalog_anime" ("season", "year")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_year_upper_season_active_idx" ON "catalog_anime" ("year", upper("season"), "archived_at", "hidden")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_country_of_origin_idx" ON "catalog_anime" ("country_of_origin")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_duplicate_of_id_idx" ON "catalog_anime" ("duplicate_of_id")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_anime_updated_id_idx" ON "catalog_anime" ("updatedAt", "id")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_id_alias_current_id" ON "catalog_anime_id_alias" ("current_id")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_id_alias_anilist_dub" ON "catalog_anime_id_alias" ("anilist_id", "is_dubbed")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_id_alias_mal_dub" ON "catalog_anime_id_alias" ("mal_id", "is_dubbed")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_id_alias_kitsu_dub" ON "catalog_anime_id_alias" ("kitsu_id", "is_dubbed")`,
-  `CREATE INDEX IF NOT EXISTS "idx_catalog_anime_id_alias_identity_attr" ON "catalog_anime_id_alias" ("title_norm", "format", "year", "is_dubbed")`,
-  `CREATE INDEX IF NOT EXISTS "anime_alias_norm_idx" ON "anime_alias" ("alias_norm")`,
-  TURSO_EXPECTED_FTS5_TABLE_SQL,
-  ...TURSO_EXPECTED_SEARCH_TRIGGERS.map((name) => TURSO_EXPECTED_TRIGGER_SQL_DEFINITIONS[name]),
-];
-
-const EPISODES_LOCAL_SCHEMA_SQL: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS "_turso_migrations" (
-    "version" INTEGER NOT NULL PRIMARY KEY,
-    "name" TEXT NOT NULL,
-    "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "turso_sync_state" (
-    "entity" TEXT NOT NULL PRIMARY KEY,
-    "cursor_ts" TEXT,
-    "cursor_id" TEXT,
-    "status" TEXT NOT NULL DEFAULT 'idle',
-    "last_run_started_at" TEXT,
-    "last_run_finished_at" TEXT,
-    "total_inserted" INTEGER NOT NULL DEFAULT 0,
-    "total_updated" INTEGER NOT NULL DEFAULT 0,
-    "total_skipped" INTEGER NOT NULL DEFAULT 0,
-    "total_failed" INTEGER NOT NULL DEFAULT 0,
-    "last_error" TEXT,
-    "updated_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "catalog_season" (
-    "animeId" TEXT NOT NULL,
-    "number" INTEGER NOT NULL,
-    "title" TEXT,
-    "position" INTEGER NOT NULL DEFAULT 0,
-    "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    PRIMARY KEY ("animeId", "number")
-  )`,
-  `CREATE TABLE IF NOT EXISTS "catalog_episode" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "animeId" TEXT NOT NULL,
-    "seasonNumber" INTEGER NOT NULL DEFAULT 1,
-    "number" INTEGER NOT NULL,
-    "title" TEXT,
-    "duration" TEXT,
-    "synopsis" TEXT,
-    "videoUrl" TEXT,
-    "videoUrl2" TEXT,
-    "videoUrl3" TEXT,
-    "videoUrl4" TEXT,
-    "videoUrl5" TEXT,
-    "audio" TEXT CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub')),
-    "opening_start_seconds" INTEGER,
-    "opening_end_seconds" INTEGER,
-    "badge_lancamento" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_lancamento" IN (0, 1)),
-    "badge_novo" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_novo" IN (0, 1)),
-    "badge_final" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_final" IN (0, 1)),
-    "published" INTEGER NOT NULL DEFAULT 1 CHECK ("published" IN (0, 1)),
-    "publishedAt" TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    "createdAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    "updatedAt" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-    UNIQUE ("animeId", "seasonNumber", "number")
-  )`,
-  `CREATE TABLE IF NOT EXISTS "episode_sources" (
-    "id" TEXT NOT NULL PRIMARY KEY,
-    "episode_id" TEXT NOT NULL,
-    "provider" TEXT NOT NULL,
-    "external_id" TEXT NOT NULL DEFAULT '',
-    "lang" TEXT NOT NULL DEFAULT 'sub',
-    "quality" TEXT,
-    "priority" INTEGER NOT NULL DEFAULT 0,
-    "status" TEXT NOT NULL DEFAULT 'active',
-    "fail_count" INTEGER NOT NULL DEFAULT 0,
-    "last_checked_at" TEXT,
-    "name_path" TEXT,
-    "url_path" TEXT,
-    "img_url" TEXT,
-    "page_url" TEXT,
-    "direct_url" TEXT,
-    "resolved_at" TEXT,
-    "created_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE INDEX IF NOT EXISTS "catalog_season_anime_position_idx" ON "catalog_season" ("animeId", "position")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_episode_animeId_idx" ON "catalog_episode" ("animeId")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_episode_published_recent_idx" ON "catalog_episode" ("published", "publishedAt" DESC, "createdAt" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "catalog_episode_updated_id_idx" ON "catalog_episode" ("updatedAt", "id")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_episode_pub_anime_order_idx" ON "catalog_episode" ("published", "animeId", "seasonNumber", "number")`,
-  `CREATE INDEX IF NOT EXISTS "catalog_episode_pub_jday_anime_idx" ON "catalog_episode" ("published", substr("publishedAt", 1, 10), "animeId")`,
-  `CREATE INDEX IF NOT EXISTS "episode_sources_ep" ON "episode_sources" ("episode_id", "priority")`,
-  `CREATE INDEX IF NOT EXISTS "episode_sources_ep_lang_prio_idx" ON "episode_sources" ("episode_id", "lang", "priority", "created_at")`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS "episode_sources_ep_prov_lang_url_uidx" ON "episode_sources" ("episode_id", "provider", "lang", "url_path") WHERE "url_path" IS NOT NULL AND "url_path" <> ''`,
-  `CREATE INDEX IF NOT EXISTS "episode_sources_ep_lang_status_idx" ON "episode_sources" ("episode_id", "lang", "status")`,
-];
-
-const PUBLIC_READ_LOCAL_SCHEMA_SQL: readonly string[] = [
-  `CREATE TABLE IF NOT EXISTS "_turso_migrations" (
-    "version" INTEGER NOT NULL PRIMARY KEY,
-    "name" TEXT NOT NULL,
-    "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`,
-  `CREATE TABLE IF NOT EXISTS "public_anime_projection" (
-    "anime_id" TEXT NOT NULL PRIMARY KEY,
-    "title" TEXT NOT NULL,
-    "title_romaji" TEXT,
-    "title_english" TEXT,
-    "title_native" TEXT,
-    "cover" TEXT,
-    "banner" TEXT,
-    "synopsis" TEXT,
-    "format" TEXT,
-    "status" TEXT,
-    "episodes_count" INTEGER,
-    "year" INTEGER,
-    "season" TEXT,
-    "genres" TEXT NOT NULL DEFAULT '[]',
-    "score" INTEGER,
-    "popularity" INTEGER,
-    "trending" INTEGER,
-    "hidden" INTEGER NOT NULL DEFAULT 0 CHECK ("hidden" IN (0, 1)),
-    "archived_at" TEXT,
-    "country_of_origin" TEXT,
-    "duplicate_of_id" TEXT,
-    "published_episode_count" INTEGER NOT NULL DEFAULT 0,
-    "first_episode_published_at" TEXT,
-    "latest_episode_published_at" TEXT,
-    "updated_at" TEXT
-  )`,
-  `CREATE TABLE IF NOT EXISTS "public_episode_projection" (
-    "episode_id" TEXT NOT NULL PRIMARY KEY,
-    "anime_id" TEXT NOT NULL,
-    "season_number" INTEGER NOT NULL,
-    "episode_number" INTEGER NOT NULL,
-    "title" TEXT,
-    "audio" TEXT CHECK ("audio" IS NULL OR "audio" IN ('sub', 'dub')),
-    "published" INTEGER NOT NULL DEFAULT 1 CHECK ("published" IN (0, 1)),
-    "published_at" TEXT,
-    "badge_lancamento" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_lancamento" IN (0, 1)),
-    "badge_novo" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_novo" IN (0, 1)),
-    "badge_final" INTEGER NOT NULL DEFAULT 0 CHECK ("badge_final" IN (0, 1)),
-    "source_count" INTEGER NOT NULL DEFAULT 0,
-    "has_playable_source" INTEGER NOT NULL DEFAULT 0 CHECK ("has_playable_source" IN (0, 1)),
-    "updated_at" TEXT
-  )`,
-  `CREATE TABLE IF NOT EXISTS "public_anime_alias_projection" (
-    "old_id" TEXT NOT NULL PRIMARY KEY,
-    "current_id" TEXT,
-    "anilist_id" INTEGER,
-    "mal_id" INTEGER,
-    "kitsu_id" INTEGER,
-    "title_norm" TEXT,
-    "format" TEXT,
-    "year" INTEGER,
-    "is_dubbed" INTEGER NOT NULL DEFAULT 0 CHECK ("is_dubbed" IN (0, 1))
-  )`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_projection_popularity_idx" ON "public_anime_projection" ("popularity" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_projection_trending_idx" ON "public_anime_projection" ("trending" DESC)`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_projection_season_year_idx" ON "public_anime_projection" ("season", "year")`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_projection_updated_idx" ON "public_anime_projection" ("updated_at" DESC, "anime_id")`,
-  `CREATE INDEX IF NOT EXISTS "public_episode_projection_anime_order_idx" ON "public_episode_projection" ("anime_id", "season_number", "episode_number")`,
-  `CREATE INDEX IF NOT EXISTS "public_episode_projection_recent_idx" ON "public_episode_projection" ("published", "published_at" DESC, "episode_id")`,
-  `CREATE INDEX IF NOT EXISTS "public_episode_projection_playable_idx" ON "public_episode_projection" ("anime_id", "published", "has_playable_source")`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_current_idx" ON "public_anime_alias_projection" ("current_id")`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_anilist_idx" ON "public_anime_alias_projection" ("anilist_id")`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_mal_idx" ON "public_anime_alias_projection" ("mal_id")`,
-  `CREATE INDEX IF NOT EXISTS "public_anime_alias_projection_kitsu_idx" ON "public_anime_alias_projection" ("kitsu_id")`,
-];
-
 export async function initializeLocalFourDbSchemas(clients: Record<FourDbLogicalName, Client>): Promise<void> {
-  // Catalog
-  for (const sql of CATALOG_PRIMARY_LOCAL_SCHEMA_SQL) {
-    await clients["hikari-catalog-principal"].execute(sql);
-  }
-  await clients["hikari-catalog-principal"].execute({
-    sql: 'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (5, ?)',
-    args: ["0005_turso_catalog_primary_core"],
-  });
+  const plan = createOfflineFourDbSchemaPlan();
+  const targets = [
+    { name: "hikari-catalog-principal" as const, bootstrap: plan.catalogBootstrap, migrations: plan.catalog },
+    { name: "hikari-entities" as const, bootstrap: plan.entitiesBootstrap, migrations: plan.entities },
+    { name: "hikari-episodes" as const, bootstrap: plan.episodesBootstrap, migrations: plan.episodes },
+    { name: "hikari-public-read" as const, bootstrap: plan.publicReadBootstrap, migrations: plan.publicRead },
+  ];
 
-  // Entities (reuses exact DDL from src/lib/turso-entities-schema.server.ts)
-  await clients["hikari-entities"].execute(`CREATE TABLE IF NOT EXISTS "_turso_migrations" (
-    "version" INTEGER NOT NULL PRIMARY KEY,
-    "name" TEXT NOT NULL,
-    "applied_at" TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-  )`);
-  for (const migration of TURSO_ENTITIES_MIGRATIONS) {
-    for (const stmt of migration.statements) {
-      await clients["hikari-entities"].execute(stmt);
+  for (const target of targets) {
+    const client = clients[target.name];
+    for (const statement of target.bootstrap) await client.execute(statement);
+    for (const migration of target.migrations) {
+      for (const statement of migration.statements) await client.execute(statement);
+      await client.execute({
+        sql: 'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
+        args: [migration.version, migration.name],
+      });
     }
-    await clients["hikari-entities"].execute({
-      sql: 'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (?, ?)',
-      args: [migration.version, migration.name],
-    });
   }
-
-  // Episodes
-  for (const sql of EPISODES_LOCAL_SCHEMA_SQL) {
-    await clients["hikari-episodes"].execute(sql);
-  }
-  await clients["hikari-episodes"].execute({
-    sql: 'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (3, ?)',
-    args: ["0003_turso_catalog_additional_indexes"],
-  });
-
-  // Public Read
-  for (const sql of PUBLIC_READ_LOCAL_SCHEMA_SQL) {
-    await clients["hikari-public-read"].execute(sql);
-  }
-  await clients["hikari-public-read"].execute({
-    sql: 'INSERT OR IGNORE INTO "_turso_migrations" ("version", "name") VALUES (1, ?)',
-    args: ["0001_public_read_projection"],
-  });
 }
 
 // -----------------------------------------------------------------------------
@@ -1939,9 +1662,9 @@ export async function prepareOfflineFourDbImport(
             "cover", "banner", "synopsis",
             "format", "status", "episodesCount", "year", "season",
             "genres", "trailerId", "title_norm", "search_blob",
-            "hidden", "show_in_recent", "score", "popularity", "trending",
+            "hidden", "score", "popularity", "trending",
             "country_of_origin", "createdAt", "updatedAt"
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           args: [
             a.id, a.title, a.anilistId, a.malId, a.kitsuId,
             a.titleRomaji, a.titleEnglish, a.titleNative,
