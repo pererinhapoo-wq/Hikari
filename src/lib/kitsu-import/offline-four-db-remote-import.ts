@@ -111,6 +111,7 @@ export async function executeOfflineFourDbRemoteImport(
           }
         }
         resetDone.add(db);
+        report.resetDatabases.push(db);
         checkpoint.resetCompletedDbs = [...resetDone];
         checkpoint.updatedAt = new Date().toISOString();
         saveCheckpointAtomic(checkpointPath, checkpoint);
@@ -143,8 +144,8 @@ export async function executeOfflineFourDbRemoteImport(
         statements,
         checkpoint,
         checkpointPath,
-        reconcileBatch: async (batch) => reconcileTursoBatch(remoteClients[db], batch),
-        executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients[db], batch),
+        reconcileBatch: async (batch) => reconcileTursoBatch(remoteClients![db], batch),
+        executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
       const rows = statements.length;
       report.tables.push({ db, table, rows, batches: result.executedBatches });
