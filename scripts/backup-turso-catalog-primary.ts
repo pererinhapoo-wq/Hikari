@@ -20,7 +20,8 @@ async function main(): Promise<void> {
 
   const parsed = new URL(toHttpUrl(config.url));
   const targetHostname = parsed.hostname.toLowerCase();
-  if (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-")) {
+  if (!targetHostname.endsWith(".turso.io") ||
+      (targetHostname !== "hikari-catalog-principal" && !targetHostname.startsWith("hikari-catalog-principal-"))) {
     throw new Error("Hostname não identifica hikari-catalog-principal. Backup cancelado antes de abrir conexão Turso.");
   }
 
