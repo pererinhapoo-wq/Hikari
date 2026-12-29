@@ -15,11 +15,19 @@ const TARGET_NAMES: readonly FourDbLogicalName[] = [
   "hikari-public-read",
 ];
 
+/** Return the normalized host only; credentials and URL paths are never persisted. */
+export function getTursoTargetHostname(rawUrl: string): string {
+  const url = rawUrl.trim();
+  const parsed = new URL(url.startsWith("libsql://") ? `https://${url.slice("libsql://".length)}` : url);
+  return parsed.hostname.toLowerCase();
+}
+
 /** Validate all four destinations before opening any remote connection. */
 export function validateFourDbTursoTargets(
   targets: Partial<Record<FourDbLogicalName, TursoTargetConfig | undefined>>,
 ): asserts targets is FourDbTursoTargetConfig {
   const urls = new Set<string>();
+  const hostnames = new Set<string>();
   for (const name of TARGET_NAMES) {
     const target = targets[name];
     if (!target || !target.url?.trim() || !target.authToken?.trim()) {
@@ -27,18 +35,28 @@ export function validateFourDbTursoTargets(
     }
     let parsed: URL;
     try {
-      parsed = new URL(target.url);
+      parsed = new URL(target.url.startsWith("libsql://")
+        ? `https://${target.url.slice("libsql://".length)}`
+        : target.url);
     } catch {
       throw new Error(`URL Turso inválida para ${name}.`);
     }
     if (parsed.protocol !== "libsql:" && parsed.protocol !== "https:") {
       throw new Error(`Protocolo não permitido para ${name}: ${parsed.protocol}`);
     }
-    const normalized = target.url.trim().replace(/\/$/, "").toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname !== name && !hostname.startsWith(`${name}-`)) {
+      throw new Error(`Hostname do destino não identifica ${name}: ${hostname}.`);
+    }
+    const normalized = target.url.trim().replace(/\\/$/, "").toLowerCase();
     if (urls.has(normalized)) {
       throw new Error("Os quatro bancos Turso precisam usar URLs distintas.");
     }
+    if (hostnames.has(hostname)) {
+      throw new Error("Os quatro bancos Turso precisam usar hostnames distintos.");
+    }
     urls.add(normalized);
+    hostnames.add(hostname);
   }
 }
 
