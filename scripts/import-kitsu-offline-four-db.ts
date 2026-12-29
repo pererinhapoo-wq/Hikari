@@ -3,7 +3,6 @@ import { dirname, relative, resolve } from "node:path";
 import {
   DEFAULT_BATCH_CONFIG,
   DEFAULT_BUDGET_LIMITS,
-  REAL_EXECUTION_LOCKED_PENDING_AUDIT,
   assertRealExecutionAuthorized,
   buildOfflineDryRunPlan,
   createCheckpoint,
@@ -166,6 +165,10 @@ async function main(): Promise<void> {
     }
     const manifest = readOptionalJson<OfflineStagingManifest>(args.stagingManifestPath);
     if (!manifest) throw new Error("Manifesto de staging ausente.");
+    const manifestCheckpointPath = resolve(dirname(manifestPath), manifest.checkpoint.file);
+    if (resolve(args.checkpointPath) !== manifestCheckpointPath) {
+      throw new Error("Checkpoint informado não é o mesmo arquivo verificado pelo manifesto.");
+    }
     const checkpoint = loadAndValidateCheckpoint(args.checkpointPath, recovery.sourceFingerprintSha256);
     if (!checkpoint) throw new Error("Checkpoint não corresponde ao fingerprint do staging validado.");
     const stagingDirectory = resolve(dirname(manifestPath), manifest.stagingDirectory);
