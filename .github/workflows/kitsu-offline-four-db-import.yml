@@ -118,7 +118,7 @@ jobs:
       - name: Verify fresh same-batch backups and bind them to the four logical destinations
         run: |
           npx tsx --tsconfig tsconfig.kitsu-test.json scripts/build-kitsu-offline-backup-counts.ts \\
-            --four-db-backup=.tmp-kitsu-backups/four-databases \\
+            --four-db-backup=.tmp-kitsu-backups/four-databases \
             --output-counts=artifacts/kitsu-offline-four-db-plan/existing-counts.json \\
             --output-manifest=artifacts/kitsu-offline-four-db-plan/verified-backup-manifest.json
 
