@@ -625,6 +625,7 @@ export interface SchemaDiffResult {
   missing: string[];
   unexpected: string[];
   changed: string[];
+  changedDetails?: Array<{ object: string; expectedSql: string; actualSql: string }>;
   controlTablesPreserved: string[];
   remoteTriggerCount: number;
   remoteIndexCount: number;
@@ -935,6 +936,7 @@ export function compareSchemaObjects(
   const missing: string[] = [];
   const unexpected: string[] = [];
   const changed: string[] = [];
+  const changedDetails: Array<{ object: string; expectedSql: string; actualSql: string }> = [];
 
   for (const [key, expected] of expectedMap) {
     const actual = actualMap.get(key);
@@ -943,7 +945,9 @@ export function compareSchemaObjects(
       continue;
     }
     if (expected.obj.table !== actual.obj.table || expected.normalizedSql !== actual.normalizedSql) {
-      changed.push(`${expected.obj.type} ${expected.obj.name}`);
+      const object = `${expected.obj.type} ${expected.obj.name}`;
+      changed.push(object);
+      changedDetails.push({ object, expectedSql: expected.obj.sql, actualSql: actual.obj.sql });
     }
   }
 
@@ -959,6 +963,7 @@ export function compareSchemaObjects(
     missing,
     unexpected,
     changed,
+    changedDetails,
     controlTablesPreserved: controlTablesPreserved.sort(),
     remoteTriggerCount,
     remoteIndexCount,

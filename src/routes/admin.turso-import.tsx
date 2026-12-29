@@ -1297,6 +1297,15 @@ function AdminTursoImportPage() {
                         {r.missing.length > 0 && <div>Ausentes: {r.missing.join(", ")}</div>}
                         {r.unexpected.length > 0 && <div>Extras: {r.unexpected.join(", ")}</div>}
                         {r.changed.length > 0 && <div>Divergentes: {r.changed.join(", ")}</div>}
+                        {r.changedDetails?.map((detail) => (
+                          <details key={detail.object} className="rounded border border-white/10 bg-black/20 p-2 mt-2">
+                            <summary className="cursor-pointer text-amber-200">{detail.object} — comparar SQL</summary>
+                            <div className="mt-2 space-y-2">
+                              <div><div className="text-white/60 mb-1">Esperado no SQLite</div><pre className="whitespace-pre-wrap break-all text-[10px] text-white/80">{detail.expectedSql}</pre></div>
+                              <div><div className="text-white/60 mb-1">Encontrado no Turso</div><pre className="whitespace-pre-wrap break-all text-[10px] text-white/80">{detail.actualSql}</pre></div>
+                            </div>
+                          </details>
+                        ))}
                         {r.error && <div>{r.error}</div>}
                       </div>
                     )}
