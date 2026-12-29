@@ -104,7 +104,6 @@ export async function executeOfflineFourDbRemoteImport(
     // Local files are fully validated before opening any remote destination.
     remoteClients = openFourDbTursoClients(options.targets);
     await verifyRemoteReplacementSchemas(remoteClients);
-    await verifyRemoteReplacementSchemas(remoteClients);
 
     // Reset is a distinct idempotent phase. No INSERT starts until all four
     // databases have been cleared and that fact is persisted in the checkpoint.
@@ -144,8 +143,8 @@ export async function executeOfflineFourDbRemoteImport(
       if (columns.length === 0 || columns.some((column) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(column))) {
         throw new Error(`Tabela staging inválida ou ausente: ${db}.${table}`);
       }
-      const result = await source.execute(`SELECT * FROM "${table}"`);
-      const statements = result.rows.map((row) => ({
+      const tableRows = await source.execute(`SELECT * FROM "${table}"`);
+      const statements = tableRows.rows.map((row) => ({
         sql: `INSERT INTO "${table}" (${columns.map((column) => `"${column}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
         args: columns.map((column) => {
           const value = row[column];
@@ -154,7 +153,7 @@ export async function executeOfflineFourDbRemoteImport(
           throw new Error(`Valor não suportado em ${db}.${table}.${column}.`);
         }),
       }));
-      const result = await runTableBatchesWithCheckpoint({
+      const batchResult = await runTableBatchesWithCheckpoint({
         db,
         table,
         statements,
@@ -166,7 +165,7 @@ export async function executeOfflineFourDbRemoteImport(
         executeBatch: async (batch) => executeTursoBatchAtomically(remoteClients![db], batch),
       });
       const rows = statements.length;
-      const totalTableBatches = result.executedBatches + result.skippedBatches;
+      const totalTableBatches = batchResult.executedBatches + batchResult.skippedBatches;
       report.tables.push({ db, table, rows, batches: totalTableBatches });
       report.totalRows += rows;
       report.totalBatches += totalTableBatches;
