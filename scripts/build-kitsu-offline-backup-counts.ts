@@ -104,9 +104,34 @@ function verifyRestoreEvidence(
     throw new Error(`SHA-256 do dump não confere para ${expectedDb}`);
   }
 
+  const backupManifestPath = findUnique(
+    files,
+    (path) => {
+      if (!basename(path).endsWith("manifest.json")) return false;
+      try {
+        const value = readJson(path);
+        return Array.isArray(value.entries) && (value.entries as JsonRecord[]).some((entry) => entry.db === expectedDb);
+      } catch {
+        return false;
+      }
+    },
+    `manifesto completo de backup para ${expectedDb}`,
+  );
+  const backupManifest = readJson(backupManifestPath);
+  const entries = backupManifest.entries as JsonRecord[];
+  const manifestEntry = entries.find((entry) => entry.db === expectedDb);
+  if (!manifestEntry) throw new Error(`Entrada de manifesto ausente para ${expectedDb}`);
+  const evidenceSha256 = sha256File(restorePath);
+  if (String(manifestEntry.targetHostname ?? "").toLowerCase() !== targetHostname ||
+      String(manifestEntry.checksum ?? "").toLowerCase() !== dumpSha.toLowerCase() ||
+      String(manifestEntry.restoreEvidenceLocation ?? "") !== basename(restorePath) ||
+      String(manifestEntry.restoreEvidenceChecksum ?? "").toLowerCase() !== evidenceSha256.toLowerCase()) {
+    throw new Error(`Manifesto completo não vincula corretamente dump/evidência/hostname de ${expectedDb}`);
+  }
+
   return {
     sha256: dumpSha,
-    evidenceSha256: sha256File(restorePath),
+    evidenceSha256,
     targetHostname,
     verifiedAt: requiredString(evidence.restoreVerifiedAt, `${restorePath}.restoreVerifiedAt`),
     counts: requiredCounts(evidence.sourceRowCounts, `${restorePath}.sourceRowCounts`),
@@ -229,7 +254,7 @@ function main(): void {
     generatedAt: new Date().toISOString(),
     dbs: Object.fromEntries(REQUIRED_DATABASES.map((db) => [
       db,
-      { sha256: verified[db].sha256, evidenceSha256: verified[db].evidenceSha256, targetHostname: verified[db].targetHostname, verified: true, evidence: basename(verified[db].restorePath) },
+      { sha256: verified[db].sha256, evidenceSha256: verified[db].evidenceSha256, targetHostname: verified[db].targetHostname, verifiedAt: verified[db].verifiedAt, rowCounts: verified[db].counts, verified: true, evidence: basename(verified[db].restorePath) },
     ])),
     scope: "Quatro bancos Hikari; Catalog Principal do backup exclusivo mais recente e os outros três bancos das evidências individuais verificadas.",
   };
