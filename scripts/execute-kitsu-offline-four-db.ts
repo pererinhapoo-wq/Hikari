@@ -70,7 +70,20 @@ async function main(): Promise<void> {
   const plan = readOfflineExecutionJson<OfflineDryRunPlan>(required(values, "plan"));
   const backupManifest = readOfflineExecutionJson<BackupManifest>(required(values, "backup-manifest"));
   const stagingManifestPath = resolve(artifactRoot, manifestRelativePath);
+  if (!stagingManifestPath.startsWith(`${artifactRoot}/`) && !stagingManifestPath.startsWith(`${artifactRoot}\\\\`)) {
+    throw new Error("Manifesto de staging fora do artifact root.");
+  }
   const stagingManifest = readOfflineExecutionJson<StagingManifest>(stagingManifestPath);
+
+  if (!plan.ok || !plan.executionApprovalEligible || !Array.isArray(plan.tableEstimates)) {
+    throw new Error("Plano offline não está aprovado para execução.");
+  }
+  const nonEmptyTables = plan.tableEstimates.filter((table) =>
+    !Number.isSafeInteger(table.rowsToDelete) || table.rowsToDelete !== 0,
+  );
+  if (nonEmptyTables.length > 0) {
+    throw new Error(`Executor insert-only exige tabelas de conteúdo vazias; detectadas ${nonEmptyTables.length} tabela(s) com linhas existentes. A limpeza deve ocorrer em etapa separada, com backup verificado.`);
+  }
 
   if (plan.sourceFingerprintSha256 !== stagingManifest.sourceFingerprintSha256) {
     throw new Error("O plano de dry-run não corresponde ao fingerprint do artifact de staging.");
