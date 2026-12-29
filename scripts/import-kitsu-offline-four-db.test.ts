@@ -45,6 +45,7 @@ import {
   normalizeSqliteObjectSql,
 } from "../src/lib/turso-catalog-config";
 import { readTursoCatalogPrimaryConfig } from "../src/lib/turso-catalog";
+import { verifyOfflineStagingArtifact } from "../src/lib/kitsu-import/offline-staging-recovery";
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -973,6 +974,23 @@ test("6b. Persists four validated SQLite staging files with a fingerprint-bound 
     assert.deepEqual(persistedManifest, manifest);
     const persistedCheckpoint = loadAndValidateCheckpoint(checkpointPath, prep.sourceFingerprintSha256);
     assert.equal(persistedCheckpoint?.runId, "github-actions-test-1");
+    const recoveryReport = await verifyOfflineStagingArtifact(fx.root, "staging-manifest.json");
+    assert.equal(recoveryReport.ok, true);
+    assert.equal(recoveryReport.checkpointRunId, "github-actions-test-1");
+    assert.equal(recoveryReport.fts5.integrityCheck, "ok");
+    assert.equal(recoveryReport.fts5.indexedRows, prep.counts.catalog.animes);
+    assert.deepEqual(
+      Object.keys(recoveryReport.databases).sort(),
+      ["hikari-catalog-principal", "hikari-entities", "hikari-episodes", "hikari-public-read"].sort(),
+    );
+
+    const originalCheckpoint = readFileSync(checkpointPath, "utf8");
+    writeFileSync(checkpointPath, originalCheckpoint.replace("github-actions-test-1", "tampered-run"));
+    await assert.rejects(
+      () => verifyOfflineStagingArtifact(fx.root, "staging-manifest.json"),
+      /SHA256 do checkpoint não corresponde/,
+    );
+    writeFileSync(checkpointPath, originalCheckpoint);
 
     await assert.rejects(
       () => writeOfflineStagingManifest(
