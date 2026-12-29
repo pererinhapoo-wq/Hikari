@@ -49,6 +49,7 @@ async function main(): Promise<void> {
       dumpChecksum: dumpSha,
       sourceRowCounts: dump.sourceRowCounts,
       sourceTables: dump.tables,
+      targetHostname: parsed.hostname,
       restoreValidationId: batchId,
     });
     const evidencePath = join(outputDir, evidenceName);
@@ -58,6 +59,7 @@ async function main(): Promise<void> {
     const manifest = {
       version: 1,
       database: "hikari-catalog-principal",
+      targetHostname: parsed.hostname.toLowerCase(),
       createdAt: new Date().toISOString(),
       dump: { file: dumpName, sha256: dumpSha, sizeBytes: dump.sizeBytes },
       restoreEvidence: { file: evidenceName, sha256: evidenceSha, integrityVerified: evidence.integrityVerified },
