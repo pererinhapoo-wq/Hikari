@@ -1,14 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ResetRequestSchema } from "@/lib/turso-four-db-upload";
-import { runFourDbReset } from "@/lib/turso-four-db-upload.server";
-import {
-  guardAdminTursoRoute,
-  jsonNoStore,
-  readAndValidateJson,
-} from "@/lib/turso-four-db-route-helpers.server";
+import { guardAdminTursoRoute, jsonNoStore } from "@/lib/turso-four-db-route-helpers.server";
 
-const MAX_RESET_BYTES = 1 * 1024 * 1024; // 1 MiB
-
+/**
+ * Destructive direct reset is permanently disabled.
+ * Use the safe generation-staging flow instead:
+ *   /prepare -> /batch (staging) -> /verify-staging -> /publish (with backup + rollback)
+ */
 export const Route = createFileRoute("/api/admin/turso-import/reset")({
   server: {
     handlers: {
@@ -16,15 +13,14 @@ export const Route = createFileRoute("/api/admin/turso-import/reset")({
         const denied = await guardAdminTursoRoute(request);
         if (denied) return denied;
 
-        const parsed = await readAndValidateJson(
-          request,
-          ResetRequestSchema,
-          MAX_RESET_BYTES,
+        return jsonNoStore(
+          {
+            ok: false,
+            error:
+              "Reset destrutivo direto foi desativado por segurança. Use o fluxo de staging por geração (/prepare → /batch → /verify-staging → /publish).",
+          },
+          410,
         );
-        if (!parsed.ok) return parsed.response;
-
-        const result = await runFourDbReset(parsed.data);
-        return jsonNoStore(result, result.ok ? 200 : 409);
       },
     },
   },

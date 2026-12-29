@@ -11,6 +11,69 @@ export const FOUR_DB_TARGET_NAMES = [
 
 export type FourDbLogicalName = (typeof FOUR_DB_TARGET_NAMES)[number];
 
+/**
+ * Publication order: primary data databases first, hikari-public-read ALWAYS last
+ * so public traffic stays on the last consistent generation until the three
+ * primary databases have been published and verified.
+ */
+export const PUBLISH_ORDER: readonly FourDbLogicalName[] = [
+  "hikari-catalog-principal",
+  "hikari-entities",
+  "hikari-episodes",
+  "hikari-public-read",
+] as const;
+
+/** Reverse order used when rolling back previously published databases after a failure. */
+export const ROLLBACK_ORDER: readonly FourDbLogicalName[] = [
+  "hikari-public-read",
+  "hikari-episodes",
+  "hikari-entities",
+  "hikari-catalog-principal",
+] as const;
+
+/** Internal control tables persisted inside each of the four existing Turso DBs. */
+export const IMPORT_RUNS_CONTROL_TABLE = "_hikari_import_runs" as const;
+export const IMPORT_BATCHES_CONTROL_TABLE = "_hikari_import_batches" as const;
+export const STAGING_TABLE_PREFIX = "_hks_" as const;
+export const BACKUP_TABLE_PREFIX = "_hkb_" as const;
+
+export function isInternalImportObject(name: string): boolean {
+  return (
+    name === IMPORT_RUNS_CONTROL_TABLE ||
+    name === IMPORT_BATCHES_CONTROL_TABLE ||
+    name.startsWith(STAGING_TABLE_PREFIX) ||
+    name.startsWith(BACKUP_TABLE_PREFIX)
+  );
+}
+
+export const SAFE_RUN_ID_RE = /^[A-Za-z0-9_-]{8,100}$/;
+
+/** Derives a fixed 12-hex-char table suffix from runId so identifiers are always safe. */
+export async function deriveGenerationSuffix(runId: string): Promise<string> {
+  if (!SAFE_RUN_ID_RE.test(runId)) {
+    throw new Error("runId inválido.");
+  }
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`hikari-gen:${runId}`));
+  return Array.from(new Uint8Array(digest))
+    .slice(0, 6)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export function stagingTableName(genSuffix: string, table: string): string {
+  if (!/^[a-f0-9]{12}$/.test(genSuffix) || !isValidSqliteIdentifier(table)) {
+    throw new Error(`Nome de tabela de staging inválido: ${genSuffix}/${table}`);
+  }
+  return `${STAGING_TABLE_PREFIX}${genSuffix}_${table}`;
+}
+
+export function backupTableName(genSuffix: string, table: string): string {
+  if (!/^[a-f0-9]{12}$/.test(genSuffix) || !isValidSqliteIdentifier(table)) {
+    throw new Error(`Nome de tabela de backup inválido: ${genSuffix}/${table}`);
+  }
+  return `${BACKUP_TABLE_PREFIX}${genSuffix}_${table}`;
+}
+
 export interface FourDbSlotDefinition {
   db: FourDbLogicalName;
   expectedFileName: string;
@@ -43,7 +106,12 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
       "catalog_anime_id_alias",
       "catalog_anime_fts",
     ],
-    preservedControlTables: ["_turso_migrations", "turso_sync_state"],
+    preservedControlTables: [
+      "_turso_migrations",
+      "turso_sync_state",
+      IMPORT_RUNS_CONTROL_TABLE,
+      IMPORT_BATCHES_CONTROL_TABLE,
+    ],
     insertOrder: ["catalog_anime", "anime_alias", "catalog_anime_id_alias"],
     deleteOrder: ["catalog_anime_id_alias", "anime_alias", "catalog_anime"],
     hasFts5: true,
@@ -66,7 +134,11 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
       "anime_company",
       "anime_staff",
     ],
-    preservedControlTables: ["_turso_migrations"],
+    preservedControlTables: [
+      "_turso_migrations",
+      IMPORT_RUNS_CONTROL_TABLE,
+      IMPORT_BATCHES_CONTROL_TABLE,
+    ],
     insertOrder: [
       "catalog_character",
       "catalog_studio",
@@ -95,20 +167,25 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
     db: "hikari-episodes",
     expectedFileName: "episodes.db",
     label: "Episódios",
-    description: "Temporadas e episódios normalizados.",
+    description: "Temporadas e episódios normalizados (preserva episode_sources).",
     urlEnvVar: "TURSO_EPISODES_DATABASE_URL",
     tokenEnvVar: "TURSO_EPISODES_AUTH_TOKEN",
     requiredTables: ["catalog_season", "catalog_episode"],
-    preservedControlTables: ["_turso_migrations", "turso_sync_state"],
+    preservedControlTables: [
+      "_turso_migrations",
+      "turso_sync_state",
+      IMPORT_RUNS_CONTROL_TABLE,
+      IMPORT_BATCHES_CONTROL_TABLE,
+    ],
     insertOrder: ["catalog_season", "catalog_episode"],
-    deleteOrder: ["episode_sources", "catalog_episode", "catalog_season"],
+    deleteOrder: ["catalog_episode", "catalog_season"],
     hasFts5: false,
   },
   {
     db: "hikari-public-read",
     expectedFileName: "public-read.db",
     label: "Leitura Pública",
-    description: "Projeções desnormalizadas para leitura rápida.",
+    description: "Projeções desnormalizadas publicadas por último após os 3 primários.",
     urlEnvVar: "TURSO_PUBLIC_READ_DATABASE_URL",
     tokenEnvVar: "TURSO_PUBLIC_READ_AUTH_TOKEN",
     requiredTables: [
@@ -116,7 +193,11 @@ export const FOUR_DB_SLOTS: readonly FourDbSlotDefinition[] = [
       "public_anime_alias_projection",
       "public_episode_projection",
     ],
-    preservedControlTables: ["_turso_migrations"],
+    preservedControlTables: [
+      "_turso_migrations",
+      IMPORT_RUNS_CONTROL_TABLE,
+      IMPORT_BATCHES_CONTROL_TABLE,
+    ],
     insertOrder: [
       "public_anime_projection",
       "public_anime_alias_projection",
@@ -329,6 +410,27 @@ export function decodeSqlValue(value: EncodedSqlValue): string | number | bigint
   return base64ToUint8Array(value.base64);
 }
 
+/** Deterministic SHA-256 digest of a batch payload for server-side idempotency verification. */
+export async function computeBatchPayloadSha256(input: {
+  db: FourDbLogicalName;
+  table: string;
+  batchIndex: number;
+  columns: readonly string[];
+  rows: readonly EncodedSqlValue[][];
+}): Promise<string> {
+  const canonical = JSON.stringify({
+    db: input.db,
+    table: input.table,
+    batchIndex: input.batchIndex,
+    columns: input.columns,
+    rows: input.rows,
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 export const SchemaObjectEntrySchema = z.object({
   type: z.enum(["table", "index", "trigger", "view"]),
   name: z.string().min(1).max(200),
@@ -355,32 +457,34 @@ export const LocalDbSnapshotSchema = z.object({
 
 export type LocalDbSnapshot = z.infer<typeof LocalDbSnapshotSchema>;
 
+const FourSnapshotsMapSchema = z.object({
+  "hikari-catalog-principal": LocalDbSnapshotSchema,
+  "hikari-entities": LocalDbSnapshotSchema,
+  "hikari-episodes": LocalDbSnapshotSchema,
+  "hikari-public-read": LocalDbSnapshotSchema,
+});
+
 export const SchemaCheckRequestSchema = z.object({
-  snapshots: z.object({
-    "hikari-catalog-principal": LocalDbSnapshotSchema,
-    "hikari-entities": LocalDbSnapshotSchema,
-    "hikari-episodes": LocalDbSnapshotSchema,
-    "hikari-public-read": LocalDbSnapshotSchema,
-  }),
+  snapshots: FourSnapshotsMapSchema,
 });
 
 export type SchemaCheckRequest = z.infer<typeof SchemaCheckRequestSchema>;
 
-export const ResetRequestSchema = z.object({
+export const PrepareGenerationRequestSchema = z.object({
   confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
-  runId: z.string().min(8).max(128),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
-  db: FourDbNameSchema,
-  snapshot: LocalDbSnapshotSchema,
+  snapshots: FourSnapshotsMapSchema,
 });
 
-export type ResetRequest = z.infer<typeof ResetRequestSchema>;
+export type PrepareGenerationRequest = z.infer<typeof PrepareGenerationRequestSchema>;
 
 export const BatchUploadRequestSchema = z.object({
-  runId: z.string().min(8).max(128),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   db: FourDbNameSchema,
   table: z.string().min(1).max(128),
   batchIndex: z.number().int().min(0),
+  payloadSha256: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
   columns: z.array(z.string().regex(SAFE_SQLITE_IDENTIFIER_RE)).min(1).max(120),
   rows: z.array(z.array(EncodedSqlValueSchema)).min(1).max(UPLOAD_BATCH_CONFIG.maxStatementsPerBatch),
 });
@@ -390,15 +494,63 @@ export type BatchUploadRequest = z.infer<typeof BatchUploadRequestSchema>;
 export const ReconcileBatchRequestSchema = BatchUploadRequestSchema;
 export type ReconcileBatchRequest = z.infer<typeof ReconcileBatchRequestSchema>;
 
+export const VerifyStagingRequestSchema = z.object({
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
+  sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  expectedCounts: z.object({
+    "hikari-catalog-principal": z.record(z.string(), z.number().int().min(0)),
+    "hikari-entities": z.record(z.string(), z.number().int().min(0)),
+    "hikari-episodes": z.record(z.string(), z.number().int().min(0)),
+    "hikari-public-read": z.record(z.string(), z.number().int().min(0)),
+  }),
+});
+
+export type VerifyStagingRequest = z.infer<typeof VerifyStagingRequestSchema>;
+
+export const PublishGenerationRequestSchema = z.object({
+  confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
+  sourceFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/i),
+  expectedCounts: z.object({
+    "hikari-catalog-principal": z.record(z.string(), z.number().int().min(0)),
+    "hikari-entities": z.record(z.string(), z.number().int().min(0)),
+    "hikari-episodes": z.record(z.string(), z.number().int().min(0)),
+    "hikari-public-read": z.record(z.string(), z.number().int().min(0)),
+  }),
+});
+
+export type PublishGenerationRequest = z.infer<typeof PublishGenerationRequestSchema>;
+
+export const RollbackGenerationRequestSchema = z.object({
+  confirmationToken: z.literal(FOUR_DB_CONFIRMATION_TOKEN),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
+  reason: z.string().max(400).optional(),
+});
+
+export type RollbackGenerationRequest = z.infer<typeof RollbackGenerationRequestSchema>;
+
+export const CleanupGenerationRequestSchema = z.object({
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
+  includeBackups: z.boolean().optional(),
+});
+
+export type CleanupGenerationRequest = z.infer<typeof CleanupGenerationRequestSchema>;
+
+export const GenerationStatusRequestSchema = z.object({
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
+});
+
+export type GenerationStatusRequest = z.infer<typeof GenerationStatusRequestSchema>;
+
 export const Fts5RebuildRequestSchema = z.object({
-  runId: z.string().min(8).max(128),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   expectedAnimeCount: z.number().int().min(0),
 });
 
 export type Fts5RebuildRequest = z.infer<typeof Fts5RebuildRequestSchema>;
 
 export const VerifyRequestSchema = z.object({
-  runId: z.string().min(8).max(128),
+  runId: z.string().regex(SAFE_RUN_ID_RE, "runId inválido."),
   expectedCounts: z.object({
     "hikari-catalog-principal": z.record(z.string(), z.number().int().min(0)),
     "hikari-entities": z.record(z.string(), z.number().int().min(0)),
@@ -417,6 +569,14 @@ export const VerifyRequestSchema = z.object({
 });
 
 export type VerifyRequest = z.infer<typeof VerifyRequestSchema>;
+
+export type ImportRunState =
+  | "staging"
+  | "staged_verified"
+  | "publishing"
+  | "published"
+  | "rolled_back"
+  | "failed";
 
 export interface PreflightDbStatus {
   db: FourDbLogicalName;
@@ -463,13 +623,25 @@ export interface SchemaCheckResponse {
   blockers: string[];
 }
 
-export interface ResetResponse {
-  ok: boolean;
+export interface PrepareGenerationDbResult {
   db: FourDbLogicalName;
-  deletedTables: Array<{ table: string; deletedRows: number }>;
-  triggersPreserved: number;
-  triggersSuspended: boolean;
+  ok: boolean;
+  resumed: boolean;
+  state: ImportRunState;
+  genSuffix: string;
+  stagingTables: string[];
+  committedBatchCount: number;
   error?: string;
+}
+
+export interface PrepareGenerationResponse {
+  ok: boolean;
+  runId: string;
+  genSuffix: string;
+  sourceFingerprintSha256: string;
+  liveDataTouched: false;
+  results: PrepareGenerationDbResult[];
+  blockers: string[];
 }
 
 export type BatchErrorClassification = "transient" | "ambiguous" | "permanent";
@@ -480,6 +652,8 @@ export interface BatchUploadResponse {
   table: string;
   batchIndex: number;
   insertedRows: number;
+  alreadyCommitted?: boolean;
+  payloadSha256?: string;
   classification?: BatchErrorClassification;
   error?: string;
 }
@@ -492,7 +666,98 @@ export interface ReconcileBatchResponse {
   status: "committed" | "not_committed" | "unknown";
   foundRows: number;
   expectedRows: number;
+  payloadSha256Match?: boolean;
   reason?: string;
+}
+
+export interface CrossDbIntegritySummary {
+  ok: boolean;
+  orphanAnimeAliasIds: number;
+  orphanIdAliasCurrentIds: number;
+  orphanEntityAnimeIds: number;
+  orphanAnimeCharacterIds: number;
+  orphanVoiceActorRefs: number;
+  orphanAnimeStudioIds: number;
+  orphanAnimeCompanyIds: number;
+  orphanAnimeStaffPersonIds: number;
+  orphanSeasonAnimeIds: number;
+  orphanEpisodeAnimeIds: number;
+  orphanEpisodeSeasonKeys: number;
+  orphanLiveEpisodeSources: number;
+  orphanPublicAnimeIds: number;
+  orphanPublicEpisodeIds: number;
+  orphanPublicAliasIds: number;
+  issues: string[];
+}
+
+export interface VerifyStagingResponse {
+  ok: boolean;
+  runId: string;
+  checkedAt: string;
+  countsByDb: Record<FourDbLogicalName, Record<string, { expected: number; actual: number; match: boolean }>>;
+  crossDbIntegrity: CrossDbIntegritySummary;
+  blockers: string[];
+}
+
+export interface PublishDbResult {
+  db: FourDbLogicalName;
+  ok: boolean;
+  state: ImportRunState;
+  backupCreated: boolean;
+  episodeSourcesPreserved?: number;
+  fts5IndexedRows?: number;
+  triggersVerified?: number;
+  error?: string;
+}
+
+export interface PublishGenerationResponse {
+  ok: boolean;
+  runId: string;
+  published: boolean;
+  rolledBack: boolean;
+  publishedDbs: FourDbLogicalName[];
+  rolledBackDbs: FourDbLogicalName[];
+  results: PublishDbResult[];
+  blockers: string[];
+  warning?: string;
+}
+
+export interface RollbackDbResult {
+  db: FourDbLogicalName;
+  ok: boolean;
+  restoredRowsByTable: Record<string, number>;
+  episodeSourcesPreserved?: number;
+  fts5Rebuilt?: boolean;
+  error?: string;
+}
+
+export interface RollbackGenerationResponse {
+  ok: boolean;
+  runId: string;
+  results: RollbackDbResult[];
+  blockers: string[];
+}
+
+export interface CleanupGenerationResponse {
+  ok: boolean;
+  runId: string;
+  droppedTablesByDb: Record<FourDbLogicalName, string[]>;
+  errors: string[];
+}
+
+export interface GenerationDbStatus {
+  db: FourDbLogicalName;
+  exists: boolean;
+  state?: ImportRunState;
+  sourceFingerprintSha256?: string;
+  committedBatchesByTable: Record<string, { lastConfirmedBatch: number; confirmedRows: number; batchCount: number }>;
+  error?: string;
+}
+
+export interface GenerationStatusResponse {
+  ok: boolean;
+  runId: string;
+  databases: GenerationDbStatus[];
 }
 
 export interface Fts5RebuildResponse {
@@ -559,6 +824,7 @@ export function classifyBatchError(error: unknown, httpStatus?: number): BatchEr
     "invalid auth token",
     "schema",
     "credenciais",
+    "divergente",
   ];
   if (permanentPatterns.some((pattern) => msg.includes(pattern))) return "permanent";
 
@@ -603,8 +869,8 @@ export async function computeCombinedFingerprint(
 
 /**
  * Pure schema comparison helper shared between server routes and tests.
- * Ignores SQLite internal tables/indexes and FTS5 shadow tables, plus control
- * tables (_turso_migrations / turso_sync_state) that are intentionally preserved.
+ * Ignores SQLite internal tables/indexes, FTS5 shadow tables, preserved control
+ * tables (_turso_migrations / turso_sync_state), and internal generation staging/backup tables.
  */
 export function compareSchemaObjects(
   db: FourDbLogicalName,
@@ -615,6 +881,7 @@ export function compareSchemaObjects(
   const preservedSet = new Set(slot.preservedControlTables);
   const isIgnoredObject = (obj: SchemaObjectEntry): boolean => {
     if (obj.name.startsWith("sqlite_")) return true;
+    if (isInternalImportObject(obj.name) || isInternalImportObject(obj.table)) return true;
     if (preservedSet.has(obj.name) || preservedSet.has(obj.table)) return true;
     if (db === "hikari-catalog-principal" && obj.type === "table" && obj.name.startsWith("catalog_anime_fts_")) {
       return true;
@@ -684,29 +951,43 @@ export function compareSchemaObjects(
 
 /**
  * Deterministic resumable checkpoint persisted in browser localStorage.
- * Stores ONLY hashes, progress indices, and table statuses — never credentials or URLs.
+ * Stores ONLY hashes, progress indices, and generation state — never credentials or URLs.
+ * The server-side _hikari_import_runs / _hikari_import_batches tables remain the source of truth.
  */
 export interface TursoUploadCheckpoint {
-  version: 1;
+  version: 2;
+  mode: "generation_staging";
   runId: string;
+  genSuffix: string;
   sourceFingerprintSha256: string;
   fileHashes: Record<FourDbLogicalName, string>;
   fileSizes: Record<FourDbLogicalName, number>;
   startedAt: string;
   updatedAt: string;
-  state: "running" | "paused_error" | "paused_ambiguous" | "completed" | "verified";
-  resetCompletedDbs: FourDbLogicalName[];
+  state:
+    | "staging"
+    | "staged_verified"
+    | "publishing"
+    | "published"
+    | "paused_error"
+    | "paused_ambiguous"
+    | "rolled_back"
+    | "verified";
+  preparedDbs: FourDbLogicalName[];
   completedTables: string[]; // "db:table"
   lastConfirmedBatchByTable: Record<string, number>;
   confirmedRowsByTable: Record<string, number>;
+  stagingVerified: boolean;
+  publishedDbs: FourDbLogicalName[];
   fts5Rebuilt: boolean;
   verified: boolean;
   pendingBatch?: {
     db: FourDbLogicalName;
     table: string;
     batchIndex: number;
+    payloadSha256?: string;
   } | null;
   lastError?: string | null;
 }
 
-export const TURSO_UPLOAD_CHECKPOINT_STORAGE_KEY = "hikari:admin:turso-four-db-upload-checkpoint:v1";
+export const TURSO_UPLOAD_CHECKPOINT_STORAGE_KEY = "hikari:admin:turso-four-db-upload-checkpoint:v2";

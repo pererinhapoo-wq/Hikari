@@ -12,6 +12,8 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
+  Undo2,
   Upload,
   XCircle,
 } from "lucide-react";
@@ -29,11 +31,14 @@ import {
   type SchemaCheckResponse,
   type TursoUploadCheckpoint,
   type VerifyResponse,
+  type VerifyStagingResponse,
 } from "@/lib/turso-four-db-upload";
 import {
   clearUploadCheckpoint,
   loadUploadCheckpoint,
+  requestTursoCleanup,
   requestTursoPreflight,
+  requestTursoRollback,
   requestTursoSchemaCheck,
   runFourDbUploadWorkflow,
   type BatchReaderAdapter,
@@ -104,7 +109,9 @@ function AdminTursoImportPage() {
   const [confirmText, setConfirmText] = useState("");
 
   const [isUploading, setIsUploading] = useState(false);
+  const [maintenanceBusy, setMaintenanceBusy] = useState(false);
   const [progress, setProgress] = useState<UploadPhaseProgress | null>(null);
+  const [stagingVerifyResult, setStagingVerifyResult] = useState<VerifyStagingResponse | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyResponse | null>(null);
   const [eventLog, setEventLog] = useState<string[]>([]);
 
@@ -123,7 +130,7 @@ function AdminTursoImportPage() {
 
   const appendLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString("pt-BR");
-    setEventLog((prev) => [`[${stamp}] ${line}`, ...prev].slice(0, 80));
+    setEventLog((prev) => [`[${stamp}] ${line}`, ...prev].slice(0, 100));
   }, []);
 
   const ensureWorker = useCallback((): Worker => {
@@ -221,7 +228,7 @@ function AdminTursoImportPage() {
   const matchingCheckpoint = useMemo(() => {
     if (!savedCheckpoint || !compositeFingerprint) return null;
     if (savedCheckpoint.sourceFingerprintSha256 !== compositeFingerprint) return null;
-    if (savedCheckpoint.state === "verified") return null;
+    if (savedCheckpoint.state === "verified" || savedCheckpoint.state === "rolled_back") return null;
     return savedCheckpoint;
   }, [savedCheckpoint, compositeFingerprint]);
 
@@ -245,6 +252,7 @@ function AdminTursoImportPage() {
     async (db: FourDbLogicalName, file: File | null) => {
       if (!file || isUploading) return;
       setSchemaCheck(null);
+      setStagingVerifyResult(null);
       setVerifyResult(null);
 
       setSlots((prev) => ({
@@ -330,7 +338,7 @@ function AdminTursoImportPage() {
       const result = await requestTursoSchemaCheck(snapshots, getBearerToken);
       setSchemaCheck(result);
       if (result.ok) {
-        appendLog("Todos os 4 schemas são compatíveis. Pronto para envio controlado.");
+        appendLog("Todos os 4 schemas são compatíveis. Pronto para envio em staging.");
       } else {
         appendLog(`Incompatibilidade de schema detectada: ${result.blockers.join(" | ")}`);
       }
@@ -352,6 +360,7 @@ function AdminTursoImportPage() {
       const controller = new AbortController();
       abortControllerRef.current = controller;
       setIsUploading(true);
+      setStagingVerifyResult(null);
       setVerifyResult(null);
 
       const reader: BatchReaderAdapter = {
@@ -402,6 +411,9 @@ function AdminTursoImportPage() {
           },
         });
 
+        if (result.stagingVerifyResponse) {
+          setStagingVerifyResult(result.stagingVerifyResponse);
+        }
         if (result.verifyResponse) {
           setVerifyResult(result.verifyResponse);
         }
@@ -417,11 +429,57 @@ function AdminTursoImportPage() {
     abortControllerRef.current?.abort();
   }, []);
 
-  const handleDiscardCheckpoint = useCallback(() => {
+  const handleManualRollback = useCallback(async () => {
+    if (!savedCheckpoint || maintenanceBusy || isUploading) return;
+    setMaintenanceBusy(true);
+    appendLog(`Executando rollback manual da geração ${savedCheckpoint.runId}...`);
+    try {
+      const res = await requestTursoRollback(
+        savedCheckpoint.runId,
+        "Rollback manual acionado pelo Admin.",
+        getBearerToken,
+      );
+      if (res.ok) {
+        appendLog("Rollback concluído: os quatro bancos foram restaurados a partir dos backups.");
+      } else {
+        appendLog(`Rollback com pendências: ${res.blockers.join(" | ")}`);
+      }
+    } finally {
+      setMaintenanceBusy(false);
+    }
+  }, [savedCheckpoint, maintenanceBusy, isUploading, appendLog]);
+
+  const handleCleanupBackups = useCallback(async () => {
+    if (!savedCheckpoint || maintenanceBusy || isUploading) return;
+    setMaintenanceBusy(true);
+    appendLog(`Removendo tabelas temporárias e backups da geração ${savedCheckpoint.runId}...`);
+    try {
+      const res = await requestTursoCleanup(savedCheckpoint.runId, true, getBearerToken);
+      if (res.ok) {
+        clearUploadCheckpoint();
+        setSavedCheckpoint(null);
+        appendLog("Tabelas temporárias e backups da geração removidos com sucesso.");
+      } else {
+        appendLog(`Limpeza com pendências: ${res.errors.join(" | ")}`);
+      }
+    } finally {
+      setMaintenanceBusy(false);
+    }
+  }, [savedCheckpoint, maintenanceBusy, isUploading, appendLog]);
+
+  const handleDiscardCheckpoint = useCallback(async () => {
+    if (savedCheckpoint && !isUploading && !maintenanceBusy) {
+      setMaintenanceBusy(true);
+      try {
+        await requestTursoCleanup(savedCheckpoint.runId, false, getBearerToken);
+      } finally {
+        setMaintenanceBusy(false);
+      }
+    }
     clearUploadCheckpoint();
     setSavedCheckpoint(null);
-    appendLog("Checkpoint local descartado.");
-  }, [appendLog]);
+    appendLog("Checkpoint local descartado e staging temporário limpo.");
+  }, [savedCheckpoint, isUploading, maintenanceBusy, appendLog]);
 
   const canStartFresh =
     Boolean(preflight?.ok) &&
@@ -494,15 +552,17 @@ function AdminTursoImportPage() {
             <div className="space-y-2">
               <div className="inline-flex items-center gap-2 text-xs font-medium text-[#c084fc]">
                 <Database className="size-4" />
-                Importação Direta SQLite → Turso (4 Bancos Existentes)
+                Staging por Geração → Publicação Atômica por Banco (4 Bancos Existentes)
               </div>
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight">
-                Envio dos Quatro Bancos Turso
+                Envio Seguro dos Quatro Bancos Turso
               </h1>
               <p className="text-sm text-white/65 max-w-2xl leading-relaxed">
-                Validação local em Web Worker (<code className="text-white/85">sql.js</code>) e envio
-                por lotes controlados, parametrizados e retomáveis diretamente para os quatro bancos
-                já configurados no servidor. Nenhum token é exposto no navegador e nenhum banco novo é criado.
+                Os quatro arquivos SQLite são validados localmente (<code className="text-white/85">sql.js</code>)
+                e enviados primeiro para tabelas isoladas de staging dentro dos próprios bancos existentes.
+                Nenhum dado em produção é apagado durante o envio. Somente após validar integridade cruzada
+                e criar backup pré-publicação cada banco é atualizado em transação única (<code className="text-white/85">public-read</code> por último),
+                com rollback automático em caso de falha.
               </p>
             </div>
 
@@ -772,7 +832,7 @@ function AdminTursoImportPage() {
                   <>
                     <XCircle className="size-4 text-rose-400" />
                     <span className="text-rose-300">
-                      Incompatibilidade detectada — nenhum dado foi apagado ou alterado.
+                      Incompatibilidade detectada — nenhum dado foi alterado.
                     </span>
                   </>
                 )}
@@ -813,16 +873,17 @@ function AdminTursoImportPage() {
         {/* Resume Banner */}
         {matchingCheckpoint && !isUploading && (
           <section className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-5 space-y-3">
-            <div className="flex items-start justify-between gap-4">
+            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
               <div className="space-y-1">
                 <h3 className="text-sm font-semibold text-amber-200 flex items-center gap-2">
                   <RotateCcw className="size-4" />
-                  Envio anterior detectado para estes mesmos quatro arquivos
+                  Geração anterior detectada ({matchingCheckpoint.genSuffix})
                 </h3>
                 <p className="text-xs text-amber-100/80 leading-relaxed">
-                  Estado: <strong>{matchingCheckpoint.state}</strong> • Tabelas concluídas:{" "}
-                  <strong>{matchingCheckpoint.completedTables.length}</strong> • Bancos limpos:{" "}
-                  <strong>{matchingCheckpoint.resetCompletedDbs.length}/4</strong>.
+                  Estado: <strong>{matchingCheckpoint.state}</strong> • Tabelas concluídas em staging:{" "}
+                  <strong>{matchingCheckpoint.completedTables.length}</strong> • Publicados:{" "}
+                  <strong>{matchingCheckpoint.publishedDbs.length}/4</strong>. Na retomada, o servidor
+                  reconcilia os recibos gravados no Turso antes de reenviar qualquer lote.
                   {matchingCheckpoint.lastError ? ` Último erro: ${matchingCheckpoint.lastError}` : ""}
                 </p>
               </div>
@@ -834,14 +895,15 @@ function AdminTursoImportPage() {
                   className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-50 transition"
                 >
                   <Play className="size-3.5" />
-                  Retomar envio
+                  Retomar geração
                 </button>
                 <button
                   type="button"
-                  onClick={handleDiscardCheckpoint}
-                  className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10 transition"
+                  onClick={() => void handleDiscardCheckpoint()}
+                  disabled={maintenanceBusy}
+                  className="rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50 transition"
                 >
-                  Descartar checkpoint
+                  Descartar e limpar staging
                 </button>
               </div>
             </div>
@@ -850,18 +912,21 @@ function AdminTursoImportPage() {
 
         {/* Step 4: Execute Upload */}
         <section className="rounded-2xl border border-white/10 bg-[#0e0c15] p-6 space-y-5">
-          <div className="space-y-1">
+          <div className="space-y-2">
             <h2 className="text-lg font-semibold flex items-center gap-2">
               <span className="inline-flex size-6 items-center justify-center rounded-lg bg-white/10 text-xs font-bold">
                 4
               </span>
-              Confirmar e enviar lotes para os quatro bancos Turso
+              Confirmar envio em staging e publicação por geração
             </h2>
             <p className="text-xs text-white/60 leading-relaxed">
-              Após validar os 4 arquivos e schemas, o conteúdo das tabelas será limpo em ordem segura
-              de chaves estrangeiras e recarregado em lotes parametrizados. Índices, triggers,
-              tabelas de controle (<code className="text-white/80">_turso_migrations</code>,{" "}
-              <code className="text-white/80">turso_sync_state</code>) e estrutura FTS5 são preservados.
+              O Turso não oferece transação distribuída (2PC) entre quatro bancos separados. Por isso,
+              a importação carrega primeiro todos os lotes em tabelas isoladas <code className="text-white/80">_hks_*</code>{" "}
+              (produção intacta), valida integridade cruzada entre catálogo, entidades, episódios,
+              <code className="text-white/80"> episode_sources</code> e leitura pública, cria backups{" "}
+              <code className="text-white/80">_hkb_*</code> e só então publica cada banco em transação única
+              (<code className="text-white/80">public-read</code> por último). Se qualquer banco falhar,
+              um rollback reverso automático restaura os bancos já publicados.
             </p>
           </div>
 
@@ -875,8 +940,9 @@ function AdminTursoImportPage() {
                 className="mt-0.5 rounded border-white/25 bg-black/40"
               />
               <span>
-                Confirmo que quero substituir o conteúdo dos quatro bancos Turso existentes
-                pelos arquivos validados acima.
+                Confirmo que quero validar em staging e publicar a nova geração nos quatro bancos
+                Turso existentes, preservando <code className="text-white/85">episode_sources</code>,
+                índices, triggers, FTS5 e tabelas de controle.
               </span>
             </label>
 
@@ -907,7 +973,7 @@ function AdminTursoImportPage() {
                   className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#7c3aed] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#6d28d9] disabled:opacity-45 disabled:cursor-not-allowed transition"
                 >
                   <Upload className="size-4" />
-                  Enviar os 4 arquivos para o Turso
+                  Iniciar staging e publicação
                 </button>
               )}
             </div>
@@ -922,7 +988,9 @@ function AdminTursoImportPage() {
                   {progress.phase === "verified" && (
                     <CheckCircle2 className="size-4 text-emerald-400" />
                   )}
-                  {(progress.phase === "error" || progress.phase === "paused") && (
+                  {(progress.phase === "error" ||
+                    progress.phase === "paused" ||
+                    progress.phase === "rolled-back") && (
                     <AlertTriangle className="size-4 text-amber-400" />
                   )}
                   {progress.message}
@@ -939,7 +1007,9 @@ function AdminTursoImportPage() {
                       ? "bg-emerald-500"
                       : progress.phase === "error"
                         ? "bg-rose-500"
-                        : "bg-[#a855f7]"
+                        : progress.phase === "rolled-back"
+                          ? "bg-amber-500"
+                          : "bg-[#a855f7]"
                   }`}
                   style={{ width: `${overallPercent}%` }}
                 />
@@ -950,17 +1020,27 @@ function AdminTursoImportPage() {
                   const stat = progress.rowsByDb[slot.db];
                   const pct =
                     stat.total > 0 ? Math.min(100, Math.round((stat.done / stat.total) * 100)) : 0;
+                  const published = progress.publishedDbs.includes(slot.db);
                   return (
                     <div
                       key={slot.db}
                       className="rounded-lg bg-black/30 border border-white/10 p-3 space-y-2"
                     >
-                      <div className="font-mono text-[11px] text-white/85 truncate">
-                        {slot.db}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-mono text-[11px] text-white/85 truncate">
+                          {slot.db}
+                        </div>
+                        {published && (
+                          <span className="text-[10px] font-medium text-emerald-400 shrink-0">
+                            PUBLICADO
+                          </span>
+                        )}
                       </div>
                       <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                         <div
-                          className="h-full bg-[#c084fc] transition-all duration-200"
+                          className={`h-full transition-all duration-200 ${
+                            published ? "bg-emerald-500" : "bg-[#c084fc]"
+                          }`}
                           style={{ width: `${pct}%` }}
                         />
                       </div>
@@ -976,7 +1056,20 @@ function AdminTursoImportPage() {
           )}
         </section>
 
-        {/* Step 5: Real Verification Result */}
+        {/* Cross-DB Staging Integrity Issues */}
+        {stagingVerifyResult && !stagingVerifyResult.ok && (
+          <section className="rounded-xl border border-rose-500/35 bg-rose-500/[0.08] p-5 space-y-2 text-xs text-rose-200">
+            <h3 className="text-sm font-semibold text-rose-300 flex items-center gap-2">
+              <XCircle className="size-4" />
+              Publicação bloqueada na validação cruzada de staging (produção intacta)
+            </h3>
+            {stagingVerifyResult.blockers.map((b, i) => (
+              <div key={i}>• {b}</div>
+            ))}
+          </section>
+        )}
+
+        {/* Step 5: Real Verification Result + Backup Controls */}
         {verifyResult && (
           <section
             className={`rounded-2xl border p-6 space-y-4 ${
@@ -985,22 +1078,47 @@ function AdminTursoImportPage() {
                 : "border-rose-500/35 bg-rose-500/[0.08]"
             }`}
           >
-            <div className="flex items-center gap-2.5">
-              {verifyResult.verified ? (
-                <CheckCircle2 className="size-6 text-emerald-400" />
-              ) : (
-                <XCircle className="size-6 text-rose-400" />
-              )}
-              <div>
-                <h3 className="text-base font-semibold">
-                  {verifyResult.verified
-                    ? "Verificação real concluída nos quatro bancos Turso"
-                    : "Verificação real encontrou divergências"}
-                </h3>
-                <p className="text-xs text-white/65">
-                  Conferido em {new Date(verifyResult.checkedAt).toLocaleString("pt-BR")}
-                </p>
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                {verifyResult.verified ? (
+                  <CheckCircle2 className="size-6 text-emerald-400" />
+                ) : (
+                  <XCircle className="size-6 text-rose-400" />
+                )}
+                <div>
+                  <h3 className="text-base font-semibold">
+                    {verifyResult.verified
+                      ? "Publicação concluída e verificada nos quatro bancos Turso"
+                      : "Verificação real encontrou divergências"}
+                  </h3>
+                  <p className="text-xs text-white/65">
+                    Conferido em {new Date(verifyResult.checkedAt).toLocaleString("pt-BR")}
+                  </p>
+                </div>
               </div>
+
+              {savedCheckpoint && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleManualRollback()}
+                    disabled={maintenanceBusy || isUploading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 transition"
+                  >
+                    <Undo2 className="size-3.5" />
+                    Reverter geração (Rollback)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCleanupBackups()}
+                    disabled={maintenanceBusy || isUploading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-2 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50 transition"
+                  >
+                    <Trash2 className="size-3.5" />
+                    Remover backups _hkb_
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">

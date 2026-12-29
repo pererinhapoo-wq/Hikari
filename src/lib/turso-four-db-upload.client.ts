@@ -5,18 +5,24 @@ import {
   FOUR_DB_TARGET_NAMES,
   TURSO_UPLOAD_CHECKPOINT_STORAGE_KEY,
   classifyBatchError,
+  computeBatchPayloadSha256,
   computeCombinedFingerprint,
+  deriveGenerationSuffix,
   type BatchUploadResponse,
+  type CleanupGenerationResponse,
   type EncodedSqlValue,
   type FourDbLogicalName,
-  type Fts5RebuildResponse,
+  type GenerationStatusResponse,
   type LocalDbSnapshot,
   type PreflightResponse,
+  type PrepareGenerationResponse,
+  type PublishGenerationResponse,
   type ReconcileBatchResponse,
-  type ResetResponse,
+  type RollbackGenerationResponse,
   type SchemaCheckResponse,
   type TursoUploadCheckpoint,
   type VerifyResponse,
+  type VerifyStagingResponse,
 } from "./turso-four-db-upload";
 
 const MAX_TRANSIENT_RETRIES = 3;
@@ -133,13 +139,94 @@ export async function requestTursoSchemaCheck(
   };
 }
 
+export async function requestTursoGenerationStatus(
+  runId: string,
+  getAuthToken?: () => string | null,
+): Promise<GenerationStatusResponse> {
+  const res = await fetchJsonWithTimeout<GenerationStatusResponse>(
+    "/api/admin/turso-import/status",
+    {
+      method: "POST",
+      body: JSON.stringify({ runId }),
+    },
+    30_000,
+    getAuthToken,
+  );
+  if (res.data) return res.data;
+  return {
+    ok: false,
+    runId,
+    databases: [],
+  };
+}
+
+export async function requestTursoRollback(
+  runId: string,
+  reason: string,
+  getAuthToken?: () => string | null,
+): Promise<RollbackGenerationResponse> {
+  const res = await fetchJsonWithTimeout<RollbackGenerationResponse>(
+    "/api/admin/turso-import/rollback",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+        runId,
+        reason,
+      }),
+    },
+    90_000,
+    getAuthToken,
+  );
+  if (res.data) return res.data;
+  return {
+    ok: false,
+    runId,
+    results: [],
+    blockers: [res.error ?? "Falha ao executar rollback da geração."],
+  };
+}
+
+export async function requestTursoCleanup(
+  runId: string,
+  includeBackups: boolean,
+  getAuthToken?: () => string | null,
+): Promise<CleanupGenerationResponse> {
+  const res = await fetchJsonWithTimeout<CleanupGenerationResponse>(
+    "/api/admin/turso-import/cleanup",
+    {
+      method: "POST",
+      body: JSON.stringify({ runId, includeBackups }),
+    },
+    60_000,
+    getAuthToken,
+  );
+  if (res.data) return res.data;
+  return {
+    ok: false,
+    runId,
+    droppedTablesByDb: {
+      "hikari-catalog-principal": [],
+      "hikari-entities": [],
+      "hikari-episodes": [],
+      "hikari-public-read": [],
+    },
+    errors: [res.error ?? "Falha ao limpar tabelas temporárias."],
+  };
+}
+
 export function loadUploadCheckpoint(): TursoUploadCheckpoint | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage.getItem(TURSO_UPLOAD_CHECKPOINT_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as TursoUploadCheckpoint;
-    if (parsed?.version !== 1 || !parsed.runId || !parsed.sourceFingerprintSha256) {
+    if (
+      parsed?.version !== 2 ||
+      parsed.mode !== "generation_staging" ||
+      !parsed.runId ||
+      !parsed.sourceFingerprintSha256
+    ) {
       return null;
     }
     return parsed;
@@ -157,7 +244,7 @@ export function saveUploadCheckpoint(checkpoint: TursoUploadCheckpoint): void {
       JSON.stringify(checkpoint),
     );
   } catch {
-    // Storage quota errors should not corrupt server writes.
+    // Storage quota errors must never corrupt server writes.
   }
 }
 
@@ -172,9 +259,9 @@ export function clearUploadCheckpoint(): void {
 
 function generateRunId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `turso-${crypto.randomUUID()}`;
+    return `turso_${crypto.randomUUID().replace(/-/g, "")}`;
   }
-  return `turso-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `turso_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -199,12 +286,16 @@ export interface BatchReaderAdapter {
 export interface UploadPhaseProgress {
   phase:
     | "schema-check"
-    | "reset"
-    | "uploading"
+    | "preparing-staging"
+    | "reconciling-remote"
+    | "staging-upload"
     | "reconciling"
-    | "fts5-rebuild"
+    | "verifying-staging"
+    | "publishing"
     | "verifying"
+    | "cleaning-staging"
     | "verified"
+    | "rolled-back"
     | "paused"
     | "error";
   activeDb: FourDbLogicalName | null;
@@ -213,8 +304,9 @@ export interface UploadPhaseProgress {
   totalRowsAllDbs: number;
   uploadedRowsAllDbs: number;
   rowsByDb: Record<FourDbLogicalName, { done: number; total: number }>;
-  resetCompletedDbs: FourDbLogicalName[];
+  preparedDbs: FourDbLogicalName[];
   completedTables: string[];
+  publishedDbs: FourDbLogicalName[];
   message: string;
   logEntry?: string;
 }
@@ -233,8 +325,9 @@ export interface RunFourDbUploadResult {
   ok: boolean;
   verified: boolean;
   checkpoint: TursoUploadCheckpoint;
+  stagingVerifyResponse?: VerifyStagingResponse;
+  publishResponse?: PublishGenerationResponse;
   verifyResponse?: VerifyResponse;
-  fts5Response?: Fts5RebuildResponse;
   error?: string;
 }
 
@@ -273,6 +366,17 @@ function applyConfirmedCountsToProgress(
   return grandTotal;
 }
 
+/**
+ * Safe, resumable, generation-staged upload workflow:
+ *   1. Read-only schema check across all 4 DBs
+ *   2. Prepare isolated _hks_<gen>_* staging tables (zero live row mutation)
+ *   3. On resume, reconcile progress against durable server-side batch receipts
+ *   4. Upload controlled parameterized batches with payload SHA-256 into staging
+ *   5. Verify ALL 4 staging DBs + intra/cross-DB FKs + live episode_sources safety
+ *   6. Snapshot live DBs to _hkb_<gen>_* and atomically publish per DB (public-read LAST)
+ *   7. Verify real live row counts, schema, indexes, 6 triggers, and FTS5 integrity
+ *   8. Clean up temporary staging tables (keeping pre-publish backups until Admin clears them)
+ */
 export async function runFourDbUploadWorkflow(
   options: RunFourDbUploadOptions,
 ): Promise<RunFourDbUploadResult> {
@@ -296,34 +400,45 @@ export async function runFourDbUploadWorkflow(
 
   const canResume = Boolean(
     options.resumeCheckpoint &&
+      options.resumeCheckpoint.version === 2 &&
       options.resumeCheckpoint.sourceFingerprintSha256 === compositeFingerprint &&
-      options.resumeCheckpoint.state !== "verified",
+      options.resumeCheckpoint.state !== "verified" &&
+      options.resumeCheckpoint.state !== "rolled_back",
   );
+
+  const runId = canResume ? options.resumeCheckpoint!.runId : generateRunId();
+  const genSuffix = await deriveGenerationSuffix(runId);
 
   const checkpoint: TursoUploadCheckpoint = canResume
     ? {
         ...options.resumeCheckpoint!,
-        resetCompletedDbs: [...options.resumeCheckpoint!.resetCompletedDbs],
+        genSuffix,
+        preparedDbs: [...options.resumeCheckpoint!.preparedDbs],
         completedTables: [...options.resumeCheckpoint!.completedTables],
+        publishedDbs: [...options.resumeCheckpoint!.publishedDbs],
         lastConfirmedBatchByTable: { ...options.resumeCheckpoint!.lastConfirmedBatchByTable },
         confirmedRowsByTable: { ...options.resumeCheckpoint!.confirmedRowsByTable },
-        state: "running",
+        state: "staging",
         lastError: null,
         updatedAt: new Date().toISOString(),
       }
     : {
-        version: 1,
-        runId: generateRunId(),
+        version: 2,
+        mode: "generation_staging",
+        runId,
+        genSuffix,
         sourceFingerprintSha256: compositeFingerprint,
         fileHashes,
         fileSizes,
         startedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        state: "running",
-        resetCompletedDbs: [],
+        state: "staging",
+        preparedDbs: [],
         completedTables: [],
         lastConfirmedBatchByTable: {},
         confirmedRowsByTable: {},
+        stagingVerified: false,
+        publishedDbs: [],
         fts5Rebuilt: false,
         verified: false,
         pendingBatch: null,
@@ -357,24 +472,32 @@ export async function runFourDbUploadWorkflow(
         "hikari-episodes": { ...rowsByDb["hikari-episodes"] },
         "hikari-public-read": { ...rowsByDb["hikari-public-read"] },
       },
-      resetCompletedDbs: [...checkpoint.resetCompletedDbs],
+      preparedDbs: [...checkpoint.preparedDbs],
       completedTables: [...checkpoint.completedTables],
+      publishedDbs: [...checkpoint.publishedDbs],
       message,
       logEntry,
     });
   };
 
+  const expectedCounts = {
+    "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+    "hikari-entities": snapshots["hikari-entities"].rowCounts,
+    "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+    "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+  };
+
   persistCheckpoint();
 
   try {
-    // 1. Always re-validate compatibility of all 4 schemas before any destructive step
+    // 1. Validate schema parity across all 4 DBs (read-only)
     emitProgress(
       "schema-check",
       null,
       null,
       0,
-      "Validando compatibilidade dos quatro schemas no Turso...",
-      "Verificando schemas remotos dos 4 bancos antes de alterar qualquer dado.",
+      "Validando compatibilidade dos quatro schemas no Turso (somente leitura)...",
+      "Conferindo schemas dos 4 bancos remotos antes de preparar staging.",
     );
     const schemaCheck = await requestTursoSchemaCheck(snapshots, getAuthToken);
     if (!schemaCheck.ok) {
@@ -385,241 +508,173 @@ export async function runFourDbUploadWorkflow(
       return { ok: false, verified: false, checkpoint, error: checkpoint.lastError };
     }
 
-    // 2. Idempotent reset phase (only runs once per DB per checkpoint)
-    const resetSet = new Set<FourDbLogicalName>(checkpoint.resetCompletedDbs);
-    for (const slot of FOUR_DB_SLOTS) {
-      if (resetSet.has(slot.db)) continue;
-
-      emitProgress(
-        "reset",
-        slot.db,
-        null,
-        0,
-        `Limpando tabelas de ${slot.db} em ordem segura de chaves estrangeiras...`,
-        `Reset seguro iniciado em ${slot.db}.`,
-      );
-
-      const resetRes = await fetchJsonWithTimeout<ResetResponse>(
-        "/api/admin/turso-import/reset",
-        {
-          method: "POST",
-          signal,
-          body: JSON.stringify({
-            confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
-            runId: checkpoint.runId,
-            sourceFingerprintSha256: compositeFingerprint,
-            db: slot.db,
-            snapshot: snapshots[slot.db],
-          }),
-        },
-        60_000,
-        getAuthToken,
-      );
-
-      if (!resetRes.ok || !resetRes.data?.ok) {
-        const msg = resetRes.data?.error ?? resetRes.error ?? `Falha ao limpar ${slot.db}.`;
-        checkpoint.state = "paused_error";
-        checkpoint.lastError = msg;
-        persistCheckpoint();
-        emitProgress("error", slot.db, null, 0, msg, `Erro no reset de ${slot.db}: ${msg}`);
-        return { ok: false, verified: false, checkpoint, error: msg };
-      }
-
-      resetSet.add(slot.db);
-      checkpoint.resetCompletedDbs = [...resetSet];
+    // 2. Prepare isolated generation staging tables (zero live rows modified)
+    emitProgress(
+      "preparing-staging",
+      null,
+      null,
+      0,
+      `Preparando tabelas isoladas de staging (geração ${genSuffix}) nos quatro bancos...`,
+      `Preparando geração ${runId} (${genSuffix}) sem tocar nos dados em produção.`,
+    );
+    const prepRes = await fetchJsonWithTimeout<PrepareGenerationResponse>(
+      "/api/admin/turso-import/prepare",
+      {
+        method: "POST",
+        signal,
+        body: JSON.stringify({
+          confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+          runId: checkpoint.runId,
+          sourceFingerprintSha256: compositeFingerprint,
+          snapshots,
+        }),
+      },
+      60_000,
+      getAuthToken,
+    );
+    if (!prepRes.ok || !prepRes.data?.ok) {
+      const msg =
+        prepRes.data?.blockers?.join(" | ") ??
+        prepRes.error ??
+        "Falha ao preparar staging nos quatro bancos Turso.";
+      checkpoint.state = "paused_error";
+      checkpoint.lastError = msg;
       persistCheckpoint();
+      emitProgress("error", null, null, 0, msg, `Erro no preparo de staging: ${msg}`);
+      return { ok: false, verified: false, checkpoint, error: msg };
+    }
+    checkpoint.preparedDbs = [...FOUR_DB_TARGET_NAMES];
+    persistCheckpoint();
+
+    // 3. Reconcile checkpoint with authoritative server-side batch receipts on resume
+    const completedTablesSet = new Set<string>(checkpoint.completedTables);
+    if (canResume) {
       emitProgress(
-        "reset",
-        slot.db,
+        "reconciling-remote",
+        null,
         null,
         0,
-        `Tabelas limpas em ${slot.db} (${resetRes.data.triggersPreserved} trigger(s) preservados).`,
-        `Reset concluído em ${slot.db}.`,
+        "Reconciliando progresso real no Turso antes de retomar lotes...",
+        `Consultando recibos remotos da geração ${runId} no Turso.`,
       );
+      const remoteStatus = await requestTursoGenerationStatus(checkpoint.runId, getAuthToken);
+      if (remoteStatus.ok) {
+        const remotePublished: FourDbLogicalName[] = [];
+        for (const dbStatus of remoteStatus.databases) {
+          if (!dbStatus.exists) {
+            // Reset local assumptions if DB has no record of this run
+            for (const table of FOUR_DB_SLOT_BY_NAME[dbStatus.db].insertOrder) {
+              const key = `${dbStatus.db}:${table}`;
+              completedTablesSet.delete(key);
+              delete checkpoint.lastConfirmedBatchByTable[key];
+              delete checkpoint.confirmedRowsByTable[key];
+            }
+            continue;
+          }
+          if (dbStatus.state === "published") {
+            remotePublished.push(dbStatus.db);
+          }
+          for (const table of FOUR_DB_SLOT_BY_NAME[dbStatus.db].insertOrder) {
+            const key = `${dbStatus.db}:${table}`;
+            const remoteTable = dbStatus.committedBatchesByTable[table];
+            const expectedRows = snapshots[dbStatus.db].rowCounts[table] ?? 0;
+            if (remoteTable) {
+              checkpoint.lastConfirmedBatchByTable[key] = remoteTable.lastConfirmedBatch;
+              checkpoint.confirmedRowsByTable[key] = remoteTable.confirmedRows;
+              if (remoteTable.confirmedRows >= expectedRows && expectedRows > 0) {
+                completedTablesSet.add(key);
+              } else {
+                completedTablesSet.delete(key);
+              }
+            } else if (expectedRows > 0) {
+              // Server has no committed batches for this table — do NOT trust stale localStorage
+              completedTablesSet.delete(key);
+              delete checkpoint.lastConfirmedBatchByTable[key];
+              delete checkpoint.confirmedRowsByTable[key];
+            }
+          }
+        }
+        checkpoint.completedTables = [...completedTablesSet];
+        checkpoint.publishedDbs = remotePublished;
+        persistCheckpoint();
+      }
     }
 
-    // 3. Controlled batch upload per database and table in strict FK-safe insert order
-    const completedTablesSet = new Set<string>(checkpoint.completedTables);
+    const allAlreadyPublished = FOUR_DB_TARGET_NAMES.every((db) =>
+      checkpoint.publishedDbs.includes(db),
+    );
 
-    for (const slot of FOUR_DB_SLOTS) {
-      for (const table of slot.insertOrder) {
-        const tableKey = `${slot.db}:${table}`;
-        if (completedTablesSet.has(tableKey)) continue;
+    // 4. Upload controlled batches into isolated staging tables
+    if (!allAlreadyPublished) {
+      for (const slot of FOUR_DB_SLOTS) {
+        if (checkpoint.publishedDbs.includes(slot.db)) continue;
 
-        const meta = await reader.prepareTable(slot.db, table);
-        if (meta.totalRows === 0) {
-          completedTablesSet.add(tableKey);
-          checkpoint.completedTables = [...completedTablesSet];
-          checkpoint.confirmedRowsByTable[tableKey] = 0;
-          persistCheckpoint();
-          emitProgress(
-            "uploading",
-            slot.db,
-            table,
-            0,
-            `${slot.db}.${table} sem registros para enviar.`,
-            `Tabela vazia confirmada: ${slot.db}.${table}.`,
-          );
-          continue;
-        }
+        for (const table of slot.insertOrder) {
+          const tableKey = `${slot.db}:${table}`;
+          if (completedTablesSet.has(tableKey)) continue;
 
-        const lastConfirmedBatch = checkpoint.lastConfirmedBatchByTable[tableKey] ?? -1;
-        let batchIndex = 0;
-        let done = false;
-
-        while (!done) {
-          if (signal?.aborted) {
-            throw new DOMException("Envio pausado pelo administrador.", "AbortError");
-          }
-
-          const batch = await reader.readNextBatch(slot.db, table, batchIndex);
-          done = batch.done;
-
-          if (batch.rows.length === 0) {
-            break;
-          }
-
-          // Skip batches already durably confirmed in the checkpoint
-          if (batchIndex <= lastConfirmedBatch) {
-            batchIndex += 1;
+          const meta = await reader.prepareTable(slot.db, table);
+          if (meta.totalRows === 0) {
+            completedTablesSet.add(tableKey);
+            checkpoint.completedTables = [...completedTablesSet];
+            checkpoint.confirmedRowsByTable[tableKey] = 0;
+            persistCheckpoint();
             continue;
           }
 
-          const isPendingReconcileTarget = Boolean(
-            checkpoint.pendingBatch &&
-              checkpoint.pendingBatch.db === slot.db &&
-              checkpoint.pendingBatch.table === table &&
-              checkpoint.pendingBatch.batchIndex === batchIndex,
-          );
+          const lastConfirmedBatch = checkpoint.lastConfirmedBatchByTable[tableKey] ?? -1;
+          let batchIndex = 0;
+          let done = false;
 
-          const batchPayload = {
-            runId: checkpoint.runId,
-            db: slot.db,
-            table,
-            batchIndex,
-            columns: batch.columns,
-            rows: batch.rows,
-          };
+          while (!done) {
+            if (signal?.aborted) {
+              throw new DOMException("Envio pausado pelo administrador.", "AbortError");
+            }
 
-          // Write-ahead reconciliation when resuming a batch whose outcome was uncertain
-          if (isPendingReconcileTarget) {
-            emitProgress(
-              "reconciling",
-              slot.db,
-              table,
-              batchIndex,
-              `Reconciliando lote pendente #${batchIndex + 1} em ${slot.db}.${table}...`,
-              `Reconciliando lote #${batchIndex + 1} (${slot.db}.${table}) antes de reenviar.`,
-            );
-            const rec = await fetchJsonWithTimeout<ReconcileBatchResponse>(
-              "/api/admin/turso-import/reconcile",
-              {
-                method: "POST",
-                signal,
-                body: JSON.stringify(batchPayload),
-              },
-              45_000,
-              getAuthToken,
-            );
-            const status = rec.data?.status ?? "unknown";
-            if (status === "committed") {
-              checkpoint.lastConfirmedBatchByTable[tableKey] = batchIndex;
-              checkpoint.confirmedRowsByTable[tableKey] = batch.processedRows;
-              checkpoint.pendingBatch = null;
-              persistCheckpoint();
-              emitProgress(
-                "uploading",
-                slot.db,
-                table,
-                batchIndex,
-                `Lote #${batchIndex + 1} já estava gravado em ${slot.db}.${table}; avançando sem duplicar.`,
-                `Lote #${batchIndex + 1} reconciliado como COMMITTED.`,
-              );
+            const batch = await reader.readNextBatch(slot.db, table, batchIndex);
+            done = batch.done;
+
+            if (batch.rows.length === 0) break;
+
+            if (batchIndex <= lastConfirmedBatch) {
               batchIndex += 1;
               continue;
             }
-            if (status === "unknown") {
-              const msg =
-                rec.data?.reason ??
-                rec.error ??
-                `Estado ambíguo no lote #${batchIndex + 1} de ${slot.db}.${table}. Verifique antes de retomar.`;
-              checkpoint.state = "paused_ambiguous";
-              checkpoint.lastError = msg;
-              persistCheckpoint();
-              emitProgress("paused", slot.db, table, batchIndex, msg, `Pausa segura (ambíguo): ${msg}`);
-              return { ok: false, verified: false, checkpoint, error: msg };
-            }
-            // status === "not_committed": safe to proceed with sending this batch
-          }
 
-          // Mark batch as in-flight before sending
-          checkpoint.pendingBatch = { db: slot.db, table, batchIndex };
-          persistCheckpoint();
-
-          let attempt = 0;
-          let batchCommitted = false;
-
-          while (!batchCommitted) {
-            emitProgress(
-              "uploading",
-              slot.db,
+            const payloadSha256 = await computeBatchPayloadSha256({
+              db: slot.db,
               table,
               batchIndex,
-              `Enviando ${slot.db}.${table} — lote #${batchIndex + 1} (${batch.processedRows}/${batch.totalRows} linhas)...`,
+              columns: batch.columns,
+              rows: batch.rows,
+            });
+
+            const batchPayload = {
+              runId: checkpoint.runId,
+              db: slot.db,
+              table,
+              batchIndex,
+              payloadSha256,
+              columns: batch.columns,
+              rows: batch.rows,
+            };
+
+            const isPendingReconcileTarget = Boolean(
+              checkpoint.pendingBatch &&
+                checkpoint.pendingBatch.db === slot.db &&
+                checkpoint.pendingBatch.table === table &&
+                checkpoint.pendingBatch.batchIndex === batchIndex,
             );
 
-            const uploadRes = await fetchJsonWithTimeout<BatchUploadResponse>(
-              "/api/admin/turso-import/batch",
-              {
-                method: "POST",
-                signal,
-                body: JSON.stringify(batchPayload),
-              },
-              60_000,
-              getAuthToken,
-            );
-
-            if (uploadRes.ok && uploadRes.data?.ok) {
-              checkpoint.lastConfirmedBatchByTable[tableKey] = batchIndex;
-              checkpoint.confirmedRowsByTable[tableKey] = batch.processedRows;
-              checkpoint.pendingBatch = null;
-              persistCheckpoint();
-              batchCommitted = true;
-              break;
-            }
-
-            const errorMsg =
-              uploadRes.data?.error ??
-              uploadRes.error ??
-              `Falha no lote #${batchIndex + 1} de ${slot.db}.${table}.`;
-            const classification =
-              uploadRes.data?.classification ?? classifyBatchError(errorMsg, uploadRes.status);
-
-            if (classification === "transient" && attempt < MAX_TRANSIENT_RETRIES) {
-              attempt += 1;
-              const waitMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
-              emitProgress(
-                "uploading",
-                slot.db,
-                table,
-                batchIndex,
-                `Erro temporário (${errorMsg}). Nova tentativa ${attempt}/${MAX_TRANSIENT_RETRIES} em ${Math.round(waitMs / 1000)}s...`,
-                `Retry ${attempt}/${MAX_TRANSIENT_RETRIES} em ${slot.db}.${table} lote #${batchIndex + 1}.`,
-              );
-              await sleep(waitMs);
-              continue;
-            }
-
-            if (classification === "ambiguous") {
+            if (isPendingReconcileTarget) {
               emitProgress(
                 "reconciling",
                 slot.db,
                 table,
                 batchIndex,
-                `Resultado incerto no lote #${batchIndex + 1} de ${slot.db}.${table}. Reconciliando no Turso...`,
-                `Falha ambígua (${errorMsg}); executando reconciliação somente leitura.`,
+                `Reconciliando lote pendente #${batchIndex + 1} no staging de ${slot.db}.${table}...`,
+                `Reconciliando lote #${batchIndex + 1} (${slot.db}.${table}) antes de reenviar.`,
               );
-
               const rec = await fetchJsonWithTimeout<ReconcileBatchResponse>(
                 "/api/admin/turso-import/reconcile",
                 {
@@ -630,118 +685,290 @@ export async function runFourDbUploadWorkflow(
                 45_000,
                 getAuthToken,
               );
+              const status = rec.data?.status ?? "unknown";
+              if (status === "committed") {
+                checkpoint.lastConfirmedBatchByTable[tableKey] = batchIndex;
+                checkpoint.confirmedRowsByTable[tableKey] = batch.processedRows;
+                checkpoint.pendingBatch = null;
+                persistCheckpoint();
+                batchIndex += 1;
+                continue;
+              }
+              if (status === "unknown") {
+                const msg =
+                  rec.data?.reason ??
+                  rec.error ??
+                  `Estado ambíguo no lote #${batchIndex + 1} de ${slot.db}.${table}.`;
+                checkpoint.state = "paused_ambiguous";
+                checkpoint.lastError = msg;
+                persistCheckpoint();
+                emitProgress("paused", slot.db, table, batchIndex, msg, `Pausa segura (ambíguo): ${msg}`);
+                return { ok: false, verified: false, checkpoint, error: msg };
+              }
+            }
 
-              const recStatus = rec.data?.status ?? "unknown";
-              if (recStatus === "committed") {
+            // Write-ahead marker BEFORE HTTP request; cleared only after real commit confirmation
+            checkpoint.pendingBatch = { db: slot.db, table, batchIndex, payloadSha256 };
+            persistCheckpoint();
+
+            let attempt = 0;
+            let batchCommitted = false;
+
+            while (!batchCommitted) {
+              emitProgress(
+                "staging-upload",
+                slot.db,
+                table,
+                batchIndex,
+                `Enviando para staging: ${slot.db}.${table} — lote #${batchIndex + 1} (${batch.processedRows}/${batch.totalRows} linhas)...`,
+              );
+
+              const uploadRes = await fetchJsonWithTimeout<BatchUploadResponse>(
+                "/api/admin/turso-import/batch",
+                {
+                  method: "POST",
+                  signal,
+                  body: JSON.stringify(batchPayload),
+                },
+                60_000,
+                getAuthToken,
+              );
+
+              if (uploadRes.ok && uploadRes.data?.ok) {
                 checkpoint.lastConfirmedBatchByTable[tableKey] = batchIndex;
                 checkpoint.confirmedRowsByTable[tableKey] = batch.processedRows;
                 checkpoint.pendingBatch = null;
                 persistCheckpoint();
                 batchCommitted = true;
-                emitProgress(
-                  "uploading",
-                  slot.db,
-                  table,
-                  batchIndex,
-                  `Lote #${batchIndex + 1} confirmado no Turso após reconciliação.`,
-                  `Lote #${batchIndex + 1} reconciliado como COMMITTED.`,
-                );
                 break;
               }
 
-              if (recStatus === "not_committed" && attempt < MAX_TRANSIENT_RETRIES) {
+              const errorMsg =
+                uploadRes.data?.error ??
+                uploadRes.error ??
+                `Falha no lote #${batchIndex + 1} de ${slot.db}.${table}.`;
+              const classification =
+                uploadRes.data?.classification ?? classifyBatchError(errorMsg, uploadRes.status);
+
+              if (classification === "transient" && attempt < MAX_TRANSIENT_RETRIES) {
                 attempt += 1;
-                await sleep(RETRY_BASE_DELAY_MS * attempt);
+                const waitMs = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+                emitProgress(
+                  "staging-upload",
+                  slot.db,
+                  table,
+                  batchIndex,
+                  `Erro temporário (${errorMsg}). Nova tentativa ${attempt}/${MAX_TRANSIENT_RETRIES}...`,
+                  `Retry ${attempt}/${MAX_TRANSIENT_RETRIES} em ${slot.db}.${table} lote #${batchIndex + 1}.`,
+                );
+                await sleep(waitMs);
                 continue;
               }
 
-              const ambiguousMsg =
-                rec.data?.reason ??
-                `Lote #${batchIndex + 1} em estado desconhecido (${errorMsg}). Retome após verificar o banco.`;
-              checkpoint.state = "paused_ambiguous";
-              checkpoint.lastError = ambiguousMsg;
+              if (classification === "ambiguous") {
+                emitProgress(
+                  "reconciling",
+                  slot.db,
+                  table,
+                  batchIndex,
+                  `Resultado incerto no lote #${batchIndex + 1} de ${slot.db}.${table}. Reconciliando no Turso...`,
+                  `Falha ambígua (${errorMsg}); reconciliando recibo + staging.`,
+                );
+
+                const rec = await fetchJsonWithTimeout<ReconcileBatchResponse>(
+                  "/api/admin/turso-import/reconcile",
+                  {
+                    method: "POST",
+                    signal,
+                    body: JSON.stringify(batchPayload),
+                  },
+                  45_000,
+                  getAuthToken,
+                );
+
+                const recStatus = rec.data?.status ?? "unknown";
+                if (recStatus === "committed") {
+                  checkpoint.lastConfirmedBatchByTable[tableKey] = batchIndex;
+                  checkpoint.confirmedRowsByTable[tableKey] = batch.processedRows;
+                  checkpoint.pendingBatch = null;
+                  persistCheckpoint();
+                  batchCommitted = true;
+                  emitProgress(
+                    "staging-upload",
+                    slot.db,
+                    table,
+                    batchIndex,
+                    `Lote #${batchIndex + 1} confirmado no staging após reconciliação.`,
+                    `Lote #${batchIndex + 1} reconciliado como COMMITTED.`,
+                  );
+                  break;
+                }
+
+                if (recStatus === "not_committed" && attempt < MAX_TRANSIENT_RETRIES) {
+                  attempt += 1;
+                  await sleep(RETRY_BASE_DELAY_MS * attempt);
+                  continue;
+                }
+
+                const ambiguousMsg =
+                  rec.data?.reason ??
+                  `Lote #${batchIndex + 1} em estado desconhecido (${errorMsg}). Dados em produção permanecem intactos.`;
+                checkpoint.state = "paused_ambiguous";
+                checkpoint.lastError = ambiguousMsg;
+                persistCheckpoint();
+                emitProgress("paused", slot.db, table, batchIndex, ambiguousMsg, ambiguousMsg);
+                return { ok: false, verified: false, checkpoint, error: ambiguousMsg };
+              }
+
+              // Permanent error: stop immediately (live DBs are still untouched!)
+              checkpoint.state = "paused_error";
+              checkpoint.lastError = errorMsg;
               persistCheckpoint();
-              emitProgress("paused", slot.db, table, batchIndex, ambiguousMsg, ambiguousMsg);
-              return { ok: false, verified: false, checkpoint, error: ambiguousMsg };
+              emitProgress(
+                "error",
+                slot.db,
+                table,
+                batchIndex,
+                `${errorMsg} (Dados em produção permanecem intactos.)`,
+                `Erro permanente no staging: ${errorMsg}`,
+              );
+              return { ok: false, verified: false, checkpoint, error: errorMsg };
             }
 
-            // Permanent error: pause immediately
-            checkpoint.state = "paused_error";
-            checkpoint.lastError = errorMsg;
-            persistCheckpoint();
-            emitProgress("error", slot.db, table, batchIndex, errorMsg, `Erro permanente: ${errorMsg}`);
-            return { ok: false, verified: false, checkpoint, error: errorMsg };
+            batchIndex += 1;
           }
 
-          batchIndex += 1;
+          completedTablesSet.add(tableKey);
+          checkpoint.completedTables = [...completedTablesSet];
+          checkpoint.confirmedRowsByTable[tableKey] = meta.totalRows;
+          persistCheckpoint();
+          emitProgress(
+            "staging-upload",
+            slot.db,
+            table,
+            batchIndex,
+            `Staging de ${slot.db}.${table} concluído (${meta.totalRows} linhas).`,
+            `Staging concluído: ${slot.db}.${table} (${meta.totalRows} linhas).`,
+          );
         }
-
-        completedTablesSet.add(tableKey);
-        checkpoint.completedTables = [...completedTablesSet];
-        checkpoint.confirmedRowsByTable[tableKey] = meta.totalRows;
-        persistCheckpoint();
-        emitProgress(
-          "uploading",
-          slot.db,
-          table,
-          batchIndex,
-          `Tabela ${slot.db}.${table} concluída (${meta.totalRows} linhas).`,
-          `Concluído: ${slot.db}.${table} (${meta.totalRows} linhas).`,
-        );
       }
     }
 
-    // 4. Rebuild FTS5 index and verify all 6 triggers in hikari-catalog-principal
-    let fts5Response: Fts5RebuildResponse | undefined;
-    if (!checkpoint.fts5Rebuilt) {
-      const expectedAnimeCount = snapshots["hikari-catalog-principal"].rowCounts.catalog_anime ?? 0;
+    // 5. Verify ALL 4 staged generations + intra/cross-DB FK integrity + live episode_sources protection
+    let stagingVerifyResponse: VerifyStagingResponse | undefined;
+    if (!allAlreadyPublished) {
       emitProgress(
-        "fts5-rebuild",
-        "hikari-catalog-principal",
-        "catalog_anime_fts",
+        "verifying-staging",
+        null,
+        null,
         0,
-        "Reconstruindo índice FTS5 e verificando os 6 triggers de busca...",
-        "Iniciando reconstrução FTS5 em hikari-catalog-principal.",
+        "Validando integridade cruzada entre os 4 bancos em staging (nenhum dado de produção alterado ainda)...",
+        "Executando validação cruzada catálogo ↔ entidades ↔ episódios ↔ leitura pública em staging.",
       );
-      const ftsRes = await fetchJsonWithTimeout<Fts5RebuildResponse>(
-        "/api/admin/turso-import/fts5-rebuild",
+      const vsRes = await fetchJsonWithTimeout<VerifyStagingResponse>(
+        "/api/admin/turso-import/verify-staging",
         {
           method: "POST",
           signal,
           body: JSON.stringify({
             runId: checkpoint.runId,
-            expectedAnimeCount,
+            sourceFingerprintSha256: compositeFingerprint,
+            expectedCounts,
           }),
         },
         90_000,
         getAuthToken,
       );
-      fts5Response = ftsRes.data ?? undefined;
-      if (!ftsRes.ok || !ftsRes.data?.ok) {
+      stagingVerifyResponse = vsRes.data ?? undefined;
+      if (!vsRes.ok || !vsRes.data?.ok) {
         const msg =
-          ftsRes.data?.error ??
-          ftsRes.error ??
-          "Falha ao reconstruir ou validar o índice FTS5.";
+          vsRes.data?.blockers?.join(" | ") ??
+          vsRes.error ??
+          "Validação cruzada de staging falhou; publicação bloqueada.";
         checkpoint.state = "paused_error";
         checkpoint.lastError = msg;
         persistCheckpoint();
-        emitProgress("error", "hikari-catalog-principal", "catalog_anime_fts", 0, msg, msg);
-        return { ok: false, verified: false, checkpoint, fts5Response, error: msg };
+        emitProgress(
+          "error",
+          null,
+          null,
+          0,
+          `${msg} (Produção não foi alterada.)`,
+          `Publicação bloqueada: ${msg}`,
+        );
+        return { ok: false, verified: false, checkpoint, stagingVerifyResponse, error: msg };
       }
-      checkpoint.fts5Rebuilt = true;
+      checkpoint.stagingVerified = true;
+      checkpoint.state = "staged_verified";
       persistCheckpoint();
     }
 
-    // 5. Real remote verification across all four Turso databases
+    // 6. Backup live DBs & publish atomically per DB (hikari-public-read LAST)
+    emitProgress(
+      "publishing",
+      null,
+      null,
+      0,
+      "Criando backups pré-publicação e ativando nova geração por banco (public-read por último)...",
+      "Iniciando publicação por geração com backup automático e rollback em caso de falha.",
+    );
+    const pubRes = await fetchJsonWithTimeout<PublishGenerationResponse>(
+      "/api/admin/turso-import/publish",
+      {
+        method: "POST",
+        signal,
+        body: JSON.stringify({
+          confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+          runId: checkpoint.runId,
+          sourceFingerprintSha256: compositeFingerprint,
+          expectedCounts,
+        }),
+      },
+      120_000,
+      getAuthToken,
+    );
+    const publishResponse = pubRes.data ?? undefined;
+    if (!pubRes.ok || !publishResponse?.published) {
+      const msg =
+        publishResponse?.blockers?.join(" | ") ??
+        pubRes.error ??
+        "Falha ao publicar a nova geração.";
+      checkpoint.publishedDbs = publishResponse?.publishedDbs ?? [];
+      checkpoint.state = publishResponse?.rolledBack ? "rolled_back" : "paused_error";
+      checkpoint.lastError = publishResponse?.warning ? `${msg} — ${publishResponse.warning}` : msg;
+      persistCheckpoint();
+      emitProgress(
+        publishResponse?.rolledBack ? "rolled-back" : "error",
+        null,
+        null,
+        0,
+        checkpoint.lastError,
+        `Publicação falhou: ${checkpoint.lastError}`,
+      );
+      return {
+        ok: false,
+        verified: false,
+        checkpoint,
+        stagingVerifyResponse,
+        publishResponse,
+        error: checkpoint.lastError,
+      };
+    }
+
+    checkpoint.publishedDbs = [...publishResponse.publishedDbs];
+    checkpoint.fts5Rebuilt = true;
+    checkpoint.state = "published";
+    persistCheckpoint();
+
+    // 7. Real remote verification across all four live Turso databases
     emitProgress(
       "verifying",
       null,
       null,
       0,
-      "Conferindo contagens reais, índices, triggers e FTS5 nos quatro bancos Turso...",
-      "Executando verificação real nos 4 bancos remotos.",
+      "Conferindo contagens reais, schema, índices, 6 triggers e FTS5 nos quatro bancos Turso...",
+      "Executando verificação real final nos 4 bancos em produção.",
     );
-
     const verifyRes = await fetchJsonWithTimeout<VerifyResponse>(
       "/api/admin/turso-import/verify",
       {
@@ -749,12 +976,7 @@ export async function runFourDbUploadWorkflow(
         signal,
         body: JSON.stringify({
           runId: checkpoint.runId,
-          expectedCounts: {
-            "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
-            "hikari-entities": snapshots["hikari-entities"].rowCounts,
-            "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
-            "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
-          },
+          expectedCounts,
           expectedFts5Count: snapshots["hikari-catalog-principal"].rowCounts.catalog_anime ?? 0,
           expectedSchemaObjects: {
             "hikari-catalog-principal": snapshots["hikari-catalog-principal"].schemaObjects,
@@ -782,11 +1004,23 @@ export async function runFourDbUploadWorkflow(
         ok: false,
         verified: false,
         checkpoint,
-        fts5Response,
+        stagingVerifyResponse,
+        publishResponse,
         verifyResponse: verifyData,
         error: msg,
       };
     }
+
+    // 8. Clean up temporary staging tables (keep pre-publish backups until Admin clears them)
+    emitProgress(
+      "cleaning-staging",
+      null,
+      null,
+      0,
+      "Removendo tabelas temporárias de staging (backups pré-publicação mantidos para rollback)...",
+      "Limpando tabelas _hks_ temporárias; snapshots _hkb_ preservados.",
+    );
+    await requestTursoCleanup(checkpoint.runId, false, getAuthToken);
 
     checkpoint.state = "verified";
     checkpoint.verified = true;
@@ -797,7 +1031,7 @@ export async function runFourDbUploadWorkflow(
       null,
       null,
       0,
-      "Envio concluído e verificado diretamente nos quatro bancos Turso!",
+      "Geração publicada e verificada diretamente nos quatro bancos Turso!",
       "Todos os 4 bancos Turso conferidos com sucesso (contagens, schema, triggers e FTS5).",
     );
 
@@ -805,7 +1039,8 @@ export async function runFourDbUploadWorkflow(
       ok: true,
       verified: true,
       checkpoint,
-      fts5Response,
+      stagingVerifyResponse,
+      publishResponse,
       verifyResponse: verifyData,
     };
   } catch (err) {
@@ -818,7 +1053,7 @@ export async function runFourDbUploadWorkflow(
         null,
         null,
         0,
-        "Envio pausado. Seus lotes confirmados foram salvos para retomada segura.",
+        "Envio pausado. Os dados em produção continuam intactos e os lotes em staging foram salvos.",
         "Envio pausado manualmente.",
       );
       return { ok: false, verified: false, checkpoint, error: checkpoint.lastError };

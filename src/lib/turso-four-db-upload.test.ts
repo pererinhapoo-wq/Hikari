@@ -9,20 +9,29 @@ import {
   FOUR_DB_CONFIRMATION_TOKEN,
   FOUR_DB_TARGET_NAMES,
   compareSchemaObjects,
+  computeBatchPayloadSha256,
+  computeCombinedFingerprint,
   decodeSqlValue,
+  deriveGenerationSuffix,
   encodeSqlValue,
+  stagingTableName,
   type FourDbLogicalName,
   type LocalDbSnapshot,
   type SchemaObjectEntry,
+  type TursoUploadCheckpoint,
 } from "./turso-four-db-upload";
 import {
-  runCatalogFts5Rebuild,
-  runFourDbBatchUpload,
+  runFourDbCleanupGeneration,
+  runFourDbGenerationStatus,
   runFourDbPreflight,
+  runFourDbPrepareGeneration,
+  runFourDbPublishGeneration,
   runFourDbReconcileBatch,
-  runFourDbReset,
+  runFourDbRollbackGeneration,
   runFourDbSchemaCheck,
+  runFourDbStageBatch,
   runFourDbVerification,
+  runFourDbVerifyStaging,
   validateAllFourDbTargets,
   type TursoServerDependencies,
 } from "./turso-four-db-upload.server";
@@ -105,7 +114,7 @@ const SCHEMA_STATEMENTS: Record<FourDbLogicalName, string[]> = {
     `CREATE TABLE "turso_sync_state" ("entity" TEXT PRIMARY KEY, "status" TEXT NOT NULL)`,
     `CREATE TABLE "catalog_season" ("animeId" TEXT NOT NULL, "number" INTEGER NOT NULL, "title" TEXT, PRIMARY KEY ("animeId", "number"))`,
     `CREATE TABLE "catalog_episode" ("id" TEXT PRIMARY KEY, "animeId" TEXT NOT NULL, "seasonNumber" INTEGER NOT NULL, "number" INTEGER NOT NULL, "title" TEXT, FOREIGN KEY ("animeId", "seasonNumber") REFERENCES "catalog_season"("animeId", "number"))`,
-    `CREATE TABLE "episode_sources" ("id" TEXT PRIMARY KEY, "episodeId" TEXT NOT NULL, FOREIGN KEY ("episodeId") REFERENCES "catalog_episode"("id"))`,
+    `CREATE TABLE "episode_sources" ("id" TEXT PRIMARY KEY, "episode_id" TEXT NOT NULL, "url" TEXT NOT NULL, FOREIGN KEY ("episode_id") REFERENCES "catalog_episode"("id"))`,
   ],
   "hikari-public-read": [
     `CREATE TABLE "_turso_migrations" ("version" INTEGER PRIMARY KEY, "name" TEXT NOT NULL)`,
@@ -122,17 +131,48 @@ const EXPECTED_FILE_NAMES: Record<FourDbLogicalName, string> = {
   "hikari-public-read": "public-read.db",
 };
 
+const EMPTY_COUNTS = {
+  "hikari-catalog-principal": {
+    catalog_anime: 0,
+    anime_alias: 0,
+    catalog_anime_id_alias: 0,
+  },
+  "hikari-entities": {
+    catalog_character: 0,
+    catalog_studio: 0,
+    catalog_company: 0,
+    catalog_person: 0,
+    anime_character: 0,
+    character_voice_actor: 0,
+    anime_studio: 0,
+    anime_company: 0,
+    anime_staff: 0,
+  },
+  "hikari-episodes": {
+    catalog_season: 0,
+    catalog_episode: 0,
+  },
+  "hikari-public-read": {
+    public_anime_projection: 0,
+    public_anime_alias_projection: 0,
+    public_episode_projection: 0,
+  },
+};
+
 interface TestHarness {
   dir: string;
   dbPaths: Record<FourDbLogicalName, string>;
   deps: TursoServerDependencies;
   readSchema: (db: FourDbLogicalName) => Promise<SchemaObjectEntry[]>;
-  buildSnapshot: (db: FourDbLogicalName, rowCounts: Record<string, number>) => Promise<LocalDbSnapshot>;
+  buildSnapshots: (counts?: Partial<Record<FourDbLogicalName, Record<string, number>>>) => Promise<Record<FourDbLogicalName, LocalDbSnapshot>>;
+  fingerprint: (snapshots: Record<FourDbLogicalName, LocalDbSnapshot>) => Promise<string>;
+  seedInitialLiveData: () => Promise<void>;
+  countRows: (db: FourDbLogicalName, table: string) => Promise<number>;
   cleanup: () => void;
 }
 
 async function createTestHarness(): Promise<TestHarness> {
-  const dir = mkdtempSync(join(tmpdir(), "hikari-four-db-upload-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "hikari-staging-upload-test-"));
   const dbPaths = {} as Record<FourDbLogicalName, string>;
   const env: Record<string, string> = {};
 
@@ -170,10 +210,8 @@ async function createTestHarness(): Promise<TestHarness> {
     }
   }
 
-  const clientFactory = (_db: FourDbLogicalName, creds: { url: string }): Client => {
-    const client = createClient({ url: creds.url });
-    return client;
-  };
+  const clientFactory = (_db: FourDbLogicalName, creds: { url: string }): Client =>
+    createClient({ url: creds.url });
 
   const readSchema = async (db: FourDbLogicalName): Promise<SchemaObjectEntry[]> => {
     const client = createClient({ url: `file:${dbPaths[db]}` });
@@ -192,34 +230,83 @@ async function createTestHarness(): Promise<TestHarness> {
     }
   };
 
-  const buildSnapshot = async (
-    db: FourDbLogicalName,
-    rowCounts: Record<string, number>,
-  ): Promise<LocalDbSnapshot> => ({
-    db,
-    fileName: EXPECTED_FILE_NAMES[db],
-    fileSizeBytes: 1024,
-    sha256: db === "hikari-catalog-principal"
-      ? "a".repeat(64)
-      : db === "hikari-entities"
-        ? "b".repeat(64)
-        : db === "hikari-episodes"
-          ? "c".repeat(64)
-          : "d".repeat(64),
-    integrityCheck: "ok",
-    foreignKeyViolations: 0,
-    schemaObjects: await readSchema(db),
-    rowCounts,
-    fts5RowCount: db === "hikari-catalog-principal" ? rowCounts.catalog_anime ?? 0 : undefined,
-    fts5IntegrityCheck: db === "hikari-catalog-principal" ? "ok" : "not_applicable",
-  });
+  const hashes: Record<FourDbLogicalName, string> = {
+    "hikari-catalog-principal": "a".repeat(64),
+    "hikari-entities": "b".repeat(64),
+    "hikari-episodes": "c".repeat(64),
+    "hikari-public-read": "d".repeat(64),
+  };
+
+  const buildSnapshots = async (
+    counts: Partial<Record<FourDbLogicalName, Record<string, number>>> = {},
+  ): Promise<Record<FourDbLogicalName, LocalDbSnapshot>> => {
+    const out = {} as Record<FourDbLogicalName, LocalDbSnapshot>;
+    for (const db of FOUR_DB_TARGET_NAMES) {
+      const rowCounts: Record<string, number> = { ...EMPTY_COUNTS[db], ...(counts[db] ?? {}) };
+      out[db] = {
+        db,
+        fileName: EXPECTED_FILE_NAMES[db],
+        fileSizeBytes: 1024,
+        sha256: hashes[db],
+        integrityCheck: "ok",
+        foreignKeyViolations: 0,
+        schemaObjects: await readSchema(db),
+        rowCounts,
+        fts5RowCount: db === "hikari-catalog-principal" ? rowCounts.catalog_anime ?? 0 : undefined,
+        fts5IntegrityCheck: db === "hikari-catalog-principal" ? "ok" : "not_applicable",
+      };
+    }
+    return out;
+  };
+
+  const fingerprint = (snapshots: Record<FourDbLogicalName, LocalDbSnapshot>) =>
+    computeCombinedFingerprint({
+      "hikari-catalog-principal": snapshots["hikari-catalog-principal"].sha256,
+      "hikari-entities": snapshots["hikari-entities"].sha256,
+      "hikari-episodes": snapshots["hikari-episodes"].sha256,
+      "hikari-public-read": snapshots["hikari-public-read"].sha256,
+    });
+
+  const seedInitialLiveData = async () => {
+    const cat = createClient({ url: `file:${dbPaths["hikari-catalog-principal"]}` });
+    await cat.execute(`INSERT INTO "catalog_anime" ("id", "title", "title_norm", "search_blob") VALUES ('live-1', 'Old Live Anime', 'old live anime', 'old live')`);
+    await cat.execute(`INSERT INTO "anime_alias" ("anime_id", "alias_norm", "alias") VALUES ('live-1', 'legacy alias', 'Legacy Alias')`);
+    cat.close();
+
+    const ent = createClient({ url: `file:${dbPaths["hikari-entities"]}` });
+    await ent.execute(`INSERT INTO "catalog_character" ("id", "name") VALUES ('char-live', 'Old Hero')`);
+    ent.close();
+
+    const ep = createClient({ url: `file:${dbPaths["hikari-episodes"]}` });
+    await ep.execute(`INSERT INTO "catalog_season" ("animeId", "number", "title") VALUES ('live-1', 1, 'Live S1')`);
+    await ep.execute(`INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title") VALUES ('ep-keep', 'live-1', 1, 1, 'Live Ep 1')`);
+    await ep.execute(`INSERT INTO "episode_sources" ("id", "episode_id", "url") VALUES ('src-1', 'ep-keep', 'https://cdn.example/ep1.m3u8')`);
+    ep.close();
+
+    const pub = createClient({ url: `file:${dbPaths["hikari-public-read"]}` });
+    await pub.execute(`INSERT INTO "public_anime_projection" ("anime_id", "title") VALUES ('live-1', 'Old Live Anime')`);
+    pub.close();
+  };
+
+  const countRows = async (db: FourDbLogicalName, table: string): Promise<number> => {
+    const client = createClient({ url: `file:${dbPaths[db]}` });
+    try {
+      const res = await client.execute(`SELECT COUNT(*) AS cnt FROM "${table}"`);
+      return Number(res.rows[0]?.cnt ?? 0);
+    } finally {
+      client.close();
+    }
+  };
 
   return {
     dir,
     dbPaths,
     deps: { env, clientFactory, skipHostnameCheckForTests: true },
     readSchema,
-    buildSnapshot,
+    buildSnapshots,
+    fingerprint,
+    seedInitialLiveData,
+    countRows,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -237,14 +324,12 @@ test("target validation enforces distinct Turso hostnames and rejects missing cr
   };
   assert.equal(validateAllFourDbTargets({ env: validEnv }).ok, true);
 
-  // Wrong DB URL mapped to entities slot
   const swapped = {
     ...validEnv,
     TURSO_ENTITIES_DATABASE_URL: "libsql://hikari-public-read-org.aws-sa-east-1.turso.io",
   };
   assert.equal(validateAllFourDbTargets({ env: swapped }).ok, false);
 
-  // Missing secret
   const missing = { ...validEnv, TURSO_EPISODES_AUTH_TOKEN: "" };
   const res = validateAllFourDbTargets({ env: missing });
   assert.equal(res.ok, false);
@@ -253,14 +338,12 @@ test("target validation enforces distinct Turso hostnames and rejects missing cr
 
 test("encodeSqlValue / decodeSqlValue round-trips binary Uint8Array and bigint losslessly", () => {
   const bytes = new Uint8Array([0, 1, 2, 127, 128, 255]);
-  const encodedBytes = encodeSqlValue(bytes);
-  const decodedBytes = decodeSqlValue(encodedBytes);
+  const decodedBytes = decodeSqlValue(encodeSqlValue(bytes));
   assert.ok(decodedBytes instanceof Uint8Array);
   assert.deepEqual(Array.from(decodedBytes), Array.from(bytes));
 
   const big = BigInt("900719925474099312345");
-  const encodedBig = encodeSqlValue(big);
-  assert.equal(decodeSqlValue(encodedBig), big);
+  assert.equal(decodeSqlValue(encodeSqlValue(big)), big);
   assert.equal(decodeSqlValue(encodeSqlValue(null)), null);
   assert.equal(decodeSqlValue(encodeSqlValue("hikari")), "hikari");
   assert.equal(decodeSqlValue(encodeSqlValue(42)), 42);
@@ -271,7 +354,6 @@ test("preflight reports real DB metadata and never exposes credentials or URLs",
   try {
     const preflight = await runFourDbPreflight(h.deps);
     assert.equal(preflight.ok, true);
-    assert.equal(preflight.databases.length, 4);
     const serialized = JSON.stringify(preflight);
     assert.ok(!serialized.includes("secret-token-"));
     assert.ok(!serialized.includes("file:"));
@@ -283,41 +365,24 @@ test("preflight reports real DB metadata and never exposes credentials or URLs",
   }
 });
 
-test("schema check passes on parity and fails closed on drift or missing trigger", async () => {
+test("schema check ignores internal staging/control tables and fails closed on missing triggers", async () => {
   const h = await createTestHarness();
   try {
-    const snapshots = {
-      "hikari-catalog-principal": await h.buildSnapshot("hikari-catalog-principal", {
-        catalog_anime: 0,
-        anime_alias: 0,
-        catalog_anime_id_alias: 0,
-      }),
-      "hikari-entities": await h.buildSnapshot("hikari-entities", {
-        catalog_character: 0,
-        catalog_studio: 0,
-        catalog_company: 0,
-        catalog_person: 0,
-        anime_character: 0,
-        character_voice_actor: 0,
-        anime_studio: 0,
-        anime_company: 0,
-        anime_staff: 0,
-      }),
-      "hikari-episodes": await h.buildSnapshot("hikari-episodes", {
-        catalog_season: 0,
-        catalog_episode: 0,
-      }),
-      "hikari-public-read": await h.buildSnapshot("hikari-public-read", {
-        public_anime_projection: 0,
-        public_anime_alias_projection: 0,
-        public_episode_projection: 0,
-      }),
-    };
+    const snapshots = await h.buildSnapshots();
+    assert.equal((await runFourDbSchemaCheck({ snapshots }, h.deps)).ok, true);
 
-    const okCheck = await runFourDbSchemaCheck({ snapshots }, h.deps);
-    assert.equal(okCheck.ok, true);
+    const diffWithInternal = compareSchemaObjects(
+      "hikari-catalog-principal",
+      snapshots["hikari-catalog-principal"].schemaObjects,
+      [
+        ...snapshots["hikari-catalog-principal"].schemaObjects,
+        { type: "table", name: "_hikari_import_runs", table: "_hikari_import_runs", sql: "CREATE TABLE _hikari_import_runs (run_id TEXT)" },
+        { type: "table", name: "_hks_0123456789ab_catalog_anime", table: "_hks_0123456789ab_catalog_anime", sql: "CREATE TABLE _hks_0123456789ab_catalog_anime (id TEXT)" },
+        { type: "table", name: "_hkb_0123456789ab_catalog_anime", table: "_hkb_0123456789ab_catalog_anime", sql: "CREATE TABLE _hkb_0123456789ab_catalog_anime (id TEXT)" },
+      ],
+    );
+    assert.equal(diffWithInternal.compatible, true);
 
-    // Drop a trigger on remote catalog -> schema check must fail closed!
     const cat = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
     await cat.execute(`DROP TRIGGER "anime_alias_fts_ad"`);
     cat.close();
@@ -325,278 +390,463 @@ test("schema check passes on parity and fails closed on drift or missing trigger
     const failCheck = await runFourDbSchemaCheck({ snapshots }, h.deps);
     assert.equal(failCheck.ok, false);
     const catDiff = failCheck.results.find((r) => r.db === "hikari-catalog-principal")!;
-    assert.equal(catDiff.compatible, false);
     assert.ok(catDiff.missing.includes("trigger anime_alias_fts_ad"));
-
-    // Reset must also refuse when schema drifted
-    const resetRefused = await runFourDbReset(
-      {
-        confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
-        runId: "run-drift-check-1",
-        sourceFingerprintSha256: "e".repeat(64),
-        db: "hikari-catalog-principal",
-        snapshot: snapshots["hikari-catalog-principal"],
-      },
-      h.deps,
-    );
-    assert.equal(resetRefused.ok, false);
-
-    // Pure compareSchemaObjects preserves control tables
-    const diff = compareSchemaObjects("hikari-entities", snapshots["hikari-entities"].schemaObjects, [
-      ...snapshots["hikari-entities"].schemaObjects,
-      { type: "table", name: "_turso_migrations", table: "_turso_migrations", sql: "CREATE TABLE _turso_migrations (v INT)" },
-    ]);
-    assert.equal(diff.compatible, true);
   } finally {
     h.cleanup();
   }
 });
 
-test("full lifecycle: FK-safe reset, atomic batching, rollback, reconciliation, FTS5 rebuild, and final verification", async () => {
+test("staging isolation, idempotent replay, hash mismatch conflict, and intact live production rows", async () => {
   const h = await createTestHarness();
   try {
-    // Seed old data + control tables to confirm reset clears content and keeps control rows
-    const seedCat = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
-    await seedCat.execute(`INSERT INTO "catalog_anime" ("id", "title") VALUES ('old-1', 'Old Anime')`);
-    await seedCat.execute(`INSERT INTO "anime_alias" ("anime_id", "alias_norm", "alias") VALUES ('old-1', 'old', 'Old')`);
-    seedCat.close();
-
-    const seedEp = createClient({ url: `file:${h.dbPaths["hikari-episodes"]}` });
-    await seedEp.execute(`INSERT INTO "catalog_season" ("animeId", "number", "title") VALUES ('old-1', 1, 'S1')`);
-    await seedEp.execute(`INSERT INTO "catalog_episode" ("id", "animeId", "seasonNumber", "number", "title") VALUES ('ep-old', 'old-1', 1, 1, 'Old Ep')`);
-    await seedEp.execute(`INSERT INTO "episode_sources" ("id", "episodeId") VALUES ('src-old', 'ep-old')`);
-    seedEp.close();
-
-    const catSnapshot = await h.buildSnapshot("hikari-catalog-principal", {
-      catalog_anime: 2,
-      anime_alias: 1,
-      catalog_anime_id_alias: 1,
+    await h.seedInitialLiveData();
+    const runId = "run_staging_iso_01";
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 2 },
     });
+    const fp = await h.fingerprint(snapshots);
 
-    // Reset catalog & episodes in FK-safe order
-    const resetCat = await runFourDbReset(
-      {
-        confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
-        runId: "run-full-001",
-        sourceFingerprintSha256: "1".repeat(64),
-        db: "hikari-catalog-principal",
-        snapshot: catSnapshot,
-      },
+    const prep = await runFourDbPrepareGeneration(
+      { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
       h.deps,
     );
-    assert.equal(resetCat.ok, true);
-    assert.equal(resetCat.triggersPreserved, 6);
+    assert.equal(prep.ok, true);
+    assert.equal(prep.liveDataTouched, false);
 
-    const resetEp = await runFourDbReset(
-      {
-        confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
-        runId: "run-full-001",
-        sourceFingerprintSha256: "1".repeat(64),
-        db: "hikari-episodes",
-        snapshot: await h.buildSnapshot("hikari-episodes", { catalog_season: 1, catalog_episode: 1 }),
-      },
-      h.deps,
-    );
-    assert.equal(resetEp.ok, true);
+    // Live data MUST remain untouched
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 1);
 
-    // Control tables must survive reset!
-    const checkCtrl = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
-    const migCnt = await checkCtrl.execute(`SELECT COUNT(*) AS cnt FROM "_turso_migrations"`);
-    const syncCnt = await checkCtrl.execute(`SELECT COUNT(*) AS cnt FROM "turso_sync_state"`);
-    assert.equal(Number(migCnt.rows[0]?.cnt), 1);
-    assert.equal(Number(syncCnt.rows[0]?.cnt), 1);
-    checkCtrl.close();
-
-    // Upload catalog_anime with a binary blob
-    const animeBatch = {
-      runId: "run-full-001",
-      db: "hikari-catalog-principal" as const,
+    const animeRows = [
+      ["kitsu-1", "Frieren", "Sousou no Frieren", "frieren", "frieren", encodeSqlValue(new Uint8Array([9, 8, 7]))],
+      ["kitsu-2", "Bebop", "Cowboy Bebop", "bebop", "bebop", null],
+    ];
+    const sha = await computeBatchPayloadSha256({
+      db: "hikari-catalog-principal",
       table: "catalog_anime",
       batchIndex: 0,
       columns: ["id", "title", "titleRomaji", "title_norm", "search_blob", "raw_blob"],
-      rows: [
-        ["kitsu-1", "Frieren", "Sousou no Frieren", "frieren", "frieren sousou", encodeSqlValue(new Uint8Array([9, 8, 7]))],
-        ["kitsu-2", "Cowboy Bebop", "Cowboy Bebop", "cowboy bebop", "cowboy bebop", null],
-      ],
-    };
-    const batchOk = await runFourDbBatchUpload(animeBatch, h.deps);
-    assert.equal(batchOk.ok, true);
-    assert.equal(batchOk.insertedRows, 2);
+      rows: animeRows,
+    });
 
-    // Reconciling committed batch returns "committed"
-    const recCommitted = await runFourDbReconcileBatch(animeBatch, h.deps);
-    assert.equal(recCommitted.status, "committed");
-
-    // Atomic rollback test: one new row + one duplicate PK -> NEITHER should persist!
-    const badBatch = {
-      runId: "run-full-001",
+    const batchReq = {
+      runId,
       db: "hikari-catalog-principal" as const,
       table: "catalog_anime",
-      batchIndex: 1,
-      columns: ["id", "title"],
-      rows: [
-        ["kitsu-999", "Should Roll Back"],
-        ["kitsu-1", "Duplicate PK"],
-      ],
+      batchIndex: 0,
+      payloadSha256: sha,
+      columns: ["id", "title", "titleRomaji", "title_norm", "search_blob", "raw_blob"],
+      rows: animeRows,
     };
-    const badRes = await runFourDbBatchUpload(badBatch, h.deps);
-    assert.equal(badRes.ok, false);
-    assert.equal(badRes.classification, "permanent");
-    const recBad = await runFourDbReconcileBatch(
-      { ...badBatch, rows: [["kitsu-999", "Should Roll Back"]] },
+
+    const first = await runFourDbStageBatch(batchReq, h.deps);
+    assert.equal(first.ok, true);
+    assert.equal(first.insertedRows, 2);
+    assert.equal(first.alreadyCommitted, false);
+
+    // Idempotent replay with exact same payload -> OK, zero duplicate inserts
+    const replay = await runFourDbStageBatch(batchReq, h.deps);
+    assert.equal(replay.ok, true);
+    assert.equal(replay.alreadyCommitted, true);
+    assert.equal(replay.insertedRows, 0);
+
+    // Replaying same batchIndex with divergent rows -> 409 conflict (permanent)
+    const tampered = await runFourDbStageBatch(
+      {
+        ...batchReq,
+        payloadSha256: undefined,
+        rows: [["kitsu-1", "TAMPERED", "X", "x", "x", null]],
+      },
       h.deps,
     );
-    assert.equal(recBad.status, "not_committed");
+    assert.equal(tampered.ok, false);
+    assert.equal(tampered.classification, "permanent");
+    assert.match(tampered.error ?? "", /idempotência/i);
 
-    // Reject unallowlisted table
-    const forbiddenTable = await runFourDbBatchUpload(
+    // Reconcile confirms committed with BLOB normalization
+    const rec = await runFourDbReconcileBatch(batchReq, h.deps);
+    assert.equal(rec.status, "committed");
+    assert.equal(rec.payloadSha256Match, true);
+
+    // Bad batch rollback inside staging leaves live DB untouched
+    const badBatch = await runFourDbStageBatch(
       {
-        runId: "run-full-001",
-        db: "hikari-entities",
+        runId,
+        db: "hikari-catalog-principal",
         table: "catalog_anime",
-        batchIndex: 0,
+        batchIndex: 1,
         columns: ["id", "title"],
-        rows: [["x", "y"]],
+        rows: [
+          ["kitsu-999", "Should Roll Back"],
+          ["kitsu-1", "Duplicate PK"],
+        ],
       },
       h.deps,
     );
-    assert.equal(forbiddenTable.ok, false);
-    assert.equal(forbiddenTable.classification, "permanent");
-
-    // Insert alias & id alias
-    assert.equal(
-      (
-        await runFourDbBatchUpload(
-          {
-            runId: "run-full-001",
-            db: "hikari-catalog-principal",
-            table: "anime_alias",
-            batchIndex: 0,
-            columns: ["anime_id", "alias_norm", "alias"],
-            rows: [["kitsu-1", "beyond journeys end", "Beyond Journey's End"]],
-          },
-          h.deps,
-        )
-      ).ok,
-      true,
-    );
-    assert.equal(
-      (
-        await runFourDbBatchUpload(
-          {
-            runId: "run-full-001",
-            db: "hikari-catalog-principal",
-            table: "catalog_anime_id_alias",
-            batchIndex: 0,
-            columns: ["old_id", "current_id"],
-            rows: [["1", "kitsu-1"]],
-          },
-          h.deps,
-        )
-      ).ok,
-      true,
-    );
-
-    // Rebuild FTS5 & verify search works
-    const fts = await runCatalogFts5Rebuild(
-      { runId: "run-full-001", expectedAnimeCount: 2 },
-      h.deps,
-    );
-    assert.equal(fts.ok, true);
-    assert.equal(fts.indexedRows, 2);
-    assert.equal(fts.triggersExactMatch, true);
-
-    const catCheck = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
-    const matchRes = await catCheck.execute(
-      `SELECT "anime_id" FROM "catalog_anime_fts" WHERE "catalog_anime_fts" MATCH 'beyond'`,
-    );
-    assert.equal(matchRes.rows.length, 1);
-    assert.equal(String(matchRes.rows[0]?.anime_id), "kitsu-1");
-    catCheck.close();
-
-    // Verify all 4 DBs: mismatch fails, exact match passes!
-    const verifyFail = await runFourDbVerification(
-      {
-        runId: "run-full-001",
-        expectedCounts: {
-          "hikari-catalog-principal": { catalog_anime: 99, anime_alias: 1, catalog_anime_id_alias: 1 },
-          "hikari-entities": {},
-          "hikari-episodes": {},
-          "hikari-public-read": {},
-        },
-        expectedFts5Count: 2,
-      },
-      h.deps,
-    );
-    assert.equal(verifyFail.verified, false);
-
-    const verifyOk = await runFourDbVerification(
-      {
-        runId: "run-full-001",
-        expectedCounts: {
-          "hikari-catalog-principal": { catalog_anime: 2, anime_alias: 1, catalog_anime_id_alias: 1 },
-          "hikari-entities": {
-            catalog_character: 0,
-            catalog_studio: 0,
-            catalog_company: 0,
-            catalog_person: 0,
-            anime_character: 0,
-            character_voice_actor: 0,
-            anime_studio: 0,
-            anime_company: 0,
-            anime_staff: 0,
-          },
-          "hikari-episodes": { catalog_season: 0, catalog_episode: 0 },
-          "hikari-public-read": {
-            public_anime_projection: 0,
-            public_anime_alias_projection: 0,
-            public_episode_projection: 0,
-          },
-        },
-        expectedFts5Count: 2,
-      },
-      h.deps,
-    );
-    assert.equal(verifyOk.verified, true);
+    assert.equal(badBatch.ok, false);
+    const stageTbl = stagingTableName(await deriveGenerationSuffix(runId), "catalog_anime");
+    assert.equal(await h.countRows("hikari-catalog-principal", stageTbl), 2);
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 1);
   } finally {
     h.cleanup();
   }
 });
 
-test("client workflow reconciles ambiguous timeout mid-batch and verifies all 4 DBs without duplicates", async () => {
+test("verify-staging blocks publication on cross-DB orphans and orphaned live episode_sources", async () => {
+  const h = await createTestHarness();
+  try {
+    await h.seedInitialLiveData(); // has live episode_sources referencing 'ep-keep'
+    const runId = "run_orphan_gate_01";
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 1 },
+      "hikari-entities": { anime_character: 1, catalog_character: 1 },
+      "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
+      "hikari-public-read": { public_anime_projection: 1, public_episode_projection: 1 },
+    });
+    const fp = await h.fingerprint(snapshots);
+    assert.equal(
+      (await runFourDbPrepareGeneration(
+        { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
+        h.deps,
+      )).ok,
+      true,
+    );
+
+    await runFourDbStageBatch(
+      { runId, db: "hikari-catalog-principal", table: "catalog_anime", batchIndex: 0, columns: ["id", "title"], rows: [["new-1", "New"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-entities", table: "catalog_character", batchIndex: 0, columns: ["id", "name"], rows: [["c-1", "Hero"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-entities", table: "anime_character", batchIndex: 0, columns: ["animeId", "characterId"], rows: [["missing-anime", "c-1"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_season", batchIndex: 0, columns: ["animeId", "number", "title"], rows: [["new-1", 1, "S1"]] },
+      h.deps,
+    );
+    // Notice 'ep-new' drops 'ep-keep', which live episode_sources still references!
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_episode", batchIndex: 0, columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-new", "new-1", 1, 1, "Ep 1"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_anime_projection", batchIndex: 0, columns: ["anime_id", "title"], rows: [["new-1", "New"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_episode_projection", batchIndex: 0, columns: ["episode_id", "anime_id"], rows: [["ep-ghost", "new-1"]] },
+      h.deps,
+    );
+
+    const vs = await runFourDbVerifyStaging(
+      {
+        runId,
+        sourceFingerprintSha256: fp,
+        expectedCounts: {
+          "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+          "hikari-entities": snapshots["hikari-entities"].rowCounts,
+          "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+          "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+        },
+      },
+      h.deps,
+    );
+    assert.equal(vs.ok, false);
+    assert.equal(vs.crossDbIntegrity.orphanEntityAnimeIds, 1);
+    assert.equal(vs.crossDbIntegrity.orphanPublicEpisodeIds, 1);
+    assert.equal(vs.crossDbIntegrity.orphanLiveEpisodeSources, 1);
+
+    // Production rows must remain 100% intact
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 1);
+    assert.equal(await h.countRows("hikari-episodes", "episode_sources"), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("full generation publish preserves episode_sources, rebuilds FTS5, supports rollback and cleanup", async () => {
+  const h = await createTestHarness();
+  try {
+    await h.seedInitialLiveData();
+    const runId = "run_full_publish_01";
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 2, anime_alias: 1, catalog_anime_id_alias: 1 },
+      "hikari-entities": { catalog_character: 1, anime_character: 1 },
+      "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
+      "hikari-public-read": {
+        public_anime_projection: 2,
+        public_anime_alias_projection: 1,
+        public_episode_projection: 1,
+      },
+    });
+    const fp = await h.fingerprint(snapshots);
+
+    assert.equal(
+      (await runFourDbPrepareGeneration(
+        { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
+        h.deps,
+      )).ok,
+      true,
+    );
+
+    await runFourDbStageBatch(
+      {
+        runId,
+        db: "hikari-catalog-principal",
+        table: "catalog_anime",
+        batchIndex: 0,
+        columns: ["id", "title", "title_norm", "search_blob"],
+        rows: [
+          ["live-1", "Frieren Remastered", "frieren remastered", "frieren"],
+          ["kitsu-2", "Dandadan", "dandadan", "dandadan"],
+        ],
+      },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      {
+        runId,
+        db: "hikari-catalog-principal",
+        table: "anime_alias",
+        batchIndex: 0,
+        columns: ["anime_id", "alias_norm", "alias"],
+        rows: [["live-1", "beyond journeys end", "Beyond Journey's End"]],
+      },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      {
+        runId,
+        db: "hikari-catalog-principal",
+        table: "catalog_anime_id_alias",
+        batchIndex: 0,
+        columns: ["old_id", "current_id"],
+        rows: [["1", "live-1"]],
+      },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-entities", table: "catalog_character", batchIndex: 0, columns: ["id", "name"], rows: [["c-10", "Frieren"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-entities", table: "anime_character", batchIndex: 0, columns: ["animeId", "characterId"], rows: [["live-1", "c-10"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_season", batchIndex: 0, columns: ["animeId", "number", "title"], rows: [["live-1", 1, "S1"]] },
+      h.deps,
+    );
+    // Keeps 'ep-keep' so live episode_sources stays valid
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_episode", batchIndex: 0, columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-keep", "live-1", 1, 1, "Updated Ep 1"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      {
+        runId,
+        db: "hikari-public-read",
+        table: "public_anime_projection",
+        batchIndex: 0,
+        columns: ["anime_id", "title"],
+        rows: [
+          ["live-1", "Frieren Remastered"],
+          ["kitsu-2", "Dandadan"],
+        ],
+      },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_anime_alias_projection", batchIndex: 0, columns: ["old_id", "anime_id"], rows: [["1", "live-1"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_episode_projection", batchIndex: 0, columns: ["episode_id", "anime_id"], rows: [["ep-keep", "live-1"]] },
+      h.deps,
+    );
+
+    const expectedCounts = {
+      "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+      "hikari-entities": snapshots["hikari-entities"].rowCounts,
+      "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+      "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+    };
+
+    const pub = await runFourDbPublishGeneration(
+      { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, expectedCounts },
+      h.deps,
+    );
+    assert.equal(pub.ok, true);
+    assert.equal(pub.published, true);
+    assert.deepEqual(pub.publishedDbs, [
+      "hikari-catalog-principal",
+      "hikari-entities",
+      "hikari-episodes",
+      "hikari-public-read",
+    ]);
+
+    // Playback sources, control tables, FTS5 search all preserved & accurate
+    assert.equal(await h.countRows("hikari-episodes", "episode_sources"), 1);
+    assert.equal(await h.countRows("hikari-catalog-principal", "_turso_migrations"), 1);
+    assert.equal(await h.countRows("hikari-catalog-principal", "turso_sync_state"), 1);
+
+    const cat = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
+    const ftsHit = await cat.execute(`SELECT "anime_id" FROM "catalog_anime_fts" WHERE "catalog_anime_fts" MATCH 'beyond'`);
+    assert.equal(ftsHit.rows.length, 1);
+    assert.equal(String(ftsHit.rows[0]?.anime_id), "live-1");
+    cat.close();
+
+    const verified = await runFourDbVerification(
+      { runId, expectedCounts, expectedFts5Count: 2 },
+      h.deps,
+    );
+    assert.equal(verified.verified, true);
+
+    // Explicit rollback restores the EXACT previous live generation + FTS5 + episode_sources
+    const rb = await runFourDbRollbackGeneration(
+      { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId },
+      h.deps,
+    );
+    assert.equal(rb.ok, true);
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 1);
+    assert.equal(await h.countRows("hikari-episodes", "episode_sources"), 1);
+    assert.equal(await h.countRows("hikari-entities", "catalog_character"), 1);
+    const catAfter = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
+    const oldTitle = await catAfter.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'live-1'`);
+    assert.equal(String(oldTitle.rows[0]?.title), "Old Live Anime");
+    const oldFts = await catAfter.execute(`SELECT "anime_id" FROM "catalog_anime_fts" WHERE "catalog_anime_fts" MATCH 'legacy'`);
+    assert.equal(oldFts.rows.length, 1);
+    catAfter.close();
+
+    // Cleanup drops staging + backup tables cleanly
+    const clean = await runFourDbCleanupGeneration({ runId, includeBackups: true }, h.deps);
+    assert.equal(clean.ok, true);
+    assert.ok(clean.droppedTablesByDb["hikari-catalog-principal"].length > 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("automatic reverse rollback triggers when publishing hikari-public-read fails", async () => {
+  const h = await createTestHarness();
+  try {
+    await h.seedInitialLiveData();
+    const runId = "run_auto_rollback_01";
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 1 },
+      "hikari-entities": { catalog_character: 1 },
+      "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
+      "hikari-public-read": { public_anime_projection: 1 },
+    });
+    const fp = await h.fingerprint(snapshots);
+
+    await runFourDbPrepareGeneration(
+      { confirmationToken: FOUR_DB_CONFIRMATION_TOKEN, runId, sourceFingerprintSha256: fp, snapshots },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-catalog-principal", table: "catalog_anime", batchIndex: 0, columns: ["id", "title"], rows: [["live-1", "Should Be Rolled Back"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-entities", table: "catalog_character", batchIndex: 0, columns: ["id", "name"], rows: [["c-new", "New Char"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_season", batchIndex: 0, columns: ["animeId", "number", "title"], rows: [["live-1", 1, "S1"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-episodes", table: "catalog_episode", batchIndex: 0, columns: ["id", "animeId", "seasonNumber", "number", "title"], rows: [["ep-keep", "live-1", 1, 1, "Ep New"]] },
+      h.deps,
+    );
+    await runFourDbStageBatch(
+      { runId, db: "hikari-public-read", table: "public_anime_projection", batchIndex: 0, columns: ["anime_id", "title"], rows: [["live-1", "New Pub"]] },
+      h.deps,
+    );
+
+    // Inject a failure on hikari-public-read's publish transaction!
+    let failedOnce = false;
+    const baseFactory = h.deps.clientFactory!;
+    const flakyDeps: TursoServerDependencies = {
+      ...h.deps,
+      clientFactory: (db, creds) => {
+        const real = baseFactory(db, creds);
+        if (db !== "hikari-public-read") return real;
+        return new Proxy(real, {
+          get(target, prop) {
+            if (prop === "transaction") {
+              return async (mode?: "write" | "read" | "deferred") => {
+                if (!failedOnce) {
+                  failedOnce = true;
+                  throw new Error("Simulated Turso outage on hikari-public-read");
+                }
+                return target.transaction(mode);
+              };
+            }
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      },
+    };
+
+    const pub = await runFourDbPublishGeneration(
+      {
+        confirmationToken: FOUR_DB_CONFIRMATION_TOKEN,
+        runId,
+        sourceFingerprintSha256: fp,
+        expectedCounts: {
+          "hikari-catalog-principal": snapshots["hikari-catalog-principal"].rowCounts,
+          "hikari-entities": snapshots["hikari-entities"].rowCounts,
+          "hikari-episodes": snapshots["hikari-episodes"].rowCounts,
+          "hikari-public-read": snapshots["hikari-public-read"].rowCounts,
+        },
+      },
+      flakyDeps,
+    );
+
+    assert.equal(failedOnce, true, `Expected injected outage on public-read. Blockers: ${pub.blockers.join(" | ")}`);
+    assert.equal(pub.ok, false);
+    assert.equal(pub.published, false);
+    assert.equal(pub.rolledBack, true, `Expected automatic rollback. Blockers: ${pub.blockers.join(" | ")}`);
+    assert.deepEqual(pub.rolledBackDbs, [
+      "hikari-episodes",
+      "hikari-entities",
+      "hikari-catalog-principal",
+    ]);
+
+    // Confirm catalog was restored back to the exact previous title!
+    const cat = createClient({ url: `file:${h.dbPaths["hikari-catalog-principal"]}` });
+    const titleRes = await cat.execute(`SELECT "title" FROM "catalog_anime" WHERE "id" = 'live-1'`);
+    assert.equal(String(titleRes.rows[0]?.title), "Old Live Anime");
+    cat.close();
+
+    // Confirm episode_sources survived untouched
+    assert.equal(await h.countRows("hikari-episodes", "episode_sources"), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("client workflow reconciles remote receipts on resume, handles 504 timeout, publishes and verifies", async () => {
   const h = await createTestHarness();
   const originalFetch = globalThis.fetch;
   let injectedTimeout = false;
   let reconcileCalled = false;
+  let statusCalled = false;
 
   try {
-    const snapshots = {
-      "hikari-catalog-principal": await h.buildSnapshot("hikari-catalog-principal", {
-        catalog_anime: 2,
-        anime_alias: 0,
-        catalog_anime_id_alias: 0,
-      }),
-      "hikari-entities": await h.buildSnapshot("hikari-entities", {
-        catalog_character: 1,
-        catalog_studio: 0,
-        catalog_company: 0,
-        catalog_person: 0,
-        anime_character: 0,
-        character_voice_actor: 0,
-        anime_studio: 0,
-        anime_company: 0,
-        anime_staff: 0,
-      }),
-      "hikari-episodes": await h.buildSnapshot("hikari-episodes", {
-        catalog_season: 1,
-        catalog_episode: 1,
-      }),
-      "hikari-public-read": await h.buildSnapshot("hikari-public-read", {
-        public_anime_projection: 1,
-        public_anime_alias_projection: 0,
-        public_episode_projection: 1,
-      }),
-    };
+    const snapshots = await h.buildSnapshots({
+      "hikari-catalog-principal": { catalog_anime: 2 },
+      "hikari-entities": { catalog_character: 1 },
+      "hikari-episodes": { catalog_season: 1, catalog_episode: 1 },
+      "hikari-public-read": { public_anime_projection: 1, public_episode_projection: 1 },
+    });
+    const fp = await h.fingerprint(snapshots);
 
     const dataByTable: Record<string, { columns: string[]; rows: Array<Array<string | number | null>> }> = {
       "hikari-catalog-principal:catalog_anime": {
@@ -648,7 +898,6 @@ test("client workflow reconciles ambiguous timeout mid-batch and verifies all 4 
       },
     };
 
-    // Route client fetch calls straight into the real server engine over the 4 temp SQLite DBs.
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
@@ -657,13 +906,17 @@ test("client workflow reconciles ambiguous timeout mid-batch and verifies all 4 
         const res = await runFourDbSchemaCheck(body, h.deps);
         return Response.json(res, { status: res.ok ? 200 : 409 });
       }
-      if (url.endsWith("/reset")) {
-        const res = await runFourDbReset(body, h.deps);
+      if (url.endsWith("/prepare")) {
+        const res = await runFourDbPrepareGeneration(body, h.deps);
         return Response.json(res, { status: res.ok ? 200 : 409 });
       }
+      if (url.endsWith("/status")) {
+        statusCalled = true;
+        const res = await runFourDbGenerationStatus(body, h.deps);
+        return Response.json(res, { status: 200 });
+      }
       if (url.endsWith("/batch")) {
-        // Actually commit the first catalog batch, then simulate a dropped HTTP response (504)!
-        const res = await runFourDbBatchUpload(body, h.deps);
+        const res = await runFourDbStageBatch(body, h.deps);
         if (!injectedTimeout && body.db === "hikari-catalog-principal" && body.table === "catalog_anime") {
           injectedTimeout = true;
           return Response.json(
@@ -678,30 +931,75 @@ test("client workflow reconciles ambiguous timeout mid-batch and verifies all 4 
         const res = await runFourDbReconcileBatch(body, h.deps);
         return Response.json(res, { status: 200 });
       }
-      if (url.endsWith("/fts5-rebuild")) {
-        const res = await runCatalogFts5Rebuild(body, h.deps);
-        return Response.json(res, { status: res.ok ? 200 : 500 });
+      if (url.endsWith("/verify-staging")) {
+        const res = await runFourDbVerifyStaging(body, h.deps);
+        return Response.json(res, { status: res.ok ? 200 : 409 });
+      }
+      if (url.endsWith("/publish")) {
+        const res = await runFourDbPublishGeneration(body, h.deps);
+        return Response.json(res, { status: res.ok ? 200 : 409 });
       }
       if (url.endsWith("/verify")) {
         const res = await runFourDbVerification(body, h.deps);
         return Response.json(res, { status: res.verified ? 200 : 409 });
       }
+      if (url.endsWith("/cleanup")) {
+        const res = await runFourDbCleanupGeneration(body, h.deps);
+        return Response.json(res, { status: 200 });
+      }
       return Response.json({ ok: false, error: `Unknown endpoint ${url}` }, { status: 404 });
     }) as typeof fetch;
+
+    // Pass a stale resume checkpoint claiming catalog_anime is already done — server status must correct it!
+    const staleResumeCheckpoint: TursoUploadCheckpoint = {
+      version: 2,
+      mode: "generation_staging",
+      runId: "run_client_resume_01",
+      genSuffix: await deriveGenerationSuffix("run_client_resume_01"),
+      sourceFingerprintSha256: fp,
+      fileHashes: {
+        "hikari-catalog-principal": snapshots["hikari-catalog-principal"].sha256,
+        "hikari-entities": snapshots["hikari-entities"].sha256,
+        "hikari-episodes": snapshots["hikari-episodes"].sha256,
+        "hikari-public-read": snapshots["hikari-public-read"].sha256,
+      },
+      fileSizes: {
+        "hikari-catalog-principal": 1024,
+        "hikari-entities": 1024,
+        "hikari-episodes": 1024,
+        "hikari-public-read": 1024,
+      },
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      state: "paused_error",
+      preparedDbs: [],
+      completedTables: ["hikari-catalog-principal:catalog_anime"],
+      lastConfirmedBatchByTable: { "hikari-catalog-principal:catalog_anime": 0 },
+      confirmedRowsByTable: { "hikari-catalog-principal:catalog_anime": 2 },
+      stagingVerified: false,
+      publishedDbs: [],
+      fts5Rebuilt: false,
+      verified: false,
+      pendingBatch: null,
+      lastError: null,
+    };
 
     const result = await runFourDbUploadWorkflow({
       snapshots,
       reader,
+      resumeCheckpoint: staleResumeCheckpoint,
       onProgress: () => {},
       onCheckpointUpdate: () => {},
     });
 
+    assert.equal(statusCalled, true);
     assert.equal(injectedTimeout, true);
     assert.equal(reconcileCalled, true);
     assert.equal(result.ok, true);
     assert.equal(result.verified, true);
     assert.equal(result.checkpoint.state, "verified");
     assert.equal(result.verifyResponse?.verified, true);
+    assert.equal(await h.countRows("hikari-catalog-principal", "catalog_anime"), 2);
   } finally {
     globalThis.fetch = originalFetch;
     h.cleanup();

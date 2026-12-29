@@ -1,13 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { guardAdminTursoRoute, jsonNoStore, readAndValidateJson } from "@/lib/turso-four-db-route-helpers.server";
 import { BatchUploadRequestSchema } from "@/lib/turso-four-db-upload";
-import { runFourDbBatchUpload } from "@/lib/turso-four-db-upload.server";
-import {
-  guardAdminTursoRoute,
-  jsonNoStore,
-  readAndValidateJson,
-} from "@/lib/turso-four-db-route-helpers.server";
+import { runFourDbStageBatch } from "@/lib/turso-four-db-upload.server";
 
-const MAX_BATCH_REQUEST_BYTES = 512 * 1024; // 512 KiB envelope cap
+const MAX_BATCH_BODY_BYTES = 512 * 1024;
 
 export const Route = createFileRoute("/api/admin/turso-import/batch")({
   server: {
@@ -19,19 +15,22 @@ export const Route = createFileRoute("/api/admin/turso-import/batch")({
         const parsed = await readAndValidateJson(
           request,
           BatchUploadRequestSchema,
-          MAX_BATCH_REQUEST_BYTES,
+          MAX_BATCH_BODY_BYTES,
         );
         if (!parsed.ok) return parsed.response;
 
-        const result = await runFourDbBatchUpload(parsed.data);
-        if (result.ok) return jsonNoStore(result, 200);
-
+        const result = await runFourDbStageBatch(parsed.data);
+        if (result.ok) {
+          return jsonNoStore(result, 200);
+        }
         const status =
           result.classification === "transient"
             ? 429
             : result.classification === "ambiguous"
               ? 503
-              : 400;
+              : result.error?.includes("Conflito de idempotência")
+                ? 409
+                : 400;
         return jsonNoStore(result, status);
       },
     },

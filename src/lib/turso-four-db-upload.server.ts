@@ -11,30 +11,55 @@ import {
   FOUR_DB_SLOT_BY_NAME,
   FOUR_DB_SLOTS,
   FOUR_DB_TARGET_NAMES,
+  IMPORT_BATCHES_CONTROL_TABLE,
+  IMPORT_RUNS_CONTROL_TABLE,
+  PUBLISH_ORDER,
+  ROLLBACK_ORDER,
   TABLE_PRIMARY_KEYS,
   UPLOAD_BATCH_CONFIG,
+  backupTableName,
   classifyBatchError,
   compareSchemaObjects,
+  computeBatchPayloadSha256,
   decodeSqlValue,
+  deriveGenerationSuffix,
+  isInternalImportObject,
   isValidSqliteIdentifier,
+  stagingTableName,
   utf8ByteLength,
   type BatchUploadRequest,
   type BatchUploadResponse,
+  type CleanupGenerationRequest,
+  type CleanupGenerationResponse,
+  type CrossDbIntegritySummary,
   type FourDbLogicalName,
   type Fts5RebuildRequest,
   type Fts5RebuildResponse,
+  type GenerationDbStatus,
+  type GenerationStatusRequest,
+  type GenerationStatusResponse,
+  type ImportRunState,
   type PreflightDbStatus,
   type PreflightResponse,
+  type PrepareGenerationDbResult,
+  type PrepareGenerationRequest,
+  type PrepareGenerationResponse,
+  type PublishDbResult,
+  type PublishGenerationRequest,
+  type PublishGenerationResponse,
   type ReconcileBatchRequest,
   type ReconcileBatchResponse,
-  type ResetRequest,
-  type ResetResponse,
+  type RollbackDbResult,
+  type RollbackGenerationRequest,
+  type RollbackGenerationResponse,
   type SchemaCheckRequest,
   type SchemaCheckResponse,
   type SchemaObjectEntry,
   type VerifyDbResult,
   type VerifyRequest,
   type VerifyResponse,
+  type VerifyStagingRequest,
+  type VerifyStagingResponse,
 } from "./turso-four-db-upload";
 
 export interface TursoTargetCredentials {
@@ -195,6 +220,22 @@ export function validateAllFourDbTargets(deps: TursoServerDependencies): {
   return { ok: blockers.length === 0, blockers, validatedTargets };
 }
 
+function quoteIdent(identifier: string): string {
+  if (!isValidSqliteIdentifier(identifier)) {
+    throw new Error(`Identificador SQLite inválido: ${identifier}`);
+  }
+  return `"${identifier}"`;
+}
+
+function safeClose(client: Client | null | undefined): void {
+  if (!client) return;
+  try {
+    client.close();
+  } catch {
+    // Ignore close errors to preserve primary error.
+  }
+}
+
 async function readRemoteSchemaObjects(client: Client): Promise<SchemaObjectEntry[]> {
   const res = await client.execute(
     `SELECT "type", "name", "tbl_name", "sql"
@@ -218,20 +259,132 @@ async function readRemoteSchemaObjects(client: Client): Promise<SchemaObjectEntr
   return objects;
 }
 
-function quoteIdent(identifier: string): string {
-  if (!isValidSqliteIdentifier(identifier)) {
-    throw new Error(`Identificador SQLite inválido: ${identifier}`);
-  }
-  return `"${identifier}"`;
+async function tableExists(client: Client, tableName: string): Promise<boolean> {
+  const res = await client.execute({
+    sql: `SELECT 1 AS ok FROM "sqlite_master" WHERE "type" = 'table' AND "name" = ? LIMIT 1`,
+    args: [tableName],
+  });
+  return res.rows.length > 0;
 }
 
-function safeClose(client: Client | null | undefined): void {
-  if (!client) return;
-  try {
-    client.close();
-  } catch {
-    // Ignore close errors to preserve primary error.
+async function readTableColumns(client: Client, tableName: string): Promise<string[]> {
+  const res = await client.execute(`PRAGMA table_info(${quoteIdent(tableName)})`);
+  return res.rows
+    .map((r) => String(r.name ?? ""))
+    .filter((name) => name.length > 0 && isValidSqliteIdentifier(name));
+}
+
+async function ensureControlTables(client: Client): Promise<void> {
+  await client.execute(
+    `CREATE TABLE IF NOT EXISTS ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} (
+      "run_id" TEXT PRIMARY KEY,
+      "db_name" TEXT NOT NULL,
+      "gen_suffix" TEXT NOT NULL,
+      "source_fingerprint" TEXT NOT NULL,
+      "file_sha256" TEXT NOT NULL,
+      "state" TEXT NOT NULL,
+      "staged_counts_json" TEXT,
+      "backup_counts_json" TEXT,
+      "created_at" TEXT NOT NULL,
+      "updated_at" TEXT NOT NULL,
+      "error_message" TEXT
+    )`,
+  );
+  await client.execute(
+    `CREATE TABLE IF NOT EXISTS ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)} (
+      "run_id" TEXT NOT NULL,
+      "table_name" TEXT NOT NULL,
+      "batch_index" INTEGER NOT NULL,
+      "row_count" INTEGER NOT NULL,
+      "payload_sha256" TEXT NOT NULL,
+      "committed_at" TEXT NOT NULL,
+      PRIMARY KEY ("run_id", "table_name", "batch_index")
+    )`,
+  );
+}
+
+function escapeRegExp(input: string): string {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Clones a live table's DDL into an isolated generation staging table, rewriting
+ * same-database REFERENCES clauses to point at the corresponding staging parent
+ * table so SQLite enforces real intra-generation FK integrity without touching live rows.
+ */
+function buildStagingTableSql(
+  liveSql: string,
+  targetTable: string,
+  genSuffix: string,
+  sameDbTables: readonly string[],
+): string {
+  const stageName = stagingTableName(genSuffix, targetTable);
+  const createPattern = new RegExp(
+    `^\\s*CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:["\`\\[])?${escapeRegExp(targetTable)}(?:["\`\\]])?`,
+    "i",
+  );
+  if (!createPattern.test(liveSql)) {
+    throw new Error(`Não foi possível clonar DDL da tabela ${targetTable}.`);
   }
+
+  let ddl = liveSql.replace(createPattern, `CREATE TABLE IF NOT EXISTS "${stageName}"`);
+
+  // Rewrite intra-DB REFERENCES targets so staging FKs validate against staging parents
+  for (const parentTable of sameDbTables) {
+    const parentStage = stagingTableName(genSuffix, parentTable);
+    const refPattern = new RegExp(
+      `\\bREFERENCES\\s+(?:["\`\\[])?${escapeRegExp(parentTable)}(?:["\`\\]])?(?=\\s*\\()`,
+      "gi",
+    );
+    ddl = ddl.replace(refPattern, `REFERENCES "${parentStage}"`);
+  }
+
+  return ddl;
+}
+
+function toUint8View(value: unknown): Uint8Array | null {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+function sqlValuesEqual(actual: unknown, expected: InValue): boolean {
+  if (actual === null || actual === undefined || expected === null) {
+    return (actual === null || actual === undefined) && expected === null;
+  }
+  if (typeof actual === "bigint" || typeof expected === "bigint") {
+    try {
+      return BigInt(actual as string | number | bigint) === BigInt(expected as string | number | bigint);
+    } catch {
+      return false;
+    }
+  }
+  const actualBytes = toUint8View(actual);
+  const expectedBytes = toUint8View(expected);
+  if (actualBytes || expectedBytes) {
+    if (!actualBytes || !expectedBytes) return false;
+    if (actualBytes.byteLength !== expectedBytes.byteLength) return false;
+    for (let i = 0; i < actualBytes.byteLength; i += 1) {
+      if (actualBytes[i] !== expectedBytes[i]) return false;
+    }
+    return true;
+  }
+  return Object.is(actual, expected);
+}
+
+async function computeFingerprintFromSnapshots(
+  snapshots: SchemaCheckRequest["snapshots"],
+): Promise<string> {
+  const canonical = FOUR_DB_TARGET_NAMES.map(
+    (db) => `${db}:${snapshots[db].sha256.toLowerCase()}`,
+  ).join("|");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 /**
@@ -279,12 +432,21 @@ export async function runFourDbPreflight(
 
       const objects = await readRemoteSchemaObjects(client);
       const tables = objects
-        .filter((obj) => obj.type === "table" && !obj.name.startsWith("catalog_anime_fts_"))
+        .filter(
+          (obj) =>
+            obj.type === "table" &&
+            !obj.name.startsWith("catalog_anime_fts_") &&
+            !isInternalImportObject(obj.name),
+        )
         .map((obj) => obj.name)
         .sort();
       const tableSet = new Set(tables);
-      const indexCount = objects.filter((obj) => obj.type === "index").length;
-      const triggerCount = objects.filter((obj) => obj.type === "trigger").length;
+      const indexCount = objects.filter(
+        (obj) => obj.type === "index" && !isInternalImportObject(obj.name) && !isInternalImportObject(obj.table),
+      ).length;
+      const triggerCount = objects.filter(
+        (obj) => obj.type === "trigger" && !isInternalImportObject(obj.name) && !isInternalImportObject(obj.table),
+      ).length;
       const missingRequiredTables = slot.requiredTables.filter((t) => !tableSet.has(t));
 
       const existingRowCounts: Record<string, number> = {};
@@ -359,7 +521,7 @@ export async function runFourDbPreflight(
 
 /**
  * 2) Read-only schema compatibility check across ALL four databases BEFORE any
- *    destructive DELETE or INSERT can occur.
+ *    staging or publish step can occur.
  */
 export async function runFourDbSchemaCheck(
   request: SchemaCheckRequest,
@@ -370,15 +532,7 @@ export async function runFourDbSchemaCheck(
   const blockers: string[] = [...targetValidation.blockers];
   const results = [];
   const factory = deps.clientFactory ?? defaultWebClientFactory;
-
-  // Deterministic composite fingerprint computed server-side
-  const fingerprintInput = FOUR_DB_TARGET_NAMES.map(
-    (db) => `${db}:${request.snapshots[db].sha256.toLowerCase()}`,
-  ).join("|");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(fingerprintInput));
-  const sourceFingerprintSha256 = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+  const sourceFingerprintSha256 = await computeFingerprintFromSnapshots(request.snapshots);
 
   for (const slot of FOUR_DB_SLOTS) {
     const snapshot = request.snapshots[slot.db];
@@ -411,7 +565,6 @@ export async function runFourDbSchemaCheck(
       const remoteObjects = await readRemoteSchemaObjects(client);
       const diff = compareSchemaObjects(slot.db, snapshot.schemaObjects, remoteObjects);
 
-      // Verify required tables exist locally and remotely
       const remoteTableNames = new Set(
         remoteObjects.filter((o) => o.type === "table").map((o) => o.name),
       );
@@ -461,96 +614,161 @@ export async function runFourDbSchemaCheck(
 }
 
 /**
- * 3) Safe per-database content reset in strict FK child-to-parent order inside
- *    a single write transaction. Re-verifies schema compatibility first and
- *    preserves tables, indexes, triggers, _turso_migrations and turso_sync_state.
- *    Note: On Cloudflare Workers (stateless across HTTP requests), search triggers
- *    are kept intact during batched upload so an isolate restart can never leave
- *    the catalog missing triggers.
+ * 3) Prepare isolated generation staging across ALL four existing Turso DBs.
+ *    NEVER touches or deletes live production rows. Re-validates all 4 schemas
+ *    before creating _hikari_import_* control tables and _hks_<gen>_* staging tables.
  */
-export async function runFourDbReset(
-  request: ResetRequest,
+export async function runFourDbPrepareGeneration(
+  request: PrepareGenerationRequest,
   deps: TursoServerDependencies = {},
-): Promise<ResetResponse> {
-  let client: Client | null = null;
-  try {
-    client = validateAndOpenSingleClient(request.db, deps);
-    const remoteObjects = await readRemoteSchemaObjects(client);
-    const diff = compareSchemaObjects(request.db, request.snapshot.schemaObjects, remoteObjects);
-    if (!diff.compatible) {
-      return {
-        ok: false,
-        db: request.db,
-        deletedTables: [],
-        triggersPreserved: diff.remoteTriggerCount,
-        triggersSuspended: false,
-        error: `Reset bloqueado: schema remoto incompatível em ${request.db}.`,
-      };
-    }
+): Promise<PrepareGenerationResponse> {
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const computedFingerprint = await computeFingerprintFromSnapshots(request.snapshots);
+  if (computedFingerprint !== request.sourceFingerprintSha256.toLowerCase()) {
+    return {
+      ok: false,
+      runId: request.runId,
+      genSuffix,
+      sourceFingerprintSha256: computedFingerprint,
+      liveDataTouched: false,
+      results: [],
+      blockers: ["Fingerprint composto dos quatro arquivos diverge da validação de schema."],
+    };
+  }
 
-    const remoteTables = new Set(
-      remoteObjects.filter((o) => o.type === "table").map((o) => o.name),
-    );
-    const deleteOrder = FK_SAFE_DELETE_ORDER[request.db];
-    const deletedTables: Array<{ table: string; deletedRows: number }> = [];
+  const schemaCheck = await runFourDbSchemaCheck({ snapshots: request.snapshots }, deps);
+  if (!schemaCheck.ok) {
+    return {
+      ok: false,
+      runId: request.runId,
+      genSuffix,
+      sourceFingerprintSha256: computedFingerprint,
+      liveDataTouched: false,
+      results: [],
+      blockers: schemaCheck.blockers,
+    };
+  }
 
-    const tx = await client.transaction("write");
-    let committed = false;
+  const targetValidation = validateAllFourDbTargets(deps);
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+  const results: PrepareGenerationDbResult[] = [];
+  const blockers: string[] = [];
+  const now = new Date().toISOString();
+
+  for (const slot of FOUR_DB_SLOTS) {
+    const creds = targetValidation.validatedTargets[slot.db]!;
+    let client: Client | null = null;
     try {
-      for (const table of deleteOrder) {
-        if (!remoteTables.has(table)) continue;
-        const result = await tx.execute(`DELETE FROM ${quoteIdent(table)}`);
-        deletedTables.push({
-          table,
-          deletedRows: Number(result.rowsAffected ?? 0),
+      client = factory(slot.db, creds);
+      await ensureControlTables(client);
+
+      const existingRun = await client.execute({
+        sql: `SELECT "source_fingerprint", "state" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
+        args: [request.runId],
+      });
+
+      let resumed = false;
+      let state: ImportRunState = "staging";
+
+      if (existingRun.rows.length > 0) {
+        const storedFingerprint = String(existingRun.rows[0]?.source_fingerprint ?? "");
+        const storedState = String(existingRun.rows[0]?.state ?? "staging") as ImportRunState;
+        if (storedFingerprint.toLowerCase() !== computedFingerprint) {
+          throw new Error(
+            `runId "${request.runId}" já existe em ${slot.db} com outro fingerprint de arquivos.`,
+          );
+        }
+        resumed = true;
+        state = storedState;
+      }
+
+      const remoteObjects = await readRemoteSchemaObjects(client);
+      const tableSqlByName = new Map<string, string>();
+      for (const obj of remoteObjects) {
+        if (obj.type === "table") tableSqlByName.set(obj.name, obj.sql);
+      }
+
+      const createdTables: string[] = [];
+      for (const table of slot.insertOrder) {
+        const liveSql = tableSqlByName.get(table);
+        if (!liveSql) {
+          throw new Error(`Tabela obrigatória ${table} ausente em ${slot.db}.`);
+        }
+        const ddl = buildStagingTableSql(liveSql, table, genSuffix, slot.insertOrder);
+        await client.execute(ddl);
+        createdTables.push(stagingTableName(genSuffix, table));
+      }
+
+      if (!resumed) {
+        await client.execute({
+          sql: `INSERT INTO ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} (
+            "run_id", "db_name", "gen_suffix", "source_fingerprint", "file_sha256",
+            "state", "created_at", "updated_at"
+          ) VALUES (?, ?, ?, ?, ?, 'staging', ?, ?)`,
+          args: [
+            request.runId,
+            slot.db,
+            genSuffix,
+            computedFingerprint,
+            request.snapshots[slot.db].sha256.toLowerCase(),
+            now,
+            now,
+          ],
         });
       }
 
-      if (request.db === "hikari-catalog-principal" && remoteTables.has("catalog_anime_fts")) {
-        await tx.execute(`DELETE FROM "catalog_anime_fts"`);
-        deletedTables.push({ table: "catalog_anime_fts", deletedRows: 0 });
-      }
+      const batchCntRes = await client.execute({
+        sql: `SELECT COUNT(*) AS cnt FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)} WHERE "run_id" = ?`,
+        args: [request.runId],
+      });
 
-      await tx.commit();
-      committed = true;
+      results.push({
+        db: slot.db,
+        ok: true,
+        resumed,
+        state,
+        genSuffix,
+        stagingTables: createdTables,
+        committedBatchCount: Number(batchCntRes.rows[0]?.cnt ?? 0),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Falha ao preparar staging em ${slot.db}.`;
+      blockers.push(`${slot.db}: ${msg}`);
+      results.push({
+        db: slot.db,
+        ok: false,
+        resumed: false,
+        state: "failed",
+        genSuffix,
+        stagingTables: [],
+        committedBatchCount: 0,
+        error: msg,
+      });
     } finally {
-      if (!committed) {
-        try {
-          await tx.rollback();
-        } catch {
-          // Preserve primary error.
-        }
-      }
+      safeClose(client);
     }
-
-    return {
-      ok: true,
-      db: request.db,
-      deletedTables,
-      triggersPreserved: diff.remoteTriggerCount,
-      triggersSuspended: false,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      db: request.db,
-      deletedTables: [],
-      triggersPreserved: 0,
-      triggersSuspended: false,
-      error: err instanceof Error ? err.message : "Falha ao limpar tabelas de destino.",
-    };
-  } finally {
-    safeClose(client);
   }
+
+  return {
+    ok: blockers.length === 0,
+    runId: request.runId,
+    genSuffix,
+    sourceFingerprintSha256: computedFingerprint,
+    liveDataTouched: false,
+    results,
+    blockers,
+  };
 }
 
-function validateAndBuildBatchStatements(
+function validateAndBuildStageStatements(
   request: BatchUploadRequest,
-): { statements: InStatement[]; error?: string } {
+  genSuffix: string,
+): { statements: InStatement[]; targetTable: string; error?: string } {
   const allowedTables = FK_SAFE_INSERT_ORDER[request.db];
   if (!allowedTables.includes(request.table)) {
     return {
       statements: [],
+      targetTable: "",
       error: `Tabela "${request.table}" não permitida para o banco ${request.db}.`,
     };
   }
@@ -559,6 +777,7 @@ function validateAndBuildBatchStatements(
   if (!pkCols || pkCols.some((pk) => !request.columns.includes(pk))) {
     return {
       statements: [],
+      targetTable: "",
       error: `Chave primária obrigatória ausente no lote de ${request.db}.${request.table}.`,
     };
   }
@@ -566,11 +785,13 @@ function validateAndBuildBatchStatements(
   if (new Set(request.columns).size !== request.columns.length) {
     return {
       statements: [],
+      targetTable: "",
       error: `Colunas duplicadas no lote de ${request.db}.${request.table}.`,
     };
   }
 
-  const quotedTable = quoteIdent(request.table);
+  const targetTable = stagingTableName(genSuffix, request.table);
+  const quotedTable = quoteIdent(targetTable);
   const quotedCols = request.columns.map(quoteIdent).join(", ");
   const placeholders = request.columns.map(() => "?").join(", ");
   const sql = `INSERT INTO ${quotedTable} (${quotedCols}) VALUES (${placeholders})`;
@@ -583,6 +804,7 @@ function validateAndBuildBatchStatements(
     if (row.length !== request.columns.length) {
       return {
         statements: [],
+        targetTable,
         error: `Linha com ${row.length} coluna(s), esperado ${request.columns.length}.`,
       };
     }
@@ -595,29 +817,32 @@ function validateAndBuildBatchStatements(
   if (totalParams > UPLOAD_BATCH_CONFIG.maxParamsPerBatch) {
     return {
       statements: [],
+      targetTable,
       error: `Lote excede limite de parâmetros (${totalParams} > ${UPLOAD_BATCH_CONFIG.maxParamsPerBatch}).`,
     };
   }
   if (totalBytes > UPLOAD_BATCH_CONFIG.maxPayloadBytesPerBatch) {
     return {
       statements: [],
+      targetTable,
       error: `Lote excede tamanho máximo (${totalBytes} > ${UPLOAD_BATCH_CONFIG.maxPayloadBytesPerBatch} bytes).`,
     };
   }
 
-  return { statements };
+  return { statements, targetTable };
 }
 
 /**
- * 4) Atomically executes one controlled parameterized INSERT batch inside an
- *    explicit write transaction. Rolls back cleanly on any failure so a batch
- *    is never partially committed.
+ * 4) Idempotently writes one controlled batch into the isolated generation staging
+ *    table AND records its receipt in _hikari_import_batches within the SAME atomic
+ *    write transaction. Live production tables are NEVER touched here.
  */
-export async function runFourDbBatchUpload(
+export async function runFourDbStageBatch(
   request: BatchUploadRequest,
   deps: TursoServerDependencies = {},
 ): Promise<BatchUploadResponse> {
-  const built = validateAndBuildBatchStatements(request);
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const built = validateAndBuildStageStatements(request, genSuffix);
   if (built.error) {
     return {
       ok: false,
@@ -630,14 +855,118 @@ export async function runFourDbBatchUpload(
     };
   }
 
+  const computedSha = await computeBatchPayloadSha256({
+    db: request.db,
+    table: request.table,
+    batchIndex: request.batchIndex,
+    columns: request.columns,
+    rows: request.rows,
+  });
+
+  if (request.payloadSha256 && request.payloadSha256.toLowerCase() !== computedSha) {
+    return {
+      ok: false,
+      db: request.db,
+      table: request.table,
+      batchIndex: request.batchIndex,
+      insertedRows: 0,
+      classification: "permanent",
+      error: "SHA-256 do payload do lote diverge do conteúdo recebido.",
+    };
+  }
+
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(request.db, deps);
+    await ensureControlTables(client);
+
+    // Ensure the generation exists and is still in a stageable state
+    const runRes = await client.execute({
+      sql: `SELECT "state" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
+      args: [request.runId],
+    });
+    if (runRes.rows.length === 0) {
+      return {
+        ok: false,
+        db: request.db,
+        table: request.table,
+        batchIndex: request.batchIndex,
+        insertedRows: 0,
+        classification: "permanent",
+        error: `Geração "${request.runId}" não preparada em ${request.db}.`,
+      };
+    }
+    const runState = String(runRes.rows[0]?.state ?? "");
+    if (runState !== "staging" && runState !== "staged_verified") {
+      return {
+        ok: false,
+        db: request.db,
+        table: request.table,
+        batchIndex: request.batchIndex,
+        insertedRows: 0,
+        classification: "permanent",
+        error: `Geração "${request.runId}" não aceita novos lotes (estado atual: ${runState}).`,
+      };
+    }
+
+    // Idempotency check against durable server-side batch receipt table
+    const existingBatch = await client.execute({
+      sql: `SELECT "payload_sha256", "row_count"
+            FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
+            WHERE "run_id" = ? AND "table_name" = ? AND "batch_index" = ?`,
+      args: [request.runId, request.table, request.batchIndex],
+    });
+    if (existingBatch.rows.length > 0) {
+      const existingSha = String(existingBatch.rows[0]?.payload_sha256 ?? "");
+      if (existingSha.toLowerCase() === computedSha) {
+        return {
+          ok: true,
+          db: request.db,
+          table: request.table,
+          batchIndex: request.batchIndex,
+          insertedRows: 0,
+          alreadyCommitted: true,
+          payloadSha256: computedSha,
+        };
+      }
+      return {
+        ok: false,
+        db: request.db,
+        table: request.table,
+        batchIndex: request.batchIndex,
+        insertedRows: 0,
+        classification: "permanent",
+        error: `Conflito de idempotência: lote #${request.batchIndex + 1} de ${request.db}.${request.table} já gravado com conteúdo divergente.`,
+      };
+    }
+
+    const now = new Date().toISOString();
     const tx = await client.transaction("write");
     let committed = false;
     try {
+      await tx.execute("PRAGMA foreign_keys = ON");
       for (const stmt of built.statements) {
         await tx.execute(stmt);
+      }
+      await tx.execute({
+        sql: `INSERT INTO ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)} (
+          "run_id", "table_name", "batch_index", "row_count", "payload_sha256", "committed_at"
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+        args: [
+          request.runId,
+          request.table,
+          request.batchIndex,
+          built.statements.length,
+          computedSha,
+          now,
+        ],
+      });
+      // Reset staged_verified back to staging if extra batches arrive
+      if (runState === "staged_verified") {
+        await tx.execute({
+          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'staging', "updated_at" = ? WHERE "run_id" = ?`,
+          args: [now, request.runId],
+        });
       }
       await tx.commit();
       committed = true;
@@ -657,6 +986,8 @@ export async function runFourDbBatchUpload(
       table: request.table,
       batchIndex: request.batchIndex,
       insertedRows: built.statements.length,
+      alreadyCommitted: false,
+      payloadSha256: computedSha,
     };
   } catch (err) {
     return {
@@ -666,56 +997,23 @@ export async function runFourDbBatchUpload(
       batchIndex: request.batchIndex,
       insertedRows: 0,
       classification: classifyBatchError(err),
-      error: err instanceof Error ? err.message : "Falha ao gravar lote no Turso.",
+      error: err instanceof Error ? err.message : "Falha ao gravar lote em staging no Turso.",
     };
   } finally {
     safeClose(client);
   }
 }
 
-function toUint8View(value: unknown): Uint8Array | null {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  return null;
-}
-
-function sqlValuesEqual(actual: unknown, expected: InValue): boolean {
-  if (actual === null || actual === undefined || expected === null) {
-    return (actual === null || actual === undefined) && expected === null;
-  }
-  if (typeof actual === "bigint" || typeof expected === "bigint") {
-    try {
-      return BigInt(actual as string | number | bigint) === BigInt(expected as string | number | bigint);
-    } catch {
-      return false;
-    }
-  }
-  const actualBytes = toUint8View(actual);
-  const expectedBytes = toUint8View(expected);
-  if (actualBytes || expectedBytes) {
-    if (!actualBytes || !expectedBytes) return false;
-    if (actualBytes.byteLength !== expectedBytes.byteLength) return false;
-    for (let i = 0; i < actualBytes.byteLength; i += 1) {
-      if (actualBytes[i] !== expectedBytes[i]) return false;
-    }
-    return true;
-  }
-  return Object.is(actual, expected);
-}
-
 /**
- * 5) Read-only batch reconciliation by primary key.
- *    Used after ambiguous network/timeout/5xx errors or resume events so the
- *    uploader NEVER blindly replays a committed batch or duplicates records.
+ * 5) Read-only batch reconciliation against BOTH _hikari_import_batches receipt
+ *    and actual staging rows by primary key.
  */
 export async function runFourDbReconcileBatch(
   request: ReconcileBatchRequest,
   deps: TursoServerDependencies = {},
 ): Promise<ReconcileBatchResponse> {
-  const built = validateAndBuildBatchStatements(request);
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const built = validateAndBuildStageStatements(request, genSuffix);
   if (built.error) {
     return {
       ok: false,
@@ -729,23 +1027,77 @@ export async function runFourDbReconcileBatch(
     };
   }
 
+  const computedSha = await computeBatchPayloadSha256({
+    db: request.db,
+    table: request.table,
+    batchIndex: request.batchIndex,
+    columns: request.columns,
+    rows: request.rows,
+  });
+
   const pkCols = TABLE_PRIMARY_KEYS[request.table]!;
   const pkIndexes = pkCols.map((pk) => request.columns.indexOf(pk));
-  const quotedTable = quoteIdent(request.table);
+  const quotedStageTable = quoteIdent(built.targetTable);
   const selectSql = request.columns.map(quoteIdent).join(", ");
   const whereSql = pkCols.map((pk) => `${quoteIdent(pk)} = ?`).join(" AND ");
 
   let client: Client | null = null;
   try {
     client = validateAndOpenSingleClient(request.db, deps);
-    let foundRows = 0;
+    const hasBatches = await tableExists(client, IMPORT_BATCHES_CONTROL_TABLE);
+    let receiptMatch: boolean | undefined;
 
+    if (hasBatches) {
+      const receipt = await client.execute({
+        sql: `SELECT "payload_sha256", "row_count"
+              FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
+              WHERE "run_id" = ? AND "table_name" = ? AND "batch_index" = ?`,
+        args: [request.runId, request.table, request.batchIndex],
+      });
+      if (receipt.rows.length > 0) {
+        const storedSha = String(receipt.rows[0]?.payload_sha256 ?? "");
+        const storedCnt = Number(receipt.rows[0]?.row_count ?? -1);
+        receiptMatch = storedSha.toLowerCase() === computedSha && storedCnt === request.rows.length;
+        if (!receiptMatch) {
+          return {
+            ok: true,
+            db: request.db,
+            table: request.table,
+            batchIndex: request.batchIndex,
+            status: "unknown",
+            foundRows: 0,
+            expectedRows: request.rows.length,
+            payloadSha256Match: false,
+            reason: "Recibo do lote encontrado no Turso, mas SHA-256 ou contagem divergem.",
+          };
+        }
+      }
+    }
+
+    const stageExists = await tableExists(client, built.targetTable);
+    if (!stageExists) {
+      return {
+        ok: true,
+        db: request.db,
+        table: request.table,
+        batchIndex: request.batchIndex,
+        status: receiptMatch ? "unknown" : "not_committed",
+        foundRows: 0,
+        expectedRows: request.rows.length,
+        payloadSha256Match: receiptMatch,
+        reason: receiptMatch
+          ? "Recibo presente, mas tabela de staging ausente."
+          : "Tabela de staging ainda não contém este lote.",
+      };
+    }
+
+    let foundRows = 0;
     for (const row of request.rows) {
       const decodedArgs = row.map((cell) => decodeSqlValue(cell));
       const keyArgs = pkIndexes.map((idx) => decodedArgs[idx]!);
 
       const res = await client.execute({
-        sql: `SELECT ${selectSql} FROM ${quotedTable} WHERE ${whereSql} LIMIT 2`,
+        sql: `SELECT ${selectSql} FROM ${quotedStageTable} WHERE ${whereSql} LIMIT 2`,
         args: keyArgs,
       });
 
@@ -759,7 +1111,8 @@ export async function runFourDbReconcileBatch(
           status: "unknown",
           foundRows,
           expectedRows: request.rows.length,
-          reason: "Mais de uma linha encontrada para a mesma chave primária.",
+          payloadSha256Match: receiptMatch,
+          reason: "Mais de uma linha encontrada para a mesma chave primária no staging.",
         };
       }
 
@@ -776,7 +1129,8 @@ export async function runFourDbReconcileBatch(
             status: "unknown",
             foundRows,
             expectedRows: request.rows.length,
-            reason: `Divergência detectada na coluna "${col}" de ${request.table}.`,
+            payloadSha256Match: receiptMatch,
+            reason: `Divergência detectada na coluna "${col}" do staging de ${request.table}.`,
           };
         }
       }
@@ -791,10 +1145,11 @@ export async function runFourDbReconcileBatch(
         status: "committed",
         foundRows,
         expectedRows: request.rows.length,
+        payloadSha256Match: receiptMatch ?? true,
       };
     }
 
-    if (foundRows === 0) {
+    if (foundRows === 0 && !receiptMatch) {
       return {
         ok: true,
         db: request.db,
@@ -803,6 +1158,7 @@ export async function runFourDbReconcileBatch(
         status: "not_committed",
         foundRows,
         expectedRows: request.rows.length,
+        payloadSha256Match: false,
       };
     }
 
@@ -814,7 +1170,8 @@ export async function runFourDbReconcileBatch(
       status: "unknown",
       foundRows,
       expectedRows: request.rows.length,
-      reason: `Lote parcialmente presente no destino (${foundRows}/${request.rows.length}).`,
+      payloadSha256Match: receiptMatch,
+      reason: `Lote parcialmente presente no staging (${foundRows}/${request.rows.length}).`,
     };
   } catch (err) {
     return {
@@ -833,9 +1190,923 @@ export async function runFourDbReconcileBatch(
 }
 
 /**
- * 6) Rebuilds catalog_anime_fts in a single pass on hikari-catalog-principal,
- *    runs FTS5 integrity-check, checks count == catalog_anime, and verifies all
- *    search triggers are intact.
+ * 6) Read-only server-side generation status so the browser can reconcile and resume
+ *    accurately even if localStorage was cleared or another Admin tab is opened.
+ */
+export async function runFourDbGenerationStatus(
+  request: GenerationStatusRequest,
+  deps: TursoServerDependencies = {},
+): Promise<GenerationStatusResponse> {
+  const targetValidation = validateAllFourDbTargets(deps);
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+  const databases: GenerationDbStatus[] = [];
+
+  for (const slot of FOUR_DB_SLOTS) {
+    const creds = targetValidation.validatedTargets[slot.db];
+    if (!creds) {
+      databases.push({
+        db: slot.db,
+        exists: false,
+        committedBatchesByTable: {},
+        error: "Credenciais não configuradas ou destino inválido.",
+      });
+      continue;
+    }
+
+    let client: Client | null = null;
+    try {
+      client = factory(slot.db, creds);
+      const hasRuns = await tableExists(client, IMPORT_RUNS_CONTROL_TABLE);
+      if (!hasRuns) {
+        databases.push({ db: slot.db, exists: false, committedBatchesByTable: {} });
+        continue;
+      }
+
+      const runRes = await client.execute({
+        sql: `SELECT "state", "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
+        args: [request.runId],
+      });
+      if (runRes.rows.length === 0) {
+        databases.push({ db: slot.db, exists: false, committedBatchesByTable: {} });
+        continue;
+      }
+
+      const committedBatchesByTable: GenerationDbStatus["committedBatchesByTable"] = {};
+      if (await tableExists(client, IMPORT_BATCHES_CONTROL_TABLE)) {
+        const batchRes = await client.execute({
+          sql: `SELECT "table_name", MAX("batch_index") AS last_batch, SUM("row_count") AS total_rows, COUNT(*) AS batch_cnt
+                FROM ${quoteIdent(IMPORT_BATCHES_CONTROL_TABLE)}
+                WHERE "run_id" = ?
+                GROUP BY "table_name"`,
+          args: [request.runId],
+        });
+        for (const row of batchRes.rows) {
+          const table = String(row.table_name ?? "");
+          if (!table) continue;
+          committedBatchesByTable[table] = {
+            lastConfirmedBatch: Number(row.last_batch ?? -1),
+            confirmedRows: Number(row.total_rows ?? 0),
+            batchCount: Number(row.batch_cnt ?? 0),
+          };
+        }
+      }
+
+      databases.push({
+        db: slot.db,
+        exists: true,
+        state: String(runRes.rows[0]?.state ?? "staging") as ImportRunState,
+        sourceFingerprintSha256: String(runRes.rows[0]?.source_fingerprint ?? ""),
+        committedBatchesByTable,
+      });
+    } catch (err) {
+      databases.push({
+        db: slot.db,
+        exists: false,
+        committedBatchesByTable: {},
+        error: err instanceof Error ? err.message : "Falha ao consultar estado remoto.",
+      });
+    } finally {
+      safeClose(client);
+    }
+  }
+
+  return {
+    ok: databases.every((d) => !d.error),
+    runId: request.runId,
+    databases,
+  };
+}
+
+async function readDistinctSet(
+  client: Client,
+  table: string,
+  column: string,
+): Promise<Set<string>> {
+  const res = await client.execute(`SELECT DISTINCT ${quoteIdent(column)} AS val FROM ${quoteIdent(table)}`);
+  const set = new Set<string>();
+  for (const row of res.rows) {
+    const val = String(row.val ?? "").trim();
+    if (val) set.add(val);
+  }
+  return set;
+}
+
+/**
+ * 7) Read-only verification gate across ALL FOUR staging generations BEFORE
+ *    a single live row can be modified. Validates exact row counts, intra-DB FKs,
+ *    cross-DB referential integrity, and live episode_sources safety.
+ */
+export async function runFourDbVerifyStaging(
+  request: VerifyStagingRequest,
+  deps: TursoServerDependencies = {},
+): Promise<VerifyStagingResponse> {
+  const checkedAt = new Date().toISOString();
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const targetValidation = validateAllFourDbTargets(deps);
+  const blockers: string[] = [...targetValidation.blockers];
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+
+  const countsByDb = {
+    "hikari-catalog-principal": {},
+    "hikari-entities": {},
+    "hikari-episodes": {},
+    "hikari-public-read": {},
+  } as VerifyStagingResponse["countsByDb"];
+
+  const crossDbIntegrity: CrossDbIntegritySummary = {
+    ok: true,
+    orphanAnimeAliasIds: 0,
+    orphanIdAliasCurrentIds: 0,
+    orphanEntityAnimeIds: 0,
+    orphanAnimeCharacterIds: 0,
+    orphanVoiceActorRefs: 0,
+    orphanAnimeStudioIds: 0,
+    orphanAnimeCompanyIds: 0,
+    orphanAnimeStaffPersonIds: 0,
+    orphanSeasonAnimeIds: 0,
+    orphanEpisodeAnimeIds: 0,
+    orphanEpisodeSeasonKeys: 0,
+    orphanLiveEpisodeSources: 0,
+    orphanPublicAnimeIds: 0,
+    orphanPublicEpisodeIds: 0,
+    orphanPublicAliasIds: 0,
+    issues: [],
+  };
+
+  const clients = new Map<FourDbLogicalName, Client>();
+  try {
+    if (!targetValidation.ok) {
+      crossDbIntegrity.ok = false;
+      return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
+    }
+
+    for (const slot of FOUR_DB_SLOTS) {
+      const creds = targetValidation.validatedTargets[slot.db]!;
+      const client = factory(slot.db, creds);
+      clients.set(slot.db, client);
+
+      // Confirm runId & fingerprint match
+      const hasRuns = await tableExists(client, IMPORT_RUNS_CONTROL_TABLE);
+      if (!hasRuns) {
+        blockers.push(`${slot.db}: tabela de controle ${IMPORT_RUNS_CONTROL_TABLE} ausente.`);
+        continue;
+      }
+      const runRes = await client.execute({
+        sql: `SELECT "source_fingerprint" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
+        args: [request.runId],
+      });
+      if (runRes.rows.length === 0) {
+        blockers.push(`${slot.db}: geração "${request.runId}" não encontrada.`);
+        continue;
+      }
+      const storedFingerprint = String(runRes.rows[0]?.source_fingerprint ?? "");
+      if (storedFingerprint.toLowerCase() !== request.sourceFingerprintSha256.toLowerCase()) {
+        blockers.push(`${slot.db}: fingerprint da geração diverge dos arquivos selecionados.`);
+        continue;
+      }
+
+      for (const table of slot.insertOrder) {
+        const expected = request.expectedCounts[slot.db][table] ?? 0;
+        const stageTbl = stagingTableName(genSuffix, table);
+        if (!(await tableExists(client, stageTbl))) {
+          countsByDb[slot.db][table] = { expected, actual: -1, match: false };
+          blockers.push(`${slot.db}: tabela de staging ${stageTbl} ausente.`);
+          continue;
+        }
+        const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(stageTbl)}`);
+        const actual = Number(cntRes.rows[0]?.cnt ?? 0);
+        const match = actual === expected;
+        countsByDb[slot.db][table] = { expected, actual, match };
+        if (!match) {
+          blockers.push(`${slot.db}.${table} (staging): contagem=${actual}, esperado=${expected}.`);
+        }
+      }
+    }
+
+    if (blockers.length > 0) {
+      crossDbIntegrity.ok = false;
+      crossDbIntegrity.issues.push("Validação cruzada interrompida por pendências de staging/contagem.");
+      return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
+    }
+
+    const catClient = clients.get("hikari-catalog-principal")!;
+    const entClient = clients.get("hikari-entities")!;
+    const epClient = clients.get("hikari-episodes")!;
+    const pubClient = clients.get("hikari-public-read")!;
+
+    const st = (table: string) => stagingTableName(genSuffix, table);
+
+    // 1. Canonical anime IDs from staged catalog
+    const catalogAnimeIds = await readDistinctSet(catClient, st("catalog_anime"), "id");
+
+    // 2. Catalog internal FK checks
+    const aliasAnimeIds = await readDistinctSet(catClient, st("anime_alias"), "anime_id");
+    for (const id of aliasAnimeIds) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanAnimeAliasIds += 1;
+    }
+    const idAliasCurrentIds = await readDistinctSet(catClient, st("catalog_anime_id_alias"), "current_id");
+    for (const id of idAliasCurrentIds) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanIdAliasCurrentIds += 1;
+    }
+    const catalogOldIds = await readDistinctSet(catClient, st("catalog_anime_id_alias"), "old_id");
+
+    // 3. Entities internal + cross-DB FK checks
+    const [charIds, personIds, studioIds, companyIds] = await Promise.all([
+      readDistinctSet(entClient, st("catalog_character"), "id"),
+      readDistinctSet(entClient, st("catalog_person"), "id"),
+      readDistinctSet(entClient, st("catalog_studio"), "id"),
+      readDistinctSet(entClient, st("catalog_company"), "id"),
+    ]);
+
+    const entAnimeIds = new Set<string>();
+    const animeCharKeys = new Set<string>();
+
+    const acRes = await entClient.execute(
+      `SELECT "animeId", "characterId" FROM ${quoteIdent(st("anime_character"))}`,
+    );
+    for (const r of acRes.rows) {
+      const aid = String(r.animeId ?? "");
+      const cid = String(r.characterId ?? "");
+      if (aid) entAnimeIds.add(aid);
+      animeCharKeys.add(`${aid}::${cid}`);
+      if (!charIds.has(cid)) crossDbIntegrity.orphanAnimeCharacterIds += 1;
+    }
+
+    const vaRes = await entClient.execute(
+      `SELECT "animeId", "characterId", "personId" FROM ${quoteIdent(st("character_voice_actor"))}`,
+    );
+    for (const r of vaRes.rows) {
+      const aid = String(r.animeId ?? "");
+      const cid = String(r.characterId ?? "");
+      const pid = String(r.personId ?? "");
+      if (aid) entAnimeIds.add(aid);
+      if (!personIds.has(pid) || !animeCharKeys.has(`${aid}::${cid}`)) {
+        crossDbIntegrity.orphanVoiceActorRefs += 1;
+      }
+    }
+
+    for (const id of await readDistinctSet(entClient, st("anime_studio"), "animeId")) entAnimeIds.add(id);
+    for (const id of await readDistinctSet(entClient, st("anime_studio"), "studioId")) {
+      if (!studioIds.has(id)) crossDbIntegrity.orphanAnimeStudioIds += 1;
+    }
+    for (const id of await readDistinctSet(entClient, st("anime_company"), "animeId")) entAnimeIds.add(id);
+    for (const id of await readDistinctSet(entClient, st("anime_company"), "companyId")) {
+      if (!companyIds.has(id)) crossDbIntegrity.orphanAnimeCompanyIds += 1;
+    }
+    for (const id of await readDistinctSet(entClient, st("anime_staff"), "animeId")) entAnimeIds.add(id);
+    for (const id of await readDistinctSet(entClient, st("anime_staff"), "personId")) {
+      if (!personIds.has(id)) crossDbIntegrity.orphanAnimeStaffPersonIds += 1;
+    }
+
+    for (const id of entAnimeIds) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanEntityAnimeIds += 1;
+    }
+
+    // 4. Episodes internal + cross-DB FK checks + live episode_sources protection
+    const seasonKeys = new Set<string>();
+    const sRes = await epClient.execute(
+      `SELECT "animeId", "number" FROM ${quoteIdent(st("catalog_season"))}`,
+    );
+    for (const r of sRes.rows) {
+      const aid = String(r.animeId ?? "");
+      const num = Number(r.number ?? 0);
+      seasonKeys.add(`${aid}::${num}`);
+      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanSeasonAnimeIds += 1;
+    }
+
+    const stagedEpisodeIds = new Set<string>();
+    const epRes = await epClient.execute(
+      `SELECT "id", "animeId", "seasonNumber" FROM ${quoteIdent(st("catalog_episode"))}`,
+    );
+    for (const r of epRes.rows) {
+      const eid = String(r.id ?? "");
+      const aid = String(r.animeId ?? "");
+      const sn = Number(r.seasonNumber ?? 0);
+      if (eid) stagedEpisodeIds.add(eid);
+      if (!catalogAnimeIds.has(aid)) crossDbIntegrity.orphanEpisodeAnimeIds += 1;
+      if (!seasonKeys.has(`${aid}::${sn}`)) crossDbIntegrity.orphanEpisodeSeasonKeys += 1;
+    }
+
+    // Protect existing playback sources in hikari-episodes
+    if (await tableExists(epClient, "episode_sources")) {
+      const cols = await readTableColumns(epClient, "episode_sources");
+      const fkCol = cols.includes("episode_id")
+        ? "episode_id"
+        : cols.includes("episodeId")
+          ? "episodeId"
+          : null;
+      if (fkCol) {
+        const srcEpIds = await readDistinctSet(epClient, "episode_sources", fkCol);
+        for (const eid of srcEpIds) {
+          if (!stagedEpisodeIds.has(eid)) crossDbIntegrity.orphanLiveEpisodeSources += 1;
+        }
+      }
+    }
+
+    // 5. Public Read cross-DB FK checks
+    for (const id of await readDistinctSet(pubClient, st("public_anime_projection"), "anime_id")) {
+      if (!catalogAnimeIds.has(id)) crossDbIntegrity.orphanPublicAnimeIds += 1;
+    }
+    for (const id of await readDistinctSet(pubClient, st("public_episode_projection"), "episode_id")) {
+      if (!stagedEpisodeIds.has(id)) crossDbIntegrity.orphanPublicEpisodeIds += 1;
+    }
+    for (const id of await readDistinctSet(pubClient, st("public_anime_alias_projection"), "old_id")) {
+      if (!catalogOldIds.has(id)) crossDbIntegrity.orphanPublicAliasIds += 1;
+    }
+
+    const recordIssue = (count: number, label: string) => {
+      if (count > 0) {
+        crossDbIntegrity.issues.push(`${label}: ${count} referência(s) órfã(s).`);
+        blockers.push(`Integridade referencial violada — ${label}: ${count} órfão(s).`);
+      }
+    };
+
+    recordIssue(crossDbIntegrity.orphanAnimeAliasIds, "anime_alias.anime_id → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanIdAliasCurrentIds, "catalog_anime_id_alias.current_id → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanEntityAnimeIds, "entities.animeId → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanAnimeCharacterIds, "anime_character.characterId → catalog_character.id");
+    recordIssue(crossDbIntegrity.orphanVoiceActorRefs, "character_voice_actor → person/anime_character");
+    recordIssue(crossDbIntegrity.orphanAnimeStudioIds, "anime_studio.studioId → catalog_studio.id");
+    recordIssue(crossDbIntegrity.orphanAnimeCompanyIds, "anime_company.companyId → catalog_company.id");
+    recordIssue(crossDbIntegrity.orphanAnimeStaffPersonIds, "anime_staff.personId → catalog_person.id");
+    recordIssue(crossDbIntegrity.orphanSeasonAnimeIds, "catalog_season.animeId → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanEpisodeAnimeIds, "catalog_episode.animeId → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanEpisodeSeasonKeys, "catalog_episode → catalog_season");
+    recordIssue(
+      crossDbIntegrity.orphanLiveEpisodeSources,
+      "episode_sources (fontes ao vivo do Player) ficariam órfãs",
+    );
+    recordIssue(crossDbIntegrity.orphanPublicAnimeIds, "public_anime_projection.anime_id → catalog_anime.id");
+    recordIssue(crossDbIntegrity.orphanPublicEpisodeIds, "public_episode_projection.episode_id → catalog_episode.id");
+    recordIssue(crossDbIntegrity.orphanPublicAliasIds, "public_anime_alias_projection.old_id → catalog_anime_id_alias.old_id");
+
+    crossDbIntegrity.ok = crossDbIntegrity.issues.length === 0;
+
+    // Verify catalog still has all 6 search triggers before allowing publish
+    const trgRes = await catClient.execute(
+      `SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger'`,
+    );
+    const liveTriggers = new Set(trgRes.rows.map((r) => String(r.name ?? "")));
+    const missingTriggers = CATALOG_SEARCH_TRIGGER_NAMES.filter((t) => !liveTriggers.has(t));
+    if (missingTriggers.length > 0) {
+      blockers.push(`hikari-catalog-principal: triggers FTS5 ausentes (${missingTriggers.join(", ")}).`);
+    }
+
+    if (blockers.length === 0) {
+      const now = new Date().toISOString();
+      for (const slot of FOUR_DB_SLOTS) {
+        const client = clients.get(slot.db)!;
+        const counts = Object.fromEntries(
+          slot.insertOrder.map((t) => [t, countsByDb[slot.db][t]?.actual ?? 0]),
+        );
+        await client.execute({
+          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)}
+                SET "state" = 'staged_verified', "staged_counts_json" = ?, "updated_at" = ?, "error_message" = NULL
+                WHERE "run_id" = ?`,
+          args: [JSON.stringify(counts), now, request.runId],
+        });
+      }
+    }
+
+    return {
+      ok: blockers.length === 0,
+      runId: request.runId,
+      checkedAt,
+      countsByDb,
+      crossDbIntegrity,
+      blockers,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Falha na verificação das tabelas de staging.";
+    blockers.push(msg);
+    crossDbIntegrity.ok = false;
+    crossDbIntegrity.issues.push(msg);
+    return { ok: false, runId: request.runId, checkedAt, countsByDb, crossDbIntegrity, blockers };
+  } finally {
+    for (const client of clients.values()) safeClose(client);
+  }
+}
+
+async function ensureBackupSnapshot(
+  client: Client,
+  db: FourDbLogicalName,
+  genSuffix: string,
+  runId: string,
+): Promise<{ backupCounts: Record<string, number>; episodeSourcesCount: number }> {
+  const slot = FOUR_DB_SLOT_BY_NAME[db];
+  const backupCounts: Record<string, number> = {};
+
+  for (const table of slot.insertOrder) {
+    const bkp = backupTableName(genSuffix, table);
+    if (!(await tableExists(client, bkp))) {
+      await client.execute(
+        `CREATE TABLE ${quoteIdent(bkp)} AS SELECT * FROM ${quoteIdent(table)}`,
+      );
+    }
+    const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(bkp)}`);
+    backupCounts[table] = Number(cntRes.rows[0]?.cnt ?? 0);
+  }
+
+  let episodeSourcesCount = 0;
+  if (db === "hikari-episodes" && (await tableExists(client, "episode_sources"))) {
+    const srcBkp = backupTableName(genSuffix, "episode_sources");
+    if (!(await tableExists(client, srcBkp))) {
+      await client.execute(
+        `CREATE TABLE ${quoteIdent(srcBkp)} AS SELECT * FROM "episode_sources"`,
+      );
+    }
+    const cntRes = await client.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(srcBkp)}`);
+    episodeSourcesCount = Number(cntRes.rows[0]?.cnt ?? 0);
+    backupCounts.episode_sources = episodeSourcesCount;
+  }
+
+  await client.execute({
+    sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)}
+          SET "backup_counts_json" = COALESCE("backup_counts_json", ?), "updated_at" = ?
+          WHERE "run_id" = ?`,
+    args: [JSON.stringify(backupCounts), new Date().toISOString(), runId],
+  });
+
+  return { backupCounts, episodeSourcesCount };
+}
+
+/**
+ * Restores a single database atomically from its pre-publish _hkb_<gen>_* snapshot.
+ */
+async function restoreSingleDbFromBackup(
+  db: FourDbLogicalName,
+  genSuffix: string,
+  runId: string,
+  deps: TursoServerDependencies,
+): Promise<RollbackDbResult> {
+  const slot = FOUR_DB_SLOT_BY_NAME[db];
+  let client: Client | null = null;
+  try {
+    client = validateAndOpenSingleClient(db, deps);
+    const hasSrcBkp =
+      db === "hikari-episodes" &&
+      (await tableExists(client, "episode_sources")) &&
+      (await tableExists(client, backupTableName(genSuffix, "episode_sources")));
+
+    const restoredRowsByTable: Record<string, number> = {};
+    const tableCols = new Map<string, string[]>();
+    for (const table of slot.insertOrder) {
+      const bkp = backupTableName(genSuffix, table);
+      if (!(await tableExists(client, bkp))) {
+        throw new Error(`Backup ${bkp} ausente em ${db}; rollback automático bloqueado.`);
+      }
+      tableCols.set(table, await readTableColumns(client, table));
+    }
+
+    const srcCols = hasSrcBkp ? await readTableColumns(client, "episode_sources") : [];
+    const now = new Date().toISOString();
+
+    const tx = await client.transaction("write");
+    let committed = false;
+    let episodeSourcesPreserved: number | undefined;
+    let fts5Rebuilt: boolean | undefined;
+
+    try {
+      await tx.execute("PRAGMA foreign_keys = ON");
+
+      if (hasSrcBkp) {
+        await tx.execute(`DELETE FROM "episode_sources"`);
+      }
+
+      for (const table of FK_SAFE_DELETE_ORDER[db]) {
+        if (await tableExists(client, table)) {
+          await tx.execute(`DELETE FROM ${quoteIdent(table)}`);
+        }
+      }
+
+      for (const table of slot.insertOrder) {
+        const bkp = backupTableName(genSuffix, table);
+        const cols = tableCols.get(table)!;
+        const quotedCols = cols.map(quoteIdent).join(", ");
+        await tx.execute(
+          `INSERT INTO ${quoteIdent(table)} (${quotedCols}) SELECT ${quotedCols} FROM ${quoteIdent(bkp)}`,
+        );
+        const cntRes = await tx.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(table)}`);
+        restoredRowsByTable[table] = Number(cntRes.rows[0]?.cnt ?? 0);
+      }
+
+      if (hasSrcBkp && srcCols.length > 0) {
+        const srcBkp = backupTableName(genSuffix, "episode_sources");
+        const quotedSrcCols = srcCols.map(quoteIdent).join(", ");
+        await tx.execute(
+          `INSERT INTO "episode_sources" (${quotedSrcCols}) SELECT ${quotedSrcCols} FROM ${quoteIdent(srcBkp)}`,
+        );
+        const cntRes = await tx.execute(`SELECT COUNT(*) AS cnt FROM "episode_sources"`);
+        episodeSourcesPreserved = Number(cntRes.rows[0]?.cnt ?? 0);
+      }
+
+      if (db === "hikari-catalog-principal" && (await tableExists(client, "catalog_anime_fts"))) {
+        await tx.execute(`DELETE FROM "catalog_anime_fts"`);
+        await tx.execute(
+          `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+           SELECT a."id", ${CATALOG_FTS5_COMBINED_TEXT_EXPR}
+           FROM "catalog_anime" a`,
+        );
+        await tx.execute(
+          `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
+        );
+        fts5Rebuilt = true;
+      }
+
+      if (await tableExists(client, IMPORT_RUNS_CONTROL_TABLE)) {
+        await tx.execute({
+          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)}
+                SET "state" = 'rolled_back', "updated_at" = ?
+                WHERE "run_id" = ?`,
+          args: [now, runId],
+        });
+      }
+
+      await tx.commit();
+      committed = true;
+    } finally {
+      if (!committed) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Preserve primary error
+        }
+      }
+    }
+
+    return {
+      db,
+      ok: true,
+      restoredRowsByTable,
+      episodeSourcesPreserved,
+      fts5Rebuilt,
+    };
+  } catch (err) {
+    return {
+      db,
+      ok: false,
+      restoredRowsByTable: {},
+      error: err instanceof Error ? err.message : `Falha ao restaurar backup de ${db}.`,
+    };
+  } finally {
+    safeClose(client);
+  }
+}
+
+/**
+ * 8) Publishes a fully verified generation across the four existing Turso DBs.
+ *    Important honesty note: Turso/libSQL does NOT provide distributed 2PC across
+ *    4 separate databases. Therefore this engine guarantees:
+ *      (a) Zero live rows are modified until ALL 4 staging DBs pass verification.
+ *      (b) Each individual DB swaps atomically inside ONE write transaction.
+ *      (c) Pre-publish backups (_hkb_<gen>_*) are created BEFORE any live DELETE.
+ *      (d) hikari-public-read is ALWAYS published last.
+ *      (e) On failure in DB N, already-published DBs (1..N-1) are automatically
+ *          rolled back from _hkb_<gen>_* in reverse order.
+ */
+export async function runFourDbPublishGeneration(
+  request: PublishGenerationRequest,
+  deps: TursoServerDependencies = {},
+): Promise<PublishGenerationResponse> {
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const stagingCheck = await runFourDbVerifyStaging(
+    {
+      runId: request.runId,
+      sourceFingerprintSha256: request.sourceFingerprintSha256,
+      expectedCounts: request.expectedCounts,
+    },
+    deps,
+  );
+
+  if (!stagingCheck.ok) {
+    return {
+      ok: false,
+      runId: request.runId,
+      published: false,
+      rolledBack: false,
+      publishedDbs: [],
+      rolledBackDbs: [],
+      results: [],
+      blockers: stagingCheck.blockers,
+    };
+  }
+
+  const results: PublishDbResult[] = [];
+  const publishedDbs: FourDbLogicalName[] = [];
+  const blockers: string[] = [];
+
+  // Phase A: snapshot ALL four live DBs into _hkb_<gen>_* BEFORE modifying any live row
+  for (const db of PUBLISH_ORDER) {
+    let client: Client | null = null;
+    try {
+      client = validateAndOpenSingleClient(db, deps);
+      await ensureBackupSnapshot(client, db, genSuffix, request.runId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Falha ao criar backup pré-publicação em ${db}.`;
+      blockers.push(`${db}: ${msg}`);
+      return {
+        ok: false,
+        runId: request.runId,
+        published: false,
+        rolledBack: false,
+        publishedDbs: [],
+        rolledBackDbs: [],
+        results: [],
+        blockers,
+      };
+    } finally {
+      safeClose(client);
+    }
+  }
+
+  // Phase B: atomic per-DB cutover in strict visibility-safe order (public-read LAST)
+  for (const db of PUBLISH_ORDER) {
+    const slot = FOUR_DB_SLOT_BY_NAME[db];
+    let client: Client | null = null;
+    let fts5IndexedRows: number | undefined;
+    let triggersVerified: number | undefined;
+    let episodeSourcesPreserved: number | undefined;
+
+    try {
+      client = validateAndOpenSingleClient(db, deps);
+
+      // Idempotency: if this DB was already published for this runId, skip cutover
+      const runStateRes = await client.execute({
+        sql: `SELECT "state" FROM ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} WHERE "run_id" = ?`,
+        args: [request.runId],
+      });
+      if (String(runStateRes.rows[0]?.state ?? "") === "published") {
+        publishedDbs.push(db);
+        results.push({
+          db,
+          ok: true,
+          state: "published",
+          backupCreated: true,
+        });
+        continue;
+      }
+
+      const tableCols = new Map<string, string[]>();
+      for (const table of slot.insertOrder) {
+        tableCols.set(table, await readTableColumns(client, table));
+      }
+
+      const hasEpisodeSources =
+        db === "hikari-episodes" && (await tableExists(client, "episode_sources"));
+      const srcCols = hasEpisodeSources ? await readTableColumns(client, "episode_sources") : [];
+      const srcBkp = backupTableName(genSuffix, "episode_sources");
+
+      const now = new Date().toISOString();
+      const tx = await client.transaction("write");
+      let committed = false;
+
+      try {
+        await tx.execute("PRAGMA foreign_keys = ON");
+        await tx.execute({
+          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'publishing', "updated_at" = ? WHERE "run_id" = ?`,
+          args: [now, request.runId],
+        });
+
+        if (hasEpisodeSources) {
+          await tx.execute(`DELETE FROM "episode_sources"`);
+        }
+
+        for (const table of FK_SAFE_DELETE_ORDER[db]) {
+          await tx.execute(`DELETE FROM ${quoteIdent(table)}`);
+        }
+
+        for (const table of slot.insertOrder) {
+          const stTbl = stagingTableName(genSuffix, table);
+          const cols = tableCols.get(table)!;
+          const quotedCols = cols.map(quoteIdent).join(", ");
+          await tx.execute(
+            `INSERT INTO ${quoteIdent(table)} (${quotedCols}) SELECT ${quotedCols} FROM ${quoteIdent(stTbl)}`,
+          );
+          const expected = request.expectedCounts[db][table] ?? 0;
+          const cntRes = await tx.execute(`SELECT COUNT(*) AS cnt FROM ${quoteIdent(table)}`);
+          const actual = Number(cntRes.rows[0]?.cnt ?? 0);
+          if (actual !== expected) {
+            throw new Error(
+              `Contagem pós-publicação divergente em ${db}.${table}: real=${actual}, esperado=${expected}.`,
+            );
+          }
+        }
+
+        if (hasEpisodeSources && srcCols.length > 0) {
+          const quotedSrcCols = srcCols.map(quoteIdent).join(", ");
+          await tx.execute(
+            `INSERT INTO "episode_sources" (${quotedSrcCols}) SELECT ${quotedSrcCols} FROM ${quoteIdent(srcBkp)}`,
+          );
+          const srcCnt = await tx.execute(`SELECT COUNT(*) AS cnt FROM "episode_sources"`);
+          episodeSourcesPreserved = Number(srcCnt.rows[0]?.cnt ?? 0);
+        }
+
+        if (db === "hikari-catalog-principal") {
+          await tx.execute(`DELETE FROM "catalog_anime_fts"`);
+          await tx.execute(
+            `INSERT INTO "catalog_anime_fts" ("anime_id", "combined_text")
+             SELECT a."id", ${CATALOG_FTS5_COMBINED_TEXT_EXPR}
+             FROM "catalog_anime" a`,
+          );
+          await tx.execute(
+            `INSERT INTO "catalog_anime_fts"("catalog_anime_fts") VALUES('integrity-check')`,
+          );
+          const ftsCnt = await tx.execute(`SELECT COUNT(*) AS cnt FROM "catalog_anime_fts"`);
+          const animeCnt = await tx.execute(`SELECT COUNT(*) AS cnt FROM "catalog_anime"`);
+          fts5IndexedRows = Number(ftsCnt.rows[0]?.cnt ?? 0);
+          const animeTotal = Number(animeCnt.rows[0]?.cnt ?? 0);
+          if (fts5IndexedRows !== animeTotal) {
+            throw new Error(
+              `Contagem FTS5 divergente na publicação: índice=${fts5IndexedRows}, catalog_anime=${animeTotal}.`,
+            );
+          }
+
+          const trgRes = await tx.execute(
+            `SELECT "name" FROM "sqlite_master" WHERE "type" = 'trigger'`,
+          );
+          const present = new Set(trgRes.rows.map((r) => String(r.name ?? "")));
+          const missing = CATALOG_SEARCH_TRIGGER_NAMES.filter((t) => !present.has(t));
+          if (missing.length > 0) {
+            throw new Error(`Triggers FTS5 ausentes após publicação: ${missing.join(", ")}.`);
+          }
+          triggersVerified = CATALOG_SEARCH_TRIGGER_NAMES.length;
+        }
+
+        await tx.execute({
+          sql: `UPDATE ${quoteIdent(IMPORT_RUNS_CONTROL_TABLE)} SET "state" = 'published', "updated_at" = ?, "error_message" = NULL WHERE "run_id" = ?`,
+          args: [now, request.runId],
+        });
+
+        await tx.commit();
+        committed = true;
+      } finally {
+        if (!committed) {
+          try {
+            await tx.rollback();
+          } catch {
+            // Preserve primary error
+          }
+        }
+      }
+
+      publishedDbs.push(db);
+      results.push({
+        db,
+        ok: true,
+        state: "published",
+        backupCreated: true,
+        episodeSourcesPreserved,
+        fts5IndexedRows,
+        triggersVerified,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Falha ao publicar ${db}.`;
+      blockers.push(`${db}: ${msg}`);
+      results.push({
+        db,
+        ok: false,
+        state: "failed",
+        backupCreated: true,
+        error: msg,
+      });
+
+      // Automatic reverse rollback of previously published DBs in this runId
+      const rolledBackDbs: FourDbLogicalName[] = [];
+      let allRollbackOk = true;
+      for (const rbDb of ROLLBACK_ORDER) {
+        if (!publishedDbs.includes(rbDb)) continue;
+        const rbRes = await restoreSingleDbFromBackup(rbDb, genSuffix, request.runId, deps);
+        if (rbRes.ok) {
+          rolledBackDbs.push(rbDb);
+        } else {
+          allRollbackOk = false;
+          blockers.push(`Rollback automático falhou em ${rbDb}: ${rbRes.error}`);
+        }
+      }
+
+      return {
+        ok: false,
+        runId: request.runId,
+        published: false,
+        rolledBack: allRollbackOk && rolledBackDbs.length === publishedDbs.length,
+        publishedDbs,
+        rolledBackDbs,
+        results,
+        blockers,
+        warning: allRollbackOk
+          ? "A publicação falhou e os bancos já alterados foram restaurados automaticamente a partir dos backups da geração."
+          : "Atenção: o rollback automático teve pendências. Use o botão de Rollback manual após revisar os erros.",
+      };
+    } finally {
+      safeClose(client);
+    }
+  }
+
+  return {
+    ok: true,
+    runId: request.runId,
+    published: true,
+    rolledBack: false,
+    publishedDbs,
+    rolledBackDbs: [],
+    results,
+    blockers: [],
+  };
+}
+
+/**
+ * 9) Explicit manual rollback from _hkb_<gen>_* backup snapshots in reverse order.
+ */
+export async function runFourDbRollbackGeneration(
+  request: RollbackGenerationRequest,
+  deps: TursoServerDependencies = {},
+): Promise<RollbackGenerationResponse> {
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const results: RollbackDbResult[] = [];
+  const blockers: string[] = [];
+
+  for (const db of ROLLBACK_ORDER) {
+    const rbRes = await restoreSingleDbFromBackup(db, genSuffix, request.runId, deps);
+    results.push(rbRes);
+    if (!rbRes.ok) {
+      blockers.push(`${db}: ${rbRes.error}`);
+    }
+  }
+
+  return {
+    ok: blockers.length === 0,
+    runId: request.runId,
+    results,
+    blockers,
+  };
+}
+
+/**
+ * 10) Drops temporary generation staging tables (_hks_<gen>_*) and optionally
+ *     backup snapshot tables (_hkb_<gen>_*) while retaining audit receipts.
+ */
+export async function runFourDbCleanupGeneration(
+  request: CleanupGenerationRequest,
+  deps: TursoServerDependencies = {},
+): Promise<CleanupGenerationResponse> {
+  const genSuffix = await deriveGenerationSuffix(request.runId);
+  const targetValidation = validateAllFourDbTargets(deps);
+  const factory = deps.clientFactory ?? defaultWebClientFactory;
+  const droppedTablesByDb: CleanupGenerationResponse["droppedTablesByDb"] = {
+    "hikari-catalog-principal": [],
+    "hikari-entities": [],
+    "hikari-episodes": [],
+    "hikari-public-read": [],
+  };
+  const errors: string[] = [...targetValidation.blockers];
+
+  for (const slot of FOUR_DB_SLOTS) {
+    const creds = targetValidation.validatedTargets[slot.db];
+    if (!creds) continue;
+    let client: Client | null = null;
+    try {
+      client = factory(slot.db, creds);
+      // Drop child staging tables first to respect intra-staging FKs
+      for (const table of FK_SAFE_DELETE_ORDER[slot.db]) {
+        const stTbl = stagingTableName(genSuffix, table);
+        if (await tableExists(client, stTbl)) {
+          await client.execute(`DROP TABLE IF EXISTS ${quoteIdent(stTbl)}`);
+          droppedTablesByDb[slot.db].push(stTbl);
+        }
+      }
+
+      if (request.includeBackups) {
+        const tablesToDrop =
+          slot.db === "hikari-episodes"
+            ? [...FK_SAFE_DELETE_ORDER[slot.db], "episode_sources"]
+            : [...FK_SAFE_DELETE_ORDER[slot.db]];
+        for (const table of tablesToDrop) {
+          const bkp = backupTableName(genSuffix, table);
+          if (await tableExists(client, bkp)) {
+            await client.execute(`DROP TABLE IF EXISTS ${quoteIdent(bkp)}`);
+            droppedTablesByDb[slot.db].push(bkp);
+          }
+        }
+      }
+    } catch (err) {
+      errors.push(`${slot.db}: ${err instanceof Error ? err.message : "Falha na limpeza."}`);
+    } finally {
+      safeClose(client);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    runId: request.runId,
+    droppedTablesByDb,
+    errors,
+  };
+}
+
+/**
+ * 11) Rebuilds catalog_anime_fts in a single pass on hikari-catalog-principal,
+ *     runs FTS5 integrity-check, checks count == catalog_anime, and verifies all
+ *     search triggers are intact.
  */
 export async function runCatalogFts5Rebuild(
   request: Fts5RebuildRequest,
@@ -924,9 +2195,9 @@ export async function runCatalogFts5Rebuild(
 }
 
 /**
- * 7) Real end-to-end verification across ALL four Turso databases.
- *    Queries actual row counts, indexes, triggers, optional schema snapshots,
- *    and FTS5 integrity-check directly from the remote Turso databases.
+ * 12) Real end-to-end verification across ALL four Turso databases.
+ *     Queries actual row counts, indexes, triggers, optional schema snapshots,
+ *     and FTS5 integrity-check directly from the remote Turso databases.
  */
 export async function runFourDbVerification(
   request: VerifyRequest,
@@ -958,11 +2229,17 @@ export async function runFourDbVerification(
       client = factory(slot.db, creds);
       const objects = await readRemoteSchemaObjects(client);
       const remoteTables = new Set(
-        objects.filter((o) => o.type === "table").map((o) => o.name),
+        objects
+          .filter((o) => o.type === "table" && !isInternalImportObject(o.name))
+          .map((o) => o.name),
       );
-      const indexCount = objects.filter((o) => o.type === "index").length;
+      const indexCount = objects.filter(
+        (o) => o.type === "index" && !isInternalImportObject(o.name) && !isInternalImportObject(o.table),
+      ).length;
       const remoteTriggers = new Set(
-        objects.filter((o) => o.type === "trigger").map((o) => o.name),
+        objects
+          .filter((o) => o.type === "trigger" && !isInternalImportObject(o.name) && !isInternalImportObject(o.table))
+          .map((o) => o.name),
       );
       const missingTriggers = slot.hasFts5
         ? CATALOG_SEARCH_TRIGGER_NAMES.filter((name) => !remoteTriggers.has(name))
